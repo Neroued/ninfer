@@ -28,7 +28,7 @@ inline constexpr std::uint64_t slot_loc_key(std::uint32_t slab_id,
 }
 
 struct SlotOwner {
-    enum class Kind : std::uint8_t { NodeBlock, SeqTail };
+    enum class Kind : std::uint8_t { NodeBlock, SeqTail, PinnedExternal };
     Kind kind                   = Kind::NodeBlock;
     std::uint64_t id            = kInvalidId; // NodeId or SequenceId
     std::uint32_t logical_block = 0;
@@ -53,9 +53,13 @@ struct TierAccounting {
 struct RemoteLease {
     ReaderLeaseId id = kInvalidId;
     PeerId peer{};
-    StorageTier tier = StorageTier::Device;
+    StorageTier tier    = StorageTier::Device;
+    bool pin_host_tier  = false;
     std::vector<NodeId> node_ids;
-    bool quarantined = false;
+    // Zero-copy transferred tail KV blocks + private terminal StateImage (non-relocatable).
+    std::vector<SlotRef> ephemeral_slots;
+    std::size_t ephemeral_bytes = 0;
+    bool quarantined            = false;
 };
 
 struct ActiveMigration {
@@ -100,8 +104,9 @@ struct TailQueue {
 };
 
 struct SequenceRecord {
-    SequenceId id = kInvalidId;
-    TableRow row  = kInvalidIndex;
+    SequenceId id  = kInvalidId;
+    TableRow row   = kInvalidIndex;
+    bool importing = false; // Blocks retract_waterline Level-3 relocation during PD import I/O
 
     std::vector<NodeId> pinned_nodes;
     SmallVector<std::uint32_t, 4> published_track_blocks;
@@ -177,6 +182,7 @@ struct ContextStore::Impl {
     NodeId next_node_id             = 1;
     SequenceId next_seq_id          = 1;
     ReaderLeaseId next_lease_id     = 1;
+    std::size_t ephemeral_export_bytes[2]{0, 0};
     MigrationId next_migration_id   = 1;
 
     Impl(CompiledContextSchema s, ContextStoreConfig cfg);
@@ -223,6 +229,7 @@ struct ContextStore::Impl {
     [[nodiscard]] bool swa_window_intact(const std::vector<NodeId>& path, std::uint32_t length,
                                          bool allow_host_hit) const;
     [[nodiscard]] TierCapacity build_tier_capacity(StorageTier tier) const;
+    void account_ephemeral_quarantine(const RemoteLease& lease, bool add) noexcept;
 
     // Implemented in store_eviction.cpp:
     std::size_t drop_node_kv_tier(NodeId id, StorageTier tier, RetirementFence fence,

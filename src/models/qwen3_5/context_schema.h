@@ -3,6 +3,7 @@
 #include "qwen3_5/config.h"
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
+#include "ninfer/model/remap.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/attention/geometry.h"
 #include "ninfer/ops/views.h"
@@ -34,6 +35,7 @@ struct ContextBuildOptions {
 struct Qwen35ContextLayout {
     context::ContextSchema raw_schema;
     context::CompiledContextSchema compiled;
+    model::PdEndpointLayout pd_layout{};
 
     void recompile_for_arena(std::size_t actual_arena_bytes) {
         compiled = context::compile_schema(raw_schema, actual_arena_bytes);

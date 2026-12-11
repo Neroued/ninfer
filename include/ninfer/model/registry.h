@@ -3,6 +3,7 @@
 #include "ninfer/core/memory_planner.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/multimodal.h"
+#include "ninfer/model/remap.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/types.h"
 
@@ -68,6 +69,7 @@ struct ModelLoadOptions {
     std::string moe_decode_backend     = "inherit";
     std::string moe_prefill_backend    = "inherit";
     std::string ep_wire_format         = "bf16";
+    PdTransferConfig pd_transfer{};
     // Optional rendezvous callback (group_id, group_size, local_rank, local_endpoint, timeout_ms)
     // returning ordered peer endpoints [0..group_size-1]. Required when world_size > 1.
     using EndpointExchangeFn = std::function<std::vector<std::vector<std::byte>>(
@@ -88,6 +90,7 @@ struct ModelRuntimeDescriptor {
     std::string frontend_family; // e.g. "qwen", "generic"
     std::string model_id;
     ModelSpec model_spec;
+    PdEndpointLayout pd_layout{};
     ExecutionTopology topology;
     RankId rank                         = 0;
     std::size_t weight_arena_bytes      = 0;

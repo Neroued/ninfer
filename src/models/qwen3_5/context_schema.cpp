@@ -1,5 +1,8 @@
 #include "qwen3_5/context_schema.h"
 
+#include "ninfer/hash.h"
+
+#include <bit>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5 {
@@ -103,6 +106,122 @@ context::PagedTrackSpec make_kv_track_spec(std::string name, std::uint32_t layer
         });
     }
     return spec;
+}
+
+
+Hash128 compute_qwen35_logical_abi_hash(const Qwen35Config& cfg, const ContextBuildOptions& opts,
+                                        const ops::AttentionKvFormat& main_fmt) {
+    const auto& tc = cfg.text;
+    Hasher128 h(0x5157454E33355044ULL); // "QWEN35PD"
+    h.update("qwen3_5_logical_abi_v1");
+    h.update(opts.model_id);
+    h.update_value(opts.block_tokens);
+    h.update_value(tc.hidden_size);
+    h.update_value(tc.vocab_size);
+    h.update_value(tc.num_hidden_layers);
+    h.update_value(tc.num_key_value_heads);
+    h.update_value(tc.head_dim);
+    h.update_value(tc.rotary_dim);
+    h.update_value(std::bit_cast<std::uint32_t>(tc.rope_theta));
+    for (const auto m : tc.mrope_section) { h.update_value(m); }
+    h.update_value(static_cast<std::uint8_t>(tc.mrope_interleaved ? 1U : 0U));
+    h.update_value(static_cast<std::uint8_t>(main_fmt.k_quant));
+    h.update_value(static_cast<std::uint8_t>(main_fmt.v_quant));
+    h.update_value(static_cast<std::uint8_t>(main_fmt.v_unquantized_dtype));
+    h.update_value(static_cast<std::uint8_t>(main_fmt.hadamard_k ? 1U : 0U));
+    h.update_value(static_cast<std::uint8_t>(main_fmt.hadamard_v ? 1U : 0U));
+    h.update_value(tc.linear_num_key_heads);
+    h.update_value(tc.linear_key_head_dim);
+    h.update_value(tc.linear_num_value_heads);
+    h.update_value(tc.linear_value_head_dim);
+    h.update_value(tc.linear_conv_kernel_dim);
+    h.update_value(static_cast<std::uint8_t>(opts.gdn_state_dtype));
+    for (const auto lk : tc.layer_types) { h.update_value(static_cast<std::uint8_t>(lk)); }
+    return h.finish();
+}
+
+Hash128 compute_qwen35_draft_abi_hash(const Qwen35Config& cfg, const ContextBuildOptions& opts,
+                                      const ops::AttentionKvFormat& mtp_fmt) {
+    const bool has_mtp    = opts.enable_mtp && cfg.mtp.present;
+    const bool has_dflash = opts.enable_dflash && cfg.dflash.present;
+    if (!has_mtp && !has_dflash) { return Hash128{}; }
+    Hasher128 h(0x4452414654414249ULL); // "DRAFTABI"
+    h.update("qwen3_5_draft_abi_v1");
+    h.update_value(opts.block_tokens);
+    h.update_value(static_cast<std::uint8_t>(has_mtp ? 1U : 0U));
+    if (has_mtp) {
+        h.update_value(cfg.text.num_key_value_heads);
+        h.update_value(cfg.text.head_dim);
+        h.update_value(static_cast<std::uint8_t>(mtp_fmt.k_quant));
+        h.update_value(static_cast<std::uint8_t>(mtp_fmt.v_quant));
+        h.update_value(static_cast<std::uint8_t>(mtp_fmt.v_unquantized_dtype));
+        h.update_value(static_cast<std::uint8_t>(mtp_fmt.hadamard_k ? 1U : 0U));
+        h.update_value(static_cast<std::uint8_t>(mtp_fmt.hadamard_v ? 1U : 0U));
+    }
+    h.update_value(static_cast<std::uint8_t>(has_dflash ? 1U : 0U));
+    if (has_dflash) {
+        const auto& df = cfg.dflash;
+        h.update(df.binding_prefix);
+        h.update_value(df.num_hidden_layers);
+        h.update_value(df.num_key_value_heads);
+        h.update_value(df.head_dim);
+        h.update_value(df.sliding_window);
+        h.update_value(std::bit_cast<std::uint32_t>(df.rope_theta));
+        for (const auto lk : df.layer_types) { h.update_value(static_cast<std::uint8_t>(lk)); }
+        for (const auto tid : df.target_layer_ids) { h.update_value(tid); }
+    }
+    return h.finish();
+}
+
+model::TrackPdPlacement build_kv_track_pd(const context::CompiledPagedTrackLayout& tr,
+                                          std::uint32_t track_id, bool optional_on_prefill,
+                                          const std::vector<std::uint32_t>& logical_layers,
+                                          std::uint32_t global_heads, std::uint32_t head_begin,
+                                          std::uint32_t head_end, bool head_replicated,
+                                          std::uint32_t head_dim,
+                                          const ops::AttentionKvFormat& fmt) {
+    model::TrackPdPlacement tp{};
+    tp.track_id              = track_id;
+    tp.name                  = tr.spec.name;
+    tp.optional_on_prefill   = optional_on_prefill;
+    tp.residency             = tr.spec.residency;
+    tp.block_tokens          = tr.spec.block_tokens;
+    tp.sliding_window_blocks = tr.spec.sliding_window_blocks;
+    tp.planes.reserve(tr.planes.size());
+    for (const auto& pl : tr.planes) {
+        std::size_t row_b = 0;
+        bool had          = false;
+        if (pl.spec.name == "k_data") {
+            row_b = kv_data_row_bytes(head_dim, fmt.k_quant, DType::BF16);
+            had   = fmt.hadamard_k;
+        } else if (pl.spec.name == "v_data") {
+            row_b = kv_data_row_bytes(head_dim, fmt.v_quant, fmt.v_unquantized_dtype);
+            had   = fmt.hadamard_v;
+        } else if (pl.spec.name == "k_scale") {
+            row_b = kv_scale_row_bytes(head_dim, fmt.k_quant);
+        } else if (pl.spec.name == "v_scale") {
+            row_b = kv_scale_row_bytes(head_dim, fmt.v_quant);
+        } else {
+            throw std::invalid_argument("qwen3_5: unknown KV plane name: " + pl.spec.name);
+        }
+        model::PlanePlacementDesc pd{};
+        pd.name               = pl.spec.name;
+        pd.logical_layers     = logical_layers;
+        pd.global_heads       = global_heads;
+        pd.head_begin         = head_begin;
+        pd.head_end           = head_end;
+        pd.head_replicated    = head_replicated;
+        pd.tokens_per_row     = pl.spec.tokens_per_row;
+        pd.row_bytes          = row_b;
+        pd.head_stride_bytes  = static_cast<std::size_t>(fmt.block_tokens) * row_b;
+        pd.layer_stride_bytes = pl.layer_stride_bytes;
+        pd.plane_offset_bytes = pl.offset_bytes;
+        pd.dtype              = pl.spec.dtype;
+        pd.quant              = pl.spec.quant;
+        pd.hadamard           = had;
+        tp.planes.push_back(std::move(pd));
+    }
+    return tp;
 }
 
 } // namespace
@@ -270,9 +389,210 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
         });
     }
 
+    const Hash128 logical_abi = compute_qwen35_logical_abi_hash(cfg, opts, out.main_kv_format);
+    const Hash128 draft_abi   = compute_qwen35_draft_abi_hash(cfg, opts, out.mtp_kv_format);
+    raw.logical_abi_override  = logical_abi;
+    raw.draft_abi_fingerprint = draft_abi;
+
     raw.state_image = std::move(st);
     out.raw_schema  = std::move(raw);
     out.compiled    = context::compile_schema(out.raw_schema, opts.reference_arena_bytes);
+
+    // Populate declarative polymorphic PdEndpointLayout matching actual GPU kernel byte geometry.
+    const bool is_last_pp = (c.pp.rank + 1U == topo.config.pp_size);
+    std::vector<std::uint32_t> local_full_logical_layers;
+    std::vector<std::uint32_t> local_gdn_logical_layers;
+    for (std::uint32_t l = range.begin; l < range.end; ++l) {
+        if (tc.layer_types[l] == LayerKind::Gdn) {
+            local_gdn_logical_layers.push_back(l);
+        } else {
+            local_full_logical_layers.push_back(l);
+        }
+    }
+
+    const std::uint32_t kv_lane = c.attn_tp.rank / dcp_sz;
+    std::uint32_t kv_head_begin = 0;
+    std::uint32_t kv_head_end   = 0;
+    bool kv_head_replicated     = false;
+    if (tc.num_key_value_heads >= kv_tp) {
+        kv_head_begin      = kv_lane * out.local_attn_kv_heads;
+        kv_head_end        = kv_head_begin + out.local_attn_kv_heads;
+        kv_head_replicated = (dcp_sz > 1U);
+    } else {
+        const std::uint32_t head_idx = (kv_lane * tc.num_key_value_heads) / kv_tp;
+        kv_head_begin                = head_idx;
+        kv_head_end                  = head_idx + 1U;
+        kv_head_replicated           = true;
+    }
+
+    model::PdEndpointLayout pd{};
+    pd.architecture           = "qwen3_5";
+    pd.model_id               = opts.model_id;
+    pd.logical_abi_hash       = logical_abi;
+    pd.draft_abi_hash         = draft_abi;
+    pd.block_tokens           = opts.block_tokens;
+    pd.state_persistence      = context::StatePersistence::Durable;
+    pd.exact_receptive_tokens = 0U;
+
+    if (out.main_kv_track_id != UINT32_MAX) {
+        pd.tracks.push_back(build_kv_track_pd(
+            out.compiled.paged_tracks.at(out.main_kv_track_id), out.main_kv_track_id,
+            /*optional_on_prefill=*/false, local_full_logical_layers, tc.num_key_value_heads,
+            kv_head_begin, kv_head_end, kv_head_replicated, tc.head_dim, out.main_kv_format));
+    }
+    if (out.mtp_kv_track_id != UINT32_MAX) {
+        std::vector<std::uint32_t> mtp_layers;
+        if (is_last_pp) { mtp_layers.push_back(0U); }
+        pd.tracks.push_back(build_kv_track_pd(
+            out.compiled.paged_tracks.at(out.mtp_kv_track_id), out.mtp_kv_track_id,
+            /*optional_on_prefill=*/true, mtp_layers, tc.num_key_value_heads, kv_head_begin,
+            kv_head_end, kv_head_replicated, tc.head_dim, out.mtp_kv_format));
+    }
+    if (out.dflash_full_kv_track_id != UINT32_MAX) {
+        const auto& df              = cfg.dflash;
+        const std::uint32_t df_kv   = df.num_key_value_heads / topo.config.tp_size;
+        const std::uint32_t df_hbeg = c.tp.rank * df_kv;
+        std::vector<std::uint32_t> df_full_layers;
+        if (is_last_pp) {
+            const std::uint32_t n = df.num_full_layers();
+            df_full_layers.reserve(n);
+            for (std::uint32_t i = 0; i < n; ++i) { df_full_layers.push_back(i); }
+        }
+        pd.tracks.push_back(build_kv_track_pd(
+            out.compiled.paged_tracks.at(out.dflash_full_kv_track_id), out.dflash_full_kv_track_id,
+            /*optional_on_prefill=*/true, df_full_layers, df.num_key_value_heads, df_hbeg,
+            df_hbeg + df_kv, /*head_replicated=*/false, df.head_dim, out.dflash_full_kv_format));
+    }
+
+    const auto& cst          = out.compiled.state_image.value();
+    const std::uint32_t gdn_rank = (attn_tp > 1U) ? c.attn_tp.rank : c.pcp.rank;
+    if (out.gdn_recurrent_field_idx != UINT32_MAX) {
+        const auto& cf           = cst.fields.at(out.gdn_recurrent_field_idx);
+        const std::size_t elem_b = (opts.gdn_state_dtype == DType::FP32) ? 4U : 2U;
+        model::StateFieldPdPlacement fp{};
+        fp.field_idx          = out.gdn_recurrent_field_idx;
+        fp.name               = cf.spec.name;
+        fp.optional_on_prefill = false;
+        fp.dtype              = cf.spec.dtype;
+        fp.logical_layers     = local_gdn_logical_layers;
+        fp.field_offset_bytes = cf.offset_bytes;
+        fp.layer_stride_bytes = cf.layer_stride_bytes;
+        fp.rows_per_layer     = 1U;
+        fp.row_pitch_bytes    = 0U;
+        fp.segments.push_back(model::StateSegmentDesc{
+            .segment_name     = "v_heads",
+            .row_offset_bytes = 0U,
+            .global_heads     = tc.linear_num_value_heads,
+            .head_begin       = gdn_rank * out.local_gdn_value_heads,
+            .head_end         = (gdn_rank + 1U) * out.local_gdn_value_heads,
+            .head_replicated  = false,
+            .bytes_per_head   = static_cast<std::size_t>(tc.linear_key_head_dim) *
+                                tc.linear_value_head_dim * elem_b,
+        });
+        pd.state_fields.push_back(std::move(fp));
+    }
+    if (out.gdn_conv_field_idx != UINT32_MAX) {
+        const auto& cf         = cst.fields.at(out.gdn_conv_field_idx);
+        const std::size_t dk_b = static_cast<std::size_t>(tc.linear_key_head_dim) * 2U;
+        const std::size_t dv_b = static_cast<std::size_t>(tc.linear_value_head_dim) * 2U;
+        const std::size_t q_b  = static_cast<std::size_t>(out.local_gdn_key_heads) * dk_b;
+        model::StateFieldPdPlacement fp{};
+        fp.field_idx           = out.gdn_conv_field_idx;
+        fp.name                = cf.spec.name;
+        fp.optional_on_prefill = false;
+        fp.dtype               = cf.spec.dtype;
+        fp.logical_layers      = local_gdn_logical_layers;
+        fp.field_offset_bytes  = cf.offset_bytes;
+        fp.layer_stride_bytes  = cf.layer_stride_bytes;
+        fp.rows_per_layer      = tc.linear_conv_kernel_dim - 1U;
+        fp.row_pitch_bytes     = static_cast<std::size_t>(out.local_gdn_conv_ch) * 2U;
+        fp.segments.push_back(model::StateSegmentDesc{
+            .segment_name     = "q",
+            .row_offset_bytes = 0U,
+            .global_heads     = tc.linear_num_key_heads,
+            .head_begin       = gdn_rank * out.local_gdn_key_heads,
+            .head_end         = (gdn_rank + 1U) * out.local_gdn_key_heads,
+            .head_replicated  = false,
+            .bytes_per_head   = dk_b,
+        });
+        fp.segments.push_back(model::StateSegmentDesc{
+            .segment_name     = "k",
+            .row_offset_bytes = q_b,
+            .global_heads     = tc.linear_num_key_heads,
+            .head_begin       = gdn_rank * out.local_gdn_key_heads,
+            .head_end         = (gdn_rank + 1U) * out.local_gdn_key_heads,
+            .head_replicated  = false,
+            .bytes_per_head   = dk_b,
+        });
+        fp.segments.push_back(model::StateSegmentDesc{
+            .segment_name     = "v",
+            .row_offset_bytes = 2U * q_b,
+            .global_heads     = tc.linear_num_value_heads,
+            .head_begin       = gdn_rank * out.local_gdn_value_heads,
+            .head_end         = (gdn_rank + 1U) * out.local_gdn_value_heads,
+            .head_replicated  = false,
+            .bytes_per_head   = dv_b,
+        });
+        pd.state_fields.push_back(std::move(fp));
+    }
+    if (out.continuation_field_idx != UINT32_MAX) {
+        const auto& cf = cst.fields.at(out.continuation_field_idx);
+        model::StateFieldPdPlacement fp{};
+        fp.field_idx           = out.continuation_field_idx;
+        fp.name                = cf.spec.name;
+        fp.optional_on_prefill = false;
+        fp.dtype               = cf.spec.dtype;
+        if (is_last_pp) { fp.logical_layers.push_back(0U); }
+        fp.field_offset_bytes  = cf.offset_bytes;
+        fp.layer_stride_bytes  = cf.layer_stride_bytes;
+        fp.rows_per_layer      = 1U;
+        fp.row_pitch_bytes     = 0U;
+        fp.segments.push_back(model::StateSegmentDesc{
+            .segment_name     = "default",
+            .row_offset_bytes = 0U,
+            .global_heads     = 1U,
+            .head_begin       = 0U,
+            .head_end         = 1U,
+            .head_replicated  = true,
+            .bytes_per_head   = static_cast<std::size_t>(tc.hidden_size) * 2U,
+        });
+        pd.state_fields.push_back(std::move(fp));
+    }
+    if (out.dflash_swa_k_field_idx != UINT32_MAX && out.dflash_swa_v_field_idx != UINT32_MAX) {
+        const auto& df              = cfg.dflash;
+        const std::uint32_t df_hbeg = c.tp.rank * out.dflash_local_kv_heads;
+        const std::size_t bph       = static_cast<std::size_t>(out.dflash_swa_padded_cap) *
+                                      df.head_dim * 2U;
+        std::vector<std::uint32_t> swa_layers;
+        if (is_last_pp) {
+            swa_layers.reserve(out.dflash_swa_layers);
+            for (std::uint32_t i = 0; i < out.dflash_swa_layers; ++i) { swa_layers.push_back(i); }
+        }
+        for (const std::uint32_t fidx : {out.dflash_swa_k_field_idx, out.dflash_swa_v_field_idx}) {
+            const auto& cf = cst.fields.at(fidx);
+            model::StateFieldPdPlacement fp{};
+            fp.field_idx           = fidx;
+            fp.name                = cf.spec.name;
+            fp.optional_on_prefill = true;
+            fp.dtype               = cf.spec.dtype;
+            fp.logical_layers      = swa_layers;
+            fp.field_offset_bytes  = cf.offset_bytes;
+            fp.layer_stride_bytes  = cf.layer_stride_bytes;
+            fp.rows_per_layer      = 1U;
+            fp.row_pitch_bytes     = 0U;
+            fp.segments.push_back(model::StateSegmentDesc{
+                .segment_name     = "kv_heads",
+                .row_offset_bytes = 0U,
+                .global_heads     = df.num_key_value_heads,
+                .head_begin       = df_hbeg,
+                .head_end         = df_hbeg + out.dflash_local_kv_heads,
+                .head_replicated  = false,
+                .bytes_per_head   = bph,
+            });
+            pd.state_fields.push_back(std::move(fp));
+        }
+    }
+    out.pd_layout = std::move(pd);
     return out;
 }
 

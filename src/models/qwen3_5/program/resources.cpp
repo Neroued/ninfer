@@ -582,6 +582,11 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     gpu_backend = std::make_unique<GpuExecutionBackend>(
         dev_ctx, zone3_device_arena, zone3_host_arena ? &*zone3_host_arena : nullptr, aux_pool,
         ws_arena, *step_executor, gcfg);
+    pd_hub = std::make_unique<comm::PdTransferHub>(config.pd_transfer);
+    pd_hub->register_arenas(zone3_device_arena.span(),
+                            zone3_host_arena ? zone3_host_arena->span() : MemorySpan{},
+                            ctx_layout.pd_layout.logical_abi_hash);
+    gpu_backend->attach_pd_port(pd_hub.get(), topo, ctx_layout.pd_layout);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2BackendStaging,
                                      backend_staging_dev_bytes);
     mem_planner->record_host_alloc(MemoryAllocCategory::Zone2BackendStaging,

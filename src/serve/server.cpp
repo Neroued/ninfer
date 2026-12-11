@@ -20,7 +20,10 @@
 #include <ctime>
 #include <deque>
 #include <limits>
+#include <future>
+#include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -139,6 +142,9 @@ public:
     bool submit_copies_for_replica(std::uint64_t transfer_id, std::uint32_t replica_idx,
                                    std::span<const context::TransferCopy> copies) override {
         if ((transfer_id & engine::PdCoordinator::kPdTransferIdBit) != 0ULL) {
+            // Only pure-CPU mock unit tests (without PdInstanceLayout) use legacy loopback;
+            // real GPU/distributed backends run genuine PD pulls via ExecutionBackend::submit_pd_transfer.
+            if (backend_.pd_instance_layout().has_value()) { return false; }
             std::lock_guard lk(mu_);
             loopback_done_.push_back(transfer_id);
             return true;
@@ -345,6 +351,7 @@ struct ServingRuntime::Impl {
     };
 
     ServingConfig config;
+    model::ExecutionBackend& backend_ref;
     std::unique_ptr<BackendTransferAdapter> default_transfer;
     ServeStepObserver step_observer;
     engine::EngineRuntime engine_rt;
@@ -400,10 +407,159 @@ struct ServingRuntime::Impl {
         return rc;
     }
 
+    struct PendingPdConnect {
+        std::promise<MuxPdConnectResp> resp_promise;
+    };
+    struct SingleFlightConnect {
+        std::shared_future<std::string> done;
+    };
+    std::mutex pd_conn_mu;
+    std::atomic<std::uint64_t> next_pd_conn_req_id{1};
+    std::unordered_map<std::uint64_t, std::shared_ptr<PendingPdConnect>> pending_pd_connects;
+    std::map<context::PeerId, std::shared_ptr<SingleFlightConnect>> inflight_pd_handshakes;
+
+    // Ensures all required (dst_rank, src_rank, tier) PD links between local D and remote P
+    // are connected in 1 single RTT via Router Mux (Single-Flight deduped across concurrent requests).
+    std::string ensure_pd_connected(const std::shared_ptr<net::MuxSession>& sess,
+                                    context::PeerId prefill_peer,
+                                    const model::PdInstanceLayout& src_layout,
+                                    const model::PdContextManifest& mf) {
+        const auto dst_opt = backend_ref.pd_instance_layout();
+        if (!dst_opt.has_value()) { return "local backend lacks PdInstanceLayout"; }
+        const auto& dst_layout = *dst_opt;
+
+        // Collect all unique (dst_rank, src_rank, tier) pairs needed across all local replicas/ADP lanes.
+        std::set<std::tuple<std::uint32_t, std::uint32_t, context::StorageTier>> needed;
+        const std::uint32_t dst_dp = std::max(1U, dst_layout.topology.config.dp_size);
+        const std::uint32_t dst_adp = std::max(1U, dst_layout.topology.config.adp_size);
+        const bool inc_draft =
+            mf.has_draft_context && (dst_layout.draft_abi_hash != Hash128{}) &&
+            (mf.draft_abi_hash == dst_layout.draft_abi_hash);
+        for (std::uint32_t dr = 0; dr < dst_dp; ++dr) {
+            for (std::uint32_t da = 0; da < dst_adp; ++da) {
+                model::PdRemapCompileOptions copts{};
+                copts.src_replica_id = mf.src_replica_id;
+                copts.src_adp_lane   = mf.src_adp_lane;
+                copts.dst_replica_id = dr;
+                copts.dst_adp_lane   = da;
+                copts.include_draft  = inc_draft;
+                const auto plan      = model::compile_pd_remap(src_layout, dst_layout, copts);
+                for (const auto& ops : plan.paged_ops) {
+                    for (const auto& rop : ops) {
+                        needed.emplace(rop.dst_rank, rop.src_rank, rop.dst_tier);
+                    }
+                }
+                for (const auto& ops : plan.state_ops) {
+                    for (const auto& rop : ops) {
+                        needed.emplace(rop.dst_rank, rop.src_rank, rop.dst_tier);
+                    }
+                }
+            }
+        }
+
+        auto find_unconnected = [&]() {
+            std::vector<std::tuple<std::uint32_t, std::uint32_t, context::StorageTier>> miss;
+            for (const auto& tup : needed) {
+                const auto [dr, sr, tier] = tup;
+                const model::PdPeerHandle rp{prefill_peer.instance_id,
+                                             prefill_peer.incarnation_epoch, sr};
+                if (!backend_ref.pd_is_peer_connected(dr, rp, tier)) { miss.push_back(tup); }
+            }
+            return miss;
+        };
+
+        if (find_unconnected().empty()) { return {}; }
+
+        std::shared_future<std::string> wait_fut;
+        std::shared_ptr<std::promise<std::string>> leader_prom;
+        {
+            std::lock_guard lk(pd_conn_mu);
+            if (auto it = inflight_pd_handshakes.find(prefill_peer);
+                it != inflight_pd_handshakes.end()) {
+                wait_fut = it->second->done;
+            } else {
+                leader_prom = std::make_shared<std::promise<std::string>>();
+                auto sf     = std::make_shared<SingleFlightConnect>();
+                sf->done    = leader_prom->get_future().share();
+                wait_fut    = sf->done;
+                inflight_pd_handshakes[prefill_peer] = std::move(sf);
+            }
+        }
+
+        if (!leader_prom) { return wait_fut.get(); }
+
+        std::string err;
+        try {
+            const auto missing = find_unconnected();
+            if (!missing.empty()) {
+                MuxPdConnectReq creq{};
+                creq.connect_req_id      = next_pd_conn_req_id.fetch_add(1U, std::memory_order_relaxed);
+                creq.prefill_instance_id = prefill_peer.instance_id;
+                creq.prefill_epoch       = prefill_peer.incarnation_epoch;
+                creq.decode_instance_id  = config.numeric_instance_id;
+                creq.decode_epoch        = config.incarnation_epoch;
+                creq.entries.reserve(missing.size());
+                for (const auto& [dr, sr, tier] : missing) {
+                    const model::PdPeerHandle lp{config.numeric_instance_id,
+                                                 config.incarnation_epoch, dr};
+                    const model::PdPeerHandle rp{prefill_peer.instance_id,
+                                                 prefill_peer.incarnation_epoch, sr};
+                    auto offer = backend_ref.pd_prepare_connect_offer(dr, lp, rp, tier);
+                    creq.entries.push_back(
+                        MuxPdRankHandshakeEntry{dr, sr, tier, std::move(offer)});
+                }
+
+                auto pending = std::make_shared<PendingPdConnect>();
+                auto rfut    = pending->resp_promise.get_future();
+                {
+                    std::lock_guard lk(pd_conn_mu);
+                    pending_pd_connects[creq.connect_req_id] = pending;
+                }
+                if (!sess->send_frame(0U, net::MuxTag::PdConnectReq,
+                                      encode_mux_pd_connect_req(creq))) {
+                    std::lock_guard lk(pd_conn_mu);
+                    pending_pd_connects.erase(creq.connect_req_id);
+                    throw std::runtime_error("failed to send PdConnectReq over Mux");
+                }
+                if (rfut.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+                    std::lock_guard lk(pd_conn_mu);
+                    pending_pd_connects.erase(creq.connect_req_id);
+                    throw std::runtime_error("PdConnectResp timed out after 15s");
+                }
+                const auto resp = rfut.get();
+                if (!resp.ok) {
+                    throw std::runtime_error("remote P rejected PdConnectReq: " + resp.error);
+                }
+                for (const auto& e : resp.entries) {
+                    const model::PdPeerHandle lp{config.numeric_instance_id,
+                                                 config.incarnation_epoch, e.dst_rank};
+                    const model::PdPeerHandle rp{prefill_peer.instance_id,
+                                                 prefill_peer.incarnation_epoch, e.src_rank};
+                    const std::string chosen =
+                        backend_ref.pd_connect_peer(e.dst_rank, lp, rp, e.tier, e.blob);
+                    ninfer::log::info("serve_pd",
+                                      "PD link established dst_rank=" + std::to_string(e.dst_rank) +
+                                          " <- P(" + std::to_string(prefill_peer.instance_id) +
+                                          ":r" + std::to_string(e.src_rank) +
+                                          ") backend=" + chosen);
+                }
+            }
+        } catch (const std::exception& ex) {
+            err = ex.what();
+        }
+        {
+            std::lock_guard lk(pd_conn_mu);
+            inflight_pd_handshakes.erase(prefill_peer);
+        }
+        leader_prom->set_value(err);
+        return err;
+    }
+
     Impl(ServingConfig cfg, model::ExecutionBackend& backend,
          std::unique_ptr<frontend::TextFrontend> fe, text::GrammarCompiler* gc,
          engine::TransferSubmitter* transfer)
         : config(std::move(cfg)),
+          backend_ref(backend),
           default_transfer(transfer ? nullptr : std::make_unique<BackendTransferAdapter>(backend)),
           engine_rt(make_rt_config(config), backend, gc,
                     transfer ? transfer : default_transfer.get(), &step_observer),
@@ -520,6 +676,11 @@ struct ServingRuntime::Impl {
         h.chat_template_jinja   = config.frontend_bootstrap.chat_template_jinja;
         h.eos_token_ids         = config.frontend_bootstrap.eos_token_ids;
         h.max_context_tokens    = config.engine.model_spec.max_context_tokens;
+        h.draft_abi_hash        = engine_rt.context_schema().draft_abi_fingerprint;
+        h.replica_count         = engine_rt.replica_count();
+        if (const auto pdl = backend_ref.pd_instance_layout(); pdl.has_value()) {
+            h.pd_layout_blob = model::encode_pd_instance_layout(*pdl);
+        }
         return h;
     }
 
@@ -817,6 +978,60 @@ struct ServingRuntime::Impl {
             }
 
             const bool hit_eos = (ev.finish_reason == engine::FinishReason::Eos);
+            if (ev.exported_prefill.has_value()) {
+                const auto& ep = *ev.exported_prefill;
+                if (ms->decode_peer.instance_id != 0U && ep.export_lease_id != 0U) {
+                    engine_rt.bind_export_lease_peer(ep.export_lease_id, ms->decode_peer);
+                }
+                MuxPrefillManifest mf;
+                mf.export_lease_id       = ep.export_lease_id;
+                mf.expires_in_ms         = ep.ttl_ms;
+                mf.prefill_instance_id   = config.numeric_instance_id;
+                mf.prefill_epoch         = config.incarnation_epoch;
+                mf.first_token           = ep.first_token.has_value() ? ep.first_token : ms->first_token;
+                mf.first_token_logprob   = ep.first_token_logprob;
+                mf.hit_eos               = hit_eos;
+                mf.cached_prompt_tokens  = ms->cached_prompt_tokens;
+                mf.prefill_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              ms->started_at)
+                        .count();
+                if (backend_ref.pd_instance_layout().has_value()) {
+                    mf.context_manifest_blob = model::encode_pd_context_manifest(ep.manifest);
+                }
+                mf.mrope                 = ep.mrope;
+                mf.expanded_prompt_tokens = ep.expanded_prompt_tokens;
+                mf.mm_tags               = ep.mm_tags;
+                mf.semantic_boundaries.reserve(ep.semantic_boundaries.size());
+                for (const auto& sb : ep.semantic_boundaries) {
+                    mf.semantic_boundaries.push_back(
+                        MuxSemanticBoundary{sb.token_offset, sb.is_system_or_tools_end});
+                }
+                mf.has_draft_context = ep.manifest.has_draft_context;
+                mf.src_replica_id    = ep.manifest.src_replica_id;
+                if (!ms->sess->send_frame(ms->stream_id, net::MuxTag::PrefillManifest,
+                                          encode_mux_prefill_manifest(mf),
+                                          net::kMuxFlagEndStream)) {
+                    if (mf.export_lease_id != 0) engine_rt.release_export_lease(mf.export_lease_id);
+                }
+                return;
+            }
+            if (hit_eos) {
+                MuxPrefillManifest mf;
+                mf.prefill_instance_id  = config.numeric_instance_id;
+                mf.prefill_epoch        = config.incarnation_epoch;
+                mf.first_token          = ms->first_token;
+                mf.hit_eos              = true;
+                mf.cached_prompt_tokens = ms->cached_prompt_tokens;
+                mf.prefill_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              ms->started_at)
+                        .count();
+                (void)ms->sess->send_frame(ms->stream_id, net::MuxTag::PrefillManifest,
+                                           encode_mux_prefill_manifest(mf),
+                                           net::kMuxFlagEndStream);
+                return;
+            }
             const context::PeerId target_decode_peer =
                 ms->decode_peer.instance_id != 0
                     ? ms->decode_peer
@@ -877,9 +1092,12 @@ struct ServingRuntime::Impl {
         }
 
         if (ev.finish_reason == engine::FinishReason::Error) {
+            const bool is_busy = ev.error.starts_with("decode_import_busy");
             (void)ms->sess->send_frame(
                 ms->stream_id, net::MuxTag::Error,
-                encode_mux_error(MuxErrorPayload{500, "decode_error", ev.error}),
+                encode_mux_error(MuxErrorPayload{is_busy ? 503 : 500,
+                                                 is_busy ? "decode_import_busy" : "decode_error",
+                                                 ev.error}),
                 net::kMuxFlagEndStream | net::kMuxFlagError);
         } else {
             (void)ms->sess->send_frame(
@@ -1488,7 +1706,69 @@ struct ServingRuntime::Impl {
             try {
                 const auto dp = decode_mux_disconnect(frame.payload);
                 disconnect_rx.fetch_add(1, std::memory_order_relaxed);
-                engine_rt.on_peer_disconnected(context::PeerId{dp.instance_id, dp.incarnation_epoch});
+                engine_rt.on_peer_disconnected(
+                    context::PeerId{dp.instance_id, dp.incarnation_epoch}, dp.active_lease_ids);
+            } catch (...) {}
+            return;
+        }
+
+        if (frame.header.tag == net::MuxTag::BindLeasePeer) {
+            try {
+                const auto bl = decode_mux_bind_lease_peer(frame.payload);
+                engine_rt.bind_export_lease_peer(
+                    bl.export_lease_id, context::PeerId{bl.decode_instance_id, bl.decode_epoch});
+            } catch (...) {}
+            return;
+        }
+
+        if (frame.header.tag == net::MuxTag::PdConnectReq) {
+            try {
+                auto creq = std::make_shared<MuxPdConnectReq>(
+                    decode_mux_pd_connect_req(frame.payload));
+                TaskPool::Task task = [this, sess, creq]() {
+                    MuxPdConnectResp resp{};
+                    resp.connect_req_id      = creq->connect_req_id;
+                    resp.prefill_instance_id = creq->prefill_instance_id;
+                    resp.prefill_epoch       = creq->prefill_epoch;
+                    resp.decode_instance_id  = creq->decode_instance_id;
+                    resp.decode_epoch        = creq->decode_epoch;
+                    try {
+                        resp.entries.reserve(creq->entries.size());
+                        for (const auto& e : creq->entries) {
+                            const model::PdPeerHandle lp{config.numeric_instance_id,
+                                                         config.incarnation_epoch, e.src_rank};
+                            const model::PdPeerHandle rp{creq->decode_instance_id,
+                                                         creq->decode_epoch, e.dst_rank};
+                            auto ans = backend_ref.pd_accept_peer(e.src_rank, lp, rp, e.tier, e.blob);
+                            resp.entries.push_back(MuxPdRankHandshakeEntry{
+                                e.dst_rank, e.src_rank, e.tier, std::move(ans)});
+                        }
+                        resp.ok = true;
+                    } catch (const std::exception& ex) {
+                        resp.ok    = false;
+                        resp.error = ex.what();
+                    }
+                    (void)sess->send_frame(0U, net::MuxTag::PdConnectResp,
+                                           encode_mux_pd_connect_resp(resp));
+                };
+                (void)frontend_pool.try_enqueue(task);
+            } catch (...) {}
+            return;
+        }
+
+        if (frame.header.tag == net::MuxTag::PdConnectResp) {
+            try {
+                auto resp = decode_mux_pd_connect_resp(frame.payload);
+                std::shared_ptr<PendingPdConnect> pending;
+                {
+                    std::lock_guard lk(pd_conn_mu);
+                    if (auto it = pending_pd_connects.find(resp.connect_req_id);
+                        it != pending_pd_connects.end()) {
+                        pending = std::move(it->second);
+                        pending_pd_connects.erase(it);
+                    }
+                }
+                if (pending) { pending->resp_promise.set_value(std::move(resp)); }
             } catch (...) {}
             return;
         }
@@ -1575,6 +1855,7 @@ struct ServingRuntime::Impl {
             rspec.reasoning_close   = std::move(preq.reasoning_close);
             rspec.continuation      = std::move(preq.continuation);
             rspec.lora_id           = preq.lora_id;
+            rspec.target_replica_id = preq.target_replica_id;
             if (preq.media_refs.empty()) {
                 rspec.semantic_boundaries.reserve(preq.semantic_boundaries.size());
                 for (const auto& sb : preq.semantic_boundaries) {
@@ -1749,11 +2030,93 @@ struct ServingRuntime::Impl {
             }
             rspec.arrival_ns        = steady_now_ns();
 
+            rspec.mrope             = dreq.mrope;
+            rspec.target_replica_id = dreq.target_replica_id;
             if (!dreq.is_unified_direct) {
-                (void)engine_rt.start_pd_import(
-                    std::move(rspec),
-                    context::PeerId{dreq.prefill_instance_id, dreq.prefill_epoch},
-                    dreq.export_lease_id, {});
+                const context::PeerId ppeer{dreq.prefill_instance_id, dreq.prefill_epoch};
+                if (!dreq.context_manifest_blob.empty()) {
+                    try {
+                        if (!dreq.prefill_layout_blob.empty()) {
+                            engine_rt.register_remote_pd_layout(
+                                ppeer, model::decode_pd_instance_layout(dreq.prefill_layout_blob));
+                        }
+                        auto src_mf = model::decode_pd_context_manifest(dreq.context_manifest_blob);
+                        const auto src_layout_opt = engine_rt.remote_pd_layout(ppeer);
+                        if (!src_layout_opt.has_value()) {
+                            throw std::runtime_error("missing remote prefill PdInstanceLayout");
+                        }
+                        // Dispatch 1-RTT PD link check/handshake off the Mux I/O thread!
+                        struct PdImportStartCtx {
+                            std::shared_ptr<net::MuxSession> sess;
+                            std::uint64_t sess_id = 0;
+                            std::uint32_t sid     = 0;
+                            model::RequestId req_id = 0;
+                            context::PeerId ppeer{};
+                            std::uint64_t lease_id = 0;
+                            engine::RequestSpec rspec;
+                            model::PdContextManifest mf;
+                            model::PdInstanceLayout sl;
+                        };
+                        auto ictx = std::make_shared<PdImportStartCtx>(PdImportStartCtx{
+                            sess, sess_id, sid, req_id, ppeer, dreq.export_lease_id,
+                            std::move(rspec), std::move(src_mf), *src_layout_opt});
+                        TaskPool::Task task = [this, ictx]() {
+                            const std::string cerr =
+                                ensure_pd_connected(ictx->sess, ictx->ppeer, ictx->sl, ictx->mf);
+                            if (!cerr.empty()) {
+                                {
+                                    std::lock_guard lk(mux_mu);
+                                    mux_stream_to_req.erase(MuxStreamKey{ictx->sess_id, ictx->sid});
+                                }
+                                DeliveryItem unreg;
+                                unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+                                unreg.req_id = ictx->req_id;
+                                push_delivery(std::move(unreg));
+                                (void)ictx->sess->send_frame(
+                                    ictx->sid, net::MuxTag::Error,
+                                    encode_mux_error(MuxErrorPayload{
+                                        503, "decode_import_busy",
+                                        "PD connect failed: " + cerr}),
+                                    net::kMuxFlagEndStream | net::kMuxFlagError);
+                                return;
+                            }
+                            (void)engine_rt.start_pd_manifest_import(
+                                std::move(ictx->rspec), ictx->ppeer, ictx->lease_id,
+                                std::move(ictx->mf));
+                        };
+                        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+                            {
+                                std::lock_guard lk(mux_mu);
+                                mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
+                            }
+                            DeliveryItem unreg;
+                            unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+                            unreg.req_id = req_id;
+                            push_delivery(std::move(unreg));
+                            (void)sess->send_frame(
+                                sid, net::MuxTag::Error,
+                                encode_mux_error(MuxErrorPayload{503, "decode_import_busy",
+                                                                 "frontend handshake queue full"}),
+                                net::kMuxFlagEndStream | net::kMuxFlagError);
+                        }
+                    } catch (const std::exception& ex) {
+                        {
+                            std::lock_guard lk(mux_mu);
+                            mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
+                        }
+                        DeliveryItem unreg;
+                        unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+                        unreg.req_id = req_id;
+                        push_delivery(std::move(unreg));
+                        (void)sess->send_frame(
+                            sid, net::MuxTag::Error,
+                            encode_mux_error(MuxErrorPayload{500, "decode_import_error", ex.what()}),
+                            net::kMuxFlagEndStream | net::kMuxFlagError);
+                    }
+                } else {
+                    (void)engine_rt.start_pd_import(std::move(rspec), ppeer, dreq.export_lease_id,
+                                                    {});
+                }
             } else if (!dreq.media_refs.empty() && config.multimodal_hook) {
                 auto prep = std::make_shared<frontend::PreparedPrompt>();
                 prep->rendered_prompt = std::move(dreq.rendered_prompt);

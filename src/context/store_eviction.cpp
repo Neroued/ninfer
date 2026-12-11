@@ -356,6 +356,10 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                 continue;
             }
             const SlotOwner owner = oit->second;
+            if (owner.kind == SlotOwner::Kind::PinnedExternal) {
+                blocked_pin = true;
+                continue;
+            }
 
             if (owner.kind == SlotOwner::Kind::NodeBlock) {
                 auto nit = nodes.find(owner.id);
@@ -413,6 +417,10 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                     continue;
                 }
                 auto& seq                 = sit->second;
+                if (seq.importing) {
+                    blocked_pin = true;
+                    continue;
+                }
                 const std::uint32_t pub_b = seq.published_track_blocks[best_track];
                 if (owner.logical_block < pub_b) {
                     blocked_pin = true;

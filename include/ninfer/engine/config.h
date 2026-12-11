@@ -100,6 +100,8 @@ struct EngineConfig {
     SchedulerPolicy scheduler{};
     std::uint64_t stall_timeout_ns           = 30'000'000'000ULL;
     bool enable_prefix_cache                 = true;
+    std::uint32_t adp_size                   = 1;
+    std::uint64_t pd_export_lease_ttl_ms     = 30000;
     bool enable_decode_overlap               = true;
     // 0 = smart HybridCachePolicyConfig (recommended); >0 overrides sparse stride explicitly.
     std::uint32_t checkpoint_interval_blocks = 0;
@@ -155,6 +157,20 @@ enum class FinishReason : std::uint8_t {
     Error,
 };
 
+struct ExportedPrefillContext {
+    std::uint64_t export_lease_id    = 0;
+    std::vector<std::uint64_t> cp_lease_ids{};
+    std::uint32_t replica_idx        = 0;
+    std::uint64_t ttl_ms             = 30000;
+    model::PdContextManifest manifest{};
+    model::MRopeDelta mrope{};
+    std::vector<TokenId> expanded_prompt_tokens{};
+    std::vector<context::MultimodalTag> mm_tags{};
+    std::vector<SemanticCacheBoundary> semantic_boundaries{};
+    std::optional<TokenId> first_token{};
+    std::optional<model::TokenLogprob> first_token_logprob{};
+};
+
 struct RequestDeltaEvent {
     model::RequestId request_id        = 0;
     SmallVector<TokenId, 8> new_tokens{};
@@ -163,6 +179,7 @@ struct RequestDeltaEvent {
     bool finished                      = false;
     FinishReason finish_reason         = FinishReason::None;
     std::string error{};
+    std::optional<ExportedPrefillContext> exported_prefill{};
 };
 
 struct RequestStatusView {

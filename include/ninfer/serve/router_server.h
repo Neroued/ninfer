@@ -23,8 +23,14 @@ struct RouterServerConfig {
     std::uint32_t frontend_threads          = 2;
     std::size_t frontend_queue_capacity     = 1024;
     std::uint32_t mux_connections_per_peer  = 2;
-    std::uint32_t upstream_timeout_ms       = 5000;
-    std::uint32_t inter_token_timeout_ms    = 0; // 0 => inherit upstream_timeout_ms
+    // When upstream_timeout_ms > 0, overrides unset phase timeouts (preserved for fast unit tests).
+    // Default 0 enables production phase-specific timeouts below (Prefill 5m / Import 60s / ITL 30s).
+    std::uint32_t upstream_timeout_ms       = 0;
+    std::uint32_t prefill_timeout_ms        = 300000;
+    std::uint32_t import_timeout_ms         = 60000;
+    std::uint32_t inter_token_timeout_ms    = 0; // 0 => upstream_timeout_ms (if >0) else 30000
+    std::uint32_t reconnect_base_ms         = 500;
+    std::uint32_t reconnect_max_ms          = 5000;
     std::uint32_t stream_write_timeout_ms   = 10000;
     std::uint32_t mux_heartbeat_interval_ms = 500;
     std::uint32_t mux_heartbeat_timeout_ms  = 2000;

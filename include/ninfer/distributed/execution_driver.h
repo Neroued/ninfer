@@ -24,8 +24,14 @@ enum class ControlOp : std::uint8_t {
     RefitWeights    = 0x03,
     EplbUpdate      = 0x04,
     ReleaseSequence = 0x05,
-    ArenaTransfer   = 0x06,
-    Shutdown        = 0xFF,
+    ArenaTransfer       = 0x06,
+    PdPrepareOffer      = 0x07,
+    PdAcceptPeer        = 0x08,
+    PdConnectPeer       = 0x09,
+    PdSubmitTransfer    = 0x0A,
+    PdDisconnectPeer    = 0x0B,
+    PdDisconnectInbound = 0x0C,
+    Shutdown            = 0xFF,
 };
 
 enum class WorkerAckOp : std::uint8_t {
@@ -34,6 +40,8 @@ enum class WorkerAckOp : std::uint8_t {
     WorkerError    = 0x03,
     Ready          = 0x04,
     TransferDone   = 0x05,
+    PdReply        = 0x06,
+    PdTransferDone = 0x07,
 };
 
 struct ExternalNodeProxySpec {
@@ -107,6 +115,29 @@ public:
                                              std::span<const context::TransferCopy> copies,
                                              std::uint32_t replica_id = 0) override;
     [[nodiscard]] std::vector<std::uint64_t> poll_arena_transfers() override;
+
+    [[nodiscard]] std::optional<model::PdInstanceLayout> pd_instance_layout() const override;
+    [[nodiscard]] std::vector<std::byte>
+    pd_prepare_connect_offer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+                             const model::PdPeerHandle& remote_peer,
+                             context::StorageTier tier) override;
+    [[nodiscard]] std::vector<std::byte>
+    pd_accept_peer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+                   const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+                   std::span<const std::byte> client_offer) override;
+    std::string pd_connect_peer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+                                const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+                                std::span<const std::byte> server_answer) override;
+    [[nodiscard]] bool pd_is_peer_connected(std::uint32_t local_rank,
+                                            const model::PdPeerHandle& remote_peer,
+                                            context::StorageTier tier) const override;
+    [[nodiscard]] bool submit_pd_transfer(std::uint64_t transfer_id,
+                                          std::span<const model::PdRankTransferJob> jobs) override;
+    [[nodiscard]] std::vector<model::PdTransferResult> poll_pd_transfers() override;
+    void pd_disconnect_peer(const model::PdPeerHandle& remote_peer,
+                            std::uint32_t deadline_ms) override;
+    void pd_disconnect_inbound(std::uint64_t instance_id,
+                               std::uint64_t incarnation_epoch) override;
 
     [[nodiscard]] model::ModelInstance* local_instance() noexcept;
     [[nodiscard]] const model::ModelInstance* local_instance() const noexcept;

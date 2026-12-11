@@ -164,6 +164,11 @@ struct RouteRequest {
     std::span<const Hash128> prefix_keys{};
     std::span<const Hash128> media_hashes{};
     std::string required_length_pool;
+    // Stage 5 Late-Bind & failover controls:
+    // When fixed_prefill_slot is set, evaluates only that P slot against all feasible D slots.
+    std::optional<std::uint32_t> fixed_prefill_slot{};
+    std::span<const std::uint32_t> excluded_prefill_slots{};
+    std::span<const std::uint32_t> excluded_decode_slots{};
 };
 
 enum class RouteMode : std::uint8_t {
@@ -200,6 +205,8 @@ public:
                                                   ReplicaTelemetry initial = {});
     void update_telemetry(std::string_view instance_id, const ReplicaTelemetry& telemetry);
     void update_endpoint_abi(std::string_view instance_id, Hash128 kv_abi_fingerprint);
+    void update_endpoint_metadata(std::string_view instance_id, Hash128 kv_abi_fingerprint,
+                                  Locality locality, std::uint32_t coupled_ep_domain_id);
     void reset_prefix_cursor(std::string_view instance_id);
     void apply_prefix_deltas(std::string_view instance_id,
                              std::span<const context::PrefixDelta> deltas);

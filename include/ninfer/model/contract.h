@@ -2,6 +2,7 @@
 
 #include "ninfer/context/schema.h"
 #include "ninfer/context/types.h"
+#include "ninfer/model/remap.h"
 #include "ninfer/core/small_vector.h"
 #include "ninfer/hash.h"
 #include "ninfer/types.h"
@@ -305,6 +306,51 @@ public:
     }
 
     [[nodiscard]] virtual std::vector<std::uint64_t> poll_arena_transfers() { return {}; }
+
+    // Narrow PD Disaggregation data-plane hooks (implemented by GpuExecutionBackend &
+    // DistributedExecutionDriver; no-op defaults preserve pure-CPU unit test backends).
+    [[nodiscard]] virtual std::optional<PdInstanceLayout> pd_instance_layout() const {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] virtual std::vector<std::byte>
+    pd_prepare_connect_offer(std::uint32_t /*local_rank*/, const PdPeerHandle& /*local_peer*/,
+                             const PdPeerHandle& /*remote_peer*/, context::StorageTier /*tier*/) {
+        throw std::runtime_error("ExecutionBackend does not support PD data plane");
+    }
+
+    [[nodiscard]] virtual std::vector<std::byte>
+    pd_accept_peer(std::uint32_t /*local_rank*/, const PdPeerHandle& /*local_peer*/,
+                   const PdPeerHandle& /*remote_peer*/, context::StorageTier /*tier*/,
+                   std::span<const std::byte> /*client_offer*/) {
+        throw std::runtime_error("ExecutionBackend does not support PD data plane");
+    }
+
+    virtual std::string
+    pd_connect_peer(std::uint32_t /*local_rank*/, const PdPeerHandle& /*local_peer*/,
+                    const PdPeerHandle& /*remote_peer*/, context::StorageTier /*tier*/,
+                    std::span<const std::byte> /*server_answer*/) {
+        throw std::runtime_error("ExecutionBackend does not support PD data plane");
+    }
+
+    [[nodiscard]] virtual bool pd_is_peer_connected(std::uint32_t /*local_rank*/,
+                                                    const PdPeerHandle& /*remote_peer*/,
+                                                    context::StorageTier /*tier*/) const {
+        return false;
+    }
+
+    [[nodiscard]] virtual bool submit_pd_transfer(std::uint64_t /*transfer_id*/,
+                                                  std::span<const PdRankTransferJob> /*jobs*/) {
+        return false;
+    }
+
+    [[nodiscard]] virtual std::vector<PdTransferResult> poll_pd_transfers() { return {}; }
+
+    virtual void pd_disconnect_peer(const PdPeerHandle& /*remote_peer*/,
+                                    std::uint32_t /*deadline_ms*/) {}
+
+    virtual void pd_disconnect_inbound(std::uint64_t /*instance_id*/,
+                                       std::uint64_t /*incarnation_epoch*/) {}
 };
 
 } // namespace ninfer::model

@@ -2,6 +2,9 @@ set(NINFER_COMM_TARGET_SOURCES
   transports/noop/noop_comm.cpp
   pipeline_link.cpp
   local_dma_transfer.cpp
+  transfer/pd_transfer_hub.cpp
+  transfer/tcp_transfer.cpp
+  transfer/direct_ipc_transfer.cpp
   moe/local_resident.cpp
   moe/local_offload.cpp
   moe/ep_varlen_a2a.cpp

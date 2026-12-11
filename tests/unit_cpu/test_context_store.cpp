@@ -983,3 +983,107 @@ TEST_CASE("Stage 4: 5-pass tiered eviction, Invariant I-1/I-2, decoupled demotio
 }
 
 } // namespace
+
+
+TEST_CASE("Stage 5: Zero-copy PD export, PinnedExternal waterline lock, pin-before-evict import, and quarantine") {
+    const auto schema = make_hybrid_schema(/*block_tokens=*/16, /*kv_bytes=*/256 * kKiB,
+                                           /*state_bytes=*/1 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 8 * kMiB; // Tight pool to force waterline & eviction!
+    ContextStore p_store(schema, cfg);
+
+    // P runs a 37-token (2 full blocks + 1 tail block + private state) prompt.
+    const auto toks = make_tokens(37, 500);
+    const auto keys = p_store.compute_prefix_keys(1, toks);
+    REQUIRE(keys.size() == 2U);
+
+    const SequenceId pseq = p_store.create_sequence();
+    ContextStepPatch patch;
+    const std::array<std::uint32_t, 1> target_3{3U};
+    REQUIRE(p_store.prepare_step(pseq, target_3, StateStepAction::Normal, patch));
+    p_store.commit_step(pseq);
+    (void)p_store.publish_full_block(pseq, 0, keys[0]);
+    (void)p_store.publish_full_block(pseq, 1, keys[1]);
+
+    // Zero-copy export BEFORE release_sequence(): preserves tail block + private state in PinnedExternal!
+    const auto exp = p_store.export_sequence_context(pseq, PeerId{});
+    REQUIRE(exp.lease_id != kInvalidId);
+    CHECK(exp.pinned_nodes.size() == 2U);
+    REQUIRE(exp.tracks.size() == 1U);
+    CHECK(exp.tracks[0].published_blocks == 2U);
+    CHECK(exp.tracks[0].blocks.size() == 3U);
+    REQUIRE(exp.state_slot.has_value());
+    CHECK(exp.ephemeral_bytes >= 256 * kKiB + 1 * kMiB);
+    const std::uint64_t exported_tail_off  = exp.tracks[0].blocks[2].byte_offset;
+    const std::uint64_t exported_state_off = exp.state_slot->byte_offset;
+
+    p_store.release_sequence(pseq);
+    CHECK(p_store.export_ephemeral_bytes() == exp.ephemeral_bytes);
+
+    // Waterline retraction MUST NOT relocate or free PinnedExternal exported tail/state slots!
+    ContextStepPatch retract_patch;
+    (void)p_store.retract_waterline(StorageTier::Device, 4 * kMiB, retract_patch);
+    CHECK(p_store.export_ephemeral_bytes() == exp.ephemeral_bytes);
+    CHECK(exported_tail_off == exp.tracks[0].blocks[2].byte_offset);
+    CHECK(exported_state_off == exp.state_slot->byte_offset);
+
+    // Late-Bind peer -> Quarantine on crash -> Safe release -> zero leak!
+    const PeerId d_peer{202, 7};
+    CHECK(p_store.bind_remote_reader_peer(exp.lease_id, d_peer));
+    CHECK(p_store.quarantine_lease(exp.lease_id, d_peer) >= 1U);
+    CHECK(p_store.capacity().device.quarantined_bytes > 0U);
+    CHECK(p_store.release_quarantined_peer(d_peer) >= 1U);
+    CHECK(p_store.export_ephemeral_bytes() == 0U);
+    check_capacity_invariant(p_store.capacity().device);
+
+    // D side: tight pool already holds cached blocks [0, 1] plus cold junk;
+    // begin_pd_import_sequence MUST pin matched prefix [0, 1] first so eviction NEVER self-evicts them!
+    ContextStore d_store(schema, cfg);
+    {
+        const SequenceId seed = d_store.create_sequence();
+        ContextStepPatch sp;
+        const std::array<std::uint32_t, 1> t2{2U};
+        REQUIRE(d_store.prepare_step(seed, t2, StateStepAction::Normal, sp));
+        d_store.commit_step(seed);
+        (void)d_store.publish_full_block(seed, 0, keys[0]);
+        (void)d_store.publish_full_block(seed, 1, keys[1]);
+        d_store.release_sequence(seed);
+    }
+    // Fill remaining arena with cold sequences so import must trigger eviction.
+    for (int i = 0; i < 6; ++i) {
+        const auto junk_toks = make_tokens(32, 2000 + static_cast<TokenId>(i * 100));
+        const auto junk_keys = d_store.compute_prefix_keys(1, junk_toks);
+        const SequenceId j   = d_store.create_sequence();
+        ContextStepPatch jp;
+        const std::array<std::uint32_t, 1> t2{2U};
+        if (d_store.prepare_step(j, t2, StateStepAction::Normal, jp)) {
+            d_store.commit_step(j);
+            (void)d_store.publish_full_block(j, 0, junk_keys[0]);
+            (void)d_store.publish_full_block(j, 1, junk_keys[1]);
+        }
+        d_store.release_sequence(j);
+    }
+
+    const auto match = d_store.match_kv_prefix_for_import(keys);
+    CHECK(match.matched_blocks == 2U);
+    const auto alloc = d_store.begin_pd_import_sequence(match, target_3, /*allocate_private_state=*/true);
+    REQUIRE(alloc.has_value());
+    CHECK(alloc->matched_blocks == 2U);
+    REQUIRE(alloc->tracks.size() == 1U);
+    CHECK(alloc->tracks[0].published_blocks == 2U);
+    CHECK(alloc->tracks[0].blocks.size() == 3U);
+    REQUIRE(alloc->state_slot.has_value());
+
+    // While importing, waterline retraction MUST NOT relocate dst_seq's tail/state slots!
+    ContextStepPatch d_retract;
+    (void)d_store.retract_waterline(StorageTier::Device, 4 * kMiB, d_retract);
+    CHECK(d_store.sequence_block(alloc->seq_id, 0, 2)->byte_offset ==
+          alloc->tracks[0].blocks[2].byte_offset);
+    CHECK(d_store.active_state(alloc->seq_id)->byte_offset == alloc->state_slot->byte_offset);
+
+    const std::array<std::uint32_t, 1> pub2{2U};
+    d_store.finalize_pd_import_sequence(alloc->seq_id, keys, pub2);
+    CHECK(d_store.sequence_total_blocks(alloc->seq_id, 0) == 3U);
+    d_store.release_sequence(alloc->seq_id);
+    check_capacity_invariant(d_store.capacity().device);
+}

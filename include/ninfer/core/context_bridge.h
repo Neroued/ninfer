@@ -215,6 +215,32 @@ public:
                                              std::uint32_t replica_id = 0) override;
     [[nodiscard]] std::vector<std::uint64_t> poll_arena_transfers() override;
 
+    void attach_pd_port(model::PdTransferPort* port, model::ExecutionTopology topology,
+                        model::PdEndpointLayout rank_layout);
+
+    [[nodiscard]] std::optional<model::PdInstanceLayout> pd_instance_layout() const override;
+    [[nodiscard]] std::vector<std::byte>
+    pd_prepare_connect_offer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+                             const model::PdPeerHandle& remote_peer,
+                             context::StorageTier tier) override;
+    [[nodiscard]] std::vector<std::byte>
+    pd_accept_peer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+                   const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+                   std::span<const std::byte> client_offer) override;
+    std::string pd_connect_peer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+                                const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+                                std::span<const std::byte> server_answer) override;
+    [[nodiscard]] bool pd_is_peer_connected(std::uint32_t local_rank,
+                                            const model::PdPeerHandle& remote_peer,
+                                            context::StorageTier tier) const override;
+    [[nodiscard]] bool submit_pd_transfer(std::uint64_t transfer_id,
+                                          std::span<const model::PdRankTransferJob> jobs) override;
+    [[nodiscard]] std::vector<model::PdTransferResult> poll_pd_transfers() override;
+    void pd_disconnect_peer(const model::PdPeerHandle& remote_peer,
+                            std::uint32_t deadline_ms) override;
+    void pd_disconnect_inbound(std::uint64_t instance_id,
+                               std::uint64_t incarnation_epoch) override;
+
     [[nodiscard]] const ContextPatchStats& patch_stats() const noexcept {
         return patch_applier_.stats();
     }
@@ -258,6 +284,21 @@ private:
     GpuBackendStats stats_{};
 
     std::mutex arena_transfer_mu_;
+    mutable std::mutex pd_mu_;
+    model::PdTransferPort* pd_port_ = nullptr;
+    std::optional<model::PdInstanceLayout> pd_single_layout_;
+    struct PendingPdTx {
+        std::size_t remaining = 0;
+        bool all_ok           = true;
+        bool all_retired      = true;
+        std::size_t bytes     = 0;
+        double max_ms         = 0.0;
+        std::string backend;
+        std::string error;
+    };
+    std::unordered_map<std::uint64_t, std::uint64_t> pd_ticket_to_tid_;
+    std::unordered_map<std::uint64_t, PendingPdTx> pd_pending_txs_;
+    std::vector<model::PdTransferResult> pd_immediate_done_;
     CopyBatch arena_copy_batch_;
     std::deque<PendingArenaTransfer> pending_arena_transfers_;
     std::vector<CompletionEvent> free_transfer_events_;

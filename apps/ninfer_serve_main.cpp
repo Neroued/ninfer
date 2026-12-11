@@ -1,5 +1,6 @@
 #include "ninfer/core/config.h"
 #include "ninfer/core/log.h"
+#include "ninfer/hash.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
 #include "common/runtime_assembly.h"
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -124,6 +126,12 @@ void print_usage() {
                  "  --worker-bin <path>          Default path to ninfer-worker binary\n"
                  "  --connect-timeout-ms <ms>    Distributed startup timeout (default: 120000)\n"
                  "  --rdma-dev <hcas>            Comma-separated RoCE HCAs\n"
+                 "  --pd-transfer-backends <csv> PD data-plane backends (auto|direct_ipc,rdma_gdr,rdma_staged,tcp)\n"
+                 "  --pd-intra-backends <csv>    Intra-node PD backends override\n"
+                 "  --pd-inter-backends <csv>    Inter-node PD backends override\n"
+                 "  --pd-data-host <ip>          PD TCP data-plane bind IP\n"
+                 "  --pd-advertise-host <ip>     PD TCP advertised IP for cross-host peers\n"
+                 "  --pd-staging-mb <MiB>        PD staged RDMA ring size per peer (default: 32)\n"
                  "  --log-level <lvl>            trace|debug|info|warn|error\n");
 }
 
@@ -285,6 +293,31 @@ int main(int argc, char** argv) {
                     dcfg.deployment->bootstrap_timeout_ms =
                         static_cast<std::uint32_t>(dcfg.connect_timeout_ms);
                 }
+            } else if (arg == "--pd-transfer-backends" || arg == "--pd-intra-backends" ||
+                       arg == "--pd-inter-backends") {
+                const auto csv = next();
+                std::vector<std::string> list;
+                std::size_t pos = 0;
+                while (pos < csv.size()) {
+                    auto c = csv.find(',', pos);
+                    if (c == std::string_view::npos) { c = csv.size(); }
+                    if (c > pos) { list.emplace_back(csv.substr(pos, c - pos)); }
+                    pos = c + 1U;
+                }
+                if (arg == "--pd-transfer-backends") {
+                    dcfg.rank0_options.pd_transfer.transfer_backends = std::move(list);
+                } else if (arg == "--pd-intra-backends") {
+                    dcfg.rank0_options.pd_transfer.intra_node_backends = std::move(list);
+                } else {
+                    dcfg.rank0_options.pd_transfer.inter_node_backends = std::move(list);
+                }
+            } else if (arg == "--pd-data-host") {
+                dcfg.rank0_options.pd_transfer.data_bind_host = std::string(next());
+            } else if (arg == "--pd-advertise-host") {
+                dcfg.rank0_options.pd_transfer.advertised_host = std::string(next());
+            } else if (arg == "--pd-staging-mb") {
+                dcfg.rank0_options.pd_transfer.staging_ring_mb =
+                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--default-chat-template-kwargs") {
                 fe_opts.default_chat_template_kwargs_json = std::string(next());
             } else if (arg == "--tool-strict-level") {
@@ -304,6 +337,19 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!cli_rdma_dev.empty()) {
+            dcfg.rank0_options.pd_transfer.rdma_hcas.clear();
+            std::size_t pos = 0;
+            while (pos < cli_rdma_dev.size()) {
+                auto c = cli_rdma_dev.find(',', pos);
+                if (c == std::string::npos) { c = cli_rdma_dev.size(); }
+                if (c > pos) {
+                    dcfg.rank0_options.pd_transfer.rdma_hcas.emplace_back(
+                        cli_rdma_dev.substr(pos, c - pos));
+                }
+                pos = c + 1U;
+            }
+        }
         if (!cli_rdma_dev.empty() && dcfg.deployment.has_value()) {
             dcfg.deployment->node_defaults.roce_hcas = cli_rdma_dev;
             for (auto& node : dcfg.deployment->nodes) {
@@ -338,6 +384,36 @@ int main(int argc, char** argv) {
             }
         }
         dcfg.rank0_options.model_id = cfg.model_id;
+
+        // Derive collision-free numeric_instance_id, fresh incarnation_epoch on restart, and host node_id.
+        {
+            std::string boot_id;
+            if (std::ifstream bf("/proc/sys/kernel/random/boot_id"); bf.good()) {
+                std::getline(bf, boot_id);
+                while (!boot_id.empty() &&
+                       (boot_id.back() == '\n' || boot_id.back() == '\r' || boot_id.back() == ' ')) {
+                    boot_id.pop_back();
+                }
+            }
+            if (cfg.locality.node_id == 0U && !boot_id.empty()) {
+                const auto bh = ninfer::hash128(boot_id);
+                cfg.locality.node_id = static_cast<std::uint32_t>(bh.lo ^ (bh.lo >> 32U)) | 1U;
+            }
+            if (cfg.numeric_instance_id == 1U) {
+                const std::string id_seed =
+                    cfg.instance_id + ":" + cfg.http.bind_host + ":" +
+                    std::to_string(cfg.http.port) + ":" + boot_id;
+                const auto ih = ninfer::hash128(id_seed);
+                cfg.numeric_instance_id = ih.lo | 1ULL;
+            }
+            if (cfg.incarnation_epoch == 1U) {
+                const auto now_us = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+                cfg.incarnation_epoch = std::max<std::uint64_t>(2ULL, now_us);
+            }
+        }
 
         // Sync final CLI-merged parallel config into DeploymentConfig before topology normalization.
         if (dcfg.deployment.has_value()) {

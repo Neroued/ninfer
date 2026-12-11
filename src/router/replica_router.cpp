@@ -919,6 +919,30 @@ void ReplicaRouter::update_endpoint_abi(std::string_view instance_id, Hash128 kv
     impl_->publish_locked();
 }
 
+void ReplicaRouter::update_endpoint_metadata(std::string_view instance_id,
+                                             Hash128 kv_abi_fingerprint, Locality locality,
+                                             std::uint32_t coupled_ep_domain_id) {
+    std::lock_guard lk(impl_->write_mu);
+    const auto it = impl_->id_to_slot.find(std::string(instance_id));
+    if (it == impl_->id_to_slot.end()) return;
+    auto& entry = impl_->entries.at(it->second);
+    bool changed = false;
+    if (kv_abi_fingerprint != Hash128{} &&
+        entry.endpoint.kv_abi_fingerprint != kv_abi_fingerprint) {
+        entry.endpoint.kv_abi_fingerprint = kv_abi_fingerprint;
+        changed                           = true;
+    }
+    if (entry.endpoint.locality != locality) {
+        entry.endpoint.locality = locality;
+        changed                 = true;
+    }
+    if (entry.endpoint.coupled_ep_domain_id != coupled_ep_domain_id) {
+        entry.endpoint.coupled_ep_domain_id = coupled_ep_domain_id;
+        changed                             = true;
+    }
+    if (changed) impl_->publish_locked();
+}
+
 void ReplicaRouter::reset_prefix_cursor(std::string_view instance_id) {
     const auto slot = slot_of(instance_id);
     if (!slot.has_value()) return;
@@ -1232,9 +1256,21 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         req.prefix_keys.empty() ? std::nullopt : std::optional<Hash128>(req.prefix_keys.back());
     const std::uint64_t now_ns = last_key.has_value() ? steady_now_ns() : 0;
 
+    auto is_excluded = [](std::span<const std::uint32_t> ex, std::uint32_t slot) noexcept {
+        for (std::uint32_t s : ex) {
+            if (s == slot) return true;
+        }
+        return false;
+    };
+
     // 1. Evaluate DirectUnified candidates (adaptive bypass when ITL SLO is healthy).
+    if (!req.fixed_prefill_slot.has_value())
     for (const auto& u : snap->replicas) {
         if (u.endpoint.role != ServingRole::Unified) continue;
+        if (is_excluded(req.excluded_prefill_slots, u.slot_id) ||
+            is_excluded(req.excluded_decode_slots, u.slot_id)) {
+            continue;
+        }
         if (!matches_basics(u)) continue;
         const std::uint32_t u_dev    = sc.dev_hits[u.slot_id];
         const std::uint32_t u_host   = sc.host_hits[u.slot_id];
@@ -1272,8 +1308,15 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
 
     // 2. Collect feasible Prefill & Decode candidates, apply locality-aware Top-K pruning, score P x D.
     for (const auto& r : snap->replicas) {
+        if (req.fixed_prefill_slot.has_value() && r.slot_id == *req.fixed_prefill_slot) {
+            // Phase 2 Late-Bind: P already finished prefill; accept it purely for D transfer scoring!
+            sc.prefill_cands.push_back(RouteScratch::PrefillCand{&r, 0U, 0.0});
+            continue;
+        }
         if (!matches_basics(r)) continue;
         if (r.endpoint.role == ServingRole::PrefillOnly) {
+            if (req.fixed_prefill_slot.has_value()) continue;
+            if (is_excluded(req.excluded_prefill_slots, r.slot_id)) continue;
             const std::uint32_t p_dev  = sc.dev_hits[r.slot_id];
             const std::uint32_t p_host = sc.host_hits[r.slot_id];
             std::uint32_t p_cached     = p_dev + p_host;
@@ -1298,6 +1341,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             }
             sc.prefill_cands.push_back(RouteScratch::PrefillCand{&r, p_cached, p_cost});
         } else if (r.endpoint.role == ServingRole::DecodeOnly) {
+            if (is_excluded(req.excluded_decode_slots, r.slot_id)) continue;
             if (!decode_kv_feasible(r)) continue;
             const auto rs                = load_res(r.slot_id);
             const std::uint32_t d_cached = sc.dev_hits[r.slot_id] + sc.host_hits[r.slot_id];
@@ -1411,9 +1455,13 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
 
     // Fallback for pure-Unified clusters when no P->D pair exists and decode_step_ms > decode_itl_slo_ms
     // (preserves strict SLO backoff to P->D whenever disaggregated pairs are available!).
-    if (sc.candidates.empty()) {
+    if (sc.candidates.empty() && !req.fixed_prefill_slot.has_value()) {
         for (const auto& u : snap->replicas) {
             if (u.endpoint.role != ServingRole::Unified) continue;
+            if (is_excluded(req.excluded_prefill_slots, u.slot_id) ||
+                is_excluded(req.excluded_decode_slots, u.slot_id)) {
+                continue;
+            }
             if (!matches_basics(u)) continue;
             const std::uint32_t u_dev    = sc.dev_hits[u.slot_id];
             const std::uint32_t u_host   = sc.host_hits[u.slot_id];

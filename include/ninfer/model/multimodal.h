@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -44,6 +45,8 @@ struct MultimodalExpandResult {
     std::vector<MultimodalSliceRef> slices;
     std::vector<std::uint32_t> semantic_token_boundaries;
     MRopeDelta mrope{};
+    // Opaque RAII lifetime guard releasing model-private host vision/M-RoPE entries when dropped.
+    std::shared_ptr<void> host_guard{};
 };
 
 // Pure-L2 multimodal expansion boundary (zero protocol/frontend/engine/CUDA dependencies).

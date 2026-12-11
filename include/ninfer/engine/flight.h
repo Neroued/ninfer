@@ -66,6 +66,7 @@ public:
     [[nodiscard]] bool has_free_slot() const noexcept { return free_slots() > 0; }
 
     [[nodiscard]] bool empty() const noexcept { return flights_.empty(); }
+    void clear() noexcept { flights_.clear(); }
 
     [[nodiscard]] std::uint32_t allocate_slot() const;
 

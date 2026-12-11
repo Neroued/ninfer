@@ -129,6 +129,7 @@ struct MuxHello {
     std::string tokenizer_config_json;
     std::string chat_template_jinja;
     std::vector<TokenId> eos_token_ids{};
+    std::uint32_t max_context_tokens = 0;
 };
 
 struct MuxTelemetryDelta {

@@ -23,7 +23,8 @@ struct MtpStepInput {
     Tensor token_ids;         // Device I32 [W, B] (or [N] for ragged)
     Tensor conditioning;      // Device BF16 [H, W * B] (target residual hidden states)
     Tensor embedding_enabled; // Device I32 [W * B] (1 = active, 0 = zero embedding branch)
-    Tensor positions;         // Device I32 [W, B]
+    Tensor positions;         // Device I32 [W, B] (logical KV-cache sequence index)
+    Tensor rope_positions;    // Optional Device I32 [W, B] (M-RoPE phase index; empty => positions)
     Tensor valid_columns;     // Empty or Device I32 [B]
     Tensor table_rows;        // Device I32 [B]
     ops::PagedKvTrackView mtp_kv{};
@@ -67,6 +68,7 @@ public:
 private:
     void run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,
                       const Tensor& embedding_enabled, const Tensor& positions,
+                      const Tensor& rope_positions,
                       const Tensor& valid_columns, const Tensor& table_rows,
                       const ops::RaggedBatchView* ragged, const ops::PagedKvTrackView& mtp_kv,
                       std::int32_t W, std::int32_t B, std::int32_t slot_tokens, bool graph_capture,

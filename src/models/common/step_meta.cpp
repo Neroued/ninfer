@@ -33,8 +33,10 @@ StepMetaLayout StepMetaLayout::build(std::int32_t max_b, std::int32_t max_width,
 
     // Body-immutable fields
     l.tokens_off       = alloc(b * sizeof(std::int32_t));
-    l.positions_off    = alloc(b * sizeof(std::int32_t));
-    l.prev_pos_off     = alloc(b * sizeof(std::int32_t));
+    l.positions_off      = alloc(b * sizeof(std::int32_t));
+    l.prev_pos_off       = alloc(b * sizeof(std::int32_t));
+    l.rope_positions_off = alloc(b * sizeof(std::int32_t));
+    l.prev_rope_pos_off  = alloc(b * sizeof(std::int32_t));
     l.table_rows_off   = alloc(b * sizeof(std::int32_t));
     l.use_gpu_prev_off = alloc(b * sizeof(std::int32_t));
     l.state_src_off    = alloc(b * sizeof(std::int64_t));
@@ -219,7 +221,7 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
             }
             if (w.sampling.temperature > 0.0F || w.sampling.presence_penalty != 0.0F ||
                 w.sampling.frequency_penalty != 0.0F || w.sampling.repetition_penalty != 1.0F ||
-                w.has_grammar_mask || !w.grammar_mask.empty()) {
+                w.min_tokens_remaining > 0U || w.has_grammar_mask || !w.grammar_mask.empty()) {
                 si.domain_any_ms = true;
             }
             if (rc_ragged) {

@@ -70,10 +70,11 @@ struct MultimodalSliceRef {
 };
 
 struct MRopeDelta {
-    std::int32_t t_delta = 0;
-    std::int32_t h_delta = 0;
-    std::int32_t w_delta = 0;
-    bool enabled         = false;
+    std::int32_t t_delta                 = 0;
+    std::int32_t h_delta                 = 0;
+    std::int32_t w_delta                 = 0;
+    bool enabled                         = false;
+    std::uint64_t host_positions_handle  = 0;
 
     friend constexpr bool operator==(MRopeDelta, MRopeDelta) noexcept = default;
 };
@@ -111,6 +112,8 @@ struct SequenceStepWork {
     bool sample                   = true;
     bool use_gpu_prev_token         = false;
     bool has_grammar_mask           = false;
+    bool reset_penalties            = false;
+    std::uint32_t min_tokens_remaining = 0;
     SamplingConfig sampling{};
     std::uint64_t lora_id           = 0;
     std::vector<TokenId> input_tokens;

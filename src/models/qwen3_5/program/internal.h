@@ -68,16 +68,22 @@ struct VisionHostEntry {
 
 class VisionItemStore {
 public:
-    std::uint64_t insert(VisionHostEntry entry);
-    VisionHostEntry* find(std::uint64_t handle);
-    void associate_sequence(context::SequenceId seq_id, std::uint64_t handle);
-    void release_sequence(context::SequenceId seq_id);
+    VisionItemStore();
+
+    // Inserts a batch of entries and returns an opaque RAII guard that erases all allocated
+    // handles upon destruction (zero leak across prefix hits, cancellations, and rejections).
+    std::shared_ptr<void> insert_batch(std::vector<VisionHostEntry> entries,
+                                       std::vector<std::uint64_t>& out_handles);
+    [[nodiscard]] std::shared_ptr<const VisionHostEntry> find(std::uint64_t handle) const;
+    [[nodiscard]] std::size_t size() const;
 
 private:
-    std::mutex mu_;
-    std::uint64_t next_handle_ = 1;
-    std::unordered_map<std::uint64_t, VisionHostEntry> entries_;
-    std::unordered_map<context::SequenceId, std::vector<std::uint64_t>> seq_handles_;
+    struct State {
+        mutable std::mutex mu;
+        std::uint64_t next_handle = 1;
+        std::unordered_map<std::uint64_t, std::shared_ptr<const VisionHostEntry>> entries;
+    };
+    std::shared_ptr<State> state_;
 };
 
 struct VisionPrefillArtifacts {
@@ -109,6 +115,8 @@ struct BatchedStepBinding {
     Tensor d_host_tok;
     Tensor d_pos;
     Tensor d_ppos;
+    Tensor d_rpos;
+    Tensor d_prpos;
     Tensor d_rows;
     Tensor d_live;
     Tensor d_gpuprev;
@@ -130,6 +138,8 @@ struct BatchedStepBinding {
     Tensor d_ltok;
     Tensor d_lpos;
     Tensor d_lppos;
+    Tensor d_lrpos;
+    Tensor d_lprpos;
     Tensor d_lrows;
     Tensor d_llive;
     Tensor d_lgpuprev;
@@ -170,6 +180,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     Tensor g_draft_step;
     Tensor g_verify_ids;
     Tensor g_verify_pos;
+    Tensor g_verify_rpos;
     Tensor g_licensed_tokens;
     Tensor g_licensed_counts;
     Tensor g_commit_col;
@@ -179,6 +190,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     Tensor g_mtp_raw_b;
     Tensor g_mtp_norm;
     Tensor g_mtp_pos_cur;
+    Tensor g_mtp_rpos_cur;
     Tensor g_df2_cids;
     Tensor g_df2_pq;
     Tensor g_df2_conf;

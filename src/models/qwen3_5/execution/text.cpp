@@ -973,7 +973,8 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
         .theta          = tc.rope_theta,
         .mrope_sections = tc.mrope_interleaved ? std::array<std::int32_t, 3>{0, 0, 0} : tc.mrope_section,
     };
-    ops::rmsnorm_rope(in.positions, lw.attn.query_norm, lw.attn.key_norm, tc.rms_norm_eps, rspec,
+    const Tensor& rope_pos = (in.rope_positions.data != nullptr) ? in.rope_positions : in.positions;
+    ops::rmsnorm_rope(rope_pos, lw.attn.query_norm, lw.attn.key_norm, tc.rms_norm_eps, rspec,
                       q4, k4, exec, /*unit_offset=*/true);
 
     Tensor attn_out = ws.alloc_tensor(DType::BF16, {D, Hq, W, B});

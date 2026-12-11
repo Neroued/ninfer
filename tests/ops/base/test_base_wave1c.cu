@@ -294,12 +294,13 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         // Row 0: greedy + mask + penalties; Row 1: stochastic (T=0.8, top_k=8, top_p=0.9, min_p=0.05);
         // Row 2: inactive via live_rows[2] = 0!
         std::vector<SamplingConfig> h_cfgs0(batch), h_cfgs1(batch);
-        h_cfgs0[0] = {0.0F, 20, 1.0F, 0.0F, 0.5F, 0.4F, 111ULL,
-                      reinterpret_cast<const std::int32_t*>(d_counts.data()),
-                      {reinterpret_cast<const std::uint32_t*>(d_mask0.data()), mask_words, 0}};
-        h_cfgs0[1] = {0.8F, 8, 0.9F, 0.05F, 0.0F, 0.0F, 222ULL, nullptr,
-                      {reinterpret_cast<const std::uint32_t*>(d_mask0.data()), mask_words, 0}};
-        h_cfgs0[2] = {0.0F, 20, 1.0F, 0.0F, 0.0F, 0.0F, 333ULL, nullptr, {}};
+        h_cfgs0[0] = {.temperature = 0.0F, .top_k = 20, .top_p = 1.0F, .min_p = 0.0F,
+                      .presence_penalty = 0.5F, .frequency_penalty = 0.4F, .seed = 111ULL,
+                      .token_counts = reinterpret_cast<const std::int32_t*>(d_counts.data()),
+                      .mask = {reinterpret_cast<const std::uint32_t*>(d_mask0.data()), mask_words, 0}};
+        h_cfgs0[1] = {.temperature = 0.8F, .top_k = 8, .top_p = 0.9F, .min_p = 0.05F, .seed = 222ULL,
+                      .mask = {reinterpret_cast<const std::uint32_t*>(d_mask0.data()), mask_words, 0}};
+        h_cfgs0[2] = {.temperature = 0.0F, .top_k = 20, .top_p = 1.0F, .seed = 333ULL};
         h_cfgs1    = h_cfgs0;
         h_cfgs1[0].mask = {reinterpret_cast<const std::uint32_t*>(d_mask1.data()), mask_words, shard_v};
         h_cfgs1[1].mask = {reinterpret_cast<const std::uint32_t*>(d_mask1.data()), mask_words, shard_v};
@@ -435,8 +436,8 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         std::vector<std::uint64_t> h_keys(cap * w * batch * ranks, 0ULL);
         // Row 0: greedy (T=0); Row 1: stochastic (T=1.0)
         std::vector<SamplingConfig> h_cfgs(batch);
-        h_cfgs[0] = {0.0F, 20, 1.0F, 0.0F, 0.0F, 0.0F, 777ULL, nullptr, {}};
-        h_cfgs[1] = {1.0F, 4, 1.0F, 0.0F, 0.0F, 0.0F, 888ULL, nullptr, {}};
+        h_cfgs[0] = {.temperature = 0.0F, .top_k = 20, .top_p = 1.0F, .seed = 777ULL};
+        h_cfgs[1] = {.temperature = 1.0F, .top_k = 4, .top_p = 1.0F, .seed = 888ULL};
 
         auto set_rank_keys = [&](int r, int b, int col, std::initializer_list<std::pair<int, float>> items) {
             int idx = 0;
@@ -533,8 +534,8 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         const std::vector<std::int32_t> h_bpos    = {10, 20};
         const std::vector<std::int32_t> h_live    = {1, 0}; // row 1 inactive!
         std::vector<SamplingConfig> h_cfgs(batch);
-        h_cfgs[0] = {0.0F, 16, 1.0F, 0.0F, 0.0F, 0.0F, 999ULL, nullptr, {}};
-        h_cfgs[1] = {0.7F, 16, 1.0F, 0.0F, 0.0F, 0.0F, 1000ULL, nullptr, {}};
+        h_cfgs[0] = {.temperature = 0.0F, .top_k = 16, .top_p = 1.0F, .seed = 999ULL};
+        h_cfgs[1] = {.temperature = 0.7F, .top_k = 16, .top_p = 1.0F, .seed = 1000ULL};
 
         std::vector<std::uint64_t> h_gkeys(16 * steps * batch * ranks, 0ULL);
         for (int s = 0; s < steps; ++s) {

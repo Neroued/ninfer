@@ -189,7 +189,10 @@ std::optional<StallEvent> StallWatchdog::check(const FlightWindow& window,
                                                std::uint64_t now_ns) noexcept {
     if (timeout_ns_ == 0) return std::nullopt;
     const auto oldest = window.oldest_submitted();
-    if (!oldest.has_value()) return std::nullopt;
+    if (!oldest.has_value()) {
+        if (!healthy_.load(std::memory_order_acquire)) reset();
+        return std::nullopt;
+    }
     const auto [step_id, submitted_ns] = *oldest;
     if (now_ns <= submitted_ns) return std::nullopt;
     const std::uint64_t elapsed = now_ns - submitted_ns;
@@ -199,6 +202,8 @@ std::optional<StallEvent> StallWatchdog::check(const FlightWindow& window,
             reported_step_ = step_id;
             return StallEvent{step_id, elapsed};
         }
+    } else if (!healthy_.load(std::memory_order_acquire)) {
+        reset();
     }
     return std::nullopt;
 }

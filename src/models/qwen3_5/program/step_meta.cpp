@@ -86,6 +86,7 @@ std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
         (void)s.alloc_tensor(DType::I32, {max_graph_b});        // draft_step
         (void)s.alloc_tensor(DType::I32, {max_w, max_graph_b}); // verify_ids
         (void)s.alloc_tensor(DType::I32, {max_w, max_graph_b}); // verify_pos
+        (void)s.alloc_tensor(DType::I32, {max_w, max_graph_b}); // verify_rpos
         (void)s.alloc_tensor(DType::I32, {max_w, max_graph_b}); // licensed_tokens
         (void)s.alloc_tensor(DType::I32, {max_graph_b});        // licensed_counts
         (void)s.alloc_tensor(DType::I32, {max_graph_b});        // commit_col
@@ -97,6 +98,7 @@ std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
         (void)s.alloc_tensor(DType::BF16, {H, max_graph_b}); // mtp_raw_b
         (void)s.alloc_tensor(DType::BF16, {H, max_graph_b}); // mtp_norm
         (void)s.alloc_tensor(DType::I32, {max_graph_b});     // mtp_pos_cur
+        (void)s.alloc_tensor(DType::I32, {max_graph_b});     // mtp_rpos_cur
     }
     if (enable_dflash && cfg.dflash.present) {
         const std::int32_t nt = static_cast<std::int32_t>(cfg.dflash.target_layer_ids.size());
@@ -166,6 +168,7 @@ void Qwen35StepExecutor::bind_graph_scratch() {
         g_draft_step         = a.alloc_tensor(DType::I32, {max_graph_b});
         g_verify_ids         = a.alloc_tensor(DType::I32, {max_w, max_graph_b});
         g_verify_pos         = a.alloc_tensor(DType::I32, {max_w, max_graph_b});
+        g_verify_rpos        = a.alloc_tensor(DType::I32, {max_w, max_graph_b});
         g_licensed_tokens    = a.alloc_tensor(DType::I32, {max_w, max_graph_b});
         g_licensed_counts    = a.alloc_tensor(DType::I32, {max_graph_b});
         g_commit_col         = a.alloc_tensor(DType::I32, {max_graph_b});
@@ -176,7 +179,8 @@ void Qwen35StepExecutor::bind_graph_scratch() {
         g_mtp_raw_a   = a.alloc_tensor(DType::BF16, {H, max_graph_b});
         g_mtp_raw_b   = a.alloc_tensor(DType::BF16, {H, max_graph_b});
         g_mtp_norm    = a.alloc_tensor(DType::BF16, {H, max_graph_b});
-        g_mtp_pos_cur = a.alloc_tensor(DType::I32, {max_graph_b});
+        g_mtp_pos_cur  = a.alloc_tensor(DType::I32, {max_graph_b});
+        g_mtp_rpos_cur = a.alloc_tensor(DType::I32, {max_graph_b});
     }
     if (st.dflash_exec != nullptr && st.model_cfg.dflash.present) {
         const std::int32_t nt =
@@ -233,9 +237,10 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
                                : ops::kSamplerCandidateCap;
     sc.top_p             = w.sampling.top_p;
     sc.min_p             = w.sampling.min_p;
-    sc.presence_penalty  = w.sampling.presence_penalty;
-    sc.frequency_penalty = w.sampling.frequency_penalty;
-    sc.seed              = w.sampling.seed;
+    sc.presence_penalty   = w.sampling.presence_penalty;
+    sc.frequency_penalty  = w.sampling.frequency_penalty;
+    sc.repetition_penalty = w.sampling.repetition_penalty;
+    sc.seed               = w.sampling.seed;
     if (w.sampling.return_logprobs) {
         sc.logprob_top_k = std::clamp<std::int32_t>(static_cast<std::int32_t>(w.sampling.top_logprobs),
                                                     0, kMaxTopLogprobs);
@@ -243,7 +248,22 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
         max_top_lp_k     = std::max(max_top_lp_k, sc.logprob_top_k);
     }
 
-    const bool has_pen = (sc.presence_penalty != 0.0F || sc.frequency_penalty != 0.0F);
+    if (w.min_tokens_remaining > 0U && !w.sampling.ignore_eos) {
+        sc.min_tokens_remaining = static_cast<std::int32_t>(
+            std::min<std::uint32_t>(w.min_tokens_remaining, 65536U));
+        auto add_ban = [&](TokenId tid) {
+            if (tid < 0 || sc.num_banned_tokens >= ops::SamplingConfig::kMaxBannedTokens) return;
+            for (std::int32_t k = 0; k < sc.num_banned_tokens; ++k) {
+                if (sc.banned_tokens[k] == tid) return;
+            }
+            sc.banned_tokens[sc.num_banned_tokens++] = tid;
+        };
+        for (const TokenId tid : st.model_cfg.eos_token_ids) { add_ban(tid); }
+        for (const TokenId tid : w.sampling.stop_token_ids) { add_ban(tid); }
+    }
+
+    const bool has_pen = (sc.presence_penalty != 0.0F || sc.frequency_penalty != 0.0F ||
+                          sc.repetition_penalty != 1.0F);
     if (has_pen && st.token_counts_dev.size() > 0U &&
         w.table_row < static_cast<std::uint32_t>(max_active_seqs)) {
         any_penalty = true;
@@ -259,7 +279,8 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
             static_cast<const std::byte*>(st.token_counts_dev.data()) + row_off);
     }
 
-    if (sc.temperature > 0.0F || has_pen || w.sampling.return_logprobs) {
+    if (sc.temperature > 0.0F || has_pen || w.sampling.return_logprobs ||
+        sc.num_banned_tokens > 0) {
         any_mask_or_stoch = true;
     }
     return sc;
@@ -675,8 +696,8 @@ void Qwen35StepExecutor::on_release_vision_keys(std::span<const Hash128> keys) {
 }
 
 void Qwen35StepExecutor::on_release_sequence(std::uint32_t /*replica_id*/,
-                                             context::SequenceId seq_id) {
-    st.vision_store.release_sequence(seq_id);
+                                             context::SequenceId /*seq_id*/) {
+    // VisionHostEntry lifetime is RAII-owned by RequestSpec/RequestRecord::multimodal_host_guard.
 }
 
 } // namespace ninfer::models::qwen3_5

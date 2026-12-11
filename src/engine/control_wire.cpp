@@ -129,6 +129,8 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.u8(sw.sample ? 1U : 0U);
             w.u8(sw.use_gpu_prev_token ? 1U : 0U);
             w.u8(sw.has_grammar_mask ? 1U : 0U);
+            w.u8(sw.reset_penalties ? 1U : 0U);
+            w.u32(sw.min_tokens_remaining);
             w.f32(sw.sampling.temperature);
             w.i32(sw.sampling.top_k);
             w.f32(sw.sampling.top_p);
@@ -168,6 +170,7 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.i32(sw.mrope.t_delta);
             w.i32(sw.mrope.h_delta);
             w.i32(sw.mrope.w_delta);
+            w.u64(sw.mrope.host_positions_handle);
             w.u32(static_cast<std::uint32_t>(sw.ple_token_ids.size()));
             for (TokenId pt : sw.ple_token_ids) w.i32(pt);
         }
@@ -278,6 +281,8 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             sw.sample                      = r.u8() != 0;
             sw.use_gpu_prev_token          = r.u8() != 0;
             sw.has_grammar_mask            = r.u8() != 0;
+            sw.reset_penalties             = r.u8() != 0;
+            sw.min_tokens_remaining        = r.u32();
             sw.sampling.temperature        = r.f32();
             sw.sampling.top_k              = r.i32();
             sw.sampling.top_p              = r.f32();
@@ -324,10 +329,11 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
                 mm.grid_h         = r.u32();
                 mm.grid_w         = r.u32();
             }
-            sw.mrope.enabled = r.u8() != 0;
-            sw.mrope.t_delta = r.i32();
-            sw.mrope.h_delta = r.i32();
-            sw.mrope.w_delta = r.i32();
+            sw.mrope.enabled               = r.u8() != 0;
+            sw.mrope.t_delta               = r.i32();
+            sw.mrope.h_delta               = r.i32();
+            sw.mrope.w_delta               = r.i32();
+            sw.mrope.host_positions_handle = r.u64();
             const std::uint32_t nple = r.u32();
             r.require(static_cast<std::size_t>(nple) * 4U);
             sw.ple_token_ids.resize(nple);

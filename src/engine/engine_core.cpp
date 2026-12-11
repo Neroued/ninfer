@@ -472,6 +472,45 @@ void EngineCore::Impl::finalize_deferred_sequence_release(ReplicaState& rep, Req
         req.cp_seq_ids.clear();
     }
 
+void EngineCore::Impl::enter_fatal_state(std::string reason) {
+    if (reason.empty()) reason = "fatal execution backend error";
+    if (!backend_fatal) {
+        backend_fatal   = true;
+        fatal_error_msg = reason;
+        stats.healthy   = false;
+        paused          = true;
+        ninfer::log::error("engine", "fatal backend error latched: " + fatal_error_msg);
+    }
+    flight_window.clear();
+    pending_head_decisions.clear();
+
+    std::vector<model::RequestId> live_ids;
+    live_ids.reserve(requests.size());
+    for (const auto& [rid, r] : requests) {
+        if (r.phase != RequestPhase::Completed && r.phase != RequestPhase::Cancelled &&
+            r.phase != RequestPhase::Failed) {
+            live_ids.push_back(rid);
+        }
+    }
+    for (const model::RequestId rid : live_ids) {
+        auto it = requests.find(rid);
+        if (it == requests.end()) continue;
+        auto& req                  = it->second;
+        const std::uint32_t rep_id = req.replica_id;
+        // Backend is dead; drop in-flight count so sequence & RAII guards release immediately.
+        req.in_flight_count = 0;
+        finish_request_by_id(rid, FinishReason::Error, safe_fence_for_replica(rep_id),
+                             fatal_error_msg);
+    }
+    for (auto it = requests.begin(); it != requests.end();) {
+        auto& req = it->second;
+        auto& rep = replicas[req.local_replica_idx];
+        req.in_flight_count = 0;
+        finalize_deferred_sequence_release(rep, req);
+        it = requests.erase(it);
+    }
+}
+
 void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReason reason,
                               model::StepId release_fence_step, std::string err) {
         const auto it = requests.find(req_id);
@@ -702,6 +741,11 @@ bool EngineCore::Impl::poll_and_process_outcomes(std::uint64_t now_ns) {
         for (auto& outcome : outcomes) {
             if (observer) observer->on_step_completed(outcome);
 
+            if (!outcome.ok()) {
+                enter_fatal_state(outcome.error);
+                return true;
+            }
+
             if (outcome.device_retired) {
                 const auto lit = replica_id_to_local.find(outcome.replica_id);
                 if (lit != replica_id_to_local.end()) {
@@ -904,8 +948,10 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                                         {req.id, FinishReason::Error, "EmptySamplingSupport"});
                                     continue;
                                 }
-                                hit_eos = so_it->second->hit_eos ||
-                                          is_eos_token(first_tok, config.model_spec, req.sampling);
+                                hit_eos = (req.generated_count() >= req.sampling.min_tokens &&
+                                           so_it->second->hit_eos) ||
+                                          is_eos_token(first_tok, config.model_spec, req.sampling,
+                                                       req.generated_count());
                                 if (req.grammar) {
                                     req.grammar->accept(first_tok);
                                     req.grammar->confirm();
@@ -937,8 +983,10 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                                     continue;
                                 }
                                 const bool hit_eos =
-                                    so_it->second->hit_eos ||
-                                    is_eos_token(tok, config.model_spec, req.sampling);
+                                    (req.generated_count() >= req.sampling.min_tokens &&
+                                     so_it->second->hit_eos) ||
+                                    is_eos_token(tok, config.model_spec, req.sampling,
+                                                 req.generated_count());
                                 if (req.grammar) {
                                     req.grammar->accept(tok);
                                     req.grammar->confirm();
@@ -965,7 +1013,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                                 if (hit_eos || grammar_done) {
                                     domain_batch_invalidated = true;
                                     pending_finishes.push_back({req.id, FinishReason::Eos, {}});
-                                } else if (req.generated_count() >= req.max_output_tokens ||
+                                } else if ((req.max_output_tokens > 0U &&
+                                            req.generated_count() >= req.max_output_tokens) ||
                                            hit_ctx) {
                                     domain_batch_invalidated = true;
                                     pending_finishes.push_back({req.id, FinishReason::Length, {}});
@@ -1016,7 +1065,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                 if (!so.token_logprobs.empty()) {
                     committed_logprobs.reserve(so.token_logprobs.size());
                 }
-                bool hit_eos = so.hit_eos;
+                bool hit_eos = false;
                 bool hit_len = false;
 
                 bool hit_empty_support = false;
@@ -1026,7 +1075,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                         hit_empty_support = true;
                         break;
                     }
-                    const bool tok_is_eos = is_eos_token(tok, config.model_spec, req.sampling);
+                    const bool tok_is_eos = is_eos_token(tok, config.model_spec, req.sampling,
+                                                         req.generated_count());
                     if (req.grammar) {
                         req.grammar->accept(tok);
                         req.grammar->confirm();
@@ -1048,10 +1098,15 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                     const bool hit_ctx =
                         config.model_spec.max_context_tokens > 0 &&
                         req.total_tokens() >= config.model_spec.max_context_tokens;
-                    if (req.generated_count() >= req.max_output_tokens || hit_ctx) {
+                    if ((req.max_output_tokens > 0U &&
+                         req.generated_count() >= req.max_output_tokens) ||
+                        hit_ctx) {
                         hit_len = true;
                         break;
                     }
+                }
+                if (!hit_eos && so.hit_eos && req.generated_count() >= req.sampling.min_tokens) {
+                    hit_eos = true;
                 }
 
                 // Publish ONLY blocks strictly covered by kv_computed_tokens (zero off-by-one!).
@@ -1166,8 +1221,12 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 auto& w   = cmd.work[wi];
                 w.sampling = req.sampling;
                 // E1: Advance RNG sampling_position on optimistic overlap step k+1!
-                w.sampling.sampling_position =
+                const std::uint32_t eff_gen =
                     req.generated_count() + (is_overlap_second ? 1U : 0U);
+                w.sampling.sampling_position = eff_gen;
+                w.min_tokens_remaining =
+                    (req.sampling.min_tokens > eff_gen) ? (req.sampling.min_tokens - eff_gen) : 0U;
+                w.reset_penalties = req.penalties_reset_pending;
                 w.lora_id = req.lora_id;
 
                 // E10: Reserve strictly through this step's write frontier (not full 1M prompt)!
@@ -1682,6 +1741,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                         }
                     }
                     prep_kept_ids.insert(rid);
+                    req_ok.penalties_reset_pending = false;
                     ++req_ok.in_flight_count;
                     if (w_ok.kind == model::SequenceWorkKind::Prefill &&
                         req_ok.replay_tokens_pending == 0) {
@@ -1691,6 +1751,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     ++wi;
                 } else {
                     prep_kept_ids.insert(rid);
+                    req_it->second.penalties_reset_pending = false;
                     ++req_it->second.in_flight_count;
                     const auto& w_no_seq = cmd.work[wi];
                     if (w_no_seq.kind == model::SequenceWorkKind::Prefill &&
@@ -2142,6 +2203,9 @@ EngineCore::EngineCore(EngineCore&&) noexcept            = default;
 EngineCore& EngineCore::operator=(EngineCore&&) noexcept = default;
 
 model::RequestId EngineCore::submit(RequestSpec spec) {
+    if (impl_->backend_fatal) {
+        throw std::runtime_error("EngineCore fatal backend error: " + impl_->fatal_error_msg);
+    }
     if (!spec.imported_from_pd && spec.prompt_tokens.empty()) {
         throw std::invalid_argument("EngineCore::submit prompt_tokens cannot be empty");
     }
@@ -2193,8 +2257,9 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.mm_tags                   = std::move(spec.mm_tags);
     rec.semantic_boundaries       = std::move(spec.semantic_boundaries);
     rec.rewrite_recovery_frontier = spec.rewrite_recovery_frontier;
-    rec.multimodal_slices = std::move(spec.multimodal_slices);
-    rec.mrope             = spec.mrope;
+    rec.multimodal_slices     = std::move(spec.multimodal_slices);
+    rec.mrope                 = spec.mrope;
+    rec.multimodal_host_guard = std::move(spec.multimodal_host_guard);
     rec.max_output_tokens = spec.max_output_tokens;
     rec.sampling          = std::move(spec.sampling);
     rec.lora_id           = spec.lora_id;
@@ -2284,6 +2349,11 @@ bool EngineCore::tick(std::uint64_t now_ns) {
         ninfer::log::error("engine", "stall detected: oldest_step_id=" + std::to_string(stall->oldest_step_id) + " elapsed_ns=" + std::to_string(stall->elapsed_ns));
         if (impl_->observer) impl_->observer->on_stall(stall->oldest_step_id, stall->elapsed_ns);
     }
+    impl_->stats.healthy = impl_->watchdog.healthy() && !impl_->backend_fatal;
+
+    if (impl_->backend_fatal || !impl_->watchdog.healthy()) {
+        return progressed;
+    }
 
     impl_->maybe_complete_role_switch();
     impl_->admit_requests();
@@ -2356,15 +2426,31 @@ void EngineCore::refit_weights(std::uint64_t new_weight_epoch) {
 
 void EngineCore::resume() { impl_->paused = false; }
 
-bool EngineCore::healthy() const noexcept { return impl_->watchdog.healthy(); }
+bool EngineCore::healthy() const noexcept {
+    return impl_->watchdog.healthy() && !impl_->backend_fatal;
+}
+
+std::string EngineCore::fatal_error() const {
+    if (impl_->backend_fatal) return impl_->fatal_error_msg;
+    if (!impl_->watchdog.healthy()) return "GPU execution stall detected";
+    return {};
+}
 
 EngineStats EngineCore::stats() const noexcept {
     EngineStats s           = impl_->stats;
-    s.healthy               = impl_->watchdog.healthy();
+    s.healthy               = impl_->watchdog.healthy() && !impl_->backend_fatal;
+    std::uint64_t queued_rq = 0;
+    for (const auto& rep : impl_->replicas) {
+        queued_rq += rep.pending_queue.size() + rep.recovery_queue.size();
+    }
+    s.queued_requests       = queued_rq;
     std::uint64_t queued_pt = 0;
     for (const auto& [rid, r] : impl_->requests) {
         (void)rid;
-        if (r.phase == RequestPhase::Completed || r.phase == RequestPhase::Cancelled) continue;
+        if (r.phase == RequestPhase::Completed || r.phase == RequestPhase::Cancelled ||
+            r.phase == RequestPhase::Failed) {
+            continue;
+        }
         if (r.prompt_len > r.kv_computed_tokens) {
             queued_pt += (r.prompt_len - r.kv_computed_tokens);
         }

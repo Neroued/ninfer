@@ -46,7 +46,8 @@ model::SamplingConfig to_sampling_config(const protocol::SamplingParams& p) {
     s.presence_penalty   = p.presence_penalty;
     s.frequency_penalty  = p.frequency_penalty;
     s.repetition_penalty = p.repetition_penalty;
-    s.seed               = p.seed.has_value() ? static_cast<std::uint64_t>(*p.seed) : 0ULL;
+    s.seed               = p.seed.has_value() ? static_cast<std::uint64_t>(*p.seed)
+                                              : protocol::next_sampling_seed();
     s.ignore_eos         = p.ignore_eos;
     s.min_tokens         = p.min_tokens;
     s.return_logprobs    = p.return_logprobs;
@@ -81,6 +82,7 @@ struct RouterRuntime::Impl {
         std::atomic<std::uint64_t> numeric_instance_id{0};
         std::atomic<std::uint64_t> incarnation_epoch{1};
         std::atomic<std::uint32_t> block_tokens{16};
+        std::atomic<std::uint32_t> max_context_tokens{0};
         std::atomic<bool> hello_received{false};
         Hash128 kv_abi_fingerprint{};
         std::unique_ptr<net::MuxPool> pool;
@@ -130,6 +132,7 @@ struct RouterRuntime::Impl {
         std::uint32_t active_stream_id   = 0;
 
         serve::MuxPrefillManifest manifest{};
+        std::uint64_t started_ns           = 0;
         std::uint64_t import_start_ns      = 0;
         std::uint64_t last_activity_ns     = 0;
         bool saw_first_token               = false;
@@ -201,6 +204,8 @@ struct RouterRuntime::Impl {
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
     std::atomic<std::uint64_t> mux_errors{0};
+    protocol::AtomicLatencyHistogram ttft_hist;
+    protocol::AtomicLatencyHistogram e2e_hist;
 
     // Learned prefix-hash metadata from workers' MuxHello (protected by meta_mu).
     mutable std::mutex meta_mu;
@@ -331,6 +336,9 @@ struct RouterRuntime::Impl {
                 peer->incarnation_epoch.store(h.incarnation_epoch, std::memory_order_release);
                 if (h.block_tokens > 0) {
                     peer->block_tokens.store(h.block_tokens, std::memory_order_release);
+                }
+                if (h.max_context_tokens > 0) {
+                    peer->max_context_tokens.store(h.max_context_tokens, std::memory_order_release);
                 }
                 peer->hello_received.store(true, std::memory_order_release);
                 if (h.kv_abi_fingerprint != Hash128{}) {
@@ -682,7 +690,12 @@ struct RouterRuntime::Impl {
     void feed_decoded_tokens(const std::shared_ptr<RoutedRequestSession>& s,
                              std::span<const TokenId> toks, std::uint64_t now_ns) {
         if (toks.empty()) return;
-        s->saw_first_token = true;
+        if (!s->saw_first_token) {
+            s->saw_first_token = true;
+            if (s->started_ns > 0 && now_ns >= s->started_ns) {
+                ttft_hist.observe_ns(now_ns - s->started_ns);
+            }
+        }
         s->completion_toks += static_cast<std::uint32_t>(toks.size());
         std::vector<protocol::CanonicalStreamDelta> deltas;
         try {
@@ -767,7 +780,7 @@ struct RouterRuntime::Impl {
         dreq.export_lease_id     = s->manifest.export_lease_id;
         dreq.namespace_id        = s->prepared.namespace_id;
         dreq.prompt_tokens       = s->prepared.token_ids;
-        dreq.max_output_tokens   = s->creq.sampling.max_tokens;
+        dreq.max_output_tokens   = s->creq.sampling.max_tokens.value_or(0U);
         dreq.first_token         = s->manifest.first_token;
         dreq.traceparent       = s->traceparent;
         dreq.is_unified_direct = !is_pd;
@@ -803,6 +816,7 @@ struct RouterRuntime::Impl {
     }
 
     void start_routed_session(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns) {
+        s->started_ns = now_ns;
         if (s->stream->is_cancelled()) {
             requests_active.fetch_sub(1, std::memory_order_relaxed);
             return;
@@ -941,7 +955,8 @@ struct RouterRuntime::Impl {
             }
             const bool done_on_prefill =
                 s->manifest.hit_eos ||
-                (s->manifest.first_token.has_value() && s->creq.sampling.max_tokens <= 1);
+                (s->manifest.first_token.has_value() && s->creq.sampling.max_tokens.has_value() &&
+                 *s->creq.sampling.max_tokens <= 1U);
             if (done_on_prefill) {
                 if (s->manifest.export_lease_id != 0) {
                     send_or_enqueue_lease_release(s->prefill_peer, s->manifest.export_lease_id);
@@ -984,6 +999,9 @@ struct RouterRuntime::Impl {
                 comp.tool_calls    = s->decoder->completed_tool_calls();
                 comp.finish_reason = fr;
                 comp.usage         = {s->prompt_tok_n, s->completion_toks, 0, s->cached_prompt_tokens};
+                if (s->started_ns > 0 && now_ns >= s->started_ns) {
+                    e2e_hist.observe_ns(now_ns - s->started_ns);
+                }
                 if (s->creq.stream) {
                     if (!s->stream->is_cancelled()) {
                         std::string end_buf;
@@ -1123,6 +1141,9 @@ struct RouterRuntime::Impl {
                 response_store.put(std::move(rec));
             }
 
+            if (s->started_ns > 0 && now_ns >= s->started_ns) {
+                e2e_hist.observe_ns(now_ns - s->started_ns);
+            }
             if (s->creq.stream) {
                 if (!s->stream->is_cancelled()) {
                     std::string fin_buf;
@@ -1307,16 +1328,29 @@ struct RouterRuntime::Impl {
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
-            const std::vector<std::string> models{config.model_id};
+            std::uint32_t min_ctx = 0U;
+            {
+                std::lock_guard lk(peers_mu);
+                for (const auto& [id, p] : peers) {
+                    (void)id;
+                    const std::uint32_t c = p->max_context_tokens.load(std::memory_order_acquire);
+                    if (c > 0U && (min_ctx == 0U || c < min_ctx)) { min_ctx = c; }
+                }
+            }
+            const std::array<protocol::ModelCardInfo, 1> models{
+                protocol::ModelCardInfo{config.model_id, min_ctx, "ninfer"}};
             stream->send_response(net::HttpResponse{
                 200, "application/json", trace_headers(req), protocol::encode_models_list_json(models)});
             return;
         }
         if (req.method == "GET" && req.path == "/metrics") {
             protocol::PrometheusMetricsSnapshot snap;
-            snap.requests_total   = requests_total.load(std::memory_order_relaxed);
-            snap.requests_active  = requests_active.load(std::memory_order_relaxed);
-            snap.mux_errors_total = mux_errors.load(std::memory_order_relaxed);
+            snap.healthy             = is_ready();
+            snap.requests_total      = requests_total.load(std::memory_order_relaxed);
+            snap.requests_active     = requests_active.load(std::memory_order_relaxed);
+            snap.mux_errors_total    = mux_errors.load(std::memory_order_relaxed);
+            snap.ttft_seconds        = ttft_hist.snapshot();
+            snap.e2e_latency_seconds = e2e_hist.snapshot();
             const auto rsnap      = replica_router.snapshot();
             for (const auto& r : rsnap->replicas) {
                 snap.peak_kv_utilization =

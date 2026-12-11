@@ -49,6 +49,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     auto* h_tok     = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.tokens_off);
     auto* h_pos     = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.positions_off);
     auto* h_ppos    = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.prev_pos_off);
+    auto* h_rpos    = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.rope_positions_off);
+    auto* h_prpos   = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.prev_rope_pos_off);
     auto* h_rows    = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.table_rows_off);
     auto* h_gpuprev = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.use_gpu_prev_off);
     auto* h_sst     = reinterpret_cast<std::int64_t*>(pin + st.meta_layout.state_src_off);
@@ -73,12 +75,17 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     for (std::int32_t b = 0; b < B; ++b) {
         if (b < B_act) {
             const auto& w = cmd.work[static_cast<std::size_t>(b)];
-            const std::int32_t pos_eff =
-                static_cast<std::int32_t>(w.token_offset) +
-                (w.mrope.enabled ? w.mrope.t_delta : 0);
+            if (w.table_row < static_cast<std::uint32_t>(max_active_seqs) && w.reset_penalties) {
+                st.row_penalties_zeroed[w.table_row] = false;
+            }
+            const std::int32_t pos_kv   = static_cast<std::int32_t>(w.token_offset);
+            const std::int32_t pos_rope =
+                pos_kv + (w.mrope.enabled ? w.mrope.t_delta : 0);
             h_tok[b]     = w.input_tokens.empty() ? 0 : w.input_tokens[0];
-            h_pos[b]     = pos_eff;
-            h_ppos[b]    = std::max(0, pos_eff - 1);
+            h_pos[b]     = pos_kv;
+            h_ppos[b]    = std::max(0, pos_kv - 1);
+            h_rpos[b]    = pos_rope;
+            h_prpos[b]   = std::max(0, pos_rope - 1);
             h_rows[b]    = static_cast<std::int32_t>(w.table_row);
             h_live[b]    = 1;
             h_gpuprev[b] = w.use_gpu_prev_token ? 1 : 0;
@@ -106,6 +113,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
             h_tok[b]     = 0;
             h_pos[b]     = 0;
             h_ppos[b]    = 0;
+            h_rpos[b]    = 0;
+            h_prpos[b]   = 0;
             h_rows[b]    = fallback_row;
             h_live[b]    = 0;
             h_gpuprev[b] = 0;
@@ -131,6 +140,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     Tensor d_host_tok = meta_tensor(st.meta_layout.tokens_off, DType::I32, {B});
     Tensor d_pos      = meta_tensor(st.meta_layout.positions_off, DType::I32, {B});
     Tensor d_ppos     = meta_tensor(st.meta_layout.prev_pos_off, DType::I32, {B});
+    Tensor d_rpos     = meta_tensor(st.meta_layout.rope_positions_off, DType::I32, {B});
+    Tensor d_prpos    = meta_tensor(st.meta_layout.prev_rope_pos_off, DType::I32, {B});
     Tensor d_rows     = meta_tensor(st.meta_layout.table_rows_off, DType::I32, {B});
     Tensor d_live     = meta_tensor(st.meta_layout.live_rows_off, DType::I32, {B});
     Tensor d_gpuprev  = meta_tensor(st.meta_layout.use_gpu_prev_off, DType::I32, {B});
@@ -205,6 +216,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     out.d_host_tok          = d_host_tok;
     out.d_pos               = d_pos;
     out.d_ppos              = d_ppos;
+    out.d_rpos              = d_rpos;
+    out.d_prpos             = d_prpos;
     out.d_rows              = d_rows;
     out.d_live              = d_live;
     out.d_gpuprev           = d_gpuprev;
@@ -258,6 +271,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         BatchedTextStepInput bin{};
         bin.token_ids           = tok_b.view({1, B});
         bin.positions           = b.d_pos.view({1, B});
+        bin.rope_positions      = b.d_rpos.view({1, B});
         bin.valid_columns       = b.d_live;
         bin.table_rows          = b.d_rows;
         bin.main_kv             = b.main_kv;
@@ -285,6 +299,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
             min.conditioning       = prev_h;
             min.embedding_enabled  = b.d_emben;
             min.positions          = b.d_ppos.view({1, B});
+            min.rope_positions     = b.d_prpos.view({1, B});
             min.valid_columns      = b.d_live;
             min.table_rows         = b.d_rows;
             min.mtp_kv             = b.mtp_kv;

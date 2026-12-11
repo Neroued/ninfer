@@ -1026,21 +1026,80 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
         CHECK(bad_r.status == 400);
         srv.stop();
 
-        // FinishReason::Error MUST return HTTP 500 (never 200)!
+        // 2a. Prompt exceeding max_context_tokens MUST return HTTP 400 (client error, never 500)!
         PromptEchoCpuBackend err_be;
         auto ecfg = make_serve_cfg("u-err", 81, ninfer::ServingRole::Unified, "qwen-err");
-        ecfg.engine.model_spec.max_context_tokens = 16; // Prompt exceeds max_context_tokens -> EngineCore FinishReason::Error!
+        ecfg.engine.model_spec.max_context_tokens = 16;
         frontend::TextFrontendConfig efcfg;
         efcfg.model_id = "qwen-err";
         efcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
-    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
         serve::ServingRuntime err_srv(ecfg, err_be, frontend::make_qwen_text_frontend(efcfg));
         err_srv.start();
-        const auto err_r = http_call(
+        const auto models_err = http_call(err_srv.port(), "GET", "/v1/models");
+        CHECK(models_err.status == 200);
+        CHECK(models_err.body.find(R"("max_model_len":16)") != std::string::npos);
+        const auto err_400 = http_call(
             err_srv.port(), "POST", "/v1/chat/completions",
             R"({"model":"qwen-err","messages":[{"role":"user","content":"this prompt is definitely longer than sixteen context tokens"}],"max_tokens":8})");
-        CHECK(err_r.status == 500);
+        CHECK(err_400.status == 400);
+        CHECK(http_call(err_srv.port(), "GET", "/health").status == 200);
         err_srv.stop();
+
+        // 2b. True fatal backend execution error MUST return HTTP 500 and flip /health + /ready to 503!
+        class FatalStepBackend final : public model::ExecutionBackend {
+        public:
+            void submit_envelope(const model::CollectiveEnvelope& env) override {
+                for (const auto& cmd : env.replica_commands) {
+                    model::StepOutcome o{};
+                    o.step_id        = env.step_id;
+                    o.flight_slot    = env.flight_slot;
+                    o.replica_id     = cmd.replica_id;
+                    o.tokens_ready   = true;
+                    o.device_retired = true;
+                    o.error          = "simulated fatal worker crash";
+                    std::lock_guard lk(mu_);
+                    out_.push_back(std::move(o));
+                }
+            }
+            std::vector<model::StepOutcome> poll_outcomes(std::uint64_t) override {
+                std::lock_guard lk(mu_);
+                auto r = std::move(out_);
+                out_.clear();
+                return r;
+            }
+        private:
+            std::mutex mu_;
+            std::vector<model::StepOutcome> out_;
+        };
+        FatalStepBackend fatal_be;
+        auto fcfg_srv = make_serve_cfg("u-fatal", 82, ninfer::ServingRole::Unified, "qwen-fatal");
+        serve::ServingRuntime fatal_srv(fcfg_srv, fatal_be, frontend::make_qwen_text_frontend(efcfg));
+        fatal_srv.start();
+        const auto err_500 = http_call(
+            fatal_srv.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen-fatal","messages":[{"role":"user","content":"hi"}],"max_tokens":8})");
+        CHECK(err_500.status == 500);
+        CHECK(http_call(fatal_srv.port(), "GET", "/health").status == 503);
+        CHECK(http_call(fatal_srv.port(), "GET", "/ready").status == 503);
+        // Subsequent inference request fast-rejected with 503.
+        const auto post_fatal = http_call(
+            fatal_srv.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen-fatal","messages":[{"role":"user","content":"hi"}]})");
+        CHECK(post_fatal.status == 503);
+        fatal_srv.stop();
+
+        // 2c. Direct external HTTP to PrefillOnly / DecodeOnly MUST be rejected with 503 role_mismatch!
+        ScriptedCpuBackend p_only_be("X");
+        serve::ServingRuntime p_only_srv(
+            make_serve_cfg("p-only-guard", 83, ninfer::ServingRole::PrefillOnly, "qwen-p"),
+            p_only_be, frontend::make_qwen_text_frontend(efcfg));
+        p_only_srv.start();
+        const auto role_rej = http_call(
+            p_only_srv.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen-p","messages":[{"role":"user","content":"hi"}]})");
+        CHECK(role_rej.status == 503);
+        CHECK(role_rej.body.find("role_mismatch") != std::string::npos);
+        p_only_srv.stop();
     }
 
     // 3. Real PeerId DisconnectPeer -> quarantined_peers >= 1 + PrefixDelta cache affinity + DiscoveryProvider!

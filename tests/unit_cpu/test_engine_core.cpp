@@ -3146,3 +3146,157 @@ TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP 
 }
 
 } // namespace
+
+
+TEST_CASE("Pre-PD EngineCore: unlimited max_output_tokens=0, min_tokens, reset_penalties, and fatal convergence") {
+    // 1. max_output_tokens == 0 runs past 1 token until EOS; min_tokens suppresses early EOS;
+    //    reset_penalties is true on admission (including prefix hit) and false on step 2+.
+    {
+        auto schema = make_kv_only_schema(16, 65536);
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 512;
+        cfg.model_spec.eos_token_ids          = {kByteEos};
+        cfg.model_spec.max_context_tokens     = 128;
+        cfg.enable_decode_overlap             = false;
+        cfg.context_config.device_arena_bytes = 16ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+        RequestSpec r;
+        r.prompt_tokens       = std::vector<TokenId>(16, 7);
+        r.max_output_tokens   = 0; // Unlimited up to max_context_tokens
+        r.sampling.min_tokens = 3;
+        const RequestId id    = engine.submit(std::move(r));
+        // Emit early EOS twice (must be ignored while generated < min_tokens=3), then normal, then EOS.
+        backend.scripted_tokens[id] = {kByteEos, kByteEos, 42, 42, kByteEos};
+
+        bool finished   = false;
+        FinishReason fr = FinishReason::None;
+        std::uint32_t toks = 0;
+        for (int t = 1; t <= 20 && !finished; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.request_id == id) {
+                    toks += static_cast<std::uint32_t>(ev.new_tokens.size());
+                    if (ev.finished) { finished = true; fr = ev.finish_reason; }
+                }
+            }
+        }
+        REQUIRE(finished);
+        CHECK(fr == FinishReason::Eos);
+        CHECK(toks == 4U);
+        REQUIRE(backend.submitted_envelopes.size() >= 3);
+        // Step 0 is Prefill (reset_penalties=true, min_tokens_remaining=3); Step 1 is Decode #1 (reset=false).
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].reset_penalties);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].min_tokens_remaining == 3U);
+        CHECK_FALSE(backend.submitted_envelopes[1].replica_commands[0].work[0].reset_penalties);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].work[0].min_tokens_remaining == 3U);
+        CHECK(backend.submitted_envelopes[2].replica_commands[0].work[0].min_tokens_remaining == 2U);
+
+        // Second request hits 16-token prefix cache (token_offset > 0) and STILL sets reset_penalties=true!
+        const std::size_t prev_envs = backend.submitted_envelopes.size();
+        RequestSpec r2;
+        r2.prompt_tokens     = std::vector<TokenId>(20, 7);
+        r2.max_output_tokens = 2;
+        (void)engine.submit(std::move(r2));
+        (void)engine.tick(100'000'000ULL);
+        REQUIRE(backend.submitted_envelopes.size() > prev_envs);
+        const auto& w2 = backend.submitted_envelopes[prev_envs].replica_commands[0].work[0];
+        CHECK(w2.token_offset > 0U);
+        CHECK(w2.reset_penalties);
+    }
+
+    // 2. Idle fatal outcome (step_id == 0, !ok()) latches unhealthy permanently and rejects new submit.
+    {
+        auto schema = make_kv_only_schema(16, 65536);
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 512;
+        cfg.context_config.device_arena_bytes = 16ULL * 1024 * 1024;
+
+        class IdleFatalBackend final : public ExecutionBackend {
+        public:
+            bool fire_idle_fatal = false;
+            void submit_envelope(const CollectiveEnvelope&) override {}
+            std::vector<StepOutcome> poll_outcomes(std::uint64_t now_ns) override {
+                if (!fire_idle_fatal) return {};
+                fire_idle_fatal = false;
+                StepOutcome err{};
+                err.completed_ns = now_ns;
+                err.error        = "worker rank 1 disconnected";
+                return {std::move(err)};
+            }
+        };
+
+        IdleFatalBackend backend;
+        EngineCore engine(cfg, backend);
+        CHECK(engine.healthy());
+
+        backend.fire_idle_fatal = true;
+        (void)engine.tick(1'000'000ULL);
+        CHECK_FALSE(engine.healthy());
+        CHECK(engine.fatal_error().find("worker rank 1") != std::string::npos);
+
+        RequestSpec r;
+        r.prompt_tokens = {1, 2, 3};
+        CHECK_THROWS_AS((void)engine.submit(std::move(r)), std::runtime_error);
+    }
+
+    // 3. Mid-step fatal outcome fails ALL active AND queued requests immediately (no hang).
+    {
+        auto schema = make_kv_only_schema(16, 65536);
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 512;
+        cfg.scheduler.max_batch_size          = 1; // Keep r2 queued while r1 is in flight!
+        cfg.enable_decode_overlap             = false;
+        cfg.context_config.device_arena_bytes = 16ULL * 1024 * 1024;
+
+        class MidStepFatalBackend final : public ExecutionBackend {
+        public:
+            void submit_envelope(const CollectiveEnvelope& env) override {
+                for (const auto& cmd : env.replica_commands) {
+                    StepOutcome o{};
+                    o.step_id        = env.step_id;
+                    o.flight_slot    = env.flight_slot;
+                    o.replica_id     = cmd.replica_id;
+                    o.tokens_ready   = true;
+                    o.device_retired = true;
+                    o.error          = "CUDA device-side assert";
+                    out_.push_back(std::move(o));
+                }
+            }
+            std::vector<StepOutcome> poll_outcomes(std::uint64_t) override {
+                auto r = std::move(out_);
+                out_.clear();
+                return r;
+            }
+        private:
+            std::vector<StepOutcome> out_;
+        };
+
+        MidStepFatalBackend backend;
+        EngineCore engine(cfg, backend);
+        RequestSpec r1; r1.prompt_tokens = {1, 2, 3}; r1.max_output_tokens = 8;
+        RequestSpec r2; r2.prompt_tokens = {4, 5, 6}; r2.max_output_tokens = 8;
+        const RequestId id1 = engine.submit(std::move(r1));
+        const RequestId id2 = engine.submit(std::move(r2));
+
+        (void)engine.tick(1'000'000ULL);
+        (void)engine.tick(2'000'000ULL);
+        CHECK_FALSE(engine.healthy());
+
+        int err_cnt = 0;
+        for (const auto& ev : engine.poll_events()) {
+            if ((ev.request_id == id1 || ev.request_id == id2) &&
+                ev.finished && ev.finish_reason == FinishReason::Error) {
+                ++err_cnt;
+            }
+        }
+        CHECK(err_cnt == 2);
+    }
+}

@@ -27,6 +27,8 @@ struct StepMetaLayout {
     std::size_t tokens_off          = 0;
     std::size_t positions_off       = 0;
     std::size_t prev_pos_off        = 0;
+    std::size_t rope_positions_off  = 0;
+    std::size_t prev_rope_pos_off   = 0;
     std::size_t table_rows_off      = 0;
     std::size_t use_gpu_prev_off    = 0;
     std::size_t state_src_off       = 0;

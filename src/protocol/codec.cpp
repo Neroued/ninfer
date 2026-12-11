@@ -3,8 +3,11 @@
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -490,12 +493,18 @@ void parse_common_sampling(Val root, SamplingParams& sp) {
         }
         sp.repetition_penalty = static_cast<float>(*rp);
     }
-    if (const auto m = root.find("max_completion_tokens").try_u64()) {
-        sp.max_tokens = static_cast<std::uint32_t>(*m);
-    } else if (const auto m2 = root.find("max_tokens").try_u64()) {
-        sp.max_tokens = static_cast<std::uint32_t>(*m2);
-    } else if (const auto m3 = root.find("max_output_tokens").try_u64()) {
-        sp.max_tokens = static_cast<std::uint32_t>(*m3);
+    auto parse_max_tok = [&](const char* key) -> bool {
+        const Val v = root.find(key);
+        if (!v.valid() || v.is_null()) return false;
+        const auto u = v.try_u64();
+        if (!u || *u == 0) {
+            bad_request(std::string(key) + " must be a positive integer", std::string("/") + key);
+        }
+        sp.max_tokens = static_cast<std::uint32_t>(*u);
+        return true;
+    };
+    if (!parse_max_tok("max_completion_tokens") && !parse_max_tok("max_tokens")) {
+        (void)parse_max_tok("max_output_tokens");
     }
     if (const auto mt = root.find("min_tokens").try_u64()) {
         sp.min_tokens = static_cast<std::uint32_t>(*mt);
@@ -1637,7 +1646,7 @@ std::string encode_error_json(int http_status, std::string_view error_type,
     return out;
 }
 
-std::string encode_models_list_json(std::span<const std::string> model_ids) {
+std::string encode_models_list_json(std::span<const ModelCardInfo> models) {
     std::string out;
     Writer w(out);
     w.begin_obj();
@@ -1645,19 +1654,30 @@ std::string encode_models_list_json(std::span<const std::string> model_ids) {
     w.val_str("list");
     w.key("data");
     w.begin_arr();
-    for (const auto& id : model_ids) {
+    for (const auto& m : models) {
         w.begin_obj();
         w.key("id");
-        w.val_str(id);
+        w.val_str(m.id);
         w.key("object");
         w.val_str("model");
         w.key("owned_by");
-        w.val_str("ninfer");
+        w.val_str(m.owned_by.empty() ? "ninfer" : m.owned_by);
+        if (m.max_model_len > 0U) {
+            w.key("max_model_len");
+            w.val_u64(m.max_model_len);
+        }
         w.end_obj();
     }
     w.end_arr();
     w.end_obj();
     return out;
+}
+
+std::string encode_models_list_json(std::span<const std::string> model_ids) {
+    std::vector<ModelCardInfo> cards;
+    cards.reserve(model_ids.size());
+    for (const auto& id : model_ids) { cards.push_back(ModelCardInfo{id, 0U, "ninfer"}); }
+    return encode_models_list_json(cards);
 }
 
 std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
@@ -1678,6 +1698,24 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
         return std::string(buf);
     };
 
+    const auto add_histogram = [&](std::string_view name, std::string_view help,
+                                   const PrometheusHistogramSnapshot& h) {
+        out.append("# HELP ").append(name).append(" ").append(help).push_back('\n');
+        out.append("# TYPE ").append(name).append(" histogram\n");
+        for (std::size_t i = 0; i < PrometheusHistogramSnapshot::kBucketCount; ++i) {
+            char bbuf[32];
+            std::snprintf(bbuf, sizeof(bbuf), "%g", PrometheusHistogramSnapshot::kBoundsSec[i]);
+            out.append(name).append("_bucket{le=\"").append(bbuf).append("\"} ")
+                .append(std::to_string(h.bucket_counts[i])).push_back('\n');
+        }
+        out.append(name).append("_bucket{le=\"+Inf\"} ")
+            .append(std::to_string(h.count)).push_back('\n');
+        out.append(name).append("_sum ").append(format_f64(h.sum_seconds)).push_back('\n');
+        out.append(name).append("_count ").append(std::to_string(h.count)).push_back('\n');
+    };
+
+    add_metric_u64("ninfer_engine_healthy", "gauge", "Engine or router health status (1=healthy, 0=unhealthy)",
+                   snap.healthy ? 1ULL : 0ULL);
     add_metric_u64("ninfer_requests_total", "counter", "Total serving requests accepted",
                    snap.requests_total);
     add_metric_u64("ninfer_requests_active", "gauge", "Currently active requests",
@@ -1694,6 +1732,39 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
     out.append("# HELP ninfer_kv_peak_utilization Peak KV cache utilization across replicas\n");
     out.append("# TYPE ninfer_kv_peak_utilization gauge\n");
     out.append("ninfer_kv_peak_utilization ").append(format_f64(snap.peak_kv_utilization)).push_back('\n');
+
+    if (snap.has_engine_metrics) {
+        add_metric_u64("ninfer_queued_prefill_tokens", "gauge", "Uncomputed prompt tokens across queued/active requests",
+                       snap.queued_prefill_tokens);
+        add_metric_u64("ninfer_kv_device_used_bytes", "gauge", "Live device bytes used in unified KV/State context store",
+                       snap.kv_device_used_bytes);
+        add_metric_u64("ninfer_kv_device_usable_bytes", "gauge", "Total usable device bytes in unified KV/State context store",
+                       snap.kv_device_usable_bytes);
+        add_metric_u64("ninfer_prompt_tokens_computed_total", "counter", "Total prompt tokens computed on GPU",
+                       snap.prompt_tokens_computed);
+        add_metric_u64("ninfer_prompt_tokens_reused_total", "counter", "Total prompt tokens reused from prefix cache",
+                       snap.prompt_tokens_reused);
+        add_metric_u64("ninfer_spec_drafts_proposed_total", "counter", "Total speculative draft tokens proposed",
+                       snap.spec_drafts_proposed_total);
+        add_metric_u64("ninfer_spec_drafts_accepted_total", "counter", "Total speculative draft tokens accepted",
+                       snap.spec_drafts_accepted_total);
+        add_metric_u64("ninfer_host_demotions_completed_total", "counter", "Total KV/State host tier demotions completed",
+                       snap.host_demotions_completed);
+        add_metric_u64("ninfer_host_promotions_completed_total", "counter", "Total KV/State host tier promotions completed",
+                       snap.host_promotions_completed);
+        add_metric_u64("ninfer_pd_active_export_leases", "gauge", "Currently active PD export leases",
+                       snap.pd_active_export_leases);
+        add_metric_u64("ninfer_pd_active_imports", "gauge", "Currently active PD KV/State imports",
+                       snap.pd_active_imports);
+        add_metric_u64("ninfer_pd_expired_export_leases_total", "counter", "Total expired PD export leases",
+                       snap.pd_expired_export_leases);
+        add_metric_u64("ninfer_pd_quarantined_peers_total", "counter", "Total quarantined PD peers",
+                       snap.pd_quarantined_peers);
+    }
+
+    add_histogram("ninfer_ttft_seconds", "Time to first output token in seconds", snap.ttft_seconds);
+    add_histogram("ninfer_e2e_request_latency_seconds", "End-to-end request latency in seconds",
+                  snap.e2e_latency_seconds);
 
     if (!snap.instances.empty()) {
         out.append("# HELP ninfer_instance_kv_utilization Per-instance KV cache utilization\n");
@@ -1713,6 +1784,27 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
         }
     }
     return out;
+}
+
+std::uint64_t next_sampling_seed() noexcept {
+    static std::atomic<std::uint64_t> counter{[]() noexcept -> std::uint64_t {
+        try {
+            std::random_device rd;
+            return (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+        } catch (...) {
+            return static_cast<std::uint64_t>(
+                       std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                   0x9E3779B97F4A7C15ULL;
+        }
+    }()};
+    std::uint64_t z = counter.fetch_add(1ULL, std::memory_order_relaxed) +
+                      static_cast<std::uint64_t>(
+                          std::chrono::steady_clock::now().time_since_epoch().count()) +
+                      0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return z != 0ULL ? z : 1ULL;
 }
 
 std::string sanitize_utf8_lossy(std::string_view raw) {

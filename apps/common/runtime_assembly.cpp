@@ -242,8 +242,9 @@ build_multimodal_hook(model::ModelInstance& instance) {
             prepared.semantic_boundaries.push_back(frontend::SemanticBoundary{
                 res.semantic_token_boundaries[j], prepared.semantic_boundary_roles[j], is_sys});
         }
-        rspec.multimodal_slices = std::move(res.slices);
-        rspec.mrope             = res.mrope;
+        rspec.multimodal_slices     = std::move(res.slices);
+        rspec.mrope                 = res.mrope;
+        rspec.multimodal_host_guard = std::move(res.host_guard);
     };
 }
 

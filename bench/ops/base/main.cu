@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
                 reinterpret_cast<__nv_bfloat16*>(dl.data()), n, 61 + b, -8.0F, 8.0F);
             std::vector<SamplingConfig> hcfgs(b);
             for (int i = 0; i < b; ++i) {
-                hcfgs[i] = {0.8F, 20, 0.95F, 0.0F, 0.0F, 0.0F, 42ULL + i, nullptr, {}};
+                hcfgs[i] = {.temperature = 0.8F, .top_k = 20, .top_p = 0.95F, .seed = 42ULL + i};
             }
             CUDA_CHECK(cudaMemcpy(dcfgs.data(), hcfgs.data(), b * sizeof(SamplingConfig), cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));

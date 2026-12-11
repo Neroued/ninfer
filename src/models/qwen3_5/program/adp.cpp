@@ -42,6 +42,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     auto* h_tok     = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.tokens_off);
     auto* h_pos     = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.positions_off);
     auto* h_ppos    = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.prev_pos_off);
+    auto* h_rpos    = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.rope_positions_off);
+    auto* h_prpos   = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.prev_rope_pos_off);
     auto* h_rows    = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.table_rows_off);
     auto* h_gpuprev = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.use_gpu_prev_off);
     auto* h_sst     = reinterpret_cast<std::int64_t*>(pin + st.meta_layout.state_src_off);
@@ -64,6 +66,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
         h_tok[s]     = 0;
         h_pos[s]     = 0;
         h_ppos[s]    = 0;
+        h_rpos[s]    = 0;
+        h_prpos[s]   = 0;
         h_rows[s]    = fb_row;
         h_gpuprev[s] = 0;
         h_sst[s]     = static_cast<std::int64_t>(context::kInvalidByteOffset);
@@ -82,15 +86,20 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     std::size_t compact_words = 0;
     for (std::int32_t i = 0; i < B_all; ++i) {
         const auto& w       = cmd.work[static_cast<std::size_t>(i)];
+        if (w.table_row < static_cast<std::uint32_t>(max_active_seqs) && w.reset_penalties) {
+            st.row_penalties_zeroed[w.table_row] = false;
+        }
         const std::int32_t s = plan.work_to_slot[static_cast<std::size_t>(i)];
-        const std::int32_t pe =
-            static_cast<std::int32_t>(w.token_offset) + (w.mrope.enabled ? w.mrope.t_delta : 0);
+        const std::int32_t pos_kv   = static_cast<std::int32_t>(w.token_offset);
+        const std::int32_t pos_rope = pos_kv + (w.mrope.enabled ? w.mrope.t_delta : 0);
         const std::int32_t k_bud =
             is_spec ? std::min<std::int32_t>(static_cast<std::int32_t>(w.draft_budget), W - 1) : 0;
 
         h_tok[s]     = w.input_tokens.empty() ? 0 : w.input_tokens[0];
-        h_pos[s]     = pe;
-        h_ppos[s]    = std::max(0, pe - 1);
+        h_pos[s]     = pos_kv;
+        h_ppos[s]    = std::max(0, pos_kv - 1);
+        h_rpos[s]    = pos_rope;
+        h_prpos[s]   = std::max(0, pos_rope - 1);
         h_rows[s]    = static_cast<std::int32_t>(w.table_row);
         h_gpuprev[s] = w.use_gpu_prev_token ? 1 : 0;
         h_sst[s]     = w.zero_init_state
@@ -153,6 +162,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     out.d_host_tok = meta_tensor(st.meta_layout.tokens_off, DType::I32, {B_all_pad});
     out.d_pos      = meta_tensor(st.meta_layout.positions_off, DType::I32, {B_all_pad});
     out.d_ppos     = meta_tensor(st.meta_layout.prev_pos_off, DType::I32, {B_all_pad});
+    out.d_rpos     = meta_tensor(st.meta_layout.rope_positions_off, DType::I32, {B_all_pad});
+    out.d_prpos    = meta_tensor(st.meta_layout.prev_rope_pos_off, DType::I32, {B_all_pad});
     out.d_rows     = meta_tensor(st.meta_layout.table_rows_off, DType::I32, {B_all_pad});
     out.d_live     = meta_tensor(st.meta_layout.live_rows_off, DType::I32, {B_all_pad});
     out.d_gpuprev  = meta_tensor(st.meta_layout.use_gpu_prev_off, DType::I32, {B_all_pad});
@@ -168,6 +179,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     out.d_ltok    = meta_tensor(st.meta_layout.tokens_off + lane_off_i32, DType::I32, {B_slot});
     out.d_lpos    = meta_tensor(st.meta_layout.positions_off + lane_off_i32, DType::I32, {B_slot});
     out.d_lppos   = meta_tensor(st.meta_layout.prev_pos_off + lane_off_i32, DType::I32, {B_slot});
+    out.d_lrpos   = meta_tensor(st.meta_layout.rope_positions_off + lane_off_i32, DType::I32, {B_slot});
+    out.d_lprpos  = meta_tensor(st.meta_layout.prev_rope_pos_off + lane_off_i32, DType::I32, {B_slot});
     out.d_lrows   = meta_tensor(st.meta_layout.table_rows_off + lane_off_i32, DType::I32, {B_slot});
     out.d_llive   = meta_tensor(st.meta_layout.live_rows_off + lane_off_i32, DType::I32, {B_slot});
     out.d_lgpuprev = meta_tensor(st.meta_layout.use_gpu_prev_off + lane_off_i32, DType::I32, {B_slot});
@@ -270,6 +283,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
         BatchedTextStepInput bin{};
         bin.token_ids           = tok_loc.view({1, Bs});
         bin.positions           = b.d_lpos.view({1, Bs});
+        bin.rope_positions      = b.d_lrpos.view({1, Bs});
         bin.valid_columns       = b.d_llive;
         bin.table_rows          = b.d_lrows;
         bin.main_kv             = b.main_kv;
@@ -297,6 +311,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
                 min.conditioning       = prev_h_loc;
                 min.embedding_enabled  = Tensor(b.d_lemben.memory_span().subspan(0, static_cast<std::size_t>(Bs) * 4U), DType::I32, {Bs});
                 min.positions          = b.d_lppos.view({1, Bs});
+                min.rope_positions     = b.d_lprpos.view({1, Bs});
                 min.valid_columns      = b.d_llive;
                 min.table_rows         = b.d_lrows;
                 min.mtp_kv             = b.mtp_kv;
@@ -415,6 +430,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                                                    static_cast<std::size_t>(Bs) * 4U),
                 DType::I32, {Bs});
             Tensor pos_step_loc(g_mtp_pos_cur.memory_span(), DType::I32, {Bs});
+            Tensor rpos_step_loc(g_mtp_rpos_cur.memory_span(), DType::I32, {Bs});
 
             ops::gather_state_field(
                 b.state_view_loc, st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx),
@@ -426,11 +442,14 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                 min.conditioning      = (d == 0) ? cond_a : ((d % 2 == 1) ? raw_a : raw_b);
                 min.embedding_enabled = Tensor(b.d_lemben.memory_span().subspan(0, static_cast<std::size_t>(Bs) * 4U), DType::I32, {Bs});
                 if (d == 0) {
-                    min.positions = b.d_lppos.view({1, Bs});
+                    min.positions      = b.d_lppos.view({1, Bs});
+                    min.rope_positions = b.d_lprpos.view({1, Bs});
                 } else if (d == 1) {
-                    min.positions = b.d_lpos.view({1, Bs});
+                    min.positions      = b.d_lpos.view({1, Bs});
+                    min.rope_positions = b.d_lrpos.view({1, Bs});
                 } else {
-                    min.positions = pos_step_loc.view({1, Bs});
+                    min.positions      = pos_step_loc.view({1, Bs});
+                    min.rope_positions = rpos_step_loc.view({1, Bs});
                 }
                 min.valid_columns      = b.d_llive;
                 min.table_rows         = b.d_lrows;
@@ -454,6 +473,9 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                 if (d == 1 && K > 2) {
                     Tensor v_ids_all(g_verify_ids.memory_span(), DType::I32, {W, Ball});
                     Tensor v_pos_all(g_verify_pos.memory_span(), DType::I32, {W, Ball});
+                    Tensor v_rpos_all(g_verify_rpos.memory_span(), DType::I32, {W, Ball});
+                    ops::prepare_verify_inputs(anc_all, drafts_all, b.d_rpos, b.d_ext, v_ids_all,
+                                               v_rpos_all, exec);
                     ops::prepare_verify_inputs(anc_all, drafts_all, b.d_pos, b.d_ext, v_ids_all,
                                                v_pos_all, exec);
                     Tensor v_pos_loc(
@@ -461,8 +483,17 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                             lane_slot_off * static_cast<std::size_t>(W) * 4U,
                             static_cast<std::size_t>(Bs) * static_cast<std::size_t>(W) * 4U),
                         DType::I32, {W, Bs});
+                    Tensor v_rpos_loc(
+                        g_verify_rpos.memory_span().subspan(
+                            lane_slot_off * static_cast<std::size_t>(W) * 4U,
+                            static_cast<std::size_t>(Bs) * static_cast<std::size_t>(W) * 4U),
+                        DType::I32, {W, Bs});
                     copy_rows_async(pos_step_loc.memory_span(), 4U,
                                     v_pos_loc.const_memory_span().subspan(4U, v_pos_loc.bytes() - 4U),
+                                    static_cast<std::size_t>(W) * 4U, 4U,
+                                    static_cast<std::size_t>(Bs), exec);
+                    copy_rows_async(rpos_step_loc.memory_span(), 4U,
+                                    v_rpos_loc.const_memory_span().subspan(4U, v_rpos_loc.bytes() - 4U),
                                     static_cast<std::size_t>(W) * 4U, 4U,
                                     static_cast<std::size_t>(Bs), exec);
                 } else if (d >= 2 && d + 1 < K) {
@@ -471,10 +502,19 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                             lane_slot_off * static_cast<std::size_t>(W) * 4U,
                             static_cast<std::size_t>(Bs) * static_cast<std::size_t>(W) * 4U),
                         DType::I32, {W, Bs});
+                    Tensor v_rpos_loc(
+                        g_verify_rpos.memory_span().subspan(
+                            lane_slot_off * static_cast<std::size_t>(W) * 4U,
+                            static_cast<std::size_t>(Bs) * static_cast<std::size_t>(W) * 4U),
+                        DType::I32, {W, Bs});
                     const std::size_t col_off = static_cast<std::size_t>(d) * 4U;
                     copy_rows_async(
                         pos_step_loc.memory_span(), 4U,
                         v_pos_loc.const_memory_span().subspan(col_off, v_pos_loc.bytes() - col_off),
+                        static_cast<std::size_t>(W) * 4U, 4U, static_cast<std::size_t>(Bs), exec);
+                    copy_rows_async(
+                        rpos_step_loc.memory_span(), 4U,
+                        v_rpos_loc.const_memory_span().subspan(col_off, v_rpos_loc.bytes() - col_off),
                         static_cast<std::size_t>(W) * 4U, 4U, static_cast<std::size_t>(Bs), exec);
                 }
             }
@@ -560,6 +600,9 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
         Tensor drafts_all(g_drafts.memory_span(), DType::I32, {K, Ball});
         Tensor v_ids_all(g_verify_ids.memory_span(), DType::I32, {W, Ball});
         Tensor v_pos_all(g_verify_pos.memory_span(), DType::I32, {W, Ball});
+        Tensor v_rpos_all(g_verify_rpos.memory_span(), DType::I32, {W, Ball});
+        ops::prepare_verify_inputs(anc_all, drafts_all, b.d_rpos, b.d_ext, v_ids_all, v_rpos_all,
+                                   exec);
         ops::prepare_verify_inputs(anc_all, drafts_all, b.d_pos, b.d_ext, v_ids_all, v_pos_all,
                                    exec);
 
@@ -571,6 +614,8 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
                          {W, Bs});
         Tensor v_pos_loc(g_verify_pos.memory_span().subspan(w_lane_bytes, w_loc_bytes), DType::I32,
                          {W, Bs});
+        Tensor v_rpos_loc(g_verify_rpos.memory_span().subspan(w_lane_bytes, w_loc_bytes), DType::I32,
+                          {W, Bs});
 
         Tensor norm_loc(g_adp_norm_loc.memory_span(), DType::BF16, {H, T_loc});
         Tensor raw_loc(g_raw_h.memory_span(), DType::BF16, {H, T_loc});
@@ -584,6 +629,7 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
         BatchedTextStepInput bin{};
         bin.token_ids           = v_ids_loc;
         bin.positions           = v_pos_loc;
+        bin.rope_positions      = v_rpos_loc;
         bin.valid_columns       = b.d_lvcol;
         bin.table_rows          = b.d_lrows;
         bin.main_kv             = b.main_kv;
@@ -649,6 +695,11 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
     Tensor v_pos_all(g_verify_pos.memory_span(), DType::I32, {W, Ball});
     Tensor v_pos_loc(
         g_verify_pos.memory_span().subspan(
+            lane_slot_off * static_cast<std::size_t>(W) * 4U,
+            static_cast<std::size_t>(Bs) * static_cast<std::size_t>(W) * 4U),
+        DType::I32, {W, Bs});
+    Tensor v_rpos_loc(
+        g_verify_rpos.memory_span().subspan(
             lane_slot_off * static_cast<std::size_t>(W) * 4U,
             static_cast<std::size_t>(Bs) * static_cast<std::size_t>(W) * 4U),
         DType::I32, {W, Bs});
@@ -721,6 +772,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
 
             Tensor align_cond = ws.alloc_tensor(DType::BF16, {H, K * Bs});
             Tensor align_pos  = ws.alloc_tensor(DType::I32, {K, Bs});
+            Tensor align_rpos = ws.alloc_tensor(DType::I32, {K, Bs});
             const std::size_t k_cb = static_cast<std::size_t>(K) * static_cast<std::size_t>(H) * 2U;
             const std::size_t w_cb = static_cast<std::size_t>(W) * static_cast<std::size_t>(H) * 2U;
             copy_rows_async(align_cond.memory_span(), k_cb, raw_loc.const_memory_span(), w_cb, k_cb,
@@ -728,12 +780,16 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
             copy_rows_async(align_pos.memory_span(), static_cast<std::size_t>(K) * 4U,
                             v_pos_loc.const_memory_span(), static_cast<std::size_t>(W) * 4U,
                             static_cast<std::size_t>(K) * 4U, static_cast<std::size_t>(Bs), exec);
+            copy_rows_async(align_rpos.memory_span(), static_cast<std::size_t>(K) * 4U,
+                            v_rpos_loc.const_memory_span(), static_cast<std::size_t>(W) * 4U,
+                            static_cast<std::size_t>(K) * 4U, static_cast<std::size_t>(Bs), exec);
 
             MtpStepInput ain{};
             ain.token_ids          = drafts_loc;
             ain.conditioning       = align_cond;
             ain.embedding_enabled  = Tensor(b.d_lemben.memory_span().subspan(0, static_cast<std::size_t>(K * Bs) * 4U), DType::I32, {K * Bs});
             ain.positions          = align_pos;
+            ain.rope_positions     = align_rpos;
             ain.valid_columns      = accept_cnt_loc;
             ain.table_rows         = b.d_lrows;
             ain.mtp_kv             = b.mtp_kv;

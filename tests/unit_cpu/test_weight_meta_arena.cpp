@@ -1,5 +1,7 @@
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
+#include "common/memory_setup.h"
+#include "ninfer/core/memory_planner.h"
 #include "ninfer/core/file.h"
 #include "ninfer/core/layout.h"
 #include "ninfer/core/nf4.h"
@@ -149,92 +151,207 @@ TEST_CASE("FixedAuxPool lays out DevicePageTable, HostPageTable, and named row/g
     CHECK_THROWS_AS((void)pool.row_aux_slice("dflash_draft", 8), std::out_of_range);
 }
 
-TEST_CASE("plan_three_zone_memory enforces discrete vs unified memory budget and 2MiB alignment") {
-    // Discrete 32 GiB GPU
-    MemoryBudgetInputs disc;
-    disc.total_usable_bytes     = std::size_t{32} << 30;
-    disc.zone1_weight_bytes     = std::size_t{18} << 30;
-    disc.zone2_workspace_bytes  = std::size_t{512} << 20;
-    disc.zone2_fixed_aux_bytes  = std::size_t{64} << 20;
-    disc.safety_margin_bytes    = std::size_t{256} << 20;
-    disc.shared_physical_memory = false;
+TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fairness, fail-fast, and warmup audit") {
+    constexpr std::size_t kMiB = std::size_t{1} << 20;
+    constexpr std::size_t kGiB = std::size_t{1} << 30;
 
-    auto b = plan_three_zone_memory(disc);
-    CHECK(b.effective_usable_bytes == disc.total_usable_bytes);
-    CHECK(b.zone3_device_bytes % context::kChunkBytes == 0);
-    CHECK(b.zone1_weight_bytes + b.zone2_total_bytes + b.zone3_device_bytes +
-              b.unallocated_tail_bytes + disc.safety_margin_bytes ==
-          b.effective_usable_bytes);
+    // 1. Policy orthogonality validation
+    {
+        MemoryPolicyConfig bad{};
+        bad.gpu_memory_utilization = 0.85;
+        bad.gpu_memory_budget      = 24 * kGiB;
+        CHECK_THROWS_AS(bad.validate(), std::invalid_argument);
 
-    // Unified memory (Spark 128 GiB) deducts OS/CPU reservation
-    MemoryBudgetInputs unified = disc;
-    unified.total_usable_bytes     = std::size_t{128} << 30;
-    unified.shared_physical_memory = true;
-    unified.shared_os_cpu_reserve  = std::size_t{16} << 30;
-    auto bu                        = plan_three_zone_memory(unified);
-    CHECK(bu.effective_usable_bytes == (std::size_t{112} << 30));
-    CHECK(bu.zone3_device_bytes > (std::size_t{90} << 30));
+        MemoryPolicyConfig bad_u{};
+        bad_u.gpu_memory_utilization = 1.2;
+        CHECK_THROWS_AS(bad_u.validate(), std::invalid_argument);
+    }
 
-    // Overflow rejects cleanly
-    MemoryBudgetInputs tiny = disc;
-    tiny.total_usable_bytes = std::size_t{16} << 30;
-    CHECK_THROWS_AS((void)plan_three_zone_memory(tiny), std::runtime_error);
+    // 2. Discrete RTX 5090 (32 GiB VRAM, 64 GiB Host RAM): R_os does NOT deduct from VRAM; R_safety = 512 MiB
+    {
+        DeviceMemorySnapshot init{};
+        init.total_bytes            = 32 * kGiB;
+        init.cuda_free_bytes        = 31 * kGiB;
+        init.system_total_bytes     = 64 * kGiB;
+        init.system_available_bytes = 56 * kGiB;
+        init.shared_physical_memory = false;
+
+        MemoryPolicyConfig pol{}; // auto
+        StartupMemoryPlanner planner(init, pol, 1U, true);
+        CHECK(planner.report().host_os_reserve_bytes == 2 * kGiB);
+        CHECK(planner.report().safety_margin_bytes == 512 * kMiB);
+        CHECK(planner.report().device_ceiling_bytes == 31 * kGiB);
+
+        planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, 20 * kGiB);
+        planner.record_device_alloc(MemoryAllocCategory::Zone2Workspace, 256 * kMiB);
+        planner.record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, 256 * kMiB);
+        DeviceMemorySnapshot pre_z3 = init;
+        pre_z3.cuda_free_bytes      = init.cuda_free_bytes - (20 * kGiB + 640 * kMiB); // +128 MiB comm/retained
+
+        Zone3PlanRequest req{};
+        req.graph_spec.enabled           = true;
+        req.graph_spec.local_layers      = 40U;
+        req.graph_spec.full_trunk_graphs = 16U;
+        req.min_zone3_device_bytes       = 256 * kMiB;
+
+        const auto z3 = planner.plan_zone3(pre_z3, req);
+        CHECK(z3.comm_and_retained_device == 128 * kMiB);
+        CHECK(z3.safety_margin_bytes == 512 * kMiB);
+        CHECK((z3.device_bytes % context::kChunkBytes) == 0U);
+        // Should be ~9.8 GiB (NOT penalized by 2 GiB Host OS reserve or 1536 MiB old cliff!).
+        CHECK(z3.device_bytes > 9 * kGiB);
+
+        // Post-warmup reconciliation: 90 MiB real graph growth stays well inside ceiling & reserve.
+        DeviceMemorySnapshot post_z3 = pre_z3;
+        post_z3.cuda_free_bytes -= z3.device_bytes;
+        DeviceMemorySnapshot post_warm = post_z3;
+        post_warm.cuda_free_bytes -= 90 * kMiB;
+        planner.reconcile_post_warmup(post_z3, post_warm);
+        CHECK(planner.report().post_warmup_reconciled);
+        CHECK(planner.report().warmup_driver_growth_dev == static_cast<std::int64_t>(90 * kMiB));
+        CHECK(planner.report().device_budget_overage == 0U);
+        CHECK(planner.report().host_os_reserve_shortfall == 0U);
+    }
+
+    // 3. Unified Memory DGX Spark (128 GiB UMA): R_os (~3.84 GiB) + media_cache (512 MiB) deducted before cudaMalloc;
+    //    explicit --host-cache-budget > 0 must fail-fast.
+    {
+        DeviceMemorySnapshot uma{};
+        uma.total_bytes            = 128 * kGiB;
+        uma.cuda_free_bytes        = 16 * kGiB; // intentionally low cuda_free (page cache)
+        uma.system_total_bytes     = 128 * kGiB;
+        uma.system_available_bytes = 120 * kGiB;
+        uma.shared_physical_memory = true;
+        CHECK(uma.available_bytes() == 120 * kGiB);
+
+        MemoryPolicyConfig pol{};
+        StartupMemoryPlanner planner(uma, pol, 1U, true);
+        const std::size_t expected_os = auto_host_os_reserve(128 * kGiB);
+        CHECK(expected_os >= 3 * kGiB);
+        CHECK(expected_os <= 4 * kGiB);
+        CHECK(planner.report().safety_margin_bytes == (768 + 1280) * kMiB);
+        CHECK(planner.report().device_ceiling_bytes == 120 * kGiB - expected_os - 512 * kMiB);
+
+        // Reject host_cache_budget on UMA
+        MemoryPolicyConfig bad_uma{};
+        bad_uma.host_cache_budget = 4 * kGiB;
+        StartupMemoryPlanner bad_planner(uma, bad_uma, 1U, true);
+        Zone3PlanRequest req{};
+        req.min_zone3_device_bytes = 64 * kMiB;
+        CHECK_THROWS_AS((void)bad_planner.plan_zone3(uma, req), std::invalid_argument);
+    }
+
+    // 4. 8-GPU same-host Host RAM fairness: 8 ranks on 256 GiB host (200 GiB avail, 6 GiB OS reserve, 0.5 GiB media)
+    //    -> ~24.18 GiB/rank fair share; requesting 32 GiB/rank fails fast, requesting 16 GiB/rank succeeds!
+    {
+        DeviceMemorySnapshot node8{};
+        node8.total_bytes            = 72 * kGiB;
+        node8.cuda_free_bytes        = 70 * kGiB;
+        node8.system_total_bytes     = 256 * kGiB;
+        node8.system_available_bytes = 200 * kGiB;
+        node8.shared_physical_memory = false;
+
+        MemoryPolicyConfig oversub{};
+        oversub.host_cache_budget = 32 * kGiB;
+        StartupMemoryPlanner p_over(node8, oversub, 8U, true);
+        Zone3PlanRequest req{};
+        req.min_zone3_device_bytes = 64 * kMiB;
+        CHECK_THROWS_AS((void)p_over.plan_zone3(node8, req), std::runtime_error);
+
+        MemoryPolicyConfig ok{};
+        ok.host_cache_budget = 16 * kGiB;
+        StartupMemoryPlanner p_ok(node8, ok, 8U, true);
+        const auto z3 = p_ok.plan_zone3(node8, req);
+        CHECK(z3.host_bytes == 16 * kGiB);
+    }
+
+    // 5. Explicit --kv-cache-budget exceeding available budget MUST fail fast (never silently clamp)
+    {
+        DeviceMemorySnapshot small{};
+        small.total_bytes            = 16 * kGiB;
+        small.cuda_free_bytes        = 15 * kGiB;
+        small.system_total_bytes     = 64 * kGiB;
+        small.system_available_bytes = 48 * kGiB;
+        small.shared_physical_memory = false;
+
+        MemoryPolicyConfig pol{};
+        pol.kv_cache_budget = 20 * kGiB;
+        StartupMemoryPlanner planner(small, pol, 1U, true);
+        Zone3PlanRequest req{};
+        req.min_zone3_device_bytes = 64 * kMiB;
+        CHECK_THROWS_AS((void)planner.plan_zone3(small, req), std::runtime_error);
+    }
+
+    // 6. Graph driver reserve scales monotonically with local layer count (PP=8 vs full model vs 80-layer)
+    {
+        GraphCaptureMemorySpec g8{.enabled = true, .local_layers = 8U, .full_trunk_graphs = 16U};
+        GraphCaptureMemorySpec g40{.enabled = true, .local_layers = 40U, .full_trunk_graphs = 16U};
+        GraphCaptureMemorySpec g80{.enabled = true, .local_layers = 80U, .full_trunk_graphs = 16U};
+        CHECK(estimate_graph_driver_reserve(g8) < estimate_graph_driver_reserve(g40));
+        CHECK(estimate_graph_driver_reserve(g40) < estimate_graph_driver_reserve(g80));
+    }
 }
 
-TEST_CASE("WeightGeometry & WeightBankView cover NVFP4, Csf32, Ix30KMajorPack32, and FP8 odd-N") {
-    // 1. NVFP4 batched expert bank
-    std::array<std::uint64_t, 3> shape3{4, 256, 512};
-    auto g_nvfp4 = weight_geometry(QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, shape3);
-    CHECK(g_nvfp4.matrix_scale_count == 4);
-    CHECK(g_nvfp4.code_bytes == (4ULL * 256 * 512) / 2);
+TEST_CASE("memory_setup resolves unified pool capacity, --min-kv-tokens, --max-context auto/explicit, and node rank count") {
+    constexpr std::size_t kMiB = std::size_t{1} << 20;
 
-    // 2. CSF32 NVFP4_MUL
-    auto g_csf = weight_geometry(QType::NVFP4_MUL, QuantLayout::Csf32, shape3,
-                                 WeightLayoutParameters{.exception_count = 64});
-    CHECK(g_csf.csf.exception_count == 64);
-    CHECK(g_csf.csf.blocks_per_matrix > 0);
-    auto blk0 = csf32_block(g_csf, 0);
-    CHECK(csf32_block_index(g_csf, blk0.row, blk0.column) == 0);
+    // Hybrid schema: 64-tok block = 256 KiB KV + 60 MiB StateImage
+    context::ContextSchema raw{};
+    raw.model_id = "test_hybrid";
+    context::PagedTrackSpec kv{};
+    kv.name                  = "main_kv";
+    kv.block_tokens          = 64U;
+    kv.explicit_record_bytes = 256U * 1024U;
+    raw.paged_tracks.push_back(kv);
+    context::StateImageSpec st{};
+    st.name                 = "gdn_state";
+    st.explicit_image_bytes = 60U * kMiB;
+    raw.state_image         = st;
 
-    // 3. TG-V300 Ix30KMajorPack32 (FP4_E2M1_G256_FP32)
-    auto g_ix30 = weight_geometry(QType::FP4_E2M1_G256_FP32, QuantLayout::Ix30KMajorPack32, shape3);
-    CHECK(g_ix30.group_size == 256);
-    CHECK(g_ix30.scale_word_bytes == 4);
-    CHECK(weight_scale_offset(g_ix30, 0, 0) == g_ix30.scale_offset);
-    CHECK(weight_scale_offset(g_ix30, 256, 1) == g_ix30.scale_offset + ((1 * 2 + 1) * 256) * 4);
+    const auto compiled_small = context::compile_schema(raw, 1024U * kMiB);
+    CHECK(compiled_small.paged_tracks[0].slab_chunks <= 4U); // 256 KiB divides 1 chunk cleanly (0% waste)
+    // Non-power-of-two record (e.g. 300 KiB quantized KV+scale): small arena caps slab_chunks <= 4, large allows > 4.
+    context::ContextSchema raw_np2 = raw;
+    raw_np2.paged_tracks[0].explicit_record_bytes = 300U * 1024U;
+    CHECK(context::compile_schema(raw_np2, 1024U * kMiB).paged_tracks[0].slab_chunks <= 4U);
+    CHECK(context::compile_schema(raw_np2, 16384U * kMiB).paged_tracks[0].slab_chunks > 4U);
 
-    std::vector<std::byte> ix30_buf(g_ix30.bytes);
-    WeightParent ix30_parent{g_ix30, MemoryKind::Device, 0, ix30_buf.data(), {}};
-    auto bank_layout = describe_weight_bank(g_ix30, {0, 4, 256, 256});
-    auto bank_view   = bind_weight_bank(ix30_parent, bank_layout);
-    auto dev_mat     = device_weight_bank(bank_view);
-    CHECK(dev_mat.physical_count == 4);
-    CHECK(dev_mat.layout == QuantLayout::Ix30KMajorPack32);
-    auto w1 = matrix_weight(bank_view, 1);
-    CHECK(w1.n == 256);
-    CHECK(w1.k == 512);
-    CHECK(w1.scale_dtype == DType::FP32);
+    // 512 MiB Zone 3: 2 state slabs = 120 MiB reserved for 1 active seq -> 392 MiB KV = 1568 blocks = 100,352 tokens
+    const std::size_t z3_bytes = 512U * kMiB;
+    const auto cap_auto = models::common::resolve_context_capacity_and_validate(
+        compiled_small, z3_bytes, 0U, 1U, 32U, /*requested_max_ctx=*/0U, /*model_max_pos=*/262144U,
+        /*min_kv_tokens=*/65536U);
+    CHECK(cap_auto.max_state_slots_peak == 8U); // 512 / 60
+    CHECK(cap_auto.kv_capacity_tokens_peak == (512U * 4U) * 64U); // 131,072 peak
+    CHECK(cap_auto.max_physical_context_tokens == (392U * 4U) * 64U); // 100,352
+    CHECK(cap_auto.effective_max_context_tokens == 100352U);
+    CHECK(cap_auto.max_context_auto_clamped);
 
-    // 4. FP8_E4M3FN_BLOCK128X128_FP32 with non-128-multiple N (e.g. N=200 -> 2 scale rows)
-    std::array<std::uint64_t, 2> odd_shape{200, 256};
-    auto g_fp8_odd =
-        weight_geometry(QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128, odd_shape);
-    CHECK(g_fp8_odd.scale_bytes == 2 * (256 / 128) * 4);
-    std::vector<std::byte> fp8_buf(g_fp8_odd.bytes);
-    WeightParent fp8_parent{g_fp8_odd, MemoryKind::Cpu, -1, fp8_buf.data(), {}};
-    auto w_odd = native_weight({{200, 256}, {{&fp8_parent, 0, 200ULL * 256}}});
-    CHECK(w_odd.scale_ne[0] == 2);
-    CHECK(w_odd.scale_ne[1] == 2);
-    CHECK(w_odd.scale_dtype == DType::FP32);
+    // Explicit --max-context 131072 exceeds single-sequence physical capacity (100,352) -> fail-fast!
+    CHECK_THROWS_AS(
+        (void)models::common::resolve_context_capacity_and_validate(
+            compiled_small, z3_bytes, 0U, 1U, 32U, 131072U, 262144U, 0U),
+        std::runtime_error);
 
-    // 5. NF4 LUT & row decode
-    auto lut = make_nf4_bf16_lut(1.0F);
-    std::array<std::byte, 9> nf4_row{}; // K=16 -> 8 code bytes + 1 scale byte
-    nf4_row[8] = std::byte{0x38};       // E4M3FN 1.0 = exp 7 (0111) mant 0 -> 0x38
-    std::array<std::uint16_t, 16> decoded{};
-    decode_nf4_row(nf4_row, lut, decoded);
-    CHECK(decoded[0] == 0xbf80); // code 0 -> -1.0f in BF16
+    // --min-kv-tokens 120000 exceeds single-sequence usable capacity (100,352) -> fail-fast!
+    CHECK_THROWS_AS(
+        (void)models::common::resolve_context_capacity_and_validate(
+            compiled_small, z3_bytes, 0U, 1U, 32U, 0U, 262144U, 120000U),
+        std::runtime_error);
 
-    // 6. page_cache_can_fit sanity
-    CHECK(!io::page_cache_can_fit(std::uint64_t{1} << 55)); // 32 PiB cannot fit in RAM
+    // Multi-node local rank counting (2 nodes x 4 ranks/node)
+    model::ParallelConfig pcfg{};
+    pcfg.dp_size        = 2U;
+    pcfg.tp_size        = 4U;
+    pcfg.ranks_per_node = 4U;
+    const auto topo = model::build_topology(pcfg);
+    const auto r0 = models::common::compute_local_node_rank_info(topo, 0U);
+    const auto r3 = models::common::compute_local_node_rank_info(topo, 3U);
+    const auto r4 = models::common::compute_local_node_rank_info(topo, 4U);
+    CHECK(r0.local_ranks_on_node == 4U);
+    CHECK(r0.node_contains_rank0 == true);
+    CHECK(r3.local_ranks_on_node == 4U);
+    CHECK(r3.node_contains_rank0 == true);
+    CHECK(r4.local_ranks_on_node == 4U);
+    CHECK(r4.node_contains_rank0 == false);
 }

@@ -32,7 +32,12 @@ struct ContextBuildOptions {
 };
 
 struct Qwen35ContextLayout {
+    context::ContextSchema raw_schema;
     context::CompiledContextSchema compiled;
+
+    void recompile_for_arena(std::size_t actual_arena_bytes) {
+        compiled = context::compile_schema(raw_schema, actual_arena_bytes);
+    }
     ops::AttentionKvFormat main_kv_format{};
     ops::AttentionKvFormat mtp_kv_format{};
     ops::AttentionKvFormat dflash_full_kv_format{};

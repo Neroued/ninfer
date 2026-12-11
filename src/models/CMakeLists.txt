@@ -4,6 +4,7 @@ add_library(ninfer_models_common STATIC
   common/coupled_vocab.cpp
   common/stage_program.cpp
   common/step_meta.cpp
+  common/memory_setup.cpp
   common/vision/output_pool.cpp)
 target_include_directories(ninfer_models_common
   PUBLIC "${PROJECT_SOURCE_DIR}/src/models")

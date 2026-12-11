@@ -1,5 +1,6 @@
 #include "common/vision/output_pool.h"
-#include "ninfer/core/execution_arena.h"
+#include "ninfer/context/types.h"
+#include "ninfer/core/memory_planner.h"
 
 #include "doctest.h"
 
@@ -14,24 +15,54 @@ namespace {
 using namespace ninfer;
 using namespace ninfer::models::vision;
 
-TEST_CASE("ThreeZoneMemoryBudget accounts for zone2_vision_output_bytes and graph_driver_reserve_bytes") {
-    MemoryBudgetInputs in{};
-    in.total_usable_bytes         = std::size_t{32} << 30;
-    in.zone1_weight_bytes         = std::size_t{16} << 30;
-    in.zone2_workspace_bytes      = std::size_t{256} << 20;
-    in.zone2_fixed_aux_bytes      = std::size_t{16} << 20;
-    in.zone2_vision_output_bytes  = std::size_t{64} << 20;
-    in.safety_margin_bytes        = std::size_t{1536} << 20;
-    in.graph_driver_reserve_bytes = std::size_t{128} << 20;
+TEST_CASE("StartupMemoryPlanner constrains VisionOutputPool within GPU ceiling and tracks graph reserve") {
+    DeviceMemorySnapshot init{};
+    init.total_bytes            = std::size_t{32} << 30;
+    init.cuda_free_bytes        = std::size_t{31} << 30;
+    init.system_total_bytes     = std::size_t{64} << 30;
+    init.system_available_bytes = std::size_t{56} << 30;
+    init.shared_physical_memory = false;
 
-    const auto b = plan_three_zone_memory(in);
-    CHECK(b.zone2_vision_output_bytes == (std::size_t{64} << 20));
-    CHECK(b.graph_driver_reserve_bytes == (std::size_t{128} << 20));
-    CHECK(b.zone2_total_bytes == ((std::size_t{256 + 16 + 64}) << 20));
-    const std::size_t expected_raw =
-        in.total_usable_bytes - in.zone1_weight_bytes - b.zone2_total_bytes -
-        in.safety_margin_bytes - in.graph_driver_reserve_bytes;
-    CHECK(b.zone3_device_bytes == (expected_raw / context::kChunkBytes) * context::kChunkBytes);
+    MemoryPolicyConfig pol{};
+    pol.gpu_memory_utilization = 0.75; // 24 GiB process GPU ceiling
+    StartupMemoryPlanner planner(init, pol, 1U, true);
+    CHECK(planner.report().device_ceiling_bytes == (std::size_t{24} << 30));
+
+    // Weights (16 GiB) + Aux (256 MiB) allocated; snapshot reflects 16.5 GiB growth (256 MiB retained).
+    planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, std::size_t{16} << 30);
+    planner.record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, std::size_t{256} << 20);
+    DeviceMemorySnapshot mid = init;
+    mid.cuda_free_bytes      = init.cuda_free_bytes - ((std::size_t{16} << 30) + (std::size_t{512} << 20));
+
+    GraphCaptureMemorySpec gspec{};
+    gspec.enabled           = true;
+    gspec.local_layers      = 40U;
+    gspec.full_trunk_graphs = 20U;
+    const std::size_t graph_res = estimate_graph_driver_reserve(gspec);
+    CHECK(graph_res > 0U);
+
+    const std::size_t avail_vis = planner.available_device_for_optional(
+        mid, std::size_t{256} << 20, gspec, std::size_t{1} << 30);
+    // Remaining inside 24 GiB ceiling = 7.5 GiB; minus 256M ws + graph_res + 512M safety + 1G min_z3.
+    const std::size_t expected_vis_room =
+        (std::size_t{24} << 30) - ((std::size_t{16} << 30) + (std::size_t{512} << 20)) -
+        (std::size_t{256} << 20) - graph_res - auto_device_safety_margin(init.total_bytes) -
+        (std::size_t{1} << 30);
+    CHECK(avail_vis == expected_vis_room);
+
+    planner.record_device_alloc(MemoryAllocCategory::Zone2VisionOutput, std::size_t{64} << 20);
+    planner.record_device_alloc(MemoryAllocCategory::Zone2Workspace, std::size_t{256} << 20);
+    DeviceMemorySnapshot pre_z3 = mid;
+    pre_z3.cuda_free_bytes -= ((std::size_t{64} << 20) + (std::size_t{256} << 20));
+
+    Zone3PlanRequest req{};
+    req.graph_spec             = gspec;
+    req.min_zone3_device_bytes = std::size_t{1} << 30;
+    const auto z3 = planner.plan_zone3(pre_z3, req);
+    CHECK(z3.comm_and_retained_device == (std::size_t{256} << 20));
+    CHECK(z3.graph_driver_reserve_bytes == graph_res);
+    CHECK((z3.device_bytes % context::kChunkBytes) == 0U);
+    CHECK(planner.report().zone2_vision_output_device == (std::size_t{64} << 20));
 }
 
 TEST_CASE("plan_vision_pool_capacity physical auto-sizing, tight VRAM shrink, and explicit budget") {

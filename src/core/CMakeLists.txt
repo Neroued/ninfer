@@ -26,6 +26,7 @@ add_library(ninfer_weight_meta STATIC
   weight_bank.cpp
   nf4.cpp
   execution_arena.cpp
+  memory_planner.cpp
   buffer.cpp
   transfer.cpp)
 target_link_libraries(ninfer_weight_meta

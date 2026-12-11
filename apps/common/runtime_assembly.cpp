@@ -278,15 +278,14 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.gdn_state_dtype = (s == "bf16" || s == "BF16") ? DType::BF16 : DType::FP32;
         return true;
     }
-    if (arg == "--kv-capacity" || arg == "--context-capacity") {
+    auto is_auto_tok = [](std::string_view v) {
+        return v == "auto" || v == "AUTO" || v == "Auto";
+    };
+    if (arg == "--max-context") {
         const auto v           = next();
-        opt.kv_capacity_tokens = (v == "auto")
+        opt.max_context_tokens = is_auto_tok(v)
                                      ? 0U
                                      : static_cast<std::uint32_t>(std::stoul(std::string(v)));
-        return true;
-    }
-    if (arg == "--max-context") {
-        opt.max_context_tokens = static_cast<std::uint32_t>(std::stoul(std::string(next())));
         return true;
     }
     if (arg == "--max-batch") {
@@ -313,19 +312,6 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.enable_vision = parse_bool_flag(next());
         return true;
     }
-    if (arg == "--media-cache-mb") {
-        const auto mb         = static_cast<std::size_t>(std::stoull(std::string(next())));
-        opt.media_cache_bytes = mb << 20U;
-        return true;
-    }
-    if (arg == "--media-cache") {
-        opt.media_cache_bytes = config::parse_byte_size(next());
-        return true;
-    }
-    if (arg == "--vision-memory-budget") {
-        opt.vision_memory_budget_bytes = config::parse_byte_size(next());
-        return true;
-    }
     if (arg == "--graph" || arg == "--cuda-graph") {
         opt.enable_graph = parse_bool_flag(next());
         return true;
@@ -342,16 +328,55 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.enable_decode_overlap = parse_bool_flag(next());
         return true;
     }
-    if (arg == "--expert-cache-bytes" || arg == "--expert-cache") {
-        opt.expert_cache_bytes = config::parse_byte_size(next());
+    if (arg == "--gpu-memory-utilization") {
+        const auto v = next();
+        opt.memory.gpu_memory_utilization = is_auto_tok(v) ? 0.0 : std::stod(std::string(v));
         return true;
     }
-    if (arg == "--max-zone3-bytes" || arg == "--max-zone3") {
-        opt.max_zone3_device_bytes = config::parse_byte_size(next());
+    if (arg == "--gpu-memory-budget") {
+        opt.memory.gpu_memory_budget = config::parse_byte_size(next());
         return true;
     }
-    if (arg == "--host-arena") {
-        opt.host_arena_bytes = config::parse_byte_size(next());
+    if (arg == "--kv-cache-budget") {
+        opt.memory.kv_cache_budget = config::parse_byte_size(next());
+        return true;
+    }
+    if (arg == "--min-kv-tokens") {
+        opt.memory.min_kv_tokens = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        return true;
+    }
+    if (arg == "--host-cache-budget") {
+        const auto v = next();
+        if (is_auto_tok(v)) {
+            opt.memory.host_cache_auto   = true;
+            opt.memory.host_cache_budget = 0U;
+        } else {
+            opt.memory.host_cache_auto   = false;
+            opt.memory.host_cache_budget = config::parse_byte_size(v);
+        }
+        return true;
+    }
+    if (arg == "--host-memory-reserve") {
+        opt.memory.host_memory_reserve = config::parse_byte_size(next());
+        return true;
+    }
+    if (arg == "--expert-cache") {
+        const auto v = next();
+        if (is_auto_tok(v)) {
+            opt.memory.expert_cache_auto   = true;
+            opt.memory.expert_cache_budget = 0U;
+        } else {
+            opt.memory.expert_cache_auto   = false;
+            opt.memory.expert_cache_budget = config::parse_byte_size(v);
+        }
+        return true;
+    }
+    if (arg == "--vision-memory-budget") {
+        opt.memory.vision_memory_budget = config::parse_byte_size(next());
+        return true;
+    }
+    if (arg == "--media-cache") {
+        opt.memory.media_cache_bytes = config::parse_byte_size(next());
         return true;
     }
     if (arg == "--comm-backend") {
@@ -509,12 +534,12 @@ protocol::ToolStrictLevel parse_tool_strict_str(std::string_view lvl) {
 
 void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir) {
-    constexpr std::array<std::string_view, 19> kAllowedRoot = {
+    constexpr std::array<std::string_view, 20> kAllowedRoot = {
         "topology_file", "log_level",           "family",     "instance_id",
         "numeric_instance_id", "model_id",      "frontend_threads", "artifact",
         "role",          "server",              "http",       "model",
-        "engine",        "frontend",            "parallel",   "cluster",
-        "node_defaults", "nodes",               "comm_backend",
+        "memory",        "engine",              "frontend",   "parallel",
+        "cluster",       "node_defaults",       "nodes",      "comm_backend",
     };
     root.reject_unknown_keys(kAllowedRoot);
 
@@ -594,24 +619,13 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [model]
     if (const auto mt = root.table("model"); mt.valid()) {
-        constexpr std::array<std::string_view, 21> kAllowedModel = {
-            "artifact",     "model_id",     "device",        "kv_quant",
-            "gdn_state_dtype", "kv_capacity", "max_context", "speculative",
-            "draft_tokens", "proposal_head", "vision",       "media_cache",
-            "media_cache_mb", "vision_memory_budget", "graph", "warmup",
-            "expert_cache", "max_zone3",    "host_arena",    "comm_backend",
-            "moe_backend",
+        constexpr std::array<std::string_view, 14> kAllowedModel = {
+            "artifact",        "model_id",           "device",              "kv_quant",
+            "gdn_state_dtype", "speculative",        "draft_tokens",        "proposal_head",
+            "vision",          "comm_backend",       "moe_backend",         "moe_decode_backend",
+            "moe_prefill_backend", "ep_wire",
         };
-        constexpr std::array<std::string_view, 24> kAllowedModelFull = {
-            "artifact",       "model_id",     "device",        "kv_quant",
-            "gdn_state_dtype", "kv_capacity", "max_context",   "speculative",
-            "draft_tokens",   "proposal_head", "vision",       "media_cache",
-            "media_cache_mb", "vision_memory_budget", "graph", "warmup",
-            "expert_cache",   "max_zone3",    "host_arena",    "comm_backend",
-            "moe_backend",    "moe_decode_backend", "moe_prefill_backend", "ep_wire",
-        };
-        (void)kAllowedModel;
-        mt.reject_unknown_keys(kAllowedModelFull);
+        mt.reject_unknown_keys(kAllowedModel);
         auto& o = out.driver.rank0_options;
         if (mt.contains("artifact")) { o.artifact_path = mt.string_or("artifact", o.artifact_path); }
         if (mt.contains("model_id")) {
@@ -625,19 +639,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             o.kv_quant = model::parse_kv_quant_kind(mt.string_or("kv_quant", "int8"));
         }
         if (mt.contains("gdn_state_dtype")) {
-            const auto s      = mt.string_or("gdn_state_dtype", "fp32");
-            o.gdn_state_dtype = (s == "bf16" || s == "BF16") ? DType::BF16 : DType::FP32;
-        }
-        if (mt.contains("kv_capacity")) {
-            if (const auto sv = mt.try_string("kv_capacity"); sv.has_value()) {
-                o.kv_capacity_tokens =
-                    (*sv == "auto") ? 0U : static_cast<std::uint32_t>(std::stoul(*sv));
-            } else {
-                o.kv_capacity_tokens = mt.u32_or("kv_capacity", o.kv_capacity_tokens);
-            }
-        }
-        if (mt.contains("max_context")) {
-            o.max_context_tokens = mt.u32_or("max_context", o.max_context_tokens);
+            const auto ds     = mt.string_or("gdn_state_dtype", "fp32");
+            o.gdn_state_dtype = (ds == "bf16" || ds == "BF16") ? DType::BF16 : DType::FP32;
         }
         if (mt.contains("speculative")) {
             o.speculative = model::parse_speculative_kind(mt.string_or("speculative", "none"));
@@ -649,28 +652,6 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             o.use_indexed_proposal = (mt.string_or("proposal_head", "optimized") != "full");
         }
         if (mt.contains("vision")) { o.enable_vision = mt.bool_or("vision", o.enable_vision); }
-        if (mt.contains("media_cache_mb")) {
-            o.media_cache_bytes =
-                static_cast<std::size_t>(mt.u64_or("media_cache_mb", 512U)) << 20U;
-        }
-        if (mt.contains("media_cache")) {
-            o.media_cache_bytes = mt.bytes_or("media_cache", o.media_cache_bytes);
-        }
-        if (mt.contains("vision_memory_budget")) {
-            o.vision_memory_budget_bytes =
-                mt.bytes_or("vision_memory_budget", o.vision_memory_budget_bytes);
-        }
-        if (mt.contains("graph")) { o.enable_graph = mt.bool_or("graph", o.enable_graph); }
-        if (mt.contains("warmup")) { o.enable_warmup = mt.bool_or("warmup", o.enable_warmup); }
-        if (mt.contains("expert_cache")) {
-            o.expert_cache_bytes = mt.bytes_or("expert_cache", o.expert_cache_bytes);
-        }
-        if (mt.contains("max_zone3")) {
-            o.max_zone3_device_bytes = mt.bytes_or("max_zone3", o.max_zone3_device_bytes);
-        }
-        if (mt.contains("host_arena")) {
-            o.host_arena_bytes = mt.bytes_or("host_arena", o.host_arena_bytes);
-        }
         if (mt.contains("comm_backend")) {
             o.comm_backend = mt.string_or("comm_backend", o.comm_backend);
         }
@@ -688,6 +669,57 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
     }
 
+    // [memory]
+    if (const auto mem = root.table("memory"); mem.valid()) {
+        constexpr std::array<std::string_view, 9> kAllowedMemory = {
+            "gpu_utilization", "gpu_budget",   "kv_cache_budget", "min_kv_tokens",
+            "host_cache_budget", "host_reserve", "expert_cache",  "vision_budget",
+            "media_cache",
+        };
+        mem.reject_unknown_keys(kAllowedMemory);
+        auto& m = out.driver.rank0_options.memory;
+        if (mem.contains("gpu_utilization")) {
+            m.gpu_memory_utilization =
+                mem.is_auto("gpu_utilization") ? 0.0 : mem.f64_or("gpu_utilization", m.gpu_memory_utilization);
+        }
+        if (mem.contains("gpu_budget")) {
+            m.gpu_memory_budget = mem.bytes_or("gpu_budget", m.gpu_memory_budget);
+        }
+        if (mem.contains("kv_cache_budget")) {
+            m.kv_cache_budget = mem.bytes_or("kv_cache_budget", m.kv_cache_budget);
+        }
+        if (mem.contains("min_kv_tokens")) {
+            m.min_kv_tokens = mem.u32_or("min_kv_tokens", m.min_kv_tokens);
+        }
+        if (mem.contains("host_cache_budget")) {
+            if (mem.is_auto("host_cache_budget")) {
+                m.host_cache_auto   = true;
+                m.host_cache_budget = 0U;
+            } else {
+                m.host_cache_auto   = false;
+                m.host_cache_budget = mem.bytes_or("host_cache_budget", m.host_cache_budget);
+            }
+        }
+        if (mem.contains("host_reserve")) {
+            m.host_memory_reserve = mem.bytes_or("host_reserve", m.host_memory_reserve);
+        }
+        if (mem.contains("expert_cache")) {
+            if (mem.is_auto("expert_cache")) {
+                m.expert_cache_auto   = true;
+                m.expert_cache_budget = 0U;
+            } else {
+                m.expert_cache_auto   = false;
+                m.expert_cache_budget = mem.bytes_or("expert_cache", m.expert_cache_budget);
+            }
+        }
+        if (mem.contains("vision_budget")) {
+            m.vision_memory_budget = mem.bytes_or("vision_budget", m.vision_memory_budget);
+        }
+        if (mem.contains("media_cache")) {
+            m.media_cache_bytes = mem.bytes_or("media_cache", m.media_cache_bytes);
+        }
+    }
+
     // [engine]
     if (const auto et = root.table("engine"); et.valid()) {
         constexpr std::array<std::string_view, 12> kAllowedEngine = {
@@ -699,7 +731,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         auto& o = out.driver.rank0_options;
         if (et.contains("max_batch")) { o.max_batch_size = et.u32_or("max_batch", o.max_batch_size); }
         if (et.contains("max_context")) {
-            o.max_context_tokens = et.u32_or("max_context", o.max_context_tokens);
+            o.max_context_tokens =
+                et.is_auto("max_context") ? 0U : et.u32_or("max_context", o.max_context_tokens);
         }
         if (et.contains("prefill_chunk")) {
             o.max_prefill_tokens = et.u32_or("prefill_chunk", o.max_prefill_tokens);
@@ -816,12 +849,33 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << ")"
         << "  vision=" << (o.enable_vision ? "on" : "off") << "\n";
     oss << "  engine:   max_batch=" << o.max_batch_size
-        << "  max_ctx=" << o.max_context_tokens << "  prefill_chunk=" << o.max_prefill_tokens
+        << "  max_ctx="
+        << (o.max_context_tokens == 0U ? std::string("auto") : std::to_string(o.max_context_tokens))
+        << "  prefill_chunk=" << o.max_prefill_tokens
         << "  min_pp_chunk=" << cfg.engine_overrides.min_pp_chunk_tokens
         << "  graph=" << (o.enable_graph ? "on" : "off")
         << "  warmup=" << (o.enable_warmup ? "on" : "off")
         << "  overlap=" << (o.enable_decode_overlap ? "on" : "off")
         << "  prefix_cache=" << (o.enable_prefix_cache ? "on" : "off") << "\n";
+    const auto& m = o.memory;
+    oss << "  memory:   gpu_util="
+        << (m.gpu_memory_utilization > 0.0 ? std::to_string(m.gpu_memory_utilization) : std::string("auto"))
+        << "  gpu_budget="
+        << (m.gpu_memory_budget > 0U ? (std::to_string(m.gpu_memory_budget >> 20) + "MiB") : std::string("auto"))
+        << "  kv_budget="
+        << (m.kv_cache_budget > 0U ? (std::to_string(m.kv_cache_budget >> 20) + "MiB") : std::string("auto"))
+        << "  min_kv=" << m.min_kv_tokens
+        << "  host_cache="
+        << (m.host_cache_auto ? std::string("auto")
+                              : (m.host_cache_budget > 0U ? (std::to_string(m.host_cache_budget >> 20) + "MiB")
+                                                          : std::string("off")))
+        << "  host_reserve="
+        << (m.host_memory_reserve > 0U ? (std::to_string(m.host_memory_reserve >> 20) + "MiB") : std::string("auto"))
+        << "  expert_cache="
+        << (m.expert_cache_auto ? std::string("auto")
+                                : (m.expert_cache_budget > 0U ? (std::to_string(m.expert_cache_budget >> 20) + "MiB")
+                                                              : std::string("off")))
+        << "  media_cache=" << (m.media_cache_bytes >> 20) << "MiB\n";
     oss << "  parallel: world=" << topo.world_size() << "  dp=" << p.dp_size
         << " pp=" << p.pp_size << " pcp=" << p.pcp_size << " tp=" << p.tp_size
         << " adp=" << p.adp_size << " dcp=" << p.dcp_size << " sp=" << p.sp_size

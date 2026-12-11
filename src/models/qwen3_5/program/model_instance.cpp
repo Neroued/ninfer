@@ -28,7 +28,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.context_schema                = ctx_layout.compiled;
     runtime_desc.model_spec.vocab_size                    = model_cfg.text.vocab_size;
     runtime_desc.model_spec.eos_token_ids                 = model_cfg.eos_token_ids;
-    runtime_desc.model_spec.max_context_tokens            = config.max_context_tokens;
+    runtime_desc.model_spec.max_context_tokens            = effective_max_context_tokens;
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
     runtime_desc.model_spec.speculative_grammar_decisions = true;
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
@@ -51,12 +51,17 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.weight_arena_bytes     = weights.device_weight_bytes();
     runtime_desc.workspace_arena_bytes  = ws_dev.size();
     runtime_desc.vision_output_bytes    = vision_output_dev.size();
-    runtime_desc.zone3_device_bytes     = mem_budget.zone3_device_bytes;
-    runtime_desc.zone3_host_bytes       = zone3_host_arena ? zone3_host_arena->size() : 0U;
-    runtime_desc.shared_physical_memory = dev_ctx.properties().shared_physical_memory;
-    runtime_desc.max_active_seqs        = max_seqs;
-    runtime_desc.max_prefill_tokens     = config.max_prefill_tokens;
-    runtime_desc.kv_capacity_tokens     = actual_kv_capacity_tokens;
+    runtime_desc.zone3_device_bytes               = zone3_device_arena.size();
+    runtime_desc.zone3_host_bytes                 = zone3_host_arena ? zone3_host_arena->size() : 0U;
+    runtime_desc.shared_physical_memory           = dev_ctx.properties().shared_physical_memory;
+    runtime_desc.max_active_seqs                  = max_seqs;
+    runtime_desc.max_prefill_tokens               = config.max_prefill_tokens;
+    runtime_desc.effective_max_context_tokens     = effective_max_context_tokens;
+    runtime_desc.kv_capacity_tokens_peak          = capacity_summary.kv_capacity_tokens_peak;
+    runtime_desc.kv_capacity_tokens_at_max_batch  = capacity_summary.kv_capacity_tokens_at_max_batch;
+    runtime_desc.max_state_slots_peak             = capacity_summary.max_state_slots_peak;
+    runtime_desc.state_slab_bytes                 = capacity_summary.state_slab_bytes;
+    if (mem_planner.has_value()) { runtime_desc.memory_report = mem_planner->report(); }
     runtime_desc.owns_lm_head           = weights.owns_lm_head;
     runtime_desc.local_mask_word_begin =
         weights.owns_lm_head ? static_cast<std::uint32_t>(meta_layout.shard_word_begin) : 0U;
@@ -79,7 +84,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
 
     if (config.enable_vision && model_cfg.vision.has_value()) {
         mm_preprocessor = make_qwen35_multimodal_preprocessor(
-            model_cfg, ctx_layout, tok, vision_store, config.media_cache_bytes,
+            model_cfg, ctx_layout, tok, vision_store, config.memory.media_cache_bytes,
             vision_pool_plan.max_unit_features);
     }
 }
@@ -101,7 +106,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
     // Cover up to 1024 tokens so RaggedBodyGraph {64, 128, 256, 512, 1024} can be fully pre-captured.
     const std::uint32_t max_warm_prefill =
         std::min<std::uint32_t>(config.max_prefill_tokens,
-                                std::min<std::uint32_t>(config.max_context_tokens, 1024U));
+                                std::min<std::uint32_t>(effective_max_context_tokens, 1024U));
     const std::uint32_t warm_pages =
         std::max<std::uint32_t>(1U, (max_warm_prefill + blk_toks - 1U) / blk_toks);
 
@@ -361,6 +366,34 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
         std::fill(row_penalties_zeroed.begin(), row_penalties_zeroed.end(), true);
         if (vision_output_pool.has_value()) { vision_output_pool->reset_all(); }
         dev_ctx.synchronize(StreamDomain::Compute);
+    }
+
+    if (mem_planner.has_value()) {
+        const auto post_warmup_snap = device_memory_snapshot(config.device_id);
+        mem_planner->reconcile_post_warmup(post_zone3_snap, post_warmup_snap);
+        const auto& mrep                        = mem_planner->report();
+        runtime_desc.memory_report              = mrep;
+        report.warmup_driver_growth_bytes       = mrep.warmup_driver_growth_dev;
+        report.device_budget_overage_bytes      = mrep.device_budget_overage;
+        report.host_os_reserve_shortfall_bytes  = mrep.host_os_reserve_shortfall;
+        log::info("qwen3_5", "memory ledger [post-warmup]: " + mrep.format_summary());
+        if (mrep.device_budget_overage > 0U) {
+            log::warn("qwen3_5",
+                      "post-warmup device consumption exceeded configured GPU ceiling by " +
+                          std::to_string((mrep.device_budget_overage + (1U << 20) - 1U) >> 20) +
+                          " MiB (warmup_growth=" +
+                          std::to_string(mrep.warmup_driver_growth_dev / static_cast<std::int64_t>(1U << 20)) +
+                          " MiB vs reserved graph+safety=" +
+                          std::to_string((mrep.graph_driver_reserve_bytes + mrep.safety_margin_bytes) >> 20) +
+                          " MiB)");
+        }
+        if (mrep.host_os_reserve_shortfall > 0U) {
+            log::warn("qwen3_5",
+                      "post-warmup Host RAM fell below host_os_reserve by " +
+                          std::to_string((mrep.host_os_reserve_shortfall + (1U << 20) - 1U) >> 20) +
+                          " MiB (final_host_avail=" +
+                          std::to_string(mrep.final_host_available >> 20) + " MiB)");
+        }
     }
 
     report.total_ms = ms_since(t_all0);

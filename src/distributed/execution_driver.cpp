@@ -39,6 +39,12 @@ void append_u64(std::vector<std::byte>& buf, std::uint64_t v) {
     std::memcpy(buf.data() + off, &v, 8U);
 }
 
+void append_f64(std::vector<std::byte>& buf, double v) {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    append_u64(buf, bits);
+}
+
 void append_str(std::vector<std::byte>& buf, std::string_view s) {
     append_u32(buf, static_cast<std::uint32_t>(s.size()));
     const auto* p = reinterpret_cast<const std::byte*>(s.data());
@@ -63,6 +69,13 @@ std::uint64_t read_u64(std::span<const std::byte> b, std::size_t& pos) {
     std::uint64_t v = 0;
     std::memcpy(&v, b.data() + pos, 8U);
     pos += 8U;
+    return v;
+}
+
+double read_f64(std::span<const std::byte> b, std::size_t& pos) {
+    const std::uint64_t bits = read_u64(b, pos);
+    double v                 = 0.0;
+    std::memcpy(&v, &bits, sizeof(v));
     return v;
 }
 
@@ -129,7 +142,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 1U;
+constexpr std::uint32_t kWorkerSpecVersion = 2U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -146,20 +159,25 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u32(buf, o.max_context_tokens);
     append_u32(buf, o.max_batch_size);
     append_u32(buf, o.max_prefill_tokens);
-    append_u32(buf, o.kv_capacity_tokens);
     append_u8(buf, static_cast<std::uint8_t>(o.speculative));
     append_u32(buf, o.draft_tokens);
     append_u8(buf, o.use_indexed_proposal ? 1U : 0U);
     append_u8(buf, o.enable_vision ? 1U : 0U);
-    append_u64(buf, static_cast<std::uint64_t>(o.media_cache_bytes));
-    append_u64(buf, static_cast<std::uint64_t>(o.vision_memory_budget_bytes));
     append_u8(buf, o.enable_graph ? 1U : 0U);
     append_u8(buf, o.enable_warmup ? 1U : 0U);
     append_u8(buf, o.enable_prefix_cache ? 1U : 0U);
     append_u8(buf, o.enable_decode_overlap ? 1U : 0U);
-    append_u64(buf, static_cast<std::uint64_t>(o.expert_cache_bytes));
-    append_u64(buf, static_cast<std::uint64_t>(o.max_zone3_device_bytes));
-    append_u64(buf, static_cast<std::uint64_t>(o.host_arena_bytes));
+    append_f64(buf, o.memory.gpu_memory_utilization);
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.gpu_memory_budget));
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.kv_cache_budget));
+    append_u32(buf, o.memory.min_kv_tokens);
+    append_u8(buf, o.memory.host_cache_auto ? 1U : 0U);
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.host_cache_budget));
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.host_memory_reserve));
+    append_u8(buf, o.memory.expert_cache_auto ? 1U : 0U);
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.expert_cache_budget));
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.vision_memory_budget));
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.media_cache_bytes));
     append_str(buf, o.comm_backend);
     append_str(buf, o.moe_backend);
     append_str(buf, o.moe_decode_backend);
@@ -211,23 +229,28 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.model_id                 = read_str(bytes, pos);
     o.kv_quant                 = static_cast<model::KvQuantKind>(read_u8(bytes, pos));
     o.gdn_state_dtype          = static_cast<DType>(read_u8(bytes, pos));
-    o.max_context_tokens       = read_u32(bytes, pos);
-    o.max_batch_size           = read_u32(bytes, pos);
-    o.max_prefill_tokens       = read_u32(bytes, pos);
-    o.kv_capacity_tokens       = read_u32(bytes, pos);
-    o.speculative              = static_cast<model::SpeculativeKind>(read_u8(bytes, pos));
-    o.draft_tokens             = read_u32(bytes, pos);
-    o.use_indexed_proposal     = (read_u8(bytes, pos) != 0U);
-    o.enable_vision            = (read_u8(bytes, pos) != 0U);
-    o.media_cache_bytes        = static_cast<std::size_t>(read_u64(bytes, pos));
-    o.vision_memory_budget_bytes = static_cast<std::size_t>(read_u64(bytes, pos));
-    o.enable_graph             = (read_u8(bytes, pos) != 0U);
-    o.enable_warmup            = (read_u8(bytes, pos) != 0U);
-    o.enable_prefix_cache      = (read_u8(bytes, pos) != 0U);
-    o.enable_decode_overlap    = (read_u8(bytes, pos) != 0U);
-    o.expert_cache_bytes       = static_cast<std::size_t>(read_u64(bytes, pos));
-    o.max_zone3_device_bytes   = static_cast<std::size_t>(read_u64(bytes, pos));
-    o.host_arena_bytes         = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.max_context_tokens          = read_u32(bytes, pos);
+    o.max_batch_size              = read_u32(bytes, pos);
+    o.max_prefill_tokens          = read_u32(bytes, pos);
+    o.speculative                 = static_cast<model::SpeculativeKind>(read_u8(bytes, pos));
+    o.draft_tokens                = read_u32(bytes, pos);
+    o.use_indexed_proposal        = (read_u8(bytes, pos) != 0U);
+    o.enable_vision               = (read_u8(bytes, pos) != 0U);
+    o.enable_graph                = (read_u8(bytes, pos) != 0U);
+    o.enable_warmup               = (read_u8(bytes, pos) != 0U);
+    o.enable_prefix_cache         = (read_u8(bytes, pos) != 0U);
+    o.enable_decode_overlap       = (read_u8(bytes, pos) != 0U);
+    o.memory.gpu_memory_utilization = read_f64(bytes, pos);
+    o.memory.gpu_memory_budget    = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.kv_cache_budget      = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.min_kv_tokens        = read_u32(bytes, pos);
+    o.memory.host_cache_auto      = (read_u8(bytes, pos) != 0U);
+    o.memory.host_cache_budget    = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.host_memory_reserve  = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.expert_cache_auto    = (read_u8(bytes, pos) != 0U);
+    o.memory.expert_cache_budget  = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.vision_memory_budget = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.media_cache_bytes    = static_cast<std::size_t>(read_u64(bytes, pos));
     o.comm_backend             = read_str(bytes, pos);
     o.moe_backend              = read_str(bytes, pos);
     o.moe_decode_backend       = read_str(bytes, pos);
@@ -280,29 +303,47 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     if (!opt.model_id.empty()) { push("--model", opt.model_id); }
     push("--kv-quant", std::string(model::kv_quant_kind_name(opt.kv_quant)));
     push("--gdn-state-dtype", opt.gdn_state_dtype == DType::BF16 ? "bf16" : "fp32");
-    push("--max-context", std::to_string(opt.max_context_tokens));
+    push("--max-context",
+         opt.max_context_tokens == 0U ? std::string("auto") : std::to_string(opt.max_context_tokens));
     push("--max-batch", std::to_string(opt.max_batch_size));
     push("--prefill-chunk", std::to_string(opt.max_prefill_tokens));
-    if (opt.kv_capacity_tokens > 0U) {
-        push("--kv-capacity", std::to_string(opt.kv_capacity_tokens));
-    }
     push("--speculative", std::string(model::speculative_kind_name(opt.speculative)));
     if (opt.draft_tokens > 0U) { push("--draft-tokens", std::to_string(opt.draft_tokens)); }
     push("--proposal-head", opt.use_indexed_proposal ? "optimized" : "full");
     push("--vision", opt.enable_vision ? "1" : "0");
-    if (opt.vision_memory_budget_bytes > 0U) {
-        push("--vision-memory-budget", std::to_string(opt.vision_memory_budget_bytes));
-    }
     push("--graph", opt.enable_graph ? "1" : "0");
     push("--warmup", opt.enable_warmup ? "1" : "0");
     push("--prefix-reuse", opt.enable_prefix_cache ? "1" : "0");
     push("--overlap", opt.enable_decode_overlap ? "1" : "0");
-    if (opt.expert_cache_bytes > 0U) {
-        push("--expert-cache-bytes", std::to_string(opt.expert_cache_bytes));
+    if (opt.memory.gpu_memory_utilization > 0.0) {
+        push("--gpu-memory-utilization", std::to_string(opt.memory.gpu_memory_utilization));
     }
-    if (opt.max_zone3_device_bytes > 0U) {
-        push("--max-zone3-bytes", std::to_string(opt.max_zone3_device_bytes));
+    if (opt.memory.gpu_memory_budget > 0U) {
+        push("--gpu-memory-budget", std::to_string(opt.memory.gpu_memory_budget));
     }
+    if (opt.memory.kv_cache_budget > 0U) {
+        push("--kv-cache-budget", std::to_string(opt.memory.kv_cache_budget));
+    }
+    if (opt.memory.min_kv_tokens > 0U) {
+        push("--min-kv-tokens", std::to_string(opt.memory.min_kv_tokens));
+    }
+    if (opt.memory.host_cache_auto) {
+        push("--host-cache-budget", "auto");
+    } else if (opt.memory.host_cache_budget > 0U) {
+        push("--host-cache-budget", std::to_string(opt.memory.host_cache_budget));
+    }
+    if (opt.memory.host_memory_reserve > 0U) {
+        push("--host-memory-reserve", std::to_string(opt.memory.host_memory_reserve));
+    }
+    if (opt.memory.expert_cache_auto) {
+        push("--expert-cache", "auto");
+    } else if (opt.memory.expert_cache_budget > 0U) {
+        push("--expert-cache", std::to_string(opt.memory.expert_cache_budget));
+    }
+    if (opt.memory.vision_memory_budget > 0U) {
+        push("--vision-memory-budget", std::to_string(opt.memory.vision_memory_budget));
+    }
+    push("--media-cache", std::to_string(opt.memory.media_cache_bytes));
     if (!opt.comm_backend.empty()) { push("--comm-backend", opt.comm_backend); }
     if (!opt.moe_backend.empty()) { push("--moe-backend", opt.moe_backend); }
     if (!opt.moe_decode_backend.empty() && opt.moe_decode_backend != "inherit") {

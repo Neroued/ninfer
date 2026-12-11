@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -292,6 +293,12 @@ template <class Schedule, class Output, class Epilogue>
 void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSchedule& sched,
                                      Output output, Epilogue epilogue, cudaStream_t stream,
                                      float* partials = nullptr, bool join_pdl = false) {
+    if (sm12x::maybe_capture_occ(
+            fp8_a8_tma_scheduled_kernel<Schedule, true, Output, Epilogue, false>,
+            Schedule::kThreads,
+            fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes)) {
+        return;
+    }
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
         throw std::invalid_argument("FP8 TMA requires complete row/K tiles");
@@ -565,6 +572,12 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
                            int wave_ctas = Schedule::kSplitWaveCtas,
                            RowPolicy row_policy = {}, int raster_order = -1,
                            int group_size = 1, bool join_pdl = false) {
+    if (sm12x::maybe_capture_occ(
+            fp8_a8_tma_mma_kernel<Schedule, true, Output, Epilogue, false, RowPolicy>,
+            Schedule::kThreads,
+            fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes)) {
+        return;
+    }
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
         throw std::invalid_argument("FP8 TMA requires complete row/K tiles");

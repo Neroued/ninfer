@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "pdl.cuh"
 
 #include "cuda_bridge.h"
@@ -442,6 +443,11 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
 template <class Schedule, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                                      cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_nvfp4_operands<Schedule>(p);
     constexpr int kValuesPerPhase = 32 * Schedule::kValuesPerLane;
     if ((p.k % kValuesPerPhase) != 0) {
@@ -469,6 +475,11 @@ inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, E
 template <class Schedule, int ActiveTokens, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_simt_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                                      cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_nvfp4_operands<Schedule>(p);
     constexpr int kValuesPerPhase = 32 * Schedule::kValuesPerLane;
     if ((p.k % kValuesPerPhase) != 0) {

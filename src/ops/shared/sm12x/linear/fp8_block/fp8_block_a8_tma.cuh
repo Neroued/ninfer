@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -539,6 +540,15 @@ template <class Schedule, bool PairedRows = false, class Output, class Epilogue>
 void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogue epilogue,
                              float* split_partials, const RuntimeTileSchedule& sched,
                              cudaStream_t stream, bool join_pdl = false) {
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        if constexpr (!PairedRows) {
+            constexpr int bytes = Schedule::kSharedBytes;
+            (void)sm12x::maybe_capture_occ(
+                fp8_block_a8_tma_kernel<Schedule, true, 0, Output, Epilogue>,
+                Schedule::kThreads, bytes);
+        }
+        return;
+    }
     if (!p.x_codes || !p.x_scales || !p.w_codes || !p.w_scales || p.rows <= 0 || p.k <= 0 ||
         p.tokens <= 0) {
         throw std::invalid_argument("FP8_BLOCK A8 TMA: invalid operands");

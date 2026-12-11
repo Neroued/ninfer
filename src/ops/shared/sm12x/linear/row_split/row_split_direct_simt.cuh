@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -254,6 +255,12 @@ void launch_row_split_direct_simt(const __nv_bfloat16* x, const std::uint8_t* co
                                   const std::uint8_t* high, const std::uint8_t* scales, int rows,
                                   int k, int tokens, int padded_k, Output output, Epilogue epilogue,
                                   cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            row_split_direct_simt_kernel<Traits, Schedule, true, true, true, Output, Epilogue,
+                                         Paired>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     constexpr int kOutR = Paired ? (Schedule::kBlockRows == 1 ? 1 : Schedule::kBlockRows / 2)
                                  : Schedule::kBlockRows;
     const int out_rows  = Paired ? (rows / 2) : rows;

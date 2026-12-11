@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/launch.h"
@@ -8,6 +9,11 @@ namespace {
 
 template <class Schedule, class Output, class Epilogue>
 void launch_a4_mma(const Nvfp4LaunchArgs& a, Output output, Epilogue epilogue) {
+    if (sm12x::maybe_capture_occ(
+            nvfp4_a4_mma_kernel<Schedule, true, Epilogue, Output, Nvfp4IdentityRows, false>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     const bool use_pdl = !a.a4_prequantized;
     if (!a.a4_prequantized) {
         launch_nvfp4_a4_quantize(a.x, a.n, a.k, a.input_scale, a.a4_ws, Nvfp4ScaleLayout::RowMajor,

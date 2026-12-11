@@ -1,0 +1,8 @@
+# Frozen held-out acceptance suite: Qwen3.5 backbone & TP=2/4 slices
+# Columns: label,qtype,policy,N,K,tokens
+q35_27b_qkv_fp8,FP8,a8,12288,5120,"1,4,16,64,256,1024"
+q35_27b_tp2_up_fp8,FP8,a8,17408,5120,"1,4,16,64,256,1024"
+q35_27b_tp2_down_nvfp4,NVFP4,a4,5120,8704,"1,4,16,64,256,1024"
+q35_27b_tp4_qkv_q8,Q8,a16,3072,5120,"1,4,16,64,256,1024"
+q35_35b_attn_out_bf16,BF16,a16,2048,4096,"1,4,16,64,256,1024"
+q35_lmhead_q4,Q4,a16,151936,5120,"1,4,16,64"

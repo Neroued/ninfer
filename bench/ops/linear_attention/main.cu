@@ -816,6 +816,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             linear_workspace_capacity_bytes(pc.qtype, wb.weight.layout, pc.C, pc.K, (pc.qtype == QType::NVFP4 ? ActivationPolicy::AllowA4 : ActivationPolicy::AllowA8), 1, max_m);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_cap, 256));
         WorkspaceArena ws(ws_buf.span());
+        wake_gpu_clocks(dev, flush_ptr, flush_bytes);
 
         for (int M : {1, 4, 16, 64, 512}) {
             Tensor tx(x.span().subspan(0, static_cast<std::size_t>(pc.K) * M * 2ULL), DType::BF16,

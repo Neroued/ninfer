@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "common/numeric/math.h"
 #include "cuda_bridge.h"
 #include "shared/sm12x/linear/q4/q4_a16_gemv.cuh"
@@ -10,6 +11,11 @@ template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool De
           bool Paired = false, class Output, class Epilogue>
 void launch_q4_a16_gemv(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q4_a16_gemv_kernel<Schedule, Output, Epilogue, TriggerPdl, JoinPdl, Paired>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q4_operands(operands);
     if (operands.tokens != 1) throw std::invalid_argument("Q4 GEMV requires T=1");
     if constexpr (Schedule::kStaticGroupsPerRow > 0) {

@@ -1,0 +1,12 @@
+# Frozen held-out acceptance suite: GLM5Next (FP8_BLOCK/BF16/NVFP4) + Inkling2/Vision (MXFP8/BF16/Q4/Q5/Q6)
+# Columns: label,qtype,policy,N,K,tokens
+glm_up_blk32,FP8_BLOCK_FP32,a8,16384,1536,"1,4,8,16,32,64,128,512,2048"
+glm_down_blk32,FP8_BLOCK_FP32,a8,4096,16384,"1,4,8,16,32,64,128,512,2048"
+glm_up_blk16,FP8_BLOCK_BF16,a8,16384,1536,"1,4,8,16,32,64,128,512,2048"
+glm_router,BF16,a16,256,5120,"1,4,8,16,32,64,128,512,2048"
+ink_mxfp8_qkv,MXFP8,a8,12288,4096,"1,4,8,16,32,64,128,512,2048"
+ink_mxfp8_ffn,MXFP8,a8,19360,4096,"1,4,8,16,32,64,128,512,2048"
+vis_qkv_bf16,BF16,a16,3456,1152,"1,4,16,64,256,1024"
+vis_mlp_bf16,BF16,a16,4304,1152,"1,4,16,64,256,1024"
+q5_proj,Q5,a16,4096,4096,"1,4,16,64,256,1024"
+q6_proj,Q6,a16,4096,4096,"1,4,16,64,256,1024"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
 #include "shared/sm12x/linear/epilogue/compat.cuh"
@@ -16,6 +17,10 @@ namespace ninfer::ops::sm12x::fp8_row {
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_gemv(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                          cudaStream_t stream, Rows rows = {}) {
+    if (sm12x::maybe_capture_occ(
+            fp8_a16_gemv_kernel<Schedule, Output, Epilogue, Rows>, Schedule::kThreads, 0)) {
+        return;
+    }
     validate_fp8_operands<Schedule>(p);
     if (p.tokens != 1 || p.rows % Schedule::kBlockRows || p.k % (32 * Schedule::kValuesPerLane))
         throw std::invalid_argument("FP8 GEMV requires T=1 and complete row/K tiles");
@@ -27,6 +32,10 @@ void launch_fp8_a16_gemv(const Fp8A16Operands& p, Output output, Epilogue epilog
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_simt(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                          cudaStream_t stream, Rows rows = {}) {
+    if (sm12x::maybe_capture_occ(
+            fp8_a16_simt_kernel<Schedule, Output, Epilogue, Rows>, Schedule::kThreads, 0)) {
+        return;
+    }
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % (32 * Schedule::kValuesPerLane) ||
         (Schedule::kTokenCapacity && p.tokens > Schedule::kTokenCapacity) ||
@@ -48,6 +57,11 @@ void launch_fp8_a16_simt(const Fp8A16Operands& p, Output output, Epilogue epilog
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_mma(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                         cudaStream_t stream, Rows rows = {}) {
+    if (sm12x::maybe_capture_occ(
+            fp8_a16_mma_kernel<Schedule, true, Output, Epilogue, Rows>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
         throw std::invalid_argument("FP8 A16 MMA requires complete row/K tiles");
@@ -72,6 +86,11 @@ void launch_fp8_a16_mma(const Fp8A16Operands& p, Output output, Epilogue epilogu
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                                  cudaStream_t stream, Rows rows = {}) {
+    if (sm12x::maybe_capture_occ(
+            fp8_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Rows>,
+            Schedule::kThreads, Schedule::kSharedBytes)) {
+        return;
+    }
     validate_fp8_operands<Schedule>(p);
     constexpr int capacity =
         Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kBlockTokens;
@@ -92,6 +111,11 @@ void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogu
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
                        cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
+    if (sm12x::maybe_capture_occ(
+            fp8_a8_mma_kernel<Schedule, true, Epilogue, Output, Rows>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK ||
         p.k / Schedule::kBlockK < Schedule::kStages)

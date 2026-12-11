@@ -116,11 +116,15 @@ inline void wake_gpu_clocks(const DeviceContext& dev, std::uint64_t* flush_ptr,
     const auto* vec_base   = reinterpret_cast<const uint4*>(flush_ptr) + kSinkVecs;
     auto* sink             = reinterpret_cast<uint4*>(flush_ptr);
     const std::size_t vecs = (flush_bytes / sizeof(uint4)) - kSinkVecs;
-    const int wake_iters   = (dev.multiprocessor_count() <= 64) ? 160 : 80;
-    for (int wi = 0; wi < wake_iters; ++wi) {
-        l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
-    }
-    CUDA_CHECK(cudaStreamSynchronize(wake_stream));
+    const auto t_start = std::chrono::steady_clock::now();
+    do {
+        for (int wi = 0; wi < 32; ++wi) {
+            l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(wake_stream));
+    } while (std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - t_start)
+                 .count() < 150);
 }
 
 template <class LaunchFn>

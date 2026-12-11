@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/memory.cuh"
@@ -322,6 +323,11 @@ inline void launch_bf16_gemv_simt(const __nv_bfloat16* x, const __nv_bfloat16* w
     const unsigned grid_n    = static_cast<unsigned>(common::div_up(n, kTileN));
     const dim3 grid(grid_m, grid_n, 1);
     const dim3 block(static_cast<unsigned>(Spec.threads()), 1, 1);
+    if (sm12x::maybe_capture_occ(
+            bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue, Paired>,
+            Spec.threads(), 0)) {
+        return;
+    }
     const bool full_k = (k % kCtaKStep) == 0;
 
     if (full_k) {

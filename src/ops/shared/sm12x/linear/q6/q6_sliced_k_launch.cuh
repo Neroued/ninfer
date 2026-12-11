@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
 #include "cuda_bridge.h"
@@ -21,6 +22,11 @@ void launch_q6_a16_sliced_k_mma(const Q6LinearOperands& operands, Output output,
                                 cudaStream_t stream, RowPolicy row_policy = {},
                                 float* split_partials = nullptr,
                                 const RuntimeTileSchedule* sched = nullptr) {
+    if (sm12x::maybe_capture_occ(
+            q6_a16_sliced_k_mma_kernel<Schedule, true, Output, Epilogue, RowPolicy, false>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q6_operands(operands);
     constexpr bool kRowPaired = []() constexpr {
         if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;

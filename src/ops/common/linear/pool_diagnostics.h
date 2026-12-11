@@ -29,7 +29,26 @@ struct PoolCandidateInfo {
     bool selected_by_heuristic  = false;
 };
 
+struct PoolDescriptorInfo {
+    std::string qtype_name;
+    std::uint32_t kernel_id = 0;
+    std::string name;
+    std::string archetype;
+    common::ActivationPath act_path = common::ActivationPath::A16;
+    std::int32_t bm = 0, bn = 0, bk = 0, k_warps = 1, min_blocks = 1, warps_per_cta = 0;
+    std::int32_t align_m = 1, align_k = 1, min_k = 0, max_k = 0, min_tokens = 1, max_tokens = 0;
+    common::SplitKCapability split_k_cap = common::SplitKCapability::None;
+    bool internal_tail_split_k = false;
+    std::int32_t fixed_split_k = 1;
+    bool fused_quantize        = false;
+    bool single_k_step         = false;
+    bool supports_swiglu       = false;
+    bool supports_swiglu_pkt   = false;
+};
+
 // Target-implemented hooks for bench/ops/linear --sweep-pool and tests/ops/linear/test_linear_pool.
+std::vector<PoolDescriptorInfo> dump_linear_pool_descriptors();
+
 std::vector<PoolCandidateInfo>
 inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k,
                     std::int32_t tokens, ActivationPolicy policy, bool has_bias = false,

@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -485,6 +486,10 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void native_fp8_a1
 template <class S, class Operands, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_native_fp8_a16_simt(const Operands& p, Output output, Epilogue epilogue,
                                 cudaStream_t stream, Rows rows = {}) {
+    if (sm12x::maybe_capture_occ(
+            native_fp8_a16_simt_kernel<S, Operands, Output, Epilogue, Rows>, S::kThreads, 0)) {
+        return;
+    }
     validate_native_fp8<S>(p);
     const dim3 grid(common::div_up(p.rows, S::kBlockRows),
                     common::div_up(p.tokens, S::kBlockTokens));
@@ -495,6 +500,11 @@ void launch_native_fp8_a16_simt(const Operands& p, Output output, Epilogue epilo
 template <class S, class Operands, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_native_fp8_a16_mma(const Operands& p, Output output, Epilogue epilogue,
                                cudaStream_t stream, Rows rows = {}) {
+    if (sm12x::maybe_capture_occ(
+            native_fp8_a16_mma_kernel<S, true, Operands, Output, Epilogue, Rows>,
+            S::kThreads, NativeFp8A16Storage<S, Operands, Epilogue>::kBytes)) {
+        return;
+    }
     validate_native_fp8<S>(p);
     if (p.k % S::kBlockK)
         throw std::invalid_argument("native A16 MMA requires complete K stages");

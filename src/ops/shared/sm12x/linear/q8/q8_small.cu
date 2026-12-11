@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
@@ -10,6 +11,10 @@ namespace {
 template <class Schedule, class Output, class Epilogue>
 void launch_gemv(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                  cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q8_a16_gemv_kernel<Schedule, true, Output, Epilogue>, Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q8_operands(operands);
     if (operands.tokens > Schedule::kBlockTokens || operands.k % 8 != 0) {
         throw std::invalid_argument("Q8 GEMV requires tokens <= capacity and K % 8 == 0");
@@ -44,6 +49,11 @@ void launch_simt_slice(const Q8LinearOperands& operands, Output output, Epilogue
 template <class Schedule, class Output, class Epilogue>
 void launch_simt(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                  cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q8_a16_simt_kernel<Schedule, false, false, Output, Epilogue, false, false>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q8_operands(operands);
     constexpr int W   = Schedule::kWarpsPerRow;
     const bool full_k = !Schedule::kPredicated && operands.k % 64 == 0 &&

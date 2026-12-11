@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
 
@@ -13,6 +14,10 @@ namespace ninfer::ops::sm12x::q6 {
 template <class Schedule, bool Paired = false, class Output, class Epilogue = IdentityEpilogue>
 void launch_q6_a16_simt(const Q6LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q6_a16_simt_kernel<Schedule, Output, Epilogue, Paired>, Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q6_operands(operands);
     common::for_each_token_slice(
         operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {

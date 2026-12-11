@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -502,6 +503,11 @@ template <class Schedule, class RowPolicy = Q8MmaIdentityRows<Schedule>, class O
 void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                            cudaStream_t stream, int output_tokens = 0,
                            int raster_order = -1, int group_size = 1) {
+    if (sm12x::maybe_capture_occ(
+            q8_a16_tma_mma_kernel<Schedule, true, Output, Epilogue, RowPolicy>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     validate_q8_operands(operands);
     const int tokens = output_tokens ? output_tokens : operands.tokens;
     if (tokens <= 0 || tokens > operands.tokens)

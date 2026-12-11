@@ -195,6 +195,7 @@ int main(int argc, char** argv) {
     std::size_t flush_mib = 256;
     std::string csv_out;
     std::string cand_csv_out;
+    std::string desc_csv_out;
     std::string op_mode = "linear"; // linear | split | swiglu | candidates
     std::vector<std::int32_t> segments;
     std::int32_t topk   = 16;
@@ -228,6 +229,7 @@ int main(int argc, char** argv) {
         else if (arg == "--flush-mib") flush_mib = std::stoull(next());
         else if (arg == "--csv-out") csv_out = next();
         else if (arg == "--dump-candidates") cand_csv_out = next();
+        else if (arg == "--dump-descriptors") desc_csv_out = next();
         else if (arg == "--op") op_mode = next();
         else if (arg == "--segments") segments = parse_tokens(next());
         else if (arg == "--topk") topk = std::stoi(next());
@@ -245,6 +247,25 @@ int main(int argc, char** argv) {
 
     DeviceContext dev(0);
     auto exec = dev.compute_view();
+    if (!desc_csv_out.empty()) {
+        const auto descs = common::tuning::dump_linear_pool_descriptors();
+        std::ofstream df(desc_csv_out);
+        df << "qtype,kernel_id,name,archetype,act_path,bm,bn,bk,k_warps,occ,warps,"
+              "align_m,align_k,min_k,max_k,min_t,max_t,sk_cap,internal_tw,fixed_sk,"
+              "fused_q,single_k,swiglu,swiglu_pkt\n";
+        for (const auto& d : descs) {
+            df << d.qtype_name << "," << d.kernel_id << "," << d.name << "," << d.archetype << ","
+               << static_cast<int>(d.act_path) << "," << d.bm << "," << d.bn << "," << d.bk << ","
+               << d.k_warps << "," << d.min_blocks << "," << d.warps_per_cta << ","
+               << d.align_m << "," << d.align_k << "," << d.min_k << "," << d.max_k << ","
+               << d.min_tokens << "," << d.max_tokens << "," << static_cast<int>(d.split_k_cap)
+               << "," << (d.internal_tail_split_k ? 1 : 0) << "," << d.fixed_split_k << ","
+               << (d.fused_quantize ? 1 : 0) << "," << (d.single_k_step ? 1 : 0) << ","
+               << (d.supports_swiglu ? 1 : 0) << "," << (d.supports_swiglu_pkt ? 1 : 0) << "\n";
+        }
+        std::printf("Dumped %zu descriptors -> %s\n", descs.size(), desc_csv_out.c_str());
+        return 0;
+    }
     if (probe_gap) {
         const auto& chip = common::target_chip_profile(dev.device_id());
         const double gap = measure_graph_kernel_gap_us(dev, 256);
@@ -349,8 +370,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaDeviceSynchronize());
     auto* flush_ptr = cold_cache ? reinterpret_cast<std::uint64_t*>(d_flush.data()) : nullptr;
 
-    wake_gpu_clocks(dev, flush_ptr, flush_bytes);
-
     std::size_t ws_cap = linear_workspace_capacity_bytes(
         qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
     if (sweep_pool) {
@@ -361,6 +380,8 @@ int main(int argc, char** argv) {
     }
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
     WorkspaceArena ws(d_ws.span());
+
+    wake_gpu_clocks(dev, flush_ptr, flush_bytes);
 
     std::ofstream csv;
     const HardwareRoofline hw_rf = detect_roofline(dev);
@@ -464,6 +485,23 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+
+    auto wake_gpu_p0 = [&]() {
+        if (flush_bytes > 1024 * sizeof(uint4) && flush_ptr != nullptr) {
+            const auto* vec_base   = reinterpret_cast<const uint4*>(flush_ptr) + 1024;
+            auto* sink             = reinterpret_cast<uint4*>(flush_ptr);
+            const std::size_t vecs = (flush_bytes / sizeof(uint4)) - 1024;
+            const auto t0          = std::chrono::steady_clock::now();
+            while (std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count() < 200.0) {
+                bench::l2_flush_read_kernel<<<1024, 256, 0, cuda_stream_of(exec)>>>(vec_base, vecs,
+                                                                                    sink);
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            }
+        }
+    };
+    wake_gpu_p0();
 
     if (op_mode != "linear") {
         std::size_t derived_ws = ws_cap;
@@ -617,38 +655,123 @@ int main(int argc, char** argv) {
                                               flush_ptr);
         }
 
+        auto fmt_cand_name = [](const std::string& base, const common::SplitKPlan& sk) -> std::string {
+            std::string nm(base);
+            if (sk.mode == common::SplitKMode::Uniform && sk.splits > 1) {
+                nm += "[sk" + std::to_string(sk.splits) + "]";
+            } else if (sk.mode == common::SplitKMode::TailWave) {
+                nm += "[tw]";
+            }
+            return nm;
+        };
+
         double oracle_us = stats.median_us;
         std::string oracle_name = "-";
         std::string heur_name   = "-";
         if (sweep_pool || cand_csv.is_open()) {
+            int sm_c = 1;
+            cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, dev.device_id());
             const auto cands = common::tuning::inspect_linear_pool(
                 qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual);
             if (sweep_pool && !cands.empty()) { oracle_us = 1e30; }
+            std::unique_ptr<DeviceBuffer> extra_ws_buf;
             for (const auto& c : cands) {
-                if (c.selected_by_heuristic) { heur_name = c.name; }
-                std::string actual_us;
-                if (sweep_pool) {
-                    const auto cs = run_timed(std::min(warmup, 2), std::min(repeat, 8), [&](int b) {
-                        const Weight& wb_i = *w_ring[static_cast<std::size_t>(b) % w_ring.size()];
-                        ws.reset();
-                        common::tuning::launch_linear_pool_candidate(
-                            c.kernel_id, c.split_k, c.raster, x_t, wb_i, out_t, policy, ws, exec, ep,
-                            preq_ptr);
-                    });
-                    actual_us = std::to_string(cs.median_us);
-                    if (cs.median_us < oracle_us) {
-                        oracle_us   = cs.median_us;
-                        oracle_name = c.name;
+                if (c.selected_by_heuristic) { heur_name = fmt_cand_name(c.name, c.split_k); }
+
+                struct PlanItem {
+                    common::SplitKPlan sk;
+                    bool is_heur;
+                };
+                std::vector<PlanItem> plans;
+                plans.push_back({c.split_k, c.selected_by_heuristic});
+                if (c.split_k.mode != common::SplitKMode::None) {
+                    plans.push_back({common::SplitKPlan{}, false});
+                }
+                if (sweep_pool && c.split_k_cap != common::SplitKCapability::None &&
+                    c.bm > 0 && c.bn > 0 && c.bk > 0) {
+                    const int tm = (n + c.bm - 1) / c.bm;
+                    const int tn = (t + c.bn - 1) / c.bn;
+                    const int active_tiles = tm * tn;
+                    const int k_tiles = k / c.bk;
+                    if (active_tiles < sm_c && k_tiles >= 4) {
+                        for (int sp : {2, 4, 8, 16}) {
+                            if (k_tiles < sp * 2) { continue; }
+                            if (active_tiles * sp > sm_c * 4) { continue; }
+                            if (c.split_k.mode == common::SplitKMode::Uniform &&
+                                c.split_k.splits == sp) {
+                                continue;
+                            }
+                            plans.push_back({common::SplitKPlan{.mode = common::SplitKMode::Uniform, .splits = sp}, false});
+                        }
+                    }
+                    const int wave_slots = sm_c * std::max(1, c.min_blocks);
+                    const int tail_tiles = active_tiles % wave_slots;
+                    if ((c.split_k_cap == common::SplitKCapability::Both ||
+                         c.split_k_cap == common::SplitKCapability::TailWave) &&
+                        active_tiles > wave_slots && tail_tiles > 0 &&
+                        tail_tiles <= wave_slots / 2 && k_tiles >= 4 &&
+                        c.split_k.mode != common::SplitKMode::TailWave) {
+                        const int avail = std::min(8, k_tiles / 2);
+                        const int s_ctas = std::min(wave_slots, tail_tiles * avail);
+                        if (s_ctas > tail_tiles) {
+                            plans.push_back({common::SplitKPlan{
+                                .mode = common::SplitKMode::TailWave,
+                                .splits = 1,
+                                .full_tiles = active_tiles - tail_tiles,
+                                .tail_tiles = tail_tiles,
+                                .split_ctas = s_ctas}, false});
+                        }
                     }
                 }
-                if (cand_csv.is_open()) {
-                    cand_csv << qtype_name(qtype) << "," << n << "," << k << "," << t << ","
-                             << c.kernel_id << "," << c.name << "," << c.archetype
-                             << "," << static_cast<int>(c.act_path) << "," << c.bm << "," << c.bn
-                             << "," << c.bk << "," << c.min_blocks << "," << c.warps_per_cta << ","
-                             << static_cast<int>(c.split_k.mode) << "," << c.split_k.splits << ","
-                             << static_cast<int>(c.raster.order) << "," << c.est_us << ","
-                             << actual_us << "," << (c.selected_by_heuristic ? 1 : 0) << "\n";
+
+                for (const auto& pi : plans) {
+                    std::size_t need_ws = std::max<std::size_t>(ws_cap, c.workspace_bytes);
+                    if (pi.sk.mode == common::SplitKMode::Uniform && pi.sk.splits > 1) {
+                        const std::size_t pb_sz =
+                            static_cast<std::size_t>(pi.sk.splits) * static_cast<std::size_t>(n) *
+                            static_cast<std::size_t>(t) * 4ULL + (16ULL << 20);
+                        need_ws = std::max(need_ws, pb_sz);
+                    } else if (pi.sk.mode == common::SplitKMode::TailWave) {
+                        const std::size_t pb_sz =
+                            static_cast<std::size_t>(sm_c) *
+                            static_cast<std::size_t>(std::max(1, c.bm)) *
+                            static_cast<std::size_t>(std::max(1, c.bn)) * 4ULL + (16ULL << 20);
+                        need_ws = std::max(need_ws, pb_sz);
+                    }
+                    WorkspaceArena* use_ws = &ws;
+                    std::unique_ptr<WorkspaceArena> tmp_arena;
+                    if (need_ws > d_ws.size()) {
+                        if (!extra_ws_buf || extra_ws_buf->size() < need_ws) {
+                            extra_ws_buf = std::make_unique<DeviceBuffer>(dev.device_id(), need_ws);
+                        }
+                        tmp_arena = std::make_unique<WorkspaceArena>(extra_ws_buf->span());
+                        use_ws = tmp_arena.get();
+                    }
+
+                    std::string actual_us;
+                    if (sweep_pool) {
+                        const auto cs = run_timed(std::min(warmup, 2), std::min(repeat, 8), [&](int b) {
+                            const Weight& wb_i = *w_ring[static_cast<std::size_t>(b) % w_ring.size()];
+                            use_ws->reset();
+                            common::tuning::launch_linear_pool_candidate(
+                                c.kernel_id, pi.sk, c.raster, x_t, wb_i, out_t, policy, *use_ws,
+                                exec, ep, preq_ptr);
+                        });
+                        actual_us = std::to_string(cs.median_us);
+                        if (cs.median_us < oracle_us) {
+                            oracle_us   = cs.median_us;
+                            oracle_name = fmt_cand_name(c.name, pi.sk);
+                        }
+                    }
+                    if (cand_csv.is_open()) {
+                        cand_csv << qtype_name(qtype) << "," << n << "," << k << "," << t << ","
+                                 << c.kernel_id << "," << c.name << "," << c.archetype
+                                 << "," << static_cast<int>(c.act_path) << "," << c.bm << "," << c.bn
+                                 << "," << c.bk << "," << c.min_blocks << "," << c.warps_per_cta << ","
+                                 << static_cast<int>(pi.sk.mode) << "," << pi.sk.splits << ","
+                                 << static_cast<int>(c.raster.order) << "," << c.est_us << ","
+                                 << actual_us << "," << (pi.is_heur ? 1 : 0) << "\n";
+                    }
                 }
             }
         }

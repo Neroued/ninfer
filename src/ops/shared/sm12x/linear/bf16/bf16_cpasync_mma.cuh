@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "pdl.cuh"
 
 #include "cuda_bridge.h"
@@ -322,6 +323,11 @@ inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16*
                                     const RuntimeTileSchedule& sched, std::int32_t m,
                                     std::int32_t k, std::int32_t n, cudaStream_t stream) {
     constexpr int kSmem = bf16_cpasync_smem_bytes_paired<Spec, Epilogue, Paired>();
+    if (sm12x::maybe_capture_occ(
+            bf16_cpasync_mma_kernel<Spec, true, true, true, Output, Epilogue, Paired>,
+            Spec.threads(), kSmem)) {
+        return;
+    }
     const bool full_m   = (m % Spec.tile.m) == 0;
     const bool full_n   = (n % Spec.tile.n) == 0;
     const bool full_k   = (k % Spec.tile.k) == 0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "pdl.cuh"
 
 #include "cuda_bridge.h"
@@ -931,7 +932,21 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
                                 Epilogue epilogue, float* split_partials,
                                 const RuntimeTileSchedule& sched, std::int32_t m, std::int32_t k,
                                 std::int32_t n, int sm_count, cudaStream_t stream) {
-    constexpr int BK     = Spec.tile.k;
+    constexpr int BK = Spec.tile.k;
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output>;
+        constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
+        if constexpr (Spec.tma_pipe == TmaPipeMode::RegisterB) {
+            (void)sm12x::maybe_capture_occ(
+                bf16_tma_regb_kernel<Spec, true, false, false, false, Output, Epilogue, Paired>,
+                Spec.threads(), kSmem);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                bf16_tma_warpspec_kernel<Spec, true, false, false, false, false, Output, Epilogue, Paired>,
+                Spec.threads(), kSmem);
+        }
+        return;
+    }
     const bool pred_rows = (m % Spec.tile.m) != 0;
     const bool pred_k    = (k % BK) != 0;
     const bool full_toks = (n % Spec.tile.n) == 0;

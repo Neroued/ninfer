@@ -32,6 +32,9 @@ struct TargetLinearConfig {
     std::span<const KernelDescriptor> fp8_block_pool{};
 };
 
+void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
+                                int sm_count) noexcept;
+
 ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                                                   std::span<const ActivationConsumerDesc> consumers,
                                                   std::int32_t min_tokens, std::int32_t max_tokens,
@@ -122,6 +125,9 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
 
 
 // Tuning hooks for bench/ops/linear --sweep-pool
+std::vector<common::tuning::PoolDescriptorInfo>
+sm12x_dump_linear_pool_descriptors(const TargetLinearConfig& cfg);
+
 std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,

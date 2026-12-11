@@ -62,8 +62,13 @@ target_include_directories(ninfer_internal_containers INTERFACE
 )
 target_link_libraries(ninfer_internal_containers INTERFACE ninfer::unordered_dense)
 
-if(NINFER_GPU_BACKEND STREQUAL "CUDA")
-  find_package(CUDAToolkit REQUIRED)
+if(NINFER_HAS_GPU)
+  if(COMMAND ninfer_target_configure_dependencies)
+    ninfer_target_configure_dependencies()
+  else()
+    message(FATAL_ERROR
+      "GPU target '${NINFER_TARGET}' must define ninfer_target_configure_dependencies()")
+  endif()
 endif()
 
 find_package(JPEG REQUIRED)

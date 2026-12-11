@@ -43,6 +43,7 @@ if(NINFER_HAS_GPU)
   add_library(ninfer_device STATIC
     device/device.cu
     device/device_memory.cpp
+    device/fabric_probe.cpp
     device/buffer.cu
     device/transfer.cu
     device/decode_graph.cpp

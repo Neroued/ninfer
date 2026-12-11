@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/cpu_topology.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -56,6 +57,23 @@ struct DeviceEnvironmentInfo {
 };
 
 [[nodiscard]] DeviceEnvironmentInfo query_device_environment(std::int32_t device_id);
+
+// L1 physical device fabric & interconnect topology (cached per device_id).
+struct DeviceFabricInfo {
+    std::int32_t device_id       = -1;
+    LocalHostIdentity host{};
+    std::string gpu_uuid;               // 32-hex lowercase physical GPU UUID
+    std::string pci_bus_id;             // lowercase canonical PCI BDF
+    std::string pci_sysfs_path;         // canonical /sys/bus/pci/devices/<bdf>
+    int numa_node                = -1;  // sysfs numa_node (-1 if unavailable/UMA)
+    bool wsl2_wddm               = false;
+    bool translated_iommu_no_pt  = false;
+    std::uint32_t p2p_clique_id  = 0;   // deterministic hash of bidirectionally P2P-reachable GPUs
+    std::vector<RdmaHcaAffinity> rdma_hcas; // sorted by (is_bonded asc, same_numa desc, depth desc)
+};
+
+[[nodiscard]] const DeviceFabricInfo& probe_device_fabric(std::int32_t device_id);
+[[nodiscard]] Locality derive_default_locality(const DeviceFabricInfo& fabric) noexcept;
 
 struct DeviceProperties {
     std::int32_t device_id       = 0;

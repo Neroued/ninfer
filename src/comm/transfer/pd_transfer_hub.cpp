@@ -1,11 +1,9 @@
 #include "ninfer/comm/transfer.h"
+#include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/log.h"
-
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -21,26 +19,7 @@ constexpr std::uint32_t kHubOfferMagic  = 0x4E50444FU; // "NPDO"
 constexpr std::uint32_t kHubAnswerMagic = 0x4E504441U; // "NPDA"
 constexpr std::uint32_t kHubWireVersion = 1U;
 
-struct LocalHostIdentity {
-    std::string boot_id;
-    std::uint64_t ipc_ns_ino = 0;
-};
 
-LocalHostIdentity query_local_host_identity() {
-    LocalHostIdentity id{};
-    {
-        std::ifstream f("/proc/sys/kernel/random/boot_id");
-        std::getline(f, id.boot_id);
-        while (!id.boot_id.empty() &&
-               (id.boot_id.back() == '\n' || id.boot_id.back() == '\r' ||
-                id.boot_id.back() == ' ')) {
-            id.boot_id.pop_back();
-        }
-    }
-    struct stat st {};
-    if (::stat("/proc/self/ns/ipc", &st) == 0) { id.ipc_ns_ino = static_cast<std::uint64_t>(st.st_ino); }
-    return id;
-}
 
 struct BinW {
     std::vector<std::byte> buf;

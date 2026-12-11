@@ -1,4 +1,6 @@
 #include "ninfer/core/config.h"
+#include "ninfer/core/cpu_topology.h"
+#include "ninfer/core/device.h"
 #include "ninfer/core/log.h"
 #include "ninfer/hash.h"
 #include "ninfer/distributed/deployment.h"
@@ -387,22 +389,26 @@ int main(int argc, char** argv) {
 
         // Derive collision-free numeric_instance_id, fresh incarnation_epoch on restart, and host node_id.
         {
-            std::string boot_id;
-            if (std::ifstream bf("/proc/sys/kernel/random/boot_id"); bf.good()) {
-                std::getline(bf, boot_id);
-                while (!boot_id.empty() &&
-                       (boot_id.back() == '\n' || boot_id.back() == '\r' || boot_id.back() == ' ')) {
-                    boot_id.pop_back();
-                }
+            const auto& host_id = ninfer::query_local_host_identity();
+            if (cfg.locality.node_id == 0U) {
+                cfg.locality.node_id = ninfer::derive_host_node_id(host_id.boot_id);
             }
-            if (cfg.locality.node_id == 0U && !boot_id.empty()) {
-                const auto bh = ninfer::hash128(boot_id);
-                cfg.locality.node_id = static_cast<std::uint32_t>(bh.lo ^ (bh.lo >> 32U)) | 1U;
+            if (dcfg.deployment.has_value() && !dcfg.deployment->nodes.empty()) {
+                const auto& n0 = dcfg.deployment->nodes[0];
+                if (cfg.locality.domain_id == 0U && n0.domain_id != 0U) {
+                    cfg.locality.domain_id = n0.domain_id;
+                }
+                if (cfg.locality.clique_id == 0U && n0.clique_id != 0U) {
+                    cfg.locality.clique_id = n0.clique_id;
+                }
+                if (cfg.locality.numa_node == 0U && !n0.numa_nodes.empty()) {
+                    cfg.locality.numa_node = n0.numa_nodes[0];
+                }
             }
             if (cfg.numeric_instance_id == 1U) {
                 const std::string id_seed =
                     cfg.instance_id + ":" + cfg.http.bind_host + ":" +
-                    std::to_string(cfg.http.port) + ":" + boot_id;
+                    std::to_string(cfg.http.port) + ":" + host_id.boot_id;
                 const auto ih = ninfer::hash128(id_seed);
                 cfg.numeric_instance_id = ih.lo | 1ULL;
             }
@@ -441,6 +447,32 @@ int main(int argc, char** argv) {
                 ninfer::runtime::format_effective_config_summary(launch, topo);
             std::fwrite(summary.data(), 1, summary.size(), stdout);
             return 0;
+        }
+
+        // Probe L1 physical fabric on rank-0 GPU to fill auto Locality (clique_id / numa_node)
+        // without overriding explicit TOML/CLI locality fields.
+        {
+            const std::int32_t rank0_dev =
+                !topo.ranks.empty() ? topo.ranks[0].device_id : 0;
+            const auto& fabric    = ninfer::probe_device_fabric(rank0_dev);
+            const auto auto_loc   = ninfer::derive_default_locality(fabric);
+            if (cfg.locality.node_id == 0U) { cfg.locality.node_id = auto_loc.node_id; }
+            if (cfg.locality.clique_id == 0U) { cfg.locality.clique_id = auto_loc.clique_id; }
+            if (cfg.locality.numa_node == 0U) { cfg.locality.numa_node = auto_loc.numa_node; }
+            ninfer::log::info("fabric",
+                              "rank0 dev=" + std::to_string(rank0_dev) +
+                                  " uuid=" + fabric.gpu_uuid.substr(0, 12) +
+                                  " pci=" + fabric.pci_bus_id +
+                                  " numa=" + std::to_string(fabric.numa_node) +
+                                  " node_id=" + std::to_string(cfg.locality.node_id) +
+                                  " domain_id=" + std::to_string(cfg.locality.domain_id) +
+                                  " clique_id=" + std::to_string(cfg.locality.clique_id) +
+                                  " hcas=" + std::to_string(fabric.rdma_hcas.size()));
+            if (fabric.translated_iommu_no_pt) {
+                ninfer::log::warn("fabric",
+                                  "kernel cmdline has translated IOMMU without iommu=pt; "
+                                  "do not disable upstream PCIe ACS on this host");
+            }
         }
 
         std::signal(SIGINT, on_signal);

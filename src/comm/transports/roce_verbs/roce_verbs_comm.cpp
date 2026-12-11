@@ -70,7 +70,11 @@ public:
         if (rank_ >= 2) {
             throw std::invalid_argument("roce_verbs local_group_rank out of range");
         }
-        ports_ = discover_ports();
+        PortDiscoveryOptions port_opts{};
+        port_opts.device_id                 = device_id_;
+        port_opts.allow_infiniband          = false;
+        port_opts.prefer_closest_pcie_tier  = true;
+        ports_ = discover_ports(port_opts);
         if (ports_.empty()) {
             throw std::runtime_error("roce_verbs: no active RoCE v2 ports discovered");
         }

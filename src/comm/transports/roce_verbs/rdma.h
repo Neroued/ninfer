@@ -16,13 +16,28 @@ namespace ninfer::comm::roce {
 struct Port {
     std::string device;
     std::uint8_t port       = 0;
+    std::uint8_t link_layer = 0; // IBV_LINK_LAYER_ETHERNET or IBV_LINK_LAYER_INFINIBAND
+    std::uint16_t lid       = 0; // non-zero for InfiniBand
     std::uint32_t gid_index = 0;
     std::uint32_t network   = 0;
     std::uint32_t mask      = 0;
+    std::uint32_t ipv4      = 0;
+    int pcie_common_depth   = 0;
+    int numa_node           = -1;
+    bool same_numa          = true;
+    bool is_bonded          = false;
     std::array<std::byte, 16> gid{};
 };
 
-[[nodiscard]] std::vector<Port> discover_ports();
+struct PortDiscoveryOptions {
+    int device_id                 = -1;
+    std::vector<std::string> hcas{};
+    int forced_gid_index          = -1;
+    bool allow_infiniband         = true;
+    bool prefer_closest_pcie_tier = true;
+};
+
+[[nodiscard]] std::vector<Port> discover_ports(const PortDiscoveryOptions& opts = {});
 
 struct RegisteredWindowInfo {
     std::uint32_t id     = 0;

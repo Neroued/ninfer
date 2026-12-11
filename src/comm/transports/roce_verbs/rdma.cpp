@@ -63,20 +63,62 @@ struct DeviceList {
     }
 };
 
-bool hca_matches_filter(std::string_view name) {
+std::vector<std::string> parse_env_hca_allowlist() {
     const char* env = std::getenv("NINFER_ROCE_HCAS");
     if (env == nullptr || *env == '\0') { env = std::getenv("NINFER_COMM_HCA"); }
-    if (env == nullptr || *env == '\0') { return true; }
+    if (env == nullptr || *env == '\0') { return {}; }
     std::string_view list(env);
     if (list.starts_with('=')) { list.remove_prefix(1); }
+    std::vector<std::string> out;
     while (!list.empty()) {
         const auto comma = list.find(',');
         const auto item  = list.substr(0, comma);
-        if (item == name) { return true; }
+        if (!item.empty()) { out.emplace_back(item); }
         if (comma == std::string_view::npos) { break; }
         list.remove_prefix(comma + 1);
     }
-    return false;
+    return out;
+}
+
+int resolve_forced_gid_index(int explicit_gid) noexcept {
+    if (explicit_gid >= 0) { return explicit_gid; }
+    const char* env = std::getenv("NINFER_ROCE_GID_INDEX");
+    if (env == nullptr || *env == '\0') { return -1; }
+    char* end     = nullptr;
+    const long v  = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || v < 0 || v > 255) { return -1; }
+    return static_cast<int>(v);
+}
+
+bool is_zero_gid(const ibv_gid& g) noexcept {
+    for (std::uint8_t b : g.raw) {
+        if (b != 0U) { return false; }
+    }
+    return true;
+}
+
+bool is_ipv4_mapped_gid(const ibv_gid& g) noexcept {
+    static constexpr std::array<std::uint8_t, 12> kV4Mapped{
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return std::memcmp(g.raw, kV4Mapped.data(), 12U) == 0;
+}
+
+bool query_roce_v2_gid(ibv_context* ctx, const std::string& dev_name, std::uint8_t port_num,
+                       int gid_idx, ibv_gid& out_gid) {
+    ibv_gid_entry entry{};
+    if (ibv_query_gid_ex(ctx, port_num, static_cast<std::uint32_t>(gid_idx), &entry, 0) == 0) {
+        if (entry.gid_type != IBV_GID_TYPE_ROCE_V2 || is_zero_gid(entry.gid)) { return false; }
+        out_gid = entry.gid;
+        return true;
+    }
+    if (ibv_query_gid(ctx, port_num, gid_idx, &out_gid) != 0 || is_zero_gid(out_gid)) {
+        return false;
+    }
+    std::ifstream gt("/sys/class/infiniband/" + dev_name + "/ports/" + std::to_string(port_num) +
+                     "/gid_attrs/types/" + std::to_string(gid_idx));
+    std::string line;
+    if (std::getline(gt, line) && line.find("RoCE v2") == std::string::npos) { return false; }
+    return true;
 }
 
 // Immediate-data tag classes (top 3 bits of 32-bit imm_data in host byte order):
@@ -244,16 +286,50 @@ struct TxReq {
 
 } // namespace
 
-std::vector<Port> discover_ports() {
+std::vector<Port> discover_ports(const PortDiscoveryOptions& opts) {
     DeviceList devices;
     ifaddrs* addresses = nullptr;
-    if (getifaddrs(&addresses) != 0) { check_err(errno, "getifaddrs"); }
-    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> addr_guard(addresses, freeifaddrs);
+    const bool have_ifaddrs = (getifaddrs(&addresses) == 0);
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> addr_guard(
+        have_ifaddrs ? addresses : nullptr, freeifaddrs);
 
-    std::vector<Port> result;
+    const std::vector<std::string> allowlist =
+        !opts.hcas.empty() ? opts.hcas : parse_env_hca_allowlist();
+    const int forced_gid = resolve_forced_gid_index(opts.forced_gid_index);
+
+    // Build affinity metadata per discovered ibv device (using L1 GPU fabric probe when available).
+    std::vector<RdmaHcaAffinity> fabric_hcas;
+    if (opts.device_id >= 0) {
+        try {
+            fabric_hcas = probe_device_fabric(opts.device_id).rdma_hcas;
+        } catch (...) {}
+    }
+
+    auto find_affinity = [&](const std::string& dev_name) -> RdmaHcaAffinity {
+        for (const auto& h : fabric_hcas) {
+            if (h.device_name == dev_name) { return h; }
+        }
+        RdmaHcaAffinity fallback{};
+        fallback.device_name = dev_name;
+        fallback.is_bonded   = (dev_name.find("_bond_") != std::string::npos);
+        return fallback;
+    };
+
+    // First discover all active, GID-valid ports on every HCA (filtering only explicit allowlist
+    // and default bonded exclusion), then narrow to the closest active PCIe/NUMA tier!
+    // Narrowing AFTER verifying active ports avoids selecting a DOWN local NIC over an ACTIVE one.
+    std::vector<Port> candidates;
     for (int d = 0; d < devices.count; ++d) {
         const std::string name = ibv_get_device_name(devices.value[d]);
-        if (!hca_matches_filter(name)) { continue; }
+        const RdmaHcaAffinity aff = find_affinity(name);
+        if (!allowlist.empty()) {
+            if (std::find(allowlist.begin(), allowlist.end(), name) == allowlist.end()) {
+                continue;
+            }
+        } else if (aff.is_bonded) {
+            continue;
+        }
+
         ibv_context* ctx = ibv_open_device(devices.value[d]);
         if (ctx == nullptr) { continue; }
         const std::unique_ptr<ibv_context, decltype(&ibv_close_device)> ctx_guard(ctx,
@@ -263,55 +339,117 @@ std::vector<Port> discover_ports() {
 
         for (std::uint8_t p = 1; p <= dev_attr.phys_port_cnt; ++p) {
             ibv_port_attr pattr{};
-            if (ibv_query_port(ctx, p, &pattr) != 0) { continue; }
-            if (pattr.state != IBV_PORT_ACTIVE || pattr.link_layer != IBV_LINK_LAYER_ETHERNET) {
+            if (ibv_query_port(ctx, p, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) {
                 continue;
             }
-            for (int g = 0; g < pattr.gid_tbl_len; ++g) {
+
+            if (pattr.link_layer == IBV_LINK_LAYER_INFINIBAND) {
+                if (!opts.allow_infiniband || pattr.lid == 0U) { continue; }
+                const int gidx = (forced_gid >= 0) ? forced_gid : 0;
                 ibv_gid gid{};
-                if (ibv_query_gid(ctx, p, g, &gid) != 0) { continue; }
-                // RoCE v2 IPv4-mapped IPv6 GID: ::ffff:a.b.c.d
-                static constexpr std::array<std::uint8_t, 12> kV4Mapped{
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-                if (std::memcmp(gid.raw, kV4Mapped.data(), 12) != 0) { continue; }
-                // Verify RoCE v2 GID type via sysfs when available.
-                {
-                    std::ifstream gt("/sys/class/infiniband/" + name + "/ports/" +
-                                     std::to_string(p) + "/gid_attrs/types/" + std::to_string(g));
-                    std::string line;
-                    if (std::getline(gt, line) && line.find("RoCE v2") == std::string::npos) {
-                        continue;
-                    }
+                if (gidx >= pattr.gid_tbl_len || ibv_query_gid(ctx, p, gidx, &gid) != 0) {
+                    continue;
                 }
-                std::uint32_t ip_be = 0;
-                std::memcpy(&ip_be, gid.raw + 12, 4);
-                bool matched = false;
-                for (ifaddrs* cur = addresses; cur != nullptr; cur = cur->ifa_next) {
-                    if (cur->ifa_addr == nullptr || cur->ifa_netmask == nullptr) { continue; }
-                    if (cur->ifa_addr->sa_family != AF_INET) { continue; }
-                    const auto* sin  = reinterpret_cast<const sockaddr_in*>(cur->ifa_addr);
-                    const auto* mask = reinterpret_cast<const sockaddr_in*>(cur->ifa_netmask);
-                    if (sin->sin_addr.s_addr == ip_be) {
-                        Port entry{};
-                        entry.device    = name;
-                        entry.port      = p;
-                        entry.gid_index = static_cast<std::uint32_t>(g);
-                        entry.mask      = ntohl(mask->sin_addr.s_addr);
-                        entry.network   = ntohl(ip_be) & entry.mask;
-                        std::memcpy(entry.gid.data(), gid.raw, 16);
-                        result.push_back(std::move(entry));
-                        matched = true;
-                        break;
-                    }
-                }
-                if (matched) { break; }
+                Port entry{};
+                entry.device            = name;
+                entry.port              = p;
+                entry.link_layer        = IBV_LINK_LAYER_INFINIBAND;
+                entry.lid               = pattr.lid;
+                entry.gid_index         = static_cast<std::uint32_t>(gidx);
+                entry.pcie_common_depth = aff.pcie_common_depth;
+                entry.numa_node         = aff.numa_node;
+                entry.same_numa         = aff.same_numa;
+                entry.is_bonded         = aff.is_bonded;
+                std::memcpy(entry.gid.data(), gid.raw, 16U);
+                candidates.push_back(std::move(entry));
+                continue;
             }
+
+            if (pattr.link_layer != IBV_LINK_LAYER_ETHERNET) { continue; }
+
+            int chosen_gid_idx = -1;
+            ibv_gid chosen_gid{};
+            if (forced_gid >= 0) {
+                if (forced_gid < pattr.gid_tbl_len &&
+                    query_roce_v2_gid(ctx, name, p, forced_gid, chosen_gid)) {
+                    chosen_gid_idx = forced_gid;
+                }
+            } else {
+                for (int g = 0; g < pattr.gid_tbl_len && g <= 255; ++g) {
+                    ibv_gid cand{};
+                    if (!query_roce_v2_gid(ctx, name, p, g, cand)) { continue; }
+                    if (chosen_gid_idx < 0 || is_ipv4_mapped_gid(cand)) {
+                        chosen_gid_idx = g;
+                        chosen_gid     = cand;
+                    }
+                    if (is_ipv4_mapped_gid(cand)) { break; }
+                }
+            }
+            if (chosen_gid_idx < 0) { continue; }
+
+            Port entry{};
+            entry.device            = name;
+            entry.port              = p;
+            entry.link_layer        = IBV_LINK_LAYER_ETHERNET;
+            entry.gid_index         = static_cast<std::uint32_t>(chosen_gid_idx);
+            entry.pcie_common_depth = aff.pcie_common_depth;
+            entry.numa_node         = aff.numa_node;
+            entry.same_numa         = aff.same_numa;
+            entry.is_bonded         = aff.is_bonded;
+            std::memcpy(entry.gid.data(), chosen_gid.raw, 16U);
+
+            if (is_ipv4_mapped_gid(chosen_gid)) {
+                std::uint32_t ip_be = 0;
+                std::memcpy(&ip_be, chosen_gid.raw + 12, 4U);
+                entry.ipv4    = ntohl(ip_be);
+                entry.mask    = 0xFFFFFF00U; // Container-safe /24 default when netdev is hidden.
+                entry.network = entry.ipv4 & entry.mask;
+                if (have_ifaddrs) {
+                    for (ifaddrs* cur = addresses; cur != nullptr; cur = cur->ifa_next) {
+                        if (cur->ifa_addr == nullptr || cur->ifa_netmask == nullptr ||
+                            cur->ifa_addr->sa_family != AF_INET) {
+                            continue;
+                        }
+                        const auto* sin  = reinterpret_cast<const sockaddr_in*>(cur->ifa_addr);
+                        const auto* mask = reinterpret_cast<const sockaddr_in*>(cur->ifa_netmask);
+                        if (sin->sin_addr.s_addr == ip_be) {
+                            entry.mask    = ntohl(mask->sin_addr.s_addr);
+                            entry.network = entry.ipv4 & entry.mask;
+                            break;
+                        }
+                    }
+                }
+            }
+            candidates.push_back(std::move(entry));
         }
     }
-    std::sort(result.begin(), result.end(), [](const Port& a, const Port& b) {
-        return std::tie(a.network, a.device, a.port) < std::tie(b.network, b.device, b.port);
+
+    if (candidates.empty()) { return candidates; }
+
+    // Apply PCIe/NUMA closest-tier narrowing across ACTIVE ports when no explicit HCA list was given.
+    if (allowlist.empty() && opts.prefer_closest_pcie_tier && opts.device_id >= 0) {
+        std::vector<RdmaHcaAffinity> active_aff;
+        active_aff.reserve(candidates.size());
+        for (const auto& c : candidates) {
+            active_aff.push_back(RdmaHcaAffinity{c.device, {}, c.numa_node, c.pcie_common_depth,
+                                                 c.same_numa, c.is_bonded});
+        }
+        const auto kept = select_preferred_hca_tier(active_aff, {}, /*prefer_closest_tier=*/true);
+        std::vector<Port> narrowed;
+        for (const auto& c : candidates) {
+            const bool ok = std::any_of(kept.begin(), kept.end(), [&](const RdmaHcaAffinity& h) {
+                return h.device_name == c.device;
+            });
+            if (ok) { narrowed.push_back(c); }
+        }
+        candidates = std::move(narrowed);
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const Port& a, const Port& b) {
+        return std::tuple(!a.same_numa, -a.pcie_common_depth, a.network, a.device, a.port) <
+               std::tuple(!b.same_numa, -b.pcie_common_depth, b.network, b.device, b.port);
     });
-    return result;
+    return candidates;
 }
 
 struct Link::Impl {

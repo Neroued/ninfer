@@ -20,7 +20,7 @@ ninfer_apply_warnings(ninfer_runtime)
 
 if(NINFER_HAS_GPU)
   add_executable(ninfer-serve ninfer_serve_main.cpp)
-  target_link_libraries(ninfer-serve PRIVATE ninfer_runtime)
+  target_link_libraries(ninfer-serve PRIVATE ninfer_runtime ninfer_device)
   ninfer_apply_warnings(ninfer-serve)
 endif()
 

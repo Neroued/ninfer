@@ -15,11 +15,13 @@ struct LaunchConfig {
 };
 
 // Launches a consumer kernel as a programmatic dependent of the immediately preceding producer
-// kernel in the same stream. Every consumer control path that reads producer output must first call
+// kernel in the same stream when target PDL is enabled, or as a standard stream-ordered launch
+// otherwise. Every consumer control path that reads producer output must first call
 // wait_for_dependencies().
 template <class... KernelArgs, class... CallArgs>
 [[nodiscard]] inline cudaError_t
 launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...), CallArgs&&... args) {
+#if defined(NINFER_HAS_PDL) && NINFER_HAS_PDL && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
     cudaLaunchAttribute attribute{};
     attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attribute.val.programmaticStreamSerializationAllowed = 1;
@@ -33,14 +35,23 @@ launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...), Call
     config.numAttrs         = 1;
 
     return cudaLaunchKernelEx(&config, kernel, std::forward<CallArgs>(args)...);
+#else
+    kernel<<<launch.grid, launch.block, launch.dynamic_smem_bytes, launch.stream>>>(
+        std::forward<CallArgs>(args)...);
+    return cudaGetLastError();
+#endif
 }
 
 __device__ __forceinline__ void trigger_dependents() {
+#if defined(NINFER_HAS_PDL) && NINFER_HAS_PDL && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 __device__ __forceinline__ void wait_for_dependencies() {
+#if defined(NINFER_HAS_PDL) && NINFER_HAS_PDL && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
+#endif
 }
 
 } // namespace ninfer::pdl

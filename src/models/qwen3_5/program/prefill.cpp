@@ -413,14 +413,13 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
 
             Tensor pos_g = any_mrope ? rdev(p3d_off, DType::I32, {N_bucket, 3})
                                      : rdev(p1d_off, DType::I32, {N_bucket});
-            if (any_mrope) {
+            if (any_mrope && st.weights.owns_embedding) {
                 if (st.comm_bindings.tp_group != nullptr) {
                     group_broadcast(st.comm_bindings.tp_group, pos_g, 0U, exec);
                 }
                 if (st.comm_bindings.pcp_group != nullptr) {
                     group_broadcast(st.comm_bindings.pcp_group, pos_g, 0U, exec);
                 }
-                if (rid.pp.size > 1U) { pp_ctrl_broadcast_forward(pos_g, exec); }
             }
 
             Tensor emb_b{};
@@ -445,7 +444,15 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                     zero_device_bytes_kernel_async(emb_b.memory_span().subspan(off_b, pad_b), exec);
                 }
             } else if (has_pp && !st.stage_rt->is_first_stage()) {
-                st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_r, p_exec, exec);
+                if (any_mrope) {
+                    const std::array<MemorySpan, 2> fields{
+                        pp_in_r.memory_span(),
+                        pos_g.memory_span(),
+                    };
+                    st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
+                } else {
+                    st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_r, p_exec, exec);
+                }
             }
 
             ops::StateImageBatchView state_view_g{};
@@ -500,7 +507,15 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             });
 
             if (has_pp && !st.stage_rt->is_last_stage()) {
-                st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_r, exec, p_exec);
+                if (any_mrope) {
+                    const std::array<ConstMemorySpan, 2> fields{
+                        pp_out_r.const_memory_span(),
+                        pos_g.const_memory_span(),
+                    };
+                    st.stage_rt->send_to_next_stage_multi(cmd.microbatch_id, fields, exec, p_exec);
+                } else {
+                    st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_r, exec, p_exec);
+                }
             }
 
             // Contiguous prefix views [H, N] over the fixed [H, N_bucket] buffers (zero copy!)
@@ -516,14 +531,13 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         } else {
             Tensor pos_t =
                 any_mrope ? rdev(p3d_off, DType::I32, {N, 3}) : rdev(p1d_off, DType::I32, {N});
-            if (any_mrope) {
+            if (any_mrope && st.weights.owns_embedding) {
                 if (st.comm_bindings.tp_group != nullptr && !use_adp) {
                     group_broadcast(st.comm_bindings.tp_group, pos_t, 0U, exec);
                 }
                 if (st.comm_bindings.pcp_group != nullptr) {
                     group_broadcast(st.comm_bindings.pcp_group, pos_t, 0U, exec);
                 }
-                if (rid.pp.size > 1U) { pp_ctrl_broadcast_forward(pos_t, exec); }
             }
 
             RaggedTextStepInput rin{};
@@ -537,7 +551,9 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             rin.microbatch_id   = cmd.microbatch_id;
             rin.slot_tokens     = use_adp ? adp_n_slot : (si.coupled ? si.max_tokens : N);
 
-            norm_h = ws.alloc_tensor(DType::BF16, {H, N});
+            if (st.weights.owns_lm_head && B_samp > 0) {
+                norm_h = ws.alloc_tensor(DType::BF16, {H, N});
+            }
             raw_h  = (st.mtp_exec != nullptr) ? ws.alloc_tensor(DType::BF16, {H, N}) : Tensor{};
             if (st.dflash_exec != nullptr && st.model_cfg.dflash.present) {
                 const std::int32_t nt =

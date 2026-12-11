@@ -43,6 +43,10 @@ struct alignas(64) Signal {
     std::uint64_t value = 0;
 };
 
+struct alignas(64) Signal32 {
+    std::uint32_t value = 0;
+};
+
 // C3 GPU -> Host direct zero-copy RDMA transfer descriptor (one per DirectSlot).
 struct alignas(64) DirectRequest {
     std::uint64_t sequence    = 0;
@@ -75,6 +79,7 @@ struct Control {
     DirectRequest direct_req[kDirectSlots];
     Signal direct_ready[kDirectSlots];
     Signal direct_done[kDirectSlots];
+    Signal32 direct_done_flag;
 };
 
 struct alignas(kHeaderBytes) Packet {

@@ -135,6 +135,7 @@ engine::EngineConfig build_engine_config(const model::ModelRuntimeDescriptor& de
 
     eng.scheduler.batch_shape                      = overrides.batch_shape;
     eng.scheduler.max_prefill_tokens_per_step      = desc.max_prefill_tokens;
+    eng.scheduler.min_pp_chunk_tokens              = overrides.min_pp_chunk_tokens;
     eng.scheduler.max_batch_size                   = desc.model_spec.max_batch_size;
     eng.scheduler.speculative.enabled              = desc.speculative_enabled;
     eng.scheduler.speculative.max_draft_tokens     = desc.draft_tokens;
@@ -675,10 +676,10 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [engine]
     if (const auto et = root.table("engine"); et.valid()) {
-        constexpr std::array<std::string_view, 11> kAllowedEngine = {
-            "max_batch",     "max_context",  "prefill_chunk", "graph",
-            "warmup",        "prefix_cache", "overlap",       "batch_shape",
-            "spec_adaptive", "spec_min_expand", "spec_max_shrink",
+        constexpr std::array<std::string_view, 12> kAllowedEngine = {
+            "max_batch",     "max_context",     "prefill_chunk",  "min_pp_chunk",
+            "graph",         "warmup",          "prefix_cache",   "overlap",
+            "batch_shape",   "spec_adaptive",   "spec_min_expand", "spec_max_shrink",
         };
         et.reject_unknown_keys(kAllowedEngine);
         auto& o = out.driver.rank0_options;
@@ -688,6 +689,10 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         if (et.contains("prefill_chunk")) {
             o.max_prefill_tokens = et.u32_or("prefill_chunk", o.max_prefill_tokens);
+        }
+        if (et.contains("min_pp_chunk")) {
+            out.engine_overrides.min_pp_chunk_tokens =
+                et.u32_or("min_pp_chunk", out.engine_overrides.min_pp_chunk_tokens);
         }
         if (et.contains("graph")) { o.enable_graph = et.bool_or("graph", o.enable_graph); }
         if (et.contains("warmup")) { o.enable_warmup = et.bool_or("warmup", o.enable_warmup); }
@@ -798,6 +803,7 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << "  vision=" << (o.enable_vision ? "on" : "off") << "\n";
     oss << "  engine:   max_batch=" << o.max_batch_size
         << "  max_ctx=" << o.max_context_tokens << "  prefill_chunk=" << o.max_prefill_tokens
+        << "  min_pp_chunk=" << cfg.engine_overrides.min_pp_chunk_tokens
         << "  graph=" << (o.enable_graph ? "on" : "off")
         << "  warmup=" << (o.enable_warmup ? "on" : "off")
         << "  overlap=" << (o.enable_decode_overlap ? "on" : "off")

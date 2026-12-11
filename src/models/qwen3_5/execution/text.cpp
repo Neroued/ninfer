@@ -1286,7 +1286,15 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
                          exec);
     } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
-        comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, residual, p_exec, exec);
+        if (in.positions.data != nullptr && in.positions.ne[1] == 3) {
+            const std::array<MemorySpan, 2> fields{
+                residual.memory_span(),
+                in.positions.memory_span(),
+            };
+            comm_.stage_rt->recv_from_prev_stage_multi(in.microbatch_id, fields, p_exec, exec);
+        } else {
+            comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, residual, p_exec, exec);
+        }
     }
 
     // For PCP2 or SP2, maintain token-partitioned residual_loc [H, n_loc] across the layer loop!
@@ -1336,15 +1344,25 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
                          residual.const_memory_span(), exec);
     } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
-        comm_.stage_rt->send_to_next_stage(in.microbatch_id, residual, exec, p_exec);
+        if (in.positions.data != nullptr && in.positions.ne[1] == 3) {
+            const std::array<ConstMemorySpan, 2> fields{
+                residual.const_memory_span(),
+                in.positions.const_memory_span(),
+            };
+            comm_.stage_rt->send_to_next_stage_multi(in.microbatch_id, fields, exec, p_exec);
+        } else {
+            comm_.stage_rt->send_to_next_stage(in.microbatch_id, residual, exec, p_exec);
+        }
     }
     if (w_.owns_lm_head) {
         if (in.state.arena_base.data != nullptr && ctx_.continuation_field_idx != UINT32_MAX) {
             ops::scatter_ragged_last_columns(
                 residual, in.batch, in.state, ctx_.state_field(ctx_.continuation_field_idx), 0, exec);
         }
-        ops::rmsnorm(residual, w_.final_norm, norm_hidden_out, exec,
-                     ops::RmsNormOptions{.epsilon = cfg_.text.rms_norm_eps, .unit_offset = true});
+        if (norm_hidden_out.data != nullptr) {
+            ops::rmsnorm(residual, w_.final_norm, norm_hidden_out, exec,
+                         ops::RmsNormOptions{.epsilon = cfg_.text.rms_norm_eps, .unit_offset = true});
+        }
     }
 }
 

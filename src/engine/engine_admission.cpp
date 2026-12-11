@@ -152,7 +152,7 @@ EngineCore::Impl::try_preempt_victim(ReplicaState& rep, model::RequestId protect
     const auto rel_fence = current_compute_fence(fence_step);
     release_all_req_vision_pins(rep, *victim, /*emit_release=*/true);
     clear_rolling_tail_on_release(rep, *victim, /*preserve_as_durable=*/true, rel_fence);
-    victim->pending_overlap_freeze.reset();
+    victim->pending_state_freezes.clear();
     victim->pending_spec_capture.reset();
 
     if (victim->seq_id != context::kInvalidId) {
@@ -169,6 +169,7 @@ EngineCore::Impl::try_preempt_victim(ReplicaState& rep, model::RequestId protect
     victim->cp_seq_ids.clear();
     victim->table_row              = context::kInvalidIndex;
     victim->kv_computed_tokens     = 0;
+    victim->kv_scheduled_tokens    = 0;
     victim->replay_tokens_pending  = 0;
     victim->published_blocks       = 0;
     victim->last_prefix_key        = context::PrefixKey{};
@@ -420,6 +421,7 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             const std::uint32_t matched_toks = match.matched_blocks * block_tokens;
             req.kv_computed_tokens =
                 std::min<std::uint32_t>(req.prompt_len, std::max(matched_toks, req.pd_imported_tokens));
+            req.kv_scheduled_tokens  = req.kv_computed_tokens;
             req.cached_prompt_tokens = req.kv_computed_tokens;
             if (req.pd_first_token.has_value() && req.tokens.size() == req.prompt_len) {
                 req.tokens.push_back(*req.pd_first_token);
@@ -433,6 +435,7 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
                             : RequestPhase::Decoding;
         } else {
             req.kv_computed_tokens   = match.matched_blocks * block_tokens;
+            req.kv_scheduled_tokens  = req.kv_computed_tokens;
             req.cached_prompt_tokens = std::min<std::uint32_t>(req.prompt_len, req.kv_computed_tokens);
             stats.reused_prompt_tokens += req.cached_prompt_tokens;
             req.phase = (req.kv_computed_tokens < req.total_tokens() || req.replay_tokens_pending > 0)
@@ -459,6 +462,7 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             req.cp_seq_ids.clear();
             req.seq_id               = context::kInvalidId;
             req.kv_computed_tokens   = 0;
+            req.kv_scheduled_tokens  = 0;
             req.cached_prompt_tokens = 0;
             req.published_blocks     = 0;
             req.table_row            = context::kInvalidIndex;

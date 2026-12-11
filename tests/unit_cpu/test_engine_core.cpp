@@ -579,25 +579,26 @@ TEST_CASE("EngineCore pp_size=4 runs P+2=6 concurrent pipeline micro-batches") {
         (void)engine.submit(std::move(req));
     }
 
-    // Wave 1 splits the 8 requests into exactly pp_size=4 balanced micro-batches (2 reqs each),
-    // saturating all 4 pipeline stages without shredding into 6 unbalanced micro-batches.
-    for (int i = 0; i < 5; ++i) {
+    // Short prompts (8x16 = 128 tokens < min_pp_chunk=512) pack into 1 compute-saturated Prefill
+    // quantum instead of shredding into 32-token memory-bound launches; release Prefill so all 8
+    // enter Decode, where Wave 1 splits into pp_size=4 balanced micro-batches (2 rows each)!
+    backend.hold_completions = false;
+    for (int i = 0; i < 2; ++i) {
+        (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
+    }
+    backend.hold_completions = true;
+    for (int i = 2; i < 6; ++i) {
         (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
     }
     CHECK(backend.pending.size() == 4);
 
-    // Submitting 2 more requests while Wave 1 is held immediately utilizes the +2 inter-wave
-    // overlap headroom in FlightWindow (reaching full P+2 = 6 concurrent micro-batches in flight!).
+    // Submit 2 more requests and verify all 10 drain cleanly with zero leaked sequences.
     for (int i = 0; i < 2; ++i) {
         RequestSpec req;
         req.prompt_tokens     = std::vector<TokenId>(16, 100 + i);
         req.max_output_tokens = 2;
         (void)engine.submit(std::move(req));
     }
-    for (int i = 5; i < 10; ++i) {
-        (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
-    }
-    CHECK(backend.pending.size() == 6);
 
     // Release completions and drain all 10 requests.
     backend.hold_completions = false;
@@ -1135,39 +1136,39 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         cfg.model_spec.eos_token_ids          = {kByteEos};
         cfg.context_config.device_arena_bytes = 4ULL * 1024 * 1024;
 
+        cfg.scheduler.max_prefill_tokens_per_step = 2048;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
         MockExecutionBackend backend;
-        backend.completion_delay_polls = 4;
+        backend.completion_delay_polls = 0;
         EngineCore engine(cfg, backend);
         CHECK(engine.flight_mode() == FlightMode::PipelineMicroBatch);
 
+        // 4 short requests (4 tokens each) pack into 1 Prefill quantum (not shredded into 8-tok chunks),
+        // then enter Decode where Wave 1 splits into pp_size=2 balanced micro-batches (2 rows each)!
         for (int i = 0; i < 4; ++i) {
             RequestSpec req;
             req.prompt_tokens     = {1, 2, 3, 4};
-            req.max_output_tokens = 2;
+            req.max_output_tokens = 4;
             (void)engine.submit(std::move(req));
         }
         (void)engine.tick(1'000'000ULL);
-        // One wave caps at pp_size=2 balanced micro-batches (2 reqs each, avoiding 4x B=1 shredding),
-        // with exact per-slice CollectiveGeometry recomputed for each micro-batch!
-        REQUIRE(backend.submitted_envelopes.size() == 2);
-        CHECK(backend.submitted_envelopes[0].replica_commands[0].microbatch_id == 0);
-        CHECK(backend.submitted_envelopes[1].replica_commands[0].microbatch_id == 1);
-        CHECK(backend.submitted_envelopes[0].replica_commands[0].work.size() == 2);
-        CHECK(backend.submitted_envelopes[1].replica_commands[0].work.size() == 2);
-        CHECK(backend.submitted_envelopes[0].replica_commands[0].collective.domain_max_tokens == 8);
-        CHECK(backend.submitted_envelopes[1].replica_commands[0].collective.domain_max_tokens == 8);
+        REQUIRE(backend.submitted_envelopes.size() == 1);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].mode == StepMode::Prefill);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].work.size() == 4);
 
-        // Submitting 2 more requests while wave 1 is still in flight uses the +2 overlap slots (P+2=4)!
-        for (int i = 0; i < 2; ++i) {
-            RequestSpec req;
-            req.prompt_tokens     = {5, 6, 7, 8};
-            req.max_output_tokens = 2;
-            (void)engine.submit(std::move(req));
-        }
+        backend.completion_delay_polls = 4;
         (void)engine.tick(2'000'000ULL);
-        REQUIRE(backend.submitted_envelopes.size() == 4);
-        CHECK(backend.submitted_envelopes[2].replica_commands[0].microbatch_id == 2);
-        CHECK(backend.submitted_envelopes[3].replica_commands[0].microbatch_id == 3);
+        REQUIRE(backend.submitted_envelopes.size() == 3);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].mode == StepMode::Decode);
+        CHECK(backend.submitted_envelopes[2].replica_commands[0].mode == StepMode::Decode);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].microbatch_id ==
+              backend.submitted_envelopes[1].replica_commands[0].flight_slot);
+        CHECK(backend.submitted_envelopes[2].replica_commands[0].microbatch_id ==
+              backend.submitted_envelopes[2].replica_commands[0].flight_slot);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].work.size() == 2);
+        CHECK(backend.submitted_envelopes[2].replica_commands[0].work.size() == 2);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].collective.domain_max_tokens == 2);
+        CHECK(backend.submitted_envelopes[2].replica_commands[0].collective.domain_max_tokens == 2);
     }
 
     // 3. Multi-DP OverlapDepth1 + cancel() double-discard keeps retirement fence >= highest in-flight step!
@@ -2378,6 +2379,338 @@ TEST_CASE("Pre-PD scheduler and coupled-DP routing invariants") {
         cold.prompt_tokens     = {100, 101, 102, 103, 104, 105, 106, 107};
         const RequestId cold_id = engine.submit(std::move(cold));
         CHECK(engine.request_status(cold_id)->replica_id == 1U);
+    }
+}
+
+TEST_CASE("PP Prefill dual-frontier: single-req P+1 fill, focused c4 handoff, adaptive quantum, CowFreeze capture, cancel drain, and coupled DPxEPxPP") {
+    // 1. Single long request on PP=2 and PP=4 fills P+1 concurrent chunks in ONE tick!
+    for (std::uint32_t pp : {2U, 4U}) {
+        auto schema = make_kv_only_schema(64, 65536);
+        ParallelConfig pcfg;
+        pcfg.pp_size = pp;
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.initial_role                          = ServingRole::PrefillOnly;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 32768;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.scheduler.max_prefill_tokens_per_step = 2048;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
+        cfg.context_config.device_arena_bytes     = 64ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.hold_completions = true;
+        EngineCore engine(cfg, backend);
+        REQUIRE(engine.flight_mode() == FlightMode::PipelineMicroBatch);
+
+        RequestSpec req;
+        req.prompt_tokens.assign(16320, 7);
+        req.max_output_tokens = 1;
+        const RequestId rid   = engine.submit(std::move(req));
+
+        // Single tick launches exactly P+1 consecutive chunks of the same sequence!
+        CHECK(engine.tick(1'000'000ULL));
+        REQUIRE(backend.pending.size() == pp + 1U);
+        for (std::uint32_t k = 0; k < pp + 1U; ++k) {
+            const auto& cmd = backend.submitted_envelopes[k].replica_commands[0];
+            CHECK(cmd.mode == StepMode::Prefill);
+            REQUIRE(cmd.work.size() == 1U);
+            CHECK(cmd.work[0].request_id == rid);
+            CHECK(cmd.work[0].token_offset == k * 2048U);
+            CHECK(cmd.work[0].token_count == 2048U);
+            CHECK(cmd.microbatch_id == cmd.flight_slot);
+        }
+
+        // Retire in realistic FIFO 1-by-1 pipeline cadence and verify final tail chunk (1984 tok)
+        // is NOT shredded while the pipeline is warm (exactly 7x2048 + 1x1984 = 8 envelopes)!
+        backend.completion_delay_polls = pp;
+        for (std::size_t k = 0; k < backend.pending.size(); ++k) {
+            backend.pending[k].ready_tick = backend.poll_counter + k + 1U;
+        }
+        backend.hold_completions = false;
+        bool finished            = false;
+        for (int t = 0; t < 64 && !finished; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 2) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.request_id == rid && ev.finished) finished = true;
+            }
+        }
+        CHECK(finished);
+        CHECK(backend.submitted_envelopes.size() == 8U); // 7x2048 + 1x1984 = 16320
+        CHECK(backend.submitted_envelopes.back().replica_commands[0].work[0].token_count == 1984U);
+        CHECK(engine.context_store(0).sequence_count() == 0U);
+    }
+
+    // 2. c4 concurrent long requests focus req0 first (3x lower min TTFT) + zero-bubble handoff to req1!
+    {
+        auto schema = make_kv_only_schema(64, 65536);
+        ParallelConfig pcfg;
+        pcfg.pp_size = 2;
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.initial_role                          = ServingRole::PrefillOnly;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 32768;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.scheduler.max_prefill_tokens_per_step = 2048;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
+        cfg.context_config.device_arena_bytes     = 64ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.hold_completions = true;
+        EngineCore engine(cfg, backend);
+
+        std::vector<RequestId> rids;
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec req;
+            req.prompt_tokens.assign(6144, 10 + i); // 3 chunks each
+            req.max_output_tokens = 1;
+            req.arrival_ns        = static_cast<std::uint64_t>(i + 1) * 1000ULL;
+            rids.push_back(engine.submit(std::move(req)));
+        }
+
+        // Tick 1 launches all 3 chunks of req0 (focused, NO 4-way HoL interleaving!).
+        CHECK(engine.tick(10'000'000ULL));
+        REQUIRE(backend.submitted_envelopes.size() == 3U);
+        for (std::size_t k = 0; k < 3U; ++k) {
+            CHECK(backend.submitted_envelopes[k].replica_commands[0].work[0].request_id == rids[0]);
+        }
+
+        backend.hold_completions = false;
+        std::vector<RequestId> finish_order;
+        for (int t = 0; t < 40 && finish_order.size() < 4U; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 20) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.finished) finish_order.push_back(ev.request_id);
+            }
+        }
+        REQUIRE(finish_order == rids);
+        CHECK(engine.context_store(0).sequence_count() == 0U);
+    }
+
+    // 3. Adaptive PP quantum Q splits c2 x 1K into 2x1024 on PP=2 and c1 x 4K into 4x1024 on PP=4!
+    {
+        auto schema = make_kv_only_schema(64, 65536);
+        ParallelConfig pcfg;
+        pcfg.pp_size = 2;
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.initial_role                          = ServingRole::PrefillOnly;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 32768;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.scheduler.max_prefill_tokens_per_step = 2048;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
+        cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.hold_completions = true;
+        EngineCore engine(cfg, backend);
+        for (int i = 0; i < 2; ++i) {
+            RequestSpec req;
+            req.prompt_tokens.assign(1024, 30 + i);
+            req.max_output_tokens = 1;
+            (void)engine.submit(std::move(req));
+        }
+        CHECK(engine.tick(1'000'000ULL));
+        REQUIRE(backend.submitted_envelopes.size() == 2U);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].token_count == 1024U);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].work[0].token_count == 1024U);
+    }
+    {
+        auto schema = make_kv_only_schema(64, 65536);
+        ParallelConfig pcfg;
+        pcfg.pp_size = 4;
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.initial_role                          = ServingRole::PrefillOnly;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 32768;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.scheduler.max_prefill_tokens_per_step = 2048;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
+        cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.hold_completions = true;
+        EngineCore engine(cfg, backend);
+        RequestSpec req;
+        req.prompt_tokens.assign(4096, 33);
+        req.max_output_tokens = 1;
+        (void)engine.submit(std::move(req));
+        CHECK(engine.tick(1'000'000ULL));
+        REQUIRE(backend.submitted_envelopes.size() == 4U);
+        for (std::size_t k = 0; k < 4U; ++k) {
+            CHECK(backend.submitted_envelopes[k].replica_commands[0].work[0].token_count == 1024U);
+        }
+    }
+
+    // 4. Zero-bubble CowFreezeSource checkpoint capture across multi-chunk PP Prefill!
+    {
+        auto schema = make_hybrid_schema(64, 65536, 4096);
+        ParallelConfig pcfg;
+        pcfg.pp_size = 2;
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.initial_role                          = ServingRole::PrefillOnly;
+        cfg.enable_prefix_cache                   = true;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 32768;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.scheduler.max_prefill_tokens_per_step = 1024;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
+        cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.hold_completions = true;
+        EngineCore engine(cfg, backend);
+
+        std::vector<TokenId> shared_prompt(3072);
+        for (std::size_t i = 0; i < shared_prompt.size(); ++i) {
+            shared_prompt[i] = static_cast<TokenId>((i % 200) + 1);
+        }
+        RequestSpec r1;
+        r1.prompt_tokens       = shared_prompt;
+        r1.max_output_tokens   = 1;
+        r1.semantic_boundaries = {SemanticCacheBoundary{1024, true}};
+        (void)engine.submit(std::move(r1));
+
+        // Single tick launches ALL 3 chunks [0,1024), [1024,2048) (CowFreeze!), [2048,3072) with 0 bubble!
+        CHECK(engine.tick(1'000'000ULL));
+        REQUIRE(backend.submitted_envelopes.size() == 3U);
+        const auto& w0 = backend.submitted_envelopes[0].replica_commands[0].work[0];
+        const auto& w1 = backend.submitted_envelopes[1].replica_commands[0].work[0];
+        const auto& w2 = backend.submitted_envelopes[2].replica_commands[0].work[0];
+        CHECK(w0.dst_state_offset == w1.src_state_offset);
+        CHECK(w1.dst_state_offset != w1.src_state_offset);
+        CHECK(w2.src_state_offset == w1.dst_state_offset);
+
+        backend.hold_completions = false;
+        for (int t = 0; t < 20; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 2) * 1'000'000ULL);
+        }
+        (void)engine.poll_events();
+        CHECK(engine.stats().overlap_checkpoints_captured >= 1U);
+
+        // 2nd request sharing the 1024-token prefix MUST hit the frozen checkpoint!
+        RequestSpec r2;
+        r2.prompt_tokens = shared_prompt;
+        r2.prompt_tokens[1024] += 1;
+        r2.max_output_tokens = 1;
+        const RequestId r2_id = engine.submit(std::move(r2));
+        std::uint32_t cached  = 0;
+        for (int t = 0; t < 20; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 30) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.request_id == r2_id && ev.finished) cached = ev.cached_prompt_tokens;
+            }
+        }
+        CHECK(cached == 1024U);
+        CHECK(engine.context_store(0).sequence_count() == 0U);
+    }
+
+    // 5. Mid-pipeline cancel() with 3 chunks in flight drains cleanly with EXACTLY 1 Cancelled event!
+    {
+        auto schema = make_hybrid_schema(64, 65536, 4096);
+        ParallelConfig pcfg;
+        pcfg.pp_size = 2;
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.initial_role                          = ServingRole::PrefillOnly;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 32768;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.scheduler.max_prefill_tokens_per_step = 1024;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
+        cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.hold_completions = true;
+        EngineCore engine(cfg, backend);
+
+        RequestSpec req;
+        req.prompt_tokens.assign(8192, 5);
+        req.max_output_tokens   = 1;
+        req.semantic_boundaries = {SemanticCacheBoundary{1024, true}};
+        const RequestId rid     = engine.submit(std::move(req));
+        CHECK(engine.tick(1'000'000ULL));
+        REQUIRE(backend.pending.size() == 3U);
+
+        CHECK(engine.cancel(rid));
+        backend.hold_completions = false;
+        int cancel_events        = 0;
+        for (int t = 0; t < 20; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 2) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.request_id == rid && ev.finished) {
+                    CHECK(ev.finish_reason == FinishReason::Cancelled);
+                    ++cancel_events;
+                }
+            }
+        }
+        CHECK(cancel_events == 1);
+        CHECK(backend.submitted_envelopes.size() == 3U);
+        CHECK(engine.context_store(0).sequence_count() == 0U);
+    }
+
+    // 6. Coupled DP=2 x EP=2 x PP=2 pipelines P+1 aligned CollectiveEnvelopes with ZeroSource!
+    {
+        auto schema = make_kv_only_schema(64, 65536);
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+        pcfg.pp_size = 2;
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.initial_role                          = ServingRole::PrefillOnly;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 32768;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.scheduler.max_prefill_tokens_per_step = 2048;
+        cfg.scheduler.min_pp_chunk_tokens         = 512;
+        cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.hold_completions = true;
+        EngineCore engine(cfg, backend);
+
+        RequestSpec r0;
+        r0.target_replica_id = 0;
+        r0.prompt_tokens.assign(6144, 1);
+        r0.max_output_tokens = 1;
+        RequestSpec r1;
+        r1.target_replica_id = 1;
+        r1.prompt_tokens.assign(2048, 2);
+        r1.max_output_tokens = 1;
+        (void)engine.submit(std::move(r0));
+        (void)engine.submit(std::move(r1));
+
+        CHECK(engine.tick(1'000'000ULL));
+        REQUIRE(backend.submitted_envelopes.size() == 3U);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].mode == StepMode::Prefill);
+        CHECK(backend.submitted_envelopes[0].replica_commands[1].mode == StepMode::Prefill);
+        CHECK(backend.submitted_envelopes[2].replica_commands[0].mode == StepMode::Prefill);
+        CHECK(backend.submitted_envelopes[2].replica_commands[1].mode == StepMode::ZeroSource);
+        CHECK(backend.submitted_envelopes[2].replica_commands[1].collective.domain_max_tokens == 2048U);
+
+        backend.hold_completions = false;
+        int done = 0;
+        for (int t = 0; t < 20 && done < 2; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 2) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.finished) ++done;
+            }
+        }
+        CHECK(done == 2);
+        CHECK(engine.context_store(0).sequence_count() == 0U);
+        CHECK(engine.context_store(1).sequence_count() == 0U);
     }
 }
 

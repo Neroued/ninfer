@@ -355,8 +355,12 @@ public:
         const std::size_t max_bytes = std::max(tx_bytes, rx_bytes);
         if (max_bytes == 0U) { return; }
 
-        // C3: Zero-copy direct symmetric window RDMA when >= 64 KiB!
-        if (tx_bytes >= kZeroCopyMinBytes && rx_bytes >= kZeroCopyMinBytes) {
+        // C3: Zero-copy direct symmetric window RDMA.
+        // One-sided transfers (e.g., PpStageLink send/recv) activate for any payload above
+        // small_max_bytes() so they never fall back to multi-CTA spinning bulk_transfer_kernel.
+        const bool is_one_sided       = (tx_bytes == 0U) || (rx_bytes == 0U);
+        const std::size_t zc_min      = is_one_sided ? (small_max_bytes() + 1U) : kZeroCopyMinBytes;
+        if (max_bytes >= zc_min) {
             std::uint32_t src_wid = 0, dst_wid = 0;
             std::uint64_t src_off = 0, dst_off = 0;
             const bool tx_ok =

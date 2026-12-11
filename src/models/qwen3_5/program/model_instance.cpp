@@ -368,14 +368,54 @@ void normalize_qwen35_parallel_config(const std::string& artifact_path,
     const auto cfg        = parse_config(reader);
     const std::uint32_t L = cfg.text.num_hidden_layers;
     const std::uint32_t P = parallel.pp_size;
-    parallel.stage_layers.clear();
-    parallel.stage_layers.reserve(P);
-    std::uint32_t cur = 0;
-    for (std::uint32_t st = 0; st < P; ++st) {
-        const std::uint32_t cnt = (L / P) + (st < (L % P) ? 1U : 0U);
-        parallel.stage_layers.push_back(model::StageLayerRange{cur, cur + cnt});
-        cur += cnt;
+    const auto& dir       = reader.directory();
+
+    // Deduplicate physical artifact objects per layer so mixed-precision (e.g. NVFP4/FP8)
+    // and MoE/dense layer weight asymmetries are balanced automatically across PP stages.
+    std::vector<std::vector<std::uint32_t>> layer_obj_ids(L);
+    std::vector<std::uint32_t> head_obj_ids;
+    constexpr std::string_view kLayerPrefix = "text/layers/";
+    for (const auto& [name, binding] : dir.bindings) {
+        if (name.starts_with(kLayerPrefix)) {
+            const std::size_t slash = name.find('/', kLayerPrefix.size());
+            if (slash != std::string::npos && slash > kLayerPrefix.size()) {
+                std::uint32_t lid = 0U;
+                bool ok           = true;
+                for (std::size_t i = kLayerPrefix.size(); i < slash; ++i) {
+                    const char ch = name[i];
+                    if (ch < '0' || ch > '9') { ok = false; break; }
+                    lid = lid * 10U + static_cast<std::uint32_t>(ch - '0');
+                }
+                if (ok && lid < L) {
+                    for (const auto& part : binding.parts) {
+                        layer_obj_ids[lid].push_back(part.object.index);
+                    }
+                }
+            }
+        } else if (name == "text/output_head" ||
+                   (cfg.text.tie_word_embeddings && name == "text/token_embedding")) {
+            for (const auto& part : binding.parts) {
+                head_obj_ids.push_back(part.object.index);
+            }
+        }
     }
+
+    const auto dedup_bytes = [&](std::vector<std::uint32_t>& ids) -> double {
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        double total = 0.0;
+        for (std::uint32_t idx : ids) {
+            if (idx < dir.objects.size()) {
+                total += static_cast<double>(artifact::object_bytes(dir.objects[idx]));
+            }
+        }
+        return total;
+    };
+
+    std::vector<double> layer_costs(L, 0.0);
+    for (std::uint32_t l = 0U; l < L; ++l) { layer_costs[l] = dedup_bytes(layer_obj_ids[l]); }
+    const double head_bytes = dedup_bytes(head_obj_ids);
+    parallel.stage_layers   = model::plan_balanced_stage_layers(layer_costs, 0.0, head_bytes * 0.25, P);
 }
 
 namespace {

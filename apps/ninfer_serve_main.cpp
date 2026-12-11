@@ -100,6 +100,7 @@ void print_usage() {
                  "  --prefix-reuse <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
                  "  --overlap <0|1>              Enable non-speculative Decode Overlap=1 (default: 1)\n"
                  "  --batch-shape <policy>       graph-bucket | mixed-packed (default: graph-bucket)\n"
+                 "  --min-pp-chunk <N>           Min adaptive PP Prefill quantum (0=fixed, default: 512)\n"
                  "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
                  "  --spec-min-expand <f>        Adaptive spec expand EWMA threshold (default: 0.45)\n"
                  "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
@@ -229,6 +230,9 @@ int main(int argc, char** argv) {
                 } else {
                     throw std::invalid_argument("invalid --batch-shape: " + std::string(v));
                 }
+            } else if (arg == "--min-pp-chunk") {
+                eng_overrides.min_pp_chunk_tokens =
+                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--spec-adaptive") {
                 eng_overrides.spec_adaptive = (std::stoi(std::string(next())) != 0);
             } else if (arg == "--spec-min-expand") {

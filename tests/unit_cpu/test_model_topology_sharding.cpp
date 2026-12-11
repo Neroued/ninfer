@@ -755,6 +755,35 @@ TEST_CASE("TopologyRemapCompiler slices unequal compound planes, enforces semant
     CHECK_THROWS_AS((void)compile_topology_remap(hole_src, mla_dst), std::invalid_argument);
 }
 
+
+TEST_CASE("plan_balanced_stage_layers balances mixed-precision and lm_head stage weights") {
+    using ninfer::model::plan_balanced_stage_layers;
+    using ninfer::model::StageLayerRange;
+
+    // 1. Uniform 64-layer model without head bias -> exact 32/32.
+    std::vector<double> uniform(64, 250.0);
+    const auto u2 = plan_balanced_stage_layers(uniform, 0.0, 0.0, 2U);
+    REQUIRE(u2.size() == 2U);
+    CHECK(u2[0] == StageLayerRange{0U, 32U});
+    CHECK(u2[1] == StageLayerRange{32U, 64U});
+
+    // 2. Late mixed-precision layers (L56..63 1.4x heavier, matching real mixed NVFP4/FP8 artifact):
+    //    PP=2 -> 0:34,34:64 and PP=4 -> 0:17,17:34,34:51,51:64!
+    std::vector<double> late_heavy(64, 254.5);
+    for (std::size_t l = 56; l < 64; ++l) late_heavy[l] = 355.1;
+    const auto lh2 = plan_balanced_stage_layers(late_heavy, 0.0, 1213.0 * 0.25, 2U);
+    REQUIRE(lh2.size() == 2U);
+    CHECK(lh2[0] == StageLayerRange{0U, 34U});
+    CHECK(lh2[1] == StageLayerRange{34U, 64U});
+
+    const auto lh4 = plan_balanced_stage_layers(late_heavy, 0.0, 1213.0 * 0.25, 4U);
+    REQUIRE(lh4.size() == 4U);
+    CHECK(lh4[0] == StageLayerRange{0U, 17U});
+    CHECK(lh4[1] == StageLayerRange{17U, 34U});
+    CHECK(lh4[2] == StageLayerRange{34U, 51U});
+    CHECK(lh4[3] == StageLayerRange{51U, 64U});
+}
+
 } // namespace
 
 

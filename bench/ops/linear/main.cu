@@ -13,7 +13,9 @@
 #include "common/linear/pool_diagnostics.h"
 #include "shared/cuda/testing/linear_weight_factory.h"
 
+#if defined(NINFER_BENCH_HAS_CUBLASLT) && NINFER_BENCH_HAS_CUBLASLT
 #include <cublasLt.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -33,6 +35,7 @@ using namespace ninfer::ops::bench;
 
 namespace {
 
+#if defined(NINFER_BENCH_HAS_CUBLASLT) && NINFER_BENCH_HAS_CUBLASLT
 double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x, const Weight& w,
                              Tensor& out, bool use_graph, bool cold_cache, int warmup, int repeat,
                              std::size_t flush_bytes, std::uint64_t* flush_buf) {
@@ -85,6 +88,12 @@ double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x, const We
     cublasLtDestroy(handle);
     return med_us;
 }
+#else
+double measure_cublaslt_bf16(const DeviceContext&, const Tensor&, const Weight&, Tensor&, bool,
+                             bool, int, int, std::size_t, std::uint64_t*) {
+    throw std::runtime_error("ninfer_bench_linear was built without cuBLASLt support");
+}
+#endif
 
 QType parse_qtype(const std::string& s) {
     if (s == "bf16" || s == "BF16") return QType::BF16;

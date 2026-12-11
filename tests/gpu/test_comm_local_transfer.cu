@@ -176,3 +176,35 @@ TEST_CASE("LocalCopyTransferSubmitter async DemoteD2H and PromoteH2D with HostTr
         CHECK(ninfer::hash128(tmp) == ref_hashes[p]);
     }
 }
+
+
+TEST_CASE("L1 probe_device_fabric and DirectIpc locality priority") {
+    const auto& fabric = ninfer::probe_device_fabric(0);
+    CHECK(fabric.device_id == 0);
+    CHECK(fabric.gpu_uuid.size() == 32U);
+    CHECK_FALSE(fabric.pci_bus_id.empty());
+    CHECK(fabric.p2p_clique_id != 0U);
+
+    const auto loc = ninfer::derive_default_locality(fabric);
+    CHECK(loc.clique_id == fabric.p2p_clique_id);
+
+    auto dipc = ninfer::comm::TransferBackendRegistry::instance().find("direct_ipc");
+    REQUIRE(dipc != nullptr);
+    ninfer::comm::RankWindowDescriptor a{};
+    ninfer::comm::RankWindowDescriptor b{};
+    a.memory_kind = ninfer::MemoryKind::Device;
+    b.memory_kind = ninfer::MemoryKind::Device;
+    a.locality    = ninfer::Locality{10U, 0U, 100U, 0U};
+    b.locality    = ninfer::Locality{10U, 0U, 100U, 0U};
+    CHECK(dipc->priority_for(a, b) > 0);
+    // Different clique_id on same node must decline direct_ipc.
+    b.locality.clique_id = 200U;
+    CHECK(dipc->priority_for(a, b) < 0);
+    // Different node_id must decline direct_ipc.
+    b.locality = ninfer::Locality{11U, 0U, 100U, 0U};
+    CHECK(dipc->priority_for(a, b) < 0);
+    // Host memory must decline direct_ipc.
+    b.locality    = a.locality;
+    b.memory_kind = ninfer::MemoryKind::HostPinned;
+    CHECK(dipc->priority_for(a, b) < 0);
+}

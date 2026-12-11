@@ -212,7 +212,7 @@ void CopyBatch::submit(ExecutionView execution) const {
         return;
     }
     DeviceScope scope(device_id_);
-#if (defined(CUDART_VERSION) && CUDART_VERSION >= 12080) || defined(NINFER_TARGET_IVCORE30)
+#if defined(NINFER_HAS_MEMCPY_BATCH_ASYNC) && NINFER_HAS_MEMCPY_BATCH_ASYNC
     cudaMemcpyAttributes attributes{};
     attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first         = 0;
@@ -252,7 +252,7 @@ void HostCopyBatch::submit(ExecutionView execution) const {
     }
     if (count_ == 0) { return; }
     DeviceScope scope(device_id_);
-#if (defined(CUDART_VERSION) && CUDART_VERSION >= 12080) || defined(NINFER_TARGET_IVCORE30)
+#if defined(NINFER_HAS_MEMCPY_BATCH_ASYNC) && NINFER_HAS_MEMCPY_BATCH_ASYNC
     cudaMemcpyAttributes attributes{};
     attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first         = 0;

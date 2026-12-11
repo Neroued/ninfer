@@ -1,12 +1,13 @@
 #include "comm/internal_plugins.h"
 #include "ninfer/comm/transfer.h"
+#include "ninfer/core/cpu_topology.h"
+#include "ninfer/core/device.h"
 #include "ninfer/core/log.h"
 
 #if NINFER_HAS_GPU
 #include <cuda_runtime_api.h>
 #endif
 
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
-#include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -28,29 +28,8 @@ namespace {
 
 constexpr std::uint32_t kIpcMagic       = 0x44495043U; // "DIPC"
 constexpr std::uint32_t kIpcOfferMagic  = 0x4449504FU; // "DIPO"
-constexpr std::uint32_t kIpcWireVersion = 1U;
+constexpr std::uint32_t kIpcWireVersion = 2U;
 constexpr std::size_t kTransferStreams  = 4U;
-
-struct HostIpcId {
-    std::string boot_id;
-    std::uint64_t ipc_ns_ino = 0;
-};
-
-HostIpcId query_host_ipc_id() {
-    HostIpcId id{};
-    {
-        std::ifstream f("/proc/sys/kernel/random/boot_id");
-        std::getline(f, id.boot_id);
-        while (!id.boot_id.empty() &&
-               (id.boot_id.back() == '\n' || id.boot_id.back() == '\r' ||
-                id.boot_id.back() == ' ')) {
-            id.boot_id.pop_back();
-        }
-    }
-    struct stat st {};
-    if (::stat("/proc/self/ns/ipc", &st) == 0) { id.ipc_ns_ino = static_cast<std::uint64_t>(st.st_ino); }
-    return id;
-}
 
 #if NINFER_HAS_GPU
 void check_cuda(cudaError_t err, const char* what) {
@@ -58,6 +37,21 @@ void check_cuda(cudaError_t err, const char* what) {
         throw std::runtime_error(std::string("direct_ipc ") + what + ": " +
                                  cudaGetErrorString(err));
     }
+}
+
+int direct_ipc_priority(const RankWindowDescriptor& local,
+                        const RankWindowDescriptor& remote) noexcept {
+    if (!is_device_memory(local.memory_kind) || !is_device_memory(remote.memory_kind)) {
+        return -1;
+    }
+    if (local.locality.node_id == 0U || local.locality.node_id != remote.locality.node_id) {
+        return -1;
+    }
+    if (local.locality.clique_id != 0U && remote.locality.clique_id != 0U &&
+        local.locality.clique_id != remote.locality.clique_id) {
+        return -1;
+    }
+    return 100;
 }
 
 bool validate_op_bounds(std::size_t arena_bytes, std::uint64_t offset, std::size_t row_bytes,
@@ -91,7 +85,7 @@ void submit_2d_safe(std::byte* dst, std::size_t dst_pitch, const std::byte* src,
         const cudaError_t err =
             cudaMemcpy2DAsync(dst, eff_dp, src, eff_sp, row_bytes, height, kind, stream);
         if (err == cudaSuccess) { return; }
-        // Clear last error and fall back to explicit 1D row loop (CoreX / driver pitch edge cases).
+        // Clear last error and fall back to explicit 1D row loop on driver pitch limits.
         (void)cudaGetLastError();
     }
     for (std::size_t r = 0; r < height; ++r) {
@@ -100,9 +94,73 @@ void submit_2d_safe(std::byte* dst, std::size_t dst_pitch, const std::byte* src,
     }
 }
 
+struct PeerGpuResolution {
+    bool same_physical_gpu = false;
+    int peer_local_dev     = -1;
+    bool bidirectional_p2p = false;
+};
+
+PeerGpuResolution resolve_peer_gpu_in_process(int local_dev, const std::string& remote_uuid,
+                                              const std::string& remote_pci) {
+    const auto& local_fabric = probe_device_fabric(local_dev);
+    PeerGpuResolution res{};
+    if (!remote_uuid.empty() && remote_uuid == local_fabric.gpu_uuid) {
+        res.same_physical_gpu = true;
+        res.peer_local_dev    = local_dev;
+        res.bidirectional_p2p = true;
+        return res;
+    }
+    if (remote_uuid.empty() && !remote_pci.empty() && remote_pci == local_fabric.pci_bus_id) {
+        res.same_physical_gpu = true;
+        res.peer_local_dev    = local_dev;
+        res.bidirectional_p2p = true;
+        return res;
+    }
+
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return res;
+    }
+    for (int d = 0; d < dev_count; ++d) {
+        const auto& cand = probe_device_fabric(d);
+        const bool match = (!remote_uuid.empty() && cand.gpu_uuid == remote_uuid) ||
+                           (!remote_pci.empty() && cand.pci_bus_id == remote_pci);
+        if (match) {
+            res.peer_local_dev = d;
+            break;
+        }
+    }
+    if (res.peer_local_dev < 0 && !remote_pci.empty()) {
+        int by_pci = -1;
+        if (cudaDeviceGetByPCIBusId(&by_pci, remote_pci.c_str()) == cudaSuccess && by_pci >= 0) {
+            res.peer_local_dev = by_pci;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (res.peer_local_dev == local_dev) {
+        res.same_physical_gpu = true;
+        res.bidirectional_p2p = true;
+        return res;
+    }
+    if (res.peer_local_dev >= 0) {
+        int fwd = 0;
+        int rev = 0;
+        if (cudaDeviceCanAccessPeer(&fwd, local_dev, res.peer_local_dev) == cudaSuccess &&
+            cudaDeviceCanAccessPeer(&rev, res.peer_local_dev, local_dev) == cudaSuccess &&
+            fwd != 0 && rev != 0) {
+            res.bidirectional_p2p = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    return res;
+}
+
 class DirectIpcTransferBackend final : public TransferBackend {
 public:
-    DirectIpcTransferBackend() : host_id_(query_host_ipc_id()) {}
+    DirectIpcTransferBackend() : host_id_(query_local_host_identity()) {}
 
     ~DirectIpcTransferBackend() override { cleanup_all(); }
 
@@ -110,11 +168,7 @@ public:
 
     int priority_for(const RankWindowDescriptor& local,
                      const RankWindowDescriptor& remote) const noexcept override {
-        if (is_device_memory(local.memory_kind) && is_device_memory(remote.memory_kind) &&
-            local.locality.node_id == remote.locality.node_id) {
-            return 100;
-        }
-        return -1;
+        return direct_ipc_priority(local, remote);
     }
 
     TransferWindowHandle register_arena(MemorySpan span, Hash128 kv_abi_fingerprint) override {
@@ -122,7 +176,8 @@ public:
         if (!is_device_memory(span.kind)) {
             throw ArenaUnsupported("direct_ipc supports Device arenas only");
         }
-        if (::access("/dev/dxg", F_OK) == 0) {
+        const auto& fabric = probe_device_fabric(span.device_id);
+        if (fabric.wsl2_wddm) {
             throw ArenaUnsupported("direct_ipc is unsupported under WSL2 WDDM (/dev/dxg)");
         }
         check_cuda(cudaSetDevice(span.device_id), "cudaSetDevice");
@@ -149,6 +204,7 @@ public:
                                                  const TransferPeerKey& /*remote*/,
                                                  TransferWindowHandle local_window,
                                                  TransferQoS /*qos*/) override {
+        const auto& fabric = probe_device_fabric(local_window.span.device_id);
         std::vector<std::byte> out;
         auto push_u32 = [&](std::uint32_t v) {
             const std::size_t off = out.size();
@@ -160,16 +216,18 @@ public:
             out.resize(off + 8U);
             std::memcpy(out.data() + off, &v, 8U);
         };
+        auto push_str = [&](std::string_view s) {
+            push_u32(static_cast<std::uint32_t>(s.size()));
+            const std::size_t off = out.size();
+            out.resize(off + s.size());
+            if (!s.empty()) { std::memcpy(out.data() + off, s.data(), s.size()); }
+        };
         push_u32(kIpcOfferMagic);
         push_u32(kIpcWireVersion);
-        push_u32(static_cast<std::uint32_t>(host_id_.boot_id.size()));
-        const std::size_t off = out.size();
-        out.resize(off + host_id_.boot_id.size());
-        if (!host_id_.boot_id.empty()) {
-            std::memcpy(out.data() + off, host_id_.boot_id.data(), host_id_.boot_id.size());
-        }
+        push_str(host_id_.boot_id);
         push_u64(host_id_.ipc_ns_ino);
-        push_u32(static_cast<std::uint32_t>(local_window.span.device_id));
+        push_str(fabric.gpu_uuid);
+        push_str(fabric.pci_bus_id);
         return out;
     }
 
@@ -198,19 +256,43 @@ public:
             pos += 8U;
             return v;
         };
+        auto read_str = [&]() {
+            const auto len = read_u32();
+            need(len);
+            std::string s(reinterpret_cast<const char*>(client_offer.data() + pos), len);
+            pos += len;
+            return s;
+        };
         if (read_u32() != kIpcOfferMagic || read_u32() != kIpcWireVersion) {
-            throw std::invalid_argument("direct_ipc::accept_peer: invalid offer magic");
+            throw std::invalid_argument("direct_ipc::accept_peer: invalid offer magic/version");
         }
-        const auto blen = read_u32();
-        need(blen);
-        const std::string rem_boot(reinterpret_cast<const char*>(client_offer.data() + pos), blen);
-        pos += blen;
+        const std::string rem_boot = read_str();
         const std::uint64_t rem_ns = read_u64();
-        (void)read_u32(); // remote device_id
+        const std::string rem_uuid = read_str();
+        const std::string rem_pci  = read_str();
 
         if (host_id_.boot_id.empty() || rem_boot != host_id_.boot_id ||
             rem_ns != host_id_.ipc_ns_ino) {
             throw std::runtime_error("direct_ipc: remote peer is not in same host/IPC namespace");
+        }
+
+        // Verify physical GPU visibility and bidirectional P2P upfront so PdTransferHub can fall
+        // back to RDMA/TCP inside this same handshake round-trip.
+        const auto peer_res =
+            resolve_peer_gpu_in_process(local_window.span.device_id, rem_uuid, rem_pci);
+        if (!peer_res.same_physical_gpu) {
+            if (peer_res.peer_local_dev < 0) {
+                throw std::runtime_error(
+                    "direct_ipc: remote GPU " + rem_uuid + " (" + rem_pci +
+                    ") is not visible in this process (avoid mutually exclusive "
+                    "CUDA_VISIBLE_DEVICES or fall back to RDMA)");
+            }
+            if (!peer_res.bidirectional_p2p) {
+                throw std::runtime_error(
+                    "direct_ipc: no bidirectional P2P access between local dev " +
+                    std::to_string(local_window.span.device_id) + " and remote GPU " + rem_uuid +
+                    " (" + rem_pci + ")");
+            }
         }
         return export_endpoint(local_window);
     }
@@ -221,19 +303,27 @@ public:
         if (it == windows_.end()) {
             throw std::invalid_argument("direct_ipc::export_endpoint: unknown window");
         }
-        const auto& w = it->second;
+        const auto& w      = it->second;
+        const auto& fabric = probe_device_fabric(w.span.device_id);
         std::vector<std::byte> out;
         auto push_pod = [&](const auto& v) {
             const std::size_t off = out.size();
             out.resize(off + sizeof(v));
             std::memcpy(out.data() + off, &v, sizeof(v));
         };
+        auto push_str = [&](std::string_view s) {
+            const auto len = static_cast<std::uint32_t>(s.size());
+            push_pod(len);
+            const std::size_t off = out.size();
+            out.resize(off + s.size());
+            if (!s.empty()) { std::memcpy(out.data() + off, s.data(), s.size()); }
+        };
         push_pod(kIpcMagic);
         push_pod(kIpcWireVersion);
         const std::uint64_t pid = static_cast<std::uint64_t>(::getpid());
         push_pod(pid);
-        const std::int32_t dev = w.span.device_id;
-        push_pod(dev);
+        push_str(fabric.gpu_uuid);
+        push_str(fabric.pci_bus_id);
         const std::uint64_t bytes = static_cast<std::uint64_t>(w.span.bytes);
         push_pod(bytes);
         const std::uint64_t raw_ptr = reinterpret_cast<std::uint64_t>(w.span.data);
@@ -255,17 +345,27 @@ public:
             std::memcpy(&v, remote_endpoint.data() + pos, sizeof(v));
             pos += sizeof(v);
         };
+        auto read_str = [&]() {
+            std::uint32_t len = 0;
+            read_pod(len);
+            if (len > remote_endpoint.size() - pos) {
+                throw std::invalid_argument("direct_ipc::connect_peer: string truncated");
+            }
+            std::string s(reinterpret_cast<const char*>(remote_endpoint.data() + pos), len);
+            pos += len;
+            return s;
+        };
         std::uint32_t magic = 0, ver = 0;
         std::uint64_t remote_pid = 0, remote_bytes = 0, raw_ptr = 0, abi_lo = 0, abi_hi = 0;
-        std::int32_t remote_dev = 0;
         cudaIpcMemHandle_t handle{};
         read_pod(magic);
         read_pod(ver);
         if (magic != kIpcMagic || ver != kIpcWireVersion) {
-            throw std::invalid_argument("direct_ipc::connect_peer: invalid endpoint magic");
+            throw std::invalid_argument("direct_ipc::connect_peer: invalid endpoint magic/version");
         }
         read_pod(remote_pid);
-        read_pod(remote_dev);
+        const std::string remote_uuid = read_str();
+        const std::string remote_pci  = read_str();
         read_pod(remote_bytes);
         read_pod(raw_ptr);
         read_pod(abi_lo);
@@ -273,34 +373,42 @@ public:
         read_pod(handle);
 
         std::lock_guard<std::mutex> lock(mu_);
-        // Close existing mapping for this peer if reconnecting.
         auto old_it = peers_.find(remote);
         if (old_it != peers_.end()) {
             close_remote_mapping_locked(old_it->second);
             peers_.erase(old_it);
         }
 
-        const int local_dev = (stream_device_ >= 0) ? stream_device_ : remote_dev;
+        const int local_dev = (stream_device_ >= 0) ? stream_device_ : 0;
+        const auto peer_res = resolve_peer_gpu_in_process(local_dev, remote_uuid, remote_pci);
         check_cuda(cudaSetDevice(local_dev), "cudaSetDevice(connect)");
-        if (local_dev != remote_dev) {
-            int can_p2p = 0;
-            if (cudaDeviceCanAccessPeer(&can_p2p, local_dev, remote_dev) == cudaSuccess &&
-                can_p2p != 0) {
-                const cudaError_t pe = cudaDeviceEnablePeerAccess(remote_dev, 0);
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                    (void)cudaGetLastError();
-                }
+        if (!peer_res.same_physical_gpu) {
+            if (peer_res.peer_local_dev < 0) {
+                throw std::runtime_error(
+                    "direct_ipc::connect_peer: remote GPU " + remote_uuid + " (" + remote_pci +
+                    ") is not visible in this process");
+            }
+            if (!peer_res.bidirectional_p2p) {
+                throw std::runtime_error(
+                    "direct_ipc::connect_peer: no bidirectional P2P access between local dev " +
+                    std::to_string(local_dev) + " and remote GPU " + remote_uuid);
+            }
+            const cudaError_t pe = cudaDeviceEnablePeerAccess(peer_res.peer_local_dev, 0);
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                (void)cudaGetLastError();
+                throw std::runtime_error(std::string("direct_ipc cudaDeviceEnablePeerAccess: ") +
+                                         cudaGetErrorString(pe));
             }
         }
 
         RemotePeer rp{};
-        rp.remote_device = remote_dev;
+        rp.remote_device = peer_res.peer_local_dev;
         rp.bytes         = static_cast<std::size_t>(remote_bytes);
         rp.kv_abi        = Hash128{abi_lo, abi_hi};
         if (remote_pid == static_cast<std::uint64_t>(::getpid())) {
             // Same-process fallback (cudaIpcOpenMemHandle disallows same-process open).
-            rp.base_ptr     = reinterpret_cast<std::byte*>(raw_ptr);
-            rp.opened_ipc   = false;
+            rp.base_ptr   = reinterpret_cast<std::byte*>(raw_ptr);
+            rp.opened_ipc = false;
         } else {
             void* mapped = nullptr;
             check_cuda(cudaIpcOpenMemHandle(&mapped, handle, cudaIpcMemLazyEnablePeerAccess),
@@ -503,7 +611,7 @@ private:
         }
     }
 
-    HostIpcId host_id_;
+    LocalHostIdentity host_id_;
     mutable std::mutex mu_;
     int stream_device_ = -1;
     std::array<cudaStream_t, kTransferStreams> streams_{};
@@ -521,11 +629,7 @@ public:
     std::string_view name() const noexcept override { return "direct_ipc"; }
     int priority_for(const RankWindowDescriptor& local,
                      const RankWindowDescriptor& remote) const noexcept override {
-        if (is_device_memory(local.memory_kind) && is_device_memory(remote.memory_kind) &&
-            local.locality.node_id == remote.locality.node_id) {
-            return 100;
-        }
-        return -1;
+        return direct_ipc_priority(local, remote);
     }
     std::unique_ptr<TransferBackend> create() const override {
         return std::make_unique<DirectIpcTransferBackend>();

@@ -1,5 +1,10 @@
 #include "ninfer/core/cpu_topology.h"
+#include "ninfer/hash.h"
 #include "workers.h"
+
+#include <sys/stat.h>
+
+#include <fstream>
 
 #include <hwloc.h>
 
@@ -227,6 +232,141 @@ std::vector<std::thread> cpu_detail::start_workers(std::uint32_t count,
 void cpu_detail::join_workers(std::span<std::thread> workers) noexcept {
     for (auto& worker : workers)
         if (worker.joinable()) worker.join();
+}
+
+
+const LocalHostIdentity& query_local_host_identity() {
+    static const LocalHostIdentity kIdentity = []() {
+        LocalHostIdentity id{};
+        if (std::ifstream f("/proc/sys/kernel/random/boot_id"); f.good()) {
+            std::getline(f, id.boot_id);
+            while (!id.boot_id.empty() &&
+                   (id.boot_id.back() == '\n' || id.boot_id.back() == '\r' ||
+                    id.boot_id.back() == ' ')) {
+                id.boot_id.pop_back();
+            }
+        }
+        struct stat st {};
+        if (::stat("/proc/self/ns/ipc", &st) == 0) {
+            id.ipc_ns_ino = static_cast<std::uint64_t>(st.st_ino);
+        }
+        return id;
+    }();
+    return kIdentity;
+}
+
+std::uint32_t derive_host_node_id(std::string_view boot_id) noexcept {
+    if (boot_id.empty()) { return 0U; }
+    const auto bh = hash128(boot_id);
+    return static_cast<std::uint32_t>(bh.lo ^ (bh.lo >> 32U)) | 1U;
+}
+
+int sysfs_common_path_depth(std::string_view path_a, std::string_view path_b) noexcept {
+    if (path_a.empty() || path_b.empty()) { return 0; }
+    auto next_comp = [](std::string_view s, std::size_t& pos) -> std::string_view {
+        while (pos < s.size() && s[pos] == '/') { ++pos; }
+        const std::size_t start = pos;
+        while (pos < s.size() && s[pos] != '/') { ++pos; }
+        return s.substr(start, pos - start);
+    };
+    std::size_t ia = 0;
+    std::size_t ib = 0;
+    int depth      = 0;
+    while (true) {
+        const auto ca = next_comp(path_a, ia);
+        const auto cb = next_comp(path_b, ib);
+        if (ca.empty() || cb.empty() || ca != cb) { break; }
+        ++depth;
+    }
+    return depth;
+}
+
+std::vector<RdmaHcaAffinity>
+select_preferred_hca_tier(std::span<const RdmaHcaAffinity> all,
+                          std::span<const std::string> explicit_allowlist,
+                          bool prefer_closest_tier) {
+    std::vector<RdmaHcaAffinity> out;
+    if (!explicit_allowlist.empty()) {
+        for (const auto& h : all) {
+            if (std::find(explicit_allowlist.begin(), explicit_allowlist.end(), h.device_name) !=
+                explicit_allowlist.end()) {
+                out.push_back(h);
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const RdmaHcaAffinity& a, const RdmaHcaAffinity& b) {
+            return std::tuple(!a.same_numa, -a.pcie_common_depth, a.device_name) <
+                   std::tuple(!b.same_numa, -b.pcie_common_depth, b.device_name);
+        });
+        return out;
+    }
+
+    for (const auto& h : all) {
+        if (!h.is_bonded) { out.push_back(h); }
+    }
+    if (out.empty()) { return out; }
+
+    std::sort(out.begin(), out.end(), [](const RdmaHcaAffinity& a, const RdmaHcaAffinity& b) {
+        return std::tuple(!a.same_numa, -a.pcie_common_depth, a.device_name) <
+               std::tuple(!b.same_numa, -b.pcie_common_depth, b.device_name);
+    });
+
+    if (prefer_closest_tier) {
+        const bool best_numa = out.front().same_numa;
+        const int best_depth = out.front().pcie_common_depth;
+        out.erase(std::remove_if(out.begin(), out.end(),
+                                 [&](const RdmaHcaAffinity& h) {
+                                     return h.same_numa != best_numa ||
+                                            h.pcie_common_depth != best_depth;
+                                 }),
+                  out.end());
+    }
+    return out;
+}
+
+std::uint32_t compute_p2p_clique_id(std::span<const std::string> reachable_gpu_uuids) noexcept {
+    if (reachable_gpu_uuids.empty()) { return 0U; }
+    std::vector<std::string> sorted(reachable_gpu_uuids.begin(), reachable_gpu_uuids.end());
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    std::string joined;
+    for (const auto& u : sorted) {
+        if (!joined.empty()) { joined.push_back(','); }
+        joined += u;
+    }
+    const auto h = hash128(joined);
+    return static_cast<std::uint32_t>(h.lo ^ (h.lo >> 32U) ^ h.hi) | 1U;
+}
+
+std::vector<std::pair<std::size_t, std::size_t>>
+match_rdma_rail_endpoints(std::span<const RdmaRailMatchEndpoint> local,
+                          std::span<const RdmaRailMatchEndpoint> remote) {
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    std::vector<bool> used_r(remote.size(), false);
+    for (std::size_t l = 0; l < local.size(); ++l) {
+        if (local[l].network == 0U) { continue; }
+        for (std::size_t r = 0; r < remote.size(); ++r) {
+            if (!used_r[r] && local[l].link_layer == remote[r].link_layer &&
+                remote[r].network == local[l].network) {
+                pairs.emplace_back(l, r);
+                used_r[r] = true;
+                break;
+            }
+        }
+    }
+    if (!pairs.empty()) { return pairs; }
+
+    // Stage 2: no shared /24 subnet (e.g. L3-routed RoCE v2 across Leaf switches or InfiniBand).
+    std::fill(used_r.begin(), used_r.end(), false);
+    for (std::size_t l = 0; l < local.size(); ++l) {
+        for (std::size_t r = 0; r < remote.size(); ++r) {
+            if (!used_r[r] && local[l].link_layer == remote[r].link_layer) {
+                pairs.emplace_back(l, r);
+                used_r[r] = true;
+                break;
+            }
+        }
+    }
+    return pairs;
 }
 
 } // namespace ninfer

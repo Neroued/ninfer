@@ -6,6 +6,7 @@
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/comm/transfer.h"
+#include "ninfer/core/cpu_topology.h"
 
 #include <cstring>
 #include <vector>
@@ -239,4 +240,94 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
     d_hub.disconnect_peer(p_key, std::chrono::steady_clock::now() + std::chrono::seconds(2));
     p_hub.disconnect_inbound(d_key.instance_id, d_key.incarnation_epoch);
     CHECK_FALSE(d_hub.is_peer_connected(p_key, ninfer::context::StorageTier::Device));
+}
+
+
+TEST_CASE("Fabric PCIe HCA tier selection and RDMA rail matching") {
+    SUBCASE("sysfs_common_path_depth") {
+        CHECK(ninfer::sysfs_common_path_depth(
+                  "/sys/devices/pci000f:00/000f:00:00.0/000f:01:00.0",
+                  "/sys/devices/pci0000:00/0000:00:00.0/0000:01:00.0") == 2);
+        CHECK(ninfer::sysfs_common_path_depth(
+                  "/sys/devices/pci0000:48/0000:48:02.0/0000:49:00.0/0000:4a:00.0/0000:4f:00.0",
+                  "/sys/devices/pci0000:48/0000:48:02.0/0000:49:00.0/0000:4a:01.0/0000:53:00.0") ==
+              5);
+        CHECK(ninfer::sysfs_common_path_depth("", "/sys/devices") == 0);
+    }
+
+    SUBCASE("DGX Spark Socket-Direct dual-PF tie preserves both 100G rails") {
+        const std::vector<ninfer::RdmaHcaAffinity> all = {
+            {"rocep1s0f0", "/sys/devices/pci0000:00/0000:00:00.0/0000:01:00.0", -1, 2, true, false},
+            {"roceP2p1s0f0", "/sys/devices/pci0002:00/0002:00:00.0/0002:01:00.0", -1, 2, true, false},
+        };
+        const auto kept = ninfer::select_preferred_hca_tier(all, {}, /*prefer_closest_tier=*/true);
+        REQUIRE(kept.size() == 2U);
+    }
+
+    SUBCASE("16-die 8-NIC + bond server selects only PXB-local non-bonded NIC") {
+        const std::vector<ninfer::RdmaHcaAffinity> all = {
+            {"mlx5_bond_0", "/sys/devices/pci0000:94/0000:94:06.0", 2, 2, false, true},
+            {"mlx5_0", "/sys/devices/pci0000:48/0000:48:02.0/0000:49:00.0/0000:4a:01.0", 0, 5, true, false},
+            {"mlx5_1", "/sys/devices/pci0000:56/0000:56:02.0", 0, 2, true, false},
+            {"mlx5_2", "/sys/devices/pci0000:63/0000:63:02.0", 1, 2, false, false},
+        };
+        const auto kept = ninfer::select_preferred_hca_tier(all, {}, /*prefer_closest_tier=*/true);
+        REQUIRE(kept.size() == 1U);
+        CHECK(kept[0].device_name == "mlx5_0");
+
+        // Explicit allowlist overrides auto narrowing & bonded exclusion.
+        const std::vector<std::string> allow = {"mlx5_1", "mlx5_bond_0"};
+        const auto expl = ninfer::select_preferred_hca_tier(all, allow, /*prefer_closest_tier=*/true);
+        REQUIRE(expl.size() == 2U);
+        CHECK(expl[0].device_name == "mlx5_1");
+        CHECK(expl[1].device_name == "mlx5_bond_0");
+    }
+
+    SUBCASE("RDMA rail matching: same-subnet, dead-cable asymmetry, L3 cross-subnet, link_layer") {
+        constexpr std::uint8_t kIB  = 1U;
+        constexpr std::uint8_t kEth = 2U;
+
+        // Reversed dual-PF subnets align 1:1 to exact subnets.
+        const std::vector<ninfer::RdmaRailMatchEndpoint> l_dual = {{kEth, 0xC0A86400U}, {kEth, 0xC0A86500U}};
+        const std::vector<ninfer::RdmaRailMatchEndpoint> r_dual = {{kEth, 0xC0A86500U}, {kEth, 0xC0A86400U}};
+        const auto p_dual = ninfer::match_rdma_rail_endpoints(l_dual, r_dual);
+        REQUIRE(p_dual.size() == 2U);
+        CHECK(p_dual[0] == std::pair<std::size_t, std::size_t>{0U, 1U});
+        CHECK(p_dual[1] == std::pair<std::size_t, std::size_t>{1U, 0U});
+
+        // One link down on peer -> only the matching subnet pairs (no cross-subnet mispairing).
+        const std::vector<ninfer::RdmaRailMatchEndpoint> r_one = {{kEth, 0xC0A86400U}};
+        const auto p_one = ninfer::match_rdma_rail_endpoints(l_dual, r_one);
+        REQUIRE(p_one.size() == 1U);
+        CHECK(p_one[0] == std::pair<std::size_t, std::size_t>{0U, 0U});
+
+        // L3-routed RoCE v2 across different /24 subnets (0 same-subnet matches -> Stage 2 pairs).
+        const std::vector<ninfer::RdmaRailMatchEndpoint> l_l3 = {{kEth, 0xAC1A1000U}, {kEth, 0xAC1A1200U}};
+        const std::vector<ninfer::RdmaRailMatchEndpoint> r_l3 = {{kEth, 0xAC1A1400U}, {kEth, 0xAC1A1100U}};
+        const auto p_l3 = ninfer::match_rdma_rail_endpoints(l_l3, r_l3);
+        REQUIRE(p_l3.size() == 2U);
+        CHECK(p_l3[0] == std::pair<std::size_t, std::size_t>{0U, 0U});
+        CHECK(p_l3[1] == std::pair<std::size_t, std::size_t>{1U, 1U});
+
+        // IB never pairs with Ethernet.
+        const std::vector<ninfer::RdmaRailMatchEndpoint> l_ib = {{kIB, 0U}};
+        CHECK(ninfer::match_rdma_rail_endpoints(l_ib, r_l3).empty());
+        const auto p_ib = ninfer::match_rdma_rail_endpoints(l_ib, l_ib);
+        REQUIRE(p_ib.size() == 1U);
+    }
+
+    SUBCASE("P2P clique ID determinism and local host identity") {
+        CHECK(ninfer::compute_p2p_clique_id({}) == 0U);
+        const std::vector<std::string> a = {"gpu-b", "gpu-a", "gpu-a"};
+        const std::vector<std::string> b = {"gpu-a", "gpu-b"};
+        const std::vector<std::string> c = {"gpu-a", "gpu-c"};
+        CHECK(ninfer::compute_p2p_clique_id(a) != 0U);
+        CHECK(ninfer::compute_p2p_clique_id(a) == ninfer::compute_p2p_clique_id(b));
+        CHECK(ninfer::compute_p2p_clique_id(a) != ninfer::compute_p2p_clique_id(c));
+
+        const auto& hid = ninfer::query_local_host_identity();
+        if (!hid.boot_id.empty()) {
+            CHECK(ninfer::derive_host_node_id(hid.boot_id) != 0U);
+        }
+    }
 }

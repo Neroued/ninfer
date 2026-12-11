@@ -8,57 +8,68 @@ function(ninfer_add_ops_test target source)
   set_tests_properties(${target} PROPERTIES TIMEOUT 300)
 endfunction()
 
-ninfer_add_ops_test(test_ops_linear linear/test_linear.cu
-  LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
-ninfer_add_ops_test(test_ops_linear_pool linear/test_linear_pool.cu
-  LIBS ninfer_ops_linear)
+if(TARGET ninfer_ops_linear)
+  ninfer_add_ops_test(test_ops_linear linear/test_linear.cu
+    LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
+  ninfer_add_ops_test(test_ops_linear_pool linear/test_linear_pool.cu
+    LIBS ninfer_ops_linear)
+endif()
 
-ninfer_add_ops_test(test_ops_base base/test_base_wave1a.cu
-  LIBS ninfer_ops_base)
-ninfer_add_ops_test(test_ops_base_packet base/test_base_packet_interop.cu
-  LIBS ninfer_ops_base ninfer_ops_linear)
+if(TARGET ninfer_ops_base)
+  ninfer_add_ops_test(test_ops_base base/test_base_wave1a.cu
+    LIBS ninfer_ops_base)
+  ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_wave1b.cu
+    LIBS ninfer_ops_base)
+  ninfer_add_ops_test(test_ops_base_decode base/test_base_wave1c.cu
+    LIBS ninfer_ops_base)
+endif()
 
-ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_wave1b.cu
-  LIBS ninfer_ops_base)
+if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)
+  ninfer_add_ops_test(test_ops_base_packet base/test_base_packet_interop.cu
+    LIBS ninfer_ops_base ninfer_ops_linear)
+endif()
 
-ninfer_add_ops_test(test_ops_base_decode base/test_base_wave1c.cu
-  LIBS ninfer_ops_base)
+if(TARGET ninfer_ops_attention)
+  ninfer_add_ops_test(test_ops_attention_noncausal attention/test_attention_noncausal.cu
+    LIBS ninfer_ops_attention)
+  ninfer_add_ops_test(test_ops_attention_context_swa attention/test_attention_context_swa.cu
+    LIBS ninfer_ops_attention)
+  ninfer_add_ops_test(test_ops_attention_lse_merge attention/test_attention_lse_merge.cu
+    LIBS ninfer_ops_attention)
+endif()
 
-ninfer_add_ops_test(test_ops_attention_noncausal attention/test_attention_noncausal.cu
-  LIBS ninfer_ops_attention)
+if(TARGET ninfer_ops_attention AND TARGET ninfer_ops_base)
+  ninfer_add_ops_test(test_ops_attention_causal attention/test_attention_causal.cu
+    LIBS ninfer_ops_attention ninfer_ops_base)
+endif()
 
-ninfer_add_ops_test(test_ops_attention_context_swa attention/test_attention_context_swa.cu
-  LIBS ninfer_ops_attention)
+if(TARGET ninfer_ops_linear_attention)
+  ninfer_add_ops_test(test_ops_linear_attention_causal_conv linear_attention/test_causal_conv.cu
+    LIBS ninfer_ops_linear_attention)
+  ninfer_add_ops_test(test_ops_linear_attention_gdn linear_attention/test_gdn.cu
+    LIBS ninfer_ops_linear_attention)
+  ninfer_add_ops_test(test_ops_linear_attention_kda linear_attention/test_kda.cu
+    LIBS ninfer_ops_linear_attention)
+endif()
 
-ninfer_add_ops_test(test_ops_attention_causal attention/test_attention_causal.cu
-  LIBS ninfer_ops_attention ninfer_ops_base)
+if(TARGET ninfer_ops_moe)
+  ninfer_add_ops_test(test_ops_moe_routing moe/test_moe_routing.cu
+    LIBS ninfer_ops_moe)
+  ninfer_add_ops_test(test_ops_moe_bf16_backend moe/test_moe_bf16_backend.cu
+    LIBS ninfer_ops_moe ninfer_comm)
+  ninfer_add_ops_test(test_ops_moe_int_and_cpu moe/test_moe_int_and_cpu.cu
+    LIBS ninfer_ops_moe)
+  ninfer_add_ops_test(test_ops_moe_ep_wire moe/test_moe_ep_wire.cu
+    LIBS ninfer_ops_moe)
+endif()
 
-ninfer_add_ops_test(test_ops_linear_attention_causal_conv linear_attention/test_causal_conv.cu
-  LIBS ninfer_ops_linear_attention)
+if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_linear)
+  ninfer_add_ops_test(test_ops_moe_nvfp4 moe/test_moe_nvfp4.cu
+    LIBS ninfer_ops_moe ninfer_ops_linear)
+  ninfer_add_ops_test(test_ops_moe_fp8 moe/test_moe_fp8.cu
+    LIBS ninfer_ops_moe ninfer_ops_linear)
+endif()
 
-ninfer_add_ops_test(test_ops_linear_attention_gdn linear_attention/test_gdn.cu
-  LIBS ninfer_ops_linear_attention)
-
-ninfer_add_ops_test(test_ops_linear_attention_kda linear_attention/test_kda.cu
-  LIBS ninfer_ops_linear_attention)
-
-ninfer_add_ops_test(test_ops_moe_routing moe/test_moe_routing.cu
-  LIBS ninfer_ops_moe)
-
-ninfer_add_ops_test(test_ops_moe_bf16_backend moe/test_moe_bf16_backend.cu
-  LIBS ninfer_ops_moe ninfer_comm)
-
-ninfer_add_ops_test(test_ops_moe_nvfp4 moe/test_moe_nvfp4.cu
-  LIBS ninfer_ops_moe ninfer_ops_linear)
-
-ninfer_add_ops_test(test_ops_moe_fp8 moe/test_moe_fp8.cu
-  LIBS ninfer_ops_moe ninfer_ops_linear)
-
-ninfer_add_ops_test(test_ops_moe_int_and_cpu moe/test_moe_int_and_cpu.cu
-  LIBS ninfer_ops_moe)
-
-ninfer_add_ops_test(test_ops_attention_lse_merge attention/test_attention_lse_merge.cu
-  LIBS ninfer_ops_attention)
-
-ninfer_add_ops_test(test_ops_moe_ep_wire moe/test_moe_ep_wire.cu
-  LIBS ninfer_ops_moe)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
+endif()

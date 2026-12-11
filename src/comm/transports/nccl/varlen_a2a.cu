@@ -7,7 +7,8 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(__has_include)
+#if (!defined(NINFER_COMM_ENABLE_NCCL_DEVICE_API) || NINFER_COMM_ENABLE_NCCL_DEVICE_API) && \
+    defined(__has_include)
 #if __has_include(<nccl_device.h>)
 #define NINFER_HAS_NCCL_DEVICE_API 1
 #include <nccl_device.h>

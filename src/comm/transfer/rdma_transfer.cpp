@@ -1,9 +1,8 @@
 #include "comm/internal_plugins.h"
 #include "comm/transports/roce_verbs/rdma.h"
 #include "ninfer/comm/transfer.h"
+#include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/log.h"
-
-#include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
 #include <infiniband/verbs.h>
@@ -33,7 +32,7 @@ constexpr std::uint32_t kRdmaGdrOfferMagic     = 0x5247444FU; // "RGDO"
 constexpr std::uint32_t kRdmaGdrAnswerMagic    = 0x52474441U; // "RGDA"
 constexpr std::uint32_t kRdmaStagedOfferMagic  = 0x5253544FU; // "RSTO"
 constexpr std::uint32_t kRdmaStagedAnswerMagic = 0x52535441U; // "RSTA"
-constexpr std::uint32_t kRdmaWireVersion       = 1U;
+constexpr std::uint32_t kRdmaWireVersion       = 2U;
 constexpr std::size_t kMaxRdmaRails            = 8U;
 constexpr std::size_t kStagedSlots             = 8U;
 constexpr std::size_t kCtrlSlots        = 64U;
@@ -44,19 +43,20 @@ constexpr std::uint32_t kPullReqMagic          = 0x5250554CU; // "RPUL"
 constexpr std::uint32_t kCreditMagic           = 0x52435244U; // "RCRD"
 
 using RegDmabufMrFn = ibv_mr* (*)(ibv_pd*, std::uint64_t, std::size_t, std::uint64_t, int, int);
+// Dynamic CUDA Driver API ABI for DMA-BUF export (avoids compile-time dependency on <cuda.h> /
+// CUDA::cuda_driver, keeping compatibility with non-DMA-BUF drivers & peermem stacks).
+using CuMemGetHandleForAddressRangeFn = int (*)(void*, std::uint64_t, std::size_t, int,
+                                                std::uint64_t);
+constexpr int kCuMemRangeHandleTypeDmaBufFd = 0x1;
 
-std::vector<roce::Port> select_rdma_ports(const PdTransferConfig& cfg) {
-    auto ports = roce::discover_ports();
-    if (!cfg.rdma_hcas.empty()) {
-        std::vector<roce::Port> filtered;
-        for (const auto& p : ports) {
-            if (std::find(cfg.rdma_hcas.begin(), cfg.rdma_hcas.end(), p.device) !=
-                cfg.rdma_hcas.end()) {
-                filtered.push_back(p);
-            }
-        }
-        ports = std::move(filtered);
-    }
+std::vector<roce::Port> select_rdma_ports(const PdTransferConfig& cfg, int device_id) {
+    roce::PortDiscoveryOptions opts{};
+    opts.device_id                 = device_id;
+    opts.hcas                      = cfg.rdma_hcas;
+    opts.forced_gid_index          = cfg.rdma_gid_index;
+    opts.allow_infiniband          = true;
+    opts.prefer_closest_pcie_tier  = cfg.rdma_hcas.empty();
+    auto ports = roce::discover_ports(opts);
     if (ports.size() > kMaxRdmaRails) { ports.resize(kMaxRdmaRails); }
     return ports;
 }
@@ -89,24 +89,31 @@ void transition_qp_init(ibv_qp* qp, std::uint8_t port_num, int access_flags) {
     }
 }
 
-void transition_qp_rtr_rts(ibv_qp* qp, std::uint8_t local_port, std::uint32_t local_gid_idx,
-                           std::uint32_t local_psn, std::uint8_t mtu,
-                           const std::array<std::byte, 16>& remote_gid, std::uint32_t remote_qpn,
-                           std::uint32_t remote_psn, std::uint8_t traffic_class, std::uint8_t sl) {
+void transition_qp_rtr_rts(ibv_qp* qp, std::uint8_t local_port, std::uint8_t link_layer,
+                           std::uint32_t local_gid_idx, std::uint32_t local_psn, std::uint8_t mtu,
+                           std::uint16_t remote_lid, const std::array<std::byte, 16>& remote_gid,
+                           std::uint32_t remote_qpn, std::uint32_t remote_psn,
+                           std::uint8_t traffic_class, std::uint8_t sl,
+                           std::uint8_t max_dest_rd_atomic, std::uint8_t max_rd_atomic) {
     ibv_qp_attr rtr{};
-    rtr.qp_state              = IBV_QPS_RTR;
-    rtr.path_mtu              = static_cast<ibv_mtu>(mtu);
-    rtr.dest_qp_num           = remote_qpn;
-    rtr.rq_psn                = remote_psn;
-    rtr.max_dest_rd_atomic    = 16;
-    rtr.min_rnr_timer         = 12;
-    rtr.ah_attr.is_global     = 1;
-    rtr.ah_attr.port_num      = local_port;
-    rtr.ah_attr.sl            = sl;
-    rtr.ah_attr.grh.sgid_index = static_cast<std::uint8_t>(local_gid_idx);
-    rtr.ah_attr.grh.hop_limit  = 64;
-    rtr.ah_attr.grh.traffic_class = traffic_class;
-    std::memcpy(rtr.ah_attr.grh.dgid.raw, remote_gid.data(), 16U);
+    rtr.qp_state           = IBV_QPS_RTR;
+    rtr.path_mtu           = static_cast<ibv_mtu>(mtu);
+    rtr.dest_qp_num        = remote_qpn;
+    rtr.rq_psn             = remote_psn;
+    rtr.max_dest_rd_atomic = max_dest_rd_atomic;
+    rtr.min_rnr_timer      = 12;
+    rtr.ah_attr.port_num   = local_port;
+    rtr.ah_attr.sl         = sl;
+    if (link_layer == IBV_LINK_LAYER_INFINIBAND) {
+        rtr.ah_attr.is_global = 0;
+        rtr.ah_attr.dlid      = remote_lid;
+    } else {
+        rtr.ah_attr.is_global         = 1;
+        rtr.ah_attr.grh.sgid_index    = static_cast<std::uint8_t>(local_gid_idx);
+        rtr.ah_attr.grh.hop_limit     = 64;
+        rtr.ah_attr.grh.traffic_class = traffic_class;
+        std::memcpy(rtr.ah_attr.grh.dgid.raw, remote_gid.data(), 16U);
+    }
 
     int rc = ibv_modify_qp(qp, &rtr,
                            IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
@@ -121,7 +128,7 @@ void transition_qp_rtr_rts(ibv_qp* qp, std::uint8_t local_port, std::uint32_t lo
     rts.retry_cnt     = 7;
     rts.rnr_retry     = 7;
     rts.sq_psn        = local_psn;
-    rts.max_rd_atomic = 16;
+    rts.max_rd_atomic = max_rd_atomic;
     rc = ibv_modify_qp(qp, &rts,
                        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
                            IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC);
@@ -171,15 +178,44 @@ struct BinR {
 
 struct RailDev {
     roce::Port port{};
-    ibv_context* ctx = nullptr;
-    ibv_pd* pd       = nullptr;
-    std::uint8_t mtu = IBV_MTU_4096;
+    ibv_context* ctx               = nullptr;
+    ibv_pd* pd                     = nullptr;
+    std::uint8_t mtu               = IBV_MTU_4096;
+    std::uint8_t max_init_rd_atom  = 16;
+    std::uint8_t max_dest_rd_atom  = 16;
+    std::size_t max_msg_bytes      = 16U << 20;
 
     ~RailDev() {
         if (pd != nullptr) { ibv_dealloc_pd(pd); }
         if (ctx != nullptr) { ibv_close_device(ctx); }
     }
 };
+
+std::unique_ptr<RailDev> open_rail_dev(const roce::Port& p) {
+    auto rd  = std::make_unique<RailDev>();
+    rd->port = p;
+    rd->ctx  = open_hca_by_name(p.device);
+    if (rd->ctx == nullptr) { return nullptr; }
+    rd->pd = ibv_alloc_pd(rd->ctx);
+    if (rd->pd == nullptr) { return nullptr; }
+    ibv_device_attr dattr{};
+    if (ibv_query_device(rd->ctx, &dattr) == 0) {
+        if (dattr.max_qp_init_rd_atom > 0) {
+            rd->max_init_rd_atom = static_cast<std::uint8_t>(std::min(16, dattr.max_qp_init_rd_atom));
+        }
+        if (dattr.max_qp_rd_atom > 0) {
+            rd->max_dest_rd_atom = static_cast<std::uint8_t>(std::min(16, dattr.max_qp_rd_atom));
+        }
+    }
+    ibv_port_attr pattr{};
+    if (ibv_query_port(rd->ctx, p.port, &pattr) == 0) {
+        rd->mtu = pattr.active_mtu;
+        if (pattr.max_msg_sz > 0U) {
+            rd->max_msg_bytes = std::min<std::size_t>(16U << 20, pattr.max_msg_sz);
+        }
+    }
+    return rd;
+}
 
 bool validate_op_bounds(std::size_t arena_bytes, std::uint64_t offset, std::size_t row_bytes,
                         std::size_t pitch, std::size_t height) noexcept {
@@ -191,26 +227,21 @@ bool validate_op_bounds(std::size_t arena_bytes, std::uint64_t offset, std::size
     return (height - 1U) * eff_pitch + row_bytes <= arena_bytes - offset;
 }
 
-// Pair local rails to remote rails preferring identical IPv4 subnet, falling back to index order.
 std::vector<std::pair<std::size_t, std::size_t>>
-match_rails(const std::vector<std::unique_ptr<RailDev>>& local,
-            const std::vector<std::uint32_t>& remote_nets) {
-    std::vector<std::pair<std::size_t, std::size_t>> pairs;
-    std::vector<bool> used_r(remote_nets.size(), false);
-    for (std::size_t l = 0; l < local.size(); ++l) {
-        for (std::size_t r = 0; r < remote_nets.size(); ++r) {
-            if (!used_r[r] && remote_nets[r] == local[l]->port.network) {
-                pairs.emplace_back(l, r);
-                used_r[r] = true;
-                break;
-            }
-        }
+match_rails(const std::vector<std::size_t>& local_indices,
+            const std::vector<std::unique_ptr<RailDev>>& rails,
+            const std::vector<RdmaRailMatchEndpoint>& remote) {
+    std::vector<RdmaRailMatchEndpoint> local_eps;
+    local_eps.reserve(local_indices.size());
+    for (std::size_t idx : local_indices) {
+        local_eps.push_back(
+            RdmaRailMatchEndpoint{rails[idx]->port.link_layer, rails[idx]->port.network});
     }
-    if (pairs.empty()) {
-        const std::size_t n = std::min(local.size(), remote_nets.size());
-        for (std::size_t i = 0; i < n; ++i) { pairs.emplace_back(i, i); }
-    }
-    return pairs;
+    const auto matched = match_rdma_rail_endpoints(local_eps, remote);
+    std::vector<std::pair<std::size_t, std::size_t>> out;
+    out.reserve(matched.size());
+    for (const auto& [li, ri] : matched) { out.emplace_back(local_indices[li], ri); }
+    return out;
 }
 
 // =================================================================================================
@@ -237,8 +268,9 @@ public:
     TransferWindowHandle register_arena(MemorySpan span, Hash128 kv_abi_fingerprint) override {
         validate_memory_span(span);
         std::lock_guard<std::mutex> lock(mu_);
-        ensure_rails_locked();
-        if (rails_.empty()) { throw ArenaUnsupported("rdma_gdr: no active RoCE v2 HCAs discovered"); }
+        const int dev_id = is_device_memory(span.kind) ? span.device_id : -1;
+        ensure_rails_locked(dev_id);
+        if (rails_.empty()) { throw ArenaUnsupported("rdma_gdr: no active RDMA HCAs discovered"); }
 
         const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
         WindowRec w{};
@@ -247,63 +279,71 @@ public:
         w.kv_abi = kv_abi_fingerprint;
         w.mrs.resize(rails_.size(), nullptr);
 
-        auto dereg_partial = [&]() {
-            for (auto*& mr : w.mrs) {
-                if (mr != nullptr) {
-                    ibv_dereg_mr(mr);
-                    mr = nullptr;
+        std::size_t ok_rails = 0;
+        std::string last_failures;
+        int dmabuf_fd_attempted = 0; // 0 = not tried, 1 = exported, -1 = unavailable
+        auto* reg_dmabuf =
+            reinterpret_cast<RegDmabufMrFn>(::dlsym(RTLD_DEFAULT, "ibv_reg_dmabuf_mr"));
+
+        auto ensure_dmabuf_fd = [&]() -> int {
+            if (dmabuf_fd_attempted != 0) { return w.dmabuf_fd; }
+            dmabuf_fd_attempted = -1;
+            if (!is_device_memory(span.kind) || reg_dmabuf == nullptr) { return -1; }
+            auto* get_handle = reinterpret_cast<CuMemGetHandleForAddressRangeFn>(
+                ::dlsym(RTLD_DEFAULT, "cuMemGetHandleForAddressRange"));
+            if (get_handle == nullptr) {
+                void* libcuda = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+                if (libcuda != nullptr) {
+                    get_handle = reinterpret_cast<CuMemGetHandleForAddressRangeFn>(
+                        ::dlsym(libcuda, "cuMemGetHandleForAddressRange"));
+                    ::dlclose(libcuda);
                 }
             }
+            if (get_handle == nullptr) { return -1; }
+            int fd       = -1;
+            const int rc = get_handle(&fd, reinterpret_cast<std::uint64_t>(span.data), span.bytes,
+                                      kCuMemRangeHandleTypeDmaBufFd, 0ULL);
+            if (rc == 0 && fd >= 0) {
+                w.dmabuf_fd         = fd;
+                dmabuf_fd_attempted = 1;
+                return fd;
+            }
+            return -1;
+        };
+
+        for (std::size_t r = 0; r < rails_.size(); ++r) {
+            // 1) Try standard ibv_reg_mr (HostPinned, nvidia_peermem, peermem drivers).
+            w.mrs[r] = ibv_reg_mr(rails_[r]->pd, span.data, span.bytes, access);
+            if (w.mrs[r] != nullptr) {
+                ++ok_rails;
+                continue;
+            }
+            const int reg_err = errno;
+            // 2) Try dynamic DMA-BUF MR for GPU Device memory if available.
+            const int fd = ensure_dmabuf_fd();
+            if (fd >= 0 && reg_dmabuf != nullptr) {
+                w.mrs[r] = reg_dmabuf(rails_[r]->pd, 0ULL, span.bytes,
+                                      reinterpret_cast<std::uint64_t>(span.data), fd, access);
+                if (w.mrs[r] != nullptr) {
+                    ++ok_rails;
+                    continue;
+                }
+            }
+            if (!last_failures.empty()) { last_failures += "; "; }
+            last_failures += rails_[r]->port.device + " errno=" + std::to_string(reg_err);
+            log::warn("rdma_gdr", "skipping HCA '" + rails_[r]->port.device +
+                                      "': ibv_reg_mr failed (errno=" + std::to_string(reg_err) +
+                                      ")");
+        }
+
+        if (ok_rails == 0U) {
             if (w.dmabuf_fd >= 0) {
                 ::close(w.dmabuf_fd);
                 w.dmabuf_fd = -1;
             }
-        };
-
-        // 1) Try standard ibv_reg_mr (works for HostPinned, nvidia_peermem, itr_peer_mem_drv).
-        bool all_ok = true;
-        int reg_err = 0;
-        for (std::size_t r = 0; r < rails_.size(); ++r) {
-            w.mrs[r] = ibv_reg_mr(rails_[r]->pd, span.data, span.bytes, access);
-            if (w.mrs[r] == nullptr) {
-                reg_err = errno;
-                all_ok  = false;
-                break;
-            }
-        }
-        if (!all_ok) {
-            dereg_partial();
-            // 2) Try CUDA DMA-BUF MR registration for GPU Device memory if available.
-            if (is_device_memory(span.kind)) {
-                auto* reg_dmabuf = reinterpret_cast<RegDmabufMrFn>(
-                    ::dlsym(RTLD_DEFAULT, "ibv_reg_dmabuf_mr"));
-                if (reg_dmabuf != nullptr) {
-                    int fd = -1;
-                    const CUresult cur = cuMemGetHandleForAddressRange(
-                        &fd, reinterpret_cast<CUdeviceptr>(span.data), span.bytes,
-                        CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
-                    if (cur == CUDA_SUCCESS && fd >= 0) {
-                        w.dmabuf_fd = fd;
-                        bool db_ok  = true;
-                        for (std::size_t r = 0; r < rails_.size(); ++r) {
-                            w.mrs[r] = reg_dmabuf(rails_[r]->pd, 0ULL, span.bytes,
-                                                  reinterpret_cast<std::uint64_t>(span.data),
-                                                  fd, access);
-                            if (w.mrs[r] == nullptr) {
-                                db_ok = false;
-                                break;
-                            }
-                        }
-                        if (db_ok) { all_ok = true; }
-                    }
-                }
-            }
-            if (!all_ok) {
-                dereg_partial();
-                throw ArenaUnsupported(
-                    "rdma_gdr: ibv_reg_mr (errno=" + std::to_string(reg_err) +
-                    ") and dma-buf MR unsupported for this arena (use rdma_staged on UMA/non-peermem)");
-            }
+            throw ArenaUnsupported(
+                "rdma_gdr: MR registration failed on all HCAs (" + last_failures +
+                "); use rdma_staged on UMA/non-peermem hosts");
         }
 
         const auto id = w.id;
@@ -328,26 +368,39 @@ public:
 
     std::vector<std::byte> prepare_connect_offer(const TransferPeerKey& /*local*/,
                                                  const TransferPeerKey& remote,
-                                                 TransferWindowHandle /*local_window*/,
+                                                 TransferWindowHandle local_window,
                                                  TransferQoS /*qos*/) override {
         std::lock_guard<std::mutex> lock(mu_);
-        ensure_rails_locked();
-        auto peer = std::make_unique<PeerConn>();
+        auto wit = windows_.find(local_window.window_id);
+        if (wit == windows_.end()) {
+            throw std::invalid_argument("rdma_gdr::prepare_connect_offer: unknown local window");
+        }
+        std::vector<std::size_t> usable_rails;
+        for (std::size_t r = 0; r < rails_.size() && r < wit->second.mrs.size(); ++r) {
+            if (wit->second.mrs[r] != nullptr) { usable_rails.push_back(r); }
+        }
+        if (usable_rails.empty()) {
+            throw std::runtime_error("rdma_gdr::prepare_connect_offer: no registered rails");
+        }
+
+        auto peer    = std::make_unique<PeerConn>();
         peer->remote = remote;
         const std::uint32_t qpr = std::clamp<std::uint32_t>(cfg_.rdma_qps_per_rail, 1U, 4U);
 
         BinW w;
         w.pod(kRdmaGdrOfferMagic);
         w.pod(kRdmaWireVersion);
-        w.pod(static_cast<std::uint32_t>(rails_.size()));
+        w.pod(static_cast<std::uint32_t>(usable_rails.size()));
         w.pod(qpr);
 
-        for (std::size_t r = 0; r < rails_.size(); ++r) {
+        for (std::size_t r : usable_rails) {
             auto& rd = *rails_[r];
             RailQps rq{};
             rq.local_rail = r;
             rq.cq         = ibv_create_cq(rd.ctx, 1024, nullptr, nullptr, 0);
             if (rq.cq == nullptr) { throw std::runtime_error("rdma_gdr: ibv_create_cq failed"); }
+            w.pod(rd.port.link_layer);
+            w.pod(rd.port.lid);
             w.pod(rd.port.network);
             w.pod(rd.port.gid);
             w.pod(rd.mtu);
@@ -392,25 +445,30 @@ public:
         const std::uint32_t rem_rails = rd.pod<std::uint32_t>();
         const std::uint32_t qpr       = rd.pod<std::uint32_t>();
         struct RemRail {
-            std::uint32_t network = 0;
+            std::uint8_t link_layer = IBV_LINK_LAYER_ETHERNET;
+            std::uint16_t lid       = 0;
+            std::uint32_t network   = 0;
             std::array<std::byte, 16> gid{};
             std::uint8_t mtu = IBV_MTU_4096;
             std::vector<std::uint32_t> qpns;
             std::vector<std::uint32_t> psns;
         };
         std::vector<RemRail> rem(rem_rails);
-        std::vector<std::uint32_t> rem_nets;
+        std::vector<RdmaRailMatchEndpoint> rem_eps;
+        rem_eps.reserve(rem_rails);
         for (std::uint32_t i = 0; i < rem_rails; ++i) {
-            rem[i].network = rd.pod<std::uint32_t>();
-            rem[i].gid     = rd.pod<std::array<std::byte, 16>>();
-            rem[i].mtu     = rd.pod<std::uint8_t>();
+            rem[i].link_layer = rd.pod<std::uint8_t>();
+            rem[i].lid        = rd.pod<std::uint16_t>();
+            rem[i].network    = rd.pod<std::uint32_t>();
+            rem[i].gid        = rd.pod<std::array<std::byte, 16>>();
+            rem[i].mtu        = rd.pod<std::uint8_t>();
             rem[i].qpns.resize(qpr);
             rem[i].psns.resize(qpr);
             for (std::uint32_t q = 0; q < qpr; ++q) {
                 rem[i].qpns[q] = rd.pod<std::uint32_t>();
                 rem[i].psns[q] = rd.pod<std::uint32_t>();
             }
-            rem_nets.push_back(rem[i].network);
+            rem_eps.push_back(RdmaRailMatchEndpoint{rem[i].link_layer, rem[i].network});
         }
 
         std::lock_guard<std::mutex> lock(mu_);
@@ -418,7 +476,11 @@ public:
         if (wit == windows_.end()) {
             throw std::invalid_argument("rdma_gdr::accept_peer: unknown local window");
         }
-        const auto pairs = match_rails(rails_, rem_nets);
+        std::vector<std::size_t> usable_local;
+        for (std::size_t r = 0; r < rails_.size() && r < wit->second.mrs.size(); ++r) {
+            if (wit->second.mrs[r] != nullptr) { usable_local.push_back(r); }
+        }
+        const auto pairs = match_rails(usable_local, rails_, rem_eps);
         if (pairs.empty()) { throw std::runtime_error("rdma_gdr::accept_peer: no matching rails"); }
 
         const std::uint8_t tc =
@@ -446,6 +508,7 @@ public:
             if (rq.cq == nullptr) { throw std::runtime_error("rdma_gdr: server ibv_create_cq failed"); }
 
             w.pod(static_cast<std::uint32_t>(ridx)); // Tells client which of its rails matched
+            w.pod(ldev.port.lid);
             w.pod(ldev.port.gid);
             w.pod(eff_mtu);
             w.pod(wit->second.mrs[lidx]->rkey);
@@ -464,8 +527,10 @@ public:
                                    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
                                        IBV_ACCESS_REMOTE_WRITE);
                 const std::uint32_t psn = (qp->qp_num * 0x9e3779b1U + q + 7U) & 0xFFFFFFU;
-                transition_qp_rtr_rts(qp, ldev.port.port, ldev.port.gid_index, psn, eff_mtu,
-                                      rr.gid, rr.qpns[q], rr.psns[q], tc, cfg_.rdma_sl);
+                transition_qp_rtr_rts(qp, ldev.port.port, ldev.port.link_layer,
+                                      ldev.port.gid_index, psn, eff_mtu, rr.lid, rr.gid,
+                                      rr.qpns[q], rr.psns[q], tc, cfg_.rdma_sl,
+                                      ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
                 rq.qps.push_back(qp);
                 rq.psns.push_back(psn);
                 w.pod(qp->qp_num);
@@ -508,6 +573,7 @@ public:
         std::vector<RailQps> active_rails;
         for (std::uint32_t i = 0; i < n_pairs; ++i) {
             const std::uint32_t c_rail_idx = rd.pod<std::uint32_t>();
+            const std::uint16_t srv_lid    = rd.pod<std::uint16_t>();
             const auto srv_gid             = rd.pod<std::array<std::byte, 16>>();
             const std::uint8_t eff_mtu     = rd.pod<std::uint8_t>();
             const std::uint32_t rem_rkey   = rd.pod<std::uint32_t>();
@@ -517,9 +583,10 @@ public:
             for (std::uint32_t q = 0; q < qpr; ++q) {
                 const std::uint32_t srv_qpn = rd.pod<std::uint32_t>();
                 const std::uint32_t srv_psn = rd.pod<std::uint32_t>();
-                transition_qp_rtr_rts(rq.qps.at(q), ldev.port.port, ldev.port.gid_index,
-                                      rq.psns.at(q), eff_mtu, srv_gid, srv_qpn, srv_psn, tc,
-                                      cfg_.rdma_sl);
+                transition_qp_rtr_rts(rq.qps.at(q), ldev.port.port, ldev.port.link_layer,
+                                      ldev.port.gid_index, rq.psns.at(q), eff_mtu, srv_lid,
+                                      srv_gid, srv_qpn, srv_psn, tc, cfg_.rdma_sl,
+                                      ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
             }
             active_rails.push_back(std::move(rq));
         }
@@ -599,8 +666,12 @@ public:
             for (std::size_t r = 0; r < op.height; ++r) {
                 std::size_t rem = op.bytes;
                 std::size_t off = 0;
+                std::size_t max_chunk = 16U << 20;
+                for (const auto& rq : peer.rail_qps) {
+                    max_chunk = std::min(max_chunk, rails_[rq.local_rail]->max_msg_bytes);
+                }
                 while (rem > 0U) {
-                    const std::size_t chunk = std::min<std::size_t>(rem, 16U << 20);
+                    const std::size_t chunk = std::min<std::size_t>(rem, max_chunk);
                     segs.push_back(Seg{op.src_offset + r * sp + off, op.dst_offset + r * dp + off,
                                        chunk});
                     off += chunk;
@@ -814,19 +885,11 @@ private:
         std::chrono::steady_clock::time_point deadline{};
     };
 
-    void ensure_rails_locked() {
+    void ensure_rails_locked(int device_id) {
         if (!rails_.empty()) { return; }
-        const auto ports = select_rdma_ports(cfg_);
+        const auto ports = select_rdma_ports(cfg_, device_id);
         for (const auto& p : ports) {
-            auto rd  = std::make_unique<RailDev>();
-            rd->port = p;
-            rd->ctx  = open_hca_by_name(p.device);
-            if (rd->ctx == nullptr) { continue; }
-            rd->pd = ibv_alloc_pd(rd->ctx);
-            if (rd->pd == nullptr) { continue; }
-            ibv_port_attr pattr{};
-            if (ibv_query_port(rd->ctx, p.port, &pattr) == 0) { rd->mtu = pattr.active_mtu; }
-            rails_.push_back(std::move(rd));
+            if (auto rd = open_rail_dev(p)) { rails_.push_back(std::move(rd)); }
         }
     }
 
@@ -1124,9 +1187,9 @@ public:
     TransferWindowHandle register_arena(MemorySpan span, Hash128 kv_abi_fingerprint) override {
         validate_memory_span(span);
         std::lock_guard<std::mutex> lock(mu_);
-        ensure_rails_locked();
+        ensure_rails_locked(is_device_memory(span.kind) ? span.device_id : -1);
         if (rails_.empty()) {
-            throw ArenaUnsupported("rdma_staged: no active RoCE v2 HCAs discovered");
+            throw ArenaUnsupported("rdma_staged: no active RDMA HCAs discovered");
         }
         const std::uint64_t wid = next_window_id_++;
         windows_.emplace(wid, LocalWin{wid, span, kv_abi_fingerprint});
@@ -1147,8 +1210,8 @@ public:
                                                  TransferWindowHandle local_window,
                                                  TransferQoS /*qos*/) override {
         std::lock_guard<std::mutex> lock(mu_);
-        ensure_rails_locked();
-        if (rails_.empty()) { throw std::runtime_error("rdma_staged: no active RoCE v2 HCAs"); }
+        ensure_rails_locked(is_device_memory(local_window.span.kind) ? local_window.span.device_id : -1);
+        if (rails_.empty()) { throw std::runtime_error("rdma_staged: no active RDMA HCAs"); }
 
         const std::size_t slot_bytes =
             std::max<std::size_t>(1U << 20, (static_cast<std::size_t>(cfg_.staging_ring_mb) << 20) /
@@ -1215,6 +1278,8 @@ public:
             transition_qp_init(sr.ctrl_qp, ldev.port.port, IBV_ACCESS_LOCAL_WRITE);
             sr.ctrl_psn = (sr.ctrl_qp->qp_num * 0x9e3779b1U + 13U) & 0xFFFFFFU;
 
+            w.pod(ldev.port.link_layer);
+            w.pod(ldev.port.lid);
             w.pod(ldev.port.network);
             w.pod(ldev.port.gid);
             w.pod(ldev.mtu);
@@ -1246,7 +1311,9 @@ public:
         const std::uint32_t cli_nrails     = rd.pod<std::uint32_t>();
 
         struct CliRail {
-            std::uint32_t net = 0;
+            std::uint8_t link_layer = IBV_LINK_LAYER_ETHERNET;
+            std::uint16_t lid       = 0;
+            std::uint32_t net       = 0;
             std::array<std::byte, 16> gid{};
             std::uint8_t mtu       = IBV_MTU_4096;
             std::uint32_t rkey     = 0;
@@ -1256,17 +1323,20 @@ public:
             std::uint32_t ctrl_psn = 0;
         };
         std::vector<CliRail> cr(cli_nrails);
-        std::vector<std::uint32_t> rem_nets;
+        std::vector<RdmaRailMatchEndpoint> rem_eps;
+        rem_eps.reserve(cli_nrails);
         for (std::uint32_t i = 0; i < cli_nrails; ++i) {
-            cr[i].net      = rd.pod<std::uint32_t>();
-            cr[i].gid      = rd.pod<std::array<std::byte, 16>>();
-            cr[i].mtu      = rd.pod<std::uint8_t>();
-            cr[i].rkey     = rd.pod<std::uint32_t>();
-            cr[i].data_qpn = rd.pod<std::uint32_t>();
-            cr[i].data_psn = rd.pod<std::uint32_t>();
-            cr[i].ctrl_qpn = rd.pod<std::uint32_t>();
-            cr[i].ctrl_psn = rd.pod<std::uint32_t>();
-            rem_nets.push_back(cr[i].net);
+            cr[i].link_layer = rd.pod<std::uint8_t>();
+            cr[i].lid        = rd.pod<std::uint16_t>();
+            cr[i].net        = rd.pod<std::uint32_t>();
+            cr[i].gid        = rd.pod<std::array<std::byte, 16>>();
+            cr[i].mtu        = rd.pod<std::uint8_t>();
+            cr[i].rkey       = rd.pod<std::uint32_t>();
+            cr[i].data_qpn   = rd.pod<std::uint32_t>();
+            cr[i].data_psn   = rd.pod<std::uint32_t>();
+            cr[i].ctrl_qpn   = rd.pod<std::uint32_t>();
+            cr[i].ctrl_psn   = rd.pod<std::uint32_t>();
+            rem_eps.push_back(RdmaRailMatchEndpoint{cr[i].link_layer, cr[i].net});
         }
 
         std::lock_guard<std::mutex> lock(mu_);
@@ -1274,7 +1344,9 @@ public:
         if (wit == windows_.end()) {
             throw std::invalid_argument("rdma_staged::accept_peer: unknown local window");
         }
-        const auto pairs = match_rails(rails_, rem_nets);
+        std::vector<std::size_t> all_local(rails_.size());
+        for (std::size_t i = 0; i < rails_.size(); ++i) { all_local[i] = i; }
+        const auto pairs = match_rails(all_local, rails_, rem_eps);
         if (pairs.empty()) { throw std::runtime_error("rdma_staged::accept_peer: no matching rails"); }
 
         auto srv             = std::make_shared<ServerPeer>();
@@ -1319,8 +1391,10 @@ public:
             sr.data_qp             = ibv_create_qp(ldev.pd, &dinit);
             transition_qp_init(sr.data_qp, ldev.port.port, IBV_ACCESS_LOCAL_WRITE);
             sr.data_psn = (sr.data_qp->qp_num * 0x9e3779b1U + 29U) & 0xFFFFFFU;
-            transition_qp_rtr_rts(sr.data_qp, ldev.port.port, ldev.port.gid_index, sr.data_psn,
-                                  eff_mtu, rr.gid, rr.data_qpn, rr.data_psn, tc, cfg_.rdma_sl);
+            transition_qp_rtr_rts(sr.data_qp, ldev.port.port, ldev.port.link_layer,
+                                  ldev.port.gid_index, sr.data_psn, eff_mtu, rr.lid, rr.gid,
+                                  rr.data_qpn, rr.data_psn, tc, cfg_.rdma_sl,
+                                  ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
 
             std::uint32_t ctrl_qpn = 0;
             std::uint32_t ctrl_psn = 0;
@@ -1345,11 +1419,14 @@ public:
                 for (std::size_t s = 0; s < kCtrlSlots; ++s) {
                     post_ctrl_recv(sr.ctrl_qp, sr.ctrl_recv_mr, srv->ctrl_recv.ptr, s);
                 }
-                transition_qp_rtr_rts(sr.ctrl_qp, ldev.port.port, ldev.port.gid_index, sr.ctrl_psn,
-                                      eff_mtu, rr.gid, rr.ctrl_qpn, rr.ctrl_psn, tc, cfg_.rdma_sl);
+                transition_qp_rtr_rts(sr.ctrl_qp, ldev.port.port, ldev.port.link_layer,
+                                      ldev.port.gid_index, sr.ctrl_psn, eff_mtu, rr.lid, rr.gid,
+                                      rr.ctrl_qpn, rr.ctrl_psn, tc, cfg_.rdma_sl,
+                                      ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
             }
 
             w.pod(static_cast<std::uint32_t>(ridx));
+            w.pod(ldev.port.lid);
             w.pod(ldev.port.gid);
             w.pod(eff_mtu);
             w.pod(sr.data_qp->qp_num);
@@ -1391,6 +1468,7 @@ public:
         std::vector<StagedRail> active;
         for (std::uint32_t i = 0; i < n_pairs; ++i) {
             const std::uint32_t c_rail   = rd.pod<std::uint32_t>();
+            const std::uint16_t srv_lid  = rd.pod<std::uint16_t>();
             const auto srv_gid           = rd.pod<std::array<std::byte, 16>>();
             const std::uint8_t eff_mtu   = rd.pod<std::uint8_t>();
             const std::uint32_t srv_dqpn = rd.pod<std::uint32_t>();
@@ -1402,11 +1480,15 @@ public:
             auto& ldev = *rails_.at(sr.local_rail);
             // Pre-post 64 0-byte recv WRs on data QP for WRITE_WITH_IMM completions BEFORE RTR!
             for (std::size_t k = 0; k < 64U; ++k) { post_empty_data_recv(sr.data_qp, k); }
-            transition_qp_rtr_rts(sr.data_qp, ldev.port.port, ldev.port.gid_index, sr.data_psn,
-                                  eff_mtu, srv_gid, srv_dqpn, srv_dpsn, tc, cfg_.rdma_sl);
+            transition_qp_rtr_rts(sr.data_qp, ldev.port.port, ldev.port.link_layer,
+                                  ldev.port.gid_index, sr.data_psn, eff_mtu, srv_lid, srv_gid,
+                                  srv_dqpn, srv_dpsn, tc, cfg_.rdma_sl, ldev.max_dest_rd_atom,
+                                  ldev.max_init_rd_atom);
             if (i == 0U) {
-                transition_qp_rtr_rts(sr.ctrl_qp, ldev.port.port, ldev.port.gid_index, sr.ctrl_psn,
-                                      eff_mtu, srv_gid, srv_cqpn, srv_cpsn, tc, cfg_.rdma_sl);
+                transition_qp_rtr_rts(sr.ctrl_qp, ldev.port.port, ldev.port.link_layer,
+                                      ldev.port.gid_index, sr.ctrl_psn, eff_mtu, srv_lid, srv_gid,
+                                      srv_cqpn, srv_cpsn, tc, cfg_.rdma_sl, ldev.max_dest_rd_atom,
+                                      ldev.max_init_rd_atom);
             } else {
                 sr.close_ctrl();
             }
@@ -2102,19 +2184,11 @@ private:
         for (auto& r : srv->rails) { r.close(); }
     }
 
-    void ensure_rails_locked() {
+    void ensure_rails_locked(int device_id) {
         if (!rails_.empty()) { return; }
-        const auto ports = select_rdma_ports(cfg_);
+        const auto ports = select_rdma_ports(cfg_, device_id);
         for (const auto& p : ports) {
-            auto rd  = std::make_unique<RailDev>();
-            rd->port = p;
-            rd->ctx  = open_hca_by_name(p.device);
-            if (rd->ctx == nullptr) { continue; }
-            rd->pd = ibv_alloc_pd(rd->ctx);
-            if (rd->pd == nullptr) { continue; }
-            ibv_port_attr pattr{};
-            if (ibv_query_port(rd->ctx, p.port, &pattr) == 0) { rd->mtu = pattr.active_mtu; }
-            rails_.push_back(std::move(rd));
+            if (auto rd = open_rail_dev(p)) { rails_.push_back(std::move(rd)); }
         }
     }
 

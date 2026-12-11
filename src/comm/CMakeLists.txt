@@ -22,4 +22,8 @@ target_link_libraries(ninfer_comm
 
 target_compile_definitions(ninfer_comm
   PRIVATE NINFER_HAS_GPU=${NINFER_HAS_GPU} ${NINFER_COMM_TARGET_DEFS})
+if(NINFER_HAS_GPU)
+  ninfer_cuda_library(ninfer_comm)
+endif()
+ninfer_apply_target_private_defines(ninfer_comm)
 ninfer_apply_warnings(ninfer_comm)

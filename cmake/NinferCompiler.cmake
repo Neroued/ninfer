@@ -22,18 +22,13 @@ function(ninfer_apply_warnings target)
   target_compile_options("${target}" PRIVATE
     "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>"
     "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>")
-  if(NINFER_GPU_BACKEND STREQUAL "CUDA")
-    target_compile_options("${target}" PRIVATE
-      "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>")
-  endif()
   if(NINFER_WARNINGS_AS_ERRORS)
     target_compile_options("${target}" PRIVATE
       "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Werror>"
       "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Werror>")
-    if(NINFER_GPU_BACKEND STREQUAL "CUDA")
-      target_compile_options("${target}" PRIVATE
-        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>")
-    endif()
+  endif()
+  if(NINFER_HAS_GPU AND COMMAND ninfer_target_apply_gpu_warnings)
+    ninfer_target_apply_gpu_warnings("${target}")
   endif()
 endfunction()
 

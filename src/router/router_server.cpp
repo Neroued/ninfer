@@ -260,6 +260,7 @@ struct RouterRuntime::Impl {
     std::shared_ptr<frontend::TextFrontend> frontend;
     std::string frontend_family;
     bool frontend_bootstrapped = false;
+    std::atomic<bool> frontend_ready{true};
     router::ReplicaRouter replica_router;
     protocol::InMemoryResponseStore response_store;
     std::unique_ptr<net::MuxClient> mux_client;
@@ -362,6 +363,7 @@ struct RouterRuntime::Impl {
         : config(std::move(cfg)),
           frontend(std::move(fe)),
           frontend_family(frontend ? std::string(frontend->family_name()) : std::string("qwen")),
+          frontend_ready(!config.require_frontend_bootstrap),
           replica_router(config.routing),
           mux_client(std::make_unique<net::MuxClient>(2)),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
@@ -492,6 +494,7 @@ struct RouterRuntime::Impl {
                         if (!frontend_bootstrapped) {
                             frontend              = std::move(new_fe);
                             frontend_bootstrapped = true;
+                            frontend_ready.store(true, std::memory_order_release);
                             ninfer::log::info("router",
                                               "bootstrapped pure-CPU BPE frontend from worker " +
                                                   peer->ep.instance_id + " (model=" + h.model_id + ")");
@@ -1859,6 +1862,7 @@ struct RouterRuntime::Impl {
     bool is_ready() const noexcept {
         if (draining.load(std::memory_order_acquire)) return false;
         if (ha_role.load(std::memory_order_acquire) != RouterHaRole::Active) return false;
+        if (!frontend_ready.load(std::memory_order_acquire)) return false;
         const auto snap = replica_router.snapshot();
         bool has_p = false, has_d = false, has_u = false;
         for (const auto& r : snap->replicas) {
@@ -1968,6 +1972,13 @@ struct RouterRuntime::Impl {
         if (req.method == "POST" &&
             (req.path == "/v1/chat/completions" || req.path == "/v1/completions" ||
              req.path == "/v1/responses" || req.path == "/v1/messages")) {
+            if (!frontend_ready.load(std::memory_order_acquire)) {
+                stream->send_response(net::HttpResponse{
+                    503, "application/json", trace_headers(req),
+                    protocol::encode_error_json(503, "service_unavailable",
+                                                "router frontend bootstrapping from worker")});
+                return;
+            }
             if (!is_ready()) {
                 stream->send_response(net::HttpResponse{
                     503, "application/json", trace_headers(req),

@@ -222,6 +222,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    cfg.require_frontend_bootstrap = true;
     ninfer::frontend::TextFrontendConfig fcfg;
     fcfg.model_id = cfg.model_id;
     auto fe       = (family == "qwen") ? ninfer::frontend::make_qwen_text_frontend(fcfg)

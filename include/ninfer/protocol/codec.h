@@ -157,6 +157,10 @@ struct PrometheusMetricsSnapshot {
     std::uint64_t pd_active_imports          = 0;
     std::uint64_t pd_expired_export_leases   = 0;
     std::uint64_t pd_quarantined_peers       = 0;
+    std::uint64_t pd_pulls_completed         = 0;
+    std::uint64_t pd_pulls_failed            = 0;
+    std::uint64_t pd_bytes_imported          = 0;
+    double pd_pull_duration_seconds_total    = 0.0;
     double peak_kv_utilization               = 0.0;
     PrometheusHistogramSnapshot ttft_seconds{};
     PrometheusHistogramSnapshot e2e_latency_seconds{};

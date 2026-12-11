@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::comm {
@@ -166,6 +168,16 @@ public:
             if (bulk_link_) { eng.detach(*bulk_link_); }
             attached_ = false;
         }
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            if (bulk_link_) {
+                for (auto& [id, buf] : owned_windows_) {
+                    (void)buf;
+                    bulk_link_->unregister_window(SymmetricWindowHandle{id, {}, nullptr});
+                }
+            }
+            owned_windows_.clear();
+        }
         if (small_link_) { small_link_->close(); }
         if (bulk_link_) { bulk_link_->close(); }
     }
@@ -178,12 +190,34 @@ public:
         abort();
     }
 
+    [[nodiscard]] bool accepts_requirement(const GroupRequirements& /*req*/) const noexcept override {
+        return true;
+    }
+
     [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span) override {
         return bulk_link_->register_window(local_span);
     }
 
     void unregister_window(SymmetricWindowHandle handle) noexcept override {
         if (bulk_link_) { bulk_link_->unregister_window(handle); }
+    }
+
+    [[nodiscard]] SymmetricWindowHandle alloc_symmetric_window(std::size_t bytes,
+                                                               std::int32_t device_id) override {
+        DeviceBuffer buf(device_id, std::max<std::size_t>(bytes, 256U));
+        buf.fill(0);
+        MemorySpan span{buf.data(), bytes, MemoryKind::Device, device_id};
+        auto handle = bulk_link_->register_window(span);
+        std::lock_guard<std::mutex> lock(win_mu_);
+        owned_windows_.emplace(handle.id, std::move(buf));
+        return handle;
+    }
+
+    void free_symmetric_window(SymmetricWindowHandle handle) noexcept override {
+        if (!handle) { return; }
+        unregister_window(handle);
+        std::lock_guard<std::mutex> lock(win_mu_);
+        owned_windows_.erase(handle.id);
     }
 
     void enqueue(const CollectiveCall& call, ConstMemorySpan source, MemorySpan destination,
@@ -476,6 +510,8 @@ private:
     std::unique_ptr<Link> small_link_;
     std::unique_ptr<Link> bulk_link_;
     bool attached_ = false;
+    std::mutex win_mu_;
+    std::unordered_map<std::uint64_t, DeviceBuffer> owned_windows_;
 };
 
 class RoceVerbsCommPlugin final : public CommBackendPlugin {

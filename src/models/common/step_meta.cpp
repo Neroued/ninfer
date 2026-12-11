@@ -192,6 +192,7 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
     if (!is_coupled_dp || envelope == nullptr) { return si; }
     si.coupled = true;
     for (const auto& rc : envelope->replica_commands) {
+        if (rc.split_head_decision) { si.domain_any_split_head = true; }
         if (rc.mode == model::StepMode::ZeroSource || rc.mode == model::StepMode::Idle ||
             rc.work.empty()) {
             continue;

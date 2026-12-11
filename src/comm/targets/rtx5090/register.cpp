@@ -12,8 +12,8 @@ void register_target_comm_plugins(CommBackendRegistry& reg) {
 void register_target_moe_plugins(MoeBackendRegistry& reg) {
     reg.register_plugin(make_local_resident_moe_plugin());
     reg.register_plugin(make_local_offload_moe_plugin());
-    reg.register_plugin(make_ep_varlen_a2a_moe_plugin());
-    reg.register_plugin(make_ep_dense_agrs_moe_plugin());
+    reg.register_plugin(make_ep_varlen_a2a_moe_plugin(100));
+    reg.register_plugin(make_ep_dense_agrs_moe_plugin(150));
 }
 
 } // namespace ninfer::comm::detail

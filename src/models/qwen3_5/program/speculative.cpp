@@ -23,6 +23,12 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
     const bool cap_prop =
         b.use_graph && !(st.offload_moe && st.config.speculative == model::SpeculativeKind::Mtp);
 
+    if (b.is_zero_src &&
+        (st.config.speculative != model::SpeculativeKind::Mtp || st.mtp_exec == nullptr ||
+         !st.weights.owns_lm_head)) {
+        return;
+    }
+
     const common::DecodeGraphKey prop_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
@@ -30,33 +36,36 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
         common::GraphPhaseKind::SpecProposal,
         false,
         -1,
+        b.is_zero_src,
     };
 
     auto prop_fn = [&]() {
-        Tensor anc_b(g_resolved_tok.memory_span(), DType::I32, {B});
-        ops::resolve_prev_tokens(b.d_host_tok, b.ltok_t, b.d_rows, b.d_gpuprev, anc_b, exec);
-
+        auto phase_scope = ws.scope();
         if (b.is_zero_src) {
-            if (st.config.speculative == model::SpeculativeKind::Mtp && st.mtp_exec != nullptr &&
-                st.weights.owns_lm_head) {
-                Tensor z_norm = ws.alloc_tensor(DType::BF16, {H, B});
-                Tensor z_out  = ws.alloc_tensor(DType::I32, {B});
+            Tensor z_norm{};
+            Tensor z_out{};
+            if (vtp_replicas > 1U) {
+                z_norm = ws.alloc_tensor(DType::BF16, {H, B});
+                z_out  = ws.alloc_tensor(DType::I32, {B});
                 zero_device_bytes_kernel_async(z_norm.memory_span(), exec);
-                for (std::int32_t d = 0; d < K; ++d) {
-                    MtpStepInput min{};
-                    min.slot_tokens        = B;
-                    min.graph_capture_mode = cap_prop;
-                    min.zero_source        = true;
-                    Tensor dn{};
-                    st.mtp_exec->forward_batched(min, dn, nullptr, ws, exec);
-                    if (vtp_replicas > 1U) {
-                        st.mtp_exec->propose_top1(z_norm, (*st.vocab_exec), b.d_pos, b.d_live,
-                                                  st.config.use_indexed_proposal, z_out, ws, exec);
-                    }
+            }
+            for (std::int32_t d = 0; d < K; ++d) {
+                MtpStepInput min{};
+                min.slot_tokens        = B;
+                min.graph_capture_mode = cap_prop;
+                min.zero_source        = true;
+                Tensor dn{};
+                st.mtp_exec->forward_batched(min, dn, nullptr, ws, exec);
+                if (vtp_replicas > 1U) {
+                    st.mtp_exec->propose_top1(z_norm, (*st.vocab_exec), b.d_pos, b.d_live,
+                                              st.config.use_indexed_proposal, z_out, ws, exec);
                 }
             }
             return;
         }
+
+        Tensor anc_b(g_resolved_tok.memory_span(), DType::I32, {B});
+        ops::resolve_prev_tokens(b.d_host_tok, b.ltok_t, b.d_rows, b.d_gpuprev, anc_b, exec);
 
         if (!st.weights.owns_lm_head) { return; }
 
@@ -205,16 +214,26 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
         common::GraphPhaseKind::SpecTarget,
         false,
         -1,
+        b.is_zero_src,
     };
 
     if (b.is_zero_src) {
-        BatchedTextStepInput bin{};
-        bin.slot_tokens        = T;
-        bin.microbatch_id      = cmd.microbatch_id;
-        bin.graph_capture_mode = false;
-        bin.zero_source        = true;
-        Tensor dummy_n{};
-        st.text_exec->forward_batched(bin, dummy_n, ws, exec);
+        const bool cap_z = b.use_graph && !st.offload_moe;
+        auto z_target_fn = [&]() {
+            auto phase_scope = ws.scope();
+            BatchedTextStepInput bin{};
+            bin.slot_tokens        = T;
+            bin.microbatch_id      = cmd.microbatch_id;
+            bin.graph_capture_mode = cap_z;
+            bin.zero_source        = true;
+            Tensor dummy_n{};
+            st.text_exec->forward_batched(bin, dummy_n, ws, exec);
+        };
+        if (cap_z) {
+            (void)st.graph_suite.run_phase(target_key, exec, z_target_fn);
+        } else {
+            z_target_fn();
+        }
         return;
     }
 
@@ -245,6 +264,7 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
                                                         offload_stages, ws, exec);
     } else {
         auto target_fn = [&]() {
+            auto phase_scope = ws.scope();
             ops::prepare_verify_inputs(anc_b, drafts_kb, b.d_pos, b.d_ext, v_ids, v_pos, exec);
             auto bin = make_bin(b.use_graph);
             st.text_exec->forward_batched(bin, norm_wb, ws, exec);
@@ -280,23 +300,44 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
     Tensor lic_cnt(g_licensed_counts.memory_span(), DType::I32, {B});
 
     if (b.is_zero_src) {
-        if (st.weights.owns_lm_head && vtp_replicas > 1U) {
-            Tensor z_wb = ws.alloc_tensor(DType::BF16, {H, T});
-            zero_device_bytes_kernel_async(z_wb.memory_span(), exec);
-            const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-            st.vocab_exec->verify_and_accept(z_wb, st.weights.output_head.weight, b.d_scfg,
-                                             drafts_kb, b.d_ext, b.d_pos, b.d_vcol, b.d_live,
-                                             lic_tok, lic_cnt, ws, exec, nullptr, nullptr, fast_g,
-                                             lp.enabled() ? &lp : nullptr);
-        }
-        if (st.config.speculative == model::SpeculativeKind::Mtp && st.mtp_exec != nullptr &&
-            st.weights.owns_lm_head) {
-            MtpStepInput ain{};
-            ain.slot_tokens        = K * B;
-            ain.graph_capture_mode = false;
-            ain.zero_source        = true;
-            Tensor dn{};
-            st.mtp_exec->forward_batched(ain, dn, nullptr, ws, exec);
+        const bool z_has_vtp = (st.weights.owns_lm_head && vtp_replicas > 1U);
+        const bool z_has_mtp = (st.config.speculative == model::SpeculativeKind::Mtp &&
+                                st.mtp_exec != nullptr && st.weights.owns_lm_head);
+        if (!z_has_vtp && !z_has_mtp) { return; }
+        const bool cap_z_dec = b.use_graph && !(z_has_mtp && st.offload_moe);
+        const common::DecodeGraphKey z_dec_key{
+            static_cast<std::uint32_t>(B),
+            static_cast<std::uint32_t>(W),
+            z_has_vtp ? b.spath : common::SamplingPathKind::FastGreedy,
+            common::GraphPhaseKind::SpecDecision,
+            false,
+            -1,
+            true,
+        };
+        auto z_dec_fn = [&]() {
+            auto phase_scope = ws.scope();
+            if (z_has_vtp) {
+                Tensor z_wb = ws.alloc_tensor(DType::BF16, {H, T});
+                zero_device_bytes_kernel_async(z_wb.memory_span(), exec);
+                const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
+                st.vocab_exec->verify_and_accept(z_wb, st.weights.output_head.weight, b.d_scfg,
+                                                 drafts_kb, b.d_ext, b.d_pos, b.d_vcol, b.d_live,
+                                                 lic_tok, lic_cnt, ws, exec, nullptr, nullptr,
+                                                 fast_g, lp.enabled() ? &lp : nullptr);
+            }
+            if (z_has_mtp) {
+                MtpStepInput ain{};
+                ain.slot_tokens        = K * B;
+                ain.graph_capture_mode = cap_z_dec;
+                ain.zero_source        = true;
+                Tensor dn{};
+                st.mtp_exec->forward_batched(ain, dn, nullptr, ws, exec);
+            }
+        };
+        if (cap_z_dec) {
+            (void)st.graph_suite.run_phase(z_dec_key, exec, z_dec_fn);
+        } else {
+            z_dec_fn();
         }
         return;
     }
@@ -360,6 +401,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
 
     auto run_mtp_align = [&](bool cap_mode) {
         if (!st.weights.owns_lm_head || st.mtp_exec == nullptr) { return; }
+        auto align_scope = ws.scope();
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
         Tensor align_cond             = ws.alloc_tensor(DType::BF16, {H, K * B});
         Tensor align_pos              = ws.alloc_tensor(DType::I32, {K, B});

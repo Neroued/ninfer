@@ -92,6 +92,9 @@ struct ModelSpec {
     std::uint32_t max_vision_unit_tokens = 0;
     std::uint32_t vision_window_tokens   = 0;
     std::uint32_t vision_block_tokens    = 64;
+    // Scheduling hint populated by L2 from active EP MoeBackend: true when asymmetric
+    // cross-replica token counts (Hybrid Decode+Prefill) would trigger dense AllGather padding.
+    bool ep_requires_homogeneous_tokens  = false;
 };
 
 struct SequenceStepWork {

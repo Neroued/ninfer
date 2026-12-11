@@ -630,7 +630,7 @@ TEST_CASE("EngineCore coupled DP8xEP8 runs hybrid steps, ZeroSource, CollectiveG
     cfg.model_spec.graph_buckets              = {1, 2, 4, 8};
     cfg.enable_decode_overlap   = false;
     cfg.context_config.device_arena_bytes     = 16ULL * 1024 * 1024;
-    cfg.scheduler.allow_coupled_hybrid_steps  = true;
+    cfg.scheduler.coupled_step_mode           = CoupledStepMode::AdaptiveHybrid;
     cfg.scheduler.domain_hybrid_prefill_cap   = 64;
     cfg.scheduler.max_prefill_tokens_per_step = 512;
 
@@ -696,6 +696,9 @@ TEST_CASE("EngineCore coupled DP8xEP8 runs hybrid steps, ZeroSource, CollectiveG
                    env.replica_commands[1].mode == StepMode::ZeroSource) {
             verified_decode_graph = true;
             CHECK(env.replica_commands[0].use_graph);
+            CHECK(env.replica_commands[1].use_graph);
+            CHECK(env.replica_commands[1].graph_bucket_rows ==
+                  env.replica_commands[0].graph_bucket_rows);
             CHECK(env.replica_commands[0].is_decode_step);
             CHECK(env.replica_commands[1].is_decode_step);
             CHECK(env.replica_commands[0].collective == env.replica_commands[1].collective);
@@ -2711,6 +2714,434 @@ TEST_CASE("PP Prefill dual-frontier: single-req P+1 fill, focused c4 handoff, ad
         CHECK(done == 2);
         CHECK(engine.context_store(0).sequence_count() == 0U);
         CHECK(engine.context_store(1).sequence_count() == 0U);
+    }
+}
+
+TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP W unification, and choose_replica") {
+    SUBCASE("HomogeneousFirst guards active-Decode ITL, suppresses MixedPacked, and keeps pure Prefill full-chunk") {
+        auto schema = make_kv_only_schema(16, 65536);
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+
+        EngineConfig cfg;
+        cfg.topology                                     = build_topology(pcfg);
+        cfg.model_spec.context_schema                    = schema;
+        cfg.model_spec.vocab_size                        = 512;
+        cfg.model_spec.eos_token_ids                     = {kByteEos};
+        cfg.model_spec.graph_buckets                     = {1, 2, 4};
+        cfg.enable_decode_overlap                        = false;
+        cfg.context_config.device_arena_bytes            = 32ULL * 1024 * 1024;
+        cfg.scheduler.batch_shape                        = BatchShapePolicy::MixedPacked;
+        cfg.scheduler.max_prefill_tokens_per_step        = 2048;
+        cfg.scheduler.itl_prefill_chunk_cap              = 512;
+        cfg.scheduler.max_prefill_wait_steps             = 2;
+        cfg.scheduler.coupled_prefill_steps_when_decoding = 1;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+
+        // Pure Prefill burst (no active Decode): must use full 2048 chunk (not shrunk to itl_prefill_chunk_cap).
+        RequestSpec p0;
+        p0.prompt_tokens.assign(2048, 1);
+        p0.max_output_tokens = 12;
+        p0.target_replica_id = 0;
+        (void)engine.submit(std::move(p0));
+        (void)engine.tick(1'000'000ULL);
+        REQUIRE(backend.submitted_envelopes.size() == 1U);
+        CHECK_FALSE(backend.submitted_envelopes[0].is_hybrid_step);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].mode == StepMode::Prefill);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].token_count == 2048U);
+
+        // Complete r0 prefill so Replica 0 is in active Decode; submit a 2048-tok prompt to Replica 1.
+        (void)engine.tick(2'000'000ULL);
+        RequestSpec p1;
+        p1.prompt_tokens.assign(2048, 2);
+        p1.max_output_tokens = 2;
+        p1.target_replica_id = 1;
+        (void)engine.submit(std::move(p1));
+
+        std::size_t max_consec_prefill_during_decode = 0;
+        std::size_t cur_consec_prefill               = 0;
+        bool saw_itl_capped_prefill                  = false;
+        bool saw_zero_source_graph                   = false;
+        const std::size_t base_envs                  = backend.submitted_envelopes.size();
+        for (int t = 0; t < 24; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 3) * 1'000'000ULL);
+        }
+        for (std::size_t i = base_envs; i < backend.submitted_envelopes.size(); ++i) {
+            const auto& env = backend.submitted_envelopes[i];
+            CHECK_FALSE(env.is_hybrid_step); // Zero hybrid steps under HomogeneousFirst!
+            const bool is_p = (env.replica_commands[1].mode == StepMode::Prefill);
+            if (is_p) {
+                ++cur_consec_prefill;
+                max_consec_prefill_during_decode =
+                    std::max(max_consec_prefill_during_decode, cur_consec_prefill);
+                if (!env.replica_commands[1].work.empty() &&
+                    env.replica_commands[1].work[0].token_count <= 512U) {
+                    saw_itl_capped_prefill = true;
+                }
+            } else {
+                cur_consec_prefill = 0;
+                if (env.replica_commands[0].mode == StepMode::Decode &&
+                    env.replica_commands[1].mode == StepMode::ZeroSource &&
+                    env.replica_commands[1].use_graph) {
+                    saw_zero_source_graph = true;
+                }
+            }
+        }
+        CHECK(saw_itl_capped_prefill);
+        CHECK(saw_zero_source_graph);
+        CHECK(max_consec_prefill_during_decode <= 1U);
+    }
+
+    SUBCASE("OverlapDepth1 yields to waiting Prefill at max_prefill_wait_steps and admits full c=4 batch") {
+        auto schema = make_kv_only_schema(16, 65536);
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+
+        EngineConfig cfg;
+        cfg.topology                                      = build_topology(pcfg);
+        cfg.model_spec.context_schema                     = schema;
+        cfg.model_spec.max_context_tokens                 = 16384;
+        cfg.model_spec.vocab_size                         = 512;
+        cfg.model_spec.eos_token_ids                      = {kByteEos};
+        cfg.model_spec.graph_buckets                      = {1, 2, 4};
+        cfg.enable_decode_overlap                         = true;
+        cfg.context_config.device_arena_bytes             = 64ULL * 1024 * 1024;
+        cfg.scheduler.max_prefill_tokens_per_step         = 2048;
+        cfg.scheduler.itl_prefill_chunk_cap               = 1024;
+        cfg.scheduler.max_prefill_wait_steps              = 4;
+        cfg.scheduler.coupled_prefill_steps_when_decoding = 1;
+
+        MockExecutionBackend backend;
+        backend.completion_delay_polls = 2;
+        EngineCore engine(cfg, backend);
+
+        // 4 concurrent 2112-token prompts (> 2048 chunk) across DP=2 -> 2 per replica.
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec r;
+            r.prompt_tokens.assign(2112, static_cast<TokenId>(10 + i));
+            r.max_output_tokens = 20;
+            (void)engine.submit(std::move(r));
+        }
+        int finished        = 0;
+        bool saw_batch2_rep = false;
+        for (int t = 0; t < 200 && finished < 4; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 1) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.finished) ++finished;
+            }
+        }
+        CHECK(finished == 4);
+        for (const auto& env : backend.submitted_envelopes) {
+            if (env.replica_commands[0].mode == StepMode::Decode &&
+                env.replica_commands[0].work.size() == 2U &&
+                env.replica_commands[1].work.size() == 2U) {
+                saw_batch2_rep = true;
+                break;
+            }
+        }
+        CHECK(saw_batch2_rep);
+    }
+
+    SUBCASE("ep_requires_homogeneous_tokens forces StrictHomogeneous even when AdaptiveHybrid requested") {
+        auto schema = make_kv_only_schema(16, 65536);
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+
+        EngineConfig cfg;
+        cfg.topology                                   = build_topology(pcfg);
+        cfg.model_spec.context_schema                  = schema;
+        cfg.model_spec.vocab_size                      = 512;
+        cfg.model_spec.eos_token_ids                   = {kByteEos};
+        cfg.model_spec.graph_buckets                   = {1, 2};
+        cfg.model_spec.ep_requires_homogeneous_tokens  = true;
+        cfg.enable_decode_overlap                      = false;
+        cfg.context_config.device_arena_bytes          = 16ULL * 1024 * 1024;
+        cfg.scheduler.coupled_step_mode                = CoupledStepMode::AdaptiveHybrid;
+        cfg.scheduler.max_prefill_wait_steps           = 1;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+
+        RequestSpec r0;
+        r0.prompt_tokens.assign(16, 1);
+        r0.max_output_tokens = 6;
+        r0.target_replica_id = 0;
+        (void)engine.submit(std::move(r0));
+        for (int i = 0; i < 3; ++i) (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
+
+        RequestSpec r1;
+        r1.prompt_tokens.assign(128, 2);
+        r1.max_output_tokens = 2;
+        r1.target_replica_id = 1;
+        (void)engine.submit(std::move(r1));
+        for (int i = 0; i < 12; ++i) (void)engine.tick(static_cast<std::uint64_t>(i + 10) * 1'000'000ULL);
+
+        CHECK(engine.stats().hybrid_domain_steps == 0U);
+    }
+
+    SUBCASE("Coupled MTP asymmetric W unification promotes draft_budget=0 replica without breaking Graph") {
+        auto schema = make_kv_only_schema(16, 65536);
+        ParallelConfig pcfg;
+        pcfg.dp_size = 3;
+        pcfg.ep_size = 3;
+
+        EngineConfig cfg;
+        cfg.topology                                = build_topology(pcfg);
+        cfg.model_spec.context_schema               = schema;
+        cfg.model_spec.vocab_size                   = 512;
+        cfg.model_spec.eos_token_ids                = {kByteEos};
+        cfg.model_spec.graph_buckets                = {1, 2, 4};
+        cfg.model_spec.max_draft_tokens             = 3;
+        cfg.enable_decode_overlap                   = false;
+        cfg.context_config.device_arena_bytes       = 16ULL * 1024 * 1024;
+        cfg.scheduler.speculative.enabled           = true;
+        cfg.scheduler.speculative.max_draft_tokens  = 3;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+
+        // Replica 0: 8 output tokens (draft_budget = 3, W=4).
+        RequestSpec r0;
+        r0.prompt_tokens.assign(16, 1);
+        r0.max_output_tokens = 8;
+        r0.target_replica_id = 0;
+        (void)engine.submit(std::move(r0));
+
+        // Replica 1: 1 output token remaining (eff_draft = 0 -> previously emitted Decode W=1 & deadlocked!).
+        RequestSpec r1;
+        r1.prompt_tokens.assign(16, 2);
+        r1.max_output_tokens = 1;
+        r1.target_replica_id = 1;
+        (void)engine.submit(std::move(r1));
+
+        // Replica 2 stays idle -> ZeroSource with W=4 and use_graph=true!
+        bool saw_unified_spec_graph = false;
+        int finished                = 0;
+        for (int t = 0; t < 20 && finished < 2; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 1) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.finished) ++finished;
+            }
+        }
+        CHECK(finished == 2);
+        for (const auto& env : backend.submitted_envelopes) {
+            if (env.replica_commands[0].mode == StepMode::SpeculativeVerify &&
+                !env.replica_commands[1].work.empty()) {
+                saw_unified_spec_graph = true;
+                CHECK(env.replica_commands[0].verify_width == 4U);
+                CHECK(env.replica_commands[1].mode == StepMode::SpeculativeVerify);
+                CHECK(env.replica_commands[1].verify_width == 4U);
+                CHECK(env.replica_commands[1].work[0].kind == SequenceWorkKind::Decode);
+                CHECK(env.replica_commands[1].work[0].draft_budget == 0U);
+                CHECK(env.replica_commands[0].use_graph);
+                CHECK(env.replica_commands[1].use_graph);
+                CHECK(env.replica_commands[2].mode == StepMode::ZeroSource);
+                CHECK(env.replica_commands[2].verify_width == 4U);
+                CHECK(env.replica_commands[2].use_graph);
+                CHECK(env.replica_commands[2].graph_bucket_rows == 1U);
+            }
+        }
+        CHECK(saw_unified_spec_graph);
+    }
+
+    SUBCASE("choose_replica handles multi-turn hit, shared-4K spread, short-output reuse, PrefillOnly, 200-way spread, and KV >85% exclusion") {
+        auto schema = make_kv_only_schema(16, 65536);
+
+        // A. Unified DP2: single-user multi-turn hit, c=2 4K+1024 spread, c=2 16K+16 short reuse.
+        {
+            ParallelConfig pcfg;
+            pcfg.dp_size = 2;
+            pcfg.ep_size = 2;
+            EngineConfig cfg;
+            cfg.topology                            = build_topology(pcfg);
+            cfg.model_spec.context_schema           = schema;
+            cfg.model_spec.max_context_tokens       = 65536;
+            cfg.model_spec.vocab_size               = 512;
+            cfg.model_spec.eos_token_ids            = {kByteEos};
+            cfg.model_spec.graph_buckets            = {1, 2, 4, 8};
+            cfg.enable_decode_overlap               = false;
+            cfg.enable_prefix_cache                 = true;
+            cfg.context_config.device_arena_bytes   = 128ULL * 1024 * 1024;
+            cfg.scheduler.max_prefill_tokens_per_step = 32768;
+
+            MockExecutionBackend backend;
+            EngineCore engine(cfg, backend);
+
+            std::vector<TokenId> shared_4k(4096);
+            for (std::size_t i = 0; i < shared_4k.size(); ++i) shared_4k[i] = static_cast<TokenId>((i % 250) + 1);
+
+            // Warm Replica 0 with 4K prefix and complete it.
+            RequestSpec w0;
+            w0.prompt_tokens     = shared_4k;
+            w0.max_output_tokens = 1;
+            w0.target_replica_id = 0;
+            const auto wid = engine.submit(std::move(w0));
+            for (int t = 0; t < 6; ++t) (void)engine.tick(static_cast<std::uint64_t>(t + 1) * 1'000'000ULL);
+            CHECK(engine.request_status(wid)->phase == RequestPhase::Completed);
+
+            // 1. Single-user multi-turn (both replicas idle): MUST hit hot Replica 0!
+            RequestSpec mt;
+            mt.prompt_tokens     = shared_4k;
+            mt.prompt_tokens.push_back(42);
+            mt.max_output_tokens = 1024;
+            const auto mt_id = engine.submit(std::move(mt));
+            CHECK(engine.request_status(mt_id)->replica_id == 0U);
+
+            // 2. Second concurrent shared-4K request with max_output=1024: MUST spread to Replica 1!
+            RequestSpec c2;
+            c2.prompt_tokens     = shared_4k;
+            c2.prompt_tokens.push_back(43);
+            c2.max_output_tokens = 1024;
+            const auto c2_id = engine.submit(std::move(c2));
+            CHECK(engine.request_status(c2_id)->replica_id == 1U);
+
+            // Cancel both & warm 16K prefix on Replica 0.
+            engine.cancel(mt_id);
+            engine.cancel(c2_id);
+            for (int t = 0; t < 4; ++t) (void)engine.tick(static_cast<std::uint64_t>(t + 20) * 1'000'000ULL);
+
+            std::vector<TokenId> shared_16k(16384);
+            for (std::size_t i = 0; i < shared_16k.size(); ++i) shared_16k[i] = static_cast<TokenId>((i % 250) + 5);
+            RequestSpec w16;
+            w16.prompt_tokens     = shared_16k;
+            w16.max_output_tokens = 1;
+            w16.target_replica_id = 0;
+            const auto w16_id = engine.submit(std::move(w16));
+            for (int t = 0; t < 6; ++t) (void)engine.tick(static_cast<std::uint64_t>(t + 30) * 1'000'000ULL);
+            CHECK(engine.request_status(w16_id)->phase == RequestPhase::Completed);
+
+            // 3. c=2 shared 16K + short 16-token classification: second request reuses hot Replica 0!
+            RequestSpec s1;
+            s1.prompt_tokens     = shared_16k;
+            s1.max_output_tokens = 16;
+            const auto s1_id = engine.submit(std::move(s1));
+            CHECK(engine.request_status(s1_id)->replica_id == 0U);
+            // Advance s1 past prefill so rem_prefill[0] == 0 (in Decode with req_load=1).
+            for (int t = 0; t < 2; ++t) (void)engine.tick(static_cast<std::uint64_t>(t + 40) * 1'000'000ULL);
+            RequestSpec s2;
+            s2.prompt_tokens     = shared_16k;
+            s2.max_output_tokens = 16;
+            const auto s2_id = engine.submit(std::move(s2));
+            CHECK(engine.request_status(s2_id)->replica_id == 0U);
+        }
+
+        // B. PrefillOnly DP2: 32K (1 req) vs 4x1K (4 reqs) -> new 16K routes to 4K replica!
+        {
+            ParallelConfig pcfg;
+            pcfg.dp_size = 2;
+            pcfg.ep_size = 2;
+            EngineConfig cfg;
+            cfg.topology                            = build_topology(pcfg);
+            cfg.initial_role                        = ServingRole::PrefillOnly;
+            cfg.model_spec.context_schema           = schema;
+            cfg.model_spec.max_context_tokens       = 65536;
+            cfg.model_spec.vocab_size               = 512;
+            cfg.model_spec.eos_token_ids            = {kByteEos};
+            cfg.enable_prefix_cache                 = false;
+            cfg.context_config.device_arena_bytes   = 128ULL * 1024 * 1024;
+            MockExecutionBackend backend;
+            EngineCore engine(cfg, backend);
+
+            RequestSpec big;
+            big.prompt_tokens.assign(32768, 7);
+            big.max_output_tokens = 1;
+            big.target_replica_id = 0;
+            (void)engine.submit(std::move(big));
+
+            for (int k = 0; k < 4; ++k) {
+                RequestSpec small;
+                small.prompt_tokens.assign(1024, 8 + k);
+                small.max_output_tokens = 1;
+                small.target_replica_id = 1;
+                (void)engine.submit(std::move(small));
+            }
+            RequestSpec q;
+            q.prompt_tokens.assign(16384, 9);
+            q.max_output_tokens = 1;
+            const auto qid = engine.submit(std::move(q));
+            CHECK(engine.request_status(qid)->replica_id == 1U);
+        }
+
+        // C. Unified DP8: 200 concurrent shared-4K requests spread across ALL 8 replicas!
+        {
+            ParallelConfig pcfg;
+            pcfg.dp_size = 8;
+            pcfg.ep_size = 8;
+            EngineConfig cfg;
+            cfg.topology                            = build_topology(pcfg);
+            cfg.model_spec.context_schema           = schema;
+            cfg.model_spec.max_context_tokens       = 65536;
+            cfg.model_spec.vocab_size               = 512;
+            cfg.model_spec.eos_token_ids            = {kByteEos};
+            cfg.model_spec.graph_buckets            = {1, 2, 4, 8, 16, 32};
+            cfg.enable_decode_overlap               = false;
+            cfg.enable_prefix_cache                 = true;
+            cfg.context_config.device_arena_bytes   = 128ULL * 1024 * 1024;
+            cfg.scheduler.max_prefill_tokens_per_step = 8192;
+            MockExecutionBackend backend;
+            EngineCore engine(cfg, backend);
+
+            std::vector<TokenId> shared_4k(4096, 11);
+            // Warm only Replica 0 first (worst-case cache gravity!).
+            RequestSpec w;
+            w.prompt_tokens     = shared_4k;
+            w.max_output_tokens = 1;
+            w.target_replica_id = 0;
+            (void)engine.submit(std::move(w));
+            for (int t = 0; t < 4; ++t) (void)engine.tick(static_cast<std::uint64_t>(t + 1) * 1'000'000ULL);
+
+            std::array<std::uint32_t, 8> counts{};
+            for (int i = 0; i < 200; ++i) {
+                RequestSpec r;
+                r.prompt_tokens     = shared_4k;
+                r.prompt_tokens.push_back(static_cast<TokenId>(i % 200));
+                r.max_output_tokens = 512;
+                const auto id       = engine.submit(std::move(r));
+                ++counts[engine.request_status(id)->replica_id];
+            }
+            for (std::uint32_t r = 0; r < 8; ++r) {
+                CHECK(counts[r] >= 20U);
+                CHECK(counts[r] <= 30U);
+            }
+        }
+
+        // D. KV > 85% exclusion: when Replica 0 pinned KV > 85% and Replica 1 < 70%, route to Replica 1!
+        {
+            auto tight_schema = make_kv_only_schema(16, 512ULL * 1024);
+            ParallelConfig pcfg;
+            pcfg.dp_size = 2;
+            pcfg.ep_size = 2;
+            EngineConfig cfg;
+            cfg.topology                            = build_topology(pcfg);
+            cfg.model_spec.context_schema           = tight_schema;
+            cfg.model_spec.max_context_tokens       = 65536;
+            cfg.model_spec.vocab_size               = 512;
+            cfg.model_spec.eos_token_ids            = {kByteEos};
+            cfg.enable_decode_overlap               = false;
+            cfg.enable_prefix_cache                 = false;
+            // 4 MiB arena / 512 KiB per block = 8 blocks total. 7 pinned blocks = 87.5% > 85%!
+            cfg.context_config.device_arena_bytes   = 4ULL * 1024 * 1024;
+            MockExecutionBackend backend;
+            EngineCore engine(cfg, backend);
+
+            RequestSpec heavy;
+            heavy.prompt_tokens.assign(16 * 7, 13); // 7 blocks = 87.5% pinned
+            heavy.max_output_tokens = 4;
+            heavy.target_replica_id = 0;
+            (void)engine.submit(std::move(heavy));
+            (void)engine.tick(1'000'000ULL); // Admits & computes 7 blocks on Replica 0!
+
+            RequestSpec next;
+            next.prompt_tokens.assign(16, 14);
+            next.max_output_tokens = 4;
+            const auto nid = engine.submit(std::move(next));
+            CHECK(engine.request_status(nid)->replica_id == 1U);
+        }
     }
 }
 

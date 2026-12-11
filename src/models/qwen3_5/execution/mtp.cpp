@@ -65,6 +65,7 @@ Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35Contex
     kv_cp_          = rid.kv_cp.size;
     ep_size_        = rid.ep.size;
     etp_size_       = rid.etp.size;
+    ep_sharing_     = compute_ep_input_sharing(topo, rank);
     adp_size_       = rid.adp.size;
     adp_rank_       = rid.adp.rank;
     sp_size_        = rid.sp.size;
@@ -75,8 +76,9 @@ Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35Contex
     (void)max_batch;
     if (cfg_.text.is_moe && w_.mtp.loaded &&
         (comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend) != nullptr) {
-        const auto mspec = make_qwen35_moe_topology_spec(cfg_, w_.mtp.moe, rid, comm_, max_tokens,
-                                                         w_.mtp.moe.host_experts.has_value());
+        const auto mspec = make_qwen35_moe_topology_spec(
+            cfg_, w_.mtp.moe, rid, comm_, max_tokens, w_.mtp.moe.host_experts.has_value(), nullptr,
+            nullptr, ops::EpWireFormat::Bf16, nullptr, ep_sharing_.fully_replicated);
         moe_ws_bytes_ =
             (comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend)->workspace_bytes(mspec);
     }
@@ -237,7 +239,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
             din.host_experts        = m.moe.host_experts;
             din.offload_bank        = ExpertBankId{cfg_.text.num_hidden_layers};
             din.owned_count         = 0U;
-            din.ep_input_replicated = false;
+            din.slot_tokens         = static_cast<std::uint32_t>(pad);
+            din.ep_input_replicated = ep_sharing_.fully_replicated;
             din.graph_capture_mode  = graph_capture;
             const MemorySpan mws    = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
             (void)(comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend)
@@ -451,7 +454,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
             din.host_experts        = m.moe.host_experts;
             din.offload_bank        = ExpertBankId{cfg_.text.num_hidden_layers};
             din.owned_count         = UINT32_MAX;
-            din.ep_input_replicated = (ep_size_ > 1U && tp_size_ > 1U && adp_size_ == 1U && sp_size_ == 1U);
+            din.slot_tokens         = static_cast<std::uint32_t>(std::max(T, T_slot));
+            din.ep_input_replicated = ep_sharing_.fully_replicated;
             din.graph_capture_mode  = graph_capture;
             const MemorySpan mws    = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
             (void)(comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend)

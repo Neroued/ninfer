@@ -31,7 +31,8 @@ model::StepCommand
 build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const ReplicaOffer& offer,
                      const model::ModelSpec& model_spec, const SchedulerPolicy& policy,
                      std::uint64_t eplb_epoch, std::uint64_t weight_epoch,
-                     std::uint32_t forced_graph_bucket = 0, bool force_eager = false) {
+                     std::uint32_t forced_graph_bucket = 0, bool force_eager = false,
+                     bool allow_mixed_pack = true) {
     model::StepCommand cmd;
     cmd.step_id      = step_id;
     cmd.flight_slot  = flight_slot;
@@ -94,7 +95,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
     cmd.verify_width = any_spec ? (max_draft + 1) : 1;
 
     // MixedPacked: pack remaining token budget with prefill chunks if non-speculative & allowed.
-    if (!any_spec && policy.batch_shape == BatchShapePolicy::MixedPacked &&
+    if (allow_mixed_pack && !any_spec && policy.batch_shape == BatchShapePolicy::MixedPacked &&
         offer.can_accept_prefill && !offer.prefill_candidates.empty()) {
         const std::uint32_t cap =
             (force_eager && policy.domain_hybrid_prefill_cap > 0)
@@ -407,7 +408,8 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             cmd.collective.vocab_slot_cols   = total_tokens;
             env.replica_commands.push_back(std::move(cmd));
             consecutive_prefill_steps_ = 0;
-            if (can_p && !any_packed_prefill) {
+            const bool wanted_p = o.has_waiting_prefill || can_p;
+            if (wanted_p && !any_packed_prefill) {
                 ++prefill_wait_steps_;
             } else {
                 prefill_wait_steps_ = 0;
@@ -417,13 +419,30 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     }
 
     // Multi-replica coupled execution domain (e.g. DP8 x EP8).
-    // Decide per-replica roles first so we can enforce hybrid prefill caps, aligned verify_width,
-    // aligned CUDA Graph bucket (or eager fallback), and ZeroSource for idle replicas.
+    // Resolve effective coupled step policy: AG+RS (ep_requires_homogeneous_tokens) auto-upgrades
+    // to StrictHomogeneous so padding never explodes; default HomogeneousFirst preserves Graph+Spec
+    // across pure Decode waves and interleaves ITL-bounded aligned Prefill waves.
+    const CoupledStepMode eff_mode =
+        model_spec.ep_requires_homogeneous_tokens ? CoupledStepMode::StrictHomogeneous
+                                                  : policy.coupled_step_mode;
+    const std::uint32_t max_consec_p =
+        (policy.coupled_prefill_steps_when_decoding > 0U)
+            ? std::min(policy.max_consecutive_prefill_steps,
+                       policy.coupled_prefill_steps_when_decoding)
+            : policy.max_consecutive_prefill_steps;
+    const bool coupled_force_decode = any_decode && (consecutive_prefill_steps_ >= max_consec_p);
+
     enum class Choice : std::uint8_t { Zero, Decode, Prefill };
     std::vector<Choice> choices(offers.size(), Choice::Zero);
     std::uint32_t decode_replicas  = 0;
     std::uint32_t prefill_replicas = 0;
 
+    if (replica_prefill_wait_steps_.size() < offers.size()) {
+        replica_prefill_wait_steps_.resize(offers.size(), 0);
+    }
+
+    const bool domain_prefill =
+        (any_prefill && !any_decode) || (force_prefill && !coupled_force_decode);
     for (std::size_t i = 0; i < offers.size(); ++i) {
         const auto& o    = offers[i];
         const bool can_d = o.can_accept_decode && !o.decode_candidates.empty();
@@ -433,24 +452,20 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             choices[i] = Choice::Zero;
             continue;
         }
-        if (replica_prefill_wait_steps_.size() < offers.size()) {
-            replica_prefill_wait_steps_.resize(offers.size(), 0);
-        }
-        const bool rep_force_prefill =
-            force_prefill || (policy.max_prefill_wait_steps > 0 &&
-                              replica_prefill_wait_steps_[i] >= policy.max_prefill_wait_steps);
-        if (policy.allow_coupled_hybrid_steps) {
+        if (eff_mode == CoupledStepMode::AdaptiveHybrid) {
+            const bool rep_force_prefill =
+                force_prefill || (policy.max_prefill_wait_steps > 0 &&
+                                  replica_prefill_wait_steps_[i] >= policy.max_prefill_wait_steps);
             if (can_d && can_p) {
-                choices[i] = (rep_force_prefill && !force_decode) ? Choice::Prefill : Choice::Decode;
+                choices[i] =
+                    (rep_force_prefill && !coupled_force_decode) ? Choice::Prefill : Choice::Decode;
             } else if (can_d) {
                 choices[i] = Choice::Decode;
             } else {
                 choices[i] = Choice::Prefill;
             }
         } else {
-            // Homogeneous domain step.
-            const bool domain_prefill =
-                (any_prefill && !any_decode) || (force_prefill && !force_decode);
+            // HomogeneousFirst / StrictHomogeneous domain wave.
             if (domain_prefill) {
                 choices[i] = can_p ? Choice::Prefill : Choice::Zero;
             } else {
@@ -464,7 +479,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
 
     // If bidirectional fairness forced decode and somehow only prefill was picked while decode
     // exists, prioritize decode replicas.
-    if (force_decode && decode_replicas == 0 && any_decode) {
+    if (coupled_force_decode && decode_replicas == 0 && any_decode) {
         for (std::size_t i = 0; i < offers.size(); ++i) {
             if (offers[i].can_accept_decode && !offers[i].decode_candidates.empty()) {
                 if (choices[i] == Choice::Prefill) --prefill_replicas;
@@ -494,21 +509,30 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     }
 
     // First pass: construct Decode and Prefill commands to discover collective verify_width.
+    // Under HomogeneousFirst / StrictHomogeneous:
+    // - Pure Prefill (!any_decode) uses full max_prefill_tokens_per_step (never shrinks busy chunks).
+    // - Mixed arrival (any_decode) caps aligned Prefill wave at itl_prefill_chunk_cap to guard ITL.
+    // - MixedPacked smuggling into pure-Decode waves is disabled so Graph+Spec stay intact.
     std::uint32_t collective_verify_width = 1;
     std::vector<std::optional<model::StepCommand>> built(offers.size());
-    const std::uint32_t prefill_cap =
-        env.is_hybrid_step ? policy.domain_hybrid_prefill_cap : policy.max_prefill_tokens_per_step;
+    std::uint32_t prefill_cap = policy.max_prefill_tokens_per_step;
+    if (env.is_hybrid_step) {
+        prefill_cap = policy.domain_hybrid_prefill_cap;
+    } else if (any_decode && policy.itl_prefill_chunk_cap > 0U) {
+        prefill_cap = std::min(prefill_cap, policy.itl_prefill_chunk_cap);
+    }
+    const bool allow_pack = (eff_mode == CoupledStepMode::AdaptiveHybrid);
 
     bool any_packed_prefill = false;
     for (std::size_t i = 0; i < offers.size(); ++i) {
         if (choices[i] == Choice::Decode) {
             const bool will_pack =
-                !offers[i].speculative_enabled &&
+                allow_pack && !offers[i].speculative_enabled &&
                 policy.batch_shape == BatchShapePolicy::MixedPacked &&
                 offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty();
             built[i] = build_decode_command(step_id, flight_slot, offers[i], model_spec, policy,
                                             eplb_epoch, weight_epoch, aligned_bucket,
-                                            force_eager || will_pack);
+                                            force_eager || will_pack, allow_pack);
             collective_verify_width = std::max(collective_verify_width, built[i]->verify_width);
             for (const auto& w : built[i]->work) {
                 if (w.kind == model::SequenceWorkKind::Prefill) any_packed_prefill = true;
@@ -522,6 +546,24 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     if (any_packed_prefill) {
         env.is_hybrid_step = true;
         force_eager        = true;
+    }
+
+    const bool domain_is_decode = (decode_replicas > 0 && prefill_replicas == 0 && !any_packed_prefill);
+
+    // Unify speculative verify width across all active Decode replicas in a pure-Decode coupled wave.
+    // Replicas whose sequences all have draft_budget == 0 (e.g., final output token) are promoted to
+    // StepMode::SpeculativeVerify(verify_width = collective_verify_width) while keeping each sequence's
+    // w.kind == Decode and w.draft_budget == 0 (h_ext=0, h_vcol=1 -> commits exactly 1 token).
+    // This eliminates cross-replica MTP MoE collective mismatch deadlocks and preserves CUDA Graphs.
+    if (domain_is_decode && collective_verify_width > 1U) {
+        for (auto& cmd_opt : built) {
+            if (!cmd_opt.has_value()) continue;
+            if (cmd_opt->mode == model::StepMode::Decode ||
+                cmd_opt->mode == model::StepMode::SpeculativeVerify) {
+                cmd_opt->mode         = model::StepMode::SpeculativeVerify;
+                cmd_opt->verify_width = collective_verify_width;
+            }
+        }
     }
 
     std::uint32_t domain_max_tokens = 0;
@@ -549,7 +591,6 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         domain_max_tokens = std::max(domain_max_tokens, tokens);
     }
 
-    const bool domain_is_decode = (decode_replicas > 0 && prefill_replicas == 0 && !any_packed_prefill);
     const bool graph_geometry_safe =
         domain_is_decode && !force_eager && aligned_bucket > 0 && all_decode_same_width &&
         (!any_speculative_replica || domain_max_tokens == aligned_bucket * collective_verify_width);
@@ -561,7 +602,8 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     geom.mtp_max_tokens    = geom.mtp_rounds;
     geom.vocab_slot_cols   = domain_max_tokens;
 
-    // Second pass: emit ZeroSource with aligned verify_width & shared CollectiveGeometry.
+    // Second pass: emit ZeroSource with aligned verify_width, shared CollectiveGeometry, and
+    // dedicated lightweight ZeroSource Graph flags whenever the pure-Decode wave is Graph-safe.
     for (std::size_t i = 0; i < offers.size(); ++i) {
         model::StepCommand cmd =
             built[i].has_value()
@@ -573,6 +615,9 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         if (!graph_geometry_safe) {
             cmd.use_graph         = false;
             cmd.graph_bucket_rows = 0;
+        } else if (cmd.mode == model::StepMode::ZeroSource) {
+            cmd.use_graph         = true;
+            cmd.graph_bucket_rows = aligned_bucket;
         }
         env.replica_commands.push_back(std::move(cmd));
     }
@@ -592,7 +637,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                 }
             }
         }
-        const bool wanted_p = offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty();
+        const bool wanted_p = offers[i].has_waiting_prefill || (offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty());
         if (had_p || !wanted_p) {
             replica_prefill_wait_steps_[i] = 0;
         } else {

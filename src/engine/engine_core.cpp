@@ -62,6 +62,15 @@ void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_
                 }
             }
         }
+    } else if (coupled_domain && !env.is_hybrid_step && any_decode_mode && domain_verify_width > 1U) {
+        // Keep active Decode-only replicas (e.g., all rows with draft_budget == 0) promoted to
+        // SpeculativeVerify(domain_verify_width) so MTP MoE collectives stay strictly lockstep.
+        for (auto& cmd : env.replica_commands) {
+            if (cmd.mode == model::StepMode::Decode && !cmd.work.empty()) {
+                cmd.mode         = model::StepMode::SpeculativeVerify;
+                cmd.verify_width = domain_verify_width;
+            }
+        }
     }
 
     // Pass 2: compute final padded token dimensions using the NEGOTIATED domain_verify_width (F5).
@@ -179,26 +188,53 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
                                                                  spec.mm_tags);
         }
 
-        // Accumulate remaining uncomputed prefill tokens per replica so heavy prefill stragglers
-        // are balanced alongside concurrency and local Radix prefix cache affinity.
-        std::vector<std::uint64_t> rem_prefill(replicas.size(), 0);
+        // Role-aware, KV-safe, monotonic replica selection:
+        // 1. Exclude non-evictable KV pressure > 85% whenever another replica is below 70%.
+        // 2. PrefillOnly: minimize queued + new prefill tokens (never misjudge 32K vs 4x1K by count).
+        // 3. DecodeOnly:  minimize active request load (tie-break: no graph-bucket bump, then KV).
+        // 4. Unified:     compare token-equivalent prefill savings against decode concurrency cost
+        //                 W_dec(spec) + graph-bucket bump penalty + extreme active-decode skew guard.
+        const std::size_t n_rep = replicas.size();
+        std::vector<std::uint64_t> rem_prefill(n_rep, 0);
+        std::vector<std::size_t> req_load(n_rep, 0);
+        std::vector<std::size_t> active_decode(n_rep, 0);
+        std::vector<double> kv_util(n_rep, 0.0);
+        std::vector<std::uint64_t> new_prefill(n_rep, prompt_len);
+
         for (const auto& [rid, r] : requests) {
             (void)rid;
-            if (r.phase == RequestPhase::Completed || r.phase == RequestPhase::Cancelled) continue;
-            if (r.local_replica_idx < rem_prefill.size() && r.prompt_len > r.kv_computed_tokens) {
+            if (r.phase == RequestPhase::Completed || r.phase == RequestPhase::Cancelled ||
+                r.phase == RequestPhase::Failed) {
+                continue;
+            }
+            if (r.local_replica_idx >= n_rep) continue;
+            if (r.prompt_len > r.kv_computed_tokens) {
                 rem_prefill[r.local_replica_idx] += (r.prompt_len - r.kv_computed_tokens);
+            } else {
+                ++active_decode[r.local_replica_idx];
             }
         }
 
-        const std::uint64_t req_weight = std::max<std::uint64_t>(1U, block_tokens);
-        std::uint32_t best_idx         = 0;
-        std::uint64_t best_score       = UINT64_MAX;
-        std::size_t best_load          = SIZE_MAX;
-
-        for (std::uint32_t i = 0; i < replicas.size(); ++i) {
+        bool any_kv_below_70    = false;
+        std::size_t max_load    = 0;
+        for (std::uint32_t i = 0; i < n_rep; ++i) {
             const auto& rep = replicas[i];
-            const std::size_t req_load = rep.active_ids.size() + rep.promoting_ids.size() +
-                                         rep.pending_queue.size() + rep.recovery_queue.size();
+            req_load[i] = rep.active_ids.size() + rep.promoting_ids.size() +
+                          rep.pending_queue.size() + rep.recovery_queue.size();
+            max_load = std::max(max_load, req_load[i]);
+
+            if (rep.store != nullptr) {
+                const auto& cap = rep.store->capacity().device;
+                if (cap.usable_bytes > 0U) {
+                    // Non-evictable working set only (cold evictable Radix cache is reclaimable).
+                    const std::size_t non_evict =
+                        cap.pinned_bytes + cap.retiring_bytes + cap.quarantined_bytes;
+                    kv_util[i] = std::min(1.0, static_cast<double>(non_evict) /
+                                                   static_cast<double>(cap.usable_bytes));
+                }
+            }
+            if (kv_util[i] < 0.70) { any_kv_below_70 = true; }
+
             std::uint64_t hit_credit = 0;
             if (!prefix_keys.empty() && rep.store != nullptr) {
                 const auto m = rep.store->match_prefix(prefix_keys, true);
@@ -211,13 +247,140 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
                         : 0ULL;
                 hit_credit = std::min<std::uint64_t>(prompt_len, dev_hit + host_only);
             }
-            const std::uint64_t new_prefill =
-                prompt_len > hit_credit ? (prompt_len - hit_credit) : 0ULL;
+            new_prefill[i] = prompt_len > hit_credit ? (prompt_len - hit_credit) : 0ULL;
+        }
+
+        std::vector<std::uint8_t> eligible(n_rep, 1U);
+        if (any_kv_below_70) {
+            bool any_kept = false;
+            for (std::uint32_t i = 0; i < n_rep; ++i) {
+                if (kv_util[i] > 0.85) {
+                    eligible[i] = 0U;
+                } else {
+                    any_kept = true;
+                }
+            }
+            if (!any_kept) { std::ranges::fill(eligible, std::uint8_t{1U}); }
+        }
+
+        std::uint32_t cur_domain_bucket = 0;
+        bool any_fits_cur_bucket        = false;
+        if (coupled_domain && max_load > 0U && !config.model_spec.graph_buckets.empty()) {
+            cur_domain_bucket = StepScheduler::select_graph_bucket(
+                static_cast<std::uint32_t>(max_load), config.model_spec.graph_buckets);
+            if (cur_domain_bucket > 0U) {
+                for (std::uint32_t i = 0; i < n_rep; ++i) {
+                    if (eligible[i] && (req_load[i] + 1U <= cur_domain_bucket)) {
+                        any_fits_cur_bucket = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (role == ServingRole::PrefillOnly) {
+            std::uint32_t best_idx   = 0;
+            std::uint64_t best_score = UINT64_MAX;
+            double best_kv           = 2.0;
+            std::size_t best_load    = SIZE_MAX;
+            for (std::uint32_t i = 0; i < n_rep; ++i) {
+                if (!eligible[i]) continue;
+                const std::uint64_t score = rem_prefill[i] + new_prefill[i];
+                if (score < best_score ||
+                    (score == best_score &&
+                     (kv_util[i] + 1e-6 < best_kv ||
+                      (std::abs(kv_util[i] - best_kv) <= 1e-6 && req_load[i] < best_load)))) {
+                    best_score = score;
+                    best_kv    = kv_util[i];
+                    best_load  = req_load[i];
+                    best_idx   = i;
+                }
+            }
+            return best_idx;
+        }
+
+        if (role == ServingRole::DecodeOnly) {
+            std::uint32_t best_idx = 0;
+            std::size_t best_load  = SIZE_MAX;
+            bool best_fits_bucket  = false;
+            double best_kv         = 2.0;
+            for (std::uint32_t i = 0; i < n_rep; ++i) {
+                if (!eligible[i]) continue;
+                const bool fits =
+                    (cur_domain_bucket > 0U && req_load[i] + 1U <= cur_domain_bucket);
+                const bool better =
+                    (req_load[i] < best_load) ||
+                    (req_load[i] == best_load && fits && !best_fits_bucket) ||
+                    (req_load[i] == best_load && fits == best_fits_bucket &&
+                     kv_util[i] + 1e-6 < best_kv);
+                if (better) {
+                    best_load        = req_load[i];
+                    best_fits_bucket = fits;
+                    best_kv          = kv_util[i];
+                    best_idx         = i;
+                }
+            }
+            return best_idx;
+        }
+
+        // ServingRole::Unified
+        const std::uint32_t eff_max_out =
+            (spec.max_output_tokens > 0U) ? spec.max_output_tokens : 512U;
+        const std::uint64_t w_dec =
+            static_cast<std::uint64_t>(std::clamp<std::uint32_t>(eff_max_out, 64U, 2048U)) * 4ULL;
+        const std::uint64_t bucket_bump_penalty =
+            std::max<std::uint64_t>(256ULL, w_dec / 2ULL);
+
+        // Extreme active-Decode skew guard for long-output traffic (guards against runaway skew).
+        if (spec.max_output_tokens == 0U || spec.max_output_tokens >= 64U) {
+            std::size_t min_dec = SIZE_MAX;
+            for (std::uint32_t i = 0; i < n_rep; ++i) {
+                if (eligible[i]) { min_dec = std::min(min_dec, active_decode[i]); }
+            }
+            const std::size_t abs_thresh =
+                std::max<std::size_t>(2U, static_cast<std::size_t>(effective_max_batch) / 8U);
+            const std::size_t rel_base = std::max<std::size_t>(1U, min_dec);
+            bool any_non_skewed        = false;
+            std::vector<std::uint8_t> skewed(n_rep, 0U);
+            for (std::uint32_t i = 0; i < n_rep; ++i) {
+                if (!eligible[i]) continue;
+                if (active_decode[i] >= min_dec + abs_thresh &&
+                    active_decode[i] * 2U >= rel_base * 3U) {
+                    skewed[i] = 1U;
+                } else {
+                    any_non_skewed = true;
+                }
+            }
+            if (any_non_skewed) {
+                for (std::uint32_t i = 0; i < n_rep; ++i) {
+                    if (skewed[i]) { eligible[i] = 0U; }
+                }
+            }
+        }
+
+        std::uint32_t best_idx   = 0;
+        std::uint64_t best_score = UINT64_MAX;
+        std::size_t best_load    = SIZE_MAX;
+        double best_kv           = 2.0;
+
+        for (std::uint32_t i = 0; i < n_rep; ++i) {
+            if (!eligible[i]) continue;
+            const std::uint64_t p_bucket =
+                (any_fits_cur_bucket && cur_domain_bucket > 0U &&
+                 req_load[i] + 1U > cur_domain_bucket)
+                    ? bucket_bump_penalty
+                    : 0ULL;
             const std::uint64_t score =
-                rem_prefill[i] + new_prefill + static_cast<std::uint64_t>(req_load) * req_weight;
-            if (score < best_score || (score == best_score && req_load < best_load)) {
+                rem_prefill[i] + new_prefill[i] +
+                static_cast<std::uint64_t>(req_load[i]) * w_dec + p_bucket;
+            const bool better =
+                (score < best_score) ||
+                (score == best_score && req_load[i] < best_load) ||
+                (score == best_score && req_load[i] == best_load && kv_util[i] + 1e-6 < best_kv);
+            if (better) {
                 best_score = score;
-                best_load  = req_load;
+                best_load  = req_load[i];
+                best_kv    = kv_util[i];
                 best_idx   = i;
             }
         }
@@ -1140,6 +1303,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         // after step k commits); SpecVerify masks are computed asynchronously via DraftProposal.
         std::vector<GrammarJobRef> gjobs;
         std::vector<text::GrammarBatchItem> gitems;
+        bool any_split_head = false;
         for (std::size_t ci = 0; ci < env.replica_commands.size(); ++ci) {
             auto& cmd = env.replica_commands[ci];
             if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle) {
@@ -1156,11 +1320,12 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
             cmd.split_head_decision =
                 (is_overlap_second && all_decode_work && any_decode_grammar &&
                  config.enable_decode_overlap);
+            if (cmd.split_head_decision) { any_split_head = true; }
 
             for (std::size_t wi = 0; wi < cmd.work.size(); ++wi) {
                 auto& w   = cmd.work[wi];
                 auto& req = requests.at(w.request_id);
-                if (cmd.split_head_decision || w.kind == model::SequenceWorkKind::SpecVerify) {
+                if (cmd.split_head_decision || cmd.mode == model::StepMode::SpeculativeVerify) {
                     w.has_grammar_mask = (req.grammar != nullptr);
                     w.grammar_mask.clear();
                     continue;
@@ -1179,6 +1344,17 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     item.words   = w.grammar_mask;
                     gitems.push_back(item);
                     gjobs.push_back({ci, wi, req.id});
+                }
+            }
+        }
+
+        // Under coupled_vocab (VTP > 1), every non-Idle peer (including ZeroSource and non-grammar
+        // Decode replicas) must synchronize SplitHead pause / abort_discard so VTP sample_step
+        // collectives never mismatch when optimistic step k+1 rolls back.
+        if (any_split_head && config.topology.domain(config.domain_id).coupled_vocab) {
+            for (auto& cmd : env.replica_commands) {
+                if (cmd.mode != model::StepMode::Idle) {
+                    cmd.split_head_decision = true;
                 }
             }
         }
@@ -1604,12 +1780,12 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         const model::CollectiveEnvelope& env) const noexcept {
         std::uint32_t count = 0U;
         for (const auto& cmd : env.replica_commands) {
-            if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle ||
-                cmd.work.empty()) {
-                continue;
-            }
+            if (cmd.mode == model::StepMode::Idle) { continue; }
             if (cmd.split_head_decision) {
                 ++count;
+                continue;
+            }
+            if (cmd.mode == model::StepMode::ZeroSource || cmd.work.empty()) {
                 continue;
             }
             if (cmd.mode == model::StepMode::SpeculativeVerify) {
@@ -1640,7 +1816,33 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
         const bool is_overlap_second = (flight_window.mode() == FlightMode::OverlapDepth1) &&
                                        (flight_window.in_flight_count() == 1);
 
+        SmallVector<std::uint8_t, 8> rep_waiting_prefill(replicas.size(), 0U);
+        bool any_waiting_prefill       = false;
+        bool any_waiting_decode_joiner = false;
+        for (std::size_t ri = 0; ri < replicas.size(); ++ri) {
+            for (model::RequestId id : replicas[ri].active_ids) {
+                const auto& r = requests.at(id);
+                if (r.cancel_requested) continue;
+                if (r.phase == RequestPhase::Prefilling &&
+                    (r.kv_scheduled_tokens < r.total_tokens() || r.replay_tokens_pending > 0)) {
+                    rep_waiting_prefill[ri] = 1U;
+                    any_waiting_prefill     = true;
+                } else if (r.phase == RequestPhase::Decoding && r.in_flight_count == 0) {
+                    any_waiting_decode_joiner = true;
+                }
+            }
+        }
+
         if (is_overlap_second) {
+            // Drain flight k cleanly (1 step) whenever a newly ready Decode sequence is waiting
+            // to join the batch, OR waiting Prefill reached max_prefill_wait_steps fairness budget.
+            // Without this gate, OverlapDepth1 pins in_flight_count>=1 continuously and starves
+            // waiting Prefill/new-Decode sequences until the existing Decode batch drains completely!
+            if (any_waiting_decode_joiner) return false;
+            if (any_waiting_prefill &&
+                domain_planner.prefill_wait_steps() >= config.scheduler.max_prefill_wait_steps) {
+                return false;
+            }
             const auto& first = flight_window.active_flights().front();
             if (first.discard_on_complete) return false;
             for (const auto& cmd : first.envelope.replica_commands) {
@@ -1758,10 +1960,12 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 candidates.push_back(s);
             }
 
-            offers.push_back(scheduler.build_offer(
+            auto offer = scheduler.build_offer(
                 rep.replica_id, free_slots, role, is_overlap_second || !pp_prefill_allowed,
                 config.enable_decode_overlap, candidates, config.model_spec, now_ns, pp_size,
-                block_tokens, rep_in_flight_prefill_toks[ri]));
+                block_tokens, rep_in_flight_prefill_toks[ri]);
+            offer.has_waiting_prefill = (rep_waiting_prefill[ri] != 0U);
+            offers.push_back(std::move(offer));
         }
 
         const model::StepId base_step_id = next_step_id;
@@ -1888,7 +2092,9 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                                 (!coupled_domain || !any_spec ||
                                  ref_width == mb_env.replica_commands[0].collective.verify_width)) {
                                 for (auto& cmd : mb_env.replica_commands) {
-                                    if (!cmd.work.empty()) {
+                                    if (!cmd.work.empty() ||
+                                        (coupled_domain &&
+                                         cmd.mode == model::StepMode::ZeroSource)) {
                                         cmd.use_graph         = true;
                                         cmd.graph_bucket_rows = mb_bucket;
                                     }

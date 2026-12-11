@@ -162,6 +162,8 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u64(buf, static_cast<std::uint64_t>(o.host_arena_bytes));
     append_str(buf, o.comm_backend);
     append_str(buf, o.moe_backend);
+    append_str(buf, o.moe_decode_backend);
+    append_str(buf, o.moe_prefill_backend);
     append_str(buf, o.ep_wire_format);
 
     append_u32(buf, q.dp_size);
@@ -228,6 +230,8 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.host_arena_bytes         = static_cast<std::size_t>(read_u64(bytes, pos));
     o.comm_backend             = read_str(bytes, pos);
     o.moe_backend              = read_str(bytes, pos);
+    o.moe_decode_backend       = read_str(bytes, pos);
+    o.moe_prefill_backend      = read_str(bytes, pos);
     o.ep_wire_format           = read_str(bytes, pos);
 
     q.dp_size          = read_u32(bytes, pos);
@@ -301,6 +305,12 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     }
     if (!opt.comm_backend.empty()) { push("--comm-backend", opt.comm_backend); }
     if (!opt.moe_backend.empty()) { push("--moe-backend", opt.moe_backend); }
+    if (!opt.moe_decode_backend.empty() && opt.moe_decode_backend != "inherit") {
+        push("--moe-decode-backend", opt.moe_decode_backend);
+    }
+    if (!opt.moe_prefill_backend.empty() && opt.moe_prefill_backend != "inherit") {
+        push("--moe-prefill-backend", opt.moe_prefill_backend);
+    }
     if (!opt.ep_wire_format.empty()) { push("--ep-wire", opt.ep_wire_format); }
 
     const auto& p = opt.parallel;

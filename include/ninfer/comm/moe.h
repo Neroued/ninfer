@@ -31,6 +31,12 @@ namespace ninfer::comm {
 
 // Unified topology and math contract for single-GPU resident, host-offload, and distributed MoE.
 // Zero hardcoded peer limits (scales uniformly from 1 GPU to 144-die supernodes).
+enum class MoeRegime : std::uint8_t {
+    Unified = 0,
+    Decode  = 1,
+    Prefill = 2,
+};
+
 struct MoeTopologySpec {
     std::uint32_t num_global_experts   = 0;
     std::uint32_t top_k                = 1;
@@ -65,6 +71,10 @@ struct MoeTopologySpec {
     ops::CpuExecutionView cpu_exec{};             // Optional CPU thread pool for offload misses
     // Optional atomic busy signal wired from L4 HostTransferPacer (keeps L1 independent of L4).
     std::atomic<bool>* host_offload_busy = nullptr;
+    MoeRegime regime                     = MoeRegime::Unified;
+    // True iff every member of ep_group holds identical input tokens (e.g. single-replica TP x EP
+    // without SP/ADP), enabling 0-AG + 1-AR fast path.
+    bool ep_input_replicated             = false;
 };
 
 // Group-consistent overflow indicator across all EP participants.
@@ -96,7 +106,8 @@ struct MoeDispatchInput {
     // Distributed EP token ownership (owned_count == UINT32_MAX => all hidden.ne[1]; 0 => ZeroSource).
     std::uint32_t owned_begin              = 0;
     std::uint32_t owned_count              = UINT32_MAX;
-    bool ep_input_replicated               = false; // True for TP+EP without SP/ADP (same tokens across EP)
+    std::uint32_t slot_tokens              = 0;     // 0 => hidden.ne[1]; uniform per-rank slot across EP
+    bool ep_input_replicated               = false; // True iff all ranks in ep_group hold identical input
     bool graph_capture_mode                = false; // Suppresses host-syncing overflow readbacks
 };
 
@@ -124,6 +135,9 @@ public:
 
     [[nodiscard]] virtual std::string_view name() const noexcept                         = 0;
     [[nodiscard]] virtual std::size_t workspace_bytes(const MoeTopologySpec& spec) const = 0;
+    // Scheduling hint for L4: true when asymmetric cross-replica token counts (e.g. Hybrid
+    // Decode + Prefill) would amplify collective wire volume via AllGather padding.
+    [[nodiscard]] virtual bool prefers_homogeneous_steps() const noexcept { return false; }
 
     virtual void prepare(const MoeTopologySpec& spec) = 0;
 
@@ -198,7 +212,9 @@ private:
 // Built-in MoE plugin factories (wired per-target in src/comm/targets/${NINFER_TARGET}/register.cpp).
 [[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_resident_moe_plugin();
 [[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_offload_moe_plugin();
-[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_ep_varlen_a2a_moe_plugin();
-[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_ep_dense_agrs_moe_plugin();
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin>
+make_ep_varlen_a2a_moe_plugin(int default_priority = 150);
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin>
+make_ep_dense_agrs_moe_plugin(int default_priority = 100);
 
 } // namespace ninfer::comm

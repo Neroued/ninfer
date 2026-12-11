@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -180,8 +181,25 @@ public:
     virtual void abort() noexcept {}
     virtual void close(std::chrono::steady_clock::time_point /*deadline*/) {}
 
+    // Pure L1 contract check: returns true iff this connected group satisfies all declared
+    // requirements without host-syncing fallbacks (e.g. device-native variable_all_to_all).
+    [[nodiscard]] virtual bool accepts_requirement(const GroupRequirements& req) const noexcept {
+        return !req.variable_all_to_all.has_value();
+    }
+
     [[nodiscard]] virtual SymmetricWindowHandle register_window(MemorySpan local_span) = 0;
     virtual void unregister_window(SymmetricWindowHandle handle) noexcept              = 0;
+
+    // Allocates and registers a transport-optimal symmetric window (e.g. ncclMemAlloc +
+    // ncclCommWindowRegister for NCCL/ixCCL Device API, or DeviceBuffer + MR for RoCE verbs).
+    [[nodiscard]] virtual SymmetricWindowHandle alloc_symmetric_window(std::size_t /*bytes*/,
+                                                                       std::int32_t /*device_id*/) {
+        throw std::logic_error(
+            "CollectiveGroup::alloc_symmetric_window is not supported by this transport");
+    }
+    virtual void free_symmetric_window(SymmetricWindowHandle handle) noexcept {
+        unregister_window(handle);
+    }
 
     virtual void enqueue(const CollectiveCall& call, ConstMemorySpan source, MemorySpan destination,
                          const ExecutionView* exec, CommExecutionHint hint = {}) = 0;
@@ -224,6 +242,49 @@ public:
     }
 
     [[nodiscard]] SymmetricWindowHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(handle_); }
+
+private:
+    CollectiveGroup* group_       = nullptr;
+    SymmetricWindowHandle handle_{};
+};
+
+// RAII owner for CollectiveGroup::alloc_symmetric_window (owns both memory & registration).
+class OwnedSymmetricWindow {
+public:
+    OwnedSymmetricWindow() noexcept = default;
+    OwnedSymmetricWindow(CollectiveGroup& group, std::size_t bytes, std::int32_t device_id)
+        : group_(&group), handle_(group.alloc_symmetric_window(bytes, device_id)) {}
+    ~OwnedSymmetricWindow() noexcept { reset(); }
+
+    OwnedSymmetricWindow(const OwnedSymmetricWindow&)            = delete;
+    OwnedSymmetricWindow& operator=(const OwnedSymmetricWindow&) = delete;
+    OwnedSymmetricWindow(OwnedSymmetricWindow&& other) noexcept
+        : group_(other.group_), handle_(other.handle_) {
+        other.group_  = nullptr;
+        other.handle_ = {};
+    }
+    OwnedSymmetricWindow& operator=(OwnedSymmetricWindow&& other) noexcept {
+        if (this != &other) {
+            reset();
+            group_        = other.group_;
+            handle_       = other.handle_;
+            other.group_  = nullptr;
+            other.handle_ = {};
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (group_ && handle_) { group_->free_symmetric_window(handle_); }
+        group_  = nullptr;
+        handle_ = {};
+    }
+
+    [[nodiscard]] SymmetricWindowHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] MemorySpan span() const noexcept { return handle_.local_span; }
+    [[nodiscard]] std::byte* data() const noexcept { return handle_.local_span.data; }
+    [[nodiscard]] std::size_t size() const noexcept { return handle_.local_span.bytes; }
     [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(handle_); }
 
 private:

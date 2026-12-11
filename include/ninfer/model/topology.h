@@ -258,4 +258,38 @@ struct ExecutionTopology {
 plan_balanced_stage_layers(std::span<const double> layer_costs, double embed_cost,
                            double head_cost, std::uint32_t pp_size);
 
+// Exact topology-based classification of input replication across an EP group.
+// Never uses arithmetic shortcuts (e.g. ep_size <= tp_size fails on DP2 x TP2 x EP2 x ETP2).
+struct EpInputSharing {
+    std::uint32_t shared_lanes   = 1;     // Members of ep_group sharing identical (dp, pcp, adp, sp)
+    std::uint32_t my_shared_lane = 0;     // Local rank index within [0, shared_lanes)
+    bool fully_replicated        = false; // shared_lanes == ep_size (enables 0-AG + 1-AR)
+    bool partially_replicated    = false; // 1 < shared_lanes < ep_size (TP-slice + TP AllGather)
+};
+
+[[nodiscard]] inline EpInputSharing
+compute_ep_input_sharing(const ExecutionTopology& topo, RankId rank) {
+    EpInputSharing out{};
+    const auto& self = topo.rank(rank);
+    if (self.ep.size <= 1U) { return out; }
+    const auto ep_gid = topo.role_group("ep", rank);
+    if (!ep_gid.has_value()) { return out; }
+    const auto& members = topo.group(*ep_gid).members;
+    std::uint32_t count = 0U;
+    std::uint32_t my_ix = 0U;
+    for (const RankId m : members) {
+        const auto& mr = topo.rank(m);
+        if (mr.dp.rank == self.dp.rank && mr.pcp.rank == self.pcp.rank &&
+            mr.adp.rank == self.adp.rank && mr.sp.rank == self.sp.rank) {
+            if (m == rank) { my_ix = count; }
+            ++count;
+        }
+    }
+    out.shared_lanes         = (count > 1U) ? count : 1U;
+    out.my_shared_lane       = my_ix;
+    out.fully_replicated     = (out.shared_lanes == self.ep.size);
+    out.partially_replicated = (out.shared_lanes > 1U && out.shared_lanes < self.ep.size);
+    return out;
+}
+
 } // namespace ninfer::model

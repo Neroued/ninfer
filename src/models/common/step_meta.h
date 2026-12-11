@@ -111,6 +111,7 @@ struct EnvelopeSyncInfo {
     bool domain_is_spec        = false;
     bool domain_any_ms         = false;
     bool domain_any_lp         = false;
+    bool domain_any_split_head = false;
     std::int32_t max_tokens    = 0;
     std::int32_t max_batch     = 0;
     std::int32_t verify_w      = 1;

@@ -960,3 +960,61 @@ TEST_CASE("Two-Tier 9-Axis Parallelism (PCP vs DCP, ADP, ETP) and D9 4/8/16-rank
         CHECK_THROWS_AS((void)build_topology(bad_etp), std::invalid_argument);
     }
 }
+
+TEST_CASE("compute_ep_input_sharing classifies full, partial, and disjoint EP replication accurately") {
+    // 1. Pure DP2 x EP2: distinct inputs per EP rank.
+    {
+        ParallelConfig cfg;
+        cfg.dp_size = 2;
+        cfg.ep_size = 2;
+        const auto topo = build_topology(cfg);
+        const auto s0   = compute_ep_input_sharing(topo, 0);
+        CHECK(s0.shared_lanes == 1U);
+        CHECK_FALSE(s0.fully_replicated);
+        CHECK_FALSE(s0.partially_replicated);
+    }
+
+    // 2. Single-replica TP4 x EP4: all EP ranks share identical DP/PCP/ADP/SP -> 0-AG + 1-AR.
+    {
+        ParallelConfig cfg;
+        cfg.tp_size = 4;
+        cfg.ep_size = 4;
+        const auto topo = build_topology(cfg);
+        const auto s2   = compute_ep_input_sharing(topo, 2);
+        CHECK(s2.shared_lanes == 4U);
+        CHECK(s2.my_shared_lane == 2U);
+        CHECK(s2.fully_replicated);
+        CHECK_FALSE(s2.partially_replicated);
+    }
+
+    // 3. DP2 x TP2 x EP2 x ETP2 (regression: ep_size <= tp_size shortcut falsely claimed replicated!).
+    //    ep_group for rank 0 is {0, 2} (different DP ranks!), so shared_lanes == 1!
+    {
+        ParallelConfig cfg;
+        cfg.dp_size  = 2;
+        cfg.tp_size  = 2;
+        cfg.ep_size  = 2;
+        cfg.etp_size = 2;
+        const auto topo = build_topology(cfg);
+        const auto s0   = compute_ep_input_sharing(topo, 0);
+        CHECK(s0.shared_lanes == 1U);
+        CHECK_FALSE(s0.fully_replicated);
+        CHECK_FALSE(s0.partially_replicated);
+    }
+
+    // 4. DP2 x TP2 x EP4 (ETP=1): ep_group={0,1,2,3}, ranks 0&1 share DP0 -> partially replicated!
+    {
+        ParallelConfig cfg;
+        cfg.dp_size = 2;
+        cfg.tp_size = 2;
+        cfg.ep_size = 4;
+        const auto topo = build_topology(cfg);
+        const auto s0   = compute_ep_input_sharing(topo, 0);
+        const auto s1   = compute_ep_input_sharing(topo, 1);
+        CHECK(s0.shared_lanes == 2U);
+        CHECK(s0.my_shared_lane == 0U);
+        CHECK(s1.my_shared_lane == 1U);
+        CHECK_FALSE(s0.fully_replicated);
+        CHECK(s0.partially_replicated);
+    }
+}

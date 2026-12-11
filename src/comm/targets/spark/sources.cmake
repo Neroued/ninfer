@@ -6,6 +6,7 @@ find_library(NINFER_IBVERBS_LIBRARY NAMES ibverbs REQUIRED)
 set(NINFER_COMM_TARGET_SOURCES
   transports/noop/noop_comm.cpp
   transports/nccl/nccl_comm.cpp
+  transports/nccl/varlen_a2a.cu
   transports/roce_verbs/rdma.cpp
   transports/roce_verbs/collective.cu
   transports/roce_verbs/roce_verbs_comm.cpp

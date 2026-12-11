@@ -1,4 +1,5 @@
 #include "qwen3_5/program/internal.h"
+#include "ninfer/core/log.h"
 #include "qwen3_5/program/register.h"
 
 #include "ninfer/artifact/reader.h"
@@ -34,6 +35,13 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
     runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;
     runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
+    if (comm_bindings.moe_backend != nullptr) {
+        auto* dec0 = comm_bindings.moe_backend_for_layer(0, comm::MoeRegime::Decode);
+        auto* pre0 = comm_bindings.moe_backend_for_layer(0, comm::MoeRegime::Prefill);
+        runtime_desc.model_spec.ep_requires_homogeneous_tokens =
+            (dec0 != nullptr && dec0->prefers_homogeneous_steps()) ||
+            (pre0 != nullptr && pre0->prefers_homogeneous_steps());
+    }
     if (config.enable_graph) {
         runtime_desc.model_spec.graph_buckets =
             offload_moe ? common::make_offload_graph_buckets(config.max_batch_size)
@@ -442,6 +450,18 @@ public:
     model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts) override {
         return state_->warmup(opts);
     }
+    ~Qwen35ModelInstance() override {
+        if (state_ != nullptr) {
+            log::info("qwen3_5",
+                      "shutdown graph stats (rank=" + std::to_string(state_->config.rank) +
+                          " body_hits=" + std::to_string(state_->graph_suite.body_hits()) +
+                          " body_misses=" + std::to_string(state_->graph_suite.body_misses()) +
+                          " head_hits=" + std::to_string(state_->graph_suite.head_hits()) +
+                          " head_misses=" + std::to_string(state_->graph_suite.head_misses()) +
+                          " cached=" + std::to_string(state_->graph_suite.cached_entries()) + ")");
+        }
+    }
+
     std::uint64_t graph_body_hits() const noexcept override {
         return state_->graph_suite.body_hits();
     }

@@ -31,6 +31,12 @@ enum class BatchShapePolicy : std::uint8_t {
     MixedPacked,
 };
 
+enum class CoupledStepMode : std::uint8_t {
+    HomogeneousFirst,
+    StrictHomogeneous,
+    AdaptiveHybrid,
+};
+
 struct SpeculativePolicy {
     bool enabled                   = false;
     std::uint32_t max_draft_tokens = 0;
@@ -47,13 +53,14 @@ struct SchedulerPolicy {
     std::uint32_t max_prefill_tokens_per_step   = 4096;
     // Minimum adaptive PP Prefill micro-batch quantum (block-aligned; 0 disables down-sizing).
     std::uint32_t min_pp_chunk_tokens           = 512;
-    std::uint32_t itl_prefill_chunk_cap         = 512;
-    std::uint32_t domain_hybrid_prefill_cap     = 1024;
-    std::uint32_t max_batch_size                = 64;
-    std::uint32_t max_consecutive_prefill_steps = 4;
-    std::uint32_t max_prefill_wait_steps        = 8;
-    std::uint64_t srpt_aging_ns_per_token       = 500'000ULL;
-    bool allow_coupled_hybrid_steps             = true;
+    std::uint32_t itl_prefill_chunk_cap               = 1024;
+    std::uint32_t domain_hybrid_prefill_cap           = 1024;
+    std::uint32_t max_batch_size                      = 64;
+    std::uint32_t max_consecutive_prefill_steps       = 4;
+    std::uint32_t coupled_prefill_steps_when_decoding = 1;
+    std::uint32_t max_prefill_wait_steps              = 8;
+    std::uint64_t srpt_aging_ns_per_token             = 500'000ULL;
+    CoupledStepMode coupled_step_mode                 = CoupledStepMode::HomogeneousFirst;
 };
 
 struct SemanticCacheBoundary {

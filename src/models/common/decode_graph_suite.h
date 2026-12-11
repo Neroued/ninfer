@@ -36,6 +36,7 @@ struct DecodeGraphKey {
     GraphPhaseKind phase           = GraphPhaseKind::SplitBody;
     bool adp_enabled               = false;
     std::int32_t segment_index     = -1; // -1 = full phase, >= 0 = per-layer offload or PP sub-phase
+    bool zero_source               = false;
 
     friend bool operator==(const DecodeGraphKey&, const DecodeGraphKey&) noexcept = default;
 };
@@ -48,6 +49,7 @@ struct DecodeGraphKeyHash {
         h             = (h * 2246822519ULL) ^ static_cast<std::size_t>(k.phase);
         h             = (h * 3266489917ULL) ^ static_cast<std::size_t>(k.adp_enabled ? 1U : 0U);
         h             = (h * 668265263ULL) ^ static_cast<std::size_t>(k.segment_index);
+        h             = (h * 2246822519ULL) ^ static_cast<std::size_t>(k.zero_source ? 1U : 0U);
         return h;
     }
 };

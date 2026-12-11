@@ -150,3 +150,23 @@ TEST_CASE("CommBackendRegistry Auto vs Explicit selection policy and PpStageLink
     CHECK(link.send_slot_span(0).bytes == 1024);
     CHECK(link.recv_slot_span(3).bytes == 1024);
 }
+
+TEST_CASE("CollectiveGroup::accepts_requirement and OwnedSymmetricWindow CPU contract") {
+    ninfer::comm::CommGroupCreateParams params;
+    params.description.id            = 12;
+    params.description.members       = {0};
+    params.description.stream_domain = ninfer::StreamDomain::Compute;
+    auto group = ninfer::comm::CommBackendRegistry::instance().select(params)->create_group(params);
+    REQUIRE(group != nullptr);
+
+    ninfer::comm::GroupRequirements req;
+    req.variable_all_to_all = ninfer::comm::VariableAllToAllRequirement{1U, 1U};
+    CHECK(group->accepts_requirement(req));
+
+    auto win = ninfer::comm::OwnedSymmetricWindow(*group, 256, -1);
+    CHECK(static_cast<bool>(win));
+    CHECK(win.span().bytes == 256);
+    CHECK(win.span().data != nullptr);
+    win.reset();
+    CHECK_FALSE(static_cast<bool>(win));
+}

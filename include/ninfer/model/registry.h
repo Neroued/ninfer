@@ -69,6 +69,8 @@ struct ModelLoadOptions {
     std::size_t host_arena_bytes       = 0;
     std::string comm_backend           = "auto";
     std::string moe_backend            = "auto";
+    std::string moe_decode_backend     = "inherit";
+    std::string moe_prefill_backend    = "inherit";
     std::string ep_wire_format         = "bf16";
     // Optional rendezvous callback (group_id, group_size, local_rank, local_endpoint, timeout_ms)
     // returning ordered peer endpoints [0..group_size-1]. Required when world_size > 1.

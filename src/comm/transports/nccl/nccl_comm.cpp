@@ -1,4 +1,5 @@
 #include "comm/internal_plugins.h"
+#include "comm/transports/nccl/varlen_a2a.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
 
@@ -13,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::comm {
@@ -113,10 +116,9 @@ public:
                                                      static_cast<int>(rank_), &config);
         wait_ready(status, deadline, "ncclCommInitRankConfig");
 
-        // Allocate lightweight device/pinned scratch for variable_all_to_all byte-count exchange.
-        const std::size_t world_u = description_.members.size();
-        varlen_all_counts_ = DeviceBuffer(device_id_, world_u * world_u * sizeof(std::uint64_t));
-        varlen_host_       = PinnedHostBuffer((world_u * world_u + 3U * world_u) * sizeof(std::uint64_t));
+        // Probe NCCL/ixCCL Device API (intra-node LSA / inter-node GIN) for zero-host-sync A2A.
+        device_varlen_ = nccl_detail::try_init_device_varlen(
+            comm_, rank_, static_cast<std::uint32_t>(description_.members.size()), device_id_);
     }
 
     void warmup(const ExecutionView* exec) override {
@@ -162,7 +164,19 @@ public:
         check_nccl(async_err, "NCCL asynchronous error");
     }
 
+    void release_device_resources() noexcept {
+        std::lock_guard<std::mutex> lock(win_mu_);
+        for (auto& [id, entry] : sym_windows_) {
+            (void)id;
+            nccl_detail::free_nccl_window(comm_, entry.reg);
+        }
+        sym_windows_.clear();
+        ptr_to_win_.clear();
+        nccl_detail::destroy_device_varlen(comm_, device_varlen_);
+    }
+
     void abort() noexcept override {
+        release_device_resources();
         if (comm_ != nullptr) {
             ncclCommAbort(comm_);
             comm_ = nullptr;
@@ -171,9 +185,14 @@ public:
 
     void close(std::chrono::steady_clock::time_point deadline) override {
         if (comm_ == nullptr) { return; }
+        release_device_resources();
         wait_ready(ncclCommFinalize(comm_), deadline, "ncclCommFinalize");
         check_nccl(ncclCommDestroy(comm_), "ncclCommDestroy");
         comm_ = nullptr;
+    }
+
+    [[nodiscard]] bool accepts_requirement(const GroupRequirements& req) const noexcept override {
+        return !req.variable_all_to_all.has_value() || (device_varlen_ != nullptr);
     }
 
     [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span) override {
@@ -189,6 +208,35 @@ public:
     }
 
     void unregister_window(SymmetricWindowHandle /*handle*/) noexcept override {}
+
+    [[nodiscard]] SymmetricWindowHandle alloc_symmetric_window(std::size_t bytes,
+                                                               std::int32_t device_id) override {
+        if (comm_ == nullptr || !device_varlen_) {
+            throw std::logic_error(
+                "NcclCollectiveGroup: device-native symmetric window is unavailable on this fabric "
+                "(ncclCommQueryProperties.deviceApiSupport=0; e.g. no GDR/LSA). Use ep_dense_agrs "
+                "or a native device-varlen transport.");
+        }
+        auto reg = nccl_detail::alloc_nccl_window(comm_, bytes, device_id);
+        const auto id = next_window_id_.fetch_add(1, std::memory_order_relaxed);
+        MemorySpan span{static_cast<std::byte*>(reg.ptr), bytes, MemoryKind::Device, device_id};
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            ptr_to_win_[reg.ptr] = reg.window_opaque;
+            sym_windows_.emplace(id, OwnedWinEntry{reg});
+        }
+        return SymmetricWindowHandle{id, span, reg.ptr};
+    }
+
+    void free_symmetric_window(SymmetricWindowHandle handle) noexcept override {
+        if (!handle) { return; }
+        std::lock_guard<std::mutex> lock(win_mu_);
+        auto it = sym_windows_.find(handle.id);
+        if (it == sym_windows_.end()) { return; }
+        ptr_to_win_.erase(it->second.reg.ptr);
+        nccl_detail::free_nccl_window(comm_, it->second.reg);
+        sym_windows_.erase(it);
+    }
 
     void enqueue(const CollectiveCall& call, ConstMemorySpan source, MemorySpan destination,
                  const ExecutionView* exec, CommExecutionHint /*hint*/) override {
@@ -276,80 +324,28 @@ public:
         if (exec == nullptr || !exec->valid()) {
             throw std::invalid_argument("NcclCollectiveGroup::variable_all_to_all requires ExecutionView");
         }
-        auto stream             = cuda_stream_of(*exec);
-        const std::size_t world = description_.members.size();
-        // 1. Exchange send_bytes_dev[0..world-1] across all ranks via NCCL AllGather.
-        wait_op(ncclAllGather(desc.send_bytes_dev, varlen_all_counts_.data(), world, ncclUint64,
-                                 comm_, stream),
-                   "NCCL varlen count allgather");
-        auto* host_base = reinterpret_cast<std::uint64_t*>(varlen_host_.data());
-        auto* all_h     = host_base;
-        auto* send_off  = all_h + world * world;
-        auto* recv_off  = send_off + world;
-        auto* recv_cnt  = recv_off + world;
-
-        CUDA_CHECK(cudaMemcpyAsync(all_h, varlen_all_counts_.data(),
-                                   world * world * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
-                                   stream));
-        if (desc.send_offsets_dev != nullptr) {
-            CUDA_CHECK(cudaMemcpyAsync(send_off, desc.send_offsets_dev,
-                                       world * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
-                                       stream));
+        if (!device_varlen_) {
+            throw std::logic_error(
+                "NcclCollectiveGroup::variable_all_to_all requires NCCL/ixCCL Device API "
+                "(LSA or GIN); host-synced fallbacks are prohibited. Use ep_dense_agrs or a "
+                "native device-varlen transport.");
         }
-        if (desc.recv_offsets_dev != nullptr) {
-            CUDA_CHECK(cudaMemcpyAsync(recv_off, desc.recv_offsets_dev,
-                                       world * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
-                                       stream));
+        void* send_win = nullptr;
+        void* recv_win = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto sit = ptr_to_win_.find(desc.send_base);
+            auto rit = ptr_to_win_.find(desc.recv_base);
+            if (sit != ptr_to_win_.end()) { send_win = sit->second; }
+            if (rit != ptr_to_win_.end()) { recv_win = rit->second; }
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        std::vector<PeerTransfer> transfers;
-        transfers.reserve(world);
-        for (std::uint32_t peer = 0; peer < world; ++peer) {
-            if (peer == rank_) { continue; }
-            const std::uint64_t sb = all_h[std::size_t(rank_) * world + peer];
-            const std::uint64_t rb = all_h[std::size_t(peer) * world + rank_];
-            if ((desc.max_peer_send_bytes > 0 && sb > desc.max_peer_send_bytes) ||
-                (desc.max_peer_receive_bytes > 0 && rb > desc.max_peer_receive_bytes)) {
-                throw std::runtime_error("NCCL variable_all_to_all exceeded max peer bytes");
-            }
-            recv_cnt[peer] = rb;
-            if (sb == 0 && rb == 0) { continue; }
-            PeerTransfer xfer{};
-            xfer.peer = peer;
-            if (sb > 0) {
-                const auto off = desc.send_offsets_dev != nullptr
-                                     ? send_off[peer]
-                                     : std::size_t(peer) * desc.send_peer_stride;
-                xfer.send = ConstMemorySpan{static_cast<const std::byte*>(desc.send_base) + off,
-                                            static_cast<std::size_t>(sb), MemoryKind::Device,
-                                            device_id_};
-            }
-            if (rb > 0) {
-                const auto off = desc.recv_offsets_dev != nullptr
-                                     ? recv_off[peer]
-                                     : std::size_t(peer) * desc.recv_peer_stride;
-                xfer.receive = MemorySpan{static_cast<std::byte*>(desc.recv_base) + off,
-                                          static_cast<std::size_t>(rb), MemoryKind::Device,
-                                          device_id_};
-            }
-            transfers.push_back(xfer);
+        if (send_win == nullptr || recv_win == nullptr) {
+            throw std::invalid_argument(
+                "NcclCollectiveGroup::variable_all_to_all requires buffers allocated via "
+                "alloc_symmetric_window()");
         }
-
-        if (desc.recv_bytes_dev != nullptr) {
-            if (rank_ > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(desc.recv_bytes_dev, recv_cnt,
-                                           std::size_t(rank_) * sizeof(std::uint64_t),
-                                           cudaMemcpyHostToDevice, stream));
-            }
-            if (rank_ + 1U < world) {
-                CUDA_CHECK(cudaMemcpyAsync(desc.recv_bytes_dev + rank_ + 1U,
-                                           recv_cnt + rank_ + 1U,
-                                           (world - rank_ - 1U) * sizeof(std::uint64_t),
-                                           cudaMemcpyHostToDevice, stream));
-            }
-        }
-        if (!transfers.empty()) { exchange(transfers, exec, {}); }
+        nccl_detail::launch_device_varlen_a2a(*device_varlen_, send_win, recv_win, desc,
+                                              cuda_stream_of(*exec));
     }
 
 private:
@@ -399,8 +395,13 @@ private:
     ncclUniqueId unique_id_{};
     bool has_unique_id_ = false;
     ncclComm_t comm_    = nullptr;
-    DeviceBuffer varlen_all_counts_;
-    PinnedHostBuffer varlen_host_;
+    struct OwnedWinEntry {
+        nccl_detail::NcclRegisteredWindow reg{};
+    };
+    nccl_detail::DeviceVarlenPtr device_varlen_;
+    mutable std::mutex win_mu_;
+    std::unordered_map<std::uint64_t, OwnedWinEntry> sym_windows_;
+    std::unordered_map<const void*, void*> ptr_to_win_;
     std::atomic<std::uint64_t> next_window_id_{1};
 };
 

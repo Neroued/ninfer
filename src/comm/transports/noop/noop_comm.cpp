@@ -1,4 +1,5 @@
 #include "comm/internal_plugins.h"
+#include "ninfer/core/buffer.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/core/transfer.h"
 
@@ -31,6 +32,42 @@ public:
     [[nodiscard]] Locality locality() const noexcept override { return locality_; }
     [[nodiscard]] model::GroupFabricProfile fabric_profile() const noexcept override {
         return description_.fabric;
+    }
+
+    [[nodiscard]] bool accepts_requirement(const GroupRequirements& /*req*/) const noexcept override {
+        return true;
+    }
+
+    [[nodiscard]] SymmetricWindowHandle alloc_symmetric_window(std::size_t bytes,
+                                                               std::int32_t device_id) override {
+        const std::size_t alloc_b = std::max<std::size_t>(bytes, 256U);
+        const auto id             = next_window_id_.fetch_add(1, std::memory_order_relaxed);
+#if NINFER_HAS_GPU
+        if (device_id >= 0) {
+            DeviceBuffer buf(device_id, alloc_b);
+            buf.fill(0);
+            MemorySpan span{buf.data(), bytes, MemoryKind::Device, device_id};
+            std::lock_guard<std::mutex> lock(win_mu_);
+            gpu_windows_.emplace(id, std::move(buf));
+            return SymmetricWindowHandle{id, span, span.data};
+        }
+#else
+        (void)device_id;
+#endif
+        std::vector<std::byte> cpu_buf(alloc_b, std::byte{0});
+        MemorySpan span{cpu_buf.data(), bytes, MemoryKind::Cpu, -1};
+        std::lock_guard<std::mutex> lock(win_mu_);
+        cpu_windows_.emplace(id, std::move(cpu_buf));
+        return SymmetricWindowHandle{id, span, nullptr};
+    }
+
+    void free_symmetric_window(SymmetricWindowHandle handle) noexcept override {
+        if (!handle) { return; }
+        std::lock_guard<std::mutex> lock(win_mu_);
+#if NINFER_HAS_GPU
+        gpu_windows_.erase(handle.id);
+#endif
+        cpu_windows_.erase(handle.id);
     }
 
     [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span) override {
@@ -91,6 +128,11 @@ private:
     model::GroupDescription description_;
     Locality locality_;
     std::atomic<std::uint64_t> next_window_id_{1};
+    std::mutex win_mu_;
+#if NINFER_HAS_GPU
+    std::unordered_map<std::uint64_t, DeviceBuffer> gpu_windows_;
+#endif
+    std::unordered_map<std::uint64_t, std::vector<std::byte>> cpu_windows_;
 };
 
 class NoopCommPlugin final : public CommBackendPlugin {

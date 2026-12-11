@@ -21,7 +21,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
         is_spec ? std::max(static_cast<std::int32_t>(cmd.verify_width), si.verify_w) : 1;
     const std::int32_t B_act = is_zero_src ? 0 : static_cast<std::int32_t>(cmd.work.size());
     std::int32_t B           = B_act;
-    if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U && !is_zero_src) {
+    if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U) {
         B = std::max(B, static_cast<std::int32_t>(cmd.graph_bucket_rows));
     }
     if (si.coupled && si.max_batch > 0) { B = std::max(B, si.max_batch); }
@@ -29,7 +29,11 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t T = W * B;
 
-    const bool split_head_decision = (!is_spec && !is_zero_src && cmd.split_head_decision);
+    const bool split_head_decision =
+        (!is_spec &&
+         ((!is_zero_src && cmd.split_head_decision) ||
+          (is_zero_src && si.coupled && vtp_replicas > 1U &&
+           (cmd.split_head_decision || si.domain_any_split_head))));
     bool any_spec_grammar          = false;
     if (is_spec && !is_zero_src) {
         for (const auto& w : cmd.work) {
@@ -177,7 +181,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
                                   max_active_seqs})
                         : Tensor{};
 
-    const bool use_graph = cmd.use_graph && st.config.enable_graph && !is_zero_src &&
+    const bool use_graph = cmd.use_graph && st.config.enable_graph &&
                            !(si.coupled && (si.max_tokens > T || si.max_samp > B));
 
     BatchedStepBinding out{};
@@ -303,7 +307,36 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         common::GraphPhaseKind::SplitBody,
         false,
         -1,
+        b.is_zero_src,
     };
+
+    if (b.is_zero_src) {
+        const bool cap_z = b.use_graph && !st.offload_moe;
+        auto z_body_fn = [&]() {
+            auto phase_scope = ws.scope();
+            BatchedTextStepInput bin{};
+            bin.slot_tokens        = si.coupled ? std::max(B, si.max_tokens) : B;
+            bin.microbatch_id      = cmd.microbatch_id;
+            bin.graph_capture_mode = cap_z;
+            bin.zero_source        = true;
+            Tensor dummy_norm{};
+            st.text_exec->forward_batched(bin, dummy_norm, ws, exec);
+            if (st.weights.owns_lm_head && st.mtp_exec != nullptr) {
+                MtpStepInput min{};
+                min.slot_tokens        = si.coupled ? std::max(B, si.max_mtp_pairs) : B;
+                min.graph_capture_mode = cap_z;
+                min.zero_source        = true;
+                Tensor dummy_mtp{};
+                st.mtp_exec->forward_batched(min, dummy_mtp, nullptr, ws, exec);
+            }
+        };
+        if (cap_z) {
+            (void)st.graph_suite.run_phase(body_key, exec, z_body_fn);
+        } else {
+            z_body_fn();
+        }
+        return;
+    }
 
     if (b.use_graph && st.offload_moe) {
         // P-08: Per-layer segmented CUDA Graph for LocalOffloadMoeBackend!
@@ -321,6 +354,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         run_post_trunk_state(prev_h, false);
     } else {
         auto body_fn = [&]() {
+            auto phase_scope = ws.scope();
             ops::resolve_prev_tokens(b.d_host_tok, b.ltok_t, b.d_rows, b.d_gpuprev, tok_b, exec);
             Tensor prev_h{};
             if (st.weights.owns_lm_head && st.mtp_exec != nullptr) {
@@ -350,6 +384,7 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                                                const BatchedStepBinding& b, WorkspaceArena& ws,
                                                const ExecutionView& exec) {
     if (!st.weights.owns_lm_head) { return; }
+    if (b.is_zero_src && vtp_replicas <= 1U) { return; }
     const std::int32_t B = b.B;
     const std::int32_t H = b.H;
     const bool fast_g    = (b.spath == common::SamplingPathKind::FastGreedy);
@@ -361,9 +396,34 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
         common::GraphPhaseKind::SplitHead,
         false,
         -1,
+        b.is_zero_src,
     };
 
     auto head_fn = [&]() {
+        auto phase_scope = ws.scope();
+        if (b.is_zero_src) {
+            const std::int32_t Bs = (si.coupled && si.max_samp > B) ? si.max_samp : B;
+            Tensor z_norm         = ws.alloc_tensor(DType::BF16, {H, Bs});
+            Tensor z_out          = ws.alloc_tensor(DType::I32, {Bs});
+            zero_device_bytes_kernel_async(z_norm.memory_span(), exec);
+            const auto lp = make_batched_logprob_outputs(Bs, 1, b.any_lp);
+            if (Bs > B) {
+                Tensor z_pos  = ws.alloc_tensor(DType::I32, {Bs});
+                Tensor z_live = ws.alloc_tensor(DType::I32, {Bs});
+                zero_device_bytes_kernel_async(z_pos.memory_span(), exec);
+                zero_device_bytes_kernel_async(z_live.memory_span(), exec);
+                st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
+                                           fast_g ? nullptr : b.d_scfg, z_pos, z_live, Tensor{},
+                                           Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
+                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+            } else {
+                st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
+                                           fast_g ? nullptr : b.d_scfg, b.d_pos, b.d_live, Tensor{},
+                                           Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
+                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+            }
+            return;
+        }
         Tensor norm_b(g_norm_h.memory_span(), DType::BF16, {H, B});
         Tensor out_b(g_out_tokens.memory_span(), DType::I32, {B});
         const auto lp = make_batched_logprob_outputs(B, 1, b.any_lp);
@@ -414,7 +474,13 @@ StepSubmitStatus Qwen35StepExecutor::execute_batched_step(const GpuStepContext& 
     const auto& rid        = st.topo.rank(st.config.rank);
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
 
-    if (is_zero_src && si.coupled && !si.domain_is_spec) {
+    // Pure-Decode ZeroSource flows through pack_batched_step -> run_decode_split_body/head so it
+    // matches MoeRegime::Decode, captures a dedicated lightweight ZeroSource CUDA Graph, and
+    // synchronizes SplitHead x VTP when vtp_replicas > 1. Prefill/Hybrid ZeroSource stays ragged.
+    const bool zero_src_pure_decode =
+        is_zero_src && si.coupled && !si.domain_is_spec && cmd.is_decode_step &&
+        si.max_batch > 0 && si.max_tokens == si.max_batch;
+    if (is_zero_src && si.coupled && !si.domain_is_spec && !zero_src_pure_decode) {
         execute_zero_source_non_spec(ctx, si);
         return StepSubmitStatus::Completed;
     }

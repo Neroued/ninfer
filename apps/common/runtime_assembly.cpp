@@ -362,6 +362,14 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.moe_backend = std::string(next());
         return true;
     }
+    if (arg == "--moe-decode-backend") {
+        opt.moe_decode_backend = std::string(next());
+        return true;
+    }
+    if (arg == "--moe-prefill-backend") {
+        opt.moe_prefill_backend = std::string(next());
+        return true;
+    }
     if (arg == "--ep-wire") {
         opt.ep_wire_format = std::string(next());
         return true;
@@ -594,13 +602,13 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             "expert_cache", "max_zone3",    "host_arena",    "comm_backend",
             "moe_backend",
         };
-        constexpr std::array<std::string_view, 22> kAllowedModelFull = {
+        constexpr std::array<std::string_view, 24> kAllowedModelFull = {
             "artifact",       "model_id",     "device",        "kv_quant",
             "gdn_state_dtype", "kv_capacity", "max_context",   "speculative",
             "draft_tokens",   "proposal_head", "vision",       "media_cache",
             "media_cache_mb", "vision_memory_budget", "graph", "warmup",
             "expert_cache",   "max_zone3",    "host_arena",    "comm_backend",
-            "moe_backend",    "ep_wire",
+            "moe_backend",    "moe_decode_backend", "moe_prefill_backend", "ep_wire",
         };
         (void)kAllowedModel;
         mt.reject_unknown_keys(kAllowedModelFull);
@@ -668,6 +676,12 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         if (mt.contains("moe_backend")) {
             o.moe_backend = mt.string_or("moe_backend", o.moe_backend);
+        }
+        if (mt.contains("moe_decode_backend")) {
+            o.moe_decode_backend = mt.string_or("moe_decode_backend", o.moe_decode_backend);
+        }
+        if (mt.contains("moe_prefill_backend")) {
+            o.moe_prefill_backend = mt.string_or("moe_prefill_backend", o.moe_prefill_backend);
         }
         if (mt.contains("ep_wire")) {
             o.ep_wire_format = mt.string_or("ep_wire", o.ep_wire_format);

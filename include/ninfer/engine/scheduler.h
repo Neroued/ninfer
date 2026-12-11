@@ -57,6 +57,7 @@ struct ReplicaOffer {
     bool speculative_enabled        = false;
     bool decode_overlap_enabled     = true;
     bool has_constrained_decode     = false;
+    bool has_waiting_prefill        = false;
     std::uint32_t prefill_budget    = 0;
     std::uint32_t pp_size           = 1;
     std::uint32_t block_tokens      = 64;

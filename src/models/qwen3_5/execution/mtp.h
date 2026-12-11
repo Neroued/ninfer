@@ -88,6 +88,7 @@ private:
     std::uint32_t dcp_rank_     = 0;
     std::uint32_t kv_cp_        = 1;
     std::uint32_t ep_size_  = 1;
+    EpInputSharing ep_sharing_{};
     std::uint32_t etp_size_ = 1;
     std::uint32_t adp_size_ = 1;
     std::uint32_t adp_rank_ = 0;

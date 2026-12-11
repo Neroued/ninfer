@@ -698,31 +698,62 @@ void Qwen35InstanceState::init_expert_cache() {
 }
 
 void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_moe_flag) {
-    const auto& rid = topo.rank(config.rank);
-    std::vector<std::pair<std::array<int, 6>, comm::MoeBackend*>> cache;
-    auto get_or_make = [&](const MoeFfnWeights& mw) -> comm::MoeBackend* {
-        const std::array<int, 6> key{
-            static_cast<int>(mw.device_experts.gate_up.format),
-            static_cast<int>(mw.device_experts.gate_up.layout),
-            static_cast<int>(mw.device_experts.down.format),
-            static_cast<int>(mw.device_experts.down.layout),
-            static_cast<int>(mw.shared_gate_up.weight.qtype),
-            static_cast<int>(mw.shared_down.weight.qtype),
+    const auto& rid        = topo.rank(config.rank);
+    const auto ep_sharing  = compute_ep_input_sharing(topo, config.rank);
+    const auto resolve_req = [&](const std::string& specific) -> std::string {
+        if (!specific.empty() && specific != "inherit") { return specific; }
+        return config.moe_backend;
+    };
+    const std::string dec_req = resolve_req(config.moe_decode_backend);
+    const std::string pre_req = resolve_req(config.moe_prefill_backend);
+
+    struct CacheKey {
+        std::array<int, 6> fmt{};
+        std::string plugin_name;
+        bool operator==(const CacheKey&) const = default;
+    };
+    std::vector<std::pair<CacheKey, comm::MoeBackend*>> cache;
+
+    auto resolve_plugin = [&](const comm::MoeTopologySpec& mspec,
+                              const std::string& requested) -> std::shared_ptr<comm::MoeBackendPlugin> {
+        if (!requested.empty() && requested != "auto") {
+            auto pl = comm::MoeBackendRegistry::instance().find(requested);
+            if (!pl) {
+                throw std::invalid_argument("Qwen35Backend: unknown moe_backend '" + requested + "'");
+            }
+            if (pl->priority(mspec) < 0) {
+                throw std::invalid_argument("Qwen35Backend: moe_backend '" + requested +
+                                            "' is incompatible with this topology/transport");
+            }
+            return pl;
+        }
+        auto pl = comm::MoeBackendRegistry::instance().select(mspec);
+        if (!pl) {
+            throw std::runtime_error("Qwen35Backend: no matching MoeBackend plugin");
+        }
+        return pl;
+    };
+
+    auto get_or_make = [&](const MoeFfnWeights& mw, comm::MoeRegime regime,
+                           const std::string& requested) -> comm::MoeBackend* {
+        const auto mspec = make_qwen35_moe_topology_spec(
+            model_cfg, mw, rid, comm_bindings, max_tok, offload_moe_flag, &dev_ctx,
+            expert_cache.get(), ep_wire_format, config.host_offload_busy,
+            ep_sharing.fully_replicated, regime);
+        auto plugin = resolve_plugin(mspec, requested);
+        const CacheKey key{
+            {
+                static_cast<int>(mw.device_experts.gate_up.format),
+                static_cast<int>(mw.device_experts.gate_up.layout),
+                static_cast<int>(mw.device_experts.down.format),
+                static_cast<int>(mw.device_experts.down.layout),
+                static_cast<int>(mw.shared_gate_up.weight.qtype),
+                static_cast<int>(mw.shared_down.weight.qtype),
+            },
+            std::string(plugin->name()),
         };
         for (const auto& kv : cache) {
             if (kv.first == key) { return kv.second; }
-        }
-        const auto mspec = make_qwen35_moe_topology_spec(
-            model_cfg, mw, rid, comm_bindings, max_tok, offload_moe_flag, &dev_ctx,
-            expert_cache.get(), ep_wire_format, config.host_offload_busy);
-        std::shared_ptr<comm::MoeBackendPlugin> plugin;
-        if (!config.moe_backend.empty() && config.moe_backend != "auto") {
-            plugin = comm::MoeBackendRegistry::instance().find(config.moe_backend);
-        } else {
-            plugin = comm::MoeBackendRegistry::instance().select(mspec);
-        }
-        if (!plugin) {
-            throw std::runtime_error("Qwen35Backend: no matching MoeBackend plugin");
         }
         auto ptr = plugin->create(mspec);
         ptr->prepare(mspec);
@@ -733,14 +764,30 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
     };
 
     comm_bindings.layer_moe_backends.resize(weights.layers.size(), nullptr);
+    comm_bindings.layer_moe_decode_backends.resize(weights.layers.size(), nullptr);
+    comm_bindings.layer_moe_prefill_backends.resize(weights.layers.size(), nullptr);
     for (std::size_t i = 0; i < weights.layers.size(); ++i) {
-        comm_bindings.layer_moe_backends[i] = get_or_make(weights.layers[i].moe);
+        auto* dec_b = get_or_make(weights.layers[i].moe, comm::MoeRegime::Decode, dec_req);
+        auto* pre_b = get_or_make(weights.layers[i].moe, comm::MoeRegime::Prefill, pre_req);
+        comm_bindings.layer_moe_decode_backends[i]  = dec_b;
+        comm_bindings.layer_moe_prefill_backends[i] = pre_b;
+        comm_bindings.layer_moe_backends[i]         = dec_b;
     }
     if (!comm_bindings.layer_moe_backends.empty()) {
         comm_bindings.moe_backend = comm_bindings.layer_moe_backends[0];
     }
     if (weights.mtp.loaded) {
-        comm_bindings.mtp_moe_backend = get_or_make(weights.mtp.moe);
+        comm_bindings.mtp_moe_backend =
+            get_or_make(weights.mtp.moe, comm::MoeRegime::Decode, dec_req);
+    }
+    if (comm_bindings.moe_backend != nullptr && rid.ep.size > 1U) {
+        auto* dec0 = comm_bindings.moe_backend_for_layer(0, comm::MoeRegime::Decode);
+        auto* pre0 = comm_bindings.moe_backend_for_layer(0, comm::MoeRegime::Prefill);
+        log::info("qwen3_5", "Qwen35 EP MoE backend selected (rank=" + std::to_string(config.rank) +
+                        " ep=" + std::to_string(rid.ep.size) + " decode=" +
+                        std::string(dec0 ? dec0->name() : "none") + " prefill=" +
+                        std::string(pre0 ? pre0->name() : "none") + " replicated=" +
+                        (ep_sharing.fully_replicated ? "1" : "0") + ")");
     }
 }
 

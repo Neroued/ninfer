@@ -1117,6 +1117,8 @@ struct ServingRuntime::Impl {
                 ",\"decode_row_rounds\":" + std::to_string(dc.rows + sv.rows) +
                 ",\"reused_prompt_tokens\":" + std::to_string(es.reused_prompt_tokens) +
                 ",\"preemptions\":" + std::to_string(es.preemptions) +
+                ",\"hybrid_domain_steps\":" + std::to_string(es.hybrid_domain_steps) +
+                ",\"zero_source_commands\":" + std::to_string(es.zero_source_commands) +
                 ",\"checkpoints_published\":" + std::to_string(es.checkpoints_published) +
                 ",\"overlap_checkpoints_captured\":" + std::to_string(es.overlap_checkpoints_captured) +
                 ",\"spec_checkpoints_captured\":" + std::to_string(es.spec_checkpoints_captured) +

@@ -115,9 +115,21 @@ struct ParallelCommBindings {
     comm::CollectiveGroup* pp_next_group = nullptr;
     comm::MoeBackend* moe_backend        = nullptr;
     std::vector<comm::MoeBackend*> layer_moe_backends;
+    std::vector<comm::MoeBackend*> layer_moe_decode_backends;
+    std::vector<comm::MoeBackend*> layer_moe_prefill_backends;
     comm::MoeBackend* mtp_moe_backend    = nullptr;
 
-    [[nodiscard]] comm::MoeBackend* moe_backend_for_layer(std::size_t local_idx) const noexcept {
+    [[nodiscard]] comm::MoeBackend*
+    moe_backend_for_layer(std::size_t local_idx,
+                          comm::MoeRegime regime = comm::MoeRegime::Unified) const noexcept {
+        if (regime == comm::MoeRegime::Decode && local_idx < layer_moe_decode_backends.size() &&
+            layer_moe_decode_backends[local_idx] != nullptr) {
+            return layer_moe_decode_backends[local_idx];
+        }
+        if (regime == comm::MoeRegime::Prefill && local_idx < layer_moe_prefill_backends.size() &&
+            layer_moe_prefill_backends[local_idx] != nullptr) {
+            return layer_moe_prefill_backends[local_idx];
+        }
         if (local_idx < layer_moe_backends.size() && layer_moe_backends[local_idx] != nullptr) {
             return layer_moe_backends[local_idx];
         }
@@ -127,13 +139,18 @@ struct ParallelCommBindings {
     const ExecutionView* pipeline_exec    = nullptr;
 };
 
+using model::EpInputSharing;
+using model::compute_ep_input_sharing;
+
 inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
     const Qwen35Config& cfg, const MoeFfnWeights& moe, const model::RankIdentity& rid,
     const ParallelCommBindings& comm, std::int32_t max_tokens,
     bool host_offload = false, const DeviceContext* dev_ctx = nullptr,
     ExpertCache* expert_cache = nullptr,
     ops::EpWireFormat wire_fmt = ops::EpWireFormat::Bf16,
-    std::atomic<bool>* host_offload_busy = nullptr) {
+    std::atomic<bool>* host_offload_busy = nullptr,
+    bool ep_input_replicated = false,
+    comm::MoeRegime regime = comm::MoeRegime::Unified) {
     comm::MoeTopologySpec mspec{};
     mspec.num_global_experts   = cfg.text.num_experts;
     mspec.top_k                = cfg.text.num_experts_per_tok;
@@ -158,6 +175,8 @@ inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
     mspec.device_context       = dev_ctx;
     mspec.expert_cache         = expert_cache;
     mspec.host_offload_busy    = host_offload_busy;
+    mspec.regime               = regime;
+    mspec.ep_input_replicated  = ep_input_replicated;
 
     mspec.routing.kind            = ops::MoeRoutingKind::TopKSoftmax;
     mspec.routing.experts         = static_cast<std::int32_t>(cfg.text.num_experts);
@@ -327,7 +346,8 @@ private:
     void run_layer_ffn(std::size_t local_idx, Tensor& residual, std::int32_t tokens,
                        std::int32_t slot_tokens, const Tensor& valid_columns,
                        std::int32_t tokens_per_row, bool sp_active, bool graph_capture,
-                       bool zero_source, WorkspaceArena& ws, const ExecutionView& exec) const;
+                       bool zero_source, comm::MoeRegime regime, WorkspaceArena& ws,
+                       const ExecutionView& exec) const;
     void maybe_capture_dflash(std::uint32_t global_layer, const Tensor& residual,
                               const Tensor& captures, std::int32_t tokens,
                               const ExecutionView& exec) const;
@@ -351,6 +371,7 @@ private:
     std::uint32_t sp_size_      = 1;
     std::uint32_t sp_rank_      = 0;
     std::uint32_t ep_size_      = 1;
+    EpInputSharing ep_sharing_{};
     std::uint32_t etp_size_     = 1;
     std::uint32_t adp_size_     = 1;
     std::uint32_t adp_rank_     = 0;

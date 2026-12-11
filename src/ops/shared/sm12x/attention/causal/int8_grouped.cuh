@@ -116,7 +116,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
 
     // 1. Resolve (batch, split, num_splits, partial_base, total_tiles)
     int b = -1, split = 0, num_splits = 0, partial_base = 0, total_tiles = 0;
-    if (batch_sz == 1) {
+    if (batch_sz == 1 && args.split.uses_partials) {
         b           = 0;
         total_tiles = int8_seq_visible_tiles(args, 0);
         if (total_tiles > 0) {

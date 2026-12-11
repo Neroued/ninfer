@@ -126,7 +126,7 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
 
     // 1. Stateless warp-level split assignment (kept in SMEM storage->meta to save ~15 live regs!)
     int b = 0, split = 0, num_splits = 1, partial_base = 0, total_tiles = 0;
-    if (batch_sz == 1) {
+    if (batch_sz == 1 && args.split.uses_partials) {
         b           = 0;
         total_tiles = bf16_seq_visible_tiles(args, 0);
         if (total_tiles > 0) {
@@ -747,8 +747,9 @@ inline void launch_bf16_grouped_for_dg(const CausalBatchedLaunchArgs& args, cuda
 
     auto dispatch_sched = [&]<class S>() {
         const int q_tiles = (rows + S::kQueryRows - 1) / S::kQueryRows;
+        const int workers = args.split.uses_partials ? args.split.pool_splits : args.batch;
         const dim3 grid(static_cast<unsigned>(args.geom.kv_heads),
-                        static_cast<unsigned>(args.split.pool_splits),
+                        static_cast<unsigned>(workers),
                         static_cast<unsigned>(S::kFixedWidth ? 1 : q_tiles));
         using Storage = Bf16GroupedStorage<D, S>;
         constexpr std::size_t dyn_smem = sizeof(Storage) > 48 * 1024 ? sizeof(Storage) : 0;

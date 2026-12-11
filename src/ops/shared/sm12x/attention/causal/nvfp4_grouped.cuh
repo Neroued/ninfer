@@ -123,7 +123,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
 
     // 1. Resolve split slice
     int b = -1, split = 0, num_splits = 0, partial_base = 0, total_tiles = 0;
-    if (batch_sz == 1) {
+    if (batch_sz == 1 && args.split.uses_partials) {
         b           = 0;
         total_tiles = nvfp4_seq_visible_tiles(args, 0);
         if (total_tiles > 0) {

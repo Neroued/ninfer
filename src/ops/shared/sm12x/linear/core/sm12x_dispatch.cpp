@@ -5,6 +5,7 @@
 #include "common/linear/operands.h"
 #include "common/linear/split_plan.h"
 #include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/candidates/candidates_pool.cuh"
 
 #include <stdexcept>
 
@@ -140,6 +141,47 @@ void sm12x_linear_swiglu_packet_to_packet(const TargetLinearConfig& cfg, const A
                                            x.tokens, policy, workspace, exec, bias, clamp_limit);
 }
 
+namespace {
+
+bool try_launch_fused_candidates(const __nv_bfloat16* x_bf16, const Weight& w,
+                                 std::int64_t* out_keys, const CandidateSpec& spec,
+                                 ActivationPolicy policy, std::int32_t t,
+                                 WorkspaceArena& workspace, const ExecutionView& exec,
+                                 const Tensor* bias) {
+    if (!x_bf16 ||
+        !candidates::can_fuse_linear_candidates(w.qtype, w.layout, w.n, w.k, spec, policy, t)) {
+        return false;
+    }
+    const std::size_t ws_bytes = candidates::fused_candidates_workspace_bytes(w.n, t, spec);
+    if (ws_bytes > workspace.remaining_bytes()) { return false; }
+    void* ws_ptr            = ws_bytes ? workspace.alloc_bytes(ws_bytes, 256).data : nullptr;
+    const auto* bias_ptr    = bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr;
+    const cudaStream_t strm = cuda_stream_of(exec);
+    if (w.qtype == QType::Q4_G64_FP16) {
+        candidates::launch_fused_q4_candidates(
+            x_bf16, static_cast<const std::uint8_t*>(w.qdata),
+            static_cast<const std::uint8_t*>(w.scales), bias_ptr, out_keys, ws_ptr, w.n, w.k,
+            w.padded_shape[1], t, spec, strm);
+        return true;
+    }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        candidates::launch_fused_fp8_row_candidates(
+            x_bf16, static_cast<const std::uint8_t*>(w.qdata),
+            static_cast<const __nv_bfloat16*>(w.scales), bias_ptr, out_keys, ws_ptr, w.n, w.k, t,
+            spec, strm);
+        return true;
+    }
+    if (w.qtype == QType::BF16) {
+        candidates::launch_fused_bf16_candidates(
+            x_bf16, static_cast<const __nv_bfloat16*>(w.qdata), bias_ptr, out_keys, ws_ptr, w.n,
+            w.k, t, spec, strm);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w,
                              Tensor& out_keys, const CandidateSpec& spec, ActivationPolicy policy,
                              WorkspaceArena& workspace, const ExecutionView& exec,
@@ -148,7 +190,12 @@ void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, con
     common::validate_linear_candidates_operands(x, w, out_keys, spec, bias, exec.device_id());
     const std::int32_t t = x.ne[1];
     auto ws_scope        = workspace.scope();
-    Tensor logits_tmp    = workspace.alloc_tensor(DType::BF16, {w.n, t}, 256);
+    if (try_launch_fused_candidates(static_cast<const __nv_bfloat16*>(x.data), w,
+                                    static_cast<std::int64_t*>(out_keys.data), spec, policy, t,
+                                    workspace, exec, bias)) {
+        return;
+    }
+    Tensor logits_tmp = workspace.alloc_tensor(DType::BF16, {w.n, t}, 256);
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear(cfg, x, w, logits_tmp, policy, workspace, exec, ep);
     std::int64_t* partials = nullptr;
@@ -173,7 +220,13 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
                                                        exec.device_id());
     const std::int32_t t = x.tokens;
     auto ws_scope        = workspace.scope();
-    Tensor logits_tmp    = workspace.alloc_tensor(DType::BF16, {w.n, t}, 256);
+    const auto* x_bf16 =
+        x.bf16_view.data ? static_cast<const __nv_bfloat16*>(x.bf16_view.data) : nullptr;
+    if (try_launch_fused_candidates(x_bf16, w, static_cast<std::int64_t*>(out_keys.data), spec,
+                                    policy, t, workspace, exec, bias)) {
+        return;
+    }
+    Tensor logits_tmp = workspace.alloc_tensor(DType::BF16, {w.n, t}, 256);
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear_packet(cfg, x, w, logits_tmp, policy, workspace, exec, ep);
     std::int64_t* partials = nullptr;

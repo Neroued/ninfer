@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "pdl.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "shared/cuda/primitives/convert.cuh"
@@ -73,6 +74,7 @@ __global__ __launch_bounds__(256, 4) void fp8_block_a8_quantize_kernel(
             scales[static_cast<std::int64_t>(kb) * total_tokens + token_offset + out_tok] = s_scales[threadIdx.x];
         }
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
 } // namespace

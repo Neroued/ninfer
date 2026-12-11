@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "pdl.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/convert.cuh"
 #include "common/numeric/math.h"
@@ -45,6 +46,7 @@ __global__ void mxfp8_a8_quantize_bf16_kernel(const __nv_bfloat16* __restrict__ 
     common::store_vec(out.codes + static_cast<std::int64_t>(group) * 32 + part * 8,
                       make_uint2(codes[0] | (codes[1] << 16), codes[2] | (codes[3] << 16)));
     if (part == 0) { out.scales[group] = scale.scale; }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
 } // namespace

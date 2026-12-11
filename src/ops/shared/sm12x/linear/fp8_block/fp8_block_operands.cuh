@@ -9,6 +9,15 @@
 
 namespace ninfer::ops::sm12x::fp8_block {
 
+__device__ __forceinline__ float load_fp8_block_scale(const void* scales, std::int64_t idx,
+                                                      bool scale_is_bf16) {
+    if (scale_is_bf16) {
+        return __bfloat162float(
+            common::load_ldg<__nv_bfloat16>(static_cast<const __nv_bfloat16*>(scales) + idx));
+    }
+    return common::load_ldg<float>(static_cast<const float*>(scales) + idx);
+}
+
 template <class Input = __nv_bfloat16>
 struct Fp8BlockA16Operands {
     static_assert(std::is_same_v<Input, __nv_bfloat16> || std::is_same_v<Input, float>);
@@ -16,8 +25,9 @@ struct Fp8BlockA16Operands {
     using ScaleType = float;
     const Input* x;
     const std::uint8_t* codes;
-    const float* scales;
+    const void* scales;
     int rows, k, tokens;
+    bool scale_is_bf16 = false;
 };
 
 template <class Fn>

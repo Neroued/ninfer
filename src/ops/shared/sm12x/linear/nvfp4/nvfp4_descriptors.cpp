@@ -90,8 +90,8 @@ constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>(
     mk(kNvfp4A4Mma_T32_R128_K64,       "nvfp4_a4_mma_t32_r128_k64",       KernelArchetype::CpAsyncMma, ActivationPath::A4, 128, 32,  64,  1, 1, 24576, 128, 64,  1, kMaxT, 0.84, 0.50, 1.0, 1, 128),
     mk(kNvfp4A4Mma_T64_R128_K128,      "nvfp4_a4_mma_t64_r128_k128",      KernelArchetype::CpAsyncMma, ActivationPath::A4, 128, 64,  128, 1, 1, 36864, 128, 128, 1, kMaxT, 0.86, 0.65, 1.1, 1, 256),
     // A4 TMA MMA (FP4 Tensor Core, Tiled128 / Tiled256 scales, K % 256 == 0, L2_128B)
-    mk(kNvfp4A4Tma_T128_R128_K256,     "nvfp4_a4_tma_t128_r128_k256",     KernelArchetype::TmaMma, ActivationPath::A4, 128, 128, 256, 1, 1, 98304, 128, 256,  1, kMaxT, 0.92, 0.86, 1.3),
-    mk(kNvfp4A4Tma_T256_R128_K256,     "nvfp4_a4_tma_t256_r128_k256",     KernelArchetype::TmaMma, ActivationPath::A4, 128, 256, 256, 1, 1, 98304, 128, 256,  1, kMaxT, 0.92, 0.92, 1.4),
+    []() constexpr { auto d = mk(kNvfp4A4Tma_T128_R128_K256,     "nvfp4_a4_tma_t128_r128_k256",     KernelArchetype::TmaMma, ActivationPath::A4, 128, 128, 256, 1, 1, 98304, 128, 256,  1, kMaxT, 0.92, 0.86, 1.3); d.split_k_cap = common::SplitKCapability::Uniform; return d; }(),
+    []() constexpr { auto d = mk(kNvfp4A4Tma_T256_R128_K256,     "nvfp4_a4_tma_t256_r128_k256",     KernelArchetype::TmaMma, ActivationPath::A4, 128, 256, 256, 1, 1, 98304, 128, 256,  1, kMaxT, 0.92, 0.92, 1.4); d.split_k_cap = common::SplitKCapability::Uniform; return d; }(),
     mk(kNvfp4A4Tma_T128_R128_K256_SK2, "nvfp4_a4_tma_t128_r128_k256_sk2", KernelArchetype::TmaMma, ActivationPath::A4, 128, 128, 256, 1, 1, 98304, 128, 512,  1, kMaxT,   0.90, 0.84, 2.2, 2),
     mk(kNvfp4A4Tma_T128_R128_K256_SK4, "nvfp4_a4_tma_t128_r128_k256_sk4", KernelArchetype::TmaMma, ActivationPath::A4, 128, 128, 256, 1, 1, 98304, 128, 1024, 1, kMaxT,   0.88, 0.82, 2.8, 4),
     mk(kNvfp4A4Tma_T256_R128_K256_SK2, "nvfp4_a4_tma_t256_r128_k256_sk2", KernelArchetype::TmaMma, ActivationPath::A4, 128, 256, 256, 1, 1, 98304, 128, 512,  1, kMaxT,   0.90, 0.90, 2.3, 2),

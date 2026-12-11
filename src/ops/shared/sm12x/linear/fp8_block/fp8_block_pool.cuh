@@ -116,7 +116,8 @@ enum Fp8BlockKernelId : std::uint32_t {
 struct Fp8BlockLaunchArgs {
     const __nv_bfloat16* x        = nullptr;
     const std::uint8_t* codes     = nullptr;
-    const float* scales           = nullptr;
+    const void* scales            = nullptr;
+    bool scale_is_bf16            = false;
     __nv_bfloat16* out            = nullptr;
     common::LinearSplitPlan split{};
     bool is_split                 = false;

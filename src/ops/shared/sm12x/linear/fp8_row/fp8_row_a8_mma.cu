@@ -4,12 +4,13 @@ namespace ninfer::ops::sm12x::fp8_row {
 
 bool dispatch_fp8_row_a8_mma(std::uint32_t id, const Fp8RowLaunchArgs& a) {
     auto go = [&]<class S>() {
-        if (!a.a8_prequantized) {
+        const bool join_pdl = !a.a8_prequantized;
+        if (join_pdl) {
             launch_fp8_a8_quantize(a.x, a.n, a.k, a.a8_ws, a.stream);
         }
         const Fp8A8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_a8_mma<S>(ops, out, ep, a.stream);
+            launch_fp8_a8_mma<S>(ops, out, ep, a.stream, Fp8IdentityRows{}, join_pdl);
         });
         return true;
     };

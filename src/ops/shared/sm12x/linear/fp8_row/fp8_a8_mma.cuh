@@ -1,4 +1,5 @@
 #pragma once
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
 #include "shared/cuda/primitives/memory.cuh"
@@ -57,11 +58,24 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const int row_begin          = row_tile * rows_per_block;
     const int token_begin        = token_offset + token_tile * BM;
 
-    auto stage_inputs = [&](int stage, int k_tile) {
+    auto stage_weights = [&](int stage, int k_tile) {
+        const int k_begin  = k_tile * BK;
+        auto* weight_stage = weight_shared + stage * BN * BK;
+#pragma unroll 1
+        for (int task = tid; task < BN * Schedule::kSegmentsPerRow; task += THREADS) {
+            const int row             = task / Schedule::kSegmentsPerRow;
+            const int logical_segment = task - row * Schedule::kSegmentsPerRow;
+            const int logical_byte    = logical_segment * 16;
+            const int physical_byte   = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+            const int weight_row      = row_policy.weight_row(row_begin, row, operands.rows);
+            common::cp_async<16, Schedule::kWeightCache>(
+                weight_stage + row * BK + physical_byte,
+                weight_codes + static_cast<std::int64_t>(weight_row) * K + k_begin + logical_byte);
+        }
+    };
+    auto stage_activations = [&](int stage, int k_tile) {
         const int k_begin      = k_tile * BK;
         auto* activation_stage = activation_shared + stage * BM * BK;
-        auto* weight_stage     = weight_shared + stage * BN * BK;
-
 #pragma unroll 1
         for (int task = tid; task < BM * Schedule::kSegmentsPerRow; task += THREADS) {
             const int row             = task / Schedule::kSegmentsPerRow;
@@ -83,22 +97,19 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                     valid ? 16 : 0);
             }
         }
-
-#pragma unroll 1
-        for (int task = tid; task < BN * Schedule::kSegmentsPerRow; task += THREADS) {
-            const int row             = task / Schedule::kSegmentsPerRow;
-            const int logical_segment = task - row * Schedule::kSegmentsPerRow;
-            const int logical_byte    = logical_segment * 16;
-            const int physical_byte   = fp8_mma_shared_byte<Schedule>(row, logical_byte);
-            const int weight_row      = row_policy.weight_row(row_begin, row, operands.rows);
-            common::cp_async<16, Schedule::kWeightCache>(
-                weight_stage + row * BK + physical_byte,
-                weight_codes + static_cast<std::int64_t>(weight_row) * K + k_begin + logical_byte);
-        }
+    };
+    auto stage_inputs = [&](int stage, int k_tile) {
+        stage_activations(stage, k_tile);
+        stage_weights(stage, k_tile);
     };
 
+    // Prefetch Stage-0 weights BEFORE PDL wait to overlap with upstream quantize.
+    stage_weights(0, 0);
+    pdl::wait_for_dependencies();
+    stage_activations(0, 0);
+    common::cp_commit();
 #pragma unroll
-    for (int stage = 0; stage < S; ++stage) {
+    for (int stage = 1; stage < S; ++stage) {
         stage_inputs(stage, stage);
         common::cp_commit();
     }
@@ -125,6 +136,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
     }
 
+    if (tid == 0) { pdl::trigger_dependents(); }
     fp8_finish_mma_tile<Schedule, FullTokens>(
         output, epilogue, row_policy, shared_raw, accumulators, activation_scales, weight_scales,
         row_begin, token_begin, operands.rows, tokens, warp, lane);

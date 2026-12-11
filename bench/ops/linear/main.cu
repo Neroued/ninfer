@@ -530,9 +530,10 @@ int main(int argc, char** argv) {
                                         : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
                                                                   : CandidateKind::TopK),
                                .k    = topk};
+                const std::int32_t out_rows = (spec.kind == CandidateKind::Top1WithLse) ? 2 : topk;
                 Tensor keys_t(d_keys.span().subspan(
-                                  0, static_cast<std::size_t>(topk) * t * sizeof(std::int64_t)),
-                              DType::I64, {topk, t});
+                                  0, static_cast<std::size_t>(out_rows) * t * sizeof(std::int64_t)),
+                              DType::I64, {out_rows, t});
                 st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
                                 [&]() {
                                     dws.reset();

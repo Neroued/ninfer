@@ -217,6 +217,7 @@ struct CtaWarpStoreAdapter : BaseEpilogue {
         }();
         const int tid = static_cast<int>(threadIdx.x) - kProd;
         if (tid < 0) { return; }
+        if (tid == 0) { pdl::trigger_dependents(); }
         const int warp = tid >> 5;
         const int lane = tid & 31;
         constexpr int kWt = []() constexpr {
@@ -318,6 +319,7 @@ finish_mma_tile_vectorized(const Output& output, const Epilogue& epilogue, unsig
 
     if (static_cast<int>(threadIdx.x) >= ProducerThreads) {
         const int tid  = static_cast<int>(threadIdx.x) - ProducerThreads;
+        if (tid == 0) { pdl::trigger_dependents(); }
         const int warp = tid >> 5;
         const int lane = tid & 31;
         const int wm   = warp / kWarpsN;

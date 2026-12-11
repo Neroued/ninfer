@@ -85,7 +85,7 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                    (k % 32) == 0) {
             wants_mxfp8_a8 = true;
             qk             = QuantKind::Mxfp8A8;
-        } else if (c.weight_qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+        } else if ((c.weight_qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || c.weight_qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
                    (c.policy == ActivationPolicy::AllowA8 || c.policy == ActivationPolicy::AllowA4) &&
                    (k % 128) == 0) {
             wants_fp8_block_a8 = true;

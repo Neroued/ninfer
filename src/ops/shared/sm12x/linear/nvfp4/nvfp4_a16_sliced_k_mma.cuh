@@ -1,4 +1,6 @@
 #pragma once
+
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
 #include "shared/cuda/primitives/memory.cuh"
@@ -223,6 +225,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     }
     __syncthreads();
 
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (warp == 0) {
         const auto destination =
             linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);

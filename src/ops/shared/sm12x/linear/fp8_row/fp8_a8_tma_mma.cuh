@@ -1,11 +1,14 @@
 #include "cuda_bridge.h"
 #pragma once
 
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
 
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
 #include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
 #include "shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
 #include "shared/sm12x/linear/fp8_row/fp8_a8_mma_common.cuh"
 #include "shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
@@ -61,6 +64,306 @@ inline constexpr int fp8_tma_scratch_bytes = [] {
     return (bytes + 127) / 128 * 128;
 }();
 
+template <class Schedule>
+inline constexpr int fp8_tma_storage_aligned_bytes = (Schedule::kStorageBytes + 127) / 128 * 128;
+
+// ============================================================================
+// Scheduled TMA FP8 A8 GEMM (None / Uniform Split-K / TailWave Split-K + PDL)
+// ============================================================================
+
+template <class Schedule, bool FullTokens>
+__global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma_uniform_splitk_kernel(
+    const __grid_constant__ Fp8TmaDescriptors descriptors, Fp8A8Operands operands,
+    RuntimeTileSchedule sched, float* __restrict__ partials) {
+    constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
+    constexpr int BK = Schedule::kBlockK, S = Schedule::kStages;
+    const TileWork tw = decode_tile_work(sched, static_cast<int>(blockIdx.x));
+    if (!tw.valid) { return; }
+    const int row_begin   = tw.tile_m * BR;
+    const int token_begin = tw.tile_n * BT;
+    const int k_begin     = tw.k_tile_begin;
+    const int tiles_k     = tw.k_tile_end - tw.k_tile_begin;
+
+    extern __shared__ __align__(128) unsigned char fp8_tma_shared[];
+    auto* activation = fp8_tma_shared;
+    auto* weight     = activation + S * BT * BK;
+    auto* full       = reinterpret_cast<std::uint64_t*>(
+        fp8_tma_shared + fp8_tma_storage_aligned_bytes<Schedule>);
+    auto* empty = full + S;
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int stage = 0; stage < S; ++stage) {
+            common::cta_mbarrier_init(full + stage, 1);
+            common::cta_mbarrier_init(empty + stage, Schedule::kConsumerWarps);
+        }
+        common::cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+
+    if (threadIdx.x < Schedule::kProducerThreads) {
+        if (threadIdx.x == 0 && tiles_k > 0) {
+            // Prefetch Stage-0 weight BEFORE PDL wait to overlap with upstream quantize.
+            common::cta_mbarrier_arrive_expect_tx(full + 0, (BT + BR) * BK);
+            common::tma_load_2d(weight, &descriptors.weight, k_begin * BK, row_begin, full + 0);
+            pdl::wait_for_dependencies();
+            common::tma_load_2d(activation, &descriptors.activation, k_begin * BK, token_begin,
+                                full + 0);
+            for (int kt = 1; kt < tiles_k; ++kt) {
+                const int stage = kt % S;
+                common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / S) & 1U));
+                common::cta_mbarrier_arrive_expect_tx(full + stage, (BT + BR) * BK);
+                common::tma_load_2d(activation + stage * BT * BK, &descriptors.activation,
+                                    (k_begin + kt) * BK, token_begin, full + stage);
+                common::tma_load_2d(weight + stage * BR * BK, &descriptors.weight,
+                                    (k_begin + kt) * BK, row_begin, full + stage);
+            }
+        }
+        return;
+    }
+
+    const int tid  = static_cast<int>(threadIdx.x) - Schedule::kProducerThreads;
+    const int warp = tid >> 5, lane = tid & 31;
+    float accumulators[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+    for (int kt = 0; kt < tiles_k; ++kt) {
+        const int stage = kt % S;
+        common::cta_mbarrier_wait(full + stage, (kt / S) & 1U);
+        fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK,
+                                        accumulators, warp, lane);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
+        if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
+    }
+
+    // Ensure consumer L1 visibility of operands.x_scales written by upstream quantize,
+    // and trigger dependent Split-K reduce early so it launches while partials drain.
+    pdl::wait_for_dependencies();
+    if (tid == 0) { pdl::trigger_dependents(); }
+
+    const std::size_t plane =
+        static_cast<std::size_t>(tw.partial_slot) * static_cast<std::size_t>(operands.rows) *
+        static_cast<std::size_t>(operands.tokens);
+    const int warp_tok_base = (warp / Schedule::kWarpsRows) * Schedule::kWarpTokens;
+    const int warp_row_base = (warp % Schedule::kWarpsRows) * Schedule::kWarpRows;
+    const int lane_tok      = lane >> 2;
+    const int lane_row      = 2 * (lane & 3);
+#pragma unroll
+    for (int mt = 0; mt < Schedule::kMmaTokens; ++mt) {
+        const int gt0   = token_begin + warp_tok_base + mt * 16 + lane_tok;
+        const int gt1   = gt0 + 8;
+        const bool ok0  = FullTokens || (gt0 < operands.tokens);
+        const bool ok1  = FullTokens || (gt1 < operands.tokens);
+        const float xs0 = ok0 ? __ldg(operands.x_scales + gt0) : 0.0F;
+        const float xs1 = ok1 ? __ldg(operands.x_scales + gt1) : 0.0F;
+#pragma unroll
+        for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
+            const int gr    = row_begin + warp_row_base + mr * 8 + lane_row;
+            const float ws0 = __bfloat162float(__ldg(operands.scales + gr));
+            const float ws1 = __bfloat162float(__ldg(operands.scales + gr + 1));
+            if (ok0) {
+                common::store_vec(
+                    partials + plane + static_cast<std::size_t>(gt0) * operands.rows + gr,
+                    make_float2(accumulators[mt][mr][0] * xs0 * ws0,
+                                accumulators[mt][mr][1] * xs0 * ws1));
+            }
+            if (ok1) {
+                common::store_vec(
+                    partials + plane + static_cast<std::size_t>(gt1) * operands.rows + gr,
+                    make_float2(accumulators[mt][mr][2] * xs1 * ws0,
+                                accumulators[mt][mr][3] * xs1 * ws1));
+            }
+        }
+    }
+}
+
+template <class Schedule, bool FullTokens, class Output, class Epilogue, bool TailSplit>
+__global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma_scheduled_kernel(
+    const __grid_constant__ Fp8TmaDescriptors descriptors, Fp8A8Operands operands, Output output,
+    Epilogue epilogue, RuntimeTileSchedule sched, float* __restrict__ partials) {
+    constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
+    constexpr int BK = Schedule::kBlockK, S = Schedule::kStages;
+    const TileWork tw = decode_tile_work(sched, static_cast<int>(blockIdx.x));
+    if (!tw.valid) { return; }
+    const int row_begin   = tw.tile_m * BR;
+    const int token_begin = tw.tile_n * BT;
+    const int k_begin     = tw.k_tile_begin;
+    const int tiles_k     = tw.k_tile_end - tw.k_tile_begin;
+
+    extern __shared__ __align__(128) unsigned char fp8_tma_shared[];
+    auto* activation = fp8_tma_shared;
+    auto* weight     = activation + S * BT * BK;
+    auto* full       = reinterpret_cast<std::uint64_t*>(
+        fp8_tma_shared + fp8_tma_scratch_bytes<Schedule, Epilogue>);
+    auto* empty = full + S;
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int stage = 0; stage < S; ++stage) {
+            common::cta_mbarrier_init(full + stage, 1);
+            common::cta_mbarrier_init(empty + stage, Schedule::kConsumerWarps);
+        }
+        common::cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+
+    if (threadIdx.x < Schedule::kProducerThreads) {
+        if (threadIdx.x == 0 && tiles_k > 0) {
+            // Prefetch Stage-0 weight BEFORE PDL wait to overlap with upstream quantize.
+            common::cta_mbarrier_arrive_expect_tx(full + 0, (BT + BR) * BK);
+            common::tma_load_2d(weight, &descriptors.weight, k_begin * BK, row_begin, full + 0);
+            pdl::wait_for_dependencies();
+            common::tma_load_2d(activation, &descriptors.activation, k_begin * BK, token_begin,
+                                full + 0);
+            for (int kt = 1; kt < tiles_k; ++kt) {
+                const int stage = kt % S;
+                common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / S) & 1U));
+                common::cta_mbarrier_arrive_expect_tx(full + stage, (BT + BR) * BK);
+                common::tma_load_2d(activation + stage * BT * BK, &descriptors.activation,
+                                    (k_begin + kt) * BK, token_begin, full + stage);
+                common::tma_load_2d(weight + stage * BR * BK, &descriptors.weight,
+                                    (k_begin + kt) * BK, row_begin, full + stage);
+            }
+        }
+        return;
+    }
+
+    const int tid  = static_cast<int>(threadIdx.x) - Schedule::kProducerThreads;
+    const int warp = tid >> 5, lane = tid & 31;
+    float accumulators[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+    for (int kt = 0; kt < tiles_k; ++kt) {
+        const int stage = kt % S;
+        common::cta_mbarrier_wait(full + stage, (kt / S) & 1U);
+        fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK,
+                                        accumulators, warp, lane);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
+        if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
+    }
+
+    pdl::wait_for_dependencies();
+    if (tid == 0) { pdl::trigger_dependents(); }
+
+    if constexpr (TailSplit) {
+        if (tw.is_split_partial) {
+            float* tile_base        = partials + static_cast<std::size_t>(tw.partial_slot) * BT * BR;
+            const int warp_tok_base = (warp / Schedule::kWarpsRows) * Schedule::kWarpTokens;
+            const int warp_row_base = (warp % Schedule::kWarpsRows) * Schedule::kWarpRows;
+            const int lane_tok      = lane >> 2;
+            const int lane_row      = 2 * (lane & 3);
+#pragma unroll
+            for (int mt = 0; mt < Schedule::kMmaTokens; ++mt) {
+                const int lt0   = warp_tok_base + mt * 16 + lane_tok;
+                const int lt1   = lt0 + 8;
+                const int gt0   = token_begin + lt0;
+                const int gt1   = token_begin + lt1;
+                const bool ok0  = FullTokens || (gt0 < operands.tokens);
+                const bool ok1  = FullTokens || (gt1 < operands.tokens);
+                const float xs0 = ok0 ? __ldg(operands.x_scales + gt0) : 0.0F;
+                const float xs1 = ok1 ? __ldg(operands.x_scales + gt1) : 0.0F;
+#pragma unroll
+                for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
+                    const int lr    = warp_row_base + mr * 8 + lane_row;
+                    const int gr    = row_begin + lr;
+                    const float ws0 = __bfloat162float(__ldg(operands.scales + gr));
+                    const float ws1 = __bfloat162float(__ldg(operands.scales + gr + 1));
+                    if (ok0) {
+                        common::store_vec(tile_base + lt0 * BR + lr,
+                                          make_float2(accumulators[mt][mr][0] * xs0 * ws0,
+                                                      accumulators[mt][mr][1] * xs0 * ws1));
+                    }
+                    if (ok1) {
+                        common::store_vec(tile_base + lt1 * BR + lr,
+                                          make_float2(accumulators[mt][mr][2] * xs1 * ws0,
+                                                      accumulators[mt][mr][3] * xs1 * ws1));
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    asm volatile("bar.sync 1, %0;" ::"r"(Schedule::kThreads - Schedule::kProducerThreads) : "memory");
+    fp8_finish_mma_tile<Schedule, FullTokens>(
+        output, epilogue, Fp8IdentityRows{}, fp8_tma_shared, accumulators, operands.x_scales,
+        operands.scales, row_begin, token_begin, operands.rows, operands.tokens, warp, lane);
+}
+
+template <class Schedule, class Output, class Epilogue>
+void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSchedule& sched,
+                                     Output output, Epilogue epilogue, cudaStream_t stream,
+                                     float* partials = nullptr, bool join_pdl = false) {
+    validate_fp8_operands<Schedule>(p);
+    if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
+        throw std::invalid_argument("FP8 TMA requires complete row/K tiles");
+
+    const Fp8TmaDescriptors descriptors{
+        fp8_tma_map(p.x, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
+        fp8_tma_map(p.codes, p.rows, p.k, Schedule::kBlockRows, Schedule::kBlockK)};
+
+    const bool full_tokens = (p.tokens % Schedule::kBlockTokens) == 0;
+
+    if (sched.split_k_mode == common::SplitKMode::Uniform) {
+        if (!partials || reinterpret_cast<std::uintptr_t>(partials) % 16)
+            throw std::invalid_argument("FP8 TMA Uniform Split-K requires aligned partials");
+        auto run_u = [&]<bool Full>() {
+            constexpr auto kernel = fp8_a8_tma_uniform_splitk_kernel<Schedule, Full>;
+            constexpr int bytes =
+                fp8_tma_storage_aligned_bytes<Schedule> + Schedule::kBarrierBytes;
+            const int dynamic = common::prepare_shared<bytes, kernel, true>();
+            if (join_pdl) {
+                const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(sched.grid_ctas)),
+                                             dim3(Schedule::kThreads),
+                                             static_cast<std::size_t>(dynamic), stream};
+                CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, descriptors, p, sched, partials));
+            } else {
+                kernel<<<sched.grid_ctas, Schedule::kThreads, dynamic, stream>>>(
+                    descriptors, p, sched, partials);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        };
+        if (full_tokens) run_u.template operator()<true>();
+        else run_u.template operator()<false>();
+        launch_split_k_reduce(sched, partials, p.rows, p.tokens, Schedule::kBlockRows,
+                              Schedule::kBlockTokens, output, epilogue, stream);
+        return;
+    }
+
+    auto run_main = [&]<bool Full, bool Tail>() {
+        constexpr auto kernel =
+            fp8_a8_tma_scheduled_kernel<Schedule, Full, Output, Epilogue, Tail>;
+        constexpr int bytes = fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
+        const int dynamic   = common::prepare_shared<bytes, kernel, true>();
+        if (join_pdl) {
+            const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(sched.grid_ctas)),
+                                         dim3(Schedule::kThreads),
+                                         static_cast<std::size_t>(dynamic), stream};
+            CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, descriptors, p, output, epilogue, sched,
+                                             partials));
+        } else {
+            kernel<<<sched.grid_ctas, Schedule::kThreads, dynamic, stream>>>(
+                descriptors, p, output, epilogue, sched, partials);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+
+    if (sched.split_k_mode == common::SplitKMode::TailWave) {
+        if (!partials || reinterpret_cast<std::uintptr_t>(partials) % 16)
+            throw std::invalid_argument("FP8 TMA TailWave Split-K requires aligned partials");
+        if (full_tokens) run_main.template operator()<true, true>();
+        else run_main.template operator()<false, true>();
+        launch_split_k_reduce(sched, partials, p.rows, p.tokens, Schedule::kBlockRows,
+                              Schedule::kBlockTokens, output, epilogue, stream);
+        return;
+    }
+
+    if (full_tokens) run_main.template operator()<true, false>();
+    else run_main.template operator()<false, false>();
+}
+
+// ============================================================================
+// Legacy / Paired-Row (SwiGLU) TMA FP8 A8 GEMM + PDL
+// ============================================================================
+
 template <class Schedule, bool FullTokens, class Output, class Epilogue, bool SplitK = false,
           class RowPolicy = Fp8IdentityRows>
 __global__
@@ -114,28 +417,34 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
     __syncthreads();
 
     if (threadIdx.x < Schedule::kProducerThreads) {
-        if (threadIdx.x == 0) {
-            for (int kt = 0; kt < tiles_k; ++kt) {
+        if (threadIdx.x == 0 && tiles_k > 0) {
+            auto load_weight_stage = [&](int stage, int kt_abs) {
+                if constexpr (RowPolicy::kPaired) {
+                    constexpr int span = Schedule::kWarpRows / 2;
+#pragma unroll
+                    for (int local = 0; local < BR; local += span) {
+                        common::tma_load_2d(weight + (stage * BR + local) * BK, &descriptors.weight,
+                                            kt_abs * BK,
+                                            row_policy.weight_row(row_begin, local, operands.rows),
+                                            full + stage);
+                    }
+                } else {
+                    common::tma_load_2d(weight + stage * BR * BK, &descriptors.weight, kt_abs * BK,
+                                        row_begin, full + stage);
+                }
+            };
+            common::cta_mbarrier_arrive_expect_tx(full + 0, (BT + BR) * BK);
+            load_weight_stage(0, k_begin);
+            pdl::wait_for_dependencies();
+            common::tma_load_2d(activation, &descriptors.activation, k_begin * BK, token_begin,
+                                full + 0);
+            for (int kt = 1; kt < tiles_k; ++kt) {
                 const int stage = kt % S;
                 common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / S) & 1U));
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (BT + BR) * BK);
                 common::tma_load_2d(activation + stage * BT * BK, &descriptors.activation,
                                     (k_begin + kt) * BK, token_begin, full + stage);
-                if constexpr (RowPolicy::kPaired) {
-                    // Each consumer warp owns both gate/up fragments. Load their contiguous
-                    // weight spans into that warp's logical shared rows without repacking.
-                    constexpr int span = Schedule::kWarpRows / 2;
-#pragma unroll
-                    for (int local = 0; local < BR; local += span) {
-                        common::tma_load_2d(weight + (stage * BR + local) * BK, &descriptors.weight,
-                                            (k_begin + kt) * BK,
-                                            row_policy.weight_row(row_begin, local, operands.rows),
-                                            full + stage);
-                    }
-                } else {
-                    common::tma_load_2d(weight + stage * BR * BK, &descriptors.weight,
-                                        (k_begin + kt) * BK, row_begin, full + stage);
-                }
+                load_weight_stage(stage, k_begin + kt);
             }
         }
         return;
@@ -149,15 +458,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         common::cta_mbarrier_wait(full + stage, (kt / S) & 1U);
         fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK,
                                         accumulators, warp, lane);
-        // Release only after every lane in this consumer warp has finished its shared reads.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
         if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
     }
+    pdl::wait_for_dependencies();
+    if (tid == 0) { pdl::trigger_dependents(); }
     if constexpr (SplitK) {
         if (partial >= 0) {
-            // Store raw FP32 accumulators. Scales, epilogue and the final BF16 cast
-            // belong after the complete K reduction, including for fused epilogues.
 #pragma unroll
             for (int mt = 0; mt < Schedule::kMmaTokens; ++mt) {
                 const int token =
@@ -177,7 +485,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
             return;
         }
     }
-    // All consumers must finish reading staged inputs before the epilogue reuses the storage.
     asm volatile("bar.sync 1, %0;" ::"r"(Schedule::kThreads - Schedule::kProducerThreads) : "memory");
     fp8_finish_mma_tile<Schedule, FullTokens>(
         output, epilogue, row_policy, fp8_tma_shared, accumulators, operands.x_scales,
@@ -189,6 +496,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
                                           Epilogue epilogue, RowPolicy row_policy,
                                           Fp8TmaSplitKPlan plan, int token_offset, int count,
                                           int raster_order = -1, int group_size = 1) {
+    pdl::wait_for_dependencies();
     constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
     constexpr int stored_rows    = BR / (RowPolicy::kPaired ? 2 : 1);
     constexpr int chunk_elements = BT * stored_rows / Schedule::kReductionBlocks;
@@ -248,6 +556,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
             }
         }
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy = Fp8IdentityRows>
@@ -255,7 +564,7 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
                            cudaStream_t stream, float* partials = nullptr,
                            int wave_ctas = Schedule::kSplitWaveCtas,
                            RowPolicy row_policy = {}, int raster_order = -1,
-                           int group_size = 1) {
+                           int group_size = 1, bool join_pdl = false) {
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
         throw std::invalid_argument("FP8 TMA requires complete row/K tiles");
@@ -264,7 +573,6 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
         static_assert(Schedule::kWarpRows % 16 == 0);
     }
     constexpr int weight_span = RowPolicy::kPaired ? Schedule::kWarpRows / 2 : Schedule::kBlockRows;
-    // Descriptors are launch-owned values, copied into kernel parameters during Graph capture.
     const Fp8TmaDescriptors descriptors{
         fp8_tma_map(p.x, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
         fp8_tma_map(p.codes, p.rows, p.k, weight_span, Schedule::kBlockK)};
@@ -279,16 +587,27 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
                 fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
             const int dynamic = common::prepare_shared<bytes, kernel, true>();
             const int grid    = Split ? plan.full_tiles + plan.split_ctas : blocks;
-            kernel<<<grid, Schedule::kThreads, dynamic, stream>>>(
-                descriptors, p, output, epilogue, row_policy, offset, count, plan, partials,
-                raster_order, group_size);
-            CUDA_CHECK(cudaGetLastError());
-            if constexpr (Split) {
-                fp8_a8_tma_split_k_reduce<Schedule>
-                    <<<plan.tail_tiles * Schedule::kReductionBlocks, 256, 0, stream>>>(
-                        p, partials, output, epilogue, row_policy, plan, offset, count,
-                        raster_order, group_size);
+            if (join_pdl) {
+                const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(grid)),
+                                             dim3(Schedule::kThreads),
+                                             static_cast<std::size_t>(dynamic), stream};
+                CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, descriptors, p, output, epilogue,
+                                                 row_policy, offset, count, plan, partials,
+                                                 raster_order, group_size));
+            } else {
+                kernel<<<grid, Schedule::kThreads, dynamic, stream>>>(
+                    descriptors, p, output, epilogue, row_policy, offset, count, plan, partials,
+                    raster_order, group_size);
                 CUDA_CHECK(cudaGetLastError());
+            }
+            if constexpr (Split) {
+                const pdl::LaunchConfig rcfg{
+                    dim3(static_cast<unsigned>(plan.tail_tiles * Schedule::kReductionBlocks)),
+                    dim3(256), 0, stream};
+                CUDA_CHECK(pdl::launch_dependent(
+                    rcfg, fp8_a8_tma_split_k_reduce<Schedule, Output, Epilogue, RowPolicy>, p,
+                    partials, output, epilogue, row_policy, plan, offset, count, raster_order,
+                    group_size));
             }
         };
         if constexpr (Schedule::kSplitWaveCtas > 0) {

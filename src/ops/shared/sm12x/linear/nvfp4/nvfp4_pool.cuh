@@ -210,6 +210,7 @@ struct Nvfp4LaunchArgs {
     std::int32_t k                = 0;
     cudaStream_t stream           = nullptr;
     common::RasterPlan raster{};
+    common::SplitKPlan split_k{};
 };
 
 void launch_nvfp4_a4_quantize(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t k,

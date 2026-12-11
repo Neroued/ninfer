@@ -200,7 +200,7 @@ struct CostEvalResult {
 
     // Short-K output-write-dominated fast path (e.g. HC up 10240x320, KDA 8192x128):
     // contiguous row sweeps keep output writes coalesced and avoid X-strip churn.
-    if (y_bytes >= 1.5 * (w_bytes + x_bytes)) { return {RasterOrder::RowFast, 1}; }
+    if (y_bytes >= 1.5 * (w_bytes + x_bytes) && w_bytes <= 0.35 * l2_f) { return {RasterOrder::RowFast, 1}; }
 
     // Fast path: when X fits comfortably in L2 and W > L2, TokenFast streams each W row tile once.
     if (x_bytes <= 0.45 * l2_f && w_bytes > l2_f) { return {RasterOrder::TokenFast, 1}; }
@@ -218,7 +218,8 @@ struct CostEvalResult {
         const double w_spill = std::clamp((w_strip - 0.65 * l2_eff) / (0.35 * l2_eff), 0.0, 1.0);
         const double n_waves = std::max(1.0, static_cast<double>(tiles_n) / c_wave);
         const double w_mult  = 1.0 + (n_waves - 1.0) * w_spill;
-        const double x_spill = std::clamp((x_bytes - 0.55 * l2_eff) / (0.45 * l2_eff), 0.0, 1.0);
+        const double x_avail = std::max(0.20 * l2_eff, l2_eff - std::min(w_strip, 0.70 * l2_eff));
+        const double x_spill = std::clamp((x_bytes - 0.65 * x_avail) / (0.35 * l2_eff), 0.0, 1.0);
         const double m_grps  = static_cast<double>(div_up(tiles_m, g));
         const double x_mult  = 1.0 + (m_grps - 1.0) * x_spill;
         const double dram    = w_mult * w_bytes + x_mult * x_bytes;

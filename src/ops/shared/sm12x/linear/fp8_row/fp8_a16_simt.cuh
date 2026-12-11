@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pdl.cuh"
+
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 #include "shared/cuda/primitives/convert.cuh"
@@ -175,6 +177,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_si
         }
     }
 
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     const auto destination =
         linear_output_tile<kStoredRowsPerCta>(output, row_block * kStoredRowsPerCta);
     if constexpr (requires { Epilogue::kRowTokens; }) {

@@ -20,11 +20,18 @@ namespace ninfer::ops::sm12x::fp8_native {
 
 template <class Operands>
 __device__ __forceinline__ float native_fp8_scale(const Operands& p, int row, int k) {
-    if constexpr (std::is_same_v<typename Operands::ScaleType, float>)
+    if constexpr (requires { p.scale_is_bf16; }) {
+        const std::int64_t idx = static_cast<std::int64_t>(row / 128) * (p.k / 128) + k / 128;
+        return p.scale_is_bf16
+                   ? __bfloat162float(
+                         common::load_ldg<__nv_bfloat16>(static_cast<const __nv_bfloat16*>(p.scales) + idx))
+                   : common::load_ldg<float>(static_cast<const float*>(p.scales) + idx);
+    } else if constexpr (std::is_same_v<typename Operands::ScaleType, float>) {
         return p.scales[static_cast<std::int64_t>(row / 128) * (p.k / 128) + k / 128];
-    else
+    } else {
         return common::ue8m0_to_float(
             p.scales[static_cast<std::int64_t>(row) * (p.k / 32) + k / 32]);
+    }
 }
 
 template <class S>
@@ -288,11 +295,20 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void native_fp8_a1
             for (int row = tid; row < BR; row += S::kThreads) {
                 const int source_row = rows.weight_row(row_begin, row, p.rows);
                 const bool valid     = source_row < p.rows;
-                common::cp_async_zfill<4>(
-                    scales + (slot * BR + row) * sizeof(float),
-                    p.scales +
-                        (valid ? static_cast<std::int64_t>(source_row / 128) * (k / 128) + kt : 0),
-                    valid ? 4 : 0);
+                const std::int64_t sidx =
+                    valid ? static_cast<std::int64_t>(source_row / 128) * (k / 128) + kt : 0;
+                bool is_bf16 = false;
+                if constexpr (requires { p.scale_is_bf16; }) { is_bf16 = p.scale_is_bf16; }
+                if (is_bf16) {
+                    reinterpret_cast<float*>(scales)[slot * BR + row] =
+                        valid ? __bfloat162float(common::load_ldg<__nv_bfloat16>(
+                                    static_cast<const __nv_bfloat16*>(p.scales) + sidx))
+                              : 0.0F;
+                } else {
+                    common::cp_async_zfill<4>(scales + (slot * BR + row) * sizeof(float),
+                                              static_cast<const float*>(p.scales) + sidx,
+                                              valid ? 4 : 0);
+                }
             }
         }
         auto* xs = all_x + slot * BT * BK * planes;

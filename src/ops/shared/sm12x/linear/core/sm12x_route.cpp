@@ -6,6 +6,7 @@
 #include "common/linear/operands.h"
 #include "common/linear/split_plan.h"
 #include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/candidates/candidates_pool.cuh"
 #include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 #include "shared/sm12x/linear/q8/q8_pool.cuh"
 #include "shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
@@ -118,6 +119,7 @@ std::span<const sm12x::KernelDescriptor> pool_for_qtype(const TargetLinearConfig
         }
         return cfg.mxfp8_pool;
     case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
         if (layout != QuantLayout::BlockScaleM128K128) {
             throw std::invalid_argument("FP8_E4M3FN_BLOCK128X128_FP32 requires QuantLayout::BlockScaleM128K128");
         }
@@ -168,22 +170,33 @@ std::size_t route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
     if (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) {
         if (desc.act_path != common::ActivationPath::A4) { return 0; }
         const auto layout   = nvfp4::nvfp4_required_scale_layout(desc.id);
-        const int parts     = nvfp4::nvfp4_tma_split_partitions(desc.id);
+        const int fixed_p   = nvfp4::nvfp4_tma_split_partitions(desc.id);
+        const int eff_parts = fixed_p > 1
+                                  ? fixed_p
+                                  : (sk.mode == common::SplitKMode::Uniform ? sk.splits : 1);
         std::size_t total   = 0;
         if (!prequantized) {
             total += common::align_up<256>(nvfp4::nvfp4_a4_code_bytes(n, k));
             total += common::align_up<256>(nvfp4::nvfp4_a4_scale_bytes(n, k, layout));
         }
-        if (parts > 1) {
-            total += common::align_up<256>(nvfp4::nvfp4_a4_split_k_partial_bytes(m, n, parts));
+        if (eff_parts > 1) {
+            const int capped = std::min(eff_parts, std::max<int>(1, k / 256));
+            total += common::align_up<256>(nvfp4::nvfp4_a4_split_k_partial_bytes(m, n, capped));
         }
         return total;
     }
     if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
         if (desc.act_path != common::ActivationPath::A8) { return 0; }
         std::size_t total = prequantized ? 0ULL : fp8_row::fp8_a8_packet_bytes(n, k);
-        const std::size_t pb = fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count);
-        if (pb > 0) { total += common::align_up<256>(pb); }
+        const std::size_t legacy_pb =
+            fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count);
+        if (legacy_pb > 0) {
+            total += common::align_up<256>(legacy_pb);
+        } else if (sk.mode != common::SplitKMode::None) {
+            const auto sched      = make_runtime_schedule(m, n, k, desc.bm, desc.bn, desc.bk, rast, sk);
+            const std::size_t raw = split_k_partial_bytes(sched, m, n, desc.bm, desc.bn);
+            if (raw > 0) { total += common::align_up<256>(raw); }
+        }
         return total;
     }
     if (qtype == QType::MXFP8) {
@@ -198,7 +211,7 @@ std::size_t route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
         }
         return total;
     }
-    if (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+    if ((qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16)) {
         std::size_t total = 0;
         if (desc.act_path == common::ActivationPath::A8 && !prequantized) {
             total += fp8_block::fp8_block_a8_packet_bytes(n, k);
@@ -363,7 +376,7 @@ bool swiglu_kernel_supports_fused(QType qtype, const sm12x::KernelDescriptor& d,
         if (want_pkt == SwiGluPacketKind::Nvfp4RowMajor) { return ((d.bm / 2) % 16) == 0; }
         return false;
     }
-    if (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+    if ((qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16)) {
         if (want_pkt != SwiGluPacketKind::None) { return false; }
         if (d.id == fp8_block::kFp8BlockA8Tma_192x96_K128_S2 ||
             d.id == fp8_block::kFp8BlockA8Tma_192x128_K128_S2) {
@@ -466,7 +479,7 @@ std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qt
     const bool a4 = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
                     policy == ActivationPolicy::AllowA4;
     const bool a8 = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
-                     qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::MXFP8) &&
+                     (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) || qtype == QType::MXFP8) &&
                     common::policy_allows_path(policy, common::ActivationPath::A8);
     auto consider = [&](std::int64_t t) {
         if (t < min_tokens || t > max_tokens) { return; }
@@ -579,7 +592,7 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
     const bool a4   = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
                       policy == ActivationPolicy::AllowA4;
     const bool a8   = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
-                       qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::MXFP8) &&
+                       (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) || qtype == QType::MXFP8) &&
                       common::policy_allows_path(policy, common::ActivationPath::A8);
     const auto any_pred = [](const sm12x::KernelDescriptor&) noexcept { return true; };
 
@@ -646,7 +659,7 @@ std::size_t sm12x_linear_swiglu_to_packet_workspace_bytes(
     const bool a4   = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
                       policy == ActivationPolicy::AllowA4;
     const bool a8   = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
-                       qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::MXFP8) &&
+                       (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) || qtype == QType::MXFP8) &&
                       common::policy_allows_path(policy, common::ActivationPath::A8);
     const auto any_pred = [](const sm12x::KernelDescriptor&) noexcept { return true; };
 
@@ -708,6 +721,14 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
     common::validate_token_range(min_tokens, max_tokens,
                                  "linear_candidates_workspace_capacity_bytes");
     common::validate_candidate_spec(spec, n, MemoryKind::Device, 0, false);
+    const bool all_fused =
+        candidates::can_fuse_linear_candidates(qtype, layout, n, k, spec, policy, min_tokens) &&
+        candidates::can_fuse_linear_candidates(qtype, layout, n, k, spec, policy, max_tokens);
+    const std::size_t fused_ws =
+        candidates::fused_candidates_workspace_bytes(n, max_tokens, spec);
+    if (all_fused) {
+        return fused_ws;
+    }
     const std::size_t lin_ws = sm12x_linear_workspace_bytes(cfg, qtype, layout, n, k, policy,
                                                             min_tokens, max_tokens, has_bias, false);
     const std::size_t logits = common::align_up<256>(
@@ -719,7 +740,7 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
         topk_ws = common::align_up<256>(chunks * eff_k *
                                         static_cast<std::size_t>(max_tokens) * sizeof(std::int64_t));
     }
-    return logits + std::max(lin_ws, topk_ws);
+    return std::max(fused_ws, logits + std::max(lin_ws, topk_ws));
 }
 
 std::vector<common::tuning::PoolCandidateInfo>

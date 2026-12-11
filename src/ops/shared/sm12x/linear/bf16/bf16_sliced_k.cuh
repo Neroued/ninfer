@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pdl.cuh"
+
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
@@ -228,6 +230,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
             }
         }
     } else {
+        if (tid == 0) { pdl::trigger_dependents(); }
         for (int idx = tid; idx < kTileElems; idx += kThreads) {
             const int lt = idx / BM;
             const int lr = idx - lt * BM;

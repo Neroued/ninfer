@@ -24,7 +24,7 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
     if (pkt != nullptr && pkt->kind != SwiGluPacketKind::None) { return false; }
     const std::int32_t half_rows = a.m / 2;
     const ContiguousBf16Output bf16_out{a.out, half_rows};
-    const Fp8BlockA16Operands<> ops16{a.x, a.codes, a.scales, a.m, a.k, a.n};
+    const Fp8BlockA16Operands<> ops16{a.x, a.codes, a.scales, a.m, a.k, a.n, a.scale_is_bf16};
 
     auto go_simt = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
@@ -58,17 +58,18 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
         return true;
     };
     auto go_a8_tma = [&]<class S>() {
-        if (!a.a8_prequantized) {
+        const bool join_pdl = !a.a8_prequantized;
+        if (join_pdl) {
             launch_fp8_block_a8_quantize(a.x, a.n, a.k, a.a8_ws, a.stream);
         }
         const Fp8BlockA8Operands ops8{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales,
-                                      a.m,           a.k,            a.n};
+                                      a.m,           a.k,            a.n,     a.scale_is_bf16};
         RuntimeTileSchedule no_split = a.sched;
         no_split.split_k_mode        = common::SplitKMode::None;
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_block_a8_tma<S, true>(
                 ops8, bf16_out, SwiGluTokenMajorSplitWarpEpilogue<decltype(prod)>{prod}, nullptr,
-                no_split, a.stream);
+                no_split, a.stream, join_pdl);
         });
         return true;
     };

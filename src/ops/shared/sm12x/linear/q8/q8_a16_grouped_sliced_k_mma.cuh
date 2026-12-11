@@ -1,4 +1,6 @@
 #pragma once
+
+#include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
@@ -275,6 +277,7 @@ __global__ __launch_bounds__(
 
     if (k_split == 0) {
         const auto output_tile = linear_output_tile<16>(output, cta_row0);
+        if (lane == 0 && warp == 0) { pdl::trigger_dependents(); }
         const auto store       = [&](int row, int col, float value) {
             const int token = token_begin + column_offset + col;
             if (FullWeights || row < operands.rows)

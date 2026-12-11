@@ -121,6 +121,8 @@ struct PdStats {
     std::uint64_t transfer_timeouts       = 0;
     std::uint64_t release_retry_attempts  = 0;
     std::uint64_t release_retry_exhausted = 0;
+    std::uint64_t bytes_imported          = 0;
+    double pull_duration_ms_total         = 0.0;
 };
 
 // Coordinates PD disaggregation export leases and AfterImport transfers.

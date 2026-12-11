@@ -1317,8 +1317,12 @@ struct ServingRuntime::Impl {
             snap.host_promotions_completed  = esnap.engine_stats.host_promotions_completed;
             snap.pd_active_export_leases    = esnap.pd_stats.active_export_leases;
             snap.pd_active_imports          = esnap.pd_stats.active_imports;
-            snap.pd_expired_export_leases   = esnap.pd_stats.expired_export_leases;
-            snap.pd_quarantined_peers       = esnap.pd_stats.quarantined_peers;
+            snap.pd_expired_export_leases       = esnap.pd_stats.expired_export_leases;
+            snap.pd_quarantined_peers           = esnap.pd_stats.quarantined_peers;
+            snap.pd_pulls_completed             = esnap.pd_stats.imports_completed;
+            snap.pd_pulls_failed                = esnap.pd_stats.transfer_timeouts;
+            snap.pd_bytes_imported              = esnap.pd_stats.bytes_imported;
+            snap.pd_pull_duration_seconds_total = esnap.pd_stats.pull_duration_ms_total * 1e-3;
             snap.ttft_seconds               = ttft_hist.snapshot();
             snap.e2e_latency_seconds        = e2e_hist.snapshot();
             stream->send_response(net::HttpResponse{

@@ -1697,6 +1697,14 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
         std::snprintf(buf, sizeof(buf), "%.6f", v);
         return std::string(buf);
     };
+    const auto add_metric_f64 = [&](std::string_view name, std::string_view type,
+                                    std::string_view help, double val) {
+        out.append("# HELP ").append(name).append(" ").append(help).push_back('\n');
+        out.append("# TYPE ").append(name).append(" ").append(type).push_back('\n');
+        out.append(name).push_back(' ');
+        out.append(format_f64(val));
+        out.push_back('\n');
+    };
 
     const auto add_histogram = [&](std::string_view name, std::string_view help,
                                    const PrometheusHistogramSnapshot& h) {
@@ -1760,6 +1768,15 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
                        snap.pd_expired_export_leases);
         add_metric_u64("ninfer_pd_quarantined_peers_total", "counter", "Total quarantined PD peers",
                        snap.pd_quarantined_peers);
+        add_metric_u64("ninfer_pd_pulls_completed_total", "counter", "Total completed PD KV/State transfer pulls",
+                       snap.pd_pulls_completed);
+        add_metric_u64("ninfer_pd_pulls_failed_total", "counter", "Total failed PD KV/State transfer pulls",
+                       snap.pd_pulls_failed);
+        add_metric_u64("ninfer_pd_bytes_imported_total", "counter", "Total PD KV/State bytes imported",
+                       snap.pd_bytes_imported);
+        add_metric_f64("ninfer_pd_pull_duration_seconds_total", "counter",
+                       "Cumulative PD KV/State transfer pull duration in seconds",
+                       snap.pd_pull_duration_seconds_total);
     }
 
     add_histogram("ninfer_ttft_seconds", "Time to first output token in seconds", snap.ttft_seconds);

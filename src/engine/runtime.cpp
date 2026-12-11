@@ -241,6 +241,7 @@ struct EngineRuntime::Impl {
     std::uint64_t pd_pulls_completed_rt  = 0;
     std::uint64_t pd_pulls_failed_rt     = 0;
     std::uint64_t pd_bytes_imported_rt   = 0;
+    double pd_pull_duration_ms_rt        = 0.0;
     std::uint64_t pd_quarantined_peers_rt = 0;
 
     FlatMap<model::RequestId, PendingPdImport> pending_pd_imports;
@@ -321,6 +322,8 @@ struct EngineRuntime::Impl {
         snap.pd_stats.imports_completed += pd_pulls_completed_rt;
         snap.pd_stats.transfer_timeouts += pd_pulls_failed_rt;
         snap.pd_stats.quarantined_peers += pd_quarantined_peers_rt;
+        snap.pd_stats.bytes_imported += pd_bytes_imported_rt;
+        snap.pd_stats.pull_duration_ms_total += pd_pull_duration_ms_rt;
         snap.export_leases_released = export_leases_released;
         snap.snapshot_ns            = now_ns;
         std::lock_guard lk(snap_mu);
@@ -1097,6 +1100,7 @@ struct EngineRuntime::Impl {
                     if (res.ok) {
                         ++pd_pulls_completed_rt;
                         pd_bytes_imported_rt += res.bytes;
+                        pd_pull_duration_ms_rt += res.duration_ms;
                         finish_pd_pull_success(std::move(pull));
                     } else {
                         ++pd_pulls_failed_rt;

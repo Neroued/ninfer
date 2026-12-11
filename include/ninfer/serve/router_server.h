@@ -35,6 +35,7 @@ struct RouterServerConfig {
     std::uint32_t mux_heartbeat_interval_ms = 500;
     std::uint32_t mux_heartbeat_timeout_ms  = 2000;
     std::uint32_t default_block_tokens      = 16;
+    bool require_frontend_bootstrap         = false;
     net::HttpServerConfig http{};
     router::ReplicaRouterConfig routing{};
 };

@@ -108,7 +108,7 @@ struct StagingBuffer {
 void tune_tcp_socket(int fd) noexcept {
     int one = 1;
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    int buf = 4 << 20;
+    int buf = 16 << 20;
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
 }
@@ -250,6 +250,205 @@ struct WireOp {
     std::uint64_t src_pitch;
     std::uint64_t height;
 };
+
+// Pack [slice_begin, slice_begin + slice_len) from arbitrary 1D/2D WireOps into contiguous dst_flat.
+// For GPU arenas, enqueues async D2H copies onto `stream` without synchronizing (caller records event).
+bool pack_tcp_ops_slice(const MemorySpan& src_arena, std::span<const WireOp> ops,
+                        const std::vector<std::uint64_t>& prefix, std::uint64_t slice_begin,
+                        std::size_t slice_len, std::byte* dst_flat
+#if NINFER_HAS_GPU
+                        ,
+                        cudaStream_t stream
+#endif
+) {
+    const bool is_dev   = is_device_memory(src_arena.kind);
+    std::size_t written = 0;
+    auto it             = std::upper_bound(prefix.begin(), prefix.end(), slice_begin);
+    std::size_t idx =
+        (it == prefix.begin()) ? 0U : static_cast<std::size_t>((it - prefix.begin()) - 1);
+
+    while (written < slice_len && idx < ops.size()) {
+        const auto& op          = ops[idx];
+        const std::uint64_t op0 = prefix[idx];
+        const std::uint64_t op1 = prefix[idx + 1U];
+        const std::uint64_t cur = slice_begin + written;
+        if (cur >= op1) {
+            ++idx;
+            continue;
+        }
+        const std::uint64_t in_op_off = cur - op0;
+        const std::size_t take =
+            static_cast<std::size_t>(std::min<std::uint64_t>(slice_len - written, op1 - cur));
+        const std::size_t row_b = static_cast<std::size_t>(op.bytes);
+        const std::size_t pitch =
+            (op.src_pitch == 0U) ? row_b : static_cast<std::size_t>(op.src_pitch);
+        const std::byte* base = src_arena.data + op.src_offset;
+
+        if (op.height == 1U || pitch == row_b) {
+            if (is_dev) {
+#if NINFER_HAS_GPU
+                if (cudaMemcpyAsync(dst_flat + written, base + in_op_off, take,
+                                    cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                    return false;
+                }
+#else
+                return false;
+#endif
+            } else {
+                std::memcpy(dst_flat + written, base + in_op_off, take);
+            }
+            written += take;
+        } else {
+            std::size_t rem = take;
+            std::uint64_t p = in_op_off;
+            while (rem > 0U) {
+                const std::size_t row = static_cast<std::size_t>(p / row_b);
+                const std::size_t col = static_cast<std::size_t>(p % row_b);
+                if (col == 0U && rem >= row_b) {
+                    const std::size_t full_rows = rem / row_b;
+                    if (is_dev) {
+#if NINFER_HAS_GPU
+                        if (cudaMemcpy2DAsync(dst_flat + written, row_b, base + row * pitch, pitch,
+                                              row_b, full_rows, cudaMemcpyDeviceToHost,
+                                              stream) != cudaSuccess) {
+                            return false;
+                        }
+#else
+                        return false;
+#endif
+                    } else {
+                        for (std::size_t r = 0; r < full_rows; ++r) {
+                            std::memcpy(dst_flat + written + r * row_b, base + (row + r) * pitch,
+                                        row_b);
+                        }
+                    }
+                    const std::size_t done = full_rows * row_b;
+                    written += done;
+                    p += done;
+                    rem -= done;
+                } else {
+                    const std::size_t seg = std::min(rem, row_b - col);
+                    if (is_dev) {
+#if NINFER_HAS_GPU
+                        if (cudaMemcpyAsync(dst_flat + written, base + row * pitch + col, seg,
+                                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                            return false;
+                        }
+#else
+                        return false;
+#endif
+                    } else {
+                        std::memcpy(dst_flat + written, base + row * pitch + col, seg);
+                    }
+                    written += seg;
+                    p += seg;
+                    rem -= seg;
+                }
+            }
+        }
+        ++idx;
+    }
+    return true;
+}
+
+// Unpack [slice_begin, slice_begin + slice_len) from contiguous src_flat into dst_arena.
+// For GPU arenas, enqueues async H2D copies onto `stream` without synchronizing (caller records event).
+bool unpack_tcp_ops_slice(const MemorySpan& dst_arena, std::span<const TransferOp> ops,
+                          const std::vector<std::uint64_t>& prefix, std::uint64_t slice_begin,
+                          std::size_t slice_len, const std::byte* src_flat
+#if NINFER_HAS_GPU
+                          ,
+                          cudaStream_t stream
+#endif
+) {
+    const bool is_dev    = is_device_memory(dst_arena.kind);
+    std::size_t consumed = 0;
+    auto it              = std::upper_bound(prefix.begin(), prefix.end(), slice_begin);
+    std::size_t idx =
+        (it == prefix.begin()) ? 0U : static_cast<std::size_t>((it - prefix.begin()) - 1);
+
+    while (consumed < slice_len && idx < ops.size()) {
+        const auto& op          = ops[idx];
+        const std::uint64_t op0 = prefix[idx];
+        const std::uint64_t op1 = prefix[idx + 1U];
+        const std::uint64_t cur = slice_begin + consumed;
+        if (cur >= op1) {
+            ++idx;
+            continue;
+        }
+        const std::uint64_t in_op_off = cur - op0;
+        const std::size_t take =
+            static_cast<std::size_t>(std::min<std::uint64_t>(slice_len - consumed, op1 - cur));
+        const std::size_t row_b = op.bytes;
+        const std::size_t pitch = (op.dst_pitch == 0U) ? row_b : op.dst_pitch;
+        std::byte* base         = dst_arena.data + op.dst_offset;
+
+        if (op.height == 1U || pitch == row_b) {
+            if (is_dev) {
+#if NINFER_HAS_GPU
+                if (cudaMemcpyAsync(base + in_op_off, src_flat + consumed, take,
+                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    return false;
+                }
+#else
+                return false;
+#endif
+            } else {
+                std::memcpy(base + in_op_off, src_flat + consumed, take);
+            }
+            consumed += take;
+        } else {
+            std::size_t rem = take;
+            std::uint64_t p = in_op_off;
+            while (rem > 0U) {
+                const std::size_t row = static_cast<std::size_t>(p / row_b);
+                const std::size_t col = static_cast<std::size_t>(p % row_b);
+                if (col == 0U && rem >= row_b) {
+                    const std::size_t full_rows = rem / row_b;
+                    if (is_dev) {
+#if NINFER_HAS_GPU
+                        if (cudaMemcpy2DAsync(base + row * pitch, pitch, src_flat + consumed, row_b,
+                                              row_b, full_rows, cudaMemcpyHostToDevice,
+                                              stream) != cudaSuccess) {
+                            return false;
+                        }
+#else
+                        return false;
+#endif
+                    } else {
+                        for (std::size_t r = 0; r < full_rows; ++r) {
+                            std::memcpy(base + (row + r) * pitch,
+                                        src_flat + consumed + r * row_b, row_b);
+                        }
+                    }
+                    const std::size_t done = full_rows * row_b;
+                    consumed += done;
+                    p += done;
+                    rem -= done;
+                } else {
+                    const std::size_t seg = std::min(rem, row_b - col);
+                    if (is_dev) {
+#if NINFER_HAS_GPU
+                        if (cudaMemcpyAsync(base + row * pitch + col, src_flat + consumed, seg,
+                                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                            return false;
+                        }
+#else
+                        return false;
+#endif
+                    } else {
+                        std::memcpy(base + row * pitch + col, src_flat + consumed, seg);
+                    }
+                    consumed += seg;
+                    p += seg;
+                    rem -= seg;
+                }
+            }
+        }
+        ++idx;
+    }
+    return true;
+}
 
 struct PullHeader {
     std::uint32_t magic;
@@ -646,12 +845,20 @@ private:
 
     void server_conn_loop(const std::shared_ptr<InboundConn>& conn) {
         const int fd = conn->fd.load(std::memory_order_acquire);
-        StagingBuffer stage;
-        std::size_t stage_cap = kDefaultChunkBytes;
+        StagingBuffer stage[2];
+        const std::size_t stage_cap = kDefaultChunkBytes;
 #if NINFER_HAS_GPU
-        int cur_cuda_dev      = -1;
-        cudaStream_t cstream  = nullptr;
-        auto cleanup_cuda     = [&]() {
+        int cur_cuda_dev     = -1;
+        cudaStream_t cstream = nullptr;
+        cudaEvent_t ev[2]{nullptr, nullptr};
+        auto cleanup_cuda    = [&]() {
+            if (cstream != nullptr) { (void)cudaStreamSynchronize(cstream); }
+            for (auto& e : ev) {
+                if (e != nullptr) {
+                    (void)cudaEventDestroy(e);
+                    e = nullptr;
+                }
+            }
             if (cstream != nullptr) {
                 (void)cudaStreamDestroy(cstream);
                 cstream = nullptr;
@@ -699,10 +906,11 @@ private:
                 }
             }
 
-            std::uint64_t total_bytes = 0;
-            bool ok                   = found;
+            std::vector<std::uint64_t> prefix(wops.size() + 1U, 0U);
+            bool ok = found;
             if (ok) {
-                for (const auto& op : wops) {
+                for (std::size_t i = 0; i < wops.size(); ++i) {
+                    const auto& op = wops[i];
                     if (!validate_op_bounds(span, op.src_offset,
                                             static_cast<std::size_t>(op.bytes),
                                             static_cast<std::size_t>(op.src_pitch),
@@ -710,87 +918,110 @@ private:
                         ok = false;
                         break;
                     }
-                    total_bytes += op.bytes * op.height;
+                    prefix[i + 1U] = prefix[i] + op.bytes * op.height;
                 }
             }
+            const std::uint64_t total_bytes = ok ? prefix.back() : 0U;
 
-            RespHeader rh{kTcpRespMagic, ok ? 0U : 1U, ok ? total_bytes : 0U};
+            RespHeader rh{kTcpRespMagic, ok ? 0U : 1U, total_bytes};
             if (!send_all_bounded(fd, &rh, sizeof(rh), deadline, conn->abort)) { break; }
             if (!ok) { continue; }
+            if (total_bytes == 0U) { continue; }
 
             const bool is_dev = is_device_memory(span.kind);
+            bool send_ok      = true;
+
+            if (!is_dev) {
+                const bool single_flat =
+                    (wops.size() == 1U) &&
+                    (wops[0].height == 1U || wops[0].src_pitch == 0U ||
+                     wops[0].src_pitch == wops[0].bytes);
+                if (single_flat) {
+                    send_ok = send_all_bounded(fd, span.data + wops[0].src_offset,
+                                               static_cast<std::size_t>(total_bytes), deadline,
+                                               conn->abort);
+                } else {
+                    if (stage[0].ptr == nullptr) { stage[0] = StagingBuffer(stage_cap, false); }
+                    std::uint64_t off = 0;
+                    while (off < total_bytes && send_ok) {
+                        const std::size_t clen = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(total_bytes - off, stage[0].bytes));
+                        send_ok = pack_tcp_ops_slice(span, wops, prefix, off, clen, stage[0].ptr
 #if NINFER_HAS_GPU
-            if (is_dev) {
+                                                     ,
+                                                     nullptr
+#endif
+                                  ) &&
+                                  send_all_bounded(fd, stage[0].ptr, clen, deadline, conn->abort);
+                        off += clen;
+                    }
+                }
+            } else {
+#if NINFER_HAS_GPU
                 if (cur_cuda_dev != span.device_id) {
                     cleanup_cuda();
                     if (cudaSetDevice(span.device_id) != cudaSuccess ||
-                        cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking) != cudaSuccess) {
-                        break;
+                        cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
+                        send_ok = false;
+                    } else {
+                        cur_cuda_dev = span.device_id;
                     }
-                    cur_cuda_dev = span.device_id;
                 }
-            }
-#endif
-            if (is_dev && stage.ptr == nullptr) { stage = StagingBuffer(stage_cap, true); }
-
-            bool send_ok = true;
-            for (const auto& op : wops) {
-                if (op.bytes == 0U || op.height == 0U) { continue; }
-                const std::size_t row_b = static_cast<std::size_t>(op.bytes);
-                const std::size_t h     = static_cast<std::size_t>(op.height);
-                const std::size_t pitch =
-                    (op.src_pitch == 0U) ? row_b : static_cast<std::size_t>(op.src_pitch);
-                const std::byte* base = span.data + op.src_offset;
-
-                if (!is_dev) {
-                    if (h == 1U || pitch == row_b) {
-                        send_ok = send_all_bounded(fd, base, row_b * h, deadline, conn->abort);
-                    } else {
-                        for (std::size_t r = 0; r < h && send_ok; ++r) {
-                            send_ok = send_all_bounded(fd, base + r * pitch, row_b, deadline,
-                                                       conn->abort);
-                        }
+                if (send_ok) {
+                    if (stage[0].ptr == nullptr || !stage[0].pinned) {
+                        stage[0] = StagingBuffer(stage_cap, true);
                     }
-                } else {
-#if NINFER_HAS_GPU
-                    if (h == 1U || pitch == row_b) {
-                        std::size_t rem = row_b * h;
-                        std::size_t off = 0;
-                        while (rem > 0U && send_ok) {
-                            const std::size_t chunk = std::min(rem, stage.bytes);
-                            if (cudaMemcpyAsync(stage.ptr, base + off, chunk,
-                                                cudaMemcpyDeviceToHost, cstream) != cudaSuccess ||
-                                cudaStreamSynchronize(cstream) != cudaSuccess) {
+                    if (stage[1].ptr == nullptr || !stage[1].pinned) {
+                        stage[1] = StagingBuffer(stage_cap, true);
+                    }
+                }
+                if (send_ok) {
+                    // Double-buffered GPU D2H <-> TCP send pipeline: overlap chunk k+1 D2H with chunk k send!
+                    std::uint64_t cur_off  = 0;
+                    std::size_t cur_len    = static_cast<std::size_t>(
+                        std::min<std::uint64_t>(total_bytes, stage[0].bytes));
+                    int cur_slot = 0;
+                    if (!pack_tcp_ops_slice(span, wops, prefix, cur_off, cur_len,
+                                            stage[cur_slot].ptr, cstream) ||
+                        cudaEventRecord(ev[cur_slot], cstream) != cudaSuccess) {
+                        send_ok = false;
+                    }
+                    while (send_ok && cur_len > 0U) {
+                        if (cudaEventSynchronize(ev[cur_slot]) != cudaSuccess) {
+                            send_ok = false;
+                            break;
+                        }
+                        const std::uint64_t nxt_off = cur_off + cur_len;
+                        const std::size_t nxt_len =
+                            (nxt_off < total_bytes)
+                                ? static_cast<std::size_t>(std::min<std::uint64_t>(
+                                      total_bytes - nxt_off, stage[cur_slot ^ 1].bytes))
+                                : 0U;
+                        const int nxt_slot = cur_slot ^ 1;
+                        if (nxt_len > 0U) {
+                            if (!pack_tcp_ops_slice(span, wops, prefix, nxt_off, nxt_len,
+                                                    stage[nxt_slot].ptr, cstream) ||
+                                cudaEventRecord(ev[nxt_slot], cstream) != cudaSuccess) {
                                 send_ok = false;
                                 break;
                             }
-                            send_ok = send_all_bounded(fd, stage.ptr, chunk, deadline, conn->abort);
-                            off += chunk;
-                            rem -= chunk;
                         }
-                    } else {
-                        const std::size_t max_rows = std::max<std::size_t>(1U, stage.bytes / row_b);
-                        if (row_b > stage.bytes) { stage = StagingBuffer(row_b, true); }
-                        std::size_t row_done = 0;
-                        while (row_done < h && send_ok) {
-                            const std::size_t batch_rows = std::min(h - row_done, max_rows);
-                            if (cudaMemcpy2DAsync(stage.ptr, row_b, base + row_done * pitch, pitch,
-                                                  row_b, batch_rows, cudaMemcpyDeviceToHost,
-                                                  cstream) != cudaSuccess ||
-                                cudaStreamSynchronize(cstream) != cudaSuccess) {
-                                send_ok = false;
-                                break;
-                            }
-                            send_ok = send_all_bounded(fd, stage.ptr, batch_rows * row_b, deadline,
-                                                       conn->abort);
-                            row_done += batch_rows;
+                        if (!send_all_bounded(fd, stage[cur_slot].ptr, cur_len, deadline,
+                                              conn->abort)) {
+                            send_ok = false;
+                            break;
                         }
+                        cur_off  = nxt_off;
+                        cur_len  = nxt_len;
+                        cur_slot = nxt_slot;
                     }
+                    if (!send_ok && cstream != nullptr) { (void)cudaStreamSynchronize(cstream); }
+                }
 #else
-                    send_ok = false;
+                send_ok = false;
 #endif
-                }
-                if (!send_ok) { break; }
             }
             if (!send_ok) { break; }
         }
@@ -804,11 +1035,19 @@ private:
     }
 
     void client_worker_loop(const std::shared_ptr<ClientPeerState>& st) {
-        StagingBuffer stage;
+        StagingBuffer stage[2];
 #if NINFER_HAS_GPU
         int cur_cuda_dev     = -1;
         cudaStream_t cstream = nullptr;
+        cudaEvent_t ev[2]{nullptr, nullptr};
         auto cleanup_cuda    = [&]() {
+            if (cstream != nullptr) { (void)cudaStreamSynchronize(cstream); }
+            for (auto& e : ev) {
+                if (e != nullptr) {
+                    (void)cudaEventDestroy(e);
+                    e = nullptr;
+                }
+            }
             if (cstream != nullptr) {
                 (void)cudaStreamDestroy(cstream);
                 cstream = nullptr;
@@ -867,11 +1106,13 @@ private:
 
             std::vector<WireOp> wops;
             wops.reserve(job.ops.size());
-            std::uint64_t expected_bytes = 0;
-            for (const auto& op : job.ops) {
+            std::vector<std::uint64_t> prefix(job.ops.size() + 1U, 0U);
+            for (std::size_t i = 0; i < job.ops.size(); ++i) {
+                const auto& op = job.ops[i];
                 wops.push_back(WireOp{op.src_offset, op.bytes, op.src_pitch, op.height});
-                expected_bytes += op.bytes * op.height;
+                prefix[i + 1U] = prefix[i] + op.bytes * op.height;
             }
+            const std::uint64_t expected_bytes = prefix.back();
 
             bool ok = send_all_bounded(st->sock_fd, &hdr, sizeof(hdr), deadline, st->stop);
             if (ok && !wops.empty()) {
@@ -896,76 +1137,90 @@ private:
             }
 
             const bool is_dev = is_device_memory(job.local_span.kind);
-#if NINFER_HAS_GPU
-            if (is_dev) {
-                if (cur_cuda_dev != job.local_span.device_id) {
-                    cleanup_cuda();
-                    if (cudaSetDevice(job.local_span.device_id) != cudaSuccess ||
-                        cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking) != cudaSuccess) {
-                        ok = false;
-                    } else {
-                        cur_cuda_dev = job.local_span.device_id;
-                    }
-                }
-                if (ok && stage.ptr == nullptr) { stage = StagingBuffer(kDefaultChunkBytes, true); }
-            }
-#endif
-
-            for (const auto& op : job.ops) {
-                if (!ok) { break; }
-                if (op.bytes == 0U || op.height == 0U) { continue; }
-                const std::size_t row_b = op.bytes;
-                const std::size_t h     = op.height;
-                const std::size_t pitch = (op.dst_pitch == 0U) ? row_b : op.dst_pitch;
-                std::byte* dst_base     = job.local_span.data + op.dst_offset;
-
+            if (expected_bytes > 0U) {
                 if (!is_dev) {
-                    if (h == 1U || pitch == row_b) {
-                        ok = recv_all_bounded(st->sock_fd, dst_base, row_b * h, deadline, st->stop);
+                    const bool single_flat =
+                        (job.ops.size() == 1U) &&
+                        (job.ops[0].height == 1U || job.ops[0].dst_pitch == 0U ||
+                         job.ops[0].dst_pitch == job.ops[0].bytes);
+                    if (single_flat) {
+                        ok = recv_all_bounded(st->sock_fd, job.local_span.data + job.ops[0].dst_offset,
+                                              static_cast<std::size_t>(expected_bytes), deadline,
+                                              st->stop);
                     } else {
-                        for (std::size_t r = 0; r < h && ok; ++r) {
-                            ok = recv_all_bounded(st->sock_fd, dst_base + r * pitch, row_b,
-                                                  deadline, st->stop);
+                        if (stage[0].ptr == nullptr) {
+                            stage[0] = StagingBuffer(kDefaultChunkBytes, false);
+                        }
+                        std::uint64_t off = 0;
+                        while (off < expected_bytes && ok) {
+                            const std::size_t clen = static_cast<std::size_t>(
+                                std::min<std::uint64_t>(expected_bytes - off, stage[0].bytes));
+                            ok = recv_all_bounded(st->sock_fd, stage[0].ptr, clen, deadline,
+                                                  st->stop) &&
+                                 unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
+                                                      stage[0].ptr
+#if NINFER_HAS_GPU
+                                                      ,
+                                                      nullptr
+#endif
+                                 );
+                            off += clen;
                         }
                     }
                 } else {
 #if NINFER_HAS_GPU
-                    if (h == 1U || pitch == row_b) {
-                        std::size_t rem = row_b * h;
-                        std::size_t off = 0;
-                        while (rem > 0U && ok) {
-                            const std::size_t chunk = std::min(rem, stage.bytes);
-                            ok = recv_all_bounded(st->sock_fd, stage.ptr, chunk, deadline,
-                                                  st->stop);
-                            if (ok) {
-                                if (cudaMemcpyAsync(dst_base + off, stage.ptr, chunk,
-                                                    cudaMemcpyHostToDevice, cstream) !=
-                                        cudaSuccess ||
-                                    cudaStreamSynchronize(cstream) != cudaSuccess) {
-                                    ok = false;
-                                }
-                            }
-                            off += chunk;
-                            rem -= chunk;
+                    if (cur_cuda_dev != job.local_span.device_id) {
+                        cleanup_cuda();
+                        if (cudaSetDevice(job.local_span.device_id) != cudaSuccess ||
+                            cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking) != cudaSuccess ||
+                            cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
+                            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
+                            ok = false;
+                        } else {
+                            cur_cuda_dev = job.local_span.device_id;
                         }
-                    } else {
-                        if (row_b > stage.bytes) { stage = StagingBuffer(row_b, true); }
-                        const std::size_t max_rows = std::max<std::size_t>(1U, stage.bytes / row_b);
-                        std::size_t row_done       = 0;
-                        while (row_done < h && ok) {
-                            const std::size_t batch_rows = std::min(h - row_done, max_rows);
-                            ok = recv_all_bounded(st->sock_fd, stage.ptr, batch_rows * row_b,
-                                                  deadline, st->stop);
-                            if (ok) {
-                                if (cudaMemcpy2DAsync(dst_base + row_done * pitch, pitch,
-                                                      stage.ptr, row_b, row_b, batch_rows,
-                                                      cudaMemcpyHostToDevice, cstream) !=
-                                        cudaSuccess ||
-                                    cudaStreamSynchronize(cstream) != cudaSuccess) {
+                    }
+                    if (ok) {
+                        if (stage[0].ptr == nullptr || !stage[0].pinned) {
+                            stage[0] = StagingBuffer(kDefaultChunkBytes, true);
+                        }
+                        if (stage[1].ptr == nullptr || !stage[1].pinned) {
+                            stage[1] = StagingBuffer(kDefaultChunkBytes, true);
+                        }
+                    }
+                    if (ok) {
+                        // Double-buffered TCP recv <-> GPU H2D pipeline: overlap chunk k H2D with chunk k+1 recv!
+                        bool slot_busy[2]{false, false};
+                        std::uint64_t off  = 0;
+                        std::size_t chunks = 0;
+                        while (off < expected_bytes && ok) {
+                            const int slot = static_cast<int>(chunks & 1U);
+                            if (slot_busy[slot]) {
+                                if (cudaEventSynchronize(ev[slot]) != cudaSuccess) {
                                     ok = false;
+                                    break;
                                 }
+                                slot_busy[slot] = false;
                             }
-                            row_done += batch_rows;
+                            const std::size_t clen = static_cast<std::size_t>(
+                                std::min<std::uint64_t>(expected_bytes - off, stage[slot].bytes));
+                            if (!recv_all_bounded(st->sock_fd, stage[slot].ptr, clen, deadline,
+                                                  st->stop)) {
+                                ok = false;
+                                break;
+                            }
+                            if (!unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
+                                                      stage[slot].ptr, cstream) ||
+                                cudaEventRecord(ev[slot], cstream) != cudaSuccess) {
+                                ok = false;
+                                break;
+                            }
+                            slot_busy[slot] = true;
+                            off += clen;
+                            ++chunks;
+                        }
+                        if (cstream != nullptr) {
+                            if (cudaStreamSynchronize(cstream) != cudaSuccess) { ok = false; }
                         }
                     }
 #else

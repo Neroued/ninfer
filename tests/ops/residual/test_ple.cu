@@ -1,0 +1,560 @@
+#include "ninfer/ops/residual/ple.h"
+
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/nf4.h"
+#include "ninfer/core/tensor.h"
+#include "ninfer/core/weight_view.h"
+#include "common/testing/residual/reference.h"
+#include "cuda_bridge.h"
+#include "../common/test_support.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <doctest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::common;
+using namespace ninfer::ops::test_util;
+
+struct OwnedTensor {
+    DeviceBuffer buf;
+    Tensor tensor;
+};
+
+OwnedTensor alloc_tensor(const DeviceContext& dev, DType dt,
+                         std::initializer_list<std::int32_t> dims) {
+    std::size_t elems = 1;
+    for (auto d : dims) { elems *= static_cast<std::size_t>(d); }
+    DeviceBuffer buf(dev.device_id(), std::max<std::size_t>(256, elems * dtype_size(dt)));
+    Tensor t(buf.span(), dt, dims);
+    return {std::move(buf), t};
+}
+
+OwnedTensor upload_bf16(const DeviceContext& dev, std::initializer_list<std::int32_t> dims,
+                        const std::vector<std::uint16_t>& h) {
+    auto o = alloc_tensor(dev, DType::BF16, dims);
+    h2d_sync(o.tensor.data, h.data(), h.size() * 2U);
+    return o;
+}
+
+OwnedTensor upload_i32(const DeviceContext& dev, std::initializer_list<std::int32_t> dims,
+                       const std::vector<std::int32_t>& h) {
+    auto o = alloc_tensor(dev, DType::I32, dims);
+    h2d_sync(o.tensor.data, h.data(), h.size() * 4U);
+    return o;
+}
+
+OwnedTensor upload_i64(const DeviceContext& dev, std::initializer_list<std::int32_t> dims,
+                       const std::vector<std::int64_t>& h) {
+    auto o = alloc_tensor(dev, DType::I64, dims);
+    h2d_sync(o.tensor.data, h.data(), h.size() * 8U);
+    return o;
+}
+
+NgramHashParameters make_hash_params(std::uint32_t vocab_per_head) {
+    NgramHashParameters p{};
+    p.multipliers = {0x9E3779B97F4A7C15ULL, 0xBF58476D1CE4E5B9ULL, 0x94D049BB133111EBULL};
+    for (int h = 0; h < kPleNgramHeads; ++h) {
+        p.vocab_sizes[h] = vocab_per_head + static_cast<std::uint32_t>(h * 7);
+        p.offsets[h]     = (h == 0) ? 0U : (p.offsets[h - 1] + p.vocab_sizes[h - 1]);
+    }
+    return p;
+}
+
+struct OwnedStateArena {
+    DeviceBuffer arena;
+    OwnedTensor src_offs;
+    OwnedTensor dst_offs;
+    StateImageBatchView view{};
+    StateFieldSlice field{};
+};
+
+OwnedStateArena make_state_arena(const DeviceContext& dev, std::int32_t num_seqs, DType dtype,
+                                 std::size_t per_layer_bytes, const void* init_data = nullptr) {
+    const std::size_t img_bytes = ((per_layer_bytes + 255U) / 256U) * 256U;
+    OwnedStateArena st;
+    st.arena = DeviceBuffer(dev.device_id(), std::max<std::size_t>(256, img_bytes * num_seqs * 2U));
+    std::vector<std::int64_t> src_o(num_seqs), dst_o(num_seqs);
+    for (int b = 0; b < num_seqs; ++b) {
+        src_o[b] = static_cast<std::int64_t>(b) * static_cast<std::int64_t>(img_bytes);
+        dst_o[b] = static_cast<std::int64_t>(num_seqs + b) * static_cast<std::int64_t>(img_bytes);
+    }
+    if (init_data != nullptr) {
+        for (int b = 0; b < num_seqs; ++b) {
+            h2d_sync(static_cast<std::byte*>(st.arena.data()) + src_o[b],
+                     static_cast<const std::byte*>(init_data) + b * per_layer_bytes, per_layer_bytes);
+        }
+    }
+    st.src_offs = upload_i64(dev, {num_seqs}, src_o);
+    st.dst_offs = upload_i64(dev, {num_seqs}, dst_o);
+
+    st.view.arena_base  = st.arena.span();
+    st.view.src_offsets = st.src_offs.tensor;
+    st.view.dst_offsets = st.dst_offs.tensor;
+    st.view.image_bytes = img_bytes;
+    st.view.num_seqs    = num_seqs;
+
+    st.field.offset_bytes       = 0;
+    st.field.layer_stride_bytes = img_bytes;
+    st.field.per_layer_bytes    = per_layer_bytes;
+    st.field.dtype              = dtype;
+    st.field.layers             = 1;
+    return st;
+}
+
+} // namespace
+
+TEST_SUITE("ops_residual_ple") {
+
+TEST_CASE("ngram_embedding_lookup all 3 formats (NF4 / Q8 RowSplit & RowPagedG32_4K / BF16) batched & ragged + Graph") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    auto run_format = [&](QType fmt, QuantLayout lay, std::uint32_t W, bool irregular_shards,
+                          bool ragged, bool use_graph) {
+        const auto hash = make_hash_params(64);
+        const std::uint32_t total_rows =
+            hash.offsets[kPleNgramHeads - 1] + hash.vocab_sizes[kPleNgramHeads - 1];
+        const int H   = static_cast<int>(W) * kPleNgramHeads;
+        const int eos = 2;
+
+        // Build 3 shards (leaving a gap at the end when irregular_shards=true to test +0 fill!)
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+        if (!irregular_shards) {
+            const std::uint32_t per = (total_rows + 2U) / 3U;
+            ranges = {{0, per}, {per, per}, {2 * per, per}};
+        } else {
+            ranges = {{0, 300}, {350, 400}, {800, 200}};
+        }
+
+        const auto nf4_lut = make_nf4_bf16_lut(1.0F);
+        OwnedTensor d_lut{};
+        if (fmt == QType::NF4_G16_E4M3FN) {
+            std::vector<std::uint16_t> h_lut(nf4_lut.words.begin(), nf4_lut.words.end());
+            d_lut = upload_bf16(dev, {16, 128}, h_lut);
+        }
+
+        std::vector<std::vector<std::uint8_t>> host_bufs(ranges.size());
+        std::vector<DeviceBuffer> dev_bufs;
+        std::vector<HostPleShard> h_shards;
+        std::vector<PleTableShard> d_shards;
+
+        for (std::size_t si = 0; si < ranges.size(); ++si) {
+            const std::uint32_t r0   = ranges[si].first;
+            const std::uint32_t rows = ranges[si].second;
+            const std::uint64_t shape[2]{rows, W};
+            const auto geom = weight_geometry(fmt, lay, shape);
+            auto& buf       = host_bufs[si];
+            buf.assign(geom.bytes, 0);
+
+            if (fmt == QType::NF4_G16_E4M3FN) {
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    const auto off = weight_paged_row_offset(geom, r);
+                    for (std::uint32_t i = 0; i < W / 2; ++i) {
+                        buf[off + i] = static_cast<std::uint8_t>((r * 37 + i * 13 + si * 7) & 0xFFU);
+                    }
+                    for (std::uint32_t g = 0; g < W / 16; ++g) {
+                        buf[off + W / 2 + g] = static_cast<std::uint8_t>(16 + ((r + g * 5) % 96));
+                    }
+                }
+            } else if (fmt == QType::Q8_G32_FP16 && lay == QuantLayout::RowPagedG32_4K) {
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    const auto off = weight_paged_row_offset(geom, r);
+                    for (std::uint32_t d = 0; d < W; ++d) {
+                        const auto v = static_cast<std::int8_t>(static_cast<int>((r * 29 + d * 7) % 201) - 100);
+                        buf[off + d] = static_cast<std::uint8_t>(v);
+                    }
+                    for (std::uint32_t g = 0; g < W / 32; ++g) {
+                        const float sc = 0.01F + 0.002F * static_cast<float>((r + g) % 15);
+                        const __half h = __float2half_rn(sc);
+                        std::uint16_t bits = 0;
+                        std::memcpy(&bits, &h, 2);
+                        std::memcpy(buf.data() + off + W + g * 2U, &bits, 2);
+                    }
+                }
+            } else if (fmt == QType::Q8_G32_FP16 && lay == QuantLayout::RowSplit) {
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    for (std::uint32_t d = 0; d < W; ++d) {
+                        const auto v = static_cast<std::int8_t>(static_cast<int>((r * 19 + d * 11) % 201) - 100);
+                        buf[static_cast<std::size_t>(r) * geom.code_bytes_per_row + d] = static_cast<std::uint8_t>(v);
+                    }
+                    for (std::uint32_t g = 0; g < W / 32; ++g) {
+                        const float sc = 0.015F + 0.001F * static_cast<float>((r + g) % 17);
+                        const __half h = __float2half_rn(sc);
+                        std::uint16_t bits = 0;
+                        std::memcpy(&bits, &h, 2);
+                        std::memcpy(buf.data() + geom.scale_offset +
+                                        static_cast<std::size_t>(r) * geom.scale_row_bytes + g * 2U,
+                                    &bits, 2);
+                    }
+                }
+            } else { // BF16 Contiguous
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    for (std::uint32_t d = 0; d < W; ++d) {
+                        const float val = uniform_f32(static_cast<std::uint64_t>(r) * W + d, 901 + si, -1.0F, 1.0F);
+                        const std::uint16_t b = float_to_bf16_bits_rn(val);
+                        std::memcpy(buf.data() + (static_cast<std::size_t>(r) * W + d) * 2U, &b, 2);
+                    }
+                }
+            }
+
+            dev_bufs.emplace_back(dev.device_id(), std::max<std::size_t>(256, buf.size()));
+            h2d_sync(dev_bufs.back().data(), buf.data(), buf.size());
+
+            h_shards.push_back({fmt, lay, buf, (fmt == QType::NF4_G16_E4M3FN) ? &nf4_lut : nullptr,
+                                r0, rows, W});
+            PleTableShard ds{};
+            ds.format         = fmt;
+            ds.layout         = lay;
+            ds.data           = dev_bufs.back().span();
+            ds.nf4_decode_lut = (fmt == QType::NF4_G16_E4M3FN) ? d_lut.tensor : Tensor{};
+            ds.row_begin      = r0;
+            ds.rows           = rows;
+            ds.width          = W;
+            d_shards.push_back(ds);
+        }
+
+        const int B = 4;
+        const int T = 6;
+        std::vector<std::int32_t> h_ids(B * T);
+        std::vector<std::int32_t> h_valid{6, 3, 1, 5};
+        std::vector<std::int32_t> h_tails(B * 2);
+        for (int b = 0; b < B; ++b) {
+            h_tails[b * 2 + 0] = (b == 1) ? eos : (100 + b * 7);
+            h_tails[b * 2 + 1] = (b == 2) ? eos : (200 + b * 11);
+            for (int t = 0; t < T; ++t) {
+                h_ids[b * T + t] = ((b + t) % 5 == 0) ? eos : (300 + b * 19 + t * 23);
+            }
+        }
+
+        auto st_tail = make_state_arena(dev, B, DType::I32, 2 * sizeof(std::int32_t), h_tails.data());
+        PleTokenTailView before_view{st_tail.view, st_tail.field, 0};
+
+        if (!ragged) {
+            std::vector<std::uint16_t> ref_emb;
+            reference_ngram_embedding_lookup(h_ids, h_valid, h_tails, T, B, hash, eos, h_shards,
+                                             ref_emb);
+            auto d_ids   = upload_i32(dev, {T, B}, h_ids);
+            auto d_valid = upload_i32(dev, {B}, h_valid);
+            auto d_emb   = alloc_tensor(dev, DType::BF16, {H, T, B});
+
+            if (use_graph) {
+                cudaGraph_t graph{};
+                cudaGraphExec_t ge{};
+                CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeGlobal));
+                ngram_embedding_lookup(d_ids.tensor, d_valid.tensor, before_view, hash, eos,
+                                       d_shards, d_emb.tensor, exec);
+                CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge, cuda_stream_of(exec)));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+                CUDA_CHECK(cudaGraphExecDestroy(ge));
+                CUDA_CHECK(cudaGraphDestroy(graph));
+            } else {
+                ngram_embedding_lookup(d_ids.tensor, d_valid.tensor, before_view, hash, eos,
+                                       d_shards, d_emb.tensor, exec);
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            }
+
+            std::vector<std::uint16_t> got(ref_emb.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_emb.tensor.data, got.size() * 2U, cudaMemcpyDeviceToHost));
+            CHECK(got == ref_emb); // BIT-EXACT!
+        } else {
+            // Pack valid tokens into ragged sequence
+            std::vector<std::int32_t> cu{0}, r_ids;
+            for (int b = 0; b < B; ++b) {
+                for (int t = 0; t < h_valid[b]; ++t) { r_ids.push_back(h_ids[b * T + t]); }
+                cu.push_back(static_cast<std::int32_t>(r_ids.size()));
+            }
+            const int N = static_cast<int>(r_ids.size());
+            std::vector<std::uint16_t> ref_batched;
+            reference_ngram_embedding_lookup(h_ids, h_valid, h_tails, T, B, hash, eos, h_shards,
+                                             ref_batched);
+            std::vector<std::uint16_t> ref_rag(static_cast<std::size_t>(N) * H);
+            int cur = 0;
+            for (int b = 0; b < B; ++b) {
+                for (int t = 0; t < h_valid[b]; ++t, ++cur) {
+                    std::memcpy(ref_rag.data() + static_cast<std::size_t>(cur) * H,
+                                ref_batched.data() + (static_cast<std::size_t>(b) * T + t) * H,
+                                static_cast<std::size_t>(H) * 2U);
+                }
+            }
+            auto d_cu  = upload_i32(dev, {B + 1}, cu);
+            auto d_ids = upload_i32(dev, {N}, r_ids);
+            auto d_emb = alloc_tensor(dev, DType::BF16, {H, N});
+            RaggedBatchView rb{};
+            rb.cu_seqlens   = d_cu.tensor;
+            rb.num_seqs     = B;
+            rb.total_tokens = N;
+            rb.max_seqlen   = T;
+            ngram_embedding_lookup(d_ids.tensor, rb, before_view, hash, eos, d_shards, d_emb.tensor,
+                                   exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            std::vector<std::uint16_t> got(ref_rag.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_emb.tensor.data, got.size() * 2U, cudaMemcpyDeviceToHost));
+            CHECK(got == ref_rag); // BIT-EXACT!
+        }
+    };
+
+    run_format(QType::NF4_G16_E4M3FN, QuantLayout::RowPagedG16_4K, 128, false, false, true);
+    run_format(QType::NF4_G16_E4M3FN, QuantLayout::RowPagedG16_4K, 160, true, false, false);
+    run_format(QType::NF4_G16_E4M3FN, QuantLayout::RowPagedG16_4K, 64, false, true, false);
+    run_format(QType::Q8_G32_FP16, QuantLayout::RowSplit, 128, false, false, false);
+    run_format(QType::Q8_G32_FP16, QuantLayout::RowSplit, 64, true, true, false);
+    run_format(QType::Q8_G32_FP16, QuantLayout::RowPagedG32_4K, 128, false, false, true);
+    run_format(QType::Q8_G32_FP16, QuantLayout::RowPagedG32_4K, 160, true, true, false);
+    run_format(QType::BF16, QuantLayout::Contiguous, 128, false, false, false);
+    run_format(QType::BF16, QuantLayout::Contiguous, 72, true, true, false);
+}
+
+TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_add, ple_state_extract") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    auto run_gate_conv = [&](int H, int T, int B, bool with_norm, bool update_state,
+                             bool inplace_state, bool inplace_res, bool use_graph) {
+        const int D = H * 4;
+        const std::uint64_t seed = static_cast<std::uint64_t>(H) * 17 + T * 31 + B * 7;
+        const auto hkey  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 1, 0.7F);
+        const auto hval  = make_host_bf16(static_cast<std::size_t>(H) * T * B, seed + 2, 0.7F);
+        const auto hres  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 3, 0.8F);
+        const auto hnk   = make_host_bf16(static_cast<std::size_t>(D), seed + 4, 0.3F);
+        const auto hnq   = make_host_bf16(static_cast<std::size_t>(D), seed + 5, 0.3F);
+        const auto hnc   = make_host_bf16(static_cast<std::size_t>(D), seed + 6, 0.3F);
+        const auto hkern = make_host_bf16(static_cast<std::size_t>(D) * 4, seed + 7, 0.4F);
+        const auto hhist = make_host_bf16(static_cast<std::size_t>(D) * 9 * B, seed + 8, 0.6F);
+        const auto hhcw  = make_host_bf16(static_cast<std::size_t>(D), seed + 9, 0.25F);
+        std::vector<std::int32_t> hvalid(B), hlive(B, 1), hoffs(B, 0);
+        for (int b = 0; b < B; ++b) { hvalid[b] = std::max(1, T - (b % std::max(1, T))); }
+        if (B > 1) { hlive[B - 1] = 0; }
+
+        std::vector<std::uint16_t> ref_gated, ref_rec, ref_upd, ref_after;
+        std::vector<double> ref_norm;
+        reference_ple_gate_conv_add_f64(
+            hkey, hval, hres, hnk, hnq, hnc, hkern, hhist, hvalid, H, T, B, 1e-6F,
+            with_norm ? std::span<const std::uint16_t>(hhcw) : std::span<const std::uint16_t>{},
+            1e-6F, ref_gated, ref_rec, ref_upd, with_norm ? &ref_norm : nullptr, &ref_after);
+        // If live[b]==0 and in-place state update, after state stays equal to before history!
+        if (update_state && B > 1 && hlive[B - 1] == 0) {
+            std::memcpy(ref_after.data() + static_cast<std::size_t>(B - 1) * D * 9,
+                        hhist.data() + static_cast<std::size_t>(B - 1) * D * 9,
+                        static_cast<std::size_t>(D) * 9 * 2U);
+        }
+
+        auto dkey  = upload_bf16(dev, {H, 4, T, B}, hkey);
+        auto dval  = upload_bf16(dev, {H, T, B}, hval);
+        auto dres  = upload_bf16(dev, {H, 4, T, B}, hres);
+        auto dnk   = upload_bf16(dev, {H, 4}, hnk);
+        auto dnq   = upload_bf16(dev, {H, 4}, hnq);
+        auto dnc   = upload_bf16(dev, {H, 4}, hnc);
+        auto dkern = upload_bf16(dev, {D, 4}, hkern);
+        auto dhcw  = upload_bf16(dev, {H, 4}, hhcw);
+        auto dvalc = upload_i32(dev, {B}, hvalid);
+        auto dlive = upload_i32(dev, {B}, hlive);
+        auto doffs = upload_i32(dev, {B}, hoffs);
+        auto dupd  = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
+        auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
+        auto drec  = alloc_tensor(dev, DType::BF16, {D, T, B});
+
+        auto st = make_state_arena(dev, B, DType::BF16, static_cast<std::size_t>(D) * 9 * 2U,
+                                   hhist.data());
+        // Pre-copy before into dst slot too so live[b]==0 verification is deterministic
+        if (!inplace_state) {
+            for (int b = 0; b < B; ++b) {
+                const std::size_t per = static_cast<std::size_t>(D) * 9 * 2U;
+                h2d_sync(static_cast<std::byte*>(st.arena.data()) + (B + b) * st.view.image_bytes,
+                         hhist.data() + static_cast<std::size_t>(b) * D * 9, per);
+            }
+        }
+        PleConvStateView before_st{st.view, st.field, 0};
+        PleConvStateView after_st{st.view, st.field, 0};
+        if (inplace_state) { after_st.state.dst_offsets = st.src_offs.tensor; }
+
+        const std::size_t ws_bytes =
+            ple_gate_conv_add_workspace_capacity_bytes(H, T, B, update_state);
+        DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(4096, ws_bytes));
+        WorkspaceArena ws(ws_buf.span());
+
+        PleProjectionView proj{dkey.tensor, dval.tensor};
+        PleGateParameters gparams{dnk.tensor, dnq.tensor, dnc.tensor, 1e-6F};
+        PleConvRecordWindowView rec_win{drec.tensor, doffs.tensor};
+        PleConvNormOutput norm_out{dhcw.tensor, 1e-6F, dnorm.tensor};
+        Tensor& upd_ref = inplace_res ? dres.tensor : dupd.tensor;
+
+        if (use_graph) {
+            cudaGraph_t graph{};
+            cudaGraphExec_t ge{};
+            CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeGlobal));
+            ple_gate_conv_add(proj, dres.tensor, gparams, dkern.tensor, dvalc.tensor, before_st,
+                              update_state ? nullptr : &rec_win,
+                              update_state ? &after_st : nullptr, &dlive.tensor, upd_ref,
+                              with_norm ? &norm_out : nullptr, ws, exec);
+            CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(ge, cuda_stream_of(exec)));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        } else {
+            ple_gate_conv_add(proj, dres.tensor, gparams, dkern.tensor, dvalc.tensor, before_st,
+                              update_state ? nullptr : &rec_win,
+                              update_state ? &after_st : nullptr, &dlive.tensor, upd_ref,
+                              with_norm ? &norm_out : nullptr, ws, exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        }
+
+        std::vector<std::uint16_t> got_upd(ref_upd.size());
+        CUDA_CHECK(cudaMemcpy(got_upd.data(), upd_ref.data, got_upd.size() * 2U, cudaMemcpyDeviceToHost));
+        std::vector<double> ref_upd_f64(ref_upd.size());
+        for (std::size_t i = 0; i < ref_upd.size(); ++i) {
+            ref_upd_f64[i] = static_cast<double>(bf16_bits_to_float(ref_upd[i]));
+        }
+        CHECK(compare_bf16_vs_f64(got_upd, ref_upd_f64).rel_l2 < 4e-3);
+
+        if (with_norm) {
+            std::vector<std::uint16_t> got_norm(ref_norm.size());
+            CUDA_CHECK(cudaMemcpy(got_norm.data(), dnorm.tensor.data, got_norm.size() * 2U, cudaMemcpyDeviceToHost));
+            CHECK(compare_bf16_vs_f64(got_norm, ref_norm).rel_l2 < 4e-3);
+        }
+        if (update_state) {
+            for (int b = 0; b < B; ++b) {
+                const std::size_t off_b = inplace_state ? (b * st.view.image_bytes)
+                                                        : ((B + b) * st.view.image_bytes);
+                std::vector<std::uint16_t> got_h(static_cast<std::size_t>(D) * 9);
+                CUDA_CHECK(cudaMemcpy(got_h.data(),
+                                      static_cast<const std::byte*>(st.arena.data()) + off_b,
+                                      got_h.size() * 2U, cudaMemcpyDeviceToHost));
+                std::vector<double> ref_h(got_h.size());
+                for (std::size_t i = 0; i < got_h.size(); ++i) {
+                    ref_h[i] = static_cast<double>(
+                        bf16_bits_to_float(ref_after[static_cast<std::size_t>(b) * D * 9 + i]));
+                }
+                CHECK(compare_bf16_vs_f64(got_h, ref_h).rel_l2 < 4e-3);
+            }
+        }
+    };
+
+    // SM12x Thread Block Cluster fused path (T=1, 2, 3, 4, 8; H=2048 & 2560; in-place & out-of-place; Graph)
+    run_gate_conv(2048, 1, 2, true, true, true, true, true);
+    run_gate_conv(2048, 3, 2, true, true, true, false, false);
+    run_gate_conv(2048, 8, 2, false, true, false, true, true);
+    run_gate_conv(2560, 4, 2, true, false, false, false, false);
+    // Seamless large T/B & generalized H separated compact-scale path!
+    run_gate_conv(2048, 20, 3, true, true, true, false, false);
+    run_gate_conv(2048, 4, 12, false, true, false, true, false);
+    run_gate_conv(512, 4, 2, true, true, true, false, false);
+}
+
+TEST_CASE("ple_gate + ple_conv_add + ple_state_extract (Ragged Prefill & Batched Spec Verify)") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    const int H = 2048;
+    const int D = H * 4;
+    const int B = 3;
+    std::vector<int> lens{18, 5, 11};
+    std::vector<std::int32_t> cu{0};
+    for (int l : lens) { cu.push_back(cu.back() + l); }
+    const int N = cu.back();
+
+    const auto hkey  = make_host_bf16(static_cast<std::size_t>(D) * N, 101, 0.7F);
+    const auto hval  = make_host_bf16(static_cast<std::size_t>(H) * N, 102, 0.7F);
+    const auto hres  = make_host_bf16(static_cast<std::size_t>(D) * N, 103, 0.8F);
+    const auto hnk   = make_host_bf16(static_cast<std::size_t>(D), 104, 0.3F);
+    const auto hnq   = make_host_bf16(static_cast<std::size_t>(D), 105, 0.3F);
+    const auto hnc   = make_host_bf16(static_cast<std::size_t>(D), 106, 0.3F);
+    const auto hkern = make_host_bf16(static_cast<std::size_t>(D) * 4, 107, 0.4F);
+    const auto hhist = make_host_bf16(static_cast<std::size_t>(D) * 9 * B, 108, 0.6F);
+    const auto hhcw  = make_host_bf16(static_cast<std::size_t>(D), 109, 0.25F);
+
+    auto dcu   = upload_i32(dev, {B + 1}, cu);
+    auto dkey  = upload_bf16(dev, {H, 4, N}, hkey);
+    auto dval  = upload_bf16(dev, {H, N}, hval);
+    auto dres  = upload_bf16(dev, {H, 4, N}, hres);
+    auto dnk   = upload_bf16(dev, {H, 4}, hnk);
+    auto dnq   = upload_bf16(dev, {H, 4}, hnq);
+    auto dnc   = upload_bf16(dev, {H, 4}, hnc);
+    auto dkern = upload_bf16(dev, {D, 4}, hkern);
+    auto dhcw  = upload_bf16(dev, {H, 4}, hhcw);
+    auto drec  = alloc_tensor(dev, DType::BF16, {D, N});
+    auto dgat  = alloc_tensor(dev, DType::BF16, {H, 4, N});
+    auto dupd  = alloc_tensor(dev, DType::BF16, {H, 4, N});
+    auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, N});
+
+    auto st = make_state_arena(dev, B, DType::BF16, static_cast<std::size_t>(D) * 9 * 2U,
+                               hhist.data());
+    PleConvStateView before_st{st.view, st.field, 0};
+    PleConvStateView after_st{st.view, st.field, 0};
+    after_st.state.dst_offsets = st.src_offs.tensor; // in-place state extract!
+
+    RaggedBatchView rb{};
+    rb.cu_seqlens   = dcu.tensor;
+    rb.num_seqs     = B;
+    rb.total_tokens = N;
+    rb.max_seqlen   = 18;
+
+    PleProjectionView proj{dkey.tensor, dval.tensor};
+    PleGateParameters gparams{dnk.tensor, dnq.tensor, dnc.tensor, 1e-6F};
+    PleConvNormOutput norm_out{dhcw.tensor, 1e-6F, dnorm.tensor};
+
+    ple_gate(proj, dres.tensor, gparams, rb, drec.tensor, dgat.tensor, exec);
+    ple_conv_add(dres.tensor, dgat.tensor, dkern.tensor, rb, before_st, drec.tensor, dupd.tensor,
+                 exec, &norm_out);
+    ple_state_extract(before_st, drec.tensor, rb, after_st, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+    std::vector<std::uint16_t> got_upd(static_cast<std::size_t>(D) * N);
+    std::vector<std::uint16_t> got_norm(static_cast<std::size_t>(D) * N);
+    CUDA_CHECK(cudaMemcpy(got_upd.data(), dupd.tensor.data, got_upd.size() * 2U, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_norm.data(), dnorm.tensor.data, got_norm.size() * 2U, cudaMemcpyDeviceToHost));
+
+    // Verify each sequence in the ragged batch independently against FP64 reference!
+    for (int b = 0; b < B; ++b) {
+        const int off = cu[b];
+        const int L   = lens[b];
+        std::vector<std::int32_t> val1{L};
+        std::vector<std::uint16_t> rk, rg, ru, ra;
+        std::vector<double> rn;
+        reference_ple_gate_conv_add_f64(
+            std::span<const std::uint16_t>(hkey.data() + static_cast<std::size_t>(off) * D, L * D),
+            std::span<const std::uint16_t>(hval.data() + static_cast<std::size_t>(off) * H, L * H),
+            std::span<const std::uint16_t>(hres.data() + static_cast<std::size_t>(off) * D, L * D),
+            hnk, hnq, hnc, hkern,
+            std::span<const std::uint16_t>(hhist.data() + static_cast<std::size_t>(b) * D * 9, D * 9),
+            val1, H, L, 1, 1e-6F, hhcw, 1e-6F, rg, rk, ru, &rn, &ra);
+
+        std::vector<std::uint16_t> gu(got_upd.begin() + static_cast<std::size_t>(off) * D,
+                                      got_upd.begin() + static_cast<std::size_t>(off + L) * D);
+        std::vector<std::uint16_t> gn(got_norm.begin() + static_cast<std::size_t>(off) * D,
+                                      got_norm.begin() + static_cast<std::size_t>(off + L) * D);
+        std::vector<double> ru_f64(ru.size());
+        for (std::size_t i = 0; i < ru.size(); ++i) {
+            ru_f64[i] = static_cast<double>(bf16_bits_to_float(ru[i]));
+        }
+        CHECK(compare_bf16_vs_f64(gu, ru_f64).rel_l2 < 4e-3);
+        CHECK(compare_bf16_vs_f64(gn, rn).rel_l2 < 4e-3);
+
+        std::vector<std::uint16_t> got_h(static_cast<std::size_t>(D) * 9);
+        CUDA_CHECK(cudaMemcpy(got_h.data(),
+                              static_cast<const std::byte*>(st.arena.data()) + b * st.view.image_bytes,
+                              got_h.size() * 2U, cudaMemcpyDeviceToHost));
+        std::vector<double> ra_f64(ra.size());
+        for (std::size_t i = 0; i < ra.size(); ++i) {
+            ra_f64[i] = static_cast<double>(bf16_bits_to_float(ra[i]));
+        }
+        CHECK(compare_bf16_vs_f64(got_h, ra_f64).rel_l2 < 4e-3);
+    }
+}
+
+} // TEST_SUITE

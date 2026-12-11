@@ -1,3 +1,9 @@
 set(NINFER_SM12X_RESIDUAL_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/dynamic_grouped_conv/dynamic_grouped_conv.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/gated_residual/norm_combine.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/gated_residual/hc_mix_fp8.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/gated_residual/hc_mix_bf16.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/gated_residual/hc_mix_generic.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/ple/lookup.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/ple/gate_conv.cu"
 )

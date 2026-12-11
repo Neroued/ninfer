@@ -3,7 +3,7 @@
 
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/linear/split_plan.h"
 #include "shared/sm12x/linear/core/spec.cuh"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
@@ -75,264 +75,264 @@ enum Bf16KernelId : std::uint32_t {
 // C++20 Declarative Kernel Specifications (ZERO local-memory spills!)
 // ============================================================================
 inline constexpr GemmKernelSpec kSpecGemv_R16_RPW4_KW1{
-    .archetype = common::KernelArchetype::Gemv,
+    .archetype = sm12x::KernelArchetype::Gemv,
     .tile = {.m = 16, .n = 1, .k = 256}, .warp = {.m = 4, .n = 1, .k_warps = 1},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 4, .rows_per_warp = 4, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecGemv_R16_RPW8_KW1{
-    .archetype = common::KernelArchetype::Gemv,
+    .archetype = sm12x::KernelArchetype::Gemv,
     .tile = {.m = 16, .n = 1, .k = 256}, .warp = {.m = 8, .n = 1, .k_warps = 1},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 4, .rows_per_warp = 8, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecGemv_R4_KW4_V8{
-    .archetype = common::KernelArchetype::Gemv,
+    .archetype = sm12x::KernelArchetype::Gemv,
     .tile = {.m = 4, .n = 1, .k = 1024}, .warp = {.m = 1, .n = 1, .k_warps = 4},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 4, .rows_per_warp = 1, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecGemv_R2_KW4_V8{
-    .archetype = common::KernelArchetype::Gemv,
+    .archetype = sm12x::KernelArchetype::Gemv,
     .tile = {.m = 2, .n = 1, .k = 1024}, .warp = {.m = 1, .n = 1, .k_warps = 4},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 4, .rows_per_warp = 1, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecGemv_R2_KW4_V16{
-    .archetype = common::KernelArchetype::Gemv,
+    .archetype = sm12x::KernelArchetype::Gemv,
     .tile = {.m = 2, .n = 1, .k = 2048}, .warp = {.m = 1, .n = 1, .k_warps = 4},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 16, .accum_chains = 4, .rows_per_warp = 1, .phase_unroll = 2,
 };
 
 inline constexpr GemmKernelSpec kSpecSimt_R16_RPW4_T2{
-    .archetype = common::KernelArchetype::Simt,
+    .archetype = sm12x::KernelArchetype::Simt,
     .tile = {.m = 16, .n = 2, .k = 256}, .warp = {.m = 4, .n = 2, .k_warps = 1},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 2, .rows_per_warp = 4, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecSimt_R16_RPW4_T3{
-    .archetype = common::KernelArchetype::Simt,
+    .archetype = sm12x::KernelArchetype::Simt,
     .tile = {.m = 16, .n = 3, .k = 256}, .warp = {.m = 4, .n = 3, .k_warps = 1},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 2, .rows_per_warp = 4, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecSimt_R16_RPW4_T4{
-    .archetype = common::KernelArchetype::Simt,
+    .archetype = sm12x::KernelArchetype::Simt,
     .tile = {.m = 16, .n = 4, .k = 256}, .warp = {.m = 4, .n = 4, .k_warps = 1},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 2, .rows_per_warp = 4, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecSimt_R4_T2_KW2{
-    .archetype = common::KernelArchetype::Simt,
+    .archetype = sm12x::KernelArchetype::Simt,
     .tile = {.m = 4, .n = 2, .k = 512}, .warp = {.m = 1, .n = 2, .k_warps = 2},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 2, .rows_per_warp = 1, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecSimt_R4_T4_KW2{
-    .archetype = common::KernelArchetype::Simt,
+    .archetype = sm12x::KernelArchetype::Simt,
     .tile = {.m = 4, .n = 4, .k = 512}, .warp = {.m = 1, .n = 4, .k_warps = 2},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 2, .rows_per_warp = 1, .phase_unroll = 2,
 };
 
 inline constexpr GemmKernelSpec kSpecSliced_16x8_KW16{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 16, .n = 8, .k = 64}, .warp = {.m = 16, .n = 8, .k_warps = 16},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecSliced_16x8_KW8{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 16, .n = 8, .k = 64}, .warp = {.m = 16, .n = 8, .k_warps = 8},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecSliced_16x16_KW8{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 16, .n = 16, .k = 64}, .warp = {.m = 16, .n = 16, .k_warps = 8},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecSliced_16x32_KW8{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 16, .n = 32, .k = 64}, .warp = {.m = 16, .n = 32, .k_warps = 8},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecSliced_32x8_KW4{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 32, .n = 8, .k = 64}, .warp = {.m = 32, .n = 8, .k_warps = 4},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecSliced_32x16_KW4{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 32, .n = 16, .k = 64}, .warp = {.m = 32, .n = 16, .k_warps = 4},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecSliced_32x32_KW4{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 32, .n = 32, .k = 64}, .warp = {.m = 32, .n = 32, .k_warps = 4},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecSliced_64x32_KW8{
-    .archetype = common::KernelArchetype::SlicedKMma,
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 64, .n = 32, .k = 32}, .warp = {.m = 64, .n = 32, .k_warps = 8},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 
 inline constexpr GemmKernelSpec kSpecCpAsync_32x16_K64{
-    .archetype = common::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
     .tile = {.m = 32, .n = 16, .k = 64}, .warp = {.m = 16, .n = 8, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecCpAsync_32x32_K128{
-    .archetype = common::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
     .tile = {.m = 32, .n = 32, .k = 128}, .warp = {.m = 16, .n = 16, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecCpAsync_32x32_K192{
-    .archetype = common::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
     .tile = {.m = 32, .n = 32, .k = 192}, .warp = {.m = 16, .n = 8, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecCpAsync_32x64_K256{
-    .archetype = common::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
     .tile = {.m = 32, .n = 64, .k = 256}, .warp = {.m = 16, .n = 16, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecCpAsync_64x32_K64{
-    .archetype = common::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
     .tile = {.m = 64, .n = 32, .k = 64}, .warp = {.m = 32, .n = 16, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecCpAsync_64x64_K64{
-    .archetype = common::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
     .tile = {.m = 64, .n = 64, .k = 64}, .warp = {.m = 32, .n = 16, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 1},
 };
 
 inline constexpr GemmKernelSpec kSpecTma_32x32_K256{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 32, .n = 32, .k = 256}, .warp = {.m = 16, .n = 8, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_32x128_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 32, .n = 128, .k = 64}, .warp = {.m = 16, .n = 32, .k_warps = 1},
     .pipe = {.stages = 4, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x32_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 32, .k = 64}, .warp = {.m = 32, .n = 16, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x64_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 64, .k = 64}, .warp = {.m = 32, .n = 32, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x64_K128{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 64, .k = 128}, .warp = {.m = 32, .n = 32, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x80_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 80, .k = 64}, .warp = {.m = 16, .n = 40, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x96_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 96, .k = 64}, .warp = {.m = 32, .n = 24, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x128_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 128, .k = 64}, .warp = {.m = 32, .n = 32, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTma_128x48_K128{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 128, .n = 48, .k = 128}, .warp = {.m = 64, .n = 16, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_128x64_K128{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 128, .n = 64, .k = 128}, .warp = {.m = 64, .n = 16, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_128x128_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 128, .n = 128, .k = 64}, .warp = {.m = 64, .n = 32, .k_warps = 1},
     .pipe = {.stages = 3, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x64_K64_S2{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 64, .k = 64}, .warp = {.m = 32, .n = 16, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTma_256x128_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::None,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::None,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 256, .n = 128, .k = 64}, .warp = {.m = 128, .n = 32, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_128x256_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::None,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::None,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 128, .n = 256, .k = 64}, .warp = {.m = 64, .n = 64, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_192x128_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::None,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::None,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 192, .n = 128, .k = 64}, .warp = {.m = 64, .n = 32, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
 
 inline constexpr GemmKernelSpec kSpecTmaRegB_64x64_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::RegisterB,
     .tile = {.m = 64, .n = 64, .k = 64}, .warp = {.m = 32, .n = 16, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTmaRegB_64x128_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::RegisterB,
     .tile = {.m = 64, .n = 128, .k = 64}, .warp = {.m = 32, .n = 32, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 3},
 };
 inline constexpr GemmKernelSpec kSpecTmaRegB_128x64_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::RegisterB,
     .tile = {.m = 128, .n = 64, .k = 64}, .warp = {.m = 64, .n = 16, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecTmaRegB_128x128_K64{
-    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
+    .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::RegisterB,
     .tile = {.m = 128, .n = 128, .k = 64}, .warp = {.m = 64, .n = 32, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 
 inline constexpr GemmKernelSpec kSpecPersistTma_64x128_K64{
-    .archetype = common::KernelArchetype::PersistentTmaMma,
+    .archetype = sm12x::KernelArchetype::PersistentTmaMma,
     .split_k   = common::SplitKCapability::None,
     .tma_pipe  = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 64, .n = 128, .k = 64}, .warp = {.m = 32, .n = 32, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 2},
 };
 inline constexpr GemmKernelSpec kSpecPersistTma_128x128_K64{
-    .archetype = common::KernelArchetype::PersistentTmaMma,
+    .archetype = sm12x::KernelArchetype::PersistentTmaMma,
     .split_k   = common::SplitKCapability::None,
     .tma_pipe  = TmaPipeMode::WarpSpecialized,
     .tile = {.m = 128, .n = 128, .k = 64}, .warp = {.m = 64, .n = 32, .k_warps = 1},
@@ -375,6 +375,6 @@ void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_
                                  std::int32_t tokens, const CandidateSpec& spec,
                                  cudaStream_t stream);
 
-[[nodiscard]] std::span<const common::KernelDescriptor> default_bf16_descriptors() noexcept;
+[[nodiscard]] std::span<const sm12x::KernelDescriptor> default_bf16_descriptors() noexcept;
 
 } // namespace ninfer::ops::sm12x::bf16

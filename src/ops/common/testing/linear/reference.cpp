@@ -192,6 +192,69 @@ void decode_weight_row_f64(const HostWeightView& w, std::int32_t row, double* ds
         }
         return;
     }
+    case QType::FP4_E2M1_G256_FP32: {
+        const auto* codes         = static_cast<const std::uint8_t*>(w.qdata);
+        const auto* scales        = static_cast<const float*>(w.scales);
+        const std::int32_t groups = k / 256;
+        if (w.layout == QuantLayout::Ix30KMajorPack32) {
+            for (std::int32_t col = 0; col < k; ++col) {
+                const std::uint8_t byte   = codes[static_cast<std::int64_t>(col >> 1) * w.n + row];
+                const std::uint8_t nibble = (col & 1) ? static_cast<std::uint8_t>(byte >> 4)
+                                                      : static_cast<std::uint8_t>(byte & 0x0fU);
+                const double s =
+                    static_cast<double>(scales[static_cast<std::int64_t>(col >> 8) * w.n + row]);
+                dst[col] = static_cast<double>(fp4_e2m1_to_float(nibble)) * s;
+            }
+        } else {
+            const auto* rcodes  = codes + static_cast<std::int64_t>(row) * (k / 2);
+            const auto* rscales = scales + static_cast<std::int64_t>(row) * groups;
+            for (std::int32_t col = 0; col < k; ++col) {
+                const std::uint8_t byte   = rcodes[col >> 1];
+                const std::uint8_t nibble = (col & 1) ? static_cast<std::uint8_t>(byte >> 4)
+                                                      : static_cast<std::uint8_t>(byte & 0x0fU);
+                dst[col] =
+                    static_cast<double>(fp4_e2m1_to_float(nibble)) * static_cast<double>(rscales[col >> 8]);
+            }
+        }
+        return;
+    }
+    case QType::INT8_ROW_FP32: {
+        const auto* codes =
+            static_cast<const std::int8_t*>(w.qdata) + static_cast<std::int64_t>(row) * k;
+        const double s = static_cast<double>(static_cast<const float*>(w.scales)[row]);
+        for (std::int32_t col = 0; col < k; ++col) {
+            dst[col] = static_cast<double>(codes[col]) * s;
+        }
+        return;
+    }
+    case QType::INT4_ROW_FP32: {
+        const auto* codes =
+            static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::int64_t>(row) * (k / 2);
+        const double s = static_cast<double>(static_cast<const float*>(w.scales)[row]);
+        for (std::int32_t col = 0; col < k; ++col) {
+            const std::uint8_t byte = codes[col >> 1];
+            const std::uint32_t nib = (col & 1) ? (byte >> 4) : (byte & 0x0fU);
+            const int q             = (nib >= 8U) ? static_cast<int>(nib) - 16 : static_cast<int>(nib);
+            dst[col]                = static_cast<double>(q) * s;
+        }
+        return;
+    }
+    case QType::INT4_G128_FP32:
+    case QType::INT4_G256_FP32: {
+        const std::int32_t gsz    = (w.qtype == QType::INT4_G128_FP32) ? 128 : 256;
+        const std::int32_t groups = k / gsz;
+        const auto* codes =
+            static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::int64_t>(row) * (k / 2);
+        const auto* scales =
+            static_cast<const float*>(w.scales) + static_cast<std::int64_t>(row) * groups;
+        for (std::int32_t col = 0; col < k; ++col) {
+            const std::uint8_t byte = codes[col >> 1];
+            const std::uint32_t nib = (col & 1) ? (byte >> 4) : (byte & 0x0fU);
+            const int q             = (nib >= 8U) ? static_cast<int>(nib) - 16 : static_cast<int>(nib);
+            dst[col]                = static_cast<double>(q) * static_cast<double>(scales[col / gsz]);
+        }
+        return;
+    }
     default: throw std::invalid_argument("decode_weight_row_f64: unsupported QType");
     }
 }

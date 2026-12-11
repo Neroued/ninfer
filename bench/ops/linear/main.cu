@@ -11,7 +11,7 @@
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "common/linear/pool_diagnostics.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/testing/linear/weight_factory.h"
 
 #if defined(NINFER_BENCH_HAS_CUBLASLT) && NINFER_BENCH_HAS_CUBLASLT
 #include <cublasLt.h>
@@ -106,6 +106,12 @@ QType parse_qtype(const std::string& s) {
     if (s == "nvfp4_mul" || s == "NVFP4_MUL") return QType::NVFP4_MUL;
     if (s == "mxfp8" || s == "MXFP8") return QType::MXFP8;
     if (s == "fp8_block" || s == "FP8_BLOCK_FP32") return QType::FP8_E4M3FN_BLOCK128X128_FP32;
+    if (s == "fp8_block_bf16" || s == "FP8_BLOCK_BF16") return QType::FP8_E4M3FN_BLOCK128X128_BF16;
+    if (s == "fp4_g256" || s == "FP4_G256") return QType::FP4_E2M1_G256_FP32;
+    if (s == "int8_row" || s == "INT8_ROW") return QType::INT8_ROW_FP32;
+    if (s == "int4_row" || s == "INT4_ROW") return QType::INT4_ROW_FP32;
+    if (s == "int4_g128" || s == "INT4_G128") return QType::INT4_G128_FP32;
+    if (s == "int4_g256" || s == "INT4_G256") return QType::INT4_G256_FP32;
     throw std::invalid_argument("unknown --qtype: " + s);
 }
 
@@ -121,6 +127,12 @@ const char* qtype_name(QType q) {
     case QType::NVFP4_MUL: return "NVFP4_MUL";
     case QType::MXFP8: return "MXFP8";
     case QType::FP8_E4M3FN_BLOCK128X128_FP32: return "FP8_BLOCK_FP32";
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16: return "FP8_BLOCK_BF16";
+    case QType::FP4_E2M1_G256_FP32: return "FP4_G256";
+    case QType::INT8_ROW_FP32: return "INT8_ROW";
+    case QType::INT4_ROW_FP32: return "INT4_ROW";
+    case QType::INT4_G128_FP32: return "INT4_G128";
+    case QType::INT4_G256_FP32: return "INT4_G256";
     default: return "UNKNOWN";
     }
 }
@@ -138,8 +150,15 @@ double roofline_tc_tflops(const HardwareRoofline& rf, QType qtype, ActivationPol
     if (qtype == QType::FP8_E4M3FN_ROW_BF16 && policy != ActivationPolicy::A16Only) {
         return rf.fp8_f16_tflops;
     }
-    if (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 && policy != ActivationPolicy::A16Only) {
+    if ((qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
+         qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16 || qtype == QType::FP4_E2M1_G256_FP32) &&
+        policy != ActivationPolicy::A16Only) {
         return rf.fp8_f32_tflops;
+    }
+    if ((qtype == QType::INT8_ROW_FP32 || qtype == QType::INT4_ROW_FP32 ||
+         qtype == QType::INT4_G128_FP32 || qtype == QType::INT4_G256_FP32) &&
+        policy != ActivationPolicy::A16Only && rf.int8_tflops > 0.0) {
+        return rf.int8_tflops;
     }
     return rf.bf16_f32_tflops;
 }
@@ -153,7 +172,6 @@ int main(int argc, char** argv) {
     std::vector<std::int32_t> tokens = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
     bool use_graph    = true;
     bool cold_cache   = true;
-    bool tier3_only   = false;
     bool sweep_pool   = false;
     bool run_cublaslt = false;
     bool has_bias     = false;
@@ -182,7 +200,6 @@ int main(int argc, char** argv) {
         else if (arg == "--t" || arg == "--tokens") tokens = parse_tokens(next());
         else if (arg == "--graph") use_graph = (std::stoi(next()) != 0);
         else if (arg == "--cache") cold_cache = (next() != "warm");
-        else if (arg == "--tier3-only") tier3_only = true;
         else if (arg == "--sweep-pool") sweep_pool = true;
         else if (arg == "--cublaslt") run_cublaslt = true;
         else if (arg == "--bias") has_bias = true;
@@ -201,13 +218,11 @@ int main(int argc, char** argv) {
             std::printf(
                 "Usage: ninfer_bench_linear --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
                 "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,...\n"
-                "  [--graph 0|1] [--cache cold|warm] [--tier3-only] [--sweep-pool] [--cublaslt]\n"
+                "  [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
                 "  [--bias] [--residual] [--warmup N] [--repeat N] [--flush-mib M] [--csv-out PATH]\n");
             return 0;
         }
     }
-
-    if (tier3_only) { common::tuning::set_tier3_only(true); }
 
     DeviceContext dev(0);
     auto exec = dev.compute_view();
@@ -300,12 +315,12 @@ int main(int argc, char** argv) {
         cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,sk_mode,sk_splits,raster,est_us,actual_us,selected\n";
     }
 
-    std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d graph=%d cache=%s tier3_only=%d\n",
+    std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d graph=%d cache=%s\n",
                 dev.properties().name.c_str(), dev.properties().compute_capability_major,
                 dev.properties().compute_capability_minor, dev.multiprocessor_count(),
                 hw_rf.name, roofline_text(hw_rf.sustained_read_gbs, "%.2f").c_str(),
                 roofline_text(tc_peak, "%.2f").c_str(), qtype_name(qtype), n, k,
-                use_graph ? 1 : 0, cold_cache ? "cold" : "warm", tier3_only ? 1 : 0);
+                use_graph ? 1 : 0, cold_cache ? "cold" : "warm");
     std::printf("%-5s %9s %9s %9s %8s %7s %8s %6s %-4s %6s %7s  %s\n",
                 "T", "med_us", "min_us", "p95_us", "eff_GBs", "TFLOPs", "rf_us", "RF%", "reg",
                 "mono", "H/Or%", "heur_kernel / oracle_kernel");
@@ -484,7 +499,7 @@ int main(int argc, char** argv) {
         double oracle_us = stats.median_us;
         std::string oracle_name = "-";
         std::string heur_name   = "-";
-        if (sweep_pool || cand_csv.is_open() || tier3_only) {
+        if (sweep_pool || cand_csv.is_open()) {
             const auto cands = common::tuning::inspect_linear_pool(
                 qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual);
             if (sweep_pool && !cands.empty()) { oracle_us = 1e30; }
@@ -506,7 +521,7 @@ int main(int argc, char** argv) {
                 }
                 if (cand_csv.is_open()) {
                     cand_csv << qtype_name(qtype) << "," << n << "," << k << "," << t << ","
-                             << c.kernel_id << "," << c.name << "," << static_cast<int>(c.archetype)
+                             << c.kernel_id << "," << c.name << "," << c.archetype
                              << "," << static_cast<int>(c.act_path) << "," << c.bm << "," << c.bn
                              << "," << c.bk << "," << c.min_blocks << ","
                              << static_cast<int>(c.split_k.mode) << "," << c.split_k.splits << ","

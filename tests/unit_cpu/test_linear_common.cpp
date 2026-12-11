@@ -4,7 +4,8 @@
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
-#include "common/linear/cost_model.h"
+#include "common/linear/routing_types.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/linear/operands.h"
 #include "common/testing/linear/reference.h"
 
@@ -79,7 +80,61 @@ TEST_CASE("FP64 reference decodes BF16 with bias/residual, SwiGLU, and Top1WithL
     CHECK(swiglu_out[0] == doctest::Approx(expected_sw));
 }
 
-TEST_CASE("physics cost model distinguishes RTX 5090 vs DGX Spark and uses TailWave Split-K") {
+TEST_CASE("FP64 reference decodes FP4_E2M1_G256 and standard INT8/INT4 formats accurately") {
+    {
+        const std::array<std::int8_t, 4> codes{2, -3, 4, -5};
+        const std::array<float, 1> scales{0.5F};
+        HostWeightView wv{.qtype = QType::INT8_ROW_FP32, .layout = QuantLayout::RowScale,
+                          .n = 1, .k = 4, .padded_k = 4,
+                          .qdata = codes.data(), .scales = scales.data()};
+        std::array<double, 4> row{};
+        decode_weight_row_f64(wv, 0, row.data());
+        CHECK(row[0] == doctest::Approx(1.0));
+        CHECK(row[1] == doctest::Approx(-1.5));
+        CHECK(row[2] == doctest::Approx(2.0));
+        CHECK(row[3] == doctest::Approx(-2.5));
+    }
+    {
+        const std::array<std::uint8_t, 2> codes{0xE3U, 0x97U};
+        const std::array<float, 1> scales{2.0F};
+        HostWeightView wv{.qtype = QType::INT4_ROW_FP32, .layout = QuantLayout::RowScale,
+                          .n = 1, .k = 4, .padded_k = 4,
+                          .qdata = codes.data(), .scales = scales.data()};
+        std::array<double, 4> row{};
+        decode_weight_row_f64(wv, 0, row.data());
+        CHECK(row[0] == doctest::Approx(6.0));
+        CHECK(row[1] == doctest::Approx(-4.0));
+        CHECK(row[2] == doctest::Approx(14.0));
+        CHECK(row[3] == doctest::Approx(-14.0));
+    }
+    {
+        std::vector<std::uint8_t> codes(128, 0x21U);
+        const std::array<float, 2> scales{1.0F, 0.25F};
+        HostWeightView wv{.qtype = QType::INT4_G128_FP32, .layout = QuantLayout::RowGroupScale,
+                          .n = 1, .k = 256, .padded_k = 256,
+                          .qdata = codes.data(), .scales = scales.data()};
+        std::vector<double> row(256, 0.0);
+        decode_weight_row_f64(wv, 0, row.data());
+        CHECK(row[0] == doctest::Approx(1.0));
+        CHECK(row[1] == doctest::Approx(2.0));
+        CHECK(row[128] == doctest::Approx(0.25));
+        CHECK(row[129] == doctest::Approx(0.50));
+    }
+    {
+        std::vector<std::uint8_t> codes(128, 0xA2U);
+        const std::array<float, 1> scales{3.0F};
+        HostWeightView wv{.qtype = QType::FP4_E2M1_G256_FP32, .layout = QuantLayout::RowGroupScale,
+                          .n = 1, .k = 256, .padded_k = 256,
+                          .qdata = codes.data(), .scales = scales.data()};
+        std::vector<double> row(256, 0.0);
+        decode_weight_row_f64(wv, 0, row.data());
+        CHECK(row[0] == doctest::Approx(3.0));
+        CHECK(row[1] == doctest::Approx(-3.0));
+    }
+}
+
+TEST_CASE("SM12x physics cost model distinguishes RTX 5090 vs DGX Spark and uses TailWave Split-K") {
+    using namespace ninfer::ops::sm12x;
     constexpr TargetHardwareProfile k5090{
         .sm_count = 170, .l2_bytes = 96ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
         .hbm_bw_gbps = 1674.5, .bf16_tflops = 209.5, .fp8_tflops = 419.0,

@@ -6,7 +6,8 @@
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/normalization.h"
 #include "common/testing/base/reference.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/target_hardware.h"
+#include "common/testing/linear/weight_factory.h"
 
 #include <cuda_fp16.h>
 #include <doctest.h>
@@ -205,8 +206,10 @@ TEST_CASE("embedding: BF16, Q8_G32_FP16, Q6_G64_FP16, FP8_ROW with vocab_begin, 
     h2d_sync(d_ids.data(), h_ids.data(), h_ids.size() * 4);
     Tensor tids(d_ids.span(), DType::I32, {tokens});
 
-    for (const QType qt :
-         {QType::BF16, QType::Q8_G32_FP16, QType::Q6_G64_FP16, QType::FP8_E4M3FN_ROW_BF16}) {
+    const auto& caps = common::target_capabilities();
+    REQUIRE(!caps.embedding_qtypes.empty());
+    CHECK(caps.supports_embedding(QType::BF16));
+    for (const QType qt : caps.embedding_qtypes) {
         auto wb   = make_test_weight(dev, qt, vocab, d, 0x9900ULL ^ static_cast<int>(qt), 0.25F);
         auto init = make_host_bf16(static_cast<std::size_t>(d) * tokens, 0x9911ULL, 0.3F);
 

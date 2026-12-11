@@ -15,15 +15,13 @@ target_link_libraries(ninfer_comm
   PUBLIC ninfer_base ninfer_context ninfer_weight_meta ninfer_model_contract
   PRIVATE
     $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_device>
-    $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_cuda_internal>
-    $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_ops_moe>
-    $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_ops_base>
+    $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_gpu_internal>
     ${NINFER_COMM_TARGET_LIBS})
 
 target_compile_definitions(ninfer_comm
   PRIVATE NINFER_HAS_GPU=${NINFER_HAS_GPU} ${NINFER_COMM_TARGET_DEFS})
 if(NINFER_HAS_GPU)
-  ninfer_cuda_library(ninfer_comm)
+  ninfer_gpu_library(ninfer_comm)
 endif()
 ninfer_apply_target_private_defines(ninfer_comm)
 ninfer_apply_warnings(ninfer_comm)

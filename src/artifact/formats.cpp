@@ -28,6 +28,10 @@ constexpr std::array kFormats = {
     std::pair{QType::FP8_E4M3FN_BLOCK128X128_FP32,
               std::string_view{"fp8_e4m3fn_block128x128_fp32"}},
     std::pair{QType::FP4_E2M1_G256_FP32, std::string_view{"fp4_e2m1_g256_fp32"}},
+    std::pair{QType::INT8_ROW_FP32, std::string_view{"int8_row_fp32"}},
+    std::pair{QType::INT4_ROW_FP32, std::string_view{"int4_row_fp32"}},
+    std::pair{QType::INT4_G128_FP32, std::string_view{"int4_g128_fp32"}},
+    std::pair{QType::INT4_G256_FP32, std::string_view{"int4_g256_fp32"}},
 };
 
 constexpr std::array kLayouts = {

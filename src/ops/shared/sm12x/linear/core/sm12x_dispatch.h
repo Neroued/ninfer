@@ -10,7 +10,7 @@
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "common/linear/pool_diagnostics.h"
-#include "shared/sm12x/linear/core/tier2_table.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +18,19 @@
 #include <vector>
 
 namespace ninfer::ops::sm12x {
+
+struct TargetLinearConfig {
+    TargetHardwareProfile hw{};
+    std::span<const KernelDescriptor> bf16_pool{};
+    std::span<const KernelDescriptor> nvfp4_pool{};
+    std::span<const KernelDescriptor> q8_pool{};
+    std::span<const KernelDescriptor> fp8_row_pool{};
+    std::span<const KernelDescriptor> q4_pool{};
+    std::span<const KernelDescriptor> q5_pool{};
+    std::span<const KernelDescriptor> q6_pool{};
+    std::span<const KernelDescriptor> mxfp8_pool{};
+    std::span<const KernelDescriptor> fp8_block_pool{};
+};
 
 ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                                                   std::span<const ActivationConsumerDesc> consumers,
@@ -119,6 +132,7 @@ void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint
                                         const common::RasterPlan& raster, const Tensor& x,
                                         const Weight& w, Tensor& out, ActivationPolicy policy,
                                         WorkspaceArena& workspace, const ExecutionView& exec,
-                                        LinearEpilogue epilogue);
+                                        LinearEpilogue epilogue,
+                                        const ActivationPacket* prequantized_packet = nullptr);
 
 } // namespace ninfer::ops::sm12x

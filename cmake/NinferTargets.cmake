@@ -1,10 +1,10 @@
-function(ninfer_cuda_library target)
+function(ninfer_gpu_library target)
   if(NINFER_HAS_GPU AND COMMAND ninfer_target_configure_gpu_library)
     ninfer_target_configure_gpu_library("${target}" RDC)
   endif()
 endfunction()
 
-function(ninfer_cuda_non_rdc_archive target)
+function(ninfer_gpu_non_rdc_archive target)
   if(NINFER_HAS_GPU AND COMMAND ninfer_target_configure_gpu_library)
     ninfer_target_configure_gpu_library("${target}" NON_RDC)
   endif()

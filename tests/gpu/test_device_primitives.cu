@@ -58,7 +58,7 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     CHECK(ctx.device_id() == 0);
     CHECK(ctx.multiprocessor_count() > 0);
     CHECK(ctx.total_vram() > 0);
-    CHECK(ctx.properties().warp_size == 32);
+    CHECK((ctx.properties().warp_size == 32 || ctx.properties().warp_size == 64));
 
     // Compute and Transfer created eagerly; Pipeline and Comm created lazily.
     CHECK(ctx.has_stream(ninfer::StreamDomain::Compute));

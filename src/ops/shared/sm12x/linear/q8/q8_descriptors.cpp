@@ -6,8 +6,8 @@ namespace ninfer::ops::sm12x::q8 {
 namespace {
 
 using common::ActivationPath;
-using common::KernelArchetype;
-using common::KernelDescriptor;
+using sm12x::KernelArchetype;
+using sm12x::KernelDescriptor;
 
 constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetype arch,
                               std::int32_t bm, std::int32_t bn, std::int32_t bk,
@@ -98,7 +98,7 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
 
 } // namespace
 
-std::span<const common::KernelDescriptor> default_q8_descriptors() noexcept {
+std::span<const sm12x::KernelDescriptor> default_q8_descriptors() noexcept {
     return kDefaultQ8Descriptors;
 }
 

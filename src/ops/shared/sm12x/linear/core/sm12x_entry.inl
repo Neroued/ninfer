@@ -1,6 +1,6 @@
 // Shared SM12x L1 target entry point implementation.
 // Target entry.cpp files include their local hw_profile.h, pools.h, and
-// route_tables.h before including this file.
+// before including this file.
 
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/linear/linear.h"
@@ -34,7 +34,6 @@ const sm12x::TargetLinearConfig& target_config() noexcept {
         .q6_pool         = target_linear::calibrated_pool<7>(sm12x::q6::default_q6_descriptors()),
         .mxfp8_pool      = target_linear::calibrated_pool<8>(sm12x::mxfp8::default_mxfp8_descriptors()),
         .fp8_block_pool  = target_linear::calibrated_pool<9>(sm12x::fp8_block::default_fp8_block_descriptors()),
-        .tier2_routes    = target_linear::tier2_routes(),
     };
     return kCfg;
 }
@@ -179,9 +178,10 @@ void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKP
                                   const common::RasterPlan& raster, const Tensor& x,
                                   const Weight& w, Tensor& out, ActivationPolicy policy,
                                   WorkspaceArena& workspace, const ExecutionView& exec,
-                                  LinearEpilogue epilogue) {
+                                  LinearEpilogue epilogue,
+                                  const ActivationPacket* prequantized_packet) {
     sm12x::sm12x_launch_linear_pool_candidate(target_config(), kernel_id, split_k, raster, x, w, out,
-                                       policy, workspace, exec, epilogue);
+                                              policy, workspace, exec, epilogue, prequantized_packet);
 }
 
 } // namespace common::tuning

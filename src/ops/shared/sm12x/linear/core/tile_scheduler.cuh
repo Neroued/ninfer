@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/numeric/math.h"
 
 #include <cuda_runtime.h>

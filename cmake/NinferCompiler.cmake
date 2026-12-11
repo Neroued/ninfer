@@ -75,7 +75,7 @@ endfunction()
 
 # Recursively verify that a target's compile-time usage closure (direct LINK_LIBRARIES plus
 # transitive non-$<LINK_ONLY:...> INTERFACE_LINK_LIBRARIES) never exposes forbidden platform targets
-# such as CUDA::cudart or ninfer_cuda_internal to platform-agnostic L2-L5 layers.
+# such as ninfer_gpu_runtime or ninfer_gpu_internal to platform-agnostic L2-L5 layers.
 function(_ninfer_collect_compile_deps target out_var visited_var is_root)
   if(NOT TARGET "${target}")
     return()

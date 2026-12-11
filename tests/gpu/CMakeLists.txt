@@ -1,11 +1,11 @@
 function(ninfer_add_gpu_test name)
   cmake_parse_arguments(ARG "" "TIMEOUT" "SOURCES;LIBS;DEFS" ${ARGN})
   add_executable(${name} ../unit_cpu/main.cpp ${ARG_SOURCES})
-  target_link_libraries(${name} PRIVATE ${ARG_LIBS} ninfer_cuda_internal ninfer::doctest)
+  target_link_libraries(${name} PRIVATE ${ARG_LIBS} ninfer_gpu_internal ninfer::doctest)
   if(ARG_DEFS)
     target_compile_definitions(${name} PRIVATE ${ARG_DEFS})
   endif()
-  ninfer_cuda_library(${name})
+  ninfer_gpu_library(${name})
   ninfer_apply_warnings(${name})
   add_test(NAME ${name} COMMAND ${name})
   if(ARG_TIMEOUT)
@@ -37,8 +37,10 @@ ninfer_add_gpu_test(test_rung0_e2e
   TIMEOUT 180
 )
 
-ninfer_add_gpu_test(test_moe_local_offload
-  SOURCES test_moe_local_offload.cu
-  LIBS ninfer_device ninfer_comm ninfer_ops_moe ninfer_ops_base
-  TIMEOUT 180
-)
+if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_base)
+  ninfer_add_gpu_test(test_moe_local_offload
+    SOURCES test_moe_local_offload.cu
+    LIBS ninfer_device ninfer_comm ninfer_ops_moe ninfer_ops_base
+    TIMEOUT 180
+  )
+endif()

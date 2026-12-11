@@ -9,7 +9,7 @@ target_link_libraries(test_media_decode PRIVATE ninfer_media JPEG::JPEG PNG::PNG
 ninfer_apply_warnings(test_media_decode)
 add_test(NAME test_media_decode COMMAND test_media_decode)
 
-if(NINFER_HAS_GPU)
+if(TARGET ninfer_qwen3_5)
   add_executable(test_qwen3_5_synthetic models/test_qwen3_5_synthetic.cpp)
   target_link_libraries(test_qwen3_5_synthetic PRIVATE ninfer_qwen3_5 ninfer::doctest)
   ninfer_apply_warnings(test_qwen3_5_synthetic)

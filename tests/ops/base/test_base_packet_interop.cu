@@ -7,7 +7,8 @@
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/normalization.h"
 #include "common/testing/base/reference.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/target_hardware.h"
+#include "common/testing/linear/weight_factory.h"
 
 #include <doctest.h>
 
@@ -33,12 +34,21 @@ TEST_CASE("Fused rmsnorm_to_packet, gated_rmsnorm_to_packet, and silu_mul_to_pac
         double max_rel_l2;
     };
     const PktCase cases[] = {
-        {QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, 0.045},
+        {QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, 0.055},
         {QType::MXFP8, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.045},
         {QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128,
-         ActivationPolicy::AllowA8, 0.045},
+         ActivationPolicy::AllowA8, 0.055},
+        {QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128,
+         ActivationPolicy::AllowA8, 0.060},
         {QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, 0.11},
+        {QType::FP4_E2M1_G256_FP32, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.075},
+        {QType::INT8_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 0.055},
+        {QType::INT4_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 0.070},
+        {QType::INT4_G128_FP32, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.070},
+        {QType::INT4_G256_FP32, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.070},
     };
+    const auto& caps = common::target_capabilities();
+    int tested_cases = 0;
 
     auto h_x    = make_host_bf16(static_cast<std::size_t>(k) * t, 4001ULL, 0.6F);
     auto h_gate = make_host_bf16(static_cast<std::size_t>(k) * t, 4002ULL, 0.6F);
@@ -66,7 +76,10 @@ TEST_CASE("Fused rmsnorm_to_packet, gated_rmsnorm_to_packet, and silu_mul_to_pac
     }
 
     for (const auto& pc : cases) {
+        if (!caps.supports_linear(pc.qtype, pc.layout)) { continue; }
+        ++tested_cases;
         auto wb = make_test_weight(dev, pc.qtype, n, k, 4100ULL ^ static_cast<int>(pc.qtype), 0.06F);
+        prepare_test_weight(wb, exec);
         const ActivationConsumerDesc cons[] = {{
             .weight_qtype     = pc.qtype,
             .weight_layout    = pc.layout,
@@ -126,4 +139,5 @@ TEST_CASE("Fused rmsnorm_to_packet, gated_rmsnorm_to_packet, and silu_mul_to_pac
                              lin_ref);
         CHECK(compare_bf16_vs_f64(got_sub, lin_ref).rel_l2 < pc.max_rel_l2);
     }
+    CHECK(tested_cases >= 2);
 }

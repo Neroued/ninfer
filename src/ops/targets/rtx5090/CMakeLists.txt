@@ -5,6 +5,9 @@ include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/sources.cmake")
 
+ninfer_init_ops_target(
+  HW_PROFILE_SOURCE hw_profile.cpp)
+
 ninfer_add_ops_domain(
   NAME base
   NON_RDC_SOURCES ${NINFER_CUDA_BASE_NON_RDC_SOURCES})

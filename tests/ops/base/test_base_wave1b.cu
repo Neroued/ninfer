@@ -5,7 +5,8 @@
 #include "ninfer/ops/kv_cache.h"
 #include "ninfer/ops/rope.h"
 #include "common/testing/linear/reference.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/target_hardware.h"
+#include "common/testing/linear/weight_factory.h"
 
 #include <doctest.h>
 
@@ -978,8 +979,11 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
         StateFieldSlice kf{k_base_off, layer_str, plane_bytes, DType::BF16, num_layers};
         StateFieldSlice vf{v_base_off, layer_str, plane_bytes, DType::FP16, num_layers};
 
-        const std::array<QType, 3> qtypes = {QType::BF16, QType::Q8_G32_FP16,
-                                             QType::FP8_E4M3FN_ROW_BF16};
+        const auto& caps = common::target_capabilities();
+        REQUIRE(caps.kv_materialize_qtypes.size() >= 3U);
+        const std::array<QType, 3> qtypes = {caps.kv_materialize_qtypes[0],
+                                             caps.kv_materialize_qtypes[1],
+                                             caps.kv_materialize_qtypes[2]};
         std::vector<TestWeightBundle> wk_b, wv_b;
         std::vector<DeviceBuffer> nw_bufs;
         std::vector<std::vector<double>> nw_f64(num_layers);

@@ -7,8 +7,8 @@ namespace ninfer::ops::sm12x::fp8_row {
 namespace {
 
 using common::ActivationPath;
-using common::KernelArchetype;
-using common::KernelDescriptor;
+using sm12x::KernelArchetype;
+using sm12x::KernelDescriptor;
 using common::SplitKCapability;
 
 constexpr std::int32_t kMaxT = std::numeric_limits<std::int32_t>::max();
@@ -94,7 +94,7 @@ constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>
 
 } // namespace
 
-std::span<const common::KernelDescriptor> default_fp8_row_descriptors() noexcept {
+std::span<const sm12x::KernelDescriptor> default_fp8_row_descriptors() noexcept {
     return kDefaultFp8RowDescriptors;
 }
 

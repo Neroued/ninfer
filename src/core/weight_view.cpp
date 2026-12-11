@@ -186,23 +186,56 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
         out.high_bytes         = mul(n, out.high_bytes_per_row);
         out.scale_offset       = add(out.high_offset, aligned(out.high_bytes, 256));
     } else if (layout == QuantLayout::RowScale) {
-        if (format != QType::FP8_E4M3FN_ROW_BF16)
-            throw std::invalid_argument("RowScale requires row-scaled FP8");
-        out.group_size         = k;
-        out.code_bytes_per_row = k;
-        out.scale_row_bytes    = 2;
-        out.scale_word_bytes   = 2;
-        out.code_bytes         = out.elements;
-        out.scale_offset       = aligned(out.code_bytes, 256);
+        if (format == QType::FP8_E4M3FN_ROW_BF16) {
+            out.group_size         = k;
+            out.code_bytes_per_row = k;
+            out.scale_row_bytes    = 2;
+            out.scale_word_bytes   = 2;
+            out.code_bytes         = out.elements;
+        } else if (format == QType::INT8_ROW_FP32) {
+            out.group_size         = k;
+            out.code_bytes_per_row = k;
+            out.scale_row_bytes    = 4;
+            out.scale_word_bytes   = 4;
+            out.code_bytes         = out.elements;
+        } else if (format == QType::INT4_ROW_FP32) {
+            if (k % 2) throw std::invalid_argument("INT4_ROW_FP32 requires K%2=0");
+            out.group_size         = k;
+            out.code_bytes_per_row = k / 2;
+            out.scale_row_bytes    = 4;
+            out.scale_word_bytes   = 4;
+            out.code_bytes         = out.elements / 2;
+        } else {
+            throw std::invalid_argument("RowScale requires row-scaled FP8, INT8, or INT4");
+        }
+        out.scale_offset = aligned(out.code_bytes, 256);
     } else if (layout == QuantLayout::RowGroupScale) {
-        if (format != QType::MXFP8 || k % 32)
-            throw std::invalid_argument("MXFP8 requires K%32=0");
-        out.group_size         = 32;
-        out.code_bytes_per_row = k;
-        out.scale_row_bytes    = k / 32;
-        out.scale_word_bytes   = 1;
-        out.code_bytes         = out.elements;
-        out.scale_offset       = aligned(out.code_bytes, 256);
+        if (format == QType::MXFP8) {
+            if (k % 32) throw std::invalid_argument("MXFP8 requires K%32=0");
+            out.group_size         = 32;
+            out.code_bytes_per_row = k;
+            out.scale_row_bytes    = k / 32;
+            out.scale_word_bytes   = 1;
+            out.code_bytes         = out.elements;
+        } else if (format == QType::INT4_G128_FP32) {
+            if (k % 128) throw std::invalid_argument("INT4_G128_FP32 requires K%128=0");
+            out.group_size         = 128;
+            out.code_bytes_per_row = k / 2;
+            out.scale_word_bytes   = 4;
+            out.scale_row_bytes    = mul(k / 128, 4);
+            out.code_bytes         = out.elements / 2;
+        } else if (format == QType::INT4_G256_FP32 || format == QType::FP4_E2M1_G256_FP32) {
+            if (k % 256) throw std::invalid_argument("G256 RowGroupScale requires K%256=0");
+            out.group_size         = 256;
+            out.code_bytes_per_row = k / 2;
+            out.scale_word_bytes   = 4;
+            out.scale_row_bytes    = mul(k / 256, 4);
+            out.code_bytes         = out.elements / 2;
+        } else {
+            throw std::invalid_argument(
+                "RowGroupScale requires MXFP8, FP4_E2M1_G256_FP32, INT4_G128_FP32, or INT4_G256_FP32");
+        }
+        out.scale_offset = aligned(out.code_bytes, 256);
     } else if (fp8_block) {
         const auto block = layout == QuantLayout::BlockScaleM64K64 ? 64U : 128U;
         const auto expected =
@@ -538,15 +571,16 @@ Weight native_weight(const WeightView& view, float input_scale) {
         out.scale_nb[1] = static_cast<std::int64_t>(g.scale_row_bytes);
         out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
     } else if (g.layout == QuantLayout::RowScale) {
-        out.scale_dtype = DType::BF16;
+        out.scale_dtype = g.scale_word_bytes == 4 ? DType::FP32 : DType::BF16;
         out.scale_ne[0] = out.n;
-        out.scale_nb[0] = 2;
-        out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = static_cast<std::int64_t>(out.n) * 2;
+        out.scale_nb[0] = static_cast<std::int64_t>(g.scale_word_bytes);
+        out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] =
+            static_cast<std::int64_t>(out.n) * static_cast<std::int64_t>(g.scale_word_bytes);
     } else if (g.layout == QuantLayout::RowGroupScale) {
-        out.scale_dtype = DType::U8;
+        out.scale_dtype = g.scale_word_bytes == 4 ? DType::FP32 : DType::U8;
         out.scale_ne[0] = dimension(g.padded_columns / g.group_size);
         out.scale_ne[1] = out.n;
-        out.scale_nb[0] = 1;
+        out.scale_nb[0] = static_cast<std::int64_t>(g.scale_word_bytes);
         out.scale_nb[1] = static_cast<std::int64_t>(g.scale_row_bytes);
         out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
     } else if (g.layout == QuantLayout::BlockScaleM128K128 ||

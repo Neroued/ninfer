@@ -1,11 +1,11 @@
 #pragma once
 
 #include "../hw_profile.h"
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 
 namespace ninfer::ops::target_linear {
 
-inline constexpr common::TargetHardwareProfile kHardwareProfile =
-    common::make_linear_hardware_profile(target_hw::kChipProfile, 0.75, 0.80);
+inline constexpr sm12x::TargetHardwareProfile kHardwareProfile =
+    sm12x::make_linear_hardware_profile(target_hw::kChipProfile, 0.75, 0.80);
 
 } // namespace ninfer::ops::target_linear

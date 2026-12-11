@@ -6,7 +6,7 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
-#include "common/activation_packet_encoding.h"
+#include "shared/cuda/primitives/packet_encoding.h"
 #include "common/moe/operands.h"
 #include "common/moe/planner.h"
 #include "shared/sm12x/moe/bf16/launch.h"
@@ -247,7 +247,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     if (common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) && common::is_moe_nvfp4_qtype(spec.ffn.down_qtype)) {
         const auto A = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
         const bool has_preq_a4 =
-            (preq.kind == common::kPktTagNvfp4RowMajor && preq.codes && preq.scales);
+            (preq.kind == cuda_detail::kPktTagNvfp4RowMajor && preq.codes && preq.scales);
         const bool force_a16 = (spec.ffn.gate_up_policy == ActivationPolicy::A16Only);
         const bool use_direct_a16 =
             (x_bf16 != nullptr) &&
@@ -585,25 +585,25 @@ void routed_moe(const ActivationPacket& x, const RoutedMoeSpec& spec,
     const std::int32_t T     = x.tokens;
     const std::uint32_t kind = common::packet_tag_kind(x.opaque_encoding_tag);
     PreQuantizedInput preq{};
-    if (x.opaque_storage.data != nullptr && common::is_nvfp4_packet_kind(kind) &&
+    if (x.opaque_storage.data != nullptr && cuda_detail::is_nvfp4_packet_kind(kind) &&
         common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) && common::is_moe_nvfp4_qtype(spec.ffn.down_qtype)) {
-        const auto rt_kind = common::resolve_runtime_nvfp4_packet_kind(kind, T, x.k);
-        const auto sub     = common::compute_packet_subbuffers(rt_kind, T, x.k);
+        const auto rt_kind = cuda_detail::resolve_runtime_nvfp4_packet_kind(kind, T, x.k);
+        const auto sub     = cuda_detail::compute_cuda_packet_subbuffers(rt_kind, T, x.k);
         if (x.opaque_storage.bytes >= sub.quant_bytes) {
-            preq.kind              = common::kPktTagNvfp4RowMajor;
+            preq.kind              = cuda_detail::kPktTagNvfp4RowMajor;
             preq.codes             = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.code_offset;
             preq.scales            = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.scale_offset;
             preq.scale_stride      = x.k >> 4;
-            preq.scale_tile_tokens = (rt_kind == common::kPktTagNvfp4Tiled256)
+            preq.scale_tile_tokens = (rt_kind == cuda_detail::kPktTagNvfp4Tiled256)
                                          ? 256
-                                         : (rt_kind == common::kPktTagNvfp4Tiled128 ? 128 : 0);
+                                         : (rt_kind == cuda_detail::kPktTagNvfp4Tiled128 ? 128 : 0);
             preq.nvfp4_divisor     = common::packet_tag_scale(x.opaque_encoding_tag);
         }
     } else if (x.opaque_storage.data != nullptr &&
                (kind == common::kPktTagFp8BlockA8 || kind == common::kPktTagFp8RowA8) &&
                common::is_moe_fp8_non_mx_qtype(spec.ffn.gate_up_qtype) &&
                common::is_moe_fp8_non_mx_qtype(spec.ffn.down_qtype)) {
-        const auto sub = common::compute_packet_subbuffers(kind, T, x.k);
+        const auto sub = cuda_detail::compute_cuda_packet_subbuffers(kind, T, x.k);
         if (x.opaque_storage.bytes >= sub.quant_bytes) {
             preq.kind        = kind;
             preq.codes       = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.code_offset;
@@ -612,7 +612,7 @@ void routed_moe(const ActivationPacket& x, const RoutedMoeSpec& spec,
         }
     } else if (x.opaque_storage.data != nullptr && kind == common::kPktTagMxfp8A8 &&
                spec.ffn.gate_up_qtype == QType::MXFP8 && spec.ffn.down_qtype == QType::MXFP8) {
-        const auto sub = common::compute_packet_subbuffers(kind, T, x.k);
+        const auto sub = cuda_detail::compute_cuda_packet_subbuffers(kind, T, x.k);
         if (x.opaque_storage.bytes >= sub.quant_bytes) {
             preq.kind        = common::kPktTagMxfp8A8;
             preq.codes       = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.code_offset;
@@ -701,7 +701,7 @@ void routed_moe(const MoeTokenPacket& packet, const RoutedMoeSpec& spec,
     if (direct_nvfp4_pkt) {
         qcodes  = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * (H >> 1)).data);
         qscales = workspace.alloc_bytes(static_cast<std::size_t>(T) * (H >> 4)).data;
-        preq.kind          = common::kPktTagNvfp4RowMajor;
+        preq.kind          = cuda_detail::kPktTagNvfp4RowMajor;
         preq.codes         = qcodes;
         preq.scales        = qscales;
         preq.scale_stride  = spec.ffn.hidden >> 4;

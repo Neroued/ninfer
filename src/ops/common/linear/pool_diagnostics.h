@@ -6,34 +6,21 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/linear/linear.h"
-#include "common/linear/cost_model.h"
+#include "common/linear/routing_types.h"
 
-#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace ninfer::ops::common::tuning {
 
-inline std::atomic<bool>& tier3_only_flag() noexcept {
-    static std::atomic<bool> flag{false};
-    return flag;
-}
-
-inline void set_tier3_only(bool enabled) noexcept {
-    tier3_only_flag().store(enabled, std::memory_order_relaxed);
-}
-
-[[nodiscard]] inline bool is_tier3_only() noexcept {
-    return tier3_only_flag().load(std::memory_order_relaxed);
-}
-
 struct PoolCandidateInfo {
     std::uint32_t kernel_id = 0;
     std::string name;
-    common::KernelArchetype archetype = common::KernelArchetype::TmaMma;
-    common::ActivationPath act_path   = common::ActivationPath::A16;
-    std::int32_t bm = 0, bn = 0, bk = 0, min_blocks = 1;
+    std::string archetype;
+    common::ActivationPath act_path = common::ActivationPath::A16;
+    std::int32_t bm = 0, bn = 0, bk = 0, min_blocks = 1, warps_per_cta = 0;
     double est_us = 0.0;
     common::SplitKCapability split_k_cap = common::SplitKCapability::None;
     common::SplitKPlan split_k{};
@@ -42,7 +29,7 @@ struct PoolCandidateInfo {
     bool selected_by_heuristic  = false;
 };
 
-// Target-implemented hooks for bench/ops/linear --sweep-pool and --tune.
+// Target-implemented hooks for bench/ops/linear --sweep-pool and tests/ops/linear/test_linear_pool.
 std::vector<PoolCandidateInfo>
 inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k,
                     std::int32_t tokens, ActivationPolicy policy, bool has_bias = false,
@@ -52,6 +39,7 @@ void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKP
                                   const common::RasterPlan& raster, const Tensor& x,
                                   const Weight& w, Tensor& out, ActivationPolicy policy,
                                   WorkspaceArena& workspace, const ExecutionView& exec,
-                                  LinearEpilogue epilogue = {});
+                                  LinearEpilogue epilogue = {},
+                                  const ActivationPacket* prequantized_packet = nullptr);
 
 } // namespace ninfer::ops::common::tuning

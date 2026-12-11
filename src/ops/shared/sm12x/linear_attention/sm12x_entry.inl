@@ -405,7 +405,8 @@ std::size_t gdn_control_proj_workspace_capacity_bytes(std::int32_t value_heads,
 
 void gdn_control_proj(const Tensor& x, const Tensor& a_weight, const Tensor& b_weight,
                       const Tensor& a_log, const Tensor& dt_bias, GdnControlOutputs out,
-                      WorkspaceArena& /*workspace*/, const ExecutionView& exec) {
+                      WorkspaceArena& /*workspace*/, const ExecutionView& exec,
+                      GdnControlProjOptions opts) {
     const auto v = common::validate_gdn_control_proj(x, nullptr, 0.0F, a_weight, b_weight, a_log,
                                                      dt_bias, nullptr, out, true, exec.device_id(),
                                                      "gdn_control_proj");
@@ -413,17 +414,19 @@ void gdn_control_proj(const Tensor& x, const Tensor& a_weight, const Tensor& b_w
                                       static_cast<const float*>(a_log.data),
                                       static_cast<const float*>(dt_bias.data), nullptr,
                                       static_cast<float*>(out.g.data),
-                                      static_cast<float*>(out.beta.data), v, target_linear_attention::kPolicy, cuda_stream_of(exec));
+                                      static_cast<float*>(out.beta.data), v,
+                                      target_linear_attention::kPolicy, cuda_stream_of(exec),
+                                      nullptr, nullptr, opts.pdl_dependent);
 }
 
 void gdn_control_proj(const Tensor& x, const Tensor& ab_weight, const Tensor& a_log,
                       const Tensor& dt_bias, GdnControlOutputs out, WorkspaceArena& workspace,
-                      const ExecutionView& exec) {
+                      const ExecutionView& exec, GdnControlProjOptions opts) {
     Tensor a_w, b_w;
     split_combined_ab_weight(ab_weight, static_cast<std::int32_t>(a_log.ne[0]),
                              static_cast<std::int32_t>(x.ne[0]), a_w, b_w,
                              "gdn_control_proj(combined)");
-    gdn_control_proj(x, a_w, b_w, a_log, dt_bias, out, workspace, exec);
+    gdn_control_proj(x, a_w, b_w, a_log, dt_bias, out, workspace, exec, opts);
 }
 
 void gdn_norm_control_proj(const Tensor& x, const Tensor& norm_weight, float epsilon,

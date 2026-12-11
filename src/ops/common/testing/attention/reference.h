@@ -2,6 +2,8 @@
 
 #include "ninfer/ops/attention/geometry.h"
 #include "ninfer/ops/attention/sliding_window.h"
+#include "ninfer/ops/attention/indexer.h"
+#include "ninfer/ops/attention/qsa.h"
 #include "common/attention/operands.h"
 #include "common/testing/linear/reference.h"
 
@@ -105,5 +107,58 @@ void reference_combine_cp_ranks_f64(std::span<const std::vector<double>> rank_ou
                                     std::int32_t head_dim, std::int32_t num_head_rows,
                                     std::vector<double>& combined_out,
                                     std::vector<double>* combined_lse = nullptr);
+
+
+// 5. Unified Sparse Block Indexer FP64 reference (QSA H_I=4 unweighted & KPool H_I=32 weighted,
+//    exact 64-bit tie-break preferring smaller logical block id g).
+//    index_keys_f64: [num_blocks * head_dim] already decoded from BF16 or FP8 UE8M0 G128.
+void reference_sparse_block_indexer_f64(std::span<const std::uint16_t> index_query_bf16, // [D, H_I]
+                                        std::span<const double> head_weights_f64,        // empty or [H_I]
+                                        std::span<const double> index_keys_f64,          // [D, num_blocks]
+                                        std::int32_t position, SparseBlockIndexerGeometry geometry,
+                                        std::vector<std::int32_t>& block_ids_out,
+                                        std::int32_t& block_count_out);
+
+// 6. QSA Prepare FP64 reference (single sequence of T live tokens starting at F0 = positions[0]):
+//    offset RMSNorm + interleaved 3D M-RoPE (rotary_dim=64, [11,11,10]) + 4-tok BF16 mean pooling.
+void reference_qsa_prepare_sequence_f64(
+    std::span<const std::uint16_t> proj_q_bf16,     // [256, Hq, T]
+    std::span<const std::uint16_t> proj_k_bf16,     // [256, Hkv, T]
+    std::span<const std::uint16_t> proj_v_bf16,     // [256, Hkv, T]
+    std::span<const std::uint16_t> proj_iq_bf16,    // [128, 4, T]
+    std::span<const std::uint16_t> proj_ik_bf16,    // [128, T]
+    std::span<const std::uint16_t> q_norm_bf16,     // [256]
+    std::span<const std::uint16_t> k_norm_bf16,     // [256]
+    std::span<const std::uint16_t> iq_norm_bf16,    // [128]
+    std::span<const std::uint16_t> ik_norm_bf16,    // [128]
+    std::span<const std::int32_t> rope_pos_3d,      // [3, T]
+    std::span<const std::uint16_t> tail_raw_keys,   // [128, 3]
+    std::span<const std::int32_t> tail_first_rope,  // [3]
+    std::int32_t F0, std::int32_t T, std::int32_t Hq, std::int32_t Hkv,
+    float rms_epsilon, float rope_theta,
+    std::vector<double>& q_out_f64,                 // [256, Hq, T]
+    std::vector<double>& k_out_f64,                 // [256, Hkv, T]
+    std::vector<double>& iq_out_f64,                // [128, 4, T]
+    std::vector<double>& completed_ik_f64);         // [128, num_new_blocks]
+
+// 7. QSA Tail Extract exact bit-preserving reference (single sequence).
+void reference_qsa_tail_extract(std::span<const std::uint16_t> before_raw_keys,  // [128, 3]
+                                std::span<const std::int32_t> before_first_rope, // [3]
+                                std::span<const std::uint16_t> rec_raw_keys,     // [128, R]
+                                std::span<const std::int32_t> rec_rope_pos,      // [3, R]
+                                std::int32_t F0, std::int32_t accepted,
+                                std::vector<std::uint16_t>& after_raw_keys_out,  // [128, 3]
+                                std::array<std::int32_t, 3>& after_first_rope_out);
+
+// 8. QSA Sparse GQA FP64 reference (single live query token):
+//    Attends over union_{i < count} {4*g..4*g+3} U [4*floor((p+1)/4), p+1) + fused sigmoid(gate).
+void reference_qsa_sparse_gqa_query_f64(std::span<const std::uint16_t> q_bf16,    // [256, Hq]
+                                        std::span<const std::uint16_t> gate_bf16, // [256, Hq]
+                                        std::span<const double> hist_k_f64,       // [256, Hkv, L]
+                                        std::span<const double> hist_v_f64,       // [256, Hkv, L]
+                                        std::int32_t position,
+                                        std::span<const std::int32_t> block_ids,  // [count]
+                                        AttentionHeadGeometry geometry, bool hadamard_k,
+                                        bool hadamard_v, std::vector<double>& out_f64);
 
 } // namespace ninfer::ops::common

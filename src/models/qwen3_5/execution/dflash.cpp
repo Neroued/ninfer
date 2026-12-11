@@ -10,7 +10,7 @@
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
-#include "ninfer/ops/linear_attention/causal_conv.h"
+#include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/normalization.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sequence.h"

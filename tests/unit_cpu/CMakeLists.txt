@@ -91,6 +91,8 @@ ninfer_add_unit_test(test_linear_attention_common SOURCES test_linear_attention_
 
 ninfer_add_unit_test(test_moe_common SOURCES test_moe_common.cpp LIBS ninfer_ops_moe_cpu ninfer_ops_test_support)
 
+ninfer_add_unit_test(test_residual_common SOURCES test_residual_common.cpp LIBS ninfer_ops_test_support)
+
 ninfer_add_unit_test(test_distributed_bootstrap
   SOURCES test_distributed_bootstrap.cpp
   LIBS ninfer_distributed

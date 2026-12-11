@@ -16,6 +16,7 @@ struct KernelCalibration {
     double fixed_us;
     std::int32_t residency;
     double occ_overlap_alpha;
+    double cta_lat_ns_per_k = 0.0;
 };
 
 inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
@@ -411,6 +412,7 @@ calibrated_pool(std::span<const sm12x::KernelDescriptor> base) {
                     d.fixed_us          = c.fixed_us;
                     d.min_blocks_per_sm = c.residency;
                     d.occ_overlap_alpha = c.occ_overlap_alpha;
+                    d.cta_lat_ns_per_k  = c.cta_lat_ns_per_k;
                     break;
                 }
             }

@@ -1,0 +1,1129 @@
+#include "shared/sm12x/linear/core/sm12x_dispatch.h"
+#include "shared/sm12x/linear/core/sm12x_route.h"
+
+#include "shared/cuda/primitives/packet_encoding.h"
+#include "shared/sm12x/linear/core/cost_model.h"
+#include "common/linear/operands.h"
+#include "common/linear/split_plan.h"
+#include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
+#include "shared/sm12x/linear/q8/q8_pool.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
+#include "shared/sm12x/linear/q4/q4_pool.cuh"
+#include "shared/sm12x/linear/q5/q5_pool.cuh"
+#include "shared/sm12x/linear/q6/q6_pool.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_packet.h"
+#include "shared/sm12x/linear/core/sm12x_launch.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::ops::sm12x {
+
+namespace detail {
+
+using common::encode_packet_tag;
+using common::kPktTagBf16Alias;
+using common::kPktTagBf16Copy;
+using common::kPktTagFp8BlockA8;
+using common::kPktTagFp8RowA8;
+using common::kPktTagMxfp8A8;
+using common::packet_tag_kind;
+using common::packet_tag_scale;
+using cuda_detail::kPktTagNvfp4Auto;
+using cuda_detail::kPktTagNvfp4RowMajor;
+using cuda_detail::kPktTagNvfp4Tiled128;
+using cuda_detail::kPktTagNvfp4Tiled256;
+
+namespace {
+void launch_bf16_kernel_by_id(const TargetLinearConfig& cfg, const sm12x::KernelDescriptor& desc,
+                              const common::SplitKPlan& sk, const common::RasterPlan& rast,
+                              const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+                              bool is_split, const common::LinearSplitPlan& split_plan,
+                              const __nv_bfloat16* bias, const __nv_bfloat16* residual,
+                              std::int32_t residual_ld, std::int32_t m, std::int32_t n,
+                              std::int32_t k, WorkspaceArena& workspace,
+                              const ExecutionView& exec) {
+    auto ws_scope = workspace.scope();
+    const auto sched = make_runtime_schedule(m, n, k, desc.bm, desc.bn, desc.bk, rast, sk);
+    float* partials  = nullptr;
+    if (sched.split_k_mode != common::SplitKMode::None) {
+        const std::size_t pbytes = split_k_partial_bytes(sched, m, n, desc.bm, desc.bn);
+        if (pbytes > 0) {
+            partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+        }
+    }
+
+    bf16::Bf16LaunchArgs args{
+        .x              = x,
+        .w              = w,
+        .out            = out,
+        .split          = split_plan,
+        .is_split       = is_split,
+        .bias           = bias,
+        .residual       = residual,
+        .residual_ld    = residual_ld,
+        .split_partials = partials,
+        .m              = m,
+        .n              = n,
+        .k              = k,
+        .sched          = sched,
+        .sm_count       = cfg.hw.sm_count,
+        .stream         = cuda_stream_of(exec),
+    };
+
+    const bool ok = bf16::dispatch_bf16_gemv(desc.id, args) ||
+                    bf16::dispatch_bf16_simt(desc.id, args) ||
+                    bf16::dispatch_bf16_sliced_k(desc.id, args) ||
+                    bf16::dispatch_bf16_cpasync(desc.id, args) ||
+                    bf16::dispatch_bf16_tma_warpspec(desc.id, args) ||
+                    bf16::dispatch_bf16_tma_regb_persist(desc.id, args);
+    if (!ok) {
+        throw std::logic_error("BF16 dispatch: unknown kernel id " + std::to_string(desc.id));
+    }
+}
+
+void launch_nvfp4_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::RasterPlan& rast,
+                               const __nv_bfloat16* x_bf16,
+                               const ActivationPacket* pkt, const Weight& w, __nv_bfloat16* out,
+                               bool is_split, const common::LinearSplitPlan& split_plan,
+                               const __nv_bfloat16* bias, const __nv_bfloat16* residual,
+                               std::int32_t residual_ld, std::int32_t n, WorkspaceArena& workspace,
+                               const ExecutionView& exec) {
+    auto ws_scope          = workspace.scope();
+    const bool is_a4       = (desc.act_path == common::ActivationPath::A4);
+    const auto a4_layout   = nvfp4::nvfp4_required_scale_layout(desc.id);
+    const int split_parts  = nvfp4::nvfp4_tma_split_partitions(desc.id);
+    const std::size_t p_sz = nvfp4::nvfp4_a4_split_k_partial_bytes(w.n, n, split_parts);
+
+    nvfp4::Nvfp4A4Workspace a4_ws{};
+    bool prequantized = false;
+    if (is_a4) {
+        if (packet_matches_nvfp4_a4(pkt, w, a4_layout)) {
+            a4_ws        = nvfp4::bind_nvfp4_a4_packet_storage(pkt->opaque_storage, n, w.k, a4_layout);
+            prequantized = true;
+            if (p_sz > 0) {
+                a4_ws.partials      = reinterpret_cast<float*>(workspace.alloc_bytes(p_sz, 256).data);
+                a4_ws.partial_bytes = p_sz;
+            }
+        } else {
+            a4_ws = nvfp4::allocate_nvfp4_a4_workspace(workspace, n, w.k, a4_layout, p_sz);
+        }
+    }
+
+    float alpha = 1.0F;
+    if (w.qtype == QType::NVFP4) {
+        alpha = is_a4 ? (1.0F / (w.input_scale * w.weight_scale)) : (1.0F / w.weight_scale);
+    } else { // NVFP4_MUL
+        alpha = is_a4 ? (w.weight_scale / w.input_scale) : w.weight_scale;
+    }
+
+    nvfp4::Nvfp4LaunchArgs args{
+        .x               = x_bf16,
+        .codes           = static_cast<const std::uint8_t*>(w.qdata),
+        .scales          = static_cast<const std::uint8_t*>(w.scales),
+        .out             = out,
+        .split           = split_plan,
+        .is_split        = is_split,
+        .bias            = bias,
+        .residual        = residual,
+        .residual_ld     = residual_ld,
+        .a4_ws           = a4_ws,
+        .a4_layout       = a4_layout,
+        .a4_prequantized = prequantized,
+        .alpha           = alpha,
+        .input_scale     = w.input_scale,
+        .m               = w.n,
+        .n               = n,
+        .k               = w.k,
+        .stream          = cuda_stream_of(exec),
+        .raster          = rast,
+    };
+
+    const bool ok = nvfp4::dispatch_nvfp4_a16_small(desc.id, args) ||
+                    nvfp4::dispatch_nvfp4_a16_mma(desc.id, args) ||
+                    nvfp4::dispatch_nvfp4_a4_mma(desc.id, args) ||
+                    nvfp4::dispatch_nvfp4_a4_tma(desc.id, args);
+    if (!ok) {
+        throw std::logic_error("NVFP4 dispatch: unknown kernel id " + std::to_string(desc.id));
+    }
+}
+
+void launch_q8_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                            const common::RasterPlan& rast, const __nv_bfloat16* x_bf16,
+                            const Weight& w, __nv_bfloat16* out, bool is_split,
+                            const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
+                            const __nv_bfloat16* residual, std::int32_t residual_ld,
+                            std::int32_t n, WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope         = workspace.scope();
+    const auto sched      = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    const std::size_t psz = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+    float* partials =
+        (psz > 0 && workspace.remaining_bytes() >= common::align_up<256>(psz))
+            ? reinterpret_cast<float*>(workspace.alloc_bytes(psz, 256).data)
+            : nullptr;
+    const q8::Q8LaunchArgs args{
+        .x              = x_bf16,
+        .codes          = static_cast<const std::uint8_t*>(w.qdata),
+        .scales         = static_cast<const std::uint8_t*>(w.scales),
+        .out            = out,
+        .split          = split_plan,
+        .is_split       = is_split,
+        .bias           = bias,
+        .residual       = residual,
+        .residual_ld    = residual_ld,
+        .rows           = w.n,
+        .k              = w.k,
+        .padded_k       = w.padded_shape[1],
+        .tokens         = n,
+        .stream         = cuda_stream_of(exec),
+        .raster         = rast,
+        .split_partials = partials,
+        .sched          = sched,
+    };
+    const bool ok = q8::dispatch_q8_small(desc.id, args) ||
+                    q8::dispatch_q8_sliced(desc.id, args) ||
+                    q8::dispatch_q8_mma(desc.id, args) ||
+                    q8::dispatch_q8_tma(desc.id, args) ||
+                    q8::dispatch_q8_tma_k32_pref(desc.id, args);
+    if (!ok) {
+        throw std::logic_error("Q8 dispatch: unknown kernel id " + std::to_string(desc.id));
+    }
+}
+
+void launch_fp8_row_kernel_by_id(const TargetLinearConfig& cfg,
+                                 const sm12x::KernelDescriptor& desc, const common::RasterPlan& rast,
+                                 const __nv_bfloat16* x_bf16,
+                                 const ActivationPacket* pkt, const Weight& w, __nv_bfloat16* out,
+                                 bool is_split, const common::LinearSplitPlan& split_plan,
+                                 const __nv_bfloat16* bias, const __nv_bfloat16* residual,
+                                 std::int32_t residual_ld, std::int32_t n, WorkspaceArena& workspace,
+                                 const ExecutionView& exec) {
+    auto ws_scope    = workspace.scope();
+    const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+    const std::size_t partial_bytes =
+        is_a8 ? fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count) : 0ULL;
+    fp8_row::Fp8A8Workspace a8_ws{};
+    bool prequant = false;
+    if (is_a8) {
+        if (pkt && pkt->opaque_storage.data &&
+            packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8RowA8) {
+            a8_ws    = fp8_row::bind_fp8_a8_packet_storage(pkt->opaque_storage, n, w.k);
+            prequant = true;
+            if (partial_bytes > 0) {
+                a8_ws.partials =
+                    reinterpret_cast<float*>(workspace.alloc_bytes(partial_bytes, 256).data);
+            }
+        } else {
+            a8_ws = fp8_row::allocate_fp8_a8_workspace(workspace, n, w.k, partial_bytes);
+        }
+    }
+    const fp8_row::Fp8RowLaunchArgs args{
+        .x               = x_bf16,
+        .codes           = static_cast<const std::uint8_t*>(w.qdata),
+        .scales          = static_cast<const __nv_bfloat16*>(w.scales),
+        .out             = out,
+        .split           = split_plan,
+        .is_split        = is_split,
+        .bias            = bias,
+        .residual        = residual,
+        .residual_ld     = residual_ld,
+        .a8_ws           = a8_ws,
+        .a8_prequantized = prequant,
+        .m               = w.n,
+        .n               = n,
+        .k               = w.k,
+        .sm_count        = cfg.hw.sm_count,
+        .stream          = cuda_stream_of(exec),
+        .raster          = rast,
+    };
+    const bool ok = fp8_row::dispatch_fp8_row_a16_small(desc.id, args) ||
+                    fp8_row::dispatch_fp8_row_a16_mma(desc.id, args) ||
+                    fp8_row::dispatch_fp8_row_a8_mma(desc.id, args) ||
+                    fp8_row::dispatch_fp8_row_a8_tma(desc.id, args);
+    if (!ok) {
+        throw std::logic_error("FP8_ROW dispatch: unknown kernel id " + std::to_string(desc.id));
+    }
+}
+
+void launch_mxfp8_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                               const common::RasterPlan& rast, const __nv_bfloat16* x_bf16,
+                               const ActivationPacket* pkt, const Weight& w, __nv_bfloat16* out,
+                               bool is_split, const common::LinearSplitPlan& split_plan,
+                               const __nv_bfloat16* bias, const __nv_bfloat16* residual,
+                               std::int32_t residual_ld, std::int32_t n, WorkspaceArena& workspace,
+                               const ExecutionView& exec) {
+    auto ws_scope    = workspace.scope();
+    const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+    mxfp8::Mxfp8A8Workspace a8_ws{};
+    bool prequant = false;
+    if (is_a8) {
+        if (pkt && pkt->opaque_storage.data &&
+            packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagMxfp8A8) {
+            a8_ws    = mxfp8::bind_mxfp8_a8_packet_storage(pkt->opaque_storage, n, w.k);
+            prequant = true;
+        } else {
+            a8_ws = mxfp8::allocate_mxfp8_a8_workspace(workspace, n, w.k);
+        }
+    }
+    const auto sched = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    float* partials  = nullptr;
+    if (sched.split_k_mode != common::SplitKMode::None) {
+        const std::size_t pbytes = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+        if (pbytes > 0) {
+            partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+        }
+    }
+    const mxfp8::Mxfp8LaunchArgs args{
+        .x               = x_bf16,
+        .codes           = static_cast<const std::uint8_t*>(w.qdata),
+        .scales          = static_cast<const std::uint8_t*>(w.scales),
+        .out             = out,
+        .split           = split_plan,
+        .is_split        = is_split,
+        .bias            = bias,
+        .residual        = residual,
+        .residual_ld     = residual_ld,
+        .a8_ws           = a8_ws,
+        .a8_prequantized = prequant,
+        .m               = w.n,
+        .n               = n,
+        .k               = w.k,
+        .stream          = cuda_stream_of(exec),
+        .split_partials  = partials,
+        .sched           = sched,
+    };
+    const bool ok = mxfp8::dispatch_mxfp8_a16(desc.id, args) ||
+                    mxfp8::dispatch_mxfp8_a8_mma(desc.id, args) ||
+                    mxfp8::dispatch_mxfp8_a8_tma(desc.id, args);
+    if (!ok) {
+        throw std::logic_error("MXFP8 dispatch: unknown kernel id " + std::to_string(desc.id));
+    }
+}
+
+void launch_fp8_block_kernel_by_id(const sm12x::KernelDescriptor& desc,
+                                   const common::SplitKPlan& sk, const common::RasterPlan& rast,
+                                   const __nv_bfloat16* x_bf16, const ActivationPacket* pkt,
+                                   const Weight& w, __nv_bfloat16* out, bool is_split,
+                                   const common::LinearSplitPlan& split_plan,
+                                   const __nv_bfloat16* bias, const __nv_bfloat16* residual,
+                                   std::int32_t residual_ld, std::int32_t n,
+                                   WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope    = workspace.scope();
+    const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+    fp8_block::Fp8BlockA8Workspace a8_ws{};
+    bool prequant = false;
+    if (is_a8) {
+        if (pkt && pkt->opaque_storage.data &&
+            packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8) {
+            a8_ws    = fp8_block::bind_fp8_block_a8_packet_storage(pkt->opaque_storage, n, w.k);
+            prequant = true;
+        } else {
+            a8_ws = fp8_block::allocate_fp8_block_a8_workspace(workspace, n, w.k);
+        }
+    }
+    const auto sched = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    float* partials  = nullptr;
+    if (sched.split_k_mode != common::SplitKMode::None) {
+        const std::size_t pbytes = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+        if (pbytes > 0) {
+            partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+        }
+    }
+    const fp8_block::Fp8BlockLaunchArgs args{
+        .x               = x_bf16,
+        .codes           = static_cast<const std::uint8_t*>(w.qdata),
+        .scales          = static_cast<const float*>(w.scales),
+        .out             = out,
+        .split           = split_plan,
+        .is_split        = is_split,
+        .bias            = bias,
+        .residual        = residual,
+        .residual_ld     = residual_ld,
+        .m               = w.n,
+        .n               = n,
+        .k               = w.k,
+        .stream          = cuda_stream_of(exec),
+        .a8_ws           = a8_ws,
+        .a8_prequantized = prequant,
+        .split_partials  = partials,
+        .sched           = sched,
+    };
+    const bool ok = fp8_block::dispatch_fp8_block_a16(desc.id, args) ||
+                    fp8_block::dispatch_fp8_block_tma(desc.id, args) ||
+                    fp8_block::dispatch_fp8_block_a8_tma(desc.id, args);
+    if (!ok) {
+        throw std::logic_error("FP8_BLOCK dispatch: unknown kernel id " + std::to_string(desc.id));
+    }
+}
+
+void launch_q4_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                            const common::RasterPlan& rast, const __nv_bfloat16* x_bf16,
+                            const Weight& w, __nv_bfloat16* out, bool is_split,
+                            const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
+                            const __nv_bfloat16* residual, std::int32_t residual_ld,
+                            std::int32_t n, WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope    = workspace.scope();
+    const auto sched = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    float* partials  = nullptr;
+    if (sched.split_k_mode != common::SplitKMode::None) {
+        const std::size_t pbytes = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+        if (pbytes > 0) {
+            partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+        }
+    }
+    const q4::Q4LaunchArgs args{
+        .x              = x_bf16,
+        .codes          = static_cast<const std::uint8_t*>(w.qdata),
+        .scales         = static_cast<const std::uint8_t*>(w.scales),
+        .out            = out,
+        .split          = split_plan,
+        .is_split       = is_split,
+        .bias           = bias,
+        .residual       = residual,
+        .residual_ld    = residual_ld,
+        .rows           = w.n,
+        .k              = w.k,
+        .padded_k       = w.padded_shape[1],
+        .tokens         = n,
+        .stream         = cuda_stream_of(exec),
+        .raster         = rast,
+        .split_partials = partials,
+        .sched          = sched,
+    };
+    const bool ok = q4::dispatch_q4_small(desc.id, args) ||
+                    q4::dispatch_q4_sliced(desc.id, args) ||
+                    q4::dispatch_q4_mma(desc.id, args) ||
+                    q4::dispatch_q4_tma(desc.id, args);
+    if (!ok) { throw std::logic_error("Q4 dispatch: unknown kernel id " + std::to_string(desc.id)); }
+}
+
+void launch_q5_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                            const common::RasterPlan& rast, const __nv_bfloat16* x_bf16,
+                            const Weight& w, __nv_bfloat16* out, bool is_split,
+                            const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
+                            const __nv_bfloat16* residual, std::int32_t residual_ld,
+                            std::int32_t n, WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope    = workspace.scope();
+    const auto sched = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    float* partials  = nullptr;
+    if (sched.split_k_mode != common::SplitKMode::None) {
+        const std::size_t pbytes = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+        if (pbytes > 0) {
+            partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+        }
+    }
+    const q5::Q5LaunchArgs args{
+        .x              = x_bf16,
+        .codes          = static_cast<const std::uint8_t*>(w.qdata),
+        .high           = static_cast<const std::uint8_t*>(w.qhigh),
+        .scales         = static_cast<const std::uint8_t*>(w.scales),
+        .out            = out,
+        .split          = split_plan,
+        .is_split       = is_split,
+        .bias           = bias,
+        .residual       = residual,
+        .residual_ld    = residual_ld,
+        .rows           = w.n,
+        .k              = w.k,
+        .padded_k       = w.padded_shape[1],
+        .tokens         = n,
+        .stream         = cuda_stream_of(exec),
+        .raster         = rast,
+        .split_partials = partials,
+        .sched          = sched,
+    };
+    const bool ok = q5::dispatch_q5_small(desc.id, args) ||
+                    q5::dispatch_q5_sliced(desc.id, args) ||
+                    q5::dispatch_q5_mma(desc.id, args) ||
+                    q5::dispatch_q5_tma(desc.id, args);
+    if (!ok) { throw std::logic_error("Q5 dispatch: unknown kernel id " + std::to_string(desc.id)); }
+}
+
+void launch_q6_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                            const common::RasterPlan& rast, const __nv_bfloat16* x_bf16,
+                            const Weight& w, __nv_bfloat16* out, bool is_split,
+                            const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
+                            const __nv_bfloat16* residual, std::int32_t residual_ld,
+                            std::int32_t n, WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope    = workspace.scope();
+    const auto sched = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    float* partials  = nullptr;
+    if (sched.split_k_mode != common::SplitKMode::None) {
+        const std::size_t pbytes = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+        if (pbytes > 0) {
+            partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+        }
+    }
+    const q6::Q6LaunchArgs args{
+        .x              = x_bf16,
+        .codes          = static_cast<const std::uint8_t*>(w.qdata),
+        .high           = static_cast<const std::uint8_t*>(w.qhigh),
+        .scales         = static_cast<const std::uint8_t*>(w.scales),
+        .out            = out,
+        .split          = split_plan,
+        .is_split       = is_split,
+        .bias           = bias,
+        .residual       = residual,
+        .residual_ld    = residual_ld,
+        .rows           = w.n,
+        .k              = w.k,
+        .padded_k       = w.padded_shape[1],
+        .tokens         = n,
+        .stream         = cuda_stream_of(exec),
+        .raster         = rast,
+        .split_partials = partials,
+        .sched          = sched,
+    };
+    const bool ok = q6::dispatch_q6_small(desc.id, args) ||
+                    q6::dispatch_q6_sliced(desc.id, args) ||
+                    q6::dispatch_q6_mma(desc.id, args) ||
+                    q6::dispatch_q6_tma(desc.id, args);
+    if (!ok) { throw std::logic_error("Q6 dispatch: unknown kernel id " + std::to_string(desc.id)); }
+}
+
+bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const sm12x::KernelDescriptor& desc,
+                                const common::SplitKPlan& sk, const common::RasterPlan& rast,
+                                const __nv_bfloat16* x_bf16, const ActivationPacket* in_pkt,
+                                const Weight& w, __nv_bfloat16* out_bf16, const __nv_bfloat16* bias,
+                                float clamp_limit, const SwiGluPacketDesc* out_pkt, std::int32_t t,
+                                WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope = workspace.scope();
+    if (w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) {
+        const bool is_a4      = (desc.act_path == common::ActivationPath::A4);
+        const auto a4_layout  = nvfp4::nvfp4_required_scale_layout(desc.id);
+        const int split_parts = nvfp4::nvfp4_tma_split_partitions(desc.id);
+        const std::size_t psz = nvfp4::nvfp4_a4_split_k_partial_bytes(w.n, t, split_parts);
+        nvfp4::Nvfp4A4Workspace a4_ws{};
+        bool prequant = false;
+        if (is_a4) {
+            if (packet_matches_nvfp4_a4(in_pkt, w, a4_layout)) {
+                a4_ws    = nvfp4::bind_nvfp4_a4_packet_storage(in_pkt->opaque_storage, t, w.k,
+                                                               a4_layout);
+                prequant = true;
+                if (psz > 0) {
+                    a4_ws.partials      = reinterpret_cast<float*>(workspace.alloc_bytes(psz, 256).data);
+                    a4_ws.partial_bytes = psz;
+                }
+            } else {
+                a4_ws = nvfp4::allocate_nvfp4_a4_workspace(workspace, t, w.k, a4_layout, psz);
+            }
+        }
+        float alpha = 1.0F;
+        if (w.qtype == QType::NVFP4) {
+            alpha = is_a4 ? (1.0F / (w.input_scale * w.weight_scale)) : (1.0F / w.weight_scale);
+        } else {
+            alpha = is_a4 ? (w.weight_scale / w.input_scale) : w.weight_scale;
+        }
+        nvfp4::Nvfp4LaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const std::uint8_t*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .a4_ws           = a4_ws,
+            .a4_layout       = a4_layout,
+            .a4_prequantized = prequant,
+            .alpha           = alpha,
+            .input_scale     = w.input_scale,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .stream          = cuda_stream_of(exec),
+            .raster          = rast,
+        };
+        return nvfp4::dispatch_nvfp4_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+        const std::size_t psz =
+            is_a8 ? fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count) : 0ULL;
+        fp8_row::Fp8A8Workspace a8_ws{};
+        bool prequant = false;
+        if (is_a8) {
+            if (in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8RowA8) {
+                a8_ws    = fp8_row::bind_fp8_a8_packet_storage(in_pkt->opaque_storage, t, w.k);
+                prequant = true;
+                if (psz > 0) {
+                    a8_ws.partials =
+                        reinterpret_cast<float*>(workspace.alloc_bytes(psz, 256).data);
+                }
+            } else {
+                a8_ws = fp8_row::allocate_fp8_a8_workspace(workspace, t, w.k, psz);
+            }
+        }
+        fp8_row::Fp8RowLaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const __nv_bfloat16*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .a8_ws           = a8_ws,
+            .a8_prequantized = prequant,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .sm_count        = cfg.hw.sm_count,
+            .stream          = cuda_stream_of(exec),
+            .raster          = rast,
+        };
+        return fp8_row::dispatch_fp8_row_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::MXFP8) {
+        const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+        mxfp8::Mxfp8A8Workspace a8_ws{};
+        bool prequant = false;
+        if (is_a8) {
+            if (in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagMxfp8A8) {
+                a8_ws    = mxfp8::bind_mxfp8_a8_packet_storage(in_pkt->opaque_storage, t, w.k);
+                prequant = true;
+            } else {
+                a8_ws = mxfp8::allocate_mxfp8_a8_workspace(workspace, t, w.k);
+            }
+        }
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, {});
+        mxfp8::Mxfp8LaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const std::uint8_t*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .a8_ws           = a8_ws,
+            .a8_prequantized = prequant,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .stream          = cuda_stream_of(exec),
+            .split_partials  = nullptr,
+            .sched           = sched,
+        };
+        return mxfp8::dispatch_mxfp8_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+        const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+        fp8_block::Fp8BlockA8Workspace a8_ws{};
+        bool prequant = false;
+        if (is_a8) {
+            if (in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8BlockA8) {
+                a8_ws    = fp8_block::bind_fp8_block_a8_packet_storage(in_pkt->opaque_storage, t, w.k);
+                prequant = true;
+            } else {
+                a8_ws = fp8_block::allocate_fp8_block_a8_workspace(workspace, t, w.k);
+            }
+        }
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, {});
+        fp8_block::Fp8BlockLaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const float*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .stream          = cuda_stream_of(exec),
+            .a8_ws           = a8_ws,
+            .a8_prequantized = prequant,
+            .split_partials  = nullptr,
+            .sched           = sched,
+        };
+        return fp8_block::dispatch_fp8_block_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::Q8_G32_FP16) {
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, {});
+        q8::Q8LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = cuda_stream_of(exec),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q8::dispatch_q8_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::Q4_G64_FP16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, common::SplitKPlan{});
+        const q4::Q4LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = cuda_stream_of(exec),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q4::dispatch_q4_swiglu(desc.id, args, clamp_limit);
+    }
+    if (w.qtype == QType::Q5_G64_FP16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, common::SplitKPlan{});
+        const q5::Q5LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .high           = static_cast<const std::uint8_t*>(w.qhigh),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = cuda_stream_of(exec),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q5::dispatch_q5_swiglu(desc.id, args, clamp_limit);
+    }
+    if (w.qtype == QType::Q6_G64_FP16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, common::SplitKPlan{});
+        const q6::Q6LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .high           = static_cast<const std::uint8_t*>(w.qhigh),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = cuda_stream_of(exec),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q6::dispatch_q6_swiglu(desc.id, args, clamp_limit);
+    }
+    if (w.qtype == QType::BF16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+        float* partials = nullptr;
+        if (sched.split_k_mode != common::SplitKMode::None) {
+            const std::size_t pbytes = split_k_partial_bytes(sched, w.n, t, desc.bm, desc.bn);
+            if (pbytes > 0) {
+                partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+            }
+        }
+        const bf16::Bf16LaunchArgs args{
+            .x              = x_bf16,
+            .w              = static_cast<const __nv_bfloat16*>(w.qdata),
+            .out            = out_bf16,
+            .bias           = bias,
+            .split_partials = partials,
+            .m              = w.n,
+            .n              = t,
+            .k              = w.k,
+            .sched          = sched,
+            .sm_count       = cfg.hw.sm_count,
+            .stream         = cuda_stream_of(exec),
+        };
+        return bf16::dispatch_bf16_swiglu_small(desc.id, args, clamp_limit) ||
+               bf16::dispatch_bf16_swiglu_tma_a(desc.id, args, clamp_limit) ||
+               bf16::dispatch_bf16_swiglu_tma_b(desc.id, args, clamp_limit);
+    }
+    (void)sk;
+    return false;
+}
+
+} // namespace
+
+void launch_engine_kernel(const TargetLinearConfig& cfg, const sm12x::KernelDescriptor& desc,
+                          const common::SplitKPlan& sk, const common::RasterPlan& rast,
+                          const __nv_bfloat16* x_bf16, const ActivationPacket* pkt, const Weight& w,
+                          __nv_bfloat16* out, bool is_split,
+                          const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
+                          const __nv_bfloat16* residual, std::int32_t residual_ld, std::int32_t n,
+                          WorkspaceArena& workspace, const ExecutionView& exec) {
+    if (w.qtype == QType::BF16) {
+        launch_bf16_kernel_by_id(cfg, desc, sk, rast, x_bf16,
+                                 static_cast<const __nv_bfloat16*>(w.qdata), out, is_split,
+                                 split_plan, bias, residual, residual_ld, w.n, n, w.k, workspace,
+                                 exec);
+        return;
+    }
+    if (w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) {
+        launch_nvfp4_kernel_by_id(desc, rast, x_bf16, pkt, w, out, is_split, split_plan, bias, residual,
+                                  residual_ld, n, workspace, exec);
+        return;
+    }
+    if (w.qtype == QType::Q8_G32_FP16) {
+        launch_q8_kernel_by_id(desc, sk, rast, x_bf16, w, out, is_split, split_plan, bias,
+                               residual, residual_ld, n, workspace, exec);
+        return;
+    }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        launch_fp8_row_kernel_by_id(cfg, desc, rast, x_bf16, pkt, w, out, is_split, split_plan, bias,
+                                    residual, residual_ld, n, workspace, exec);
+        return;
+    }
+    if (w.qtype == QType::MXFP8) {
+        launch_mxfp8_kernel_by_id(desc, sk, rast, x_bf16, pkt, w, out, is_split, split_plan, bias,
+                                  residual, residual_ld, n, workspace, exec);
+        return;
+    }
+    if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+        launch_fp8_block_kernel_by_id(desc, sk, rast, x_bf16, pkt, w, out, is_split, split_plan,
+                                      bias, residual, residual_ld, n, workspace, exec);
+        return;
+    }
+    if (w.qtype == QType::Q4_G64_FP16) {
+        launch_q4_kernel_by_id(desc, sk, rast, x_bf16, w, out, is_split, split_plan, bias, residual,
+                               residual_ld, n, workspace, exec);
+        return;
+    }
+    if (w.qtype == QType::Q5_G64_FP16) {
+        launch_q5_kernel_by_id(desc, sk, rast, x_bf16, w, out, is_split, split_plan, bias, residual,
+                               residual_ld, n, workspace, exec);
+        return;
+    }
+    if (w.qtype == QType::Q6_G64_FP16) {
+        launch_q6_kernel_by_id(desc, sk, rast, x_bf16, w, out, is_split, split_plan, bias, residual,
+                               residual_ld, n, workspace, exec);
+        return;
+    }
+    throw std::invalid_argument("linear: unsupported QType");
+}
+
+void execute_linear_common(const TargetLinearConfig& cfg,
+                           const __nv_bfloat16* x_bf16, const ActivationPacket* pkt,
+                           const Weight& w, __nv_bfloat16* out, bool is_split,
+                           const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
+                           const __nv_bfloat16* residual, std::int32_t residual_ld, std::int32_t t,
+                           ActivationPolicy policy, WorkspaceArena& workspace,
+                           const ExecutionView& exec) {
+    const auto eff_pol = effective_policy_for_weight(w.qtype, policy, w.input_scale);
+    const auto pool    = pool_for_qtype(cfg, w.qtype, w.layout);
+    const bool has_ws  = workspace.remaining_bytes() > 0;
+
+    // Detect if ActivationPacket holds a ready prequantized A4 payload matching this weight
+    bool pkt_has_a4 = false;
+    if (pkt && pkt->opaque_storage.data && pkt->opaque_storage.bytes > 0) {
+        const auto kind = packet_tag_kind(pkt->opaque_encoding_tag);
+        if ((w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) &&
+            eff_pol == ActivationPolicy::AllowA4 &&
+            (kind == kPktTagNvfp4RowMajor || kind == kPktTagNvfp4Tiled128 ||
+             kind == kPktTagNvfp4Tiled256)) {
+            const float pkt_scale = packet_tag_scale(pkt->opaque_encoding_tag);
+            pkt_has_a4 = pkt_scale == w.input_scale;
+        } else if (w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                   (eff_pol == ActivationPolicy::AllowA8 || eff_pol == ActivationPolicy::AllowA4) &&
+                   kind == kPktTagFp8RowA8) {
+            pkt_has_a4 = true;
+        } else if (w.qtype == QType::MXFP8 &&
+                   (eff_pol == ActivationPolicy::AllowA8 || eff_pol == ActivationPolicy::AllowA4) &&
+                   kind == kPktTagMxfp8A8) {
+            pkt_has_a4 = true;
+        } else if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+                   (eff_pol == ActivationPolicy::AllowA8 || eff_pol == ActivationPolicy::AllowA4) &&
+                   kind == kPktTagFp8BlockA8) {
+            pkt_has_a4 = true;
+        }
+    }
+
+    auto desc_uses_packet = [&](const sm12x::KernelDescriptor& d) noexcept {
+        return ((w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) &&
+                d.act_path == common::ActivationPath::A4 &&
+                packet_matches_nvfp4_a4(pkt, w, nvfp4::nvfp4_required_scale_layout(d.id))) ||
+               (w.qtype == QType::FP8_E4M3FN_ROW_BF16 && d.act_path == common::ActivationPath::A8 &&
+                pkt && pkt->opaque_storage.data &&
+                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8RowA8) ||
+               (w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
+                pkt && pkt->opaque_storage.data &&
+                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
+               (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+                d.act_path == common::ActivationPath::A8 && pkt && pkt->opaque_storage.data &&
+                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
+    };
+
+    auto dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, has_ws);
+    if (route_workspace_bytes(cfg, w.qtype, pool[dec.kernel_index], dec.split_k, dec.raster, w.n, t,
+                              w.k, desc_uses_packet(pool[dec.kernel_index])) >
+        workspace.remaining_bytes()) {
+        dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, false);
+    }
+
+    if (x_bf16 == nullptr && !desc_uses_packet(pool[dec.kernel_index])) {
+        // Zero-BF16-roundtrip packet path: select the best eligible kernel that consumes the packet directly.
+        const sm12x::ProblemDesc prob{
+            .qtype         = w.qtype,
+            .m             = w.n,
+            .n             = t,
+            .k             = w.k,
+            .policy        = eff_pol,
+            .prequantized  = true,
+            .has_workspace = has_ws,
+            .allow_split_k = has_ws,
+        };
+        common::RouteDecision best{};
+        best.est_us = 1e30;
+        for (std::size_t idx = 0; idx < pool.size(); ++idx) {
+            const auto& cand = pool[idx];
+            if (!desc_uses_packet(cand)) { continue; }
+            const auto ev = sm12x::evaluate_kernel_cost(cfg.hw, cand, prob);
+            if (!ev.eligible) { continue; }
+            auto sk = ev.split_k;
+            if (route_workspace_bytes(cfg, w.qtype, cand, sk, ev.raster, w.n, t, w.k, true) >
+                workspace.remaining_bytes()) {
+                sk = {};
+                if (route_workspace_bytes(cfg, w.qtype, cand, sk, ev.raster, w.n, t, w.k, true) >
+                    workspace.remaining_bytes()) {
+                    continue;
+                }
+            }
+            if (ev.est_us < best.est_us) {
+                best.found        = true;
+                best.kernel_index = idx;
+                best.kernel_id    = cand.id;
+                best.est_us       = ev.est_us;
+                best.split_k      = sk;
+                best.raster       = ev.raster;
+            }
+        }
+        if (!best.found) {
+            throw std::invalid_argument(
+                "linear: ActivationPacket lacks bf16_view required by selected weight/geometry");
+        }
+        dec = best;
+    }
+
+    const auto& final_desc = pool[dec.kernel_index];
+    launch_engine_kernel(cfg, final_desc, dec.split_k, dec.raster, x_bf16, pkt, w, out, is_split,
+                         split_plan, bias, residual, residual_ld, t, workspace, exec);
+}
+
+bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16* x_bf16,
+                              const ActivationPacket* in_pkt, const Weight& gate_up_w,
+                              __nv_bfloat16* out_bf16, const SwiGluPacketDesc* out_pkt,
+                              std::int32_t t, ActivationPolicy policy, WorkspaceArena& workspace,
+                              const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
+    const auto eff_pol = effective_policy_for_weight(gate_up_w.qtype, policy, gate_up_w.input_scale);
+    const auto pool    = pool_for_qtype(cfg, gate_up_w.qtype, gate_up_w.layout);
+    const bool has_ws  = workspace.remaining_bytes() > 0;
+    const SwiGluPacketKind want_pkt = out_pkt ? out_pkt->kind : SwiGluPacketKind::None;
+
+    bool pkt_has_quant = false;
+    if (in_pkt && in_pkt->opaque_storage.data && in_pkt->opaque_storage.bytes > 0) {
+        const auto kind = packet_tag_kind(in_pkt->opaque_encoding_tag);
+        if ((gate_up_w.qtype == QType::NVFP4 || gate_up_w.qtype == QType::NVFP4_MUL) &&
+            eff_pol == ActivationPolicy::AllowA4 && cuda_detail::is_nvfp4_packet_kind(kind)) {
+            pkt_has_quant = (packet_tag_scale(in_pkt->opaque_encoding_tag) == gate_up_w.input_scale);
+        } else if (gate_up_w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
+                   kind == kPktTagFp8RowA8) {
+            pkt_has_quant = true;
+        } else if (gate_up_w.qtype == QType::MXFP8 &&
+                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
+                   kind == kPktTagMxfp8A8) {
+            pkt_has_quant = true;
+        } else if (gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
+                   kind == kPktTagFp8BlockA8) {
+            pkt_has_quant = true;
+        }
+    }
+
+    auto desc_uses_in_packet = [&](const sm12x::KernelDescriptor& d) noexcept {
+        return ((gate_up_w.qtype == QType::NVFP4 || gate_up_w.qtype == QType::NVFP4_MUL) &&
+                d.act_path == common::ActivationPath::A4 &&
+                packet_matches_nvfp4_a4(in_pkt, gate_up_w,
+                                        nvfp4::nvfp4_required_scale_layout(d.id))) ||
+               (gate_up_w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                d.act_path == common::ActivationPath::A8 && in_pkt &&
+                in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8RowA8) ||
+               (gate_up_w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
+                in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
+               (gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+                d.act_path == common::ActivationPath::A8 && in_pkt &&
+                in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
+    };
+
+    auto pred = [&](const sm12x::KernelDescriptor& d) noexcept {
+        if (x_bf16 == nullptr && !desc_uses_in_packet(d)) { return false; }
+        return swiglu_route_workspace_bytes(cfg, gate_up_w.qtype, d, {}, {}, gate_up_w.n, t,
+                                            gate_up_w.k, desc_uses_in_packet(d)) <=
+               workspace.remaining_bytes();
+    };
+
+    auto dec = resolve_swiglu_route_pred(cfg, gate_up_w.qtype, gate_up_w.layout, gate_up_w.n, t,
+                                         gate_up_w.k, eff_pol, pkt_has_quant, has_ws, want_pkt,
+                                         pred);
+    if (!dec.found) { return false; }
+    return launch_fused_swiglu_kernel(
+        cfg, pool[dec.kernel_index], dec.split_k, dec.raster, x_bf16, in_pkt, gate_up_w, out_bf16,
+        bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, clamp_limit, out_pkt, t,
+        workspace, exec);
+}
+
+void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
+                                            const __nv_bfloat16* x_bf16,
+                                            const ActivationPacket* in_pkt,
+                                            const Weight& gate_up_w,
+                                            const ActivationPacketPlan& out_plan,
+                                            ActivationPacket& out_packet, std::int32_t t,
+                                            ActivationPolicy policy, WorkspaceArena& workspace,
+                                            const ExecutionView& exec, const Tensor* bias,
+                                            float clamp_limit) {
+    const std::int32_t half_n     = gate_up_w.n / 2;
+    const std::uint32_t plan_kind = packet_tag_kind(out_plan.opaque_encoding_tag);
+    std::uint32_t rt_kind         = plan_kind;
+    float nvfp4_scale             = 1.0F;
+    if (cuda_detail::is_nvfp4_packet_kind(plan_kind)) {
+        rt_kind     = cuda_detail::resolve_runtime_nvfp4_packet_kind(plan_kind, t, half_n);
+        nvfp4_scale = packet_tag_scale(out_plan.opaque_encoding_tag);
+    }
+
+    const bool is_bf16_only =
+        (rt_kind == kPktTagBf16Alias || rt_kind == kPktTagBf16Copy);
+    const std::size_t bf16_bytes =
+        static_cast<std::size_t>(half_n) * static_cast<std::size_t>(t) * 2ULL;
+
+    if (is_bf16_only) {
+        Tensor dst{};
+        if (out_packet.bf16_view.data != nullptr) {
+            dst = out_packet.bf16_view;
+        } else if (out_packet.opaque_storage.data != nullptr &&
+                   out_packet.opaque_storage.bytes >= bf16_bytes) {
+            dst                  = Tensor(out_packet.opaque_storage.subspan(0, bf16_bytes),
+                                          DType::BF16, {half_n, t});
+            out_packet.bf16_view = dst;
+        } else {
+            throw std::invalid_argument(
+                "linear_swiglu_to_packet: BF16 packet requires bf16_view or opaque_storage");
+        }
+        out_packet.k                   = half_n;
+        out_packet.tokens              = t;
+        out_packet.opaque_encoding_tag = encode_packet_tag(rt_kind);
+        if (!try_execute_fused_swiglu(cfg, x_bf16, in_pkt, gate_up_w,
+                                      static_cast<__nv_bfloat16*>(dst.data), nullptr, t, policy,
+                                      workspace, exec, bias, clamp_limit)) {
+            auto ws_scope = workspace.scope();
+            Tensor tmp    = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
+            execute_linear_common(
+                cfg, x_bf16, in_pkt, gate_up_w,
+                static_cast<__nv_bfloat16*>(tmp.data), false, {},
+                bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, nullptr, 0, t,
+                policy, workspace, exec);
+            bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
+                                          static_cast<__nv_bfloat16*>(dst.data), half_n, t,
+                                          clamp_limit, cuda_stream_of(exec));
+        }
+        return;
+    }
+
+    const auto sub = cuda_detail::compute_cuda_packet_subbuffers(rt_kind, t, half_n);
+    if (!out_packet.opaque_storage.data || out_packet.opaque_storage.bytes < sub.quant_bytes) {
+        throw std::invalid_argument("linear_swiglu_to_packet: insufficient opaque_storage");
+    }
+
+    const SwiGluPacketKind pkind = packet_kind_from_runtime_tag(rt_kind);
+    if (pkind != SwiGluPacketKind::None) {
+        __nv_bfloat16* opt_bf16 = nullptr;
+        Tensor bound_bf16{};
+        if (out_plan.requires_bf16) {
+            if (out_packet.bf16_view.data != nullptr) {
+                opt_bf16   = static_cast<__nv_bfloat16*>(out_packet.bf16_view.data);
+                bound_bf16 = out_packet.bf16_view;
+            } else if (out_packet.opaque_storage.bytes >= sub.quant_bytes + bf16_bytes) {
+                auto bf16_span = out_packet.opaque_storage.subspan(sub.quant_bytes, bf16_bytes);
+                opt_bf16       = reinterpret_cast<__nv_bfloat16*>(bf16_span.data);
+                bound_bf16     = Tensor(bf16_span, DType::BF16, {half_n, t});
+            } else {
+                throw std::invalid_argument(
+                    "linear_swiglu_to_packet: requires_bf16 but storage lacks BF16 room");
+            }
+        }
+        const SwiGluPacketDesc pkt_desc{
+            .kind          = pkind,
+            .codes         = reinterpret_cast<std::uint8_t*>(out_packet.opaque_storage.data),
+            .scales        = reinterpret_cast<std::uint8_t*>(
+                out_packet.opaque_storage.subspan(sub.scale_offset, sub.scale_bytes).data),
+            .opt_bf16      = opt_bf16,
+            .half_rows     = half_n,
+            .tokens        = t,
+            .padded_tokens = sub.padded_tokens,
+            .input_scale   = nvfp4_scale,
+        };
+        if (try_execute_fused_swiglu(cfg, x_bf16, in_pkt, gate_up_w, nullptr, &pkt_desc, t, policy,
+                                     workspace, exec, bias, clamp_limit)) {
+            out_packet.k                   = half_n;
+            out_packet.tokens              = t;
+            out_packet.opaque_encoding_tag = cuda_detail::is_nvfp4_packet_kind(rt_kind)
+                                                 ? encode_packet_tag(rt_kind, nvfp4_scale)
+                                                 : encode_packet_tag(rt_kind);
+            out_packet.bf16_view           = out_plan.requires_bf16 ? bound_bf16 : Tensor{};
+            return;
+        }
+    }
+
+    // Fallback: fused linear_swiglu -> mid BF16 + prepare_activation_packet
+    auto ws_scope = workspace.scope();
+    Tensor mid    = (out_plan.requires_bf16 && out_packet.bf16_view.data != nullptr)
+                        ? out_packet.bf16_view
+                        : workspace.alloc_tensor(DType::BF16, {half_n, t}, 256);
+    if (!try_execute_fused_swiglu(cfg, x_bf16, in_pkt, gate_up_w,
+                                  static_cast<__nv_bfloat16*>(mid.data), nullptr, t, policy,
+                                  workspace, exec, bias, clamp_limit)) {
+        Tensor tmp = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
+        execute_linear_common(
+            cfg, x_bf16, in_pkt, gate_up_w,
+            static_cast<__nv_bfloat16*>(tmp.data), false, {},
+            bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, nullptr, 0, t, policy,
+            workspace, exec);
+        bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
+                                      static_cast<__nv_bfloat16*>(mid.data), half_n, t, clamp_limit,
+                                      cuda_stream_of(exec));
+    }
+    sm12x_prepare_activation_packet(cfg, mid, out_plan, out_packet, workspace, exec);
+}
+
+} // namespace detail
+
+void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
+                                        const common::SplitKPlan& split_k,
+                                        const common::RasterPlan& raster, const Tensor& x,
+                                        const Weight& w, Tensor& out, ActivationPolicy policy,
+                                        WorkspaceArena& workspace, const ExecutionView& exec,
+                                        LinearEpilogue epilogue,
+                                        const ActivationPacket* prequantized_packet) {
+    common::validate_linear_operands(x, w, out, epilogue, exec.device_id());
+    const auto pool = detail::pool_for_qtype(cfg, w.qtype, w.layout);
+    const auto* d   = detail::find_descriptor(pool, kernel_id);
+    if (!d) { throw std::invalid_argument("launch_linear_pool_candidate: unknown kernel_id"); }
+    const auto eff_pol = detail::effective_policy_for_weight(w.qtype, policy, w.input_scale);
+    if (!common::policy_allows_path(eff_pol, d->act_path)) {
+        throw std::invalid_argument("launch_linear_pool_candidate: policy disallows kernel act_path");
+    }
+    detail::launch_engine_kernel(
+        cfg, *d, split_k, raster, static_cast<const __nv_bfloat16*>(x.data), prequantized_packet, w,
+        static_cast<__nv_bfloat16*>(out.data), false, common::LinearSplitPlan{},
+        epilogue.bias ? static_cast<const __nv_bfloat16*>(epilogue.bias->data) : nullptr,
+        epilogue.residual ? static_cast<const __nv_bfloat16*>(epilogue.residual->data) : nullptr,
+        epilogue.residual ? epilogue.residual->ne[0] : 0, x.ne[1], workspace, exec);
+}
+
+} // namespace ninfer::ops::sm12x

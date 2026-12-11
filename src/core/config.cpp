@@ -137,6 +137,25 @@ bool ConfigNode::contains(std::string_view key) const noexcept {
     return impl_ && impl_->find(key) != nullptr;
 }
 
+bool ConfigNode::is_auto(std::string_view key) const {
+    if (!impl_) return false;
+    const auto* n = impl_->find(key);
+    if (!n) return false;
+    const auto sv = n->value<std::string>();
+    if (!sv) return false;
+    std::string expanded = expand_env_vars(*sv);
+    std::size_t beg = 0;
+    while (beg < expanded.size() && std::isspace(static_cast<unsigned char>(expanded[beg]))) ++beg;
+    std::size_t end = expanded.size();
+    while (end > beg && std::isspace(static_cast<unsigned char>(expanded[end - 1]))) --end;
+    if (end - beg != 4U) return false;
+    std::string lower;
+    for (std::size_t i = beg; i < end; ++i) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(expanded[i]))));
+    }
+    return lower == "auto";
+}
+
 std::string ConfigNode::path() const { return impl_ ? impl_->prefix : std::string{}; }
 
 std::vector<std::string> ConfigNode::keys() const {

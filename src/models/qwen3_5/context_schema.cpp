@@ -271,7 +271,8 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
     }
 
     raw.state_image = std::move(st);
-    out.compiled    = context::compile_schema(raw, opts.reference_arena_bytes);
+    out.raw_schema  = std::move(raw);
+    out.compiled    = context::compile_schema(out.raw_schema, opts.reference_arena_bytes);
     return out;
 }
 

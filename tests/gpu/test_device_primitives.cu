@@ -4,6 +4,7 @@
 #include "decode_graph.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
+#include "ninfer/core/memory_planner.h"
 #include "ninfer/core/expert_cache.h"
 #include "pdl.cuh"
 #include "ninfer/core/transfer.h"
@@ -89,16 +90,17 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     CHECK(snap_before.available_bytes() > 0);
     CHECK(snap_before.total_bytes > 0);
 
-    // Three-zone memory budget planner integrates directly with live snapshot.
-    ninfer::MemoryBudgetInputs budget_in;
-    budget_in.total_usable_bytes = snap_before.available_bytes();
-    budget_in.zone1_weight_bytes  = std::size_t{64} * 1024 * 1024;
-    budget_in.zone2_workspace_bytes    = std::size_t{32} * 1024 * 1024;
-    budget_in.zone2_fixed_aux_bytes    = std::size_t{16} * 1024 * 1024;
-    budget_in.safety_margin_bytes = std::size_t{256} * 1024 * 1024;
-    auto budget = ninfer::plan_three_zone_memory(budget_in);
-    CHECK(budget.zone3_device_bytes > 0);
-    CHECK((budget.zone3_device_bytes % (std::size_t{2} * 1024 * 1024)) == 0);
+    // StartupMemoryPlanner integrates directly with live GPU snapshot.
+    ninfer::MemoryPolicyConfig mem_pol{};
+    ninfer::StartupMemoryPlanner planner(snap_before, mem_pol, 1U, true);
+    planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone1Weights, std::size_t{64} << 20);
+    planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone2Workspace, std::size_t{32} << 20);
+    planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone2AuxAndMeta, std::size_t{16} << 20);
+    ninfer::Zone3PlanRequest z3_req{};
+    z3_req.min_zone3_device_bytes = std::size_t{4} << 20;
+    const auto z3 = planner.plan_zone3(snap_before, z3_req);
+    CHECK(z3.device_bytes > 0);
+    CHECK((z3.device_bytes % (std::size_t{2} * 1024 * 1024)) == 0);
 
     // Cross-stream CompletionEvent & EventTimer.
     ninfer::DeviceBuffer buf(0, 64 * sizeof(std::uint32_t));

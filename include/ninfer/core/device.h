@@ -37,8 +37,11 @@ struct DeviceMemorySnapshot {
 };
 
 [[nodiscard]] DeviceMemorySnapshot device_memory_snapshot(std::int32_t device_id);
-[[nodiscard]] std::int64_t device_memory_growth(DeviceMemorySnapshot before,
-                                                DeviceMemorySnapshot after) noexcept;
+[[nodiscard]] inline std::int64_t device_memory_growth(DeviceMemorySnapshot before,
+                                                       DeviceMemorySnapshot after) noexcept {
+    return static_cast<std::int64_t>(before.available_bytes()) -
+           static_cast<std::int64_t>(after.available_bytes());
+}
 
 struct DeviceEnvironmentInfo {
     std::int32_t device_id                = 0;

@@ -83,16 +83,13 @@ void print_usage() {
                  "  --local-devices <d0,d1,...>  Local Node 0 GPU device IDs\n"
                  "  --kv-quant <fmt>             int8 | bf16 | fp8 | nvfp4 | k8v4 (default: int8)\n"
                  "  --gdn-state-dtype <fmt>      fp32 | bf16 (default: fp32)\n"
-                 "  --kv-capacity <auto|N>       KV token capacity (default: auto)\n"
-                 "  --max-context <N>            Max context tokens (default: 131072)\n"
+                 "  --max-context <auto|N>       Max context tokens (default: auto = min(model_max, Zone 3))\n"
                  "  --max-batch <N>              Max concurrent batch size (default: 64)\n"
                  "  --prefill-chunk <N>          Max prefill tokens per step (default: 1024)\n"
                  "  --speculative <mode>         none | mtp | dflash (default: none)\n"
                  "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
                  "  --proposal-head <mode>       full | optimized (default: optimized)\n"
                  "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
-                 "  --media-cache <SZ>           CPU media preprocess LRU cache (e.g. 512MiB, 0=off)\n"
-                 "  --vision-memory-budget <SZ>  Vision GPU budget (e.g. 64MiB/2GiB, default: auto)\n"
                  "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"
                  "  --tool-strict-level <lvl>    auto | function | parameter (default: auto)\n"
                  "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
@@ -104,8 +101,15 @@ void print_usage() {
                  "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
                  "  --spec-min-expand <f>        Adaptive spec expand EWMA threshold (default: 0.45)\n"
                  "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
-                 "  --expert-cache <SZ>          MoE host offload GPU cache (e.g. 6GiB; alias --expert-cache-bytes)\n"
-                 "  --max-zone3 <SZ>             Zone 3 KV arena cap (e.g. 24GiB; alias --max-zone3-bytes)\n"
+                 "  --gpu-memory-utilization <auto|f>  Process GPU memory ceiling ratio in (0,1] (default: auto)\n"
+                 "  --gpu-memory-budget <SZ>     Explicit total process GPU memory ceiling (mutually exclusive w/ util)\n"
+                 "  --kv-cache-budget <auto|SZ>  Zone 3 Unified Context Arena GPU cap (default: auto)\n"
+                 "  --min-kv-tokens <N>          Fail-fast minimum KV token SLA guarantee (default: 0)\n"
+                 "  --host-cache-budget <0|auto|SZ>  Per-rank Host Tier-2 pinned cache (default: 0=off)\n"
+                 "  --host-memory-reserve <auto|SZ>  Minimum host MemAvailable OS reserve (default: auto)\n"
+                 "  --expert-cache <0|auto|SZ>   MoE host offload GPU expert cache (default: 0=off)\n"
+                 "  --vision-memory-budget <auto|SZ>  Stage-0 Vision GPU budget (default: auto)\n"
+                 "  --media-cache <SZ>           Rank-0 CPU media preprocess LRU cache (default: 512MiB, 0=off)\n"
                  "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
                  "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
                  "  --ep-wire <bf16|fp8>         EP dispatch wire format (default: bf16)\n"
@@ -355,6 +359,7 @@ int main(int argc, char** argv) {
                               ? ninfer::distributed::build_deployment_topology(*dcfg.deployment)
                               : ninfer::model::build_topology(dcfg.rank0_options.parallel);
 
+        dcfg.rank0_options.memory.validate();
         if (launch.dry_run) {
             const std::string summary =
                 ninfer::runtime::format_effective_config_summary(launch, topo);
@@ -367,7 +372,7 @@ int main(int argc, char** argv) {
 
         // Shared atomic offload busy signal wired from L1 LocalOffloadMoeBackend -> L4 HostTransferPacer.
         std::atomic<bool> host_offload_busy{false};
-        if (dcfg.rank0_options.expert_cache_bytes > 0U) {
+        if (dcfg.rank0_options.memory.offload_moe_requested()) {
             dcfg.rank0_options.host_offload_busy = &host_offload_busy;
             cfg.pacer.enabled                    = true;
             cfg.pacer.external_l2_offload_busy   = &host_offload_busy;
@@ -434,8 +439,10 @@ int main(int argc, char** argv) {
                           "listening on " + cfg.http.bind_host + ":" +
                               std::to_string(server.port()) + " (arch=" + desc.architecture +
                               ", model=" + cfg.model_id + ", world=" +
-                              std::to_string(topo.world_size()) + ", kv_cap=" +
-                              std::to_string(desc.kv_capacity_tokens) + ", graph=" +
+                              std::to_string(topo.world_size()) + ", zone3=" +
+                              std::to_string(desc.zone3_device_bytes >> 20) + "MiB, kv_peak=" +
+                              std::to_string(desc.kv_capacity_tokens_peak) + ", max_ctx=" +
+                              std::to_string(desc.effective_max_context_tokens) + ", graph=" +
                               (desc.graph_enabled ? "1" : "0") + ")");
 
         while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));

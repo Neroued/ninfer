@@ -11,14 +11,8 @@ ContextStore::Impl::Impl(CompiledContextSchema s, ContextStoreConfig cfg)
         throw std::invalid_argument("ContextStoreConfig max_active_seqs must be positive");
     }
 
-    if (config.shared_physical_memory) {
-        cpu_reserved_bytes     = std::min(config.cpu_budget_bytes, config.device_arena_bytes);
-        effective_device_bytes = config.device_arena_bytes - cpu_reserved_bytes;
-        effective_host_bytes   = config.host_arena_bytes;
-    } else {
-        effective_device_bytes = config.device_arena_bytes;
-        effective_host_bytes   = config.host_arena_bytes;
-    }
+    effective_device_bytes = config.device_arena_bytes;
+    effective_host_bytes   = config.host_arena_bytes;
 
     if (schema.has_host_direct_tracks && effective_host_bytes == 0) {
         throw std::invalid_argument(
@@ -1778,7 +1772,6 @@ TieredCapacity ContextStore::capacity() const {
     TieredCapacity out;
     out.device                 = impl_->build_tier_capacity(StorageTier::Device);
     out.host                   = impl_->build_tier_capacity(StorageTier::Host);
-    out.cpu_reserved_bytes     = impl_->cpu_reserved_bytes;
     out.shared_physical_memory = impl_->config.shared_physical_memory;
     return out;
 }

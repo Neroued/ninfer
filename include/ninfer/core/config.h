@@ -32,6 +32,8 @@ public:
 
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool contains(std::string_view key) const noexcept;
+    // True iff key exists as a string equal to "auto" (case-insensitive); never throws on numbers.
+    [[nodiscard]] bool is_auto(std::string_view key) const;
     [[nodiscard]] std::string path() const;
     [[nodiscard]] std::vector<std::string> keys() const;
 

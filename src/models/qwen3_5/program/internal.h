@@ -6,6 +6,7 @@
 #include "common/qwen/vision/preprocessor.h"
 #include "common/stage_program.h"
 #include "common/step_meta.h"
+#include "common/memory_setup.h"
 #include "common/vision/output_pool.h"
 #include "qwen3_5/config.h"
 #include "qwen3_5/context_schema.h"
@@ -392,19 +393,21 @@ struct Qwen35InstanceState {
     std::vector<PinnedHostBuffer> slot_ragged_meta_pinned;
     ArenaBacking zone3_device_arena;
     std::optional<ArenaBacking> zone3_host_arena;
-    ThreeZoneMemoryBudget mem_budget{};
+    std::optional<StartupMemoryPlanner> mem_planner;
+    DeviceMemorySnapshot post_zone3_snap{};
+    common::ContextCapacitySummary capacity_summary{};
+    std::uint32_t effective_max_context_tokens = 0;
 
     std::unique_ptr<Qwen35StepExecutor> step_executor;
     std::unique_ptr<GpuExecutionBackend> gpu_backend;
     std::unique_ptr<model::MultimodalPreprocessor> mm_preprocessor;
     model::ModelRuntimeDescriptor runtime_desc{};
-    std::uint32_t actual_kv_capacity_tokens = 0;
 
     explicit Qwen35InstanceState(model::ModelLoadOptions opt);
     ~Qwen35InstanceState();
 
     void init_comm_groups();
-    void init_expert_cache();
+    void init_expert_cache(std::size_t capacity_bytes);
     void init_moe_backends(std::int32_t max_tok, bool offload_moe_flag);
     void build_runtime_descriptor(std::uint32_t max_seqs);
     [[nodiscard]] model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts);

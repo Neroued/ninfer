@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/memory_planner.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/multimodal.h"
 #include "ninfer/model/topology.h"
@@ -48,25 +49,20 @@ struct ModelLoadOptions {
     RankId rank                        = 0;
     KvQuantKind kv_quant               = KvQuantKind::Int8G64;
     DType gdn_state_dtype              = DType::FP32;
-    std::uint32_t max_context_tokens   = 131072;
+    // 0 = auto: min(model.max_position_embeddings, single-sequence physical Zone 3 capacity).
+    std::uint32_t max_context_tokens   = 0;
     std::uint32_t max_batch_size       = 64;
     std::uint32_t max_prefill_tokens   = 1024;
-    std::uint32_t kv_capacity_tokens   = 0; // 0 = auto fill remaining Zone 3 VRAM
     SpeculativeKind speculative        = SpeculativeKind::None;
     std::uint32_t draft_tokens         = 0;
     bool use_indexed_proposal          = true;
     bool enable_vision                 = true;
-    std::size_t media_cache_bytes      = std::size_t{512} << 20;
-    // 0 = physical auto-sizing (shared LLM workspace + paged output window); >0 = explicit cap.
-    std::size_t vision_memory_budget_bytes = 0;
     bool enable_graph                  = true;
     bool enable_warmup                 = true;
     bool enable_prefix_cache           = true;
     bool enable_decode_overlap         = true;
-    std::size_t expert_cache_bytes     = 0;
+    MemoryPolicyConfig memory{};
     std::atomic<bool>* host_offload_busy = nullptr;
-    std::size_t max_zone3_device_bytes = 0;
-    std::size_t host_arena_bytes       = 0;
     std::string comm_backend           = "auto";
     std::string moe_backend            = "auto";
     std::string moe_decode_backend     = "inherit";
@@ -100,9 +96,15 @@ struct ModelRuntimeDescriptor {
     std::size_t zone3_device_bytes      = 0;
     std::size_t zone3_host_bytes        = 0;
     bool shared_physical_memory         = false;
-    std::uint32_t max_active_seqs       = 64;
-    std::uint32_t max_prefill_tokens    = 1024;
-    std::uint32_t kv_capacity_tokens    = 0;
+    std::uint32_t max_active_seqs                 = 64;
+    std::uint32_t max_prefill_tokens              = 1024;
+    std::uint32_t effective_max_context_tokens    = 0;
+    // Honest Unified Pool capacity views (L3 shares Zone 3 dynamically between KV and State).
+    std::uint32_t kv_capacity_tokens_peak         = 0;
+    std::uint32_t kv_capacity_tokens_at_max_batch = 0;
+    std::uint32_t max_state_slots_peak            = 0;
+    std::size_t state_slab_bytes                  = 0;
+    MemoryBudgetReport memory_report{};
     bool owns_lm_head                   = true;
     std::uint32_t local_mask_word_begin = 0;
     std::uint32_t local_mask_word_count = 0;
@@ -123,11 +125,14 @@ struct ModelWarmupOptions {
 };
 
 struct ModelWarmupReport {
-    double total_ms               = 0.0;
-    double prefill_ms             = 0.0;
-    double decode_graph_ms        = 0.0;
-    double vision_ms              = 0.0;
-    std::uint32_t graphs_captured = 0;
+    double total_ms                              = 0.0;
+    double prefill_ms                            = 0.0;
+    double decode_graph_ms                       = 0.0;
+    double vision_ms                             = 0.0;
+    std::uint32_t graphs_captured                = 0;
+    std::int64_t warmup_driver_growth_bytes      = 0;
+    std::size_t device_budget_overage_bytes      = 0;
+    std::size_t host_os_reserve_shortfall_bytes  = 0;
 };
 
 // Pure-L2 model instance abstraction hiding model-specific implementation from L4/L5/apps.

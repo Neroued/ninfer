@@ -162,6 +162,9 @@ struct Qwen35Weights {
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept {
         return static_cast<std::size_t>(device_loader.stats().device_capacity_bytes);
     }
+    [[nodiscard]] std::size_t host_weight_bytes() const noexcept {
+        return static_cast<std::size_t>(host_expert_loader.stats().host_capacity_bytes);
+    }
 };
 
 [[nodiscard]] EmbeddedResources load_embedded_resources(const artifact::Reader& reader);

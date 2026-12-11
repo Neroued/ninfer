@@ -284,7 +284,6 @@ struct TierCapacity {
 struct TieredCapacity {
     TierCapacity device;
     TierCapacity host;
-    std::size_t cpu_reserved_bytes = 0;
     bool shared_physical_memory    = false;
 };
 
@@ -312,7 +311,6 @@ struct ContextStoreConfig {
     std::size_t device_arena_bytes          = 0;
     std::size_t host_arena_bytes            = 0;
     bool shared_physical_memory             = false;
-    std::size_t cpu_budget_bytes            = 0; // Deducted from unified Device Arena when shared
     std::uint32_t max_active_seqs           = 1024;
     std::uint32_t cp_rank                   = 0;
     std::uint32_t cp_size                   = 1;

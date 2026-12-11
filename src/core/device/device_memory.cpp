@@ -28,18 +28,18 @@ DeviceMemorySnapshot device_memory_snapshot(std::int32_t device_id) {
     DeviceMemorySnapshot snapshot;
     CUDA_CHECK(cudaMemGetInfo(&snapshot.cuda_free_bytes, &snapshot.total_bytes));
     read_system_memory(snapshot);
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        integrated = 0;
+    }
+    bool shared_mem = (integrated != 0);
 #if defined(NINFER_TARGET_SPARK)
-    snapshot.shared_physical_memory = true;
-#else
-    snapshot.shared_physical_memory = false;
+    shared_mem = true;
 #endif
+    snapshot.shared_physical_memory = shared_mem;
     return snapshot;
 }
 
-std::int64_t device_memory_growth(DeviceMemorySnapshot before,
-                                  DeviceMemorySnapshot after) noexcept {
-    return static_cast<std::int64_t>(before.available_bytes()) -
-           static_cast<std::int64_t>(after.available_bytes());
-}
 
 } // namespace ninfer

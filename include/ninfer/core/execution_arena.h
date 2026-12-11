@@ -182,32 +182,4 @@ private:
     MemorySpan host_backing_{};
 };
 
-// Startup deterministic 3-zone GPU memory budget planner (Zone 1 Weights / Zone 2 ExecutionArena / Zone 3 L3 ContextStore).
-struct MemoryBudgetInputs {
-    std::size_t total_usable_bytes        = 0;
-    std::size_t zone1_weight_bytes        = 0;
-    std::size_t zone2_workspace_bytes      = 0;
-    std::size_t zone2_fixed_aux_bytes      = 0;
-    std::size_t zone2_vision_output_bytes  = 0; // Optional Stage-0 paged vision output pool
-    std::size_t graph_driver_reserve_bytes = 0; // Explicit CUDA/CoreX graph driver memory reserve
-    std::size_t safety_margin_bytes        = std::size_t{256} << 20; // 256 MiB default safety headroom
-    bool shared_physical_memory           = false;
-    std::size_t shared_os_cpu_reserve     = std::size_t{8} << 30;   // Applied only when shared_physical_memory==true
-    std::size_t max_zone3_device_bytes    = 0; // 0 = take all remaining 2 MiB-aligned chunks
-};
-
-struct ThreeZoneMemoryBudget {
-    std::size_t effective_usable_bytes = 0;
-    std::size_t zone1_weight_bytes     = 0;
-    std::size_t zone2_workspace_bytes      = 0;
-    std::size_t zone2_fixed_aux_bytes      = 0;
-    std::size_t zone2_vision_output_bytes  = 0;
-    std::size_t graph_driver_reserve_bytes = 0;
-    std::size_t zone2_total_bytes          = 0;
-    std::size_t zone3_device_bytes     = 0; // Always a multiple of context::kChunkBytes (2 MiB)
-    std::size_t unallocated_tail_bytes = 0;
-};
-
-[[nodiscard]] ThreeZoneMemoryBudget plan_three_zone_memory(const MemoryBudgetInputs& inputs);
-
 } // namespace ninfer

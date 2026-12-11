@@ -67,6 +67,33 @@ std::string finish_reason_str(engine::FinishReason r) {
     return "stop";
 }
 
+std::optional<std::string> validate_request_limits(
+    std::uint32_t prompt_n, std::span<const model::MultimodalSliceRef> slices,
+    const model::ModelSpec& spec) {
+    if (prompt_n == 0U) { return "prompt_tokens cannot be empty"; }
+    if (spec.max_context_tokens > 0U && prompt_n > spec.max_context_tokens) {
+        return "prompt length (" + std::to_string(prompt_n) +
+               " tokens) exceeds max_context_tokens (" +
+               std::to_string(spec.max_context_tokens) + ")";
+    }
+    const std::uint32_t max_u = spec.max_vision_unit_tokens;
+    const std::uint32_t win_c = spec.vision_window_tokens;
+    const std::uint32_t blk_t = std::max<std::uint32_t>(1U, spec.vision_block_tokens);
+    for (const auto& sl : slices) {
+        if (max_u > 0U && sl.token_count > max_u) {
+            return "MediaBudgetExceeded: multimodal unit requires " +
+                   std::to_string(sl.token_count) + " tokens, exceeding max_vision_unit_tokens=" +
+                   std::to_string(max_u);
+        }
+        const std::uint32_t aligned = ((sl.token_count + blk_t - 1U) / blk_t) * blk_t;
+        if (win_c > 0U && aligned > win_c) {
+            return "MediaBudgetExceeded: multimodal unit requires " + std::to_string(aligned) +
+                   " aligned tokens, exceeding vision_window_tokens=" + std::to_string(win_c);
+        }
+    }
+    return std::nullopt;
+}
+
 model::SamplingConfig to_sampling_config(const protocol::SamplingParams& p) {
     model::SamplingConfig s;
     s.temperature        = p.temperature;
@@ -76,7 +103,8 @@ model::SamplingConfig to_sampling_config(const protocol::SamplingParams& p) {
     s.presence_penalty   = p.presence_penalty;
     s.frequency_penalty  = p.frequency_penalty;
     s.repetition_penalty = p.repetition_penalty;
-    s.seed               = p.seed.has_value() ? static_cast<std::uint64_t>(*p.seed) : 0ULL;
+    s.seed               = p.seed.has_value() ? static_cast<std::uint64_t>(*p.seed)
+                                              : protocol::next_sampling_seed();
     s.ignore_eos         = p.ignore_eos;
     s.min_tokens         = p.min_tokens;
     s.return_logprobs    = p.return_logprobs;
@@ -248,12 +276,14 @@ struct ServingRuntime::Impl {
         std::deque<std::string> pending_writes;
         std::size_t pending_bytes          = 0;
         std::uint64_t backpressure_since_ns = 0;
+        std::uint64_t started_ns           = 0;
+        bool recorded_ttft                 = false;
         bool headers_written               = false;
         bool finish_pending                = false;
         bool engine_done                   = false;
 
         DirectRequestSession(model::RequestId id, protocol::CanonicalRequest req, std::string rid,
-                             std::int64_t ts, std::uint32_t pt,
+                             std::int64_t ts, std::uint32_t pt, std::uint64_t start_ns,
                              std::shared_ptr<net::ResponseStream> st,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
                              std::vector<net::HttpHeader> hdrs)
@@ -265,7 +295,8 @@ struct ServingRuntime::Impl {
               stream(std::move(st)),
               decoder(std::move(dec)),
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
-              thdrs(std::move(hdrs)) {}
+              thdrs(std::move(hdrs)),
+              started_ns(start_ns) {}
     };
 
     // Mux worker request session driven strictly on delivery_thread.
@@ -337,6 +368,8 @@ struct ServingRuntime::Impl {
     mutable std::uint64_t last_step_sample_ns    = 0;
     mutable double observed_step_ms              = 5.0;
     std::atomic<std::uint64_t> tokens_generated{0};
+    protocol::AtomicLatencyHistogram ttft_hist;
+    protocol::AtomicLatencyHistogram e2e_hist;
     std::atomic<std::uint64_t> disconnect_rx{0};
 
     mutable std::mutex trace_mu;
@@ -486,6 +519,7 @@ struct ServingRuntime::Impl {
         h.tokenizer_config_json = config.frontend_bootstrap.tokenizer_config_json;
         h.chat_template_jinja   = config.frontend_bootstrap.chat_template_jinja;
         h.eos_token_ids         = config.frontend_bootstrap.eos_token_ids;
+        h.max_context_tokens    = config.engine.model_spec.max_context_tokens;
         return h;
     }
 
@@ -588,6 +622,10 @@ struct ServingRuntime::Impl {
         }
 
         if (!ev.new_tokens.empty()) {
+            if (!sess->recorded_ttft) {
+                sess->recorded_ttft = true;
+                if (now_ns >= sess->started_ns) { ttft_hist.observe_ns(now_ns - sess->started_ns); }
+            }
             sess->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
             std::vector<protocol::CanonicalStreamDelta> deltas;
             try {
@@ -723,6 +761,10 @@ struct ServingRuntime::Impl {
             rec.conversation_history.push_back(
                 protocol::ChatMessage{.role = "assistant", .content = comp.content, .reasoning_content = comp.reasoning, .tool_calls = comp.tool_calls});
             response_store.put(std::move(rec));
+        }
+
+        if (ev.finish_reason != engine::FinishReason::Cancelled && now_ns >= sess->started_ns) {
+            e2e_hist.observe_ns(now_ns - sess->started_ns);
         }
 
         if (sess->creq.stream) {
@@ -1007,8 +1049,17 @@ struct ServingRuntime::Impl {
 
     void handle_http(net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
         if (req.method == "GET" && req.path == "/health") {
-            stream->send_response(
-                net::HttpResponse{200, "application/json", trace_headers(req), R"({"status":"ok"})"});
+            const auto snap = engine_rt.snapshot();
+            if (snap.healthy) {
+                stream->send_response(net::HttpResponse{200, "application/json", trace_headers(req),
+                                                        R"({"status":"ok"})"});
+            } else {
+                stream->send_response(net::HttpResponse{
+                    503, "application/json", trace_headers(req),
+                    protocol::encode_error_json(
+                        503, "unhealthy",
+                        snap.fatal_error.empty() ? "engine unhealthy" : snap.fatal_error)});
+            }
             return;
         }
         if (req.method == "GET" && req.path == "/ready") {
@@ -1020,7 +1071,8 @@ struct ServingRuntime::Impl {
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
-            const std::vector<std::string> models{config.model_id};
+            const std::array<protocol::ModelCardInfo, 1> models{protocol::ModelCardInfo{
+                config.model_id, config.engine.model_spec.max_context_tokens, "ninfer"}};
             stream->send_response(net::HttpResponse{
                 200, "application/json", trace_headers(req), protocol::encode_models_list_json(models)});
             return;
@@ -1028,11 +1080,29 @@ struct ServingRuntime::Impl {
         if (req.method == "GET" && req.path == "/metrics") {
             const auto esnap = engine_rt.snapshot();
             protocol::PrometheusMetricsSnapshot snap;
-            snap.requests_total         = requests_total.load(std::memory_order_relaxed);
-            snap.requests_active        = requests_active.load(std::memory_order_relaxed);
-            snap.tokens_generated_total = tokens_generated.load(std::memory_order_relaxed);
-            snap.preemptions_total      = esnap.engine_stats.preemptions;
-            snap.peak_kv_utilization    = esnap.kv_pressure.peak_utilization;
+            snap.healthy                    = esnap.healthy;
+            snap.has_engine_metrics         = true;
+            snap.requests_total             = requests_total.load(std::memory_order_relaxed);
+            snap.requests_active            = requests_active.load(std::memory_order_relaxed);
+            snap.requests_queued            = esnap.engine_stats.queued_requests;
+            snap.queued_prefill_tokens      = esnap.engine_stats.queued_prefill_tokens;
+            snap.tokens_generated_total     = tokens_generated.load(std::memory_order_relaxed);
+            snap.prompt_tokens_computed     = esnap.engine_stats.computed_prefill_tokens;
+            snap.prompt_tokens_reused       = esnap.engine_stats.reused_prompt_tokens;
+            snap.preemptions_total          = esnap.engine_stats.preemptions;
+            snap.kv_device_used_bytes       = esnap.kv_pressure.total_live_bytes;
+            snap.kv_device_usable_bytes     = esnap.kv_pressure.total_usable_bytes;
+            snap.peak_kv_utilization        = esnap.kv_pressure.peak_utilization;
+            snap.spec_drafts_proposed_total = esnap.engine_stats.speculative_drafts_proposed;
+            snap.spec_drafts_accepted_total = esnap.engine_stats.speculative_drafts_accepted;
+            snap.host_demotions_completed   = esnap.engine_stats.host_demotions_completed;
+            snap.host_promotions_completed  = esnap.engine_stats.host_promotions_completed;
+            snap.pd_active_export_leases    = esnap.pd_stats.active_export_leases;
+            snap.pd_active_imports          = esnap.pd_stats.active_imports;
+            snap.pd_expired_export_leases   = esnap.pd_stats.expired_export_leases;
+            snap.pd_quarantined_peers       = esnap.pd_stats.quarantined_peers;
+            snap.ttft_seconds               = ttft_hist.snapshot();
+            snap.e2e_latency_seconds        = e2e_hist.snapshot();
             stream->send_response(net::HttpResponse{
                 200, "text/plain; version=0.0.4", trace_headers(req),
                 protocol::render_prometheus_metrics(snap)});
@@ -1197,6 +1267,26 @@ struct ServingRuntime::Impl {
                     protocol::encode_error_json(503, "draining", "server is draining")});
                 return;
             }
+            const auto esnap = engine_rt.snapshot();
+            if (!esnap.healthy) {
+                stream->send_response(net::HttpResponse{
+                    503, "application/json", trace_headers(req),
+                    protocol::encode_error_json(
+                        503, "service_unavailable",
+                        esnap.fatal_error.empty() ? "engine is unhealthy" : esnap.fatal_error)});
+                return;
+            }
+            if (esnap.role == ServingRole::PrefillOnly || esnap.role == ServingRole::DecodeOnly) {
+                const char* role_name =
+                    (esnap.role == ServingRole::PrefillOnly) ? "prefill-only" : "decode-only";
+                stream->send_response(net::HttpResponse{
+                    503, "application/json", trace_headers(req),
+                    protocol::encode_error_json(
+                        503, "role_mismatch",
+                        std::string("this instance runs in ") + role_name +
+                            " mode and only accepts internal PD mux requests")});
+                return;
+            }
             // Frontend pool ONLY does JSON parse + Jinja + tokenization, then returns IMMEDIATELY!
             auto stream_fallback = stream;
             TaskPool::Task tsk   = [this, r = std::move(req), st = std::move(stream)]() mutable {
@@ -1283,32 +1373,40 @@ struct ServingRuntime::Impl {
         }
         // Compute prompt_n AFTER multimodal expansion so usage.prompt_tokens reflects true expanded tokens.
         const std::uint32_t prompt_n = static_cast<std::uint32_t>(prepared.token_ids.size());
+        if (const auto limit_err = validate_request_limits(prompt_n, rspec.multimodal_slices,
+                                                           config.engine.model_spec)) {
+            requests_active.fetch_sub(1, std::memory_order_relaxed);
+            stream->send_response(net::HttpResponse{
+                400, "application/json", thdrs,
+                protocol::encode_error_json(400, "invalid_request_error", *limit_err)});
+            return;
+        }
         rspec.namespace_id      = prepared.namespace_id;
         rspec.prompt_tokens     = std::move(prepared.token_ids);
         rspec.mm_tags           = std::move(prepared.mm_tags);
-        rspec.max_output_tokens = creq.sampling.max_tokens;
+        rspec.max_output_tokens = creq.sampling.max_tokens.value_or(0U);
         rspec.sampling          = to_sampling_config(creq.sampling);
         rspec.constraint        = std::move(prepared.constraint);
         rspec.reasoning_close   = std::move(prepared.reasoning_close);
         rspec.continuation      = std::move(prepared.continuation);
         rspec.grammar_session   = std::move(grammar_session);
-        if (!prepared.has_multimodal()) {
-            rspec.semantic_boundaries.reserve(prepared.semantic_boundaries.size());
-            for (const auto& sb : prepared.semantic_boundaries) {
-                if (sb.token_offset <= prompt_n) {
-                    rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
-                        sb.token_offset, sb.is_system_or_tools_end});
-                }
-            }
-            if (prepared.rewrite_recovery_frontier.has_value() &&
-                *prepared.rewrite_recovery_frontier <= prompt_n) {
-                rspec.rewrite_recovery_frontier = prepared.rewrite_recovery_frontier;
+        rspec.semantic_boundaries.reserve(prepared.semantic_boundaries.size());
+        for (const auto& sb : prepared.semantic_boundaries) {
+            if (sb.token_offset <= prompt_n) {
+                rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
+                    sb.token_offset, sb.is_system_or_tools_end});
             }
         }
-        rspec.arrival_ns        = steady_now_ns();
+        if (prepared.rewrite_recovery_frontier.has_value() &&
+            *prepared.rewrite_recovery_frontier <= prompt_n) {
+            rspec.rewrite_recovery_frontier = prepared.rewrite_recovery_frontier;
+        }
+        const std::uint64_t arrival_ns = steady_now_ns();
+        rspec.arrival_ns               = arrival_ns;
 
         auto sess = std::make_shared<DirectRequestSession>(
-            eng_id, std::move(creq), resp_id, now_ts, prompt_n, stream, std::move(decoder), thdrs);
+            eng_id, std::move(creq), resp_id, now_ts, prompt_n, arrival_ns, stream,
+            std::move(decoder), thdrs);
 
         // Register session on delivery_thread BEFORE submitting to EngineRuntime!
         DeliveryItem reg;
@@ -1530,12 +1628,23 @@ struct ServingRuntime::Impl {
                         push_delivery(std::move(upd));
                         rsp->prompt_tokens = std::move(prep->token_ids);
                         rsp->mm_tags       = std::move(prep->mm_tags);
+                        if (const auto limit_err = validate_request_limits(
+                                static_cast<std::uint32_t>(rsp->prompt_tokens.size()),
+                                rsp->multimodal_slices, config.engine.model_spec)) {
+                            cleanup_mux();
+                            (void)sess->send_frame(
+                                sid, net::MuxTag::Error,
+                                encode_mux_error(
+                                    MuxErrorPayload{400, "invalid_request_error", *limit_err}),
+                                net::kMuxFlagEndStream | net::kMuxFlagError);
+                            return;
+                        }
                         (void)engine_rt.submit(std::move(*rsp));
                     } catch (const std::exception& ex) {
                         cleanup_mux();
                         (void)sess->send_frame(
                             sid, net::MuxTag::Error,
-                            encode_mux_error(MuxErrorPayload{400, "invalid_request", ex.what()}),
+                            encode_mux_error(MuxErrorPayload{400, "invalid_request_error", ex.what()}),
                             net::kMuxFlagEndStream | net::kMuxFlagError);
                     }
                 };
@@ -1547,6 +1656,23 @@ struct ServingRuntime::Impl {
                         net::kMuxFlagEndStream | net::kMuxFlagError);
                 }
             } else {
+                if (const auto limit_err = validate_request_limits(
+                        static_cast<std::uint32_t>(rspec.prompt_tokens.size()),
+                        rspec.multimodal_slices, config.engine.model_spec)) {
+                    {
+                        std::lock_guard lk(mux_mu);
+                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
+                    }
+                    DeliveryItem unreg;
+                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+                    unreg.req_id = req_id;
+                    push_delivery(std::move(unreg));
+                    (void)sess->send_frame(
+                        sid, net::MuxTag::Error,
+                        encode_mux_error(MuxErrorPayload{400, "invalid_request_error", *limit_err}),
+                        net::kMuxFlagEndStream | net::kMuxFlagError);
+                    return;
+                }
                 (void)engine_rt.submit(std::move(rspec));
             }
             return;
@@ -1667,12 +1793,23 @@ struct ServingRuntime::Impl {
                         push_delivery(std::move(upd));
                         rsp->prompt_tokens = std::move(prep->token_ids);
                         rsp->mm_tags       = std::move(prep->mm_tags);
+                        if (const auto limit_err = validate_request_limits(
+                                static_cast<std::uint32_t>(rsp->prompt_tokens.size()),
+                                rsp->multimodal_slices, config.engine.model_spec)) {
+                            cleanup_mux();
+                            (void)sess->send_frame(
+                                sid, net::MuxTag::Error,
+                                encode_mux_error(
+                                    MuxErrorPayload{400, "invalid_request_error", *limit_err}),
+                                net::kMuxFlagEndStream | net::kMuxFlagError);
+                            return;
+                        }
                         (void)engine_rt.submit(std::move(*rsp));
                     } catch (const std::exception& ex) {
                         cleanup_mux();
                         (void)sess->send_frame(
                             sid, net::MuxTag::Error,
-                            encode_mux_error(MuxErrorPayload{400, "invalid_request", ex.what()}),
+                            encode_mux_error(MuxErrorPayload{400, "invalid_request_error", ex.what()}),
                             net::kMuxFlagEndStream | net::kMuxFlagError);
                     }
                 };
@@ -1684,6 +1821,23 @@ struct ServingRuntime::Impl {
                         net::kMuxFlagEndStream | net::kMuxFlagError);
                 }
             } else {
+                if (const auto limit_err = validate_request_limits(
+                        static_cast<std::uint32_t>(rspec.prompt_tokens.size()),
+                        rspec.multimodal_slices, config.engine.model_spec)) {
+                    {
+                        std::lock_guard lk(mux_mu);
+                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
+                    }
+                    DeliveryItem unreg;
+                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+                    unreg.req_id = req_id;
+                    push_delivery(std::move(unreg));
+                    (void)sess->send_frame(
+                        sid, net::MuxTag::Error,
+                        encode_mux_error(MuxErrorPayload{400, "invalid_request_error", *limit_err}),
+                        net::kMuxFlagEndStream | net::kMuxFlagError);
+                    return;
+                }
                 (void)engine_rt.submit(std::move(rspec));
             }
         }

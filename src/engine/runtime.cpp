@@ -245,6 +245,7 @@ struct EngineRuntime::Impl {
         EngineRuntimeSnapshot snap;
         snap.running                = running_flag.load(std::memory_order_acquire);
         snap.healthy                = core.healthy();
+        snap.fatal_error            = core.fatal_error();
         snap.paused                 = active_refit.has_value();
         snap.drained                = core.is_drained();
         snap.role                   = core.serving_role();

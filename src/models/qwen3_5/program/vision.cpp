@@ -21,34 +21,48 @@ Hash128 resolve_slice_vision_key(const model::MultimodalSliceRef& sl) noexcept {
 
 } // namespace
 
-std::uint64_t VisionItemStore::insert(VisionHostEntry entry) {
-    std::lock_guard lk(mu_);
-    const std::uint64_t h = next_handle_++;
-    entries_.emplace(h, std::move(entry));
-    return h;
-}
+VisionItemStore::VisionItemStore() : state_(std::make_shared<State>()) {}
 
-VisionHostEntry* VisionItemStore::find(std::uint64_t handle) {
-    std::lock_guard lk(mu_);
-    auto it = entries_.find(handle);
-    return it == entries_.end() ? nullptr : &it->second;
-}
-
-void VisionItemStore::associate_sequence(context::SequenceId seq_id, std::uint64_t handle) {
-    if (handle == 0U) { return; }
-    std::lock_guard lk(mu_);
-    auto& vec = seq_handles_[seq_id];
-    if (std::find(vec.begin(), vec.end(), handle) == vec.end()) {
-        vec.push_back(handle);
+std::shared_ptr<void> VisionItemStore::insert_batch(std::vector<VisionHostEntry> entries,
+                                                    std::vector<std::uint64_t>& out_handles) {
+    out_handles.clear();
+    if (entries.empty()) { return {}; }
+    out_handles.reserve(entries.size());
+    {
+        std::lock_guard lk(state_->mu);
+        for (auto& ent : entries) {
+            const std::uint64_t h = state_->next_handle++;
+            state_->entries.emplace(h, std::make_shared<const VisionHostEntry>(std::move(ent)));
+            out_handles.push_back(h);
+        }
     }
+    struct Guard {
+        std::weak_ptr<State> weak_state;
+        std::vector<std::uint64_t> handles;
+        Guard(std::weak_ptr<State> st, std::vector<std::uint64_t> hs)
+            : weak_state(std::move(st)), handles(std::move(hs)) {}
+        Guard(const Guard&)            = delete;
+        Guard& operator=(const Guard&) = delete;
+        ~Guard() {
+            if (auto st = weak_state.lock()) {
+                std::lock_guard lk(st->mu);
+                for (const std::uint64_t h : handles) { st->entries.erase(h); }
+            }
+        }
+    };
+    return std::make_shared<Guard>(state_, out_handles);
 }
 
-void VisionItemStore::release_sequence(context::SequenceId seq_id) {
-    std::lock_guard lk(mu_);
-    auto it = seq_handles_.find(seq_id);
-    if (it == seq_handles_.end()) { return; }
-    for (auto h : it->second) { entries_.erase(h); }
-    seq_handles_.erase(it);
+std::shared_ptr<const VisionHostEntry> VisionItemStore::find(std::uint64_t handle) const {
+    if (handle == 0U) { return {}; }
+    std::lock_guard lk(state_->mu);
+    auto it = state_->entries.find(handle);
+    return it == state_->entries.end() ? std::shared_ptr<const VisionHostEntry>{} : it->second;
+}
+
+std::size_t VisionItemStore::size() const {
+    std::lock_guard lk(state_->mu);
+    return state_->entries.size();
 }
 
 VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
@@ -67,12 +81,18 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             const auto& w         = cmd.work[active_indices[static_cast<std::size_t>(s)]];
             const std::int32_t b0 = h_cu[static_cast<std::size_t>(s)];
             const std::int32_t n  = h_cu[static_cast<std::size_t>(s + 1)] - b0;
-            const VisionHostEntry* mrope_src = nullptr;
-            if (!w.multimodal_slices.empty()) {
+            std::shared_ptr<const VisionHostEntry> mrope_src;
+            if (w.mrope.host_positions_handle != 0U) {
+                if (auto ent = st.vision_store.find(w.mrope.host_positions_handle);
+                    ent != nullptr && !ent->mrope_positions.empty()) {
+                    mrope_src = std::move(ent);
+                }
+            }
+            if (mrope_src == nullptr && !w.multimodal_slices.empty()) {
                 for (const auto& sl : w.multimodal_slices) {
-                    if (auto* ent = st.vision_store.find(sl.media_handle);
+                    if (auto ent = st.vision_store.find(sl.media_handle);
                         ent != nullptr && !ent->mrope_positions.empty()) {
-                        mrope_src = ent;
+                        mrope_src = std::move(ent);
                         break;
                     }
                 }
@@ -135,11 +155,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                     h_vis_cols.push_back(b0 + static_cast<std::int32_t>((ov_beg - c_beg) + k));
                 }
                 if (is_vis_producer) {
-                    st.vision_store.associate_sequence(w.seq_id, sl.media_handle);
                     const Hash128 key = resolve_slice_vision_key(sl);
                     auto acq          = st.vision_output_pool->acquire_or_lookup(key, sl.token_count);
                     if (!acq.cache_hit) {
-                        auto* ent = st.vision_store.find(sl.media_handle);
+                        const auto ent = st.vision_store.find(sl.media_handle);
                         if (ent == nullptr || ent->item == nullptr) {
                             throw std::runtime_error(
                                 "Qwen35 vision cache miss without resident host VisionHostEntry");
@@ -465,21 +484,31 @@ public:
         const auto mrope = qwen::vision::compute_mrope_positions(
             static_cast<std::uint32_t>(expanded.size()), grid_meta, runs, vcfg);
 
+        std::vector<VisionHostEntry> host_entries;
+        host_entries.reserve(slices.size() + 1U);
         for (std::size_t i = 0; i < slices.size(); ++i) {
-            const std::size_t mi = runs[i].item_index;
             VisionHostEntry ent{};
-            ent.item = items[mi];
-            if (i == 0U) {
-                ent.mrope_positions = mrope.positions;
-                ent.seq_len         = static_cast<std::uint32_t>(expanded.size());
-            }
-            slices[i].media_handle = vision_store_.insert(std::move(ent));
+            ent.item = items[runs[i].item_index];
+            host_entries.push_back(std::move(ent));
         }
+        {
+            VisionHostEntry mrope_ent{};
+            mrope_ent.mrope_positions = std::move(mrope.positions);
+            mrope_ent.seq_len         = static_cast<std::uint32_t>(expanded.size());
+            host_entries.push_back(std::move(mrope_ent));
+        }
+        std::vector<std::uint64_t> handles;
+        result.host_guard = vision_store_.insert_batch(std::move(host_entries), handles);
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            slices[i].media_handle = handles[i];
+        }
+        const std::uint64_t mrope_handle = handles.back();
 
         result.expanded_tokens = std::move(expanded);
         result.mm_tags         = std::move(tags);
         result.slices          = std::move(slices);
-        result.mrope = model::MRopeDelta{mrope.rope_delta, mrope.rope_delta, mrope.rope_delta, true};
+        result.mrope           = model::MRopeDelta{
+            mrope.rope_delta, mrope.rope_delta, mrope.rope_delta, true, mrope_handle};
         return result;
     }
 

@@ -581,3 +581,51 @@ TEST_CASE("protocol: sanitize_utf8_lossy emits canonical U+FFFD (EF BF BD) for s
 }
 
 } // namespace
+
+
+TEST_CASE("Pre-PD contract: optional max_tokens default, non-zero seed entropy, max_model_len, and Prometheus histograms") {
+    using namespace ninfer::protocol;
+    // Omitted max_tokens stays nullopt on both OpenAI and Anthropic endpoints (no 256 truncation).
+    {
+        const auto oai = parse_openai_chat_request(
+            R"({"model":"qwen35","messages":[{"role":"user","content":"hi"}]})");
+        CHECK_FALSE(oai.sampling.max_tokens.has_value());
+        const auto ant = parse_anthropic_messages_request(
+            R"({"model":"qwen35","messages":[{"role":"user","content":"hi"}]})");
+        CHECK_FALSE(ant.sampling.max_tokens.has_value());
+        CHECK_THROWS_AS(
+            parse_openai_chat_request(
+                R"({"model":"qwen35","max_tokens":0,"messages":[{"role":"user","content":"hi"}]})"),
+            ninfer::RequestError);
+    }
+    // Non-deterministic non-zero default sampling seed.
+    {
+        const auto s1 = next_sampling_seed();
+        const auto s2 = next_sampling_seed();
+        CHECK(s1 != 0ULL);
+        CHECK(s2 != 0ULL);
+        CHECK(s1 != s2);
+    }
+    // /v1/models max_model_len & expanded Prometheus metrics.
+    {
+        const std::array<ModelCardInfo, 1> cards{ModelCardInfo{"qwen35", 32768U, "ninfer"}};
+        const auto mj = encode_models_list_json(cards);
+        CHECK(mj.find(R"("max_model_len":32768)") != std::string::npos);
+
+        AtomicLatencyHistogram h;
+        h.observe_ns(50'000'000ULL);  // 0.05s
+        h.observe_ns(750'000'000ULL); // 0.75s
+        PrometheusMetricsSnapshot ps;
+        ps.healthy                = false;
+        ps.has_engine_metrics     = true;
+        ps.prompt_tokens_reused   = 512;
+        ps.ttft_seconds           = h.snapshot();
+        ps.e2e_latency_seconds    = h.snapshot();
+        const auto prom           = render_prometheus_metrics(ps);
+        CHECK(prom.find("ninfer_engine_healthy 0") != std::string::npos);
+        CHECK(prom.find("ninfer_prompt_tokens_reused_total 512") != std::string::npos);
+        CHECK(prom.find(R"(ninfer_ttft_seconds_bucket{le="0.05"} 1)") != std::string::npos);
+        CHECK(prom.find(R"(ninfer_ttft_seconds_bucket{le="1"} 2)") != std::string::npos);
+        CHECK(prom.find("ninfer_e2e_request_latency_seconds_count 2") != std::string::npos);
+    }
+}

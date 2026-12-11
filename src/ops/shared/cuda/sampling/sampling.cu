@@ -203,9 +203,26 @@ __device__ __forceinline__ int sampling_candidate_cap(const SamplingConfig& cfg,
 
 __device__ __forceinline__ float sampling_penalized_logit(float raw, const SamplingConfig& cfg,
                                                           int count) {
-    if (count > 0) { raw -= cfg.presence_penalty; }
+    if (count > 0) {
+        if (cfg.repetition_penalty != 1.0F) {
+            raw = (raw > 0.0F) ? (raw / cfg.repetition_penalty)
+                               : (raw * cfg.repetition_penalty);
+        }
+        raw -= cfg.presence_penalty;
+    }
     if (cfg.frequency_penalty != 0.0F) { raw -= cfg.frequency_penalty * static_cast<float>(count); }
     return raw;
+}
+
+__device__ __forceinline__ unsigned int apply_banned_mask8(unsigned int mb, int first_token, int t,
+                                                           const SamplingConfig& cfg) {
+    if (t < cfg.min_tokens_remaining && cfg.num_banned_tokens > 0) {
+        for (int k = 0; k < cfg.num_banned_tokens; ++k) {
+            const int d = cfg.banned_tokens[k] - first_token;
+            if (static_cast<unsigned int>(d) < 8U) { mb &= ~(1U << d); }
+        }
+    }
+    return mb;
 }
 
 __device__ inline void sampling_finalize_support_weights(const SamplingConfig& cfg, float* prob,
@@ -551,7 +568,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     SamplingConfig cfg{};
     if (configs) { cfg = configs[b]; }
     const bool penalties =
-        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F);
+        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F || cfg.repetition_penalty != 1.0F);
     const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
                                  ? 1
                                  : sampling_candidate_cap(cfg, domain);
@@ -592,7 +609,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                 if (avail > 0) {
                     __nv_bfloat16 vals[8];
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
+                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -622,7 +639,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                 if (avail > 0) {
                     __nv_bfloat16 vals[8];
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
+                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const bool ok   = (mb & (1U << j)) != 0U;
@@ -664,7 +681,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
+                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -700,7 +717,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
+                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -773,7 +790,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     SamplingConfig cfg{};
     if (configs) { cfg = configs[b]; }
     const bool penalties =
-        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F);
+        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F || cfg.repetition_penalty != 1.0F);
     const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
                                  ? 1
                                  : sampling_candidate_cap(cfg, domain);
@@ -819,7 +836,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
                 }
-                const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
+                const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {
@@ -858,7 +875,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
                 }
-                const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
+                const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {

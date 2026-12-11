@@ -410,8 +410,9 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             (void)rep.cp_stores[c]->attach_prefix(cseq, cm, &cp_admit_patches[c]);
             req.cp_seq_ids.push_back(cseq);
         }
-        req.table_row             = attach->table_row;
-        req.published_blocks      = match.matched_blocks;
+        req.table_row               = attach->table_row;
+        req.penalties_reset_pending = true;
+        req.published_blocks        = match.matched_blocks;
         req.replay_tokens_pending = match.exact_replay_tokens;
         req.last_prefix_key =
             (match.matched_blocks > 0 && match.matched_blocks <= keys.size())

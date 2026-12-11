@@ -539,6 +539,7 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.str(m.tokenizer_config_json);
     w.str(m.chat_template_jinja);
     w.tokens(m.eos_token_ids);
+    w.u32(m.max_context_tokens);
     return w.take();
 }
 
@@ -562,6 +563,7 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
         m.tokenizer_config_json = r.str();
         m.chat_template_jinja   = r.str();
         m.eos_token_ids         = r.tokens();
+        if (r.has_more()) { m.max_context_tokens = r.u32(); }
     }
     return m;
 }

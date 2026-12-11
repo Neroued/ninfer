@@ -43,8 +43,10 @@ inline constexpr std::size_t kMaxCompletedHistory = 4096;
 }
 
 [[nodiscard]] inline bool is_eos_token(TokenId tok, const model::ModelSpec& spec,
-                                       const model::SamplingConfig& sampling) noexcept {
+                                       const model::SamplingConfig& sampling,
+                                       std::uint32_t generated_before = UINT32_MAX) noexcept {
     if (sampling.ignore_eos) return false;
+    if (generated_before < sampling.min_tokens) return false;
     if (std::ranges::find(spec.eos_token_ids, tok) != spec.eos_token_ids.end()) return true;
     return std::ranges::find(sampling.stop_token_ids, tok) != sampling.stop_token_ids.end();
 }
@@ -110,6 +112,8 @@ struct EngineCore::Impl {
         std::optional<std::uint32_t> rewrite_recovery_frontier;
         FlatMap<std::size_t, Hash128> pinned_vision_slices;
         model::MRopeDelta mrope{};
+        std::shared_ptr<void> multimodal_host_guard{};
+        bool penalties_reset_pending        = true;
         std::uint32_t max_output_tokens     = 0;
         model::SamplingConfig sampling{};
         std::uint64_t lora_id               = 0;
@@ -201,6 +205,8 @@ struct EngineCore::Impl {
     DomainPlanner domain_planner;
     FlightWindow flight_window;
     StallWatchdog watchdog;
+    bool backend_fatal = false;
+    std::string fatal_error_msg;
 
     ServingRole role = ServingRole::Unified;
     std::optional<ServingRole> pending_role;
@@ -258,6 +264,7 @@ struct EngineCore::Impl {
     [[nodiscard]] RequestStatusView make_status_view(const RequestRecord& r) const noexcept;
     void record_completed_status(const RequestRecord& r);
     void finalize_deferred_sequence_release(ReplicaState& rep, RequestRecord& req);
+    void enter_fatal_state(std::string reason);
     void finish_request_by_id(model::RequestId req_id, FinishReason reason,
                               model::StepId fence_step, std::string error_msg = {});
     [[nodiscard]] static bool patch_has_gpu_ops(const context::ContextStepPatch& p) noexcept;

@@ -153,6 +153,7 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
 
 void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,
                                      const Tensor& embedding_enabled, const Tensor& positions,
+                                     const Tensor& rope_positions,
                                      const Tensor& valid_columns, const Tensor& table_rows,
                                      const ops::RaggedBatchView* ragged,
                                      const ops::PagedKvTrackView& mtp_kv, std::int32_t W,
@@ -363,7 +364,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
         } else {
             Tensor q4 = q.view({D, Hq, W, B}), k4 = k.view({D, Hk, W, B}), v4 = v.view({D, Hk, W, B});
             Tensor g4 = g.view({D, Hq, W, B}), o4 = attn_out.view({D, Hq, W, B});
-            ops::rmsnorm_rope(positions, m.attn.query_norm, m.attn.key_norm, tc.rms_norm_eps, rspec,
+            const Tensor& rope_pos = (rope_positions.data != nullptr) ? rope_positions : positions;
+            ops::rmsnorm_rope(rope_pos, m.attn.query_norm, m.attn.key_norm, tc.rms_norm_eps, rspec,
                               q4, k4, exec, true);
             if (kv_cp_ == 1U) {
                 aopts.output_gate = &g4;
@@ -475,7 +477,8 @@ void Qwen35MtpExecutor::forward_batched(const MtpStepInput& in, Tensor& norm_out
     const std::int32_t W = in.zero_source ? 1 : in.token_ids.ne[0];
     const std::int32_t B = in.zero_source ? 0 : in.token_ids.ne[1];
     run_mtp_core(in.zero_source ? Tensor{} : in.token_ids.view({W * B}), in.conditioning,
-                 in.embedding_enabled, in.positions, in.valid_columns, in.table_rows, nullptr,
+                 in.embedding_enabled, in.positions, in.rope_positions, in.valid_columns,
+                 in.table_rows, nullptr,
                  in.mtp_kv, W, B, in.slot_tokens, in.graph_capture_mode, in.zero_source, norm_out,
                  raw_out, workspace, exec);
 }
@@ -488,7 +491,7 @@ void Qwen35MtpExecutor::forward_ragged_history(const Tensor& token_ids, const Te
                                                WorkspaceArena& workspace, const ExecutionView& exec,
                                                std::int32_t slot_tokens, bool zero_source) const {
     Tensor empty_norm{};
-    run_mtp_core(token_ids, conditioning, embedding_enabled, positions, Tensor{}, Tensor{}, &batch,
+    run_mtp_core(token_ids, conditioning, embedding_enabled, positions, positions, Tensor{}, Tensor{}, &batch,
                  mtp_kv, 1, batch.num_seqs, slot_tokens, false, zero_source, empty_norm, nullptr,
                  workspace, exec);
 }

@@ -26,6 +26,7 @@ struct EngineRuntimeConfig {
 struct EngineRuntimeSnapshot {
     bool running                         = false;
     bool healthy                         = true;
+    std::string fatal_error{};
     bool paused                          = false;
     bool drained                         = true;
     ServingRole role                     = ServingRole::Unified;

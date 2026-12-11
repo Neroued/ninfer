@@ -92,7 +92,7 @@ struct SamplingParams {
     float presence_penalty     = 0.0f;
     float frequency_penalty    = 0.0f;
     float repetition_penalty   = 1.0f;
-    std::uint32_t max_tokens   = 256;
+    std::optional<std::uint32_t> max_tokens{};
     std::uint32_t min_tokens   = 0;
     bool ignore_eos            = false;
     bool return_logprobs       = false;

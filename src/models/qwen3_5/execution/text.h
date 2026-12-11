@@ -225,7 +225,8 @@ struct RaggedTextStepInput {
 
 struct BatchedTextStepInput {
     Tensor token_ids;       // Device I32 [W, B]
-    Tensor positions;       // Device I32 [W, B] (or [W*B, 3] for 3D)
+    Tensor positions;       // Device I32 [W, B] (logical KV-cache sequence index)
+    Tensor rope_positions;  // Optional Device I32 [W, B] (M-RoPE phase index; empty => positions)
     Tensor valid_columns;   // Empty or Device I32 [B]
     Tensor table_rows;      // Device I32 [B]
     ops::PagedKvTrackView main_kv{};

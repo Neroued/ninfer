@@ -115,6 +115,7 @@ struct RequestSpec {
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::vector<model::MultimodalSliceRef> multimodal_slices{};
     model::MRopeDelta mrope{};
+    std::shared_ptr<void> multimodal_host_guard{};
     std::uint32_t max_output_tokens = 128;
     model::SamplingConfig sampling{};
     std::uint64_t lora_id = 0;
@@ -215,6 +216,7 @@ struct EngineStats {
     std::uint64_t host_promotions_completed     = 0;
     std::uint64_t host_promotions_coalesced     = 0;
     std::uint64_t host_promotions_skipped_cost  = 0;
+    std::uint64_t queued_requests               = 0;
     std::uint64_t queued_prefill_tokens         = 0;
     bool healthy                                = true;
 };

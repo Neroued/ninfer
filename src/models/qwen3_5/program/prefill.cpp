@@ -100,8 +100,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
 
     bool any_mrope = false;
     for (const auto& w : cmd.work) {
-        if (w.table_row < static_cast<std::uint32_t>(max_active_seqs) && w.token_offset == 0U &&
-            w.kind == model::SequenceWorkKind::Prefill) {
+        if (w.table_row < static_cast<std::uint32_t>(max_active_seqs) && w.reset_penalties) {
             st.row_penalties_zeroed[w.table_row] = false;
         }
     }
@@ -118,20 +117,21 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                               : static_cast<std::int64_t>(w.src_state_offset);
         h_dst_st[static_cast<std::size_t>(s)] = static_cast<std::int64_t>(w.dst_state_offset);
 
-        const std::int32_t pos_delta =
-            (w.mrope.enabled && (is_dec_row || w.multimodal_slices.empty())) ? w.mrope.t_delta : 0;
+        (void)is_dec_row;
+        // Logical KV-cache slot index MUST always be monotonic w.token_offset + i
+        // (never shifted by negative M-RoPE t_delta, which belongs strictly to h_pos_3d).
         for (std::int32_t i = 0; i < n; ++i) {
             const std::int32_t tok_i =
                 (static_cast<std::size_t>(i) < w.input_tokens.size())
                     ? w.input_tokens[static_cast<std::size_t>(i)]
                     : 0;
             h_tokens.push_back(tok_i);
-            h_pos_1d.push_back(static_cast<std::int32_t>(w.token_offset) + i + pos_delta);
+            h_pos_1d.push_back(static_cast<std::int32_t>(w.token_offset) + i);
         }
         if (w.sample && n > 0) {
             h_sample_cols.push_back(h_cu[static_cast<std::size_t>(s + 1)] - 1);
             h_sample_rows.push_back(static_cast<std::int32_t>(w.table_row));
-            h_sample_pos.push_back(static_cast<std::int32_t>(w.token_offset) + n - 1 + pos_delta);
+            h_sample_pos.push_back(static_cast<std::int32_t>(w.token_offset) + n - 1);
             h_sample_live.push_back(1);
             h_sample_work_idx.push_back(widx);
         }
@@ -220,13 +220,10 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         adp_gather_src_cols.resize(static_cast<std::size_t>(B_samp_glob));
         for (std::int32_t bi = 0; bi < B_samp_glob; ++bi) {
             const auto& w = cmd.work[global_samp_work_idx[static_cast<std::size_t>(bi)]];
-            const bool is_dec_row = (w.kind != model::SequenceWorkKind::Prefill);
-            const std::int32_t n  = work_token_len(w);
-            const std::int32_t pd =
-                (w.mrope.enabled && (is_dec_row || w.multimodal_slices.empty())) ? w.mrope.t_delta : 0;
+            const std::int32_t n = work_token_len(w);
             g_rows[static_cast<std::size_t>(bi)] = static_cast<std::int32_t>(w.table_row);
             g_pos[static_cast<std::size_t>(bi)] =
-                static_cast<std::int32_t>(w.token_offset) + n - 1 + pd;
+                static_cast<std::int32_t>(w.token_offset) + n - 1;
             adp_gather_src_cols[static_cast<std::size_t>(bi)] =
                 global_samp_owner[static_cast<std::size_t>(bi)] * adp_samp_slot +
                 global_samp_local_ord[static_cast<std::size_t>(bi)];
@@ -690,8 +687,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             std::int32_t l_max_len = 0;
             for (const auto& w : cmd.work) {
                 if (static_cast<std::uint32_t>(w.seq_id % rid.adp.size) != r) { continue; }
-                const bool is_dec_row = (w.kind != model::SequenceWorkKind::Prefill);
-                const std::int32_t n  = work_token_len(w);
+                const std::int32_t n = work_token_len(w);
                 l_cu.push_back(l_cu.back() + n);
                 l_max_len = std::max(l_max_len, n);
                 l_rows.push_back(static_cast<std::int32_t>(w.table_row));
@@ -699,11 +695,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                                     ? static_cast<std::int64_t>(context::kInvalidByteOffset)
                                     : static_cast<std::int64_t>(w.src_state_offset));
                 l_dst.push_back(static_cast<std::int64_t>(w.dst_state_offset));
-                const std::int32_t pd =
-                    (w.mrope.enabled && (is_dec_row || w.multimodal_slices.empty())) ? w.mrope.t_delta
-                                                                                     : 0;
                 for (std::int32_t i = 0; i < n; ++i) {
-                    l_pos.push_back(static_cast<std::int32_t>(w.token_offset) + i + pd);
+                    l_pos.push_back(static_cast<std::int32_t>(w.token_offset) + i);
                 }
             }
             const std::int32_t sr = static_cast<std::int32_t>(l_rows.size());

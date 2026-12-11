@@ -67,6 +67,7 @@ public:
 
     // Inspection & telemetry.
     [[nodiscard]] bool healthy() const noexcept;
+    [[nodiscard]] std::string fatal_error() const;
     [[nodiscard]] EngineStats stats() const noexcept;
     [[nodiscard]] KvPressureSummary kv_pressure() const;
     [[nodiscard]] FlightMode flight_mode() const noexcept;

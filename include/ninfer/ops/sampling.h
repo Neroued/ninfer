@@ -40,16 +40,22 @@ struct SamplingMask {
 // Device-resident per-request sampling parameters.
 // token_counts is an optional Device I32 [token_domain] committed token occurrence-count array.
 struct SamplingConfig {
+    static constexpr std::int32_t kMaxBannedTokens = 8;
+
     float temperature                = 0.0F; // <= 0 => greedy argmax over allowed tokens
     std::int32_t top_k               = kSamplerCandidateCap; // capped at kSamplerCandidateCap
     float top_p                      = 1.0F; // >= 1 => disabled
     float min_p                      = 0.0F; // <= 0 => disabled
     float presence_penalty           = 0.0F;
     float frequency_penalty          = 0.0F;
+    float repetition_penalty         = 1.0F; // 1.0 => disabled; HF/vLLM sign-aware scaling on count > 0
     unsigned long long seed          = 0;
     const std::int32_t* token_counts = nullptr;
     SamplingMask mask{};
     std::int32_t logprob_top_k       = 0; // [0, kSamplerCandidateCap], active with KeysWithLogprobLse
+    std::int32_t min_tokens_remaining = 0; // forbid banned_tokens on verify/decode column t < remaining
+    std::int32_t num_banned_tokens    = 0;
+    std::int32_t banned_tokens[kMaxBannedTokens]{};
 };
 
 // Candidate records use views.h pack_candidate_order_key (I64 storage, unsigned 64-bit order).

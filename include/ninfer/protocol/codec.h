@@ -2,6 +2,9 @@
 
 #include "ninfer/protocol/types.h"
 
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -67,7 +70,14 @@ void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
 
 [[nodiscard]] std::string encode_error_json(int http_status, std::string_view error_type,
                                             std::string_view message);
+struct ModelCardInfo {
+    std::string id;
+    std::uint32_t max_model_len = 0;
+    std::string owned_by        = "ninfer";
+};
+
 [[nodiscard]] std::string encode_models_list_json(std::span<const std::string> model_ids);
+[[nodiscard]] std::string encode_models_list_json(std::span<const ModelCardInfo> models);
 
 struct InstanceMetricRow {
     std::string instance_id;
@@ -79,18 +89,84 @@ struct InstanceMetricRow {
     double kv_utilization = 0.0;
 };
 
+struct PrometheusHistogramSnapshot {
+    static constexpr std::size_t kBucketCount = 12;
+    static constexpr std::array<double, kBucketCount> kBoundsSec{
+        0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0};
+    std::array<std::uint64_t, kBucketCount> bucket_counts{}; // cumulative counts
+    std::uint64_t count = 0;
+    double sum_seconds  = 0.0;
+};
+
+// Lock-free, zero-allocation fixed-bucket latency recorder for TTFT and E2E histograms.
+class AtomicLatencyHistogram {
+public:
+    void observe_ns(std::uint64_t elapsed_ns) noexcept {
+        const double sec = static_cast<double>(elapsed_ns) * 1.0e-9;
+        std::size_t idx  = PrometheusHistogramSnapshot::kBucketCount;
+        for (std::size_t i = 0; i < PrometheusHistogramSnapshot::kBucketCount; ++i) {
+            if (sec <= PrometheusHistogramSnapshot::kBoundsSec[i]) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < PrometheusHistogramSnapshot::kBucketCount) {
+            bins_[idx].fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        count_.fetch_add(1ULL, std::memory_order_relaxed);
+        sum_us_.fetch_add(elapsed_ns / 1000ULL, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] PrometheusHistogramSnapshot snapshot() const noexcept {
+        PrometheusHistogramSnapshot out;
+        std::uint64_t cum = 0;
+        for (std::size_t i = 0; i < PrometheusHistogramSnapshot::kBucketCount; ++i) {
+            cum += bins_[i].load(std::memory_order_relaxed);
+            out.bucket_counts[i] = cum;
+        }
+        out.count       = count_.load(std::memory_order_relaxed);
+        out.sum_seconds = static_cast<double>(sum_us_.load(std::memory_order_relaxed)) * 1.0e-6;
+        return out;
+    }
+
+private:
+    std::array<std::atomic<std::uint64_t>, PrometheusHistogramSnapshot::kBucketCount> bins_{};
+    std::atomic<std::uint64_t> count_{0};
+    std::atomic<std::uint64_t> sum_us_{0};
+};
+
 struct PrometheusMetricsSnapshot {
-    std::uint64_t requests_total         = 0;
-    std::uint64_t requests_active        = 0;
-    std::uint64_t requests_queued        = 0;
-    std::uint64_t tokens_generated_total = 0;
-    std::uint64_t preemptions_total      = 0;
-    std::uint64_t mux_errors_total       = 0;
-    double peak_kv_utilization           = 0.0;
+    bool healthy                             = true;
+    bool has_engine_metrics                  = false;
+    std::uint64_t requests_total             = 0;
+    std::uint64_t requests_active            = 0;
+    std::uint64_t requests_queued            = 0;
+    std::uint64_t queued_prefill_tokens      = 0;
+    std::uint64_t tokens_generated_total     = 0;
+    std::uint64_t prompt_tokens_computed     = 0;
+    std::uint64_t prompt_tokens_reused       = 0;
+    std::uint64_t preemptions_total          = 0;
+    std::uint64_t mux_errors_total           = 0;
+    std::uint64_t kv_device_used_bytes       = 0;
+    std::uint64_t kv_device_usable_bytes     = 0;
+    std::uint64_t spec_drafts_proposed_total = 0;
+    std::uint64_t spec_drafts_accepted_total = 0;
+    std::uint64_t host_demotions_completed   = 0;
+    std::uint64_t host_promotions_completed  = 0;
+    std::uint64_t pd_active_export_leases    = 0;
+    std::uint64_t pd_active_imports          = 0;
+    std::uint64_t pd_expired_export_leases   = 0;
+    std::uint64_t pd_quarantined_peers       = 0;
+    double peak_kv_utilization               = 0.0;
+    PrometheusHistogramSnapshot ttft_seconds{};
+    PrometheusHistogramSnapshot e2e_latency_seconds{};
     std::vector<InstanceMetricRow> instances{};
 };
 
 [[nodiscard]] std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap);
+
+// Generates a non-deterministic, non-zero 64-bit sampling seed when caller omits `seed`.
+[[nodiscard]] std::uint64_t next_sampling_seed() noexcept;
 
 // Replaces malformed UTF-8 byte sequences with canonical U+FFFD (EF BF BD).
 [[nodiscard]] std::string sanitize_utf8_lossy(std::string_view raw);

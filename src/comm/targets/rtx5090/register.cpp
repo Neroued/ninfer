@@ -16,4 +16,9 @@ void register_target_moe_plugins(MoeBackendRegistry& reg) {
     reg.register_plugin(make_ep_dense_agrs_moe_plugin(150));
 }
 
+void register_target_transfer_plugins(TransferBackendRegistry& reg) {
+    reg.register_plugin(make_direct_ipc_transfer_plugin());
+    reg.register_plugin(make_tcp_transfer_plugin());
+}
+
 } // namespace ninfer::comm::detail

@@ -419,7 +419,11 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
         hash_u64(fp, b.plane_group_index);
     }
 
-    compiled.kv_abi_fingerprint = fp.finish();
+    const Hash128 structural_fp    = fp.finish();
+    compiled.logical_abi_fingerprint =
+        (schema.logical_abi_override != Hash128{}) ? schema.logical_abi_override : structural_fp;
+    compiled.kv_abi_fingerprint    = compiled.logical_abi_fingerprint;
+    compiled.draft_abi_fingerprint = schema.draft_abi_fingerprint;
     return compiled;
 }
 

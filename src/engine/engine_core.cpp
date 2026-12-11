@@ -511,6 +511,83 @@ void EngineCore::Impl::enter_fatal_state(std::string reason) {
     }
 }
 
+
+std::optional<ExportedPrefillContext>
+EngineCore::Impl::export_prefill_sequence(ReplicaState& rep, RequestRecord& req) {
+    if (req.seq_id == context::kInvalidId || rep.store == nullptr) { return std::nullopt; }
+    const std::uint32_t kv_cp = static_cast<std::uint32_t>(rep.cp_stores.size());
+    const std::uint32_t tc    = rep.store->schema().track_count();
+    const std::uint64_t ttl   = std::max<std::uint64_t>(5000U, config.pd_export_lease_ttl_ms);
+
+    std::vector<context::ExportedSequenceContext> exported(kv_cp);
+    exported[0] = rep.store->export_sequence_context(req.seq_id, context::PeerId{0, 0});
+    for (std::uint32_t c = 1; c < kv_cp; ++c) {
+        if (c - 1U < req.cp_seq_ids.size() && req.cp_seq_ids[c - 1U] != context::kInvalidId) {
+            exported[c] = rep.cp_stores[c]->export_sequence_context(
+                req.cp_seq_ids[c - 1U], context::PeerId{0, 0});
+        }
+    }
+
+    ExportedPrefillContext out{};
+    out.export_lease_id = exported[0].lease_id;
+    out.cp_lease_ids.reserve(kv_cp);
+    for (std::uint32_t c = 0; c < kv_cp; ++c) { out.cp_lease_ids.push_back(exported[c].lease_id); }
+    out.replica_idx            = req.local_replica_idx;
+    out.ttl_ms                 = ttl;
+    out.mrope                  = req.mrope;
+    out.expanded_prompt_tokens.assign(req.tokens.begin(),
+                                      req.tokens.begin() + static_cast<std::ptrdiff_t>(req.prompt_len));
+    out.mm_tags                = req.mm_tags;
+    out.semantic_boundaries    = req.semantic_boundaries;
+    out.first_token            = req.pd_first_token;
+    out.first_token_logprob    = req.pd_first_token_logprob;
+
+    auto& mf                  = out.manifest;
+    mf.prompt_tokens_covered  = req.prompt_len;
+    mf.src_replica_id         = rep.replica_id;
+    mf.src_adp_lane           = (config.adp_size > 1U)
+                                    ? static_cast<std::uint32_t>(req.seq_id % config.adp_size)
+                                    : 0U;
+    mf.src_kv_cp_size         = kv_cp;
+    mf.has_draft_context      = (config.model_spec.max_draft_tokens > 0U);
+    mf.logical_abi_hash       = rep.store->schema().logical_abi_fingerprint;
+    mf.draft_abi_hash         = rep.store->schema().draft_abi_fingerprint;
+    mf.tracks.resize(tc);
+    for (std::uint32_t t = 0; t < tc; ++t) {
+        auto& mt = mf.tracks[t];
+        mt.track_id = t;
+        if (t < exported[0].tracks.size()) {
+            mt.published_blocks = exported[0].tracks[t].published_blocks;
+            mt.total_blocks     = static_cast<std::uint32_t>(exported[0].tracks[t].blocks.size());
+        }
+        mt.page_offsets_256.assign(mt.total_blocks, context::PageOffset256::kInvalidRaw);
+        mt.tiers.assign(mt.total_blocks, 0U);
+        bool any_host = false;
+        for (std::uint32_t b = 0; b < mt.total_blocks; ++b) {
+            const std::uint32_t owner_cp = (kv_cp > 1U) ? (b % kv_cp) : 0U;
+            if (owner_cp < exported.size() && t < exported[owner_cp].tracks.size() &&
+                b < exported[owner_cp].tracks[t].blocks.size()) {
+                const auto& sref = exported[owner_cp].tracks[t].blocks[b];
+                if (sref.valid()) {
+                    mt.page_offsets_256[b] =
+                        context::PageOffset256::from_bytes(sref.byte_offset).raw;
+                    const std::uint8_t tv = (sref.tier == context::StorageTier::Host) ? 1U : 0U;
+                    mt.tiers[b]           = tv;
+                    if (tv != 0U) { any_host = true; }
+                }
+            }
+        }
+        if (!any_host) { mt.tiers.clear(); }
+    }
+    mf.state_byte_offsets.resize(kv_cp, context::kInvalidByteOffset);
+    for (std::uint32_t c = 0; c < kv_cp; ++c) {
+        if (exported[c].state_slot.has_value() && exported[c].state_slot->valid()) {
+            mf.state_byte_offsets[c] = exported[c].state_slot->byte_offset;
+        }
+    }
+    return out;
+}
+
 void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReason reason,
                               model::StepId release_fence_step, std::string err) {
         const auto it = requests.find(req_id);
@@ -551,11 +628,14 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
         }
 
         RequestDeltaEvent ev;
-        ev.request_id    = req.id;
+        ev.request_id           = req.id;
         ev.cached_prompt_tokens = req.cached_prompt_tokens;
         ev.finished             = true;
-        ev.finish_reason = reason;
-        ev.error         = std::move(err);
+        ev.finish_reason        = reason;
+        ev.error                = std::move(err);
+        if (reason == FinishReason::PrefillExported) {
+            ev.exported_prefill = export_prefill_sequence(rep, req);
+        }
         events.push_back(std::move(ev));
 
         record_completed_status(req);
@@ -956,6 +1036,10 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                                     req.grammar->accept(first_tok);
                                     req.grammar->confirm();
                                 }
+                                req.pd_first_token = first_tok;
+                                if (!so_it->second->token_logprobs.empty()) {
+                                    req.pd_first_token_logprob = so_it->second->token_logprobs.front();
+                                }
                                 if (!hit_eos) {
                                     req.tokens.push_back(first_tok);
                                     RequestDeltaEvent ev;
@@ -1336,7 +1420,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                         }
                     }
                     w_cur.use_gpu_prev_token = false;
-                } else if (is_overlap_second) {
+                } else if (is_overlap_second && req_cur.in_flight_count > 0U) {
                     // Overlap Depth=1 step k+1 consumes step k's GPU-resident sampled token!
                     w_cur.input_tokens.clear();
                     w_cur.use_gpu_prev_token = true;
@@ -2283,6 +2367,94 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
 
     impl_->requests.emplace(id, std::move(rec));
     rep.pending_queue.push_back(id);
+    return id;
+}
+
+model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
+                                                     AdoptedPdSequence adopted) {
+    if (!impl_->fatal_error_msg.empty()) {
+        throw std::runtime_error("EngineCore is unhealthy: " + impl_->fatal_error_msg);
+    }
+    if (adopted.local_replica_idx >= impl_->replicas.size()) {
+        throw std::invalid_argument("EngineCore::adopt_imported_sequence: invalid replica index");
+    }
+    if (adopted.seq_id == context::kInvalidId || adopted.table_row == context::kInvalidIndex) {
+        throw std::invalid_argument("EngineCore::adopt_imported_sequence: invalid sequence/row");
+    }
+
+    const model::RequestId id =
+        spec.request_id != 0 ? spec.request_id : impl_->next_request_id++;
+    if (impl_->requests.contains(id)) {
+        throw std::invalid_argument("EngineCore::adopt_imported_sequence: duplicate request_id");
+    }
+
+    auto& rep = impl_->replicas[adopted.local_replica_idx];
+    Impl::RequestRecord rec;
+    rec.id                        = id;
+    rec.replica_id                = rep.replica_id;
+    rec.local_replica_idx         = adopted.local_replica_idx;
+    rec.seq_id                    = adopted.seq_id;
+    rec.cp_seq_ids                = std::move(adopted.cp_seq_ids);
+    rec.table_row                 = adopted.table_row;
+    rec.namespace_id              = spec.namespace_id;
+    rec.arrival_ns                = spec.arrival_ns;
+    rec.tokens                    = std::move(spec.prompt_tokens);
+    rec.prompt_len                = static_cast<std::uint32_t>(rec.tokens.size());
+    rec.cached_prompt_tokens      = adopted.cached_prompt_tokens;
+    rec.mm_tags                   = std::move(spec.mm_tags);
+    rec.semantic_boundaries       = std::move(spec.semantic_boundaries);
+    rec.rewrite_recovery_frontier = spec.rewrite_recovery_frontier;
+    rec.mrope                     = spec.mrope;
+    rec.max_output_tokens         = spec.max_output_tokens;
+    rec.sampling                  = std::move(spec.sampling);
+    rec.lora_id                   = spec.lora_id;
+    rec.imported_from_pd          = true;
+    rec.pd_imported_tokens        = rec.prompt_len;
+    rec.pd_first_token            = spec.pd_first_token;
+    rec.published_blocks          = adopted.published_blocks;
+    rec.last_prefix_key           = adopted.last_prefix_key;
+    rec.kv_computed_tokens        = rec.prompt_len;
+    rec.kv_scheduled_tokens       = rec.prompt_len;
+    rec.penalties_reset_pending   = true;
+    rec.phase                     = RequestPhase::Decoding;
+
+    if (spec.grammar_session) {
+        rec.grammar = std::move(spec.grammar_session);
+    } else if (spec.constraint.has_value() && impl_->grammar_compiler != nullptr) {
+        rec.grammar = impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close, spec.continuation);
+    }
+    if (rec.pd_first_token.has_value()) {
+        rec.tokens.push_back(*rec.pd_first_token);
+        if (rec.grammar) {
+            rec.grammar->accept(*rec.pd_first_token);
+            rec.grammar->confirm();
+        }
+    }
+
+    if (impl_->config.model_spec.max_draft_tokens > 0U && adopted.has_draft_context) {
+        rec.spec_state.reset(impl_->config.model_spec.max_draft_tokens);
+    } else {
+        rec.spec_state.reset(0U);
+    }
+
+    auto merge_patch = [](context::ContextStepPatch& dst, const context::ContextStepPatch& src) {
+        dst.device_page_writes.insert(dst.device_page_writes.end(),
+                                      src.device_page_writes.begin(), src.device_page_writes.end());
+        dst.host_page_writes.insert(dst.host_page_writes.end(),
+                                    src.host_page_writes.begin(), src.host_page_writes.end());
+        dst.state_bindings.insert(dst.state_bindings.end(),
+                                  src.state_bindings.begin(), src.state_bindings.end());
+        dst.record_ops.insert(dst.record_ops.end(), src.record_ops.begin(), src.record_ops.end());
+    };
+    merge_patch(rep.pending_patch, adopted.admit_patch);
+    for (std::size_t c = 1; c < rep.cp_pending_patches.size() && c < adopted.cp_admit_patches.size();
+         ++c) {
+        merge_patch(rep.cp_pending_patches[c], adopted.cp_admit_patches[c]);
+    }
+
+    impl_->stats.reused_prompt_tokens += adopted.cached_prompt_tokens;
+    impl_->requests.emplace(id, std::move(rec));
+    rep.active_ids.push_back(id);
     return id;
 }
 

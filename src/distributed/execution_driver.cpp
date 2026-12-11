@@ -12,7 +12,9 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -87,6 +89,33 @@ std::string read_str(std::span<const std::byte> b, std::size_t& pos) {
     return s;
 }
 
+void append_blob(std::vector<std::byte>& buf, std::span<const std::byte> blob) {
+    append_u32(buf, static_cast<std::uint32_t>(blob.size()));
+    buf.insert(buf.end(), blob.begin(), blob.end());
+}
+
+std::vector<std::byte> read_blob(std::span<const std::byte> b, std::size_t& pos) {
+    const std::uint32_t n = read_u32(b, pos);
+    if (n > b.size() - pos) { throw std::runtime_error("distributed control frame truncated (blob)"); }
+    std::vector<std::byte> out(b.begin() + static_cast<std::ptrdiff_t>(pos),
+                               b.begin() + static_cast<std::ptrdiff_t>(pos + n));
+    pos += n;
+    return out;
+}
+
+void append_str_vec(std::vector<std::byte>& buf, const std::vector<std::string>& v) {
+    append_u32(buf, static_cast<std::uint32_t>(v.size()));
+    for (const auto& s : v) { append_str(buf, s); }
+}
+
+std::vector<std::string> read_str_vec(std::span<const std::byte> b, std::size_t& pos) {
+    const std::uint32_t n = read_u32(b, pos);
+    std::vector<std::string> v;
+    v.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) { v.push_back(read_str(b, pos)); }
+    return v;
+}
+
 std::uint64_t now_steady_ns() noexcept {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -142,7 +171,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 2U;
+constexpr std::uint32_t kWorkerSpecVersion = 3U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -211,6 +240,20 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
         append_u32(buf, sl.begin);
         append_u32(buf, sl.end);
     }
+    const auto& pt = o.pd_transfer;
+    append_str_vec(buf, pt.transfer_backends);
+    append_str_vec(buf, pt.intra_node_backends);
+    append_str_vec(buf, pt.inter_node_backends);
+    append_str(buf, pt.data_bind_host);
+    append_str(buf, pt.advertised_host);
+    append_str_vec(buf, pt.rdma_hcas);
+    append_u32(buf, static_cast<std::uint32_t>(pt.rdma_gid_index));
+    append_u8(buf, pt.rdma_traffic_class);
+    append_u8(buf, pt.rdma_sl);
+    append_u32(buf, pt.rdma_qps_per_rail);
+    append_u32(buf, pt.staging_ring_mb);
+    append_u32(buf, pt.transfer_timeout_ms);
+    append_u32(buf, pt.disconnect_deadline_ms);
     return buf;
 }
 
@@ -287,6 +330,20 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
         q.stage_layers[i].begin = read_u32(bytes, pos);
         q.stage_layers[i].end   = read_u32(bytes, pos);
     }
+    auto& pt                  = o.pd_transfer;
+    pt.transfer_backends      = read_str_vec(bytes, pos);
+    pt.intra_node_backends    = read_str_vec(bytes, pos);
+    pt.inter_node_backends    = read_str_vec(bytes, pos);
+    pt.data_bind_host         = read_str(bytes, pos);
+    pt.advertised_host        = read_str(bytes, pos);
+    pt.rdma_hcas              = read_str_vec(bytes, pos);
+    pt.rdma_gid_index         = static_cast<int>(read_u32(bytes, pos));
+    pt.rdma_traffic_class     = read_u8(bytes, pos);
+    pt.rdma_sl                = read_u8(bytes, pos);
+    pt.rdma_qps_per_rail      = read_u32(bytes, pos);
+    pt.staging_ring_mb        = read_u32(bytes, pos);
+    pt.transfer_timeout_ms    = read_u32(bytes, pos);
+    pt.disconnect_deadline_ms = read_u32(bytes, pos);
     return spec;
 }
 
@@ -441,8 +498,36 @@ struct DistributedExecutionDriver::Impl {
         bool local_done = false;
         std::unordered_set<std::uint32_t> pending_ranks;
     };
+    struct PendingPdTx {
+        bool local_done = false;
+        std::unordered_set<std::uint32_t> pending_ranks;
+        bool all_ok           = true;
+        bool all_retired      = true;
+        std::size_t bytes     = 0;
+        double max_ms         = 0.0;
+        std::string backend;
+        std::string error;
+    };
+    struct PdRpcReply {
+        bool ok = false;
+        std::string error;
+        std::vector<std::byte> payload;
+    };
+    struct PdConnKey {
+        std::uint32_t local_rank = 0;
+        model::PdPeerHandle remote{};
+        context::StorageTier tier = context::StorageTier::Device;
+        auto operator<=>(const PdConnKey&) const = default;
+    };
+
     std::mutex bus_mu;
     std::unordered_map<std::uint64_t, PendingArenaTx> pending_arena_txs;
+    std::unordered_map<std::uint64_t, PendingPdTx> pending_pd_txs;
+    std::unordered_map<std::uint64_t, PdRpcReply> pd_rpc_replies;
+    std::set<PdConnKey> connected_pd_peers;
+    std::uint64_t next_pd_rpc_id = 1;
+    std::vector<std::optional<model::PdEndpointLayout>> pd_rank_layouts;
+    std::optional<model::PdInstanceLayout> full_pd_layout;
 
     std::unordered_set<std::uint32_t> ready_ranks;
     std::string fatal_error;
@@ -452,6 +537,7 @@ struct DistributedExecutionDriver::Impl {
         const std::uint32_t dp_sz = std::max(1U, topo.config.dp_size);
         replica_member_counts.assign(dp_sz, 0U);
         rank_mask_plans.assign(world_size, RankMaskPlan{});
+        pd_rank_layouts.assign(world_size, std::nullopt);
         for (std::uint32_t r = 0; r < world_size; ++r) {
             const auto& rid = topo.rank(r);
             replica_member_counts[rid.dp.rank] += 1U;
@@ -939,6 +1025,9 @@ struct DistributedExecutionDriver::Impl {
             if (r0_desc.model_spec.vocab_size > 0U) {
                 full_mask_words = (r0_desc.model_spec.vocab_size + 31U) / 32U;
             }
+            if (!r0_desc.pd_layout.architecture.empty() && !pd_rank_layouts.empty()) {
+                pd_rank_layouts[0] = r0_desc.pd_layout;
+            }
 
             // 7. Wait for WorkerAckOp::Ready from every worker rank (fail fast on error/death)
             const auto ready_deadline = std::chrono::steady_clock::now() +
@@ -967,6 +1056,20 @@ struct DistributedExecutionDriver::Impl {
                         std::to_string(worker_ranks.size()) + " ready)");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            bool all_pd = !pd_rank_layouts.empty();
+            for (const auto& ep : pd_rank_layouts) {
+                if (!ep.has_value()) { all_pd = false; break; }
+            }
+            if (all_pd) {
+                model::PdInstanceLayout inst{};
+                inst.topology         = topo;
+                inst.logical_abi_hash = pd_rank_layouts[0]->logical_abi_hash;
+                inst.draft_abi_hash   = pd_rank_layouts[0]->draft_abi_hash;
+                inst.block_tokens     = pd_rank_layouts[0]->block_tokens;
+                inst.rank_layouts.reserve(pd_rank_layouts.size());
+                for (const auto& ep : pd_rank_layouts) { inst.rank_layouts.push_back(*ep); }
+                full_pd_layout = std::move(inst);
             }
             log::info("dist_driver", "all " + std::to_string(world_size) +
                                          " ranks ready on two-tier control plane");
@@ -1038,6 +1141,13 @@ struct DistributedExecutionDriver::Impl {
                             rank_mask_plans[ack.rank].word_begin = read_u32(body, pos);
                             rank_mask_plans[ack.rank].word_count = read_u32(body, pos);
                             rank_mask_plans[ack.rank].reported   = true;
+                            if (pos + 4U <= body.size()) {
+                                const auto ep_blob = read_blob(body, pos);
+                                if (!ep_blob.empty() && ack.rank < pd_rank_layouts.size()) {
+                                    pd_rank_layouts[ack.rank] =
+                                        model::decode_pd_endpoint_layout(ep_blob);
+                                }
+                            }
                         }
                         break;
                     }
@@ -1058,6 +1168,39 @@ struct DistributedExecutionDriver::Impl {
                         const std::uint64_t tid = read_u64(body, pos);
                         if (auto it = pending_arena_txs.find(tid); it != pending_arena_txs.end()) {
                             it->second.pending_ranks.erase(ack.rank);
+                        }
+                        break;
+                    }
+                    case WorkerAckOp::PdReply: {
+                        std::size_t pos          = 0;
+                        const std::uint64_t rpc  = read_u64(body, pos);
+                        PdRpcReply rep{};
+                        rep.ok      = (read_u8(body, pos) != 0U);
+                        rep.error   = read_str(body, pos);
+                        rep.payload = read_blob(body, pos);
+                        pd_rpc_replies[rpc] = std::move(rep);
+                        break;
+                    }
+                    case WorkerAckOp::PdTransferDone: {
+                        std::size_t pos         = 0;
+                        const std::uint64_t tid = read_u64(body, pos);
+                        const bool ok           = (read_u8(body, pos) != 0U);
+                        const bool retired      = (read_u8(body, pos) != 0U);
+                        const std::size_t bytes = static_cast<std::size_t>(read_u64(body, pos));
+                        const double dur_ms     = read_f64(body, pos);
+                        const std::string be    = read_str(body, pos);
+                        const std::string err   = read_str(body, pos);
+                        if (auto it = pending_pd_txs.find(tid); it != pending_pd_txs.end()) {
+                            auto& pt = it->second;
+                            if (!ok) {
+                                pt.all_ok = false;
+                                if (pt.error.empty()) { pt.error = err; }
+                            }
+                            if (!retired) { pt.all_retired = false; }
+                            pt.bytes += bytes;
+                            if (dur_ms > pt.max_ms) { pt.max_ms = dur_ms; }
+                            if (pt.backend.empty() && !be.empty()) { pt.backend = be; }
+                            pt.pending_ranks.erase(ack.rank);
                         }
                         break;
                     }
@@ -1481,6 +1624,290 @@ std::vector<std::uint64_t> DistributedExecutionDriver::poll_arena_transfers() {
     return completed;
 }
 
+
+std::optional<model::PdInstanceLayout> DistributedExecutionDriver::pd_instance_layout() const {
+    if (impl_->full_pd_layout.has_value()) { return impl_->full_pd_layout; }
+    return impl_->local_backend->pd_instance_layout();
+}
+
+std::vector<std::byte> DistributedExecutionDriver::pd_prepare_connect_offer(
+    std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+    const model::PdPeerHandle& remote_peer, context::StorageTier tier) {
+    if (local_rank == 0U) {
+        return impl_->local_backend->pd_prepare_connect_offer(0U, local_peer, remote_peer, tier);
+    }
+    std::uint64_t rpc_id = 0;
+    {
+        std::lock_guard lk(impl_->bus_mu);
+        rpc_id = impl_->next_pd_rpc_id++;
+        std::vector<std::byte> frame;
+        append_u8(frame, static_cast<std::uint8_t>(ControlOp::PdPrepareOffer));
+        append_u64(frame, rpc_id);
+        append_u32(frame, local_rank);
+        append_u64(frame, local_peer.instance_id);
+        append_u64(frame, local_peer.incarnation_epoch);
+        append_u32(frame, local_peer.global_rank);
+        append_u64(frame, remote_peer.instance_id);
+        append_u64(frame, remote_peer.incarnation_epoch);
+        append_u32(frame, remote_peer.global_rank);
+        append_u8(frame, static_cast<std::uint8_t>(tier));
+        if (!impl_->try_broadcast_control_locked(frame)) {
+            throw std::runtime_error("DistributedExecutionDriver: PdPrepareOffer broadcast failed");
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lk(impl_->bus_mu);
+            impl_->drain_bus_acks();
+            if (!impl_->fatal_error.empty()) { throw std::runtime_error(impl_->fatal_error); }
+            if (auto it = impl_->pd_rpc_replies.find(rpc_id); it != impl_->pd_rpc_replies.end()) {
+                auto rep = std::move(it->second);
+                impl_->pd_rpc_replies.erase(it);
+                if (!rep.ok) { throw std::runtime_error(rep.error); }
+                return std::move(rep.payload);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    throw std::runtime_error("DistributedExecutionDriver: PdPrepareOffer timed out on rank " +
+                             std::to_string(local_rank));
+}
+
+std::vector<std::byte> DistributedExecutionDriver::pd_accept_peer(
+    std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+    const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+    std::span<const std::byte> client_offer) {
+    if (local_rank == 0U) {
+        return impl_->local_backend->pd_accept_peer(0U, local_peer, remote_peer, tier, client_offer);
+    }
+    std::uint64_t rpc_id = 0;
+    {
+        std::lock_guard lk(impl_->bus_mu);
+        rpc_id = impl_->next_pd_rpc_id++;
+        std::vector<std::byte> frame;
+        append_u8(frame, static_cast<std::uint8_t>(ControlOp::PdAcceptPeer));
+        append_u64(frame, rpc_id);
+        append_u32(frame, local_rank);
+        append_u64(frame, local_peer.instance_id);
+        append_u64(frame, local_peer.incarnation_epoch);
+        append_u32(frame, local_peer.global_rank);
+        append_u64(frame, remote_peer.instance_id);
+        append_u64(frame, remote_peer.incarnation_epoch);
+        append_u32(frame, remote_peer.global_rank);
+        append_u8(frame, static_cast<std::uint8_t>(tier));
+        append_blob(frame, client_offer);
+        if (!impl_->try_broadcast_control_locked(frame)) {
+            throw std::runtime_error("DistributedExecutionDriver: PdAcceptPeer broadcast failed");
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lk(impl_->bus_mu);
+            impl_->drain_bus_acks();
+            if (!impl_->fatal_error.empty()) { throw std::runtime_error(impl_->fatal_error); }
+            if (auto it = impl_->pd_rpc_replies.find(rpc_id); it != impl_->pd_rpc_replies.end()) {
+                auto rep = std::move(it->second);
+                impl_->pd_rpc_replies.erase(it);
+                if (!rep.ok) { throw std::runtime_error(rep.error); }
+                return std::move(rep.payload);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    throw std::runtime_error("DistributedExecutionDriver: PdAcceptPeer timed out on rank " +
+                             std::to_string(local_rank));
+}
+
+std::string DistributedExecutionDriver::pd_connect_peer(
+    std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
+    const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+    std::span<const std::byte> server_answer) {
+    std::string chosen;
+    if (local_rank == 0U) {
+        chosen = impl_->local_backend->pd_connect_peer(0U, local_peer, remote_peer, tier,
+                                                       server_answer);
+    } else {
+        std::uint64_t rpc_id = 0;
+        {
+            std::lock_guard lk(impl_->bus_mu);
+            rpc_id = impl_->next_pd_rpc_id++;
+            std::vector<std::byte> frame;
+            append_u8(frame, static_cast<std::uint8_t>(ControlOp::PdConnectPeer));
+            append_u64(frame, rpc_id);
+            append_u32(frame, local_rank);
+            append_u64(frame, local_peer.instance_id);
+            append_u64(frame, local_peer.incarnation_epoch);
+            append_u32(frame, local_peer.global_rank);
+            append_u64(frame, remote_peer.instance_id);
+            append_u64(frame, remote_peer.incarnation_epoch);
+            append_u32(frame, remote_peer.global_rank);
+            append_u8(frame, static_cast<std::uint8_t>(tier));
+            append_blob(frame, server_answer);
+            if (!impl_->try_broadcast_control_locked(frame)) {
+                throw std::runtime_error("DistributedExecutionDriver: PdConnectPeer broadcast failed");
+            }
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        bool got            = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard lk(impl_->bus_mu);
+                impl_->drain_bus_acks();
+                if (!impl_->fatal_error.empty()) { throw std::runtime_error(impl_->fatal_error); }
+                if (auto it = impl_->pd_rpc_replies.find(rpc_id);
+                    it != impl_->pd_rpc_replies.end()) {
+                    auto rep = std::move(it->second);
+                    impl_->pd_rpc_replies.erase(it);
+                    if (!rep.ok) { throw std::runtime_error(rep.error); }
+                    chosen.assign(reinterpret_cast<const char*>(rep.payload.data()),
+                                  rep.payload.size());
+                    got = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        if (!got) {
+            throw std::runtime_error("DistributedExecutionDriver: PdConnectPeer timed out on rank " +
+                                     std::to_string(local_rank));
+        }
+    }
+    std::lock_guard lk(impl_->bus_mu);
+    impl_->connected_pd_peers.insert(Impl::PdConnKey{local_rank, remote_peer, tier});
+    return chosen;
+}
+
+bool DistributedExecutionDriver::pd_is_peer_connected(std::uint32_t local_rank,
+                                                      const model::PdPeerHandle& remote_peer,
+                                                      context::StorageTier tier) const {
+    if (local_rank == 0U) {
+        return impl_->local_backend->pd_is_peer_connected(0U, remote_peer, tier);
+    }
+    std::lock_guard lk(impl_->bus_mu);
+    return impl_->connected_pd_peers.contains(Impl::PdConnKey{local_rank, remote_peer, tier});
+}
+
+bool DistributedExecutionDriver::submit_pd_transfer(
+    std::uint64_t transfer_id, std::span<const model::PdRankTransferJob> jobs) {
+    std::map<std::uint32_t, std::vector<model::PdRankTransferJob>> by_rank;
+    for (const auto& j : jobs) { by_rank[j.dst_rank].push_back(j); }
+
+    bool has_rank0 = false;
+    if (auto it = by_rank.find(0U); it != by_rank.end()) {
+        has_rank0 = true;
+        if (!impl_->local_backend->submit_pd_transfer(transfer_id, it->second)) { return false; }
+    }
+
+    std::vector<engine::RankDelta> deltas;
+    std::unordered_set<std::uint32_t> pending_remote;
+    for (const auto& [r, rjobs] : by_rank) {
+        if (r == 0U) { continue; }
+        pending_remote.insert(r);
+        std::vector<std::byte> d;
+        append_u64(d, transfer_id);
+        append_u32(d, static_cast<std::uint32_t>(rjobs.size()));
+        for (const auto& j : rjobs) {
+            append_u64(d, j.remote_peer.instance_id);
+            append_u64(d, j.remote_peer.incarnation_epoch);
+            append_u32(d, j.remote_peer.global_rank);
+            append_u8(d, static_cast<std::uint8_t>(j.tier));
+            append_u32(d, static_cast<std::uint32_t>(j.ops.size()));
+            for (const auto& op : j.ops) {
+                append_u64(d, op.src_offset);
+                append_u64(d, op.dst_offset);
+                append_u64(d, static_cast<std::uint64_t>(op.bytes));
+                append_u64(d, static_cast<std::uint64_t>(op.src_pitch));
+                append_u64(d, static_cast<std::uint64_t>(op.dst_pitch));
+                append_u64(d, static_cast<std::uint64_t>(op.height));
+            }
+        }
+        deltas.push_back(engine::RankDelta{r, std::move(d)});
+    }
+
+    std::lock_guard lk(impl_->bus_mu);
+    Impl::PendingPdTx tx{};
+    tx.local_done                   = !has_rank0;
+    tx.pending_ranks                = std::move(pending_remote);
+    impl_->pending_pd_txs[transfer_id] = std::move(tx);
+    if (!deltas.empty()) {
+        std::vector<std::byte> shared;
+        append_u8(shared, static_cast<std::uint8_t>(ControlOp::PdSubmitTransfer));
+        if (!impl_->try_broadcast_control_locked(shared, deltas)) {
+            impl_->pending_pd_txs.erase(transfer_id);
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<model::PdTransferResult> DistributedExecutionDriver::poll_pd_transfers() {
+    auto local_done = impl_->local_backend->poll_pd_transfers();
+    std::vector<model::PdTransferResult> completed;
+    std::lock_guard lk(impl_->bus_mu);
+    impl_->drain_bus_acks();
+    for (auto& c : local_done) {
+        if (auto it = impl_->pending_pd_txs.find(c.transfer_id); it != impl_->pending_pd_txs.end()) {
+            auto& pt = it->second;
+            pt.local_done = true;
+            if (!c.ok) {
+                pt.all_ok = false;
+                if (pt.error.empty()) { pt.error = c.error; }
+            }
+            if (!c.remote_retired) { pt.all_retired = false; }
+            pt.bytes += c.bytes;
+            if (c.duration_ms > pt.max_ms) { pt.max_ms = c.duration_ms; }
+            if (pt.backend.empty() && !c.backend.empty()) { pt.backend = c.backend; }
+        }
+    }
+    for (auto it = impl_->pending_pd_txs.begin(); it != impl_->pending_pd_txs.end();) {
+        if (it->second.local_done && it->second.pending_ranks.empty()) {
+            auto& pt = it->second;
+            completed.push_back(model::PdTransferResult{it->first, pt.all_ok, pt.all_retired,
+                                                        pt.bytes, pt.max_ms,
+                                                        std::move(pt.backend),
+                                                        std::move(pt.error)});
+            it = impl_->pending_pd_txs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return completed;
+}
+
+void DistributedExecutionDriver::pd_disconnect_peer(const model::PdPeerHandle& remote_peer,
+                                                    std::uint32_t deadline_ms) {
+    {
+        std::lock_guard lk(impl_->bus_mu);
+        for (auto it = impl_->connected_pd_peers.begin(); it != impl_->connected_pd_peers.end();) {
+            if (it->remote == remote_peer) {
+                it = impl_->connected_pd_peers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        std::vector<std::byte> frame;
+        append_u8(frame, static_cast<std::uint8_t>(ControlOp::PdDisconnectPeer));
+        append_u64(frame, remote_peer.instance_id);
+        append_u64(frame, remote_peer.incarnation_epoch);
+        append_u32(frame, remote_peer.global_rank);
+        append_u32(frame, deadline_ms);
+        (void)impl_->try_broadcast_control_locked(frame);
+    }
+    impl_->local_backend->pd_disconnect_peer(remote_peer, deadline_ms);
+}
+
+void DistributedExecutionDriver::pd_disconnect_inbound(std::uint64_t instance_id,
+                                                       std::uint64_t incarnation_epoch) {
+    std::vector<std::byte> frame;
+    append_u8(frame, static_cast<std::uint8_t>(ControlOp::PdDisconnectInbound));
+    append_u64(frame, instance_id);
+    append_u64(frame, incarnation_epoch);
+    (void)impl_->try_broadcast_control(frame);
+    impl_->local_backend->pd_disconnect_inbound(instance_id, incarnation_epoch);
+}
+
 model::ModelInstance* DistributedExecutionDriver::local_instance() noexcept {
     return impl_->owned_local_instance.get();
 }
@@ -1511,11 +1938,18 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
     if (descriptor != nullptr) {
         append_u32(ready_msg, descriptor->local_mask_word_begin);
         append_u32(ready_msg, descriptor->local_mask_word_count);
+        if (!descriptor->pd_layout.architecture.empty()) {
+            append_blob(ready_msg, model::encode_pd_endpoint_layout(descriptor->pd_layout));
+        } else {
+            append_u32(ready_msg, 0U);
+        }
     }
     shm_worker.send_ack(0U, 0, ready_msg);
 
     std::uint64_t in_flight          = 0;
-    std::uint64_t in_flight_transfers = 0;
+    std::uint64_t in_flight_transfers    = 0;
+    std::uint64_t in_flight_pd_transfers = 0;
+    const std::uint32_t my_global_rank   = (descriptor != nullptr) ? descriptor->rank : shm_worker.rank();
     bool shutdown_rx                 = false;
     const std::uint32_t my_dp_rank =
         (descriptor != nullptr) ? descriptor->topology.rank(descriptor->rank).dp.rank : 0U;
@@ -1631,6 +2065,139 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 }
                 break;
             }
+            case ControlOp::PdPrepareOffer: {
+                std::size_t pos          = 0;
+                const std::uint64_t rpc  = read_u64(body, pos);
+                const std::uint32_t trk  = read_u32(body, pos);
+                if (trk != my_global_rank) { break; }
+                model::PdPeerHandle lp{read_u64(body, pos), read_u64(body, pos), read_u32(body, pos)};
+                model::PdPeerHandle rp{read_u64(body, pos), read_u64(body, pos), read_u32(body, pos)};
+                const auto tier = static_cast<context::StorageTier>(read_u8(body, pos));
+                std::vector<std::byte> ack;
+                append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::PdReply));
+                append_u64(ack, rpc);
+                try {
+                    const auto offer = backend.pd_prepare_connect_offer(my_global_rank, lp, rp, tier);
+                    append_u8(ack, 1U);
+                    append_str(ack, {});
+                    append_blob(ack, offer);
+                } catch (const std::exception& ex) {
+                    append_u8(ack, 0U);
+                    append_str(ack, ex.what());
+                    append_u32(ack, 0U);
+                }
+                shm_worker.send_ack(rpc, 0, ack);
+                break;
+            }
+            case ControlOp::PdAcceptPeer: {
+                std::size_t pos          = 0;
+                const std::uint64_t rpc  = read_u64(body, pos);
+                const std::uint32_t trk  = read_u32(body, pos);
+                if (trk != my_global_rank) { break; }
+                model::PdPeerHandle lp{read_u64(body, pos), read_u64(body, pos), read_u32(body, pos)};
+                model::PdPeerHandle rp{read_u64(body, pos), read_u64(body, pos), read_u32(body, pos)};
+                const auto tier        = static_cast<context::StorageTier>(read_u8(body, pos));
+                const auto offer_blob  = read_blob(body, pos);
+                std::vector<std::byte> ack;
+                append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::PdReply));
+                append_u64(ack, rpc);
+                try {
+                    const auto ans = backend.pd_accept_peer(my_global_rank, lp, rp, tier, offer_blob);
+                    append_u8(ack, 1U);
+                    append_str(ack, {});
+                    append_blob(ack, ans);
+                } catch (const std::exception& ex) {
+                    append_u8(ack, 0U);
+                    append_str(ack, ex.what());
+                    append_u32(ack, 0U);
+                }
+                shm_worker.send_ack(rpc, 0, ack);
+                break;
+            }
+            case ControlOp::PdConnectPeer: {
+                std::size_t pos          = 0;
+                const std::uint64_t rpc  = read_u64(body, pos);
+                const std::uint32_t trk  = read_u32(body, pos);
+                if (trk != my_global_rank) { break; }
+                model::PdPeerHandle lp{read_u64(body, pos), read_u64(body, pos), read_u32(body, pos)};
+                model::PdPeerHandle rp{read_u64(body, pos), read_u64(body, pos), read_u32(body, pos)};
+                const auto tier       = static_cast<context::StorageTier>(read_u8(body, pos));
+                const auto ans_blob   = read_blob(body, pos);
+                std::vector<std::byte> ack;
+                append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::PdReply));
+                append_u64(ack, rpc);
+                try {
+                    const auto be = backend.pd_connect_peer(my_global_rank, lp, rp, tier, ans_blob);
+                    append_u8(ack, 1U);
+                    append_str(ack, {});
+                    append_blob(ack, std::as_bytes(std::span(be)));
+                } catch (const std::exception& ex) {
+                    append_u8(ack, 0U);
+                    append_str(ack, ex.what());
+                    append_u32(ack, 0U);
+                }
+                shm_worker.send_ack(rpc, 0, ack);
+                break;
+            }
+            case ControlOp::PdSubmitTransfer: {
+                if (msg.rank_delta.empty()) { break; }
+                std::size_t pos          = 0;
+                const std::span<const std::byte> db(msg.rank_delta);
+                const std::uint64_t tid  = read_u64(db, pos);
+                const std::uint32_t nj   = read_u32(db, pos);
+                std::vector<model::PdRankTransferJob> jobs;
+                jobs.reserve(nj);
+                for (std::uint32_t i = 0; i < nj; ++i) {
+                    model::PdRankTransferJob j{};
+                    j.dst_rank                      = my_global_rank;
+                    j.remote_peer.instance_id       = read_u64(db, pos);
+                    j.remote_peer.incarnation_epoch = read_u64(db, pos);
+                    j.remote_peer.global_rank       = read_u32(db, pos);
+                    j.tier = static_cast<context::StorageTier>(read_u8(db, pos));
+                    const std::uint32_t nops = read_u32(db, pos);
+                    j.ops.reserve(nops);
+                    for (std::uint32_t k = 0; k < nops; ++k) {
+                        model::PdTransferOp op{};
+                        op.src_offset = read_u64(db, pos);
+                        op.dst_offset = read_u64(db, pos);
+                        op.bytes      = static_cast<std::size_t>(read_u64(db, pos));
+                        op.src_pitch  = static_cast<std::size_t>(read_u64(db, pos));
+                        op.dst_pitch  = static_cast<std::size_t>(read_u64(db, pos));
+                        op.height     = static_cast<std::size_t>(read_u64(db, pos));
+                        j.ops.push_back(op);
+                    }
+                    jobs.push_back(std::move(j));
+                }
+                if (backend.submit_pd_transfer(tid, jobs)) {
+                    ++in_flight_pd_transfers;
+                } else {
+                    std::vector<std::byte> ack;
+                    append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::PdTransferDone));
+                    append_u64(ack, tid);
+                    append_u8(ack, 0U);
+                    append_u8(ack, 1U);
+                    append_u64(ack, 0U);
+                    append_f64(ack, 0.0);
+                    append_str(ack, {});
+                    append_str(ack, "worker failed to submit PD transfer");
+                    shm_worker.send_ack(tid, -1, ack);
+                }
+                break;
+            }
+            case ControlOp::PdDisconnectPeer: {
+                std::size_t pos = 0;
+                model::PdPeerHandle rp{read_u64(body, pos), read_u64(body, pos), read_u32(body, pos)};
+                const std::uint32_t dl_ms = read_u32(body, pos);
+                backend.pd_disconnect_peer(rp, dl_ms);
+                break;
+            }
+            case ControlOp::PdDisconnectInbound: {
+                std::size_t pos = 0;
+                const std::uint64_t iid = read_u64(body, pos);
+                const std::uint64_t ep  = read_u64(body, pos);
+                backend.pd_disconnect_inbound(iid, ep);
+                break;
+            }
             case ControlOp::Shutdown:
                 shutdown_rx = true;
                 break;
@@ -1640,7 +2207,7 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
     try {
         while (!stop_flag.load(std::memory_order_acquire) && shm_worker.leader_alive() &&
                !shutdown_rx) {
-            const auto wait_us = (in_flight > 0U || in_flight_transfers > 0U)
+            const auto wait_us = (in_flight > 0U || in_flight_transfers > 0U || in_flight_pd_transfers > 0U)
                                      ? std::chrono::microseconds(100)
                                      : std::chrono::microseconds(2000);
             if (auto msg = shm_worker.wait_broadcast_with_fds(wait_us, {})) {
@@ -1683,6 +2250,22 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                     append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::TransferDone));
                     append_u64(ack, tid);
                     shm_worker.send_ack(tid, 0, ack);
+                }
+            }
+
+            if (in_flight_pd_transfers > 0U) {
+                for (const auto& r : backend.poll_pd_transfers()) {
+                    if (in_flight_pd_transfers > 0U) { --in_flight_pd_transfers; }
+                    std::vector<std::byte> ack;
+                    append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::PdTransferDone));
+                    append_u64(ack, r.transfer_id);
+                    append_u8(ack, r.ok ? 1U : 0U);
+                    append_u8(ack, r.remote_retired ? 1U : 0U);
+                    append_u64(ack, static_cast<std::uint64_t>(r.bytes));
+                    append_f64(ack, r.duration_ms);
+                    append_str(ack, r.backend);
+                    append_str(ack, r.error);
+                    shm_worker.send_ack(r.transfer_id, r.ok ? 0 : -1, ack);
                 }
             }
         }

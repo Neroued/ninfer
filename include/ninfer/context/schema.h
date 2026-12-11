@@ -72,6 +72,11 @@ struct ContextSchema {
     std::vector<PagedTrackSpec> paged_tracks;
     std::optional<StateImageSpec> state_image;
     std::vector<LogicalLayerBinding> layer_bindings;
+    // Optional parallelism- & hardware-independent logical ABI hashes populated by L2 models.
+    // When logical_abi_override is non-zero, compile_schema() uses it for logical_abi_fingerprint
+    // and kv_abi_fingerprint so heterogeneous PP/TP/DP/CP instances share identical PrefixKeys.
+    Hash128 logical_abi_override{};
+    Hash128 draft_abi_fingerprint{};
 };
 
 struct CompiledPlaneLayout {
@@ -131,6 +136,8 @@ struct CompiledContextSchema {
     bool has_windowed_tracks          = false;
     std::uint32_t exact_replay_tokens = 0;
     Hash128 kv_abi_fingerprint{};
+    Hash128 logical_abi_fingerprint{};
+    Hash128 draft_abi_fingerprint{};
 
     [[nodiscard]] bool has_state_image() const noexcept { return state_image.has_value(); }
 

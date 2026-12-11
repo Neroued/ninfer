@@ -15,6 +15,7 @@
 #include "qwen3_5/execution/text.h"
 #include "qwen3_5/weights.h"
 #include "ninfer/comm/collective.h"
+#include "ninfer/comm/transfer.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/comm/pipeline_link.h"
 #include "ninfer/core/buffer.h"
@@ -392,6 +393,7 @@ struct Qwen35InstanceState {
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
     DeviceBuffer token_counts_dev;
+    PinnedHostBuffer penalty_seed_one_pinned;
     std::vector<bool> row_penalties_zeroed;
     StepMetaLayout meta_layout{};
     RaggedGraphMetaLayout ragged_graph_layout{};
@@ -411,6 +413,7 @@ struct Qwen35InstanceState {
     std::uint32_t effective_max_context_tokens = 0;
 
     std::unique_ptr<Qwen35StepExecutor> step_executor;
+    std::unique_ptr<comm::PdTransferHub> pd_hub;
     std::unique_ptr<GpuExecutionBackend> gpu_backend;
     std::unique_ptr<model::MultimodalPreprocessor> mm_preprocessor;
     model::ModelRuntimeDescriptor runtime_desc{};

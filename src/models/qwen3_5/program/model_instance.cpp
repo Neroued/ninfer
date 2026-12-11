@@ -26,6 +26,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.rank            = config.rank;
 
     runtime_desc.model_spec.context_schema                = ctx_layout.compiled;
+    runtime_desc.pd_layout                                = ctx_layout.pd_layout;
     runtime_desc.model_spec.vocab_size                    = model_cfg.text.vocab_size;
     runtime_desc.model_spec.eos_token_ids                 = model_cfg.eos_token_ids;
     runtime_desc.model_spec.max_context_tokens            = effective_max_context_tokens;

@@ -130,6 +130,7 @@ struct EngineCore::Impl {
         bool imported_from_pd               = false;
         std::uint32_t pd_imported_tokens    = 0;
         std::optional<TokenId> pd_first_token{};
+        std::optional<model::TokenLogprob> pd_first_token_logprob{};
         RequestPhase phase                  = RequestPhase::Queued;
         FinishReason finish_reason          = FinishReason::None;
         std::string error;
@@ -265,6 +266,7 @@ struct EngineCore::Impl {
     void record_completed_status(const RequestRecord& r);
     void finalize_deferred_sequence_release(ReplicaState& rep, RequestRecord& req);
     void enter_fatal_state(std::string reason);
+    [[nodiscard]] std::optional<ExportedPrefillContext> export_prefill_sequence(ReplicaState& rep, RequestRecord& req);
     void finish_request_by_id(model::RequestId req_id, FinishReason reason,
                               model::StepId fence_step, std::string error_msg = {});
     [[nodiscard]] static bool patch_has_gpu_ops(const context::ContextStepPatch& p) noexcept;

@@ -92,13 +92,29 @@ public:
                                    std::function<void(ExportedPrefixLease)> on_done,
                                    std::uint64_t lora_id = 0);
 
+    void bind_export_lease_peer(std::uint64_t lease_id, context::PeerId decode_peer);
     void release_export_lease(std::uint64_t lease_id, context::RetirementFence fence = {});
-    void on_peer_disconnected(context::PeerId peer);
+    void on_peer_disconnected(context::PeerId peer,
+                              std::vector<std::uint64_t> explicit_lease_ids = {});
     void on_peer_quarantine_reclaimed(context::PeerId peer, context::RetirementFence fence = {});
+
+    // Caches remote P's PdInstanceLayout (from Router/Hello) for heterogeneous PdRemapPlan compile.
+    void register_remote_pd_layout(context::PeerId peer, model::PdInstanceLayout layout);
+    [[nodiscard]] bool has_remote_pd_layout(context::PeerId peer) const;
+    [[nodiscard]] std::optional<model::PdInstanceLayout>
+    remote_pd_layout(context::PeerId peer) const;
+
+    // Legacy pure-CPU / unit-test import overload.
     [[nodiscard]] model::RequestId
     start_pd_import(RequestSpec spec, context::PeerId prefill_peer,
                     std::uint64_t remote_export_lease_id,
                     std::vector<context::TransferCopy> copies);
+
+    // Generalized Stage 5 zero-copy heterogeneous PD pull import (Prefix-Delta + 1D/2D Remap).
+    [[nodiscard]] model::RequestId
+    start_pd_manifest_import(RequestSpec spec, context::PeerId prefill_peer,
+                             std::uint64_t remote_export_lease_id,
+                             model::PdContextManifest src_manifest);
 
     // Thread-safe background demotion request (RT begins migration -> BG copies -> RT completes).
     void request_demote_to_host(std::uint32_t replica_idx, context::NodeId node_id,

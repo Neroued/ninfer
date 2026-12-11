@@ -40,7 +40,23 @@ public:
     EngineCore& operator=(EngineCore&&) noexcept;
 
     // Request lifecycle.
+    struct AdoptedPdSequence {
+        std::uint32_t local_replica_idx      = 0;
+        context::SequenceId seq_id           = context::kInvalidId;
+        SmallVector<context::SequenceId, 4> cp_seq_ids{};
+        context::TableRow table_row          = context::kInvalidIndex;
+        std::uint32_t published_blocks       = 0;
+        std::uint32_t cached_prompt_tokens   = 0;
+        context::PrefixKey last_prefix_key{};
+        bool has_draft_context               = false;
+        context::ContextStepPatch admit_patch{};
+        std::vector<context::ContextStepPatch> cp_admit_patches{};
+    };
+
     [[nodiscard]] model::RequestId submit(RequestSpec spec);
+    // Directly adopts an already-imported PD sequence into active Decoding (zero copy/re-match).
+    [[nodiscard]] model::RequestId adopt_imported_sequence(RequestSpec spec,
+                                                           AdoptedPdSequence adopted);
     bool cancel(model::RequestId request_id);
     [[nodiscard]] std::vector<RequestDeltaEvent> poll_events();
 

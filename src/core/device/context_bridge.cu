@@ -643,4 +643,168 @@ std::vector<std::uint64_t> GpuExecutionBackend::poll_arena_transfers() {
     return done;
 }
 
+
+void GpuExecutionBackend::attach_pd_port(model::PdTransferPort* port,
+                                         model::ExecutionTopology topology,
+                                         model::PdEndpointLayout rank_layout) {
+    std::lock_guard lk(pd_mu_);
+    pd_port_ = port;
+    if (port != nullptr) {
+        model::PdInstanceLayout inst{};
+        inst.topology         = std::move(topology);
+        inst.logical_abi_hash = rank_layout.logical_abi_hash;
+        inst.draft_abi_hash   = rank_layout.draft_abi_hash;
+        inst.block_tokens     = rank_layout.block_tokens;
+        inst.rank_layouts.push_back(std::move(rank_layout));
+        pd_single_layout_ = std::move(inst);
+    } else {
+        pd_single_layout_.reset();
+    }
+}
+
+std::optional<model::PdInstanceLayout> GpuExecutionBackend::pd_instance_layout() const {
+    std::lock_guard lk(pd_mu_);
+    return pd_single_layout_;
+}
+
+std::vector<std::byte> GpuExecutionBackend::pd_prepare_connect_offer(
+    std::uint32_t /*local_rank*/, const model::PdPeerHandle& local_peer,
+    const model::PdPeerHandle& remote_peer, context::StorageTier tier) {
+    model::PdTransferPort* port = nullptr;
+    {
+        std::lock_guard lk(pd_mu_);
+        port = pd_port_;
+    }
+    if (port == nullptr) { throw std::runtime_error("GpuExecutionBackend: PD port not attached"); }
+    return port->port_prepare_offer(local_peer, remote_peer, tier);
+}
+
+std::vector<std::byte> GpuExecutionBackend::pd_accept_peer(
+    std::uint32_t /*local_rank*/, const model::PdPeerHandle& local_peer,
+    const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+    std::span<const std::byte> client_offer) {
+    model::PdTransferPort* port = nullptr;
+    {
+        std::lock_guard lk(pd_mu_);
+        port = pd_port_;
+    }
+    if (port == nullptr) { throw std::runtime_error("GpuExecutionBackend: PD port not attached"); }
+    return port->port_accept_peer(local_peer, remote_peer, tier, client_offer);
+}
+
+std::string GpuExecutionBackend::pd_connect_peer(
+    std::uint32_t /*local_rank*/, const model::PdPeerHandle& local_peer,
+    const model::PdPeerHandle& remote_peer, context::StorageTier tier,
+    std::span<const std::byte> server_answer) {
+    model::PdTransferPort* port = nullptr;
+    {
+        std::lock_guard lk(pd_mu_);
+        port = pd_port_;
+    }
+    if (port == nullptr) { throw std::runtime_error("GpuExecutionBackend: PD port not attached"); }
+    return port->port_connect_peer(local_peer, remote_peer, tier, server_answer);
+}
+
+bool GpuExecutionBackend::pd_is_peer_connected(std::uint32_t /*local_rank*/,
+                                               const model::PdPeerHandle& remote_peer,
+                                               context::StorageTier tier) const {
+    model::PdTransferPort* port = nullptr;
+    {
+        std::lock_guard lk(pd_mu_);
+        port = pd_port_;
+    }
+    if (port == nullptr) { return false; }
+    return port->port_is_peer_connected(remote_peer, tier);
+}
+
+bool GpuExecutionBackend::submit_pd_transfer(std::uint64_t transfer_id,
+                                             std::span<const model::PdRankTransferJob> jobs) {
+    std::lock_guard lk(pd_mu_);
+    if (pd_port_ == nullptr) { return false; }
+    if (jobs.empty()) {
+        pd_immediate_done_.push_back(
+            model::PdTransferResult{transfer_id, true, true, 0U, 0.0, "noop", {}});
+        return true;
+    }
+    PendingPdTx pt{};
+    std::vector<std::uint64_t> submitted;
+    submitted.reserve(jobs.size());
+    try {
+        for (const auto& j : jobs) {
+            if (j.ops.empty()) { continue; }
+            const std::uint64_t tk = pd_port_->port_submit_pull(j.remote_peer, j.tier, j.ops);
+            submitted.push_back(tk);
+        }
+    } catch (const std::exception& ex) {
+        pd_immediate_done_.push_back(
+            model::PdTransferResult{transfer_id, false, false, 0U, 0.0, {}, ex.what()});
+        return true;
+    }
+    if (submitted.empty()) {
+        pd_immediate_done_.push_back(
+            model::PdTransferResult{transfer_id, true, true, 0U, 0.0, "noop", {}});
+        return true;
+    }
+    pt.remaining = submitted.size();
+    for (std::uint64_t tk : submitted) { pd_ticket_to_tid_[tk] = transfer_id; }
+    pd_pending_txs_[transfer_id] = std::move(pt);
+    return true;
+}
+
+std::vector<model::PdTransferResult> GpuExecutionBackend::poll_pd_transfers() {
+    std::lock_guard lk(pd_mu_);
+    std::vector<model::PdTransferResult> out;
+    if (!pd_immediate_done_.empty()) {
+        out.swap(pd_immediate_done_);
+    }
+    if (pd_port_ == nullptr) { return out; }
+    std::vector<model::PdTransferResult> raw;
+    pd_port_->port_poll_completions(raw);
+    for (auto& c : raw) {
+        auto it = pd_ticket_to_tid_.find(c.transfer_id);
+        if (it == pd_ticket_to_tid_.end()) { continue; }
+        const std::uint64_t tid = it->second;
+        pd_ticket_to_tid_.erase(it);
+        auto pit = pd_pending_txs_.find(tid);
+        if (pit == pd_pending_txs_.end()) { continue; }
+        auto& pt = pit->second;
+        if (!c.ok) {
+            pt.all_ok = false;
+            if (pt.error.empty()) { pt.error = c.error; }
+        }
+        if (!c.remote_retired) { pt.all_retired = false; }
+        pt.bytes += c.bytes;
+        if (c.duration_ms > pt.max_ms) { pt.max_ms = c.duration_ms; }
+        if (pt.backend.empty() && !c.backend.empty()) { pt.backend = c.backend; }
+        if (pt.remaining > 0U) { --pt.remaining; }
+        if (pt.remaining == 0U) {
+            out.push_back(model::PdTransferResult{tid, pt.all_ok, pt.all_retired, pt.bytes,
+                                                  pt.max_ms, std::move(pt.backend),
+                                                  std::move(pt.error)});
+            pd_pending_txs_.erase(pit);
+        }
+    }
+    return out;
+}
+
+void GpuExecutionBackend::pd_disconnect_peer(const model::PdPeerHandle& remote_peer,
+                                             std::uint32_t deadline_ms) {
+    model::PdTransferPort* port = nullptr;
+    {
+        std::lock_guard lk(pd_mu_);
+        port = pd_port_;
+    }
+    if (port != nullptr) { port->port_disconnect_peer(remote_peer, deadline_ms); }
+}
+
+void GpuExecutionBackend::pd_disconnect_inbound(std::uint64_t instance_id,
+                                                std::uint64_t incarnation_epoch) {
+    model::PdTransferPort* port = nullptr;
+    {
+        std::lock_guard lk(pd_mu_);
+        port = pd_port_;
+    }
+    if (port != nullptr) { port->port_disconnect_inbound(instance_id, incarnation_epoch); }
+}
+
 } // namespace ninfer

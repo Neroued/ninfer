@@ -273,6 +273,23 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
         if (!st.row_penalties_zeroed[w.table_row]) {
             zero_device_bytes_kernel_async(st.token_counts_dev.span().subspan(row_off, row_bytes),
                                            exec);
+            // PD-imported Decode starts with 1 token already sampled on Prefill (w.input_tokens[0]).
+            if (w.token_offset > 0U && w.input_tokens.size() == 1U) {
+                const TokenId tok0 = w.input_tokens[0];
+                if (tok0 >= 0 && static_cast<std::uint32_t>(tok0) < st.model_cfg.text.vocab_size) {
+                    if (st.penalty_seed_one_pinned.size() < sizeof(std::int32_t)) {
+                        st.penalty_seed_one_pinned = PinnedHostBuffer(sizeof(std::int32_t));
+                        const std::int32_t one = 1;
+                        std::memcpy(st.penalty_seed_one_pinned.data(), &one, sizeof(std::int32_t));
+                    }
+                    const std::size_t tok_off =
+                        row_off + static_cast<std::size_t>(tok0) * sizeof(std::int32_t);
+                    copy_bytes_async(
+                        st.token_counts_dev.span().subspan(tok_off, sizeof(std::int32_t)),
+                        st.penalty_seed_one_pinned.span().subspan(0, sizeof(std::int32_t)),
+                        exec);
+                }
+            }
             st.row_penalties_zeroed[w.table_row] = true;
         }
         sc.token_counts = reinterpret_cast<const std::int32_t*>(

@@ -60,6 +60,12 @@ void print_usage() {
                  "  --model <id>                   Served model identifier\n"
                  "  --family <name>                Frontend family: qwen | generic (default: qwen)\n"
                  "  --worker id=host:port[:role]   Register worker endpoint (repeatable)\n"
+                 "  --prefill-timeout-ms <ms>      Prefill phase timeout (default: 300000)\n"
+                 "  --import-timeout-ms <ms>       Decode PD import timeout (default: 60000)\n"
+                 "  --inter-token-timeout-ms <ms>  Decode inter-token idle timeout (default: 30000)\n"
+                 "  --reconnect-base-ms <ms>       Worker reconnect initial backoff (default: 500)\n"
+                 "  --reconnect-max-ms <ms>        Worker reconnect max backoff (default: 5000)\n"
+                 "  --mux-conns <n>                Mux TCP connections per worker (default: 2)\n"
                  "  --standby                      Start in Standby HA role\n"
                  "  --log-level <lvl>              trace | debug | info | warn | error\n"
                  "  --dry-run                      Validate config and print summary\n"
@@ -92,14 +98,18 @@ int main(int argc, char** argv) {
     try {
         if (!config_path.empty()) {
             const auto root = ninfer::config::ConfigNode::load_file(config_path);
-            constexpr std::array<std::string_view, 11> kAllowedRoot = {
+            constexpr std::array<std::string_view, 15> kAllowedRoot = {
                 "log_level",
                 "family",
                 "model_id",
                 "frontend_threads",
                 "mux_connections_per_peer",
                 "upstream_timeout_ms",
+                "prefill_timeout_ms",
+                "import_timeout_ms",
                 "inter_token_timeout_ms",
+                "reconnect_base_ms",
+                "reconnect_max_ms",
                 "standby",
                 "http",
                 "server",
@@ -114,8 +124,16 @@ int main(int argc, char** argv) {
                 root.u32_or("mux_connections_per_peer", cfg.mux_connections_per_peer);
             cfg.upstream_timeout_ms =
                 root.u32_or("upstream_timeout_ms", cfg.upstream_timeout_ms);
+            cfg.prefill_timeout_ms =
+                root.u32_or("prefill_timeout_ms", cfg.prefill_timeout_ms);
+            cfg.import_timeout_ms =
+                root.u32_or("import_timeout_ms", cfg.import_timeout_ms);
             cfg.inter_token_timeout_ms =
                 root.u32_or("inter_token_timeout_ms", cfg.inter_token_timeout_ms);
+            cfg.reconnect_base_ms =
+                root.u32_or("reconnect_base_ms", cfg.reconnect_base_ms);
+            cfg.reconnect_max_ms =
+                root.u32_or("reconnect_max_ms", cfg.reconnect_max_ms);
             if (root.bool_or("standby", false)) {
                 cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
             }
@@ -145,7 +163,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        // CLI overrides & repeatable --worker flags.
+        // CLI overrides & repeatable --worker flags (parse --model before --worker).
+        std::vector<std::string_view> cli_worker_specs;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
             if (arg == "--config" && i + 1 < argc) {
@@ -158,6 +177,18 @@ int main(int argc, char** argv) {
                 cfg.model_id = argv[++i];
             } else if (arg == "--family" && i + 1 < argc) {
                 family = argv[++i];
+            } else if (arg == "--prefill-timeout-ms" && i + 1 < argc) {
+                cfg.prefill_timeout_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            } else if (arg == "--import-timeout-ms" && i + 1 < argc) {
+                cfg.import_timeout_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            } else if (arg == "--inter-token-timeout-ms" && i + 1 < argc) {
+                cfg.inter_token_timeout_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            } else if (arg == "--reconnect-base-ms" && i + 1 < argc) {
+                cfg.reconnect_base_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            } else if (arg == "--reconnect-max-ms" && i + 1 < argc) {
+                cfg.reconnect_max_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            } else if (arg == "--mux-conns" && i + 1 < argc) {
+                cfg.mux_connections_per_peer = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
             } else if (arg == "--standby") {
                 cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
             } else if (arg == "--log-level" && i + 1 < argc) {
@@ -165,8 +196,11 @@ int main(int argc, char** argv) {
             } else if (arg == "--dry-run") {
                 dry_run = true;
             } else if (arg == "--worker" && i + 1 < argc) {
-                workers.push_back(parse_worker_cli(argv[++i], cfg.model_id));
+                cli_worker_specs.push_back(argv[++i]);
             }
+        }
+        for (const auto spec : cli_worker_specs) {
+            workers.push_back(parse_worker_cli(spec, cfg.model_id));
         }
 
         ninfer::log::set_level(ninfer::log::parse_level(log_level));
@@ -197,10 +231,16 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    router.start();
-    if (!workers.empty()) {
-        auto prov = std::make_shared<ninfer::router::StaticDiscoveryProvider>(std::move(workers));
-        router.attach_discovery(prov);
+    try {
+        router.start();
+        if (!workers.empty()) {
+            auto prov = std::make_shared<ninfer::router::StaticDiscoveryProvider>(std::move(workers));
+            router.attach_discovery(prov);
+        }
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "ninfer-router startup error: %s\n", ex.what());
+        router.stop();
+        return 1;
     }
 
     ninfer::log::info("ninfer-router", "listening on " + cfg.http.bind_host + ":" +

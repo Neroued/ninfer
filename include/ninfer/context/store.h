@@ -70,6 +70,36 @@ struct DeltaPollResult {
     bool overflowed           = false;
 };
 
+struct ExportedTrackBlocks {
+    std::uint32_t track_id         = 0;
+    std::uint32_t published_blocks = 0;
+    // Physical slots for logical blocks [0..blocks.size()); invalid SlotRef for unowned CP/SWA holes.
+    std::vector<SlotRef> blocks;
+};
+
+struct ExportedSequenceContext {
+    ReaderLeaseId lease_id = kInvalidId;
+    std::vector<NodeId> pinned_nodes;
+    std::vector<ExportedTrackBlocks> tracks;
+    std::optional<SlotRef> state_slot;
+    std::size_t ephemeral_bytes = 0;
+};
+
+struct ImportKvMatch {
+    std::uint32_t matched_blocks = 0;
+    std::vector<NodeId> node_ids;
+};
+
+struct PdImportAllocation {
+    SequenceId seq_id            = kInvalidId;
+    TableRow table_row           = kInvalidIndex;
+    std::uint32_t matched_blocks = 0;
+    // Per track: published_blocks == locally skipped prefix blocks; blocks[published_blocks..) are
+    // newly allocated Delta + tail slots that must be filled by PD transfer.
+    std::vector<ExportedTrackBlocks> tracks;
+    std::optional<SlotRef> state_slot;
+};
+
 // Pure-CPU L3 Unified Polymorphic Context Store.
 // Single contiguous VA dual-zone physical allocator (Low-end PagedTrack[] slabs + High-end uniform
 // StateImage pool), Radix prefix tree with topology-consistent 5-Pass O(1) tiered LRU eviction
@@ -199,13 +229,41 @@ public:
     std::size_t retract_waterline(StorageTier tier, std::size_t min_gap_bytes,
                                   ContextStepPatch& patch, RetirementFence fence = {});
 
+    [[nodiscard]] std::uint32_t sequence_published_blocks(SequenceId seq,
+                                                          std::uint32_t track_id = 0) const;
+    void set_sequence_importing(SequenceId seq, bool importing);
+
     // Remote reader leases (PD export / RDMA / IPC) and full-reader union delayed retirement.
     [[nodiscard]] ReaderLeaseId acquire_remote_reader(PeerId peer, StorageTier tier,
                                                       std::span<const NodeId> node_ids);
+    // Zero-copy atomic export of a completed sequence BEFORE release_sequence():
+    // pins all published Radix blocks and transfers ownership of unpublished tail pages + private
+    // terminal StateImage directly into a non-relocatable (PinnedExternal) RemoteLease.
+    [[nodiscard]] ExportedSequenceContext export_sequence_context(SequenceId seq,
+                                                                  PeerId peer = {});
+    bool bind_remote_reader_peer(ReaderLeaseId lease_id, PeerId peer);
+    std::size_t quarantine_lease(ReaderLeaseId lease_id, PeerId peer);
     void release_remote_reader(ReaderLeaseId lease_id, RetirementFence fence = {});
     std::size_t quarantine_peer(PeerId peer);
     std::size_t release_quarantined_peer(PeerId peer, RetirementFence fence = {});
+    [[nodiscard]] std::size_t
+    export_ephemeral_bytes(StorageTier tier = StorageTier::Device) const noexcept;
     std::size_t advance_completed_epochs(CompletedEpochs completed);
+
+    // Decode-side Prefix-Delta PD import helpers (pins matched KV first to prevent self-eviction,
+    // marks seq.importing=true to block waterline relocation during in-flight RDMA/IPC writes).
+    [[nodiscard]] ImportKvMatch
+    match_kv_prefix_for_import(std::span<const PrefixKey> keys,
+                               std::span<const std::uint32_t> required_tracks = {}) const;
+    [[nodiscard]] std::optional<PdImportAllocation>
+    begin_pd_import_sequence(const ImportKvMatch& match,
+                             std::span<const std::uint32_t> target_track_blocks,
+                             bool allocate_private_state, ContextStepPatch* patch = nullptr,
+                             RetirementFence evict_fence = {});
+    void finalize_pd_import_sequence(SequenceId seq, std::span<const PrefixKey> full_block_keys,
+                                     std::span<const std::uint32_t> publish_blocks_per_track,
+                                     RetirementFence dedup_fence = {},
+                                     ContextStepPatch* patch     = nullptr);
 
     // 5-Pass O(1) topology-consistent tiered LRU eviction.
     std::size_t evict_to_free(StorageTier tier, std::size_t target_bytes,

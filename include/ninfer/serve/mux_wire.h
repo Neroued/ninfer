@@ -50,6 +50,7 @@ struct MuxPrefillRequest {
     std::vector<MuxMediaPlaceholder> media_placeholders{};
     std::vector<MuxSemanticBoundary> semantic_boundaries{};
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
+    std::optional<std::uint32_t> target_replica_id{};
 };
 
 struct MuxPrefillManifest {
@@ -62,6 +63,15 @@ struct MuxPrefillManifest {
     double prefill_ms                  = 0.0;
     bool hit_eos                       = false;
     std::uint32_t cached_prompt_tokens = 0;
+    // Stage 5 generalized PD payload (opaque RLE PdContextManifest + VLM MRope + expanded tokens).
+    std::vector<std::byte> context_manifest_blob{};
+    model::MRopeDelta mrope{};
+    std::vector<TokenId> expanded_prompt_tokens{};
+    std::vector<context::MultimodalTag> mm_tags{};
+    std::vector<MuxSemanticBoundary> semantic_boundaries{};
+    std::optional<model::TokenLogprob> first_token_logprob{};
+    bool has_draft_context             = false;
+    std::uint32_t src_replica_id       = 0;
 };
 
 struct MuxDecodeRequest {
@@ -87,6 +97,12 @@ struct MuxDecodeRequest {
     std::vector<MuxMediaPlaceholder> media_placeholders{};
     std::vector<MuxSemanticBoundary> semantic_boundaries{};
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
+    std::vector<std::byte> context_manifest_blob{};
+    std::vector<std::byte> prefill_layout_blob{};
+    model::MRopeDelta mrope{};
+    std::optional<model::TokenLogprob> first_token_logprob{};
+    bool has_draft_context = false;
+    std::optional<std::uint32_t> target_replica_id{};
 };
 
 struct MuxTokenChunk {
@@ -109,6 +125,40 @@ struct MuxErrorPayload {
 struct MuxDisconnectPeer {
     std::uint64_t instance_id       = 0;
     std::uint64_t incarnation_epoch = 0;
+    std::vector<std::uint64_t> active_lease_ids{};
+};
+
+struct MuxBindLeasePeer {
+    std::uint64_t export_lease_id     = 0;
+    std::uint64_t decode_instance_id  = 0;
+    std::uint64_t decode_epoch        = 1;
+};
+
+struct MuxPdRankHandshakeEntry {
+    std::uint32_t dst_rank            = 0;
+    std::uint32_t src_rank            = 0;
+    context::StorageTier tier         = context::StorageTier::Device;
+    std::vector<std::byte> blob{};
+};
+
+struct MuxPdConnectReq {
+    std::uint64_t connect_req_id      = 0;
+    std::uint64_t prefill_instance_id = 0;
+    std::uint64_t prefill_epoch       = 1;
+    std::uint64_t decode_instance_id  = 0;
+    std::uint64_t decode_epoch        = 1;
+    std::vector<MuxPdRankHandshakeEntry> entries{};
+};
+
+struct MuxPdConnectResp {
+    std::uint64_t connect_req_id      = 0;
+    std::uint64_t prefill_instance_id = 0;
+    std::uint64_t prefill_epoch       = 1;
+    std::uint64_t decode_instance_id  = 0;
+    std::uint64_t decode_epoch        = 1;
+    bool ok                           = true;
+    std::string error;
+    std::vector<MuxPdRankHandshakeEntry> entries{};
 };
 
 struct MuxReleaseLease {
@@ -130,6 +180,9 @@ struct MuxHello {
     std::string chat_template_jinja;
     std::vector<TokenId> eos_token_ids{};
     std::uint32_t max_context_tokens = 0;
+    Hash128 draft_abi_hash{};
+    std::vector<std::byte> pd_layout_blob{};
+    std::uint32_t replica_count      = 1;
 };
 
 struct MuxTelemetryDelta {
@@ -181,5 +234,14 @@ struct MuxDrainNotice {
 
 [[nodiscard]] std::vector<std::byte> encode_mux_drain_notice(const MuxDrainNotice& m);
 [[nodiscard]] MuxDrainNotice decode_mux_drain_notice(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_bind_lease_peer(const MuxBindLeasePeer& m);
+[[nodiscard]] MuxBindLeasePeer decode_mux_bind_lease_peer(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_pd_connect_req(const MuxPdConnectReq& m);
+[[nodiscard]] MuxPdConnectReq decode_mux_pd_connect_req(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_pd_connect_resp(const MuxPdConnectResp& m);
+[[nodiscard]] MuxPdConnectResp decode_mux_pd_connect_resp(std::span<const std::byte> data);
 
 } // namespace ninfer::serve

@@ -1730,6 +1730,341 @@ std::uint32_t ContextStore::sequence_total_blocks(SequenceId seq_id,
                                       sit->second.tail_blocks[track_id].size());
 }
 
+std::uint32_t ContextStore::sequence_published_blocks(SequenceId seq_id,
+                                                      std::uint32_t track_id) const {
+    const auto sit = impl_->sequences.find(seq_id);
+    if (sit == impl_->sequences.end() || track_id >= impl_->schema.track_count()) return 0;
+    return sit->second.published_track_blocks[track_id];
+}
+
+void ContextStore::set_sequence_importing(SequenceId seq_id, bool importing) {
+    auto sit = impl_->sequences.find(seq_id);
+    if (sit != impl_->sequences.end()) { sit->second.importing = importing; }
+}
+
+ImportKvMatch ContextStore::match_kv_prefix_for_import(
+    std::span<const PrefixKey> keys, std::span<const std::uint32_t> required_tracks) const {
+    ImportKvMatch out;
+    if (keys.empty()) return out;
+    const std::uint32_t tc = impl_->schema.track_count();
+    SmallVector<std::uint32_t, 4> req_ts;
+    if (!required_tracks.empty()) {
+        for (std::uint32_t t : required_tracks) {
+            if (t < tc && !impl_->is_windowed_track(t)) req_ts.push_back(t);
+        }
+    } else {
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            if (!impl_->is_windowed_track(t)) req_ts.push_back(t);
+        }
+    }
+
+    NodeId parent = kInvalidId;
+    for (std::uint32_t b = 0; b < keys.size(); ++b) {
+        const auto it = impl_->children_index.find(ParentChildKey{parent, keys[b]});
+        if (it == impl_->children_index.end()) break;
+        const NodeId nid    = it->second;
+        const PrefixNode& n = impl_->nodes.at(nid);
+        if (impl_->owns_block(b)) {
+            bool all_ready = true;
+            for (std::uint32_t t : req_ts) {
+                const StorageTier native = impl_->native_tier_for_track(t);
+                const SlotRef& s =
+                    (native == StorageTier::Device) ? n.device_blocks[t] : n.host_blocks[t];
+                if (!s.valid()) {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if (!all_ready) break;
+        }
+        out.node_ids.push_back(nid);
+        parent = nid;
+    }
+    out.matched_blocks = static_cast<std::uint32_t>(out.node_ids.size());
+    return out;
+}
+
+std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
+    const ImportKvMatch& match, std::span<const std::uint32_t> target_track_blocks,
+    bool allocate_private_state, ContextStepPatch* patch, RetirementFence evict_fence) {
+    const std::uint32_t tc = impl_->schema.track_count();
+    if (target_track_blocks.size() != tc) {
+        throw std::invalid_argument(
+            "ContextStore::begin_pd_import_sequence target_track_blocks size mismatch");
+    }
+    if (impl_->free_table_rows.empty()) return std::nullopt;
+    for (NodeId nid : match.node_ids) {
+        if (!impl_->nodes.contains(nid)) return std::nullopt;
+    }
+
+    const SequenceId seq_id = create_sequence();
+    auto& seq               = impl_->sequences.at(seq_id);
+    seq.importing           = true;
+    const TableRow row      = impl_->ensure_table_row(seq);
+
+    ContextStepPatch local_patch;
+    seq.pinned_nodes = match.node_ids;
+    seq.published_track_blocks.assign(tc, 0);
+    seq.track_window_begin.assign(tc, 0);
+
+    PdImportAllocation out;
+    out.seq_id         = seq_id;
+    out.table_row      = row;
+    out.matched_blocks = match.matched_blocks;
+    out.tracks.resize(tc);
+
+    for (std::uint32_t t = 0; t < tc; ++t) {
+        const std::uint32_t wb = impl_->schema.paged_tracks[t].spec.sliding_window_blocks;
+        if (wb > 0 && target_track_blocks[t] > wb) {
+            seq.track_window_begin[t] = target_track_blocks[t] - wb;
+        }
+        const StorageTier native = impl_->native_tier_for_track(t);
+        std::uint32_t skip_t     = 0;
+        const std::uint32_t cap  = std::min<std::uint32_t>(match.matched_blocks, target_track_blocks[t]);
+        while (skip_t < cap) {
+            if (skip_t >= seq.track_window_begin[t] && impl_->owns_block(skip_t)) {
+                const PrefixNode& n = impl_->nodes.at(match.node_ids[skip_t]);
+                const SlotRef& s =
+                    (native == StorageTier::Device) ? n.device_blocks[t] : n.host_blocks[t];
+                if (!s.valid()) break;
+            }
+            ++skip_t;
+        }
+        seq.published_track_blocks[t]  = skip_t;
+        out.tracks[t].track_id         = t;
+        out.tracks[t].published_blocks = skip_t;
+        out.tracks[t].blocks.reserve(target_track_blocks[t]);
+
+        for (std::uint32_t b = 0; b < skip_t; ++b) {
+            const NodeId nid = match.node_ids[b];
+            PrefixNode& n    = impl_->nodes.at(nid);
+            if (b < seq.track_window_begin[t]) {
+                out.tracks[t].blocks.push_back(SlotRef{});
+                continue;
+            }
+            ++n.track_active_refs[t];
+            ++n.total_track_active_refs;
+            if (impl_->owns_block(b)) {
+                const SlotRef s = (native == StorageTier::Device) ? n.device_blocks[t]
+                                                                  : n.host_blocks[t];
+                out.tracks[t].blocks.push_back(s);
+                impl_->emit_page_write(&local_patch, row, t, b, s);
+            } else {
+                out.tracks[t].blocks.push_back(SlotRef{});
+            }
+            impl_->refresh_node(nid);
+            impl_->touch_node_lrus(nid);
+        }
+    }
+
+    auto rollback_and_fail = [&]() -> std::optional<PdImportAllocation> {
+        seq.importing = false;
+        release_sequence(seq_id, evict_fence);
+        return std::nullopt;
+    };
+
+    for (std::uint32_t t = 0; t < tc; ++t) {
+        const StorageTier native = impl_->native_tier_for_track(t);
+        const std::size_t slab_b = impl_->schema.paged_tracks[t].slab_bytes;
+        while (seq.published_track_blocks[t] + seq.tail_blocks[t].size() < target_track_blocks[t]) {
+            const std::uint32_t lb = static_cast<std::uint32_t>(seq.published_track_blocks[t] +
+                                                                seq.tail_blocks[t].size());
+            if (lb < seq.track_window_begin[t] || !impl_->owns_block(lb)) {
+                seq.tail_blocks[t].push_back(SlotRef{});
+                out.tracks[t].blocks.push_back(SlotRef{});
+                continue;
+            }
+            auto slot = allocate_tail_block(seq_id, t, &local_patch);
+            if (!slot.has_value()) {
+                (void)impl_->evict_impl(native, std::max(slab_b, kChunkBytes * 2U),
+                                        match.node_ids, evict_fence);
+                slot = allocate_tail_block(seq_id, t, &local_patch);
+            }
+            if (!slot.has_value()) {
+                (void)impl_->retract_waterline_impl(native, slab_b, local_patch, evict_fence);
+                slot = allocate_tail_block(seq_id, t, &local_patch);
+            }
+            if (!slot.has_value()) return rollback_and_fail();
+            out.tracks[t].blocks.push_back(*slot);
+        }
+    }
+
+    if (allocate_private_state && impl_->schema.has_state_image()) {
+        const std::size_t st_b = impl_->schema.state_image->slab_bytes;
+        auto st                = impl_->alloc_state_slot_raw(StorageTier::Device);
+        if (!st.has_value()) {
+            (void)impl_->evict_impl(StorageTier::Device, std::max(st_b, kChunkBytes * 2U),
+                                    match.node_ids, evict_fence);
+            st = impl_->alloc_state_slot_raw(StorageTier::Device);
+        }
+        if (!st.has_value()) {
+            (void)impl_->retract_waterline_impl(StorageTier::Device, st_b, local_patch, evict_fence);
+            st = impl_->alloc_state_slot_raw(StorageTier::Device);
+        }
+        if (!st.has_value()) return rollback_and_fail();
+        seq.state_slot             = *st;
+        seq.state_shared_immutable = false;
+        out.state_slot             = *st;
+    }
+
+    if (patch) append_patch(*patch, local_patch);
+    return out;
+}
+
+void ContextStore::finalize_pd_import_sequence(
+    SequenceId seq_id, std::span<const PrefixKey> full_block_keys,
+    std::span<const std::uint32_t> publish_blocks_per_track, RetirementFence dedup_fence,
+    ContextStepPatch* patch) {
+    auto sit = impl_->sequences.find(seq_id);
+    if (sit == impl_->sequences.end()) {
+        throw std::invalid_argument("ContextStore::finalize_pd_import_sequence unknown sequence");
+    }
+    auto& seq              = sit->second;
+    const std::uint32_t tc = impl_->schema.track_count();
+    if (publish_blocks_per_track.size() != tc) {
+        throw std::invalid_argument(
+            "ContextStore::finalize_pd_import_sequence publish_blocks_per_track size mismatch");
+    }
+
+    seq.importing = false;
+
+    for (std::uint32_t b = 0; b < seq.pinned_nodes.size(); ++b) {
+        const NodeId nid = seq.pinned_nodes[b];
+        PrefixNode& n    = impl_->nodes.at(nid);
+        bool touched     = false;
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            if (b >= publish_blocks_per_track[t]) continue;
+            if (seq.published_track_blocks[t] != b || seq.tail_blocks[t].empty()) continue;
+            const SlotRef tail            = seq.tail_blocks[t].pop_front();
+            seq.published_track_blocks[t] = b + 1U;
+            if (b < seq.track_window_begin[t]) {
+                if (tail.valid()) impl_->retire_slot(tail, dedup_fence);
+                continue;
+            }
+            ++n.track_active_refs[t];
+            ++n.total_track_active_refs;
+            touched = true;
+            if (!tail.valid()) continue;
+            const StorageTier native = impl_->native_tier_for_track(t);
+            auto& dst_slots = (native == StorageTier::Device) ? n.device_blocks : n.host_blocks;
+            if (dst_slots[t].valid()) {
+                impl_->retire_slot(tail, dedup_fence);
+                impl_->emit_page_write(patch, seq.row, t, b, dst_slots[t]);
+            } else {
+                dst_slots[t] = tail;
+                impl_->register_slot_owner(tail, SlotOwner{SlotOwner::Kind::NodeBlock, nid, b});
+            }
+        }
+        if (touched) {
+            impl_->refresh_node(nid);
+            impl_->touch_node_lrus(nid);
+        }
+    }
+
+    std::uint32_t max_pub = 0;
+    for (std::uint32_t t = 0; t < tc; ++t) { max_pub = std::max(max_pub, publish_blocks_per_track[t]); }
+    max_pub = std::min<std::uint32_t>(max_pub, static_cast<std::uint32_t>(full_block_keys.size()));
+
+    for (std::uint32_t b = static_cast<std::uint32_t>(seq.pinned_nodes.size()); b < max_pub; ++b) {
+        SmallVector<SlotRef, 4> pulled;
+        pulled.resize(tc);
+        SmallVector<std::uint8_t, 4> advancing;
+        advancing.assign(tc, 0);
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            if (b >= publish_blocks_per_track[t]) continue;
+            if (seq.published_track_blocks[t] == b && !seq.tail_blocks[t].empty()) {
+                pulled[t]    = seq.tail_blocks[t].pop_front();
+                advancing[t] = 1;
+            } else if (seq.published_track_blocks[t] == b && !impl_->owns_block(b)) {
+                advancing[t] = 1;
+            }
+        }
+
+        const NodeId parent_id = seq.pinned_nodes.empty() ? kInvalidId : seq.pinned_nodes.back();
+        const auto existing    = impl_->children_index.find(ParentChildKey{parent_id, full_block_keys[b]});
+        if (existing != impl_->children_index.end()) {
+            const NodeId nid = existing->second;
+            PrefixNode& n    = impl_->nodes.at(nid);
+            for (std::uint32_t t = 0; t < tc; ++t) {
+                if (!advancing[t]) continue;
+                seq.published_track_blocks[t] = b + 1U;
+                if (b < seq.track_window_begin[t]) {
+                    if (pulled[t].valid()) impl_->retire_slot(pulled[t], dedup_fence);
+                    continue;
+                }
+                ++n.track_active_refs[t];
+                ++n.total_track_active_refs;
+                if (!pulled[t].valid()) continue;
+                const StorageTier native = impl_->native_tier_for_track(t);
+                auto& dst_slots = (native == StorageTier::Device) ? n.device_blocks : n.host_blocks;
+                if (dst_slots[t].valid()) {
+                    impl_->retire_slot(pulled[t], dedup_fence);
+                    impl_->emit_page_write(patch, seq.row, t, b, dst_slots[t]);
+                } else {
+                    dst_slots[t] = pulled[t];
+                    impl_->register_slot_owner(pulled[t],
+                                               SlotOwner{SlotOwner::Kind::NodeBlock, nid, b});
+                }
+            }
+            seq.pinned_nodes.push_back(nid);
+            impl_->refresh_node(nid);
+            impl_->touch_node_lrus(nid);
+            continue;
+        }
+
+        const NodeId nid = impl_->next_node_id++;
+        PrefixNode node;
+        node.id               = nid;
+        node.parent_id        = parent_id;
+        node.key              = full_block_keys[b];
+        node.depth            = b;
+        node.last_access_tick = ++impl_->access_clock;
+        node.device_blocks.resize(tc);
+        node.host_blocks.resize(tc);
+        node.track_active_refs.assign(tc, 0);
+        node.total_track_active_refs = 0;
+
+        bool has_dev  = false;
+        bool has_host = false;
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            if (!advancing[t]) continue;
+            seq.published_track_blocks[t] = b + 1U;
+            if (b < seq.track_window_begin[t]) {
+                if (pulled[t].valid()) impl_->retire_slot(pulled[t], dedup_fence);
+                continue;
+            }
+            node.track_active_refs[t] = 1;
+            ++node.total_track_active_refs;
+            if (!pulled[t].valid()) continue;
+            if (pulled[t].tier == StorageTier::Device) {
+                node.device_blocks[t] = pulled[t];
+                has_dev               = true;
+            } else {
+                node.host_blocks[t] = pulled[t];
+                has_host            = true;
+            }
+            impl_->register_slot_owner(pulled[t], SlotOwner{SlotOwner::Kind::NodeBlock, nid, b});
+        }
+
+        impl_->nodes.emplace(nid, std::move(node));
+        impl_->children_index.emplace(ParentChildKey{parent_id, full_block_keys[b]}, nid);
+        if (parent_id != kInvalidId) {
+            if (auto pit = impl_->nodes.find(parent_id); pit != impl_->nodes.end()) {
+                ++pit->second.child_count;
+                if (impl_->config.fork_checkpoint_threshold > 0 &&
+                    pit->second.child_count >= impl_->config.fork_checkpoint_threshold) {
+                    pit->second.wants_checkpoint = true;
+                }
+                impl_->refresh_node(parent_id);
+            }
+        }
+        seq.pinned_nodes.push_back(nid);
+        impl_->refresh_node(nid);
+        if (has_dev) impl_->record_delta(PrefixDeltaKind::Add, StorageTier::Device, full_block_keys[b]);
+        if (has_host) impl_->record_delta(PrefixDeltaKind::Add, StorageTier::Host, full_block_keys[b]);
+    }
+}
+
 std::optional<SlotRef> ContextStore::sequence_block(SequenceId seq_id, std::uint32_t track_id,
                                                     std::uint32_t block_index) const {
     const auto sit = impl_->sequences.find(seq_id);

@@ -1018,3 +1018,175 @@ TEST_CASE("compute_ep_input_sharing classifies full, partial, and disjoint EP re
         CHECK(s0.partially_replicated);
     }
 }
+
+
+TEST_CASE("Stage 5: Heterogeneous PdRemapPlan (PP2->PP1, TP1->TP2 3-seg 2D gdn_conv, Prefix-Delta, codec)") {
+    using namespace ninfer;
+    using namespace ninfer::model;
+    const Hash128 abi{0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL};
+    const Hash128 dabi{0xCAFEBABE12345678ULL, 0x0ULL};
+
+    auto make_endpoint = [&](std::vector<std::uint32_t> full_layers,
+                             std::vector<std::uint32_t> gdn_layers,
+                             std::uint32_t tp_rank, std::uint32_t tp_size) {
+        PdEndpointLayout ep;
+        ep.architecture      = "qwen3_5";
+        ep.model_id          = "qwen3_6_27b";
+        ep.logical_abi_hash  = abi;
+        ep.draft_abi_hash    = dabi;
+        ep.block_tokens      = 64;
+        ep.state_persistence = context::StatePersistence::Durable;
+
+        const std::uint32_t kv_per = 4U / tp_size;
+        const std::uint32_t kh_per = 4U / tp_size;
+        const std::uint32_t vh_per = 8U / tp_size;
+
+        TrackPdPlacement tk;
+        tk.track_id     = 0;
+        tk.name         = "main_kv";
+        tk.block_tokens = 64;
+        const std::size_t head_bytes  = 64ULL * 128ULL * 2ULL; // 64 tok * 128 dim * bf16
+        const std::size_t layer_bytes = kv_per * head_bytes;
+        const std::size_t plane_bytes = full_layers.size() * layer_bytes;
+        for (int pi = 0; pi < 2; ++pi) {
+            PlanePlacementDesc pl;
+            pl.name               = (pi == 0) ? "k_data" : "v_data";
+            pl.logical_layers     = full_layers;
+            pl.global_heads       = 4U;
+            pl.head_begin         = tp_rank * kv_per;
+            pl.head_end           = (tp_rank + 1U) * kv_per;
+            pl.tokens_per_row     = 1;
+            pl.row_bytes          = 128ULL * 2ULL;
+            pl.head_stride_bytes  = head_bytes;
+            pl.layer_stride_bytes = layer_bytes;
+            pl.plane_offset_bytes = static_cast<std::size_t>(pi) * plane_bytes;
+            pl.dtype              = DType::BF16;
+            tk.planes.push_back(std::move(pl));
+        }
+        ep.tracks.push_back(std::move(tk));
+
+        // 3-segment 2D gdn_conv: rows=3, row=[Q(kh_per*64B) | K(kh_per*64B) | V(vh_per*64B)]
+        StateFieldPdPlacement conv;
+        conv.field_idx          = 0;
+        conv.name               = "gdn_conv";
+        conv.dtype              = DType::BF16;
+        conv.logical_layers     = gdn_layers;
+        conv.field_offset_bytes = 0;
+        conv.rows_per_layer     = 3;
+        const std::size_t q_bytes = kh_per * 64ULL;
+        const std::size_t k_bytes = kh_per * 64ULL;
+        const std::size_t v_bytes = vh_per * 64ULL;
+        conv.row_pitch_bytes    = q_bytes + k_bytes + v_bytes;
+        conv.layer_stride_bytes = 3ULL * conv.row_pitch_bytes;
+        conv.segments = {
+            StateSegmentDesc{"q", 0, 4U, tp_rank * kh_per, (tp_rank + 1U) * kh_per, false, 64ULL},
+            StateSegmentDesc{"k", q_bytes, 4U, tp_rank * kh_per, (tp_rank + 1U) * kh_per, false, 64ULL},
+            StateSegmentDesc{"v", q_bytes + k_bytes, 8U, tp_rank * vh_per, (tp_rank + 1U) * vh_per, false, 64ULL},
+        };
+        ep.state_fields.push_back(std::move(conv));
+        return ep;
+    };
+
+    // Case A: PP2 (layers {0,1} on r0, {2,3} on r1) -> TP2 (all layers {0,1,2,3}, heads split 2-way)!
+    ParallelConfig p_cfg;
+    p_cfg.pp_size = 2;
+    PdInstanceLayout src;
+    src.topology         = build_topology(p_cfg);
+    src.logical_abi_hash = abi;
+    src.draft_abi_hash   = dabi;
+    src.block_tokens     = 64;
+    src.rank_layouts     = {
+        make_endpoint({0, 1}, {0, 1}, 0, 1),
+        make_endpoint({2, 3}, {2, 3}, 0, 1),
+    };
+
+    ParallelConfig d_cfg;
+    d_cfg.tp_size = 2;
+    PdInstanceLayout dst;
+    dst.topology         = build_topology(d_cfg);
+    dst.logical_abi_hash = abi;
+    dst.draft_abi_hash   = dabi;
+    dst.block_tokens     = 64;
+    dst.rank_layouts     = {
+        make_endpoint({0, 1, 2, 3}, {0, 1, 2, 3}, 0, 2),
+        make_endpoint({0, 1, 2, 3}, {0, 1, 2, 3}, 1, 2),
+    };
+
+    // Round-trip binary codec check on PdInstanceLayout
+    const auto enc_src = encode_pd_instance_layout(src);
+    const auto dec_src = decode_pd_instance_layout(enc_src);
+    CHECK(dec_src.logical_abi_hash == src.logical_abi_hash);
+    CHECK(dec_src.draft_abi_hash == src.draft_abi_hash);
+    CHECK(dec_src.topology.world_size() == src.topology.world_size());
+    CHECK(dec_src.rank_layouts == src.rank_layouts);
+
+    const auto plan = compile_pd_remap(src, dst);
+    CHECK(plan.dst_ranks.size() == 2U);
+
+    // 3-seg 2D gdn_conv under TP1->TP2 must produce strided 2D ops (height == 3, src_pitch != dst_pitch)!
+    bool saw_2d_conv = false;
+    for (std::size_t ri = 0; ri < plan.dst_ranks.size(); ++ri) {
+        for (const auto& rop : plan.state_ops_for(ri)) {
+            if (rop.op.height == 3U && rop.op.src_pitch > rop.op.dst_pitch) {
+                saw_2d_conv = true;
+            }
+        }
+    }
+    CHECK(saw_2d_conv);
+
+    // Same-TP (PP2 -> PP1/TP1) must collapse 3-seg gdn_conv into 1D contiguous ops (height == 1)!
+    ParallelConfig d1_cfg;
+    PdInstanceLayout dst1;
+    dst1.topology         = build_topology(d1_cfg);
+    dst1.logical_abi_hash = abi;
+    dst1.draft_abi_hash   = dabi;
+    dst1.block_tokens     = 64;
+    dst1.rank_layouts     = {make_endpoint({0, 1, 2, 3}, {0, 1, 2, 3}, 0, 1)};
+    const auto plan1      = compile_pd_remap(src, dst1);
+    REQUIRE(plan1.state_ops_for(0).size() >= 2U);
+    for (const auto& rop : plan1.state_ops_for(0)) {
+        CHECK(rop.op.height == 1U);
+    }
+
+    // Materialize with Prefix-Delta: 3 src blocks (2 published + 1 tail), D already has 2 published ->
+    // only block 2 (tail) + terminal StateImage should be transferred!
+    PdContextManifest mf;
+    mf.prompt_tokens_covered = 137;
+    mf.logical_abi_hash      = abi;
+    mf.src_kv_cp_size        = 1;
+    PdManifestTrackBlocks mt;
+    mt.track_id         = 0;
+    mt.published_blocks = 2;
+    mt.total_blocks     = 3;
+    mt.page_offsets_256 = {10U, 20U, 30U};
+    mf.tracks.push_back(mt);
+    mf.state_byte_offsets = {1024ULL * 1024ULL};
+
+    const auto enc_mf = encode_pd_context_manifest(mf);
+    const auto dec_mf = decode_pd_context_manifest(enc_mf);
+    CHECK(dec_mf.prompt_tokens_covered == 137U);
+    CHECK(dec_mf.tracks.size() == 1U);
+    CHECK(dec_mf.tracks[0].page_offsets_256 == mt.page_offsets_256);
+    CHECK(dec_mf.state_byte_offsets == mf.state_byte_offsets);
+
+    context::ExportedTrackBlocks dst_tk;
+    dst_tk.track_id         = 0;
+    dst_tk.published_blocks = 2; // Locally hit blocks 0 & 1!
+    dst_tk.blocks           = {
+        context::SlotRef{context::StorageTier::Device, 0U, 0U, 0U, 100ULL * 256ULL, 65536ULL},
+        context::SlotRef{context::StorageTier::Device, 0U, 0U, 1U, 200ULL * 256ULL, 65536ULL},
+        context::SlotRef{context::StorageTier::Device, 0U, 0U, 2U, 300ULL * 256ULL, 65536ULL},
+    };
+    const auto xfers = materialize_pd_transfers(
+        plan, dec_mf, std::span<const context::ExportedTrackBlocks>(&dst_tk, 1),
+        context::SlotRef{context::StorageTier::Device, context::kStateTrackId, 1U, 0U,
+                         2ULL * 1024ULL * 1024ULL, 65536ULL});
+    // Both D ranks pull from both P ranks (PP2 -> TP2 = 4 rank-pairs).
+    CHECK(xfers.size() == 4U);
+    // Verify none of the KV transfers touch locally cached dst offsets 100*256 or 200*256!
+    for (const auto& xf : xfers) {
+        for (const auto& op : xf.ops) {
+            CHECK(op.dst_offset >= 300ULL * 256ULL);
+        }
+    }
+}

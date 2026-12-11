@@ -118,6 +118,154 @@ ReaderLeaseId ContextStore::acquire_remote_reader(PeerId peer, StorageTier tier,
     return lid;
 }
 
+void ContextStore::Impl::account_ephemeral_quarantine(const RemoteLease& lease, bool add) noexcept {
+    for (const SlotRef& s : lease.ephemeral_slots) {
+        if (!s.valid()) continue;
+        const std::size_t ti = tier_idx(s.tier);
+        auto& st             = stats[ti];
+        if (add) {
+            st.quarantined_bytes += s.bytes;
+            if (s.track_id == kStateTrackId) {
+                ++st.quarantined_state_slots;
+            } else if (s.track_id < st.quarantined_track_pages.size()) {
+                ++st.quarantined_track_pages[s.track_id];
+            }
+        } else {
+            st.quarantined_bytes =
+                st.quarantined_bytes >= s.bytes ? (st.quarantined_bytes - s.bytes) : 0;
+            if (s.track_id == kStateTrackId) {
+                if (st.quarantined_state_slots > 0) --st.quarantined_state_slots;
+            } else if (s.track_id < st.quarantined_track_pages.size() &&
+                       st.quarantined_track_pages[s.track_id] > 0) {
+                --st.quarantined_track_pages[s.track_id];
+            }
+        }
+    }
+}
+
+ExportedSequenceContext ContextStore::export_sequence_context(SequenceId seq_id, PeerId peer) {
+    auto sit = impl_->sequences.find(seq_id);
+    if (sit == impl_->sequences.end()) {
+        throw std::invalid_argument("ContextStore::export_sequence_context unknown sequence");
+    }
+    auto& seq              = sit->second;
+    const std::uint32_t tc = impl_->schema.track_count();
+    const ReaderLeaseId lid = impl_->next_lease_id++;
+
+    RemoteLease lease;
+    lease.id            = lid;
+    lease.peer          = peer;
+    lease.tier          = StorageTier::Device;
+    lease.pin_host_tier = impl_->schema.has_host_direct_tracks;
+    lease.node_ids      = seq.pinned_nodes;
+
+    if (seq.state_shared_immutable && seq.borrowed_checkpoint_node != kInvalidId) {
+        if (std::find(lease.node_ids.begin(), lease.node_ids.end(),
+                      seq.borrowed_checkpoint_node) == lease.node_ids.end()) {
+            lease.node_ids.push_back(seq.borrowed_checkpoint_node);
+        }
+    }
+
+    for (NodeId nid : lease.node_ids) {
+        auto nit = impl_->nodes.find(nid);
+        if (nit == impl_->nodes.end()) continue;
+        ++nit->second.remote_readers[0];
+        if (lease.pin_host_tier) ++nit->second.remote_readers[1];
+        impl_->refresh_node(nid);
+    }
+
+    ExportedSequenceContext out;
+    out.lease_id     = lid;
+    out.pinned_nodes = seq.pinned_nodes;
+    out.tracks.resize(tc);
+
+    for (std::uint32_t t = 0; t < tc; ++t) {
+        auto& et                 = out.tracks[t];
+        et.track_id              = t;
+        et.published_blocks      = seq.published_track_blocks[t];
+        const std::size_t tail_n = seq.tail_blocks[t].size();
+        et.blocks.reserve(et.published_blocks + tail_n);
+
+        const StorageTier native = impl_->native_tier_for_track(t);
+        for (std::uint32_t b = 0; b < et.published_blocks; ++b) {
+            if (b < seq.track_window_begin[t] || b >= seq.pinned_nodes.size()) {
+                et.blocks.push_back(SlotRef{});
+                continue;
+            }
+            const auto nit = impl_->nodes.find(seq.pinned_nodes[b]);
+            if (nit == impl_->nodes.end()) {
+                et.blocks.push_back(SlotRef{});
+                continue;
+            }
+            const SlotRef s = (native == StorageTier::Device) ? nit->second.device_blocks[t]
+                                                              : nit->second.host_blocks[t];
+            et.blocks.push_back(s);
+        }
+
+        while (!seq.tail_blocks[t].empty()) {
+            const SlotRef s = seq.tail_blocks[t].pop_front();
+            et.blocks.push_back(s);
+            if (s.valid()) {
+                impl_->register_slot_owner(s, SlotOwner{SlotOwner::Kind::PinnedExternal, lid, 0});
+                lease.ephemeral_slots.push_back(s);
+                lease.ephemeral_bytes += s.bytes;
+                impl_->ephemeral_export_bytes[tier_idx(s.tier)] += s.bytes;
+            }
+        }
+    }
+
+    if (impl_->schema.has_state_image() && seq.state_slot.valid()) {
+        out.state_slot = seq.state_slot;
+        if (!seq.state_shared_immutable) {
+            const SlotRef s = seq.state_slot;
+            seq.state_slot  = SlotRef{};
+            lease.ephemeral_slots.push_back(s);
+            lease.ephemeral_bytes += s.bytes;
+            impl_->ephemeral_export_bytes[tier_idx(s.tier)] += s.bytes;
+        }
+    }
+
+    out.ephemeral_bytes = lease.ephemeral_bytes;
+    impl_->leases.emplace(lid, std::move(lease));
+    return out;
+}
+
+bool ContextStore::bind_remote_reader_peer(ReaderLeaseId lease_id, PeerId peer) {
+    auto lit = impl_->leases.find(lease_id);
+    if (lit == impl_->leases.end() || lit->second.quarantined) return false;
+    lit->second.peer = peer;
+    return true;
+}
+
+std::size_t ContextStore::quarantine_lease(ReaderLeaseId lease_id, PeerId peer) {
+    auto lit = impl_->leases.find(lease_id);
+    if (lit == impl_->leases.end() || lit->second.quarantined) return 0;
+    auto& lease          = lit->second;
+    lease.peer           = peer;
+    lease.quarantined    = true;
+    const std::size_t ti = tier_idx(lease.tier);
+    std::size_t affected = 0;
+    for (NodeId nid : lease.node_ids) {
+        auto nit = impl_->nodes.find(nid);
+        if (nit == impl_->nodes.end()) continue;
+        if (nit->second.remote_readers[ti] > 0) --nit->second.remote_readers[ti];
+        ++nit->second.quarantined_readers[ti];
+        if (lease.pin_host_tier) {
+            if (nit->second.remote_readers[1] > 0) --nit->second.remote_readers[1];
+            ++nit->second.quarantined_readers[1];
+        }
+        impl_->refresh_node(nid);
+        ++affected;
+    }
+    impl_->account_ephemeral_quarantine(lease, /*add=*/true);
+    affected += lease.ephemeral_slots.size();
+    return affected;
+}
+
+std::size_t ContextStore::export_ephemeral_bytes(StorageTier tier) const noexcept {
+    return impl_->ephemeral_export_bytes[tier_idx(tier)];
+}
+
 void ContextStore::release_remote_reader(ReaderLeaseId lease_id, RetirementFence fence) {
     const auto lit = impl_->leases.find(lease_id);
     if (lit == impl_->leases.end()) return;
@@ -127,7 +275,20 @@ void ContextStore::release_remote_reader(ReaderLeaseId lease_id, RetirementFence
     const DeferredRefKind kind =
         lease.quarantined ? DeferredRefKind::QuarantinedReader : DeferredRefKind::RemoteReader;
     for (NodeId nid : lease.node_ids) {
-        if (impl_->nodes.contains(nid)) { impl_->retire_node_ref(nid, kind, ti, fence); }
+        if (impl_->nodes.contains(nid)) {
+            impl_->retire_node_ref(nid, kind, ti, fence);
+            if (lease.pin_host_tier) impl_->retire_node_ref(nid, kind, 1U, fence);
+        }
+    }
+    if (lease.quarantined) impl_->account_ephemeral_quarantine(lease, /*add=*/false);
+    for (const SlotRef& s : lease.ephemeral_slots) {
+        if (!s.valid()) continue;
+        const std::size_t sti = tier_idx(s.tier);
+        impl_->ephemeral_export_bytes[sti] =
+            impl_->ephemeral_export_bytes[sti] >= s.bytes
+                ? (impl_->ephemeral_export_bytes[sti] - s.bytes)
+                : 0;
+        impl_->retire_slot(s, fence);
     }
 }
 
@@ -143,9 +304,15 @@ std::size_t ContextStore::quarantine_peer(PeerId peer) {
             if (nit == impl_->nodes.end()) continue;
             if (nit->second.remote_readers[ti] > 0) --nit->second.remote_readers[ti];
             ++nit->second.quarantined_readers[ti];
+            if (lease.pin_host_tier) {
+                if (nit->second.remote_readers[1] > 0) --nit->second.remote_readers[1];
+                ++nit->second.quarantined_readers[1];
+            }
             impl_->refresh_node(nid);
             ++affected;
         }
+        impl_->account_ephemeral_quarantine(lease, /*add=*/true);
+        affected += lease.ephemeral_slots.size();
     }
     return affected;
 }
@@ -164,8 +331,22 @@ std::size_t ContextStore::release_quarantined_peer(PeerId peer, RetirementFence 
         for (NodeId nid : lease.node_ids) {
             if (impl_->nodes.contains(nid)) {
                 impl_->retire_node_ref(nid, DeferredRefKind::QuarantinedReader, ti, fence);
+                if (lease.pin_host_tier) {
+                    impl_->retire_node_ref(nid, DeferredRefKind::QuarantinedReader, 1U, fence);
+                }
                 ++released;
             }
+        }
+        impl_->account_ephemeral_quarantine(lease, /*add=*/false);
+        for (const SlotRef& s : lease.ephemeral_slots) {
+            if (!s.valid()) continue;
+            const std::size_t sti = tier_idx(s.tier);
+            impl_->ephemeral_export_bytes[sti] =
+                impl_->ephemeral_export_bytes[sti] >= s.bytes
+                    ? (impl_->ephemeral_export_bytes[sti] - s.bytes)
+                    : 0;
+            impl_->retire_slot(s, fence);
+            ++released;
         }
     }
     return released;

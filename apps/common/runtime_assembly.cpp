@@ -123,6 +123,7 @@ engine::EngineConfig build_engine_config(const model::ModelRuntimeDescriptor& de
     eng.initial_role          = overrides.initial_role;
     eng.enable_prefix_cache   = desc.enable_prefix_cache;
     eng.enable_decode_overlap = desc.enable_decode_overlap;
+    eng.adp_size              = desc.topology.config.adp_size;
     eng.model_spec            = desc.model_spec;
 
     const auto& rid                           = desc.topology.rank(desc.rank);
@@ -535,12 +536,13 @@ protocol::ToolStrictLevel parse_tool_strict_str(std::string_view lvl) {
 
 void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir) {
-    constexpr std::array<std::string_view, 20> kAllowedRoot = {
+    constexpr std::array<std::string_view, 21> kAllowedRoot = {
         "topology_file", "log_level",           "family",     "instance_id",
         "numeric_instance_id", "model_id",      "frontend_threads", "artifact",
         "role",          "server",              "http",       "model",
         "memory",        "engine",              "frontend",   "parallel",
         "cluster",       "node_defaults",       "nodes",      "comm_backend",
+        "pd",
     };
     root.reject_unknown_keys(kAllowedRoot);
 
@@ -785,6 +787,57 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         if (ft.contains("tool_strict_level")) {
             out.frontend_options.tool_strict_level =
                 parse_tool_strict_str(ft.string_or("tool_strict_level", "auto"));
+        }
+    }
+
+    if (const auto pd_tbl = root.table("pd"); pd_tbl.valid()) {
+        constexpr std::array<std::string_view, 13> kAllowedPd = {
+            "transfer_backends",      "intra_node_backends", "inter_node_backends",
+            "data_bind_host",         "advertised_host",     "rdma_hcas",
+            "rdma_gid_index",         "rdma_traffic_class",  "rdma_sl",
+            "rdma_qps_per_rail",      "staging_ring_mb",     "transfer_timeout_ms",
+            "disconnect_deadline_ms",
+        };
+        pd_tbl.reject_unknown_keys(kAllowedPd);
+        auto& pt = out.driver.rank0_options.pd_transfer;
+        if (pd_tbl.contains("transfer_backends")) {
+            pt.transfer_backends = pd_tbl.string_array("transfer_backends");
+        }
+        if (pd_tbl.contains("intra_node_backends")) {
+            pt.intra_node_backends = pd_tbl.string_array("intra_node_backends");
+        }
+        if (pd_tbl.contains("inter_node_backends")) {
+            pt.inter_node_backends = pd_tbl.string_array("inter_node_backends");
+        }
+        if (pd_tbl.contains("rdma_hcas")) { pt.rdma_hcas = pd_tbl.string_array("rdma_hcas"); }
+        if (pd_tbl.contains("data_bind_host")) {
+            pt.data_bind_host = pd_tbl.string_or("data_bind_host", pt.data_bind_host);
+        }
+        if (pd_tbl.contains("advertised_host")) {
+            pt.advertised_host = pd_tbl.string_or("advertised_host", pt.advertised_host);
+        }
+        if (const auto v = pd_tbl.try_i64("rdma_gid_index"); v.has_value()) {
+            pt.rdma_gid_index = static_cast<int>(*v);
+        }
+        if (pd_tbl.contains("rdma_traffic_class")) {
+            pt.rdma_traffic_class =
+                static_cast<std::uint8_t>(pd_tbl.u32_or("rdma_traffic_class", pt.rdma_traffic_class));
+        }
+        if (pd_tbl.contains("rdma_sl")) {
+            pt.rdma_sl = static_cast<std::uint8_t>(pd_tbl.u32_or("rdma_sl", pt.rdma_sl));
+        }
+        if (pd_tbl.contains("rdma_qps_per_rail")) {
+            pt.rdma_qps_per_rail = pd_tbl.u32_or("rdma_qps_per_rail", pt.rdma_qps_per_rail);
+        }
+        if (pd_tbl.contains("staging_ring_mb")) {
+            pt.staging_ring_mb = pd_tbl.u32_or("staging_ring_mb", pt.staging_ring_mb);
+        }
+        if (pd_tbl.contains("transfer_timeout_ms")) {
+            pt.transfer_timeout_ms = pd_tbl.u32_or("transfer_timeout_ms", pt.transfer_timeout_ms);
+        }
+        if (pd_tbl.contains("disconnect_deadline_ms")) {
+            pt.disconnect_deadline_ms =
+                pd_tbl.u32_or("disconnect_deadline_ms", pt.disconnect_deadline_ms);
         }
     }
 

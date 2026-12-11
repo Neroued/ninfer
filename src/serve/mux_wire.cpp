@@ -36,6 +36,27 @@ public:
         u64(h.lo);
         u64(h.hi);
     }
+    void blob(std::span<const std::byte> b) {
+        u32(static_cast<std::uint32_t>(b.size()));
+        buf_.insert(buf_.end(), b.begin(), b.end());
+    }
+    void mrope(const model::MRopeDelta& mr) {
+        u8(mr.enabled ? 1U : 0U);
+        i32(mr.t_delta);
+        i32(mr.h_delta);
+        i32(mr.w_delta);
+    }
+    void opt_logprob(const std::optional<model::TokenLogprob>& lp) {
+        u8(lp.has_value() ? 1U : 0U);
+        if (!lp.has_value()) { return; }
+        i32(lp->token_id);
+        f32(lp->logprob);
+        u32(static_cast<std::uint32_t>(lp->top_logprobs.size()));
+        for (const auto& [tid, v] : lp->top_logprobs) {
+            i32(tid);
+            f32(v);
+        }
+    }
     void str(std::string_view s) {
         u32(static_cast<std::uint32_t>(s.size()));
         if (!s.empty()) {
@@ -150,6 +171,37 @@ public:
         const std::uint64_t lo = u64();
         const std::uint64_t hi = u64();
         return Hash128{lo, hi};
+    }
+    std::vector<std::byte> blob() {
+        const std::uint32_t n = u32();
+        require(n);
+        std::vector<std::byte> out(data_.begin() + static_cast<std::ptrdiff_t>(pos_),
+                                   data_.begin() + static_cast<std::ptrdiff_t>(pos_ + n));
+        pos_ += n;
+        return out;
+    }
+    model::MRopeDelta mrope() {
+        model::MRopeDelta mr{};
+        mr.enabled = (u8() != 0);
+        mr.t_delta = i32();
+        mr.h_delta = i32();
+        mr.w_delta = i32();
+        return mr;
+    }
+    std::optional<model::TokenLogprob> opt_logprob() {
+        if (u8() == 0) { return std::nullopt; }
+        model::TokenLogprob lp{};
+        lp.token_id = i32();
+        lp.logprob  = f32();
+        const std::uint32_t n = u32();
+        require_array(n, 8);
+        lp.top_logprobs.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const TokenId tid = i32();
+            const float val   = f32();
+            lp.top_logprobs.emplace_back(tid, val);
+        }
+        return lp;
     }
     std::string str() {
         const std::uint32_t n = u32();
@@ -302,6 +354,8 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     }
     w.u8(m.rewrite_recovery_frontier.has_value() ? 1U : 0U);
     if (m.rewrite_recovery_frontier.has_value()) w.u32(*m.rewrite_recovery_frontier);
+    w.u8(m.target_replica_id.has_value() ? 1U : 0U);
+    if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
     return w.take();
 }
 
@@ -336,6 +390,7 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
                     m.semantic_boundaries.push_back(MuxSemanticBoundary{off, is_sys});
                 }
                 if (r.u8() != 0) m.rewrite_recovery_frontier = r.u32();
+                if (r.has_more() && r.u8() != 0) m.target_replica_id = r.u32();
             }
         }
     }
@@ -354,6 +409,18 @@ std::vector<std::byte> encode_mux_prefill_manifest(const MuxPrefillManifest& m) 
     w.f64(m.prefill_ms);
     w.u8(m.hit_eos ? 1U : 0U);
     w.u32(m.cached_prompt_tokens);
+    w.blob(m.context_manifest_blob);
+    w.mrope(m.mrope);
+    w.tokens(m.expanded_prompt_tokens);
+    w.mm_tags(m.mm_tags);
+    w.u32(static_cast<std::uint32_t>(m.semantic_boundaries.size()));
+    for (const auto& sb : m.semantic_boundaries) {
+        w.u32(sb.token_offset);
+        w.u8(sb.is_system_or_tools_end ? 1U : 0U);
+    }
+    w.opt_logprob(m.first_token_logprob);
+    w.u8(m.has_draft_context ? 1U : 0U);
+    w.u32(m.src_replica_id);
     return w.take();
 }
 
@@ -369,6 +436,23 @@ MuxPrefillManifest decode_mux_prefill_manifest(std::span<const std::byte> data) 
     m.prefill_ms = r.f64();
     m.hit_eos    = r.u8() != 0;
     if (r.has_more()) m.cached_prompt_tokens = r.u32();
+    if (r.has_more()) {
+        m.context_manifest_blob  = r.blob();
+        m.mrope                  = r.mrope();
+        m.expanded_prompt_tokens = r.tokens();
+        m.mm_tags                = r.mm_tags();
+        const std::uint32_t nsb  = r.u32();
+        r.require_array(nsb, 5);
+        m.semantic_boundaries.reserve(nsb);
+        for (std::uint32_t i = 0; i < nsb; ++i) {
+            const std::uint32_t off = r.u32();
+            const bool is_sys       = r.u8() != 0;
+            m.semantic_boundaries.push_back(MuxSemanticBoundary{off, is_sys});
+        }
+        m.first_token_logprob = r.opt_logprob();
+        m.has_draft_context   = (r.u8() != 0);
+        m.src_replica_id      = r.u32();
+    }
     return m;
 }
 
@@ -402,6 +486,13 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     }
     w.u8(m.rewrite_recovery_frontier.has_value() ? 1U : 0U);
     if (m.rewrite_recovery_frontier.has_value()) w.u32(*m.rewrite_recovery_frontier);
+    w.blob(m.context_manifest_blob);
+    w.blob(m.prefill_layout_blob);
+    w.mrope(m.mrope);
+    w.opt_logprob(m.first_token_logprob);
+    w.u8(m.has_draft_context ? 1U : 0U);
+    w.u8(m.target_replica_id.has_value() ? 1U : 0U);
+    if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
     return w.take();
 }
 
@@ -440,6 +531,14 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
                     m.semantic_boundaries.push_back(MuxSemanticBoundary{off, is_sys});
                 }
                 if (r.u8() != 0) m.rewrite_recovery_frontier = r.u32();
+                if (r.has_more()) {
+                    m.context_manifest_blob = r.blob();
+                    m.prefill_layout_blob   = r.blob();
+                    m.mrope                 = r.mrope();
+                    m.first_token_logprob   = r.opt_logprob();
+                    m.has_draft_context     = (r.u8() != 0);
+                    if (r.u8() != 0) m.target_replica_id = r.u32();
+                }
             }
         }
     }
@@ -502,12 +601,17 @@ std::vector<std::byte> encode_mux_disconnect(const MuxDisconnectPeer& m) {
     BinWriter w;
     w.u64(m.instance_id);
     w.u64(m.incarnation_epoch);
+    w.u64_vec(m.active_lease_ids);
     return w.take();
 }
 
 MuxDisconnectPeer decode_mux_disconnect(std::span<const std::byte> data) {
     BinReader r(data);
-    return MuxDisconnectPeer{r.u64(), r.u64()};
+    MuxDisconnectPeer m;
+    m.instance_id       = r.u64();
+    m.incarnation_epoch = r.u64();
+    if (r.has_more()) { m.active_lease_ids = r.u64_vec(); }
+    return m;
 }
 
 std::vector<std::byte> encode_mux_release_lease(const MuxReleaseLease& m) {
@@ -540,6 +644,9 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.str(m.chat_template_jinja);
     w.tokens(m.eos_token_ids);
     w.u32(m.max_context_tokens);
+    w.h128(m.draft_abi_hash);
+    w.blob(m.pd_layout_blob);
+    w.u32(m.replica_count);
     return w.take();
 }
 
@@ -564,6 +671,11 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
         m.chat_template_jinja   = r.str();
         m.eos_token_ids         = r.tokens();
         if (r.has_more()) { m.max_context_tokens = r.u32(); }
+        if (r.has_more()) {
+            m.draft_abi_hash = r.h128();
+            m.pd_layout_blob = r.blob();
+            m.replica_count  = r.u32();
+        }
     }
     return m;
 }
@@ -654,6 +766,106 @@ MuxDrainNotice decode_mux_drain_notice(std::span<const std::byte> data) {
     MuxDrainNotice m;
     m.draining = r.u8() != 0;
     m.reason   = r.str();
+    return m;
+}
+
+
+std::vector<std::byte> encode_mux_bind_lease_peer(const MuxBindLeasePeer& m) {
+    BinWriter w;
+    w.u64(m.export_lease_id);
+    w.u64(m.decode_instance_id);
+    w.u64(m.decode_epoch);
+    return w.take();
+}
+
+MuxBindLeasePeer decode_mux_bind_lease_peer(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxBindLeasePeer m;
+    m.export_lease_id    = r.u64();
+    m.decode_instance_id = r.u64();
+    m.decode_epoch       = r.u64();
+    return m;
+}
+
+std::vector<std::byte> encode_mux_pd_connect_req(const MuxPdConnectReq& m) {
+    BinWriter w;
+    w.u64(m.connect_req_id);
+    w.u64(m.prefill_instance_id);
+    w.u64(m.prefill_epoch);
+    w.u64(m.decode_instance_id);
+    w.u64(m.decode_epoch);
+    w.u32(static_cast<std::uint32_t>(m.entries.size()));
+    for (const auto& e : m.entries) {
+        w.u32(e.dst_rank);
+        w.u32(e.src_rank);
+        w.u8(static_cast<std::uint8_t>(e.tier));
+        w.blob(e.blob);
+    }
+    return w.take();
+}
+
+MuxPdConnectReq decode_mux_pd_connect_req(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxPdConnectReq m;
+    m.connect_req_id      = r.u64();
+    m.prefill_instance_id = r.u64();
+    m.prefill_epoch       = r.u64();
+    m.decode_instance_id  = r.u64();
+    m.decode_epoch        = r.u64();
+    const std::uint32_t n = r.u32();
+    r.require_array(n, 13);
+    m.entries.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        MuxPdRankHandshakeEntry e;
+        e.dst_rank = r.u32();
+        e.src_rank = r.u32();
+        e.tier     = static_cast<context::StorageTier>(r.u8());
+        e.blob     = r.blob();
+        m.entries.push_back(std::move(e));
+    }
+    return m;
+}
+
+std::vector<std::byte> encode_mux_pd_connect_resp(const MuxPdConnectResp& m) {
+    BinWriter w;
+    w.u64(m.connect_req_id);
+    w.u64(m.prefill_instance_id);
+    w.u64(m.prefill_epoch);
+    w.u64(m.decode_instance_id);
+    w.u64(m.decode_epoch);
+    w.u8(m.ok ? 1U : 0U);
+    w.str(m.error);
+    w.u32(static_cast<std::uint32_t>(m.entries.size()));
+    for (const auto& e : m.entries) {
+        w.u32(e.dst_rank);
+        w.u32(e.src_rank);
+        w.u8(static_cast<std::uint8_t>(e.tier));
+        w.blob(e.blob);
+    }
+    return w.take();
+}
+
+MuxPdConnectResp decode_mux_pd_connect_resp(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxPdConnectResp m;
+    m.connect_req_id      = r.u64();
+    m.prefill_instance_id = r.u64();
+    m.prefill_epoch       = r.u64();
+    m.decode_instance_id  = r.u64();
+    m.decode_epoch        = r.u64();
+    m.ok                  = (r.u8() != 0);
+    m.error               = r.str();
+    const std::uint32_t n = r.u32();
+    r.require_array(n, 13);
+    m.entries.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        MuxPdRankHandshakeEntry e;
+        e.dst_rank = r.u32();
+        e.src_rank = r.u32();
+        e.tier     = static_cast<context::StorageTier>(r.u8());
+        e.blob     = r.blob();
+        m.entries.push_back(std::move(e));
+    }
     return m;
 }
 

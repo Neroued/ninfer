@@ -188,6 +188,8 @@ TransferBackendRegistry::~TransferBackendRegistry() = default;
 
 TransferBackendRegistry& TransferBackendRegistry::instance() {
     static TransferBackendRegistry reg;
+    static std::once_flag init_once;
+    std::call_once(init_once, [] { detail::register_target_transfer_plugins(reg); });
     return reg;
 }
 

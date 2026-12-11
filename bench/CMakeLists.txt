@@ -105,3 +105,15 @@ if(TARGET ninfer_models_common)
     ninfer_gpu_internal)
   ninfer_apply_warnings(ninfer_test_l2_runtime_dist)
 endif()
+
+if(TARGET ninfer_ops_residual)
+  add_executable(ninfer_bench_residual
+    ops/residual/main.cu)
+  target_link_libraries(ninfer_bench_residual PRIVATE
+    ninfer_ops_residual
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_residual)
+  ninfer_apply_warnings(ninfer_bench_residual)
+endif()

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pdl.cuh"
+
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
@@ -221,6 +223,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
     const int gid = lane >> 2;
     const int lid = lane & 3;
     if constexpr (Paired) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
         if (tw.is_split_partial) {
             if (sched.split_k_mode == common::SplitKMode::Uniform) {
                 UniformSplitKPartialOutput po{split_partials, rows, tokens, tw.partial_slot};

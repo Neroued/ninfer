@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pdl.cuh"
+
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 #include "shared/cuda/primitives/convert.cuh"
@@ -144,6 +146,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
 
     const auto destination = linear_output_tile<kStoredRowsPerCta>(
         output, static_cast<int>(blockIdx.x) * kStoredRowsPerCta);
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if constexpr (PairRows) {
         float totals[Schedule::kRowsPerWarp];
 #pragma unroll

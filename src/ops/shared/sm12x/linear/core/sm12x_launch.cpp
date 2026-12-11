@@ -86,7 +86,8 @@ void launch_bf16_kernel_by_id(const TargetLinearConfig& cfg, const sm12x::Kernel
     }
 }
 
-void launch_nvfp4_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::RasterPlan& rast,
+void launch_nvfp4_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                               const common::RasterPlan& rast,
                                const __nv_bfloat16* x_bf16,
                                const ActivationPacket* pkt, const Weight& w, __nv_bfloat16* out,
                                bool is_split, const common::LinearSplitPlan& split_plan,
@@ -96,8 +97,12 @@ void launch_nvfp4_kernel_by_id(const sm12x::KernelDescriptor& desc, const common
     auto ws_scope          = workspace.scope();
     const bool is_a4       = (desc.act_path == common::ActivationPath::A4);
     const auto a4_layout   = nvfp4::nvfp4_required_scale_layout(desc.id);
-    const int split_parts  = nvfp4::nvfp4_tma_split_partitions(desc.id);
-    const std::size_t p_sz = nvfp4::nvfp4_a4_split_k_partial_bytes(w.n, n, split_parts);
+    const int fixed_parts  = nvfp4::nvfp4_tma_split_partitions(desc.id);
+    const int req_parts    = fixed_parts > 1
+                                 ? fixed_parts
+                                 : (sk.mode == common::SplitKMode::Uniform ? sk.splits : 1);
+    const int eff_parts    = req_parts > 1 ? std::min(req_parts, std::max<int>(1, w.k / 256)) : 1;
+    const std::size_t p_sz = nvfp4::nvfp4_a4_split_k_partial_bytes(w.n, n, eff_parts);
 
     nvfp4::Nvfp4A4Workspace a4_ws{};
     bool prequantized = false;
@@ -141,6 +146,7 @@ void launch_nvfp4_kernel_by_id(const sm12x::KernelDescriptor& desc, const common
         .k               = w.k,
         .stream          = cuda_stream_of(exec),
         .raster          = rast,
+        .split_k         = sk,
     };
 
     const bool ok = nvfp4::dispatch_nvfp4_a16_small(desc.id, args) ||
@@ -195,7 +201,8 @@ void launch_q8_kernel_by_id(const sm12x::KernelDescriptor& desc, const common::S
 }
 
 void launch_fp8_row_kernel_by_id(const TargetLinearConfig& cfg,
-                                 const sm12x::KernelDescriptor& desc, const common::RasterPlan& rast,
+                                 const sm12x::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                                 const common::RasterPlan& rast,
                                  const __nv_bfloat16* x_bf16,
                                  const ActivationPacket* pkt, const Weight& w, __nv_bfloat16* out,
                                  bool is_split, const common::LinearSplitPlan& split_plan,
@@ -204,8 +211,12 @@ void launch_fp8_row_kernel_by_id(const TargetLinearConfig& cfg,
                                  const ExecutionView& exec) {
     auto ws_scope    = workspace.scope();
     const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
-    const std::size_t partial_bytes =
+    const auto sched = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    std::size_t partial_bytes =
         is_a8 ? fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count) : 0ULL;
+    if (is_a8 && partial_bytes == 0 && sched.split_k_mode != common::SplitKMode::None) {
+        partial_bytes = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+    }
     fp8_row::Fp8A8Workspace a8_ws{};
     bool prequant = false;
     if (is_a8) {
@@ -239,6 +250,7 @@ void launch_fp8_row_kernel_by_id(const TargetLinearConfig& cfg,
         .sm_count        = cfg.hw.sm_count,
         .stream          = cuda_stream_of(exec),
         .raster          = rast,
+        .sched           = sched,
     };
     const bool ok = fp8_row::dispatch_fp8_row_a16_small(desc.id, args) ||
                     fp8_row::dispatch_fp8_row_a16_mma(desc.id, args) ||
@@ -336,7 +348,8 @@ void launch_fp8_block_kernel_by_id(const sm12x::KernelDescriptor& desc,
     const fp8_block::Fp8BlockLaunchArgs args{
         .x               = x_bf16,
         .codes           = static_cast<const std::uint8_t*>(w.qdata),
-        .scales          = static_cast<const float*>(w.scales),
+        .scales          = w.scales,
+        .scale_is_bf16   = (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16),
         .out             = out,
         .split           = split_plan,
         .is_split        = is_split,
@@ -604,7 +617,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const sm12x::Kern
         };
         return mxfp8::dispatch_mxfp8_swiglu(desc.id, args, clamp_limit, out_pkt);
     }
-    if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+    if ((w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16)) {
         const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
         fp8_block::Fp8BlockA8Workspace a8_ws{};
         bool prequant = false;
@@ -621,7 +634,8 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const sm12x::Kern
         fp8_block::Fp8BlockLaunchArgs args{
             .x               = x_bf16,
             .codes           = static_cast<const std::uint8_t*>(w.qdata),
-            .scales          = static_cast<const float*>(w.scales),
+            .scales          = w.scales,
+        .scale_is_bf16   = (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16),
             .out             = out_bf16,
             .bias            = bias,
             .m               = w.n,
@@ -764,8 +778,8 @@ void launch_engine_kernel(const TargetLinearConfig& cfg, const sm12x::KernelDesc
         return;
     }
     if (w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) {
-        launch_nvfp4_kernel_by_id(desc, rast, x_bf16, pkt, w, out, is_split, split_plan, bias, residual,
-                                  residual_ld, n, workspace, exec);
+        launch_nvfp4_kernel_by_id(desc, sk, rast, x_bf16, pkt, w, out, is_split, split_plan, bias,
+                                  residual, residual_ld, n, workspace, exec);
         return;
     }
     if (w.qtype == QType::Q8_G32_FP16) {
@@ -774,8 +788,8 @@ void launch_engine_kernel(const TargetLinearConfig& cfg, const sm12x::KernelDesc
         return;
     }
     if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        launch_fp8_row_kernel_by_id(cfg, desc, rast, x_bf16, pkt, w, out, is_split, split_plan, bias,
-                                    residual, residual_ld, n, workspace, exec);
+        launch_fp8_row_kernel_by_id(cfg, desc, sk, rast, x_bf16, pkt, w, out, is_split, split_plan,
+                                    bias, residual, residual_ld, n, workspace, exec);
         return;
     }
     if (w.qtype == QType::MXFP8) {
@@ -783,7 +797,7 @@ void launch_engine_kernel(const TargetLinearConfig& cfg, const sm12x::KernelDesc
                                   residual, residual_ld, n, workspace, exec);
         return;
     }
-    if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+    if ((w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16)) {
         launch_fp8_block_kernel_by_id(desc, sk, rast, x_bf16, pkt, w, out, is_split, split_plan,
                                       bias, residual, residual_ld, n, workspace, exec);
         return;
@@ -835,7 +849,7 @@ void execute_linear_common(const TargetLinearConfig& cfg,
                    (eff_pol == ActivationPolicy::AllowA8 || eff_pol == ActivationPolicy::AllowA4) &&
                    kind == kPktTagMxfp8A8) {
             pkt_has_a4 = true;
-        } else if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+        } else if ((w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
                    (eff_pol == ActivationPolicy::AllowA8 || eff_pol == ActivationPolicy::AllowA4) &&
                    kind == kPktTagFp8BlockA8) {
             pkt_has_a4 = true;
@@ -852,7 +866,7 @@ void execute_linear_common(const TargetLinearConfig& cfg,
                (w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
                 pkt && pkt->opaque_storage.data &&
                 packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
-               (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+               ((w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
                 d.act_path == common::ActivationPath::A8 && pkt && pkt->opaque_storage.data &&
                 packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
     };
@@ -937,7 +951,7 @@ bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16
                    common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
                    kind == kPktTagMxfp8A8) {
             pkt_has_quant = true;
-        } else if (gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+        } else if ((gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
                    common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
                    kind == kPktTagFp8BlockA8) {
             pkt_has_quant = true;
@@ -956,7 +970,7 @@ bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16
                (gate_up_w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
                 in_pkt && in_pkt->opaque_storage.data &&
                 packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
-               (gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+               ((gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
                 d.act_path == common::ActivationPath::A8 && in_pkt &&
                 in_pkt->opaque_storage.data &&
                 packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);

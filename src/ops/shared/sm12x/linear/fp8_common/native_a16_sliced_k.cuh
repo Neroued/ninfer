@@ -85,7 +85,7 @@ __device__ __forceinline__ void
 native_fp8_a16_sliced_k_body(const Input* __restrict__ x, const std::uint8_t* __restrict__ codes,
                              const Scale* __restrict__ scales, int n, int input_rows, int tokens,
                              Output output, Epilogue epilogue, Rows rows, int row_tile,
-                             int token_begin, unsigned char* raw) {
+                             int token_begin, unsigned char* raw, bool scale_is_bf16 = false) {
     constexpr int BR = S::kBlockRows, BT = S::kBlockTokens, WK = S::kWarpK;
     constexpr int BK = S::kBlockK, KW = S::kKWarps, ST = S::kStages;
     constexpr int MR = S::kMmaRows, MT = S::kMmaTokens;
@@ -251,16 +251,18 @@ native_fp8_a16_sliced_k_body(const Input* __restrict__ x, const std::uint8_t* __
                     const int row0   = rows.weight_row(row_begin, mi * 16 + gid, n);
                     const int row1   = rows.weight_row(row_begin, mi * 16 + gid + 8, n);
                     const int column = warp_k + scale_group;
-                    const float s0 =
-                        row0 < n && column < k
-                            ? scales[static_cast<std::int64_t>(row0 / 128) * (k / 128) +
-                                     column / 128]
-                            : 0;
-                    const float s1 =
-                        row1 < n && column < k
-                            ? scales[static_cast<std::int64_t>(row1 / 128) * (k / 128) +
-                                     column / 128]
-                            : 0;
+                    const auto load_blk_s = [&](int r) -> float {
+                        if (r >= n || column >= k) { return 0.0F; }
+                        const std::int64_t idx =
+                            static_cast<std::int64_t>(r / 128) * (k / 128) + column / 128;
+                        if (scale_is_bf16) {
+                            return __bfloat162float(common::load_ldg<__nv_bfloat16>(
+                                reinterpret_cast<const __nv_bfloat16*>(scales) + idx));
+                        }
+                        return common::load_ldg<float>(scales + idx);
+                    };
+                    const float s0 = load_blk_s(row0);
+                    const float s1 = load_blk_s(row1);
 #pragma unroll
                     for (int ni = 0; ni < MT; ++ni) {
                         auto& a       = accum[mi][ni];
@@ -375,12 +377,13 @@ template <class S, class Input, class Scale, class Output, class Epilogue, class
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void native_fp8_a16_sliced_k_kernel(
     const Input* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const Scale* __restrict__ scales, int n, int input_rows, int tokens, Output output,
-    Epilogue epilogue, Rows rows) {
+    Epilogue epilogue, Rows rows, bool scale_is_bf16) {
     using Storage         = NativeFp8SlicedKStorage<S, Input, Scale>;
     const int token_tiles = (tokens + S::kBlockTokens - 1) / S::kBlockTokens;
     native_fp8_a16_sliced_k_body<S>(
         x, codes, scales, n, input_rows, tokens, output, epilogue, rows, blockIdx.x / token_tiles,
-        blockIdx.x % token_tiles * S::kBlockTokens, common::shared_storage<Storage::kBytes>());
+        blockIdx.x % token_tiles * S::kBlockTokens, common::shared_storage<Storage::kBytes>(),
+        scale_is_bf16);
     pdl::trigger_dependents();
 }
 
@@ -394,10 +397,12 @@ void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue e
     using Scale = typename Operands::ScaleType;
     static_assert(std::is_same_v<Input, __nv_bfloat16> || std::is_same_v<Input, float>);
     static_assert(std::is_same_v<Scale, std::uint8_t> || std::is_same_v<Scale, float>);
+    bool scale_is_bf16 = false;
+    if constexpr (requires { p.scale_is_bf16; }) { scale_is_bf16 = p.scale_is_bf16; }
     if (!p.x || !p.codes || !p.scales || p.rows <= 0 || p.k <= 0 || p.k % 128 || p.tokens <= 0 ||
         reinterpret_cast<std::uintptr_t>(p.x) % 16 ||
         reinterpret_cast<std::uintptr_t>(p.codes) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.scales) % 4)
+        reinterpret_cast<std::uintptr_t>(p.scales) % (scale_is_bf16 ? 2 : 4))
         throw std::invalid_argument("native FP8 sliced-K requires aligned operands and K128");
     if constexpr (S::kStaticK)
         if (p.k != S::kStaticK)
@@ -410,7 +415,8 @@ void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue e
     constexpr int bytes   = NativeFp8SlicedKStorage<S, Input, Scale>::kBytes;
     const auto shared     = common::prepare_shared<bytes, kernel>();
     kernel<<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(
-        p.x, p.codes, p.scales, p.rows, p.k, p.tokens, output, epilogue, rows);
+        p.x, p.codes, static_cast<const Scale*>(p.scales), p.rows, p.k, p.tokens, output, epilogue,
+        rows, scale_is_bf16);
     CUDA_CHECK(cudaGetLastError());
 }
 

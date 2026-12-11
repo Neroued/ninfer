@@ -1,4 +1,6 @@
 #pragma once
+
+#include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
@@ -361,6 +363,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     }
     __syncthreads();
 
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (k_split == 0) {
         float* projected = partial;
 #pragma unroll

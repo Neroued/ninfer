@@ -1,5 +1,7 @@
 #include "cuda_bridge.h"
 #pragma once
+
+#include "pdl.cuh"
 #include "shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
 
 #include "shared/sm12x/primitives/mma.cuh"
@@ -133,6 +135,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_mma_
             }
         }
     };
+    pdl::wait_for_dependencies();
 #pragma unroll
     for (int slot = 0; slot < ST; ++slot) {
         stage(slot, slot);
@@ -219,13 +222,14 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_mma_
             common::cp_commit();
         }
     }
+    if (tid == 0) { pdl::trigger_dependents(); }
     native_fp8_finish<S, Full>(output, epilogue, raw, acc, row_begin, token_begin, p.rows,
                                p.tokens);
 }
 
 template <class S, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_mxfp8_a8_mma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
-                         cudaStream_t stream, Rows rows = {}) {
+                         cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
     validate_native_fp8<S>(p);
     if (!p.x_scales || p.k % S::kBlockK || p.k / S::kBlockK < S::kStages)
         throw std::invalid_argument("MXFP8 MMA requires complete K tiles and activation scales");
@@ -235,8 +239,14 @@ void launch_mxfp8_a8_mma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
         constexpr int bytes   = Mxfp8A8Storage<S, Epilogue>::kBytes;
         constexpr auto kernel = mxfp8_a8_mma_kernel<S, Full, Output, Epilogue, Rows>;
         const auto shared     = common::prepare_shared<bytes, kernel>();
-        kernel<<<grid, S::kThreads, shared, stream>>>(p, output, epilogue, rows);
-        CUDA_CHECK(cudaGetLastError());
+        if (join_pdl) {
+            const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(grid)), dim3(S::kThreads),
+                                         static_cast<std::size_t>(shared), stream};
+            CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, p, output, epilogue, rows));
+        } else {
+            kernel<<<grid, S::kThreads, shared, stream>>>(p, output, epilogue, rows);
+            CUDA_CHECK(cudaGetLastError());
+        }
     };
     if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
         launch.template operator()<true>();

@@ -1,4 +1,6 @@
 #pragma once
+
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
 #include "shared/cuda/primitives/memory.cuh"
@@ -218,6 +220,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
             __bfloat162float(__ushort_as_bfloat16(static_cast<std::uint16_t>(top_scale_bits)));
         const float bottom_scale =
             __bfloat162float(__ushort_as_bfloat16(static_cast<std::uint16_t>(bottom_scale_bits)));
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {

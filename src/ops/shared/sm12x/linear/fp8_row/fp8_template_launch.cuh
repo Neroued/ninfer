@@ -91,7 +91,7 @@ void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogu
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
-                       cudaStream_t stream, Rows rows = {}) {
+                       cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK ||
         p.k / Schedule::kBlockK < Schedule::kStages)
@@ -103,9 +103,17 @@ void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
             constexpr auto kernel = fp8_a8_mma_kernel<Schedule, Full, Epilogue, Output, Rows>;
             const int bytes =
                 common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>();
-            kernel<<<blocks, Schedule::kThreads, bytes, stream>>>(p, output, epilogue, rows, offset,
-                                                                  count);
-            CUDA_CHECK(cudaGetLastError());
+            if (join_pdl) {
+                const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(blocks)),
+                                             dim3(Schedule::kThreads),
+                                             static_cast<std::size_t>(bytes), stream};
+                CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, p, output, epilogue, rows, offset,
+                                                 count));
+            } else {
+                kernel<<<blocks, Schedule::kThreads, bytes, stream>>>(p, output, epilogue, rows,
+                                                                      offset, count);
+                CUDA_CHECK(cudaGetLastError());
+            }
         };
         if (count % Schedule::kBlockTokens == 0)
             launch.template operator()<true>();

@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "pdl.cuh"
 #pragma once
 
 #include "shared/sm12x/primitives/pipeline.cuh"
@@ -187,7 +188,8 @@ __device__ __forceinline__ void nvfp4_tma_raster_blocks(int raster_order, int gr
 }
 
 template <class Schedule, class Epilogue, class OutputPolicy, class Rows,
-          class Descriptors = Nvfp4A4TmaDescriptors>
+          class Descriptors = Nvfp4A4TmaDescriptors, bool JoinPdl = false,
+          bool RuntimeSplitK = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_tma_kernel(
     const __grid_constant__ Descriptors descriptor_set, float alpha,
@@ -219,7 +221,19 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
     }
     __syncthreads();
 
-    const int kKTiles = K / Schedule::kBlockK / nvfp4_tma_k_partitions<Schedule>;
+    int k_tile_begin = 0;
+    int kKTiles      = K / Schedule::kBlockK / nvfp4_tma_k_partitions<Schedule>;
+    if constexpr (RuntimeSplitK) {
+        const int total_k256 = K / 256;
+        const int splits     = static_cast<int>(gridDim.z);
+        const int split_idx  = static_cast<int>(blockIdx.z);
+        const int per        = total_k256 / splits;
+        const int rem        = total_k256 - per * splits;
+        const int k256_begin = split_idx * per + (split_idx < rem ? split_idx : rem);
+        const int k256_count = per + (split_idx < rem ? 1 : 0);
+        k_tile_begin         = k256_begin * 2;
+        kKTiles              = k256_count * 2;
+    }
 
     if (threadIdx.x < Schedule::kProducerThreads) {
         if constexpr (Schedule::kProducerThreads == 128) {
@@ -230,7 +244,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
             std::uint32_t empty_phase = 1U;
             int scale_slot            = 0;
 #pragma unroll 1
-            for (int k_tile = 0; k_tile < kKTiles; ++k_tile) {
+            for (int local_kt = 0; local_kt < kKTiles; ++local_kt) {
+                const int k_tile = k_tile_begin + local_kt;
                 common::cta_mbarrier_wait(&shared.empty[stage], empty_phase);
                 constexpr std::uint32_t kScaleBytes =
                     Schedule::kBlockTokens * Schedule::kScaleWordsPerRow * 4;
@@ -238,36 +253,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                     Schedule::kBlockTokens * Schedule::kCodeRowBytes +
                     Schedule::kBlockRows * Schedule::kCodeRowBytes + kScaleBytes +
                     branches * Schedule::kBlockRows * Schedule::kK64PerStage * 4;
-                // A scale tile covers kNvfp4ScaleTileGroups groups, which is two K tiles, so the
-                // box is fetched on the even tile only and the odd tile expects that many bytes
-                // fewer.
-                const bool load_scales = (k_tile & 1) == 0;
+                const bool load_scales = (local_kt & 1) == 0;
                 common::cta_mbarrier_arrive_expect_tx(
                     &shared.full[stage],
                     load_scales ? kTransactionBytes : kTransactionBytes - kScaleBytes);
 
                 auto& tensors = shared.scratch.tensors;
-                common::tma_load_2d(tensors.a_codes[stage], &descriptors.a_codes,
-                                    k_tile * Schedule::kCodeRowBytes, token_begin,
-                                    &shared.full[stage]);
+                // Issue static weight TMA loads FIRST so stage-0 weight fetch overlaps with
+                // upstream quantize kernel before pdl::wait_for_dependencies().
 #pragma unroll
-                for (int branch = 0; branch < branches; ++branch)
+                for (int branch = 0; branch < branches; ++branch) {
                     common::tma_load_2d(
                         tensors.b_codes[stage] + branch * loaded_rows * Schedule::kCodeRowBytes,
                         &descriptors.b_codes, k_tile * Schedule::kCodeRowBytes,
                         row_begin + branch * (output_rows / 2), &shared.full[stage]);
-                if (load_scales) {
-                    // The box is tile-contiguous, so its address is a tile index rather than a
-                    // (byte column, token row) pair. Scale slots cover both consumers of each pair.
-                    const int kScaleTilesPerPlane = K / 256;
-                    const int scale_tile =
-                        (token_begin / Schedule::kBlockTokens) * kScaleTilesPerPlane + k_tile / 2;
-                    common::tma_load_2d(tensors.a_scale4[scale_slot],
-                                        &descriptors.a_scales, 0, scale_tile * 16,
-                                        &shared.full[stage]);
-                }
-#pragma unroll
-                for (int branch = 0; branch < branches; ++branch) {
                     const int scale_row =
                         (((row_begin + branch * (output_rows / 2)) / 128) * (K / 64) +
                          k_tile * Schedule::kK64PerStage) *
@@ -275,11 +274,25 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                     common::tma_load_2d(tensors.b_scales[stage][branch], &descriptors.b_scales, 0,
                                         scale_row, &shared.full[stage]);
                 }
+                if constexpr (JoinPdl) {
+                    if (local_kt == 0) { pdl::wait_for_dependencies(); }
+                }
+                common::tma_load_2d(tensors.a_codes[stage], &descriptors.a_codes,
+                                    k_tile * Schedule::kCodeRowBytes, token_begin,
+                                    &shared.full[stage]);
+                if (load_scales) {
+                    const int kScaleTilesPerPlane = K / 256;
+                    const int scale_tile =
+                        (token_begin / Schedule::kBlockTokens) * kScaleTilesPerPlane + (k_tile >> 1);
+                    common::tma_load_2d(tensors.a_scale4[scale_slot],
+                                        &descriptors.a_scales, 0, scale_tile * 16,
+                                        &shared.full[stage]);
+                }
                 if (++stage == Schedule::kStages) {
                     stage = 0;
                     empty_phase ^= 1U;
                 }
-                if ((k_tile & 1) != 0) {
+                if ((local_kt & 1) != 0) {
                     if (++scale_slot == Schedule::kScaleSlots) { scale_slot = 0; }
                 }
             }
@@ -435,12 +448,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                                          common::load_vec<uint4>(tile + t * stride + r));
         }
     }
+    if (consumer_thread == 0) { pdl::trigger_dependents(); }
 }
 
 template <class Schedule, class Output, class Epilogue, class Rows = Nvfp4IdentityRows>
 void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue epilogue,
                              cudaStream_t stream, int raster_order = 1, int group_size = 1,
-                             Rows = {}) {
+                             Rows = {}, bool join_pdl = false) {
     static_assert(nvfp4_tma_k_partitions<Schedule> == 1,
                   "partitioned TMA schedules require the split-K launcher");
     validate_nvfp4_operands<Schedule>(p);
@@ -463,16 +477,29 @@ void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue e
     if (!aligned(p.x) || !aligned(p.codes) || !aligned(p.scales) || !aligned(p.x_scales))
         throw std::invalid_argument("NVFP4 TMA operands require 16-byte alignment");
     const auto descriptors = make_nvfp4_a4_tma_descriptors<Schedule, Rows>(p);
-    constexpr int bytes    = sizeof(Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>);
-    constexpr auto kernel  = nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows>;
-    (void)common::prepare_shared<bytes, kernel, true>();
-    common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-        const dim3 grid(p.rows / Schedule::kBlockRows,
-                        common::div_up(count, Schedule::kBlockTokens));
-        kernel<<<grid, Schedule::kThreads, bytes, stream>>>(descriptors, p.alpha, epilogue, output,
-                                                            offset + count, p.rows, p.k, offset,
-                                                            raster_order, group_size);
-        CUDA_CHECK(cudaGetLastError());
-    });
+    constexpr int bytes = sizeof(Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>);
+    auto run = [&]<bool Pdl>() {
+        constexpr auto kernel =
+            nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows, Nvfp4A4TmaDescriptors, Pdl, false>;
+        (void)common::prepare_shared<bytes, kernel, true>();
+        common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
+            const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
+                            static_cast<unsigned>(common::div_up(count, Schedule::kBlockTokens)));
+            if constexpr (Pdl) {
+                const pdl::LaunchConfig lcfg{grid, dim3(Schedule::kThreads),
+                                             static_cast<std::size_t>(bytes), stream};
+                CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, descriptors, p.alpha, epilogue,
+                                                 output, offset + count, p.rows, p.k, offset,
+                                                 raster_order, group_size));
+            } else {
+                kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
+                    descriptors, p.alpha, epilogue, output, offset + count, p.rows, p.k, offset,
+                    raster_order, group_size);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        });
+    };
+    if (join_pdl) run.template operator()<true>();
+    else run.template operator()<false>();
 }
 } // namespace ninfer::ops::sm12x::nvfp4

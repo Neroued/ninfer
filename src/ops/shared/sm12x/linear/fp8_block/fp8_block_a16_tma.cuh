@@ -1,5 +1,7 @@
 #include "cuda_bridge.h"
 #pragma once
+
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
@@ -173,8 +175,10 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
                 // Each row warp stays within a represented N128 scale group. Paired
                 // tiles load the second half from its own physical row range.
                 const int scale_row = rb + (PairedRows && wr >= S::kWarpsRows / 2 ? p.rows / 2 : 0);
-                const float scale   = p.scales[std::int64_t(scale_row / 128) * (K / 128) +
-                                             (kt + first_k_tile) * BK / 128];
+                const float scale = load_fp8_block_scale(
+                    p.scales,
+                    std::int64_t(scale_row / 128) * (K / 128) + (kt + first_k_tile) * BK / 128,
+                    p.scale_is_bf16);
 #pragma unroll
                 for (int r = 0; r < S::kMmaRows; ++r) {
 #pragma unroll
@@ -194,6 +198,7 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
     }
     __syncthreads();
     if (producer) return;
+    if (tid == 0) { pdl::trigger_dependents(); }
     if constexpr (Partial) {
 #pragma unroll
         for (int r = 0; r < S::kMmaRows; ++r)
@@ -223,9 +228,9 @@ Fp8TmaDescriptors fp8_block_a16_tma_descriptors(const Fp8BlockA16Operands<>& p) 
     validate_native_fp8<S>(p);
     if (p.rows % 128 || reinterpret_cast<std::uintptr_t>(p.x) % 16 ||
         reinterpret_cast<std::uintptr_t>(p.codes) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.scales) % 4)
+        reinterpret_cast<std::uintptr_t>(p.scales) % (p.scale_is_bf16 ? 2 : 4))
         throw std::invalid_argument(
-            "FP8 block TMA requires N128, aligned codes/activations and FP32 scales");
+            "FP8 block TMA requires N128, aligned codes/activations and aligned scales");
     return Fp8TmaDescriptors{
         bf16_tma_map<S>(p.x, p.tokens, p.k, S::kBlockTokens, S::kBlockK),
         fp8_tma_map(p.codes, p.rows, p.k, S::kBlockRows / (PairedRows ? 2 : 1), S::kBlockK)};

@@ -11,7 +11,7 @@ bool dispatch_mxfp8_a8_tma_large(std::uint32_t id, const Mxfp8LaunchArgs& a) {
         }
         const Mxfp8A8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_mxfp8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_mxfp8_a8_tma<S>(ops, out, ep, a.split_partials, a.sched, a.stream);
+            launch_mxfp8_a8_tma<S>(ops, out, ep, a.split_partials, a.sched, a.stream, Fp8IdentityRows{}, !a.a8_prequantized);
         });
         return true;
     };

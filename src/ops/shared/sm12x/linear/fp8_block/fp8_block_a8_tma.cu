@@ -4,12 +4,14 @@ namespace ninfer::ops::sm12x::fp8_block {
 
 bool dispatch_fp8_block_a8_tma(std::uint32_t id, const Fp8BlockLaunchArgs& a) {
     auto go = [&]<class S>() {
-        if (!a.a8_prequantized) {
+        const bool join_pdl = !a.a8_prequantized;
+        if (join_pdl) {
             launch_fp8_block_a8_quantize(a.x, a.n, a.k, a.a8_ws, a.stream);
         }
-        const Fp8BlockA8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
+        const Fp8BlockA8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales,
+                                     a.m,           a.k,            a.n,     a.scale_is_bf16};
         with_fp8_block_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_block_a8_tma<S>(ops, out, ep, a.split_partials, a.sched, a.stream);
+            launch_fp8_block_a8_tma<S>(ops, out, ep, a.split_partials, a.sched, a.stream, join_pdl);
         });
         return true;
     };

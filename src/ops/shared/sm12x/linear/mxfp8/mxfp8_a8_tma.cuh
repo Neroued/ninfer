@@ -1,5 +1,7 @@
 #include "cuda_bridge.h"
 #pragma once
+
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
@@ -180,6 +182,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
     int partial_slot        = -1;
     int kt_begin            = 0;
     int k_tiles             = total_k_tiles;
+    if (tid == 0) { pdl::trigger_dependents(); }
     if constexpr (SplitMode == 1) {
         split_idx        = static_cast<int>(blockIdx.y);
         const int splits = static_cast<int>(gridDim.y);
@@ -264,6 +267,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
     __syncthreads();
 
     float accum[S::kMmaRows][S::kMmaTokens][4]{};
+    pdl::wait_for_dependencies();
     if (producer) {
         if constexpr (TmaScales) {
             // Note: TmaScales is only enabled when !SplitK (since SplitK starts at arbitrary kt_begin)
@@ -540,7 +544,7 @@ template <class S, bool PaddedCodes = false, class Output, class Epilogue,
           class Rows = Fp8IdentityRows>
 void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
                          float* split_partials, const RuntimeTileSchedule& sched,
-                         cudaStream_t stream, Rows rows = {}) {
+                         cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
     constexpr int panel = mxfp8_tma_panel_rows<S, Rows>;
     static_assert(panel > 0 && panel % 8 == 0 && S::kBlockRows % panel == 0);
     validate_native_fp8<S>(p);
@@ -575,9 +579,17 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
             const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(effective_splits));
             const int r_ord = static_cast<int>(sched.raster_order);
             const int r_grp = std::max<int>(1, sched.group_size);
-            kernel<<<grid, S::kThreads, shared, stream>>>(maps, p, NullSplitKTag{}, NullSplitKTag{}, rows,
-                                                          split_partials, r_ord, r_grp, 0, 0, 0);
-            CUDA_CHECK(cudaGetLastError());
+            if (join_pdl) {
+                const pdl::LaunchConfig lcfg{grid, dim3(S::kThreads),
+                                             static_cast<std::size_t>(shared), stream};
+                CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, maps, p, NullSplitKTag{},
+                                                 NullSplitKTag{}, rows, split_partials, r_ord,
+                                                 r_grp, 0, 0, 0));
+            } else {
+                kernel<<<grid, S::kThreads, shared, stream>>>(maps, p, NullSplitKTag{}, NullSplitKTag{}, rows,
+                                                              split_partials, r_ord, r_grp, 0, 0, 0);
+                CUDA_CHECK(cudaGetLastError());
+            }
         };
         if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
             launch_sk(std::true_type{});
@@ -610,10 +622,18 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
         const auto shared = common::prepare_shared<bytes, kernel, true>();
         const int r_ord   = static_cast<int>(sched.raster_order);
         const int r_grp   = std::max<int>(1, sched.group_size);
-        kernel<<<static_cast<unsigned>(sched.grid_ctas), S::kThreads, shared, stream>>>(
-            maps, p, output, epilogue, rows, split_partials, r_ord, r_grp,
-            sched.full_tiles, sched.tail_tiles, sched.split_ctas);
-        CUDA_CHECK(cudaGetLastError());
+        if (join_pdl) {
+            const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(sched.grid_ctas)),
+                                         dim3(S::kThreads), static_cast<std::size_t>(shared), stream};
+            CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, maps, p, output, epilogue, rows,
+                                             split_partials, r_ord, r_grp, sched.full_tiles,
+                                             sched.tail_tiles, sched.split_ctas));
+        } else {
+            kernel<<<static_cast<unsigned>(sched.grid_ctas), S::kThreads, shared, stream>>>(
+                maps, p, output, epilogue, rows, split_partials, r_ord, r_grp,
+                sched.full_tiles, sched.tail_tiles, sched.split_ctas);
+            CUDA_CHECK(cudaGetLastError());
+        }
         launch_split_k_reduce(sched, split_partials, p.rows, p.tokens, S::kBlockRows,
                               S::kBlockTokens, output, epilogue, stream);
         CUDA_CHECK(cudaGetLastError());
@@ -644,9 +664,16 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
             const auto shared = common::prepare_shared<bytes, kernel, true>();
             const int r_ord = static_cast<int>(sched.raster_order);
             const int r_grp = std::max<int>(1, sched.group_size);
-            kernel<<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(
-                maps, p, output, active_ep, rows, nullptr, r_ord, r_grp, 0, 0, 0);
-            CUDA_CHECK(cudaGetLastError());
+            if (join_pdl) {
+                const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(blocks)), dim3(S::kThreads),
+                                             static_cast<std::size_t>(shared), stream};
+                CUDA_CHECK(pdl::launch_dependent(lcfg, kernel, maps, p, output, active_ep, rows,
+                                                 nullptr, r_ord, r_grp, 0, 0, 0));
+            } else {
+                kernel<<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(
+                    maps, p, output, active_ep, rows, nullptr, r_ord, r_grp, 0, 0, 0);
+                CUDA_CHECK(cudaGetLastError());
+            }
         };
         const auto selected = [&]<bool TmaScales>(std::bool_constant<TmaScales> ts) {
             if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)

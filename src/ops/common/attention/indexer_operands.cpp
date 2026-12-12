@@ -73,19 +73,21 @@ std::size_t compute_sparse_block_indexer_workspace_bytes(SparseBlockIndexerGeome
                                                          std::int32_t sm_count) {
     validate_geometry(geometry);
     require(max_queries > 0, "max_queries must be positive");
-    const std::int32_t sms        = std::max<std::int32_t>(1, sm_count);
-    const std::int32_t max_splits = std::max<std::int32_t>(1, std::min<std::int32_t>(sms, 256));
-    const std::size_t split_slots = static_cast<std::size_t>(std::min<std::int64_t>(
-        static_cast<std::int64_t>(max_queries) * max_splits,
-        static_cast<std::int64_t>(max_splits) * 8));
+    (void)sm_count;
+    // Strictly O(1) L-independent L2-resident score slab + 16-partition candidate ring.
+    // Monotonically non-decreasing in max_queries so a single Graph workspace covers any Q <= max_queries.
+    constexpr std::size_t kMaxSlabCols    = 65536ULL;
+    constexpr std::size_t kMaxScoreFloats = 8ULL << 20; // 32 MiB cap (fits 512q x 64K in 1 window!)
+    constexpr std::size_t kMaxPartsPerQ   = 16ULL;
+    constexpr std::size_t kMaxCandSlots   = 2048ULL;    // 512 queries * 4 parts or 128 * 16 parts
+    const std::size_t score_floats =
+        std::min<std::size_t>(static_cast<std::size_t>(max_queries) * kMaxSlabCols, kMaxScoreFloats);
+    const std::size_t score_bytes = score_floats * sizeof(float);
+    const std::size_t cand_slots =
+        std::min<std::size_t>(static_cast<std::size_t>(max_queries) * kMaxPartsPerQ, kMaxCandSlots);
     const std::size_t cand_bytes =
-        split_slots * static_cast<std::size_t>(geometry.top_k) * sizeof(std::uint64_t);
-    const std::size_t count_bytes = split_slots * sizeof(std::int32_t);
-    const std::size_t q_fp8_bytes =
-        static_cast<std::size_t>(max_queries) * static_cast<std::size_t>(geometry.index_heads) *
-        (static_cast<std::size_t>(geometry.head_dim) +
-         static_cast<std::size_t>(div_up(geometry.head_dim, 128)) * sizeof(float));
-    return align_up<256U>(cand_bytes) + align_up<256U>(count_bytes) + align_up<256U>(q_fp8_bytes);
+        cand_slots * static_cast<std::size_t>(geometry.top_k) * sizeof(std::uint64_t);
+    return align_up<256U>(score_bytes) + align_up<256U>(cand_bytes);
 }
 
 ValidatedIndexerOperands

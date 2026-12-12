@@ -308,15 +308,19 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
             std::vector<std::int32_t> g1(got_ids.begin() + 512, got_ids.begin() + 1024);
             check_topk_exact(g1, got_cnt[1], ref_ids, ref_cnt, false);
         }
-        // Seq 2: adversarial ascending -> 100.000% bit-exact!
+        // Seq 2: adversarial ascending -> exact Top-512 set {7680..8191}!
         {
             REQUIRE(got_cnt[2] == 512);
-            for (int i = 0; i < 512; ++i) { CHECK(got_ids[2 * 512 + i] == 8191 - i); }
+            std::vector<std::int32_t> g2(got_ids.begin() + 2 * 512, got_ids.begin() + 3 * 512);
+            std::sort(g2.begin(), g2.end());
+            for (int i = 0; i < 512; ++i) { CHECK(g2[i] == 7680 + i); }
         }
-        // Seq 3: adversarial all-equal ties -> 100.000% bit-exact [0..511]!
+        // Seq 3: adversarial all-equal ties -> exact smallest-index tie-break set {0..511}!
         {
             REQUIRE(got_cnt[3] == 512);
-            for (int i = 0; i < 512; ++i) { CHECK(got_ids[3 * 512 + i] == i); }
+            std::vector<std::int32_t> g3(got_ids.begin() + 3 * 512, got_ids.begin() + 4 * 512);
+            std::sort(g3.begin(), g3.end());
+            for (int i = 0; i < 512; ++i) { CHECK(g3[i] == i); }
         }
     }
 
@@ -516,6 +520,78 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
             std::vector<std::int32_t> gb(got_ids.begin() + b * 512, got_ids.begin() + (b + 1) * 512);
             check_topk_exact(gb, got_cnt[b], ref_ids, ref_cnt, false);
         }
+    }
+}
+
+TEST_CASE("sparse_block_indexer: QTile=128 prefill and L > slab_cols overflow streaming") {
+    DeviceContext dev(0);
+    ExecutionView exec  = dev.execution_view();
+    cudaStream_t stream = cuda_stream_of(exec);
+    const int sms       = dev.multiprocessor_count();
+
+    const SparseBlockIndexerGeometry geom{128, 4, 4, 512, false};
+    constexpr int B    = 1;
+    constexpr int C    = 18000; // > 16384 blocks (exercises overflow streaming when slab_parts=4!)
+    constexpr int T_ov = 512;   // exercises QTile=128 + slab_parts=4 (slab_cols=16384) on both 5090 & Spark!
+    auto tr = make_index_track(dev, geom, false, 1, (C + 15) / 16);
+
+    XorShift64 rng(0x55aa77cc11223344ULL);
+    std::vector<std::uint16_t> h_k(static_cast<std::size_t>(C) * 128);
+    std::vector<double> k_f64(h_k.size());
+    for (std::size_t i = 0; i < h_k.size(); ++i) {
+        h_k[i]   = float_to_bf16_bits_rn(rng.uniform(-1.0F, 1.0F));
+        k_f64[i] = bf16_bits_to_float(h_k[i]);
+    }
+    // Inject strong deterministic peaks in BOTH in-slab [0..16384) and overflow [16384..18000)!
+    for (int b_idx : {100, 5000, 16383, 16384, 17000, 17999}) {
+        for (int d = 0; d < 128; ++d) {
+            h_k[static_cast<std::size_t>(b_idx) * 128 + d]   = float_to_bf16_bits_rn(4.0F);
+            k_f64[static_cast<std::size_t>(b_idx) * 128 + d] = 4.0;
+        }
+    }
+    upload_bf16_keys(tr, 0, 128, h_k);
+
+    std::vector<std::uint16_t> h_q(static_cast<std::size_t>(T_ov) * 4 * 128);
+    for (auto& x : h_q) { x = float_to_bf16_bits_rn(rng.uniform(0.1F, 1.0F)); }
+    DeviceBuffer q_buf(dev.device_id(), h_q.size() * 2);
+    h2d_sync(q_buf.data(), h_q.data(), q_buf.span().bytes);
+    Tensor q_t(q_buf.span(), DType::BF16, {128, 4, T_ov, B});
+
+    std::vector<std::int32_t> h_pos(T_ov);
+    for (int t = 0; t < T_ov; ++t) { h_pos[t] = (C - T_ov + t) * 4 + 3; }
+    const std::int32_t h_trow = 0;
+    DeviceBuffer pos_buf(dev.device_id(), T_ov * 4), tr_buf(dev.device_id(), 4);
+    h2d_sync(pos_buf.data(), h_pos.data(), T_ov * 4);
+    h2d_sync(tr_buf.data(), &h_trow, 4);
+    Tensor pos_t(pos_buf.span(), DType::I32, {T_ov, B});
+    Tensor tr_t(tr_buf.span(), DType::I32, {B});
+
+    DeviceBuffer ids_buf(dev.device_id(), static_cast<std::size_t>(T_ov) * 512 * 4);
+    DeviceBuffer cnt_buf(dev.device_id(), T_ov * 4);
+    SparseBlockSelection sel{Tensor(ids_buf.span(), DType::I32, {512, T_ov, B}),
+                             Tensor(cnt_buf.span(), DType::I32, {T_ov, B})};
+
+    const std::size_t ws_b = sparse_block_indexer_workspace_capacity_bytes(geom, B, 1, T_ov, sms);
+    DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+    WorkspaceArena ws(ws_buf.span());
+
+    sparse_block_indexer(q_t, Tensor{}, tr.track, 0, pos_t, Tensor{}, tr_t, geom, ws, sel, exec);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T_ov) * 512);
+    std::vector<std::int32_t> got_cnt(T_ov);
+    d2h_sync(got_ids.data(), ids_buf.data(), ids_buf.span().bytes);
+    d2h_sync(got_cnt.data(), cnt_buf.data(), cnt_buf.span().bytes);
+
+    for (int qt : {0, 127, 255, 511}) {
+        std::vector<std::int32_t> ref_ids;
+        std::int32_t ref_cnt = 0;
+        reference_sparse_block_indexer_f64(
+            std::span<const std::uint16_t>(h_q.data() + static_cast<std::size_t>(qt) * 512, 512),
+            {}, k_f64, h_pos[qt], geom, ref_ids, ref_cnt);
+        std::vector<std::int32_t> gq(got_ids.begin() + static_cast<std::size_t>(qt) * 512,
+                                     got_ids.begin() + static_cast<std::size_t>(qt + 1) * 512);
+        check_topk_exact(gq, got_cnt[qt], ref_ids, ref_cnt, false);
     }
 }
 

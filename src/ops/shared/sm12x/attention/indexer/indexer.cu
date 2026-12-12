@@ -46,18 +46,6 @@ __device__ __forceinline__ float fp8_e4m3_to_float(std::uint8_t b) {
     return __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3)));
 }
 
-__device__ __forceinline__ __nv_bfloat162 fp8x2_to_bf16x2(std::uint16_t packed2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    std::uint32_t h2_bits = 0U;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(packed2));
-    const __half2 h2 = *reinterpret_cast<const __half2*>(&h2_bits);
-    const float2 f2  = __half22float2(h2);
-    return __floats2bfloat162_rn(f2.x, f2.y);
-#else
-    return __floats2bfloat162_rn(fp8_e4m3_to_float(static_cast<std::uint8_t>(packed2 & 0xFFU)),
-                                 fp8_e4m3_to_float(static_cast<std::uint8_t>(packed2 >> 8)));
-#endif
-}
 
 __host__ __device__ __forceinline__ int idiv_up(int a, int b) {
     return (a + b - 1) / b;
@@ -69,6 +57,12 @@ __device__ __forceinline__ int swizzle_d128(int row, int col_elems) {
 
 __device__ __forceinline__ int swizzle_fp8_d128(int row, int col_bytes) {
     return col_bytes ^ ((row & 7) << 4);
+}
+
+__device__ __forceinline__ void cp_async_4_ca(void* smem_dst, const void* gmem_src) {
+    const std::uint32_t dst = common::smem_addr(smem_dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(gmem_src)
+                 : "memory");
 }
 
 __device__ __forceinline__ void cp_async_16_cg(void* smem_dst, const void* gmem_src) {
@@ -717,10 +711,11 @@ __global__ __launch_bounds__((QueryTile > 16) ? (QueryTile * 8) : (QueryTile == 
 template <bool Fp8Keys, bool Ragged>
 __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
     const __grid_constant__ IndexerLaunchArgs a) {
-    // 256 threads = 8 warps = 2 head-groups (16 heads each -> 32 heads) x 4 key-groups (16 keys/warp = 64 keys/tile)
-    constexpr int kKeyTile  = 64;
-    constexpr int kWarpKeys = 16;
-    constexpr int kNT       = 2;
+    // 256 threads = 8 warps = 2 head-groups (16 heads each -> 32 heads) x 4 key-groups.
+    // BF16: 64 keys/tile (32 KiB SMEM), FP8: 128 keys/tile (32 KiB SMEM, 2x work/sync + native f16 MMA).
+    constexpr int kKeyTile  = Fp8Keys ? 128 : 64;
+    constexpr int kWarpKeys = kKeyTile / 4;
+    constexpr int kNT       = kWarpKeys / 8;
 
     const int q_win   = a.q_win;
     const int q_local = static_cast<int>(blockIdx.x) % q_win;
@@ -741,32 +736,73 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
     const int h_grp = warp >> 2; // 0 or 1 (heads 0..15 or 16..31)
-    const int k_grp = warp & 3;  // 0..3 (16 keys each)
+    const int k_grp = warp & 3;  // 0..3
 
-    // Load 16 heads of Q into MMA A-fragment registers + corresponding 2 head weights
-    const int h0 = h_grp * 16 + (lane >> 2);
-    const int h1 = h0 + 8;
-    const float w0 = load_head_weight(a, q_abs, h0);
-    const float w1 = load_head_weight(a, q_abs, h1);
+    // Load 16 heads of Q into MMA A-fragment registers + corresponding 2 head weights.
+    // For FP8 keys: per-head exact BF16->FP16 pre-scaling (10-bit FP16 mantissa >= 7-bit BF16 -> exact!)
+    // so inner loop uses 1-instruction hardware cvt.rn.f16x2.e4m3x2 + native mma_f16!
+    const int h0   = h_grp * 16 + (lane >> 2);
+    const int h1   = h0 + 8;
+    float w0       = load_head_weight(a, q_abs, h0);
+    float w1       = load_head_weight(a, q_abs, h1);
 
     const __nv_bfloat16* qp0 = static_cast<const __nv_bfloat16*>(a.index_query) +
                                (static_cast<std::int64_t>(q_abs) * 32 + h0) * 128;
     const __nv_bfloat16* qp1 = static_cast<const __nv_bfloat16*>(a.index_query) +
                                (static_cast<std::int64_t>(q_abs) * 32 + h1) * 128;
     unsigned qf[8][4];
+    if constexpr (!Fp8Keys) {
 #pragma unroll
-    for (int ks = 0; ks < 8; ++ks) {
-        const int col0 = ks * 16 + (lane & 3) * 2;
-        qf[ks][0]      = *reinterpret_cast<const unsigned*>(qp0 + col0);
-        qf[ks][1]      = *reinterpret_cast<const unsigned*>(qp1 + col0);
-        qf[ks][2]      = *reinterpret_cast<const unsigned*>(qp0 + col0 + 8);
-        qf[ks][3]      = *reinterpret_cast<const unsigned*>(qp1 + col0 + 8);
+        for (int ks = 0; ks < 8; ++ks) {
+            const int col0 = ks * 16 + (lane & 3) * 2;
+            qf[ks][0]      = *reinterpret_cast<const unsigned*>(qp0 + col0);
+            qf[ks][1]      = *reinterpret_cast<const unsigned*>(qp1 + col0);
+            qf[ks][2]      = *reinterpret_cast<const unsigned*>(qp0 + col0 + 8);
+            qf[ks][3]      = *reinterpret_cast<const unsigned*>(qp1 + col0 + 8);
+        }
+    } else {
+        float2 q0_lo[8], q0_hi[8], q1_lo[8], q1_hi[8];
+        float amax0 = 0.0F, amax1 = 0.0F;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int col0 = ks * 16 + (lane & 3) * 2;
+            q0_lo[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp0 + col0));
+            q1_lo[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp1 + col0));
+            q0_hi[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp0 + col0 + 8));
+            q1_hi[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp1 + col0 + 8));
+            amax0          = fmaxf(amax0, fmaxf(fmaxf(fabsf(q0_lo[ks].x), fabsf(q0_lo[ks].y)),
+                                                fmaxf(fabsf(q0_hi[ks].x), fabsf(q0_hi[ks].y))));
+            amax1          = fmaxf(amax1, fmaxf(fmaxf(fabsf(q1_lo[ks].x), fabsf(q1_lo[ks].y)),
+                                                fmaxf(fabsf(q1_hi[ks].x), fabsf(q1_hi[ks].y))));
+        }
+        // Reduce amax across the 4 lanes holding the same head row
+        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFU, amax0, 1));
+        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFU, amax0, 2));
+        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFU, amax1, 1));
+        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFU, amax1, 2));
+        const float q_sc0  = (amax0 > 0.0F) ? fmaxf(amax0 * (1.0F / 256.0F), 1.0e-30F) : 0.0F;
+        const float q_sc1  = (amax1 > 0.0F) ? fmaxf(amax1 * (1.0F / 256.0F), 1.0e-30F) : 0.0F;
+        const float inv_q0 = (q_sc0 > 0.0F) ? (1.0F / q_sc0) : 0.0F;
+        const float inv_q1 = (q_sc1 > 0.0F) ? (1.0F / q_sc1) : 0.0F;
+        w0 *= q_sc0;
+        w1 *= q_sc1;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const __half2 h0l = __floats2half2_rn(q0_lo[ks].x * inv_q0, q0_lo[ks].y * inv_q0);
+            const __half2 h1l = __floats2half2_rn(q1_lo[ks].x * inv_q1, q1_lo[ks].y * inv_q1);
+            const __half2 h0h = __floats2half2_rn(q0_hi[ks].x * inv_q0, q0_hi[ks].y * inv_q0);
+            const __half2 h1h = __floats2half2_rn(q1_hi[ks].x * inv_q1, q1_hi[ks].y * inv_q1);
+            qf[ks][0]         = *reinterpret_cast<const unsigned*>(&h0l);
+            qf[ks][1]         = *reinterpret_cast<const unsigned*>(&h1l);
+            qf[ks][2]         = *reinterpret_cast<const unsigned*>(&h0h);
+            qf[ks][3]         = *reinterpret_cast<const unsigned*>(&h1h);
+        }
     }
 
-    // Half-size SMEM for FP8 (16 KiB vs 32 KiB) + fully async double-buffered cp.async pipeline!
+    // 32 KiB double-buffered SMEM for both BF16 (64 keys) and FP8 (128 keys)
     using KeyElemT = typename std::conditional<Fp8Keys, std::uint8_t, __nv_bfloat16>::type;
     __shared__ __align__(16) KeyElemT sm_keys[2][kKeyTile][128];
-    __shared__ float sm_kscales[2][kKeyTile];
+    __shared__ __align__(16) std::uint8_t sm_kscales_u8[2][kKeyTile];
     __shared__ float sm_hg1[kKeyTile];
 
     auto stage_tile = [&](int g0, int buf) {
@@ -787,20 +823,52 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
             }
             cp_async_commit();
         } else {
-            // 64 keys x 8 chunks of 16 FP8 bytes = 512 cp.async transfers -> 2 per thread!
+            // 128 keys x 8 chunks of 16 FP8 bytes = 1024 cp.async transfers -> 4 per thread!
+            // 100% async: share page lookup across the 8 lanes per key + async cp.async for 4B scale groups!
+            const std::uint32_t bpp = a.track.blocks_per_page;
             for (int i = tid; i < kKeyTile * 8; i += 256) {
-                const int r = i >> 3;
-                const int c = (i & 7) << 4;
-                const int g = g0 + r;
+                const int r      = i >> 3;
+                const int sub    = i & 7;
+                const int c      = sub << 4;
+                const int g      = g0 + r;
                 std::uint8_t* dst = &sm_keys[buf][r][swizzle_fp8_d128(r, c)];
                 if (g < limit) {
-                    const std::uint8_t* dp = nullptr;
-                    const std::uint8_t* sp = nullptr;
-                    resolve_fp8_key_ptrs(a.track, table_row, a.col_offset + g, 128, dp, sp);
-                    if ((i & 7) == 0) { sm_kscales[buf][r] = ue8m0_to_float(sp[0]); }
-                    cp_async_16_cg(dst, dp + c);
+                    const std::uint32_t abs_b = static_cast<std::uint32_t>(a.col_offset + g);
+                    std::uintptr_t dp_u       = 0;
+                    std::uintptr_t sp_u       = 0;
+                    std::uint32_t slot        = 0;
+                    if (sub == 0) {
+                        const std::uint32_t pg = abs_b / bpp;
+                        slot                   = abs_b - pg * bpp;
+                        const std::uint8_t* p  = resolve_page_ptr(a.track, table_row, pg);
+                        dp_u = reinterpret_cast<std::uintptr_t>(p + a.track.key_data_off +
+                                                                static_cast<std::size_t>(slot) * 128U);
+                        sp_u = reinterpret_cast<std::uintptr_t>(p + a.track.key_scale_off + slot);
+                    }
+                    const int src_lane = lane & ~7;
+                    dp_u = static_cast<std::uintptr_t>(
+                        __shfl_sync(0xFFFFFFFFU, static_cast<unsigned long long>(dp_u), src_lane));
+                    cp_async_16_cg(dst, reinterpret_cast<const std::uint8_t*>(dp_u) + c);
+                    if (sub == 0 && ((r & 3) == 0)) {
+                        if ((slot & 3U) == 0U && (slot + 3U < bpp) && (g + 3 < limit) &&
+                            ((sp_u & 3U) == 0U)) {
+                            cp_async_4_ca(&sm_kscales_u8[buf][r],
+                                          reinterpret_cast<const std::uint8_t*>(sp_u));
+                        } else {
+                            for (int q = 0; q < 4; ++q) {
+                                if (g + q < limit) {
+                                    const std::uint8_t *tdp = nullptr, *tsp = nullptr;
+                                    resolve_fp8_key_ptrs(a.track, table_row, a.col_offset + g + q,
+                                                         128, tdp, tsp);
+                                    sm_kscales_u8[buf][r + q] = tsp[0];
+                                } else {
+                                    sm_kscales_u8[buf][r + q] = 0U;
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    if ((i & 7) == 0) { sm_kscales[buf][r] = 0.0F; }
+                    if (sub == 0) { sm_kscales_u8[buf][r] = 0U; }
                     common::store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
                 }
             }
@@ -830,8 +898,10 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
                     common::ldmatrix_x2(
                         b0, b1,
                         common::smem_addr(&sm_keys[buf][k_row][swizzle_d128(k_row, k_col)]));
+                    common::mma_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                                     qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
                 } else {
-                    // Direct zero-bank-conflict FP8->BF16 register unpack for m16n8k16 B fragment!
+                    // 1-instruction hardware cvt.rn.f16x2.e4m3x2 (bit-exact FP8->FP16!) + native mma_f16
                     const int k_row = k_grp * kWarpKeys + nt * 8 + (lane >> 2);
                     const int col0  = ks * 16 + (lane & 3) * 2;
                     const int col1  = col0 + 8;
@@ -839,13 +909,13 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
                         &sm_keys[buf][k_row][swizzle_fp8_d128(k_row, col0)]);
                     const std::uint16_t p1 = *reinterpret_cast<const std::uint16_t*>(
                         &sm_keys[buf][k_row][swizzle_fp8_d128(k_row, col1)]);
-                    const __nv_bfloat162 bf0 = fp8x2_to_bf16x2(p0);
-                    const __nv_bfloat162 bf1 = fp8x2_to_bf16x2(p1);
-                    b0                       = *reinterpret_cast<const unsigned*>(&bf0);
-                    b1                       = *reinterpret_cast<const unsigned*>(&bf1);
+                    const __half2_raw h0r = __nv_cvt_fp8x2_to_halfraw2(p0, __NV_E4M3);
+                    const __half2_raw h1r = __nv_cvt_fp8x2_to_halfraw2(p1, __NV_E4M3);
+                    b0                    = *reinterpret_cast<const unsigned*>(&h0r);
+                    b1                    = *reinterpret_cast<const unsigned*>(&h1r);
+                    common::mma_f16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                                    qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
                 }
-                common::mma_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
-                                 qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
             }
         }
 
@@ -854,8 +924,8 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
 #pragma unroll
         for (int nt = 0; nt < kNT; ++nt) {
             const int local_k0 = k_grp * kWarpKeys + nt * 8 + col_pair;
-            const float ks0    = Fp8Keys ? sm_kscales[buf][local_k0] : 1.0F;
-            const float ks1    = Fp8Keys ? sm_kscales[buf][local_k0 + 1] : 1.0F;
+            const float ks0    = Fp8Keys ? ue8m0_to_float(sm_kscales_u8[buf][local_k0]) : 1.0F;
+            const float ks1    = Fp8Keys ? ue8m0_to_float(sm_kscales_u8[buf][local_k0 + 1]) : 1.0F;
             float s0 = w0 * fmaxf(0.0F, acc[nt][0] * ks0) + w1 * fmaxf(0.0F, acc[nt][2] * ks0);
             float s1 = w0 * fmaxf(0.0F, acc[nt][1] * ks1) + w1 * fmaxf(0.0F, acc[nt][3] * ks1);
             s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 4);
@@ -1154,7 +1224,8 @@ void launch_sparse_block_indexer_slab(const IndexerLaunchArgs& args,
             }
         }
     } else if (is_kpool_fast) {
-        const int score_grid = std::min<int>(q_win * ktiles, std::max<int>(2 * sms, q_win));
+        const int kp_ktiles  = args.track.is_fp8 ? idiv_up(args.slab_cols, 128) : ktiles;
+        const int score_grid = std::min<int>(q_win * kp_ktiles, std::max<int>(2 * sms, q_win));
         if (args.track.is_fp8) {
             if (args.is_ragged) {
                 indexer_score_kpool_mma_kernel<true, true><<<score_grid, 256, 0, stream>>>(args);

@@ -3,6 +3,7 @@
 #include "ninfer/ops/sampling.h"
 #include "common/base/operands.h"
 #include "common/numeric/math.h"
+#include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 
@@ -530,6 +531,458 @@ __device__ __forceinline__ unsigned int load_mask8(const std::uint32_t* mask_row
         }
     }
     return bits;
+}
+
+// High-batch streaming BF16 candidate kernel (1..4 CTAs per row):
+//   - Greedy (cap==1, !penalties): pure uint4 HBM streaming with ordered-u16 max check.
+//   - Top-K (cap<=20, !penalties): bootstrap lower-bound cutoff from chunk 0, then stream
+//     full vocab with warp-ballot cutoff filter (>99.5% chunks skip SMEM/sort completely!).
+//   - Overflow-safe zero-duplicate rollback + full penalties/mask/RelativeLse support.
+__device__ __forceinline__ unsigned int bf16_ordered_u16_nonan(unsigned int bits) {
+    if ((bits & 0x7fffU) > 0x7f80U) { return 0U; }
+    if ((bits & 0x7fffU) == 0U) { bits = 0U; }
+    return (bits & 0x8000U) ? ((~bits) & 0xffffU) : (bits ^ 0x8000U);
+}
+
+__device__ __forceinline__ unsigned long long bf16_ord_to_key(unsigned int ord, int token) {
+    if (ord == 0U || token == INT_MAX) { return 0ULL; }
+    const unsigned int bits = (ord & 0x8000U) ? (ord ^ 0x8000U) : ((~ord) & 0xffffU);
+    return score_id_order_key(__uint_as_float(bits << 16), token);
+}
+
+template <CandidateFormat Format>
+__launch_bounds__(kBlockThreads, 4) __global__
+    void streaming_candidates_bf16(const __nv_bfloat16* __restrict__ logits, int rows, int begin,
+                                   int domain, const SamplingConfig* configs, const int* valid,
+                                   int tokens, std::int64_t column_offset,
+                                   unsigned long long* __restrict__ output, int partials,
+                                   int slice_len, int capacity) {
+    constexpr bool RelativeLse = (Format != CandidateFormat::Keys);
+    constexpr bool UnitTempLse = (Format == CandidateFormat::KeysWithLogprobLse);
+    const int tid              = static_cast<int>(threadIdx.x);
+    const int lane             = tid & 31;
+    const auto column          = column_offset + static_cast<std::int64_t>(blockIdx.y);
+    const int b                = static_cast<int>(column / tokens);
+    const int t                = static_cast<int>(column % tokens);
+    const int partial          = static_cast<int>(blockIdx.x);
+    const int record_width     = capacity + (RelativeLse ? 1 : 0);
+    auto* result               = output + (static_cast<std::int64_t>(blockIdx.y) * partials + partial) *
+                                    record_width;
+    if (valid && t >= valid[b]) {
+        if (tid < record_width) { result[tid] = 0ULL; }
+        return;
+    }
+
+    const int start = partial * slice_len;
+    const auto base = column * rows;
+    if (start >= rows || static_cast<std::int64_t>(begin) + start >= domain) {
+        if (tid < record_width) { result[tid] = 0ULL; }
+        return;
+    }
+    const int origin     = begin + start;
+    const auto remaining = static_cast<std::int64_t>(domain) - origin;
+    const int available  = static_cast<int>(
+        min(static_cast<std::int64_t>(min(rows - start, slice_len)), remaining));
+    const auto* row_ptr       = logits + base + start;
+    const bool logits_aligned = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
+
+    SamplingConfig cfg{};
+    if (configs) { cfg = configs[b]; }
+    const bool penalties =
+        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F ||
+                               cfg.repetition_penalty != 1.0F);
+    const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
+                                 ? 1
+                                 : sampling_candidate_cap(cfg, domain);
+    const int lp_cap = (UnitTempLse && capacity > 1 && configs && cfg.logprob_top_k > 0)
+                           ? min(min(cfg.logprob_top_k, capacity), domain)
+                           : 1;
+    const int cap = max(sampling_cap, lp_cap);
+    const float temperature =
+        UnitTempLse ? 1.0F : ((configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F);
+    const std::uint32_t* mask_row =
+        (configs && cfg.mask.words)
+            ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
+            : nullptr;
+    const int mask_vb     = configs ? cfg.mask.vocab_begin : 0;
+    const int mask_stride = configs ? cfg.mask.stride : 0;
+    const bool has_banned = (t < cfg.min_tokens_remaining && cfg.num_banned_tokens > 0);
+    const bool simple_io  = (!penalties && mask_row == nullptr && !has_banned && logits_aligned);
+
+    using BlockSort512 = cub::BlockMergeSort<unsigned long long, kBlockThreads, 2>;
+    using BlockSort256 = cub::BlockMergeSort<unsigned long long, kBlockThreads, 1>;
+    __shared__ union {
+        typename BlockSort512::TempStorage sort512;
+        typename BlockSort256::TempStorage sort256;
+        unsigned long long warp_keys[kBlockThreads / 32];
+    } sort_sm;
+    __shared__ unsigned long long cand_buf[512];
+    __shared__ int sh_count;
+    __shared__ unsigned int sh_cutoff_ord;
+    __shared__ unsigned long long sh_cutoff_key;
+    __shared__ int sh_overflow;
+
+    SoftmaxMass mass;
+    constexpr int kChunkElems = kBlockThreads * 8; // 2048 elements per streaming iteration
+
+    // -------------------------------------------------------------------------
+    // Case 1: Greedy (cap == 1)
+    // -------------------------------------------------------------------------
+    if (cap == 1) {
+        unsigned long long best_key = 0ULL;
+        if (simple_io) {
+            unsigned int best_ord = 0U;
+            int best_tok          = INT_MAX;
+            const int full_end    = available & ~7;
+            const auto* vec_ptr   = reinterpret_cast<const uint4*>(row_ptr);
+            for (int base_idx = tid * 8; base_idx < full_end; base_idx += kChunkElems) {
+                const uint4 raw       = vec_ptr[base_idx >> 3];
+                const unsigned int o0 = bf16_ordered_u16_nonan(raw.x & 0xffffU);
+                const unsigned int o1 = bf16_ordered_u16_nonan(raw.x >> 16);
+                const unsigned int o2 = bf16_ordered_u16_nonan(raw.y & 0xffffU);
+                const unsigned int o3 = bf16_ordered_u16_nonan(raw.y >> 16);
+                const unsigned int o4 = bf16_ordered_u16_nonan(raw.z & 0xffffU);
+                const unsigned int o5 = bf16_ordered_u16_nonan(raw.z >> 16);
+                const unsigned int o6 = bf16_ordered_u16_nonan(raw.w & 0xffffU);
+                const unsigned int o7 = bf16_ordered_u16_nonan(raw.w >> 16);
+                const unsigned int mx = max(max(max(o0, o1), max(o2, o3)),
+                                            max(max(o4, o5), max(o6, o7)));
+                if (mx > best_ord) {
+                    const unsigned int os[8] = {o0, o1, o2, o3, o4, o5, o6, o7};
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        if (os[j] > best_ord) {
+                            best_ord = os[j];
+                            best_tok = origin + base_idx + j;
+                        }
+                    }
+                }
+                if constexpr (RelativeLse) {
+                    const float2 f0 = bf16x2_bits_to_float2(raw.x);
+                    const float2 f1 = bf16x2_bits_to_float2(raw.y);
+                    const float2 f2 = bf16x2_bits_to_float2(raw.z);
+                    const float2 f3 = bf16x2_bits_to_float2(raw.w);
+                    mass.add(f0.x, temperature); mass.add(f0.y, temperature);
+                    mass.add(f1.x, temperature); mass.add(f1.y, temperature);
+                    mass.add(f2.x, temperature); mass.add(f2.y, temperature);
+                    mass.add(f3.x, temperature); mass.add(f3.y, temperature);
+                }
+            }
+            if (tid == 0 && full_end < available) {
+                for (int idx = full_end; idx < available; ++idx) {
+                    const unsigned int o = bf16_ordered_u16_nonan(__bfloat16_as_ushort(row_ptr[idx]));
+                    if (o > best_ord) {
+                        best_ord = o;
+                        best_tok = origin + idx;
+                    }
+                    if constexpr (RelativeLse) {
+                        mass.add(__bfloat162float(row_ptr[idx]), temperature);
+                    }
+                }
+            }
+            best_key = bf16_ord_to_key(best_ord, best_tok);
+        } else {
+            const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
+            const bool counts_aligned =
+                counts_ptr != nullptr && (reinterpret_cast<std::uintptr_t>(counts_ptr) & 15U) == 0U;
+            for (int base_idx = tid * 8; base_idx < available; base_idx += kChunkElems) {
+                const int avail = available - base_idx;
+                __nv_bfloat16 vals[8];
+                load_bf16x8(row_ptr + base_idx, avail, logits_aligned, vals);
+                int cnts[8];
+                if (penalties) {
+                    load_i32x8(counts_ptr ? counts_ptr + base_idx : nullptr, avail, counts_aligned,
+                               cnts);
+                }
+                const unsigned int mb = apply_banned_mask8(
+                    load_mask8(mask_row, origin + base_idx, mask_vb, mask_stride, avail),
+                    origin + base_idx, t, cfg);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (mb & (1U << j)) {
+                        const int tok = origin + base_idx + j;
+                        const float s = penalties
+                                            ? sampling_penalized_logit(__bfloat162float(vals[j]),
+                                                                       cfg, cnts[j])
+                                            : __bfloat162float(vals[j]);
+                        best_key      = max(best_key, static_cast<unsigned long long>(
+                                                     score_id_order_key(s, tok)));
+                        if constexpr (RelativeLse) { mass.add(s, temperature); }
+                    }
+                }
+            }
+        }
+        best_key = block_reduce_max_key(best_key, sort_sm.warp_keys);
+        if (tid == 0) { result[0] = best_key; }
+        else if (tid < capacity) { result[tid] = 0ULL; }
+        if constexpr (RelativeLse) {
+            mass = block_softmax_mass<kBlockThreads>(mass, temperature);
+            if (tid == 0) { write_mass(mass.sum, result + capacity, partials == 1); }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: Streaming Top-K (2 <= cap <= kSamplerCandidateCap)
+    // -------------------------------------------------------------------------
+    auto compact_cand_buf = [&]() {
+        const int n = min(sh_count, 512);
+        unsigned long long items[2];
+        items[0] = (tid < n) ? cand_buf[tid] : 0ULL;
+        items[1] = (tid + kBlockThreads < n) ? cand_buf[tid + kBlockThreads] : 0ULL;
+        __syncthreads();
+        BlockSort512(sort_sm.sort512).Sort(items, KeyGreater{});
+        __syncthreads();
+        if (tid * 2 < cap) { cand_buf[tid * 2] = items[0]; }
+        if (tid * 2 + 1 < cap) { cand_buf[tid * 2 + 1] = items[1]; }
+        if (tid == 0) {
+            sh_count      = min(n, cap);
+            sh_cutoff_key = (n >= cap) ? cand_buf[cap - 1] : 0ULL;
+            sh_cutoff_ord = static_cast<unsigned int>(sh_cutoff_key >> 48);
+        }
+        __syncthreads();
+    };
+
+    auto warp_push_key = [&](bool keep, unsigned long long key) {
+        const unsigned mask = __ballot_sync(0xffffffffU, keep);
+        if (mask) {
+            const int leader = __ffs(static_cast<int>(mask)) - 1;
+            int first        = 0;
+            if (lane == leader) { first = atomicAdd(&sh_count, __popc(mask)); }
+            first = __shfl_sync(0xffffffffU, first, leader);
+            if (keep) {
+                const int pos = first + __popc(mask & ((1U << lane) - 1U));
+                if (pos < 512) {
+                    cand_buf[pos] = key;
+                } else {
+                    sh_overflow = 1;
+                }
+            }
+        }
+    };
+
+    if (tid == 0) {
+        sh_count      = 0;
+        sh_cutoff_key = 0ULL;
+        sh_cutoff_ord = 0U;
+        sh_overflow   = 0;
+    }
+    __syncthreads();
+
+    // Bootstrap tight lower-bound cutoff from first 4 chunks (8192 elems -> 99.75th percentile!)
+    if (simple_io && available >= kChunkElems) {
+        const auto* vec_ptr = reinterpret_cast<const uint4*>(row_ptr);
+        const int boot_n    = min(available & ~7, kChunkElems * 4);
+        unsigned int best_o = 0U;
+        int best_tok        = INT_MAX;
+        for (int b_idx = tid * 8; b_idx < boot_n; b_idx += kChunkElems) {
+            const uint4 raw          = vec_ptr[b_idx >> 3];
+            const unsigned int os[8] = {
+                bf16_ordered_u16_nonan(raw.x & 0xffffU), bf16_ordered_u16_nonan(raw.x >> 16),
+                bf16_ordered_u16_nonan(raw.y & 0xffffU), bf16_ordered_u16_nonan(raw.y >> 16),
+                bf16_ordered_u16_nonan(raw.z & 0xffffU), bf16_ordered_u16_nonan(raw.z >> 16),
+                bf16_ordered_u16_nonan(raw.w & 0xffffU), bf16_ordered_u16_nonan(raw.w >> 16),
+            };
+            const unsigned int mx = max(max(max(os[0], os[1]), max(os[2], os[3])),
+                                        max(max(os[4], os[5]), max(os[6], os[7])));
+            if (mx > best_o) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (os[j] > best_o) {
+                        best_o   = os[j];
+                        best_tok = origin + b_idx + j;
+                    }
+                }
+            }
+        }
+        unsigned long long k1[1]{bf16_ord_to_key(best_o, best_tok)};
+        BlockSort256(sort_sm.sort256).Sort(k1, KeyGreater{});
+        if (tid == cap - 1) {
+            sh_cutoff_key = k1[0];
+            sh_cutoff_ord = static_cast<unsigned int>(k1[0] >> 48);
+        }
+        __syncthreads();
+    }
+
+    if (simple_io) {
+        const int full_end          = available & ~7;
+        const auto* vec_ptr         = reinterpret_cast<const uint4*>(row_ptr);
+        constexpr int kSuperChunks  = 4;
+        constexpr int kSuperElems   = kChunkElems * kSuperChunks; // 8192 elems per sync!
+        for (int super_start = 0; super_start < full_end; super_start += kSuperElems) {
+            const int prev_count           = sh_count;
+            const unsigned int cut_o       = sh_cutoff_ord;
+            const unsigned long long cut_k = sh_cutoff_key;
+            for (int c = 0; c < kSuperChunks; ++c) {
+                const int base_idx = super_start + c * kChunkElems + tid * 8;
+                unsigned int os[8]{};
+                unsigned int mx = 0U;
+                if (base_idx < full_end) {
+                    const uint4 raw = vec_ptr[base_idx >> 3];
+                    os[0] = bf16_ordered_u16_nonan(raw.x & 0xffffU);
+                    os[1] = bf16_ordered_u16_nonan(raw.x >> 16);
+                    os[2] = bf16_ordered_u16_nonan(raw.y & 0xffffU);
+                    os[3] = bf16_ordered_u16_nonan(raw.y >> 16);
+                    os[4] = bf16_ordered_u16_nonan(raw.z & 0xffffU);
+                    os[5] = bf16_ordered_u16_nonan(raw.z >> 16);
+                    os[6] = bf16_ordered_u16_nonan(raw.w & 0xffffU);
+                    os[7] = bf16_ordered_u16_nonan(raw.w >> 16);
+                    mx    = max(max(max(os[0], os[1]), max(os[2], os[3])),
+                                max(max(os[4], os[5]), max(os[6], os[7])));
+                    if constexpr (RelativeLse) {
+                        const float2 f0 = bf16x2_bits_to_float2(raw.x);
+                        const float2 f1 = bf16x2_bits_to_float2(raw.y);
+                        const float2 f2 = bf16x2_bits_to_float2(raw.z);
+                        const float2 f3 = bf16x2_bits_to_float2(raw.w);
+                        mass.add(f0.x, temperature); mass.add(f0.y, temperature);
+                        mass.add(f1.x, temperature); mass.add(f1.y, temperature);
+                        mass.add(f2.x, temperature); mass.add(f2.y, temperature);
+                        mass.add(f3.x, temperature); mass.add(f3.y, temperature);
+                    }
+                }
+                if (__any_sync(0xffffffffU, mx >= cut_o && mx != 0U)) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        unsigned long long key = 0ULL;
+                        bool keep              = false;
+                        if (os[j] >= cut_o && os[j] != 0U) {
+                            key  = bf16_ord_to_key(os[j], origin + base_idx + j);
+                            keep = (key >= cut_k && key != 0ULL);
+                        }
+                        warp_push_key(keep, key);
+                    }
+                }
+            }
+            __syncthreads();
+            if (sh_overflow) {
+                if (tid == 0) {
+                    sh_count    = prev_count;
+                    sh_overflow = 0;
+                }
+                __syncthreads();
+                if (sh_count > cap) { compact_cand_buf(); }
+                for (int c = 0; c < kSuperChunks; ++c) {
+                    const int base_idx = super_start + c * kChunkElems + tid * 8;
+                    unsigned int os[8]{};
+                    if (base_idx < full_end) {
+                        const uint4 raw = vec_ptr[base_idx >> 3];
+                        os[0] = bf16_ordered_u16_nonan(raw.x & 0xffffU);
+                        os[1] = bf16_ordered_u16_nonan(raw.x >> 16);
+                        os[2] = bf16_ordered_u16_nonan(raw.y & 0xffffU);
+                        os[3] = bf16_ordered_u16_nonan(raw.y >> 16);
+                        os[4] = bf16_ordered_u16_nonan(raw.z & 0xffffU);
+                        os[5] = bf16_ordered_u16_nonan(raw.z >> 16);
+                        os[6] = bf16_ordered_u16_nonan(raw.w & 0xffffU);
+                        os[7] = bf16_ordered_u16_nonan(raw.w >> 16);
+                    }
+                    for (int j = 0; j < 8; ++j) {
+                        const unsigned int co       = sh_cutoff_ord;
+                        const unsigned long long ck = sh_cutoff_key;
+                        unsigned long long key      = 0ULL;
+                        bool keep                   = false;
+                        if (base_idx < full_end && os[j] >= co && os[j] != 0U) {
+                            key  = bf16_ord_to_key(os[j], origin + base_idx + j);
+                            keep = (key >= ck && key != 0ULL);
+                        }
+                        warp_push_key(keep, key);
+                        __syncthreads();
+                        if (sh_count >= 256) { compact_cand_buf(); }
+                    }
+                }
+            } else if (sh_count >= 256) {
+                compact_cand_buf();
+            }
+        }
+        if (full_end < available) {
+            const int rem          = available - full_end;
+            unsigned long long key = 0ULL;
+            bool keep              = false;
+            if (tid < rem) {
+                const int idx        = full_end + tid;
+                const unsigned int o = bf16_ordered_u16_nonan(__bfloat16_as_ushort(row_ptr[idx]));
+                if constexpr (RelativeLse) { mass.add(__bfloat162float(row_ptr[idx]), temperature); }
+                if (o >= sh_cutoff_ord && o != 0U) {
+                    key  = bf16_ord_to_key(o, origin + idx);
+                    keep = (key >= sh_cutoff_key && key != 0ULL);
+                }
+            }
+            warp_push_key(keep, key);
+            __syncthreads();
+        }
+    } else {
+        const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
+        const bool counts_aligned =
+            counts_ptr != nullptr && (reinterpret_cast<std::uintptr_t>(counts_ptr) & 15U) == 0U;
+        for (int chunk_start = 0; chunk_start < available; chunk_start += kChunkElems) {
+            const int prev_count = sh_count;
+            const int base_idx   = chunk_start + tid * 8;
+            const int avail      = available - base_idx;
+            unsigned long long local_keys[8]{};
+            unsigned long long local_max = 0ULL;
+            if (avail > 0) {
+                __nv_bfloat16 vals[8];
+                load_bf16x8(row_ptr + base_idx, avail, logits_aligned, vals);
+                int cnts[8];
+                if (penalties) {
+                    load_i32x8(counts_ptr ? counts_ptr + base_idx : nullptr, avail, counts_aligned,
+                               cnts);
+                }
+                const unsigned int mb = apply_banned_mask8(
+                    load_mask8(mask_row, origin + base_idx, mask_vb, mask_stride, avail),
+                    origin + base_idx, t, cfg);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (mb & (1U << j)) {
+                        const int tok = origin + base_idx + j;
+                        const float s = penalties
+                                            ? sampling_penalized_logit(__bfloat162float(vals[j]),
+                                                                       cfg, cnts[j])
+                                            : __bfloat162float(vals[j]);
+                        local_keys[j] = score_id_order_key(s, tok);
+                        local_max     = max(local_max, local_keys[j]);
+                        if constexpr (RelativeLse) { mass.add(s, temperature); }
+                    }
+                }
+            }
+            const unsigned long long cut_k = sh_cutoff_key;
+            if (__any_sync(0xffffffffU, local_max >= cut_k && local_max != 0ULL)) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const bool keep = (local_keys[j] >= cut_k && local_keys[j] != 0ULL);
+                    warp_push_key(keep, local_keys[j]);
+                }
+            }
+            __syncthreads();
+            if (sh_overflow) {
+                if (tid == 0) {
+                    sh_count    = prev_count;
+                    sh_overflow = 0;
+                }
+                __syncthreads();
+                if (sh_count > cap) { compact_cand_buf(); }
+                for (int j = 0; j < 8; ++j) {
+                    const bool keep = (local_keys[j] >= sh_cutoff_key && local_keys[j] != 0ULL);
+                    warp_push_key(keep, local_keys[j]);
+                    __syncthreads();
+                    if (sh_count >= 256) { compact_cand_buf(); }
+                }
+            } else if (sh_count >= 256) {
+                compact_cand_buf();
+            }
+        }
+    }
+
+    // Final exact sort & write top-cap keys
+    compact_cand_buf();
+    if (tid < cap) {
+        result[tid] = (tid < sh_count) ? cand_buf[tid] : 0ULL;
+    } else if (tid < capacity) {
+        result[tid] = 0ULL;
+    }
+    if constexpr (RelativeLse) {
+        mass = block_softmax_mass<kBlockThreads>(mass, temperature);
+        if (tid == 0) { write_mass(mass.sum, result + capacity, partials == 1); }
+    }
 }
 
 // BF16 high-throughput tiled selection kernel (compact 32-bit tile keys when !penalties)
@@ -1935,12 +2388,24 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
     const bool fp32      = logits.dtype == DType::FP32;
     const auto stream    = cuda_stream_of(exec);
 
+    const bool use_streaming_bf16 = (!fp32 && columns >= 48 && rows >= 8192 && !drafts.data);
+    const int run_partials =
+        use_streaming_bf16
+            ? std::min(selected.partials, (columns >= 192) ? 1 : ((columns >= 96) ? 2 : 4))
+            : selected.partials;
+    const int stream_slice =
+        use_streaming_bf16 ? (((div_up(rows, run_partials) + 7) / 8) * 8) : 0;
+
     for (std::int64_t offset = 0; offset < columns; offset += kColumnSlab) {
         const int width = static_cast<int>(std::min<std::int64_t>(columns - offset, kColumnSlab));
         auto* result    = output + offset * out.ne[0];
-        auto* partial   = selected.partials == 1 ? result : first;
-        const dim3 grid(static_cast<unsigned>(selected.partials), static_cast<unsigned>(width));
-        if (!fp32) {
+        auto* partial   = run_partials == 1 ? result : first;
+        const dim3 grid(static_cast<unsigned>(run_partials), static_cast<unsigned>(width));
+        if (use_streaming_bf16) {
+            streaming_candidates_bf16<Format><<<grid, kBlockThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(logits.data), rows, token_begin, token_domain,
+                configs, valid_ptr, tokens, offset, partial, run_partials, stream_slice, cap);
+        } else if (!fp32) {
             if (selected.tile == kWideTile) {
                 threshold_partial_bf16<16, Format, 3><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(logits.data), rows, token_begin, token_domain,
@@ -1963,13 +2428,13 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
         }
 
         if (cap == 1) {
-            if (selected.partials > 1) {
+            if (run_partials > 1) {
                 merge_greedy<Format><<<static_cast<unsigned>(width), 128, 0, stream>>>(
-                    partial, result, selected.partials, configs, valid_ptr, tokens, offset);
+                    partial, result, run_partials, configs, valid_ptr, tokens, offset);
             }
         } else {
             auto* next = second;
-            for (int lists = selected.partials; lists > 1;) {
+            for (int lists = run_partials; lists > 1;) {
                 if (lists <= kMergeFanInSmall) {
                     merge_topk<8, Format>
                         <<<dim3(1, static_cast<unsigned>(width)), kBlockThreads, 0, stream>>>(

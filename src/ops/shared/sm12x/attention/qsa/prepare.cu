@@ -8,6 +8,7 @@
 #include "shared/sm12x/attention/core/page_accessor.cuh"
 
 #include <cuda_bf16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -59,8 +60,11 @@ load_rope_coord(const QsaPrepareLaunchArgs& a, int b, int t, int q_flat, int axi
                  (static_cast<std::int64_t>(b) * a.rope_axes + ax) * a.tokens + t);
 }
 
-__device__ __forceinline__ float2 mrope_sincos(int pair_idx, std::int32_t pos, float theta) {
-    const double freq  = pow(static_cast<double>(theta), -2.0 * static_cast<double>(pair_idx) / 64.0);
+struct QsaPrepareInvFreq {
+    double inv[32];
+};
+
+__device__ __forceinline__ float2 mrope_sincos_from_freq(double freq, std::int32_t pos) {
     const double phase = static_cast<double>(pos) * freq;
     float s, c;
     if (fabs(phase) <= 2147483647.0) {
@@ -113,7 +117,7 @@ __device__ __forceinline__ float warp_rms_inv(float (&x)[D / 32], float eps) {
 template <int D>
 __device__ __forceinline__ void
 warp_offset_rmsnorm_mrope(float (&x)[D / 32], const __nv_bfloat16* weight, float eps,
-                          const std::int32_t rho[3], float theta, int lane) {
+                          float2 sc, int lane) {
     constexpr int kN = D / 32;
     const float inv  = warp_rms_inv<D>(x, eps);
 #pragma unroll
@@ -121,7 +125,6 @@ warp_offset_rmsnorm_mrope(float (&x)[D / 32], const __nv_bfloat16* weight, float
         const float w = __bfloat162float(__ldg(weight + lane + 32 * j));
         x[j]          = (x[j] * inv) * (1.0F + w);
     }
-    const float2 sc = mrope_sincos(lane, rho[lane % 3], theta);
     const float a   = x[0];
     const float b   = x[1];
     x[0]            = a * sc.y - b * sc.x;
@@ -134,7 +137,8 @@ warp_offset_rmsnorm_mrope(float (&x)[D / 32], const __nv_bfloat16* weight, float
 // ============================================================================
 template <bool HasQueries, bool HasRecords, bool IsRagged>
 __global__ __launch_bounds__(256) void qsa_prepare_tokens_kernel(
-    const __grid_constant__ QsaPrepareLaunchArgs a) {
+    const __grid_constant__ QsaPrepareLaunchArgs a,
+    const __grid_constant__ QsaPrepareInvFreq freq_tbl) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -159,6 +163,8 @@ __global__ __launch_bounds__(256) void qsa_prepare_tokens_kernel(
         load_rope_coord(a, seg, t, q, 1),
         load_rope_coord(a, seg, t, q, 2),
     };
+    // Compute M-RoPE (sin, cos) ONCE per token (shared by Q, IQ, and K across all heads!)
+    const float2 sc = mrope_sincos_from_freq(freq_tbl.inv[lane], rho[lane % 3]);
 
     // SMEM staging buffer for K/V warp writes into kv_write_plane_warp (8 warps x 256 BF16 = 4 KB)
     __shared__ __align__(16) __nv_bfloat16 kv_smem[8][256];
@@ -174,7 +180,7 @@ __global__ __launch_bounds__(256) void qsa_prepare_tokens_kernel(
             float x[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) { x[j] = __bfloat162float(q_in[h * 256 + lane + 32 * j]); }
-            warp_offset_rmsnorm_mrope<256>(x, q_w, a.rms_epsilon, rho, a.rope_theta, lane);
+            warp_offset_rmsnorm_mrope<256>(x, q_w, a.rms_epsilon, sc, lane);
 #pragma unroll
             for (int j = 0; j < 8; ++j) { q_out[h * 256 + lane + 32 * j] = __float2bfloat16_rn(x[j]); }
         }
@@ -189,7 +195,7 @@ __global__ __launch_bounds__(256) void qsa_prepare_tokens_kernel(
             float x[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) { x[j] = __bfloat162float(iq_in[lane + 32 * j]); }
-            warp_offset_rmsnorm_mrope<128>(x, iq_w, a.rms_epsilon, rho, a.rope_theta, lane);
+            warp_offset_rmsnorm_mrope<128>(x, iq_w, a.rms_epsilon, sc, lane);
 #pragma unroll
             for (int j = 0; j < 4; ++j) { iq_out[lane + 32 * j] = __float2bfloat16_rn(x[j]); }
         }
@@ -212,7 +218,7 @@ __global__ __launch_bounds__(256) void qsa_prepare_tokens_kernel(
             float x[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) { x[j] = __bfloat162float(k_in[h * 256 + lane + 32 * j]); }
-            warp_offset_rmsnorm_mrope<256>(x, k_w, a.rms_epsilon, rho, a.rope_theta, lane);
+            warp_offset_rmsnorm_mrope<256>(x, k_w, a.rms_epsilon, sc, lane);
 #pragma unroll
             for (int j = 0; j < 8; ++j) { kv_smem[warp][lane + 32 * j] = __float2bfloat16_rn(x[j]); }
             __syncwarp();
@@ -251,11 +257,13 @@ __global__ __launch_bounds__(256) void qsa_prepare_tokens_kernel(
 // ============================================================================
 template <bool IsRagged>
 __global__ __launch_bounds__(256) void qsa_prepare_index_blocks_kernel(
-    const __grid_constant__ QsaPrepareLaunchArgs a) {
+    const __grid_constant__ QsaPrepareLaunchArgs a,
+    const __grid_constant__ QsaPrepareInvFreq freq_tbl, int blocks_grid) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int seg  = static_cast<int>(blockIdx.x);
+    const int seg  = static_cast<int>(blockIdx.x) / blocks_grid;
+    const int tile = static_cast<int>(blockIdx.x) % blocks_grid;
 
     int seq_start = 0;
     int U         = 0;
@@ -292,7 +300,11 @@ __global__ __launch_bounds__(256) void qsa_prepare_index_blocks_kernel(
     const int before_base   = F0 - (F0 % 4);
     const std::int32_t trow = a.table_rows[seg];
 
-    for (int bi = warp; bi < nb; bi += 8) {
+    const double lane_freq = freq_tbl.inv[lane];
+    const int bi_start     = tile * 8 + warp;
+    if (bi_start >= nb) { return; }
+    const int bi_stride = blocks_grid * 8;
+    for (int bi = bi_start; bi < nb; bi += bi_stride) {
         const int g  = g_begin + bi;
         const int p0 = g * 4;
         std::int32_t rho[3];
@@ -328,7 +340,8 @@ __global__ __launch_bounds__(256) void qsa_prepare_index_blocks_kernel(
             x[j] = __bfloat162float(__float2bfloat16_rn(acc * 0.25F));
         }
 
-        warp_offset_rmsnorm_mrope<128>(x, ik_w, a.rms_epsilon, rho, a.rope_theta, lane);
+        const float2 sc = mrope_sincos_from_freq(lane_freq, rho[lane % 3]);
+        warp_offset_rmsnorm_mrope<128>(x, ik_w, a.rms_epsilon, sc, lane);
 
         // Write 128 BF16 into index_track physical page (16 blocks per 64-tok page)
         const std::uint32_t page_idx = static_cast<std::uint32_t>(g) >> 4;
@@ -349,8 +362,14 @@ void launch_qsa_prepare(const QsaPrepareLaunchArgs& args, cudaStream_t stream) {
     const int Q = args.is_ragged ? args.tokens : (args.tokens * args.batch);
     if (Q <= 0) { return; }
 
+    QsaPrepareInvFreq freq_tbl{};
+    const double theta = static_cast<double>(args.rope_theta);
+    for (int i = 0; i < 32; ++i) {
+        freq_tbl.inv[i] = std::pow(theta, -2.0 * static_cast<double>(i) / 64.0);
+    }
+
     const auto dispatch_tok = [&]<bool HasQ, bool HasRec, bool Rag>() {
-        qsa_prepare_tokens_kernel<HasQ, HasRec, Rag><<<Q, 256, 0, stream>>>(args);
+        qsa_prepare_tokens_kernel<HasQ, HasRec, Rag><<<Q, 256, 0, stream>>>(args, freq_tbl);
         CUDA_CHECK(cudaGetLastError());
     };
     if (args.has_queries) {
@@ -372,10 +391,20 @@ void launch_qsa_prepare(const QsaPrepareLaunchArgs& args, cudaStream_t stream) {
     }
 
     if (args.num_seqs > 0) {
+        const int max_nb = (args.tokens + 3) / 4;
+        int blocks_grid  = (max_nb + 7) / 8;
+        if (blocks_grid < 1) { blocks_grid = 1; }
+        if (args.is_ragged && args.num_seqs > 1) {
+            const int cap = std::max(1, 2048 / args.num_seqs);
+            if (blocks_grid > cap) { blocks_grid = cap; }
+        }
+        const unsigned total_ctas = static_cast<unsigned>(args.num_seqs * blocks_grid);
         if (args.is_ragged) {
-            qsa_prepare_index_blocks_kernel<true><<<args.num_seqs, 256, 0, stream>>>(args);
+            qsa_prepare_index_blocks_kernel<true>
+                <<<total_ctas, 256, 0, stream>>>(args, freq_tbl, blocks_grid);
         } else {
-            qsa_prepare_index_blocks_kernel<false><<<args.num_seqs, 256, 0, stream>>>(args);
+            qsa_prepare_index_blocks_kernel<false>
+                <<<total_ctas, 256, 0, stream>>>(args, freq_tbl, blocks_grid);
         }
         CUDA_CHECK(cudaGetLastError());
     }

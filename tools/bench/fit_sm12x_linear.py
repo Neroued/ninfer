@@ -314,14 +314,14 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
                 tail_elems = float(tail) * km.bm * km.bn
                 partial_bytes = tail_elems * avg_parts * 4.0
                 l2_used = partial_bytes + wx_l2_occ
-                l2_miss = clamp((l2_used - 0.55 * l2_f) / (0.45 * l2_f), 0.0, 1.0)
+                l2_miss = clamp((l2_used - 0.72 * l2_f) / (0.35 * l2_f), 0.0, 1.0)
                 sk_bw = hw.l2_bw_gbps * (1.0 - l2_miss) + hw.hbm_bw_gbps * l2_miss
-                evicted_wx = max(0.0, min(w_bytes + x_bytes, l2_used - 0.85 * l2_f))
+                evicted_wx = max(0.0, min(w_bytes + x_bytes, l2_used - 0.90 * l2_f))
                 extra_mem_us = (partial_bytes / (sk_bw * 1e3 * red_eff)) + (evicted_wx / (hw.hbm_bw_gbps * 1e3))
                 reduce_us = hw.launch_overhead_us + 0.60 + partial_bytes / (sk_bw * 1e3 * red_eff) + (tail_elems * 2.0) / (hw.hbm_bw_gbps * 1e3 * red_eff)
                 full_tiles = base_tiles - tail
                 k_per_tail_split = max(1.0, float(k_tiles) / avg_parts)
-                tail_k_frac = (float(tail) / float(split_ctas)) * (1.0 + 1.2 / k_per_tail_split)
+                tail_k_frac = (float(tail) / float(split_ctas)) * (1.0 + 1.2 / k_per_tail_split) * 1.06
                 tw_wave_mult = (float(full_tiles) + float(wave_slots) * tail_k_frac) / float(base_tiles)
 
     # Resident wave factors
@@ -347,7 +347,8 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     if tw_valid:
         mem_wave = max(1.03, tw_wave_mult)
     elif not km.internal_tail_split_k:
-        bw_sat = max(1.0, sm_f * hw.bw_sat_fraction)
+        warp_sat_boost = 1.0 if km.warps >= 8 else math.sqrt(8.0 / float(max(2, km.warps)))
+        bw_sat = clamp(sm_f * hw.bw_sat_fraction * warp_sat_boost, 1.0, sm_f)
         equiv_ctas = float(full_rw * res_slots)
         if rem_rw > 0:
             rem_full_layers = rem_rw // sm_i
@@ -398,7 +399,8 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     if km.archetype in ("tma_mma", "persistent_tma"):
         if n < km.bn:
             oob_frac = float(km.bn - n) / float(km.bn)
-            tma_oob_mult *= (1.0 + 0.15 * (ax_elem / 2.0) * oob_frac)
+            severe = max(0.0, oob_frac - 0.50) * 2.0
+            tma_oob_mult *= (1.0 + 0.15 * (ax_elem / 2.0) * oob_frac + 0.95 * severe * severe)
         padded_m_i = tiles_m * km.bm
         if padded_m_i > m:
             m_oob_frac = float(padded_m_i - m) / float(padded_m_i)
@@ -414,8 +416,8 @@ def huber(r: float, delta: float = 0.06) -> float:
 
 def bounds_for_archetype(arch: str):
     if arch in ("gemv", "simt"):
-        return ((0.25, 1.03), (0.005, 0.25), (0.0, 6.0), (0.15, 0.95), (0.0, 12.0))
-    return ((0.25, 1.03), (0.15, 0.98), (0.0, 6.0), (0.15, 0.95), (0.0, 12.0))
+        return ((0.25, 0.995), (0.005, 0.25), (0.0, 6.0), (0.15, 0.95), (0.0, 12.0))
+    return ((0.25, 0.995), (0.15, 0.98), (0.0, 6.0), (0.15, 0.95), (0.0, 12.0))
 
 def fit_single_kernel_stage1(args):
     hw, km, obs = args
@@ -425,12 +427,23 @@ def fit_single_kernel_stage1(args):
     for o in obs:
         by_mnk[(o[0], o[1], o[2])].append(o)
     w_obs = []
-    for lst in by_mnk.values():
+    bw_elem = QTYPE_W_BPE[km.qtype]
+    is_tma = km.archetype in ("tma_mma", "persistent_tma")
+    for (m, n, k), lst in by_mnk.items():
         n0 = sum(1 for o in lst if o[3] == 0)
         n1 = len(lst) - n0
+        w_bytes = float(m) * float(k) * bw_elem
+        if is_tma and n < km.bn // 2:
+            # Severe TMA OOB (T < bn/2): do not let OOB stalls distort operating-regime bw/mma
+            shape_boost = 0.15
+        else:
+            # Anchor bw_efficiency to cold-HBM (> 0.5*L2) and mma_efficiency to compute-regime (T >= 256)
+            hbm_boost = 1.8 if w_bytes > 0.5 * float(hw.l2_bytes) else 1.0
+            comp_boost = 1.8 if n >= 256 else 1.0
+            shape_boost = max(hbm_boost, comp_boost)
         for o in lst:
             w = ((0.65 / n0) if n1 > 0 else (1.0 / max(1, n0))) if o[3] == 0 else ((0.35 / n1) if n0 > 0 else (1.0 / max(1, n1)))
-            w_obs.append((o, w))
+            w_obs.append((o, w * shape_boost))
     tot_w = sum(w for _, w in w_obs) or 1.0
 
     # Initial guess
@@ -443,7 +456,8 @@ def fit_single_kernel_stage1(args):
             pred = eval_single_plan(hw, km, m, n, k, skm, sks, p[0], p[1], p[2], p[3], p[4])
             r = math.log(max(pred, 1e-6) / max(actual, 1e-6))
             s += w * huber(r, 0.06)
-        return s / tot_w
+        # Gentle tie-breaking prior on cta_lat_ns_per_k (allows true 5+ ns/K single-CTA latency)
+        return (s / tot_w) + 0.00004 * p[4] * p[4]
 
     # Coarse multi-start over (bw, mma, fixed_us, cta_lat_ns_per_k)
     best_l = loss(best_p)
@@ -452,7 +466,7 @@ def fit_single_kernel_stage1(args):
     for b in bw_grid:
         for mm in mma_grid:
             for fx in (0.2, 1.5):
-                for cl in (0.0, 2.5, 5.5):
+                for cl in (0.0, 2.0, 5.0):
                     cand = [b, mm, fx, 0.55, cl]
                     closs = loss(cand)
                     if closs < best_l:
@@ -634,16 +648,20 @@ def stage2_refine_qt(args):
         hub_s = 0.0
         cnt = 0
         for pi, pkey in enumerate(prob_keys):
+            _n, _k, t_val = pkey
             entries = probs_for_qt[pkey]
             rp = preds[pi]
             for ei, e in enumerate(entries):
-                hub_s += huber(math.log(max(rp[ei], 1e-6) / max(e[3], 1e-6)), 0.08)
-                cnt += 1
-        return reg_s + 30.0 * mono_s + 0.015 * (hub_s / max(1, cnt)) * len(prob_keys)
+                km_e = metas[e[0]]
+                hw_e = 0.15 if (km_e.archetype in ("tma_mma", "persistent_tma") and t_val < km_e.bn // 2) else 1.0
+                hub_s += hw_e * huber(math.log(max(rp[ei], 1e-6) / max(e[3], 1e-6)), 0.08)
+                cnt += hw_e
+        # Per-kernel-scaled Huber anchor (not diluted by #active_kids!) keeps non-winning/fallback kernels physically truthful
+        return reg_s + 35.0 * mono_s + 0.12 * (hub_s / max(1.0, float(len(prob_keys))))
 
     cur_obj = total_obj()
     step_scales = [1.0, 0.5, 0.25, 0.12, 0.06]
-    base_steps = [0.08, 0.08, 0.45, 0.15, 0.35]
+    base_steps = [0.08, 0.08, 0.45, 0.15, 0.60]
 
     for sc in step_scales:
         for _pass in range(5):

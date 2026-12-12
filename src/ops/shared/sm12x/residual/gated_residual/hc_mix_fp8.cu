@@ -1051,8 +1051,8 @@ __device__ __forceinline__ int tma_fp8_swizzle_byte(int row, int logical_byte) {
 
 // Kernel 2: L2-Resident Split-K FP8 A8 TMA Down (saturates 100% of SMs from M=5 to M=2048!).
 //   Prefetches Stage-0 weight tile BEFORE pdl::wait_for_dependencies() to overlap with Kernel 1!
-template <int R, int BT, int BR, int WarpsT, int WarpsR, int Stages>
-__global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, 2) void hc_fp8_k2_down_tma_splitk_kernel(
+template <int R, int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks = 2>
+__global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void hc_fp8_k2_down_tma_splitk_kernel(
     const __grid_constant__ fp8_row::Fp8TmaDescriptors maps, float* __restrict__ partials, int K,
     int M, int sk) {
     constexpr int kBK            = 128;
@@ -1245,8 +1245,8 @@ __global__ __launch_bounds__(256) void hc_fp8_k2b_reduce_silu_quant_kernel(
 }
 
 // Kernel 3: Generalized 2-Stage Ring TMA Up + Warp FoldStreams Mix (BT in {16,32,64}, BR in {64,128}).
-template <int H, int R, int BT, int BR, int BK, int WarpsT, int WarpsR, bool Combine>
-__global__ __launch_bounds__(WarpsT * WarpsR * 32, 2) void hc_fp8_k3_up_tma_folded_kernel(
+template <int H, int R, int BT, int BR, int BK, int WarpsT, int WarpsR, bool Combine, int MinBlocks = 2>
+__global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_tma_folded_kernel(
     const __grid_constant__ fp8_row::Fp8TmaDescriptors maps, const float* __restrict__ u_scales,
     const __nv_bfloat16* __restrict__ w_scales, const __nv_bfloat16* __restrict__ res_or_norm,
     const __nv_bfloat16* __restrict__ gain, const float* __restrict__ inverses,
@@ -1753,8 +1753,8 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
         const int sm = std::min(slab_max, M - off);
         auto scope   = workspace.scope();
 
-        const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : 64);
-        const int d_br = (sm <= 32) ? 32 : 64;
+        const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64));
+        const int d_br = (sm <= 32) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64);
         const int sk   = choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);
 
         auto* fp8_z = reinterpret_cast<std::uint8_t*>(
@@ -1840,12 +1840,11 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
 
         // Kernel 2: L2-Resident Split-K FP8 A8 TMA Down (PDL-dependent on Kernel 1)
         {
-            const auto launch_k2 = [&]<int BT, int BR, int WarpsT, int WarpsR>() {
-                constexpr int kStages = 3;
-                constexpr int kOpA    = ((kStages * (BT + BR) * 128) + 127) / 128 * 128;
-                constexpr int kSmem   = kOpA + 2 * kStages * static_cast<int>(sizeof(std::uint64_t));
+            const auto launch_k2 = [&]<int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks>() {
+                constexpr int kOpA    = ((Stages * (BT + BR) * 128) + 127) / 128 * 128;
+                constexpr int kSmem   = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
                 constexpr auto kernel =
-                    hc_fp8_k2_down_tma_splitk_kernel<R, BT, BR, WarpsT, WarpsR, kStages>;
+                    hc_fp8_k2_down_tma_splitk_kernel<R, BT, BR, WarpsT, WarpsR, Stages, MinBlocks>;
                 const fp8_row::Fp8TmaDescriptors maps{
                     fp8_row::fp8_tma_map(fp8_z, sm, H * kStreams, BT, 128),
                     fp8_row::fp8_tma_map(down_codes, R, H * kStreams, BR, 128),
@@ -1858,11 +1857,15 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                     kernel, maps, partials, H * kStreams, sm, sk));
             };
             if (sm <= 32) {
-                launch_k2.template operator()<16, 32, 1, 2>();
+                launch_k2.template operator()<16, 32, 1, 2, 3, 2>();
             } else if (sm <= 128) {
-                launch_k2.template operator()<32, 64, 1, 4>();
+                launch_k2.template operator()<32, 64, 1, 4, 3, 2>();
+            } else if (sm >= 512 && R >= 512 && (R % 128 == 0)) {
+                if constexpr (R % 128 == 0) {
+                    launch_k2.template operator()<128, 128, 2, 4, 3, 1>();
+                }
             } else {
-                launch_k2.template operator()<64, 64, 2, 4>();
+                launch_k2.template operator()<64, 64, 2, 4, 3, 2>();
             }
         }
 
@@ -1875,12 +1878,12 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
         {
             constexpr int kBK    = (R % 128 == 0) ? 128 : 64;
             const auto* src_res  = combine ? upd_s : in_s;
-            const auto launch_k3 = [&]<int BT, int BR, int WarpsT, int WarpsR, bool Comb>() {
+            const auto launch_k3 = [&]<int BT, int BR, int WarpsT, int WarpsR, bool Comb, int MinBlocks>() {
                 constexpr int kF       = BR / kStreams;
                 constexpr int kOpBytes = 2 * (BT + BR) * kBK;
                 constexpr int kSmem    = kOpBytes + 4 * static_cast<int>(sizeof(std::uint64_t));
                 constexpr auto kernel =
-                    hc_fp8_k3_up_tma_folded_kernel<H, R, BT, BR, kBK, WarpsT, WarpsR, Comb>;
+                    hc_fp8_k3_up_tma_folded_kernel<H, R, BT, BR, kBK, WarpsT, WarpsR, Comb, MinBlocks>;
                 const fp8_row::Fp8TmaDescriptors maps{
                     fp8_row::fp8_tma_map(fp8_u, sm, R, BT, kBK),
                     fp8_row::fp8_tma_map(up_codes, H * kStreams, R, kF, kBK),
@@ -1894,11 +1897,11 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             };
             const auto dispatch_k3 = [&]<bool Comb>() {
                 if (sm <= 32) {
-                    launch_k3.template operator()<16, 64, 1, 2, Comb>();
+                    launch_k3.template operator()<16, 64, 1, 2, Comb, 2>();
                 } else if (sm <= 128) {
-                    launch_k3.template operator()<32, 128, 1, 4, Comb>();
+                    launch_k3.template operator()<32, 128, 1, 4, Comb, 2>();
                 } else {
-                    launch_k3.template operator()<64, 128, 2, 4, Comb>();
+                    launch_k3.template operator()<64, 128, 2, 4, Comb, 2>();
                 }
             };
             if (combine) { dispatch_k3.template operator()<true>(); }
@@ -1959,8 +1962,8 @@ std::size_t hc_fp8_workspace_bytes(bool combine, std::int32_t H, std::int32_t R,
         const int slab_max = compute_hc_l2_slab(hw, H, R, true);
         const auto check_sm = [&](int sm) {
             if (sm < kA8CrossoverM) { return; }
-            const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : 64);
-            const int d_br = (sm <= 32) ? 32 : 64;
+            const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64));
+            const int d_br = (sm <= 32) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64);
             const int sk   = choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);
             std::size_t b  = common::align_up<256U>(static_cast<std::size_t>(sm) * kStreams * H) +
                             common::align_up<256U>(static_cast<std::size_t>(sm) * 4U) +

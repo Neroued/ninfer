@@ -481,8 +481,8 @@ __device__ __forceinline__ int bf16_tma_swizzle_col(int row, int col) {
 }
 
 // Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (saturates 100% of SMs from M=5 to M=2048!).
-template <int R, int BR, int BT, int WarpsR, int WarpsT, int Stages>
-__global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, Stages >= 5 ? 1 : 2) void hc_bf16_k2_down_tma_splitk_kernel(
+template <int R, int BR, int BT, int WarpsR, int WarpsT, int Stages, int MinBlocks = 2>
+__global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, MinBlocks) void hc_bf16_k2_down_tma_splitk_kernel(
     const __grid_constant__ Bf16TmaDescs maps, float* __restrict__ partials,
     __nv_bfloat16* __restrict__ direct_latent, int K, int M, int sk) {
     constexpr int kBK            = 64;
@@ -668,8 +668,8 @@ __global__ __launch_bounds__(256) void hc_bf16_k2b_reduce_silu_kernel(
 }
 
 // Kernel 3: 4D Striped TMA BF16 Up + FoldStreams Mix (BT in {16, 32, 64}, F in {16, 32}).
-template <int H, int R, int kF, int kBT, int WarpsT>
-__global__ __launch_bounds__((kStreams * WarpsT + 1) * 32, 2) void hc_bf16_k3_up_tma_folded_kernel(
+template <int H, int R, int kF, int kBT, int WarpsT, int MinBlocks = 2>
+__global__ __launch_bounds__((kStreams * WarpsT + 1) * 32, MinBlocks) void hc_bf16_k3_up_tma_folded_kernel(
     const __grid_constant__ Bf16TmaDescs maps, const __nv_bfloat16* __restrict__ normalized,
     __nv_bfloat16* __restrict__ x_out, int M) {
     constexpr int kBR            = kF * kStreams;
@@ -949,8 +949,9 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
     for (int off = 0; off < M; off += slab_max) {
         const int sm   = std::min(slab_max, M - off);
         auto scope     = workspace.scope();
-        const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : 64);
-        const int d_br = (sm <= 32) ? 32 : 64;
+        const bool use_128 = (sm >= 512 && R >= 512 && (R % 128 == 0) && hw.sm_count > 64);
+        const int d_bt     = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : (use_128 ? 128 : 64));
+        const int d_br     = (sm <= 32) ? 32 : (use_128 ? 128 : 64);
         const int sk   = choose_bf16_down_split_k(hw, sm, H, R, d_bt, d_br, 64);
 
         auto* norm_buf = combine ? reinterpret_cast<__nv_bfloat16*>(
@@ -1008,11 +1009,11 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
 
         // Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (PDL-dependent on Kernel 1)
         {
-            const auto launch_k2 = [&]<int BR, int BT, int WarpsR, int WarpsT, int Stages>() {
+            const auto launch_k2 = [&]<int BR, int BT, int WarpsR, int WarpsT, int Stages, int MinBlocks>() {
                 constexpr int kOpA    = ((Stages * (BR + BT) * 64 * 2) + 127) / 128 * 128;
                 constexpr int kSmem   = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
                 constexpr auto kernel =
-                    hc_bf16_k2_down_tma_splitk_kernel<R, BR, BT, WarpsR, WarpsT, Stages>;
+                    hc_bf16_k2_down_tma_splitk_kernel<R, BR, BT, WarpsR, WarpsT, Stages, MinBlocks>;
                 const Bf16TmaDescs maps{
                     make_bf16_tma_2d(down_w, R, H * kStreams, BR, 64),
                     make_bf16_tma_2d(z_ptr, sm, H * kStreams, BT, 64),
@@ -1025,14 +1026,18 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                     kernel, maps, partials, (sk == 1 ? latent_buf : nullptr), H * kStreams, sm, sk));
             };
             if (sm <= 32) {
-                launch_k2.template operator()<32, 16, 2, 1, 3>();
+                launch_k2.template operator()<32, 16, 2, 1, 3, 2>();
             } else if (sm <= 128) {
-                launch_k2.template operator()<64, 32, 2, 2, 3>();
-            } else if (hw.sm_count <= 64 && sm >= 384 && sm <= 640) {
+                launch_k2.template operator()<64, 32, 2, 2, 3, 2>();
+            } else if (use_128) {
+                if constexpr (R % 128 == 0) {
+                    launch_k2.template operator()<128, 128, 4, 2, 3, 1>();
+                }
+            } else if (hw.sm_count <= 64 && sm >= 384) {
                 // Deep 5-stage TMA pipeline hides LPDDR5X DRAM latency on 48-SM Spark!
-                launch_k2.template operator()<64, 64, 2, 4, 5>();
+                launch_k2.template operator()<64, 64, 2, 4, 5, 1>();
             } else {
-                launch_k2.template operator()<64, 64, 2, 4, 3>();
+                launch_k2.template operator()<64, 64, 2, 4, 3, 2>();
             }
         }
 
@@ -1044,11 +1049,12 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
 
         // Kernel 3: 4D Striped TMA BF16 Up + FoldStreams Mix -> x_s [H, sm]
         {
-            const auto launch_k3 = [&]<int kF, int kBT, int WarpsT>() {
+            const auto launch_k3 = [&]<int kF, int kBT, int WarpsT, int MinBlocks>() {
                 constexpr int kBR   = kF * kStreams;
                 constexpr int kOpA  = ((2 * (kBR + kBT) * 64 * 2) + 127) / 128 * 128;
                 constexpr int kSmem = kOpA + 4 * static_cast<int>(sizeof(std::uint64_t));
-                constexpr auto kernel = hc_bf16_k3_up_tma_folded_kernel<H, R, kF, kBT, WarpsT>;
+                constexpr auto kernel =
+                    hc_bf16_k3_up_tma_folded_kernel<H, R, kF, kBT, WarpsT, MinBlocks>;
                 const Bf16TmaDescs maps{
                     make_bf16_striped_up_tma_4d(up_w, H, R, kF, 64),
                     make_bf16_tma_2d(latent_buf, sm, R, kBT, 64),
@@ -1061,11 +1067,11 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                     kernel, maps, z_ptr, x_s, sm));
             };
             if (sm <= 32) {
-                launch_k3.template operator()<16, 16, 1>();
+                launch_k3.template operator()<16, 16, 1, 2>();
             } else if (sm <= 128) {
-                launch_k3.template operator()<32, 32, 1>();
+                launch_k3.template operator()<32, 32, 1, 2>();
             } else {
-                launch_k3.template operator()<32, 64, 2>();
+                launch_k3.template operator()<32, 64, 2, 2>();
             }
         }
     }
@@ -1099,8 +1105,9 @@ std::size_t hc_bf16_workspace_bytes(bool combine, std::int32_t H, std::int32_t R
         const int slab_max  = compute_hc_l2_slab(hw, H, R, false);
         const auto check_sm = [&](int sm) {
             if (sm < kTmaCrossover) { return; }
-            const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : 64);
-            const int d_br = (sm <= 32) ? 32 : 64;
+            const bool use_128 = (sm >= 512 && R >= 512 && (R % 128 == 0) && hw.sm_count > 64);
+            const int d_bt     = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : (use_128 ? 128 : 64));
+            const int d_br     = (sm <= 32) ? 32 : (use_128 ? 128 : 64);
             const int sk   = choose_bf16_down_split_k(hw, sm, H, R, d_bt, d_br, 64);
             std::size_t b =
                 common::align_up<256U>(static_cast<std::size_t>(sk) * sm * R * 4U) +

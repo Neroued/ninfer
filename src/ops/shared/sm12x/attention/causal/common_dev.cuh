@@ -9,6 +9,7 @@
 #include "shared/sm12x/attention/causal/launch.h"
 #include "shared/sm12x/attention/core/kv_codec.cuh"
 #include "shared/sm12x/attention/core/page_accessor.cuh"
+#include "shared/cuda/primitives/memory.cuh"
 #include "shared/sm12x/attention/core/softmax.cuh"
 #include "shared/sm12x/attention/core/split_pool_dev.cuh"
 
@@ -19,6 +20,16 @@
 #include <cstdint>
 
 namespace ninfer::ops::sm12x_attn {
+
+// SM121 (GB10 unified LPDDR5X SoC) reaches ~90% DRAM BW with L1-allocating cp.async.ca
+// vs ~70% with L1-bypassing cp.async.cg, whereas discrete GDDR7 SM120 favors cp.async.cg.
+__device__ __forceinline__ constexpr Cache quant_kv_load_cache() noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1210)
+    return Cache::ca;
+#else
+    return Cache::cg;
+#endif
+}
 
 __device__ __forceinline__ int causal_seq_valid(const CausalBatchedLaunchArgs& args, int b) {
     if (args.ragged_short != nullptr) { return args.ragged_short[b].seq_len; }

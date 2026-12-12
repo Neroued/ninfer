@@ -128,7 +128,7 @@ TEST_CASE("QwenTextFrontend: tool_choice Specific/allowed_tools/none, history ma
         "tools": [{"type": "function", "function": {"name": "a", "parameters": {"type": "object"}}}],
         "tool_choice": {"type": "function", "function": {"name": "missing"}}
     })");
-    CHECK_THROWS(fe->prepare_prompt(req_bad_name));
+    CHECK_THROWS((void)fe->prepare_prompt(req_bad_name));
 
     // 2. tool_choice="none": keeps tools in prompt for prefix cache, empty constrained contract blocks calls.
     const auto req_none = parse_openai_chat_request(R"({

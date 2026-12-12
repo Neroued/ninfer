@@ -1,6 +1,7 @@
 #include "cuda_bridge.h"
 #include "ninfer/ops/embedding.h"
 #include "common/base/operands.h"
+#include "common/target_hardware.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
@@ -318,6 +319,9 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, const Execut
                EmbeddingOptions opts) {
     if (!exec.valid()) { throw std::invalid_argument("embedding: invalid ExecutionView"); }
     common::validate_embedding(ids, table, out, opts, exec.device_id());
+    if (!common::target_capabilities().supports_embedding(table.qtype)) {
+        throw std::invalid_argument("embedding: unsupported table QType on this target");
+    }
     const int tokens = ids.ne[0];
     if (tokens == 0) { return; }
     const int d       = table.k;

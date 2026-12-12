@@ -586,7 +586,7 @@ env = { NCCL_SOCKET_IFNAME = "enP7s7", COMMON = "override" }
     CHECK(topo.ranks[1].locality.numa_node == 1U);
 
     // Unknown key typo (e.g. [bootstrap] instead of [cluster]) must fail fast!
-    CHECK_THROWS(parse_deployment_toml(R"(
+    CHECK_THROWS((void)parse_deployment_toml(R"(
 [bootstrap]
 host = "192.168.1.50"
 )"));

@@ -36,6 +36,7 @@ inline constexpr TargetCapabilities kSm12xCapabilities{
     .linear_formats        = kSm12xLinearFormats,
     .embedding_qtypes      = kSm12xEmbeddingQTypes,
     .kv_materialize_qtypes = kSm12xKvMaterializeQTypes,
+    .has_fused_bf16_swiglu = true,
 };
 
 } // namespace

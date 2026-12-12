@@ -52,7 +52,7 @@ std::vector<PoolDescriptorInfo> dump_linear_pool_descriptors();
 std::vector<PoolCandidateInfo>
 inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k,
                     std::int32_t tokens, ActivationPolicy policy, bool has_bias = false,
-                    bool has_residual = false);
+                    bool has_residual = false, bool prequantized = false);
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,
                                   const common::RasterPlan& raster, const Tensor& x,

@@ -6,6 +6,7 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "common/testing/residual/reference.h"
+#include "common/testing/linear/weight_factory.h"
 #include "cuda_bridge.h"
 #include "../common/test_support.h"
 
@@ -129,10 +130,11 @@ OwnedWeight make_fp8_row_weight(const DeviceContext& dev, std::int32_t N, std::i
     ow.dev_w.n             = N;
     ow.dev_w.k             = K;
     ow.dev_w.qtype         = QType::FP8_E4M3FN_ROW_BF16;
-    ow.dev_w.layout        = QuantLayout::RowSplit;
+    ow.dev_w.layout        = QuantLayout::RowScale;
+    ow.dev_w.scale_dtype   = DType::BF16;
 
     ow.host_w.qtype    = QType::FP8_E4M3FN_ROW_BF16;
-    ow.host_w.layout   = QuantLayout::RowSplit;
+    ow.host_w.layout   = QuantLayout::RowScale;
     ow.host_w.n        = N;
     ow.host_w.k        = K;
     ow.host_w.padded_k = K;
@@ -436,6 +438,106 @@ TEST_CASE("hc_mix & hc_combine_mix BF16 (Flash-Next H=2560 R=320) & Generic Regi
     test_bf16_geometry(2560, 320, {1, 2, 4, 16, 47, 48, 64, 192, 512});
     // Generalized Regime D fallback (H=3072, R=192, arbitrary non-hardcoded geometry!)
     test_bf16_geometry(3072, 192, {1, 17, 64});
+}
+
+TEST_CASE("Final HC mix uses down/up only, standalone and fused with weighted or unit add") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    struct Case {
+        QType qtype;
+        int H, R, M;
+        ActivationPolicy policy;
+        bool unit;
+    };
+    constexpr auto fp8 = QType::FP8_E4M3FN_ROW_BF16;
+    constexpr auto a8 = ActivationPolicy::AllowA8;
+    constexpr auto a16 = ActivationPolicy::A16Only;
+    const Case cases[] = {
+        {QType::BF16, 2560, 320, 1, a16, false},
+        {QType::BF16, 2560, 320, 17, a16, true},
+        {fp8, 2048, 256, 4, a8, true},
+        {fp8, 2048, 256, 16, a16, false},
+        {fp8, 2048, 256, 65, a8, false},
+        {fp8, 5120, 640, 1, a8, false},
+        {QType::BF16, 128, 64, 7, a16, true},
+        {QType::Q8_G32_FP16, 128, 64, 3, a16, false},
+        {QType::NVFP4, 128, 128, 7, ActivationPolicy::AllowA4, true},
+    };
+    for (auto [qt, H, R, M, policy, unit] : cases) {
+        INFO("H=" << H << " R=" << R << " M=" << M << " unit=" << unit);
+        const int D = kHcStreams * H;
+        auto wd = make_test_weight(dev, qt, R, D, 103, 0.035F);
+        auto wu = make_test_weight(dev, qt, D, R, 105, 0.045F);
+        prepare_test_weight(wd, exec);
+        prepare_test_weight(wu, exec);
+        const HcFinalMixWeights weights{wd.weight, wu.weight};
+        const HcMixOptions opts{policy};
+        const auto res = make_host_bf16(D * M, 13, 0.9F);
+        const auto blk = make_host_bf16(H * M, 14, 0.5F);
+        const auto nw = make_host_bf16(D, 15, 0.2F);
+        const auto inj = make_host_f32(kHcStreams * M, 16, 1.0F);
+        auto dr = upload_bf16(dev, {H, kHcStreams, M}, res);
+        auto db = upload_bf16(dev, {H, M}, blk);
+        auto dn = upload_bf16(dev, {H, kHcStreams}, nw);
+        auto di = upload_f32(dev, {kHcStreams, M}, inj);
+        auto dx = alloc_tensor(dev, DType::BF16, {H, M});
+        auto du = alloc_tensor(dev, DType::BF16, {H, kHcStreams, M});
+        const Tensor prev = unit ? Tensor{} : di.tensor;
+        for (bool combine : {false, true}) {
+            const auto capacity = combine
+                ? hc_combine_mix_workspace_capacity_bytes(weights, H, 1, M, opts)
+                : hc_mix_workspace_capacity_bytes(weights, H, 1, M, opts);
+            CanaryDeviceBuffer scratch(dev.device_id(), capacity);
+            WorkspaceArena ws(scratch.span());
+            std::vector<double> ref;
+            std::vector<std::uint16_t> updated;
+            Tensor& dst = unit ? du.tensor : dr.tensor;
+            if (combine) {
+                reference_hc_combine_mix_f64(res, blk, unit ? std::span<const float>{} : inj, nw,
+                                             1e-6F, wd.host_view, wu.host_view, H, M, updated, ref);
+            } else {
+                reference_hc_mix_f64(res, wd.host_view, wu.host_view, H, M, ref);
+            }
+            auto launch = [&] {
+                if (combine) {
+                    hc_combine_mix(dr.tensor, db.tensor, prev, dn.tensor, 1e-6F, weights, ws,
+                                   dst, dx.tensor, exec, opts);
+                } else {
+                    hc_mix(dr.tensor, weights, ws, dx.tensor, exec, opts);
+                }
+            };
+            if (M == 4) {
+                cudaGraph_t graph{};
+                cudaGraphExec_t instance{};
+                CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeGlobal));
+                launch();
+                CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(instance, cuda_stream_of(exec)));
+                dev.synchronize();
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+                CUDA_CHECK(cudaGraphDestroy(graph));
+            } else {
+                launch();
+                dev.synchronize();
+            }
+            CHECK(scratch.verify_guards());
+            if (combine) {
+                std::vector<std::uint16_t> got(updated.size());
+                CUDA_CHECK(cudaMemcpy(got.data(), dst.data, got.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK(got == updated);
+            }
+            std::vector<std::uint16_t> got(ref.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), dx.tensor.data, got.size() * 2, cudaMemcpyDeviceToHost));
+            const double tol = qt == QType::NVFP4 ? 0.05 : (qt == fp8 && M >= 48 ? 0.025 : 0.008);
+            CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < tol);
+            auto invalid = weights;
+            invalid.up.shape[1] += 1;
+            CHECK_THROWS_AS(hc_mix(dr.tensor, invalid, ws, dx.tensor, exec), std::invalid_argument);
+            Tensor alias(dr.buf.span(), DType::BF16, {H, M});
+            CHECK_THROWS_AS(hc_mix(dr.tensor, weights, ws, alias, exec), std::invalid_argument);
+        }
+    }
 }
 
 } // TEST_SUITE

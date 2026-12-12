@@ -77,7 +77,8 @@ DevWeight make_w(const DeviceContext& dev, QType qt, int N, int K) {
         dw.w.qdata         = dw.qbuf.data();
         CUDA_CHECK(cudaMemset(dw.qbuf.data(), 0x3C, dw.qbuf.span().bytes));
     } else {
-        dw.w.layout        = QuantLayout::RowSplit;
+        dw.w.layout        = QuantLayout::RowScale;
+        dw.w.scale_dtype   = DType::BF16;
         dw.qbuf            = DeviceBuffer(dev.device_id(), std::max<std::size_t>(256, static_cast<std::size_t>(N) * K));
         dw.sbuf            = DeviceBuffer(dev.device_id(), std::max<std::size_t>(256, static_cast<std::size_t>(N) * 2U));
         dw.w.payload       = dw.qbuf.data();
@@ -121,9 +122,9 @@ void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
     };
     const int ms[] = {1, 2, 4, 8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048, 4096};
 
-    std::printf("\n=== HC hc_combine_mix Benchmark (GPU=%s, BW=%.1f GB/s, BF16=%.1f TF, FP8=%.1f TF) ===\n",
+    std::printf("\n=== HC mix and combine-mix benchmark (GPU=%s, BW=%.1f GB/s, BF16=%.1f TF, FP8=%.1f TF) ===\n",
                 info.name, peak_bw, peak_bf16_tf, peak_fp8_tf);
-    std::printf("%-22s %5s | %8s %8s %7s %7s | %6s\n", "Shape", "M", "med_us", "BW_GB/s", "TFLOPS",
+    std::printf("%-22s %-13s %5s | %8s %8s %7s %7s | %6s\n", "Shape", "Operation", "M", "med_us", "BW_GB/s", "TFLOPS",
                 "RF_us", "RF%");
 
     for (const auto& c : cases) {
@@ -132,14 +133,16 @@ void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
         auto wu          = make_w(dev, c.qt, D, c.R);
         auto wi          = make_w(dev, QType::BF16, 4, D);
         HcMixWeights w{wd.w, wu.w, wi.w};
-        const std::size_t ws_bytes = hc_combine_mix_workspace_capacity_bytes(w, c.H, 1, 4096);
+        HcFinalMixWeights final_w{wd.w, wu.w};
+        const std::size_t ws_bytes = std::max({
+            hc_mix_workspace_capacity_bytes(w, c.H, 1, 4096),
+            hc_combine_mix_workspace_capacity_bytes(w, c.H, 1, 4096),
+            hc_mix_workspace_capacity_bytes(final_w, c.H, 1, 4096),
+            hc_combine_mix_workspace_capacity_bytes(final_w, c.H, 1, 4096),
+        });
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(4096, ws_bytes));
         WorkspaceArena ws(ws_buf.span());
         auto dnw = alloc_t(dev, DType::BF16, {c.H, 4});
-
-        const double w_bytes =
-            (c.qt == QType::BF16 ? 2.0 : 1.0) * (2.0 * static_cast<double>(D) * c.R) +
-            2.0 * 4.0 * static_cast<double>(D);
 
         for (int M : ms) {
             auto dres  = alloc_t(dev, DType::BF16, {c.H, 4, M});
@@ -149,27 +152,44 @@ void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
             auto dx    = alloc_t(dev, DType::BF16, {c.H, M});
             auto dnext = alloc_t(dev, DType::FP32, {4, M});
 
-            // Warmup once eager to configure dynamic SMEM before graph capture
-            hc_combine_mix(dres.t, dblk.t, dinj.t, dnw.t, 1e-6F, w, ws, dupd.t, dx.t, dnext.t,
-                           exec);
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-
-            const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
-                hc_combine_mix(dres.t, dblk.t, dinj.t, dnw.t, 1e-6F, w, ws, dupd.t, dx.t, dnext.t,
-                               exec);
-            });
-            // Minimum theoretical DRAM bytes: weights + res read/write + blk read + x_out write
-            const double act_bytes =
-                static_cast<double>(M) * (static_cast<double>(D) * 4.0 + static_cast<double>(c.H) * 4.0);
-            const double tot_bytes = w_bytes + act_bytes;
-            const double flops     = 4.0 * static_cast<double>(M) * D * c.R;
-            const double tc_peak   = (c.qt == QType::BF16) ? peak_bf16_tf : peak_fp8_tf;
-            const double rf_us     = std::max(tot_bytes / (peak_bw * 1e3), flops / (tc_peak * 1e6));
-            const double eff_bw    = tot_bytes / (st.median_us * 1e3);
-            const double eff_tf    = flops / (st.median_us * 1e6);
-            const double rf_pct    = 100.0 * rf_us / st.median_us;
-            std::printf("%-22s %5d | %8.2f %8.1f %7.2f %7.2f | %5.1f%%\n", c.name, M, st.median_us,
-                        eff_bw, eff_tf, rf_us, rf_pct);
+            for (bool combine : {false, true}) {
+                for (bool final_mix : {false, true}) {
+                    const auto launch = [&] {
+                        if (final_mix) {
+                            if (combine) {
+                                hc_combine_mix(dres.t, dblk.t, dinj.t, dnw.t, 1e-6F, final_w, ws,
+                                               dupd.t, dx.t, exec);
+                            } else {
+                                hc_mix(dres.t, final_w, ws, dx.t, exec);
+                            }
+                        } else if (combine) {
+                            hc_combine_mix(dres.t, dblk.t, dinj.t, dnw.t, 1e-6F, w, ws,
+                                           dupd.t, dx.t, dnext.t, exec);
+                        } else {
+                            hc_mix(dres.t, w, ws, dx.t, dnext.t, exec);
+                        }
+                    };
+                    launch();
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+                    const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, launch);
+                    // Logical bytes for weights (including FP8 row scales) and external tensors.
+                    const double weight_bytes = wd.qbuf.size() + wu.qbuf.size() + wd.sbuf.size() +
+                                                wu.sbuf.size() + (final_mix ? 0 : wi.qbuf.size());
+                    const double act_bytes = 2.0 * (D + c.H) * M + (final_mix ? 0 : 16.0 * M) +
+                        (combine ? 2.0 * ((D + c.H) * M + D) + 16.0 * M : 0);
+                    const double tot_bytes = weight_bytes + act_bytes;
+                    const double flops = 2.0 * M * D * (2 * c.R + (final_mix ? 0 : 4));
+                    const char* op = combine ? (final_mix ? "combine_final" : "combine")
+                                             : (final_mix ? "final" : "mix");
+                    const double tc_peak   = (c.qt == QType::BF16) ? peak_bf16_tf : peak_fp8_tf;
+                    const double rf_us     = std::max(tot_bytes / (peak_bw * 1e3), flops / (tc_peak * 1e6));
+                    const double eff_bw    = tot_bytes / (st.median_us * 1e3);
+                    const double eff_tf    = flops / (st.median_us * 1e6);
+                    const double rf_pct    = 100.0 * rf_us / st.median_us;
+                    std::printf("%-22s %-13s %5d | %8.3f %8.1f %7.2f %7.2f | %5.1f%%\n", c.name, op, M, st.median_us,
+                                eff_bw, eff_tf, rf_us, rf_pct);
+                }
+            }
         }
     }
 }

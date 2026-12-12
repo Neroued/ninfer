@@ -62,19 +62,19 @@ struct Bf16VecDownArgs {
     __nv_bfloat16* updated;
     const __nv_bfloat16* down_w;
     const __nv_bfloat16* inject_w;
-    float* partials; // [M, 4, R + 4]
+    float* partials; // [M, 4, R + (HasInject ? 4 : 0)]
     float* inverses; // [M, 4]
     int M;
     float epsilon;
     bool pdl_wait;
 };
 
-template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace>
+template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace, bool HasInject>
 __global__ __launch_bounds__(256) void hc_bf16_k1_down_vec(
     const __grid_constant__ Bf16VecDownArgs a) {
     constexpr int kK         = H * kStreams;
-    constexpr int kStride    = R + kStreams;
-    constexpr int kTotalRows = R + kStreams;
+    constexpr int kStride    = R + (HasInject ? kStreams : 0);
+    constexpr int kTotalRows = R + (HasInject ? kStreams : 0);
     constexpr int kItersW    = H / 256;
     constexpr int kPreload   = kItersW < 4 ? kItersW : 4;
 
@@ -216,10 +216,10 @@ struct Bf16VecUpArgs {
     int M;
 };
 
-template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace>
+template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace, bool HasInject>
 __global__ __launch_bounds__(256) void hc_bf16_k2_reduce_up_vec(
     const __grid_constant__ Bf16VecUpArgs a) {
-    constexpr int kStride    = R + kStreams;
+    constexpr int kStride    = R + (HasInject ? kStreams : 0);
     constexpr int kU4PerLane = R / 64;
 
     const int tid     = static_cast<int>(threadIdx.x);
@@ -246,7 +246,7 @@ __global__ __launch_bounds__(256) void hc_bf16_k2_reduce_up_vec(
                               pbase[3 * kStride + r];
             latent[m][r] = common::silu(sum * 0.25F);
         }
-        if (blockIdx.x == 0 && tid < kStreams) {
+        if (HasInject && blockIdx.x == 0 && tid < kStreams) {
             const int r     = R + tid;
             const float sum = pbase[r] + pbase[kStride + r] + pbase[2 * kStride + r] +
                               pbase[3 * kStride + r];
@@ -317,7 +317,7 @@ __global__ __launch_bounds__(256) void hc_bf16_k2_reduce_up_vec(
 //   Kernel 3 : hc_bf16_k3_up_tma_folded (4D Striped TMA BT=16/32/64 + FoldStreams -> x_out)
 // ============================================================================
 
-template <int H, bool Combine, bool Unit, bool InPlace>
+template <int H, bool Combine, bool Unit, bool InPlace, bool HasInject>
 __global__ __launch_bounds__(256) void hc_bf16_k1_norm_inject_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ block_output,
     const float* __restrict__ prev_injection, const __nv_bfloat16* __restrict__ norm_weight,
@@ -402,7 +402,7 @@ __global__ __launch_bounds__(256) void hc_bf16_k1_norm_inject_kernel(
             for (int p = 0; p < 4; ++p) { x[p] = __bfloat1622float2(vals[i].pair[p]); }
         }
 #pragma unroll
-        for (int sj = 0; sj < kStreams; ++sj) {
+        for (int sj = 0; sj < (HasInject ? kStreams : 0); ++sj) {
             const uint4 wb = common::load_ldg<uint4>(
                 inject_w + static_cast<std::int64_t>(sj) * kK + k);
             const auto w   = common::load_vec<common::Bf16x8Pack>(&wb);
@@ -415,12 +415,12 @@ __global__ __launch_bounds__(256) void hc_bf16_k1_norm_inject_kernel(
     }
 
 #pragma unroll
-    for (int sj = 0; sj < kStreams; ++sj) {
+    for (int sj = 0; sj < (HasInject ? kStreams : 0); ++sj) {
         const float d = common::warp_reduce_sum(dot[sj]);
         if (lane == 0) { dots[sj][warp] = d; }
     }
     __syncthreads();
-    if (warp < kStreams) {
+    if (HasInject && warp < kStreams) {
         const float d = common::warp_reduce_sum(lane < 8 ? dots[warp][lane] : 0.0F);
         if (lane == 0) {
             next_injection[m * kStreams + warp] = 2.0F * common::sigmoid(d * 0.25F);
@@ -855,11 +855,11 @@ __global__ __launch_bounds__((kStreams * WarpsT + 1) * 32, MinBlocks) void hc_bf
     }
 }
 
-template <int H, int R>
+template <int H, int R, bool HasInject>
 void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* block_output,
                        const Tensor* injection, const Tensor* next_norm_weight, float epsilon,
-                       const HcMixWeights& weights, WorkspaceArena& workspace,
-                       Tensor* updated_residual, Tensor& x_out, Tensor& next_injection_out,
+                       const common::HcMixWeightView& weights, WorkspaceArena& workspace,
+                       Tensor* updated_residual, Tensor& x_out, float* next_injection_out,
                        const common::ValidatedHcMixOperands& v, HcMixOptions opts,
                        const common::ChipHardwareProfile& hw, cudaStream_t stream) {
     const int M          = v.tokens;
@@ -867,14 +867,14 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
     const bool in_place  = v.in_place_residual;
     const auto* down_w   = bf16_weight_ptr(weights.down);
     const auto* up_w     = bf16_weight_ptr(weights.up);
-    const auto* inject_w = bf16_weight_ptr(weights.inject);
+    const auto* inject_w = HasInject ? bf16_weight_ptr(*weights.inject) : nullptr;
 
     // Regime A: M = 1..4 -> 2-Kernel PDL Pipeline!
     if (M <= kRegimeAMaxM) {
         auto scope = workspace.scope();
         auto* partials = reinterpret_cast<float*>(
             workspace
-                .alloc_bytes(static_cast<std::size_t>(M) * kStreams * (R + kStreams) * sizeof(float),
+                .alloc_bytes(static_cast<std::size_t>(M) * kStreams * (R + (HasInject ? kStreams : 0)) * sizeof(float),
                              256)
                 .data);
         float* inv_buf =
@@ -909,24 +909,24 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
             inv_buf,
             updated_residual ? static_cast<__nv_bfloat16*>(updated_residual->data) : nullptr,
             static_cast<__nv_bfloat16*>(x_out.data),
-            static_cast<float*>(next_injection_out.data),
+            next_injection_out,
             M,
         };
-        const dim3 grid1(((R + kStreams + 7) / 8) * kStreams);
+        const dim3 grid1(((R + (HasInject ? kStreams : 0) + 7) / 8) * kStreams);
         const dim3 grid2(H / 8);
 
         const auto run_a = [&]<int MCap, bool Comb, bool Un, bool InP>() {
             if (opts.pdl_dependent) {
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid1, dim3(256), 0, stream},
-                    hc_bf16_k1_down_vec<H, R, MCap, Comb, Un, InP>, da));
+                    hc_bf16_k1_down_vec<H, R, MCap, Comb, Un, InP, HasInject>, da));
             } else {
-                hc_bf16_k1_down_vec<H, R, MCap, Comb, Un, InP><<<grid1, 256, 0, stream>>>(da);
+                hc_bf16_k1_down_vec<H, R, MCap, Comb, Un, InP, HasInject><<<grid1, 256, 0, stream>>>(da);
                 CUDA_CHECK(cudaGetLastError());
             }
             CUDA_CHECK(pdl::launch_dependent(
                 {grid2, dim3(256), 0, stream},
-                hc_bf16_k2_reduce_up_vec<H, R, MCap, Comb, Un, InP>, ua));
+                hc_bf16_k2_reduce_up_vec<H, R, MCap, Comb, Un, InP, HasInject>, ua));
         };
         const auto dispatch_a = [&]<int MCap>() {
             if (!combine) { run_a.template operator()<MCap, false, true, false>(); }
@@ -984,19 +984,20 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                                 : nullptr;
         auto* x_s         = static_cast<__nv_bfloat16*>(x_out.data) +
                             static_cast<std::int64_t>(off) * H;
-        auto* next_s      = static_cast<float*>(next_injection_out.data) +
-                            static_cast<std::int64_t>(off) * kStreams;
+        auto* next_s = HasInject ? next_injection_out + static_cast<std::int64_t>(off) * kStreams : nullptr;
         const auto* gn_p  = next_norm_weight
                                 ? static_cast<const __nv_bfloat16*>(next_norm_weight->data)
                                 : nullptr;
 
         // Kernel 1: Combine + Norm + Inject (or Inject only for hc_mix)
         const auto run_k1 = [&]<bool Comb, bool Un, bool InP>() {
-            hc_bf16_k1_norm_inject_kernel<H, Comb, Un, InP><<<sm, 256, 0, stream>>>(
+            hc_bf16_k1_norm_inject_kernel<H, Comb, Un, InP, HasInject><<<sm, 256, 0, stream>>>(
                 in_s, blk_s, inj_s, gn_p, inject_w, upd_s, norm_buf, next_s, epsilon);
             CUDA_CHECK(cudaGetLastError());
         };
-        if (!combine) { run_k1.template operator()<false, true, false>(); }
+        if (!combine) {
+            if constexpr (HasInject) { run_k1.template operator()<false, true, false>(); }
+        }
         else if (unit) {
             if (in_place) { run_k1.template operator()<true, true, true>(); }
             else { run_k1.template operator()<true, true, false>(); }
@@ -1079,14 +1080,15 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
 
 } // namespace
 
-bool is_bf16_fast_hc(const HcMixWeights& w, std::int32_t H, std::int32_t R) noexcept {
-    if (w.down.qtype != QType::BF16 || w.up.qtype != QType::BF16 || w.inject.qtype != QType::BF16) {
+bool is_bf16_fast_hc(const common::HcMixWeightView& w, std::int32_t H, std::int32_t R) noexcept {
+    if (w.down.qtype != QType::BF16 || w.up.qtype != QType::BF16 ||
+        (w.inject && w.inject->qtype != QType::BF16)) {
         return false;
     }
     return (H == 2048 && R == 256) || (H == 2560 && R == 320) || (H == 5120 && R == 640);
 }
 
-std::size_t hc_bf16_workspace_bytes(bool combine, std::int32_t H, std::int32_t R,
+std::size_t hc_bf16_workspace_bytes(bool combine, bool has_inject, std::int32_t H, std::int32_t R,
                                     std::int32_t /*min_m*/, std::int32_t max_m, HcMixOptions /*opts*/,
                                     const common::ChipHardwareProfile& hw) {
     if (max_m <= 0) { return 0; }
@@ -1096,7 +1098,7 @@ std::size_t hc_bf16_workspace_bytes(bool combine, std::int32_t H, std::int32_t R
     {
         const std::size_t m = static_cast<std::size_t>(std::min(max_m, kRegimeAMaxM));
         std::size_t bytes =
-            common::align_up<256U>(m * kStreams * (static_cast<std::size_t>(R) + kStreams) * 4U);
+            common::align_up<256U>(m * kStreams * (static_cast<std::size_t>(R) + (has_inject ? kStreams : 0)) * 4U);
         if (combine) { bytes += common::align_up<256U>(m * kStreams * 4U); }
         peak = std::max(peak, bytes);
     }
@@ -1128,25 +1130,26 @@ std::size_t hc_bf16_workspace_bytes(bool combine, std::int32_t H, std::int32_t R
 
 void launch_hc_bf16(bool combine, const Tensor& input_or_res, const Tensor* block_output,
                     const Tensor* injection, const Tensor* next_norm_weight, float epsilon,
-                    const HcMixWeights& weights, WorkspaceArena& workspace,
-                    Tensor* updated_residual, Tensor& x_out, Tensor& next_injection_out,
+                    const common::HcMixWeightView& weights, WorkspaceArena& workspace,
+                    Tensor* updated_residual, Tensor& x_out, float* next_injection_out,
                     const common::ValidatedHcMixOperands& v, HcMixOptions opts,
                     const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+    const auto launch = [&]<int H, int R, bool HasInject>() {
+        launch_bf16_shape<H, R, HasInject>(combine, input_or_res, block_output, injection,
+                                              next_norm_weight, epsilon, weights, workspace,
+                                              updated_residual, x_out, next_injection_out, v, opts,
+                                              hw, stream);
+    };
+    const auto dispatch = [&]<int H, int R>() {
+        if (weights.inject) { launch.template operator()<H, R, true>(); }
+        else { launch.template operator()<H, R, false>(); }
+    };
     if (v.hidden_size == 2048 && v.bottleneck == 256) {
-        launch_bf16_shape<2048, 256>(combine, input_or_res, block_output, injection,
-                                     next_norm_weight, epsilon, weights, workspace,
-                                     updated_residual, x_out, next_injection_out, v, opts, hw,
-                                     stream);
+        dispatch.template operator()<2048, 256>();
     } else if (v.hidden_size == 2560 && v.bottleneck == 320) {
-        launch_bf16_shape<2560, 320>(combine, input_or_res, block_output, injection,
-                                     next_norm_weight, epsilon, weights, workspace,
-                                     updated_residual, x_out, next_injection_out, v, opts, hw,
-                                     stream);
+        dispatch.template operator()<2560, 320>();
     } else if (v.hidden_size == 5120 && v.bottleneck == 640) {
-        launch_bf16_shape<5120, 640>(combine, input_or_res, block_output, injection,
-                                     next_norm_weight, epsilon, weights, workspace,
-                                     updated_residual, x_out, next_injection_out, v, opts, hw,
-                                     stream);
+        dispatch.template operator()<5120, 640>();
     } else {
         throw std::logic_error("launch_hc_bf16 called with unsupported geometry");
     }

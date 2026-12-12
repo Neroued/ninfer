@@ -60,7 +60,7 @@ if(TARGET ninfer_ops_residual)
   ninfer_add_ops_test(test_ops_residual_dynamic_grouped_conv residual/test_dynamic_grouped_conv.cu
     LIBS ninfer_ops_residual)
   ninfer_add_ops_test(test_ops_residual_gated_residual residual/test_gated_residual.cu
-    LIBS ninfer_ops_residual)
+    LIBS ninfer_ops_residual ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_residual_ple residual/test_ple.cu
     LIBS ninfer_ops_residual)
 endif()

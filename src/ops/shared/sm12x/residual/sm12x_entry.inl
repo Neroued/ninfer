@@ -71,8 +71,8 @@ std::size_t hc_mix_workspace_capacity_bytes(const HcMixWeights& weights, std::in
 
 void hc_mix(const Tensor& normalized, const HcMixWeights& weights, WorkspaceArena& workspace,
             Tensor& x_out, Tensor& injection_out, const ExecutionView& exec, HcMixOptions opts) {
-    const auto v = common::validate_hc_mix(normalized, weights, x_out, injection_out);
-    sm12x::residual::hc::launch_hc_mix(normalized, weights, workspace, x_out, injection_out, v,
+    const auto v = common::validate_hc_mix(normalized, weights, x_out, &injection_out);
+    sm12x::residual::hc::launch_hc_mix(normalized, weights, workspace, x_out, static_cast<float*>(injection_out.data), v,
                                        opts, target_hw::kChipProfile, exec);
 }
 
@@ -90,10 +90,45 @@ void hc_combine_mix(const Tensor& residual, const Tensor& block_output, const Te
                     Tensor& next_injection_out, const ExecutionView& exec, HcMixOptions opts) {
     const auto v = common::validate_hc_combine_mix(residual, block_output, injection,
                                                    next_norm_weight, epsilon, weights,
-                                                   updated_residual, x_out, next_injection_out);
+                                                   updated_residual, x_out, &next_injection_out);
     sm12x::residual::hc::launch_hc_combine_mix(residual, block_output, injection, next_norm_weight,
                                                epsilon, weights, workspace, updated_residual, x_out,
-                                               next_injection_out, v, opts, target_hw::kChipProfile,
+                                               static_cast<float*>(next_injection_out.data), v, opts, target_hw::kChipProfile,
+                                               exec);
+}
+
+std::size_t hc_mix_workspace_capacity_bytes(const HcFinalMixWeights& weights, std::int32_t hidden_size,
+                                            std::int32_t min_tokens, std::int32_t max_tokens,
+                                            HcMixOptions opts) {
+    return sm12x::residual::hc::hc_mix_workspace_bytes(weights, hidden_size, min_tokens, max_tokens,
+                                                       opts, target_hw::kChipProfile);
+}
+
+void hc_mix(const Tensor& normalized, const HcFinalMixWeights& weights, WorkspaceArena& workspace,
+            Tensor& x_out, const ExecutionView& exec, HcMixOptions opts) {
+    const auto v = common::validate_hc_mix(normalized, weights, x_out, nullptr);
+    sm12x::residual::hc::launch_hc_mix(normalized, weights, workspace, x_out, nullptr, v,
+                                       opts, target_hw::kChipProfile, exec);
+}
+
+std::size_t hc_combine_mix_workspace_capacity_bytes(const HcFinalMixWeights& weights,
+                                                    std::int32_t hidden_size,
+                                                    std::int32_t min_tokens,
+                                                    std::int32_t max_tokens, HcMixOptions opts) {
+    return sm12x::residual::hc::hc_combine_mix_workspace_bytes(
+        weights, hidden_size, min_tokens, max_tokens, opts, target_hw::kChipProfile);
+}
+
+void hc_combine_mix(const Tensor& residual, const Tensor& block_output, const Tensor& injection,
+                    const Tensor& next_norm_weight, float epsilon, const HcFinalMixWeights& weights,
+                    WorkspaceArena& workspace, Tensor& updated_residual, Tensor& x_out,
+                    const ExecutionView& exec, HcMixOptions opts) {
+    const auto v = common::validate_hc_combine_mix(residual, block_output, injection,
+                                                   next_norm_weight, epsilon, weights,
+                                                   updated_residual, x_out, nullptr);
+    sm12x::residual::hc::launch_hc_combine_mix(residual, block_output, injection, next_norm_weight,
+                                               epsilon, weights, workspace, updated_residual, x_out,
+                                               nullptr, v, opts, target_hw::kChipProfile,
                                                exec);
 }
 

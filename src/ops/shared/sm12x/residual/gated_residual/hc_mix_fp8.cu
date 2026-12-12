@@ -64,18 +64,18 @@ struct VecDownArgs {
     __nv_bfloat16* updated;
     const std::uint8_t* down_codes;
     const void* inject_weight;
-    float* partials; // [M, 4, R + 4]
+    float* partials; // [M, 4, R + (HasInject ? 4 : 0)]
     float* inverses; // [M, 4]
     int M;
     float epsilon;
     bool pdl_wait;
 };
 
-template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace, bool InjectFp8>
+template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(256) void hc_fp8_k1_down_vec(const __grid_constant__ VecDownArgs a) {
     constexpr int kK         = H * kStreams;
-    constexpr int kStride    = R + kStreams;
-    constexpr int kTotalRows = R + kStreams;
+    constexpr int kStride    = R + (HasInject ? kStreams : 0);
+    constexpr int kTotalRows = R + (HasInject ? kStreams : 0);
     constexpr int kItersW    = H / 512;
     constexpr int kPreload   = kItersW < 4 ? kItersW : 4;
 
@@ -330,13 +330,13 @@ __global__ __launch_bounds__(256) void hc_fp8_small_norm_kernel(
 }
 
 // Zero-SMEM, 128-thread (4 rows/CTA), 644-CTA FP8 down_vec for H>=4096 M<=4!
-template <int H, int R, int MCap, bool InjectFp8>
+template <int H, int R, int MCap, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
     const __nv_bfloat16* __restrict__ norm_buf, const std::uint8_t* __restrict__ down_codes,
     const void* __restrict__ inject_weight, float* __restrict__ partials, int M, bool pdl_wait) {
     constexpr int kK         = H * kStreams;
-    constexpr int kStride    = R + kStreams;
-    constexpr int kTotalRows = R + kStreams;
+    constexpr int kStride    = R + (HasInject ? kStreams : 0);
+    constexpr int kTotalRows = R + (HasInject ? kStreams : 0);
     constexpr int kItersW    = H / 512;
 
     const int tid   = static_cast<int>(threadIdx.x);
@@ -486,9 +486,9 @@ struct VecUpArgs {
     int M;
 };
 
-template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace, bool InjectFp8>
+template <int H, int R, int MCap, bool Combine, bool Unit, bool InPlace, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(256) void hc_fp8_k2_reduce_up_vec(const __grid_constant__ VecUpArgs a) {
-    constexpr int kStride    = R + kStreams;
+    constexpr int kStride    = R + (HasInject ? kStreams : 0);
     constexpr int kU2PerLane = R / 64;
 
     const int tid     = static_cast<int>(threadIdx.x);
@@ -516,7 +516,7 @@ __global__ __launch_bounds__(256) void hc_fp8_k2_reduce_up_vec(const __grid_cons
                               pbase[3 * kStride + r];
             latent[m][r] = common::silu(sum * __bfloat162float(a.down_scales[r]) * 0.25F);
         }
-        if (blockIdx.x == 0 && tid < kStreams) {
+        if (HasInject && blockIdx.x == 0 && tid < kStreams) {
             const int r     = R + tid;
             const float sum = pbase[r] + pbase[kStride + r] + pbase[2 * kStride + r] +
                               pbase[3 * kStride + r];
@@ -626,7 +626,7 @@ __global__ __launch_bounds__(256) void hc_combine_inverses_kernel(
     }
 }
 
-template <int H, int R, int Parts, int MT, bool Combine, bool InjectFp8>
+template <int H, int R, int Parts, int MT, bool Combine, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(128, 3) void hc_fp8_down_a16_ondemand_kernel(
     const __nv_bfloat16* __restrict__ res_or_norm, const __nv_bfloat16* __restrict__ gain,
     const float* __restrict__ inverses, const std::uint8_t* __restrict__ down_codes,
@@ -635,7 +635,7 @@ __global__ __launch_bounds__(128, 3) void hc_fp8_down_a16_ondemand_kernel(
     constexpr int kRows    = 16;
     constexpr int kWarps   = 4;
     constexpr int kSegment = kTotal / Parts;
-    constexpr int kStride  = R + kStreams;
+    constexpr int kStride  = R + (HasInject ? kStreams : 0);
     static_assert(kTotal % (Parts * kWarps * 16) == 0 && R % kRows == 0 && MT % 8 == 0);
 
     const int tid  = static_cast<int>(threadIdx.x);
@@ -644,7 +644,7 @@ __global__ __launch_bounds__(128, 3) void hc_fp8_down_a16_ondemand_kernel(
     if (tid == 0) { pdl::trigger_dependents(); }
 
     const int row     = static_cast<int>(blockIdx.x) * kRows + (lane >> 2);
-    const bool inject = (static_cast<int>(blockIdx.x) == R / kRows);
+    const bool inject = HasInject && (static_cast<int>(blockIdx.x) == R / kRows);
     const int token0  = static_cast<int>(blockIdx.y) * MT;
     const int token   = token0 + (lane >> 2);
     const int first   = static_cast<int>(blockIdx.z) * kSegment + warp * 16 + (lane & 3) * 2;
@@ -744,14 +744,14 @@ __global__ __launch_bounds__(128, 3) void hc_fp8_down_a16_ondemand_kernel(
     }
 }
 
-template <int H, int R, int Parts, int MT, bool Combine, bool InjectFp8>
+template <int H, int R, int Parts, int MT, bool Combine, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(128, 3) void hc_fp8_up_a16_folded_kernel(
     const float* __restrict__ partials, const __nv_bfloat16* __restrict__ down_scales,
     const __nv_bfloat16* __restrict__ inject_scales, const std::uint8_t* __restrict__ up_codes,
     const __nv_bfloat16* __restrict__ up_scales, const __nv_bfloat16* __restrict__ res_or_norm,
     const __nv_bfloat16* __restrict__ gain, const float* __restrict__ inverses,
     __nv_bfloat16* __restrict__ x_out, float* __restrict__ next_injection, int M) {
-    constexpr int kStride = R + kStreams;
+    constexpr int kStride = R + (HasInject ? kStreams : 0);
     constexpr int kF      = 16;
     static_assert(MT == 16 && R % 16 == 0);
 
@@ -788,7 +788,7 @@ __global__ __launch_bounds__(128, 3) void hc_fp8_up_a16_folded_kernel(
         }
         latent[lt][r] = lv;
     }
-    if (blockIdx.x == 0 && tid < MT * kStreams) {
+    if (HasInject && blockIdx.x == 0 && tid < MT * kStreams) {
         const int lt = tid / kStreams;
         const int sj = tid % kStreams;
         const int t  = token0 + lt;
@@ -878,7 +878,7 @@ __global__ __launch_bounds__(128, 3) void hc_fp8_up_a16_folded_kernel(
 //   Kernel 3 : hc_fp8_k3_up_tma_folded (BT=16/32/64 generalized 2-stage ring TMA + FoldStreams)
 // ============================================================================
 
-template <int H, int Threads, bool Combine, bool Unit, bool InPlace, bool InjectFp8>
+template <int H, int Threads, bool Combine, bool Unit, bool InPlace, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ block_output,
     const float* __restrict__ prev_injection, const __nv_bfloat16* __restrict__ norm_weight,
@@ -980,7 +980,7 @@ __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
             }
         }
 #pragma unroll
-        for (int sj = 0; sj < kStreams; ++sj) {
+        for (int sj = 0; sj < (HasInject ? kStreams : 0); ++sj) {
             if constexpr (InjectFp8) {
                 const auto* wp  = static_cast<const std::uint8_t*>(inject_weight) +
                                   static_cast<std::int64_t>(sj) * kK + k;
@@ -1009,7 +1009,7 @@ __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
     max_v = common::warp_max(max_v);
     if (lane == 0) { maxima[warp] = max_v; }
 #pragma unroll
-    for (int sj = 0; sj < kStreams; ++sj) {
+    for (int sj = 0; sj < (HasInject ? kStreams : 0); ++sj) {
         const float d = common::warp_reduce_sum(dot[sj]);
         if (lane == 0) { dots[sj][warp] = d; }
     }
@@ -1019,7 +1019,7 @@ __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
         const float top = common::warp_max(lane < kWarps ? maxima[lane] : 0.0F);
         if (lane == 0) { scales[m] = quant_s = top / 448.0F; }
     }
-    if (warp < kStreams) {
+    if (HasInject && warp < kStreams) {
         const float d = common::warp_reduce_sum(lane < kWarps ? dots[warp][lane] : 0.0F);
         if (lane == 0) {
             const float sc = InjectFp8 ? __bfloat162float(inject_scales[warp]) : 1.0F;
@@ -1457,24 +1457,25 @@ __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_
     }
 }
 
-template <int H, int R>
+template <int H, int R, bool HasInject>
 void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* block_output,
                       const Tensor* injection, const Tensor* next_norm_weight, float epsilon,
-                      const HcMixWeights& weights, WorkspaceArena& workspace,
-                      Tensor* updated_residual, Tensor& x_out, Tensor& next_injection_out,
+                      const common::HcMixWeightView& weights, WorkspaceArena& workspace,
+                      Tensor* updated_residual, Tensor& x_out, float* next_injection_out,
                       const common::ValidatedHcMixOperands& v, HcMixOptions opts,
                       const common::ChipHardwareProfile& hw, cudaStream_t stream) {
     const int M            = v.tokens;
     const bool unit        = !v.has_injection;
     const bool in_place    = v.in_place_residual;
-    const bool inject_fp8  = (v.inject_qtype == QType::FP8_E4M3FN_ROW_BF16);
+    const bool inject_fp8  = HasInject && weights.inject->qtype == QType::FP8_E4M3FN_ROW_BF16;
     const auto* down_codes = fp8_codes_ptr(weights.down);
     const auto* down_sc    = fp8_scales_ptr(weights.down);
     const auto* up_codes   = fp8_codes_ptr(weights.up);
     const auto* up_sc      = fp8_scales_ptr(weights.up);
-    const void* inj_w      = inject_fp8 ? static_cast<const void*>(fp8_codes_ptr(weights.inject))
-                                        : static_cast<const void*>(bf16_weight_ptr(weights.inject));
-    const auto* inj_sc     = inject_fp8 ? fp8_scales_ptr(weights.inject) : nullptr;
+    const void* inj_w = !HasInject ? nullptr
+                         : inject_fp8 ? static_cast<const void*>(fp8_codes_ptr(*weights.inject))
+                                      : static_cast<const void*>(bf16_weight_ptr(*weights.inject));
+    const auto* inj_sc = inject_fp8 ? fp8_scales_ptr(*weights.inject) : nullptr;
 
     // Regime A: M = 1..4 -> PDL Bandwidth-Limit Pipeline!
     if (M <= kRegimeAMaxM) {
@@ -1482,7 +1483,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
         if constexpr (H >= 4096) {
             auto* partials = reinterpret_cast<float*>(
                 workspace
-                    .alloc_bytes(static_cast<std::size_t>(M) * kStreams * (R + kStreams) *
+                    .alloc_bytes(static_cast<std::size_t>(M) * kStreams * (R + (HasInject ? kStreams : 0)) *
                                      sizeof(float),
                                  256)
                     .data);
@@ -1537,26 +1538,26 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                 nullptr,
                 nullptr,
                 static_cast<__nv_bfloat16*>(x_out.data),
-                static_cast<float*>(next_injection_out.data),
+                next_injection_out,
                 M,
             };
-            const dim3 grid1(((R + kStreams + 3) / 4) * kStreams);
+            const dim3 grid1(((R + (HasInject ? kStreams : 0) + 3) / 4) * kStreams);
             const dim3 grid2(H / 8);
             const bool down_pdl = combine || opts.pdl_dependent;
             const auto run_wide = [&]<int MCap, bool InjF8>() {
                 if (down_pdl) {
                     CUDA_CHECK(pdl::launch_dependent(
                         {grid1, dim3(128), 0, stream},
-                        hc_fp8_k1_down_vec_nosmem<H, R, MCap, InjF8>, nrm_in, down_codes, inj_w,
+                        hc_fp8_k1_down_vec_nosmem<H, R, MCap, HasInject && InjF8, HasInject>, nrm_in, down_codes, inj_w,
                         partials, M, true));
                 } else {
-                    hc_fp8_k1_down_vec_nosmem<H, R, MCap, InjF8><<<grid1, 128, 0, stream>>>(
+                    hc_fp8_k1_down_vec_nosmem<H, R, MCap, HasInject && InjF8, HasInject><<<grid1, 128, 0, stream>>>(
                         nrm_in, down_codes, inj_w, partials, M, false);
                     CUDA_CHECK(cudaGetLastError());
                 }
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid2, dim3(256), 0, stream},
-                    hc_fp8_k2_reduce_up_vec<H, R, MCap, false, true, false, InjF8>, ua));
+                    hc_fp8_k2_reduce_up_vec<H, R, MCap, false, true, false, HasInject && InjF8, HasInject>, ua));
             };
             const auto disp_wide = [&]<int MCap>() {
                 if (inject_fp8) { run_wide.template operator()<MCap, true>(); }
@@ -1568,7 +1569,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             return;
         }
         const std::size_t p_bytes =
-            static_cast<std::size_t>(M) * kStreams * (R + kStreams) * sizeof(float);
+            static_cast<std::size_t>(M) * kStreams * (R + (HasInject ? kStreams : 0)) * sizeof(float);
         auto* partials = reinterpret_cast<float*>(workspace.alloc_bytes(p_bytes, 256).data);
         float* inv_buf = combine ? reinterpret_cast<float*>(
                                        workspace
@@ -1606,25 +1607,25 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             inv_buf,
             updated_residual ? static_cast<__nv_bfloat16*>(updated_residual->data) : nullptr,
             static_cast<__nv_bfloat16*>(x_out.data),
-            static_cast<float*>(next_injection_out.data),
+            next_injection_out,
             M,
         };
-        const dim3 grid1(((R + kStreams + 7) / 8) * kStreams);
+        const dim3 grid1(((R + (HasInject ? kStreams : 0) + 7) / 8) * kStreams);
         const dim3 grid2(H / 8);
 
         const auto run_a = [&]<int MCap, bool Comb, bool Un, bool InP, bool InjF8>() {
             if (opts.pdl_dependent) {
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid1, dim3(256), 0, stream},
-                    hc_fp8_k1_down_vec<H, R, MCap, Comb, Un, InP, InjF8>, da));
+                    hc_fp8_k1_down_vec<H, R, MCap, Comb, Un, InP, HasInject && InjF8, HasInject>, da));
             } else {
-                hc_fp8_k1_down_vec<H, R, MCap, Comb, Un, InP, InjF8>
+                hc_fp8_k1_down_vec<H, R, MCap, Comb, Un, InP, HasInject && InjF8, HasInject>
                     <<<grid1, 256, 0, stream>>>(da);
                 CUDA_CHECK(cudaGetLastError());
             }
             CUDA_CHECK(pdl::launch_dependent(
                 {grid2, dim3(256), 0, stream},
-                hc_fp8_k2_reduce_up_vec<H, R, MCap, Comb, Un, InP, InjF8>, ua));
+                hc_fp8_k2_reduce_up_vec<H, R, MCap, Comb, Un, InP, HasInject && InjF8, HasInject>, ua));
         };
         const auto dispatch_flags = [&]<int MCap>() {
             if (!combine) {
@@ -1670,7 +1671,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                                       : nullptr;
             auto* partials = reinterpret_cast<float*>(
                 workspace
-                    .alloc_bytes(static_cast<std::size_t>(parts) * sm * (R + kStreams) * sizeof(float),
+                    .alloc_bytes(static_cast<std::size_t>(parts) * sm * (R + (HasInject ? kStreams : 0)) * sizeof(float),
                                  256)
                     .data);
 
@@ -1690,8 +1691,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                                     : nullptr;
             auto* x_s         = static_cast<__nv_bfloat16*>(x_out.data) +
                                 static_cast<std::int64_t>(off) * H;
-            auto* next_s      = static_cast<float*>(next_injection_out.data) +
-                                static_cast<std::int64_t>(off) * kStreams;
+            auto* next_s = HasInject ? next_injection_out + static_cast<std::int64_t>(off) * kStreams : nullptr;
             const auto* gn_p  = next_norm_weight
                                     ? static_cast<const __nv_bfloat16*>(next_norm_weight->data)
                                     : nullptr;
@@ -1721,15 +1721,15 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             const auto* src_res = combine ? upd_s : in_s;
             const auto run_b    = [&]<int Parts, bool Comb, bool InjF8>() {
                 constexpr int kMT = 16;
-                const dim3 gd(R / 16 + 1, (sm + kMT - 1) / kMT, Parts);
-                hc_fp8_down_a16_ondemand_kernel<H, R, Parts, kMT, Comb, InjF8>
+                const dim3 gd(R / 16 + int(HasInject), (sm + kMT - 1) / kMT, Parts);
+                hc_fp8_down_a16_ondemand_kernel<H, R, Parts, kMT, Comb, HasInject && InjF8, HasInject>
                     <<<gd, 128, 0, stream>>>(src_res, gn_p, inv_buf, down_codes, inj_w, partials,
                                              sm);
                 CUDA_CHECK(cudaGetLastError());
                 const dim3 gu(H / 16, (sm + kMT - 1) / kMT);
                 CUDA_CHECK(pdl::launch_dependent(
                     {gu, dim3(128), 0, stream},
-                    hc_fp8_up_a16_folded_kernel<H, R, Parts, kMT, Comb, InjF8>, partials, down_sc,
+                    hc_fp8_up_a16_folded_kernel<H, R, Parts, kMT, Comb, HasInject && InjF8, HasInject>, partials, down_sc,
                     inj_sc, up_codes, up_sc, src_res, gn_p, inv_buf, x_s, next_s, sm));
             };
             const auto dispatch_b = [&]<int Parts>() {
@@ -1793,15 +1793,14 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                                 : nullptr;
         auto* x_s         = static_cast<__nv_bfloat16*>(x_out.data) +
                             static_cast<std::int64_t>(off) * H;
-        auto* next_s      = static_cast<float*>(next_injection_out.data) +
-                            static_cast<std::int64_t>(off) * kStreams;
+        auto* next_s = HasInject ? next_injection_out + static_cast<std::int64_t>(off) * kStreams : nullptr;
         const auto* gn_p  = next_norm_weight
                                 ? static_cast<const __nv_bfloat16*>(next_norm_weight->data)
                                 : nullptr;
 
         // Kernel 1: Combine + Norm + Inject + FP8 A8 Encode (512 threads for small M, 256 for large)
         const auto run_k1 = [&]<int Threads, bool Comb, bool Un, bool InP, bool InjF8>() {
-            hc_fp8_k1_encode_inject_kernel<H, Threads, Comb, Un, InP, InjF8>
+            hc_fp8_k1_encode_inject_kernel<H, Threads, Comb, Un, InP, HasInject && InjF8, HasInject>
                 <<<sm, Threads, 0, stream>>>(in_s, blk_s, inj_s, gn_p, inj_w, inj_sc, upd_s, fp8_z,
                                              fp8_z_sc, inv_buf, next_s, epsilon);
             CUDA_CHECK(cudaGetLastError());
@@ -1912,17 +1911,17 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
 
 } // namespace
 
-bool is_fp8_fast_hc(const HcMixWeights& w, std::int32_t H, std::int32_t R) noexcept {
+bool is_fp8_fast_hc(const common::HcMixWeightView& w, std::int32_t H, std::int32_t R) noexcept {
     if (w.down.qtype != QType::FP8_E4M3FN_ROW_BF16 || w.up.qtype != QType::FP8_E4M3FN_ROW_BF16) {
         return false;
     }
-    if (w.inject.qtype != QType::BF16 && w.inject.qtype != QType::FP8_E4M3FN_ROW_BF16) {
+    if (w.inject && w.inject->qtype != QType::BF16 && w.inject->qtype != QType::FP8_E4M3FN_ROW_BF16) {
         return false;
     }
     return (H == 2048 && R == 256) || (H == 2560 && R == 320) || (H == 5120 && R == 640);
 }
 
-std::size_t hc_fp8_workspace_bytes(bool combine, std::int32_t H, std::int32_t R,
+std::size_t hc_fp8_workspace_bytes(bool combine, bool has_inject, std::int32_t H, std::int32_t R,
                                    std::int32_t /*min_m*/, std::int32_t max_m, HcMixOptions opts,
                                    const common::ChipHardwareProfile& hw) {
     if (max_m <= 0) { return 0; }
@@ -1932,7 +1931,7 @@ std::size_t hc_fp8_workspace_bytes(bool combine, std::int32_t H, std::int32_t R,
     {
         const std::size_t m = static_cast<std::size_t>(std::min(max_m, kRegimeAMaxM));
         std::size_t bytes =
-            common::align_up<256U>(m * kStreams * (static_cast<std::size_t>(R) + kStreams) * 4U);
+            common::align_up<256U>(m * kStreams * (static_cast<std::size_t>(R) + (has_inject ? kStreams : 0)) * 4U);
         if (combine) {
             bytes += common::align_up<256U>(
                 (H >= 4096) ? (m * kStreams * static_cast<std::size_t>(H) * 2U)
@@ -1945,13 +1944,13 @@ std::size_t hc_fp8_workspace_bytes(bool combine, std::int32_t H, std::int32_t R,
         const int cap_b   = std::min(max_m, compute_hc_l2_slab(hw, H, R, false));
         const int parts   = (cap_b <= 32) ? 8 : 4;
         std::size_t bytes = common::align_up<256U>(
-            static_cast<std::size_t>(parts) * cap_b * (static_cast<std::size_t>(R) + kStreams) * 4U);
+            static_cast<std::size_t>(parts) * cap_b * (static_cast<std::size_t>(R) + (has_inject ? kStreams : 0)) * 4U);
         if (combine) {
             bytes += common::align_up<256U>(static_cast<std::size_t>(cap_b) * kStreams * 4U);
         }
         if (cap_b > 32) {
             std::size_t b32 =
-                common::align_up<256U>(8U * 32U * (static_cast<std::size_t>(R) + kStreams) * 4U);
+                common::align_up<256U>(8U * 32U * (static_cast<std::size_t>(R) + (has_inject ? kStreams : 0)) * 4U);
             if (combine) { b32 += common::align_up<256U>(32U * kStreams * 4U); }
             bytes = std::max(bytes, b32);
         }
@@ -1984,22 +1983,26 @@ std::size_t hc_fp8_workspace_bytes(bool combine, std::int32_t H, std::int32_t R,
 
 void launch_hc_fp8(bool combine, const Tensor& input_or_res, const Tensor* block_output,
                    const Tensor* injection, const Tensor* next_norm_weight, float epsilon,
-                   const HcMixWeights& weights, WorkspaceArena& workspace, Tensor* updated_residual,
-                   Tensor& x_out, Tensor& next_injection_out,
+                   const common::HcMixWeightView& weights, WorkspaceArena& workspace, Tensor* updated_residual,
+                   Tensor& x_out, float* next_injection_out,
                    const common::ValidatedHcMixOperands& v, HcMixOptions opts,
                    const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+    const auto launch = [&]<int H, int R, bool HasInject>() {
+        launch_fp8_shape<H, R, HasInject>(combine, input_or_res, block_output, injection,
+                                              next_norm_weight, epsilon, weights, workspace,
+                                              updated_residual, x_out, next_injection_out, v, opts,
+                                              hw, stream);
+    };
+    const auto dispatch = [&]<int H, int R>() {
+        if (weights.inject) { launch.template operator()<H, R, true>(); }
+        else { launch.template operator()<H, R, false>(); }
+    };
     if (v.hidden_size == 2048 && v.bottleneck == 256) {
-        launch_fp8_shape<2048, 256>(combine, input_or_res, block_output, injection,
-                                    next_norm_weight, epsilon, weights, workspace, updated_residual,
-                                    x_out, next_injection_out, v, opts, hw, stream);
+        dispatch.template operator()<2048, 256>();
     } else if (v.hidden_size == 2560 && v.bottleneck == 320) {
-        launch_fp8_shape<2560, 320>(combine, input_or_res, block_output, injection,
-                                    next_norm_weight, epsilon, weights, workspace, updated_residual,
-                                    x_out, next_injection_out, v, opts, hw, stream);
+        dispatch.template operator()<2560, 320>();
     } else if (v.hidden_size == 5120 && v.bottleneck == 640) {
-        launch_fp8_shape<5120, 640>(combine, input_or_res, block_output, injection,
-                                    next_norm_weight, epsilon, weights, workspace, updated_residual,
-                                    x_out, next_injection_out, v, opts, hw, stream);
+        dispatch.template operator()<5120, 640>();
     } else {
         throw std::logic_error("launch_hc_fp8 called with unsupported geometry");
     }

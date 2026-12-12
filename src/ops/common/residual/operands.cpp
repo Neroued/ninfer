@@ -234,50 +234,70 @@ ValidatedHcGeometry validate_hc_combine_norm(const Tensor& residual, const Tenso
     return {H, M};
 }
 
+void validate_hc_weight_shapes(const HcMixWeightView& weights, int H, const char* op) {
+    require(H > 0 && H % 8 == 0 && H <= INT32_MAX / kHcStreams, op, "invalid hidden size");
+    const auto matches = [](const Weight& w, int n, int k) {
+        return w.ndim == 2 && w.shape[0] == n && w.shape[1] == k && w.n == n && w.k == k;
+    };
+    const int D = H * kHcStreams;
+    const int R = weights.down.shape[0];
+    require(R > 0 && matches(weights.down, R, D), op, "weights.down must be [R, 4*H]");
+    require(matches(weights.up, D, R), op, "weights.up must be [4*H, R]");
+    if (weights.inject) {
+        require(matches(*weights.inject, kHcStreams, D), op, "weights.inject must be [4, 4*H]");
+    }
+}
+
 namespace {
 
-bool weight_has_data(const Weight& w) noexcept {
-    return (w.payload != nullptr || w.qdata != nullptr) && w.ndim == 2 && w.shape[0] > 0 &&
-           w.shape[1] > 0;
+bool overlaps_output(const Tensor& t, const Tensor& x, const Tensor* injection) {
+    return ranges_overlap(t.data, t.bytes(), x.data, x.bytes()) ||
+           (injection && ranges_overlap(t.data, t.bytes(), injection->data, injection->bytes()));
 }
 
 ValidatedHcMixOperands validate_hc_weights_common(std::int32_t H, std::int32_t M,
-                                                  const HcMixWeights& weights, const Tensor& x_out,
-                                                  const Tensor& injection_out, const char* op) {
-    require(weight_has_data(weights.down) && weight_has_data(weights.up) &&
-                weight_has_data(weights.inject),
-            op, "all HcMixWeights (down, up, inject) must be valid 2D weights");
-    const std::int32_t D = H * kHcStreams;
-    const std::int32_t R = weights.down.shape[0];
-    require(R > 0 && weights.down.shape[1] == D, op, "weights.down must be [R, 4*H]");
-    require(weights.up.shape[0] == D && weights.up.shape[1] == R, op,
-            "weights.up must be [4*H, R]");
-    require(weights.inject.shape[0] == kHcStreams && weights.inject.shape[1] == D, op,
-            "weights.inject must be [4, 4*H]");
+                                                  const HcMixWeightView& weights, const Tensor& x_out,
+                                                  const Tensor* injection_out, const char* op) {
+    validate_hc_weight_shapes(weights, H, op);
+    for (const auto* w : {&weights.down, &weights.up, weights.inject}) {
+        if (!w) { continue; }
+        require(is_device_memory(w->memory_kind) && w->device_id == x_out.device_id, op,
+                "weights must be on the output device");
+        if (w->qtype == QType::BF16) {
+            require(w->layout == QuantLayout::Contiguous && (w->qdata || w->payload), op,
+                    "invalid BF16 weight");
+        } else {
+            require(w->qdata && w->scales, op, "missing weight codes or scales");
+            if (w->qtype == QType::FP8_E4M3FN_ROW_BF16) {
+                require(w->layout == QuantLayout::RowScale && w->scale_dtype == DType::BF16,
+                        op, "FP8 row weights require BF16 row scales");
+            }
+        }
+    }
     check_bf16_contig_16b(x_out, op, "x_out");
     require(x_out.ne[0] == H && x_out.ne[1] == M && x_out.ne[2] == 1 && x_out.ne[3] == 1, op,
             "x_out must be [H, M]");
-    require(injection_out.data != nullptr && injection_out.dtype == DType::FP32 &&
-                injection_out.is_contiguous() && injection_out.ne[0] == kHcStreams &&
-                injection_out.ne[1] == M && injection_out.ne[2] == 1 &&
-                injection_out.ne[3] == 1 && is_aligned(injection_out.data, 16),
-            op, "injection_out must be 16B-aligned contiguous FP32 [4, M]");
-    require(!ranges_overlap(x_out.data, x_out.bytes(), injection_out.data, injection_out.bytes()),
-            op, "x_out and injection_out must be disjoint");
+    require(bool(weights.inject) == bool(injection_out), op, "injection weight/output mismatch");
+    if (injection_out) {
+        require(injection_out->data != nullptr && injection_out->dtype == DType::FP32 &&
+                    injection_out->is_contiguous() && injection_out->ne[0] == kHcStreams &&
+                    injection_out->ne[1] == M && injection_out->ne[2] == 1 &&
+                    injection_out->ne[3] == 1 && is_aligned(injection_out->data, 16),
+                op, "injection_out must be 16B-aligned contiguous FP32 [4, M]");
+        require(!ranges_overlap(x_out.data, x_out.bytes(), injection_out->data, injection_out->bytes()),
+                op, "x_out and injection_out must be disjoint");
+    }
     ValidatedHcMixOperands out{};
     out.hidden_size  = H;
-    out.bottleneck   = R;
+    out.bottleneck   = weights.down.n;
     out.tokens       = M;
-    out.down_qtype   = weights.down.qtype;
-    out.up_qtype     = weights.up.qtype;
-    out.inject_qtype = weights.inject.qtype;
     return out;
 }
 
 } // namespace
 
-ValidatedHcMixOperands validate_hc_mix(const Tensor& normalized, const HcMixWeights& weights,
-                                       const Tensor& x_out, const Tensor& injection_out) {
+ValidatedHcMixOperands validate_hc_mix(const Tensor& normalized, const HcMixWeightView& weights,
+                                       const Tensor& x_out, const Tensor* injection_out) {
     constexpr const char* kOp = "hc_mix";
     check_bf16_contig_16b(normalized, kOp, "normalized");
     require(normalized.ne[0] > 0 && (normalized.ne[0] % 8) == 0 && normalized.ne[1] == kHcStreams &&
@@ -286,9 +306,7 @@ ValidatedHcMixOperands validate_hc_mix(const Tensor& normalized, const HcMixWeig
     const auto H = normalized.ne[0];
     const auto M = normalized.ne[2];
     auto v       = validate_hc_weights_common(H, M, weights, x_out, injection_out, kOp);
-    require(!ranges_overlap(normalized.data, normalized.bytes(), x_out.data, x_out.bytes()) &&
-                !ranges_overlap(normalized.data, normalized.bytes(), injection_out.data,
-                                injection_out.bytes()),
+    require(!overlaps_output(normalized, x_out, injection_out),
             kOp, "outputs must be disjoint from normalized");
     return v;
 }
@@ -296,9 +314,9 @@ ValidatedHcMixOperands validate_hc_mix(const Tensor& normalized, const HcMixWeig
 ValidatedHcMixOperands validate_hc_combine_mix(const Tensor& residual, const Tensor& block_output,
                                                const Tensor& injection,
                                                const Tensor& next_norm_weight, float epsilon,
-                                               const HcMixWeights& weights,
+                                               const HcMixWeightView& weights,
                                                const Tensor& updated_residual, const Tensor& x_out,
-                                               const Tensor& next_injection_out) {
+                                               const Tensor* next_injection_out) {
     constexpr const char* kOp = "hc_combine_mix";
     require(std::isfinite(epsilon) && epsilon > 0.0F, kOp, "epsilon must be positive finite");
     check_bf16_contig_16b(residual, kOp, "residual");
@@ -336,19 +354,16 @@ ValidatedHcMixOperands validate_hc_combine_mix(const Tensor& residual, const Ten
     auto v              = validate_hc_weights_common(H, M, weights, x_out, next_injection_out, kOp);
     v.has_injection     = has_inj;
     v.in_place_residual = in_place;
-    require(!ranges_overlap(updated_residual.data, updated_residual.bytes(), x_out.data,
-                            x_out.bytes()) &&
-                !ranges_overlap(updated_residual.data, updated_residual.bytes(),
-                                next_injection_out.data, next_injection_out.bytes()),
-            kOp, "updated_residual, x_out, and next_injection_out must be mutually disjoint");
-    require(!ranges_overlap(next_norm_weight.data, next_norm_weight.bytes(), updated_residual.data,
-                            updated_residual.bytes()),
-            kOp, "next_norm_weight must not overlap updated_residual");
-    for (const Tensor* in : {&residual, &block_output, &next_norm_weight}) {
-        require(!ranges_overlap(in->data, in->bytes(), x_out.data, x_out.bytes()) &&
-                    !ranges_overlap(in->data, in->bytes(), next_injection_out.data,
-                                    next_injection_out.bytes()),
-                kOp, "x_out and next_injection_out must be disjoint from inputs");
+    require(!overlaps_output(updated_residual, x_out, next_injection_out),
+            kOp, "updated_residual and mix outputs must be disjoint");
+    for (const Tensor* in : {&residual, &block_output, &next_norm_weight, &injection}) {
+        if (!in->data) { continue; }
+        require(!overlaps_output(*in, x_out, next_injection_out),
+                kOp, "mix outputs must be disjoint from inputs");
+        if (in != &residual) {
+            require(!ranges_overlap(in->data, in->bytes(), updated_residual.data, updated_residual.bytes()),
+                    kOp, "updated_residual must be disjoint from block, norm and injection");
+        }
     }
     return v;
 }

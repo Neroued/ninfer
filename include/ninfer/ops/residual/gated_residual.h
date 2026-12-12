@@ -64,6 +64,14 @@ struct HcMixWeights {
     Weight inject{};
 };
 
+// Terminal mix computes the same gated x_out. It has no injection projection
+// or outgoing injection tensor. The fused form still consumes the previous
+// injection (empty for unit weight) and preserves the BF16 residual boundary.
+struct HcFinalMixWeights {
+    Weight down{};
+    Weight up{};
+};
+
 struct HcMixOptions {
     ActivationPolicy policy = ActivationPolicy::AllowA8;
     bool pdl_dependent      = false;
@@ -92,6 +100,28 @@ void hc_combine_mix(const Tensor& residual, const Tensor& block_output, const Te
                     const Tensor& next_norm_weight, float epsilon, const HcMixWeights& weights,
                     WorkspaceArena& workspace, Tensor& updated_residual, Tensor& x_out,
                     Tensor& next_injection_out, const ExecutionView& exec,
+                    HcMixOptions opts = {});
+
+[[nodiscard]] std::size_t hc_mix_workspace_capacity_bytes(const HcFinalMixWeights& weights,
+                                                          std::int32_t hidden_size,
+                                                          std::int32_t min_tokens,
+                                                          std::int32_t max_tokens,
+                                                          HcMixOptions opts = {});
+
+void hc_mix(const Tensor& normalized, const HcFinalMixWeights& weights, WorkspaceArena& workspace,
+            Tensor& x_out, const ExecutionView& exec,
+            HcMixOptions opts = {});
+
+[[nodiscard]] std::size_t hc_combine_mix_workspace_capacity_bytes(const HcFinalMixWeights& weights,
+                                                                  std::int32_t hidden_size,
+                                                                  std::int32_t min_tokens,
+                                                                  std::int32_t max_tokens,
+                                                                  HcMixOptions opts = {});
+
+void hc_combine_mix(const Tensor& residual, const Tensor& block_output, const Tensor& injection,
+                    const Tensor& next_norm_weight, float epsilon, const HcFinalMixWeights& weights,
+                    WorkspaceArena& workspace, Tensor& updated_residual, Tensor& x_out,
+                    const ExecutionView& exec,
                     HcMixOptions opts = {});
 
 } // namespace ninfer::ops

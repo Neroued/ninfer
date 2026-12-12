@@ -36,6 +36,20 @@ void reference_hc_stream_mean_f64(std::span<const std::uint16_t> residual_bf16, 
                                   std::int32_t M, std::vector<double>& out_f64);
 
 void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const HostWeightView& w_down,
+                          const HostWeightView& w_up,
+                          std::int32_t H, std::int32_t M, std::vector<double>& x_out_f64);
+
+void reference_hc_combine_mix_f64(std::span<const std::uint16_t> residual_bf16,
+                                  std::span<const std::uint16_t> block_output_bf16,
+                                  std::span<const float> injection_f32,
+                                  std::span<const std::uint16_t> next_norm_weight_bf16,
+                                  float epsilon, const HostWeightView& w_down,
+                                  const HostWeightView& w_up,
+                                  std::int32_t H, std::int32_t M,
+                                  std::vector<std::uint16_t>& updated_residual_bf16_out,
+                                  std::vector<double>& x_out_f64);
+
+void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const HostWeightView& w_down,
                           const HostWeightView& w_up, const HostWeightView& w_inject,
                           std::int32_t H, std::int32_t M, std::vector<double>& x_out_f64,
                           std::vector<double>& injection_out_f64);

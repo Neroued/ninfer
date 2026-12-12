@@ -573,8 +573,7 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
         if (flight.pending_submit && !earlier_stream_open) {
             flight.pending_submit = false;
             dispatch_flight(flight);
-        }
-        if (flight.in_progress) {
+        } else if (flight.in_progress) {
             auto ws_scope = workspace_.scope();
             handle_submit_status(flight, executor_.poll_step_progress(step_context(flight)));
         }

@@ -142,6 +142,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
 
+    // Fail-fast if --ple-placement was explicitly requested on Qwen3.5 (no PLE tables).
+    if (config.ple_placement != model::PlePlacement::Auto) {
+        throw std::invalid_argument(
+            "Qwen35Instance: --ple-placement is not supported on Qwen3.5 (model has no PLE tables)");
+    }
+
     // Fail-fast if --expert-cache was explicitly requested on an incompatible model/topology.
     if (config.memory.offload_moe_requested()) {
         if (!model_cfg.text.is_moe) {

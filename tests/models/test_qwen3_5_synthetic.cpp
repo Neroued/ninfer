@@ -12,6 +12,7 @@
 #include "qwen3_5/execution/dflash.h"
 #include "qwen3_5/execution/mtp.h"
 #include "qwen3_5/execution/text.h"
+#include "qwen3_5/program/register.h"
 #include "qwen3_5/weights.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/artifact/schema.h"
@@ -579,6 +580,18 @@ TEST_CASE("Synthetic Qwen3.5 Dense + FP8 KV + MTP + DFlash2 full-stack") {
 
 TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
     run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, KvQuantMode::Int8G64);
+}
+
+TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement fail-fast") {
+    const SyntheticArtifact synth{build_synthetic_qwen35(/*is_moe=*/false, /*dflash_v2=*/false)};
+    for (const auto placement :
+         {model::PlePlacement::Device, model::PlePlacement::Host, model::PlePlacement::Disk}) {
+        CAPTURE(placement);
+        model::ModelLoadOptions opt{};
+        opt.artifact_path = synth.path.string();
+        opt.ple_placement = placement;
+        CHECK_THROWS_AS((void)models::qwen3_5::create_qwen3_5_instance(opt), std::invalid_argument);
+    }
 }
 
 TEST_CASE("Shared DFlash parser checks the draft geometry and target domain") {

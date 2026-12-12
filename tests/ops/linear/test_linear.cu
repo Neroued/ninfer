@@ -1817,9 +1817,11 @@ TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and 
                                                          34816, 5120, ActivationPolicy::AllowA4, 1,
                                                          1024) < (34816ULL * 1024ULL * 2ULL) / 4ULL);
         }
-        CHECK(linear_swiglu_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous, 20480,
-                                                     4096, ActivationPolicy::A16Only, 1, 2048) <
-              (20480ULL * 2048ULL * 2ULL) / 4ULL);
+        if (caps.has_fused_bf16_swiglu) {
+            CHECK(linear_swiglu_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous, 20480,
+                                                         4096, ActivationPolicy::A16Only, 1, 2048) <
+                  (20480ULL * 2048ULL * 2ULL) / 4ULL);
+        }
     }
 }
 
@@ -1949,9 +1951,144 @@ TEST_CASE("linear_swiglu_to_packet covers NVFP4 cross-layout, MXFP8, BF16, 2-hop
         check_chain(QType::FP8_E4M3FN_ROW_BF16, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, true);
     }
     if (caps.supports_linear_qtype(QType::INT8_ROW_FP32)) {
-        check_chain(QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, false);
+        check_chain(QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 512, 1, false, false, 0.08, false);
+        check_chain(QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, true);
+    }
+    if (caps.supports_linear_qtype(QType::FP8_E4M3FN_BLOCK128X128_BF16)) {
+        check_chain(QType::FP8_E4M3FN_BLOCK128X128_BF16, ActivationPolicy::AllowA8, 512, 1, false, false, 0.08, false);
+        check_chain(QType::FP8_E4M3FN_BLOCK128X128_BF16, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, true);
+    }
+    if (caps.supports_linear_qtype(QType::FP8_E4M3FN_BLOCK128X128_FP32)) {
+        check_chain(QType::FP8_E4M3FN_BLOCK128X128_FP32, ActivationPolicy::AllowA8, 512, 137, false, true, 0.08, false);
+    }
+    if (caps.supports_linear_qtype(QType::INT4_ROW_FP32)) {
+        check_chain(QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 512, 1, false, false, 0.12, false);
+        check_chain(QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.12, false);
+    }
+    if (caps.supports_linear_qtype(QType::INT4_G128_FP32)) {
+        check_chain(QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 512, 1, false, false, 0.12, false);
+        check_chain(QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.12, true);
+    }
+    if (caps.supports_linear_qtype(QType::INT4_G256_FP32)) {
+        check_chain(QType::INT4_G256_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.12, false);
+    }
+    if (caps.supports_linear_qtype(QType::FP4_E2M1_G256_FP32)) {
+        check_chain(QType::FP4_E2M1_G256_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.14, false);
     }
     check_chain(QType::BF16, ActivationPolicy::A16Only, 256, 33, false, true, 0.025, false);
+}
+
+TEST_CASE("Raw and packet linear_candidates match host logits for Top1, Top1WithLse and TopK") {
+    auto& dev        = gpu();
+    auto exec        = dev.compute_view();
+    const auto& caps = common::target_capabilities();
+    struct CandCfg {
+        QType qtype;
+        ActivationPolicy policy;
+    };
+    const CandCfg cfgs[] = {
+        {QType::BF16, ActivationPolicy::A16Only},
+        {QType::FP8_E4M3FN_ROW_BF16, ActivationPolicy::AllowA8},
+        {QType::FP8_E4M3FN_BLOCK128X128_BF16, ActivationPolicy::AllowA8},
+        {QType::INT8_ROW_FP32, ActivationPolicy::AllowA8},
+    };
+    constexpr std::int32_t n = 1024;
+    constexpr std::int32_t k = 512;
+
+    for (const auto& cc : cfgs) {
+        if (!caps.supports_linear_qtype(cc.qtype)) { continue; }
+        auto wb = make_test_weight(dev, cc.qtype, n, k,
+                                   0x9100ULL ^ static_cast<std::uint64_t>(cc.qtype), 0.12F);
+        prepare_test_weight(wb, exec);
+
+        for (const std::int32_t t : {1, 33, 137}) {
+            auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x9200ULL ^ t, 0.35F);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
+            CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+            Tensor x_t(d_x.span(), DType::BF16, {k, t});
+
+            std::vector<double> logits;
+            reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, {}, logits);
+
+            const ActivationConsumerDesc cdesc[] = {
+                {cc.qtype, wb.weight.layout, cc.policy, k,
+                 wb.weight.input_scale > 0.0F ? wb.weight.input_scale : 1.0F, n}};
+            const auto pkt_plan = plan_activation_packet(
+                cdesc, t, t, {.allow_alias_bf16 = false, .require_bf16 = false});
+            CanaryDeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(pkt_plan.packet_bytes, 4096));
+            ActivationPacket pkt{};
+            pkt.opaque_storage = d_pkt.span();
+            {
+                CanaryDeviceBuffer d_pws(dev.device_id(),
+                                         std::max<std::size_t>(pkt_plan.prepare_scratch_bytes, 4096));
+                WorkspaceArena pws(d_pws.span());
+                prepare_activation_packet(x_t, pkt_plan, pkt, pws, exec);
+            }
+
+            const CandidateSpec specs[] = {
+                {.kind = CandidateKind::Top1, .k = 1, .token_begin = 100, .token_domain = 100 + n},
+                {.kind = CandidateKind::Top1, .k = 1, .token_begin = 100, .token_domain = 100 + n - 13},
+                {.kind = CandidateKind::Top1WithLse, .k = 1, .token_begin = 100, .token_domain = 100 + n},
+                {.kind = CandidateKind::TopK, .k = 16, .token_begin = 100, .token_domain = 100 + n},
+                {.kind = CandidateKind::TopK, .k = 32, .token_begin = 100, .token_domain = 100 + n - 13},
+            };
+
+            for (const auto& sp : specs) {
+                const std::int32_t out_cols =
+                    (sp.kind == CandidateKind::Top1WithLse) ? 2 : sp.k;
+                const std::size_t ws_cap = std::max<std::size_t>(
+                    linear_candidates_workspace_capacity_bytes(
+                        cc.qtype, wb.weight.layout, n, k, sp, cc.policy, t, t, false),
+                    4096);
+                CanaryDeviceBuffer d_ws(dev.device_id(), ws_cap);
+                CanaryDeviceBuffer d_out(dev.device_id(),
+                                         static_cast<std::size_t>(out_cols) * t * sizeof(std::int64_t));
+                Tensor out_t(d_out.span(), DType::I64, {out_cols, t});
+
+                for (bool use_pkt : {false, true}) {
+                    WorkspaceArena ws(d_ws.span());
+                    if (use_pkt) {
+                        linear_candidates(pkt, wb.weight, out_t, sp, cc.policy, ws, exec);
+                    } else {
+                        linear_candidates(x_t, wb.weight, out_t, sp, cc.policy, ws, exec);
+                    }
+                    dev.synchronize();
+                    CHECK(d_ws.verify_guards());
+                    CHECK(d_out.verify_guards());
+
+                    std::vector<std::int64_t> got(static_cast<std::size_t>(out_cols) * t);
+                    CUDA_CHECK(cudaMemcpy(got.data(), out_t.data, got.size() * sizeof(std::int64_t),
+                                          cudaMemcpyDeviceToHost));
+
+                    // A8 rounding can swap close scores. Check the rank and the returned row
+                    // independently against unrounded host logits, including clipped domains.
+                    const int active = sp.token_domain - sp.token_begin;
+                    const double tol = cc.qtype == QType::BF16 ? 0.01 : 0.05;
+                    for (int ti = 0; ti < t; ++ti) {
+                        const auto* row = logits.data() + ti * n;
+                        std::vector<double> ranked(row, row + active);
+                        std::partial_sort(ranked.begin(), ranked.begin() + sp.k, ranked.end(),
+                                          std::greater<double>{});
+                        const auto* keys = got.data() + ti * out_cols;
+                        for (int j = 0; j < sp.k; ++j) {
+                            const auto key = static_cast<std::uint64_t>(keys[j]);
+                            const auto id = unpack_candidate_id(key) - sp.token_begin;
+                            REQUIRE(id >= 0);
+                            REQUIRE(id < active);
+                            if (j) { CHECK(key < static_cast<std::uint64_t>(keys[j - 1])); }
+                            CHECK(std::abs(unpack_candidate_score(key) - ranked[j]) <= tol);
+                            CHECK(std::abs(unpack_candidate_score(key) - row[id]) <= tol);
+                        }
+                        if (sp.kind == CandidateKind::Top1WithLse) {
+                            double sum = 0;
+                            for (int j = 0; j < active; ++j) { sum += std::exp(row[j]); }
+                            CHECK(std::abs(std::bit_cast<double>(keys[1]) - std::log(sum)) <= tol);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("Standard INT8/INT4 and FP4_E2M1_G256 linear engines: accuracy and prepared weight layout") {

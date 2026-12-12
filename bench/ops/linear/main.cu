@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
     std::string csv_out;
     std::string cand_csv_out;
     std::string desc_csv_out;
-    std::string op_mode = "linear"; // linear | split | swiglu | candidates
+    std::string op_mode = "linear"; // linear | split | swiglu | candidates | quant | swiglu_to_packet
     std::vector<std::int32_t> segments;
     std::int32_t topk   = 16;
     float clamp_limit   = 0.0F;
@@ -239,6 +239,7 @@ int main(int argc, char** argv) {
             std::printf(
                 "Usage: ninfer_bench_linear --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
                 "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,...\n"
+                "  [--op linear|split|swiglu|candidates|quant|swiglu_to_packet]\n"
                 "  [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
                 "  [--bias] [--residual] [--warmup N] [--repeat N] [--flush-mib M] [--csv-out PATH]\n");
             return 0;
@@ -505,7 +506,19 @@ int main(int argc, char** argv) {
 
     if (op_mode != "linear") {
         std::size_t derived_ws = ws_cap;
-        if (op_mode == "split") {
+        ActivationPacketPlan packet_plan{};
+        DeviceBuffer packet_storage;
+        if (op_mode == "quant" || op_mode == "swiglu_to_packet") {
+            const bool quant = op_mode == "quant";
+            const ActivationConsumerDesc consumers[] = {
+                {qtype, wb.weight.layout, policy, quant ? k : n / 2, wb.weight.input_scale, quant ? n : k}};
+            packet_plan = plan_activation_packet(consumers, min_t, max_t, {.allow_alias_bf16 = false});
+            packet_storage = DeviceBuffer(dev.device_id(), std::max<std::size_t>(packet_plan.packet_bytes, 4096));
+            derived_ws = quant ? packet_plan.prepare_scratch_bytes
+                               : linear_swiglu_to_packet_workspace_capacity_bytes(
+                                     qtype, wb.weight.layout, n, k, packet_plan, policy, min_t,
+                                     max_t, has_bias);
+        } else if (op_mode == "split") {
             if (segments.empty()) { segments = {n / 2, n - n / 2}; }
             derived_ws = linear_split_workspace_capacity_bytes(
                 qtype, wb.weight.layout, segments, k, policy, min_t, max_t, has_bias);
@@ -541,7 +554,24 @@ int main(int argc, char** argv) {
                        {k, t});
             const Tensor* bptr = has_bias ? &bias_t : nullptr;
             TimingStats st{};
-            if (op_mode == "split") {
+            if (op_mode == "quant" || op_mode == "swiglu_to_packet") {
+                auto launch = [&] {
+                    ActivationPacket packet{};
+                    packet.opaque_storage = packet_storage.span();
+                    dws.reset();
+                    if (op_mode == "quant") {
+                        prepare_activation_packet(x_t, packet_plan, packet, dws, exec);
+                    } else {
+                        linear_swiglu_to_packet(x_t, wb.weight, packet_plan, packet, policy, dws,
+                                                exec, bptr, clamp_limit);
+                    }
+                };
+                st = body_timing
+                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
+                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                      flush_ptr, launch);
+            } else if (op_mode == "split") {
                 std::vector<SplitOutputSlice> slices;
                 for (std::size_t si = 0; si < segments.size(); ++si) {
                     Tensor st_t(seg_bufs[si].span().subspan(
@@ -672,7 +702,7 @@ int main(int argc, char** argv) {
             int sm_c = 1;
             cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, dev.device_id());
             const auto cands = common::tuning::inspect_linear_pool(
-                qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual);
+                qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual, prequantized);
             if (sweep_pool && !cands.empty()) { oracle_us = 1e30; }
             std::unique_ptr<DeviceBuffer> extra_ws_buf;
             for (const auto& c : cands) {

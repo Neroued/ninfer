@@ -131,7 +131,8 @@ sm12x_dump_linear_pool_descriptors(const TargetLinearConfig& cfg);
 std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
-                          ActivationPolicy policy, bool has_bias, bool has_residual);
+                          ActivationPolicy policy, bool has_bias, bool has_residual,
+                          bool prequantized);
 
 void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
                                         const common::SplitKPlan& split_k,

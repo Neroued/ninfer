@@ -181,9 +181,9 @@ std::vector<PoolDescriptorInfo> dump_linear_pool_descriptors() {
 std::vector<PoolCandidateInfo> inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n,
                                                    std::int32_t k, std::int32_t tokens,
                                                    ActivationPolicy policy, bool has_bias,
-                                                   bool has_residual) {
-    return sm12x::sm12x_inspect_linear_pool(target_config(), qtype, layout, n, k, tokens, policy, has_bias,
-                                     has_residual);
+                                                   bool has_residual, bool prequantized) {
+    return sm12x::sm12x_inspect_linear_pool(target_config(), qtype, layout, n, k, tokens, policy,
+                                            has_bias, has_residual, prequantized);
 }
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,

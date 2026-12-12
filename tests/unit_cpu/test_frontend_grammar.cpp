@@ -172,7 +172,7 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
                 "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}
             }}]
         })");
-        CHECK_THROWS(fe->prepare_prompt(bad_strict));
+        CHECK_THROWS((void)fe->prepare_prompt(bad_strict));
     }
 
     // 5. tools + response_format(json_object): auto -> Union(json, tools); required -> tools only.

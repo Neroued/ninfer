@@ -804,7 +804,7 @@ sm12x_dump_linear_pool_descriptors(const TargetLinearConfig& cfg) {
 std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
-                          ActivationPolicy policy, bool, bool) {
+                          ActivationPolicy policy, bool, bool, bool prequantized) {
     const auto pool = pool_for_qtype(cfg, qtype, layout);
     sm12x::ProblemDesc prob{
         .qtype         = qtype,
@@ -812,11 +812,11 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         .n             = tokens,
         .k             = k,
         .policy        = policy,
-        .prequantized  = false,
+        .prequantized  = prequantized,
         .has_workspace = true,
         .allow_split_k = true,
     };
-    const auto heur = resolve_route(cfg, qtype, layout, n, tokens, k, policy, false, true);
+    const auto heur = resolve_route(cfg, qtype, layout, n, tokens, k, policy, prequantized, true);
 
     std::vector<common::tuning::PoolCandidateInfo> out;
     out.reserve(pool.size());

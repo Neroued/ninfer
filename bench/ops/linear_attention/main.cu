@@ -821,11 +821,16 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
     const std::vector<ProjConvCase> pcases = {
         {"GDN27B-FP8", QType::FP8_E4M3FN_ROW_BF16, 5120, 10240, 2048, 2048, 6144},
         {"GDN27B-NVFP4", QType::NVFP4, 5120, 10240, 2048, 2048, 6144},
+        {"GDN27B-FP4_G256", QType::FP4_E2M1_G256_FP32, 5120, 10240, 2048, 2048, 6144},
         {"GDN35B-FP8", QType::FP8_E4M3FN_ROW_BF16, 2048, 8192, 2048, 2048, 4096},
+        {"GDN35B-INT4_G128", QType::INT4_G128_FP32, 2048, 8192, 2048, 2048, 4096},
         {"KDA48B-MXFP8", QType::MXFP8, 4096, 12288, 4096, 4096, 4096},
+        {"KDA48B-FP8_BLOCK", QType::FP8_E4M3FN_BLOCK128X128_FP32, 4096, 12288, 4096, 4096, 4096},
     };
+    const auto& caps    = common::target_capabilities();
     const auto preparer = make_weight_preparer();
     for (const auto& pc : pcases) {
+        if (!caps.supports_linear_qtype(pc.qtype)) { continue; }
         auto wb = test_util::make_test_weight(dev, pc.qtype, pc.C, pc.K, 0x77ULL, 0.05F, false);
         const std::uint64_t wshape[]{static_cast<std::uint64_t>(pc.C),
                                      static_cast<std::uint64_t>(pc.K)};

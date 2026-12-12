@@ -196,6 +196,8 @@ struct ParallelConfig {
     [[nodiscard]] constexpr std::uint32_t resolved_vocab_tp() const noexcept {
         return vocab_tp_size != 0U ? vocab_tp_size : tp_size;
     }
+
+    friend bool operator==(const ParallelConfig&, const ParallelConfig&) = default;
 };
 
 struct StandardGroupOptions {
@@ -246,6 +248,8 @@ struct ExecutionTopology {
                                                     RankId rank) const noexcept;
     [[nodiscard]] std::vector<GroupId> groups_for_rank(RankId rank) const;
     [[nodiscard]] Hash128 recompute_digest() const noexcept;
+
+    friend bool operator==(const ExecutionTopology&, const ExecutionTopology&) = default;
 };
 
 [[nodiscard]] ExecutionTopology build_topology(const ParallelConfig& config,

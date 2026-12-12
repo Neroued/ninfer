@@ -447,19 +447,19 @@ TEST_CASE("Stage 2 Protocol: orthogonal ToolChoice, strict, reasoning_effort, te
     }
 
     // 2. Conflicting enable_thinking / reasoning_effort / continue_final_message -> HTTP 400.
-    CHECK_THROWS(parse_openai_chat_request(R"({
+    CHECK_THROWS((void)parse_openai_chat_request(R"({
         "model": "q", "enable_thinking": true, "reasoning_effort": "none",
         "messages": [{"role": "user", "content": "hi"}]
     })"));
-    CHECK_THROWS(parse_openai_chat_request(R"({
+    CHECK_THROWS((void)parse_openai_chat_request(R"({
         "model": "q", "enable_thinking": false, "chat_template_kwargs": {"enable_thinking": true},
         "messages": [{"role": "user", "content": "hi"}]
     })"));
-    CHECK_THROWS(parse_openai_chat_request(R"({
+    CHECK_THROWS((void)parse_openai_chat_request(R"({
         "model": "q", "reasoning_effort": "ultra",
         "messages": [{"role": "user", "content": "hi"}]
     })"));
-    CHECK_THROWS(parse_openai_chat_request(R"({
+    CHECK_THROWS((void)parse_openai_chat_request(R"({
         "model": "q", "continue_final_message": true, "add_generation_prompt": true,
         "messages": [{"role": "assistant", "content": "hi"}]
     })"));
@@ -594,7 +594,7 @@ TEST_CASE("Pre-PD contract: optional max_tokens default, non-zero seed entropy, 
             R"({"model":"qwen35","messages":[{"role":"user","content":"hi"}]})");
         CHECK_FALSE(ant.sampling.max_tokens.has_value());
         CHECK_THROWS_AS(
-            parse_openai_chat_request(
+            (void)parse_openai_chat_request(
                 R"({"model":"qwen35","max_tokens":0,"messages":[{"role":"user","content":"hi"}]})"),
             ninfer::RequestError);
     }

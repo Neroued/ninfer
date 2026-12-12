@@ -285,6 +285,8 @@ void validate_embedding(const Tensor& ids, const Weight& table, const Tensor& ou
         (table.qtype == QType::Q6_G64_FP16 && table.layout == QuantLayout::RowSplit && table.qhigh &&
          table.scales && (table.k % 64) == 0) ||
         (table.qtype == QType::FP8_E4M3FN_ROW_BF16 && table.layout == QuantLayout::RowScale &&
+         table.scales) ||
+        (table.qtype == QType::INT8_ROW_FP32 && table.layout == QuantLayout::RowScale &&
          table.scales);
     if (!supported_qtype) {
         throw std::invalid_argument("embedding: unsupported table QType/layout or alignment");

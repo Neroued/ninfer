@@ -16,7 +16,7 @@
 
 namespace ninfer::ops::bench {
 
-static __global__ void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst, std::size_t n,
+[[maybe_unused]] static __global__ void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst, std::size_t n,
                                                 std::uint64_t seed, float lo, float hi) {
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
@@ -29,7 +29,7 @@ static __global__ void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst,
     }
 }
 
-static __global__ void fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n,
+[[maybe_unused]] static __global__ void fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n,
                                                std::uint64_t seed, float lo, float hi) {
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {

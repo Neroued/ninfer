@@ -40,6 +40,7 @@ struct TargetCapabilities {
     std::span<const LinearFormatSupport> linear_formats{};
     std::span<const QType> embedding_qtypes{};
     std::span<const QType> kv_materialize_qtypes{};
+    bool has_fused_bf16_swiglu = false;
 
     [[nodiscard]] bool supports_linear(QType qtype, QuantLayout layout) const noexcept {
         for (const auto& f : linear_formats) {

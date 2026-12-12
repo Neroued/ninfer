@@ -528,7 +528,7 @@ TEST_CASE("ControlBus wire codec round-trips full ContextStepPatch, CP patches, 
     w.ple_token_ids           = {11, 22, 33, 44};
     w.sampling.temperature    = 0.7f;
     w.sampling.stop_token_ids = {2, 999};
-    w.multimodal_slices.push_back(decltype(w.multimodal_slices)::value_type{88, 16, 4, 1, 2, 2});
+    w.multimodal_slices.push_back(decltype(w.multimodal_slices)::value_type{88, {16, 4}, 1, 2, 2, 0, 0, 0});
     w.mrope.enabled = true;
     w.mrope.t_delta = 1;
     w.mrope.h_delta = 2;

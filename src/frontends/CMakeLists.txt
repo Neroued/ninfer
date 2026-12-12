@@ -24,9 +24,9 @@ target_include_directories(ninfer_frontend_grammar
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/src/text"
-    "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp"
 )
 target_include_directories(ninfer_frontend_grammar SYSTEM PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp"
   "${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson"
 )
 target_link_libraries(ninfer_frontend_grammar

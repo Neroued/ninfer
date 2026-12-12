@@ -9,7 +9,7 @@
 #include <span>
 
 namespace ninfer {
-class DeviceContext;
+struct DeviceContext;
 class ExecutionView;
 } // namespace ninfer
 

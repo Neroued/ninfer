@@ -40,11 +40,14 @@ struct IndexerLaunchArgs {
     std::int32_t q_win        = 0; // queries in this window
     std::int32_t slab_cols    = 4096; // multiple of 4096, <= 65536
     std::int32_t slab_parts   = 1;    // slab_cols / 4096, in [1, 16]
+    std::int32_t col_offset   = 0;    // streaming K-slab global block start (0, slab_cols, ...)
     bool is_ragged            = false;
     bool weights_fp32         = false;
 };
 
-void launch_sparse_block_indexer(const IndexerLaunchArgs& args,
-                                 const common::ChipHardwareProfile& hw, cudaStream_t stream);
+void launch_sparse_block_indexer_slab(const IndexerLaunchArgs& args,
+                                      const common::ChipHardwareProfile& hw, cudaStream_t stream);
+void launch_sparse_block_indexer_finish(const IndexerLaunchArgs& args,
+                                        const common::ChipHardwareProfile& hw, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x_attn

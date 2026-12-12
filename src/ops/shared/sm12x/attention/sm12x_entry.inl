@@ -440,23 +440,42 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
     // remain 100% L2-resident with zero DRAM score spill on every GPU architecture!
     //   RTX 5090 (96 MiB L2) -> 32 MiB slab -> q_win up to 512 (512q x 64K in 1 single L2-resident window)
     //   DGX Spark (24 MiB L2) -> 8 MiB slab -> q_win up to 128 (128q x 64K windows, 0 DRAM score spill!)
+    // Size slab_parts to cover the track's full capacity (up to 65536 blocks = 256K tokens) on
+    // Tensor Cores before choosing q_win, so long-context prefill (L=128K..256K, T=512..2048) never
+    // overflows into the scalar SIMT path, while strictly staying within the O(1) workspace budget!
+    const std::size_t ws_max_floats =
+        std::min<std::size_t>(static_cast<std::size_t>(Q) * 65536ULL, 8ULL << 20);
     const std::size_t hw_l2_floats = std::clamp<std::size_t>(
         (target_hw::kChipProfile.l2_bytes / 3U) / sizeof(float), 2ULL << 20, 8ULL << 20);
-    const std::size_t budget_floats =
-        std::min<std::size_t>(static_cast<std::size_t>(Q) * 65536ULL, hw_l2_floats);
+    const std::size_t max_track_blocks =
+        static_cast<std::size_t>(v.max_pages) * static_cast<std::size_t>(v.blocks_per_page);
+    const std::int32_t want_parts = static_cast<std::int32_t>(
+        std::clamp<std::size_t>((max_track_blocks + 4095ULL) / 4096ULL, 1ULL, 16ULL));
+    // For long-context (L > 64K) on smaller-L2 GPUs (e.g. Spark 24 MiB L2), allow up to 16 MiB
+    // (half of the 32 MiB workspace) so QTile=64 Tensor Cores saturate cleanly across all 256K blocks!
+    const std::size_t target_floats =
+        (want_parts > 4) ? std::max<std::size_t>(hw_l2_floats, 4ULL << 20) : hw_l2_floats;
+    const std::size_t budget_floats     = std::min<std::size_t>(ws_max_floats, target_floats);
     const std::size_t cand_budget_slots =
         std::min<std::size_t>(static_cast<std::size_t>(Q) * 16ULL, 2048ULL);
 
-    const std::int32_t q_win_max =
-        (hw_l2_floats >= (8ULL << 20)) ? 512 : (hw_l2_floats >= (4ULL << 20) ? 256 : 128);
-    std::int32_t q_win = std::min<std::int32_t>(Q, q_win_max);
-    if (Q > q_win && q_win >= 128) { q_win = (q_win / 128) * 128; }
-    std::int32_t parts_by_scores = static_cast<std::int32_t>(
-        std::min<std::size_t>(16ULL, budget_floats / (static_cast<std::size_t>(q_win) * 4096ULL)));
-    std::int32_t parts_by_cands = static_cast<std::int32_t>(
-        std::min<std::size_t>(16ULL, cand_budget_slots / static_cast<std::size_t>(q_win)));
-    std::int32_t slab_parts = std::max<std::int32_t>(1, std::min(parts_by_scores, parts_by_cands));
-    std::int32_t slab_cols  = slab_parts * 4096;
+    const std::int32_t slab_parts = want_parts;
+    const std::int32_t slab_cols  = slab_parts * 4096;
+    const std::int32_t max_q_by_scores = static_cast<std::int32_t>(
+        std::max<std::size_t>(1ULL, budget_floats / static_cast<std::size_t>(slab_cols)));
+    const std::int32_t max_q_by_cands = static_cast<std::int32_t>(
+        std::max<std::size_t>(1ULL, cand_budget_slots / static_cast<std::size_t>(slab_parts)));
+    const std::int32_t q_win_cap = std::min<std::int32_t>({512, max_q_by_scores, max_q_by_cands});
+    std::int32_t q_win           = std::min<std::int32_t>(Q, q_win_cap);
+    if (Q > q_win) {
+        if (q_win >= 128) {
+            q_win = (q_win / 128) * 128;
+        } else if (q_win >= 64) {
+            q_win = 64;
+        } else if (q_win >= 32) {
+            q_win = 32;
+        }
+    }
 
     auto scope = workspace.scope();
     const std::size_t score_bytes =
@@ -505,10 +524,19 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
         .weights_fp32 = v.weights_fp32,
     };
 
+    const std::int32_t total_track_blocks =
+        static_cast<std::int32_t>(std::max<std::size_t>(1ULL, max_track_blocks));
     for (std::int32_t q0 = 0; q0 < Q; q0 += q_win) {
         args.q_offset = q0;
         args.q_win    = std::min<std::int32_t>(q_win, Q - q0);
-        sm12x_attn::launch_sparse_block_indexer(args, target_hw::kChipProfile, cuda_stream_of(exec));
+        for (std::int32_t c0 = 0; c0 < total_track_blocks; c0 += slab_cols) {
+            args.col_offset = c0;
+            sm12x_attn::launch_sparse_block_indexer_slab(args, target_hw::kChipProfile,
+                                                         cuda_stream_of(exec));
+        }
+        args.col_offset = 0;
+        sm12x_attn::launch_sparse_block_indexer_finish(args, target_hw::kChipProfile,
+                                                       cuda_stream_of(exec));
     }
 }
 

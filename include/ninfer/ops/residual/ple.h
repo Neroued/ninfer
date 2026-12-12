@@ -40,6 +40,12 @@ struct NgramHashParameters {
     std::array<std::uint32_t, kPleNgramHeads> offsets{};
 };
 
+// For every PLE state view (batched and ragged), context::kInvalidByteOffset in
+// src_offsets[s] means a cold sequence. Lookup uses {eos, eos} and convolution
+// and extraction use nine columns of exact BF16 +0 without reading the arena.
+// Independently, kInvalidByteOffset in dst_offsets[s] suppresses state writes
+// for that sequence, including fused updates. Other outputs are still computed.
+//
 // Native L3 state view selecting dense I32 [2] token tails (oldest first) per sequence.
 struct PleTokenTailView {
     StateImageBatchView state{};
@@ -133,7 +139,7 @@ void ple_conv_add(const Tensor& residual, const Tensor& gated_value, const Tenso
 // Fused Gate + Dilated Conv + SiLU + Residual Add (+ optional next HC norm + optional state/record out).
 // Uses Thread Block Cluster SMEM exchange on SM12x for small/mid windows and seamless separated
 // execution for arbitrary large T / B (zero artificial T/B ceiling).
-// Exactly one of `record_dest` or `update_state_in_place` / `state_after` controls history output:
+// Exactly one of `record_dest` or `state_after` controls history output:
 //   - If `record_dest != nullptr`: writes normalized conv input N to record_dest (no state mutation).
 //   - Else if `state_after != nullptr`: writes trailing 9 columns directly to state_after (respecting
 //     optional `live_rows` Device I32 [B]; may alias `before` in-place).

@@ -1,6 +1,7 @@
 #include "shared/sm12x/residual/ple/launch.h"
 
 #include "cuda_bridge.h"
+#include "ninfer/context/types.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/launch.h"
@@ -387,13 +388,27 @@ struct ConvArgs {
     float epsilon;
 };
 
+template <class T>
+__device__ __forceinline__ T* state_ptr(T* base, std::int64_t offset, int channel = 0) {
+    return offset == static_cast<std::int64_t>(context::kInvalidByteOffset)
+               ? nullptr
+               : base + offset / 2 + channel;
+}
+
+template <class Vec>
+__device__ __forceinline__ Vec load_history(const __nv_bfloat16* history, std::int64_t index) {
+    return history ? Vec::load(history + index) : Vec{};
+}
+
 struct ConvWindow {
     const __nv_bfloat16 *history, *records;
     std::int64_t history_col, record_col;
 
-    __device__ __forceinline__ const __nv_bfloat16* at(int c, int pos) const {
-        return (pos < 0) ? (history + static_cast<std::int64_t>(pos + kHistory) * history_col + c)
-                         : (records + static_cast<std::int64_t>(pos) * record_col + c);
+    template <int Width>
+    __device__ __forceinline__ common::Bf16Vector<Width> load(int c, int pos) const {
+        using Vec = common::Bf16Vector<Width>;
+        return pos < 0 ? load_history<Vec>(history, (pos + kHistory) * history_col + c)
+                       : Vec::load(records + pos * record_col + c);
     }
 };
 
@@ -405,7 +420,7 @@ __device__ __forceinline__ ConvWindow make_window(const ConvArgs& a, int token, 
                : static_cast<std::int64_t>(seq) * a.record_batch +
                      static_cast<std::int64_t>(a.offsets ? a.offsets[seq] : 0) * a.record_col;
     const __nv_bfloat16* hist =
-        (token < kHistory) ? (a.history + a.state_offsets[seq] / 2) : nullptr;
+        (token < kHistory) ? state_ptr(a.history, a.state_offsets[seq]) : nullptr;
     return {hist, a.records + first, a.history_col, a.record_col};
 }
 
@@ -439,7 +454,7 @@ conv_step_vec(const ConvArgs& a, const ConvWindow& src, std::int64_t col, int t,
     float conv[Width]{};
 #pragma unroll
     for (int tap = 0; tap < kPleConvTaps; ++tap) {
-        const auto n = Vec::load(src.at(c, t - kHistory + tap * kPleConvDilation));
+        const auto n = src.load<Width>(c, t - kHistory + tap * kPleConvDilation);
         const auto w = Vec::load(a.kernel + static_cast<std::int64_t>(tap) * D + c);
 #pragma unroll
         for (int v = 0; v < Width; ++v) {
@@ -492,7 +507,7 @@ __device__ __forceinline__ void load_ring_history(float (&hist)[kHistory][Width]
                                                   const ConvWindow& src, int c, int t, int rot) {
 #pragma unroll
     for (int j = 0; j < kHistory; ++j) {
-        const auto n = common::Bf16Vector<Width>::load(src.at(c, t - kHistory + j));
+        const auto n = src.load<Width>(c, t - kHistory + j);
 #pragma unroll
         for (int v = 0; v < Width; ++v) {
             hist[(rot + j) % kHistory][v] = __bfloat162float(n.word[v]);
@@ -552,7 +567,7 @@ __global__ __launch_bounds__(Block) void conv_add_tiled_kernel(const __grid_cons
                         load_ring_history(hist, src, c, t, i);
                     }
                 }
-                const auto n = common::Bf16Vector<Width>::load(src.at(c, t));
+                const auto n = src.load<Width>(c, t);
                 const auto h = common::Bf16Vector<Width>::load(a.residual + col * D + c);
                 const auto u = load_gated_vec<Width, Scale>(a, col, c);
 #pragma unroll
@@ -649,7 +664,7 @@ __global__ __launch_bounds__(Block) void conv_norm_static_kernel(const __grid_co
         float conv[Width]{};
 #pragma unroll
         for (int tap = 0; tap < kPleConvTaps; ++tap) {
-            const auto n = Vec::load(src.at(c, t - kHistory + tap * kPleConvDilation));
+            const auto n = src.load<Width>(c, t - kHistory + tap * kPleConvDilation);
             const auto w = use_pre ? p_w[tap]
                                    : Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + c);
 #pragma unroll
@@ -838,6 +853,11 @@ struct FusedArgs {
     float epsilon;
 };
 
+// Reuse one zero column for every cold sequence, stream and tap. Selecting
+// base and stride once keeps the vector loads independent of the sentinel.
+constexpr int kLargestStaticH = 5120;
+__device__ __align__(16) const std::uint16_t kColdHistory[kLargestStaticH]{};
+
 template <int StaticH, int Width, int Cluster, int Block>
 __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
     const __grid_constant__ FusedArgs a) {
@@ -857,6 +877,21 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
     const int count    = g.valid[b];
     const std::int64_t base =
         (static_cast<std::int64_t>(b) * g.tokens + t) * kChannels + static_cast<std::int64_t>(s) * StaticH;
+
+    static_assert(StaticH <= kLargestStaticH);
+    const auto* source = state_ptr(a.history, a.source[b], s * StaticH);
+    const auto* history = source ? source : reinterpret_cast<const __nv_bfloat16*>(kColdHistory);
+    const int history_stride = source ? kChannels : 0;
+    auto* after = a.after ? state_ptr(a.after, a.destination[b], s * StaticH) : nullptr;
+    const bool update = after && (!a.live || a.live[b]);
+
+    // Spread the four tap prefetches across the cluster during gate reduction.
+    if constexpr (Cluster >= kPleConvTaps && kExact) {
+        if (t < kPleConvTaps && threadIdx.x < StaticH / 64) {
+            common::prefetch_l2(a.kernel, kPleConvTaps * kChannels * 2,
+                                (t * kChannels + s * StaticH) * 2 + threadIdx.x * 128);
+        }
+    }
 
     Vec res_vec[kItems];
     Vec gated[kItems];
@@ -883,14 +918,8 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
     }
     if constexpr (Cluster > 1) { cluster.sync(); }
 
-    const bool update   = (a.after != nullptr) && (a.live == nullptr || a.live[b] != 0);
-    const auto* history = (count > 0 || update)
-                              ? (a.history + a.source[b] / 2 + static_cast<std::int64_t>(s) * StaticH)
-                              : nullptr;
-    auto* after = update ? (a.after + a.destination[b] / 2 + static_cast<std::int64_t>(s) * StaticH)
-                         : nullptr;
     const auto column = [&](int pos) -> const __nv_bfloat16* {
-        if (pos < 0) { return history + static_cast<std::int64_t>(pos + kHistory) * kChannels; }
+        if (pos < 0) { return history + static_cast<std::int64_t>(pos + kHistory) * history_stride; }
         if constexpr (Cluster > 1) {
             if (pos != t) { return cluster.map_shared_rank(recent, pos); }
         }
@@ -917,7 +946,7 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
                     if (tap == 3) {
                         n = cur_n[i];
                     } else {
-                        n = Vec::load(history + static_cast<std::int64_t>(tap * kPleConvDilation) * kChannels +
+                        n = Vec::load(history + static_cast<std::int64_t>(tap * kPleConvDilation) * history_stride +
                                       d);
                         if constexpr (kItems == 1) {
                             if (tap == 1) { h_shift[2] = n; }
@@ -955,12 +984,12 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
         if (update && count == 1) {
             const int d = static_cast<int>(threadIdx.x) * Width;
             if (kExact || d < StaticH) {
-                h_shift[0] = Vec::load(history + static_cast<std::int64_t>(1) * kChannels + d);
-                h_shift[1] = Vec::load(history + static_cast<std::int64_t>(2) * kChannels + d);
-                h_shift[3] = Vec::load(history + static_cast<std::int64_t>(4) * kChannels + d);
-                h_shift[4] = Vec::load(history + static_cast<std::int64_t>(5) * kChannels + d);
-                h_shift[6] = Vec::load(history + static_cast<std::int64_t>(7) * kChannels + d);
-                h_shift[7] = Vec::load(history + static_cast<std::int64_t>(8) * kChannels + d);
+                h_shift[0] = Vec::load(history + static_cast<std::int64_t>(1) * history_stride + d);
+                h_shift[1] = Vec::load(history + static_cast<std::int64_t>(2) * history_stride + d);
+                h_shift[3] = Vec::load(history + static_cast<std::int64_t>(4) * history_stride + d);
+                h_shift[4] = Vec::load(history + static_cast<std::int64_t>(5) * history_stride + d);
+                h_shift[6] = Vec::load(history + static_cast<std::int64_t>(7) * history_stride + d);
+                h_shift[7] = Vec::load(history + static_cast<std::int64_t>(8) * history_stride + d);
             }
         }
     } else if constexpr (Cluster > 1) {
@@ -1025,7 +1054,7 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
                         Vec buf[kHistory - 1];
 #pragma unroll
                         for (int j = 0; j < kHistory - 1; ++j) {
-                            buf[j] = Vec::load(history + static_cast<std::int64_t>(j + 1) * kChannels + d);
+                            buf[j] = Vec::load(history + static_cast<std::int64_t>(j + 1) * history_stride + d);
                         }
 #pragma unroll
                         for (int j = 0; j < kHistory - 1; ++j) {
@@ -1041,7 +1070,7 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
                     Vec buf[kHistory];
 #pragma unroll
                     for (int j = 0; j < kHistory; ++j) {
-                        buf[j] = Vec::load(history + static_cast<std::int64_t>(j) * kChannels + d);
+                        buf[j] = Vec::load(history + static_cast<std::int64_t>(j) * history_stride + d);
                     }
 #pragma unroll
                     for (int j = 0; j < kHistory; ++j) {
@@ -1157,10 +1186,13 @@ __global__ __launch_bounds__(Block) void gate_conv_prefill_ring_static(
     const int step_hi   = min(step_lo + step_chunk, (g.tokens - res_cls + 2) / 3);
     if (step_lo >= step_hi && chunk_id > 0) { return; }
 
-    const auto* history = a.history + a.source[b] / 2 + static_cast<std::int64_t>(s) * StaticH;
+    static_assert(StaticH <= kLargestStaticH);
+    const auto* source = state_ptr(a.history, a.source[b], s * StaticH);
+    const auto* history = source ? source : reinterpret_cast<const __nv_bfloat16*>(kColdHistory);
+    const int history_stride = source ? kChannels : 0;
     __nv_bfloat16* after =
         a.after != nullptr
-            ? (a.after + a.destination[b] / 2 + static_cast<std::int64_t>(s) * StaticH)
+            ? state_ptr(a.after, a.destination[b], s * StaticH)
             : nullptr;
     const bool update_state = (after != nullptr) && (a.live == nullptr || a.live[b] != 0);
 
@@ -1201,7 +1233,7 @@ __global__ __launch_bounds__(Block) void gate_conv_prefill_ring_static(
         for (int i = 0; i < kItems; ++i) {
             const int d = (tid + i * Block) * Width;
             if (kExact || d < StaticH) {
-                dst[i] = Vec::load(history + static_cast<std::int64_t>(slot) * kChannels + d);
+                dst[i] = Vec::load(history + slot * history_stride + d);
             }
         }
     };
@@ -1384,8 +1416,9 @@ __global__ void extract_kernel(const __grid_constant__ ExtractArgs a) {
 
     const int accepted =
         Ragged ? (a.cu_seqlens[b + 1] - a.cu_seqlens[b]) : a.accepted[b];
-    const auto* before = a.before + a.source[b] / 2 + c;
-    auto* after        = a.after + a.destination[b] / 2 + c;
+    auto* after = state_ptr(a.after, a.destination[b], c);
+    if (!after) { return; }
+    const auto* before = state_ptr(a.before, a.source[b], c);
     if (accepted == 0 && before == after) { return; }
 
     const std::int64_t rec_start =
@@ -1400,7 +1433,11 @@ __global__ void extract_kernel(const __grid_constant__ ExtractArgs a) {
     Word vals[kHistory];
 #pragma unroll
     for (int j = 0; j < kHistory; ++j) {
-        const int k         = accepted - kHistory + j;
+        const int k = accepted - kHistory + j;
+        if (k < 0 && !before) {
+            vals[j] = Word{};
+            continue;
+        }
         const auto* src_ptr = (k < 0) ? (before + static_cast<std::int64_t>(k + kHistory) * a.before_col)
                                       : (records + static_cast<std::int64_t>(k) * a.record_col);
         vals[j]             = *reinterpret_cast<const Word*>(src_ptr);

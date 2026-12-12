@@ -2016,3 +2016,54 @@ TEST_CASE("Standard INT8/INT4 and FP4_E2M1_G256 linear engines: accuracy and pre
         }
     }
 }
+
+
+TEST_CASE("linear_swiglu_all_qtypes_workspace_sweep_no_overflow") {
+    const auto& caps = common::target_capabilities();
+    auto& dev       = gpu();
+    auto exec       = dev.compute_view();
+
+    const QType qtypes[] = {
+        QType::BF16,
+        QType::FP8_E4M3FN_ROW_BF16,
+        QType::MXFP8,
+        QType::FP8_E4M3FN_BLOCK128X128_BF16,
+        QType::NVFP4,
+        QType::FP4_E2M1_G256_FP32,
+        QType::INT8_ROW_FP32,
+        QType::INT4_ROW_FP32,
+        QType::INT4_G128_FP32,
+        QType::INT4_G256_FP32,
+        QType::Q8_G32_FP16,
+        QType::Q4_G64_FP16,
+    };
+    // Shapes covering standard FFN (even N = 2*M) across T = 1..4096 with EXACT workspace capacity!
+    constexpr std::int32_t k = 512;
+    constexpr std::int32_t n = 1024; // 2 * 512
+    const std::int32_t ts[]  = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+
+    auto h_x = make_host_bf16(static_cast<std::size_t>(k) * 4096U, 0xA101ULL, 0.25F);
+    DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2U, cudaMemcpyHostToDevice));
+    DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n / 2) * 4096U * 2U);
+
+    for (const QType qt : qtypes) {
+        if (!caps.supports_linear_qtype(qt)) { continue; }
+        auto wb = make_test_weight(dev, qt, n, k, 0xB200ULL ^ static_cast<std::uint64_t>(qt), 0.12F);
+        prepare_test_weight(wb, exec);
+        for (const ActivationPolicy pol : {ActivationPolicy::A16Only, ActivationPolicy::AllowA8, ActivationPolicy::AllowA4}) {
+            for (const std::int32_t t : ts) {
+                Tensor x_t(d_x.span().subspan(0, static_cast<std::size_t>(k) * t * 2U), DType::BF16, {k, t});
+                Tensor out_t(d_out.span().subspan(0, static_cast<std::size_t>(n / 2) * t * 2U), DType::BF16, {n / 2, t});
+                const std::size_t ws_cap = std::max<std::size_t>(
+                    linear_swiglu_workspace_capacity_bytes(qt, wb.weight.layout, n, k, pol, t, t),
+                    4096U);
+                CanaryDeviceBuffer d_ws(dev.device_id(), ws_cap);
+                WorkspaceArena ws(d_ws.span());
+                linear_swiglu(x_t, wb.weight, out_t, pol, ws, exec);
+                dev.synchronize();
+                CHECK(d_ws.verify_guards());
+            }
+        }
+    }
+}

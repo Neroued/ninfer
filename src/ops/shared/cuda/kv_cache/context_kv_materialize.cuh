@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1049,7 +1050,7 @@ void context_kv_bf16_tma_kernel(
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ cu_seqlens,
     const std::int32_t* __restrict__ counts, float* __restrict__ scratch, int num_seqs, int width,
     int max_count, int total_tasks, bool is_ragged, int h_dim, int head_dim, int kv_rows,
-    int m_tiles, int n_tiles, bool store_v_as_f16) {
+    int m_tiles, int n_tiles, int group_n, bool store_v_as_f16) {
     constexpr int kWarpsM       = BM / WM;
     constexpr int kWarpsN       = BN / WN;
     constexpr int kComputeWarps = kWarpsM * kWarpsN;
@@ -1061,20 +1062,23 @@ void context_kv_bf16_tma_kernel(
         static_cast<std::uint32_t>((BM + BN) * BK * sizeof(__nv_bfloat16));
     static_assert(BK == 64 && Stages >= 2);
 
-    // Grouped L2 rasterization: group 2 M-tiles across N so weights stay hot in L2!
-    constexpr int kGroupM = 2;
+    // L2-aware N-slab zig-zag rasterization across all (layer, K/V, m_tile):
+    // keeps the active X slab (<= 55% L2) resident across all weight tiles while consecutive
+    // n_tile CTAs share each W tile in L2, and zig-zagging tm preserves boundary W tiles.
     const int linear_tile = static_cast<int>(blockIdx.x);
-    const int tiles_per_g = kGroupM * n_tiles;
+    const int total_m     = m_tiles * (2 * batch.num_layers);
+    const int tiles_per_g = group_n * total_m;
     const int g_id        = linear_tile / tiles_per_g;
-    const int first_m     = g_id * kGroupM;
-    const int g_m         = min(kGroupM, m_tiles - first_m);
+    const int first_n     = g_id * group_n;
+    const int g_n         = min(group_n, n_tiles - first_n);
     const int in_g        = linear_tile - g_id * tiles_per_g;
-    const int m_tile      = first_m + (in_g % g_m);
-    const int n_tile      = in_g / g_m;
-
-    const int z_val  = static_cast<int>(blockIdx.y);
-    const int ly_idx = z_val >> 1;
-    const bool is_v  = (z_val & 1) != 0;
+    const int tm_raw      = in_g / g_n;
+    const int tm          = (g_id & 1) ? (total_m - 1 - tm_raw) : tm_raw;
+    const int n_tile      = first_n + (in_g % g_n);
+    const int z_val       = tm / m_tiles;
+    const int m_tile      = tm - z_val * m_tiles;
+    const int ly_idx      = z_val >> 1;
+    const bool is_v       = (z_val & 1) != 0;
     const auto& ly   = batch.layers[ly_idx];
 
     const int row_begin = m_tile * BM;
@@ -1499,15 +1503,41 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
                     constexpr int kSmem    = kvmat_tma_shared_bytes<BM, BN, 64, Stages>();
                     const int mt           = common::div_up(kv_rows, BM);
                     const int nt           = common::div_up(total_tasks, BN);
-                    const dim3 g(static_cast<unsigned>(mt * nt),
-                                 static_cast<unsigned>(2 * num_layers));
+                    static std::atomic<int> s_cached_l2[16]{};
+                    int dev_id = 0;
+                    (void)cudaGetDevice(&dev_id);
+                    int l2_bytes = 24 * 1024 * 1024;
+                    if (dev_id >= 0 && dev_id < 16) {
+                        int cached = s_cached_l2[dev_id].load(std::memory_order_relaxed);
+                        if (cached <= 0) {
+                            int attr = 0;
+                            if (cudaDeviceGetAttribute(&attr, cudaDevAttrL2CacheSize, dev_id) ==
+                                    cudaSuccess &&
+                                attr > 0) {
+                                cached = attr;
+                            } else {
+                                cached = 24 * 1024 * 1024;
+                            }
+                            s_cached_l2[dev_id].store(cached, std::memory_order_relaxed);
+                        }
+                        l2_bytes = cached;
+                    }
+                    const std::size_t x_tile_bytes =
+                        static_cast<std::size_t>(BN) * static_cast<std::size_t>(h_dim) * 2U;
+                    const std::size_t l2_budget =
+                        (static_cast<std::size_t>(l2_bytes) * 55U) / 100U;
+                    const int target_gn = std::max(
+                        4, static_cast<int>(l2_budget / std::max<std::size_t>(x_tile_bytes, 1U)));
+                    const int group_n = std::min(nt, target_gn);
+                    const dim3 g(static_cast<unsigned>(mt * nt * 2 * num_layers));
                     constexpr auto kfn =
                         context_kv_bf16_tma_kernel<BM, BN, 64, WM, WN, Stages, MinBlk>;
                     const int sm = common::prepare_shared<kSmem, kfn, true>();
                     kfn<<<g, kThreads, sm, stream>>>(descs, batch, positions_ptr, cu_seqlens_ptr,
                                                      counts_ptr, scratch, num_seqs, width,
                                                      max_count, total_tasks, is_ragged, h_dim,
-                                                     head_dim, kv_rows, mt, nt, store_v_as_f16);
+                                                     head_dim, kv_rows, mt, nt, group_n,
+                                                     store_v_as_f16);
                     CUDA_CHECK(cudaGetLastError());
                     launch_post(1);
                     return true;

@@ -99,6 +99,10 @@ bool dispatch_q4_swiglu(std::uint32_t id, const Q4LaunchArgs& a, float clamp_lim
     case kQ4Sliced_32x32_W2:  return go_sk.template operator()<Q4A16SlicedKMmaSchedule<32, 32, 2, 2, Cache::cg, Cache::ca, 2>>();
     case kQ4Sliced_32x32_W4:  return go_sk.template operator()<Q4A16SlicedKMmaSchedule<32, 32, 4, 2, Cache::cg, Cache::ca, 2>>();
     case kQ4Sliced_32x64_W2:  return go_sk.template operator()<Q4A16SlicedKMmaSchedule<32, 64, 2, 1, Cache::cg, Cache::ca, 2>>();
+    case kQ4Sliced_32x16_W4_S1:
+        return go_sk.template operator()<Q4A16SlicedKMmaSchedule<32, 16, 4, 1, Cache::cg, Cache::ca, 2>>();
+    case kQ4Sliced_32x32_W4_S1:
+        return go_sk.template operator()<Q4A16SlicedKMmaSchedule<32, 32, 4, 1, Cache::cg, Cache::ca, 2>>();
 
     case kQ4Mma_32x32_K64:
         return go_mma.template operator()<Q4A16MmaSchedule<32, 32, 64, 16, 16, 3, 2, Q4MmaFragmentPipeline::Serial, Cache::cg, Cache::cg, Q4ScaleLoad::Pair32>>();

@@ -1095,7 +1095,13 @@ void dispatch_cluster_static(const FusedArgs& a, bool wide, const common::ChipHa
                              cudaStream_t stream) {
     const auto run = [&]<int Cluster>() {
         if (wide) {
-            if constexpr (StaticH == 2560) {
+            if constexpr (StaticH == 5120) {
+                if constexpr (Cluster == 1) {
+                    launch_cluster_static<5120, 8, 1, 640>(a, stream);
+                } else {
+                    launch_cluster_static<5120, 8, Cluster, 320>(a, stream);
+                }
+            } else if constexpr (StaticH == 2560) {
                 launch_cluster_static<2560, 8, Cluster, 320>(a, stream);
             } else {
                 if constexpr (Cluster > 1) {
@@ -1119,6 +1125,238 @@ void dispatch_cluster_static(const FusedArgs& a, bool wide, const common::ChipHa
     } else {
         run.template operator()<8>();
     }
+}
+
+// ============================================================================
+// 3B. Single-Pass Register-Ring Dilated-Residue Fused Prefill Kernel (T > 8)
+//     Exploits kPleConvDilation == 3: the 3 residue classes t % 3 in {0, 1, 2}
+//     are 100% independent, so each CTA keeps ONLY 3 register-resident ring
+//     entries (12 regs/thread, ZERO dynamic SMEM, ZERO intermediate HBM rec
+//     buffer!), with a 3-token halo prelude and exact state_after extraction!
+// ============================================================================
+template <int StaticH, int Width, int Block>
+__global__ __launch_bounds__(Block) void gate_conv_prefill_ring_static(
+    const __grid_constant__ FusedArgs a, int step_chunk, int chunks_per_res) {
+    static_assert(kPleConvTaps == 4 && kPleConvDilation == 3 && kHistory == 9);
+    constexpr int kItems    = (StaticH + Block * Width - 1) / (Block * Width);
+    constexpr bool kExact   = (StaticH == Block * Width);
+    constexpr int kChannels = StaticH * kStreams;
+    constexpr int kWarps    = Block / common::kWarpSize;
+    using Vec               = common::Bf16Vector<Width>;
+
+    const auto& g      = a.gate;
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int s        = static_cast<int>(blockIdx.x) % kStreams;
+    const int res_cls  = (static_cast<int>(blockIdx.x) / kStreams) % kPleConvDilation;
+    const int chunk_id = static_cast<int>(blockIdx.x) / (kStreams * kPleConvDilation);
+    const int b        = static_cast<int>(blockIdx.y);
+
+    const int raw_valid = g.valid[b];
+    const int count     = raw_valid < 0 ? 0 : (raw_valid > g.tokens ? g.tokens : raw_valid);
+    const int step_lo   = chunk_id * step_chunk;
+    const int step_hi   = min(step_lo + step_chunk, (g.tokens - res_cls + 2) / 3);
+    if (step_lo >= step_hi && chunk_id > 0) { return; }
+
+    const auto* history = a.history + a.source[b] / 2 + static_cast<std::int64_t>(s) * StaticH;
+    __nv_bfloat16* after =
+        a.after != nullptr
+            ? (a.after + a.destination[b] / 2 + static_cast<std::int64_t>(s) * StaticH)
+            : nullptr;
+    const bool update_state = (after != nullptr) && (a.live == nullptr || a.live[b] != 0);
+
+    // Preload conv kernel weights (4 taps) and optional post-norm weight into registers once!
+    Vec w_conv[kPleConvTaps][kItems];
+    Vec w_norm[kItems];
+#pragma unroll
+    for (int i = 0; i < kItems; ++i) {
+        const int d = (tid + i * Block) * Width;
+        if (kExact || d < StaticH) {
+            const int c = s * StaticH + d;
+#pragma unroll
+            for (int tap = 0; tap < kPleConvTaps; ++tap) {
+                w_conv[tap][i] = Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + c);
+            }
+            if (a.weight != nullptr) { w_norm[i] = Vec::load(a.weight + c); }
+        }
+    }
+
+    __shared__ float sums[kWarps];
+    __shared__ float inv_s;
+
+    // 3-slot register ring holding rec[t-9], rec[t-6], rec[t-3] for this residue class
+    Vec r0[kItems], r1[kItems], r2[kItems];
+
+    // Helper: compute rec[t] (and optionally keep residual & gated value) via gate_column_static
+    auto eval_gate_only = [&](int t, Vec (&out_rec)[kItems]) {
+        const std::int64_t base =
+            (static_cast<std::int64_t>(b) * g.tokens + t) * kChannels + static_cast<std::int64_t>(s) * StaticH;
+        gate_column_static<StaticH, Block, Width, false, false, false>(
+            g, b, t, s, base,
+            [&](int i, int, Vec, Vec, Vec rec_v) { out_rec[i] = rec_v; });
+    };
+
+    auto load_history_slot = [&](int neg_t, Vec (&dst)[kItems]) {
+        const int slot = kHistory + neg_t; // in [0..8]
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const int d = (tid + i * Block) * Width;
+            if (kExact || d < StaticH) {
+                dst[i] = Vec::load(history + static_cast<std::int64_t>(slot) * kChannels + d);
+            }
+        }
+    };
+
+    // Determine exact count of valid steps in this residue class:
+    const int valid_steps = (count > res_cls) ? ((count - 1 - res_cls) / 3 + 1) : 0;
+    const bool is_tail_chunk =
+        (valid_steps == 0) ? (chunk_id == 0)
+                           : (step_lo < valid_steps && valid_steps <= step_hi);
+
+    // Populate 3-token halo [t_first - 9, t_first - 6, t_first - 3] if any valid step or tail state needed
+    const bool need_work = (step_lo < valid_steps) || (is_tail_chunk && update_state);
+    if (need_work) {
+        const int t_first = res_cls + step_lo * 3;
+        const int h_t[3]  = {t_first - 9, t_first - 6, t_first - 3};
+        if (h_t[0] < 0) { load_history_slot(h_t[0], r0); }
+        else { eval_gate_only(h_t[0], r0); }
+        if (h_t[1] < 0) { load_history_slot(h_t[1], r1); }
+        else { eval_gate_only(h_t[1], r1); }
+        if (h_t[2] < 0) { load_history_slot(h_t[2], r2); }
+        else { eval_gate_only(h_t[2], r2); }
+    }
+
+    const int rec_off = (g.records != nullptr && g.offsets != nullptr) ? g.offsets[b] : 0;
+    const int end_step = min(step_hi, (g.tokens - res_cls + 2) / 3);
+    for (int st = step_lo; st < end_step; ++st) {
+        const int t = res_cls + st * 3;
+        const std::int64_t base =
+            (static_cast<std::int64_t>(b) * g.tokens + t) * kChannels + static_cast<std::int64_t>(s) * StaticH;
+        if (t >= count) {
+#pragma unroll
+            for (int i = 0; i < kItems; ++i) {
+                const int d = (tid + i * Block) * Width;
+                if (kExact || d < StaticH) {
+                    Vec{}.store(a.updated + base + d);
+                    if (a.normalized != nullptr) { Vec{}.store(a.normalized + base + d); }
+                }
+            }
+            continue;
+        }
+
+        Vec q_vec[kItems], u_vec[kItems], cur_rec[kItems];
+        gate_column_static<StaticH, Block, Width, false, false, true>(
+            g, b, t, s, base, [&](int i, int, Vec qv, Vec uv, Vec rv) {
+                q_vec[i]   = qv;
+                u_vec[i]   = uv;
+                cur_rec[i] = rv;
+            });
+
+        if (g.records != nullptr) {
+            const std::int64_t rec_base =
+                static_cast<std::int64_t>(b) * g.record_batch +
+                static_cast<std::int64_t>(rec_off + t) * g.record_token +
+                static_cast<std::int64_t>(s) * StaticH;
+#pragma unroll
+            for (int i = 0; i < kItems; ++i) {
+                const int d = (tid + i * Block) * Width;
+                if (kExact || d < StaticH) { cur_rec[i].store(g.records + rec_base + d); }
+            }
+        }
+
+        Vec y_vec[kItems];
+        float yy = 0.0F;
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const int d = (tid + i * Block) * Width;
+            if (kExact || d < StaticH) {
+#pragma unroll
+                for (int j = 0; j < Width; ++j) {
+                    float cv = __bfloat162float(w_conv[0][i].word[j]) * __bfloat162float(r0[i].word[j]);
+                    cv = fmaf(__bfloat162float(w_conv[1][i].word[j]), __bfloat162float(r1[i].word[j]), cv);
+                    cv = fmaf(__bfloat162float(w_conv[2][i].word[j]), __bfloat162float(r2[i].word[j]), cv);
+                    cv = fmaf(__bfloat162float(w_conv[3][i].word[j]), __bfloat162float(cur_rec[i].word[j]), cv);
+                    y_vec[i].word[j] = __float2bfloat16_rn(__bfloat162float(q_vec[i].word[j]) +
+                                                           __bfloat162float(u_vec[i].word[j]) +
+                                                           common::silu(cv));
+                    const float yv = __bfloat162float(y_vec[i].word[j]);
+                    yy             = fmaf(yv, yv, yy);
+                }
+                y_vec[i].store(a.updated + base + d);
+            }
+            // Shift 3-slot register ring!
+            r0[i] = r1[i];
+            r1[i] = r2[i];
+            r2[i] = cur_rec[i];
+        }
+
+        if (a.normalized != nullptr) {
+            yy = common::block_reduce_sum<Block>(yy, sums);
+            if (tid == 0) { inv_s = rsqrtf(yy * (1.0F / StaticH) + a.epsilon); }
+            __syncthreads();
+            const float inv = inv_s;
+#pragma unroll
+            for (int i = 0; i < kItems; ++i) {
+                const int d = (tid + i * Block) * Width;
+                if (kExact || d < StaticH) {
+                    Vec out;
+#pragma unroll
+                    for (int j = 0; j < Width; ++j) {
+                        out.word[j] = __float2bfloat16_rn(__bfloat162float(y_vec[i].word[j]) * inv *
+                                                          (1.0F + __bfloat162float(w_norm[i].word[j])));
+                    }
+                    out.store(a.normalized + base + d);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Exact state_after update from the final 3 register-ring slots of this residue class!
+    if (is_tail_chunk && update_state) {
+        // The 3 valid slots in [count - 9 .. count - 1] with residue res_cls are at offsets j0, j1, j2:
+        const int last_t = (valid_steps > 0) ? (res_cls + (valid_steps - 1) * 3) : (res_cls - 3);
+        const int j2     = last_t - (count - kHistory);
+        const int j1     = j2 - 3;
+        const int j0     = j2 - 6;
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const int d = (tid + i * Block) * Width;
+            if (kExact || d < StaticH) {
+                r0[i].store(after + static_cast<std::int64_t>(j0) * kChannels + d);
+                r1[i].store(after + static_cast<std::int64_t>(j1) * kChannels + d);
+                r2[i].store(after + static_cast<std::int64_t>(j2) * kChannels + d);
+            }
+        }
+    }
+    (void)chunks_per_res;
+}
+
+template <int StaticH>
+void dispatch_prefill_ring_static(const FusedArgs& a, bool wide,
+                                  const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+    // Choose step_chunk (in steps of 3 tokens) to saturate all SMs while keeping 3-token halo < 10%:
+    const int max_steps = (a.gate.tokens + 2) / 3;
+    const int base_ctas = kStreams * kPleConvDilation * a.gate.batch; // 12 * B
+    const int max_chunks = std::max(1, max_steps / 16);
+    int waves            = (StaticH == 5120) ? 2 : ((hw.sm_count >= 128) ? 2 : 4);
+    int chunks_per_res   = std::max(1, (waves * hw.sm_count) / base_ctas);
+    if (chunks_per_res > max_chunks) { chunks_per_res = max_chunks; }
+    int step_chunk       = std::max(1, (max_steps + chunks_per_res - 1) / chunks_per_res);
+    chunks_per_res       = std::max(1, (max_steps + step_chunk - 1) / step_chunk);
+    const dim3 grid(static_cast<unsigned>(kStreams * kPleConvDilation * chunks_per_res),
+                    static_cast<unsigned>(a.gate.batch));
+    if (wide) {
+        if constexpr (StaticH == 5120) {
+            gate_conv_prefill_ring_static<5120, 8, 640><<<grid, 640, 0, stream>>>(a, step_chunk, chunks_per_res);
+        } else if constexpr (StaticH == 2560) {
+            gate_conv_prefill_ring_static<2560, 8, 320><<<grid, 320, 0, stream>>>(a, step_chunk, chunks_per_res);
+        } else {
+            gate_conv_prefill_ring_static<2048, 8, 256><<<grid, 256, 0, stream>>>(a, step_chunk, chunks_per_res);
+        }
+    } else {
+        gate_conv_prefill_ring_static<StaticH, 1, 256><<<grid, 256, 0, stream>>>(a, step_chunk, chunks_per_res);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ============================================================================
@@ -1345,10 +1583,12 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
                               WorkspaceArena& workspace,
                               const common::ValidatedPleConvOperands& v,
                               const common::ChipHardwareProfile& hw, cudaStream_t stream) {
-    const bool use_cluster =
-        (v.hidden_size == 2048 || v.hidden_size == 2560) && v.tokens <= 8 && v.batch <= 65535;
+    const bool is_static_h =
+        (v.hidden_size == 2048 || v.hidden_size == 2560 || v.hidden_size == 5120);
+    const bool use_cluster      = is_static_h && v.tokens <= 8 && v.batch <= 65535;
+    const bool use_prefill_ring = is_static_h && v.tokens >= 256 && v.batch <= 65535;
 
-    if (use_cluster) {
+    if (use_cluster || use_prefill_ring) {
         const GateArgs g{
             static_cast<const __nv_bfloat16*>(projected.key.data),
             static_cast<const __nv_bfloat16*>(projected.value.data),
@@ -1392,10 +1632,22 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
                           tensor_aligned(projected.key, 16) &&
                           tensor_aligned(projected.value, 16) && tensor_aligned(kernel, 16) &&
                           (!record_dest || tensor_aligned(record_dest->values, 16));
-        if (v.hidden_size == 2048) {
-            dispatch_cluster_static<2048>(fa, wide, hw, stream);
+        if (use_cluster) {
+            if (v.hidden_size == 2048) {
+                dispatch_cluster_static<2048>(fa, wide, hw, stream);
+            } else if (v.hidden_size == 2560) {
+                dispatch_cluster_static<2560>(fa, wide, hw, stream);
+            } else {
+                dispatch_cluster_static<5120>(fa, wide, hw, stream);
+            }
         } else {
-            dispatch_cluster_static<2560>(fa, wide, hw, stream);
+            if (v.hidden_size == 2048) {
+                dispatch_prefill_ring_static<2048>(fa, wide, hw, stream);
+            } else if (v.hidden_size == 2560) {
+                dispatch_prefill_ring_static<2560>(fa, wide, hw, stream);
+            } else {
+                dispatch_prefill_ring_static<5120>(fa, wide, hw, stream);
+            }
         }
         return;
     }

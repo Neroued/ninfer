@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/core/tensor.h"
+#include "ninfer/core/weight.h"
 #include "ninfer/ops/views.h"
 #include "ninfer/types.h"
 
@@ -149,6 +150,15 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
                                          const Tensor& live_rows, const ExecutionView& exec);
 
 // DFlash2 conditional path reranker + sampler (16 candidates x K steps).
+// Both replicated codebooks are [rows, 256] Weights with matching format and row
+// count, rows >= token_domain. BF16 uses Contiguous. Q8_G32_FP16 uses RowSplit
+// with signed int8 codes and a signed FP16 scale per 32 consecutive features.
+// The edge score is unary + sum_r hidden[r] * predecessor[previous,r] *
+// successor[candidate,r], with Q8 codes multiplied by their scales in FP32.
+// Anchors and valid candidate IDs must be in [0, token_domain). Codebook data
+// and projected_hidden (BF16 [256, K, B]) require 16-byte alignment, Q8 scales
+// require 4-byte alignment. Reserve the capacity below for the full K/B range.
+// The workspace is call-scoped and must be disjoint from inputs and outputs.
 enum class CandidateSelectorInput : std::uint8_t {
     Candidates,
     GatheredKeys,
@@ -160,15 +170,15 @@ enum class CandidateSelectorInput : std::uint8_t {
 
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
-                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
                              std::int32_t token_domain, const Tensor& base_positions,
                              const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                              const Tensor& live_rows, WorkspaceArena& workspace,
                              const ExecutionView& exec);
 
 void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
-                             const Tensor& anchors, const Tensor& predecessor_codebook,
-                             const Tensor& successor_codebook, std::int32_t token_domain,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
                              const Tensor& live_rows, WorkspaceArena& workspace,
@@ -176,15 +186,15 @@ void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
 
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
-                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
                              std::int32_t token_domain, const Tensor& base_positions,
                              const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                              Tensor& confidence, const Tensor& live_rows,
                              WorkspaceArena& workspace, const ExecutionView& exec);
 
 void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
-                             const Tensor& anchors, const Tensor& predecessor_codebook,
-                             const Tensor& successor_codebook, std::int32_t token_domain,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
                              Tensor& confidence, const Tensor& live_rows,

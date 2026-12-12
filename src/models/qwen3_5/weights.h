@@ -118,8 +118,8 @@ struct DFlashWeights {
     std::vector<DFlashLayerWeights> layers;
     // DFlash2 candidate selector
     ProjWeight selector_hidden_proj;
-    Tensor selector_pred_codebook;
-    Tensor selector_succ_codebook;
+    Weight selector_pred_codebook;
+    Weight selector_succ_codebook;
 };
 
 struct ProposalWeights {

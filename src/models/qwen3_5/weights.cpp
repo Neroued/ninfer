@@ -379,9 +379,9 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
                           pref + "/candidate_selector/hidden_projection",
                           pref + "/candidate_selector/hidden_projection");
             dw.selector_pred_codebook =
-                out.device_loader.bind_tensor(pref + "/candidate_selector/predecessor_codebook");
+                out.device_loader.bind_weight(pref + "/candidate_selector/predecessor_codebook");
             dw.selector_succ_codebook =
-                out.device_loader.bind_tensor(pref + "/candidate_selector/successor_codebook");
+                out.device_loader.bind_weight(pref + "/candidate_selector/successor_codebook");
         }
     }
 

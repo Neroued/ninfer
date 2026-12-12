@@ -1,4 +1,5 @@
 #include "../common/test_support.h"
+#include "common/testing/linear/weight_factory.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
@@ -522,105 +523,146 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         CHECK(got_cnt[1] == 4); // all 3 drafts accepted + 1 bonus!
     }
 
-    // 3. candidate_selector_path (separate AND gathered R=2 with confidence + live_rows)
-    {
-        const int steps = 3, batch = 2, domain = 64, ranks = 2;
-        CHECK(candidate_selector_path_workspace_capacity_bytes(CandidateSelectorInput::GatheredKeys,
-                                                               1, steps, 1, batch) == 0);
-        auto h_hidden = make_host_bf16(256 * steps * batch, 5001ULL, 0.3F);
-        auto h_pred   = make_host_bf16(256 * domain, 5002ULL, 0.3F);
-        auto h_succ   = make_host_bf16(256 * domain, 5003ULL, 0.3F);
-        const std::vector<std::int32_t> h_anchors = {5, 9};
-        const std::vector<std::int32_t> h_bpos    = {10, 20};
-        const std::vector<std::int32_t> h_live    = {1, 0}; // row 1 inactive!
-        std::vector<SamplingConfig> h_cfgs(batch);
-        h_cfgs[0] = {.temperature = 0.0F, .top_k = 16, .top_p = 1.0F, .seed = 999ULL};
-        h_cfgs[1] = {.temperature = 0.7F, .top_k = 16, .top_p = 1.0F, .seed = 1000ULL};
-
-        std::vector<std::uint64_t> h_gkeys(16 * steps * batch * ranks, 0ULL);
-        for (int s = 0; s < steps; ++s) {
-            for (int c = 0; c < 8; ++c) {
-                h_gkeys[(0 * batch + 0) * steps * 16 + s * 16 + c] =
-                    pack_candidate_order_key(2.0F - 0.1F * c, c);
-                h_gkeys[(1 * batch + 0) * steps * 16 + s * 16 + c] =
-                    pack_candidate_order_key(1.95F - 0.1F * c, 32 + c);
-            }
+    // 3. Conditional candidate path, raw or merged, with independently decoded codebooks.
+    for (const auto qt : {QType::BF16, QType::Q8_G32_FP16}) {
+        constexpr int batch = 3, domain = 64, rank = 256;
+        auto pred = make_test_weight(dev, qt, domain, rank, 5002, 0.3F);
+        auto succ = make_test_weight(dev, qt, domain, rank, 5003, 0.3F);
+        if (qt == QType::Q8_G32_FP16) {
+            // Signed FP16 scales are legal. Flip alternate groups of one matrix only.
+            auto* scales = reinterpret_cast<std::uint16_t*>(pred.host_bytes.data() + domain * rank);
+            for (int i = 1; i < domain * rank / 32; i += 2) { scales[i] ^= 0x8000U; }
+            h2d_sync(pred.dev_buf.data(), pred.host_bytes.data(), pred.host_bytes.size());
         }
-        DeviceBuffer dh(dev0, h_hidden.size() * 2), dp(dev0, h_pred.size() * 2),
-            ds(dev0, h_succ.size() * 2), da(dev0, batch * 4), dbp(dev0, batch * 4),
-            dlv(dev0, batch * 4), dc(dev0, batch * sizeof(SamplingConfig)),
-            dgk(dev0, h_gkeys.size() * 8);
-        h2d_sync(dh.data(), h_hidden.data(), h_hidden.size() * 2);
-        h2d_sync(dp.data(), h_pred.data(), h_pred.size() * 2);
-        h2d_sync(ds.data(), h_succ.data(), h_succ.size() * 2);
-        h2d_sync(da.data(), h_anchors.data(), batch * 4);
-        h2d_sync(dbp.data(), h_bpos.data(), batch * 4);
-        h2d_sync(dlv.data(), h_live.data(), batch * 4);
-        h2d_sync(dc.data(), h_cfgs.data(), batch * sizeof(SamplingConfig));
-        h2d_sync(dgk.data(), h_gkeys.data(), h_gkeys.size() * 8);
-
-        CanaryDeviceBuffer d_mids(dev0, 16 * steps * batch * 4), d_dr(dev0, steps * batch * 4),
-            d_pq(dev0, 16 * steps * batch * 4), d_conf(dev0, steps * batch * 4);
-        Tensor tmids(d_mids.span(), DType::I32, {16, steps, batch});
-        Tensor tdr(d_dr.span(), DType::I32, {steps, batch});
-        Tensor tpq(d_pq.span(), DType::FP32, {16, steps, batch});
-        Tensor tconf(d_conf.span(), DType::FP32, {steps, batch});
-        WorkspaceArena ws{};
-
-        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
-            candidate_selector_path(
-                Tensor(dgk.span(), DType::I64, {16, steps, batch, ranks}),
-                Tensor(dh.span(), DType::BF16, {256, steps, batch}),
-                Tensor(da.span(), DType::I32, {batch}),
-                Tensor(dp.span(), DType::BF16, {256, domain}),
-                Tensor(ds.span(), DType::BF16, {256, domain}), domain,
-                Tensor(dbp.span(), DType::I32, {batch}),
-                reinterpret_cast<const SamplingConfig*>(dc.data()), tmids, tdr, tpq, tconf,
-                Tensor(dlv.span(), DType::I32, {batch}), ws, exec);
-        });
-        CHECK(d_mids.verify_guards());
-        CHECK(d_dr.verify_guards());
-        CHECK(d_pq.verify_guards());
-        CHECK(d_conf.verify_guards());
-
-        // Verify against exact FP64 path walk for row 0 and zeroed outputs for inactive row 1
-        std::vector<std::int32_t> got_dr(steps * batch), got_mids(16 * steps * batch);
-        std::vector<float> got_conf(steps * batch);
-        CUDA_CHECK(cudaMemcpy(got_dr.data(), tdr.data, got_dr.size() * 4, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_mids.data(), tmids.data, got_mids.size() * 4, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_conf.data(), tconf.data, got_conf.size() * 4, cudaMemcpyDeviceToHost));
-
-        CHECK(got_dr[steps] == 0);
-        CHECK(got_conf[steps] == 0.0F);
-        int pred = h_anchors[0];
-        for (int s = 0; s < steps; ++s) {
-            std::vector<std::uint64_t> merged;
-            for (int r = 0; r < ranks; ++r) {
+        const std::vector<int> anchors{5, 7, 9}, positions{10, 20, 30}, live{1, 1, 0};
+        std::vector<SamplingConfig> cfgs(batch);
+        cfgs[0].temperature = 0.0F;
+        cfgs[1].temperature = 0.7F;
+        cfgs[1].seed = 1000;
+        auto upload = [&](const auto& host) {
+            DeviceBuffer buffer(dev0, host.size() * sizeof(host[0]));
+            h2d_sync(buffer.data(), host.data(), buffer.size());
+            return buffer;
+        };
+        auto da = upload(anchors), dbp = upload(positions), dlv = upload(live), dc = upload(cfgs);
+        for (const auto& [steps, ranks] : std::array<std::pair<int, int>, 7>{
+                 {{1, 0}, {3, 2}, {4, 2}, {8, 1}, {15, 0}, {15, 3}, {17, 2}}}) {
+            INFO("format=" << static_cast<int>(qt) << " steps=" << steps << " ranks=" << ranks);
+            const int cols = steps * batch;
+            const auto hidden = make_host_bf16(rank * cols, 5001, 0.3F);
+            std::vector<int> ids(16 * cols);
+            std::vector<float> unary(ids.size());
+            std::vector<std::uint64_t> keys(ids.size() * std::max(1, ranks));
+            for (int col = 0; col < cols; ++col) {
                 for (int c = 0; c < 16; ++c) {
-                    const auto k = h_gkeys[(r * batch + 0) * steps * 16 + s * 16 + c];
-                    if (k) merged.push_back(k);
+                    const int i = col * 16 + c;
+                    ids[i] = (17 * col + 7 * c) % domain;
+                    unary[i] = 2.0F - 0.05F * c;
+                    if (ranks) {
+                        keys[(c % ranks * cols + col) * 16 + c / ranks] =
+                            pack_candidate_order_key(unary[i], ids[i]);
+                    }
                 }
             }
-            std::sort(merged.begin(), merged.end(), std::greater<std::uint64_t>{});
-            double best_e = -1e300;
-            int best_tok  = -1;
-            for (int c = 0; c < 16; ++c) {
-                const int cid   = unpack_candidate_id(merged[c]);
-                const double un = unpack_candidate_score(merged[c]);
-                CHECK(got_mids[s * 16 + c] == cid);
-                double dot = 0.0;
-                for (int r = 0; r < 256; ++r) {
-                    dot += double(bf16_bits_to_float(h_pred[pred * 256 + r])) *
-                           double(bf16_bits_to_float(h_hidden[s * 256 + r])) *
-                           double(bf16_bits_to_float(h_succ[cid * 256 + r]));
+            auto dh = upload(hidden), di = upload(ids), du = upload(unary), dk = upload(keys);
+            CanaryDeviceBuffer mids(dev0, cols * 16 * 4), dr(dev0, cols * 4),
+                pq(dev0, cols * 16 * 4), conf(dev0, cols * 4);
+            Tensor tmids(mids.span(), DType::I32, {16, steps, batch});
+            Tensor tdr(dr.span(), DType::I32, {steps, batch});
+            Tensor tpq(pq.span(), DType::FP32, {16, steps, batch});
+            Tensor tconf(conf.span(), DType::FP32, {steps, batch});
+            const Tensor th(dh.span(), DType::BF16, {rank, steps, batch});
+            const Tensor ta(da.span(), DType::I32, {batch});
+            const Tensor tpos(dbp.span(), DType::I32, {batch});
+            const Tensor tlive(dlv.span(), DType::I32, {batch});
+            const auto* configs = reinterpret_cast<const SamplingConfig*>(dc.data());
+            const auto capacity = candidate_selector_path_workspace_capacity_bytes(
+                ranks ? CandidateSelectorInput::GatheredKeys : CandidateSelectorInput::Candidates,
+                1, steps, 1, batch);
+            CanaryDeviceBuffer scratch(dev0, std::max<std::size_t>(256, capacity));
+            WorkspaceArena ws(scratch.span());
+            const bool with_confidence = steps != 1 && steps != 4;
+            auto launch = [&](const Weight& w) {
+                if (ranks) {
+                    const Tensor keys(dk.span(), DType::I64, {16, steps, batch, ranks});
+                    if (with_confidence) {
+                        candidate_selector_path(keys, th, ta, w, succ.weight, domain, tpos, configs,
+                                                tmids, tdr, tpq, tconf, tlive, ws, exec);
+                    } else {
+                        candidate_selector_path(keys, th, ta, w, succ.weight, domain, tpos, configs,
+                                                tmids, tdr, tpq, tlive, ws, exec);
+                    }
+                } else {
+                    const Tensor input(di.span(), DType::I32, {16, steps, batch});
+                    const Tensor scores(du.span(), DType::FP32, {16, steps, batch});
+                    if (with_confidence) {
+                        candidate_selector_path(input, scores, th, ta, w, succ.weight, domain, tpos,
+                                                configs, tdr, tpq, tconf, tlive, ws, exec);
+                    } else {
+                        candidate_selector_path(input, scores, th, ta, w, succ.weight, domain, tpos,
+                                                configs, tdr, tpq, tlive, ws, exec);
+                    }
                 }
-                if (un + dot > best_e) {
-                    best_e   = un + dot;
-                    best_tok = cid;
+            };
+            auto invalid = pred.weight;
+            if (qt == QType::BF16) { invalid.layout = QuantLayout::RowSplit; }
+            else { invalid.group = 64; }
+            CHECK_THROWS_AS(launch(invalid), std::invalid_argument);
+            capture_and_replay_graph(cuda_stream_of(exec), [&] { launch(pred.weight); });
+            CHECK(scratch.verify_guards());
+            CHECK(mids.verify_guards());
+            CHECK(dr.verify_guards());
+            CHECK(pq.verify_guards());
+            CHECK(conf.verify_guards());
+
+            std::vector<int> drafts(cols), merged(ids.size());
+            std::vector<float> confidence(cols), q(ids.size());
+            CUDA_CHECK(cudaMemcpy(drafts.data(), tdr.data, cols * 4, cudaMemcpyDeviceToHost));
+            if (with_confidence) {
+                CUDA_CHECK(cudaMemcpy(confidence.data(), tconf.data, cols * 4, cudaMemcpyDeviceToHost));
+            }
+            CUDA_CHECK(cudaMemcpy(q.data(), tpq.data, q.size() * 4, cudaMemcpyDeviceToHost));
+            if (ranks) {
+                CUDA_CHECK(cudaMemcpy(merged.data(), tmids.data, ids.size() * 4, cudaMemcpyDeviceToHost));
+            }
+            for (int b = 0; b < batch; ++b) {
+                int prev = anchors[b];
+                for (int s = 0; s < steps; ++s) {
+                    const int col = b * steps + s;
+                    double from[rank], to[rank], scores[16];
+                    decode_weight_row_f64(pred.host_view, prev, from);
+                    for (int c = 0; c < 16; ++c) {
+                        const int i = col * 16 + c;
+                        if (ranks) { CHECK(merged[i] == (live[b] ? ids[i] : 0)); }
+                        decode_weight_row_f64(succ.host_view, ids[i], to);
+                        scores[c] = unary[i];
+                        for (int r = 0; r < rank; ++r) {
+                            scores[c] += from[r] * bf16_bits_to_float(hidden[col * rank + r]) * to[r];
+                        }
+                    }
+                    int chosen = std::max_element(scores, scores + 16) - scores;
+                    const double maximum = scores[chosen];
+                    const bool sample = cfgs[b].temperature > 0;
+                    double mass = 0;
+                    for (double& score : scores) {
+                        score = std::exp((score - maximum) / (sample ? cfgs[b].temperature : 1.0));
+                        mass += score;
+                    }
+                    if (with_confidence) {
+                        CHECK(std::abs(confidence[col] - (live[b] ? 1.0 / mass : 0.0)) < 2e-6);
+                    }
+                    double u = cpu_sampling_uniform(cfgs[b].seed, positions[b] + s,
+                                                    kSamplePurposeDFlash2Proposal);
+                    for (int c = 0; c < 16; ++c) {
+                        const double prob = sample ? scores[c] / mass : double(c == chosen);
+                        CHECK(std::abs(q[col * 16 + c] - (live[b] ? prob : 0.0)) < 2e-6);
+                        if (sample && u >= 0 && u < prob) { chosen = c; }
+                        u -= prob;
+                    }
+                    prev = ids[col * 16 + chosen];
+                    CHECK(drafts[col] == (live[b] ? prev : 0));
                 }
             }
-            CHECK(got_dr[s] == best_tok);
-            pred = best_tok;
         }
     }
 

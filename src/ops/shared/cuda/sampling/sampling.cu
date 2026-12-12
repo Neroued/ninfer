@@ -20,6 +20,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -2026,22 +2027,10 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
 }
 
 // -----------------------------------------------------------------------------
-// DFlash2 candidate_selector_path (coalesced uint4 SMEM loads, R = 1..16)
+// DFlash2 candidate_selector_path (one warp per candidate, R = 1..16)
 // -----------------------------------------------------------------------------
 constexpr int kPathCands = kSparseSpeculativeCandidates; // 16
 constexpr int kPathRank  = 256;
-
-struct PathShared {
-    __nv_bfloat16 successors[kPathCands * kPathRank]; // 8 KiB
-    float product[kPathRank];                       // 1 KiB
-    float edge[kPathCands];
-    int step_ids[kPathCands];
-    float step_unary[kPathCands];
-    int predecessor;
-    int base_position;
-    float temperature;
-    unsigned long long seed;
-};
 
 __device__ void merge_gathered_16(const unsigned long long* keys, int steps, int batch, int ranks,
                                   int row, int step, int* out_ids, float* out_unary,
@@ -2140,15 +2129,42 @@ __device__ int path_draw_rank(float edge, float temperature, unsigned long long 
     return hits ? (__ffs(static_cast<int>(hits)) - 1) : (31 - __clz(static_cast<int>(pos)));
 }
 
-template <bool Gathered>
-__launch_bounds__(128) __global__ void candidate_selector_path_kernel(
+struct PathCodebook {
+    const void* data;
+    const __half* scales;
+};
+
+template <bool Q8>
+struct CodebookChunk {
+    using Pack = std::conditional_t<Q8, uint2, uint4>;
+    Pack codes;
+    float scale;
+
+    __device__ static CodebookChunk load(PathCodebook table, int token, int lane) {
+        const auto i = static_cast<std::int64_t>(token) * 32 + lane;
+        const auto codes = static_cast<const Pack*>(table.data)[i];
+        if constexpr (Q8) { return {codes, __half2float(table.scales[i / 4])}; }
+        else { return {codes, 1.0F}; }
+    }
+
+    __device__ __forceinline__ float value(int i) const {
+        if constexpr (Q8) {
+            const auto word = i < 4 ? codes.x : codes.y;
+            return static_cast<float>(static_cast<std::int8_t>(word >> (8 * (i % 4)))) * scale;
+        } else {
+            return __bfloat162float(load_vec<Bf16Vector<8>>(&codes).word[i]);
+        }
+    }
+};
+
+template <bool Gathered, bool Q8>
+__launch_bounds__(kPathCands * 32) __global__ void candidate_selector_path_kernel(
     const unsigned long long* __restrict__ keys, const int* __restrict__ in_ids,
     const float* __restrict__ in_unary, const __nv_bfloat16* __restrict__ hidden,
-    const int* __restrict__ anchors, const __nv_bfloat16* __restrict__ pred_cb,
-    const __nv_bfloat16* __restrict__ succ_cb, const int* __restrict__ base_positions,
-    const SamplingConfig* __restrict__ configs, int* __restrict__ merged_ids,
-    int* __restrict__ drafts, float* __restrict__ proposal_q, float* __restrict__ confidence,
-    const int* __restrict__ live_rows, int steps, int batch, int ranks) {
+    const int* __restrict__ anchors, PathCodebook pred_cb, PathCodebook succ_cb,
+    const int* __restrict__ base_positions, const SamplingConfig* __restrict__ configs,
+    int* __restrict__ merged_ids, int* __restrict__ drafts, float* __restrict__ proposal_q,
+    float* __restrict__ confidence, const int* __restrict__ live_rows, int steps, int batch, int ranks) {
     const int row  = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2169,74 +2185,213 @@ __launch_bounds__(128) __global__ void candidate_selector_path_kernel(
         return;
     }
 
-    __shared__ PathShared sh;
-    if (tid == 0) {
-        sh.predecessor   = anchors[row];
-        sh.base_position = base_positions[row];
-        sh.temperature   = configs[row].temperature;
-        sh.seed          = configs[row].seed;
+    // Resolve four steps' independent reads concurrently. Each warp owns one
+    // candidate. Successors stay in registers and predecessor alternatives stay
+    // compressed in shared memory until the previous draw selects a row.
+    constexpr int tile = 4;
+    using Chunk = CodebookChunk<Q8>;
+    __shared__ typename Chunk::Pack previous[tile][kPathCands][32];
+    __shared__ float scales[Q8 ? tile : 1][kPathCands][8];
+    __shared__ int ids[tile][kPathCands];
+    __shared__ float unary[tile][kPathCands];
+    __shared__ float edge[kPathCands];
+    __shared__ int selected;
+    const auto first = static_cast<std::int64_t>(row) * steps;
+    const float temperature = configs[row].temperature;
+    const auto seed = configs[row].seed;
+    const int position = base_positions[row];
+    if (tid == 0) { selected = 0; }
+    for (int base = 0; base < steps; base += tile) {
+        const int count = min(tile, steps - base);
+        if constexpr (Gathered) {
+            if (warp < count) {
+                merge_gathered_16(keys, steps, batch, ranks, row, base + warp, ids[warp],
+                                  unary[warp], merged_ids);
+            }
+        } else if (tid < count * kPathCands) {
+            const auto index = (first + base) * kPathCands + tid;
+            ids[tid / kPathCands][tid % kPathCands] = in_ids[index];
+            unary[tid / kPathCands][tid % kPathCands] = in_unary[index];
+        }
+        __syncthreads();
+        Chunk successor[tile];
+        Bf16Vector<8> h[tile];
+#pragma unroll
+        for (int i = 0; i < tile; ++i) {
+            if (i < count) {
+                const auto col = first + base + i;
+                const int token = ids[i][warp];
+                const int prev = i ? ids[i - 1][warp]
+                    : base == 0 ? anchors[row]
+                    : (Gathered ? merged_ids : in_ids)[(col - 1) * kPathCands + warp];
+                successor[i] = Chunk::load(succ_cb, token == INT_MAX ? 0 : token, lane);
+                h[i] = Bf16Vector<8>::load(hidden + col * kPathRank + lane * 8);
+                const auto p = Chunk::load(pred_cb, prev == INT_MAX ? 0 : prev, lane);
+                previous[i][warp][lane] = p.codes;
+                if constexpr (Q8) {
+                    if (lane % 4 == 0) { scales[i][warp][lane / 4] = p.scale; }
+                }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int i = 0; i < tile; ++i) {
+            if (i < count) {
+                const auto col = first + base + i;
+                const int pred = selected;
+                Chunk p{previous[i][pred][lane], 1.0F};
+                if constexpr (Q8) { p.scale = scales[i][pred][lane / 4]; }
+                float acc = 0.0F;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc = fmaf(p.value(j) * __bfloat162float(h[i].word[j]), successor[i].value(j), acc);
+                }
+                acc = warp_reduce_sum(acc);
+                if (lane == 0) {
+                    edge[warp] = ids[i][warp] == INT_MAX ? -CUDART_INF_F : unary[i][warp] + acc;
+                }
+                __syncthreads();
+                if (warp == 0) {
+                    const float score = lane < kPathCands ? edge[lane] : -CUDART_INF_F;
+                    const int sel = path_draw_rank(score, temperature, seed, position + base + i,
+                                                   proposal_q + col * kPathCands,
+                                                   confidence ? confidence + col : nullptr);
+                    if (lane == 0) {
+                        drafts[col] = ids[i][sel];
+                        selected = sel;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
+// Each conditional draw uses only its position, seed and predecessor. Evaluate
+// all predecessor alternatives independently, then follow the selected path.
+// Only conditional probabilities and decisions leave the scoring CTA.
+// One thread per candidate per step in the final walk. Outside this regime
+// use the tiled direct path without reserving a batch-sized lattice.
+constexpr int kPathMaxParallelSteps = 16;
+constexpr int kPathMaxParallelBatch = 64;
+constexpr int kPathMinParallelSteps = 4;
+struct PathTransition {
+    float probabilities[kPathCands];
+    float confidence;
+    int selected;
+};
+
+std::size_t path_transition_bytes(int min_steps, int max_steps, int min_batch, int max_batch) {
+    if (min_batch > kPathMaxParallelBatch || min_steps > kPathMaxParallelSteps ||
+        max_steps < kPathMinParallelSteps) {
+        return 0;
+    }
+    return sizeof(PathTransition) * kPathCands * std::min(max_steps, kPathMaxParallelSteps) *
+           std::min(max_batch, kPathMaxParallelBatch);
+}
+
+template <bool Gathered, bool Q8>
+__global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
+    const unsigned long long* keys, const int* ids, const float* unary, int* merged,
+    const __nv_bfloat16* hidden, const int* anchors, PathCodebook pred, PathCodebook succ,
+    const int* live, int steps, int batch, int ranks, const int* positions,
+    const SamplingConfig* configs, PathTransition* transitions) {
+    const int col = blockIdx.x;
+    const int row = col / steps;
+    const int step = col % steps;
+    const int tid = threadIdx.x;
+    if (live && !live[row]) {
+        if (Gathered && tid < kPathCands) { merged[col * kPathCands + tid] = 0; }
+        return;
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    int prev, token;
+    float bias;
+    if constexpr (Gathered) {
+        // The preceding column may execute concurrently, so merge its keys
+        // locally instead of reading a different CTA's output.
+        __shared__ int local_ids[2][kPathCands];
+        __shared__ float local_unary[2][kPathCands];
+        if (warp == 0 || (warp == 1 && step > 0)) {
+            merge_gathered_16(keys, steps, batch, ranks, row, step - warp, local_ids[warp],
+                              local_unary[warp], warp == 0 ? merged : nullptr);
+        }
+        __syncthreads();
+        prev = step == 0 ? anchors[row] : local_ids[1][warp];
+        token = local_ids[0][warp];
+        bias = lane < kPathCands ? local_unary[0][lane] : -CUDART_INF_F;
+    } else {
+        prev = step == 0 ? anchors[row] : ids[(col - 1) * kPathCands + warp];
+        token = ids[col * kPathCands + warp];
+        bias = lane < kPathCands ? unary[col * kPathCands + lane] : -CUDART_INF_F;
+    }
+    using Chunk = CodebookChunk<Q8>;
+    const auto p = Chunk::load(pred, prev == INT_MAX ? 0 : prev, lane);
+    const auto h = Bf16Vector<8>::load(hidden + col * kPathRank + lane * 8);
+    const auto s = Chunk::load(succ, token == INT_MAX ? 0 : token, lane);
+    // Each warp owns a predecessor, broadcasting the same eight features
+    // against each successor. Reuse the compressed rows across all warps.
+    __shared__ typename Chunk::Pack codes[kPathCands][32];
+    __shared__ float scales[kPathCands][8];
+    __shared__ float scores[kPathCands][kPathCands];
+    codes[warp][lane] = s.codes;
+    if (Q8 && lane % 4 == 0) { scales[warp][lane / 4] = s.scale; }
+    float product[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { product[i] = p.value(i) * __bfloat162float(h.word[i]); }
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < kPathCands; ++c) {
+        const Chunk chunk{codes[c][lane], Q8 ? scales[c][lane / 4] : 1.0F};
+        float acc = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { acc = fmaf(product[i], chunk.value(i), acc); }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) { scores[warp][c] = acc; }
+    }
+    __syncwarp();
+    const float score = lane < kPathCands ? scores[warp][lane] + bias : -CUDART_INF_F;
+    auto& result = transitions[col * kPathCands + warp];
+    const int chosen = path_draw_rank(score, configs[row].temperature, configs[row].seed,
+                                      positions[row] + step, result.probabilities,
+                                      &result.confidence);
+    if (lane == 0) { result.selected = chosen; }
+}
+
+__global__ void path_walk_kernel(const int* ids, const PathTransition* transitions, int* drafts,
+                                  float* q, float* confidence, const int* live, int steps) {
+    const int row = blockIdx.x;
+    const int first = row * steps;
+    const int tid = threadIdx.x;
+    const bool active = !live || live[row];
+    __shared__ int choices[kPathMaxParallelSteps][kPathCands];
+    __shared__ int predecessor[kPathMaxParallelSteps];
+    if (active && tid < steps * kPathCands) {
+        choices[tid / kPathCands][tid % kPathCands] =
+            transitions[first * kPathCands + tid].selected;
     }
     __syncthreads();
-
-    for (int s = 0; s < steps; ++s) {
-        const auto col = static_cast<std::int64_t>(row) * steps + s;
-        if constexpr (Gathered) {
-            if (warp == 0) {
-                merge_gathered_16(keys, steps, batch, ranks, row, s, sh.step_ids, sh.step_unary,
-                                  merged_ids);
-            }
-            __syncthreads();
+    if (tid == 0 && active) {
+        int selected = 0;
+        for (int s = 0; s < steps; ++s) {
+            predecessor[s] = selected;
+            selected = choices[s][selected];
         }
-        const int* ids     = Gathered ? sh.step_ids : (in_ids + col * kPathCands);
-        const float* unary = Gathered ? sh.step_unary : (in_unary + col * kPathCands);
-
-        // Coalesced 128-bit load of successor rows into SMEM (4 warps x 4 iterations = 16 rows)
-#pragma unroll
-        for (int c = warp; c < kPathCands; c += 4) {
-            const int tok = ids[c];
-            if constexpr (Gathered) {
-                if (tok == INT_MAX) {
-                    *reinterpret_cast<uint4*>(&sh.successors[c * kPathRank + lane * 8]) = uint4{};
-                } else {
-                    *reinterpret_cast<uint4*>(&sh.successors[c * kPathRank + lane * 8]) =
-                        load_vec<uint4>(succ_cb + static_cast<std::int64_t>(tok) * kPathRank + lane * 8);
-                }
-            } else {
-                *reinterpret_cast<uint4*>(&sh.successors[c * kPathRank + lane * 8]) =
-                    load_vec<uint4>(succ_cb + static_cast<std::int64_t>(tok) * kPathRank + lane * 8);
-            }
+    }
+    __syncthreads();
+    if (tid < steps * kPathCands) {
+        const int s = tid / kPathCands;
+        const int c = tid % kPathCands;
+        const int col = first + s;
+        const int prev = active ? predecessor[s] : 0;
+        const auto& result = transitions[col * kPathCands + prev];
+        q[col * kPathCands + c] = active ? result.probabilities[c] : 0.0F;
+        if (c == 0) {
+            drafts[col] = active ? ids[col * kPathCands + result.selected] : 0;
+            if (confidence) { confidence[col] = active ? result.confidence : 0.0F; }
         }
-        for (int r = tid; r < kPathRank; r += 128) {
-            sh.product[r] =
-                __bfloat162float(pred_cb[static_cast<std::int64_t>(sh.predecessor) * kPathRank + r]) *
-                __bfloat162float(hidden[col * kPathRank + r]);
-        }
-        __syncthreads();
-
-#pragma unroll
-        for (int c = warp; c < kPathCands; c += 4) {
-            float acc = 0.0F;
-#pragma unroll
-            for (int r = lane; r < kPathRank; r += 32) {
-                acc = fmaf(sh.product[r], __bfloat162float(sh.successors[c * kPathRank + r]), acc);
-            }
-            acc = warp_reduce_sum(acc);
-            if (lane == 0) { sh.edge[c] = (ids[c] == INT_MAX) ? -CUDART_INF_F : (unary[c] + acc); }
-        }
-        __syncthreads();
-
-        if (warp == 0) {
-            const float edge = lane < kPathCands ? sh.edge[lane] : -CUDART_INF_F;
-            const int sel    = path_draw_rank(edge, sh.temperature, sh.seed, sh.base_position + s,
-                                              proposal_q + col * kPathCands,
-                                              confidence ? (confidence + col) : nullptr);
-            if (lane == 0) {
-                const int chosen = ids[sel];
-                drafts[col]      = chosen;
-                sh.predecessor   = chosen;
-            }
-        }
-        __syncthreads();
     }
 }
 
@@ -2457,12 +2612,12 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
 
 void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* in_ids,
                                const Tensor* in_unary, const Tensor& projected_hidden,
-                               const Tensor& anchors, const Tensor& predecessor_codebook,
-                               const Tensor& successor_codebook, std::int32_t token_domain,
+                               const Tensor& anchors, const Weight& predecessor_codebook,
+                               const Weight& successor_codebook, std::int32_t token_domain,
                                const Tensor& base_positions, const SamplingConfig* configs,
                                Tensor* merged_ids, Tensor& drafts, Tensor& proposal_q,
                                Tensor* confidence, const Tensor& live_rows,
-                               const ExecutionView& exec) {
+                               WorkspaceArena& workspace, const ExecutionView& exec) {
     constexpr const char* kOp = "candidate_selector_path";
     if (!exec.valid()) { throw std::invalid_argument("candidate_selector_path: invalid ExecutionView"); }
     if (!configs || !is_aligned_ptr(configs, alignof(SamplingConfig))) {
@@ -2475,12 +2630,28 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
     if (projected_hidden.ne[0] != kPathRank || steps < 1 || batch < 1 || projected_hidden.ne[3] != 1) {
         throw std::invalid_argument("candidate_selector_path: projected_hidden must be BF16 [256, K, B]");
     }
-    check_contiguous_dtype(predecessor_codebook, DType::BF16, "predecessor_codebook", dev, kOp, false);
-    check_contiguous_dtype(successor_codebook, DType::BF16, "successor_codebook", dev, kOp, false);
-    if (predecessor_codebook.ne[0] != kPathRank || successor_codebook.ne[0] != kPathRank ||
-        predecessor_codebook.ne[1] != successor_codebook.ne[1] || token_domain <= 0 ||
-        token_domain > predecessor_codebook.ne[1]) {
-        throw std::invalid_argument("candidate_selector_path: codebook shape/domain mismatch");
+    const auto codebook = [dev](const Weight& w) {
+        const bool q8 = w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit &&
+                        w.group == 32 && w.group_size == 32 && w.scale_dtype == DType::FP16 &&
+                        w.scales && is_aligned_ptr(w.scales, 4);
+        const bool bf16 = w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous;
+        if ((!q8 && !bf16) || !is_device_memory(w.memory_kind) || w.device_id != dev ||
+            !w.qdata || !is_aligned_ptr(w.qdata, 16) || w.qhigh || w.ndim != 2 ||
+            w.n < 1 || w.k != kPathRank || w.shape[0] != w.n || w.shape[1] != w.k ||
+            w.padded_shape[0] != w.n || w.padded_shape[1] != w.k) {
+            throw std::invalid_argument("candidate_selector_path: invalid codebook weight");
+        }
+        return PathCodebook{w.qdata, q8 ? static_cast<const __half*>(w.scales) : nullptr};
+    };
+    const auto pred = codebook(predecessor_codebook);
+    const auto succ = codebook(successor_codebook);
+    if (predecessor_codebook.n != successor_codebook.n ||
+        predecessor_codebook.qtype != successor_codebook.qtype || token_domain <= 0 ||
+        token_domain > predecessor_codebook.n) {
+        throw std::invalid_argument("candidate_selector_path: codebook type/shape/domain mismatch");
+    }
+    if (!is_aligned_ptr(projected_hidden.data, 16)) {
+        throw std::invalid_argument("candidate_selector_path: projected_hidden requires 16B alignment");
     }
     check_contiguous_dtype(anchors, DType::I32, "anchors", dev, kOp, false);
     check_contiguous_dtype(base_positions, DType::I32, "base_positions", dev, kOp, false);
@@ -2509,17 +2680,6 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
             merged_ids->ne[1] != steps || merged_ids->ne[2] != batch) {
             throw std::invalid_argument("candidate_selector_path: gathered keys/candidate_ids mismatch");
         }
-        candidate_selector_path_kernel<true><<<static_cast<unsigned>(batch), 128, 0, cuda_stream_of(exec)>>>(
-            static_cast<const unsigned long long*>(keys->data), nullptr, nullptr,
-            static_cast<const __nv_bfloat16*>(projected_hidden.data),
-            static_cast<const int*>(anchors.data),
-            static_cast<const __nv_bfloat16*>(predecessor_codebook.data),
-            static_cast<const __nv_bfloat16*>(successor_codebook.data),
-            static_cast<const int*>(base_positions.data), configs,
-            static_cast<int*>(merged_ids->data), static_cast<int*>(drafts.data),
-            static_cast<float*>(proposal_q.data),
-            confidence ? static_cast<float*>(confidence->data) : nullptr,
-            static_cast<const int*>(live_rows.data), steps, batch, ranks);
     } else {
         check_contiguous_dtype(*in_ids, DType::I32, "candidate_ids", dev, kOp, false);
         check_contiguous_dtype(*in_unary, DType::FP32, "unary_scores", dev, kOp, false);
@@ -2527,18 +2687,46 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
             in_unary->ne[0] != kPathCands || in_unary->ne[1] != steps || in_unary->ne[2] != batch) {
             throw std::invalid_argument("candidate_selector_path: candidate_ids/unary_scores mismatch");
         }
-        candidate_selector_path_kernel<false><<<static_cast<unsigned>(batch), 128, 0, cuda_stream_of(exec)>>>(
-            nullptr, static_cast<const int*>(in_ids->data),
-            static_cast<const float*>(in_unary->data),
-            static_cast<const __nv_bfloat16*>(projected_hidden.data),
-            static_cast<const int*>(anchors.data),
-            static_cast<const __nv_bfloat16*>(predecessor_codebook.data),
-            static_cast<const __nv_bfloat16*>(successor_codebook.data),
-            static_cast<const int*>(base_positions.data), configs, nullptr,
-            static_cast<int*>(drafts.data), static_cast<float*>(proposal_q.data),
-            confidence ? static_cast<float*>(confidence->data) : nullptr,
-            static_cast<const int*>(live_rows.data), steps, batch, 1);
     }
+    const auto launch = [&]<bool Gathered, bool Q8>() {
+        const auto* packed = Gathered ? static_cast<const unsigned long long*>(keys->data) : nullptr;
+        const auto* ids = Gathered ? nullptr : static_cast<const int*>(in_ids->data);
+        const auto* unary = Gathered ? nullptr : static_cast<const float*>(in_unary->data);
+        auto* merged = Gathered ? static_cast<int*>(merged_ids->data) : nullptr;
+        const auto* hidden = static_cast<const __nv_bfloat16*>(projected_hidden.data);
+        const auto* anchor = static_cast<const int*>(anchors.data);
+        const auto* positions = static_cast<const int*>(base_positions.data);
+        const auto* live = static_cast<const int*>(live_rows.data);
+        auto* tokens = static_cast<int*>(drafts.data);
+        auto* q = static_cast<float*>(proposal_q.data);
+        auto* conf = confidence ? static_cast<float*>(confidence->data) : nullptr;
+        const auto stream = cuda_stream_of(exec);
+        const auto bytes = path_transition_bytes(steps, steps, batch, batch);
+        if (bytes == 0) {
+            candidate_selector_path_kernel<Gathered, Q8><<<batch, kPathCands * 32, 0, stream>>>(
+                packed, ids, unary, hidden, anchor, pred, succ, positions, configs, merged, tokens,
+                q, conf, live, steps, batch, ranks);
+            return;
+        }
+        auto scope = workspace.scope();
+        const auto buffer = workspace.alloc_bytes(bytes);
+        if (!is_device_memory(buffer.kind) || buffer.device_id != dev) {
+            throw std::invalid_argument("candidate_selector_path: workspace device mismatch");
+        }
+        auto* transitions = reinterpret_cast<PathTransition*>(buffer.data);
+        path_score_kernel<Gathered, Q8><<<steps * batch, kPathCands * 32, 0, stream>>>(
+            packed, ids, unary, merged, hidden, anchor, pred, succ, live, steps, batch, ranks,
+            positions, configs, transitions);
+        CUDA_CHECK(cudaGetLastError());
+        path_walk_kernel<<<batch, kPathCands * kPathMaxParallelSteps, 0, stream>>>(
+            Gathered ? merged : ids, transitions, tokens, q, conf, live, steps);
+    };
+    const auto dispatch = [&]<bool Gathered>() {
+        if (pred.scales) { launch.template operator()<Gathered, true>(); }
+        else { launch.template operator()<Gathered, false>(); }
+    };
+    if (gathered) { dispatch.template operator()<true>(); }
+    else { dispatch.template operator()<false>(); }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2811,7 +2999,7 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
                                         licensed_counts, LogprobOutputs{}, live_rows, exec);
 }
 
-std::size_t candidate_selector_path_workspace_capacity_bytes(CandidateSelectorInput,
+std::size_t candidate_selector_path_workspace_capacity_bytes(CandidateSelectorInput input,
                                                              std::int32_t min_steps,
                                                              std::int32_t max_steps,
                                                              std::int32_t min_batch,
@@ -2819,57 +3007,60 @@ std::size_t candidate_selector_path_workspace_capacity_bytes(CandidateSelectorIn
     if (min_steps < 1 || max_steps < min_steps || min_batch < 1 || max_batch < min_batch) {
         throw std::invalid_argument("candidate_selector_path_workspace_capacity_bytes: invalid range");
     }
-    return 0; // Single-CTA SMEM path kernel requires 0 external workspace bytes
+    if (input != CandidateSelectorInput::Candidates && input != CandidateSelectorInput::GatheredKeys) {
+        throw std::invalid_argument("candidate_selector_path_workspace_capacity_bytes: invalid input");
+    }
+    return path_transition_bytes(min_steps, max_steps, min_batch, max_batch);
 }
 
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
-                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
                              std::int32_t token_domain, const Tensor& base_positions,
                              const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
-                             const Tensor& live_rows, WorkspaceArena&, const ExecutionView& exec) {
+                             const Tensor& live_rows, WorkspaceArena& workspace, const ExecutionView& exec) {
     launch_selector_path_impl(false, nullptr, &candidate_ids, &unary_scores, projected_hidden,
                               anchors, predecessor_codebook, successor_codebook, token_domain,
                               base_positions, configs, nullptr, drafts, proposal_q, nullptr,
-                              live_rows, exec);
+                              live_rows, workspace, exec);
 }
 
 void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
-                             const Tensor& anchors, const Tensor& predecessor_codebook,
-                             const Tensor& successor_codebook, std::int32_t token_domain,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
-                             const Tensor& live_rows, WorkspaceArena&, const ExecutionView& exec) {
+                             const Tensor& live_rows, WorkspaceArena& workspace, const ExecutionView& exec) {
     launch_selector_path_impl(true, &keys, nullptr, nullptr, projected_hidden, anchors,
                               predecessor_codebook, successor_codebook, token_domain,
                               base_positions, configs, &candidate_ids, drafts, proposal_q, nullptr,
-                              live_rows, exec);
+                              live_rows, workspace, exec);
 }
 
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
-                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
                              std::int32_t token_domain, const Tensor& base_positions,
                              const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
-                             Tensor& confidence, const Tensor& live_rows, WorkspaceArena&,
+                             Tensor& confidence, const Tensor& live_rows, WorkspaceArena& workspace,
                              const ExecutionView& exec) {
     launch_selector_path_impl(false, nullptr, &candidate_ids, &unary_scores, projected_hidden,
                               anchors, predecessor_codebook, successor_codebook, token_domain,
                               base_positions, configs, nullptr, drafts, proposal_q, &confidence,
-                              live_rows, exec);
+                              live_rows, workspace, exec);
 }
 
 void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
-                             const Tensor& anchors, const Tensor& predecessor_codebook,
-                             const Tensor& successor_codebook, std::int32_t token_domain,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
-                             Tensor& confidence, const Tensor& live_rows, WorkspaceArena&,
+                             Tensor& confidence, const Tensor& live_rows, WorkspaceArena& workspace,
                              const ExecutionView& exec) {
     launch_selector_path_impl(true, &keys, nullptr, nullptr, projected_hidden, anchors,
                               predecessor_codebook, successor_codebook, token_domain,
                               base_positions, configs, &candidate_ids, drafts, proposal_q,
-                              &confidence, live_rows, exec);
+                              &confidence, live_rows, workspace, exec);
 }
 
 void increment_token_counts(const Tensor& token_ids, Tensor& token_counts,

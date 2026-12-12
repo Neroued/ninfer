@@ -221,7 +221,6 @@ __global__ __launch_bounds__(256) void hc_bf16_k2_reduce_up_vec(
     const __grid_constant__ Bf16VecUpArgs a) {
     constexpr int kStride    = R + kStreams;
     constexpr int kU4PerLane = R / 64;
-    constexpr int kPreload   = kU4PerLane <= 5 ? kU4PerLane : 4;
 
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
@@ -232,11 +231,7 @@ __global__ __launch_bounds__(256) void hc_bf16_k2_reduce_up_vec(
     const int w_idx   = stream * H + feature;
 
     const __nv_bfloat16* row_w = a.up_w + static_cast<std::int64_t>(w_idx) * R + chunk * 8;
-    uint4 w_pre[kPreload];
-#pragma unroll
-    for (int c = 0; c < kPreload; ++c) {
-        w_pre[c] = common::load_ldg<uint4>(row_w + c * 64);
-    }
+    uint4 cur_w                = common::load_ldg<uint4>(row_w);
     const __nv_bfloat16 gain_v =
         (Combine && chunk == 0) ? a.norm_weight[w_idx] : __float2bfloat16_rn(0.0F);
 
@@ -260,22 +255,35 @@ __global__ __launch_bounds__(256) void hc_bf16_k2_reduce_up_vec(
     }
     __syncthreads();
 
-    for (int m = 0; m < a.M; ++m) {
-        float acc0 = 0.0F, acc1 = 0.0F;
+    float acc0[MCap]{};
+    float acc1[MCap]{};
+#pragma unroll 1
+    for (int c = 0; c < kU4PerLane; ++c) {
+        const uint4 wb = cur_w;
+        if (c + 1 < kU4PerLane) { cur_w = common::load_ldg<uint4>(row_w + (c + 1) * 64); }
+        const auto wp = common::load_vec<common::Bf16x8Pack>(&wb);
+        float2 wf[4];
 #pragma unroll
-        for (int c = 0; c < kU4PerLane; ++c) {
-            const uint4 wb  = (c < kPreload) ? w_pre[c] : common::load_ldg<uint4>(row_w + c * 64);
-            const auto wp   = common::load_vec<common::Bf16x8Pack>(&wb);
-            const float* lp = &latent[m][c * 64 + chunk * 8];
+        for (int p = 0; p < 4; ++p) { wf[p] = __bfloat1622float2(wp.pair[p]); }
+        const int r_off = c * 64 + chunk * 8;
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float2 wf = __bfloat1622float2(wp.pair[p]);
-                const float2 uv = common::load_vec<float2>(lp + p * 2);
-                acc0            = fmaf(wf.x, uv.x, acc0);
-                acc1            = fmaf(wf.y, uv.y, acc1);
+        for (int m = 0; m < MCap; ++m) {
+            if (m < a.M) {
+                const float* lp = &latent[m][r_off];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 uv = common::load_vec<float2>(lp + p * 2);
+                    acc0[m]         = fmaf(wf[p].x, uv.x, acc0[m]);
+                    acc1[m]         = fmaf(wf[p].y, uv.y, acc1[m]);
+                }
             }
         }
-        const float dot = common::warp_reduce_sum<8>(acc0 + acc1);
+    }
+
+#pragma unroll
+    for (int m = 0; m < MCap; ++m) {
+        if (m >= a.M) { break; }
+        const float dot = common::warp_reduce_sum<8>(acc0[m] + acc1[m]);
 
         float contrib = 0.0F;
         if (chunk == 0) {
@@ -395,8 +403,9 @@ __global__ __launch_bounds__(256) void hc_bf16_k1_norm_inject_kernel(
         }
 #pragma unroll
         for (int sj = 0; sj < kStreams; ++sj) {
-            const auto w = common::load_vec<common::Bf16x8Pack>(
+            const uint4 wb = common::load_ldg<uint4>(
                 inject_w + static_cast<std::int64_t>(sj) * kK + k);
+            const auto w   = common::load_vec<common::Bf16x8Pack>(&wb);
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const float2 y = __bfloat1622float2(w.pair[p]);
@@ -473,8 +482,9 @@ __device__ __forceinline__ int bf16_tma_swizzle_col(int row, int col) {
 
 // Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (saturates 100% of SMs from M=5 to M=2048!).
 template <int R, int BR, int BT, int WarpsR, int WarpsT, int Stages>
-__global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, 2) void hc_bf16_k2_down_tma_splitk_kernel(
-    const __grid_constant__ Bf16TmaDescs maps, float* __restrict__ partials, int K, int M, int sk) {
+__global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, Stages >= 5 ? 1 : 2) void hc_bf16_k2_down_tma_splitk_kernel(
+    const __grid_constant__ Bf16TmaDescs maps, float* __restrict__ partials,
+    __nv_bfloat16* __restrict__ direct_latent, int K, int M, int sk) {
     constexpr int kBK            = 64;
     constexpr int kConsumerWarps = WarpsR * WarpsT;
     constexpr int kWarpR         = BR / WarpsR;
@@ -491,13 +501,8 @@ __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, 2) void hc_bf16_k2_down
     const int base     = r_tiles * t_tiles;
     const int part        = static_cast<int>(blockIdx.x) / base;
     const int tile_id     = static_cast<int>(blockIdx.x) % base;
-    constexpr int kGroupR = 4;
-    const int g_id        = tile_id / (kGroupR * t_tiles);
-    const int first_r     = g_id * kGroupR;
-    const int g_w         = min(kGroupR, r_tiles - first_r);
-    const int in_g        = tile_id - g_id * kGroupR * t_tiles;
-    const int r_tile      = first_r + (in_g % g_w);
-    const int t_tile      = in_g / g_w;
+    const int r_tile      = tile_id % r_tiles;
+    const int t_tile      = tile_id / r_tiles;
     const int row0     = r_tile * BR;
     const int tok0     = t_tile * BT;
     const int total_kt = K / kBK;
@@ -588,22 +593,47 @@ __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, 2) void hc_bf16_k2_down
 
     if (c_warp == 0 && lane == 0) { pdl::trigger_dependents(); }
 
-    const std::int64_t p_base = static_cast<std::int64_t>(part) * M * R;
+    if (direct_latent != nullptr) {
 #pragma unroll
-    for (int mr = 0; mr < kMmaR; ++mr) {
-        const int r0 = row0 + wr * kWarpR + mr * 16 + (lane >> 2);
-        const int r1 = r0 + 8;
+        for (int mr = 0; mr < kMmaR; ++mr) {
+            const int r0 = row0 + wr * kWarpR + mr * 16 + (lane >> 2);
+            const int r1 = r0 + 8;
 #pragma unroll
-        for (int mt = 0; mt < kMmaT; ++mt) {
-            const int t0  = tok0 + wt * kWarpT + mt * 8 + 2 * (lane & 3);
-            const auto& c = acc[mr][mt];
-            if (t0 < M) {
-                partials[p_base + static_cast<std::int64_t>(t0) * R + r0] = c[0];
-                partials[p_base + static_cast<std::int64_t>(t0) * R + r1] = c[2];
+            for (int mt = 0; mt < kMmaT; ++mt) {
+                const int t0  = tok0 + wt * kWarpT + mt * 8 + 2 * (lane & 3);
+                const auto& c = acc[mr][mt];
+                if (t0 < M) {
+                    direct_latent[static_cast<std::int64_t>(t0) * R + r0] =
+                        __float2bfloat16_rn(common::silu(c[0] * 0.25F));
+                    direct_latent[static_cast<std::int64_t>(t0) * R + r1] =
+                        __float2bfloat16_rn(common::silu(c[2] * 0.25F));
+                }
+                if (t0 + 1 < M) {
+                    direct_latent[static_cast<std::int64_t>(t0 + 1) * R + r0] =
+                        __float2bfloat16_rn(common::silu(c[1] * 0.25F));
+                    direct_latent[static_cast<std::int64_t>(t0 + 1) * R + r1] =
+                        __float2bfloat16_rn(common::silu(c[3] * 0.25F));
+                }
             }
-            if (t0 + 1 < M) {
-                partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r0] = c[1];
-                partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r1] = c[3];
+        }
+    } else {
+        const std::int64_t p_base = static_cast<std::int64_t>(part) * M * R;
+#pragma unroll
+        for (int mr = 0; mr < kMmaR; ++mr) {
+            const int r0 = row0 + wr * kWarpR + mr * 16 + (lane >> 2);
+            const int r1 = r0 + 8;
+#pragma unroll
+            for (int mt = 0; mt < kMmaT; ++mt) {
+                const int t0  = tok0 + wt * kWarpT + mt * 8 + 2 * (lane & 3);
+                const auto& c = acc[mr][mt];
+                if (t0 < M) {
+                    partials[p_base + static_cast<std::int64_t>(t0) * R + r0] = c[0];
+                    partials[p_base + static_cast<std::int64_t>(t0) * R + r1] = c[2];
+                }
+                if (t0 + 1 < M) {
+                    partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r0] = c[1];
+                    partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r1] = c[3];
+                }
             }
         }
     }
@@ -699,6 +729,17 @@ __global__ __launch_bounds__((kStreams * WarpsT + 1) * 32, 2) void hc_bf16_k3_up
                 common::tma_load_2d(b_buf + st * kBT * kBK, &maps.x_map, kt * kBK, tok0, full + st);
             }
         }
+        // Idle producer warp prefetches normalized[tok0..tok0+kBT-1, 0..3, d0..d0+kF-1] into L2
+        // completely overlapped with consumer Tensor Core MMA!
+        for (int idx = tid; idx < kBT * kStreams; idx += 32) {
+            const int lt = idx >> 2;
+            const int st = idx & 3;
+            const int t  = tok0 + lt;
+            if (t < M) {
+                const auto* ptr = normalized + (static_cast<std::int64_t>(t) * kStreams + st) * H + d0;
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(ptr));
+            }
+        }
         __syncthreads();
         __syncthreads();
         return;
@@ -771,22 +812,45 @@ __global__ __launch_bounds__((kStreams * WarpsT + 1) * 32, 2) void hc_bf16_k3_up
     }
     __syncthreads();
 
-    const int c_tid = tid - 32;
-    for (int idx = c_tid; idx < kBT * kF; idx += kConsumerWarps * 32) {
-        const int d_loc = idx & (kF - 1);
-        const int lt    = idx / kF;
-        const int t     = tok0 + lt;
+    // 128-bit vectorized epilogue (8 BF16s per thread -> 8x fewer LDG/STG ops!)
+    constexpr int kFVec = kF / 8;
+    const int c_tid     = tid - 32;
+    for (int idx = c_tid; idx < kBT * kFVec; idx += kConsumerWarps * 32) {
+        const int dv = idx % kFVec;
+        const int lt = idx / kFVec;
+        const int t  = tok0 + lt;
         if (t < M) {
-            const float* base = partial + lt * kBR + d_loc;
+            const int d_loc   = dv * 8;
             const int d_abs   = d0 + d_loc;
-            float sum         = 0.0F;
+            const float* base = partial + lt * kBR + d_loc;
+            float acc8[8]{};
 #pragma unroll
             for (int st = 0; st < kStreams; ++st) {
-                const float z = __bfloat162float(
-                    normalized[(static_cast<std::int64_t>(t) * kStreams + st) * H + d_abs]);
-                sum = fmaf(base[st * kF], z, sum);
+                const uint4 zbits = common::load_vec<uint4>(
+                    normalized + (static_cast<std::int64_t>(t) * kStreams + st) * H + d_abs);
+                const auto zp     = common::load_vec<common::Bf16x8Pack>(&zbits);
+                const float4 g0   = common::load_vec<float4>(base + st * kF);
+                const float4 g1   = common::load_vec<float4>(base + st * kF + 4);
+                const float2 z0   = __bfloat1622float2(zp.pair[0]);
+                const float2 z1   = __bfloat1622float2(zp.pair[1]);
+                const float2 z2   = __bfloat1622float2(zp.pair[2]);
+                const float2 z3   = __bfloat1622float2(zp.pair[3]);
+                acc8[0]           = fmaf(g0.x, z0.x, acc8[0]);
+                acc8[1]           = fmaf(g0.y, z0.y, acc8[1]);
+                acc8[2]           = fmaf(g0.z, z1.x, acc8[2]);
+                acc8[3]           = fmaf(g0.w, z1.y, acc8[3]);
+                acc8[4]           = fmaf(g1.x, z2.x, acc8[4]);
+                acc8[5]           = fmaf(g1.y, z2.y, acc8[5]);
+                acc8[6]           = fmaf(g1.z, z3.x, acc8[6]);
+                acc8[7]           = fmaf(g1.w, z3.y, acc8[7]);
             }
-            x_out[static_cast<std::int64_t>(t) * H + d_abs] = __float2bfloat16_rn(sum * 0.25F);
+            common::Bf16x8Pack out;
+            out.pair[0] = __floats2bfloat162_rn(acc8[0] * 0.25F, acc8[1] * 0.25F);
+            out.pair[1] = __floats2bfloat162_rn(acc8[2] * 0.25F, acc8[3] * 0.25F);
+            out.pair[2] = __floats2bfloat162_rn(acc8[4] * 0.25F, acc8[5] * 0.25F);
+            out.pair[3] = __floats2bfloat162_rn(acc8[6] * 0.25F, acc8[7] * 0.25F);
+            common::store_vec(x_out + static_cast<std::int64_t>(t) * H + d_abs,
+                              common::load_vec<uint4>(&out));
         }
     }
 }
@@ -944,12 +1008,11 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
 
         // Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (PDL-dependent on Kernel 1)
         {
-            const auto launch_k2 = [&]<int BR, int BT, int WarpsR, int WarpsT>() {
-                constexpr int kStages = 3;
-                constexpr int kOpA    = ((kStages * (BR + BT) * 64 * 2) + 127) / 128 * 128;
-                constexpr int kSmem   = kOpA + 2 * kStages * static_cast<int>(sizeof(std::uint64_t));
+            const auto launch_k2 = [&]<int BR, int BT, int WarpsR, int WarpsT, int Stages>() {
+                constexpr int kOpA    = ((Stages * (BR + BT) * 64 * 2) + 127) / 128 * 128;
+                constexpr int kSmem   = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
                 constexpr auto kernel =
-                    hc_bf16_k2_down_tma_splitk_kernel<R, BR, BT, WarpsR, WarpsT, kStages>;
+                    hc_bf16_k2_down_tma_splitk_kernel<R, BR, BT, WarpsR, WarpsT, Stages>;
                 const Bf16TmaDescs maps{
                     make_bf16_tma_2d(down_w, R, H * kStreams, BR, 64),
                     make_bf16_tma_2d(z_ptr, sm, H * kStreams, BT, 64),
@@ -959,21 +1022,25 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(blocks), dim3((WarpsR * WarpsT + 1) * 32),
                      static_cast<std::size_t>(dyn_smem), stream},
-                    kernel, maps, partials, H * kStreams, sm, sk));
+                    kernel, maps, partials, (sk == 1 ? latent_buf : nullptr), H * kStreams, sm, sk));
             };
             if (sm <= 32) {
-                launch_k2.template operator()<32, 16, 2, 1>();
+                launch_k2.template operator()<32, 16, 2, 1, 3>();
             } else if (sm <= 128) {
-                launch_k2.template operator()<64, 32, 2, 2>();
+                launch_k2.template operator()<64, 32, 2, 2, 3>();
+            } else if (hw.sm_count <= 64 && sm >= 384 && sm <= 640) {
+                // Deep 5-stage TMA pipeline hides LPDDR5X DRAM latency on 48-SM Spark!
+                launch_k2.template operator()<64, 64, 2, 4, 5>();
             } else {
-                launch_k2.template operator()<64, 64, 2, 4>();
+                launch_k2.template operator()<64, 64, 2, 4, 3>();
             }
         }
 
-        // Kernel 2b: L2 Split-K Reduce + SiLU(0.25*u) -> L2-hot latent_buf [R, sm]
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(sm), dim3(256), 0, stream}, hc_bf16_k2b_reduce_silu_kernel<R>, partials,
-            latent_buf, sm, sk));
+        if (sk > 1) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(sm), dim3(256), 0, stream}, hc_bf16_k2b_reduce_silu_kernel<R>, partials,
+                latent_buf, sm, sk));
+        }
 
         // Kernel 3: 4D Striped TMA BF16 Up + FoldStreams Mix -> x_s [H, sm]
         {

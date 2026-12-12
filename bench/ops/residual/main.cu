@@ -34,7 +34,7 @@ struct BenchCfg {
     bool cold_cache   = true;
     int warmup        = 10;
     int repeat        = 50;
-    int graph_batch   = 16;
+    int graph_batch   = 1;
 };
 
 struct OwnedBuf {

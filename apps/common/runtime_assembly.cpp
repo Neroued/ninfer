@@ -168,30 +168,44 @@ engine::EngineConfig build_engine_config(const model::ModelRuntimeDescriptor& de
 std::unique_ptr<frontend::TextFrontend>
 build_text_frontend(const model::ModelRuntimeDescriptor& desc, std::string_view model_id_override,
                     std::string_view family_override, const FrontendRuntimeOptions& opts) {
-    auto tok = std::make_shared<text::Tokenizer>(
-        text::TokenizerResources{desc.text_resources.tokenizer_json,
-                                 desc.text_resources.tokenizer_config_json});
+    const std::string_view fam =
+        family_override.empty() ? std::string_view(desc.frontend_family) : family_override;
+    const auto proto = (fam == "qwen")
+                           ? frontend::detect_qwen_chat_protocol(
+                                 desc.text_resources.tokenizer_config_json)
+                           : frontend::QwenChatProtocol::Legacy;
+    auto tok = std::make_shared<text::Tokenizer>(text::TokenizerResources{
+        desc.text_resources.tokenizer_json,
+        desc.text_resources.tokenizer_config_json,
+        frontend::qwen_visible_added_tokens(proto),
+    });
 
     frontend::TextFrontendConfig fcfg{};
     fcfg.model_id =
         model_id_override.empty() ? desc.model_id : std::string(model_id_override);
     fcfg.tokenizer                         = std::move(tok);
+    fcfg.tokenizer_config_json             = desc.text_resources.tokenizer_config_json;
     fcfg.chat_template_source              = desc.text_resources.chat_template_jinja;
     fcfg.default_chat_template_kwargs_json = opts.default_chat_template_kwargs_json;
     fcfg.tool_strict_level                 = opts.tool_strict_level;
     fcfg.block_tokens                      = desc.model_spec.context_schema.block_tokens;
     fcfg.eos_token_ids                     = desc.text_resources.eos_token_ids;
 
-    const std::string_view fam =
-        family_override.empty() ? std::string_view(desc.frontend_family) : family_override;
     if (fam == "generic") { return frontend::make_generic_text_frontend(std::move(fcfg)); }
     return frontend::make_qwen_text_frontend(std::move(fcfg));
 }
 
 std::unique_ptr<text::GrammarCompiler>
 build_grammar_compiler(const model::ModelRuntimeDescriptor& desc) {
-    text::Tokenizer tok(text::TokenizerResources{desc.text_resources.tokenizer_json,
-                                                 desc.text_resources.tokenizer_config_json});
+    const auto proto = (desc.frontend_family == "qwen")
+                           ? frontend::detect_qwen_chat_protocol(
+                                 desc.text_resources.tokenizer_config_json)
+                           : frontend::QwenChatProtocol::Legacy;
+    text::Tokenizer tok(text::TokenizerResources{
+        desc.text_resources.tokenizer_json,
+        desc.text_resources.tokenizer_config_json,
+        frontend::qwen_visible_added_tokens(proto),
+    });
     const std::size_t V = tok.vocab_size();
     std::vector<std::string> vocab;
     vocab.reserve(V);
@@ -245,6 +259,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
             .literal_spans            = prepared.literal_spans,
             .placeholders             = placeholders,
             .semantic_byte_boundaries = prepared.semantic_byte_boundaries,
+            .segment_boundaries       = prepared.segment_boundaries,
         };
         auto res                = mm->expand(exp_in);
         prepared.token_ids      = std::move(res.expanded_tokens);

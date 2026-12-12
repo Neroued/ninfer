@@ -234,7 +234,7 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
 
     // Explicit unavailable backend MUST fail-fast (zero silent fallback to tcp!).
     ninfer::comm::PdTransferConfig bad_cfg;
-    bad_cfg.transfer_backends = {"rdma_gdr"};
+    bad_cfg.transfer_backends = {"nonexistent_transfer_backend"};
     CHECK_THROWS((void)ninfer::comm::PdTransferHub(bad_cfg));
 
     d_hub.disconnect_peer(p_key, std::chrono::steady_clock::now() + std::chrono::seconds(2));

@@ -16,11 +16,15 @@ inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoo
         (cfg.profile == "full")
             ? std::vector<std::tuple<std::int32_t, std::int32_t, std::int32_t>>{
                   {1, 16, 1024}, {1, 16, 8192}, {1, 16, 32768},
-                  {4, 16, 8192}, {8, 16, 8192}, {4, 64, 8192}}
+                  {4, 16, 8192}, {8, 16, 8192}, {4, 64, 8192},
+                  {16, 16, 8192}, {64, 16, 4096}, {1, 512, 32768}, {1, 2048, 65536}}
             : std::vector<std::tuple<std::int32_t, std::int32_t, std::int32_t>>{
-                  {1, 16, 4096}, {1, 16, 32768}, {8, 16, 8192}};
+                  {1, 16, 4096}, {1, 16, 32768}, {8, 16, 8192},
+                  {64, 16, 4096}, {1, 512, 32768}, {1, 2048, 65536}};
 
     for (const auto& [B, Q, L] : cases) {
+        const std::size_t est_b = static_cast<std::size_t>(B) * (L + 64) * g.kv_heads * 2U * g.head_dim * 2U + (128ULL << 20);
+        if (!fits_vram(est_b)) { continue; }
         const std::uint32_t pages = static_cast<std::uint32_t>((L + 63) / 64);
         auto kv                   = BenchPagedKv::create(dev, g, fmt, B, pages);
         const std::size_t q_el    = static_cast<std::size_t>(B) * Q * g.query_heads * g.head_dim;
@@ -63,6 +67,40 @@ inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoo
         std::snprintf(skey, sizeof(skey), "B=%d_Q=%d", B, Q);
         auto rec = evaluate_roofline(hw, "context", skey, cname, "bf16", L, B, Q, L, use_graph,
                                      cfg.cold_cache, ts, flops, min_bytes, hw.bf16_f32_tflops);
+        print_record(rec);
+        out.push_back(std::move(rec));
+    }
+
+    // attention_lse_merge (Context Parallel partial-LSE merge, D=128/256, R=2/4/8, T=1..256)
+    struct MergeCase { int D; int Hq; int T; int R; bool gated; };
+    const MergeCase mcases[] = {
+        {128, 32,   1, 4, false}, {128, 32,  16, 4, false}, {128, 32,  64, 4, false},
+        {128, 32, 256, 4, false}, {256, 24,   1, 4,  true}, {256, 24,  16, 4,  true},
+        {256, 24,  64, 8,  true}, {256, 24, 256, 8,  true},
+    };
+    for (const auto& mc : mcases) {
+        const std::size_t out_el = static_cast<std::size_t>(mc.D) * mc.Hq * mc.T;
+        const std::size_t po_el  = out_el * static_cast<std::size_t>(mc.R);
+        const std::size_t pl_el  = static_cast<std::size_t>(mc.Hq) * mc.T * static_cast<std::size_t>(mc.R);
+        DeviceBuffer po_b(dev.device_id(), po_el * 2U), pl_b(dev.device_id(), pl_el * 4U),
+            o_b(dev.device_id(), out_el * 2U), g_b(dev.device_id(), out_el * 2U);
+        fill_bf16_fast(dev, po_b.data(), po_el, 701);
+        fill_bf16_fast(dev, g_b.data(), out_el, 702);
+        CUDA_CHECK(cudaMemset(pl_b.data(), 0, pl_el * 4U));
+        Tensor t_po(po_b.span(), DType::BF16, {mc.D, mc.Hq, mc.T, mc.R});
+        Tensor t_pl(pl_b.span(), DType::FP32, {mc.Hq, mc.T, mc.R});
+        Tensor t_o(o_b.span(), DType::BF16, {mc.D, mc.Hq, mc.T});
+        Tensor t_g(g_b.span(), DType::BF16, {mc.D, mc.Hq, mc.T});
+        auto ts = bench::measure_op(
+            dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+            [&]() { attention_lse_merge(t_po, t_pl, t_o, exec, mc.gated ? &t_g : nullptr); });
+        const double min_bytes = static_cast<double>(po_el) * 2.0 + static_cast<double>(pl_el) * 4.0 +
+                                 static_cast<double>(out_el) * (mc.gated ? 4.0 : 2.0);
+        char cname[64];
+        std::snprintf(cname, sizeof(cname), "LseMerge D=%d H=%d T=%d R=%d%s",
+                      mc.D, mc.Hq, mc.T, mc.R, mc.gated ? "+G" : "");
+        auto rec = evaluate_roofline(hw, "context", "lse_merge", cname, "bf16", mc.T, 1, mc.T, mc.R,
+                                     use_graph, cfg.cold_cache, ts, 0.0, min_bytes, hw.bf16_f32_tflops);
         print_record(rec);
         out.push_back(std::move(rec));
     }

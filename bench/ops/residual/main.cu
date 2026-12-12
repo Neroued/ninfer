@@ -119,7 +119,7 @@ void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
         {"FN_BF16_2560x320", QType::BF16, 2560, 320},
         {"Q4-27B_FP8_5120x640", QType::FP8_E4M3FN_ROW_BF16, 5120, 640},
     };
-    const int ms[] = {1, 2, 4, 8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048};
+    const int ms[] = {1, 2, 4, 8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048, 4096};
 
     std::printf("\n=== HC hc_combine_mix Benchmark (GPU=%s, BW=%.1f GB/s, BF16=%.1f TF, FP8=%.1f TF) ===\n",
                 info.name, peak_bw, peak_bf16_tf, peak_fp8_tf);
@@ -132,7 +132,7 @@ void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
         auto wu          = make_w(dev, c.qt, D, c.R);
         auto wi          = make_w(dev, QType::BF16, 4, D);
         HcMixWeights w{wd.w, wu.w, wi.w};
-        const std::size_t ws_bytes = hc_combine_mix_workspace_capacity_bytes(w, c.H, 1, 2048);
+        const std::size_t ws_bytes = hc_combine_mix_workspace_capacity_bytes(w, c.H, 1, 4096);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(4096, ws_bytes));
         WorkspaceArena ws(ws_buf.span());
         auto dnw = alloc_t(dev, DType::BF16, {c.H, 4});
@@ -225,20 +225,24 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
         const double row_bytes = (lc.fmt == QType::NF4_G16_E4M3FN) ? 72.0
                                : (lc.fmt == QType::Q8_G32_FP16)    ? 136.0
                                                                    : 256.0;
-        for (int T : {1, 8, 512}) {
-            const int B = 1;
+        for (auto [T, B] : std::vector<std::pair<int, int>>{
+                 {1, 1}, {8, 1}, {1, 16}, {1, 64}, {1, 256}, {512, 1}, {2048, 1}, {4096, 1}}) {
             auto dids   = alloc_t(dev, DType::I32, {T, B});
-            std::vector<std::int32_t> hids(T * B);
-            for (int i = 0; i < T * B; ++i) {
+            std::vector<std::int32_t> hids(static_cast<std::size_t>(T) * B);
+            for (std::size_t i = 0; i < hids.size(); ++i) {
                 hids[i] = static_cast<std::int32_t>((static_cast<std::uint32_t>(i + 1) * 2654435761U) & 0x1FFFFU);
             }
             CUDA_CHECK(cudaMemcpy(dids.t.data, hids.data(), hids.size() * 4U, cudaMemcpyHostToDevice));
+            std::vector<std::int32_t> hval(B, T);
             auto dval   = alloc_t(dev, DType::I32, {B});
-            CUDA_CHECK(cudaMemcpy(dval.t.data, &T, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dval.t.data, hval.data(), static_cast<std::size_t>(B) * 4U, cudaMemcpyHostToDevice));
             auto demb   = alloc_t(dev, DType::BF16, {2048, T, B});
-            DeviceBuffer st_buf(dev.device_id(), 256);
-            CUDA_CHECK(cudaMemset(st_buf.data(), 0, 256));
+            DeviceBuffer st_buf(dev.device_id(), static_cast<std::size_t>(B) * 256U);
+            CUDA_CHECK(cudaMemset(st_buf.data(), 0, static_cast<std::size_t>(B) * 256U));
+            std::vector<std::int64_t> hso(B);
+            for (int b = 0; b < B; ++b) { hso[b] = static_cast<std::int64_t>(b) * 256; }
             auto d_so = alloc_t(dev, DType::I64, {B});
+            CUDA_CHECK(cudaMemcpy(d_so.t.data, hso.data(), static_cast<std::size_t>(B) * 8U, cudaMemcpyHostToDevice));
             PleTokenTailView before{};
             before.state.arena_base              = st_buf.span();
             before.state.src_offsets             = d_so.t;
@@ -254,16 +258,17 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
             // Logical bytes: 16 heads * row_bytes read + 2048*2B write per token
             const double bytes = static_cast<double>(T) * B * (16.0 * row_bytes + 4096.0);
             const double bw    = bytes / (st.median_us * 1e3);
-            std::printf("PLE_lookup %-20s T=%4d B=%d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
+            std::printf("PLE_lookup %-20s T=%4d B=%3d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
                         lc.name, T, B, st.median_us, bw, 100.0 * bw / peak_bw);
         }
     }
 
     // 2. ple_gate_conv_add (Cluster T=1/4/8, Batched Decode B=16/64 & Prefill T=64/512)
     const double peak_bw = common::target_chip_profile(dev.device_id()).hbm_bw_gbps;
-    for (int H : {2048, 2560}) {
+    for (int H : {2048, 2560, 5120}) {
         const int D = H * 4;
-        for (auto [T, B] : std::vector<std::pair<int, int>>{{1, 1}, {4, 1}, {8, 1}, {1, 16}, {1, 64}, {64, 1}, {512, 1}}) {
+        for (auto [T, B] : std::vector<std::pair<int, int>>{
+                 {1, 1}, {4, 1}, {8, 1}, {1, 16}, {1, 64}, {1, 128}, {1, 256}, {8, 16}, {64, 1}, {512, 1}, {2048, 1}, {4096, 1}}) {
             auto dkey  = alloc_t(dev, DType::BF16, {H, 4, T, B});
             auto dval  = alloc_t(dev, DType::BF16, {H, T, B});
             auto dres  = alloc_t(dev, DType::BF16, {H, 4, T, B});
@@ -314,8 +319,48 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
             // Weights: 4 norm vecs (4*4H) + 4 conv taps (4*4H) = 32*H*2B
             const double bytes = (17.0 * H * T * B + 72.0 * H * B + 32.0 * H) * 2.0;
             const double bw    = bytes / (st.median_us * 1e3);
-            std::printf("PLE_gate_conv_add H=%4d T=%3d B=%2d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
+            std::printf("PLE_gate_conv_add H=%4d T=%4d B=%3d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
                         H, T, B, st.median_us, bw, 100.0 * bw / peak_bw);
+        }
+    }
+
+    // 3. ple_state_extract (Speculative verify tail extraction, R=8, B=1..256)
+    for (int H : {2560, 5120}) {
+        const int D = H * 4, R = 8;
+        for (int B : {1, 16, 64, 256}) {
+            auto drec = alloc_t(dev, DType::BF16, {D, R, B});
+            std::vector<std::int32_t> h_acc(B, 4), h_ro(B, 0), h_lv(B, 1);
+            auto d_acc = alloc_t(dev, DType::I32, {B});
+            auto d_ro  = alloc_t(dev, DType::I32, {B});
+            auto d_lv  = alloc_t(dev, DType::I32, {B});
+            CUDA_CHECK(cudaMemcpy(d_acc.t.data, h_acc.data(), static_cast<std::size_t>(B) * 4U, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ro.t.data, h_ro.data(), static_cast<std::size_t>(B) * 4U, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_lv.t.data, h_lv.data(), static_cast<std::size_t>(B) * 4U, cudaMemcpyHostToDevice));
+            const std::size_t img = ((static_cast<std::size_t>(D) * 9 * 2U + 255U) / 256U) * 256U;
+            DeviceBuffer st_buf(dev.device_id(), img * static_cast<std::size_t>(B));
+            CUDA_CHECK(cudaMemset(st_buf.data(), 0, img * static_cast<std::size_t>(B)));
+            std::vector<std::int64_t> offs(B);
+            for (int b = 0; b < B; ++b) { offs[b] = static_cast<std::int64_t>(b * img); }
+            auto d_so = alloc_t(dev, DType::I64, {B});
+            CUDA_CHECK(cudaMemcpy(d_so.t.data, offs.data(), static_cast<std::size_t>(B) * 8U, cudaMemcpyHostToDevice));
+            PleConvStateView sv{};
+            sv.state.arena_base                 = st_buf.span();
+            sv.state.src_offsets                = d_so.t;
+            sv.state.dst_offsets                = d_so.t;
+            sv.state.image_bytes                = img;
+            sv.state.num_seqs                   = B;
+            sv.history_field.dtype              = DType::BF16;
+            sv.history_field.per_layer_bytes    = static_cast<std::size_t>(D) * 9 * 2U;
+            sv.history_field.layer_stride_bytes = img;
+            sv.history_field.layers             = 1;
+            PleConvRecordReadView rv{drec.t, d_ro.t};
+            const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
+                ple_state_extract(sv, rv, d_acc.t, sv, d_lv.t, exec);
+            });
+            const double bytes = 18.0 * D * B * 2.0;
+            const double bw    = bytes / (st.median_us * 1e3);
+            std::printf("PLE_state_extract H=%4d R=%2d B=%3d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
+                        H, R, B, st.median_us, bw, 100.0 * bw / peak_bw);
         }
     }
 }
@@ -323,10 +368,11 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
 void bench_dgc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
                      std::uint64_t* flush_buf) {
     const auto exec = dev.compute_view();
-    std::printf("\n=== Dynamic Grouped Conv Benchmark (H=5120, W=8, group=16) ===\n");
-    const int H = 5120, W = 8, G = H / 16;
+    std::printf("\n=== Dynamic Grouped Conv Benchmark (H=5120, W=1..2048, B=1..256, group=16) ===\n");
+    const int H = 5120, G = H / 16;
     auto dbase = alloc_t(dev, DType::BF16, {H, 2, 2});
-    for (int B : {1, 4, 16, 64}) {
+    for (auto [W, B] : std::vector<std::pair<int, int>>{
+             {1, 1}, {1, 16}, {1, 64}, {1, 256}, {8, 1}, {8, 4}, {8, 16}, {8, 64}, {8, 256}, {64, 1}, {512, 1}, {2048, 1}}) {
         auto dx   = alloc_t(dev, DType::BF16, {H, W, B});
         auto ddel = alloc_t(dev, DType::BF16, {4 * G, W, B});
         auto dres = alloc_t(dev, DType::BF16, {H, W, B});
@@ -342,7 +388,7 @@ void bench_dgc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
         // Read x(H*W*B) + res(H*W*B) + delta(4*G*W*B) + base(4*H) + write out(H*W*B), all BF16
         const double bytes = (3.0 * H * W * B + 4.0 * G * W * B + 4.0 * H) * 2.0;
         const double bw    = bytes / (st.median_us * 1e3);
-        std::printf("dynamic_grouped_conv H=%d W=%d B=%2d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
+        std::printf("dynamic_grouped_conv H=%d W=%4d B=%3d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
                     H, W, B, st.median_us, bw, 100.0 * bw / peak_bw);
     }
 }

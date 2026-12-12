@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <optional>
 #include <vector>
 
 using namespace ninfer;
@@ -83,7 +84,7 @@ int main(int argc, char** argv) {
     // 1. Normalization: rmsnorm, residual_add_rmsnorm, and fused rmsnorm_to_packet vs separate!
     // -------------------------------------------------------------------------
     for (const auto& [d, t] : std::vector<std::pair<int, int>>{
-             {4096, 1}, {4096, 16}, {4096, 128}, {4096, 1024}, {5120, 1024}, {20480, 1024}}) {
+             {4096, 1}, {4096, 16}, {4096, 128}, {4096, 1024}, {4096, 4096}, {5120, 1024}, {5120, 4096}, {20480, 1024}}) {
         const std::size_t n = static_cast<std::size_t>(d) * t;
         DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dr(dev0, n * 2), dw(dev0, std::size_t(d) * 2);
         fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
@@ -109,11 +110,13 @@ int main(int argc, char** argv) {
         ropts.residual_out = &tr;
         run_case("normalization", "residual_add_rmsnorm", shp, double(n * 8 + d * 2),
                  [&]() { rmsnorm(tx, tw, ty, exec, ropts); });
+        run_case("normalization", "gated_rmsnorm(SiLU)", shp, double(n * 6 + d * 2),
+                 [&]() { gated_rmsnorm(tx, tw, tr, ty, NormGateKind::SiLU, exec); });
     }
 
     // Compare separate rmsnorm + prepare_activation_packet vs FUSED rmsnorm_to_packet (NVFP4 & FP8_ROW)
-    {
-        const int d = 4096, t = 1024, n_out = 4096;
+    for (int t : {1, 16, 64, 1024, 4096}) {
+        const int d = 4096, n_out = 4096;
         const std::size_t n = static_cast<std::size_t>(d) * t;
         DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dw(dev0, d * 2);
         fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
@@ -123,6 +126,8 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         Tensor tx(dx.span(), DType::BF16, {d, t}), ty(dy.span(), DType::BF16, {d, t}),
             tw(dw.span(), DType::BF16, {d});
+        char pshp[64];
+        std::snprintf(pshp, sizeof(pshp), "D=4096,T=%d", t);
 
         struct PktBenchCase {
             const char* tag;
@@ -160,13 +165,13 @@ int main(int argc, char** argv) {
             std::snprintf(n_sep, sizeof(n_sep), "rmsnorm+prep_pkt(%s)", tag);
             std::snprintf(n_fus, sizeof(n_fus), "rmsnorm_to_packet(%s)", tag);
 
-            run_case("norm->packet", n_sep, "D=4096,T=1024", bytes_sep, [&]() {
+            run_case("norm->packet", n_sep, pshp, bytes_sep, [&]() {
                 rmsnorm(tx, tw, ty, exec);
                 prepare_activation_packet(ty, plan, pkt, scratch_ws, exec);
             });
             RmsNormOptions opts{};
             opts.write_bf16 = false;
-            run_case("norm->packet", n_fus, "D=4096,T=1024", bytes_fused, [&]() {
+            run_case("norm->packet", n_fus, pshp, bytes_fused, [&]() {
                 rmsnorm_to_packet(tx, tw, plan, pkt, exec, opts);
             });
         }
@@ -175,8 +180,8 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // 2. Elementwise: residual_add, silu_mul, and fused silu_mul_to_packet (NVFP4)
     // -------------------------------------------------------------------------
-    {
-        const int d = 14336, t = 1024;
+    for (int t : {1, 16, 64, 1024, 4096}) {
+        const int d = 14336;
         const std::size_t n = static_cast<std::size_t>(d) * t;
         DeviceBuffer da(dev0, n * 2), db(dev0, n * 2), dc(dev0, n * 2);
         fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
@@ -186,10 +191,12 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         Tensor ta(da.span(), DType::BF16, {d, t}), tb(db.span(), DType::BF16, {d, t}),
             tc(dc.span(), DType::BF16, {d, t});
+        char eshp[64];
+        std::snprintf(eshp, sizeof(eshp), "D=14336,T=%d", t);
 
-        run_case("elementwise", "residual_add", "D=14336,T=1024", double(n * 6),
+        run_case("elementwise", "residual_add", eshp, double(n * 6),
                  [&]() { residual_add(ta, tb, exec, 1.0F); });
-        run_case("elementwise", "silu_mul", "D=14336,T=1024", double(n * 6),
+        run_case("elementwise", "silu_mul", eshp, double(n * 6),
                  [&]() { silu_mul(ta, tb, tc, exec); });
 
         struct SiluPktCase {
@@ -224,12 +231,12 @@ int main(int argc, char** argv) {
             char n_sep[64], n_fus[64];
             std::snprintf(n_sep, sizeof(n_sep), "silu_mul+prep_pkt(%s)", sc.tag);
             std::snprintf(n_fus, sizeof(n_fus), "silu_mul_to_packet(%s)", sc.tag);
-            run_case("elementwise", n_sep, "D=14336,T=1024",
+            run_case("elementwise", n_sep, eshp,
                      double(n * 8 + plan.packet_bytes), [&]() {
                          silu_mul(ta, tb, tc, exec);
                          prepare_activation_packet(tc, plan, pkt, scratch_ws, exec);
                      });
-            run_case("elementwise", n_fus, "D=14336,T=1024",
+            run_case("elementwise", n_fus, eshp,
                      double(n * 4 + plan.packet_bytes), [&]() {
                          silu_mul_to_packet(ta, tb, plan, pkt, exec,
                                             {.clamp_limit = 0.0F, .write_bf16 = false});
@@ -239,39 +246,45 @@ int main(int argc, char** argv) {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Embedding (BF16 & Q8_G32_FP16, D=4096, T=1024)
+    // 3. Embedding (BF16 & Q8_G32_FP16 / FP8_ROW, D=4096, T=1..4096)
     // -------------------------------------------------------------------------
     {
-        const int vocab = 16384, d = 4096, t = 1024;
-        std::vector<std::int32_t> h_ids(t);
-        for (int i = 0; i < t; ++i) h_ids[i] = (i * 131 + 7) % vocab;
-        DeviceBuffer dids(dev0, t * 4), dout(dev0, std::size_t(d) * t * 2);
-        CUDA_CHECK(cudaMemcpy(dids.data(), h_ids.data(), t * 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        Tensor tids(dids.span(), DType::I32, {t}), tout(dout.span(), DType::BF16, {d, t});
-
+        const int vocab = 16384, d = 4096;
         auto w_bf16 = make_test_weight(dev, QType::BF16, vocab, d, 31, 0.2F, false);
-        run_case("embedding", "embedding(BF16)", "V=16K,D=4096,T=1024", double(std::size_t(d) * t * 4),
-                 [&]() { embedding(tids, w_bf16.weight, tout, exec); });
-
         const auto& caps = common::target_capabilities();
-        if (caps.supports_embedding(QType::Q8_G32_FP16)) {
-            auto w_q8 = make_test_weight(dev, QType::Q8_G32_FP16, vocab, d, 32, 0.2F, false);
-            run_case("embedding", "embedding(Q8_G32_FP16)", "V=16K,D=4096,T=1024",
-                     double(std::size_t(d) * t * (1.0625 + 2.0)),
-                     [&]() { embedding(tids, w_q8.weight, tout, exec); });
-        } else if (caps.supports_embedding(QType::FP8_E4M3FN_ROW_BF16)) {
-            auto w_fp8 = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, vocab, d, 32, 0.2F, false);
-            run_case("embedding", "embedding(FP8_ROW)", "V=16K,D=4096,T=1024",
-                     double(std::size_t(d) * t * 3.0),
-                     [&]() { embedding(tids, w_fp8.weight, tout, exec); });
+        const bool has_q8 = caps.supports_embedding(QType::Q8_G32_FP16);
+        const bool has_fp8 = !has_q8 && caps.supports_embedding(QType::FP8_E4M3FN_ROW_BF16);
+        std::optional<TestWeightBundle> w_q;
+        if (has_q8) { w_q.emplace(make_test_weight(dev, QType::Q8_G32_FP16, vocab, d, 32, 0.2F, false)); }
+        else if (has_fp8) { w_q.emplace(make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, vocab, d, 32, 0.2F, false)); }
+        for (int t : {1, 16, 64, 1024, 4096}) {
+            std::vector<std::int32_t> h_ids(t);
+            for (int i = 0; i < t; ++i) h_ids[i] = (i * 131 + 7) % vocab;
+            DeviceBuffer dids(dev0, std::size_t(t) * 4), dout(dev0, std::size_t(d) * t * 2);
+            CUDA_CHECK(cudaMemcpy(dids.data(), h_ids.data(), std::size_t(t) * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            Tensor tids(dids.span(), DType::I32, {t}), tout(dout.span(), DType::BF16, {d, t});
+            char mshp[64];
+            std::snprintf(mshp, sizeof(mshp), "V=16K,D=4096,T=%d", t);
+            run_case("embedding", "embedding(BF16)", mshp, double(std::size_t(d) * t * 4),
+                     [&]() { embedding(tids, w_bf16.weight, tout, exec); });
+            if (has_q8) {
+                run_case("embedding", "embedding(Q8_G32_FP16)", mshp,
+                         double(std::size_t(d) * t * (1.0625 + 2.0)),
+                         [&]() { embedding(tids, w_q->weight, tout, exec); });
+            } else if (has_fp8) {
+                run_case("embedding", "embedding(FP8_ROW)", mshp,
+                         double(std::size_t(d) * t * 3.0),
+                         [&]() { embedding(tids, w_q->weight, tout, exec); });
+            }
         }
     }
 
     // -------------------------------------------------------------------------
-    // 4. RoPE & Fused rmsnorm_rope (D=128, Hq=32, Hkv=8, T=1024)
+    // 4. RoPE & Fused rmsnorm_rope (D=128, Hq=32, Hkv=8, T=1..4096)
     // -------------------------------------------------------------------------
-    {
-        const int d = 128, hq = 32, hk = 8, t = 1024;
+    for (int t : {1, 16, 64, 1024, 4096}) {
+        const int d = 128, hq = 32, hk = 8;
         const std::size_t nq = std::size_t(d) * hq * t, nk = std::size_t(d) * hk * t;
         DeviceBuffer dq(dev0, nq * 2), dk(dev0, nk * 2), dp(dev0, t * 4), dqw(dev0, d * 2),
             dkw(dev0, d * 2);
@@ -290,17 +303,19 @@ int main(int argc, char** argv) {
             tp(dp.span(), DType::I32, {t}), tqw(dqw.span(), DType::BF16, {d}),
             tkw(dkw.span(), DType::BF16, {d});
         RopeSpec spec{};
-        run_case("rope", "rope(Q+K)", "D=128,H=32+8,T=1024", double((nq + nk) * 4),
+        char rshp[64];
+        std::snprintf(rshp, sizeof(rshp), "D=128,H=32+8,T=%d", t);
+        run_case("rope", "rope(Q+K)", rshp, double((nq + nk) * 4),
                  [&]() { rope(tp, spec, tq, tk, exec); });
-        run_case("rope", "rmsnorm_rope(Q+K)", "D=128,H=32+8,T=1024", double((nq + nk) * 4),
+        run_case("rope", "rmsnorm_rope(Q+K)", rshp, double((nq + nk) * 4),
                  [&]() { rmsnorm_rope(tp, tqw, tkw, 1e-6F, spec, tq, tk, exec, true); });
     }
 
     // -------------------------------------------------------------------------
-    // 5. KV Cache Append (BF16, FP8+Hadamard, NVFP4+Hadamard, D=256, Hkv=8, T=1024)
+    // 5. KV Cache Append (BF16, FP8+Hadamard, NVFP4+Hadamard, D=256, Hkv=8, T=1..4096)
     // -------------------------------------------------------------------------
-    {
-        const int d = 256, hkv = 8, t = 1024, bt = 64, pages = t / bt;
+    for (int t : {1, 16, 64, 1024, 4096}) {
+        const int d = 256, hkv = 8, bt = 64, pages = (t + bt - 1) / bt;
         const std::size_t n = std::size_t(d) * hkv * t;
         DeviceBuffer dk(dev0, n * 2), dv(dev0, n * 2), dcu(dev0, 8), drw(dev0, 4), dp(dev0, t * 4),
             dpt(dev0, pages * 4);
@@ -367,7 +382,9 @@ int main(int argc, char** argv) {
             }
             CUDA_CHECK(cudaMemcpy(dpt.data(), hpt.data(), pages * 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
             const double bytes = double(n) * 2.0 * (2.0 + kc.out_bytes_per_elem);
-            run_case("kv_cache", kc.label, "D=256,Hkv=8,T=1024", bytes, [&]() {
+            char kshp[64];
+            std::snprintf(kshp, sizeof(kshp), "D=256,Hkv=8,T=%d", t);
+            run_case("kv_cache", kc.label, kshp, bytes, [&]() {
                 kv_cache_append(tk, tv, tr, 0, rb, exec,
                                 {.hadamard_k = kc.had, .hadamard_v = kc.had, .store_v_as_f16 = true});
             });
@@ -379,7 +396,7 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     {
         const int vocab = 248320;
-        for (int b : {1, 16}) {
+        for (int b : {1, 16, 64, 128, 256}) {
             const std::size_t n = std::size_t(vocab) * b;
             DeviceBuffer dl(dev0, n * 2), dcfgs(dev0, b * sizeof(SamplingConfig)),
                 dout_g(dev0, std::size_t(b) * 8), dout_k(dev0, std::size_t(20) * b * 8);
@@ -420,8 +437,8 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     {
         const int hidden = 4096, hkv = 8, head_dim = 128, kv_rows = hkv * head_dim;
-        const int max_t = 512;
-        const int cap   = 1024;
+        const int max_t = 4096;
+        const int cap   = 4096;
         const std::size_t plane_bytes = static_cast<std::size_t>(head_dim) * cap * hkv * 2ULL;
         const std::size_t layer_str   = align_up(plane_bytes, 256);
         const std::size_t img_bytes   = layer_str * 2ULL;
@@ -466,7 +483,7 @@ int main(int argc, char** argv) {
             KvMaterializeLayer layer{wk.weight, wv.weight, t_nw, state, kf, vf, 0, cap, cap};
             KvMaterializeLayer layers[1] = {layer};
             wake_gpu_clocks(dev, flush_ptr, fb);
-            for (int T : {1, 16, 64, 256, 512}) {
+            for (int T : {1, 16, 64, 256, 512, 1024, 2048, 4096}) {
                 const std::int32_t h_cu[2] = {0, T};
                 CUDA_CHECK(cudaMemcpy(d_cu.data(), h_cu, 8, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaStreamSynchronize(nullptr));
@@ -496,7 +513,7 @@ int main(int argc, char** argv) {
             {"ctx_kv_mat_5L(Q8_G32)", QType::Q8_G32_FP16, 5120, 4, 5},
             {"ctx_kv_mat_5L(FP8_ROW)", QType::FP8_E4M3FN_ROW_BF16, 4096, 4, 5},
         };
-        const int head_dim = 128, max_t = 512, cap = 1024;
+        const int head_dim = 128, max_t = 4096, cap = 4096;
         for (const auto& mc : cases) {
             const int kv_rows             = mc.hkv * head_dim;
             const std::size_t plane_bytes = static_cast<std::size_t>(head_dim) * cap * mc.hkv * 2ULL;
@@ -552,7 +569,7 @@ int main(int argc, char** argv) {
                              static_cast<std::uint32_t>(l), cap, cap};
             }
             wake_gpu_clocks(dev, flush_ptr, fb);
-            for (int T : {1, 16, 64, 256, 512}) {
+            for (int T : {1, 16, 64, 256, 512, 1024, 2048, 4096}) {
                 const std::int32_t h_cu[2] = {0, T};
                 CUDA_CHECK(cudaMemcpy(d_cu.data(), h_cu, 8, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaStreamSynchronize(nullptr));

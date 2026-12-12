@@ -1429,6 +1429,15 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     if (!req_cur.tokens.empty()) w_cur.input_tokens = {req_cur.tokens.back()};
                 }
                 w_cur.mrope = req_cur.mrope;
+                if (config.model_spec.needs_ple_tokens) {
+                    const auto tok_or_neg1 = [&](std::int64_t idx) -> TokenId {
+                        return (idx >= 0 && static_cast<std::size_t>(idx) < req_cur.tokens.size())
+                                   ? req_cur.tokens[static_cast<std::size_t>(idx)]
+                                   : TokenId{-1};
+                    };
+                    const auto pos      = static_cast<std::int64_t>(w_cur.token_offset);
+                    w_cur.ple_token_ids = {tok_or_neg1(pos - 2), tok_or_neg1(pos - 1)};
+                }
 
                 ++wi;
             }

@@ -96,6 +96,7 @@ public:
 
     std::uint64_t completion_delay_polls = 0;
     bool hold_completions                = false;
+    bool sample_final_prefill            = false;
     std::uint64_t poll_counter           = 0;
     std::uint64_t last_refit_epoch       = 0;
     std::vector<CollectiveEnvelope> submitted_envelopes;
@@ -218,8 +219,7 @@ public:
 
                 if (!item.aborted) {
                     for (const auto& w : cmd.work) {
-                        if (w.kind == SequenceWorkKind::Prefill) {
-                            // Prefill doesn't emit tokens until Decode in this deterministic mock.
+                        if (w.kind == SequenceWorkKind::Prefill && !(sample_final_prefill && w.sample)) {
                             continue;
                         }
                         const StepMode eff_mode = (w.kind == SequenceWorkKind::SpecVerify)
@@ -1356,6 +1356,98 @@ TEST_CASE("Decode token_offset starts at exact prompt_len (0-based KV frontier) 
     CHECK(backend.submitted[0].replica_commands[0].work[0].token_offset == 0);
     CHECK(backend.submitted[1].replica_commands[0].work[0].token_offset == 10);
     CHECK(backend.submitted[2].replica_commands[0].work[0].token_offset == 11);
+}
+
+TEST_CASE("EngineCore sends the two raw tokens preceding each PLE work item") {
+    using Kind = SequenceWorkKind;
+    for (const bool enabled : {false, true}) {
+        CAPTURE(enabled);
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema             = make_kv_only_schema(4, 65536);
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.needs_ple_tokens           = enabled;
+        cfg.context_config.device_arena_bytes     = 8ULL * 1024 * 1024;
+        cfg.scheduler.max_prefill_tokens_per_step = 4;
+        cfg.enable_decode_overlap                 = false;
+
+        MockExecutionBackend backend;
+        backend.sample_final_prefill = true;
+        std::uint64_t now = 0;
+        auto run = [&](EngineCore& engine, std::vector<TokenId> prompt) {
+            RequestSpec req;
+            req.prompt_tokens     = std::move(prompt);
+            req.max_output_tokens = 4;
+            if (cfg.initial_role == ServingRole::DecodeOnly) {
+                req.imported_from_pd   = true;
+                req.pd_imported_tokens = static_cast<std::uint32_t>(req.prompt_tokens.size());
+                req.pd_first_token     = 100;
+            }
+            const auto id = engine.submit(std::move(req));
+            backend.scripted_tokens[id] = {100, 101, 102, 103};
+            backend.submitted_envelopes.clear();
+            for (int i = 0; i < 32; ++i) {
+                now += 1000;
+                if (!engine.tick(now) && engine.is_drained()) break;
+            }
+            REQUIRE(engine.is_drained());
+        };
+        const auto check = [&](std::size_t i, Kind kind, std::uint32_t offset,
+                               std::vector<TokenId> history, bool gpu_prev = false) {
+            CAPTURE(i);
+            REQUIRE(i < backend.submitted_envelopes.size());
+            const auto& env = backend.submitted_envelopes[i];
+            const auto& work = env.replica_commands.at(0).work.at(0);
+            CHECK(work.kind == kind);
+            CHECK(work.token_offset == offset);
+            CHECK(work.use_gpu_prev_token == gpu_prev);
+            if (!enabled) history.clear();
+            CHECK(work.ple_token_ids == history);
+            const auto decoded = decode_collective_envelope(encode_collective_envelope(env));
+            CHECK(decoded.replica_commands.at(0).work.at(0).ple_token_ids == history);
+        };
+
+        {
+            EngineCore engine(cfg, backend);
+            run(engine, {11, 12, 13, 14, 15, 16});
+            check(0, Kind::Prefill, 0, {-1, -1});
+            check(1, Kind::Prefill, 4, {13, 14});
+            check(2, Kind::Decode, 6, {15, 16});
+            check(3, Kind::Decode, 7, {16, 100});
+
+            run(engine, {11, 12, 13, 14, 25, 26});
+            REQUIRE(engine.stats().reused_prompt_tokens == 4);
+            check(0, Kind::Prefill, 4, {13, 14});
+            check(1, Kind::Decode, 6, {25, 26});
+        }
+        {
+            cfg.enable_decode_overlap = true;
+            backend.completion_delay_polls = 2;
+            EngineCore engine(cfg, backend);
+            run(engine, {31});
+            check(1, Kind::Decode, 1, {-1, 31});
+            check(2, Kind::Decode, 2, {31, 100}, true);
+        }
+        {
+            cfg.enable_decode_overlap = false;
+            backend.completion_delay_polls = 0;
+            cfg.initial_role = ServingRole::DecodeOnly;
+            EngineCore engine(cfg, backend);
+            run(engine, {41, 42, 43});
+            check(0, Kind::Decode, 3, {42, 43});
+            check(1, Kind::Decode, 4, {43, 100});
+        }
+        {
+            cfg.initial_role = ServingRole::Unified;
+            cfg.scheduler.speculative.enabled = true;
+            cfg.scheduler.speculative.max_draft_tokens = 2;
+            cfg.model_spec.max_draft_tokens = 2;
+            EngineCore engine(cfg, backend);
+            run(engine, {51, 52, 53});
+            check(1, Kind::SpecVerify, 3, {52, 53});
+            check(2, Kind::SpecVerify, 4, {53, 100});
+        }
+    }
 }
 
 TEST_CASE("Overlap=1 rollback restores StateImage and CP>1 populates per-CP patches") {

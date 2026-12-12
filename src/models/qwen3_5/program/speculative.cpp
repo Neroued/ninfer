@@ -58,7 +58,7 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
                 st.mtp_exec->forward_batched(min, dn, nullptr, ws, exec);
                 if (vtp_replicas > 1U) {
                     st.mtp_exec->propose_top1(z_norm, (*st.vocab_exec), b.d_pos, b.d_live,
-                                              st.config.use_indexed_proposal, z_out, ws, exec);
+                                              st.config.proposal_head, z_out, ws, exec);
                 }
             }
             return;
@@ -108,8 +108,7 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
                 Tensor& next_raw = (d % 2 == 0) ? raw_a : raw_b;
                 st.mtp_exec->forward_batched(min, mnorm, &next_raw, ws, exec);
                 st.mtp_exec->propose_top1(mnorm, (*st.vocab_exec), min.positions.view({B}),
-                                          b.d_live, st.config.use_indexed_proposal, step_tok, ws,
-                                          exec);
+                                          b.d_live, st.config.proposal_head, step_tok, ws, exec);
 
                 copy_rows_async(
                     drafts_kb.memory_span().subspan(static_cast<std::size_t>(d) * 4U,
@@ -157,9 +156,9 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
             din.live_rows     = b.d_live;
             din.state         = b.state_view;
             if (b.df_full_ptr != nullptr) { din.full_kv = b.df_full_kv; }
-            din.block_width          = W;
-            din.use_indexed_proposal = st.config.use_indexed_proposal;
-            din.sampling_configs     = b.d_scfg;
+            din.block_width      = W;
+            din.proposal_head    = st.config.proposal_head;
+            din.sampling_configs = b.d_scfg;
 
             DFlashProposeOutputs dout{};
             dout.drafts = drafts_kb;

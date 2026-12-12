@@ -55,6 +55,44 @@ std::string_view speculative_kind_name(SpeculativeKind kind) noexcept {
     return "none";
 }
 
+PlePlacement parse_ple_placement(std::string_view text) {
+    if (text == "auto") return PlePlacement::Auto;
+    if (text == "device") return PlePlacement::Device;
+    if (text == "host") return PlePlacement::Host;
+    if (text == "disk") return PlePlacement::Disk;
+    throw std::invalid_argument("unknown ple_placement: " + std::string(text));
+}
+
+std::string_view ple_placement_name(PlePlacement placement) noexcept {
+    switch (placement) {
+    case PlePlacement::Auto:
+        return "auto";
+    case PlePlacement::Device:
+        return "device";
+    case PlePlacement::Host:
+        return "host";
+    case PlePlacement::Disk:
+        return "disk";
+    }
+    return "unknown";
+}
+
+ProposalHeadMode parse_proposal_head_mode(std::string_view text) {
+    if (text == "optimized") return ProposalHeadMode::Optimized;
+    if (text == "full") return ProposalHeadMode::Full;
+    throw std::invalid_argument("unknown proposal_head: " + std::string(text));
+}
+
+std::string_view proposal_head_mode_name(ProposalHeadMode mode) noexcept {
+    switch (mode) {
+    case ProposalHeadMode::Optimized:
+        return "optimized";
+    case ProposalHeadMode::Full:
+        return "full";
+    }
+    return "unknown";
+}
+
 ModelRegistry& ModelRegistry::instance() {
     static ModelRegistry reg;
     return reg;

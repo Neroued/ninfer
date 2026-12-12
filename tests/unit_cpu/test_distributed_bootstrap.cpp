@@ -8,6 +8,7 @@
 #include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/net/http.h"
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <sys/wait.h>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -615,6 +617,50 @@ numa_nodes = [0, 0, 0, 0, 1, 1, 1, 1]
     CHECK(ext_topo.ranks[4].locality.numa_node == 1U);
     CHECK(ext_topo.ranks[8].locality.node_id == 1U);
     CHECK(ext_topo.ranks[12].device_id == 6U);
+}
+
+TEST_CASE("WorkerRuntimeSpec v4 and worker CLI preserve proposal head and PLE placement") {
+    using model::PlePlacement;
+    using model::ProposalHeadMode;
+    WorkerRuntimeSpec spec{};
+    for (const auto head : {ProposalHeadMode::Optimized, ProposalHeadMode::Full}) {
+        for (const auto placement :
+             {PlePlacement::Auto, PlePlacement::Device, PlePlacement::Host, PlePlacement::Disk}) {
+            spec.model_options.proposal_head = head;
+            spec.model_options.ple_placement = placement;
+            const auto decoded = decode_worker_runtime_spec(encode_worker_runtime_spec(spec));
+            CHECK(decoded.model_options.proposal_head == head);
+            CHECK(decoded.model_options.ple_placement == placement);
+
+            const auto args =
+                build_worker_model_args(decoded.model_options, "127.0.0.1", 1234, 5000);
+            const auto check_flag = [&](const char* flag, std::string_view expected) {
+                const auto it = std::find(args.begin(), args.end(), flag);
+                REQUIRE(it != args.end());
+                REQUIRE(it + 1 != args.end());
+                CHECK(*(it + 1) == expected);
+            };
+            check_flag("--proposal-head", model::proposal_head_mode_name(head));
+            check_flag("--ple-placement", model::ple_placement_name(placement));
+        }
+    }
+
+    auto bytes            = encode_worker_runtime_spec(spec);
+    std::uint32_t version = 0;
+    REQUIRE(bytes.size() >= 2 * sizeof(version));
+    std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
+    REQUIRE(version == 4U);
+    version = 3U;
+    std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
+
+    spec.model_options.proposal_head = static_cast<ProposalHeadMode>(2);
+    bytes                            = encode_worker_runtime_spec(spec);
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
+    spec.model_options.proposal_head = ProposalHeadMode::Optimized;
+    spec.model_options.ple_placement = static_cast<PlePlacement>(4);
+    bytes                            = encode_worker_runtime_spec(spec);
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
 }
 
 TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & FetchRuntimeSpec") {

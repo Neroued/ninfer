@@ -6,6 +6,9 @@
 #ifdef NINFER_HAS_MODEL_QWEN3_5
 #include "qwen3_5/program/register.h"
 #endif
+#ifdef NINFER_HAS_MODEL_QWEN4
+#include "qwen4/program/register.h"
+#endif
 
 #include "ninfer/core/config.h"
 #include "ninfer/distributed/deployment.h"
@@ -55,6 +58,9 @@ void register_builtin_models() {
 #ifdef NINFER_HAS_MODEL_QWEN3_5
         models::qwen3_5::register_qwen3_5_model();
 #endif
+#ifdef NINFER_HAS_MODEL_QWEN4
+        models::qwen4::register_qwen4_model();
+#endif
     });
 }
 
@@ -72,12 +78,21 @@ std::string detect_artifact_architecture(const std::string& artifact_path) {
     if (auto mt = cfg.find("model_type"); mt.valid() && mt.is_string()) {
         const auto s = mt.as_string();
         if (s == "qwen3_5_text" || s == "qwen3_5_moe_text") { return "qwen3_5"; }
+        if (s == "qwen4_text" || s == "qwen4" || s == "qwen4_moe_text" || s == "qwen4_moe" ||
+            s == "qwen4_exp_text" || s == "qwen4_exp") {
+            return "qwen4";
+        }
     }
     if (auto archs = cfg.find("architectures"); archs.valid() && archs.is_array()) {
         for (const auto a : archs.array()) {
             if (!a.is_string()) { continue; }
             const auto s = a.as_string();
             if (s == "Qwen3_5ForCausalLM" || s == "Qwen3_5MoeForCausalLM") { return "qwen3_5"; }
+            if (s == "Qwen4ForCausalLM" || s == "Qwen4ForConditionalGeneration" ||
+                s == "Qwen4MoeForCausalLM" || s == "Qwen4MoeForConditionalGeneration" ||
+                s == "Qwen4ExpForCausalLM" || s == "Qwen4ExpForConditionalGeneration") {
+                return "qwen4";
+            }
         }
     }
     if (auto mt = cfg.find("model_type"); mt.valid() && mt.is_string()) {
@@ -307,7 +322,11 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     if (arg == "--proposal-head") {
-        opt.use_indexed_proposal = (next() != "full");
+        opt.proposal_head = model::parse_proposal_head_mode(next());
+        return true;
+    }
+    if (arg == "--ple-placement") {
+        opt.ple_placement = model::parse_ple_placement(next());
         return true;
     }
     if (arg == "--vision") {
@@ -622,11 +641,11 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [model]
     if (const auto mt = root.table("model"); mt.valid()) {
-        constexpr std::array<std::string_view, 14> kAllowedModel = {
+        constexpr std::array<std::string_view, 15> kAllowedModel = {
             "artifact",        "model_id",           "device",              "kv_quant",
             "gdn_state_dtype", "speculative",        "draft_tokens",        "proposal_head",
             "vision",          "comm_backend",       "moe_backend",         "moe_decode_backend",
-            "moe_prefill_backend", "ep_wire",
+            "moe_prefill_backend", "ep_wire",        "ple_placement",
         };
         mt.reject_unknown_keys(kAllowedModel);
         auto& o = out.driver.rank0_options;
@@ -652,7 +671,11 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             o.draft_tokens = mt.u32_or("draft_tokens", o.draft_tokens);
         }
         if (mt.contains("proposal_head")) {
-            o.use_indexed_proposal = (mt.string_or("proposal_head", "optimized") != "full");
+            o.proposal_head =
+                model::parse_proposal_head_mode(mt.string_or("proposal_head", "optimized"));
+        }
+        if (mt.contains("ple_placement")) {
+            o.ple_placement = model::parse_ple_placement(mt.string_or("ple_placement", "auto"));
         }
         if (mt.contains("vision")) { o.enable_vision = mt.bool_or("vision", o.enable_vision); }
         if (mt.contains("comm_backend")) {

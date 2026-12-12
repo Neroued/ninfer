@@ -7,6 +7,7 @@
 #include "qwen3_5/weights.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
+#include "ninfer/model/registry.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/views.h"
 
@@ -59,11 +60,11 @@ public:
                                 bool zero_source = false) const;
 
     // Proposes greedy Top-1 token IDs [B] from normalized hidden [H, B] using Indexed Proposal Head
-    // (when `use_indexed_proposal && w_.proposal.loaded`) or full CoupledVocabExecutor::propose_top1.
+    // in Optimized mode when loaded, otherwise the full CoupledVocabExecutor::propose_top1.
     void propose_top1(const Tensor& norm_hidden, const common::CoupledVocabExecutor& vocab,
                       const Tensor& logical_positions, const Tensor& live_rows,
-                      bool use_indexed_proposal, Tensor& out_tokens, WorkspaceArena& workspace,
-                      const ExecutionView& exec) const;
+                      model::ProposalHeadMode proposal_head, Tensor& out_tokens,
+                      WorkspaceArena& workspace, const ExecutionView& exec) const;
 
 private:
     void run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,

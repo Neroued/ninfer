@@ -36,10 +36,18 @@ enum class SpeculativeKind : std::uint8_t {
     DFlash = 2,
 };
 
+enum class PlePlacement : std::uint8_t { Auto = 0, Device = 1, Host = 2, Disk = 3 };
+enum class ProposalHeadMode : std::uint8_t { Optimized = 0, Full = 1 };
+
 [[nodiscard]] KvQuantKind parse_kv_quant_kind(std::string_view s);
 [[nodiscard]] SpeculativeKind parse_speculative_kind(std::string_view s);
 [[nodiscard]] std::string_view kv_quant_kind_name(KvQuantKind kind) noexcept;
 [[nodiscard]] std::string_view speculative_kind_name(SpeculativeKind kind) noexcept;
+
+[[nodiscard]] PlePlacement parse_ple_placement(std::string_view text);
+[[nodiscard]] std::string_view ple_placement_name(PlePlacement placement) noexcept;
+[[nodiscard]] ProposalHeadMode parse_proposal_head_mode(std::string_view text);
+[[nodiscard]] std::string_view proposal_head_mode_name(ProposalHeadMode mode) noexcept;
 
 // Model-agnostic load configuration passed from thin runtime assembly into L2 ModelRegistry.
 struct ModelLoadOptions {
@@ -56,7 +64,8 @@ struct ModelLoadOptions {
     std::uint32_t max_prefill_tokens   = 1024;
     SpeculativeKind speculative        = SpeculativeKind::None;
     std::uint32_t draft_tokens         = 0;
-    bool use_indexed_proposal          = true;
+    ProposalHeadMode proposal_head     = ProposalHeadMode::Optimized;
+    PlePlacement ple_placement         = PlePlacement::Auto;
     bool enable_vision                 = true;
     bool enable_graph                  = true;
     bool enable_warmup                 = true;

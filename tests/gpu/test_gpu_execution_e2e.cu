@@ -200,7 +200,7 @@ __global__ void graph_section_ping_kernel(std::uint32_t* counter) {
     if (threadIdx.x == 0 && blockIdx.x == 0) { atomicAdd(counter, 1u); }
 }
 
-// Test-only Rung 0 GPU Model driving real DevicePageTable, StateImage CoW, Overlap=1 GPU prev-token,
+// Test-only synthetic GPU Model driving real DevicePageTable, StateImage CoW, Overlap=1 GPU prev-token,
 // and DecodeGraph capture + replay + DecodeGraphSection toggling.
 class SyntheticGpuModel final : public GpuStepExecutor {
 public:
@@ -500,7 +500,7 @@ std::string parse_sse_content(std::string_view sse, bool& saw_done) {
     return out;
 }
 
-struct Rung0Harness {
+struct GpuExecutionHarness {
     DeviceContext ctx;
     context::CompiledContextSchema schema;
     ArenaBacking device_arena;
@@ -519,7 +519,7 @@ struct Rung0Harness {
                                                       std::size_t state_bytes,
                                                       bool with_host_direct) {
         context::ContextSchema raw;
-        raw.model_id = "rung0_synthetic";
+        raw.model_id = "synthetic_gpu_e2e";
         raw.paged_tracks.push_back(
             {"kv_dev", context::TrackResidency::DeviceResident, kBlockTokens, 0, 256, {},
              kv_page_bytes});
@@ -546,7 +546,7 @@ struct Rung0Harness {
         return plan_fixed_aux_pool(spec);
     }
 
-    Rung0Harness(std::size_t dev_arena_bytes, std::size_t host_arena_bytes,
+    GpuExecutionHarness(std::size_t dev_arena_bytes, std::size_t host_arena_bytes,
                  std::size_t kv_page_bytes, std::size_t state_bytes, std::uint32_t max_seqs,
                  std::uint32_t max_pages, bool with_host_direct)
         : ctx(0),
@@ -577,17 +577,17 @@ struct Rung0Harness {
 
 } // namespace
 
-TEST_CASE("Rung 0 E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache + CoW, Overlap=1, DecodeGraph, cancel & slow reader") {
+TEST_CASE("GPU Execution E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache + CoW, Overlap=1, DecodeGraph, cancel & slow reader") {
     constexpr std::uint32_t kMaxSeqs  = 64;
     constexpr std::uint32_t kMaxPages = 64;
-    Rung0Harness h(std::size_t{64} * 1024 * 1024, std::size_t{16} * 1024 * 1024,
+    GpuExecutionHarness h(std::size_t{64} * 1024 * 1024, std::size_t{16} * 1024 * 1024,
                    65536, 65536, kMaxSeqs, kMaxPages, true);
 
     serve::ServingConfig scfg;
-    scfg.instance_id                           = "rung0-gpu";
+    scfg.instance_id                           = "synth-gpu-0";
     scfg.numeric_instance_id                   = 1;
     scfg.incarnation_epoch                     = 1;
-    scfg.model_id                              = "rung0-synth";
+    scfg.model_id                              = "synth-gpu";
     scfg.frontend_threads                      = 4;
     scfg.http.bind_host                        = "127.0.0.1";
     scfg.http.port                             = 0;
@@ -608,7 +608,7 @@ TEST_CASE("Rung 0 E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache + CoW, 
     scfg.engine.context_config.max_active_seqs    = kMaxSeqs;
 
     frontend::TextFrontendConfig fcfg;
-    fcfg.model_id = "rung0-synth";
+    fcfg.model_id = "synth-gpu";
     fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
     // Build an independent frontend instance for CPU oracle prompt tokenization.
@@ -623,13 +623,13 @@ TEST_CASE("Rung 0 E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache + CoW, 
 
     // Long shared system prompt (>= 64 bytes -> >= 4 full 16-token blocks for Prefix Cache + StateImage CoW!).
     const std::string shared_prefix =
-        "You are a deterministic Rung 0 GPU verification oracle. "
+        "You are a deterministic GPU verification oracle. "
         "Every single KV cache page and recurrent state checkpoint must match bit-for-bit across "
         "prefix sharing, copy-on-write, overlap decode, and CUDA Graph replay. ";
 
     // 1. Prime prefix cache with 1 warm request first (ending on block boundary when tokenized + decoded).
     auto make_chat_body = [&](const std::string& suffix, int max_tokens, bool stream) {
-        return std::string(R"({"model":"rung0-synth","stream":)") + (stream ? "true" : "false") +
+        return std::string(R"({"model":"synth-gpu","stream":)") + (stream ? "true" : "false") +
                R"(,"max_tokens":)" + std::to_string(max_tokens) +
                R"(,"messages":[{"role":"user","content":")" + shared_prefix + suffix + R"("}]})";
     };
@@ -720,7 +720,7 @@ TEST_CASE("Rung 0 E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache + CoW, 
     server.stop();
 }
 
-TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH2D, and Recompute preemption") {
+TEST_CASE("GPU Execution Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH2D, and Recompute preemption") {
     // Deliberately tight 32 MiB Device Arena + 32 MiB Host Arena with 256 KiB KV pages and
     // 512 KiB StateImage so concurrent long sequences force waterline pressure, RelocatePage,
     // async Host demotion/promotion, and Recompute preemption!
@@ -731,7 +731,7 @@ TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH
     constexpr std::size_t kKvPageBytes   = std::size_t{256} * 1024;
     constexpr std::size_t kStateBytes    = std::size_t{512} * 1024;
 
-    Rung0Harness h(kDevArenaBytes, kHostBytes, kKvPageBytes, kStateBytes, kMaxSeqs, kMaxPages,
+    GpuExecutionHarness h(kDevArenaBytes, kHostBytes, kKvPageBytes, kStateBytes, kMaxSeqs, kMaxPages,
                    false);
 
     engine::EngineRuntimeConfig rcfg;
@@ -838,7 +838,7 @@ TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH
 
     // Phase B: Dedicated clean Host DemoteD2H + PromoteH2D round-trip verifying exact async DMA
     // for all 4 KV blocks + the durable StateCheckpoint (drop_device=true -> Host-only -> PromoteH2D).
-    Rung0Harness hb(kDevArenaBytes, kHostBytes, kKvPageBytes, kStateBytes, 8, kMaxPages, false);
+    GpuExecutionHarness hb(kDevArenaBytes, kHostBytes, kKvPageBytes, kStateBytes, 8, kMaxPages, false);
     std::mutex b_mu;
     std::map<model::RequestId, std::string> b_out;
     std::map<model::RequestId, engine::FinishReason> b_done;
@@ -930,7 +930,7 @@ TEST_CASE("ContextPatchApplier executes RelocatePage D2D, ClearState zero kernel
     constexpr std::uint32_t kMaxPages = 16;
     constexpr std::size_t kPageBytes  = 4096;
     constexpr std::size_t kStateBytes = 4096;
-    Rung0Harness h(std::size_t{4} * 1024 * 1024, std::size_t{2} * 1024 * 1024,
+    GpuExecutionHarness h(std::size_t{4} * 1024 * 1024, std::size_t{2} * 1024 * 1024,
                    kPageBytes, kStateBytes, kMaxSeqs, kMaxPages, true);
 
     // Seed source KV page at offset 4096 and source state at offset 65536 with known bytes.
@@ -1153,7 +1153,7 @@ struct AsyncStepExecutor final : GpuStepExecutor {
 } // namespace
 
 TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and reader retirement") {
-    Rung0Harness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
+    GpuExecutionHarness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
     const TokenId initial = 73;
     copy_bytes(h.device_arena.span().subspan(0, sizeof(initial)),
                ConstMemorySpan{reinterpret_cast<const std::byte*>(&initial), sizeof(initial),
@@ -1255,7 +1255,7 @@ TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and read
 }
 
 TEST_CASE("GpuExecutionBackend cancels only dispatched steps and drains their readers") {
-    Rung0Harness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
+    GpuExecutionHarness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
     AsyncStepExecutor executor;
     executor.hold_cancel_reader.store(true, std::memory_order_release);
     std::atomic<model::StepId> observed_step{0};
@@ -1283,7 +1283,7 @@ TEST_CASE("GpuExecutionBackend cancels only dispatched steps and drains their re
 }
 
 TEST_CASE("GpuExecutionBackend queues early distributed decisions and reports continuation errors") {
-    Rung0Harness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
+    GpuExecutionHarness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
     const TokenId initial = 55;
     copy_bytes(h.device_arena.span().subspan(0, sizeof(initial)),
                ConstMemorySpan{reinterpret_cast<const std::byte*>(&initial), sizeof(initial),

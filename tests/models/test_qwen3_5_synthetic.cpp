@@ -485,7 +485,8 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
         min.mtp_kv            = mtp_kv;
         mtp_exec.forward_batched(min, mtp_norm, nullptr, ws, exec);
         Tensor mtp_tok = ws.alloc_tensor(DType::I32, {1});
-        mtp_exec.propose_top1(mtp_norm, vocab_exec, d_fp, d_lv, true, mtp_tok, ws, exec);
+        mtp_exec.propose_top1(mtp_norm, vocab_exec, d_fp, d_lv, model::ProposalHeadMode::Optimized,
+                              mtp_tok, ws, exec);
 
         // DFlash1/DFlash2 propose K=3 block
         Tensor drafts_kb = ws.alloc_tensor(DType::I32, {K, 1});
@@ -502,9 +503,9 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
         DeviceBuffer d_sc(0, sizeof(ops::SamplingConfig));
         copy_bytes(d_sc.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_sc), sizeof(h_sc), MemoryKind::Cpu), exec);
         const auto* d_sc_ptr = reinterpret_cast<const ops::SamplingConfig*>(d_sc.data());
-        din.block_width          = W;
-        din.use_indexed_proposal = true;
-        din.sampling_configs     = d_sc_ptr;
+        din.block_width      = W;
+        din.proposal_head    = model::ProposalHeadMode::Optimized;
+        din.sampling_configs = d_sc_ptr;
         DFlashProposeOutputs dout{};
         dout.drafts = drafts_kb;
         Tensor cids{}, pq{}, conf{};

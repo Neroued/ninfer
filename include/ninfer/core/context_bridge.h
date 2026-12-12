@@ -99,14 +99,16 @@ private:
     ContextPatchStats stats_{};
 };
 
-// Submission lifecycle status returned by GpuStepExecutor::execute_step / on_decision_batch.
+// Submission status after starting or continuing a step. Only terminal statuses close the stream work.
 enum class StepSubmitStatus : std::uint8_t {
     Completed,           // Full step submitted; GpuExecutionBackend records tokens_event & retire_event.
     TokensRecordedEarly, // Executor already recorded tokens_event; backend records retire_event.
-    AwaitingDecision,    // Phase 1 submitted; defer events until on_decision_batch() completes.
+    AwaitingDecision,    // Resume through on_decision_batch().
+    InProgress,          // Prefix submitted. Poll a host or I/O continuation without blocking.
 };
 
-// Context handed to a concrete GPU model step executor inside GpuExecutionBackend::submit_envelope.
+// Each execute or progress call gets a fresh workspace scope. The command, envelope,
+// state bindings and output staging are owned by the flight through retirement.
 struct GpuStepContext {
     const model::StepCommand& command;
     std::uint32_t flight_slot = 0;
@@ -119,7 +121,7 @@ struct GpuStepContext {
     MemorySpan output_staging;
     // Executor may record tokens_event early once output_staging D2H completes before post-step work.
     CompletionEvent* tokens_event = nullptr;
-    // Full collective envelope across coupled replicas (non-null inside submit_envelope).
+    // Full collective envelope across coupled replicas.
     const model::CollectiveEnvelope* envelope = nullptr;
 };
 
@@ -145,6 +147,17 @@ public:
 
     // Submits step GPU work asynchronously on ctx.compute_stream (zero host sync).
     virtual StepSubmitStatus execute_step(const GpuStepContext& ctx) = 0;
+
+    // Resume an InProgress submission on the same compute stream without waiting for host work.
+    virtual StepSubmitStatus poll_step_progress(const GpuStepContext& /*ctx*/) {
+        return StepSubmitStatus::Completed;
+    }
+    // On teardown, stop further submissions and cancel any outstanding host work for this slot.
+    virtual void on_cancel_step(std::uint32_t /*flight_slot*/) {}
+    // True once all executor-owned readers have released the flight's resources.
+    [[nodiscard]] virtual bool is_step_retired(std::uint32_t /*flight_slot*/) const {
+        return true;
+    }
 
     // Reads sampled outputs from ctx.output_staging after tokens_event is ready.
     virtual std::vector<model::SequenceStepOutput>
@@ -257,13 +270,23 @@ private:
         std::uint64_t submit_seq = 0;
         bool active              = false;
         bool is_empty_step       = false;
+        bool pending_submit      = false;
+        bool in_progress         = false;
         bool awaiting_decision   = false;
         bool tokens_emitted      = false;
         bool retired_emitted     = false;
         bool decision_emitted    = false;
 
         FlightState(const DeviceContext& ctx, std::size_t output_bytes);
+
+        [[nodiscard]] bool submission_open() const noexcept {
+            return pending_submit || in_progress || awaiting_decision;
+        }
     };
+
+    void dispatch_flight(FlightState& flight);
+    [[nodiscard]] GpuStepContext step_context(FlightState& flight);
+    void handle_submit_status(FlightState& flight, StepSubmitStatus status);
 
     DeviceContext& device_ctx_;
     const ArenaBacking& device_arena_;

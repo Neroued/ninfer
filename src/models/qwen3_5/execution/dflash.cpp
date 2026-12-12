@@ -451,9 +451,10 @@ void Qwen35DFlashExecutor::propose_block(const DFlashProposeInput& in,
     ops::rmsnorm_pack_tail(residual.view({H, W, B}), w_.dflash.final_norm, df.rms_norm_eps, tail_h,
                            exec, /*unit_offset=*/false);
 
+    const bool use_prop = in.proposal_head == model::ProposalHeadMode::Optimized && w_.proposal.loaded;
     if (!df.is_v2) {
         // DFlash1: Greedy Top-1 proposal via Indexed Proposal Head or full output head
-        if (in.use_indexed_proposal && w_.proposal.loaded) {
+        if (use_prop) {
             const ops::CandidateSpec cspec{
                 .kind              = ops::CandidateKind::Top1,
                 .k                 = 1,
@@ -485,7 +486,6 @@ void Qwen35DFlashExecutor::propose_block(const DFlashProposeInput& in,
         // DFlash2: Top-K (k=16) logits + candidate_selector_path (sparse candidates + proposal_q!)
         const std::int32_t K = static_cast<std::int32_t>(df.selector_top_k);
         const std::int32_t R = static_cast<std::int32_t>(df.selector_rank);
-        const bool use_prop  = in.use_indexed_proposal && w_.proposal.loaded;
         const auto& head_p   = use_prop ? w_.proposal.head : w_.output_head;
         const ops::CandidateSpec cspec{
             .kind              = ops::CandidateKind::TopK,

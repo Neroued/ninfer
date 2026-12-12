@@ -217,7 +217,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     lopts.load_vision         = config.enable_vision && model_cfg.vision.has_value();
     lopts.load_mtp            = enable_mtp;
     lopts.load_dflash         = enable_dflash;
-    lopts.load_proposal       = (enable_mtp || enable_dflash) && config.use_indexed_proposal &&
+    lopts.load_proposal       = (enable_mtp || enable_dflash) &&
+                                config.proposal_head == model::ProposalHeadMode::Optimized &&
                                 model_cfg.text.has_indexed_proposal;
     lopts.offload_moe_experts = offload_moe;
 

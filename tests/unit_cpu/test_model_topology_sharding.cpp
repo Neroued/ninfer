@@ -1,4 +1,5 @@
 #include "ninfer/model/contract.h"
+#include "ninfer/model/registry.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/model/sharding.h"
 #include "ninfer/model/topology.h"
@@ -7,6 +8,8 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -14,6 +17,38 @@ namespace {
 using ninfer::StreamDomain;
 using namespace ninfer::model;
 using namespace ninfer::context;
+
+TEST_CASE("ModelLoadOptions uses canonical lowercase PLE placements and proposal head modes") {
+    const ModelLoadOptions defaults;
+    CHECK(defaults.ple_placement == PlePlacement::Auto);
+    CHECK(defaults.proposal_head == ProposalHeadMode::Optimized);
+
+    constexpr std::pair<std::string_view, PlePlacement> placements[] = {
+        {"auto", PlePlacement::Auto},
+        {"device", PlePlacement::Device},
+        {"host", PlePlacement::Host},
+        {"disk", PlePlacement::Disk},
+    };
+    for (const auto& [name, value] : placements) {
+        CHECK(parse_ple_placement(name) == value);
+        CHECK(ple_placement_name(value) == name);
+    }
+    for (const auto* name : {"", "Auto", "DEVICE", "host ", " disk", "gpu"}) {
+        CHECK_THROWS_AS((void)parse_ple_placement(name), std::invalid_argument);
+    }
+
+    constexpr std::pair<std::string_view, ProposalHeadMode> modes[] = {
+        {"optimized", ProposalHeadMode::Optimized},
+        {"full", ProposalHeadMode::Full},
+    };
+    for (const auto& [name, value] : modes) {
+        CHECK(parse_proposal_head_mode(name) == value);
+        CHECK(proposal_head_mode_name(value) == name);
+    }
+    for (const auto* name : {"", "Optimized", "FULL", "full ", " optimized", "indexed"}) {
+        CHECK_THROWS_AS((void)parse_proposal_head_mode(name), std::invalid_argument);
+    }
+}
 
 TEST_CASE(
     "ExecutionTopology covers single-GPU, PP2 Spark, DP8xEP8, and EP16+DCP with stream isolation") {

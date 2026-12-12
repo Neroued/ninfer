@@ -7,6 +7,7 @@
 #include "qwen3_5/weights.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
+#include "ninfer/model/registry.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/views.h"
@@ -29,7 +30,7 @@ struct DFlashProposeInput {
     ops::StateImageBatchView state{};
     ops::PagedKvTrackView full_kv{}; // Optional (DFlash1 layer 5)
     std::int32_t block_width      = 8; // W = 1 anchor + (W-1) masks (e.g. K=7 => W=8)
-    bool use_indexed_proposal     = true;
+    model::ProposalHeadMode proposal_head = model::ProposalHeadMode::Optimized;
     // DFlash2 stochastic/selector sampling configs (nullable => greedy)
     const ops::SamplingConfig* sampling_configs = nullptr;
 };

@@ -171,7 +171,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 3U;
+constexpr std::uint32_t kWorkerSpecVersion = 4U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -190,7 +190,8 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u32(buf, o.max_prefill_tokens);
     append_u8(buf, static_cast<std::uint8_t>(o.speculative));
     append_u32(buf, o.draft_tokens);
-    append_u8(buf, o.use_indexed_proposal ? 1U : 0U);
+    append_u8(buf, static_cast<std::uint8_t>(o.proposal_head));
+    append_u8(buf, static_cast<std::uint8_t>(o.ple_placement));
     append_u8(buf, o.enable_vision ? 1U : 0U);
     append_u8(buf, o.enable_graph ? 1U : 0U);
     append_u8(buf, o.enable_warmup ? 1U : 0U);
@@ -277,7 +278,16 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.max_prefill_tokens          = read_u32(bytes, pos);
     o.speculative                 = static_cast<model::SpeculativeKind>(read_u8(bytes, pos));
     o.draft_tokens                = read_u32(bytes, pos);
-    o.use_indexed_proposal        = (read_u8(bytes, pos) != 0U);
+    const auto proposal_head = read_u8(bytes, pos);
+    if (proposal_head > static_cast<std::uint8_t>(model::ProposalHeadMode::Full)) {
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid proposal_head");
+    }
+    const auto ple_placement = read_u8(bytes, pos);
+    if (ple_placement > static_cast<std::uint8_t>(model::PlePlacement::Disk)) {
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid ple_placement");
+    }
+    o.proposal_head               = static_cast<model::ProposalHeadMode>(proposal_head);
+    o.ple_placement               = static_cast<model::PlePlacement>(ple_placement);
     o.enable_vision               = (read_u8(bytes, pos) != 0U);
     o.enable_graph                = (read_u8(bytes, pos) != 0U);
     o.enable_warmup               = (read_u8(bytes, pos) != 0U);
@@ -366,7 +376,8 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--prefill-chunk", std::to_string(opt.max_prefill_tokens));
     push("--speculative", std::string(model::speculative_kind_name(opt.speculative)));
     if (opt.draft_tokens > 0U) { push("--draft-tokens", std::to_string(opt.draft_tokens)); }
-    push("--proposal-head", opt.use_indexed_proposal ? "optimized" : "full");
+    push("--proposal-head", std::string(model::proposal_head_mode_name(opt.proposal_head)));
+    push("--ple-placement", std::string(model::ple_placement_name(opt.ple_placement)));
     push("--vision", opt.enable_vision ? "1" : "0");
     push("--graph", opt.enable_graph ? "1" : "0");
     push("--warmup", opt.enable_warmup ? "1" : "0");

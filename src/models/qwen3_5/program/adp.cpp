@@ -462,7 +462,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                 st.mtp_exec->forward_batched(min, mnorm_loc, &next_raw, ws, exec);
                 group_all_gather(st.comm_bindings.adp_group, mnorm_loc, mnorm_all, exec);
                 st.mtp_exec->propose_top1(mnorm_all, (*st.vocab_exec), b.d_pos, b.d_live,
-                                          st.config.use_indexed_proposal, step_tok_all, ws, exec);
+                                          st.config.proposal_head, step_tok_all, ws, exec);
 
                 copy_rows_async(
                     drafts_all.memory_span().subspan(static_cast<std::size_t>(d) * 4U,
@@ -529,9 +529,9 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
             din.live_rows     = b.d_live;
             din.state         = b.state_view;
             if (b.df_full_ptr != nullptr) { din.full_kv = b.df_full_kv; }
-            din.block_width          = W;
-            din.use_indexed_proposal = st.config.use_indexed_proposal;
-            din.sampling_configs     = b.d_scfg;
+            din.block_width      = W;
+            din.proposal_head    = st.config.proposal_head;
+            din.sampling_configs = b.d_scfg;
 
             DFlashProposeOutputs dout{};
             dout.drafts = drafts_all;

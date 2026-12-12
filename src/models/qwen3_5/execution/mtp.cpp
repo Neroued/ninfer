@@ -499,9 +499,9 @@ void Qwen35MtpExecutor::forward_ragged_history(const Tensor& token_ids, const Te
 void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
                                      const common::CoupledVocabExecutor& vocab,
                                      const Tensor& logical_positions, const Tensor& live_rows,
-                                     bool use_indexed_proposal, Tensor& out_tokens,
+                                     model::ProposalHeadMode proposal_head, Tensor& out_tokens,
                                      WorkspaceArena& workspace, const ExecutionView& exec) const {
-    if (!use_indexed_proposal || !w_.proposal.loaded) {
+    if (proposal_head != model::ProposalHeadMode::Optimized || !w_.proposal.loaded) {
         vocab.propose_top1(norm_hidden, w_.output_head.weight, logical_positions, live_rows,
                            out_tokens, workspace, exec);
         return;

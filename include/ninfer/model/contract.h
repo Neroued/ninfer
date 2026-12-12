@@ -97,6 +97,7 @@ struct ModelSpec {
     // Scheduling hint populated by L2 from active EP MoeBackend: true when asymmetric
     // cross-replica token counts (Hybrid Decode+Prefill) would trigger dense AllGather padding.
     bool ep_requires_homogeneous_tokens  = false;
+    bool needs_ple_tokens                = false;
 };
 
 struct SequenceStepWork {
@@ -123,7 +124,8 @@ struct SequenceStepWork {
     std::vector<std::uint32_t> grammar_mask;    // Optional packed bitmask for K+1 positions
     std::vector<MultimodalSliceRef> multimodal_slices;
     MRopeDelta mrope{};
-    std::vector<TokenId> ple_token_ids; // Optional per-layer-embedding token ids
+    // When requested, raw IDs at token_offset - 2 and token_offset - 1, with -1 for missing history.
+    std::vector<TokenId> ple_token_ids;
 };
 
 // Collective geometry agreed across all ranks in a coupled domain to prevent graph deadlock.

@@ -1,10 +1,13 @@
 #include "cuda_bridge.h"
 #include "ninfer/core/context_bridge.h"
+#include "ninfer/core/log.h"
 #include "ninfer/core/nvtx.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace ninfer {
@@ -348,28 +351,57 @@ GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
 }
 
 GpuExecutionBackend::~GpuExecutionBackend() {
+    bool any_active = false;
+    for (const auto& f : flights_) {
+        if (!f.active) { continue; }
+        any_active = true;
+        if (f.pending_submit) { continue; }
+        try {
+            executor_.on_cancel_step(f.command.flight_slot);
+        } catch (...) {}
+    }
+
+    // Open submissions have no retire event. Drain both streams before freeing flight storage.
+    if (any_active) {
+        try {
+            device_ctx_.synchronize(StreamDomain::Compute);
+        } catch (...) {}
+    }
     {
         std::lock_guard lk(arena_transfer_mu_);
-        if (!pending_arena_transfers_.empty()) {
+        if (any_active || !pending_arena_transfers_.empty()) {
             try {
                 device_ctx_.synchronize(StreamDomain::Transfer);
             } catch (...) {}
             pending_arena_transfers_.clear();
         }
     }
-    bool synced_stream = false;
-    for (auto& f : flights_) {
-        if (!f.active) { continue; }
-        try {
-            if (f.awaiting_decision) {
-                if (!synced_stream) {
-                    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(device_ctx_.compute_view())));
-                    synced_stream = true;
-                }
-            } else {
-                f.retire_event.synchronize();
-            }
-        } catch (...) {}
+    if (!any_active) { return; }
+
+    // Give cancelled I/O time to release its readers, with one shared teardown deadline.
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    for (unsigned attempt = 0; ; ++attempt) {
+        bool drained = true;
+        for (auto& f : flights_) {
+            if (!f.active || f.pending_submit) { continue; }
+            try {
+                f.active = !executor_.is_step_retired(f.command.flight_slot);
+            } catch (...) {}
+            if (f.active) { drained = false; }
+        }
+        if (drained) { break; }
+        if (Clock::now() >= deadline) {
+            try {
+                log::error("gpu", "Timed out waiting for cancelled steps to retire");
+            } catch (...) {}
+            break;
+        }
+        if (attempt < 64) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 }
 
@@ -398,6 +430,8 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
     flight.envelope          = envelope;
     flight.submit_seq        = next_submit_seq_++;
     flight.active            = true;
+    flight.pending_submit    = false;
+    flight.in_progress       = false;
     flight.awaiting_decision = false;
     flight.tokens_emitted    = false;
     flight.retired_emitted   = false;
@@ -409,6 +443,18 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
          (!is_zero_src && cmd.work.empty()));
     ++stats_.envelopes_submitted;
 
+    // Even a page-table patch must follow every earlier suffix on the compute stream.
+    for (const auto& f : flights_) {
+        if (f.active && f.submit_seq < flight.submit_seq && f.submission_open()) {
+            flight.pending_submit = true;
+            return;
+        }
+    }
+    dispatch_flight(flight);
+}
+
+void GpuExecutionBackend::dispatch_flight(FlightState& flight) {
+    const auto& cmd         = flight.command;
     const auto compute_view = device_ctx_.compute_view();
 
     const context::ContextStepPatch& active_patch =
@@ -423,18 +469,21 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
     if (!cmd.released_vision_keys.empty()) {
         executor_.on_release_vision_keys(cmd.released_vision_keys);
     }
-    if (is_zero_src) { ++stats_.zero_source_steps; }
+    if (cmd.mode == model::StepMode::ZeroSource) { ++stats_.zero_source_steps; }
     if (flight.is_empty_step) {
-        flight.tokens_event.record(compute_view);
-        flight.retire_event.record(compute_view);
+        handle_submit_status(flight, StepSubmitStatus::Completed);
         return;
     }
 
     auto ws_scope = workspace_.scope();
-    GpuStepContext step_ctx{
+    handle_submit_status(flight, executor_.execute_step(step_context(flight)));
+}
+
+GpuStepContext GpuExecutionBackend::step_context(FlightState& flight) {
+    return {
         flight.command,
-        cmd.flight_slot,
-        compute_view,
+        flight.command.flight_slot,
+        device_ctx_.compute_view(),
         device_arena_,
         host_arena_,
         aux_pool_,
@@ -442,13 +491,20 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
         flight.resolved_states,
         flight.output_staging.span(),
         &flight.tokens_event,
-        &envelope,
+        &flight.envelope,
     };
-    const StepSubmitStatus status = executor_.execute_step(step_ctx);
-    if (status == StepSubmitStatus::AwaitingDecision) {
-        flight.awaiting_decision = true;
+}
+
+void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitStatus status) {
+    flight.in_progress       = status == StepSubmitStatus::InProgress;
+    flight.awaiting_decision = status == StepSubmitStatus::AwaitingDecision;
+    if (flight.in_progress) { return; }
+    if (flight.awaiting_decision) {
+        flight.decision_emitted = false;
         return;
     }
+
+    const auto compute_view = device_ctx_.compute_view();
     if (status == StepSubmitStatus::Completed) { flight.tokens_event.record(compute_view); }
     flight.retire_event.record(compute_view);
 }
@@ -456,7 +512,10 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
 std::vector<model::DecisionNeeded> GpuExecutionBackend::poll_decisions(std::uint64_t now_ns) {
     std::vector<model::DecisionNeeded> out;
     for (auto& flight : flights_) {
-        if (!flight.active || flight.is_empty_step || flight.decision_emitted) { continue; }
+        if (!flight.active || flight.is_empty_step || flight.pending_submit || flight.in_progress ||
+            flight.decision_emitted) {
+            continue;
+        }
         if (auto dec = executor_.poll_decision(flight.command, now_ns)) {
             flight.decision_emitted = true;
             out.push_back(std::move(*dec));
@@ -491,14 +550,7 @@ void GpuExecutionBackend::submit_decisions(const model::DecisionBatch& batch) {
         &target->tokens_event,
         &target->envelope,
     };
-    const StepSubmitStatus status = executor_.on_decision_batch(dctx);
-    if (status == StepSubmitStatus::AwaitingDecision) {
-        target->decision_emitted = false;
-        return;
-    }
-    if (status == StepSubmitStatus::Completed) { target->tokens_event.record(compute_view); }
-    target->retire_event.record(compute_view);
-    target->awaiting_decision = false;
+    handle_submit_status(*target, executor_.on_decision_batch(dctx));
 }
 
 std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t now_ns) {
@@ -513,11 +565,22 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
     });
 
     std::vector<model::StepOutcome> outcomes;
-    bool prefix_retired = true;
+    // Submission order protects stream dependencies. Retirement order protects resource reuse.
+    bool earlier_stream_open = false;
+    bool prefix_retired      = true;
     for (std::size_t idx : active_indices) {
         auto& flight = flights_[idx];
-        if (flight.awaiting_decision) {
-            prefix_retired = false;
+        if (flight.pending_submit && !earlier_stream_open) {
+            flight.pending_submit = false;
+            dispatch_flight(flight);
+        }
+        if (flight.in_progress) {
+            auto ws_scope = workspace_.scope();
+            handle_submit_status(flight, executor_.poll_step_progress(step_context(flight)));
+        }
+        if (flight.submission_open()) {
+            earlier_stream_open = true;
+            prefix_retired      = false;
             continue;
         }
 
@@ -545,7 +608,8 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
 
         // Stage 2: device_retired (in strict submit order so compute_epoch never skips an earlier flight).
         if (flight.tokens_emitted && !flight.retired_emitted) {
-            if (!prefix_retired || !flight.retire_event.ready()) {
+            if (!prefix_retired || !flight.retire_event.ready() ||
+                !executor_.is_step_retired(flight.command.flight_slot)) {
                 prefix_retired = false;
                 continue;
             }

@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1038,4 +1039,217 @@ TEST_CASE("ContextPatchApplier executes RelocatePage D2D, ClearState zero kernel
                h.ctx.compute_view());
     CHECK(raw_pt == context::PageOffset256::from_bytes_checked(16384).raw);
     CHECK(h.aux_pool.host_page_table_row(1, 2)[5] == 8192);
+}
+
+namespace {
+
+model::CollectiveEnvelope decode_envelope(model::StepId id, std::uint32_t slot) {
+    model::CollectiveEnvelope env;
+    env.step_id     = id;
+    env.flight_slot = slot;
+    auto& cmd       = env.replica_commands.emplace_back();
+    cmd.step_id     = id;
+    cmd.flight_slot = slot;
+    cmd.mode        = model::StepMode::Decode;
+    auto& w         = cmd.work.emplace_back();
+    w.kind          = model::SequenceWorkKind::Decode;
+    w.token_count   = 1;
+    return env;
+}
+
+// The first flight pauses before copying one token from the arena. Followers read the
+// same location after their patches, so the returned values expose stream ordering.
+struct AsyncStepExecutor final : GpuStepExecutor {
+    StepSubmitStatus progress = StepSubmitStatus::InProgress;
+    StepSubmitStatus decision = StepSubmitStatus::InProgress;
+    const model::CollectiveEnvelope* first_envelope = nullptr;
+    std::vector<model::StepId> dispatched;
+    std::vector<std::uint32_t> cancelled;
+    std::size_t released_keys     = 0;
+    unsigned decision_polls       = 0;
+    bool hold_first_reader        = false;
+    mutable unsigned cancel_polls = 0;
+
+    static void copy_token(const GpuStepContext& ctx) {
+        copy_bytes_async(ctx.output_staging.subspan(0, sizeof(TokenId)),
+                         ctx.device_arena.span().subspan(0, sizeof(TokenId)), ctx.compute_stream);
+    }
+
+    StepSubmitStatus execute_step(const GpuStepContext& ctx) override {
+        REQUIRE(ctx.envelope != nullptr);
+        CHECK(ctx.envelope->step_id == ctx.command.step_id);
+        dispatched.push_back(ctx.command.step_id);
+        if (dispatched.size() == 1) {
+            first_envelope = ctx.envelope;
+            (void)ctx.workspace.alloc_bytes(256);
+            return StepSubmitStatus::InProgress;
+        }
+        copy_token(ctx);
+        return StepSubmitStatus::Completed;
+    }
+
+    StepSubmitStatus poll_step_progress(const GpuStepContext& ctx) override {
+        REQUIRE(ctx.envelope == first_envelope);
+        CHECK(ctx.envelope->step_id == ctx.command.step_id);
+        CHECK(ctx.workspace.used_bytes() == 0);
+        (void)ctx.workspace.alloc_bytes(256);
+        if (progress == StepSubmitStatus::Completed ||
+            progress == StepSubmitStatus::TokensRecordedEarly) {
+            copy_token(ctx);
+            if (progress == StepSubmitStatus::TokensRecordedEarly) {
+                ctx.tokens_event->record(ctx.compute_stream);
+            }
+        }
+        return progress;
+    }
+
+    std::optional<model::DecisionNeeded> poll_decision(const model::StepCommand& command,
+                                                        std::uint64_t) override {
+        ++decision_polls;
+        model::DecisionNeeded needed;
+        needed.step_id     = command.step_id;
+        needed.flight_slot = command.flight_slot;
+        return needed;
+    }
+
+    StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override {
+        CHECK(ctx.envelope == first_envelope);
+        CHECK(ctx.workspace.used_bytes() == 0);
+        (void)ctx.workspace.alloc_bytes(256);
+        return decision;
+    }
+
+    void on_release_vision_keys(std::span<const Hash128> keys) override {
+        released_keys += keys.size();
+    }
+
+    void on_cancel_step(std::uint32_t slot) override { cancelled.push_back(slot); }
+
+    bool is_step_retired(std::uint32_t slot) const override {
+        if (!cancelled.empty()) { return ++cancel_polls >= 3; }
+        return !hold_first_reader || slot != first_envelope->flight_slot;
+    }
+
+    std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand&,
+                                                          ConstMemorySpan staging) override {
+        TokenId token;
+        std::memcpy(&token, staging.data, sizeof(token));
+        model::SequenceStepOutput out;
+        out.generated_tokens.push_back(token);
+        return {out};
+    }
+};
+
+} // namespace
+
+TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and reader retirement") {
+    Rung0Harness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
+    const TokenId initial = 73;
+    copy_bytes(h.device_arena.span().subspan(0, sizeof(initial)),
+               ConstMemorySpan{reinterpret_cast<const std::byte*>(&initial), sizeof(initial),
+                               MemoryKind::Cpu, -1},
+               h.ctx.compute_view());
+
+    AsyncStepExecutor executor;
+    GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
+                                executor);
+    auto first = decode_envelope(10, 2);
+    backend.submit_envelope(first);
+    CHECK(executor.first_envelope != &first);
+    first.step_id = 99;
+    CHECK(backend.poll_outcomes(1).empty());
+    CHECK(backend.poll_decisions(1).empty());
+    CHECK(executor.decision_polls == 0);
+
+    auto second = decode_envelope(11, 0);
+    auto& cmd   = second.replica_commands.front();
+    cmd.released_vision_keys.emplace_back();
+    auto& clear           = cmd.context_patch.record_ops.emplace_back();
+    clear.kind            = context::RecordOp::Kind::ClearState;
+    clear.dst_tier        = context::StorageTier::Device;
+    clear.dst_byte_offset = 0;
+    clear.bytes           = sizeof(TokenId);
+
+    StepSubmitStatus terminal = StepSubmitStatus::Completed;
+    SUBCASE("InProgress holds the next flight until its suffix is submitted") {
+        backend.submit_envelope(second);
+    }
+    SUBCASE("Executor records the token event before handing back retirement") {
+        backend.submit_envelope(second);
+        terminal = StepSubmitStatus::TokensRecordedEarly;
+    }
+    SUBCASE("A decision may require another decision and then asynchronous work") {
+        executor.progress = StepSubmitStatus::AwaitingDecision;
+        CHECK(backend.poll_outcomes(2).empty());
+        backend.submit_envelope(second);
+        CHECK(backend.poll_outcomes(3).empty());
+        for (const auto result : {StepSubmitStatus::AwaitingDecision, StepSubmitStatus::InProgress}) {
+            const auto needed = backend.poll_decisions(4);
+            REQUIRE(needed.size() == 1);
+            CHECK(needed.front().step_id == 10);
+            CHECK(backend.poll_decisions(4).empty());
+            model::DecisionBatch batch;
+            batch.step_id     = needed.front().step_id;
+            batch.flight_slot = needed.front().flight_slot;
+            executor.decision = result;
+            backend.submit_decisions(batch);
+        }
+        CHECK(executor.decision_polls == 2);
+        executor.progress = StepSubmitStatus::InProgress;
+    }
+
+    const auto polls = executor.decision_polls;
+    CHECK(backend.poll_decisions(5).empty());
+    CHECK(executor.decision_polls == polls);
+    CHECK(backend.poll_outcomes(5).empty());
+    CHECK(executor.dispatched == std::vector<model::StepId>{10});
+    CHECK(executor.released_keys == 0);
+    CHECK(backend.patch_stats().clear_state_ops == 0);
+
+    executor.hold_first_reader = true;
+    executor.progress          = terminal;
+    auto tokens                = backend.poll_outcomes(6);
+    CHECK(executor.dispatched == std::vector<model::StepId>{10, 11});
+    CHECK(executor.released_keys == 1);
+    CHECK(backend.patch_stats().clear_state_ops == 1);
+    h.ctx.synchronize();
+    for (auto& out : backend.poll_outcomes(7)) { tokens.push_back(std::move(out)); }
+    REQUIRE(tokens.size() == 2);
+    for (const auto& out : tokens) {
+        CHECK((out.step_id == 10 || out.step_id == 11));
+        CHECK(out.tokens_ready);
+        CHECK_FALSE(out.device_retired);
+        REQUIRE(out.outputs.size() == 1);
+        REQUIRE(out.outputs.front().generated_tokens.size() == 1);
+        CHECK(out.outputs.front().generated_tokens.front() == (out.step_id == 10 ? initial : 0));
+    }
+    CHECK(tokens[0].step_id != tokens[1].step_id);
+    CHECK(backend.poll_outcomes(8).empty());
+    CHECK_THROWS_AS(backend.submit_envelope(second), std::logic_error);
+
+    executor.hold_first_reader = false;
+    const auto retired = backend.poll_outcomes(9);
+    REQUIRE(retired.size() == 2);
+    CHECK(retired[0].step_id == 10);
+    CHECK(retired[1].step_id == 11);
+    for (const auto& out : retired) {
+        CHECK_FALSE(out.tokens_ready);
+        CHECK(out.device_retired);
+        CHECK(out.completed_epochs.compute_epoch == out.step_id);
+    }
+    CHECK(backend.poll_outcomes(10).empty());
+}
+
+TEST_CASE("GpuExecutionBackend cancels only dispatched steps and drains their readers") {
+    Rung0Harness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
+    AsyncStepExecutor executor;
+    {
+        GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
+                                    executor);
+        backend.submit_envelope(decode_envelope(10, 2));
+        backend.submit_envelope(decode_envelope(11, 0));
+    }
+    CHECK(executor.dispatched == std::vector<model::StepId>{10});
+    CHECK(executor.cancelled == std::vector<std::uint32_t>{2});
+    CHECK(executor.cancel_polls >= 3);
 }

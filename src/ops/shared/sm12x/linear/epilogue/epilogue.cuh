@@ -90,6 +90,22 @@ store_mma_fragment_warp_bf16(const ContiguousBf16Output& output, const Epilogue&
                              int row, int token, float4 v, int rows, int tokens,
                              int first_token = 0) {
     if constexpr (!Epilogue::kHasResidual) {
+        if constexpr (CheckRowBounds) {
+            if (((rows | output.ld) & 1) != 0) {
+                if (token < tokens && (!TokenWindow || token >= first_token)) {
+                    if (row < rows) output.store(row, token, epilogue.apply(row, token, v.x));
+                    if (row + 8 < rows)
+                        output.store(row + 8, token, epilogue.apply(row + 8, token, v.z));
+                }
+                if (token + 1 < tokens && (!TokenWindow || token + 1 >= first_token)) {
+                    if (row < rows)
+                        output.store(row, token + 1, epilogue.apply(row, token + 1, v.y));
+                    if (row + 8 < rows)
+                        output.store(row + 8, token + 1, epilogue.apply(row + 8, token + 1, v.w));
+                }
+                return;
+            }
+        }
         if constexpr (Epilogue::kHasBias) {
             const float b0 =
                 (!CheckRowBounds || row < rows) ? __bfloat162float(epilogue.bias[row]) : 0.0F;

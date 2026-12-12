@@ -301,6 +301,7 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
         out.proposal.head =
             bind_proj(reader, binder, out.device_loader, "proposal/head", "proposal/head");
         out.proposal.token_ids = out.device_loader.bind_tensor("proposal/token_ids");
+        out.proposal.indexed   = (out.proposal.token_ids.data != nullptr);
     }
 
     // 5. Optional MTP

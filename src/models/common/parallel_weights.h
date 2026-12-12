@@ -10,6 +10,7 @@
 #include "ninfer/core/weight_view.h"
 #include "ninfer/model/sharding.h"
 #include "ninfer/model/topology.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -26,6 +27,16 @@ class ExecutionView;
 } // namespace ninfer
 
 namespace ninfer::models::common {
+
+struct ProjWeight {
+    Weight weight{};
+    ops::ActivationPolicy policy = ops::ActivationPolicy::A16Only;
+};
+
+struct DenseMlpWeights {
+    ProjWeight gate_up; // [2*local_I, H]
+    ProjWeight down;    // [H, local_I]
+};
 
 // Platform-agnostic L2 parallel weight loader shared across all models (Qwen3.5/Qwen4/GLM/Inkling2).
 // Chains: plan_rank_weights -> build_rank_tensor_requests (skipping Omitted) ->

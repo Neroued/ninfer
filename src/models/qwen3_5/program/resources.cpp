@@ -427,9 +427,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
             max_graph_batch);
     }
     if (has_dflash_weights) {
-        dflash_exec = std::make_unique<Qwen35DFlashExecutor>(
-            model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok,
-            max_graph_batch);
+        dflash_exec = std::make_unique<common::dflash::DFlashExecutor>(
+            bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings));
     }
     if (weights.vision.has_value() && model_cfg.vision.has_value()) {
         vision_encoder = std::make_unique<qwen::vision::QwenVisionEncoder>(
@@ -442,7 +441,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
     if (dflash_exec) {
         llm_ws_bytes =
-            std::max(llm_ws_bytes, dflash_exec->workspace_bytes(max_tok, max_graph_batch));
+            std::max(llm_ws_bytes, dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w));
     }
     llm_ws_bytes = std::max(llm_ws_bytes, common::CoupledVocabExecutor::workspace_bytes(vcfg));
     llm_ws_bytes = align_up(llm_ws_bytes + kWorkspaceAlignPadBytes, 256U);

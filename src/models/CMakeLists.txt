@@ -51,7 +51,32 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
         ninfer_ops_attention)
     ninfer_apply_warnings(ninfer_qwen_vision)
 
-    if(TARGET ninfer_ops_linear_attention)
+    if(TARGET ninfer_ops_residual)
+      add_library(ninfer_models_dflash STATIC
+        common/dflash/config.cpp
+        common/dflash/executor.cpp)
+      target_include_directories(ninfer_models_dflash
+        PUBLIC "${PROJECT_SOURCE_DIR}/src/models")
+      target_link_libraries(ninfer_models_dflash
+        PUBLIC
+          ninfer_models_common
+          ninfer_ops_attention
+          ninfer_ops_residual)
+      ninfer_apply_warnings(ninfer_models_dflash)
+      ninfer_assert_no_compile_dependency(ninfer_models_dflash
+        ninfer_gpu_runtime
+        ninfer_gpu_internal)
+      ninfer_assert_no_link_dependency(ninfer_models_dflash
+        ninfer_engine
+        ninfer_frontends
+        ninfer_protocol
+        ninfer_grammar
+        ninfer_distributed
+        ninfer_serve
+        ninfer_net)
+    endif()
+
+    if(TARGET ninfer_ops_linear_attention AND TARGET ninfer_models_dflash)
       add_subdirectory(qwen3_5)
     endif()
   endif()

@@ -374,7 +374,7 @@ struct Qwen35InstanceState {
 
     std::unique_ptr<Qwen35TextExecutor> text_exec;
     std::unique_ptr<Qwen35MtpExecutor> mtp_exec;
-    std::unique_ptr<Qwen35DFlashExecutor> dflash_exec;
+    std::unique_ptr<common::dflash::DFlashExecutor> dflash_exec;
     std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
     std::unique_ptr<qwen::vision::QwenVisionEncoder> vision_encoder;
     VisionItemStore vision_store;

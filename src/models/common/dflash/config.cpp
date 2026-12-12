@@ -1,0 +1,111 @@
+#include "common/dflash/config.h"
+
+#include "ninfer/artifact/schema.h"
+#include "ninfer/json/json.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <string_view>
+
+namespace ninfer::models::common::dflash {
+namespace {
+
+using artifact::ArtifactError;
+
+std::uint32_t dimension(json::Val obj, std::string_view key) {
+    const auto n = artifact::require_u64(obj.find(key), key, true);
+    if (n > std::numeric_limits<std::int32_t>::max()) {
+        throw ArtifactError("DFlash: " + std::string(key) + " exceeds tensor dimension range");
+    }
+    return static_cast<std::uint32_t>(n);
+}
+
+float positive_float(json::Val obj, std::string_view key, float fallback) {
+    const auto value = obj.find(key);
+    if (!value.valid()) { return fallback; }
+    const float result = value.is_number() ? static_cast<float>(value.as_f64()) : 0.F;
+    if (!std::isfinite(result) || result <= 0.F) {
+        throw ArtifactError("DFlash: " + std::string(key) + " must be positive finite FP32");
+    }
+    return result;
+}
+
+} // namespace
+
+DFlashConfig parse_dflash_config(const artifact::Reader& reader, std::uint32_t target_layers,
+                                 std::uint32_t vocab_size) {
+    const auto& dir = reader.directory();
+    DFlashConfig df{};
+    df.is_v2 = dir.components.contains("dflash2");
+    if (!df.is_v2 && !dir.components.contains("dflash")) { return df; }
+
+    df.present             = true;
+    df.binding_prefix      = df.is_v2 ? "dflash2" : "dflash";
+    const auto dc          = dir.component(df.binding_prefix).config;
+    df.num_hidden_layers   = dimension(dc, "num_hidden_layers");
+    df.intermediate_size   = dimension(dc, "intermediate_size");
+    df.num_attention_heads = dimension(dc, "num_attention_heads");
+    df.num_key_value_heads = dimension(dc, "num_key_value_heads");
+    df.head_dim            = dimension(dc, "head_dim");
+    if (df.num_attention_heads % df.num_key_value_heads != 0) {
+        throw ArtifactError("DFlash: query heads must be divisible by KV heads");
+    }
+    if (df.head_dim % 2 != 0) { throw ArtifactError("DFlash: head_dim must be even"); }
+    df.rms_norm_eps = positive_float(dc, "rms_norm_eps", df.rms_norm_eps);
+    if (const auto rp = dc.find("rope_parameters"); rp.valid()) {
+        if (!rp.is_object()) { throw ArtifactError("DFlash: invalid rope_parameters"); }
+        df.rope_theta = positive_float(rp, "rope_theta", df.rope_theta);
+    }
+    if (const auto causal = dc.find("is_causal"); causal.valid()) {
+        if (!causal.is_bool()) { throw ArtifactError("DFlash: is_causal must be boolean"); }
+        df.is_causal = causal.as_bool();
+    }
+    const auto layers = dc.find("layer_types");
+    if (!layers.is_array() || layers.size() != df.num_hidden_layers) {
+        throw ArtifactError("DFlash: layer_types length mismatch");
+    }
+    for (const auto layer : layers.array()) {
+        if (layer.is_string() && layer.as_string() == "sliding_attention") {
+            df.layer_types.push_back(DraftLayerKind::SlidingAttention);
+        } else if (layer.is_string() && layer.as_string() == "full_attention") {
+            df.layer_types.push_back(DraftLayerKind::FullAttention);
+        } else {
+            throw ArtifactError("DFlash: unknown layer type");
+        }
+    }
+    if (df.num_sliding_layers() > 0 || dc.contains("sliding_window")) {
+        df.sliding_window = dimension(dc, "sliding_window");
+    }
+
+    const auto draft = dc.find("dflash_config");
+    const auto taps  = draft.find("target_layer_ids");
+    if (!taps.is_array() || taps.empty()) {
+        throw ArtifactError("DFlash: target_layer_ids must be a nonempty array");
+    }
+    for (const auto tap : taps.array()) {
+        const auto id = artifact::require_u64(tap, "target layer index", false);
+        if (id >= target_layers ||
+            std::ranges::find(df.target_layer_ids, id) != df.target_layer_ids.end()) {
+            throw ArtifactError("DFlash: duplicate or out-of-range target layer index");
+        }
+        df.target_layer_ids.push_back(static_cast<std::uint32_t>(id));
+    }
+    const auto mask = artifact::require_u64(draft.find("mask_token_id"), "mask_token_id", false);
+    if (mask >= vocab_size || mask > std::numeric_limits<TokenId>::max()) {
+        throw ArtifactError("DFlash: mask_token_id outside target vocabulary");
+    }
+    df.mask_token_id = static_cast<TokenId>(mask);
+    if (df.is_v2) {
+        df.conv_kernel_size = dimension(draft, "conv_kernel_size");
+        df.conv_group_size  = dimension(draft, "conv_group_size");
+        df.selector_rank    = dimension(draft, "selector_rank");
+        df.selector_top_k   = dimension(draft, "selector_top_k");
+        if (df.conv_kernel_size != 2) {
+            throw ArtifactError("DFlash2: expected two-tap convolution");
+        }
+    }
+    return df;
+}
+
+} // namespace ninfer::models::common::dflash

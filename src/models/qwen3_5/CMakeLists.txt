@@ -22,6 +22,7 @@ target_link_libraries(ninfer_qwen3_5
   PUBLIC
     ninfer_model_contract
     ninfer_models_common
+    ninfer_models_dflash
   PRIVATE
     ninfer_qwen_vision
     ninfer_ops_base

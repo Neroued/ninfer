@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/dflash/weights.h"
 #include "common/parallel_weights.h"
 #include "common/qwen/vision/encoder.h"
 #include "qwen3_5/config.h"
@@ -9,7 +10,6 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/model/topology.h"
-#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/types.h"
 
 #include <cstdint>
@@ -19,10 +19,10 @@
 
 namespace ninfer::models::qwen3_5 {
 
-struct ProjWeight {
-    Weight weight{};
-    ops::ActivationPolicy policy = ops::ActivationPolicy::A16Only;
-};
+using common::ProjWeight;
+using common::DenseMlpWeights;
+using common::dflash::DFlashWeights;
+using common::dflash::ProposalHeadView;
 
 struct GdnLayerWeights {
     bool single_parent = true;
@@ -50,11 +50,6 @@ struct FullAttnLayerWeights {
     Tensor query_norm; // [D] BF16 (unit_offset=true)
     Tensor key_norm;   // [D] BF16 (unit_offset=true)
     ProjWeight output;
-};
-
-struct DenseMlpWeights {
-    ProjWeight gate_up; // [2*local_I, H]
-    ProjWeight down;    // [H, local_I]
 };
 
 struct MoeFfnWeights {
@@ -91,43 +86,6 @@ struct MtpWeights {
     MoeFfnWeights moe;
 };
 
-struct DFlashLayerWeights {
-    DraftLayerKind kind = DraftLayerKind::SlidingAttention;
-    Tensor input_norm;
-    Tensor post_attention_norm;
-    ProjWeight qkv;
-    Weight context_k; // Row slice of qkv for context_kv_materialize
-    Weight context_v; // Row slice of qkv for context_kv_materialize
-    Tensor query_norm;
-    Tensor key_norm;
-    ProjWeight output;
-    DenseMlpWeights mlp;
-    // DFlash2 dynamic grouped conv
-    Tensor attn_conv_base;
-    ProjWeight attn_conv_proj;
-    Tensor mlp_conv_base;
-    ProjWeight mlp_conv_proj;
-};
-
-struct DFlashWeights {
-    bool loaded = false;
-    bool is_v2  = false;
-    ProjWeight feature_projection;
-    Tensor context_norm;
-    Tensor final_norm;
-    std::vector<DFlashLayerWeights> layers;
-    // DFlash2 candidate selector
-    ProjWeight selector_hidden_proj;
-    Weight selector_pred_codebook;
-    Weight selector_succ_codebook;
-};
-
-struct ProposalWeights {
-    bool loaded = false;
-    ProjWeight head;
-    Tensor token_ids; // Device I32 [local_proposal_rows]
-};
-
 struct EmbeddedResources {
     std::string tokenizer_json;
     std::string tokenizer_config_json;
@@ -156,7 +114,7 @@ struct Qwen35Weights {
     std::optional<qwen::vision::VisionWeights> vision;
     MtpWeights mtp;
     DFlashWeights dflash;
-    ProposalWeights proposal;
+    ProposalHeadView proposal;
     EmbeddedResources resources;
 
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept {

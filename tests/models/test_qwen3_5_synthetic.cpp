@@ -6,6 +6,7 @@
 #include <doctest.h>
 
 #include "common/coupled_vocab.h"
+#include "common/dflash/executor.h"
 #include "qwen3_5/config.h"
 #include "qwen3_5/context_schema.h"
 #include "qwen3_5/execution/dflash.h"
@@ -20,6 +21,7 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
+#include "ninfer/core/weight_view.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/linear_attention/types.h"
@@ -34,6 +36,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 
@@ -302,17 +305,21 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2) {
     return p;
 }
 
+struct SyntheticArtifact {
+    std::filesystem::path path;
+    ~SyntheticArtifact() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
 void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
-    const auto path = build_synthetic_qwen35(is_moe, dflash_v2);
-    struct Guard {
-        std::filesystem::path p;
-        ~Guard() { std::error_code ec; std::filesystem::remove(p, ec); }
-    } g{path};
+    const SyntheticArtifact file{build_synthetic_qwen35(is_moe, dflash_v2)};
 
     DeviceContext dev(0);
     auto exec = dev.compute_view();
 
-    artifact::Reader reader(path.string());
+    artifact::Reader reader(file.path);
     REQUIRE(is_qwen3_5_artifact(reader));
     const auto cfg = parse_config(reader);
 
@@ -327,6 +334,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
     lopts.load_proposal = true;
     auto weights        = load_weights(reader, cfg, topo, 0, 0, exec, lopts);
     dev.synchronize(StreamDomain::Compute);
+    REQUIRE(weights.proposal.indexed);
 
     ContextBuildOptions copts{};
     copts.kv_quant      = kv_mode;
@@ -348,7 +356,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
 
     Qwen35TextExecutor text_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
     Qwen35MtpExecutor mtp_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
-    Qwen35DFlashExecutor dflash_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
+    common::dflash::DFlashExecutor dflash_exec(bind_dflash(cfg, ctx_layout, weights, rid, comm));
 
     common::CoupledVocabConfig vcfg{};
     vcfg.vocab_size     = static_cast<std::int32_t>(cfg.text.vocab_size);
@@ -571,6 +579,256 @@ TEST_CASE("Synthetic Qwen3.5 Dense + FP8 KV + MTP + DFlash2 full-stack") {
 
 TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
     run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, KvQuantMode::Int8G64);
+}
+
+TEST_CASE("Shared DFlash parser checks the draft geometry and target domain") {
+    const SyntheticArtifact file{std::filesystem::temp_directory_path() /
+                                 ("synth_dflash_config_" + std::to_string(::getpid()) + ".ninfer")};
+    SynthBuilder builder;
+    builder.add_bf16("text/token_embedding", {1, 1});
+    const auto parse = [&](const std::string& config) {
+        std::string components = R"("text":{"config":{}})";
+        if (!config.empty()) { components += "," + config; }
+        builder.write_to(file.path, components);
+        return common::dflash::parse_dflash_config(artifact::Reader(file.path), 2, 512);
+    };
+    CHECK_FALSE(parse("").present);
+    const std::string base =
+        R"("dflash2":{"config":{"num_hidden_layers":1,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"layer_types":["sliding_attention"],"sliding_window":64,"is_causal":true,"dflash_config":{"target_layer_ids":[1,0],"mask_token_id":511,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})";
+    const auto df = parse(base);
+    CHECK(df.is_causal);
+    CHECK(df.num_sliding_layers() == 1);
+    CHECK(df.target_layer_ids == std::vector<std::uint32_t>{1, 0});
+    const auto full = parse(
+        R"("dflash":{"config":{"num_hidden_layers":1,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"layer_types":["full_attention"],"dflash_config":{"target_layer_ids":[0],"mask_token_id":0}}})");
+    CHECK_FALSE(full.is_causal);
+    CHECK(full.num_full_layers() == 1);
+
+    struct Invalid {
+        std::string_view field;
+        std::string_view replacement;
+    };
+
+    for (const auto& [field, replacement] :
+         std::array{Invalid{"true", "1"}, Invalid{"true", "null"}, Invalid{"true", R"("false")"},
+                    Invalid{R"("sliding_window":64,)", ""}, Invalid{"[1,0]", "[]"},
+                    Invalid{"[1,0]", "[1,1]"}, Invalid{"[1,0]", "[2]"},
+                    Invalid{"[1,0]", "[4294967296]"}, Invalid{"511", "512"}, Invalid{"128", "127"},
+                    Invalid{R"("num_attention_heads":4)", R"("num_attention_heads":3)"},
+                    Invalid{R"("conv_group_size":16)", R"("conv_group_size":0)"}}) {
+        CAPTURE(field);
+        CAPTURE(replacement);
+        std::string bad = base;
+        bad.replace(bad.find(field), field.size(), replacement);
+        CHECK_THROWS_AS((void)parse(bad), artifact::ArtifactError);
+    }
+}
+
+// Uniform attention makes the first mask's output depend only on how many masks are
+// visible. Both codebook formats represent the same single nonzero transition exactly.
+TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global head rows") {
+    using namespace common::dflash;
+    constexpr int H = 256, D = 128, Q = 4 * D, KV = 2 * D, I = 512;
+    constexpr int begin = 256, rows = 256, vocab_size = begin + rows;
+    constexpr int window = 64, rank = 256, top_k = 16;
+    constexpr std::size_t ring_bytes = KV * window * sizeof(std::uint16_t);
+    DeviceContext device(0);
+    auto exec = device.compute_view();
+    std::vector<DeviceBuffer> storage;
+    const auto upload = [&](const auto& data) {
+        const auto bytes = data.size() * sizeof(data[0]);
+        auto span        = storage.emplace_back(0, bytes).span();
+        copy_bytes(span, {reinterpret_cast<const std::byte*>(data.data()), bytes}, exec);
+        return span;
+    };
+    const auto matrix = [&](int n, int k, const auto& init, QType type = QType::BF16) {
+        const auto layout = type == QType::BF16 ? QuantLayout::Contiguous : QuantLayout::RowSplit;
+        auto g            = weight_geometry(type, layout,
+                                            std::array<std::uint64_t, 2>{static_cast<std::uint64_t>(n),
+                                                                         static_cast<std::uint64_t>(k)});
+        std::vector<std::byte> data(g.bytes);
+        if (type == QType::BF16) {
+            auto* values = reinterpret_cast<std::uint16_t*>(data.data());
+            for (int i = 0; i < n * k; ++i) { values[i] = f32_to_bf16(init(i)); }
+        } else {
+            for (int i = 0; i < n * k; ++i) { data[i] = static_cast<std::byte>(init(i)); }
+            // FP16 scale 1/2, stored Q8 codes 0 or 2
+            std::fill_n(reinterpret_cast<std::uint16_t*>(data.data() + g.scale_offset),
+                        g.scale_bytes / 2, 0x3800);
+        }
+        const WeightParent parent{g, MemoryKind::Device, 0, upload(data).data, {}};
+        return native_weight({g.shape, {{&parent, 0, g.elements}}});
+    };
+    const auto zero = [](int) { return 0; };
+    const auto ones = [&](int n) {
+        return Tensor(upload(std::vector<std::uint16_t>(n, f32_to_bf16(1))), DType::BF16, {n});
+    };
+    const auto scalar = [&](int value) {
+        return Tensor(upload(std::array{value}), DType::I32, {1});
+    };
+    const auto read = [&]<typename T>(const Tensor& tensor) {
+        std::vector<T> data(tensor.numel());
+        copy_bytes({reinterpret_cast<std::byte*>(data.data()), data.size() * sizeof(T)},
+                   tensor.const_memory_span(), exec);
+        return data;
+    };
+
+    // Anchor embedding +1, masks -1. The first residual channel becomes -1 - 4*mean(V).
+    // For the first mask this is -1 with causal visibility and +1 with four visible tokens.
+    const auto embedding = matrix(rows, H, [](int i) { return i < H ? 1 : -1; });
+    const ProjWeight output{matrix(rows, H, [](int i) { return i == 9 * H + 1 ? -4 : 0; })};
+    ProposalHeadView proposal{};
+    proposal.loaded = true;
+    proposal.head.weight =
+        matrix(rows, H, [](int i) { return i == 3 * H ? 1 : (i == 7 * H ? -1 : 0); });
+    const DFlashGeometry geometry{
+        .hidden_size       = H,
+        .vocab_size        = vocab_size,
+        .vocab_shard_begin = begin,
+        .swa_capacity      = window,
+        .swa_padded_cap    = window,
+        .swa_k_field       = {0, ring_bytes, ring_bytes, DType::BF16, 1},
+        .swa_v_field       = {ring_bytes, ring_bytes, ring_bytes, DType::FP16, 1},
+        .has_swa_fields    = true};
+    DFlashConfig cfg{};
+    cfg.present             = true;
+    cfg.num_hidden_layers   = 1;
+    cfg.intermediate_size   = I;
+    cfg.num_attention_heads = Q / D;
+    cfg.num_key_value_heads = KV / D;
+    cfg.head_dim            = D;
+    cfg.sliding_window      = window;
+    cfg.layer_types         = {DraftLayerKind::SlidingAttention};
+    cfg.mask_token_id       = begin + 1;
+    cfg.conv_kernel_size    = 2;
+    cfg.conv_group_size     = 16;
+    cfg.selector_rank       = rank;
+    cfg.selector_top_k      = top_k;
+
+    DFlashWeights weights{};
+    weights.loaded       = true;
+    weights.context_norm = weights.final_norm = ones(H);
+    weights.feature_projection.weight         = matrix(H, H, zero);
+    auto& layer                               = weights.layers.emplace_back();
+    layer.input_norm = layer.post_attention_norm = ones(H);
+    layer.query_norm = layer.key_norm = ones(D);
+    layer.qkv.weight = matrix(Q + 2 * KV, H, [](int i) { return i == (Q + KV) * H ? 1 : 0; });
+    layer.context_k = layer.context_v = matrix(KV, H, zero);
+    layer.output.weight               = matrix(H, Q, [](int i) { return i == 0 ? -4 : 0; });
+    layer.mlp.gate_up.weight          = matrix(2 * I, H, zero);
+    layer.mlp.down.weight             = matrix(H, I, zero);
+    std::vector<std::uint16_t> taps(4 * H);
+    for (int i = 0; i < 4 * H; ++i) { taps[i] = f32_to_bf16((i / H) % 2 == 0 ? 1 : 0); }
+    layer.attn_conv_base = layer.mlp_conv_base = Tensor(upload(taps), DType::BF16, {H, 2, 2});
+    layer.attn_conv_proj.weight = layer.mlp_conv_proj.weight = matrix(4 * H / 16, H, zero);
+    weights.selector_hidden_proj.weight = matrix(rank, H, [](int i) { return i == 1 ? -8 : 0; });
+
+    DeviceBuffer ring(0, 2 * ring_bytes);
+    zero_device_bytes_kernel_async(ring.span(), exec);
+    const Tensor offsets(upload(std::array<std::int64_t, 1>{0}), DType::I64, {1});
+    // Fork a ring with an unrelated state field between K and V. The zero projections
+    // overwrite only the accepted slot, leaving the source and unaccepted slot intact.
+    {
+        constexpr std::size_t gap = 256, image = 2 * ring_bytes + gap;
+        auto separated = geometry;
+        separated.swa_v_field.offset_bytes += gap;
+        const DFlashExecutor executor({cfg, weights, proposal, embedding, output, separated});
+        DeviceBuffer scratch(0, executor.workspace_bytes(2, 1));
+        WorkspaceArena ws(scratch.span());
+        std::vector<std::uint16_t> state(image, 0);
+        std::fill_n(state.begin(), image / 2, 0x3c00);
+        const auto images = upload(state);
+        const Tensor dst(upload(std::array<std::int64_t, 1>{image}), DType::I64, {1});
+        const Tensor positions(upload(std::array{1, 2}), DType::I32, {2, 1});
+        executor.materialize_prefix(ones(2 * H).view({H, 2}), positions, scalar(1), {}, 0, 2,
+                                    {images, offsets, dst, image, 1}, nullptr, ws, exec);
+        device.synchronize(StreamDomain::Compute);
+        copy_bytes({reinterpret_cast<std::byte*>(state.data()), 2 * image}, images, exec);
+        CHECK(state[image / 2 + ring_bytes / 2] == 0);
+        for (const auto field : {std::size_t{0}, (ring_bytes + gap) / 2}) {
+            CHECK(state[field + D] == 0x3c00);
+            CHECK(state[image / 2 + field] == 0x3c00);
+            CHECK(state[image / 2 + field + D] == 0);
+            CHECK(state[image / 2 + field + 2 * D] == 0x3c00);
+        }
+    }
+
+    ops::SamplingConfig sampling{};
+    sampling.temperature = 0.F;
+    DFlashProposeInput in{};
+    in.anchors   = scalar(begin);
+    in.frontiers = scalar(0);
+    in.live_rows = scalar(1);
+    in.state     = {ring.span(), offsets, offsets, ring.size(), 1};
+    in.sampling_configs =
+        reinterpret_cast<const ops::SamplingConfig*>(upload(std::array{sampling}).data);
+    const common::CoupledVocabExecutor vocab(
+        {.vocab_size = vocab_size, .shard_begin = begin, .shard_rows = rows, .hidden_size = H});
+    const auto run = [&](int width, bool causal, model::ProposalHeadMode mode) {
+        CAPTURE(width);
+        CAPTURE(causal);
+        CAPTURE(mode);
+        cfg.is_causal    = causal;
+        in.block_width   = width;
+        in.valid_columns = scalar(width);
+        in.proposal_head = mode;
+        const int steps  = width - 1;
+        const DFlashExecutor executor({cfg, weights, proposal, embedding, output, geometry});
+        DeviceBuffer scratch(0, executor.workspace_bytes(width, 1));
+        WorkspaceArena ws(scratch.span());
+        DeviceBuffer drafts(0, steps * 4), ids(0, top_k * steps * 4), pq(0, top_k * steps * 4),
+            confidence(0, steps * 4);
+        DFlashProposeOutputs out{Tensor(drafts.span(), DType::I32, {steps, 1}),
+                                 Tensor(ids.span(), DType::I32, {top_k, steps, 1}),
+                                 Tensor(pq.span(), DType::FP32, {top_k, steps, 1}),
+                                 Tensor(confidence.span(), DType::FP32, {steps, 1})};
+        executor.propose_block(in, vocab, out, ws, exec);
+        device.synchronize(StreamDomain::Compute);
+        const auto tokens = read.operator()<std::int32_t>(out.drafts);
+        if (cfg.is_v2) {
+            const auto candidates    = read.operator()<std::int32_t>(out.candidate_ids);
+            const auto probabilities = read.operator()<float>(out.proposal_q);
+            const auto conf          = read.operator()<float>(out.confidence);
+            for (int t = 0; t < steps; ++t) {
+                const auto first = candidates.begin() + t * top_k;
+                CHECK(std::count(first, first + top_k, tokens[t]) == 1);
+                CHECK(std::isfinite(conf[t]));
+                CHECK(conf[t] > 0.F);
+                CHECK(conf[t] <= 1.F);
+                for (int k = 0; k < top_k; ++k) {
+                    const auto i = t * top_k + k;
+                    CHECK(candidates[i] >= begin);
+                    CHECK(candidates[i] < vocab_size);
+                    CHECK(probabilities[i] == (candidates[i] == tokens[t] ? 1.F : 0.F));
+                }
+            }
+        }
+        return tokens;
+    };
+    using enum model::ProposalHeadMode;
+    CHECK(run(4, true, Optimized).front() == begin + 7);
+    CHECK(run(4, false, Optimized).front() == begin + 3);
+    CHECK(run(4, true, Full).front() == begin + 9);
+    cfg.is_v2 = weights.is_v2 = true;
+    for (const auto type : {QType::BF16, QType::Q8_G32_FP16}) {
+        CAPTURE(type);
+        // Predecessor 7 boosts successor 11 above the unary winner at the second step.
+        const auto codebook = [&](int token) {
+            const int code = type == QType::BF16 ? 1 : 2;
+            return matrix(
+                vocab_size, rank, [&](int i) { return i == token * rank ? code : 0; }, type);
+        };
+        weights.selector_pred_codebook = codebook(begin + 7);
+        weights.selector_succ_codebook = codebook(begin + 11);
+        const auto causal              = run(4, true, Optimized);
+        const auto symmetric           = run(4, false, Optimized);
+        CHECK(causal[0] == begin + 7);
+        CHECK(causal[1] == begin + 11);
+        CHECK(symmetric[0] == begin + 3);
+        CHECK(symmetric[1] == begin + 3);
+        CHECK(run(4, true, Full).front() == begin + 9);
+        CHECK(run(18, true, Optimized)[1] == begin + 11);
+    }
 }
 
 TEST_CASE("MediaPreprocessCache enforces bounded LRU eviction and concurrent singleflight") {

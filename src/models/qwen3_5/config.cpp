@@ -172,53 +172,7 @@ Qwen35Config parse_config(const artifact::Reader& reader) {
         out.mtp.is_moe  = t.is_moe;
     }
 
-    // Optional DFlash1 ("dflash") or DFlash2 ("dflash2") component
-    const bool has_df2 = dir.components.contains("dflash2");
-    const bool has_df1 = dir.components.contains("dflash");
-    if (has_df2 || has_df1) {
-        auto& df          = out.dflash;
-        df.present        = true;
-        df.is_v2          = has_df2;
-        df.binding_prefix = has_df2 ? "dflash2" : "dflash";
-        const auto& dcomp = dir.component(df.binding_prefix);
-        const json::Val dc = dcomp.config;
-        df.num_hidden_layers   = req_u32(dc, "num_hidden_layers", df.binding_prefix);
-        df.intermediate_size   = req_u32(dc, "intermediate_size", df.binding_prefix);
-        df.num_attention_heads = req_u32(dc, "num_attention_heads", df.binding_prefix);
-        df.num_key_value_heads = req_u32(dc, "num_key_value_heads", df.binding_prefix);
-        df.head_dim            = req_u32(dc, "head_dim", df.binding_prefix);
-        df.sliding_window      = req_u32(dc, "sliding_window", df.binding_prefix);
-        df.rms_norm_eps        = opt_f32(dc, "rms_norm_eps", 1.0e-6F);
-        if (auto rp = dc.find("rope_parameters"); rp.valid() && rp.is_object()) {
-            df.rope_theta = opt_f32(rp, "rope_theta", 10'000'000.0F);
-        }
-        const auto dlt = dc.at("layer_types");
-        if (!dlt.is_array() || dlt.size() != df.num_hidden_layers) {
-            throw std::invalid_argument("qwen3_5: dflash layer_types length mismatch");
-        }
-        for (std::uint32_t l = 0; l < df.num_hidden_layers; ++l) {
-            const auto s = dlt.at(l).as_string();
-            if (s == "sliding_attention") {
-                df.layer_types.push_back(DraftLayerKind::SlidingAttention);
-            } else if (s == "full_attention") {
-                df.layer_types.push_back(DraftLayerKind::FullAttention);
-            } else {
-                throw std::invalid_argument("qwen3_5: unknown dflash layer_type: " + std::string(s));
-            }
-        }
-        const auto dfc = dc.at("dflash_config");
-        const auto tids = dfc.at("target_layer_ids");
-        for (const auto item : tids.array()) {
-            df.target_layer_ids.push_back(static_cast<std::uint32_t>(item.as_u64()));
-        }
-        df.mask_token_id = static_cast<TokenId>(dfc.at("mask_token_id").as_i64());
-        if (df.is_v2) {
-            df.conv_kernel_size = req_u32(dfc, "conv_kernel_size", "dflash2");
-            df.conv_group_size  = req_u32(dfc, "conv_group_size", "dflash2");
-            df.selector_rank    = req_u32(dfc, "selector_rank", "dflash2");
-            df.selector_top_k   = req_u32(dfc, "selector_top_k", "dflash2");
-        }
-    }
+    out.dflash = common::dflash::parse_dflash_config(reader, t.num_hidden_layers, t.vocab_size);
 
     out.eos_token_ids = parse_eos_from_generation_config(reader);
     if (out.eos_token_ids.empty()) {

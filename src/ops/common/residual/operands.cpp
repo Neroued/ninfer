@@ -47,6 +47,20 @@ void check_i32_contig_1d(const Tensor& t, std::int32_t len, const char* op, cons
             op, (std::string(name) + " must be contiguous I32 [len]").c_str());
 }
 
+void check_ple_token_ids(const Tensor& token_ids, const RaggedBatchView* ragged, const char* op) {
+    if (ragged != nullptr) {
+        require(ragged->total_tokens > 0 && ragged->num_seqs > 0, op, "invalid ragged batch");
+        check_i32_contig_1d(token_ids, ragged->total_tokens, op, "token_ids");
+    } else {
+        require(token_ids.data != nullptr && token_ids.dtype == DType::I32 &&
+                    token_ids.nb[0] == 4 && token_ids.ne[0] > 0 && token_ids.ne[1] > 0 &&
+                    token_ids.ne[2] == 1 && token_ids.ne[3] == 1 &&
+                    token_ids.nb[1] >= static_cast<std::int64_t>(token_ids.ne[0]) * 4 &&
+                    (token_ids.nb[1] % 4) == 0,
+                op, "batched token_ids must be I32 [T, B] with contiguous dim 0");
+    }
+}
+
 void check_state_view(const StateImageBatchView& st, const StateFieldSlice& field,
                       std::uint32_t layer_idx, std::int32_t num_seqs, DType expected_dtype,
                       std::size_t min_bytes, const char* op, const char* name) {
@@ -431,12 +445,8 @@ validate_ple_lookup(const Tensor& token_ids, const Tensor* valid_columns,
     out.hidden_size = H;
     out.format      = fmt;
     out.layout      = lay;
+    check_ple_token_ids(token_ids, ragged, kOp);
     if (ragged != nullptr) {
-        require(token_ids.data != nullptr && token_ids.dtype == DType::I32 &&
-                    token_ids.is_contiguous() && token_ids.ne[0] == ragged->total_tokens &&
-                    token_ids.ne[1] == 1 && token_ids.ne[2] == 1 && token_ids.ne[3] == 1 &&
-                    ragged->total_tokens > 0 && ragged->num_seqs > 0,
-                kOp, "ragged token_ids must be I32 [total_tokens]");
         require(embedding.ne[0] == H && embedding.ne[1] == ragged->total_tokens &&
                     embedding.ne[2] == 1 && embedding.ne[3] == 1,
                 kOp, "ragged embedding must be BF16 [H, N]");
@@ -447,12 +457,6 @@ validate_ple_lookup(const Tensor& token_ids, const Tensor* valid_columns,
         out.num_seqs  = ragged->num_seqs;
         out.is_ragged = true;
     } else {
-        require(token_ids.data != nullptr && token_ids.dtype == DType::I32 &&
-                    token_ids.nb[0] == 4 && token_ids.ne[0] > 0 && token_ids.ne[1] > 0 &&
-                    token_ids.ne[2] == 1 && token_ids.ne[3] == 1 &&
-                    token_ids.nb[1] >= static_cast<std::int64_t>(token_ids.ne[0]) * 4 &&
-                    (token_ids.nb[1] % 4) == 0,
-                kOp, "batched token_ids must be I32 [T, B] with contiguous dim 0");
         const auto T = token_ids.ne[0];
         const auto B = token_ids.ne[1];
         require(valid_columns != nullptr, kOp, "valid_columns required for batched lookup");
@@ -784,6 +788,34 @@ validate_ple_state_extract(const PleConvStateView& before, const Tensor& record_
                 after.state.dst_offsets.dtype == DType::I64 && after.state.dst_offsets.ne[0] == B,
             kOp, "after.dst_offsets invalid");
     return {D, B, R, false};
+}
+
+PleTokenTailExtractShape
+validate_ple_token_tail_extract(const Tensor& token_ids, const Tensor* accepted_columns,
+                                const RaggedBatchView* ragged, const PleTokenTailView& before,
+                                const PleTokenTailView& after, const Tensor* live_rows) {
+    constexpr const char* kOp = "ple_token_tail_extract";
+    check_ple_token_ids(token_ids, ragged, kOp);
+    const auto num_seqs = ragged ? ragged->num_seqs : token_ids.ne[1];
+    if (ragged != nullptr) {
+        require(accepted_columns == nullptr && live_rows == nullptr, kOp,
+                "accepted_columns and live_rows are batched only");
+        require(num_seqs < INT32_MAX, kOp, "cu_seqlens length exceeds I32");
+        check_i32_contig_1d(ragged->cu_seqlens, num_seqs + 1, kOp, "cu_seqlens");
+    } else {
+        require(accepted_columns != nullptr, kOp, "accepted_columns required for batched input");
+        check_i32_contig_1d(*accepted_columns, num_seqs, kOp, "accepted_columns");
+        if (live_rows != nullptr) { check_i32_contig_1d(*live_rows, num_seqs, kOp, "live_rows"); }
+    }
+    check_state_view(before.state, before.token_ids_field, before.layer_idx, num_seqs, DType::I32,
+                     2U * sizeof(std::int32_t), kOp, "before.token_ids");
+    check_state_view(after.state, after.token_ids_field, after.layer_idx, num_seqs, DType::I32,
+                     2U * sizeof(std::int32_t), kOp, "after.token_ids");
+    const auto& dst = after.state.dst_offsets;
+    require(dst.data != nullptr && dst.dtype == DType::I64 && dst.is_contiguous() &&
+                dst.ne[0] == num_seqs && dst.ne[1] == 1 && dst.ne[2] == 1 && dst.ne[3] == 1,
+            kOp, "after.dst_offsets must be contiguous I64 [num_seqs]");
+    return {token_ids.ne[0], num_seqs, ragged != nullptr};
 }
 
 std::size_t ple_gate_conv_add_scratch_bytes(std::int32_t features, std::int32_t max_tokens,

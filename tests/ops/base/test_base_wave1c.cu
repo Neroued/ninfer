@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -545,9 +546,18 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             return buffer;
         };
         auto da = upload(anchors), dbp = upload(positions), dlv = upload(live), dc = upload(cfgs);
-        for (const auto& [steps, ranks] : std::array<std::pair<int, int>, 7>{
-                 {{1, 0}, {3, 2}, {4, 2}, {8, 1}, {15, 0}, {15, 3}, {17, 2}}}) {
-            INFO("format=" << static_cast<int>(qt) << " steps=" << steps << " ranks=" << ranks);
+        struct PathCase {
+            int steps, ranks;
+            bool padded = false;
+        };
+        // Exercise identical padding rules on both sides of the parallel scoring threshold.
+        constexpr PathCase cases[] = {
+            {1, 0}, {3, 2}, {4, 2}, {8, 1}, {15, 0}, {15, 3}, {17, 2},
+            {3, 0, true}, {4, 0, true}, {3, 2, true}, {4, 2, true},
+        };
+        for (const auto& [steps, ranks, padded] : cases) {
+            INFO("format=" << static_cast<int>(qt) << " steps=" << steps << " ranks=" << ranks
+                           << " padded=" << padded);
             const int cols = steps * batch;
             const auto hidden = make_host_bf16(rank * cols, 5001, 0.3F);
             std::vector<int> ids(16 * cols);
@@ -558,6 +568,10 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
                     const int i = col * 16 + c;
                     ids[i] = (17 * col + 7 * c) % domain;
                     unary[i] = 2.0F - 0.05F * c;
+                    if (padded && (c >= 11 || (!ranks && c == col % 7))) {
+                        ids[i] = INT_MAX;
+                        unary[i] = 10000.0F; // Must lose even when this is the largest finite bias.
+                    }
                     if (ranks) {
                         keys[(c % ranks * cols + col) * 16 + c / ranks] =
                             pack_candidate_order_key(unary[i], ids[i]);
@@ -634,6 +648,11 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
                     for (int c = 0; c < 16; ++c) {
                         const int i = col * 16 + c;
                         if (ranks) { CHECK(merged[i] == (live[b] ? ids[i] : 0)); }
+                        if (ids[i] == INT_MAX) {
+                            CHECK(std::bit_cast<std::uint32_t>(q[i]) == 0U);
+                            scores[c] = -std::numeric_limits<double>::infinity();
+                            continue;
+                        }
                         decode_weight_row_f64(succ.host_view, ids[i], to);
                         scores[c] = unary[i];
                         for (int r = 0; r < rank; ++r) {
@@ -660,6 +679,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
                         u -= prob;
                     }
                     prev = ids[col * 16 + chosen];
+                    CHECK(drafts[col] != INT_MAX);
                     CHECK(drafts[col] == (live[b] ? prev : 0));
                 }
             }

@@ -47,4 +47,9 @@ void launch_ple_state_extract(const PleConvStateView& before, const Tensor& reco
                               const PleConvStateView& after, const Tensor* live_rows,
                               const common::ValidatedPleExtractOperands& v, cudaStream_t stream);
 
+void launch_ple_token_tail_extract(const Tensor& token_ids, const Tensor& columns,
+                                   const PleTokenTailView& before, std::int32_t eos,
+                                   const PleTokenTailView& after, const Tensor* live_rows,
+                                   const common::PleTokenTailExtractShape& shape, cudaStream_t stream);
+
 } // namespace ninfer::ops::sm12x::residual::ple

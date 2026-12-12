@@ -246,4 +246,23 @@ void ple_state_extract(const PleConvStateView& before, const Tensor& record_valu
                                                    nullptr, v, cuda_stream_of(exec));
 }
 
+void ple_token_tail_extract(const Tensor& token_ids, const Tensor& accepted_columns,
+                            const PleTokenTailView& before, std::int32_t eos,
+                            const PleTokenTailView& after, const Tensor* live_rows,
+                            const ExecutionView& exec) {
+    const auto shape = common::validate_ple_token_tail_extract(
+        token_ids, &accepted_columns, nullptr, before, after, live_rows);
+    sm12x::residual::ple::launch_ple_token_tail_extract(
+        token_ids, accepted_columns, before, eos, after, live_rows, shape, cuda_stream_of(exec));
+}
+
+void ple_token_tail_extract(const Tensor& token_ids, const RaggedBatchView& batch,
+                            const PleTokenTailView& before, std::int32_t eos,
+                            const PleTokenTailView& after, const ExecutionView& exec) {
+    const auto shape = common::validate_ple_token_tail_extract(
+        token_ids, nullptr, &batch, before, after, nullptr);
+    sm12x::residual::ple::launch_ple_token_tail_extract(
+        token_ids, batch.cu_seqlens, before, eos, after, nullptr, shape, cuda_stream_of(exec));
+}
+
 } // namespace ninfer::ops

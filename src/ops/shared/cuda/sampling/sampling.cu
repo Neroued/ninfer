@@ -2308,6 +2308,7 @@ __global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     int prev, token;
+    bool valid;
     float bias;
     if constexpr (Gathered) {
         // The preceding column may execute concurrently, so merge its keys
@@ -2321,11 +2322,14 @@ __global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
         __syncthreads();
         prev = step == 0 ? anchors[row] : local_ids[1][warp];
         token = local_ids[0][warp];
-        bias = lane < kPathCands ? local_unary[0][lane] : -CUDART_INF_F;
+        valid = lane < kPathCands && local_ids[0][lane] != INT_MAX;
+        bias = valid ? local_unary[0][lane] : 0.0F;
     } else {
         prev = step == 0 ? anchors[row] : ids[(col - 1) * kPathCands + warp];
         token = ids[col * kPathCands + warp];
-        bias = lane < kPathCands ? unary[col * kPathCands + lane] : -CUDART_INF_F;
+        const int index = col * kPathCands + lane;
+        valid = lane < kPathCands && ids[index] != INT_MAX;
+        bias = valid ? unary[index] : 0.0F;
     }
     using Chunk = CodebookChunk<Q8>;
     const auto p = Chunk::load(pred, prev == INT_MAX ? 0 : prev, lane);
@@ -2352,7 +2356,7 @@ __global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
         if (lane == 0) { scores[warp][c] = acc; }
     }
     __syncwarp();
-    const float score = lane < kPathCands ? scores[warp][lane] + bias : -CUDART_INF_F;
+    const float score = valid ? scores[warp][lane] + bias : -CUDART_INF_F;
     auto& result = transitions[col * kPathCands + warp];
     const int chosen = path_draw_rank(score, configs[row].temperature, configs[row].seed,
                                       positions[row] + step, result.probabilities,

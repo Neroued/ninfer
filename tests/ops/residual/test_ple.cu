@@ -482,6 +482,111 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
     run_gate_conv(512, 4, 4, false, true, false, false, false, true);
 }
 
+TEST_CASE("ple_token_tail_extract preserves raw IDs across checkpoints and graph replays") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    constexpr int eos = 73, canary = -9999;
+    constexpr auto invalid = static_cast<std::int64_t>(context::kInvalidByteOffset);
+
+    auto run = [&](int T, const std::vector<int>& lengths, bool ragged, bool inplace) {
+        const int B = static_cast<int>(lengths.size());
+        INFO("T=" << T << " B=" << B << " ragged=" << ragged << " inplace=" << inplace);
+        const int pitch = T + 3;
+        std::vector<int> starts{0}, live(B, 1);
+        for (int len : lengths) { starts.push_back(starts.back() + (ragged ? len : pitch)); }
+        if (!ragged && B > 7) { live[7] = 0; }
+        std::vector<int> ids(starts.back());
+        auto tokens = ragged ? alloc_tensor(dev, DType::I32, {starts.back()})
+                             : alloc_tensor(dev, DType::I32, {pitch, B});
+        if (!ragged) { tokens.tensor = tokens.tensor.slice(0, 0, T); }
+        auto columns = ragged ? upload_i32(dev, {B + 1}, starts) : upload_i32(dev, {B}, lengths);
+        auto mask = upload_i32(dev, {B}, live);
+        const RaggedBatchView batch{columns.tensor, {}, {}, B, starts.back(), T};
+
+        // Two slots per sequence. Compare every word, including unused layers and padding.
+        auto st = make_state_arena(dev, B, DType::I32, 2 * sizeof(int));
+        const auto image_bytes = static_cast<std::int64_t>(st.view.image_bytes);
+        const int words = static_cast<int>(st.view.image_bytes / sizeof(int));
+        std::vector<int> expected(2 * B * words, canary), got(expected.size());
+        std::vector<std::int64_t> src(B), dst(B);
+        constexpr int src_word = 4 + 8, cow_word = 8 + 2 * 12;
+        for (int b = 0; b < B; ++b) {
+            src[b] = (b == 2 || b == 3) ? invalid : b * image_bytes;
+            dst[b] = (inplace ? b : B + b) * image_bytes;
+            if (b == 6) { dst[b] = invalid; }
+            expected[b * words + src_word] = 100 + b;
+            expected[b * words + src_word + 1] = b == 1 ? eos : 500 + b;
+        }
+        h2d_sync(st.src_offs.tensor.data, src.data(), B * sizeof(src[0]));
+        h2d_sync(st.dst_offs.tensor.data, dst.data(), B * sizeof(dst[0]));
+        h2d_sync(st.arena.data(), expected.data(), expected.size() * sizeof(int));
+        PleTokenTailView before{st.view, {16, 32, 8, DType::I32, 3}, 1};
+        PleTokenTailView cow{st.view, {32, 48, 8, DType::I32, 3}, 2};
+        if (!inplace) {
+            before.state.dst_offsets = {};
+            cow.state.src_offsets = st.dst_offs.tensor;
+        }
+        const auto& after = inplace ? before : cow;
+
+        cudaGraph_t graph{};
+        cudaGraphExec_t ge{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        if (ragged) {
+            ple_token_tail_extract(tokens.tensor, batch, before, eos, after, exec);
+        } else {
+            ple_token_tail_extract(tokens.tensor, columns.tensor, before, eos, after,
+                                   B == 1 ? nullptr : &mask.tensor, exec);
+        }
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
+        for (int replay = 0; replay < 2; ++replay) {
+            INFO("replay=" << replay);
+            std::vector<int> accepted = lengths;
+            // First capture a shorter checkpoint. Replay with full acceptance at the same address.
+            if (!ragged && !inplace && replay == 0) {
+                for (auto& n : accepted) { n = std::min(n, 2); }
+            }
+            if (!ragged) { h2d_sync(columns.tensor.data, accepted.data(), B * sizeof(int)); }
+            for (int i = 0; i < starts.back(); ++i) { ids[i] = 0x40000000 + replay * 10000 + i; }
+            if (B > 4 && T >= 2) { ids[starts[4] + 1] = eos; }
+            h2d_sync(tokens.tensor.data, ids.data(), ids.size() * sizeof(int));
+            CUDA_CHECK(cudaGraphLaunch(ge, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            for (int b = 0; b < B; ++b) {
+                if (dst[b] == invalid || !live[b]) { continue; }
+                std::vector<int> history{eos, eos};
+                if (src[b] != invalid) {
+                    std::copy_n(expected.begin() + b * words + src_word, 2, history.begin());
+                }
+                const int n = std::clamp(accepted[b], 0, T);
+                const auto begin = ids.begin() + starts[b];
+                history.insert(history.end(), begin, begin + n);
+                const int out = inplace ? b * words + src_word : (B + b) * words + cow_word;
+                std::copy_n(history.end() - 2, 2, expected.begin() + out);
+            }
+            CUDA_CHECK(cudaMemcpy(got.data(), st.arena.data(), got.size() * sizeof(int),
+                                  cudaMemcpyDeviceToHost));
+            CHECK(got == expected);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(ge));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    };
+
+    for (bool inplace : {false, true}) {
+        for (int T : {1, 4, 8}) {
+            const int counts[] = {1, 0, 1, 0, 2, 5, 2, 1, -1, T + 3, T};
+            for (int B : {1, 16, 300}) {
+                std::vector<int> lengths(B);
+                for (int b = 0; b < B; ++b) { lengths[b] = counts[b % std::size(counts)]; }
+                run(T, lengths, false, inplace);
+            }
+        }
+        run(128, {1, 0, 1, 0, 2, 17, 2, 128, 0}, true, inplace);
+    }
+}
+
 TEST_CASE("PLE cold convolution and exact extraction with independently absent destinations") {
     DeviceContext dev(0);
     const auto exec = dev.compute_view();

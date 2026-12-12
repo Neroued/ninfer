@@ -177,6 +177,77 @@ TEST_CASE("PLE 3-format lookup reference (NF4 RowPagedG16_4K, Q8 RowSplit & RowP
     CHECK(ws_large > ws_small);
 }
 
+TEST_CASE("PLE token tail extraction validates batched and ragged operands") {
+    constexpr int B = 3, T = 4, N = 7;
+    const auto ids      = dummy_tensor(kBufA, DType::I32, {T + 2, B}).slice(0, 0, T);
+    const auto packed   = dummy_tensor(kBufA, DType::I32, {N});
+    const auto accepted = dummy_tensor(kBufB, DType::I32, {B});
+    const auto live     = dummy_tensor(kBufC, DType::I32, {B});
+    const auto offsets  = dummy_tensor(kBufD, DType::I64, {B});
+    const MemorySpan arena{reinterpret_cast<std::byte*>(kBufE), sizeof(kBufE)};
+    const PleTokenTailView state{
+        {arena, offsets, offsets, 256, B}, {16, 32, 8, DType::I32, 2}, 1};
+    const RaggedBatchView batch{dummy_tensor(kBufB, DType::I32, {B + 1}), {}, {}, B, N, T};
+
+    const auto batched =
+        validate_ple_token_tail_extract(ids, &accepted, nullptr, state, state, &live);
+    CHECK_FALSE(batched.is_ragged);
+    CHECK(batched.tokens == T);
+    CHECK(batched.num_seqs == B);
+    CHECK_NOTHROW(
+        (void)validate_ple_token_tail_extract(ids, &accepted, nullptr, state, state, nullptr));
+    const auto ragged =
+        validate_ple_token_tail_extract(packed, nullptr, &batch, state, state, nullptr);
+    CHECK(ragged.is_ragged);
+    CHECK(ragged.tokens == N);
+    CHECK(ragged.num_seqs == B);
+
+    auto bad_pitch    = ids;
+    bad_pitch.nb[1]   = 4 * T + 1;
+    auto short_pitch  = ids;
+    short_pitch.nb[1] = 4 * (T - 1);
+    for (const auto& bad :
+         {dummy_tensor(kBufA, DType::FP32, {T, B}), dummy_tensor(kBufA, DType::I32, {T, B, 2}),
+          ids.permute({1, 0, 2, 3}), bad_pitch, short_pitch}) {
+        CHECK_THROWS_AS(
+            (void)validate_ple_token_tail_extract(bad, &accepted, nullptr, state, state, &live),
+            std::invalid_argument);
+    }
+    for (const auto& bad : {Tensor{}, dummy_tensor(kBufB, DType::I32, {B - 1}),
+                            dummy_tensor(kBufB, DType::FP32, {B})}) {
+        CHECK_THROWS_AS(
+            (void)validate_ple_token_tail_extract(ids, &bad, nullptr, state, state, &live),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            (void)validate_ple_token_tail_extract(ids, &accepted, nullptr, state, state, &bad),
+            std::invalid_argument);
+    }
+    for (const auto& bad : {Tensor{}, accepted, dummy_tensor(kBufD, DType::I64, {B, 2}),
+                            dummy_tensor(kBufD, DType::I64, {B - 1})}) {
+        auto after              = state;
+        after.state.dst_offsets = bad;
+        CHECK_THROWS_AS((void)validate_ple_token_tail_extract(packed, nullptr, &batch, state,
+                                                              after, nullptr),
+                        std::invalid_argument);
+    }
+    auto small                            = state;
+    small.token_ids_field.per_layer_bytes = sizeof(std::int32_t);
+    CHECK_THROWS_AS(
+        (void)validate_ple_token_tail_extract(ids, &accepted, nullptr, small, state, nullptr),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        (void)validate_ple_token_tail_extract(ids, &accepted, nullptr, state, small, nullptr),
+        std::invalid_argument);
+    auto bad_batch       = batch;
+    bad_batch.cu_seqlens = accepted;
+    CHECK_THROWS_AS((void)validate_ple_token_tail_extract(packed, nullptr, &bad_batch, state,
+                                                          state, nullptr),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(
+        (void)validate_ple_token_tail_extract(ids, nullptr, &batch, state, state, nullptr),
+        std::invalid_argument);
+}
+
 TEST_CASE("SparseBlockIndexer and QSA O(1) workspace and exact FP64 references") {
     const SparseBlockIndexerGeometry qsa_g{128, 4, 4, 512, false};
     const SparseBlockIndexerGeometry kpool_g{128, 32, 4, 512, true};
@@ -231,9 +302,6 @@ TEST_CASE("SparseBlockIndexer and QSA O(1) workspace and exact FP64 references")
     CHECK(after_rope == std::array<std::int32_t, 3>{300, 301, 302});
     CHECK(after_rk[0] == 0x3C00);
     CHECK(after_rk[kQsaIndexHeadDim] == 0);
-
-    // Suppress unused buffer warnings in pure-CPU test
-    (void)kBufE;
 }
 
 } // TEST_SUITE

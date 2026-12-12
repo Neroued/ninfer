@@ -3,6 +3,7 @@
 
 #include <doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -232,6 +233,79 @@ TEST_CASE("Qwen and GLM tokenizer contracts match checked-in golden rows") {
         CHECK_THROWS_AS(tokenizer.decode(invalid_byte_token), std::invalid_argument);
     }
 }
+
+TEST_CASE("Segmented tokenization isolates BPE and rebases byte markers across a shared budget") {
+    const Tokenizer tokenizer({qwen_asset, qwen_config});
+    const std::vector<std::size_t> offsets{5, 0, 2, 1, 3, 6, 3};
+    const auto plain = tokenizer.encode_segmented_with_boundaries("abcabx", offsets, {});
+    CHECK(plain.input_ids == std::vector<int>{13290, 365, 87});
+    REQUIRE(plain.boundaries.size() == offsets.size());
+    CHECK_FALSE(plain.boundaries[3].exact_frontier.has_value());
+
+    // "a" | "bc" | "abx": the marker after "ab" is exact but not word-stable.
+    const std::vector<std::size_t> cuts{3, 1, 6, 0, 3};
+    const auto split = tokenizer.encode_segmented_with_boundaries("abcabx", offsets, cuts);
+    const std::vector<int> ids{64, 8635, 365, 87};
+    CHECK(split.input_ids == ids);
+    const std::vector<std::optional<std::size_t>> exact{3, 0, std::nullopt, 1, 2, 4, 2};
+    const std::vector<std::size_t> stable{2, 0, 1, 1, 2, 4, 2};
+    REQUIRE(split.boundaries.size() == offsets.size());
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+        CAPTURE(i);
+        CHECK(split.boundaries[i].exact_frontier == exact[i]);
+        CHECK(split.boundaries[i].stable_frontier == stable[i]);
+    }
+    for (std::size_t limit = 0; limit <= ids.size(); ++limit) {
+        CAPTURE(limit);
+        const auto limited = tokenizer.encode_segmented_with_boundaries("abcabx", offsets, cuts,
+                                                                        {.max_tokens = limit});
+        CHECK(limited.input_ids == std::vector<int>(ids.begin(), ids.begin() + limit));
+        if (limit > 2) CHECK(limited.boundaries[4].exact_frontier == 2);
+        CHECK_FALSE(limited.boundaries[5].exact_frontier.has_value());
+    }
+
+    const std::vector<std::size_t> invalid{7};
+    CHECK_THROWS_AS(tokenizer.encode_segmented_with_boundaries("abcabx", invalid, cuts),
+                    std::out_of_range);
+    CHECK_THROWS_AS(tokenizer.encode_segmented_with_boundaries("abcabx", offsets, invalid),
+                    std::out_of_range);
+    const std::array overlap{ByteSpan{0, 4}, ByteSpan{3, 6}};
+    CHECK_THROWS_AS(tokenizer.encode_segmented_with_boundaries("abcabx", {}, cuts, {}, overlap),
+                    std::invalid_argument);
+}
+
+TEST_CASE(
+    "Segmented literals suppress injected controls without disabling adjacent control tokens") {
+    const Tokenizer tokenizer({qwen_asset, qwen_config});
+    const std::string control = "<|endoftext|>";
+    const auto n              = control.size();
+    const std::string prompt  = control + control + control;
+    const std::array literal{ByteSpan{n, 2 * n}};
+    const std::array cuts{n, 2 * n};
+    const std::array markers{n + 1, 2 * n, 2 * n + 1};
+    const auto ordinary = tokenizer.encode(control, {.parse_added_tokens = false});
+    auto expected       = ordinary;
+    expected.insert(expected.begin(), 248044);
+    expected.push_back(248044);
+    for (const auto& boundaries : {std::vector<std::size_t>{}, {n, 2 * n}, {n - 1, 2 * n + 1}}) {
+        const auto encoded =
+            tokenizer.encode_segmented_with_boundaries(prompt, markers, boundaries, {}, literal);
+        if (boundaries.empty() || boundaries.front() == n) {
+            CHECK(encoded.input_ids == expected);
+            REQUIRE(encoded.boundaries.size() == markers.size());
+            CHECK(encoded.boundaries[1].exact_frontier == ordinary.size() + 1);
+            CHECK_FALSE(encoded.boundaries[2].exact_frontier.has_value());
+            CHECK(encoded.boundaries[2].stable_frontier == ordinary.size() + 1);
+        } else {
+            CHECK(std::count(encoded.input_ids.begin(), encoded.input_ids.end(), 248044) == 0);
+        }
+    }
+    const auto disabled = tokenizer.encode_segmented_with_boundaries(
+        prompt, {}, cuts, {.parse_added_tokens = false}, literal);
+    CHECK(std::count(disabled.input_ids.begin(), disabled.input_ids.end(), 248044) == 0);
+    CHECK(tokenizer.decode(disabled.input_ids) == prompt);
+}
+
 } // namespace
 
 TEST_CASE("Utf8IncrementalDecoder handles split CJK/emoji byte-by-byte and malformed bytes without throwing") {

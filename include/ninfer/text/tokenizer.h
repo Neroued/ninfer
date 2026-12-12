@@ -159,6 +159,12 @@ public:
     encode_with_boundaries(std::string_view text, std::span<const std::size_t> byte_boundaries,
                            EncodeOptions options                         = {},
                            std::span<const text::ByteSpan> literal_spans = {}) const;
+    // Segment cuts restart normalization, BPE and added-token matching. Byte markers still
+    // refer to the full input, and their frontiers retain the caller's order.
+    BoundaryEncodedText encode_segmented_with_boundaries(
+        std::string_view text, std::span<const std::size_t> byte_boundaries,
+        std::span<const std::size_t> segment_boundaries, EncodeOptions options = {},
+        std::span<const text::ByteSpan> literal_spans = {}) const;
     std::string decode(std::span<const TokenId> ids, DecodeOptions options = {}) const;
     [[nodiscard]] DecodedTokenView decoded_token(TokenId id) const;
     [[nodiscard]] std::string_view decode_token_bytes(TokenId id,

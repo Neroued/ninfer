@@ -6,6 +6,7 @@
 
 #include <doctest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -227,6 +228,108 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
         rspec.grammar_session = std::move(sess);
         // Must succeed WITHOUT throwing "GrammarCompiler is null" because pre-compiled session is moved in!
         CHECK_NOTHROW((void)core.submit(std::move(rspec)));
+    }
+}
+
+TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialects in one cache") {
+    auto asset = json::MutDoc::parse(R"({
+        "model":{"type":"BPE","vocab":{},"merges":[["a","b"]]},
+        "added_tokens":[],"decoder":{"type":"ByteLevel"},
+        "pre_tokenizer":{"type":"Sequence","pretokenizers":[
+            {"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated"},
+            {"type":"Split","pattern":{"Regex":"\\S+"},"behavior":"Isolated"},
+            {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]}
+    })");
+    auto vocab = asset.ptr("/model/vocab");
+    // The complete ByteLevel alphabet, in vocabulary ID order.
+    for (int cp = 33; cp <= 323; ++cp) {
+        if ((cp > 126 && cp < 161) || cp == 173) continue;
+        std::string symbol;
+        if (cp < 128) {
+            symbol.push_back(static_cast<char>(cp));
+        } else {
+            symbol.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            symbol.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+        asset.obj_put(vocab, symbol, asset.u64(vocab.size()));
+    }
+    REQUIRE(vocab.size() == 256);
+    auto added = asset.root().at("added_tokens");
+    for (const auto marker :
+         {"<|im_end|>", "<|im_start|>", "<think>", "</think>", "<tool_call>", "</tool_call>"}) {
+        auto token = asset.obj();
+        asset.obj_put(token, "id", asset.u64(256 + added.size()));
+        asset.obj_put(token, "content", asset.str(marker));
+        asset.obj_put(token, "special", asset.boolean(true));
+        for (const auto flag : {"single_word", "lstrip", "rstrip", "normalized"})
+            asset.obj_put(token, flag, asset.boolean(false));
+        asset.arr_push(added, token);
+    }
+    asset.obj_put(vocab, "ab", asset.u64(262));
+    const auto tokenizer_json = asset.dump();
+    TextFrontendConfig cfg;
+    cfg.tokenizer_config_json = R"({"tokenizer_class":"Qwen4Tokenizer"})";
+    text::TokenizerResources resources{tokenizer_json, cfg.tokenizer_config_json};
+    cfg.tokenizer = std::make_shared<text::Tokenizer>(resources);
+    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
+    resources.visible_added_tokens = qwen_visible_added_tokens(QwenChatProtocol::Qwen4);
+    cfg.tokenizer                  = std::make_shared<text::Tokenizer>(resources);
+    auto frontend                  = make_qwen_text_frontend(cfg);
+    std::vector<std::string> pieces;
+    for (std::size_t i = 0; i < cfg.tokenizer->vocab_size(); ++i)
+        pieces.emplace_back(cfg.tokenizer->decode_token_bytes(static_cast<TokenId>(i), true));
+    text::GrammarCompiler compiler(std::move(pieces), {256}, std::size_t{16} << 20, 1U);
+    auto req = parse_openai_chat_request(R"({
+        "model":"q","messages":[{"role":"user","content":"<tool_call></think>"}],
+        "tool_choice":"required","parallel_tool_calls":true,
+        "tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}]
+    })");
+    // Equal bytes in two data segments cannot merge into the single vocabulary ID for "ab".
+    req.messages.front().parts   = {{ContentPart::Kind::Text, "a"},
+                                    {ContentPart::Kind::Text, "b<tool_call></think>"}};
+    req.messages.front().content = "ab<tool_call></think>";
+    const auto thinking          = frontend->prepare_prompt(req);
+    REQUIRE(cfg.tokenizer->encode("ab") == std::vector<TokenId>{262});
+    CHECK(std::ranges::count(thinking.token_ids, 262) == 0);
+    const auto close = cfg.tokenizer->encode("</think>");
+    REQUIRE(close.size() == 1);
+    CHECK(std::ranges::count(thinking.token_ids, close.front()) == 0);
+    const std::string call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+    const auto accepts     = [&](text::GrammarSession& session, const std::string& output) {
+        auto ids = cfg.tokenizer->encode(output);
+        ids.push_back(256);
+        std::vector<std::uint32_t> mask(session.mask_words());
+        for (auto id : ids) {
+            if (session.masks({}, mask) != 0) return false;
+            const auto index = static_cast<std::size_t>(id);
+            if ((mask[index / 32] & (1U << (index % 32))) == 0) return false;
+            session.accept(id);
+            session.confirm();
+        }
+        return true;
+    };
+    auto started = compile_frontend_grammar(compiler, thinking);
+    REQUIRE(started != nullptr);
+    CHECK(accepts(*started, "Plan</think>" + call + call));
+    auto decoder = frontend->create_output_decoder(req, &thinking);
+    (void)decoder->feed_tokens(cfg.tokenizer->encode("Plan</think>" + call + call));
+    (void)decoder->finish();
+    CHECK(decoder->accumulated_reasoning() == "Plan");
+    CHECK(decoder->completed_tool_calls().size() == 2);
+
+    // Both have exactly the same tools and an empty reasoning prefix.
+    req.enable_thinking = false;
+    const auto legacy   = make_qwen_text_frontend({})->prepare_prompt(req);
+    const auto qwen4    = frontend->prepare_prompt(req);
+    for (const auto* prompt : {&legacy, &qwen4}) {
+        auto tight = compile_frontend_grammar(compiler, *prompt);
+        REQUIRE(tight != nullptr);
+        CHECK(tight->observation().cache == ConstraintCacheAccess::Built);
+        CHECK(accepts(*tight, call + call) == (prompt == &qwen4));
+        auto spaced = compile_frontend_grammar(compiler, *prompt);
+        REQUIRE(spaced != nullptr);
+        CHECK(spaced->observation().cache == ConstraintCacheAccess::Hit);
+        CHECK(accepts(*spaced, call + "\n" + call));
     }
 }
 

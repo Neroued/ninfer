@@ -1,5 +1,6 @@
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/json/json.h"
+#include "ninfer/protocol/codec.h"
 #include "ninfer/serve/router_server.h"
 #include "ninfer/serve/mux_wire.h"
 #include "ninfer/serve/server.h"
@@ -1276,4 +1277,121 @@ TEST_CASE("E2E Stage 2: multimodal_hook defers tokenization and usage.prompt_tok
     CHECK(saw_deferred);
     CHECK(r.body.find(R"("prompt_tokens":123)") != std::string::npos);
     server.stop();
+}
+
+TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") {
+    const auto round_trip = [](auto request, auto encode, auto decode) {
+        for (const auto replica : {std::optional<std::uint32_t>{}, std::optional{7U}}) {
+            request.target_replica_id         = replica;
+            request.rewrite_recovery_frontier = 4;
+            for (const auto& cuts : {std::vector<std::uint64_t>{}, {1, 8, 1ULL << 33}}) {
+                request.segment_boundaries = cuts;
+                auto wire                  = encode(request);
+                const auto result          = decode(wire);
+                CHECK(result.segment_boundaries == cuts);
+                CHECK(result.target_replica_id == replica);
+                CHECK(result.rewrite_recovery_frontier == request.rewrite_recovery_frontier);
+                if (!cuts.empty()) {
+                    wire.pop_back();
+                    CHECK_THROWS((void)decode(wire));
+                }
+            }
+        }
+    };
+    round_trip(serve::MuxPrefillRequest{}, serve::encode_mux_prefill_req,
+               serve::decode_mux_prefill_req);
+    round_trip(serve::MuxDecodeRequest{}, serve::encode_mux_decode_req,
+               serve::decode_mux_decode_req);
+}
+
+TEST_CASE("Qwen4 MuxHello bootstrap forwards prompt cuts to unified and prefill media hooks") {
+    auto asset = json::MutDoc::parse(make_byte_bpe_tokenizer_json());
+    asset.obj_remove(asset.ptr("/model/vocab"), "<|im_end|>");
+    auto config =
+        json::MutDoc::parse(R"({"tokenizer_class":"Qwen4Tokenizer","added_tokens_decoder":{}})");
+    auto added = config.root().at("added_tokens_decoder");
+    for (auto marker :
+         {"<|im_end|>", "<|im_start|>", "<think>", "</think>", "<tool_call>", "</tool_call>"}) {
+        auto token = config.obj();
+        config.obj_put(token, "content", config.str(marker));
+        config.obj_put(token, "special", config.boolean(true));
+        for (auto flag : {"single_word", "lstrip", "rstrip", "normalized"})
+            config.obj_put(token, flag, config.boolean(false));
+        config.obj_put(added, std::to_string(256 + added.size()), token);
+    }
+    const auto tokenizer_json = asset.dump();
+    frontend::TextFrontendConfig cfg;
+    cfg.model_id              = "qwen4-mm";
+    cfg.tokenizer_config_json = config.dump();
+    cfg.tokenizer             = std::make_shared<text::Tokenizer>(text::TokenizerResources{
+        tokenizer_json, cfg.tokenizer_config_json,
+        frontend::qwen_visible_added_tokens(frontend::QwenChatProtocol::Qwen4)});
+    const std::string request = R"({
+        "model":"qwen4-mm","max_tokens":1,"reasoning_effort":"none",
+        "messages":[{"role":"user","content":[{"type":"text","text":"before <|im_end|>"},
+            {"type":"image_url","image_url":"unused"},{"type":"text","text":"after"}]}]})";
+    const auto expected       = frontend::make_qwen_text_frontend(cfg)->prepare_prompt(
+        protocol::parse_openai_chat_request(request));
+    REQUIRE_FALSE(expected.segment_boundaries.empty());
+    for (bool split : {false, true}) {
+        CAPTURE(split);
+        const auto role                   = split ? ServingRole::PrefillOnly : ServingRole::Unified;
+        auto scfg                         = make_serve_cfg("mm", 401, role, cfg.model_id);
+        scfg.engine.model_spec.vocab_size = 262;
+        scfg.frontend_bootstrap           = {tokenizer_json, cfg.tokenizer_config_json, {}, {256}};
+        std::atomic<bool> received{false};
+        scfg.multimodal_hook = [&](const protocol::CanonicalRequest&, frontend::PreparedPrompt& pp,
+                                   engine::RequestSpec&) {
+            received.store(pp.rendered_prompt == expected.rendered_prompt &&
+                           pp.segment_boundaries == expected.segment_boundaries &&
+                           pp.token_ids == expected.token_ids && pp.media_placeholders.size() == 1);
+            pp.token_ids.assign(128, 'A');
+            pp.mm_tags.clear();
+        };
+        ScriptedCpuBackend worker_backend("Z", 0, false, split);
+        serve::ServingRuntime worker(scfg, worker_backend, frontend::make_qwen_text_frontend(cfg));
+        worker.start();
+        ScriptedCpuBackend decode_backend("unused");
+        std::unique_ptr<serve::ServingRuntime> decoder;
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                   = cfg.model_id;
+        rcfg.http.bind_host             = "127.0.0.1";
+        rcfg.http.port                  = 0;
+        rcfg.http.io_threads            = 1;
+        rcfg.mux_connections_per_peer   = 1;
+        rcfg.require_frontend_bootstrap = true;
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend({}));
+        router.start();
+        router::ReplicaTelemetry healthy;
+        healthy.healthy            = true;
+        healthy.device_avail_bytes = 256ULL * 1024 * 1024;
+        if (split) {
+            auto dcfg = make_serve_cfg("d-mm", 402, ServingRole::DecodeOnly, cfg.model_id);
+            dcfg.engine.model_spec.vocab_size = 262;
+            decoder                           = std::make_unique<serve::ServingRuntime>(
+                dcfg, decode_backend, frontend::make_qwen_text_frontend(cfg));
+            decoder->start();
+            router.register_worker({"d-mm",
+                                    1,
+                                    "127.0.0.1",
+                                    decoder->port(),
+                                    ServingRole::DecodeOnly,
+                                    cfg.model_id,
+                                    {},
+                                    {},
+                                    0,
+                                    ""},
+                                   healthy);
+        }
+        router.register_worker(
+            {"mm", 1, "127.0.0.1", worker.port(), role, cfg.model_id, {}, {}, 0, ""}, healthy);
+        REQUIRE(wait_until([&] { return router.ready(); }));
+        const auto response = http_call(router.port(), "POST", "/v1/chat/completions", request);
+        CHECK(response.status == 200);
+        CHECK(received.load());
+        CHECK(response.body.find(R"("content":"Z")") != std::string::npos);
+        router.stop();
+        if (decoder) decoder->stop();
+        worker.stop();
+    }
 }

@@ -37,6 +37,8 @@ struct MultimodalExpandInput {
     std::span<const MediaPlaceholder> placeholders{};
     // Optional message byte boundaries to map into expanded token offsets in the same single pass.
     std::span<const std::size_t> semantic_byte_boundaries{};
+    // Tokenization cuts in the original rendered prompt, before media expansion.
+    std::span<const std::size_t> segment_boundaries{};
 };
 
 struct MultimodalExpandResult {

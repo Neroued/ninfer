@@ -24,6 +24,11 @@ inline constexpr std::string_view kThinkOpen      = "<think>";
 inline constexpr std::string_view kThinkClose     = "</think>";
 inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
 
+inline constexpr std::string_view kControlSegment = "ninfer_control_segment";
+inline constexpr std::string_view kDataSegment    = "ninfer_data_segment";
+inline constexpr std::uint32_t kControlTag = 1;
+inline constexpr std::uint32_t kDataTag    = 2;
+
 struct PromptMessageLayout {
     std::string role;
     std::size_t begin         = 0;
@@ -40,12 +45,15 @@ struct PromptLayout {
 };
 
 [[nodiscard]] PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
-                                                 std::span<const std::uint8_t> media_is_video);
+                                                 std::span<const std::uint8_t> media_is_video,
+                                                 std::span<const std::uint32_t> media_tags = {});
+
+[[nodiscard]] std::vector<std::size_t> extract_segment_boundaries(text::TemplateOutput& output);
 
 [[nodiscard]] std::unique_ptr<StreamingOutputDecoder>
 make_qwen_output_decoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
                          std::vector<std::string> stop_strings, bool starts_in_reasoning,
                          std::shared_ptr<const ToolCallOutputContract> tool_contract,
-                         std::string continuation = {});
+                         QwenChatProtocol protocol, std::string continuation);
 
 } // namespace ninfer::frontend::qwen_detail

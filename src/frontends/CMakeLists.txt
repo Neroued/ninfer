@@ -5,7 +5,21 @@ add_library(ninfer_frontends STATIC
   qwen/tool_call_parser.cpp
   qwen/qwen_frontend.cpp
 )
-target_include_directories(ninfer_frontends PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+# Use the converter's canonical Qwen4 template even when no artifact template is supplied.
+set(qwen4_template_path "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen4.jinja")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${qwen4_template_path}")
+file(READ "${qwen4_template_path}" qwen4_template)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/qwen4_template.h" CONTENT [=[
+#pragma once
+namespace ninfer::frontend::qwen_detail {
+inline constexpr char kDefaultQwen4ChatTemplate[] = R"JINJA(@qwen4_template@)JINJA";
+}
+]=] @ONLY)
+target_include_directories(ninfer_frontends PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+  "${CMAKE_CURRENT_BINARY_DIR}"
+  "${PROJECT_SOURCE_DIR}/src/text"
+)
 target_link_libraries(ninfer_frontends PUBLIC
   ninfer_base
   ninfer_text

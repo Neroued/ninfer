@@ -1126,3 +1126,221 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
         CHECK(arena.verify_guards());
     }
 }
+
+TEST_CASE("kv_cache: context_kv_materialize Prefill MMA (BT=16/32/64, BF16/Q8/FP8, Batched & Ragged)") {
+    DeviceContext dev(0);
+    auto exec      = dev.compute_view();
+    const int dev0 = dev.device_id();
+    const auto& caps   = common::target_capabilities();
+    REQUIRE(caps.kv_materialize_qtypes.size() >= 3U);
+    const std::array<QType, 3> qtypes = {caps.kv_materialize_qtypes[0],
+                                         caps.kv_materialize_qtypes[1],
+                                         caps.kv_materialize_qtypes[2]};
+
+    auto run_case = [&](int hidden, int hkv, int head_dim, int total_tokens, bool is_ragged,
+                        bool unit_offset, bool interleaved, bool store_v_f16) {
+        const int kv_rows             = head_dim * hkv;
+        const int num_layers          = 3;
+        const int num_seqs            = 2;
+        const int cap                 = total_tokens + 64;
+        const int pcap                = cap;
+        const std::size_t plane_bytes = static_cast<std::size_t>(head_dim) * pcap * hkv * 2ULL;
+        const std::size_t layer_str   = align_up(plane_bytes, 256);
+        const std::size_t k_base_off  = 0;
+        const std::size_t v_base_off  = layer_str * num_layers;
+        const std::size_t img_bytes   = v_base_off + layer_str * num_layers;
+
+        CanaryDeviceBuffer arena(dev0, img_bytes * num_seqs);
+        const std::vector<std::int64_t> h_offs = {0, static_cast<std::int64_t>(img_bytes)};
+        DeviceBuffer d_offs(dev0, 16);
+        h2d_sync(d_offs.data(), h_offs.data(), 16);
+        StateImageBatchView state{arena.span(), Tensor(d_offs.span(), DType::I64, {num_seqs}),
+                                  Tensor(d_offs.span(), DType::I64, {num_seqs}), img_bytes,
+                                  num_seqs};
+        StateFieldSlice kf{k_base_off, layer_str, plane_bytes, DType::BF16, num_layers};
+        StateFieldSlice vf{v_base_off, layer_str, plane_bytes,
+                           store_v_f16 ? DType::FP16 : DType::BF16, num_layers};
+
+        std::vector<TestWeightBundle> wk_b, wv_b;
+        std::vector<DeviceBuffer> nw_bufs;
+        std::vector<std::vector<double>> nw_f64(num_layers);
+        std::vector<KvMaterializeLayer> layers(num_layers);
+        for (int l = 0; l < num_layers; ++l) {
+            wk_b.push_back(make_test_weight(dev, qtypes[l], kv_rows, hidden, 22000ULL + l * 10, 0.2F));
+            wv_b.push_back(make_test_weight(dev, qtypes[l], kv_rows, hidden, 22005ULL + l * 10, 0.2F));
+            if (l == 1) {
+                auto h_nw = make_host_f32(head_dim, 22100ULL + l, 0.5F);
+                nw_f64[l].assign(h_nw.begin(), h_nw.end());
+                nw_bufs.emplace_back(dev0, static_cast<std::size_t>(head_dim) * 4);
+                h2d_sync(nw_bufs.back().data(), h_nw.data(), head_dim * 4);
+                layers[l].key_norm_weight = Tensor(nw_bufs.back().span(), DType::FP32, {head_dim});
+            } else {
+                auto h_nw = make_host_bf16(head_dim, 22100ULL + l, 0.5F);
+                nw_f64[l].resize(head_dim);
+                for (int i = 0; i < head_dim; ++i) nw_f64[l][i] = bf16_bits_to_float(h_nw[i]);
+                nw_bufs.emplace_back(dev0, static_cast<std::size_t>(head_dim) * 2);
+                h2d_sync(nw_bufs.back().data(), h_nw.data(), head_dim * 2);
+                layers[l].key_norm_weight = Tensor(nw_bufs.back().span(), DType::BF16, {head_dim});
+            }
+            layers[l].key_weight      = wk_b.back().weight;
+            layers[l].value_weight    = wv_b.back().weight;
+            layers[l].state           = state;
+            layers[l].k_field         = kf;
+            layers[l].v_field         = vf;
+            layers[l].layer_idx       = static_cast<std::uint32_t>(l);
+            layers[l].capacity        = static_cast<std::uint32_t>(cap);
+            layers[l].padded_capacity = static_cast<std::uint32_t>(pcap);
+        }
+
+        KvMaterializeSpec spec{};
+        spec.hidden_size      = hidden;
+        spec.head_dim         = head_dim;
+        spec.kv_heads         = hkv;
+        spec.epsilon          = 1e-6F;
+        spec.rope.theta       = 100000.0F;
+        spec.rope.rotary_dim  = head_dim / 2;
+        spec.rope.layout      = interleaved ? RopeLayout::Interleaved : RopeLayout::SplitHalf;
+        spec.unit_offset      = unit_offset;
+        spec.store_v_as_f16   = store_v_f16;
+
+        auto h_ctx = make_host_bf16(hidden * total_tokens, 23001ULL + total_tokens, 0.8F);
+        DeviceBuffer d_ctx(dev0, h_ctx.size() * 2);
+        h2d_sync(d_ctx.data(), h_ctx.data(), h_ctx.size() * 2);
+        WorkspaceArena ws{};
+
+        std::vector<std::int32_t> h_pos(total_tokens);
+        std::vector<int> tok_seq(total_tokens);
+        const int width = total_tokens / num_seqs;
+        const std::vector<std::int32_t> h_cnt = {width, width - 3};
+
+        if (is_ragged) {
+            const int s0 = total_tokens / 2 + 3;
+            const std::vector<std::int32_t> h_cu = {0, s0, total_tokens};
+            for (int t = 0; t < total_tokens; ++t) {
+                tok_seq[t] = (t < s0) ? 0 : 1;
+                h_pos[t]   = (t < s0) ? (t + 5) : (t - s0 + 11);
+            }
+            DeviceBuffer d_cu(dev0, 12), d_pos(dev0, total_tokens * 4);
+            h2d_sync(d_cu.data(), h_cu.data(), 12);
+            h2d_sync(d_pos.data(), h_pos.data(), total_tokens * 4);
+            Tensor t_ctx(d_ctx.span(), DType::BF16, {hidden, total_tokens});
+            RaggedBatchView rb{Tensor(d_cu.span(), DType::I32, {3}), {},
+                               Tensor(d_pos.span(), DType::I32, {total_tokens}), num_seqs,
+                               total_tokens, std::max(s0, total_tokens - s0)};
+            capture_and_replay_graph(cuda_stream_of(exec), [&]() {
+                context_kv_materialize(t_ctx, rb, layers, spec, ws, exec);
+            });
+        } else {
+            for (int b = 0; b < num_seqs; ++b) {
+                for (int i = 0; i < width; ++i) {
+                    const int tok = b * width + i;
+                    tok_seq[tok]  = b;
+                    h_pos[tok]    = (b == 0 && i == 1) ? -1 : (i + b * 7 + 3);
+                }
+            }
+            DeviceBuffer d_cnt(dev0, 8), d_pos(dev0, total_tokens * 4);
+            h2d_sync(d_cnt.data(), h_cnt.data(), 8);
+            h2d_sync(d_pos.data(), h_pos.data(), total_tokens * 4);
+            Tensor t_ctx(d_ctx.span(), DType::BF16, {hidden, width, num_seqs});
+            Tensor t_pos(d_pos.span(), DType::I32, {width, num_seqs});
+            Tensor t_cnt(d_cnt.span(), DType::I32, {num_seqs});
+            capture_and_replay_graph(cuda_stream_of(exec), [&]() {
+                context_kv_materialize(t_ctx, t_pos, t_cnt,
+                                       KvPrefixEnvelope{0, static_cast<std::uint32_t>(width)},
+                                       layers, spec, ws, exec);
+            });
+        }
+        CHECK(arena.verify_guards());
+
+        std::vector<std::uint8_t> ha(arena.payload_bytes);
+        CUDA_CHECK(cudaMemcpy(ha.data(), arena.span().data, ha.size(), cudaMemcpyDeviceToHost));
+
+        std::vector<std::int32_t> all_rows(kv_rows);
+        for (int r = 0; r < kv_rows; ++r) all_rows[r] = r;
+        const double log_theta = std::log(static_cast<double>(spec.rope.theta));
+        const int half_r       = spec.rope.rotary_dim / 2;
+
+        for (int l = 0; l < num_layers; ++l) {
+            std::vector<double> k_proj, v_proj;
+            reference_linear_f64(wk_b[l].host_view, h_ctx.data(), total_tokens, nullptr, nullptr,
+                                 all_rows, k_proj);
+            reference_linear_f64(wv_b[l].host_view, h_ctx.data(), total_tokens, nullptr, nullptr,
+                                 all_rows, v_proj);
+
+            double max_rel_k = 0.0, max_rel_v = 0.0;
+            for (int tok = 0; tok < total_tokens; ++tok) {
+                const int b = tok_seq[tok];
+                if (!is_ragged && (tok - b * width) >= h_cnt[b]) continue;
+                const int pos = h_pos[tok];
+                if (pos < 0) continue;
+                const int slot = pos % cap;
+                const auto* k_base = reinterpret_cast<const std::uint16_t*>(
+                    ha.data() + static_cast<std::size_t>(b) * img_bytes + k_base_off +
+                    static_cast<std::size_t>(l) * layer_str);
+                const auto* v_base = reinterpret_cast<const std::uint16_t*>(
+                    ha.data() + static_cast<std::size_t>(b) * img_bytes + v_base_off +
+                    static_cast<std::size_t>(l) * layer_str);
+
+                for (int hd = 0; hd < hkv; ++hd) {
+                    std::vector<double> k_raw(head_dim), k_head(head_dim);
+                    double ss = 0.0;
+                    for (int d = 0; d < head_dim; ++d) {
+                        k_raw[d] = k_proj[static_cast<std::size_t>(tok) * kv_rows + hd * head_dim + d];
+                        ss += k_raw[d] * k_raw[d];
+                    }
+                    const double inv = 1.0 / std::sqrt(ss / static_cast<double>(head_dim) +
+                                                       static_cast<double>(spec.epsilon));
+                    for (int pair = 0; pair < head_dim / 2; ++pair) {
+                        const bool in_rot = pair < half_r;
+                        const int i0 = (in_rot && interleaved) ? (2 * pair)
+                                       : (in_rot ? pair : (spec.rope.rotary_dim + 2 * (pair - half_r)));
+                        const int i1 = (in_rot && interleaved) ? (2 * pair + 1)
+                                       : (in_rot ? (pair + half_r) : (i0 + 1));
+                        const double w0 = unit_offset ? (1.0 + nw_f64[l][i0]) : nw_f64[l][i0];
+                        const double w1 = unit_offset ? (1.0 + nw_f64[l][i1]) : nw_f64[l][i1];
+                        const double n0 = k_raw[i0] * inv * w0;
+                        const double n1 = k_raw[i1] * inv * w1;
+                        if (in_rot) {
+                            const double freq =
+                                std::exp(-log_theta * (2.0 * pair / static_cast<double>(spec.rope.rotary_dim)));
+                            const double ang = static_cast<double>(pos) * freq;
+                            const double cs = std::cos(ang), sn = std::sin(ang);
+                            k_head[i0] = n0 * cs - n1 * sn;
+                            k_head[i1] = n1 * cs + n0 * sn;
+                        } else {
+                            k_head[i0] = n0;
+                            k_head[i1] = n1;
+                        }
+                    }
+                    const auto* k_got =
+                        k_base + (static_cast<std::size_t>(hd) * pcap + slot) * head_dim;
+                    const auto* v_got =
+                        v_base + (static_cast<std::size_t>(hd) * pcap + slot) * head_dim;
+                    double ek = 0.0, rk = 0.0, ev = 0.0, rv = 0.0;
+                    for (int d = 0; d < head_dim; ++d) {
+                        const double kg = bf16_bits_to_float(k_got[d]);
+                        const double vg = store_v_f16 ? fp16_bits_to_float(v_got[d])
+                                                      : bf16_bits_to_float(v_got[d]);
+                        const double vr =
+                            v_proj[static_cast<std::size_t>(tok) * kv_rows + hd * head_dim + d];
+                        ek += (kg - k_head[d]) * (kg - k_head[d]);
+                        rk += k_head[d] * k_head[d];
+                        ev += (vg - vr) * (vg - vr);
+                        rv += vr * vr;
+                    }
+                    max_rel_k = std::max(max_rel_k, std::sqrt(ek / std::max(rk, 1e-12)));
+                    max_rel_v = std::max(max_rel_v, std::sqrt(ev / std::max(rv, 1e-12)));
+                }
+            }
+            CHECK(max_rel_k < 2e-2);
+            CHECK(max_rel_v < 2e-2);
+        }
+    };
+
+    // BT=16 Batched (jagged counts + pos=-1), head_dim=128
+    run_case(256, 2, 128, 40, false, false, false, true);
+    // BT=32 Ragged, head_dim=256 (max head_dim!), interleaved, BF16 V
+    run_case(256, 2, 256, 96, true, false, true, false);
+    // BT=64 Ragged, head_dim=128, unit_offset=true, F16 V
+    run_case(256, 2, 128, 320, true, true, false, true);
+}

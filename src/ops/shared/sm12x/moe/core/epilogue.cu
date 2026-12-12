@@ -2,6 +2,7 @@
 #include "shared/sm12x/moe/core/epilogue.cuh"
 
 #include <algorithm>
+#include <atomic>
 
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
@@ -11,12 +12,37 @@
 namespace ninfer::ops::sm12x::moe {
 namespace {
 
+std::size_t current_device_l2_bytes() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { return 32ULL << 20; }
+    static std::atomic<std::size_t> cache[64]{};
+    std::size_t v = cache[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess && l2 > 0) {
+            v = static_cast<std::size_t>(l2);
+        } else {
+            v = 32ULL << 20;
+        }
+        cache[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+template <bool Streaming>
 __global__ void zero_fp32_vec4_kernel(float* __restrict__ dst, std::size_t count) {
     const std::size_t vec_cnt = count >> 2;
     auto* dst4                = reinterpret_cast<float4*>(dst);
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < vec_cnt; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
-        dst4[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        if constexpr (Streaming) {
+            asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                         :
+                         : "l"(dst4 + i), "f"(0.0F), "f"(0.0F), "f"(0.0F), "f"(0.0F)
+                         : "memory");
+        } else {
+            dst4[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        }
     }
     const std::size_t tail = vec_cnt << 2;
     const std::size_t gid  = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -102,7 +128,8 @@ __global__ void finalize_routed_sum_kernel(const float* __restrict__ routed_sum,
                                            const float* __restrict__ shared_coeff,
                                            const void* __restrict__ residual,
                                            void* __restrict__ out, DeviceValidity validity,
-                                           std::int32_t hidden, std::int32_t tokens) {
+                                           std::int32_t hidden, std::int32_t tokens,
+                                           bool streaming_routed) {
     const std::int32_t t = blockIdx.y;
     const std::int32_t h = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (t >= tokens || h >= hidden) { return; }
@@ -125,11 +152,21 @@ __global__ void finalize_routed_sum_kernel(const float* __restrict__ routed_sum,
 
     if (valid) {
         if (routed_sum) {
-            const float4 r = *reinterpret_cast<const float4*>(routed_sum + row_off);
-            acc.x += r.x;
-            acc.y += r.y;
-            acc.z += r.z;
-            acc.w += r.w;
+            if (streaming_routed) {
+                const uint4 bits =
+                    common::streaming_load(reinterpret_cast<const uint4*>(routed_sum + row_off));
+                acc.x += __uint_as_float(bits.x);
+                acc.y += __uint_as_float(bits.y);
+                acc.z += __uint_as_float(bits.z);
+                acc.w += __uint_as_float(bits.w);
+            } else {
+                const float4 rs =
+                    *reinterpret_cast<const float4*>(routed_sum + row_off);
+                acc.x += rs.x;
+                acc.y += rs.y;
+                acc.z += rs.z;
+                acc.w += rs.w;
+            }
         }
         if (shared_out) {
             const float sc  = shared_coeff ? shared_coeff[t] : 1.0F;
@@ -319,7 +356,12 @@ void launch_zero_fp32_buffer(float* ptr, std::size_t count, cudaStream_t stream)
     constexpr int kThr = 256;
     const std::size_t vec_cnt = (count + 3) >> 2;
     const int blocks          = static_cast<int>(std::min<std::size_t>((vec_cnt + kThr - 1) / kThr, 4096));
-    zero_fp32_vec4_kernel<<<blocks, kThr, 0, stream>>>(ptr, count);
+    const bool streaming      = (count * sizeof(float) > current_device_l2_bytes() / 10U);
+    if (streaming) {
+        zero_fp32_vec4_kernel<true><<<blocks, kThr, 0, stream>>>(ptr, count);
+    } else {
+        zero_fp32_vec4_kernel<false><<<blocks, kThr, 0, stream>>>(ptr, count);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -398,18 +440,26 @@ void launch_finalize_routed_sum(const float* routed_sum, const __nv_bfloat16* sh
     const bool fp32     = (out_dtype == DType::FP32);
     const bool res      = (epilogue == MoeEpilogue::AddResidual);
     const void* res_ptr = res ? (residual ? residual : out) : nullptr;
+    const std::size_t routed_bytes =
+        static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden) * sizeof(float);
+    const bool streaming_routed =
+        (routed_sum != nullptr) && (routed_bytes > current_device_l2_bytes() / 10U);
     if (fp32 && res) {
         finalize_routed_sum_kernel<true, true><<<grid, kThr, 0, stream>>>(
-            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens);
+            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens,
+            streaming_routed);
     } else if (fp32 && !res) {
         finalize_routed_sum_kernel<true, false><<<grid, kThr, 0, stream>>>(
-            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens);
+            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens,
+            streaming_routed);
     } else if (!fp32 && res) {
         finalize_routed_sum_kernel<false, true><<<grid, kThr, 0, stream>>>(
-            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens);
+            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens,
+            streaming_routed);
     } else {
         finalize_routed_sum_kernel<false, false><<<grid, kThr, 0, stream>>>(
-            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens);
+            routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens,
+            streaming_routed);
     }
     CUDA_CHECK(cudaGetLastError());
 }

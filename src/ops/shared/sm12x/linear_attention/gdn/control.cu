@@ -40,7 +40,7 @@ __global__ void gdn_control_kernel(const __nv_bfloat16* __restrict__ a,
 //     writes g/beta, and publishes disjoint 1/H slice of normalized_out!
 //     Zero workspace, 1 single kernel launch, no intermediate norm roundtrip!
 // ============================================================================
-template <bool UnitOffset, int Tile, int Threads>
+template <bool UnitOffset, int Tile, int Threads, bool PdlWait = false>
 __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ nw,
     const __nv_bfloat16* __restrict__ aw, const __nv_bfloat16* __restrict__ bw,
@@ -63,10 +63,17 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
     float aa[Tile]{}, bb[Tile]{}, ss[Tile]{};
     const bool vec8 = ((hidden_dim & 7) == 0);
     if (vec8) {
+        bool pdl_waited = false;
         for (int base = tid * 8; base < hidden_dim; base += Threads * 8) {
             const uint4 av = common::load_vec<uint4>(a_row + base);
             const uint4 bv = common::load_vec<uint4>(b_row + base);
             const uint4 nv = common::load_vec<uint4>(nw + base);
+            if constexpr (PdlWait) {
+                if (!pdl_waited) {
+                    pdl::wait_for_dependencies();
+                    pdl_waited = true;
+                }
+            }
             const unsigned* ap = reinterpret_cast<const unsigned*>(&av);
             const unsigned* bp = reinterpret_cast<const unsigned*>(&bv);
             const unsigned* np = reinterpret_cast<const unsigned*>(&nv);
@@ -105,10 +112,17 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
             }
         }
     } else {
+        bool pdl_waited = false;
         for (int k = tid; k < hidden_dim; k += Threads) {
             const float a = __bfloat162float(a_row[k]);
             const float b = __bfloat162float(b_row[k]);
             const float n = __bfloat162float(nw[k]);
+            if constexpr (PdlWait) {
+                if (!pdl_waited) {
+                    pdl::wait_for_dependencies();
+                    pdl_waited = true;
+                }
+            }
             const float s = UnitOffset ? (1.0F + n) : n;
 #pragma unroll
             for (int t = 0; t < Tile; ++t) {
@@ -222,7 +236,7 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
 // 1B. Single-Launch Split-AB Tiled GEMV (for !with_norm && M <= 8)
 //     2*H CTAs x ceil(M/ColTile): zero workspace, 1 kernel launch!
 // ============================================================================
-template <int ColTile, int Threads>
+template <int ColTile, int Threads, bool PdlWait = false>
 __global__ __launch_bounds__(Threads) void gdn_control_proj_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ a_log,
@@ -245,9 +259,16 @@ __global__ __launch_bounds__(Threads) void gdn_control_proj_gemv_kernel(
 
     if ((hidden_dim & 7) == 0) {
         const int num_vecs = hidden_dim >> 3;
+        bool pdl_waited    = false;
         for (int v = tid; v < num_vecs; v += Threads) {
             const int k    = v << 3;
             const uint4 wv = common::load_vec<uint4>(wrow + k);
+            if constexpr (PdlWait) {
+                if (!pdl_waited) {
+                    pdl::wait_for_dependencies();
+                    pdl_waited = true;
+                }
+            }
             const unsigned* wp = reinterpret_cast<const unsigned*>(&wv);
 #pragma unroll
             for (int c = 0; c < ColTile; ++c) {
@@ -266,8 +287,15 @@ __global__ __launch_bounds__(Threads) void gdn_control_proj_gemv_kernel(
             }
         }
     } else {
+        bool pdl_waited = false;
         for (int k = tid; k < hidden_dim; k += Threads) {
             const float wv = __bfloat162float(wrow[k]);
+            if constexpr (PdlWait) {
+                if (!pdl_waited) {
+                    pdl::wait_for_dependencies();
+                    pdl_waited = true;
+                }
+            }
 #pragma unroll
             for (int c = 0; c < ColTile; ++c) {
                 if (c < ncols) {
@@ -306,7 +334,7 @@ __global__ __launch_bounds__(Threads) void gdn_control_proj_gemv_kernel(
 //    so x is read from DRAM/L2 ONCE instead of TWICE, optionally zeroes g/beta
 //    for small-M split-K, then triggers PDL!
 // ============================================================================
-template <bool UnitOffset, bool ZeroCtrl>
+template <bool UnitOffset, bool ZeroCtrl, bool PdlWait = false>
 __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ nw,
     __nv_bfloat16* __restrict__ h_out, float* __restrict__ g_out, float* __restrict__ beta_out,
@@ -327,6 +355,7 @@ __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
             beta_out[row_off + h] = 0.0F;
         }
     }
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
 
     const std::int64_t D64 = static_cast<std::int64_t>(hidden_dim);
     const auto* x_row      = x + static_cast<std::int64_t>(tok) * D64;
@@ -440,6 +469,7 @@ __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
     pdl::trigger_dependents();
 }
 
+template <bool PdlWait = false>
 __global__ __launch_bounds__(256) void gdn_zero_ctrl_kernel(float* __restrict__ g_out,
                                                             float* __restrict__ beta_out,
                                                             std::int64_t total) {
@@ -456,6 +486,7 @@ __global__ __launch_bounds__(256) void gdn_zero_ctrl_kernel(float* __restrict__ 
             beta_out[i] = 0.0F;
         }
     }
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
     pdl::trigger_dependents();
 }
 
@@ -921,11 +952,13 @@ __global__ __launch_bounds__(Warps * 32, 2) void gdn_control_proj_splitk_mma_ker
 // ============================================================================
 // 4. Generic Fallback BF16 WMMA Kernel (for odd hidden_dim % 64 != 0)
 // ============================================================================
+template <bool PdlWait = false>
 __global__ __launch_bounds__(128, 4) void gdn_control_proj_wmma_generic_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* __restrict__ g_out, float* __restrict__ beta_out,
     std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens) {
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
     constexpr int kBM     = 32;
     constexpr int kBN     = 16;
     constexpr int kBK     = 32;
@@ -1017,17 +1050,36 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
                              const void* b_weight, const float* a_log, const float* dt_bias,
                              void* normalized_out, float* g_out, float* beta_out,
                              const common::ValidatedGdnControlProj& v_in, const TargetPolicy& policy,
-                             cudaStream_t stream, const void* residual, void* residual_out, bool pdl_dependent) {
-    (void)pdl_dependent;
+                             cudaStream_t stream, const void* residual, void* residual_out,
+                             bool pdl_dependent) {
     auto v           = v_in;
     const auto* x_p  = static_cast<const __nv_bfloat16*>(x);
     const auto* nw_p = static_cast<const __nv_bfloat16*>(norm_weight);
     const auto* aw_p = static_cast<const __nv_bfloat16*>(a_weight);
     const auto* bw_p = static_cast<const __nv_bfloat16*>(b_weight);
     auto* no_p       = static_cast<__nv_bfloat16*>(normalized_out);
-
     const auto* res_p = static_cast<const __nv_bfloat16*>(residual);
     auto* res_out_p   = static_cast<__nv_bfloat16*>(residual_out);
+
+    auto launch_norm = [&]<bool ZeroCtrl>(bool use_pdl) {
+        const dim3 ngrid(static_cast<unsigned>(v.tokens));
+        auto go = [&]<bool UnitOff>() {
+            if (use_pdl) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {ngrid, dim3(256), 0, stream},
+                    gdn_rmsnorm_large_m_kernel<UnitOff, ZeroCtrl, true>, x_p, nw_p, no_p, g_out,
+                    beta_out, v.value_heads, v.hidden_dim, v.tokens, v.epsilon, res_p, res_out_p));
+            } else {
+                gdn_rmsnorm_large_m_kernel<UnitOff, ZeroCtrl, false><<<ngrid, 256, 0, stream>>>(
+                    x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
+                    v.epsilon, res_p, res_out_p);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        };
+        if (v.unit_offset) go.template operator()<true>();
+        else go.template operator()<false>();
+    };
+
     const bool simt_res_ok =
         (res_p == nullptr) || (res_out_p == nullptr) || (res_out_p != x_p && res_out_p != res_p);
 
@@ -1037,10 +1089,19 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
             const auto go = [&]<int Tile, int Threads>() {
                 const dim3 grid(static_cast<unsigned>(v.value_heads),
                                 static_cast<unsigned>(common::div_up(v.tokens, Tile)));
-                gdn_norm_control_simt_kernel<UnitOffset, Tile, Threads>
-                    <<<grid, Threads, 0, stream>>>(x_p, nw_p, aw_p, bw_p, a_log, dt_bias, no_p,
-                                                   g_out, beta_out, v.value_heads, v.hidden_dim,
-                                                   v.tokens, v.epsilon, res_p, res_out_p);
+                if (pdl_dependent) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {grid, dim3(Threads), 0, stream},
+                        gdn_norm_control_simt_kernel<UnitOffset, Tile, Threads, true>, x_p, nw_p,
+                        aw_p, bw_p, a_log, dt_bias, no_p, g_out, beta_out, v.value_heads,
+                        v.hidden_dim, v.tokens, v.epsilon, res_p, res_out_p));
+                } else {
+                    gdn_norm_control_simt_kernel<UnitOffset, Tile, Threads, false>
+                        <<<grid, Threads, 0, stream>>>(x_p, nw_p, aw_p, bw_p, a_log, dt_bias, no_p,
+                                                       g_out, beta_out, v.value_heads, v.hidden_dim,
+                                                       v.tokens, v.epsilon, res_p, res_out_p);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             };
             const bool wide_k = (v.hidden_dim >= 4096);
             if (v.tokens <= 2) {
@@ -1057,75 +1118,62 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
         };
         if (v.unit_offset) run_simt.template operator()<true>();
         else run_simt.template operator()<false>();
-        CUDA_CHECK(cudaGetLastError());
         return;
     }
 
     // For M <= 8 (or odd-K M <= 32) with in-place residual_out (aliasing x/residual),
     // run 1-CTA/token norm first so 1B Split-AB GEMV consumes `no_p` with zero alias races.
+    bool gemv_pdl = pdl_dependent;
     if (v.with_norm && !simt_res_ok &&
         (v.tokens <= 8 || (v.tokens <= 32 && (v.hidden_dim & 63) != 0))) {
-        if (v.unit_offset) {
-            gdn_rmsnorm_large_m_kernel<true, false>
-                <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                    x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                    v.epsilon, res_p, res_out_p);
-        } else {
-            gdn_rmsnorm_large_m_kernel<false, false>
-                <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                    x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                    v.epsilon, res_p, res_out_p);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        launch_norm.template operator()<false>(pdl_dependent);
         x_p         = no_p;
         v.with_norm = false;
         res_p       = nullptr;
         res_out_p   = nullptr;
+        gemv_pdl    = true;
     }
 
     // 1B. Single-launch Split-AB Tiled GEMV for !with_norm && small M (M <= 8, or odd-K M <= 32)
     if (!v.with_norm && (v.tokens <= 8 || (v.tokens <= 32 && (v.hidden_dim & 63) != 0))) {
+        auto go_gemv = [&]<int ColTile>(const dim3& grid) {
+            if (gemv_pdl) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {grid, dim3(256), 0, stream},
+                    gdn_control_proj_gemv_kernel<ColTile, 256, true>, x_p, aw_p, bw_p, a_log,
+                    dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens));
+            } else {
+                gdn_control_proj_gemv_kernel<ColTile, 256, false><<<grid, 256, 0, stream>>>(
+                    x_p, aw_p, bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim,
+                    v.tokens);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        };
         if (v.tokens == 1) {
-            const dim3 grid(static_cast<unsigned>(2 * v.value_heads), 1);
-            gdn_control_proj_gemv_kernel<1, 256><<<grid, 256, 0, stream>>>(
-                x_p, aw_p, bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim,
-                v.tokens);
+            go_gemv.template operator()<1>(dim3(static_cast<unsigned>(2 * v.value_heads), 1));
         } else {
-            const dim3 grid(static_cast<unsigned>(2 * v.value_heads),
-                            static_cast<unsigned>(common::div_up(v.tokens, 4)));
-            gdn_control_proj_gemv_kernel<4, 256><<<grid, 256, 0, stream>>>(
-                x_p, aw_p, bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim,
-                v.tokens);
+            go_gemv.template operator()<4>(
+                dim3(static_cast<unsigned>(2 * v.value_heads),
+                     static_cast<unsigned>(common::div_up(v.tokens, 4))));
         }
-        CUDA_CHECK(cudaGetLastError());
         return;
     }
 
     // 2A. Large-M Single-Launch Paired-AB Intra-CTA Warp-Split-K MMA (M >= 128):
-    //     1 wave on SM120, reads x only ceil(H/16) times, ZERO workspace, ZERO extra launches!
-    if (v.tokens >= 128 && v.hidden_dim <= 2560 && ((v.hidden_dim & 255) == 0 || (v.hidden_dim & 127) == 0)) {
+    if (v.tokens >= 128 && v.hidden_dim <= 2560 &&
+        ((v.hidden_dim & 255) == 0 || (v.hidden_dim & 127) == 0)) {
         const __nv_bfloat16* proj_in = x_p;
         if (v.with_norm) {
-            if (v.unit_offset) {
-                gdn_rmsnorm_large_m_kernel<true, false>
-                    <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                        x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                        v.epsilon, res_p, res_out_p);
-            } else {
-                gdn_rmsnorm_large_m_kernel<false, false>
-                    <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                        x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                        v.epsilon, res_p, res_out_p);
-            }
-            CUDA_CHECK(cudaGetLastError());
+            launch_norm.template operator()<false>(pdl_dependent);
             proj_in = no_p;
         }
-        const int h_tiles = common::div_up(v.value_heads, 16);
+        const bool pwsk_pdl = v.with_norm || pdl_dependent;
+        const int h_tiles   = common::div_up(v.value_heads, 16);
         const auto run_pwsk = [&]<int BT, int KW>() {
             constexpr std::size_t kDynSmem = sizeof(PairedWskSmem<BT, KW>);
             const dim3 grid(static_cast<unsigned>(h_tiles),
                             static_cast<unsigned>(common::div_up(v.tokens, BT)));
-            if (v.with_norm) {
+            if (pwsk_pdl) {
                 static const bool init_pdl = []() {
                     CUDA_CHECK(cudaFuncSetAttribute(
                         gdn_control_proj_paired_wsk_mma_kernel<BT, KW, true>,
@@ -1163,11 +1211,10 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
         return;
     }
 
-    // 2B. Fast Zero-Workspace PDL Split-K cp.async Double-Buffered BF16 MMA (all hidden_dim % 64 == 0)
-    //    Keep single-wave SM occupancy (<= sm_count CTAs) and cap split_k <= 8 for large M to
-    //    eliminate atomicAdd contention and L2 weight amplification!
+    // 2B. Fast Zero-Workspace PDL Split-K cp.async Double-Buffered BF16 MMA (hidden_dim % 64 == 0)
     if ((v.hidden_dim & 63) == 0) {
-        const int block_t   = (v.tokens <= 16) ? 16 : (v.tokens <= 64 ? 32 : (v.tokens >= 256 ? 128 : 64));
+        const int block_t =
+            (v.tokens <= 16) ? 16 : (v.tokens <= 64 ? 32 : (v.tokens >= 256 ? 128 : 64));
         const int h_tiles   = common::div_up(v.value_heads, 16);
         const int t_tiles   = common::div_up(v.tokens, block_t);
         const int base_ctas = std::max(1, h_tiles * t_tiles);
@@ -1183,56 +1230,46 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
 
         const __nv_bfloat16* proj_in = x_p;
         if (v.with_norm) {
-            if (v.unit_offset) {
-                if (is_split) {
-                    gdn_rmsnorm_large_m_kernel<true, true>
-                        <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                            x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon, res_p, res_out_p);
-                } else {
-                    gdn_rmsnorm_large_m_kernel<true, false>
-                        <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                            x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon, res_p, res_out_p);
-                }
-            } else {
-                if (is_split) {
-                    gdn_rmsnorm_large_m_kernel<false, true>
-                        <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                            x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon, res_p, res_out_p);
-                } else {
-                    gdn_rmsnorm_large_m_kernel<false, false>
-                        <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                            x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon, res_p, res_out_p);
-                }
-            }
-            CUDA_CHECK(cudaGetLastError());
+            if (is_split) launch_norm.template operator()<true>(pdl_dependent);
+            else launch_norm.template operator()<false>(pdl_dependent);
             proj_in = no_p;
         } else if (is_split) {
             const unsigned zgrid =
                 static_cast<unsigned>(common::div_up<std::int64_t>(total_out, 256LL * 4LL));
-            gdn_zero_ctrl_kernel<<<zgrid, 256, 0, stream>>>(g_out, beta_out, total_out);
-            CUDA_CHECK(cudaGetLastError());
+            if (pdl_dependent) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(zgrid), dim3(256), 0, stream}, gdn_zero_ctrl_kernel<true>, g_out,
+                    beta_out, total_out));
+            } else {
+                gdn_zero_ctrl_kernel<false><<<zgrid, 256, 0, stream>>>(g_out, beta_out, total_out);
+                CUDA_CHECK(cudaGetLastError());
+            }
         }
 
         const dim3 grid(static_cast<unsigned>(h_tiles), static_cast<unsigned>(t_tiles),
                         static_cast<unsigned>(split_k));
         const auto run_mma = [&]<int BT, int W, bool Split>() {
             constexpr int kThr = W * 32;
-            if (v.with_norm) {
+            if (v.with_norm || (!Split && pdl_dependent)) {
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid, dim3(kThr), 0, stream},
                     gdn_control_proj_splitk_mma_kernel<BT, W, Split, true, false>, proj_in, aw_p,
                     bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
                     split_k));
             } else if constexpr (Split) {
-                CUDA_CHECK(pdl::launch_dependent(
-                    {grid, dim3(kThr), 0, stream},
-                    gdn_control_proj_splitk_mma_kernel<BT, W, true, false, true>, proj_in, aw_p,
-                    bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                    split_k));
+                if (pdl_dependent) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {grid, dim3(kThr), 0, stream},
+                        gdn_control_proj_splitk_mma_kernel<BT, W, true, true, false>, proj_in, aw_p,
+                        bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim,
+                        v.tokens, split_k));
+                } else {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {grid, dim3(kThr), 0, stream},
+                        gdn_control_proj_splitk_mma_kernel<BT, W, true, false, true>, proj_in, aw_p,
+                        bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim,
+                        v.tokens, split_k));
+                }
             } else {
                 gdn_control_proj_splitk_mma_kernel<BT, W, false, false, false>
                     <<<grid, kThr, 0, stream>>>(proj_in, aw_p, bw_p, a_log, dt_bias, g_out,
@@ -1253,14 +1290,16 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
         if (is_split) {
             if ((v.value_heads & 3) == 0) {
                 const std::int64_t total4 = total_out >> 2;
-                const unsigned egrid = static_cast<unsigned>(common::div_up<std::int64_t>(total4, 256));
+                const unsigned egrid =
+                    static_cast<unsigned>(common::div_up<std::int64_t>(total4, 256));
                 const auto h4_div =
                     common::FastDivisorU31::make(static_cast<std::uint32_t>(v.value_heads >> 2));
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(egrid), dim3(256), 0, stream}, gdn_control_inplace_epilogue_kernel<true>,
                     a_log, dt_bias, g_out, beta_out, v.value_heads, h4_div, total4));
             } else {
-                const unsigned egrid = static_cast<unsigned>(common::div_up<std::int64_t>(total_out, 256));
+                const unsigned egrid =
+                    static_cast<unsigned>(common::div_up<std::int64_t>(total_out, 256));
                 const auto heads_div =
                     common::FastDivisorU31::make(static_cast<std::uint32_t>(v.value_heads));
                 CUDA_CHECK(pdl::launch_dependent(
@@ -1274,25 +1313,20 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
     // 3. Generic fallback for odd hidden_dim % 64 != 0
     const __nv_bfloat16* proj_in = x_p;
     if (v.with_norm) {
-        if (v.unit_offset) {
-            gdn_rmsnorm_large_m_kernel<true, false>
-                <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                    x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                    v.epsilon, res_p, res_out_p);
-        } else {
-            gdn_rmsnorm_large_m_kernel<false, false>
-                <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
-                    x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                    v.epsilon, res_p, res_out_p);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        launch_norm.template operator()<false>(pdl_dependent);
         proj_in = no_p;
     }
     const dim3 grid(common::div_up(v.value_heads, 16), common::div_up(v.tokens, 32));
-    gdn_control_proj_wmma_generic_kernel<<<grid, 128, 0, stream>>>(
-        proj_in, aw_p, bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim,
-        v.tokens);
-    CUDA_CHECK(cudaGetLastError());
+    if (v.with_norm || pdl_dependent) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {grid, dim3(128), 0, stream}, gdn_control_proj_wmma_generic_kernel<true>, proj_in, aw_p,
+            bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens));
+    } else {
+        gdn_control_proj_wmma_generic_kernel<false><<<grid, 128, 0, stream>>>(
+            proj_in, aw_p, bw_p, a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim,
+            v.tokens);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 } // namespace ninfer::ops::sm12x::linear_attn

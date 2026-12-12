@@ -316,4 +316,8 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
     // Large T (>256) and E (>128) with exact workspace capacity verifies zero hidden heap fallbacks.
     run_cpu(64, 64, 140, 2, 260, QType::BF16, QuantLayout::Contiguous, QType::BF16,
             QuantLayout::Contiguous, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, 4, 907);
+    // Qwen4 ETP=2 non-128-multiple intermediate (I=320, I%128==64) NVFP4 multi-worker CPU offload.
+    run_cpu(256, 320, 16, 4, 4, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, QType::NVFP4,
+            QuantLayout::BatchedBlockScaleK16M128x4, {MoeActivationKind::SwiGlu},
+            ExpertSubsetKind::All, 4, 908);
 }

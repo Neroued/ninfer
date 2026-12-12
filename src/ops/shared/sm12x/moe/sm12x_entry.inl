@@ -96,12 +96,12 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
         const std::size_t T = static_cast<std::size_t>(tokens);
         const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
         const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
-        if (tokens <= pol.nvfp4_small_t_limit) {
+        const int sh_small_lim = std::max(pol.nvfp4_small_t_limit, 8);
+        if (tokens <= sh_small_lim) {
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_nvfp4_shared_expert(
                 x_bf16, tokens, spec.ffn, term.weights, validity, mid_fp32, nullptr, nullptr,
-                nullptr, nullptr, shared_out,
-                pol.nvfp4_small_t_limit, cuda_stream_of(exec));
+                nullptr, nullptr, shared_out, sh_small_lim, cuda_stream_of(exec));
         } else {
             const std::size_t in_ss  = ((H >> 4) + 7U) & ~7U;
             const std::size_t mid_ss = ((I >> 4) + 7U) & ~7U;

@@ -16,26 +16,66 @@
 namespace ninfer::ops::sm12x::moe {
 namespace {
 
+__device__ __forceinline__ void decode_nvfp4_group_bf16(int2 codes, unsigned scale_code,
+                                                        unsigned (&w)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+    const unsigned short scale_pair = static_cast<unsigned short>(scale_code * 257U);
+    unsigned scale;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(scale) : "h"(scale_pair));
+    const unsigned words[2]{static_cast<unsigned>(codes.x), static_cast<unsigned>(codes.y)};
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const unsigned code = (words[p >> 2] >> ((p & 3) * 8)) & 255U;
+        asm("{ .reg .b8 c;\n"
+            "  cvt.u8.u32 c, %1;\n"
+            "  cvt.rn.bf16x2.e2m1x2 %0, c;\n"
+            "  mul.rn.bf16x2 %0, %0, %2; }"
+            : "=r"(w[p])
+            : "r"(code), "r"(scale));
+    }
+#else
+    const auto dec     = common::nvfp4_dequant_f16x16(codes, static_cast<std::uint8_t>(scale_code));
+    const int words[8] = {dec.lo.x, dec.lo.y, dec.lo.z, dec.lo.w,
+                          dec.hi.x, dec.hi.y, dec.hi.z, dec.hi.w};
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[p]));
+        w[p]           = common::pack_bf16x2(f.x, f.y);
+    }
+#endif
+}
+
+__device__ __forceinline__ void dot_nvfp4_bf16_dual(const unsigned (&w)[8], uint4 x0, uint4 x1,
+                                                    float& even, float& odd) {
+    const unsigned xv[8]{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        asm("{ .reg .b16 a0,a1,b0,b1;\n"
+            "  mov.b32 {a0,a1}, %2;\n"
+            "  mov.b32 {b0,b1}, %3;\n"
+            "  fma.rn.f32.bf16 %0, a0, b0, %0;\n"
+            "  fma.rn.f32.bf16 %1, a1, b1, %1; }"
+            : "+f"(even), "+f"(odd)
+            : "r"(xv[p]), "r"(w[p]));
+    }
+#else
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const float2 a = common::bf16x2_bits_to_float2(xv[p]);
+        const float2 b = common::bf16x2_bits_to_float2(w[p]);
+        even           = fmaf(a.x, b.x, even);
+        odd            = fmaf(a.y, b.y, odd);
+    }
+#endif
+}
+
 __device__ __forceinline__ float2 decode_e4m3x2_f32(std::uint16_t packed) {
     unsigned h2;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
     return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-}
-
-__device__ __forceinline__ float dot16_nvfp4_bf16_scaled(int2 packed_codes,
-                                                         std::uint8_t scale_code,
-                                                         const float2 (&xv)[8]) {
-    const auto dec     = common::nvfp4_dequant_f16x16(packed_codes, scale_code);
-    const int words[8] = {dec.lo.x, dec.lo.y, dec.lo.z, dec.lo.w,
-                          dec.hi.x, dec.hi.y, dec.hi.z, dec.hi.w};
-    float sum = 0.0F;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float2 w = __half22float2(*reinterpret_cast<const __half2*>(&words[i]));
-        sum            = fmaf(w.x, xv[i].x, sum);
-        sum            = fmaf(w.y, xv[i].y, sum);
-    }
-    return sum;
 }
 
 __device__ __forceinline__ float dot16_nvfp4_bf16(uint2 packed_codes, const float2 (&xv)[8]) {
@@ -162,25 +202,58 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     const std::byte* g_codes = mat.codes + static_cast<std::int64_t>(row) * rstr;
     const std::byte* u_codes = mat.codes + static_cast<std::int64_t>(urow) * rstr;
 
-    float g_acc = 0.0F;
-    float u_acc = 0.0F;
-    for (std::int32_t g = lane; g < grps; g += 32) {
-        float2 xv[8];
-        load_bf16x16_f32(xt + (g << 4), xv);
+    float g_e = 0.0F, g_o = 0.0F;
+    float u_e = 0.0F, u_o = 0.0F;
+    std::int32_t g = lane;
+    for (; g + 32 < grps; g += 64) {
+        // Issue 2x contiguous K-bursts for gate & up together for high DRAM MLP!
+        const int2 gc0 = common::load_vec<int2>(g_codes + (g << 3));
+        const int2 uc0 = common::load_vec<int2>(u_codes + (g << 3));
+        const auto gs0 = static_cast<unsigned>(
+            static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(row, g, hidden)]));
+        const auto us0 = static_cast<unsigned>(
+            static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(urow, g, hidden)]));
+        const std::int32_t g1 = g + 32;
+        const int2 gc1 = common::load_vec<int2>(g_codes + (g1 << 3));
+        const int2 uc1 = common::load_vec<int2>(u_codes + (g1 << 3));
+        const auto gs1 = static_cast<unsigned>(
+            static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(row, g1, hidden)]));
+        const auto us1 = static_cast<unsigned>(
+            static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(urow, g1, hidden)]));
 
+        const uint4 x0a = common::load_vec<uint4>(xt + (g << 4));
+        const uint4 x0b = common::load_vec<uint4>(xt + (g << 4) + 8);
+        unsigned wg[8], wu[8];
+        decode_nvfp4_group_bf16(gc0, gs0, wg);
+        dot_nvfp4_bf16_dual(wg, x0a, x0b, g_e, g_o);
+        decode_nvfp4_group_bf16(uc0, us0, wu);
+        dot_nvfp4_bf16_dual(wu, x0a, x0b, u_e, u_o);
+
+        const uint4 x1a = common::load_vec<uint4>(xt + (g1 << 4));
+        const uint4 x1b = common::load_vec<uint4>(xt + (g1 << 4) + 8);
+        decode_nvfp4_group_bf16(gc1, gs1, wg);
+        dot_nvfp4_bf16_dual(wg, x1a, x1b, g_e, g_o);
+        decode_nvfp4_group_bf16(uc1, us1, wu);
+        dot_nvfp4_bf16_dual(wu, x1a, x1b, u_e, u_o);
+    }
+    if (g < grps) {
         const int2 gc = common::load_vec<int2>(g_codes + (g << 3));
-        const auto gs = static_cast<std::uint8_t>(
-            mat.scales[common::nvfp4_scale_byte_offset(row, g, hidden)]);
-        g_acc += dot16_nvfp4_bf16_scaled(gc, gs, xv);
-
         const int2 uc = common::load_vec<int2>(u_codes + (g << 3));
-        const auto us = static_cast<std::uint8_t>(
-            mat.scales[common::nvfp4_scale_byte_offset(urow, g, hidden)]);
-        u_acc += dot16_nvfp4_bf16_scaled(uc, us, xv);
+        const auto gs = static_cast<unsigned>(
+            static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(row, g, hidden)]));
+        const auto us = static_cast<unsigned>(
+            static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(urow, g, hidden)]));
+        const uint4 xa = common::load_vec<uint4>(xt + (g << 4));
+        const uint4 xb = common::load_vec<uint4>(xt + (g << 4) + 8);
+        unsigned wg[8], wu[8];
+        decode_nvfp4_group_bf16(gc, gs, wg);
+        dot_nvfp4_bf16_dual(wg, xa, xb, g_e, g_o);
+        decode_nvfp4_group_bf16(uc, us, wu);
+        dot_nvfp4_bf16_dual(wu, xa, xb, u_e, u_o);
     }
 
-    g_acc = common::warp_reduce_sum(g_acc);
-    u_acc = common::warp_reduce_sum(u_acc);
+    float g_acc = common::warp_reduce_sum(g_e + g_o);
+    float u_acc = common::warp_reduce_sum(u_e + u_o);
     if (lane == 0) {
         const float gv = isfinite(alpha) && alpha != 0.0F ? (g_acc * alpha)
                                                           : scale_wide_f32(g_acc, alpha, 1.0F);
@@ -323,7 +396,37 @@ nvfp4_swizzled_direct_down_fused_kernel(
 #pragma unroll
         for (int r = 0; r < Rows; ++r) { s_partial[warp][r] = 0.0F; }
     }
-    if constexpr (UsePdl) { pdl::wait_for_dependencies(); }
+    const int valid_rows = min(Rows, hidden - row0);
+    static_assert((32 % Rows) == 0);
+
+    // Prefetch first expert's initial down-weight burst BEFORE waiting on GateUp PDL!
+    int2 wc_pref[Rows]{};
+    std::uint8_t ws_pref[Rows]{};
+    bool has_pref = false;
+    if constexpr (UsePdl) {
+        if (warp < top_k && lane < grps) {
+            const std::int32_t a0 = t * top_k + warp;
+            const std::int32_t e0 = route_ids[a0];
+            if (subset.selects(e0, t)) {
+                const auto m0 = resolve_expert_matrix(dn_bank, e0);
+                if (m0.valid) {
+                    const std::byte* c0 = m0.codes + static_cast<std::int64_t>(row0) * rstr + (lane << 3);
+                    const std::byte* s0 = m0.scales +
+                                          common::nvfp4_scale_byte_offset(row0, 0, intermediate) +
+                                          (static_cast<std::int64_t>(lane >> 2) << 9) + (lane & 3);
+#pragma unroll
+                    for (int r = 0; r < Rows; ++r) {
+                        if (r < valid_rows) {
+                            wc_pref[r] = common::load_vec<int2>(c0 + static_cast<std::int64_t>(r) * rstr);
+                            ws_pref[r] = static_cast<std::uint8_t>(s0[r * 16]);
+                        }
+                    }
+                    has_pref = true;
+                }
+            }
+        }
+        pdl::wait_for_dependencies();
+    }
 
     for (std::int32_t j = warp; j < top_k; j += kWarps) {
         const std::int32_t a = t * top_k + j;
@@ -338,18 +441,25 @@ nvfp4_swizzled_direct_down_fused_kernel(
         const float scale = alpha * coeff;
         const bool fast   = isfinite(scale) && (scale != 0.0F || coeff == 0.0F);
 
-        // Rows (4 or 8) divides 32, so all Rows in [row0, row0 + Rows) share the same
-        // (row>>7) tile and ((row>>5)&3) quad in BlockScaleK16M128x4, striding by +16B per row!
-        static_assert((32 % Rows) == 0);
         const std::byte* code_row0 = mat.codes + static_cast<std::int64_t>(row0) * rstr;
         const std::byte* scale_row0 =
             mat.scales + common::nvfp4_scale_byte_offset(row0, 0, intermediate);
-        const int valid_rows = min(Rows, hidden - row0);
 
         float acc[Rows] = {};
         for (std::int32_t g = lane; g < grps; g += 32) {
             float xv[16];
             load_f32x16(mt + (g << 4), xv);
+            if constexpr (UsePdl) {
+                if (has_pref && j == warp && g == lane) {
+#pragma unroll
+                    for (int r = 0; r < Rows; ++r) {
+                        if (r < valid_rows) {
+                            acc[r] = dot16_nvfp4_f32_scaled(wc_pref[r], ws_pref[r], xv, acc[r]);
+                        }
+                    }
+                    continue;
+                }
+            }
             const std::byte* c_ptr = code_row0 + (g << 3);
             const std::byte* s_ptr = scale_row0 + (static_cast<std::int64_t>(g >> 2) << 9) + (g & 3);
 #pragma unroll
@@ -482,92 +592,156 @@ __global__ __launch_bounds__(kWarps * 32, 3) void nvfp4_csf32_direct_down_fused_
 }
 
 // ============================================================================
-// Shared Expert Direct Decode (Swizzled & Csf32)
+// Shared Expert Direct Multi-Token Decode (T <= 8, Swizzled & Csf32, PDL)
+// Reads shared weights ONCE across up to 8 tokens!
 // ============================================================================
-template <class Act>
+template <int MaxT, class Act>
 __global__ __launch_bounds__(128, 8) void nvfp4_shared_gate_up_decode_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gu_view, Act act,
     DeviceValidity validity, float* __restrict__ mid_fp32, std::int32_t hidden,
     std::int32_t intermediate, float w_scale, bool is_mul, std::int32_t tokens) {
-    const std::int32_t t = blockIdx.y;
-    if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
+    const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;
+    const std::int32_t count = min(MaxT, tokens - t0);
+    if (count <= 0) { return; }
 
-    const int warp          = threadIdx.x >> 5;
-    const int lane          = threadIdx.x & 31;
-    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
+    const int warp         = threadIdx.x >> 5;
+    const int lane         = threadIdx.x & 31;
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
     if (row >= intermediate) { return; }
 
     const auto mat          = resolve_expert_matrix(gu_view, 0);
-    const auto* xt          = x + static_cast<std::int64_t>(t) * hidden;
     const std::int32_t grps = hidden >> 4;
     const std::int64_t rstr = hidden >> 1;
     const float alpha       = is_mul ? w_scale : (1.0F / w_scale);
     const bool is_csf       = (gu_view.layout == QuantLayout::Csf32);
 
-    float g_acc = 0.0F;
-    float u_acc = 0.0F;
-    for (std::int32_t g = lane; g < grps; g += 32) {
-        float2 xv[8];
-        load_bf16x16_f32(xt + (g << 4), xv);
+    bool tok_ok[MaxT];
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        tok_ok[c] = (c < count) && validity.is_valid(t0 + c, tokens);
+    }
 
-        const uint2 gc =
-            common::load_vec<uint2>(mat.codes + static_cast<std::int64_t>(row) * rstr + (g << 3));
-        const uint2 uc = common::load_vec<uint2>(
+    float g_e[MaxT]{}, g_o[MaxT]{};
+    float u_e[MaxT]{}, u_o[MaxT]{};
+    for (std::int32_t g = lane; g < grps; g += 32) {
+        const int2 gc =
+            common::load_vec<int2>(mat.codes + static_cast<std::int64_t>(row) * rstr + (g << 3));
+        const int2 uc = common::load_vec<int2>(
             mat.codes + static_cast<std::int64_t>(row + intermediate) * rstr + (g << 3));
-        const float gs = common::decode_e4m3(
+        const unsigned gs = static_cast<unsigned>(
             is_csf ? common::csf32_dev::decode_single_scale(mat.csf, row, g)
                    : static_cast<std::uint8_t>(
                          mat.scales[common::nvfp4_scale_byte_offset(row, g, hidden)]));
-        const float us = common::decode_e4m3(
+        const unsigned us = static_cast<unsigned>(
             is_csf ? common::csf32_dev::decode_single_scale(mat.csf, row + intermediate, g)
                    : static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(
                          row + intermediate, g, hidden)]));
-        g_acc = fmaf(gs, dot16_nvfp4_bf16(gc, xv), g_acc);
-        u_acc = fmaf(us, dot16_nvfp4_bf16(uc, xv), u_acc);
+        unsigned wg[8], wu[8];
+        decode_nvfp4_group_bf16(gc, gs, wg);
+        decode_nvfp4_group_bf16(uc, us, wu);
+#pragma unroll
+        for (int c = 0; c < MaxT; ++c) {
+            if (tok_ok[c]) {
+                const auto* xt = x + static_cast<std::int64_t>(t0 + c) * hidden + (g << 4);
+                const uint4 xa = common::load_vec<uint4>(xt);
+                const uint4 xb = common::load_vec<uint4>(xt + 8);
+                dot_nvfp4_bf16_dual(wg, xa, xb, g_e[c], g_o[c]);
+                dot_nvfp4_bf16_dual(wu, xa, xb, u_e[c], u_o[c]);
+            }
+        }
     }
-    g_acc = common::warp_reduce_sum(g_acc);
-    u_acc = common::warp_reduce_sum(u_acc);
-    if (lane == 0) {
-        mid_fp32[static_cast<std::int64_t>(t) * intermediate + row] =
-            act(scale_wide_f32(g_acc, alpha, 1.0F), scale_wide_f32(u_acc, alpha, 1.0F));
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        if (tok_ok[c]) {
+            const float ga = common::warp_reduce_sum(g_e[c] + g_o[c]);
+            const float ua = common::warp_reduce_sum(u_e[c] + u_o[c]);
+            if (lane == 0) {
+                mid_fp32[static_cast<std::int64_t>(t0 + c) * intermediate + row] =
+                    act(scale_wide_f32(ga, alpha, 1.0F), scale_wide_f32(ua, alpha, 1.0F));
+            }
+        }
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
+template <int MaxT>
 __global__ __launch_bounds__(128, 8) void nvfp4_shared_down_decode_kernel(
     const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_view, DeviceValidity validity,
     __nv_bfloat16* __restrict__ out_bf16, std::int32_t hidden, std::int32_t intermediate,
     float w_scale, bool is_mul, std::int32_t tokens) {
-    const std::int32_t t = blockIdx.y;
-    if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
+    const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;
+    const std::int32_t count = min(MaxT, tokens - t0);
+    if (count <= 0) { return; }
 
-    const int warp          = threadIdx.x >> 5;
-    const int lane          = threadIdx.x & 31;
-    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
+    const int warp         = threadIdx.x >> 5;
+    const int lane         = threadIdx.x & 31;
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
     if (row >= hidden) { return; }
 
     const auto mat          = resolve_expert_matrix(dn_view, 0);
-    const float* mt         = mid_fp32 + static_cast<std::int64_t>(t) * intermediate;
     const std::int32_t grps = intermediate >> 4;
     const std::int64_t rstr = intermediate >> 1;
     const float alpha       = is_mul ? w_scale : (1.0F / w_scale);
     const bool is_csf       = (dn_view.layout == QuantLayout::Csf32);
 
-    float acc = 0.0F;
-    for (std::int32_t g = lane; g < grps; g += 32) {
-        float xv[16];
-        load_f32x16(mt + (g << 4), xv);
-        const uint2 wc =
-            common::load_vec<uint2>(mat.codes + static_cast<std::int64_t>(row) * rstr + (g << 3));
-        const float ws = common::decode_e4m3(
-            is_csf ? common::csf32_dev::decode_single_scale(mat.csf, row, g)
-                   : static_cast<std::uint8_t>(
-                         mat.scales[common::nvfp4_scale_byte_offset(row, g, intermediate)]));
-        acc = fmaf(ws, dot16_nvfp4_f32(wc, xv), acc);
+    bool tok_ok[MaxT];
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        tok_ok[c] = (c < count) && validity.is_valid(t0 + c, tokens);
     }
-    acc = common::warp_reduce_sum(acc);
-    if (lane == 0) {
-        out_bf16[static_cast<std::int64_t>(t) * hidden + row] =
-            __float2bfloat16_rn(scale_wide_f32(acc, alpha, 1.0F));
+
+    // Prefetch first weight group BEFORE PDL wait!
+    int2 wc_pref{};
+    std::uint8_t ws_pref = 0;
+    if (lane < grps) {
+        wc_pref = common::load_vec<int2>(mat.codes + static_cast<std::int64_t>(row) * rstr + (lane << 3));
+        ws_pref = is_csf ? common::csf32_dev::decode_single_scale(mat.csf, row, lane)
+                         : static_cast<std::uint8_t>(
+                               mat.scales[common::nvfp4_scale_byte_offset(row, lane, intermediate)]);
+    }
+    pdl::wait_for_dependencies();
+
+    float acc[MaxT]{};
+    for (std::int32_t g = lane; g < grps; g += 32) {
+        const int2 wc =
+            (g == lane)
+                ? wc_pref
+                : common::load_vec<int2>(mat.codes + static_cast<std::int64_t>(row) * rstr + (g << 3));
+        const std::uint8_t ws =
+            (g == lane)
+                ? ws_pref
+                : (is_csf ? common::csf32_dev::decode_single_scale(mat.csf, row, g)
+                          : static_cast<std::uint8_t>(
+                                mat.scales[common::nvfp4_scale_byte_offset(row, g, intermediate)]));
+        const auto dec     = common::nvfp4_dequant_f16x16(wc, ws);
+        const int words[8] = {dec.lo.x, dec.lo.y, dec.lo.z, dec.lo.w,
+                              dec.hi.x, dec.hi.y, dec.hi.z, dec.hi.w};
+        float wf[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[i]));
+            wf[2 * i]      = f.x;
+            wf[2 * i + 1]  = f.y;
+        }
+#pragma unroll
+        for (int c = 0; c < MaxT; ++c) {
+            if (tok_ok[c]) {
+                float xv[16];
+                load_f32x16(mid_fp32 + static_cast<std::int64_t>(t0 + c) * intermediate + (g << 4), xv);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) { acc[c] = fmaf(wf[i], xv[i], acc[c]); }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        if (tok_ok[c]) {
+            const float sum = common::warp_reduce_sum(acc[c]);
+            if (lane == 0) {
+                out_bf16[static_cast<std::int64_t>(t0 + c) * hidden + row] =
+                    __float2bfloat16_rn(scale_wide_f32(sum, alpha, 1.0F));
+            }
+        }
     }
 }
 
@@ -671,21 +845,26 @@ void launch_nvfp4_shared_decode_internal(const __nv_bfloat16* x, std::int32_t to
     const auto dn_view = single_weight_as_expert_view(weights.down);
     const bool gu_mul  = (spec.gate_up_qtype == QType::NVFP4_MUL);
     const bool dn_mul  = (spec.down_qtype == QType::NVFP4_MUL);
+    const float gu_ws  = weights.gate_up.weight_scale > 0.0F ? weights.gate_up.weight_scale : 1.0F;
+    const float dn_ws  = weights.down.weight_scale > 0.0F ? weights.down.weight_scale : 1.0F;
 
-    const dim3 gu_grid((spec.intermediate + 3) / 4, tokens);
-    dispatch_moe_activation(spec.activation, [&](auto act) {
-        nvfp4_shared_gate_up_decode_kernel<<<gu_grid, 128, 0, stream>>>(
-            x, gu_view, act, validity, mid_fp32, spec.hidden, spec.intermediate,
-            (weights.gate_up.weight_scale > 0.0F ? weights.gate_up.weight_scale : 1.0F), gu_mul,
-            tokens);
-    });
-    CUDA_CHECK(cudaGetLastError());
-
-    const dim3 dn_grid((spec.hidden + 3) / 4, tokens);
-    nvfp4_shared_down_decode_kernel<<<dn_grid, 128, 0, stream>>>(
-        mid_fp32, dn_view, validity, out_bf16, spec.hidden, spec.intermediate,
-        (weights.down.weight_scale > 0.0F ? weights.down.weight_scale : 1.0F), dn_mul, tokens);
-    CUDA_CHECK(cudaGetLastError());
+    auto go = [&]<int MaxT>() {
+        const dim3 gu_grid((spec.intermediate + 3) / 4, (tokens + MaxT - 1) / MaxT);
+        dispatch_moe_activation(spec.activation, [&](auto act) {
+            nvfp4_shared_gate_up_decode_kernel<MaxT><<<gu_grid, 128, 0, stream>>>(
+                x, gu_view, act, validity, mid_fp32, spec.hidden, spec.intermediate, gu_ws, gu_mul,
+                tokens);
+        });
+        CUDA_CHECK(cudaGetLastError());
+        const dim3 dn_grid((spec.hidden + 3) / 4, (tokens + MaxT - 1) / MaxT);
+        CUDA_CHECK(pdl::launch_dependent(
+            pdl::LaunchConfig{dn_grid, dim3(128), 0, stream},
+            nvfp4_shared_down_decode_kernel<MaxT>, mid_fp32, dn_view, validity, out_bf16,
+            spec.hidden, spec.intermediate, dn_ws, dn_mul, tokens));
+    };
+    if (tokens <= 1) go.template operator()<1>();
+    else if (tokens <= 4) go.template operator()<4>();
+    else go.template operator()<8>();
 }
 
 } // namespace ninfer::ops::sm12x::moe

@@ -303,6 +303,17 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
     run_nvfp4_case(ctx, 256, 128, 4, 2, 128, QType::NVFP4_MUL, QuantLayout::Csf32,
                    {MoeActivationKind::ClampedSwiGlu, 7.0F}, ExpertSubsetKind::All,
                    MoeEpilogue::AddResidual, DType::BF16, true, false, false, false, 803);
+
+    // 6. Qwen4 decode/multi-token PDL & MaxT=8 NVFP4 shared expert (H=2560, I=640 / I=320, K=10)
+    run_nvfp4_case(ctx, 2560, 640, 24, 10, 1, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
+                   {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::Write,
+                   DType::BF16, true, true, false, true, 811);
+    run_nvfp4_case(ctx, 2560, 640, 24, 10, 8, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
+                   {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::AddResidual,
+                   DType::BF16, true, true, false, true, 812);
+    run_nvfp4_case(ctx, 2560, 320, 24, 10, 4, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
+                   {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::Write,
+                   DType::BF16, true, false, false, false, 813);
 }
 
 TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {

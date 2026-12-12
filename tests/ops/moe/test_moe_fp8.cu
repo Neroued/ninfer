@@ -301,6 +301,23 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
     run_fp8_case(ctx, 256, 128, 4, 2, 128, QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
                  {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::Write,
                  DType::BF16, false, false, false, 604);
+
+    // 7. Qwen4 Flash-Next MTP FP8_BLOCK128_BF16 geometry: H=2560, I=640 (full) & I=320 (ETP=2), K=10 + Scaled shared
+    run_fp8_case(ctx, 2560, 640, 24, 10, 1, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                 QuantLayout::BlockScaleM128K128, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
+                 MoeEpilogue::Write, DType::BF16, true, false, true, 701);
+    run_fp8_case(ctx, 2560, 640, 24, 10, 8, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                 QuantLayout::BlockScaleM128K128, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
+                 MoeEpilogue::AddResidual, DType::BF16, true, false, true, 702);
+    run_fp8_case(ctx, 2560, 640, 24, 10, 32, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                 QuantLayout::BlockScaleM128K128, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
+                 MoeEpilogue::AddResidual, DType::BF16, true, false, false, 703);
+    run_fp8_case(ctx, 2560, 320, 24, 10, 4, QType::FP8_E4M3FN_BLOCK64X64_BF16,
+                 QuantLayout::BlockScaleM64K64, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
+                 MoeEpilogue::Write, DType::BF16, true, false, false, 704);
+    run_fp8_case(ctx, 2560, 320, 24, 10, 32, QType::FP8_E4M3FN_BLOCK64X64_BF16,
+                 QuantLayout::BlockScaleM64K64, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
+                 MoeEpilogue::AddResidual, DType::BF16, true, false, false, 705);
 }
 
 TEST_CASE("FP8 and MXFP8 MoE direct ActivationPacket and MoeTokenPacket consumption") {

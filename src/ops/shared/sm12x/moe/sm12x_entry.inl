@@ -282,7 +282,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         const bool use_atomic = (tokens >= pol.atomic_t_thresh);
         if (sm12x::moe::select_nvfp4_tma_cols(spec, experts.bank,
                                                   has_preq_a4 ? preq.scale_tile_tokens : 0, tokens,
-                                                  use_atomic, pol.enable_nvfp4_swizzled_tma) > 0) {
+                                                  use_atomic, pol.nvfp4_tma_min_avg_load) > 0) {
             const std::size_t g_ss = ((H >> 4) + 15U) & ~15U;
             sc.gathered_codes =
                 reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
@@ -303,7 +303,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             spec, experts, route_ids, route_weights, dsubset, validity, opts.hit_counter,
             shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
             exec.multiprocessor_count(), pol.hw.l2_bytes, pol.grouped_waves_per_sm,
-            pol.enable_nvfp4_swizzled_tma, pol.compact_sm_schedule, tile_n, use_atomic,
+            pol.nvfp4_tma_min_avg_load, pol.compact_sm_schedule, tile_n, use_atomic,
             cuda_stream_of(exec));
         return;
     }

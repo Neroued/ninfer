@@ -17,13 +17,13 @@
 #include <climits>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::ops::sm12x::moe {
 namespace {
 
-constexpr int kTmaKStep  = 128;
-constexpr int kTmaCols   = 128;
-constexpr int kTmaStages = 2;
+constexpr int kTmaKStep               = 128;
+constexpr int kTmaCols                = 128;
 constexpr std::size_t kMaxDynamicSmem = 99U * 1024U;
 
 struct alignas(128) Fp8TmaMaps {
@@ -36,66 +36,170 @@ __device__ __forceinline__ int tma_swizzle_128b(int row, int col_bytes) noexcept
 }
 
 // Parameterized Warp-Specialized TMA Shared Memory Layout:
-// Supports arbitrary tile shapes (Features = 64/96 for GateUp, 128/192 for Down),
+// Supports variable pipeline Stages (2 for MXFP8 wide/bulk tiles, 3 for non-MX FP8 64/128 tiles),
 // optional dynamic bulk weight-scale tail (BulkWScales = true), and transposed MMA (Swapped = true).
-template <bool Gate, bool IsMxfp8, int Features, int RowWarps, int TokWarps,
+// Input activation scales are loaded directly via __ldg in consumers so non-MX Down and bulk-scale
+// MXFP8 Down run 100% pure TMA on producer lane 0 with zero cp.async traffic.
+template <bool Gate, bool IsMxfp8, int Features, int RowWarps, int TokWarps, int Stages = 2,
           bool BulkWScales = false>
 struct alignas(128) Fp8TmaSmem {
-    static constexpr int kBranches     = Gate ? 2 : 1;
-    static constexpr int kConsWarps    = RowWarps * TokWarps;
-    static constexpr int kProdThreads  = Gate ? 128 : 32; // Down uses TMA for both W and mid_codes!
-    static constexpr int kTotalThr     = kProdThreads + kConsWarps * 32;
+    static constexpr int kStages        = Stages;
+    static constexpr int kBranches      = Gate ? 2 : 1;
+    static constexpr int kConsWarps     = RowWarps * TokWarps;
+    static constexpr int kProdThreads   = (Gate || !IsMxfp8) ? 128 : 32; // Non-MX Down uses 4 prod warps for setmaxnreg (224 consumer regs -> 0 spill!)
+    static constexpr int kTotalThr      = kProdThreads + kConsWarps * 32;
     static constexpr bool kUseRegRedist = (kProdThreads == 128) && ((kConsWarps % 4) == 0);
+    static constexpr bool kPureTma      = !Gate && (!IsMxfp8 || BulkWScales);
+    static constexpr bool kStageWScales = IsMxfp8 && !BulkWScales;
 
-    alignas(128) std::uint8_t w[kTmaStages][kBranches][Features * kTmaKStep];
-    alignas(128) std::uint8_t x[kTmaStages][kTmaCols * kTmaKStep];
-    alignas(16) unsigned w_scales[BulkWScales ? 1 : kTmaStages][BulkWScales ? 1 : kBranches]
-                                 [BulkWScales ? 1 : Features];
-    alignas(16) unsigned x_scales[kTmaStages][kTmaCols][IsMxfp8 ? 1 : 2];
+    alignas(128) std::uint8_t w[Stages][kBranches][Features * kTmaKStep];
+    alignas(128) std::uint8_t x[Stages][kTmaCols * kTmaKStep];
+    alignas(16) unsigned w_scales[kStageWScales ? Stages : 1][kStageWScales ? kBranches : 1]
+                                 [kStageWScales ? Features : 1];
     alignas(16) float row_scales[IsMxfp8 ? 1 : (kBranches * Features)];
     alignas(16) float gate_amax[(Gate && !IsMxfp8) ? kTmaCols : 1][RowWarps];
-    std::uint64_t full[kTmaStages];
-    std::uint64_t empty[kTmaStages];
+    std::uint64_t full[Stages];
+    std::uint64_t empty[Stages];
     std::int32_t tokens[kTmaCols];
     float coeffs[Gate ? 1 : kTmaCols];
 };
+
+static_assert(sizeof(Fp8TmaSmem<true, false, 64, 2, 4, 3, false>) <= kMaxDynamicSmem,
+              "FP8 GateUp 3-stage SMEM exceeds 99 KiB opt-in limit");
+static_assert(sizeof(Fp8TmaSmem<false, false, 128, 2, 4, 3, false>) <= kMaxDynamicSmem,
+              "FP8 Down 3-stage SMEM exceeds 99 KiB opt-in limit");
+
+struct Fp8TmaTask {
+    std::int32_t expert;
+    std::int32_t packed;
+    std::int32_t columns;
+    std::int32_t row_begin;
+    std::uint32_t phys;
+};
+
+template <bool Gate, int Features>
+__device__ __forceinline__ Fp8TmaTask resolve_fp8_tma_task(
+    std::int32_t task, std::int32_t total_jobs, std::int32_t r_tiles, std::int32_t down_row_window,
+    const GroupedRoutingBuffers& grp, const ExpertMatrixDeviceView& bank) noexcept {
+    std::int32_t j        = 0;
+    std::int32_t r_tile   = 0;
+    std::int32_t win_base = 0;
+    std::int32_t win_w    = r_tiles;
+    if constexpr (!Gate) {
+        if (down_row_window > 0 && down_row_window < r_tiles) {
+            const std::int32_t full_wins  = r_tiles / down_row_window;
+            const std::int32_t w_size     = total_jobs * down_row_window;
+            const std::int32_t full_tasks = full_wins * w_size;
+            if (task < full_tasks) {
+                const std::int32_t w_idx = task / w_size;
+                const std::int32_t rem   = task - w_idx * w_size;
+                j                        = rem / down_row_window;
+                win_base                 = w_idx * down_row_window;
+                win_w                    = down_row_window;
+                r_tile                   = win_base + (rem - j * down_row_window);
+            } else {
+                const std::int32_t rem = task - full_tasks;
+                win_base               = full_wins * down_row_window;
+                win_w                  = r_tiles - win_base;
+                j                      = rem / win_w;
+                r_tile                 = win_base + (rem - j * win_w);
+            }
+        } else {
+            j      = task / r_tiles;
+            r_tile = task - j * r_tiles;
+        }
+    } else {
+        j      = task / r_tiles;
+        r_tile = task - j * r_tiles;
+    }
+
+    const std::int32_t expert = grp.job_experts[j];
+    std::int32_t packed       = grp.job_starts[j];
+    std::int32_t columns      = grp.job_counts[j];
+
+    // Expert-local W-tile-outer reordering within the active row window:
+    // consecutive CTAs for the same multi-tile expert share the exact same W row tile in L2,
+    // while single-tile experts (count_tiles == 1) remain identity-mapped to keep X L2-hot.
+    const std::int32_t count       = grp.counts[expert];
+    const std::int32_t count_tiles = (count + kTmaCols - 1) / kTmaCols;
+    if (count_tiles > 1) {
+        const std::int32_t exp_start = grp.offsets[expert];
+        const std::int32_t rel_tile  = (packed - exp_start) / kTmaCols;
+        const std::int32_t local_r   = r_tile - win_base;
+        const std::int32_t idx       = rel_tile * win_w + local_r;
+        const std::int32_t new_lr    = idx / count_tiles;
+        r_tile                       = win_base + new_lr;
+        const std::int32_t new_rel   = (idx - new_lr * count_tiles) * kTmaCols;
+        packed                       = exp_start + new_rel;
+        columns                      = min(kTmaCols, count - new_rel);
+    }
+
+    return {expert, packed, columns, r_tile * Features, resolve_physical_slot(bank, expert)};
+}
 
 template <Fp8ScaleMode Mode>
 __device__ __forceinline__ float load_fp8_block_scale(const std::byte* scales, int row, int k64,
                                                       int k_dim) {
     if constexpr (Mode == Fp8ScaleMode::Block128Bf16) {
         const int k_blks = (k_dim + 127) >> 7;
-        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(
-            scales)[static_cast<std::int64_t>(row >> 7) * k_blks + (k64 >> 1)]);
+        return __bfloat162float(__ldg(&reinterpret_cast<const __nv_bfloat16*>(
+            scales)[static_cast<std::int64_t>(row >> 7) * k_blks + (k64 >> 1)]));
     } else if constexpr (Mode == Fp8ScaleMode::Block128Fp32) {
         const int k_blks = (k_dim + 127) >> 7;
-        return reinterpret_cast<const float*>(
-            scales)[static_cast<std::int64_t>(row >> 7) * k_blks + (k64 >> 1)];
+        return __ldg(&reinterpret_cast<const float*>(
+            scales)[static_cast<std::int64_t>(row >> 7) * k_blks + (k64 >> 1)]);
     } else if constexpr (Mode == Fp8ScaleMode::Block64Bf16) {
         const int k_blks = (k_dim + 63) >> 6;
-        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(
-            scales)[static_cast<std::int64_t>(row >> 6) * k_blks + k64]);
+        return __bfloat162float(__ldg(&reinterpret_cast<const __nv_bfloat16*>(
+            scales)[static_cast<std::int64_t>(row >> 6) * k_blks + k64]));
     } else {
         return 1.0F;
     }
 }
 
+int cached_device_l2_bytes() noexcept {
+    static const int l2 = []() {
+        int dev = 0;
+        int val = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&val, cudaDevAttrL2CacheSize, dev) == cudaSuccess && val > 0) {
+            return val;
+        }
+        return 24 * 1024 * 1024;
+    }();
+    return l2;
+}
+
+int compute_down_row_window(std::int32_t tokens, std::int32_t hidden, int features) noexcept {
+    const int r_tiles = hidden / features;
+    if (r_tiles <= 1 || tokens <= 0) { return r_tiles; }
+    const std::size_t l2_bytes = static_cast<std::size_t>(cached_device_l2_bytes());
+    const std::size_t slab_bytes =
+        static_cast<std::size_t>(tokens) * static_cast<std::size_t>(features) * sizeof(float);
+    if (slab_bytes == 0U) { return r_tiles; }
+    const std::size_t target_bytes = l2_bytes / 2U;
+    const int win = static_cast<int>(std::max<std::size_t>(1U, target_bytes / slab_bytes));
+    return std::min(r_tiles, win);
+}
+
 // ============================================================================
 // Warp-Specialized TMA MXFP8 Grouped MMA (GateUp & Down)
-// Supports BulkWScales (cp.async.bulk of all K weight scales once at kt==0)
-// and Swapped (W as A M16, X as B N8 -> 4x W reuse + 20% fewer ldmatrix in Down).
+// Supports BulkWScales (cp.async.bulk of all K weight scales once at kt==0),
+// pure-TMA Down when BulkWScales==true, lane-0 empty mbarrier, and Swapped MMA.
 // ============================================================================
 template <bool Gate, int Features, int RowWarps, int TokWarps, bool BulkWScales, bool Swapped,
           class Act>
 __global__ __launch_bounds__(
-    Fp8TmaSmem<Gate, true, Features, RowWarps, TokWarps, BulkWScales>::kTotalThr, 1)
+    Fp8TmaSmem<Gate, true, Features, RowWarps, TokWarps, 2, BulkWScales>::kTotalThr, 1)
 void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatrixDeviceView bank,
                               const std::uint8_t* __restrict__ x_codes,
                               const std::uint8_t* __restrict__ x_scales, GroupedRoutingBuffers grp,
                               Act act, std::uint8_t* __restrict__ mid_codes,
                               std::uint8_t* __restrict__ mid_scales, float* __restrict__ routed_sum,
-                              std::int32_t hidden, std::int32_t intermediate) {
-    using S                    = Fp8TmaSmem<Gate, true, Features, RowWarps, TokWarps, BulkWScales>;
+                              std::int32_t hidden, std::int32_t intermediate,
+                              std::int32_t down_row_window) {
+    using S                    = Fp8TmaSmem<Gate, true, Features, RowWarps, TokWarps, 2, BulkWScales>;
+    constexpr int kStages      = S::kStages;
     constexpr int kProdThreads = S::kProdThreads;
     constexpr int kTotalThr    = S::kTotalThr;
     constexpr int kWarpCols    = kTmaCols / TokWarps;
@@ -118,15 +222,15 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
     const std::int32_t s_stride   = k_dim >> 5;
     const std::int32_t mid_grps   = intermediate >> 5;
 
-    const std::int32_t job    = static_cast<std::int32_t>(blockIdx.x) / r_tiles;
-    const std::int32_t r_tile = static_cast<std::int32_t>(blockIdx.x) - job * r_tiles;
-    if (job >= total_jobs) { return; }
+    const std::int32_t task = static_cast<std::int32_t>(blockIdx.x);
+    if (task >= total_jobs * r_tiles) { return; }
 
-    const std::int32_t expert    = grp.job_experts[job];
-    const std::int32_t packed    = grp.job_starts[job];
-    const std::int32_t columns   = grp.job_counts[job];
-    const std::int32_t row_begin = r_tile * Features;
-    const std::uint32_t phys     = resolve_physical_slot(bank, expert);
+    const Fp8TmaTask t           = resolve_fp8_tma_task<Gate, Features>(task, total_jobs, r_tiles,
+                                                                        down_row_window, grp, bank);
+    const std::int32_t packed    = t.packed;
+    const std::int32_t columns   = t.columns;
+    const std::int32_t row_begin = t.row_begin;
+    const std::uint32_t phys     = t.phys;
     if (phys >= bank.physical_count) {
         if constexpr (Gate) {
             constexpr int kWordsPerRow = Features / 4;
@@ -148,9 +252,9 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
     const int active_consumers = ((columns + kWarpCols - 1) / kWarpCols) * RowWarps;
     if (threadIdx.x == 0) {
 #pragma unroll
-        for (int s = 0; s < kTmaStages; ++s) {
-            common::cta_mbarrier_init(&tile.full[s], kProdThreads + 1);
-            common::cta_mbarrier_init(&tile.empty[s], active_consumers * 32);
+        for (int s = 0; s < kStages; ++s) {
+            common::cta_mbarrier_init(&tile.full[s], S::kPureTma ? 1 : (kProdThreads + 1));
+            common::cta_mbarrier_init(&tile.empty[s], active_consumers);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -177,8 +281,34 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
         const int bulk_branch_bytes = Features * s_stride;
         const int bulk_total_bytes  = S::kBranches * bulk_branch_bytes;
 
-        const std::uint8_t* x_src_ptr[8];
-        if constexpr (Gate) {
+        if constexpr (S::kPureTma) {
+            if (tid == 0) {
+                int st    = 0;
+                int phase = 1;
+#pragma unroll 1
+                for (int kt = 0; kt < k_tiles; ++kt) {
+                    common::cta_mbarrier_wait(&tile.empty[st], phase);
+                    auto* full   = &tile.full[st];
+                    const int tx = kTmaBytes + ((kt == 0) ? bulk_total_bytes : 0);
+                    common::cta_mbarrier_arrive_expect_tx(full, tx);
+                    common::tma_load_2d(tile.w[st][0], &maps.weights, kt * kTmaKStep,
+                                        w_row_base + row_begin, full);
+                    common::tma_load_2d(tile.x[st], &maps.mid_codes, kt * kTmaKStep, packed, full);
+                    if (kt == 0) {
+                        common::bulk_load_global(
+                            bulk_w_scales,
+                            w_scale_base + static_cast<std::int64_t>(row_begin) * s_stride,
+                            bulk_branch_bytes, full);
+                    }
+                    if (++st == kStages) {
+                        st = 0;
+                        phase ^= 1;
+                    }
+                }
+            }
+        } else {
+            const std::uint8_t* x_src_ptr[8];
+            if constexpr (Gate) {
 #pragma unroll
             for (int it = 0; it < 8; ++it) {
                 const int item = tid + it * kProdThreads;
@@ -188,10 +318,10 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
             }
         }
 
+        int st    = 0;
+        int phase = 1;
 #pragma unroll 1
         for (int kt = 0; kt < k_tiles; ++kt) {
-            const int st    = kt & 1;
-            const int phase = 1 ^ ((kt >> 1) & 1);
             common::cta_mbarrier_wait(&tile.empty[st], phase);
             auto* full = &tile.full[st];
             if (tid == 0) {
@@ -228,17 +358,6 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
                                             kt * 4);
                 }
             }
-            // Stage input UE8M0 scales (4 bytes/col)
-            for (int c = tid; c < kTmaCols; c += kProdThreads) {
-                const int s_row =
-                    (c < columns) ? (Gate ? tile.tokens[c] : (packed + c))
-                                  : (Gate ? tile.tokens[0] : packed);
-                common::cp_async_zfill<4>(&tile.x_scales[st][c][0],
-                                          x_scales + static_cast<std::int64_t>(s_row) * s_stride +
-                                              kt * 4,
-                                          (c < columns) ? 4 : 0);
-            }
-            // In GateUp, gather input codes via cp.async with L1+L2 caching & 128B swizzle
             if constexpr (Gate) {
                 const int k0 = kt * kTmaKStep;
 #pragma unroll
@@ -253,7 +372,12 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
             }
             common::cp_commit();
             common::cp_wait<0>();
-            common::cta_mbarrier_arrive(full);
+                common::cta_mbarrier_arrive(full);
+                if (++st == kStages) {
+                    st = 0;
+                    phase ^= 1;
+                }
+            }
         }
         return;
     }
@@ -278,28 +402,32 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
     const int b_row_off   = lane & 7;
     const int b_col_off   = (lane & 8) << 1;
     const int bulk_b_step = Features * s_stride;
+    const int b_scale_off = lane >> 2;
+    const int a_scale_off = (lane >> 2) + (((lane & 3) == 1) ? 8 : 0);
+
+    std::int64_t x_scale_base[kMmaTokens];
+#pragma unroll
+    for (int m = 0; m < kMmaTokens; ++m) {
+        const int c = first_token + m * kFragTokens + (Swapped ? b_scale_off : a_scale_off);
+        const int r = (c < columns) ? (Gate ? tile.tokens[c] : (packed + c)) : -1;
+        x_scale_base[m] = (r >= 0) ? (static_cast<std::int64_t>(r) * s_stride) : -1;
+    }
 
     float acc[kMmaTokens][S::kBranches][kMmaRows][4]{};
 
+    int st    = 0;
+    int phase = 0;
 #pragma unroll 1
     for (int kt = 0; kt < k_tiles; ++kt) {
-        const int st    = kt & 1;
-        const int phase = (kt >> 1) & 1;
         common::cta_mbarrier_wait(&tile.full[st], phase);
 
-        const int b_scale_off = lane >> 2;
-        const int a_scale_off = (lane >> 2) + (((lane & 3) == 1) ? 8 : 0);
         unsigned sx[kMmaTokens];
-        if constexpr (Swapped) {
 #pragma unroll
-            for (int m = 0; m < kMmaTokens; ++m) {
-                sx[m] = tile.x_scales[st][first_token + m * 8 + b_scale_off][0];
-            }
-        } else {
-#pragma unroll
-            for (int m = 0; m < kMmaTokens; ++m) {
-                sx[m] = tile.x_scales[st][first_token + m * 16 + a_scale_off][0];
-            }
+        for (int m = 0; m < kMmaTokens; ++m) {
+            sx[m] = (x_scale_base[m] >= 0)
+                        ? __ldg(reinterpret_cast<const unsigned*>(x_scales + x_scale_base[m] +
+                                                                  kt * 4))
+                        : 0U;
         }
         unsigned sw[S::kBranches][kMmaRows];
 #pragma unroll
@@ -383,7 +511,12 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
                 }
             }
         }
-        common::cta_mbarrier_arrive(&tile.empty[st]);
+        __syncwarp();
+        if (lane == 0) { common::cta_mbarrier_arrive(&tile.empty[st]); }
+        if (++st == kStages) {
+            st = 0;
+            phase ^= 1;
+        }
     }
 
     // Zero-SMEM Epilogue!
@@ -473,8 +606,8 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
         for (int m = 0; m < kMmaTokens; ++m) {
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
-                const int col   = first_token + m * 16 + p * 8 + (lane >> 2);
-                const bool live = (col < columns);
+                const int col     = first_token + m * 16 + p * 8 + (lane >> 2);
+                const bool live   = (col < columns);
                 const float coeff = live ? tile.coeffs[col] : 0.0F;
                 const int tok     = live ? tile.tokens[col] : 0;
 #pragma unroll
@@ -496,23 +629,29 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
 
 // ============================================================================
 // Warp-Specialized TMA FP8 Grouped MMA (Block128Bf16 / Block128Fp32 / Block64Bf16 / RowBf16)
-// Uses 16 consumer warps (RowWarps=2, TokWarps=8) for maximal compute occupancy!
+// 3-stage pipeline, 8 consumer warps (RowWarps=2, TokWarps=4 -> kMmaTokens=2 -> 2x W reuse,
+// zero register spill), direct __ldg x_scales, 100% pure-TMA Down, lane-0 empty mbarrier,
+// and expert-local W-tile-outer + L2-slab Down rasterization.
 // ============================================================================
-template <Fp8ScaleMode Mode, bool Gate, int Features, int RowWarps, int TokWarps, class Act>
-__global__ __launch_bounds__(Fp8TmaSmem<Gate, false, Features, RowWarps, TokWarps>::kTotalThr, 1)
+template <Fp8ScaleMode Mode, bool Gate, int Features, int RowWarps, int TokWarps, int Stages,
+          class Act>
+__global__ __launch_bounds__(
+    Fp8TmaSmem<Gate, false, Features, RowWarps, TokWarps, Stages, false>::kTotalThr, 1)
 void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatrixDeviceView bank,
                             const std::uint8_t* __restrict__ x_codes,
                             const float* __restrict__ x_scales, std::int32_t x_group_k,
                             GroupedRoutingBuffers grp, Act act, std::uint8_t* __restrict__ mid_codes,
                             float* __restrict__ mid_scales, float* __restrict__ routed_sum,
-                            std::int32_t hidden, std::int32_t intermediate) {
-    using S                     = Fp8TmaSmem<Gate, false, Features, RowWarps, TokWarps>;
-    constexpr int kProdThreads  = S::kProdThreads;
-    constexpr int kTotalThr     = S::kTotalThr;
-    constexpr int kWarpCols     = kTmaCols / TokWarps;
-    constexpr int kMmaTokens    = kWarpCols / 16;
-    constexpr int kWarpRows     = Features / RowWarps;
-    constexpr int kMmaRows      = kWarpRows / 8;
+                            std::int32_t hidden, std::int32_t intermediate,
+                            std::int32_t down_row_window) {
+    using S                    = Fp8TmaSmem<Gate, false, Features, RowWarps, TokWarps, Stages, false>;
+    constexpr int kStages      = S::kStages;
+    constexpr int kProdThreads = S::kProdThreads;
+    constexpr int kTotalThr    = S::kTotalThr;
+    constexpr int kWarpCols    = kTmaCols / TokWarps;
+    constexpr int kMmaTokens   = kWarpCols / 16;
+    constexpr int kWarpRows    = Features / RowWarps;
+    constexpr int kMmaRows     = kWarpRows / 8;
 
     extern __shared__ __align__(128) std::uint8_t smem_raw[];
     auto& tile = *reinterpret_cast<S*>(smem_raw);
@@ -522,18 +661,18 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
     const std::int32_t k_dim      = Gate ? hidden : intermediate;
     const std::int32_t r_tiles    = rows / Features;
     const std::int32_t k_tiles    = k_dim / kTmaKStep;
-    const std::int32_t in_grps    = k_dim / x_group_k;
+    const std::int32_t in_grps    = (x_group_k > 0) ? (k_dim / x_group_k) : 1;
     const std::int32_t mid_grps   = intermediate >> 6;
 
-    const std::int32_t job    = static_cast<std::int32_t>(blockIdx.x) / r_tiles;
-    const std::int32_t r_tile = static_cast<std::int32_t>(blockIdx.x) - job * r_tiles;
-    if (job >= total_jobs) { return; }
+    const std::int32_t task = static_cast<std::int32_t>(blockIdx.x);
+    if (task >= total_jobs * r_tiles) { return; }
 
-    const std::int32_t expert    = grp.job_experts[job];
-    const std::int32_t packed    = grp.job_starts[job];
-    const std::int32_t columns   = grp.job_counts[job];
-    const std::int32_t row_begin = r_tile * Features;
-    const std::uint32_t phys     = resolve_physical_slot(bank, expert);
+    const Fp8TmaTask t           = resolve_fp8_tma_task<Gate, Features>(task, total_jobs, r_tiles,
+                                                                        down_row_window, grp, bank);
+    const std::int32_t packed    = t.packed;
+    const std::int32_t columns   = t.columns;
+    const std::int32_t row_begin = t.row_begin;
+    const std::uint32_t phys     = t.phys;
     if (phys >= bank.physical_count) {
         if constexpr (Gate) {
             constexpr int kWordsPerRow = Features / 4;
@@ -567,9 +706,9 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
     const int active_consumers = ((columns + kWarpCols - 1) / kWarpCols) * RowWarps;
     if (threadIdx.x == 0) {
 #pragma unroll
-        for (int s = 0; s < kTmaStages; ++s) {
-            common::cta_mbarrier_init(&tile.full[s], kProdThreads + 1);
-            common::cta_mbarrier_init(&tile.empty[s], active_consumers * 32);
+        for (int s = 0; s < kStages; ++s) {
+            common::cta_mbarrier_init(&tile.full[s], S::kPureTma ? 1 : (kProdThreads + 1));
+            common::cta_mbarrier_init(&tile.empty[s], active_consumers);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -583,7 +722,7 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
 
     if (threadIdx.x < kProdThreads) {
         if constexpr (S::kUseRegRedist) {
-            asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" : : : "memory");
+            asm volatile("setmaxnreg.dec.sync.aligned.u32 48;" : : : "memory");
         }
         const int tid = threadIdx.x;
         const int w_row_base =
@@ -591,21 +730,38 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
         constexpr int kTmaBytes =
             (S::kBranches * Features + (Gate ? 0 : kTmaCols)) * kTmaKStep;
 
-        const std::uint8_t* x_src_ptr[8];
-        if constexpr (Gate) {
+        if constexpr (S::kPureTma) {
+            if (tid == 0) {
+                int st    = 0;
+                int phase = 1;
+#pragma unroll 1
+                for (int kt = 0; kt < k_tiles; ++kt) {
+                    common::cta_mbarrier_wait(&tile.empty[st], phase);
+                    auto* full = &tile.full[st];
+                    common::cta_mbarrier_arrive_expect_tx(full, kTmaBytes);
+                    common::tma_load_2d(tile.w[st][0], &maps.weights, kt * kTmaKStep,
+                                        w_row_base + row_begin, full);
+                    common::tma_load_2d(tile.x[st], &maps.mid_codes, kt * kTmaKStep, packed, full);
+                    if (++st == kStages) {
+                        st = 0;
+                        phase ^= 1;
+                    }
+                }
+            }
+        } else {
+            const std::uint8_t* x_src_ptr[8];
 #pragma unroll
             for (int it = 0; it < 8; ++it) {
-                const int item = tid + it * kProdThreads;
-                const int col  = item >> 3;
-                const int tok  = (col < columns) ? tile.tokens[col] : tile.tokens[0];
-                x_src_ptr[it]  = x_codes + static_cast<std::int64_t>(tok) * k_dim;
-            }
+            const int item = tid + it * kProdThreads;
+            const int col  = item >> 3;
+            const int tok  = (col < columns) ? tile.tokens[col] : tile.tokens[0];
+            x_src_ptr[it]  = x_codes + static_cast<std::int64_t>(tok) * k_dim;
         }
 
+        int st    = 0;
+        int phase = 1;
 #pragma unroll 1
         for (int kt = 0; kt < k_tiles; ++kt) {
-            const int st    = kt & 1;
-            const int phase = 1 ^ ((kt >> 1) & 1);
             common::cta_mbarrier_wait(&tile.empty[st], phase);
             auto* full = &tile.full[st];
             if (tid == 0) {
@@ -615,47 +771,31 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                     common::tma_load_2d(tile.w[st][b], &maps.weights, kt * kTmaKStep,
                                         w_row_base + row_begin + b * rows, full);
                 }
-                if constexpr (!Gate) {
-                    common::tma_load_2d(tile.x[st], &maps.mid_codes, kt * kTmaKStep, packed, full);
-                }
             }
-            for (int c = tid; c < kTmaCols; c += kProdThreads) {
-                const int s_row =
-                    (c < columns) ? (Gate ? tile.tokens[c] : (packed + c))
-                                  : (Gate ? tile.tokens[0] : packed);
-                if (x_group_k == 64) {
-                    common::cp_async_zfill<8>(
-                        &tile.x_scales[st][c][0],
-                        x_scales + static_cast<std::int64_t>(s_row) * in_grps + kt * 2,
-                        (c < columns) ? 8 : 0);
-                } else {
-                    common::cp_async_zfill<4>(
-                        &tile.x_scales[st][c][0],
-                        x_scales + static_cast<std::int64_t>(s_row) * in_grps + kt,
-                        (c < columns) ? 4 : 0);
-                }
-            }
-            if constexpr (Gate) {
-                const int k0 = kt * kTmaKStep;
+            const int k0 = kt * kTmaKStep;
 #pragma unroll
-                for (int it = 0; it < 8; ++it) {
-                    const int item = tid + it * kProdThreads;
-                    const int col  = item >> 3;
-                    const int seg  = (item & 7) << 4;
-                    common::cp_async_zfill<16, Cache::ca>(
-                        tile.x[st] + tma_swizzle_128b(col, seg), x_src_ptr[it] + k0 + seg,
-                        (col < columns) ? 16 : 0);
-                }
+            for (int it = 0; it < 8; ++it) {
+                const int item = tid + it * kProdThreads;
+                const int col  = item >> 3;
+                const int seg  = (item & 7) << 4;
+                common::cp_async_zfill<16, Cache::ca>(
+                    tile.x[st] + tma_swizzle_128b(col, seg), x_src_ptr[it] + k0 + seg,
+                    (col < columns) ? 16 : 0);
             }
             common::cp_commit();
             common::cp_wait<0>();
-            common::cta_mbarrier_arrive(full);
+                common::cta_mbarrier_arrive(full);
+                if (++st == kStages) {
+                    st = 0;
+                    phase ^= 1;
+                }
+            }
         }
         return;
     }
 
     if constexpr (S::kUseRegRedist) {
-        asm volatile("setmaxnreg.inc.sync.aligned.u32 112;" : : : "memory");
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 224;" : : : "memory");
     }
     const int c_warp      = (threadIdx.x - kProdThreads) >> 5;
     const int lane        = threadIdx.x & 31;
@@ -664,35 +804,79 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
     const int first_token = tok_warp * kWarpCols;
     if (first_token >= columns) { return; }
 
+    constexpr bool kSwapped    = !Gate;
+    constexpr int kFragTokens  = kSwapped ? 8 : 16;
+    constexpr int kFragRows    = kSwapped ? 16 : 8;
+    constexpr int kEffMmaToks  = kWarpCols / kFragTokens;
+    constexpr int kEffMmaRows  = kWarpRows / kFragRows;
+    constexpr int kXWords      = kSwapped ? 2 : 4;
+    constexpr int kWWords      = kSwapped ? 4 : 2;
+
     const int first_row = row_warp * kWarpRows;
     const int a_row     = (lane & 7) + (lane & 8);
     const int a_col_off = (lane >> 4) << 4;
     const int b_row_off = lane & 7;
     const int b_col_off = (lane & 8) << 1;
 
-    float acc[kMmaTokens][S::kBranches][kMmaRows][4]{};
+    std::int64_t x_scale_base0[kEffMmaToks];
+    std::int64_t x_scale_base1[kEffMmaToks];
+#pragma unroll
+    for (int m = 0; m < kEffMmaToks; ++m) {
+        if constexpr (kSwapped) {
+            const int c0     = first_token + m * 8 + (lane & 3) * 2;
+            const int c1     = c0 + 1;
+            const int r0     = (c0 < columns) ? (packed + c0) : -1;
+            const int r1     = (c1 < columns) ? (packed + c1) : -1;
+            x_scale_base0[m] = (r0 >= 0) ? (static_cast<std::int64_t>(r0) * in_grps) : -1;
+            x_scale_base1[m] = (r1 >= 0) ? (static_cast<std::int64_t>(r1) * in_grps) : -1;
+        } else {
+            const int c0     = first_token + m * 16 + (lane >> 2);
+            const int c1     = c0 + 8;
+            const int r0     = (c0 < columns) ? tile.tokens[c0] : -1;
+            const int r1     = (c1 < columns) ? tile.tokens[c1] : -1;
+            x_scale_base0[m] = (r0 >= 0) ? (static_cast<std::int64_t>(r0) * in_grps) : -1;
+            x_scale_base1[m] = (r1 >= 0) ? (static_cast<std::int64_t>(r1) * in_grps) : -1;
+        }
+    }
 
+    float acc[kEffMmaToks][S::kBranches][kEffMmaRows][4]{};
+
+    int st    = 0;
+    int phase = 0;
 #pragma unroll 1
     for (int kt = 0; kt < k_tiles; ++kt) {
-        const int st    = kt & 1;
-        const int phase = (kt >> 1) & 1;
         common::cta_mbarrier_wait(&tile.full[st], phase);
 
-        auto load_x = [&](int step, int slot, unsigned (&xf)[2][kMmaTokens][4]) {
+        auto load_x = [&](int step, int slot, unsigned (&xf)[2][kEffMmaToks][kXWords]) {
 #pragma unroll
-            for (int m = 0; m < kMmaTokens; ++m) {
-                const int col = first_token + m * 16 + a_row;
-                const int kb  = step * 32 + a_col_off;
-                common::ldmatrix_x4(xf[slot][m][0], xf[slot][m][1], xf[slot][m][2],
-                                    xf[slot][m][3],
-                                    common::smem_addr(tile.x[st] + tma_swizzle_128b(col, kb)));
+            for (int m = 0; m < kEffMmaToks; ++m) {
+                if constexpr (kSwapped) {
+                    const int col = first_token + m * 8 + b_row_off;
+                    const int kb  = step * 32 + b_col_off;
+                    common::ldmatrix_x2(
+                        xf[slot][m][0], xf[slot][m][1],
+                        common::smem_addr(tile.x[st] + tma_swizzle_128b(col, kb)));
+                } else {
+                    const int col = first_token + m * 16 + a_row;
+                    const int kb  = step * 32 + a_col_off;
+                    common::ldmatrix_x4(
+                        xf[slot][m][0], xf[slot][m][1], xf[slot][m][2], xf[slot][m][3],
+                        common::smem_addr(tile.x[st] + tma_swizzle_128b(col, kb)));
+                }
             }
         };
-        auto load_w = [&](int step, int b, int n, unsigned (&wf)[2]) {
-            const int r  = first_row + n * 8 + b_row_off;
-            const int kb = step * 32 + b_col_off;
-            common::ldmatrix_x2(wf[0], wf[1],
-                                common::smem_addr(tile.w[st][b] + tma_swizzle_128b(r, kb)));
+        auto load_w = [&](int step, int b, int n, unsigned (&wf)[kWWords]) {
+            if constexpr (kSwapped) {
+                const int r  = first_row + n * 16 + a_row;
+                const int kb = step * 32 + a_col_off;
+                common::ldmatrix_x4(wf[0], wf[1], wf[2], wf[3],
+                                    common::smem_addr(tile.w[st][b] + tma_swizzle_128b(r, kb)));
+            } else {
+                const int r  = first_row + n * 8 + b_row_off;
+                const int kb = step * 32 + b_col_off;
+                common::ldmatrix_x2(wf[0], wf[1],
+                                    common::smem_addr(tile.w[st][b] + tma_swizzle_128b(r, kb)));
+            }
         };
 
 #pragma unroll
@@ -703,8 +887,8 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                 Gate ? load_fp8_block_scale<Mode>(w_scale_base, rows + row_begin + first_row, k64, k_dim)
                      : 1.0F;
 
-            float p[kMmaTokens][S::kBranches][kMmaRows][4]{};
-            unsigned xf[2][kMmaTokens][4];
+            float p[kEffMmaToks][S::kBranches][kEffMmaRows][4]{};
+            unsigned xf[2][kEffMmaToks][kXWords];
             load_x(sub * 2, 0, xf);
 #pragma unroll
             for (int ss = 0; ss < 2; ++ss) {
@@ -713,40 +897,53 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                 if (ss == 0) { load_x(step + 1, 1, xf); }
 #pragma unroll
                 for (int b = 0; b < S::kBranches; ++b) {
-                    unsigned wf[2][2];
+                    unsigned wf[2][kWWords];
                     load_w(step, b, 0, wf[0]);
 #pragma unroll
-                    for (int n = 0; n < kMmaRows; ++n) {
+                    for (int n = 0; n < kEffMmaRows; ++n) {
                         const int w_slot = n & 1;
-                        if (n + 1 < kMmaRows) { load_w(step, b, n + 1, wf[w_slot ^ 1]); }
+                        if (n + 1 < kEffMmaRows) { load_w(step, b, n + 1, wf[w_slot ^ 1]); }
 #pragma unroll
-                        for (int m = 0; m < kMmaTokens; ++m) {
-                            common::mma_fp8_e4m3(p[m][b][n][0], p[m][b][n][1], p[m][b][n][2],
-                                                 p[m][b][n][3], xf[x_slot][m][0], xf[x_slot][m][1],
-                                                 xf[x_slot][m][2], xf[x_slot][m][3], wf[w_slot][0],
-                                                 wf[w_slot][1]);
+                        for (int m = 0; m < kEffMmaToks; ++m) {
+                            if constexpr (kSwapped) {
+                                common::mma_fp8_e4m3(
+                                    p[m][b][n][0], p[m][b][n][1], p[m][b][n][2], p[m][b][n][3],
+                                    wf[w_slot][0], wf[w_slot][1], wf[w_slot][2], wf[w_slot][3],
+                                    xf[x_slot][m][0], xf[x_slot][m][1]);
+                            } else {
+                                common::mma_fp8_e4m3(
+                                    p[m][b][n][0], p[m][b][n][1], p[m][b][n][2], p[m][b][n][3],
+                                    xf[x_slot][m][0], xf[x_slot][m][1], xf[x_slot][m][2],
+                                    xf[x_slot][m][3], wf[w_slot][0], wf[w_slot][1]);
+                            }
                         }
                     }
                 }
             }
 
-            const int xs_idx = (x_group_k == 64) ? sub : 0;
+            const int xs_col = (x_group_k == 64) ? k64 : ((x_group_k == 128) ? kt : 0);
 #pragma unroll
-            for (int m = 0; m < kMmaTokens; ++m) {
-                const int c0_l  = first_token + m * 16 + (lane >> 2);
-                const float sx0 = *reinterpret_cast<const float*>(&tile.x_scales[st][c0_l][xs_idx]);
-                const float sx1 = *reinterpret_cast<const float*>(&tile.x_scales[st][c0_l + 8][xs_idx]);
+            for (int m = 0; m < kEffMmaToks; ++m) {
+                const float sx0 =
+                    (x_scale_base0[m] >= 0) ? __ldg(x_scales + x_scale_base0[m] + xs_col) : 0.0F;
+                const float sx1 =
+                    (x_scale_base1[m] >= 0) ? __ldg(x_scales + x_scale_base1[m] + xs_col) : 0.0F;
                 const float f00 = sw0 * sx0;
                 const float f01 = sw0 * sx1;
                 const float f10 = sw1 * sx0;
                 const float f11 = sw1 * sx1;
 #pragma unroll
-                for (int n = 0; n < kMmaRows; ++n) {
-                    acc[m][0][n][0] = fmaf(p[m][0][n][0], f00, acc[m][0][n][0]);
-                    acc[m][0][n][1] = fmaf(p[m][0][n][1], f00, acc[m][0][n][1]);
-                    acc[m][0][n][2] = fmaf(p[m][0][n][2], f01, acc[m][0][n][2]);
-                    acc[m][0][n][3] = fmaf(p[m][0][n][3], f01, acc[m][0][n][3]);
-                    if constexpr (Gate) {
+                for (int n = 0; n < kEffMmaRows; ++n) {
+                    if constexpr (kSwapped) {
+                        acc[m][0][n][0] = fmaf(p[m][0][n][0], f00, acc[m][0][n][0]);
+                        acc[m][0][n][1] = fmaf(p[m][0][n][1], f01, acc[m][0][n][1]);
+                        acc[m][0][n][2] = fmaf(p[m][0][n][2], f00, acc[m][0][n][2]);
+                        acc[m][0][n][3] = fmaf(p[m][0][n][3], f01, acc[m][0][n][3]);
+                    } else {
+                        acc[m][0][n][0] = fmaf(p[m][0][n][0], f00, acc[m][0][n][0]);
+                        acc[m][0][n][1] = fmaf(p[m][0][n][1], f00, acc[m][0][n][1]);
+                        acc[m][0][n][2] = fmaf(p[m][0][n][2], f01, acc[m][0][n][2]);
+                        acc[m][0][n][3] = fmaf(p[m][0][n][3], f01, acc[m][0][n][3]);
                         acc[m][1][n][0] = fmaf(p[m][1][n][0], f10, acc[m][1][n][0]);
                         acc[m][1][n][1] = fmaf(p[m][1][n][1], f10, acc[m][1][n][1]);
                         acc[m][1][n][2] = fmaf(p[m][1][n][2], f11, acc[m][1][n][2]);
@@ -755,7 +952,12 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                 }
             }
         }
-        common::cta_mbarrier_arrive(&tile.empty[st]);
+        __syncwarp();
+        if (lane == 0) { common::cta_mbarrier_arrive(&tile.empty[st]); }
+        if (++st == kStages) {
+            st = 0;
+            phase ^= 1;
+        }
     }
 
     const int base_row = row_begin + first_row + (lane & 3) * 2;
@@ -819,32 +1021,59 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
             }
         }
     } else {
+        // Swapped Down: W=A(M16), X=B(N8).
+        // 4-shuffle transpose across g=(lane>>2)&3 packs 4 contiguous rows into float4 for coalesced red.v4!
+        const int g        = (lane >> 2) & 3;
+        const int half     = lane >> 4;
+        const int col_pair = lane & 3;
+        const int row_off  = half * 4 + (g & 2) * 4;
 #pragma unroll
-        for (int m = 0; m < kMmaTokens; ++m) {
+        for (int m = 0; m < kEffMmaToks; ++m) {
+            const int c0    = first_token + m * 8 + col_pair * 2;
+            const int c1    = c0 + 1;
+            const float w0  = (c0 < columns) ? tile.coeffs[c0] : 0.0F;
+            const float w1  = (c1 < columns) ? tile.coeffs[c1] : 0.0F;
+            const int out_c = c0 + (g & 1);
+            const bool live = (out_c < columns);
+            const int tok   = live ? tile.tokens[out_c] : 0;
 #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const int col     = first_token + m * 16 + p * 8 + (lane >> 2);
-                const bool live   = (col < columns);
-                const float coeff = live ? tile.coeffs[col] : 0.0F;
-                const int tok     = live ? tile.tokens[col] : 0;
-#pragma unroll
-                for (int n = 0; n < kMmaRows; ++n) {
-                    float x0 = acc[m][0][n][2 * p];
-                    float x1 = acc[m][0][n][2 * p + 1];
-                    if constexpr (Mode == Fp8ScaleMode::RowBf16) {
-                        const int r_loc = first_row + (lane & 3) * 2 + n * 8;
-                        x0 *= tile.row_scales[r_loc];
-                        x1 *= tile.row_scales[r_loc + 1];
-                    }
-                    x0 *= coeff;
-                    x1 *= coeff;
-                    const float p0 = __shfl_xor_sync(0xFFFFFFFFU, x0, 1);
-                    const float p1 = __shfl_xor_sync(0xFFFFFFFFU, x1, 1);
-                    if (live && ((lane & 1) == 0)) {
-                        red_global_add_v4(routed_sum + static_cast<std::int64_t>(tok) * hidden +
-                                              base_row + n * 8,
-                                          x0, x1, p0, p1);
-                    }
+            for (int n = 0; n < kEffMmaRows; ++n) {
+                float d0 = acc[m][0][n][0];
+                float d1 = acc[m][0][n][1];
+                float d2 = acc[m][0][n][2];
+                float d3 = acc[m][0][n][3];
+                if constexpr (Mode == Fp8ScaleMode::RowBf16) {
+                    const int r_loc0 = first_row + n * 16 + (lane >> 2);
+                    const float rs0  = tile.row_scales[r_loc0];
+                    const float rs1  = tile.row_scales[r_loc0 + 8];
+                    d0 *= rs0;
+                    d1 *= rs0;
+                    d2 *= rs1;
+                    d3 *= rs1;
+                }
+                d0 *= w0;
+                d1 *= w1;
+                d2 *= w0;
+                d3 *= w1;
+
+                const float s0  = __shfl_xor_sync(0xFFFFFFFFU, (g & 1) ? d0 : d1, 4);
+                const float s2  = __shfl_xor_sync(0xFFFFFFFFU, (g & 1) ? d2 : d3, 4);
+                const float lo0 = (g & 1) ? s0 : d0;
+                const float lo1 = (g & 1) ? d1 : s0;
+                const float hi0 = (g & 1) ? s2 : d2;
+                const float hi1 = (g & 1) ? d3 : s2;
+
+                const float t0 = __shfl_xor_sync(0xFFFFFFFFU, (g & 2) ? lo0 : hi0, 8);
+                const float t1 = __shfl_xor_sync(0xFFFFFFFFU, (g & 2) ? lo1 : hi1, 8);
+
+                const float v0 = (g & 2) ? t0 : lo0;
+                const float v1 = (g & 2) ? t1 : lo1;
+                const float v2 = (g & 2) ? hi0 : t0;
+                const float v3 = (g & 2) ? hi1 : t1;
+                if (live) {
+                    const int r0 = row_begin + first_row + n * 16 + row_off;
+                    red_global_add_v4(
+                        routed_sum + static_cast<std::int64_t>(tok) * hidden + r0, v0, v1, v2, v3);
                 }
             }
         }
@@ -900,11 +1129,10 @@ bool can_bulk_load_mxfp8_scales(const ExpertMatrixDeviceView& mat, std::size_t s
 bool can_use_fp8_tma_grouped(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                              std::int32_t tokens, bool use_atomic) noexcept {
     if (!use_atomic) { return false; }
-    const Fp8ScaleMode gu_m_chk = fp8_scale_mode_from_qtype(spec.ffn.gate_up_qtype);
     const std::int64_t avg_load =
         (static_cast<std::int64_t>(tokens) * spec.top_k) / std::max<std::int32_t>(1, spec.experts);
-    const std::int64_t min_avg = (gu_m_chk == Fp8ScaleMode::Mxfp8) ? 48 : 64;
-    if (avg_load < min_avg) { return false; }
+    constexpr std::int64_t kMinAvg = 32;
+    if (avg_load < kMinAvg) { return false; }
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     if (H < 128 || I < 64 || (H % 128) != 0 || (I % 64) != 0) { return false; }
@@ -930,8 +1158,7 @@ bool can_use_fp8_tma_grouped(const RoutedMoeSpec& spec, const ExpertBankDeviceVi
     const Fp8ScaleMode gu_m = fp8_scale_mode_from_qtype(spec.ffn.gate_up_qtype);
     const Fp8ScaleMode dn_m = fp8_scale_mode_from_qtype(spec.ffn.down_qtype);
     if ((gu_m == Fp8ScaleMode::Mxfp8) != (dn_m == Fp8ScaleMode::Mxfp8)) { return false; }
-    if (gu_m == Fp8ScaleMode::Mxfp8 && ((I % 128) != 0)) { return false; }
-    if (gu_m != Fp8ScaleMode::Mxfp8 && ((I % 128) != 0)) { return false; }
+    if ((I % 128) != 0) { return false; }
     return true;
 }
 
@@ -962,8 +1189,8 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         const int gu_grid = std::max(1, max_jobs * (I / gu_feat));
 
         auto launch_gu_mx = [&]<int F, int RW>() {
-            using SBulk   = Fp8TmaSmem<true, true, F, RW, 4, true>;
-            using SStaged = Fp8TmaSmem<true, true, F, RW, 4, false>;
+            using SBulk   = Fp8TmaSmem<true, true, F, RW, 4, 2, true>;
+            using SStaged = Fp8TmaSmem<true, true, F, RW, 4, 2, false>;
             const bool use_bulk =
                 can_bulk_load_mxfp8_scales(bank.gate_up, sizeof(SBulk), 2, F, I, H);
             dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
@@ -982,7 +1209,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                         gu_maps, bank.gate_up, in_codes,
                         static_cast<const std::uint8_t*>(in_scales), scratch.grp, act,
                         scratch.mid_codes, static_cast<std::uint8_t*>(scratch.mid_scales), nullptr,
-                        H, I);
+                        H, I, 0);
                 } else {
                     constexpr auto kGu =
                         mxfp8_tma_grouped_kernel<true, F, RW, 4, false, false, ActT>;
@@ -991,7 +1218,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                         gu_maps, bank.gate_up, in_codes,
                         static_cast<const std::uint8_t*>(in_scales), scratch.grp, act,
                         scratch.mid_codes, static_cast<std::uint8_t*>(scratch.mid_scales), nullptr,
-                        H, I);
+                        H, I, 0);
                 }
             });
         };
@@ -1007,10 +1234,11 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         dn_maps.mid_codes = make_fp8_tma_map_2d(
             scratch.mid_codes, I, std::max<std::uint64_t>(total_assign, 128U), kTmaKStep, 128U);
         const int dn_grid = std::max(1, max_jobs * (H / dn_feat));
+        const int dn_win  = compute_down_row_window(tokens, H, dn_feat);
 
         auto launch_dn_mx = [&]<int F, int RW, bool Swapped>() {
-            using SBulk   = Fp8TmaSmem<false, true, F, RW, 4, true>;
-            using SStaged = Fp8TmaSmem<false, true, F, RW, 4, false>;
+            using SBulk   = Fp8TmaSmem<false, true, F, RW, 4, 2, true>;
+            using SStaged = Fp8TmaSmem<false, true, F, RW, 4, 2, false>;
             const bool use_bulk =
                 can_bulk_load_mxfp8_scales(bank.down, sizeof(SBulk), 1, F, H, I);
             if (use_bulk) {
@@ -1020,12 +1248,13 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                     mxfp8_tma_grouped_kernel<false, F, RW, 4, true, Swapped, SwiGluAct>;
                 CUDA_CHECK(cudaFuncSetAttribute(kDn, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                 static_cast<int>(smem_sz)));
-                CUDA_CHECK(cudaFuncSetAttribute(kDn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                                cudaSharedmemCarveoutMaxShared));
+                CUDA_CHECK(cudaFuncSetAttribute(
+                    kDn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared));
                 kDn<<<dn_grid, SBulk::kTotalThr, smem_sz, stream>>>(
                     dn_maps, bank.down, scratch.mid_codes,
                     static_cast<const std::uint8_t*>(scratch.mid_scales), scratch.grp, SwiGluAct{},
-                    nullptr, nullptr, scratch.routed_sum, H, I);
+                    nullptr, nullptr, scratch.routed_sum, H, I, dn_win);
             } else {
                 constexpr auto kDn =
                     mxfp8_tma_grouped_kernel<false, F, RW, 4, false, Swapped, SwiGluAct>;
@@ -1033,14 +1262,15 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                 kDn<<<dn_grid, SStaged::kTotalThr, smem, stream>>>(
                     dn_maps, bank.down, scratch.mid_codes,
                     static_cast<const std::uint8_t*>(scratch.mid_scales), scratch.grp, SwiGluAct{},
-                    nullptr, nullptr, scratch.routed_sum, H, I);
+                    nullptr, nullptr, scratch.routed_sum, H, I, dn_win);
             }
         };
         if (wide_dn) { launch_dn_mx.template operator()<192, 3, true>(); }
         else { launch_dn_mx.template operator()<128, 2, true>(); }
         CUDA_CHECK(cudaGetLastError());
     } else {
-        // FP8 non-MX: 16 consumer warps (RowWarps=2, TokWarps=8) for maximal compute occupancy!
+        // Non-MX FP8: 3-stage pipeline + 8 consumer warps (RowWarps=2, TokWarps=4 -> kMmaTokens=2)
+        // with direct __ldg x_scales and 100% pure-TMA Down!
         Fp8TmaMaps gu_maps{};
         gu_maps.weights = make_fp8_tma_map_2d(bank.gate_up.codes, H, gu_total_rows, kTmaKStep, 64U);
         const int gu_grid = std::max(1, max_jobs * (I / 64));
@@ -1048,13 +1278,13 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         dispatch_fp8_tma_mode(gu_m, [&]<Fp8ScaleMode M>() {
             dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
                 using ActT         = decltype(act);
-                using S            = Fp8TmaSmem<true, false, 64, 2, 8>;
-                constexpr auto kGu = fp8_tma_grouped_kernel<M, true, 64, 2, 8, ActT>;
+                using S            = Fp8TmaSmem<true, false, 64, 2, 4, 3, false>;
+                constexpr auto kGu = fp8_tma_grouped_kernel<M, true, 64, 2, 4, 3, ActT>;
                 const int smem     = common::prepare_shared<sizeof(S), kGu, true>();
                 kGu<<<gu_grid, S::kTotalThr, smem, stream>>>(
                     gu_maps, bank.gate_up, in_codes, static_cast<const float*>(in_scales),
                     in_group_k, scratch.grp, act, scratch.mid_codes,
-                    static_cast<float*>(scratch.mid_scales), nullptr, H, I);
+                    static_cast<float*>(scratch.mid_scales), nullptr, H, I, 0);
             });
         });
         CUDA_CHECK(cudaGetLastError());
@@ -1064,14 +1294,15 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         dn_maps.mid_codes = make_fp8_tma_map_2d(
             scratch.mid_codes, I, std::max<std::uint64_t>(total_assign, 128U), kTmaKStep, 128U);
         const int dn_grid = std::max(1, max_jobs * (H / 128));
+        const int dn_win  = compute_down_row_window(tokens, H, 128);
 
         dispatch_fp8_tma_mode(dn_m, [&]<Fp8ScaleMode M>() {
-            using S            = Fp8TmaSmem<false, false, 128, 2, 8>;
-            constexpr auto kDn = fp8_tma_grouped_kernel<M, false, 128, 2, 8, SwiGluAct>;
+            using S            = Fp8TmaSmem<false, false, 128, 2, 4, 3, false>;
+            constexpr auto kDn = fp8_tma_grouped_kernel<M, false, 128, 2, 4, 3, SwiGluAct>;
             const int smem     = common::prepare_shared<sizeof(S), kDn, true>();
             kDn<<<dn_grid, S::kTotalThr, smem, stream>>>(
                 dn_maps, bank.down, scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
-                64, scratch.grp, SwiGluAct{}, nullptr, nullptr, scratch.routed_sum, H, I);
+                64, scratch.grp, SwiGluAct{}, nullptr, nullptr, scratch.routed_sum, H, I, dn_win);
         });
         CUDA_CHECK(cudaGetLastError());
     }

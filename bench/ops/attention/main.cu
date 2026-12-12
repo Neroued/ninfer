@@ -6,6 +6,7 @@
 #include "suites/swa_suite.cuh"
 #include "suites/verify_suite.cuh"
 #include "suites/vision_suite.cuh"
+#include "suites/qsa_suite.cuh"
 
 #include <cstdio>
 #include <cstring>
@@ -24,7 +25,7 @@ bool starts_with(const char* s, const char* prefix) {
 void print_usage() {
     std::printf(
         "Usage: ninfer_bench_attention [options]\n"
-        "  --suite=all|decode|verify|prefill|ragged|swa|context|vision\n"
+        "  --suite=all|decode|verify|prefill|ragged|swa|context|vision|qsa\n"
         "  --format=all|bf16|int8|fp8|nvfp4|k8v4\n"
         "  --profile=quick|full\n"
         "  --cold-cache=1|0\n"
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
     if (want_suite(cfg, "swa"))     { run_swa_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
     if (want_suite(cfg, "context")) { run_context_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
     if (want_suite(cfg, "vision"))  { run_vision_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
+    if (want_suite(cfg, "qsa"))     { run_qsa_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
 
     print_diagnostics(records);
     write_json_report(cfg.json, hw, records);

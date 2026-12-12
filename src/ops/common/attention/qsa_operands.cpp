@@ -389,16 +389,19 @@ std::size_t compute_qsa_sparse_gqa_workspace_bytes(AttentionHeadGeometry geometr
             "requires head_dim=256 and positive Hq % Hkv == 0");
     require(max_queries > 0, "qsa_sparse_gqa_workspace_capacity_bytes",
             "max_queries must be positive");
-    const std::int32_t sms = std::max<std::int32_t>(1, sm_count);
     const std::int32_t max_splits =
-        std::clamp<std::int32_t>(div_up(sms, std::max<std::int32_t>(1, geometry.kv_heads)), 1, 16);
+        compute_qsa_max_splits_per_query(geometry.kv_heads, max_queries, sm_count);
     const std::size_t total_slots =
-        static_cast<std::size_t>(max_queries) * static_cast<std::size_t>(max_splits);
+        (max_splits > 1)
+            ? static_cast<std::size_t>(max_queries) * static_cast<std::size_t>(max_splits)
+            : 0U;
     const std::size_t acc_bytes = total_slots * static_cast<std::size_t>(geometry.query_heads) *
                                   static_cast<std::size_t>(kQsaHeadDim) * sizeof(float);
     const std::size_t ml_bytes =
         total_slots * static_cast<std::size_t>(geometry.query_heads) * 2U * sizeof(float);
-    return align_up<256U>(acc_bytes) + align_up<256U>(ml_bytes);
+    const std::size_t union_bytes =
+        static_cast<std::size_t>(div_up(max_queries, 8)) * kQsaUnionTileMaxBytes;
+    return align_up<256U>(acc_bytes) + align_up<256U>(ml_bytes) + align_up<256U>(union_bytes);
 }
 
 ValidatedQsaSparseGqa

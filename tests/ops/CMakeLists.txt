@@ -36,6 +36,10 @@ if(TARGET ninfer_ops_attention)
     LIBS ninfer_ops_attention)
   ninfer_add_ops_test(test_ops_attention_lse_merge attention/test_attention_lse_merge.cu
     LIBS ninfer_ops_attention)
+  ninfer_add_ops_test(test_ops_attention_indexer attention/test_indexer.cu
+    LIBS ninfer_ops_attention)
+  ninfer_add_ops_test(test_ops_attention_qsa attention/test_qsa.cu
+    LIBS ninfer_ops_attention)
 endif()
 
 if(TARGET ninfer_ops_attention AND TARGET ninfer_ops_base)

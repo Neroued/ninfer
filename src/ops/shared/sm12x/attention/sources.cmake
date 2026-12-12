@@ -22,4 +22,8 @@ set(NINFER_SM12X_ATTENTION_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/causal/k8v4_tiled.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/causal/ragged_dispatch.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/attention/lse_merge.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/indexer/indexer.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/qsa/prepare.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/qsa/tail_extract.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/qsa/sparse_gqa.cu"
 )

@@ -1,6 +1,7 @@
 #include "shared/sm12x/residual/ple/launch.h"
 
 #include "cuda_bridge.h"
+#include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "shared/cuda/primitives/math.cuh"
@@ -18,6 +19,10 @@ namespace {
 
 constexpr int kStreams = kPleStreams;
 constexpr int kHistory = kPleConvHistory;
+
+template <int Warps>
+constexpr int kWarpReduceWidth =
+    (Warps <= 1) ? 1 : (Warps <= 2) ? 2 : (Warps <= 4) ? 4 : (Warps <= 8) ? 8 : (Warps <= 16) ? 16 : 32;
 
 inline const __nv_bfloat16* state_src_base(const PleConvStateView& v) noexcept {
     return reinterpret_cast<const __nv_bfloat16*>(
@@ -75,12 +80,15 @@ struct GateArgs {
     float epsilon;
 };
 
-template <int StaticH, int Block, int Width, bool WriteGated, bool WriteScale, class Consumer>
+template <int StaticH, int Block, int Width, bool WriteGated, bool WriteScale, bool KeepResidual,
+          class Consumer>
 __device__ __forceinline__ void gate_column_static(const GateArgs& a, int b, int t, int s,
                                                    std::int64_t base, Consumer consume) {
-    constexpr int kItems = (StaticH + Block * Width - 1) / (Block * Width);
-    constexpr int kWarps = Block / common::kWarpSize;
-    using Vec            = common::Bf16Vector<Width>;
+    constexpr int kItems  = (StaticH + Block * Width - 1) / (Block * Width);
+    constexpr bool kExact = (StaticH == Block * Width);
+    constexpr int kWarps  = Block / common::kWarpSize;
+    constexpr int kRW     = kWarpReduceWidth<kWarps>;
+    using Vec             = common::Bf16Vector<Width>;
     __shared__ float sums[3][kWarps];
     __shared__ float scalar;
 
@@ -89,15 +97,22 @@ __device__ __forceinline__ void gate_column_static(const GateArgs& a, int b, int
     const int warp = tid >> 5;
     const auto* kp = a.key + static_cast<std::int64_t>(b) * a.key_batch +
                      static_cast<std::int64_t>(t) * a.key_token + static_cast<std::int64_t>(s) * StaticH;
+    const auto* vp = a.value + static_cast<std::int64_t>(b) * a.value_batch +
+                     static_cast<std::int64_t>(t) * a.value_token;
+
+    Vec v_raw[kItems];
+    Vec q_keep[KeepResidual ? kItems : 1];
     float kk = 0.0F, qq = 0.0F, dot = 0.0F;
 #pragma unroll
     for (int i = 0; i < kItems; ++i) {
         const int d = (tid + i * Block) * Width;
-        if (d < StaticH) {
+        if (kExact || d < StaticH) {
             const auto k  = Vec::load(kp + d);
             const auto q  = Vec::load(a.residual + base + d);
             const auto wk = Vec::load(a.norm_key + s * StaticH + d);
             const auto wq = Vec::load(a.norm_query + s * StaticH + d);
+            v_raw[i]      = Vec::load(vp + d);
+            if constexpr (KeepResidual) { q_keep[i] = q; }
 #pragma unroll
             for (int v = 0; v < Width; ++v) {
                 const float x = __bfloat162float(k.word[v]);
@@ -119,9 +134,9 @@ __device__ __forceinline__ void gate_column_static(const GateArgs& a, int b, int
     }
     __syncthreads();
     if (warp == 0) {
-        kk  = common::warp_reduce_sum(lane < kWarps ? sums[0][lane] : 0.0F);
-        qq  = common::warp_reduce_sum(lane < kWarps ? sums[1][lane] : 0.0F);
-        dot = common::warp_reduce_sum(lane < kWarps ? sums[2][lane] : 0.0F);
+        kk  = common::warp_reduce_sum<kRW>(lane < kWarps ? sums[0][lane] : 0.0F);
+        qq  = common::warp_reduce_sum<kRW>(lane < kWarps ? sums[1][lane] : 0.0F);
+        dot = common::warp_reduce_sum<kRW>(lane < kWarps ? sums[2][lane] : 0.0F);
         if (lane == 0) {
             const float inv_k = rsqrtf(kk * (1.0F / StaticH) + a.epsilon);
             const float inv_q = rsqrtf(qq * (1.0F / StaticH) + a.epsilon);
@@ -136,18 +151,17 @@ __device__ __forceinline__ void gate_column_static(const GateArgs& a, int b, int
         if (tid == 0) { a.scales[base / StaticH] = gate; }
     }
 
-    const auto* vp = a.value + static_cast<std::int64_t>(b) * a.value_batch +
-                     static_cast<std::int64_t>(t) * a.value_token;
     Vec values[kItems];
+    Vec w_nc[kItems];
     float uu = 0.0F;
 #pragma unroll
     for (int i = 0; i < kItems; ++i) {
         const int d = (tid + i * Block) * Width;
-        if (d < StaticH) {
-            const auto v = Vec::load(vp + d);
+        if (kExact || d < StaticH) {
+            w_nc[i] = Vec::load(a.norm_conv + s * StaticH + d);
 #pragma unroll
             for (int j = 0; j < Width; ++j) {
-                values[i].word[j] = __float2bfloat16_rn(gate * __bfloat162float(v.word[j]));
+                values[i].word[j] = __float2bfloat16_rn(gate * __bfloat162float(v_raw[i].word[j]));
                 const float u     = __bfloat162float(values[i].word[j]);
                 uu                = fmaf(u, u, uu);
             }
@@ -161,28 +175,35 @@ __device__ __forceinline__ void gate_column_static(const GateArgs& a, int b, int
 #pragma unroll
     for (int i = 0; i < kItems; ++i) {
         const int d = (tid + i * Block) * Width;
-        if (d < StaticH) {
-            const auto weight = Vec::load(a.norm_conv + s * StaticH + d);
+        if (kExact || d < StaticH) {
             Vec out;
 #pragma unroll
             for (int v = 0; v < Width; ++v) {
                 out.word[v] = __float2bfloat16_rn(__bfloat162float(values[i].word[v]) * inv *
-                                                  (1.0F + __bfloat162float(weight.word[v])));
+                                                  (1.0F + __bfloat162float(w_nc[i].word[v])));
             }
-            consume(i, d, values[i], out);
+            if constexpr (KeepResidual) {
+                consume(i, d, q_keep[i], values[i], out);
+            } else {
+                consume(i, d, Vec{}, values[i], out);
+            }
         }
     }
 }
 
-template <int StaticH, int Block, int Width, bool Ragged, bool WriteGated, bool WriteScale>
+template <int StaticH, int Block, int Width, bool Ragged, bool WriteGated, bool WriteScale,
+          bool PdlTrigger>
 __global__ __launch_bounds__(Block) void ple_gate_static_kernel(const __grid_constant__ GateArgs a) {
-    constexpr int kChannels  = StaticH * kStreams;
-    const std::int64_t work  = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
+    if constexpr (PdlTrigger) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
+    constexpr int kChannels = StaticH * kStreams;
+    const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
-        const std::int64_t col = job / kStreams;
-        const int s            = static_cast<int>(job % kStreams);
-        const int b            = Ragged ? 0 : static_cast<int>(col / a.tokens);
-        const int t            = Ragged ? static_cast<int>(col) : static_cast<int>(col % a.tokens);
+        const std::int64_t col  = job / kStreams;
+        const int s             = static_cast<int>(job % kStreams);
+        const int b             = Ragged ? 0 : static_cast<int>(col / a.tokens);
+        const int t             = Ragged ? static_cast<int>(col) : static_cast<int>(col % a.tokens);
         const std::int64_t base = col * kChannels + static_cast<std::int64_t>(s) * StaticH;
         if (!Ragged && t >= a.valid[b]) {
             if constexpr (WriteGated) {
@@ -200,34 +221,37 @@ __global__ __launch_bounds__(Block) void ple_gate_static_kernel(const __grid_con
                    : static_cast<std::int64_t>(a.offsets ? a.offsets[b] : 0) + t;
         __nv_bfloat16* rec_dst = a.records + static_cast<std::int64_t>(b) * a.record_batch +
                                  rec_col * a.record_token + static_cast<std::int64_t>(s) * StaticH;
-        gate_column_static<StaticH, Block, Width, WriteGated, WriteScale>(
+        gate_column_static<StaticH, Block, Width, WriteGated, WriteScale, false>(
             a, b, t, s, base,
-            [&](int, int d, common::Bf16Vector<Width>, common::Bf16Vector<Width> n) {
-                n.store(rec_dst + d);
-            });
+            [&](int, int d, common::Bf16Vector<Width>, common::Bf16Vector<Width>,
+                common::Bf16Vector<Width> n) { n.store(rec_dst + d); });
         __syncthreads();
     }
 }
 
-template <int Block, int Width, bool Ragged, bool WriteGated, bool WriteScale>
+template <int Block, int Width, bool Ragged, bool WriteGated, bool WriteScale, bool PdlTrigger>
 __global__ __launch_bounds__(Block) void ple_gate_generic_kernel(const __grid_constant__ GateArgs a) {
+    if constexpr (PdlTrigger) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
     constexpr int kWarps = Block / common::kWarpSize;
+    constexpr int kRW    = kWarpReduceWidth<kWarps>;
     using Vec            = common::Bf16Vector<Width>;
     __shared__ float sums[3][kWarps];
     __shared__ float scalar;
 
-    const int H            = a.features;
-    const int D            = H * kStreams;
-    const int tid          = static_cast<int>(threadIdx.x);
-    const int lane         = tid & 31;
-    const int warp         = tid >> 5;
+    const int H             = a.features;
+    const int D             = H * kStreams;
+    const int tid           = static_cast<int>(threadIdx.x);
+    const int lane          = tid & 31;
+    const int warp          = tid >> 5;
     const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
 
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
-        const std::int64_t col = job / kStreams;
-        const int s            = static_cast<int>(job % kStreams);
-        const int b            = Ragged ? 0 : static_cast<int>(col / a.tokens);
-        const int t            = Ragged ? static_cast<int>(col) : static_cast<int>(col % a.tokens);
+        const std::int64_t col  = job / kStreams;
+        const int s             = static_cast<int>(job % kStreams);
+        const int b             = Ragged ? 0 : static_cast<int>(col / a.tokens);
+        const int t             = Ragged ? static_cast<int>(col) : static_cast<int>(col % a.tokens);
         const std::int64_t base = col * D + static_cast<std::int64_t>(s) * H;
         if (!Ragged && t >= a.valid[b]) {
             if constexpr (WriteGated) {
@@ -268,9 +292,9 @@ __global__ __launch_bounds__(Block) void ple_gate_generic_kernel(const __grid_co
         }
         __syncthreads();
         if (warp == 0) {
-            kk  = common::warp_reduce_sum(lane < kWarps ? sums[0][lane] : 0.0F);
-            qq  = common::warp_reduce_sum(lane < kWarps ? sums[1][lane] : 0.0F);
-            dot = common::warp_reduce_sum(lane < kWarps ? sums[2][lane] : 0.0F);
+            kk  = common::warp_reduce_sum<kRW>(lane < kWarps ? sums[0][lane] : 0.0F);
+            qq  = common::warp_reduce_sum<kRW>(lane < kWarps ? sums[1][lane] : 0.0F);
+            dot = common::warp_reduce_sum<kRW>(lane < kWarps ? sums[2][lane] : 0.0F);
             if (lane == 0) {
                 const float inv_k = rsqrtf(kk / static_cast<float>(H) + a.epsilon);
                 const float inv_q = rsqrtf(qq / static_cast<float>(H) + a.epsilon);
@@ -324,7 +348,7 @@ __global__ __launch_bounds__(Block) void ple_gate_generic_kernel(const __grid_co
     }
 }
 
-template <bool Ragged, bool WriteGated, bool WriteScale>
+template <bool Ragged, bool WriteGated, bool WriteScale, bool PdlTrigger = false>
 void dispatch_gate(const GateArgs& a, bool wide, const common::ChipHardwareProfile& hw,
                    cudaStream_t stream) {
     const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
@@ -332,17 +356,17 @@ void dispatch_gate(const GateArgs& a, bool wide, const common::ChipHardwareProfi
         static_cast<int>(std::min<std::int64_t>(work, static_cast<std::int64_t>(hw.sm_count) * 16));
     if (wide) {
         if (a.features == 2048) {
-            ple_gate_static_kernel<2048, 256, 8, Ragged, WriteGated, WriteScale>
+            ple_gate_static_kernel<2048, 256, 8, Ragged, WriteGated, WriteScale, PdlTrigger>
                 <<<blocks, 256, 0, stream>>>(a);
         } else if (a.features == 2560) {
-            ple_gate_static_kernel<2560, 256, 8, Ragged, WriteGated, WriteScale>
-                <<<blocks, 256, 0, stream>>>(a);
+            ple_gate_static_kernel<2560, 320, 8, Ragged, WriteGated, WriteScale, PdlTrigger>
+                <<<blocks, 320, 0, stream>>>(a);
         } else {
-            ple_gate_generic_kernel<256, 8, Ragged, WriteGated, WriteScale>
+            ple_gate_generic_kernel<256, 8, Ragged, WriteGated, WriteScale, PdlTrigger>
                 <<<blocks, 256, 0, stream>>>(a);
         }
     } else {
-        ple_gate_generic_kernel<256, 1, Ragged, WriteGated, WriteScale>
+        ple_gate_generic_kernel<256, 1, Ragged, WriteGated, WriteScale, PdlTrigger>
             <<<blocks, 256, 0, stream>>>(a);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -434,8 +458,12 @@ conv_step_vec(const ConvArgs& a, const ConvWindow& src, std::int64_t col, int t,
     return out;
 }
 
-template <int Block, int Width, bool Ragged, bool Scale>
+template <int Block, int Width, bool Ragged, bool Scale, bool PdlWait, bool PdlTrigger>
 __global__ __launch_bounds__(Block) void conv_add_kernel(const __grid_constant__ ConvArgs a) {
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
+    if constexpr (PdlTrigger) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
     const int D             = a.features * kStreams;
     const int tiles         = (D + Block * Width - 1) / (Block * Width);
     const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * tiles;
@@ -472,12 +500,16 @@ __device__ __forceinline__ void load_ring_history(float (&hist)[kHistory][Width]
     }
 }
 
-template <int Block, int Width, int Tile, bool Ragged, bool Scale>
+template <int Block, int Width, int Tile, bool Ragged, bool Scale, bool PdlWait, bool PdlTrigger>
 __global__ __launch_bounds__(Block) void conv_add_tiled_kernel(const __grid_constant__ ConvArgs a) {
-    const int D                  = a.features * kStreams;
-    const int c_tiles            = (D + Block * Width - 1) / (Block * Width);
-    const std::int64_t t_tiles   = (static_cast<std::int64_t>(a.tokens) + Tile - 1) / Tile;
-    const std::int64_t work      = t_tiles * a.batch * c_tiles;
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
+    if constexpr (PdlTrigger) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
+    const int D                = a.features * kStreams;
+    const int c_tiles          = (D + Block * Width - 1) / (Block * Width);
+    const std::int64_t t_tiles = (static_cast<std::int64_t>(a.tokens) + Tile - 1) / Tile;
+    const std::int64_t work    = t_tiles * a.batch * c_tiles;
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
         const int c = (static_cast<int>(job % c_tiles) * Block + static_cast<int>(threadIdx.x)) *
                       Width;
@@ -525,12 +557,12 @@ __global__ __launch_bounds__(Block) void conv_add_tiled_kernel(const __grid_cons
                 const auto u = load_gated_vec<Width, Scale>(a, col, c);
 #pragma unroll
                 for (int v = 0; v < Width; ++v) {
-                    float sum = fmaf(wt[0][v], hist[i % 9][v], 0.0F);
-                    sum       = fmaf(wt[1][v], hist[(i + 3) % 9][v], sum);
-                    sum       = fmaf(wt[2][v], hist[(i + 6) % 9][v], sum);
+                    float sum      = fmaf(wt[0][v], hist[i % 9][v], 0.0F);
+                    sum            = fmaf(wt[1][v], hist[(i + 3) % 9][v], sum);
+                    sum            = fmaf(wt[2][v], hist[(i + 6) % 9][v], sum);
                     const float nv = __bfloat162float(n.word[v]);
-                    sum       = fmaf(wt[3][v], nv, sum);
-                    y.word[v] = __float2bfloat16_rn(__bfloat162float(h.word[v]) +
+                    sum            = fmaf(wt[3][v], nv, sum);
+                    y.word[v]      = __float2bfloat16_rn(__bfloat162float(h.word[v]) +
                                                     __bfloat162float(u.word[v]) +
                                                     common::silu(sum));
                     hist[i % 9][v] = nv;
@@ -541,8 +573,139 @@ __global__ __launch_bounds__(Block) void conv_add_tiled_kernel(const __grid_cons
     }
 }
 
-template <int Block, int Width, bool Ragged, bool Scale>
+// Specialized zero-reload static-H conv+norm kernel (kItems == 1 exact for H=2048/2560).
+// Holds updated yv in registers across RMSNorm (eliminates global reload of a.updated),
+// preloads independent tensors before PDL wait, and avoids divisions on Scale path.
+template <int StaticH, int Block, int Width, bool Ragged, bool Scale, bool PdlWait, bool PdlTrigger>
+__global__ __launch_bounds__(Block) void conv_norm_static_kernel(const __grid_constant__ ConvArgs a) {
+    static_assert(StaticH == Block * Width);
+    constexpr int kChannels = StaticH * kStreams;
+    using Vec               = common::Bf16Vector<Width>;
+    const int tid           = static_cast<int>(threadIdx.x);
+    const int d             = tid * Width;
+    __shared__ float sums[Block / 32];
+    __shared__ float inv_s;
+
+    const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
+
+    bool preloaded = false;
+    Vec p_w[kPleConvTaps];
+    Vec p_res{}, p_nw{}, p_u{};
+    if constexpr (PdlWait) {
+        const std::int64_t job0 = blockIdx.x;
+        if (job0 < work) {
+            const std::int64_t col0 = job0 / kStreams;
+            const int s0            = static_cast<int>(job0 % kStreams);
+            const int c0            = s0 * StaticH + d;
+            const int b0            = Ragged ? 0 : static_cast<int>(col0 / a.tokens);
+            const int t0            = Ragged ? static_cast<int>(col0) : static_cast<int>(col0 % a.tokens);
+            if (Ragged || t0 < a.valid[b0]) {
+                preloaded = true;
+#pragma unroll
+                for (int tap = 0; tap < kPleConvTaps; ++tap) {
+                    p_w[tap] = Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + c0);
+                }
+                p_res = Vec::load(a.residual + col0 * kChannels + c0);
+                p_nw  = Vec::load(a.norm + c0);
+                if constexpr (Scale) {
+                    p_u = Vec::load(a.value + static_cast<std::int64_t>(b0) * a.value_batch +
+                                    static_cast<std::int64_t>(t0) * a.value_token + d);
+                } else {
+                    p_u = Vec::load(a.gated + col0 * kChannels + c0);
+                }
+            }
+        }
+        pdl::wait_for_dependencies();
+    }
+    if constexpr (PdlTrigger) {
+        if (tid == 0) { pdl::trigger_dependents(); }
+    }
+
+    for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
+        const bool use_pre     = PdlWait && (job == static_cast<std::int64_t>(blockIdx.x)) && preloaded;
+        const std::int64_t col = job / kStreams;
+        const int s            = static_cast<int>(job % kStreams);
+        const int c            = s * StaticH + d;
+        const std::int64_t off = col * kChannels + c;
+        int b                  = 0;
+        int t                  = 0;
+        ConvWindow src{};
+        if constexpr (Ragged) {
+            const int seq   = find_seq_cu(a.cu_seqlens, a.num_seqs, static_cast<int>(col));
+            const int start = a.cu_seqlens[seq];
+            t               = static_cast<int>(col) - start;
+            src             = make_window<true>(a, t, seq, start);
+        } else {
+            b = static_cast<int>(col / a.tokens);
+            t = static_cast<int>(col % a.tokens);
+            if (t >= a.valid[b]) {
+                Vec{}.store(a.updated + off);
+                Vec{}.store(a.normalized + off);
+                continue;
+            }
+            src = make_window<false>(a, t, b);
+        }
+
+        float conv[Width]{};
+#pragma unroll
+        for (int tap = 0; tap < kPleConvTaps; ++tap) {
+            const auto n = Vec::load(src.at(c, t - kHistory + tap * kPleConvDilation));
+            const auto w = use_pre ? p_w[tap]
+                                   : Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + c);
+#pragma unroll
+            for (int v = 0; v < Width; ++v) {
+                conv[v] = fmaf(__bfloat162float(w.word[v]), __bfloat162float(n.word[v]), conv[v]);
+            }
+        }
+        const auto res = use_pre ? p_res : Vec::load(a.residual + off);
+        const auto nw  = use_pre ? p_nw : Vec::load(a.norm + c);
+        Vec u;
+        if constexpr (!Scale) {
+            u = use_pre ? p_u : Vec::load(a.gated + off);
+        } else {
+            const float sc = a.scales[col * kStreams + s];
+            u              = use_pre ? p_u
+                                     : Vec::load(a.value + static_cast<std::int64_t>(b) * a.value_batch +
+                                                 static_cast<std::int64_t>(t) * a.value_token + d);
+#pragma unroll
+            for (int v = 0; v < Width; ++v) {
+                u.word[v] = __float2bfloat16_rn(sc * __bfloat162float(u.word[v]));
+            }
+        }
+
+        Vec yv;
+        float ss = 0.0F;
+#pragma unroll
+        for (int v = 0; v < Width; ++v) {
+            yv.word[v] = __float2bfloat16_rn(__bfloat162float(res.word[v]) +
+                                             __bfloat162float(u.word[v]) + common::silu(conv[v]));
+            const float y = __bfloat162float(yv.word[v]);
+            ss            = fmaf(y, y, ss);
+        }
+        yv.store(a.updated + off);
+
+        ss = common::block_reduce_sum<Block>(ss, sums);
+        if (tid == 0) { inv_s = rsqrtf(ss * (1.0F / StaticH) + a.epsilon); }
+        __syncthreads();
+        const float inv = inv_s;
+
+        Vec out;
+#pragma unroll
+        for (int v = 0; v < Width; ++v) {
+            out.word[v] = __float2bfloat16_rn(__bfloat162float(yv.word[v]) * inv *
+                                              (1.0F + __bfloat162float(nw.word[v])));
+        }
+        out.store(a.normalized + off);
+        __syncthreads();
+    }
+}
+
+template <int Block, int Width, bool Ragged, bool Scale, bool PdlWait, bool PdlTrigger>
 __global__ __launch_bounds__(Block) void conv_norm_kernel(const __grid_constant__ ConvArgs a) {
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
+    if constexpr (PdlTrigger) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
     using Vec            = common::Bf16Vector<Width>;
     const int H          = a.features;
     const int D          = H * kStreams;
@@ -577,8 +740,8 @@ __global__ __launch_bounds__(Block) void conv_norm_kernel(const __grid_constant_
 
         float ss = 0.0F;
         for (int d = tid * Width; d < H; d += Block * Width) {
-            const int c    = s * H + d;
-            const auto yv  = conv_step_vec<Width, Scale>(a, src, col, t, c);
+            const int c   = s * H + d;
+            const auto yv = conv_step_vec<Width, Scale>(a, src, col, t, c);
             yv.store(a.updated + col * D + c);
 #pragma unroll
             for (int v = 0; v < Width; ++v) {
@@ -591,9 +754,9 @@ __global__ __launch_bounds__(Block) void conv_norm_kernel(const __grid_constant_
         __syncthreads();
         const float inv = inv_s;
         for (int d = tid * Width; d < H; d += Block * Width) {
-            const int c    = s * H + d;
-            const auto yv  = Vec::load(a.updated + col * D + c);
-            const auto nw  = Vec::load(a.norm + c);
+            const int c   = s * H + d;
+            const auto yv = Vec::load(a.updated + col * D + c);
+            const auto nw = Vec::load(a.norm + c);
             Vec out;
 #pragma unroll
             for (int v = 0; v < Width; ++v) {
@@ -606,15 +769,36 @@ __global__ __launch_bounds__(Block) void conv_norm_kernel(const __grid_constant_
     }
 }
 
-template <bool Ragged, bool Scale>
+template <bool Ragged, bool Scale, bool PdlWait = false, bool PdlTrigger = false>
 void dispatch_conv(const ConvArgs& a, bool wide, bool has_norm,
                    const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+    const auto launch_k = [&](int blocks, int threads, auto* kernel) {
+        if constexpr (PdlWait) {
+            CUDA_CHECK(pdl::launch_dependent(
+                pdl::LaunchConfig{dim3(blocks), dim3(threads), 0, stream}, kernel, a));
+        } else {
+            kernel<<<blocks, threads, 0, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
     const auto launch_w = [&]<int Width>() {
         if (has_norm) {
             const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
             const int blocks        = static_cast<int>(
                 std::min<std::int64_t>(work, static_cast<std::int64_t>(hw.sm_count) * 16));
-            conv_norm_kernel<256, Width, Ragged, Scale><<<blocks, 256, 0, stream>>>(a);
+            if constexpr (Width == 8) {
+                if (a.features == 2048) {
+                    launch_k(blocks, 256,
+                             conv_norm_static_kernel<2048, 256, 8, Ragged, Scale, PdlWait, PdlTrigger>);
+                    return;
+                }
+                if (a.features == 2560) {
+                    launch_k(blocks, 320,
+                             conv_norm_static_kernel<2560, 320, 8, Ragged, Scale, PdlWait, PdlTrigger>);
+                    return;
+                }
+            }
+            launch_k(blocks, 256, conv_norm_kernel<256, Width, Ragged, Scale, PdlWait, PdlTrigger>);
         } else if (a.tokens >= 16) {
             constexpr int kTile     = 16;
             const int D             = a.features * kStreams;
@@ -623,14 +807,15 @@ void dispatch_conv(const ConvArgs& a, bool wide, bool has_norm,
                                       a.batch * c_tiles;
             const int blocks = static_cast<int>(
                 std::min<std::int64_t>(work, static_cast<std::int64_t>(hw.sm_count) * 16));
-            conv_add_tiled_kernel<256, Width, kTile, Ragged, Scale><<<blocks, 256, 0, stream>>>(a);
+            launch_k(blocks, 256,
+                     conv_add_tiled_kernel<256, Width, kTile, Ragged, Scale, PdlWait, PdlTrigger>);
         } else {
             const int D             = a.features * kStreams;
             const int tiles         = (D + 256 * Width - 1) / (256 * Width);
             const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * tiles;
             const int blocks        = static_cast<int>(
                 std::min<std::int64_t>(work, static_cast<std::int64_t>(hw.sm_count) * 16));
-            conv_add_kernel<256, Width, Ragged, Scale><<<blocks, 256, 0, stream>>>(a);
+            launch_k(blocks, 256, conv_add_kernel<256, Width, Ragged, Scale, PdlWait, PdlTrigger>);
         }
     };
     if (wide) {
@@ -638,7 +823,6 @@ void dispatch_conv(const ConvArgs& a, bool wide, bool has_norm,
     } else {
         launch_w.template operator()<1>();
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 // ============================================================================
@@ -658,9 +842,10 @@ template <int StaticH, int Width, int Cluster, int Block>
 __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
     const __grid_constant__ FusedArgs a) {
     constexpr int kItems    = (StaticH + Block * Width - 1) / (Block * Width);
+    constexpr bool kExact   = (StaticH == Block * Width);
     constexpr int kChannels = StaticH * kStreams;
     using Vec               = common::Bf16Vector<Width>;
-    __shared__ __align__(16) __nv_bfloat16 recent[StaticH];
+    __shared__ __align__(16) __nv_bfloat16 recent[Cluster > 1 ? StaticH : 1];
     __shared__ float sums[Block / 32];
     __shared__ float inv_s;
 
@@ -673,13 +858,22 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
     const std::int64_t base =
         (static_cast<std::int64_t>(b) * g.tokens + t) * kChannels + static_cast<std::int64_t>(s) * StaticH;
 
+    Vec res_vec[kItems];
     Vec gated[kItems];
+    Vec cur_n[Cluster == 1 ? kItems : 1];
     Vec values[kItems]{};
+    Vec w_norm[kItems];
+
     if (t < count) {
-        gate_column_static<StaticH, Block, Width, false, false>(
-            g, b, t, s, base, [&](int i, int d, Vec u, Vec n) {
-                gated[i] = u;
-                n.store(recent + d);
+        gate_column_static<StaticH, Block, Width, false, false, true>(
+            g, b, t, s, base, [&](int i, int d, Vec q, Vec u, Vec n) {
+                res_vec[i] = q;
+                gated[i]   = u;
+                if constexpr (Cluster == 1) {
+                    cur_n[i] = n;
+                } else {
+                    n.store(recent + d);
+                }
                 if (g.records != nullptr) {
                     n.store(g.records + static_cast<std::int64_t>(b) * g.record_batch +
                             (static_cast<std::int64_t>(g.offsets[b]) + t) * g.record_token +
@@ -693,6 +887,8 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
     const auto* history = (count > 0 || update)
                               ? (a.history + a.source[b] / 2 + static_cast<std::int64_t>(s) * StaticH)
                               : nullptr;
+    auto* after = update ? (a.after + a.destination[b] / 2 + static_cast<std::int64_t>(s) * StaticH)
+                         : nullptr;
     const auto column = [&](int pos) -> const __nv_bfloat16* {
         if (pos < 0) { return history + static_cast<std::int64_t>(pos + kHistory) * kChannels; }
         if constexpr (Cluster > 1) {
@@ -701,16 +897,36 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
         return recent;
     };
 
+    // For Cluster == 1 (T == 1, kItems == 1): keep history[3], history[6] from conv and
+    // preload history[1,2,4,5,7,8] concurrently before yy reduction -> 1 HBM roundtrip total.
+    Vec h_shift[Cluster == 1 && kItems == 1 ? (kHistory - 1) : 1];
+    constexpr int kColsPerCta = (kHistory + Cluster - 1) / Cluster;
+    Vec tail[Cluster > 1 ? kColsPerCta : 1][Cluster > 1 ? kItems : 1];
+
     float yy = 0.0F;
     if (t < count) {
 #pragma unroll
         for (int i = 0; i < kItems; ++i) {
             const int d = (static_cast<int>(threadIdx.x) + i * Block) * Width;
-            if (d >= StaticH) { continue; }
+            if (!kExact && d >= StaticH) { continue; }
             float conv[Width]{};
 #pragma unroll
             for (int tap = 0; tap < kPleConvTaps; ++tap) {
-                const auto n = Vec::load(column(t - kHistory + kPleConvDilation * tap) + d);
+                Vec n;
+                if constexpr (Cluster == 1) {
+                    if (tap == 3) {
+                        n = cur_n[i];
+                    } else {
+                        n = Vec::load(history + static_cast<std::int64_t>(tap * kPleConvDilation) * kChannels +
+                                      d);
+                        if constexpr (kItems == 1) {
+                            if (tap == 1) { h_shift[2] = n; }
+                            if (tap == 2) { h_shift[5] = n; }
+                        }
+                    }
+                } else {
+                    n = Vec::load(column(t - kHistory + kPleConvDilation * tap) + d);
+                }
                 const auto w =
                     Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + s * StaticH + d);
 #pragma unroll
@@ -719,60 +935,35 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
                         fmaf(__bfloat162float(w.word[j]), __bfloat162float(n.word[j]), conv[j]);
                 }
             }
-            const auto h = Vec::load(g.residual + base + d);
+            if (a.normalized != nullptr) {
+                w_norm[i] = Vec::load(a.weight + s * StaticH + d);
+            }
 #pragma unroll
             for (int j = 0; j < Width; ++j) {
-                values[i].word[j] = __float2bfloat16_rn(__bfloat162float(h.word[j]) +
+                values[i].word[j] = __float2bfloat16_rn(__bfloat162float(res_vec[i].word[j]) +
                                                         __bfloat162float(gated[i].word[j]) +
                                                         common::silu(conv[j]));
                 const float y = __bfloat162float(values[i].word[j]);
                 yy            = fmaf(y, y, yy);
             }
         }
-        if (a.normalized != nullptr) {
-            yy = common::block_reduce_sum<Block>(yy, sums);
-            if (threadIdx.x == 0) { inv_s = rsqrtf(yy * (1.0F / StaticH) + a.epsilon); }
-            __syncthreads();
-        }
     }
 
-    if (t < g.tokens) {
-#pragma unroll
-        for (int i = 0; i < kItems; ++i) {
-            const int d = (static_cast<int>(threadIdx.x) + i * Block) * Width;
-            if (d >= StaticH) { continue; }
-            values[i].store(a.updated + base + d);
-            if (a.normalized != nullptr) {
-                Vec z{};
-                if (t < count) {
-                    const auto w = Vec::load(a.weight + s * StaticH + d);
-#pragma unroll
-                    for (int j = 0; j < Width; ++j) {
-                        z.word[j] = __float2bfloat16_rn(__bfloat162float(values[i].word[j]) *
-                                                         inv_s *
-                                                         (1.0F + __bfloat162float(w.word[j])));
-                    }
-                }
-                z.store(a.normalized + base + d);
+    // Issue history-shift loads BEFORE yy reduction & updated/normalized writes so all HBM/DSMEM
+    // fetches fly in parallel behind reduction + output stores.
+    if constexpr (Cluster == 1 && kItems == 1) {
+        if (update && count == 1) {
+            const int d = static_cast<int>(threadIdx.x) * Width;
+            if (kExact || d < StaticH) {
+                h_shift[0] = Vec::load(history + static_cast<std::int64_t>(1) * kChannels + d);
+                h_shift[1] = Vec::load(history + static_cast<std::int64_t>(2) * kChannels + d);
+                h_shift[3] = Vec::load(history + static_cast<std::int64_t>(4) * kChannels + d);
+                h_shift[4] = Vec::load(history + static_cast<std::int64_t>(5) * kChannels + d);
+                h_shift[6] = Vec::load(history + static_cast<std::int64_t>(7) * kChannels + d);
+                h_shift[7] = Vec::load(history + static_cast<std::int64_t>(8) * kChannels + d);
             }
         }
-    }
-
-    auto* after = update ? (a.after + a.destination[b] / 2 + static_cast<std::int64_t>(s) * StaticH)
-                         : nullptr;
-    if constexpr (Cluster == 1) {
-        if (update) {
-            for (int j = 0; j < kHistory; ++j) {
-                for (int d = static_cast<int>(threadIdx.x) * Width; d < StaticH;
-                     d += Block * Width) {
-                    Vec::load(column(count - kHistory + j) + d)
-                        .store(after + static_cast<std::int64_t>(j) * kChannels + d);
-                }
-            }
-        }
-    } else {
-        constexpr int kColsPerCta = (kHistory + Cluster - 1) / Cluster;
-        Vec tail[kColsPerCta][kItems];
+    } else if constexpr (Cluster > 1) {
         if (update) {
 #pragma unroll
             for (int c = 0; c < kColsPerCta; ++c) {
@@ -782,10 +973,84 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
 #pragma unroll
                 for (int i = 0; i < kItems; ++i) {
                     const int d = (static_cast<int>(threadIdx.x) + i * Block) * Width;
-                    if (d < StaticH) { tail[c][i] = Vec::load(from + d); }
+                    if (kExact || d < StaticH) { tail[c][i] = Vec::load(from + d); }
                 }
             }
         }
+    }
+
+    if (t < count && a.normalized != nullptr) {
+        yy = common::block_reduce_sum<Block>(yy, sums);
+        if (threadIdx.x == 0) { inv_s = rsqrtf(yy * (1.0F / StaticH) + a.epsilon); }
+        __syncthreads();
+    }
+
+    if (t < g.tokens) {
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const int d = (static_cast<int>(threadIdx.x) + i * Block) * Width;
+            if (!kExact && d >= StaticH) { continue; }
+            values[i].store(a.updated + base + d);
+            if (a.normalized != nullptr) {
+                Vec z{};
+                if (t < count) {
+#pragma unroll
+                    for (int j = 0; j < Width; ++j) {
+                        z.word[j] = __float2bfloat16_rn(__bfloat162float(values[i].word[j]) *
+                                                         inv_s *
+                                                         (1.0F + __bfloat162float(w_norm[i].word[j])));
+                    }
+                }
+                z.store(a.normalized + base + d);
+            }
+        }
+    }
+
+    if constexpr (Cluster == 1) {
+        if (update) {
+            if (count == 1) {
+                if constexpr (kItems == 1) {
+                    const int d = static_cast<int>(threadIdx.x) * Width;
+                    if (kExact || d < StaticH) {
+#pragma unroll
+                        for (int j = 0; j < kHistory - 1; ++j) {
+                            h_shift[j].store(after + static_cast<std::int64_t>(j) * kChannels + d);
+                        }
+                        cur_n[0].store(after + static_cast<std::int64_t>(kHistory - 1) * kChannels + d);
+                    }
+                } else {
+                    for (int i = 0; i < kItems; ++i) {
+                        const int d = (static_cast<int>(threadIdx.x) + i * Block) * Width;
+                        if (d >= StaticH) { continue; }
+                        Vec buf[kHistory - 1];
+#pragma unroll
+                        for (int j = 0; j < kHistory - 1; ++j) {
+                            buf[j] = Vec::load(history + static_cast<std::int64_t>(j + 1) * kChannels + d);
+                        }
+#pragma unroll
+                        for (int j = 0; j < kHistory - 1; ++j) {
+                            buf[j].store(after + static_cast<std::int64_t>(j) * kChannels + d);
+                        }
+                        cur_n[i].store(after + static_cast<std::int64_t>(kHistory - 1) * kChannels + d);
+                    }
+                }
+            } else if (after != history) {
+                for (int i = 0; i < kItems; ++i) {
+                    const int d = (static_cast<int>(threadIdx.x) + i * Block) * Width;
+                    if (!kExact && d >= StaticH) { continue; }
+                    Vec buf[kHistory];
+#pragma unroll
+                    for (int j = 0; j < kHistory; ++j) {
+                        buf[j] = Vec::load(history + static_cast<std::int64_t>(j) * kChannels + d);
+                    }
+#pragma unroll
+                    for (int j = 0; j < kHistory; ++j) {
+                        buf[j].store(after + static_cast<std::int64_t>(j) * kChannels + d);
+                    }
+                }
+            }
+        }
+    } else {
         cluster.sync();
         if (update) {
 #pragma unroll
@@ -795,7 +1060,7 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
 #pragma unroll
                 for (int i = 0; i < kItems; ++i) {
                     const int d = (static_cast<int>(threadIdx.x) + i * Block) * Width;
-                    if (d < StaticH) {
+                    if (kExact || d < StaticH) {
                         tail[c][i].store(after + static_cast<std::int64_t>(j) * kChannels + d);
                     }
                 }
@@ -830,12 +1095,17 @@ void dispatch_cluster_static(const FusedArgs& a, bool wide, const common::ChipHa
                              cudaStream_t stream) {
     const auto run = [&]<int Cluster>() {
         if (wide) {
-            // Higher-warp 512-thread layout helps smaller-SM targets saturate with in-place state update.
-            if (hw.sm_count <= 64 && StaticH == 2048 && Cluster > 1 && a.after != nullptr) {
-                launch_cluster_static<StaticH, 4, Cluster, 512>(a, stream);
-                return;
+            if constexpr (StaticH == 2560) {
+                launch_cluster_static<2560, 8, Cluster, 320>(a, stream);
+            } else {
+                if constexpr (Cluster > 1) {
+                    if (hw.sm_count <= 64 && a.after != nullptr) {
+                        launch_cluster_static<StaticH, 4, Cluster, 512>(a, stream);
+                        return;
+                    }
+                }
+                launch_cluster_static<StaticH, 8, Cluster, 256>(a, stream);
             }
-            launch_cluster_static<StaticH, 8, Cluster, 256>(a, stream);
         } else {
             launch_cluster_static<StaticH, 1, Cluster, 256>(a, stream);
         }
@@ -864,7 +1134,7 @@ struct ExtractArgs {
     int channels;
 };
 
-template <class Word, bool Ragged>
+template <class Word, bool Ragged, bool PdlWait>
 __global__ void extract_kernel(const __grid_constant__ ExtractArgs a) {
     constexpr int kW = static_cast<int>(sizeof(Word) / 2);
     const int c      = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
@@ -886,6 +1156,9 @@ __global__ void extract_kernel(const __grid_constant__ ExtractArgs a) {
     const auto* records = a.records + rec_start + c;
 
     // Load all 9 columns before writing to support exact in-place aliasing.
+    // Under PDL, reads of before+records overlap with conv's tail (gate already retired
+    // before conv triggered dependents), then wait_for_dependencies guarantees conv has
+    // finished all reads of before prior to writing after.
     Word vals[kHistory];
 #pragma unroll
     for (int j = 0; j < kHistory; ++j) {
@@ -894,17 +1167,24 @@ __global__ void extract_kernel(const __grid_constant__ ExtractArgs a) {
                                       : (records + static_cast<std::int64_t>(k) * a.record_col);
         vals[j]             = *reinterpret_cast<const Word*>(src_ptr);
     }
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
 #pragma unroll
     for (int j = 0; j < kHistory; ++j) {
         *reinterpret_cast<Word*>(after + static_cast<std::int64_t>(j) * a.after_col) = vals[j];
     }
 }
 
-template <class Word, bool Ragged>
+template <class Word, bool Ragged, bool PdlWait = false>
 void dispatch_extract(const ExtractArgs& args, int batch, cudaStream_t stream) {
     constexpr int kW       = static_cast<int>(sizeof(Word) / 2);
     constexpr int kThreads = (sizeof(Word) == 16) ? 128 : (sizeof(Word) == 4 ? 128 : 256);
     const int x_blocks     = (args.channels + kThreads * kW - 1) / (kThreads * kW);
+    if constexpr (PdlWait) {
+        CUDA_CHECK(pdl::launch_dependent(
+            pdl::LaunchConfig{dim3(x_blocks, batch), dim3(kThreads), 0, stream},
+            extract_kernel<Word, Ragged, true>, args));
+        return;
+    }
     common::for_each_token_slice(batch, 1, [&](int offset, int count) {
         auto slice = args;
         slice.source += offset;
@@ -916,9 +1196,61 @@ void dispatch_extract(const ExtractArgs& args, int batch, cudaStream_t stream) {
         } else {
             slice.records += static_cast<std::int64_t>(offset) * args.record_batch;
         }
-        extract_kernel<Word, Ragged><<<dim3(x_blocks, count), kThreads, 0, stream>>>(slice);
+        extract_kernel<Word, Ragged, false><<<dim3(x_blocks, count), kThreads, 0, stream>>>(slice);
     });
     CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_extract_impl(const PleConvStateView& before, const Tensor& record_values,
+                         const Tensor* accepted_columns, const RaggedBatchView* ragged,
+                         const PleConvStateView& after, const Tensor* live_rows,
+                         const common::ValidatedPleExtractOperands& v, bool pdl_wait,
+                         cudaStream_t stream) {
+    const ExtractArgs a{
+        reinterpret_cast<const std::uint16_t*>(state_src_base(before)),
+        static_cast<const std::uint16_t*>(record_values.data),
+        reinterpret_cast<std::uint16_t*>(state_dst_base(after)),
+        static_cast<const std::int64_t*>(before.state.src_offsets.data),
+        static_cast<const std::int64_t*>(after.state.dst_offsets.data),
+        accepted_columns ? static_cast<const std::int32_t*>(accepted_columns->data) : nullptr,
+        (live_rows && live_rows->data) ? static_cast<const std::int32_t*>(live_rows->data)
+                                       : nullptr,
+        ragged ? static_cast<const std::int32_t*>(ragged->cu_seqlens.data) : nullptr,
+        static_cast<std::int64_t>(v.channels),
+        record_values.nb[1] / 2,
+        v.is_ragged ? 0 : (record_values.nb[2] / 2),
+        static_cast<std::int64_t>(v.channels),
+        v.channels,
+    };
+    const bool align16 = state_aligned(before, 16) && state_aligned(after, 16) &&
+                         tensor_aligned(record_values, 16) && ((v.channels % 8) == 0);
+    const bool align4 = state_aligned(before, 4) && state_aligned(after, 4) &&
+                        tensor_aligned(record_values, 4) && ((v.channels % 2) == 0);
+    if (v.is_ragged) {
+        if (align16) {
+            dispatch_extract<uint4, true, false>(a, v.batch, stream);
+        } else if (align4) {
+            dispatch_extract<std::uint32_t, true, false>(a, v.batch, stream);
+        } else {
+            dispatch_extract<std::uint16_t, true, false>(a, v.batch, stream);
+        }
+    } else if (pdl_wait && v.batch <= 65535) {
+        if (align16) {
+            dispatch_extract<uint4, false, true>(a, v.batch, stream);
+        } else if (align4) {
+            dispatch_extract<std::uint32_t, false, true>(a, v.batch, stream);
+        } else {
+            dispatch_extract<std::uint16_t, false, true>(a, v.batch, stream);
+        }
+    } else {
+        if (align16) {
+            dispatch_extract<uint4, false, false>(a, v.batch, stream);
+        } else if (align4) {
+            dispatch_extract<std::uint32_t, false, false>(a, v.batch, stream);
+        } else {
+            dispatch_extract<std::uint16_t, false, false>(a, v.batch, stream);
+        }
+    }
 }
 
 } // namespace
@@ -941,7 +1273,7 @@ void launch_ple_gate(const PleProjectionView& projected, const Tensor& residual,
         nullptr,
         valid_columns ? static_cast<const std::int32_t*>(valid_columns->data) : nullptr,
         record_offsets ? static_cast<const std::int32_t*>(record_offsets->data) : nullptr,
-        v.is_ragged ? (projected.key.nb[2] / 2) : (projected.key.nb[2] / 2),
+        projected.key.nb[2] / 2,
         v.is_ragged ? 0 : (projected.key.nb[3] / 2),
         projected.value.nb[1] / 2,
         v.is_ragged ? 0 : (projected.value.nb[2] / 2),
@@ -1013,9 +1345,8 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
                               WorkspaceArena& workspace,
                               const common::ValidatedPleConvOperands& v,
                               const common::ChipHardwareProfile& hw, cudaStream_t stream) {
-    const std::int64_t cols  = static_cast<std::int64_t>(v.tokens) * v.batch;
     const bool use_cluster =
-        (v.hidden_size == 2048 || v.hidden_size == 2560) && v.tokens <= 8 && cols <= 32;
+        (v.hidden_size == 2048 || v.hidden_size == 2560) && v.tokens <= 8 && v.batch <= 65535;
 
     if (use_cluster) {
         const GateArgs g{
@@ -1069,8 +1400,7 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
         return;
     }
 
-    // Separated compact-scale path: arbitrary H % 8 == 0, arbitrary T, arbitrary B!
-    // Stores only FP32 scales [4, T, B] instead of BF16 gated [H, 4, T, B] (4x less HBM traffic).
+    // Separated compact-scale PDL-chained path: arbitrary H % 8 == 0, arbitrary T, arbitrary B.
     auto scope      = workspace.scope();
     Tensor scales   = workspace.alloc_tensor(DType::FP32, {kStreams, v.tokens, v.batch});
     Tensor rec_buf{};
@@ -1082,7 +1412,7 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
     } else {
         rec_buf = workspace.alloc_tensor(DType::BF16, {v.channels, v.tokens, v.batch});
         rec_ptr = &rec_buf;
-        off_ptr = nullptr; // null offsets == 0
+        off_ptr = nullptr;
     }
 
     const GateArgs ga{
@@ -1110,7 +1440,7 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
     };
     const bool gate_wide = tensor_aligned(projected.key, 16) &&
                            tensor_aligned(projected.value, 16) && tensor_aligned(*rec_ptr, 16);
-    dispatch_gate<false, false, true>(ga, gate_wide, hw, stream);
+    dispatch_gate<false, false, true, true>(ga, gate_wide, hw, stream);
 
     const ConvArgs ca{
         static_cast<const __nv_bfloat16*>(residual.data),
@@ -1140,12 +1470,17 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
     };
     const bool conv_wide = state_aligned(before, 16) && tensor_aligned(kernel, 16) &&
                            tensor_aligned(*rec_ptr, 16) && tensor_aligned(projected.value, 16);
-    dispatch_conv<false, true>(ca, conv_wide, v.has_norm, hw, stream);
+    const bool extract_pdl = (state_after != nullptr) && (v.batch <= 65535);
+    if (extract_pdl) {
+        dispatch_conv<false, true, true, true>(ca, conv_wide, v.has_norm, hw, stream);
+    } else {
+        dispatch_conv<false, true, true, false>(ca, conv_wide, v.has_norm, hw, stream);
+    }
 
     if (state_after != nullptr) {
         const common::ValidatedPleExtractOperands ev{v.channels, v.batch, v.tokens, false};
-        launch_ple_state_extract(before, *rec_ptr, &valid_columns, nullptr, *state_after, live_rows,
-                                 ev, stream);
+        launch_extract_impl(before, *rec_ptr, &valid_columns, nullptr, *state_after, live_rows, ev,
+                            extract_pdl, stream);
     }
 }
 
@@ -1153,43 +1488,8 @@ void launch_ple_state_extract(const PleConvStateView& before, const Tensor& reco
                               const Tensor* accepted_columns, const RaggedBatchView* ragged,
                               const PleConvStateView& after, const Tensor* live_rows,
                               const common::ValidatedPleExtractOperands& v, cudaStream_t stream) {
-    const ExtractArgs a{
-        reinterpret_cast<const std::uint16_t*>(state_src_base(before)),
-        static_cast<const std::uint16_t*>(record_values.data),
-        reinterpret_cast<std::uint16_t*>(state_dst_base(after)),
-        static_cast<const std::int64_t*>(before.state.src_offsets.data),
-        static_cast<const std::int64_t*>(after.state.dst_offsets.data),
-        accepted_columns ? static_cast<const std::int32_t*>(accepted_columns->data) : nullptr,
-        (live_rows && live_rows->data) ? static_cast<const std::int32_t*>(live_rows->data)
-                                       : nullptr,
-        ragged ? static_cast<const std::int32_t*>(ragged->cu_seqlens.data) : nullptr,
-        static_cast<std::int64_t>(v.channels),
-        record_values.nb[1] / 2,
-        v.is_ragged ? 0 : (record_values.nb[2] / 2),
-        static_cast<std::int64_t>(v.channels),
-        v.channels,
-    };
-    const bool align16 = state_aligned(before, 16) && state_aligned(after, 16) &&
-                         tensor_aligned(record_values, 16) && ((v.channels % 8) == 0);
-    const bool align4 = state_aligned(before, 4) && state_aligned(after, 4) &&
-                        tensor_aligned(record_values, 4) && ((v.channels % 2) == 0);
-    if (v.is_ragged) {
-        if (align16) {
-            dispatch_extract<uint4, true>(a, v.batch, stream);
-        } else if (align4) {
-            dispatch_extract<std::uint32_t, true>(a, v.batch, stream);
-        } else {
-            dispatch_extract<std::uint16_t, true>(a, v.batch, stream);
-        }
-    } else {
-        if (align16) {
-            dispatch_extract<uint4, false>(a, v.batch, stream);
-        } else if (align4) {
-            dispatch_extract<std::uint32_t, false>(a, v.batch, stream);
-        } else {
-            dispatch_extract<std::uint16_t, false>(a, v.batch, stream);
-        }
-    }
+    launch_extract_impl(before, record_values, accepted_columns, ragged, after, live_rows, v, false,
+                        stream);
 }
 
 } // namespace ninfer::ops::sm12x::residual::ple

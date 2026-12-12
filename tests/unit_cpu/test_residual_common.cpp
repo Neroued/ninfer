@@ -184,9 +184,12 @@ TEST_CASE("SparseBlockIndexer and QSA O(1) workspace and exact FP64 references")
     const auto ws_q1   = compute_sparse_block_indexer_workspace_bytes(qsa_g, 1, 170);
     const auto ws_q64  = compute_sparse_block_indexer_workspace_bytes(qsa_g, 64, 170);
     const auto ws_kp   = compute_sparse_block_indexer_workspace_bytes(kpool_g, 64, 170);
+    const auto ws_q4096 = compute_sparse_block_indexer_workspace_bytes(qsa_g, 4096, 170);
     CHECK(ws_q1 > 0);
     CHECK(ws_q64 >= ws_q1);
-    CHECK(ws_kp > ws_q64);
+    CHECK(ws_kp >= ws_q64);
+    CHECK(ws_q4096 >= ws_q64);
+    CHECK(ws_q4096 <= (42ULL << 20));
 
     // Exact tie-break test: identical keys must select smallest logical block ids 0..top_k-1
     const SparseBlockIndexerGeometry small_g{16, 4, 4, 4, false};

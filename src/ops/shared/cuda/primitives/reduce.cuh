@@ -44,8 +44,10 @@ __device__ __forceinline__ float warp_max(float x, unsigned mask = kFullWarpMask
 template <int BlockSize>
 __device__ __forceinline__ float block_reduce_sum(float x, float* sums) {
     static_assert(BlockSize >= kWarpSize && BlockSize <= 1024);
-    static_assert((BlockSize & (BlockSize - 1)) == 0);
+    static_assert((BlockSize % kWarpSize) == 0);
     constexpr int Warps = BlockSize / kWarpSize;
+    constexpr int WarpReduceWidth =
+        (Warps <= 1) ? 1 : (Warps <= 2) ? 2 : (Warps <= 4) ? 4 : (Warps <= 8) ? 8 : (Warps <= 16) ? 16 : 32;
 
     x = warp_reduce_sum(x);
     if constexpr (Warps == 1) { return x; }
@@ -56,7 +58,7 @@ __device__ __forceinline__ float block_reduce_sum(float x, float* sums) {
     __syncthreads();
 
     x = threadIdx.x < Warps ? sums[lane] : 0.0f;
-    if (warp == 0) { x = warp_reduce_sum<Warps>(x); }
+    if (warp == 0) { x = warp_reduce_sum<WarpReduceWidth>(x); }
     return x;
 }
 

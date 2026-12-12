@@ -220,9 +220,19 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
             sh.width          = 128;
             shards.push_back(sh);
         }
+        const auto& info = common::target_chip_profile(dev.device_id());
+        const double peak_bw = info.hbm_bw_gbps;
+        const double row_bytes = (lc.fmt == QType::NF4_G16_E4M3FN) ? 72.0
+                               : (lc.fmt == QType::Q8_G32_FP16)    ? 136.0
+                                                                   : 256.0;
         for (int T : {1, 8, 512}) {
             const int B = 1;
             auto dids   = alloc_t(dev, DType::I32, {T, B});
+            std::vector<std::int32_t> hids(T * B);
+            for (int i = 0; i < T * B; ++i) {
+                hids[i] = static_cast<std::int32_t>((static_cast<std::uint32_t>(i + 1) * 2654435761U) & 0x1FFFFU);
+            }
+            CUDA_CHECK(cudaMemcpy(dids.t.data, hids.data(), hids.size() * 4U, cudaMemcpyHostToDevice));
             auto dval   = alloc_t(dev, DType::I32, {B});
             CUDA_CHECK(cudaMemcpy(dval.t.data, &T, 4, cudaMemcpyHostToDevice));
             auto demb   = alloc_t(dev, DType::BF16, {2048, T, B});
@@ -241,14 +251,19 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
             const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
                 ngram_embedding_lookup(dids.t, dval.t, before, hash, 2, shards, demb.t, exec);
             });
-            std::printf("PLE_lookup %-20s T=%4d B=%d | med=%7.2f us\n", lc.name, T, B, st.median_us);
+            // Logical bytes: 16 heads * row_bytes read + 2048*2B write per token
+            const double bytes = static_cast<double>(T) * B * (16.0 * row_bytes + 4096.0);
+            const double bw    = bytes / (st.median_us * 1e3);
+            std::printf("PLE_lookup %-20s T=%4d B=%d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
+                        lc.name, T, B, st.median_us, bw, 100.0 * bw / peak_bw);
         }
     }
 
-    // 2. ple_gate_conv_add (Cluster T=1/4/8 & Large T=64)
+    // 2. ple_gate_conv_add (Cluster T=1/4/8, Batched Decode B=16/64 & Prefill T=64/512)
+    const double peak_bw = common::target_chip_profile(dev.device_id()).hbm_bw_gbps;
     for (int H : {2048, 2560}) {
         const int D = H * 4;
-        for (auto [T, B] : std::vector<std::pair<int, int>>{{1, 1}, {4, 1}, {8, 1}, {1, 16}, {64, 1}}) {
+        for (auto [T, B] : std::vector<std::pair<int, int>>{{1, 1}, {4, 1}, {8, 1}, {1, 16}, {1, 64}, {64, 1}, {512, 1}}) {
             auto dkey  = alloc_t(dev, DType::BF16, {H, 4, T, B});
             auto dval  = alloc_t(dev, DType::BF16, {H, T, B});
             auto dres  = alloc_t(dev, DType::BF16, {H, 4, T, B});
@@ -293,7 +308,14 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
                 ple_gate_conv_add(proj, dres.t, gp, dkern.t, dvc.t, sv, nullptr, &sv, &dlv.t,
                                   dres.t, &no, ws, exec);
             });
-            std::printf("PLE_gate_conv_add H=%4d T=%2d B=%2d | med=%7.2f us\n", H, T, B, st.median_us);
+            // External logical bytes (BF16):
+            // Per token: read key(4H)+val(H)+res(4H) + write upd(4H)+norm(4H) = 17*H*2B
+            // Per seq state: read history(min(T,9)? no: full 9 cols shift/read) + write after(9 cols) = 18*4H*2B
+            // Weights: 4 norm vecs (4*4H) + 4 conv taps (4*4H) = 32*H*2B
+            const double bytes = (17.0 * H * T * B + 72.0 * H * B + 32.0 * H) * 2.0;
+            const double bw    = bytes / (st.median_us * 1e3);
+            std::printf("PLE_gate_conv_add H=%4d T=%3d B=%2d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
+                        H, T, B, st.median_us, bw, 100.0 * bw / peak_bw);
         }
     }
 }
@@ -316,7 +338,12 @@ void bench_dgc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
         const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
             dynamic_grouped_conv(dx.t, dbase.t, ddel.t, dout.t, exec, opts);
         });
-        std::printf("dynamic_grouped_conv H=%d W=%d B=%2d | med=%7.2f us\n", H, W, B, st.median_us);
+        const double peak_bw = common::target_chip_profile(dev.device_id()).hbm_bw_gbps;
+        // Read x(H*W*B) + res(H*W*B) + delta(4*G*W*B) + base(4*H) + write out(H*W*B), all BF16
+        const double bytes = (3.0 * H * W * B + 4.0 * G * W * B + 4.0 * H) * 2.0;
+        const double bw    = bytes / (st.median_us * 1e3);
+        std::printf("dynamic_grouped_conv H=%d W=%d B=%2d | med=%7.2f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
+                    H, W, B, st.median_us, bw, 100.0 * bw / peak_bw);
     }
 }
 

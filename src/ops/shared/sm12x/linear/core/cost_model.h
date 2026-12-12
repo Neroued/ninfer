@@ -366,7 +366,7 @@ compute_splitk_overhead(const TargetHardwareProfile& hw, const KernelDescriptor&
             std::max(0.0, std::min(w_bytes + x_bytes, l2_used - 0.90 * l2_f));
         out.extra_mem_us = (partial_bytes / (sk_bw * 1e3 * red_eff)) +
                            (evicted_wx / (hw.hbm_bw_gbps * 1e3));
-        out.reduce_us = hw.launch_overhead_us + 0.60 +
+        out.reduce_us = hw.launch_overhead_us + 0.90 +
                         partial_bytes / (sk_bw * 1e3 * red_eff) +
                         out_write_bytes / (hw.hbm_bw_gbps * 1e3 * red_eff);
     };
@@ -383,10 +383,12 @@ compute_splitk_overhead(const TargetHardwareProfile& hw, const KernelDescriptor&
         const double tail_elems    = static_cast<double>(sk.tail_tiles) * d.bm * d.bn;
         const double partial_bytes = tail_elems * avg_parts * 4.0;
         apply_partials(partial_bytes, tail_elems * p.out_bytes_per_elem);
-        const double k_per_tail_split = std::max(1.0, static_cast<double>(k_tiles) / avg_parts);
+        const std::int32_t min_parts =
+            std::max<std::int32_t>(1, sk.split_ctas / std::max<std::int32_t>(1, sk.tail_tiles));
+        const double k_per_tail_split =
+            std::max(1.0, static_cast<double>(k_tiles) / static_cast<double>(min_parts));
         const double tail_k_frac =
-            (static_cast<double>(sk.tail_tiles) / static_cast<double>(sk.split_ctas)) *
-            (1.0 + 1.2 / k_per_tail_split) * 1.06;
+            (1.0 / static_cast<double>(min_parts)) * (1.0 + 1.2 / k_per_tail_split) * 1.08;
         out.tw_wave_mult =
             (static_cast<double>(sk.full_tiles) + static_cast<double>(wave_slots) * tail_k_frac) /
             static_cast<double>(std::max(1, base_tiles));
@@ -421,8 +423,7 @@ compute_resident_wave_factors(const TargetHardwareProfile& hw, const KernelDescr
     const double raw_res_wave = eff_waves / std::max(1e-9, ideal_waves);
 
     double comp_wave_factor = raw_res_wave;
-    if ((d.archetype == KernelArchetype::PersistentTmaMma || d.internal_tail_split_k) &&
-        sk.mode == SplitKMode::None) {
+    if (d.archetype == KernelArchetype::PersistentTmaMma && sk.mode == SplitKMode::None) {
         comp_wave_factor = 1.0 + 0.20 * (raw_res_wave - 1.0);
     } else if (sko.tw_valid) {
         comp_wave_factor = sko.tw_wave_mult;
@@ -432,7 +433,7 @@ compute_resident_wave_factors(const TargetHardwareProfile& hw, const KernelDescr
     double mem_wave_factor = 1.03;
     if (sko.tw_valid) {
         mem_wave_factor = std::max(1.03, sko.tw_wave_mult);
-    } else if (!d.internal_tail_split_k) {
+    } else {
         const double warp_sat_boost =
             (d.warps_per_cta >= 8)
                 ? 1.0
@@ -455,7 +456,12 @@ compute_resident_wave_factors(const TargetHardwareProfile& hw, const KernelDescr
             if (rem_tail_sm > 0) {
                 const double tail_frac = static_cast<double>(rem_tail_sm) / sm_f;
                 const double sat_ratio = static_cast<double>(rem_tail_sm) / bw_sat;
-                const double tail_eff  = std::clamp(std::pow(sat_ratio, 0.78), tail_frac, 1.0);
+                const double bw_tail   = std::clamp(std::pow(sat_ratio, 0.78), tail_frac, 1.0);
+                const bool is_mma_tile = (d.archetype == KernelArchetype::TmaMma ||
+                                          d.archetype == KernelArchetype::PersistentTmaMma ||
+                                          d.archetype == KernelArchetype::CpAsyncMma);
+                const double tail_eff =
+                    (is_mma_tile && full_rw >= 1) ? std::min(bw_tail, 0.75 + 0.25 * tail_frac) : bw_tail;
                 equiv_ctas += static_cast<double>(rem_tail_sm) / tail_eff;
             }
         }
@@ -496,8 +502,8 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
     if ((d.archetype == KernelArchetype::TmaMma ||
          d.archetype == KernelArchetype::PersistentTmaMma ||
          d.archetype == KernelArchetype::CpAsyncMma) &&
-        k_tiles <= 2 && sk.mode == SplitKMode::None) {
-        short_k_mult = 1.0 + 0.25 / static_cast<double>(std::max<std::int32_t>(1, k_tiles));
+        k_tiles == 1 && sk.mode == SplitKMode::None) {
+        short_k_mult = 1.20;
     } else if (d.archetype == KernelArchetype::SlicedKMma && p.k <= 512) {
         short_k_mult = 1.0 + 0.25 * (512.0 / static_cast<double>(std::max<std::int32_t>(64, p.k)));
     }
@@ -520,19 +526,36 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
         d.archetype == KernelArchetype::PersistentTmaMma) {
         if (p.n < d.bn) {
             const double oob_frac  = static_cast<double>(d.bn - p.n) / static_cast<double>(d.bn);
-            const double oob_coeff = 0.15 * (ax_elem / 2.0);
-            const double severe    = std::max(0.0, oob_frac - 0.50) * 2.0;
-            tma_oob_mult *= (1.0 + oob_coeff * oob_frac + 0.95 * severe * severe);
+            const double oob_coeff = 0.18 * (ax_elem / 2.0);
+            const double severe    = std::max(0.0, oob_frac - 0.50) / 0.50;
+            tma_oob_mult *= (1.0 + oob_coeff * oob_frac + 0.55 * severe * severe);
         }
         const std::int32_t padded_m_i = tiles_m * d.bm;
         if (padded_m_i > p.m) {
             const double m_oob_frac =
                 static_cast<double>(padded_m_i - p.m) / static_cast<double>(padded_m_i);
-            tma_oob_mult *= (1.0 + 0.18 * m_oob_frac);
+            tma_oob_mult *= (1.0 + 0.12 * m_oob_frac);
         }
+    } else if (d.archetype == KernelArchetype::CpAsyncMma) {
+        const std::int32_t padded_m_i = tiles_m * d.bm;
+        if (padded_m_i > p.m) {
+            const double m_oob_frac =
+                static_cast<double>(padded_m_i - p.m) / static_cast<double>(padded_m_i);
+            // FullM=false disables vector loads & warp-shuffle BF16 epilogue in cpasync MMA.
+            tma_oob_mult *= (1.35 + 0.30 * m_oob_frac);
+        }
+    } else if (d.archetype == KernelArchetype::SlicedKMma && d.act_path == ActivationPath::A16 &&
+               qtype_weight_bytes_per_elem(p.qtype) < 2.0 && tiles_n > 1) {
+        // Each extra token tile repeats full quantized weight unpack & cross-warp K reduction.
+        tma_oob_mult *= (1.0 + std::min(0.28, 0.07 * static_cast<double>(tiles_n - 1)));
     }
 
-    const double core_us = std::max({mem_us, comp_us, cta_lat_us});
+    double cta_dispatch_us = 0.0;
+    if (d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt) {
+        const double sm_f = static_cast<double>(std::max<std::int32_t>(1, hw.sm_count));
+        cta_dispatch_us   = (static_cast<double>(tiles_m) * static_cast<double>(tiles_n) / sm_f) * 0.075;
+    }
+    const double core_us = std::max({mem_us, comp_us, cta_lat_us, cta_dispatch_us});
     const double body_us = (core_us + 0.06 * std::min(mem_us, comp_us)) * tma_oob_mult;
     return body_us + sko.reduce_us + quant_us + d.fixed_us + hw.launch_overhead_us;
 }
@@ -572,7 +595,7 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
         const double q_bytes =
             static_cast<double>(p.n) * static_cast<double>(p.k) * (2.0 + ax_elem);
         const double l2_f = static_cast<double>(hw.l2_bytes);
-        const double q_l2_miss = std::clamp((q_bytes - 0.30 * l2_f) / (0.40 * l2_f), 0.0, 1.0);
+        const double q_l2_miss = std::clamp((q_bytes - 0.45 * l2_f) / (0.45 * l2_f), 0.0, 1.0);
         const double q_bw = hw.l2_bw_gbps * (1.0 - q_l2_miss) + hw.hbm_bw_gbps * q_l2_miss;
         const double q_cta_floor_us = (d.act_path == ActivationPath::A4) ? 1.45 : 0.95;
         quant_us = hw.launch_overhead_us + q_cta_floor_us +
@@ -618,7 +641,14 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
         return best;
     }
 
-    score_variant(SplitKPlan{});
+    if (d.internal_tail_split_k && base_tiles > wave_slots) {
+        const SplitKPlan itw =
+            compute_tail_wave_plan(base_tiles, wave_slots, k_tiles, 8, hw.sm_count);
+        score_variant(itw.mode == SplitKMode::TailWave ? itw : SplitKPlan{});
+        best.split_k = SplitKPlan{}; // Internal tail split-K manages its own schedule.
+    } else {
+        score_variant(SplitKPlan{});
+    }
 
     const bool can_uniform = p.has_workspace && p.allow_split_k &&
                              (d.split_k_cap == SplitKCapability::Uniform ||

@@ -239,7 +239,7 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     quant_us = 0.0
     if km.act_path != 0 and not km.fused_quantize:
         q_bytes = float(n) * k * (2.0 + ax_elem)
-        q_l2_miss = clamp((q_bytes - 0.30 * l2_f) / (0.40 * l2_f), 0.0, 1.0)
+        q_l2_miss = clamp((q_bytes - 0.45 * l2_f) / (0.45 * l2_f), 0.0, 1.0)
         q_bw = hw.l2_bw_gbps * (1.0 - q_l2_miss) + hw.hbm_bw_gbps * q_l2_miss
         q_cta_floor_us = 1.45 if km.act_path == 2 else 0.95
         quant_us = hw.launch_overhead_us + q_cta_floor_us + (q_bytes / (q_bw * 1e3 * hw.quant_bw_efficiency))
@@ -283,6 +283,8 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     if km.fixed_split_k > 1:
         eff_sk_mode = 1
         eff_splits = km.fixed_split_k
+    elif km.internal_tail_split_k and eff_sk_mode == 0 and base_tiles > wave_slots:
+        eff_sk_mode = 2
 
     # Split-K overhead (accounts for L2 contention with resident W+X and K-split TMA pipeline fill/drain)
     active_blocks = float(base_tiles)
@@ -301,7 +303,7 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
         # If partials evict previously L2-resident W/X, charge DRAM re-fetch of evicted working set
         evicted_wx = max(0.0, min(w_bytes + x_bytes, l2_used - 0.90 * l2_f))
         extra_mem_us = (partial_bytes / (sk_bw * 1e3 * red_eff)) + (evicted_wx / (hw.hbm_bw_gbps * 1e3))
-        reduce_us = hw.launch_overhead_us + 0.60 + partial_bytes / (sk_bw * 1e3 * red_eff) + y_bytes / (hw.hbm_bw_gbps * 1e3 * red_eff)
+        reduce_us = hw.launch_overhead_us + 0.90 + partial_bytes / (sk_bw * 1e3 * red_eff) + y_bytes / (hw.hbm_bw_gbps * 1e3 * red_eff)
     elif eff_sk_mode == 2:
         tail = base_tiles % wave_slots
         if base_tiles > wave_slots and tail > 0 and tail <= wave_slots // 2:
@@ -318,10 +320,11 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
                 sk_bw = hw.l2_bw_gbps * (1.0 - l2_miss) + hw.hbm_bw_gbps * l2_miss
                 evicted_wx = max(0.0, min(w_bytes + x_bytes, l2_used - 0.90 * l2_f))
                 extra_mem_us = (partial_bytes / (sk_bw * 1e3 * red_eff)) + (evicted_wx / (hw.hbm_bw_gbps * 1e3))
-                reduce_us = hw.launch_overhead_us + 0.60 + partial_bytes / (sk_bw * 1e3 * red_eff) + (tail_elems * 2.0) / (hw.hbm_bw_gbps * 1e3 * red_eff)
+                reduce_us = hw.launch_overhead_us + 0.90 + partial_bytes / (sk_bw * 1e3 * red_eff) + (tail_elems * 2.0) / (hw.hbm_bw_gbps * 1e3 * red_eff)
                 full_tiles = base_tiles - tail
-                k_per_tail_split = max(1.0, float(k_tiles) / avg_parts)
-                tail_k_frac = (float(tail) / float(split_ctas)) * (1.0 + 1.2 / k_per_tail_split) * 1.06
+                min_parts = max(1, split_ctas // max(1, tail))
+                k_per_tail_split = max(1.0, float(k_tiles) / float(min_parts))
+                tail_k_frac = (1.0 / float(min_parts)) * (1.0 + 1.2 / k_per_tail_split) * 1.08
                 tw_wave_mult = (float(full_tiles) + float(wave_slots) * tail_k_frac) / float(base_tiles)
 
     # Resident wave factors
@@ -338,7 +341,7 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     raw_res_wave = eff_waves / max(1e-9, ideal_waves)
 
     comp_wave = raw_res_wave
-    if (km.archetype == "persistent_tma" or km.internal_tail_split_k) and eff_sk_mode == 0:
+    if km.archetype == "persistent_tma" and eff_sk_mode == 0:
         comp_wave = 1.0 + 0.20 * (raw_res_wave - 1.0)
     elif tw_valid:
         comp_wave = tw_wave_mult
@@ -346,7 +349,7 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     mem_wave = 1.03
     if tw_valid:
         mem_wave = max(1.03, tw_wave_mult)
-    elif not km.internal_tail_split_k:
+    else:
         warp_sat_boost = 1.0 if km.warps >= 8 else math.sqrt(8.0 / float(max(2, km.warps)))
         bw_sat = clamp(sm_f * hw.bw_sat_fraction * warp_sat_boost, 1.0, sm_f)
         equiv_ctas = float(full_rw * res_slots)
@@ -362,7 +365,9 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
             if rem_tail_sm > 0:
                 tail_frac = float(rem_tail_sm) / sm_f
                 sat_ratio = float(rem_tail_sm) / bw_sat
-                tail_eff = clamp(sat_ratio ** 0.78, tail_frac, 1.0)
+                bw_tail = clamp(sat_ratio ** 0.78, tail_frac, 1.0)
+                is_mma_tile = km.archetype in ("tma_mma", "persistent_tma", "cpasync_mma")
+                tail_eff = min(bw_tail, 0.75 + 0.25 * tail_frac) if (is_mma_tile and full_rw >= 1) else bw_tail
                 equiv_ctas += float(rem_tail_sm) / tail_eff
         mem_wave = equiv_ctas / float(active_i)
 
@@ -378,10 +383,9 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     ebw = max(0.05, bw_eff)
     hbm_us = hbm_bytes / (hw.hbm_bw_gbps * 1e3 * ebw)
     l2_us = l2_traffic / (hw.l2_bw_gbps * 1e3 * ebw)
-    # Short-K pipeline fill/drain & cross-warp SMEM reduction overhead (uniform across TMA/MMA/Sliced-K)
     short_k_mult = 1.0
-    if km.archetype in ("tma_mma", "persistent_tma", "cpasync_mma") and k_tiles <= 2 and eff_sk_mode == 0:
-        short_k_mult = 1.0 + 0.25 / float(k_tiles)
+    if km.archetype in ("tma_mma", "persistent_tma", "cpasync_mma") and k_tiles == 1 and eff_sk_mode == 0:
+        short_k_mult = 1.20
     elif km.archetype == "sliced_k" and k <= 512:
         short_k_mult = 1.0 + 0.25 * (512.0 / float(max(64, k)))
     mem_us = max(hbm_us, l2_us) * mem_wave * short_k_mult * (1.0 + 0.35 * (sk_pipe_mult - 1.0)) + extra_mem_us
@@ -399,14 +403,22 @@ def eval_single_plan(hw: HwProfile, km: KernelMeta, m: int, n: int, k: int,
     if km.archetype in ("tma_mma", "persistent_tma"):
         if n < km.bn:
             oob_frac = float(km.bn - n) / float(km.bn)
-            severe = max(0.0, oob_frac - 0.50) * 2.0
-            tma_oob_mult *= (1.0 + 0.15 * (ax_elem / 2.0) * oob_frac + 0.95 * severe * severe)
+            severe = max(0.0, oob_frac - 0.50) / 0.50
+            tma_oob_mult *= (1.0 + 0.18 * (ax_elem / 2.0) * oob_frac + 0.55 * severe * severe)
         padded_m_i = tiles_m * km.bm
         if padded_m_i > m:
             m_oob_frac = float(padded_m_i - m) / float(padded_m_i)
-            tma_oob_mult *= (1.0 + 0.18 * m_oob_frac)
+            tma_oob_mult *= (1.0 + 0.12 * m_oob_frac)
+    elif km.archetype == "cpasync_mma":
+        padded_m_i = tiles_m * km.bm
+        if padded_m_i > m:
+            m_oob_frac = float(padded_m_i - m) / float(padded_m_i)
+            tma_oob_mult *= (1.35 + 0.30 * m_oob_frac)
+    elif km.archetype == "sliced_k" and km.act_path == 0 and bw_elem < 2.0 and tiles_n > 1:
+        tma_oob_mult *= (1.0 + min(0.28, 0.07 * float(tiles_n - 1)))
 
-    core_us = max(mem_us, comp_us, cta_lat_us)
+    cta_dispatch_us = ((float(base_tiles) / sm_f) * 0.075) if km.archetype in ("gemv", "simt") else 0.0
+    core_us = max(mem_us, comp_us, cta_lat_us, cta_dispatch_us)
     body_us = (core_us + 0.06 * min(mem_us, comp_us)) * tma_oob_mult
     return body_us + reduce_us + quant_us + fixed_us + hw.launch_overhead_us
 
@@ -416,8 +428,8 @@ def huber(r: float, delta: float = 0.06) -> float:
 
 def bounds_for_archetype(arch: str):
     if arch in ("gemv", "simt"):
-        return ((0.25, 0.995), (0.005, 0.25), (0.0, 6.0), (0.15, 0.95), (0.0, 12.0))
-    return ((0.25, 0.995), (0.15, 0.98), (0.0, 6.0), (0.15, 0.95), (0.0, 12.0))
+        return ((0.25, 0.995), (0.005, 0.25), (0.0, 14.0), (0.15, 0.95), (0.0, 12.0))
+    return ((0.25, 0.995), (0.15, 0.98), (0.0, 14.0), (0.15, 0.95), (0.0, 12.0))
 
 def fit_single_kernel_stage1(args):
     hw, km, obs = args

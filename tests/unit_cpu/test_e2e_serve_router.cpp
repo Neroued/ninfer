@@ -1286,9 +1286,38 @@ TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") 
             request.rewrite_recovery_frontier = 4;
             for (const auto& cuts : {std::vector<std::uint64_t>{}, {1, 8, 1ULL << 33}}) {
                 request.segment_boundaries = cuts;
-                auto wire                  = encode(request);
-                const auto result          = decode(wire);
+                request.chat_protocol      = frontend::QwenChatProtocol::Qwen4;
+                auto tc                    = std::make_shared<frontend::ToolCallOutputContract>();
+                tc->required               = true;
+                tc->parallel               = false;
+                tc->constrained            = true;
+                frontend::ToolCallOutputContract::Tool tool;
+                tool.declaration_index = 2;
+                tool.name              = "lookup";
+                tool.description       = "Look up key";
+                tool.schema_json       = R"({"type":"object"})";
+                tool.strict            = true;
+                tool.parameters.push_back(frontend::ToolCallOutputContract::Parameter{
+                    "q", frontend::ToolCallOutputContract::Encoding::RawString,
+                    frontend::ToolCallOutputContract::NormalizationPolicy::DeclaredTypes,
+                    text::SchemaTypes{static_cast<std::uint8_t>(text::SchemaType::String)}});
+                tc->tools.push_back(std::move(tool));
+                request.tool_contract = std::move(tc);
+                auto wire             = encode(request);
+                const auto result     = decode(wire);
                 CHECK(result.segment_boundaries == cuts);
+                CHECK(result.chat_protocol == frontend::QwenChatProtocol::Qwen4);
+                REQUIRE(result.tool_contract != nullptr);
+                CHECK(result.tool_contract->required == true);
+                CHECK(result.tool_contract->parallel == false);
+                CHECK(result.tool_contract->constrained == true);
+                REQUIRE(result.tool_contract->tools.size() == 1);
+                CHECK(result.tool_contract->tools[0].name == "lookup");
+                CHECK(result.tool_contract->tools[0].strict == true);
+                REQUIRE(result.tool_contract->tools[0].parameters.size() == 1);
+                CHECK(result.tool_contract->tools[0].parameters[0].name == "q");
+                CHECK(result.tool_contract->tools[0].parameters[0].types.bits ==
+                      static_cast<std::uint8_t>(text::SchemaType::String));
                 CHECK(result.target_replica_id == replica);
                 CHECK(result.rewrite_recovery_frontier == request.rewrite_recovery_frontier);
                 if (!cuts.empty()) {

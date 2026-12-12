@@ -14,6 +14,8 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -150,12 +152,14 @@ public:
 
     // Resume an InProgress submission on the same compute stream without waiting for host work.
     virtual StepSubmitStatus poll_step_progress(const GpuStepContext& /*ctx*/) {
-        return StepSubmitStatus::Completed;
+        throw std::logic_error(
+            "GpuStepExecutor returned StepSubmitStatus::InProgress without implementing "
+            "poll_step_progress()");
     }
-    // On teardown, stop further submissions and cancel any outstanding host work for this slot.
-    virtual void on_cancel_step(std::uint32_t /*flight_slot*/) {}
+    // On teardown or failure, stop further submissions and cancel outstanding host work for this slot.
+    virtual void on_cancel_step(std::uint32_t /*flight_slot*/) noexcept {}
     // True once all executor-owned readers have released the flight's resources.
-    [[nodiscard]] virtual bool is_step_retired(std::uint32_t /*flight_slot*/) const {
+    [[nodiscard]] virtual bool is_step_retired(std::uint32_t /*flight_slot*/) const noexcept {
         return true;
     }
 
@@ -267,6 +271,7 @@ private:
         std::vector<ResolvedStateBinding> resolved_states;
         model::StepCommand command{};
         model::CollectiveEnvelope envelope{};
+        std::deque<model::DecisionBatch> queued_decisions;
         std::uint64_t submit_seq = 0;
         bool active              = false;
         bool is_empty_step       = false;
@@ -287,6 +292,9 @@ private:
     void dispatch_flight(FlightState& flight);
     [[nodiscard]] GpuStepContext step_context(FlightState& flight);
     void handle_submit_status(FlightState& flight, StepSubmitStatus status);
+    void apply_decision(FlightState& flight, const model::DecisionBatch& batch);
+    void drain_queued_decisions(FlightState& flight);
+    void cancel_dispatched_flights() noexcept;
 
     DeviceContext& device_ctx_;
     const ArenaBacking& device_arena_;
@@ -297,6 +305,7 @@ private:
     GpuExecutionBackendConfig config_;
     ContextPatchApplier patch_applier_;
     std::vector<FlightState> flights_;
+    std::string fatal_error_;
     struct PendingArenaTransfer {
         std::uint64_t id = 0;
         CompletionEvent event;

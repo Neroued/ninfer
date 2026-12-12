@@ -58,6 +58,12 @@ void check_ple_token_ids(const Tensor& token_ids, const RaggedBatchView* ragged,
                     token_ids.nb[1] >= static_cast<std::int64_t>(token_ids.ne[0]) * 4 &&
                     (token_ids.nb[1] % 4) == 0,
                 op, "batched token_ids must be I32 [T, B] with contiguous dim 0");
+        const auto max_rows = static_cast<std::int64_t>(token_ids.ne[1] - 1);
+        const auto row_bytes = static_cast<std::int64_t>(token_ids.ne[0]) * 4;
+        require(max_rows == 0 ||
+                    token_ids.nb[1] <= (std::numeric_limits<std::int64_t>::max() - row_bytes) /
+                                           max_rows,
+                op, "batched token_ids stride overflows 64-bit byte indexing");
     }
 }
 
@@ -71,6 +77,21 @@ void check_state_view(const StateImageBatchView& st, const StateFieldSlice& fiel
     require(layer_idx < field.layers, op, (std::string(name) + " layer_idx out of range").c_str());
     require(field.dtype == expected_dtype && field.per_layer_bytes >= min_bytes, op,
             (std::string(name) + " field dtype/bytes invalid").c_str());
+    const std::size_t elem_align = expected_dtype == DType::I32 ? 4U : 2U;
+    require((field.offset_bytes % elem_align) == 0 &&
+                (field.layer_stride_bytes % elem_align) == 0,
+            op, (std::string(name) + " field alignment invalid").c_str());
+    if (st.image_bytes > 0) {
+        require(layer_idx == 0 ||
+                    field.layer_stride_bytes <=
+                        (std::numeric_limits<std::size_t>::max() - field.offset_bytes) / layer_idx,
+                op, (std::string(name) + " field layer offset overflow").c_str());
+        const std::size_t field_begin =
+            field.offset_bytes + static_cast<std::size_t>(layer_idx) * field.layer_stride_bytes;
+        require(field_begin <= st.image_bytes && (st.image_bytes - field_begin) >= min_bytes &&
+                    st.image_bytes <= st.arena_base.bytes,
+                op, (std::string(name) + " field exceeds state image/arena bounds").c_str());
+    }
     require(st.src_offsets.data != nullptr && st.src_offsets.dtype == DType::I64 &&
                 st.src_offsets.is_contiguous() && st.src_offsets.ne[0] == num_seqs &&
                 st.src_offsets.ne[1] == 1 && st.src_offsets.ne[2] == 1 &&

@@ -126,6 +126,28 @@ public:
             str(m.uri);
         }
     }
+    void tool_contract(const std::shared_ptr<const frontend::ToolCallOutputContract>& tc) {
+        u8(tc != nullptr ? 1U : 0U);
+        if (tc == nullptr) return;
+        u8(tc->required ? 1U : 0U);
+        u8(tc->parallel ? 1U : 0U);
+        u8(tc->constrained ? 1U : 0U);
+        u32(static_cast<std::uint32_t>(tc->tools.size()));
+        for (const auto& t : tc->tools) {
+            u64(static_cast<std::uint64_t>(t.declaration_index));
+            str(t.name);
+            str(t.description);
+            str(t.schema_json);
+            u8(t.strict ? 1U : 0U);
+            u32(static_cast<std::uint32_t>(t.parameters.size()));
+            for (const auto& p : t.parameters) {
+                str(p.name);
+                u8(static_cast<std::uint8_t>(p.encoding));
+                u8(static_cast<std::uint8_t>(p.policy));
+                u8(p.types.bits);
+            }
+        }
+    }
     std::vector<std::byte> take() { return std::move(buf_); }
 
 private:
@@ -268,6 +290,52 @@ public:
         }
         return out;
     }
+    frontend::QwenChatProtocol chat_protocol() {
+        const auto raw = u8();
+        if (raw > static_cast<std::uint8_t>(frontend::QwenChatProtocol::Qwen4)) {
+            throw std::invalid_argument("mux_wire: invalid chat_protocol");
+        }
+        return static_cast<frontend::QwenChatProtocol>(raw);
+    }
+    std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract() {
+        if (u8() == 0U) return nullptr;
+        auto tc         = std::make_shared<frontend::ToolCallOutputContract>();
+        tc->required    = (u8() != 0U);
+        tc->parallel    = (u8() != 0U);
+        tc->constrained = (u8() != 0U);
+        const std::uint32_t nt = u32();
+        require_array(nt, 25);
+        tc->tools.reserve(nt);
+        for (std::uint32_t i = 0; i < nt; ++i) {
+            frontend::ToolCallOutputContract::Tool t;
+            t.declaration_index = static_cast<std::size_t>(u64());
+            t.name              = str();
+            t.description       = str();
+            t.schema_json       = str();
+            t.strict            = (u8() != 0U);
+            const std::uint32_t np = u32();
+            require_array(np, 7);
+            t.parameters.reserve(np);
+            for (std::uint32_t j = 0; j < np; ++j) {
+                frontend::ToolCallOutputContract::Parameter p;
+                p.name          = str();
+                const auto enc  = u8();
+                const auto pol  = u8();
+                if (enc > static_cast<std::uint8_t>(
+                              frontend::ToolCallOutputContract::Encoding::JsonValue) ||
+                    pol > static_cast<std::uint8_t>(
+                              frontend::ToolCallOutputContract::NormalizationPolicy::DeclaredTypes)) {
+                    throw std::invalid_argument("mux_wire: invalid tool parameter policy");
+                }
+                p.encoding   = static_cast<frontend::ToolCallOutputContract::Encoding>(enc);
+                p.policy     = static_cast<frontend::ToolCallOutputContract::NormalizationPolicy>(pol);
+                p.types.bits = u8();
+                t.parameters.push_back(std::move(p));
+            }
+            tc->tools.push_back(std::move(t));
+        }
+        return tc;
+    }
     std::vector<context::MultimodalTag> mm_tags() {
         const std::uint32_t n = u32();
         require_array(n, 20);
@@ -356,7 +424,9 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     if (m.rewrite_recovery_frontier.has_value()) w.u32(*m.rewrite_recovery_frontier);
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
-    if (!m.segment_boundaries.empty()) w.u64_vec(m.segment_boundaries);
+    w.u64_vec(m.segment_boundaries);
+    w.u8(static_cast<std::uint8_t>(m.chat_protocol));
+    w.tool_contract(m.tool_contract);
     return w.take();
 }
 
@@ -396,6 +466,8 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
         }
     }
     if (r.has_more()) m.segment_boundaries = r.u64_vec();
+    if (r.has_more()) m.chat_protocol = r.chat_protocol();
+    if (r.has_more()) m.tool_contract = r.tool_contract();
     return m;
 }
 
@@ -495,7 +567,9 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.u8(m.has_draft_context ? 1U : 0U);
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
-    if (!m.segment_boundaries.empty()) w.u64_vec(m.segment_boundaries);
+    w.u64_vec(m.segment_boundaries);
+    w.u8(static_cast<std::uint8_t>(m.chat_protocol));
+    w.tool_contract(m.tool_contract);
     return w.take();
 }
 
@@ -546,6 +620,8 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
         }
     }
     if (r.has_more()) m.segment_boundaries = r.u64_vec();
+    if (r.has_more()) m.chat_protocol = r.chat_protocol();
+    if (r.has_more()) m.tool_contract = r.tool_contract();
     return m;
 }
 

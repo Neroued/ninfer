@@ -813,9 +813,17 @@ private:
         }
 
         // 2. Request-level chat_template_kwargs
+        bool req_set_thinking = request.enable_thinking.has_value();
+        bool req_set_effort   = request.reasoning_effort.has_value();
         if (!request.chat_template_kwargs_json.empty()) {
             const auto rdoc = json::Doc::parse(request.chat_template_kwargs_json);
             merge_json_object(ctx, root, rdoc.root(), /*reject_reserved=*/true);
+            if (const auto et = rdoc.root().find("enable_thinking"); et.valid() && !et.is_null()) {
+                req_set_thinking = true;
+            }
+            if (const auto ef = rdoc.root().find("reasoning_effort"); ef.valid() && !ef.is_null()) {
+                req_set_effort = true;
+            }
             // Compare the request's raw options before folding Qwen4 aliases.
             if (qwen4) {
                 const auto effort = rdoc.root().find("reasoning_effort").try_string();
@@ -832,6 +840,10 @@ private:
                 check_bool("preserve_thinking", request.preserve_thinking);
             }
         }
+
+        // Explicit request thinking/effort overrides opposite-axis server defaults cleanly.
+        if (req_set_effort && !req_set_thinking) ctx.obj_remove(root, "enable_thinking");
+        if (req_set_thinking && !req_set_effort) ctx.obj_remove(root, "reasoning_effort");
 
         // Normalize null template options out so template defaults apply cleanly.
         for (const char* key :

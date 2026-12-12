@@ -218,6 +218,12 @@ compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& 
         return compiler.compile(*body, prepared.reasoning_close, prepared.continuation);
     }
 
+    // When tool_choice == None (tc->tools empty) AND response_format is set, response_format
+    // alone governs output cleanly (including non-JSON formats such as guided_choice).
+    if (body.has_value() && tc->tools.empty()) {
+        return compiler.compile(*body, prepared.reasoning_close, prepared.continuation);
+    }
+
     if (body.has_value()) {
         if (!body->choices.empty()) {
             throw RequestError(RequestErrorKind::InvalidJsonSchema,
@@ -228,12 +234,6 @@ compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& 
             throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                                "active tools can only be combined with json_object or json_schema");
         }
-    }
-
-    // When tool_choice == None (tc->tools empty) AND response_format is set, response_format
-    // alone governs output cleanly (non-JSON formats work too!).
-    if (body.has_value() && tc->tools.empty()) {
-        return compiler.compile(*body, prepared.reasoning_close, prepared.continuation);
     }
 
     const std::string identity = build_cache_identity(*tc, body, prepared.chat_protocol);

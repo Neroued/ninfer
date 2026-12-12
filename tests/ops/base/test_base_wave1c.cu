@@ -684,6 +684,90 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
                 }
             }
         }
+
+        // Empty-support columns (all INT_MAX with finite unary biases or all-zero gathered keys)
+        // must never produce NaN, out-of-bounds reads, or sentinel drafts on either path.
+        for (int steps : {3, 4}) {
+            for (int ranks : {0, 2}) {
+                for (int empty_step : {0, 1}) {
+                    const int cols    = steps * batch;
+                    const auto hidden = make_host_bf16(rank * cols, 6100 + steps * 10 + empty_step, 0.25F);
+                    std::vector<int> ids(16 * cols);
+                    std::vector<float> unary(ids.size());
+                    std::vector<std::uint64_t> keys(ids.size() * std::max(1, ranks), 0ULL);
+                    for (int b = 0; b < batch; ++b) {
+                        for (int s = 0; s < steps; ++s) {
+                            const int col = b * steps + s;
+                            for (int c = 0; c < 16; ++c) {
+                                const int i = col * 16 + c;
+                                if (s == empty_step) {
+                                    ids[i]   = INT_MAX;
+                                    unary[i] = 5.0F;
+                                } else {
+                                    ids[i]   = (13 * col + 5 * c) % domain;
+                                    unary[i] = 1.5F - 0.05F * c;
+                                    if (ranks) {
+                                        keys[(c % ranks * cols + col) * 16 + c / ranks] =
+                                            pack_candidate_order_key(unary[i], ids[i]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    auto dh = upload(hidden), di = upload(ids), du = upload(unary), dk = upload(keys);
+                    CanaryDeviceBuffer mids(dev0, cols * 16 * 4), dr(dev0, cols * 4),
+                        pq(dev0, cols * 16 * 4), conf(dev0, cols * 4);
+                    Tensor tmids(mids.span(), DType::I32, {16, steps, batch});
+                    Tensor tdr(dr.span(), DType::I32, {steps, batch});
+                    Tensor tpq(pq.span(), DType::FP32, {16, steps, batch});
+                    Tensor tconf(conf.span(), DType::FP32, {steps, batch});
+                    const Tensor th(dh.span(), DType::BF16, {rank, steps, batch});
+                    const Tensor ta(da.span(), DType::I32, {batch});
+                    const Tensor tpos(dbp.span(), DType::I32, {batch});
+                    const Tensor tlive(dlv.span(), DType::I32, {batch});
+                    const auto* configs = reinterpret_cast<const SamplingConfig*>(dc.data());
+                    const auto capacity = candidate_selector_path_workspace_capacity_bytes(
+                        ranks ? CandidateSelectorInput::GatheredKeys : CandidateSelectorInput::Candidates,
+                        1, steps, 1, batch);
+                    CanaryDeviceBuffer scratch(dev0, std::max<std::size_t>(256, capacity));
+                    WorkspaceArena ws(scratch.span());
+                    if (ranks) {
+                        const Tensor tkeys(dk.span(), DType::I64, {16, steps, batch, ranks});
+                        candidate_selector_path(tkeys, th, ta, pred.weight, succ.weight, domain,
+                                                tpos, configs, tmids, tdr, tpq, tconf, tlive, ws, exec);
+                    } else {
+                        const Tensor tinput(di.span(), DType::I32, {16, steps, batch});
+                        const Tensor tscores(du.span(), DType::FP32, {16, steps, batch});
+                        candidate_selector_path(tinput, tscores, th, ta, pred.weight, succ.weight,
+                                                domain, tpos, configs, tdr, tpq, tconf, tlive, ws, exec);
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+                    CHECK(mids.verify_guards());
+                    CHECK(dr.verify_guards());
+                    CHECK(pq.verify_guards());
+                    CHECK(conf.verify_guards());
+                    CHECK(scratch.verify_guards());
+                    std::vector<int> got_drafts(cols);
+                    std::vector<float> got_q(cols * 16), got_conf(cols);
+                    CUDA_CHECK(cudaMemcpy(got_drafts.data(), dr.span().data, got_drafts.size() * 4,
+                                          cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(got_q.data(), pq.span().data, got_q.size() * 4,
+                                          cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(got_conf.data(), conf.span().data, got_conf.size() * 4,
+                                          cudaMemcpyDeviceToHost));
+                    for (int b = 0; b < batch; ++b) {
+                        for (int s = empty_step; s < steps; ++s) {
+                            const int col = b * steps + s;
+                            CHECK(got_drafts[col] == 0);
+                            CHECK(got_conf[col] == 0.0F);
+                            for (int c = 0; c < 16; ++c) {
+                                CHECK(got_q[col * 16 + c] == 0.0F);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 4. increment_token_counts & increment_token_counts_batch

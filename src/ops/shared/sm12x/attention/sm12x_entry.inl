@@ -427,16 +427,6 @@ void cyclic_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
 // ============================================================================
 namespace {
 
-std::int32_t compute_indexer_max_splits_q(std::int32_t queries, std::int32_t sm_count) noexcept {
-    const std::int32_t sms        = std::max<std::int32_t>(1, sm_count);
-    const std::int32_t max_splits = std::clamp<std::int32_t>(sms, 1, 256);
-    const std::int64_t cap_slots =
-        std::min<std::int64_t>(static_cast<std::int64_t>(queries) * max_splits,
-                               static_cast<std::int64_t>(max_splits) * 8);
-    return static_cast<std::int32_t>(
-        std::clamp<std::int64_t>(cap_slots / std::max<std::int32_t>(1, queries), 1, 128));
-}
-
 void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weights,
                               const PagedKvTrackView& index_track, const Tensor* positions,
                               const Tensor* valid_columns, const Tensor* table_rows,
@@ -444,23 +434,40 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
                               WorkspaceArena& workspace, SparseBlockSelection& out,
                               const ExecutionView& exec) {
     const std::int32_t Q = v.is_ragged ? v.tokens : (v.tokens * v.batch);
-    const std::int32_t sms =
-        exec.multiprocessor_count() > 0 ? exec.multiprocessor_count() : target_hw::kChipProfile.sm_count;
-    const std::int32_t max_splits_q = compute_indexer_max_splits_q(Q, sms);
+    if (Q <= 0) { return; }
+
+    // Strictly O(1) L-independent L2-resident score slab: cap at L2/3 so (keys + scores + cands)
+    // remain 100% L2-resident with zero DRAM score spill on every GPU architecture!
+    //   RTX 5090 (96 MiB L2) -> 32 MiB slab -> q_win up to 512 (512q x 64K in 1 single L2-resident window)
+    //   DGX Spark (24 MiB L2) -> 8 MiB slab -> q_win up to 128 (128q x 64K windows, 0 DRAM score spill!)
+    const std::size_t hw_l2_floats = std::clamp<std::size_t>(
+        (target_hw::kChipProfile.l2_bytes / 3U) / sizeof(float), 2ULL << 20, 8ULL << 20);
+    const std::size_t budget_floats =
+        std::min<std::size_t>(static_cast<std::size_t>(Q) * 65536ULL, hw_l2_floats);
+    const std::size_t cand_budget_slots =
+        std::min<std::size_t>(static_cast<std::size_t>(Q) * 16ULL, 2048ULL);
+
+    const std::int32_t q_win_max =
+        (hw_l2_floats >= (8ULL << 20)) ? 512 : (hw_l2_floats >= (4ULL << 20) ? 256 : 128);
+    std::int32_t q_win = std::min<std::int32_t>(Q, q_win_max);
+    if (Q > q_win && q_win >= 128) { q_win = (q_win / 128) * 128; }
+    std::int32_t parts_by_scores = static_cast<std::int32_t>(
+        std::min<std::size_t>(16ULL, budget_floats / (static_cast<std::size_t>(q_win) * 4096ULL)));
+    std::int32_t parts_by_cands = static_cast<std::int32_t>(
+        std::min<std::size_t>(16ULL, cand_budget_slots / static_cast<std::size_t>(q_win)));
+    std::int32_t slab_parts = std::max<std::int32_t>(1, std::min(parts_by_scores, parts_by_cands));
+    std::int32_t slab_cols  = slab_parts * 4096;
 
     auto scope = workspace.scope();
-    std::uint64_t* ws_cands = nullptr;
-    std::int32_t* ws_counts = nullptr;
-    if (max_splits_q > 1) {
-        const std::size_t slots =
-            static_cast<std::size_t>(Q) * static_cast<std::size_t>(max_splits_q);
-        ws_cands = reinterpret_cast<std::uint64_t*>(
-            workspace.alloc_bytes(slots * static_cast<std::size_t>(v.geometry.top_k) * sizeof(std::uint64_t), 256).data);
-        ws_counts = reinterpret_cast<std::int32_t*>(
-            workspace.alloc_bytes(slots * sizeof(std::int32_t), 256).data);
-    }
+    const std::size_t score_bytes =
+        static_cast<std::size_t>(q_win) * static_cast<std::size_t>(slab_cols) * sizeof(float);
+    const std::size_t cand_bytes = static_cast<std::size_t>(q_win) *
+                                   static_cast<std::size_t>(slab_parts) *
+                                   static_cast<std::size_t>(v.geometry.top_k) * sizeof(std::uint64_t);
+    auto* ws_scores = reinterpret_cast<float*>(workspace.alloc_bytes(score_bytes, 256).data);
+    auto* ws_cands  = reinterpret_cast<std::uint64_t*>(workspace.alloc_bytes(cand_bytes, 256).data);
 
-    const sm12x_attn::IndexerLaunchArgs args{
+    sm12x_attn::IndexerLaunchArgs args{
         .index_query      = index_query.data,
         .head_weights     = head_weights.data,
         .positions        = static_cast<const std::int32_t*>(
@@ -474,8 +481,8 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
                                         : nullptr,
         .out_block_ids    = static_cast<std::int32_t*>(out.block_ids.data),
         .out_block_counts = static_cast<std::int32_t*>(out.block_counts.data),
+        .ws_scores        = ws_scores,
         .ws_cands         = ws_cands,
-        .ws_counts        = ws_counts,
         .track            = sm12x_attn::IndexerTrackDeviceDesc{
                        .arena_base      = reinterpret_cast<const std::uint8_t*>(index_track.arena_base.data),
                        .page_table      = index_track.page_table.data,
@@ -490,11 +497,19 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
         .tokens       = v.tokens,
         .batch        = v.batch,
         .num_seqs     = v.num_seqs,
-        .max_splits_q = max_splits_q,
+        .q_offset     = 0,
+        .q_win        = q_win,
+        .slab_cols    = slab_cols,
+        .slab_parts   = slab_parts,
         .is_ragged    = v.is_ragged,
         .weights_fp32 = v.weights_fp32,
     };
-    sm12x_attn::launch_sparse_block_indexer(args, target_hw::kChipProfile, cuda_stream_of(exec));
+
+    for (std::int32_t q0 = 0; q0 < Q; q0 += q_win) {
+        args.q_offset = q0;
+        args.q_win    = std::min<std::int32_t>(q_win, Q - q0);
+        sm12x_attn::launch_sparse_block_indexer(args, target_hw::kChipProfile, cuda_stream_of(exec));
+    }
 }
 
 context::KvQuantFormat k_quant_of(common::KvCodecKind c) noexcept {

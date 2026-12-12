@@ -3,10 +3,22 @@
 #include "ninfer/ops/attention/qsa.h"
 #include "common/attention/operands.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops::common {
+
+inline constexpr std::size_t kQsaUnionTileMaxBytes = 16384;
+
+[[nodiscard]] inline std::int32_t compute_qsa_max_splits_per_query(
+    std::int32_t kv_heads, std::int32_t queries, std::int32_t sm_count) noexcept {
+    const std::int32_t sms = sm_count > 0 ? sm_count : 1;
+    const std::int64_t denom =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(queries) * std::max(1, kv_heads));
+    const std::int64_t raw = (static_cast<std::int64_t>(sms) * 2 + denom - 1) / denom;
+    return static_cast<std::int32_t>(std::clamp<std::int64_t>(raw, 1, 32));
+}
 
 struct ValidatedQsaPrepare {
     std::int32_t query_heads      = 0;

@@ -1,3 +1,9 @@
+#include "ninfer/ops/attention/indexer.h"
+#include "ninfer/ops/attention/qsa.h"
+#include "common/attention/indexer_operands.h"
+#include "common/attention/qsa_operands.h"
+#include "shared/sm12x/attention/indexer/launch.h"
+#include "shared/sm12x/attention/qsa/launch.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
@@ -413,6 +419,483 @@ void cyclic_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
         return;
     }
     throw std::invalid_argument("cyclic_sliding_window_attention: unknown CyclicWindowMode");
+}
+
+
+// ============================================================================
+// 5. Unified Cross-Model Sparse Block Indexer (QSA + KPool MLA)
+// ============================================================================
+namespace {
+
+std::int32_t compute_indexer_max_splits_q(std::int32_t queries, std::int32_t sm_count) noexcept {
+    const std::int32_t sms        = std::max<std::int32_t>(1, sm_count);
+    const std::int32_t max_splits = std::clamp<std::int32_t>(sms, 1, 256);
+    const std::int64_t cap_slots =
+        std::min<std::int64_t>(static_cast<std::int64_t>(queries) * max_splits,
+                               static_cast<std::int64_t>(max_splits) * 8);
+    return static_cast<std::int32_t>(
+        std::clamp<std::int64_t>(cap_slots / std::max<std::int32_t>(1, queries), 1, 128));
+}
+
+void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weights,
+                              const PagedKvTrackView& index_track, const Tensor* positions,
+                              const Tensor* valid_columns, const Tensor* table_rows,
+                              const RaggedBatchView* ragged, const common::ValidatedIndexerOperands& v,
+                              WorkspaceArena& workspace, SparseBlockSelection& out,
+                              const ExecutionView& exec) {
+    const std::int32_t Q = v.is_ragged ? v.tokens : (v.tokens * v.batch);
+    const std::int32_t sms =
+        exec.multiprocessor_count() > 0 ? exec.multiprocessor_count() : target_hw::kChipProfile.sm_count;
+    const std::int32_t max_splits_q = compute_indexer_max_splits_q(Q, sms);
+
+    auto scope = workspace.scope();
+    std::uint64_t* ws_cands = nullptr;
+    std::int32_t* ws_counts = nullptr;
+    if (max_splits_q > 1) {
+        const std::size_t slots =
+            static_cast<std::size_t>(Q) * static_cast<std::size_t>(max_splits_q);
+        ws_cands = reinterpret_cast<std::uint64_t*>(
+            workspace.alloc_bytes(slots * static_cast<std::size_t>(v.geometry.top_k) * sizeof(std::uint64_t), 256).data);
+        ws_counts = reinterpret_cast<std::int32_t*>(
+            workspace.alloc_bytes(slots * sizeof(std::int32_t), 256).data);
+    }
+
+    const sm12x_attn::IndexerLaunchArgs args{
+        .index_query      = index_query.data,
+        .head_weights     = head_weights.data,
+        .positions        = static_cast<const std::int32_t*>(
+            v.is_ragged ? ragged->positions.data : positions->data),
+        .valid_cols       = (!v.is_ragged && v.has_valid_columns)
+                                ? static_cast<const std::int32_t*>(valid_columns->data)
+                                : nullptr,
+        .table_rows       = static_cast<const std::int32_t*>(
+            v.is_ragged ? ragged->table_rows.data : table_rows->data),
+        .cu_seqlens       = v.is_ragged ? static_cast<const std::int32_t*>(ragged->cu_seqlens.data)
+                                        : nullptr,
+        .out_block_ids    = static_cast<std::int32_t*>(out.block_ids.data),
+        .out_block_counts = static_cast<std::int32_t*>(out.block_counts.data),
+        .ws_cands         = ws_cands,
+        .ws_counts        = ws_counts,
+        .track            = sm12x_attn::IndexerTrackDeviceDesc{
+                       .arena_base      = reinterpret_cast<const std::uint8_t*>(index_track.arena_base.data),
+                       .page_table      = index_track.page_table.data,
+                       .key_data_off    = v.key_data_off,
+                       .key_scale_off   = v.key_scale_off,
+                       .blocks_per_page = v.blocks_per_page,
+                       .max_pages       = v.max_pages,
+                       .host_direct     = v.host_direct,
+                       .is_fp8          = (v.key_codec == common::IndexKeyCodec::Fp8G128),
+        },
+        .geom         = v.geometry,
+        .tokens       = v.tokens,
+        .batch        = v.batch,
+        .num_seqs     = v.num_seqs,
+        .max_splits_q = max_splits_q,
+        .is_ragged    = v.is_ragged,
+        .weights_fp32 = v.weights_fp32,
+    };
+    sm12x_attn::launch_sparse_block_indexer(args, target_hw::kChipProfile, cuda_stream_of(exec));
+}
+
+context::KvQuantFormat k_quant_of(common::KvCodecKind c) noexcept {
+    switch (c) {
+    case common::KvCodecKind::Bf16F16:
+    case common::KvCodecKind::Bf16Bf16: return context::KvQuantFormat::None;
+    case common::KvCodecKind::Int8G64:  return context::KvQuantFormat::Int8Group64F16;
+    case common::KvCodecKind::Fp8G128:
+    case common::KvCodecKind::K8V4:     return context::KvQuantFormat::Fp8Group128Ue8m0;
+    case common::KvCodecKind::Nvfp4G16: return context::KvQuantFormat::Nvfp4Group16Ue4m3;
+    }
+    return context::KvQuantFormat::None;
+}
+
+context::KvQuantFormat v_quant_of(common::KvCodecKind c) noexcept {
+    switch (c) {
+    case common::KvCodecKind::Bf16F16:
+    case common::KvCodecKind::Bf16Bf16: return context::KvQuantFormat::None;
+    case common::KvCodecKind::Int8G64:  return context::KvQuantFormat::Int8Group64F16;
+    case common::KvCodecKind::Fp8G128:  return context::KvQuantFormat::Fp8Group128Ue8m0;
+    case common::KvCodecKind::Nvfp4G16:
+    case common::KvCodecKind::K8V4:     return context::KvQuantFormat::Nvfp4Group16Ue4m3;
+    }
+    return context::KvQuantFormat::None;
+}
+
+sm12x_attn::QsaTailStateDeviceDesc make_tail_desc(const QsaTailStateView& sv) noexcept {
+    return sm12x_attn::QsaTailStateDeviceDesc{
+        .arena_base     = reinterpret_cast<std::uint8_t*>(sv.state.arena_base.data),
+        .src_offsets    = static_cast<const std::int64_t*>(sv.state.src_offsets.data),
+        .dst_offsets    = static_cast<const std::int64_t*>(sv.state.dst_offsets.data),
+        .raw_keys_off   = sv.raw_keys_field.offset_bytes +
+                          static_cast<std::size_t>(sv.layer_idx) * sv.raw_keys_field.layer_stride_bytes,
+        .first_rope_off = sv.first_rope_field.offset_bytes +
+                          static_cast<std::size_t>(sv.layer_idx) * sv.first_rope_field.layer_stride_bytes,
+    };
+}
+
+void run_qsa_prepare(const Tensor* p_query, const Tensor& p_key, const Tensor& p_value,
+                     const Tensor* p_index_query, const Tensor& p_index_key,
+                     const QsaKvPrepareParameters& kv_params, const Tensor* query_norm,
+                     const Tensor* index_query_norm, const Tensor* positions,
+                     const Tensor* valid_columns, const Tensor* table_rows,
+                     const RaggedBatchView* ragged, const Tensor& rope_positions,
+                     const QsaTailStateView& before, const PagedKvTrackView& main_track,
+                     const PagedKvTrackView& index_track, std::uint32_t layer_idx,
+                     const QsaRawRecordWriteView& records, Tensor* query_out,
+                     Tensor* index_query_out, const ExecutionView& exec) {
+    const auto v = common::validate_qsa_prepare(
+        p_query, p_key, p_value, p_index_query, p_index_key, kv_params, query_norm,
+        index_query_norm, positions, valid_columns, table_rows, ragged, rope_positions, before,
+        main_track, index_track, layer_idx, records, query_out, index_query_out);
+    const sm12x_attn::QsaPrepareLaunchArgs args{
+        .proj_query       = p_query ? p_query->data : nullptr,
+        .proj_key         = p_key.data,
+        .proj_value       = p_value.data,
+        .proj_index_query = p_index_query ? p_index_query->data : nullptr,
+        .proj_index_key   = p_index_key.data,
+        .query_norm       = query_norm ? query_norm->data : nullptr,
+        .key_norm         = kv_params.key_norm.data,
+        .index_query_norm = index_query_norm ? index_query_norm->data : nullptr,
+        .index_key_norm   = kv_params.index_key_norm.data,
+        .out_query        = query_out ? query_out->data : nullptr,
+        .out_index_query  = index_query_out ? index_query_out->data : nullptr,
+        .positions        = static_cast<const std::int32_t*>(
+            v.is_ragged ? ragged->positions.data : positions->data),
+        .valid_cols       = (!v.is_ragged && v.has_valid_columns)
+                                ? static_cast<const std::int32_t*>(valid_columns->data)
+                                : nullptr,
+        .table_rows       = static_cast<const std::int32_t*>(
+            v.is_ragged ? ragged->table_rows.data : table_rows->data),
+        .cu_seqlens       = v.is_ragged ? static_cast<const std::int32_t*>(ragged->cu_seqlens.data)
+                                        : nullptr,
+        .rope_positions   = static_cast<const std::int32_t*>(rope_positions.data),
+        .rec_raw_keys     = v.has_records ? records.raw_keys.data : nullptr,
+        .rec_rope_positions = v.has_records
+                                  ? static_cast<std::int32_t*>(records.rope_positions.data)
+                                  : nullptr,
+        .rec_offsets      = (v.has_records && !v.is_ragged && records.offsets.data != nullptr)
+                                ? static_cast<const std::int32_t*>(records.offsets.data)
+                                : nullptr,
+        .before           = make_tail_desc(before),
+        .main_desc        = sm12x_attn::make_paged_kv_desc(main_track, v.main_kv),
+        .index_desc       = sm12x_attn::QsaIndexTrackWriteDesc{
+                  .arena_base   = reinterpret_cast<std::uint8_t*>(index_track.arena_base.data),
+                  .page_table   = index_track.page_table.data,
+                  .key_data_off = v.index_key_off,
+                  .max_pages    = v.index_max_pages,
+                  .host_direct  = (index_track.residency == context::TrackResidency::HostDirect),
+        },
+        .main_codec  = v.main_kv.codec,
+        .k_quant     = k_quant_of(v.main_kv.codec),
+        .v_quant     = v_quant_of(v.main_kv.codec),
+        .hadamard_k  = v.main_kv.hadamard_k,
+        .hadamard_v  = v.main_kv.hadamard_v,
+        .v_is_f16    = (v.main_kv.codec == common::KvCodecKind::Bf16F16),
+        .rms_epsilon = kv_params.rms_epsilon,
+        .rope_theta  = kv_params.rope_theta,
+        .query_heads = v.query_heads,
+        .kv_heads    = v.kv_heads,
+        .tokens      = v.tokens,
+        .batch       = v.batch,
+        .num_seqs    = v.num_seqs,
+        .rope_axes   = v.rope_axes,
+        .record_cols = v.record_cols,
+        .has_queries = v.has_queries,
+        .has_records = v.has_records,
+        .is_ragged   = v.is_ragged,
+    };
+    sm12x_attn::launch_qsa_prepare(args, cuda_stream_of(exec));
+}
+
+void run_qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
+                        const PagedKvTrackView& main_track, std::uint32_t layer_idx,
+                        const Tensor* positions, const Tensor* valid_columns,
+                        const Tensor* table_rows, const RaggedBatchView* ragged,
+                        const SparseBlockSelection& selected, AttentionHeadGeometry geometry,
+                        WorkspaceArena& workspace, Tensor& out, const ExecutionView& exec) {
+    const auto v = common::validate_qsa_sparse_gqa(
+        query, output_gate, main_track, layer_idx, positions, valid_columns, table_rows, ragged,
+        selected, geometry, out);
+    const std::int32_t Q = v.is_ragged ? v.tokens : (v.tokens * v.batch);
+    const std::int32_t sms =
+        exec.multiprocessor_count() > 0 ? exec.multiprocessor_count() : target_hw::kChipProfile.sm_count;
+    const std::int32_t max_splits_q =
+        common::compute_qsa_max_splits_per_query(geometry.kv_heads, Q, sms);
+
+    auto scope         = workspace.scope();
+    float* ws_acc      = nullptr;
+    float* ws_ml       = nullptr;
+    void* ws_union     = nullptr;
+    const int ratio    = geometry.query_heads / geometry.kv_heads;
+    const bool is_fast = (ratio == 4 || ratio == 6 || ratio == 8 || ratio == 12);
+    const std::size_t n_tiles =
+        v.is_ragged ? static_cast<std::size_t>(common::div_up(v.tokens, 8))
+                    : static_cast<std::size_t>(v.batch) * static_cast<std::size_t>(common::div_up(v.tokens, 8));
+    const bool use_union =
+        (is_fast && v.tokens >= 8 &&
+         n_tiles * static_cast<std::size_t>(geometry.kv_heads) >= 16U);
+    if (use_union) {
+        ws_union = workspace.alloc_bytes(n_tiles * common::kQsaUnionTileMaxBytes, 256).data;
+    } else if (is_fast && max_splits_q > 1) {
+        const std::size_t slots =
+            static_cast<std::size_t>(Q) * static_cast<std::size_t>(max_splits_q);
+        ws_acc = reinterpret_cast<float*>(
+            workspace.alloc_bytes(slots * static_cast<std::size_t>(geometry.query_heads) * kQsaHeadDim * sizeof(float), 256).data);
+        ws_ml = reinterpret_cast<float*>(
+            workspace.alloc_bytes(slots * static_cast<std::size_t>(geometry.query_heads) * 2U * sizeof(float), 256).data);
+    }
+
+    const sm12x_attn::QsaSparseGqaLaunchArgs args{
+        .query          = query.data,
+        .output_gate    = output_gate.data,
+        .out            = out.data,
+        .positions      = static_cast<const std::int32_t*>(
+            v.is_ragged ? ragged->positions.data : positions->data),
+        .valid_cols     = (!v.is_ragged && v.has_valid_columns)
+                              ? static_cast<const std::int32_t*>(valid_columns->data)
+                              : nullptr,
+        .table_rows     = static_cast<const std::int32_t*>(
+            v.is_ragged ? ragged->table_rows.data : table_rows->data),
+        .cu_seqlens     = v.is_ragged ? static_cast<const std::int32_t*>(ragged->cu_seqlens.data)
+                                      : nullptr,
+        .block_ids      = static_cast<const std::int32_t*>(selected.block_ids.data),
+        .block_counts   = static_cast<const std::int32_t*>(selected.block_counts.data),
+        .ws_acc         = ws_acc,
+        .ws_ml          = ws_ml,
+        .ws_union_tiles = ws_union,
+        .main_desc      = sm12x_attn::make_paged_kv_desc(main_track, v.main_kv),
+        .geom           = geometry,
+        .codec          = v.main_kv.codec,
+        .k_quant        = k_quant_of(v.main_kv.codec),
+        .v_quant        = v_quant_of(v.main_kv.codec),
+        .hadamard_k     = v.main_kv.hadamard_k,
+        .hadamard_v     = v.main_kv.hadamard_v,
+        .tokens         = v.tokens,
+        .batch          = v.batch,
+        .num_seqs       = v.num_seqs,
+        .top_k          = v.top_k,
+        .max_splits_q   = max_splits_q,
+        .is_ragged      = v.is_ragged,
+    };
+    sm12x_attn::launch_qsa_sparse_gqa(args, target_hw::kChipProfile, cuda_stream_of(exec));
+}
+
+} // namespace
+
+std::size_t sparse_block_indexer_workspace_capacity_bytes(SparseBlockIndexerGeometry geometry,
+                                                          std::int32_t batch_size,
+                                                          std::int32_t min_tokens,
+                                                          std::int32_t max_tokens,
+                                                          std::int32_t sm_count) {
+    if (batch_size < 1 || min_tokens < 1 || max_tokens < min_tokens) {
+        throw std::invalid_argument("sparse_block_indexer_workspace: invalid batch/token range");
+    }
+    const std::int32_t sms = sm_count > 0 ? sm_count : target_hw::kChipProfile.sm_count;
+    return common::compute_sparse_block_indexer_workspace_bytes(geometry, batch_size * max_tokens,
+                                                                sms);
+}
+
+std::size_t sparse_block_indexer_ragged_workspace_capacity_bytes(
+    SparseBlockIndexerGeometry geometry, std::int32_t min_tokens, std::int32_t max_tokens,
+    std::int32_t min_segments, std::int32_t max_segments, std::int32_t sm_count) {
+    if (min_tokens < 1 || max_tokens < min_tokens || min_segments < 1 ||
+        max_segments < min_segments) {
+        throw std::invalid_argument(
+            "sparse_block_indexer_ragged_workspace: invalid token/segment range");
+    }
+    const std::int32_t sms = sm_count > 0 ? sm_count : target_hw::kChipProfile.sm_count;
+    return common::compute_sparse_block_indexer_workspace_bytes(geometry, max_tokens, sms);
+}
+
+void sparse_block_indexer(const Tensor& index_query, const Tensor& head_weights,
+                          const PagedKvTrackView& index_track, std::uint32_t layer_idx,
+                          const Tensor& positions, const Tensor& valid_columns,
+                          const Tensor& table_rows, SparseBlockIndexerGeometry geometry,
+                          WorkspaceArena& workspace, SparseBlockSelection& out,
+                          const ExecutionView& exec) {
+    const auto v = common::validate_sparse_block_indexer_batched(
+        index_query, head_weights, index_track, layer_idx, positions, valid_columns, table_rows,
+        geometry, out);
+    run_sparse_block_indexer(index_query, head_weights, index_track, &positions, &valid_columns,
+                             &table_rows, nullptr, v, workspace, out, exec);
+}
+
+void sparse_block_indexer(const Tensor& index_query, const Tensor& head_weights,
+                          const PagedKvTrackView& index_track, std::uint32_t layer_idx,
+                          const RaggedBatchView& batch, SparseBlockIndexerGeometry geometry,
+                          WorkspaceArena& workspace, SparseBlockSelection& out,
+                          const ExecutionView& exec) {
+    const auto v = common::validate_sparse_block_indexer_ragged(
+        index_query, head_weights, index_track, layer_idx, batch, geometry, out);
+    run_sparse_block_indexer(index_query, head_weights, index_track, nullptr, nullptr, nullptr,
+                             &batch, v, workspace, out, exec);
+}
+
+// ============================================================================
+// 6. QSA (Query-Sparse Attention) Family
+// ============================================================================
+void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters& parameters,
+                 const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
+                 const Tensor& rope_positions, const QsaTailStateView& before,
+                 const PagedKvTrackView& main_track, const PagedKvTrackView& index_track,
+                 std::uint32_t layer_idx, QsaRawRecordWriteView records, Tensor& query,
+                 Tensor& index_query, const ExecutionView& exec) {
+    run_qsa_prepare(&projected.query, projected.key, projected.value, &projected.index_query,
+                    projected.index_key, parameters.kv, &parameters.query_norm,
+                    &parameters.index_query_norm, &positions, &valid_columns, &table_rows, nullptr,
+                    rope_positions, before, main_track, index_track, layer_idx, records, &query,
+                    &index_query, exec);
+}
+
+void qsa_prepare(const QsaProjectionView& projected, const QsaPrepareParameters& parameters,
+                 const RaggedBatchView& batch, const Tensor& rope_positions,
+                 const QsaTailStateView& before, const PagedKvTrackView& main_track,
+                 const PagedKvTrackView& index_track, std::uint32_t layer_idx,
+                 QsaRawRecordWriteView records, Tensor& query, Tensor& index_query,
+                 const ExecutionView& exec) {
+    run_qsa_prepare(&projected.query, projected.key, projected.value, &projected.index_query,
+                    projected.index_key, parameters.kv, &parameters.query_norm,
+                    &parameters.index_query_norm, nullptr, nullptr, nullptr, &batch, rope_positions,
+                    before, main_track, index_track, layer_idx, records, &query, &index_query,
+                    exec);
+}
+
+void qsa_prepare_kv(const QsaKvProjectionView& projected, const QsaKvPrepareParameters& parameters,
+                    const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
+                    const Tensor& rope_positions, const QsaTailStateView& before,
+                    const PagedKvTrackView& main_track, const PagedKvTrackView& index_track,
+                    std::uint32_t layer_idx, QsaRawRecordWriteView records,
+                    const ExecutionView& exec) {
+    run_qsa_prepare(nullptr, projected.key, projected.value, nullptr, projected.index_key,
+                    parameters, nullptr, nullptr, &positions, &valid_columns, &table_rows, nullptr,
+                    rope_positions, before, main_track, index_track, layer_idx, records, nullptr,
+                    nullptr, exec);
+}
+
+void qsa_prepare_kv(const QsaKvProjectionView& projected, const QsaKvPrepareParameters& parameters,
+                    const RaggedBatchView& batch, const Tensor& rope_positions,
+                    const QsaTailStateView& before, const PagedKvTrackView& main_track,
+                    const PagedKvTrackView& index_track, std::uint32_t layer_idx,
+                    QsaRawRecordWriteView records, const ExecutionView& exec) {
+    run_qsa_prepare(nullptr, projected.key, projected.value, nullptr, projected.index_key,
+                    parameters, nullptr, nullptr, nullptr, nullptr, nullptr, &batch, rope_positions,
+                    before, main_track, index_track, layer_idx, records, nullptr, nullptr, exec);
+}
+
+void qsa_tail_extract(const QsaTailStateView& before, const QsaRawRecordReadView& records,
+                      const Tensor& accepted_columns, const QsaTailStateView& after,
+                      const Tensor& live_rows, const ExecutionView& exec) {
+    const auto v = common::validate_qsa_tail_extract(
+        before, records.raw_keys, records.rope_positions, &records.base_positions,
+        &records.valid_columns, &accepted_columns, nullptr, after, &live_rows);
+    const sm12x_attn::QsaTailExtractLaunchArgs args{
+        .before         = make_tail_desc(before),
+        .after          = make_tail_desc(after),
+        .rec_raw_keys   = records.raw_keys.data,
+        .rec_rope_pos   = static_cast<const std::int32_t*>(records.rope_positions.data),
+        .base_positions = static_cast<const std::int32_t*>(records.base_positions.data),
+        .record_valid   = static_cast<const std::int32_t*>(records.valid_columns.data),
+        .accepted_cols  = static_cast<const std::int32_t*>(accepted_columns.data),
+        .live_rows      = v.has_live_rows ? static_cast<const std::int32_t*>(live_rows.data) : nullptr,
+        .cu_seqlens     = nullptr,
+        .positions      = nullptr,
+        .num_seqs       = v.batch,
+        .record_cols    = v.record_cols,
+        .is_ragged      = false,
+    };
+    sm12x_attn::launch_qsa_tail_extract(args, cuda_stream_of(exec));
+}
+
+void qsa_tail_extract(const QsaTailStateView& before, const Tensor& raw_keys,
+                      const Tensor& rope_positions, const RaggedBatchView& batch,
+                      const QsaTailStateView& after, const ExecutionView& exec) {
+    const auto v = common::validate_qsa_tail_extract(
+        before, raw_keys, rope_positions, nullptr, nullptr, nullptr, &batch, after, nullptr);
+    const sm12x_attn::QsaTailExtractLaunchArgs args{
+        .before         = make_tail_desc(before),
+        .after          = make_tail_desc(after),
+        .rec_raw_keys   = raw_keys.data,
+        .rec_rope_pos   = static_cast<const std::int32_t*>(rope_positions.data),
+        .base_positions = nullptr,
+        .record_valid   = nullptr,
+        .accepted_cols  = nullptr,
+        .live_rows      = nullptr,
+        .cu_seqlens     = static_cast<const std::int32_t*>(batch.cu_seqlens.data),
+        .positions      = static_cast<const std::int32_t*>(batch.positions.data),
+        .num_seqs       = v.batch,
+        .record_cols    = v.record_cols,
+        .is_ragged      = true,
+    };
+    sm12x_attn::launch_qsa_tail_extract(args, cuda_stream_of(exec));
+}
+
+std::size_t qsa_sparse_gqa_workspace_capacity_bytes(AttentionHeadGeometry geometry,
+                                                    const AttentionKvFormat& kv_format,
+                                                    std::int32_t batch_size,
+                                                    std::int32_t min_tokens,
+                                                    std::int32_t max_tokens,
+                                                    std::int32_t sm_count) {
+    if (batch_size < 1 || min_tokens < 1 || max_tokens < min_tokens) {
+        throw std::invalid_argument("qsa_sparse_gqa_workspace: invalid batch/token range");
+    }
+    const std::int32_t sms = sm_count > 0 ? sm_count : target_hw::kChipProfile.sm_count;
+    std::size_t peak       = 0;
+    const auto check_t     = [&](std::int32_t t) {
+        if (t >= min_tokens && t <= max_tokens) {
+            peak = std::max(peak, common::compute_qsa_sparse_gqa_workspace_bytes(
+                                      geometry, kv_format, batch_size * t, sms));
+        }
+    };
+    check_t(min_tokens);
+    check_t(max_tokens);
+    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128}) { check_t(bnd); }
+    // Also add headroom for batched union tiles when max_tokens >= 8 (batch * ceil(T/8) > ceil(B*T/8))
+    if (max_tokens >= 8) {
+        const std::size_t b_tiles = static_cast<std::size_t>(batch_size) *
+                                    static_cast<std::size_t>(common::div_up(max_tokens, 8));
+        peak = std::max(peak, common::align_up<256U>(b_tiles * common::kQsaUnionTileMaxBytes));
+    }
+    return peak;
+}
+
+std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(
+    AttentionHeadGeometry geometry, const AttentionKvFormat& kv_format, std::int32_t min_tokens,
+    std::int32_t max_tokens, std::int32_t min_segments, std::int32_t max_segments,
+    std::int32_t sm_count) {
+    if (min_tokens < 1 || max_tokens < min_tokens || min_segments < 1 ||
+        max_segments < min_segments) {
+        throw std::invalid_argument("qsa_sparse_gqa_ragged_workspace: invalid token/segment range");
+    }
+    const std::int32_t sms = sm_count > 0 ? sm_count : target_hw::kChipProfile.sm_count;
+    std::size_t peak       = 0;
+    const auto check_t     = [&](std::int32_t t) {
+        if (t >= min_tokens && t <= max_tokens) {
+            peak = std::max(peak, common::compute_qsa_sparse_gqa_workspace_bytes(geometry, kv_format,
+                                                                                 t, sms));
+        }
+    };
+    check_t(min_tokens);
+    check_t(max_tokens);
+    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128}) { check_t(bnd); }
+    return peak;
+}
+
+void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
+                    const PagedKvTrackView& main_track, std::uint32_t layer_idx,
+                    const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
+                    const SparseBlockSelection& selected, AttentionHeadGeometry geometry,
+                    WorkspaceArena& workspace, Tensor& out, const ExecutionView& exec) {
+    run_qsa_sparse_gqa(query, output_gate, main_track, layer_idx, &positions, &valid_columns,
+                       &table_rows, nullptr, selected, geometry, workspace, out, exec);
+}
+
+void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
+                    const PagedKvTrackView& main_track, std::uint32_t layer_idx,
+                    const RaggedBatchView& batch, const SparseBlockSelection& selected,
+                    AttentionHeadGeometry geometry, WorkspaceArena& workspace, Tensor& out,
+                    const ExecutionView& exec) {
+    run_qsa_sparse_gqa(query, output_gate, main_track, layer_idx, nullptr, nullptr, nullptr, &batch,
+                       selected, geometry, workspace, out, exec);
 }
 
 } // namespace ninfer::ops

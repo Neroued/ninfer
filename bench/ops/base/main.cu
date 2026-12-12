@@ -43,15 +43,88 @@ void print_row(const char* family, const char* name, const char* shape, double b
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); }
 
+// The candidate grid is deterministic so graph replay walks the same token rows.
+void bench_selector(const DeviceContext& dev, bool dense, bool cold, int warmup, int repeat,
+                    std::uint64_t* flush, std::size_t flush_bytes, const HardwareRoofline& rf) {
+    constexpr int rows = 248320, domain = 248077, rank = 256, candidates = 16;
+    constexpr int max_batch = 64, max_steps = 15;
+    constexpr int columns = max_batch * max_steps;
+    const auto exec = dev.compute_view();
+    const int device = dev.device_id();
+    auto upload = [&](const auto& values) {
+        DeviceBuffer data(device, values.size() * sizeof(values[0]));
+        CUDA_CHECK(cudaMemcpy(data.data(), values.data(), data.size(), cudaMemcpyHostToDevice));
+        return data;
+    };
+    std::vector<int> ids(candidates * columns), anchors(max_batch), positions(max_batch);
+    std::vector<float> unary(ids.size());
+    std::vector<SamplingConfig> configs(max_batch);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        ids[i] = (i * 7919ULL + 17ULL) % domain;
+        unary[i] = uniform_f32(i, 205, -1.0F, 1.0F);
+    }
+    for (int b = 0; b < max_batch; ++b) {
+        anchors[b] = (220000 + b * 131) % domain;
+        positions[b] = 4096 + b * 97;
+        configs[b].temperature = 0.8F;
+        configs[b].seed = 20260905ULL + b;
+    }
+    auto di = upload(ids), da = upload(anchors), dp = upload(positions), du = upload(unary);
+    auto dc = upload(configs), dl = upload(std::vector<int>(max_batch, 1));
+    DeviceBuffer dh(device, rank * columns * 2), dd(device, columns * 4),
+        dq(device, columns * candidates * 4), df(device, columns * 4);
+    fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
+        reinterpret_cast<__nv_bfloat16*>(dh.data()), rank * columns, 101, -0.5F, 0.5F);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    const auto cap = candidate_selector_path_workspace_capacity_bytes(
+        CandidateSelectorInput::Candidates, 1, max_steps, 1, max_batch);
+    DeviceBuffer scratch(device, std::max<std::size_t>(cap, 256));
+    WorkspaceArena ws(scratch.span());
+    std::printf("format,K,B,median_us,min_us,p95_us,logical_GBs,roof_pct\n");
+    for (auto qt : {QType::Q8_G32_FP16, QType::BF16}) {
+        auto pred = make_test_weight(dev, qt, rows, rank, 201, 0.05F, false);
+        auto succ = make_test_weight(dev, qt, rows, rank, 203, 0.05F, false);
+        for (int k = 1; k <= max_steps; ++k) {
+            if (!dense && k != 4 && k != 8 && k != 15) { continue; }
+            for (int b = 1; b <= max_batch; ++b) {
+                if (!dense && b != 1 && b != 8 && b != 32 && b != 64) { continue; }
+                Tensor input(di.span(), DType::I32, {candidates, k, b});
+                Tensor scores(du.span(), DType::FP32, {candidates, k, b});
+                Tensor hidden(dh.span(), DType::BF16, {rank, k, b});
+                Tensor anchor(da.span(), DType::I32, {b}), pos(dp.span(), DType::I32, {b});
+                Tensor drafts(dd.span(), DType::I32, {k, b}), conf(df.span(), DType::FP32, {k, b});
+                Tensor live(dl.span(), DType::I32, {b}), q(dq.span(), DType::FP32, {candidates, k, b});
+                const auto st = measure_op(dev, true, cold, warmup, repeat, flush_bytes, flush, [&] {
+                    candidate_selector_path(input, scores, hidden, anchor, pred.weight, succ.weight,
+                                            domain, pos, reinterpret_cast<const SamplingConfig*>(dc.data()),
+                                            drafts, q, conf, live, ws, exec);
+                });
+                // Per step: 17 codebook rows, hidden, IDs/unary/q, draft and confidence.
+                // Per sequence: anchor, position, live flag, temperature and seed.
+                const double row_bytes = qt == QType::BF16 ? 2 * rank : rank + 2 * (rank / 32);
+                const double bytes = b * (24 + k * ((candidates + 1) * row_bytes +
+                                                    rank * 2 + candidates * 12 + 8));
+                const double bw = bytes / (st.median_us * 1e3);
+                std::printf("%s,%d,%d,%.3f,%.3f,%.3f,%.2f,%.2f\n",
+                            qt == QType::BF16 ? "BF16" : "Q8", k, b, st.median_us, st.min_us,
+                            st.p95_us, bw, 100.0 * bw / rf.sustained_read_gbs);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     bool cold_cache = true;
+    bool selector = false, dense = false;
     int warmup      = 5;
     int repeat      = 25;
     for (int i = 1; i < argc; ++i) {
         const std::string a(argv[i]);
-        if (a == "--warm") cold_cache = false;
+        if (a == "--selector") selector = true;
+        else if (a == "--selector-grid") selector = dense = true;
+        else if (a == "--warm") cold_cache = false;
         else if (a == "--cold") cold_cache = true;
         else if (a == "--repeat" && i + 1 < argc) repeat = std::atoi(argv[++i]);
         else if (a == "--warmup" && i + 1 < argc) warmup = std::atoi(argv[++i]);
@@ -65,6 +138,11 @@ int main(int argc, char** argv) {
     DeviceBuffer flush_b(dev0, fb);
     auto* flush_ptr = reinterpret_cast<std::uint64_t*>(flush_b.data());
     wake_gpu_clocks(dev, flush_ptr, fb);
+
+    if (selector) {
+        bench_selector(dev, dense, cold_cache, warmup, repeat, flush_ptr, fb, rf);
+        return 0;
+    }
 
     std::printf("ninfer_bench_base | GPU=%s (%s, SM=%d.%d, MPs=%d, roof=%.1f GB/s) | %s Graph\n",
                 dev.properties().name.c_str(), rf.name, dev.properties().compute_capability_major,

@@ -86,6 +86,10 @@ std::size_t Qwen35DFlashExecutor::workspace_bytes(std::int32_t max_tokens,
                             w_.dflash.feature_projection.weight.n,
                             w_.dflash.feature_projection.weight.k,
                             w_.dflash.feature_projection.policy, 1, max_tokens));
+    if (df.is_v2) {
+        aux = std::max(aux, ops::candidate_selector_path_workspace_capacity_bytes(
+                                ops::CandidateSelectorInput::GatheredKeys, 1, 16, 1, max_batch));
+    }
     (void)s.alloc_bytes(std::max<std::size_t>(256, aux));
     return s.peak_bytes(256) + (std::size_t{4} << 20);
 }

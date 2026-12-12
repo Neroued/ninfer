@@ -329,7 +329,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             sm12x::moe::launch_fp8_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
-                mid_fp32, cuda_stream_of(exec));
+                mid_fp32, pol.enable_decode_pdl, cuda_stream_of(exec));
             return;
         }
 
@@ -355,7 +355,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         } else {
             sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
         }
-        const int tile_n = std::max(16, choose_grouped_tile_n(tokens, spec.top_k, spec.experts));
+        const int tile_n = choose_grouped_tile_n(tokens, spec.top_k, spec.experts);
         sm12x::moe::launch_fp8_grouped_mma(
             x_bf16, has_preq_a8 ? preq.codes : nullptr, has_preq_a8 ? preq.scales : nullptr,
             has_preq_a8 ? preq.fp8_group_k : 0, tokens, spec, experts, route_ids, route_weights,

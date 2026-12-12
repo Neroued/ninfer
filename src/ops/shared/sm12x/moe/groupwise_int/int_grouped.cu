@@ -1617,7 +1617,7 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
     launch_moe_grouping(route_ids, route_weights, tokens, spec.experts, K, tn, subset, validity,
                         hit_counter, scratch.grp, stream);
 
-    const int max_jobs    = (tokens * K) / tn + spec.experts;
+    const int max_jobs    = std::min(tokens * K, (tokens * K) / tn + spec.experts);
     const int block_cap   = sm_count * std::max(grouped_waves_per_sm, 1);
     const int gate_blocks = std::max(1, std::min(max_jobs * ((I + 31) / 32), block_cap));
     const int down_blocks = std::max(1, std::min(max_jobs * ((H + 63) / 64), block_cap));

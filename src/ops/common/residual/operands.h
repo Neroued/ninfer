@@ -162,6 +162,17 @@ validate_ple_state_extract(const PleConvStateView& before, const Tensor& record_
                            const RaggedBatchView* ragged, const PleConvStateView& after,
                            const Tensor* live_rows);
 
+struct PleTokenTailExtractShape {
+    std::int32_t tokens   = 0;
+    std::int32_t num_seqs = 0;
+    bool is_ragged        = false;
+};
+
+[[nodiscard]] PleTokenTailExtractShape
+validate_ple_token_tail_extract(const Tensor& token_ids, const Tensor* accepted_columns,
+                                const RaggedBatchView* ragged, const PleTokenTailView& before,
+                                const PleTokenTailView& after, const Tensor* live_rows);
+
 [[nodiscard]] std::size_t ple_gate_conv_add_scratch_bytes(std::int32_t features,
                                                           std::int32_t max_tokens,
                                                           std::int32_t max_batch,

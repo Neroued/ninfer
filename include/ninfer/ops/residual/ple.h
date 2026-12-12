@@ -41,8 +41,9 @@ struct NgramHashParameters {
 };
 
 // For every PLE state view (batched and ragged), context::kInvalidByteOffset in
-// src_offsets[s] means a cold sequence. Lookup uses {eos, eos} and convolution
-// and extraction use nine columns of exact BF16 +0 without reading the arena.
+// src_offsets[s] means a cold sequence. Lookup and token tail extraction use
+// {eos, eos}. Convolution and history extraction use nine columns of exact
+// BF16 +0. Neither cold state requires an arena read.
 // Independently, kInvalidByteOffset in dst_offsets[s] suppresses state writes
 // for that sequence, including fused updates. Other outputs are still computed.
 //
@@ -164,5 +165,20 @@ void ple_state_extract(const PleConvStateView& before, const PleConvRecordReadVi
 void ple_state_extract(const PleConvStateView& before, const Tensor& record_values,
                        const RaggedBatchView& batch, const PleConvStateView& after,
                        const ExecutionView& exec);
+
+// Keep the last two raw IDs of (before tail, accepted tokens), oldest first.
+// A cold source contributes {eos, eos}. An absent destination or live_rows[s] == 0
+// suppresses writes. Supports per-sequence in-place updates and CUDA Graph capture.
+// Batched decode, verify or checkpoint: I32 [T, B] with contiguous dim 0,
+// accepted_columns I32 [B] clamped to [0, T], optional live_rows I32 [B].
+void ple_token_tail_extract(const Tensor& token_ids, const Tensor& accepted_columns,
+                            const PleTokenTailView& before, std::int32_t eos,
+                            const PleTokenTailView& after, const Tensor* live_rows,
+                            const ExecutionView& exec);
+
+// Ragged prefill: contiguous token_ids I32 [N], batch.cu_seqlens I32 [S + 1].
+void ple_token_tail_extract(const Tensor& token_ids, const RaggedBatchView& batch,
+                            const PleTokenTailView& before, std::int32_t eos,
+                            const PleTokenTailView& after, const ExecutionView& exec);
 
 } // namespace ninfer::ops

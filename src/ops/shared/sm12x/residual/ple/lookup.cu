@@ -346,6 +346,66 @@ void dispatch_width(const LookupArgs& a, const common::ChipHardwareProfile& hw, 
     }
 }
 
+std::uint8_t* token_tail_base(const PleTokenTailView& tail) {
+    const auto& field = tail.token_ids_field;
+    return reinterpret_cast<std::uint8_t*>(tail.state.arena_base.data) + field.offset_bytes +
+           tail.layer_idx * field.layer_stride_bytes;
+}
+
+struct TokenTailArgs {
+    const std::int32_t* ids;
+    const std::int32_t* columns; // accepted_columns or cu_seqlens
+    const std::int32_t* live;
+    const std::uint8_t* before;
+    std::uint8_t* after;
+    const std::int64_t* source;
+    const std::int64_t* destination;
+    std::int64_t id_stride;
+    int tokens;
+    int num_seqs;
+    std::int32_t eos;
+};
+
+template <bool Ragged>
+__global__ void token_tail_extract_kernel(TokenTailArgs a) {
+    constexpr auto invalid = static_cast<std::int64_t>(context::kInvalidByteOffset);
+    const int s = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (s >= a.num_seqs || (a.live && !a.live[s])) { return; }
+    const auto dst = a.destination[s];
+    if (dst == invalid) { return; }
+
+    std::int64_t begin;
+    int n;
+    if constexpr (Ragged) {
+        begin = a.columns[s];
+        n     = max(0, a.columns[s + 1] - a.columns[s]);
+    } else {
+        begin = s * a.id_stride;
+        n     = min(a.tokens, max(0, a.columns[s]));
+    }
+
+    // One thread owns both words. Finish all reads before either in-place store.
+    std::int32_t first = a.eos, last = a.eos;
+    if (n >= 2) {
+        first = a.ids[begin + n - 2];
+        last  = a.ids[begin + n - 1];
+    } else {
+        const auto src = a.source[s];
+        if (src != invalid) {
+            const auto* tail = reinterpret_cast<const std::int32_t*>(a.before + src);
+            first = tail[0];
+            last  = tail[1];
+        }
+        if (n == 1) {
+            first = last;
+            last  = a.ids[begin];
+        }
+    }
+    auto* out = reinterpret_cast<std::int32_t*>(a.after + dst);
+    out[0] = first;
+    out[1] = last;
+}
+
 } // namespace
 
 void launch_ngram_embedding_lookup(const Tensor& token_ids, const Tensor* valid_columns,
@@ -357,10 +417,7 @@ void launch_ngram_embedding_lookup(const Tensor& token_ids, const Tensor* valid_
     LookupArgs a{};
     a.ids       = static_cast<const std::int32_t*>(token_ids.data);
     a.valid     = valid_columns ? static_cast<const std::int32_t*>(valid_columns->data) : nullptr;
-    a.tail_base = reinterpret_cast<const std::uint8_t*>(before.state.arena_base.data) +
-                  before.token_ids_field.offset_bytes +
-                  static_cast<std::size_t>(before.layer_idx) *
-                      before.token_ids_field.layer_stride_bytes;
+    a.tail_base = token_tail_base(before);
     a.state_offsets = static_cast<const std::int64_t*>(before.state.src_offsets.data);
     a.cu_seqlens    = ragged ? static_cast<const std::int32_t*>(ragged->cu_seqlens.data) : nullptr;
     a.out           = static_cast<std::uint32_t*>(embedding.data);
@@ -461,6 +518,28 @@ void launch_ngram_embedding_lookup(const Tensor& token_ids, const Tensor* valid_
     } else {
         run.template operator()<false>();
     }
+}
+
+void launch_ple_token_tail_extract(const Tensor& token_ids, const Tensor& columns,
+                                   const PleTokenTailView& before, std::int32_t eos,
+                                   const PleTokenTailView& after, const Tensor* live_rows,
+                                   const common::PleTokenTailExtractShape& shape, cudaStream_t stream) {
+    const TokenTailArgs args{
+        static_cast<const std::int32_t*>(token_ids.data),
+        static_cast<const std::int32_t*>(columns.data),
+        live_rows ? static_cast<const std::int32_t*>(live_rows->data) : nullptr,
+        token_tail_base(before), token_tail_base(after),
+        static_cast<const std::int64_t*>(before.state.src_offsets.data),
+        static_cast<const std::int64_t*>(after.state.dst_offsets.data),
+        token_ids.nb[1] / 4, shape.tokens, shape.num_seqs, eos};
+    constexpr int threads = 256;
+    const int blocks = 1 + (shape.num_seqs - 1) / threads;
+    if (shape.is_ragged) {
+        token_tail_extract_kernel<true><<<blocks, threads, 0, stream>>>(args);
+    } else {
+        token_tail_extract_kernel<false><<<blocks, threads, 0, stream>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::sm12x::residual::ple

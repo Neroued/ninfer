@@ -442,10 +442,10 @@ __global__ __launch_bounds__(256) void indexer_score_qsa_simt_kernel(
 
     int table_row = 0, visible = 0;
     query_meta<Ragged>(a, q_abs, table_row, visible);
-    const int limit = min(visible, a.slab_cols);
-    const int first = worker * 64;
+    const int local_limit = min(max(0, visible - a.col_offset), a.slab_cols);
+    const int first       = worker * 64;
 
-    if (visible <= a.geom.top_k || first >= limit) {
+    if (visible <= a.geom.top_k || first >= local_limit) {
         if (threadIdx.x == 0) { pdl::trigger_dependents(); }
         return;
     }
@@ -470,8 +470,9 @@ __global__ __launch_bounds__(256) void indexer_score_qsa_simt_kernel(
         for (int i = tid; i < kStage * kLanes; i += 256) {
             const int r = i >> 4;
             const int g = g0 + r;
-            if (g < limit) {
-                const __nv_bfloat16* src = resolve_bf16_key_ptr(a.track, table_row, g, 128) + slice * 8;
+            if (g < local_limit) {
+                const __nv_bfloat16* src =
+                    resolve_bf16_key_ptr(a.track, table_row, a.col_offset + g, 128) + slice * 8;
                 cp_async_16_cg(&sm_keys[buf][r][slice * 8], src);
             }
         }
@@ -483,16 +484,16 @@ __global__ __launch_bounds__(256) void indexer_score_qsa_simt_kernel(
     const unsigned submask = 0xFFFFU << ((tid & 16));
 
     stage_half(first, 0);
-    for (int g = first, buf = 0; g < limit; buf ^= 1) {
+    for (int g = first, buf = 0; g < local_limit; buf ^= 1) {
         cp_async_wait<0>();
         __syncthreads();
         const int next_g = ((g & 63) == 0) ? (g + kStage) : (g + stride_g - kStage);
-        if (next_g < limit) { stage_half(next_g, buf ^ 1); }
+        if (next_g < local_limit) { stage_half(next_g, buf ^ 1); }
 
 #pragma unroll
         for (int r = (tid >> 4); r < kStage; r += 16) {
             const int key_id = g + r;
-            if (key_id >= limit) { continue; }
+            if (key_id >= local_limit) { continue; }
             const uint4 kw  = common::load_vec<uint4>(&sm_keys[buf][r][slice * 8]);
             const float2 k0 = common::bf16x2_bits_to_float2(kw.x);
             const float2 k1 = common::bf16x2_bits_to_float2(kw.y);
@@ -581,7 +582,7 @@ __global__ __launch_bounds__((QueryTile > 16) ? (QueryTile * 8) : (QueryTile == 
         }
         __syncthreads();
         const int max_vis = sm_max_vis;
-        const int limit = min(max_vis, a.slab_cols);
+        const int limit   = min(max(0, max_vis - a.col_offset), a.slab_cols);
         const int first_g = k_stripe * kKeyTile;
         if (max_vis <= a.geom.top_k || first_g >= limit) {
             sub_q0 = sub_end;
@@ -602,7 +603,8 @@ __global__ __launch_bounds__((QueryTile > 16) ? (QueryTile * 8) : (QueryTile == 
             if (ql < sub_end) {
                 query_meta<Ragged>(a, a.q_offset + ql, tr_h, vis_h);
             }
-            q_vis_half[half] = (vis_h > a.geom.top_k) ? min(vis_h, a.slab_cols) : 0;
+            q_vis_half[half] =
+                (vis_h > a.geom.top_k) ? min(max(0, vis_h - a.col_offset), a.slab_cols) : 0;
             const __nv_bfloat16* qp =
                 static_cast<const __nv_bfloat16*>(a.index_query) +
                 (static_cast<std::int64_t>(a.q_offset + ql) * 4 + h) * 128;
@@ -627,7 +629,8 @@ __global__ __launch_bounds__((QueryTile > 16) ? (QueryTile * 8) : (QueryTile == 
                 __nv_bfloat16* dst = &sm_keys[buf][r][swizzle_d128(r, c)];
                 const int g = g0 + r;
                 if (g < limit) {
-                    const __nv_bfloat16* src = resolve_bf16_key_ptr(a.track, table_row, g, 128) + c;
+                    const __nv_bfloat16* src =
+                        resolve_bf16_key_ptr(a.track, table_row, a.col_offset + g, 128) + c;
                     cp_async_16_cg(dst, src);
                 } else {
                     common::store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
@@ -727,7 +730,7 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
 
     int table_row = 0, visible = 0;
     query_meta<Ragged>(a, q_abs, table_row, visible);
-    const int limit   = min(visible, a.slab_cols);
+    const int limit   = min(max(0, visible - a.col_offset), a.slab_cols);
     const int first_g = worker * kKeyTile;
     if (visible <= a.geom.top_k || first_g >= limit) {
         if (threadIdx.x == 0) { pdl::trigger_dependents(); }
@@ -775,7 +778,8 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
                 __nv_bfloat16* dst = &sm_keys[buf][r][swizzle_d128(r, c)];
                 const int g = g0 + r;
                 if (g < limit) {
-                    const __nv_bfloat16* src = resolve_bf16_key_ptr(a.track, table_row, g, 128) + c;
+                    const __nv_bfloat16* src =
+                        resolve_bf16_key_ptr(a.track, table_row, a.col_offset + g, 128) + c;
                     cp_async_16_cg(dst, src);
                 } else {
                     common::store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
@@ -792,7 +796,7 @@ __global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
                 if (g < limit) {
                     const std::uint8_t* dp = nullptr;
                     const std::uint8_t* sp = nullptr;
-                    resolve_fp8_key_ptrs(a.track, table_row, g, 128, dp, sp);
+                    resolve_fp8_key_ptrs(a.track, table_row, a.col_offset + g, 128, dp, sp);
                     if ((i & 7) == 0) { sm_kscales[buf][r] = ue8m0_to_float(sp[0]); }
                     cp_async_16_cg(dst, dp + c);
                 } else {
@@ -945,90 +949,27 @@ __global__ __launch_bounds__(256) void indexer_score_generic_kernel(
 
     int table_row = 0, visible = 0;
     query_meta<Ragged>(a, q_abs, table_row, visible);
-    const int limit = min(visible, a.slab_cols);
-    if (visible <= a.geom.top_k) {
+    const int limit = min(max(0, visible - a.col_offset), a.slab_cols);
+    if (visible <= a.geom.top_k || limit <= 0) {
         if (threadIdx.x == 0) { pdl::trigger_dependents(); }
         return;
     }
 
     float* score_row = a.ws_scores + static_cast<std::int64_t>(q_local) * a.slab_cols;
     for (int g = worker * 256 + threadIdx.x; g < limit; g += workers * 256) {
-        score_row[g] = score_single_block_generic<Fp8Keys, Ragged>(a, q_abs, table_row, g);
+        score_row[g] =
+            score_single_block_generic<Fp8Keys, Ragged>(a, q_abs, table_row, a.col_offset + g);
     }
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
 // ============================================================================
-// On-chip single-block scorer for arbitrary overflow L > slab_cols (zero ContextBucket!)
+// Kernel 2: PDL-Chained 1-Pass Partition Select & Streaming K-Slab Running Top-K Merge
+//   Supports arbitrary L (64K / 256K / 512K / 1M / 2M+) at 100% Tensor Core speed
+//   with strictly O(1) L-independent workspace (zero scalar SIMT overflow!).
 // ============================================================================
 
-template <bool Fp8Keys, bool Ragged>
-__device__ void score_overflow_chunk_to_keys(const IndexerLaunchArgs& a, int q_abs, int table_row,
-                                             int chunk_base, int count,
-                                             std::uint64_t (&out_keys)[16]) {
-    const int tid = threadIdx.x;
-    if (!Fp8Keys && !a.geom.weighted && a.geom.index_heads == 4 && a.geom.head_dim == 128) {
-        const __nv_bfloat16* qp = static_cast<const __nv_bfloat16*>(a.index_query) +
-                                  static_cast<std::int64_t>(q_abs) * 512;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int i = j * 256 + tid;
-            if (i < count) {
-                const int g = chunk_base + i;
-                const __nv_bfloat16* kp = resolve_bf16_key_ptr(a.track, table_row, g, 128);
-                float d0 = 0.0F, d1 = 0.0F, d2 = 0.0F, d3 = 0.0F;
-                for (int d = 0; d < 128; d += 8) {
-                    const uint4 kv = common::load_vec<uint4>(kp + d);
-                    const uint4 q0 = common::load_vec<uint4>(qp + d);
-                    const uint4 q1 = common::load_vec<uint4>(qp + 128 + d);
-                    const uint4 q2 = common::load_vec<uint4>(qp + 256 + d);
-                    const uint4 q3 = common::load_vec<uint4>(qp + 384 + d);
-                    const float2 k0 = common::bf16x2_bits_to_float2(kv.x);
-                    const float2 k1 = common::bf16x2_bits_to_float2(kv.y);
-                    const float2 k2 = common::bf16x2_bits_to_float2(kv.z);
-                    const float2 k3 = common::bf16x2_bits_to_float2(kv.w);
-                    auto dot8 = [&](uint4 qv, float acc) {
-                        const float2 a0 = common::bf16x2_bits_to_float2(qv.x);
-                        const float2 a1 = common::bf16x2_bits_to_float2(qv.y);
-                        const float2 a2 = common::bf16x2_bits_to_float2(qv.z);
-                        const float2 a3 = common::bf16x2_bits_to_float2(qv.w);
-                        acc = fmaf(a0.x, k0.x, fmaf(a0.y, k0.y, acc));
-                        acc = fmaf(a1.x, k1.x, fmaf(a1.y, k1.y, acc));
-                        acc = fmaf(a2.x, k2.x, fmaf(a2.y, k2.y, acc));
-                        acc = fmaf(a3.x, k3.x, fmaf(a3.y, k3.y, acc));
-                        return acc;
-                    };
-                    d0 = dot8(q0, d0);
-                    d1 = dot8(q1, d1);
-                    d2 = dot8(q2, d2);
-                    d3 = dot8(q3, d3);
-                }
-                const float sc = fmaxf(0.0F, d0) + fmaxf(0.0F, d1) + fmaxf(0.0F, d2) + fmaxf(0.0F, d3);
-                out_keys[j]    = pack_score_key(sc, static_cast<std::uint32_t>(g));
-            } else {
-                out_keys[j] = 0ULL;
-            }
-        }
-        return;
-    }
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int i = j * 256 + tid;
-        if (i < count) {
-            const int g = chunk_base + i;
-            out_keys[j] = pack_score_key(score_single_block_generic<Fp8Keys, Ragged>(a, q_abs, table_row, g),
-                                         static_cast<std::uint32_t>(g));
-        } else {
-            out_keys[j] = 0ULL;
-        }
-    }
-}
-
-// ============================================================================
-// Kernel 2: PDL-Chained 1-Pass Partition Select (with seamless L > slab_cols overflow)
-// ============================================================================
-
-template <bool Fp8Keys, bool Ragged>
+template <bool Ragged>
 __global__ __launch_bounds__(256) void indexer_partition_select_kernel(
     const __grid_constant__ IndexerLaunchArgs a) {
     const int raw_q   = static_cast<int>(blockIdx.x) / a.slab_parts;
@@ -1043,25 +984,28 @@ __global__ __launch_bounds__(256) void indexer_partition_select_kernel(
 
     pdl::wait_for_dependencies();
 
-    const int first = part * kPartBlocks;
-    if (visible <= top_k || first >= visible) {
+    const int local_first = part * kPartBlocks;
+    const int g_first     = a.col_offset + local_first;
+    if (visible <= top_k || g_first >= visible) {
         if (tid == 0) { pdl::trigger_dependents(); }
         return;
     }
 
     __shared__ TopKShared sm;
-    const float* score_row = a.ws_scores + static_cast<std::int64_t>(q_local) * a.slab_cols + first;
-    const int count        = min(kPartBlocks, visible - first);
+    const float* score_row =
+        a.ws_scores + static_cast<std::int64_t>(q_local) * a.slab_cols + local_first;
+    const int count = min(kPartBlocks, visible - g_first);
 
     std::uint64_t keys[16];
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int i = j * 256 + tid;
-        keys[j]     = (i < count) ? pack_score_key(score_row[i], static_cast<std::uint32_t>(first + i)) : 0ULL;
+        keys[j] =
+            (i < count) ? pack_score_key(score_row[i], static_cast<std::uint32_t>(g_first + i)) : 0ULL;
     }
 
     // Single-partition fast path (512 < visible <= 4096): write final block_ids directly!
-    if (visible <= kPartBlocks) {
+    if (a.col_offset == 0 && visible <= kPartBlocks) {
         std::int32_t* dst_ids = a.out_block_ids + static_cast<std::int64_t>(q_abs) * top_k;
         fast_select_topk<16>(keys, count, top_k, sm, StoreIds{dst_ids});
         if (tid == 0) { a.out_block_counts[q_abs] = top_k; }
@@ -1069,37 +1013,31 @@ __global__ __launch_bounds__(256) void indexer_partition_select_kernel(
         return;
     }
 
-    // Multi-partition path: write partition Top-K keys into L2-resident ws_cands.
     std::uint64_t* dst_cands =
         a.ws_cands + (static_cast<std::int64_t>(q_local) * a.slab_parts + part) * top_k;
-    fast_select_topk<16>(keys, count, top_k, sm, StoreKeys{dst_cands});
 
-    // Overflow streaming for arbitrarily huge contexts L > slab_cols (zero ContextBucket!).
-    if (visible > a.slab_cols) {
+    if (a.col_offset == 0) {
+        // First K-slab: initialize this partition's running Top-K in ws_cands.
+        fast_select_topk<16>(keys, count, top_k, sm, StoreKeys{dst_cands});
+    } else {
+        // Subsequent K-slab (L > slab_cols, e.g. 512K / 1M+):
+        // Select current slab partition Top-K and merge in-place with running Top-K in ws_cands!
         __shared__ std::uint64_t sm_chunk_topk[kMaxFastTopK];
-        const int stride_blocks = a.slab_parts * kPartBlocks;
-        for (int base = a.slab_cols + part * kPartBlocks; base < visible; base += stride_blocks) {
-            const int cnt = min(kPartBlocks, visible - base);
-            score_overflow_chunk_to_keys<Fp8Keys, Ragged>(a, q_abs, table_row, base, cnt, keys);
-            const int chunk_k = min(cnt, top_k);
-            fast_select_topk<16>(keys, cnt, chunk_k, sm, StoreKeys{sm_chunk_topk});
-            // Merge existing dst_cands[0..top_k) + sm_chunk_topk[0..chunk_k) -> dst_cands[0..top_k)
-            std::uint64_t merge_keys[4];
-            const int prev_valid = min(count, top_k);
-            const int cur_valid  = (base == a.slab_cols + part * kPartBlocks) ? prev_valid : top_k;
+        const int chunk_k = min(count, top_k);
+        fast_select_topk<16>(keys, count, chunk_k, sm, StoreKeys{sm_chunk_topk});
+        std::uint64_t merge_keys[4];
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int i   = j * 256 + tid;
-                merge_keys[j] = (i < cur_valid) ? dst_cands[i] : 0ULL;
-            }
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int i       = j * 256 + tid;
-                merge_keys[j + 2] = (i < chunk_k) ? sm_chunk_topk[i] : 0ULL;
-            }
-            __syncthreads();
-            fast_select_topk<4>(merge_keys, cur_valid + chunk_k, top_k, sm, StoreKeys{dst_cands});
+        for (int j = 0; j < 2; ++j) {
+            const int i   = j * 256 + tid;
+            merge_keys[j] = (i < top_k) ? dst_cands[i] : 0ULL;
         }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i       = j * 256 + tid;
+            merge_keys[j + 2] = (i < chunk_k) ? sm_chunk_topk[i] : 0ULL;
+        }
+        __syncthreads();
+        fast_select_topk<4>(merge_keys, top_k + chunk_k, top_k, sm, StoreKeys{dst_cands});
     }
 
     if (tid == 0) { pdl::trigger_dependents(); }
@@ -1159,8 +1097,8 @@ __global__ __launch_bounds__(256) void indexer_finish_kernel(
 
 } // namespace
 
-void launch_sparse_block_indexer(const IndexerLaunchArgs& args,
-                                 const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+void launch_sparse_block_indexer_slab(const IndexerLaunchArgs& args,
+                                      const common::ChipHardwareProfile& hw, cudaStream_t stream) {
     if (args.q_win <= 0) { return; }
     if (args.geom.top_k > kMaxFastTopK) {
         throw std::invalid_argument("sparse_block_indexer: top_k > 512 not supported on SM12x");
@@ -1175,7 +1113,7 @@ void launch_sparse_block_indexer(const IndexerLaunchArgs& args,
          args.geom.index_heads == 4);
     const bool is_kpool_fast = (args.geom.head_dim == 128 && args.geom.index_heads == 32);
 
-    // 1. Launch Full-SM Decoupled Scorer (triggers PDL)
+    // 1. Full-SM Decoupled Scorer for [col_offset, col_offset + slab_cols) (triggers PDL)
     if (is_qsa_fast) {
         const int eff_t = args.is_ragged ? q_win : args.tokens;
         if (eff_t < 4) {
@@ -1187,27 +1125,33 @@ void launch_sparse_block_indexer(const IndexerLaunchArgs& args,
             }
         } else {
             auto go_mma = [&]<int QTile>() {
-                constexpr int kThr     = (QTile > 16) ? (QTile * 8) : (QTile == 4 ? 128 : 256);
-                constexpr int kKTile   = (QTile >= 128) ? 32 : 64;
-                const int k_tiles_qt   = idiv_up(args.slab_cols, kKTile);
-                const int num_qt       = idiv_up(q_win, QTile);
-                const int wave_mult = (QTile >= 128) ? 1 : (QTile >= 64 ? 2 : 4);
-                const int max_total = std::max<int>(wave_mult * sms, num_qt);
-                const int k_stripes = std::max<int>(1, std::min<int>(k_tiles_qt, max_total / num_qt));
-                const int grid         = num_qt * k_stripes;
+                constexpr int kThr   = (QTile > 16) ? (QTile * 8) : (QTile == 4 ? 128 : 256);
+                constexpr int kKTile = (QTile >= 128) ? 32 : 64;
+                const int k_tiles_qt = idiv_up(args.slab_cols, kKTile);
+                const int num_qt     = idiv_up(q_win, QTile);
+                const int wave_mult  = (QTile >= 128) ? 1 : (QTile >= 64 ? 2 : 4);
+                const int max_total  = std::max<int>(wave_mult * sms, num_qt);
+                const int k_stripes  = std::max<int>(1, std::min<int>(k_tiles_qt, max_total / num_qt));
+                const int grid       = num_qt * k_stripes;
                 if (args.is_ragged) {
-                    indexer_score_qsa_mma_kernel<QTile, true>
-                        <<<grid, kThr, 0, stream>>>(args, num_qt, k_stripes);
+                    indexer_score_qsa_mma_kernel<QTile, true><<<grid, kThr, 0, stream>>>(
+                        args, num_qt, k_stripes);
                 } else {
-                    indexer_score_qsa_mma_kernel<QTile, false>
-                        <<<grid, kThr, 0, stream>>>(args, num_qt, k_stripes);
+                    indexer_score_qsa_mma_kernel<QTile, false><<<grid, kThr, 0, stream>>>(
+                        args, num_qt, k_stripes);
                 }
             };
-            if (eff_t < 8) { go_mma.template operator()<4>(); }
-            else if (eff_t < 16) { go_mma.template operator()<8>(); }
-            else if (eff_t < 64) { go_mma.template operator()<32>(); }
-            else if (eff_t < 128) { go_mma.template operator()<64>(); }
-            else { go_mma.template operator()<128>(); }
+            if (q_win >= 128) {
+                go_mma.template operator()<128>();
+            } else if (q_win >= 64) {
+                go_mma.template operator()<64>();
+            } else if (q_win >= 32) {
+                go_mma.template operator()<32>();
+            } else if (q_win >= 8) {
+                go_mma.template operator()<8>();
+            } else {
+                go_mma.template operator()<4>();
+            }
         }
     } else if (is_kpool_fast) {
         const int score_grid = std::min<int>(q_win * ktiles, std::max<int>(2 * sms, q_win));
@@ -1243,43 +1187,43 @@ void launch_sparse_block_indexer(const IndexerLaunchArgs& args,
     }
     CUDA_CHECK(cudaGetLastError());
 
-    // 2. Launch PDL-Chained 1-Pass Partition Select
-    const dim3 part_grid(static_cast<unsigned>(q_win * args.slab_parts));
-    if (args.track.is_fp8) {
-        if (args.is_ragged) {
-            CUDA_CHECK(pdl::launch_dependent({part_grid, dim3(256), 0, stream},
-                                             indexer_partition_select_kernel<true, true>, args));
-        } else {
-            CUDA_CHECK(pdl::launch_dependent({part_grid, dim3(256), 0, stream},
-                                             indexer_partition_select_kernel<true, false>, args));
-        }
+    // 2. PDL-Chained 1-Pass Partition Select / Streaming Running Top-K Merge
+    const int part_grid = q_win * args.slab_parts;
+    if (args.is_ragged) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(part_grid)), dim3(256), 0, stream},
+            indexer_partition_select_kernel<true>, args));
     } else {
-        if (args.is_ragged) {
-            CUDA_CHECK(pdl::launch_dependent({part_grid, dim3(256), 0, stream},
-                                             indexer_partition_select_kernel<false, true>, args));
-        } else {
-            CUDA_CHECK(pdl::launch_dependent({part_grid, dim3(256), 0, stream},
-                                             indexer_partition_select_kernel<false, false>, args));
-        }
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(part_grid)), dim3(256), 0, stream},
+            indexer_partition_select_kernel<false>, args));
     }
+}
 
-    // 3. Launch PDL-Chained 1-Pass Final Merge & Short-Context Shortcut
-    const dim3 fin_grid(static_cast<unsigned>(q_win));
+void launch_sparse_block_indexer_finish(const IndexerLaunchArgs& args,
+                                        const common::ChipHardwareProfile& /*hw*/,
+                                        cudaStream_t stream) {
+    if (args.q_win <= 0) { return; }
+    const int q_win = args.q_win;
     if (args.slab_parts <= 4) {
         if (args.is_ragged) {
-            CUDA_CHECK(pdl::launch_dependent({fin_grid, dim3(256), 0, stream},
-                                             indexer_finish_kernel<true, 4>, args));
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
+                indexer_finish_kernel<true, 4>, args));
         } else {
-            CUDA_CHECK(pdl::launch_dependent({fin_grid, dim3(256), 0, stream},
-                                             indexer_finish_kernel<false, 4>, args));
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
+                indexer_finish_kernel<false, 4>, args));
         }
     } else {
         if (args.is_ragged) {
-            CUDA_CHECK(pdl::launch_dependent({fin_grid, dim3(256), 0, stream},
-                                             indexer_finish_kernel<true, 16>, args));
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
+                indexer_finish_kernel<true, 16>, args));
         } else {
-            CUDA_CHECK(pdl::launch_dependent({fin_grid, dim3(256), 0, stream},
-                                             indexer_finish_kernel<false, 16>, args));
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
+                indexer_finish_kernel<false, 16>, args));
         }
     }
 }

@@ -30,7 +30,7 @@ struct MoeTargetPolicy {
     int grouped_waves_per_sm  = 32;
     // Architecture-specific schedule toggles (eliminates magic sm_count thresholds inside kernels).
     bool enable_decode_pdl         = true;
-    bool enable_nvfp4_swizzled_tma = true;
+    int nvfp4_tma_min_avg_load     = 2;
     bool compact_sm_schedule       = false;
 };
 

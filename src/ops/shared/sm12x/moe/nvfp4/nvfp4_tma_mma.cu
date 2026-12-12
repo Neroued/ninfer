@@ -25,7 +25,7 @@ namespace {
 
 constexpr int kTmaKStep   = 128;
 constexpr int kCodeBytes  = kTmaKStep / 2; // 64B NVFP4 per row
-constexpr int kTmaStages  = 3;
+// Per-kernel pipeline stages: 3 for GateUp (2 branches), 4 for Down (1 branch).
 constexpr int kScaleBytes = 1024;          // 128 rows x 8 K16 groups = 2x512B Swizzled tiles
 
 struct alignas(128) Nvfp4TmaMaps {
@@ -90,22 +90,23 @@ __global__ __launch_bounds__(256, 4) void gather_nvfp4_sorted_kernel(
     }
 }
 
-template <bool Gate, bool IsCsf32, int TmaCols, int Features, int RowWarps, int TokWarps>
+template <bool Gate, bool IsCsf32, int TmaCols, int Features, int RowWarps, int TokWarps,
+          int Stages>
 struct alignas(128) Nvfp4TmaSmem {
     static constexpr int kBranches      = Gate ? 2 : 1;
     static constexpr int kScaleTiles    = (Features + 127 - std::gcd(Features, 128) + 128) / 128;
     static constexpr int kConsWarps     = RowWarps * TokWarps;
-    static constexpr bool kUseRegRedist = (kConsWarps == 16) && !IsCsf32;
-    static constexpr int kProdWarps     = (IsCsf32 || kUseRegRedist) ? 4 : 1;
+    static constexpr bool kUseRegRedist = (Gate || IsCsf32) && (kConsWarps == 8);
+    static constexpr int kProdWarps     = (Gate || IsCsf32) ? 4 : 1;
     static constexpr int kProdThreads   = kProdWarps * 32;
     static constexpr int kTotalThr      = kProdThreads + kConsWarps * 32;
 
-    alignas(128) std::uint8_t w[kTmaStages][kBranches][Features * kCodeBytes];
-    alignas(128) std::uint8_t x[kTmaStages][TmaCols * kCodeBytes];
-    alignas(128) unsigned w_scales[kTmaStages][kBranches][kScaleTiles][256];
-    alignas(128) unsigned x_scales[kTmaStages][TmaCols][4]; // 16B per col = 2 K128 steps!
-    std::uint64_t full[kTmaStages];
-    std::uint64_t empty[kTmaStages];
+    alignas(128) std::uint8_t w[Stages][kBranches][Features * kCodeBytes];
+    alignas(128) std::uint8_t x[Stages][TmaCols * kCodeBytes];
+    alignas(128) unsigned w_scales[Stages][kBranches][kScaleTiles][256];
+    alignas(128) unsigned x_scales[Stages][TmaCols][4]; // 16B per col = 2 K128 steps!
+    std::uint64_t full[Stages];
+    std::uint64_t empty[Stages];
     std::int32_t tokens[Gate ? 1 : TmaCols];
     float coeffs[Gate ? 1 : TmaCols];
 };
@@ -153,8 +154,8 @@ __device__ __forceinline__ TmaTaskJob resolve_tma_job(const GroupedRoutingBuffer
     const std::int32_t expert = grp.job_experts[j];
     std::int32_t packed       = grp.job_starts[j];
     std::int32_t columns      = grp.job_counts[j];
-    if constexpr (Persistent) {
-        // Reorder within each expert so consecutive jobs share the exact same W row tile in L2!
+    if (Persistent || down_row_window <= 0 || down_row_window >= r_tiles) {
+        // Reorder within each expert so consecutive CTAs/tasks share the exact same W row tile in L2!
         const std::int32_t count       = grp.counts[expert];
         const std::int32_t exp_start   = grp.offsets[expert];
         const std::int32_t rel_tile    = (packed - exp_start) / TmaCols;
@@ -175,9 +176,9 @@ __device__ __forceinline__ TmaTaskJob resolve_tma_job(const GroupedRoutingBuffer
 // - Persistent 2-task L2 reuse when k_tiles is even!
 // ============================================================================
 template <bool Gate, bool IsCsf32, int TmaCols, int Features, int RowWarps, int TokWarps,
-          bool Persistent, class Act>
+          int Stages, bool Persistent, class Act>
 __global__ __launch_bounds__(
-    Nvfp4TmaSmem<Gate, IsCsf32, TmaCols, Features, RowWarps, TokWarps>::kTotalThr, 1)
+    Nvfp4TmaSmem<Gate, IsCsf32, TmaCols, Features, RowWarps, TokWarps, Stages>::kTotalThr, 1)
 void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertMatrixDeviceView bank,
                               float in_quant_div, ExpertActivationCalibration cal,
                               GroupedRoutingBuffers grp, Act act,
@@ -185,7 +186,7 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                               std::uint8_t* __restrict__ mid_scales, std::int32_t mid_scale_stride,
                               float* __restrict__ routed_sum, bool is_mul, std::int32_t hidden,
                               std::int32_t intermediate, std::int32_t down_row_window) {
-    using S                    = Nvfp4TmaSmem<Gate, IsCsf32, TmaCols, Features, RowWarps, TokWarps>;
+    using S = Nvfp4TmaSmem<Gate, IsCsf32, TmaCols, Features, RowWarps, TokWarps, Stages>;
     constexpr int kProdThreads = S::kProdThreads;
     constexpr int kConsWarps   = S::kConsWarps;
     constexpr int kWarpCols    = TmaCols / TokWarps;   // 32 -> mmas_tokens = 2
@@ -220,9 +221,9 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
 
     if (threadIdx.x == 0) {
 #pragma unroll
-        for (int s = 0; s < kTmaStages; ++s) {
+        for (int s = 0; s < Stages; ++s) {
             common::cta_mbarrier_init(&tile.full[s], IsCsf32 ? (kProdThreads + 1) : 1);
-            common::cta_mbarrier_init(&tile.empty[s], kConsWarps * 32);
+            common::cta_mbarrier_init(&tile.empty[s], kConsWarps);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -237,7 +238,7 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
 
     if (threadIdx.x < kProdThreads) {
         if constexpr (S::kUseRegRedist) {
-            asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" : : : "memory");
+            asm volatile("setmaxnreg.dec.sync.aligned.u32 48;" : : : "memory");
         }
         const int tid = threadIdx.x;
         if constexpr (!IsCsf32) {
@@ -282,9 +283,9 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
 #pragma unroll 1
                 for (int kt = 0; kt < k_tiles; ++kt) {
                     const int step       = (Persistent ? epoch * k_tiles : 0) + kt;
-                    const int st         = step % kTmaStages;
-                    const int scale_slot = (step / 2) % kTmaStages;
-                    const int phase      = 1 ^ ((step / kTmaStages) & 1);
+                    const int st         = step % Stages;
+                    const int scale_slot = (step / 2) % Stages;
+                    const int phase      = 1 ^ ((step / Stages) & 1);
                     const bool read_xs   = ((kt & 1) == 0);
                     common::cta_mbarrier_wait(&tile.empty[st], phase);
                     auto* full = &tile.full[st];
@@ -317,11 +318,17 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                     }
 
                     if constexpr (IsCsf32) {
-                        // Compact zero-spill Csf32 decode: K%128==0 => columns is multiple of 8 (even),
-                        // row_tile is 128-row aligned, tile_rows == 4, pair0 = kt*4+half*2 (even!).
+                        // Batched high-MLP Csf32 decode: issue all nibble + offset + page_base loads
+                        // across (b, st_t, half) upfront so DRAM round-trips overlap instead of serializing!
                         const unsigned cols_s = static_cast<unsigned>(csf.columns);
                         const unsigned pairs  = cols_s >> 1;
                         const unsigned q_cnt  = pairs >> 1;
+                        unsigned b0_arr[S::kBranches][S::kScaleTiles][2];
+                        unsigned e0_arr[S::kBranches][S::kScaleTiles][2];
+                        unsigned b1_arr[S::kBranches][S::kScaleTiles][2];
+                        unsigned e1_arr[S::kBranches][S::kScaleTiles][2];
+                        std::uint64_t pg_arr[S::kBranches][S::kScaleTiles][2];
+                        unsigned w_arr[S::kBranches][S::kScaleTiles][2];
 #pragma unroll
                         for (int b = 0; b < S::kBranches; ++b) {
 #pragma unroll
@@ -342,26 +349,63 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                                     const std::uint64_t ord1 = ord0 + 4ULL;
                                     const std::uint64_t page =
                                         (static_cast<std::uint64_t>(row_tile) * q_cnt + quad) >> 5;
-                                    const unsigned a0 = csf.nibbles[ord0 * 32ULL + p_lane];
-                                    const unsigned a1 = csf.nibbles[ord1 * 32ULL + p_lane];
-                                    const unsigned b0 = csf.offsets[ord0 + page];
-                                    const unsigned e0 = csf.offsets[ord0 + page + 1ULL];
-                                    const unsigned b1 = csf.offsets[ord1 + page];
-                                    const unsigned e1 = csf.offsets[ord1 + page + 1ULL];
-                                    const unsigned w  = ((base + (a0 & 15U)) & 255U) |
-                                                        (((base + (a0 >> 4)) & 255U) << 8) |
-                                                        (((base + (a1 & 15U)) & 255U) << 16) |
-                                                        (((base + (a1 >> 4)) & 255U) << 24);
+                                    const unsigned a0 = __ldg(&csf.nibbles[ord0 * 32ULL + p_lane]);
+                                    const unsigned a1 = __ldg(&csf.nibbles[ord1 * 32ULL + p_lane]);
+                                    b0_arr[b][st_t][half] = __ldg(&csf.offsets[ord0 + page]);
+                                    e0_arr[b][st_t][half] = __ldg(&csf.offsets[ord0 + page + 1ULL]);
+                                    b1_arr[b][st_t][half] = __ldg(&csf.offsets[ord1 + page]);
+                                    e1_arr[b][st_t][half] = __ldg(&csf.offsets[ord1 + page + 1ULL]);
+                                    pg_arr[b][st_t][half] = page;
+                                    w_arr[b][st_t][half]  = ((base + (a0 & 15U)) & 255U) |
+                                                            (((base + (a0 >> 4)) & 255U) << 8) |
+                                                            (((base + (a1 & 15U)) & 255U) << 16) |
+                                                            (((base + (a1 >> 4)) & 255U) << 24);
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int b = 0; b < S::kBranches; ++b) {
+#pragma unroll
+                            for (int st_t = 0; st_t < S::kScaleTiles; ++st_t) {
+#pragma unroll
+                                for (int half = 0; half < 2; ++half) {
                                     tile.w_scales[st][b][st_t][(half * 32 + p_lane) * 4 + p_warp] =
-                                        w;
-                                    if (b0 != e0 || b1 != e1) {
-                                        __syncwarp(0xFFFFFFFFU);
-                                        const auto* exc =
-                                            csf.exceptions +
-                                            (static_cast<std::uint64_t>(csf.page_bases[page]) >> 1);
-                                        if (b0 != e0) {
+                                        w_arr[b][st_t][half];
+                                }
+                            }
+                        }
+                        bool any_exc = false;
+#pragma unroll
+                        for (int b = 0; b < S::kBranches; ++b) {
+#pragma unroll
+                            for (int st_t = 0; st_t < S::kScaleTiles; ++st_t) {
+#pragma unroll
+                                for (int half = 0; half < 2; ++half) {
+                                    any_exc = any_exc || (b0_arr[b][st_t][half] != e0_arr[b][st_t][half]) ||
+                                              (b1_arr[b][st_t][half] != e1_arr[b][st_t][half]);
+                                }
+                            }
+                        }
+                        if (any_exc) {
+                            __syncwarp(0xFFFFFFFFU);
+#pragma unroll
+                            for (int b = 0; b < S::kBranches; ++b) {
+#pragma unroll
+                                for (int st_t = 0; st_t < S::kScaleTiles; ++st_t) {
+#pragma unroll
+                                    for (int half = 0; half < 2; ++half) {
+                                        const unsigned b0 = b0_arr[b][st_t][half];
+                                        const unsigned e0 = e0_arr[b][st_t][half];
+                                        const unsigned b1 = b1_arr[b][st_t][half];
+                                        const unsigned e1 = e1_arr[b][st_t][half];
+                                        if (b0 != e0 || b1 != e1) {
+                                            const auto* exc =
+                                                csf.exceptions +
+                                                (static_cast<std::uint64_t>(
+                                                     __ldg(&csf.page_bases[pg_arr[b][st_t][half]])) >>
+                                                 1);
                                             for (unsigned idx = b0 + p_lane; idx < e0; idx += 32U) {
-                                                const unsigned rec = exc[idx];
+                                                const unsigned rec = __ldg(&exc[idx]);
                                                 const unsigned pos = rec & 255U;
                                                 auto* dst_b = reinterpret_cast<std::uint8_t*>(
                                                     &tile.w_scales[st][b][st_t]
@@ -370,10 +414,8 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                                                 dst_b[pos & 1U] =
                                                     static_cast<std::uint8_t>(rec >> 8);
                                             }
-                                        }
-                                        if (b1 != e1) {
                                             for (unsigned idx = b1 + p_lane; idx < e1; idx += 32U) {
-                                                const unsigned rec = exc[idx];
+                                                const unsigned rec = __ldg(&exc[idx]);
                                                 const unsigned pos = rec & 255U;
                                                 auto* dst_b = reinterpret_cast<std::uint8_t*>(
                                                     &tile.w_scales[st][b][st_t]
@@ -383,10 +425,10 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                                                     static_cast<std::uint8_t>(rec >> 8);
                                             }
                                         }
-                                        __syncwarp(0xFFFFFFFFU);
                                     }
                                 }
                             }
+                            __syncwarp(0xFFFFFFFFU);
                         }
                         common::cta_mbarrier_arrive(full);
                     }
@@ -399,7 +441,7 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
     }
 
     if constexpr (S::kUseRegRedist) {
-        asm volatile("setmaxnreg.inc.sync.aligned.u32 112;" : : : "memory");
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 224;" : : : "memory");
     }
     const int c_warp      = (threadIdx.x - kProdThreads) >> 5;
     const int lane        = threadIdx.x & 31;
@@ -453,13 +495,13 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
 #pragma unroll 1
         for (int kt = 0; kt < k_tiles; ++kt) {
             const int step       = (Persistent ? epoch * k_tiles : 0) + kt;
-            const int st         = step % kTmaStages;
-            const int scale_slot = (step / 2) % kTmaStages;
-            const int phase      = (step / kTmaStages) & 1;
+            const int st         = step % Stages;
+            const int scale_slot = (step / 2) % Stages;
+            const int phase      = (step / Stages) & 1;
             common::cta_mbarrier_wait(&tile.full[st], phase);
 
             if (first_token >= job.columns) {
-                common::cta_mbarrier_arrive(&tile.empty[st]);
+                if (lane == 0) { common::cta_mbarrier_arrive(&tile.empty[st]); }
                 continue;
             }
 
@@ -471,7 +513,6 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
 #pragma unroll
                 for (int m = 0; m < kMmaTokens; ++m) {
                     const int col0 = first_token + m * 16;
-                    if (col0 >= job.columns) { continue; }
                     common::ldmatrix_x4(
                         a[m][0], a[m][1], a[m][2], a[m][3],
                         common::smem_addr(tile.x[st] +
@@ -501,7 +542,6 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                         if (n + 1 < kMmaRows) { w_cur = load_w(n + 1); }
 #pragma unroll
                         for (int m = 0; m < kMmaTokens; ++m) {
-                            if (first_token + m * 16 >= job.columns) { continue; }
                             auto& d = acc[m][b][n];
                             common::mma_nvfp4_e4m3(d[0], d[1], d[2], d[3], a[m][0], a[m][1],
                                                    a[m][2], a[m][3], cur.x, cur.y, ax[m], cur.z);
@@ -509,7 +549,8 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                     }
                 }
             }
-            common::cta_mbarrier_arrive(&tile.empty[st]);
+            __syncwarp(0xFFFFFFFFU);
+            if (lane == 0) { common::cta_mbarrier_arrive(&tile.empty[st]); }
         }
         ++epoch;
 
@@ -670,8 +711,8 @@ bool matrix_tma_affine(const ExpertMatrixDeviceView& mat, int k_dim) noexcept {
 
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                           std::int32_t preq_scale_tile_tokens, std::int32_t tokens,
-                          bool use_atomic, bool enable_swizzled_tma) noexcept {
-    if (!use_atomic || preq_scale_tile_tokens != 0) { return 0; }
+                          bool use_atomic, int tma_min_avg_load) noexcept {
+    if (!use_atomic || preq_scale_tile_tokens != 0 || tma_min_avg_load <= 0) { return 0; }
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     if (H < 128 || I < 128 || (H % 128) != 0 || (I % 128) != 0) { return 0; }
@@ -682,10 +723,9 @@ int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView&
     const std::int64_t avg_load =
         (static_cast<std::int64_t>(tokens) * spec.top_k) / std::max<std::int32_t>(1, spec.experts);
     if (any_csf) { return (avg_load >= 24) ? 128 : 0; }
-    if (!enable_swizzled_tma) { return 0; }
+    if (avg_load < tma_min_avg_load) { return 0; }
     if (avg_load >= 48) { return 128; }
-    if (avg_load >= 2) { return 64; }
-    return 0;
+    return 64;
 }
 
 void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint8_t* in_scales,
@@ -753,23 +793,23 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
 
         dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
             using ActT = decltype(act);
-            auto run_gu = [&]<bool IsCsf, int TC, int RW, int TW, bool Pers>() {
-                using S            = Nvfp4TmaSmem<true, IsCsf, TC, 128, RW, TW>;
-                constexpr auto kGu = nvfp4_tma_grouped_kernel<true, IsCsf, TC, 128, RW, TW, Pers, ActT>;
+            auto run_gu = [&]<bool IsCsf, int TC, int RW, int TW, int Stg, bool Pers>() {
+                using S            = Nvfp4TmaSmem<true, IsCsf, TC, 128, RW, TW, Stg>;
+                constexpr auto kGu = nvfp4_tma_grouped_kernel<true, IsCsf, TC, 128, RW, TW, Stg, Pers, ActT>;
                 const int smem     = common::prepare_shared<sizeof(S), kGu, true>();
-                const int blocks   = Pers ? std::min((gu_tasks + 1) / 2, sm_count * 2) : gu_tasks;
+                const int blocks   = Pers ? std::min((gu_tasks + 1) / 2, sm_count) : gu_tasks;
                 kGu<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
                     gu_maps, gu_bank, in_quant_div, experts.calibration, scratch.grp, act,
                     scratch.mid_codes, scratch.mid_scales, mid_scale_stride, nullptr, gu_mul, H, I, 0);
             };
             if (eff_cols == 64) {
-                run_gu.template operator()<false, 64, 4, 2, false>();
+                run_gu.template operator()<false, 64, 4, 2, 3, false>();
             } else if (gu_csf) {
-                if (use_pers) { run_gu.template operator()<true, 128, 4, 4, true>(); }
-                else { run_gu.template operator()<true, 128, 4, 4, false>(); }
+                if (use_pers) { run_gu.template operator()<true, 128, 4, 2, 3, true>(); }
+                else { run_gu.template operator()<true, 128, 4, 2, 3, false>(); }
             } else {
-                if (use_pers) { run_gu.template operator()<false, 128, 4, 4, true>(); }
-                else { run_gu.template operator()<false, 128, 4, 4, false>(); }
+                if (use_pers) { run_gu.template operator()<false, 128, 4, 2, 3, true>(); }
+                else { run_gu.template operator()<false, 128, 4, 2, 3, false>(); }
             }
         });
         CUDA_CHECK(cudaGetLastError());
@@ -778,10 +818,9 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
     // 1.5 Zero routed_sum right before Down so it stays hot in L2 for Down's red.v4!
     launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
 
-    // 2. Down Pure TMA
+    // 2. Down Pure TMA (4-stage 8-consumer-warp 2x4 schedule matching linear's 1388-TF inner loop!)
     {
-        const bool wide192        = (eff_cols == 128) && (!dn_csf) && ((H % 384) == 0);
-        const int dn_feat         = wide192 ? 192 : 128;
+        const int dn_feat         = 128;
         const int dn_r_tiles      = (H + dn_feat - 1) / dn_feat;
         const std::size_t sum_b   = static_cast<std::size_t>(tokens) * H * sizeof(float);
         int dn_row_win            = 0;
@@ -816,23 +855,29 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                 w_l2_promo);
         }
         const int dn_tasks = std::max(1, max_jobs * (H / dn_feat));
+        const std::int64_t dn_avg =
+            static_cast<std::int64_t>(total_assign) / std::max<std::int32_t>(1, spec.experts);
+        const bool dn_pers =
+            (eff_cols == 128) && (dn_row_win == 0 || dn_row_win >= dn_r_tiles) &&
+            (((I / kTmaKStep) & 1) == 0) && (dn_avg >= 64);
 
-        auto run_dn = [&]<bool IsCsf, int TC, int F, int RW, int TW>() {
-            using S            = Nvfp4TmaSmem<false, IsCsf, TC, F, RW, TW>;
-            constexpr auto kDn = nvfp4_tma_grouped_kernel<false, IsCsf, TC, F, RW, TW, false, SwiGluAct>;
+        auto run_dn = [&]<bool IsCsf, int TC, int F, int RW, int TW, int Stg, bool Pers>() {
+            using S            = Nvfp4TmaSmem<false, IsCsf, TC, F, RW, TW, Stg>;
+            constexpr auto kDn = nvfp4_tma_grouped_kernel<false, IsCsf, TC, F, RW, TW, Stg, Pers, SwiGluAct>;
             const int smem     = common::prepare_shared<sizeof(S), kDn, true>();
-            kDn<<<dn_tasks, S::kTotalThr, smem, stream>>>(
+            const int blocks   = Pers ? std::min((dn_tasks + 1) / 2, sm_count) : dn_tasks;
+            kDn<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
                 dn_maps, dn_bank, 1.0F, experts.calibration, scratch.grp, SwiGluAct{}, nullptr,
                 nullptr, mid_scale_stride, scratch.routed_sum, dn_mul, H, I, dn_row_win);
         };
         if (eff_cols == 64) {
-            run_dn.template operator()<false, 64, 128, 4, 2>();
+            run_dn.template operator()<false, 64, 128, 2, 4, 4, false>();
         } else if (dn_csf) {
-            run_dn.template operator()<true, 128, 128, 4, 4>();
-        } else if (wide192) {
-            run_dn.template operator()<false, 128, 192, 3, 4>();
+            if (dn_pers) { run_dn.template operator()<true, 128, 128, 2, 4, 4, true>(); }
+            else { run_dn.template operator()<true, 128, 128, 2, 4, 4, false>(); }
         } else {
-            run_dn.template operator()<false, 128, 128, 4, 4>();
+            if (dn_pers) { run_dn.template operator()<false, 128, 128, 2, 4, 4, true>(); }
+            else { run_dn.template operator()<false, 128, 128, 2, 4, 4, false>(); }
         }
         CUDA_CHECK(cudaGetLastError());
     }

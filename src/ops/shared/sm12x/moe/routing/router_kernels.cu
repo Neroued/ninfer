@@ -143,7 +143,7 @@ __global__ void router_token_tile_kernel(const __nv_bfloat16* __restrict__ x,
 //   - BM=16, BN=64, BK=64, 256 threads (WarpRows=1, WarpCols=8): maximizes SM waves for T=5..512!
 //   - BM=64, BN=64, BK=64, 128 threads (WarpRows=2, WarpCols=2): maximizes reuse for T>512!
 // Zero shape hardcoding: handles any hidden % 64 == 0 (and arbitrary ctrl_rows, tokens).
-template <int BM, int BN = 64>
+template <int BM, int BN = 64, bool SplitK = false>
 __global__ __launch_bounds__(BM == 16 ? 256 : 128, 2) void router_bf16_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
     float* __restrict__ scores, std::int32_t ctrl_rows, std::int32_t padded_rows,
@@ -170,9 +170,22 @@ __global__ __launch_bounds__(BM == 16 ? 256 : 128, 2) void router_bf16_mma_kerne
     const int wn = warp / kWRows;
     float acc[kMT][kNT][4] = {};
 
-    const int k_tiles = hidden / BK;
+    const int total_k_tiles = hidden / BK;
+    int kt_begin            = 0;
+    int kt_end              = total_k_tiles;
+    if constexpr (SplitK) {
+        const int sk  = static_cast<int>(gridDim.z);
+        const int sid = static_cast<int>(blockIdx.z);
+        const int per = total_k_tiles / sk;
+        const int rem = total_k_tiles - per * sk;
+        kt_begin      = sid * per + (sid < rem ? sid : rem);
+        kt_end        = kt_begin + per + (sid < rem ? 1 : 0);
+        if (kt_begin >= kt_end) { return; }
+    }
+    const int k_tiles = kt_end - kt_begin;
 
-    auto stage_inputs = [&](int stage, int kt) {
+    auto stage_inputs = [&](int stage, int local_kt) {
+        const int kt = kt_begin + local_kt;
         const int k0 = kt * BK;
         for (int item = tid; item < BM * (BK / 8); item += kThreads) {
             const int r   = item >> 3;
@@ -254,7 +267,12 @@ __global__ __launch_bounds__(BM == 16 ? 256 : 128, 2) void router_bf16_mma_kerne
                 const int row = row0 + (wm * kMT + m) * 16 + (lane >> 2) + (v >> 1) * 8;
                 const int col = token0 + (wn * kNT + n) * 8 + (lane & 3) * 2 + (v & 1);
                 if (row < ctrl_rows && col < tokens) {
-                    scores[static_cast<std::int64_t>(col) * padded_rows + row] = acc[m][n][v];
+                    float* dst = scores + static_cast<std::int64_t>(col) * padded_rows + row;
+                    if constexpr (SplitK) {
+                        atomicAdd(dst, acc[m][n][v]);
+                    } else {
+                        *dst = acc[m][n][v];
+                    }
                 }
             }
         }
@@ -525,28 +543,65 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     } else if (tokens <= 4) {
         router_token_tile_kernel<4><<<ctrl_rows, 256, 0, stream>>>(
             x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
-    } else if (tokens <= 32) {
+    } else if (tokens <= 15) {
         const dim3 grid(ctrl_rows, (tokens + 7) / 8);
         router_token_tile_kernel<8><<<grid, 256, 0, stream>>>(
             x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
     } else if (tokens <= 512 &&
                ((ctrl_rows + 63) / 64) * ((tokens + 63) / 64) < sm_count) {
-        // High-SM-utilization BM=16, BN=64, BK=64 Tensor Core MMA when 64x64 underfills SMs
-        const dim3 grid((ctrl_rows + 15) / 16, (tokens + 63) / 64);
-        router_bf16_mma_kernel<16, 64><<<grid, 256, 0, stream>>>(
-            x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+        // High-SM-utilization BM=16, BN=64, BK=64 Tensor Core MMA with automatic Split-K when
+        // base_ctas < sm_count (saturates all SMs at T=16..512 with L2-resident scratch_scores!).
+        const int gx        = (ctrl_rows + 15) / 16;
+        const int gy        = (tokens + 63) / 64;
+        const int base_ctas = gx * gy;
+        const int k_tiles   = spec.hidden / 64;
+        const int target_sk = std::max(1, (sm_count * 2 + base_ctas - 1) / std::max(base_ctas, 1));
+        const int sk        = std::min({target_sk, std::max(1, k_tiles / 2), 16});
+        if (sk > 1 && k_tiles >= 4) {
+            CUDA_CHECK(cudaMemsetAsync(
+                scratch_scores, 0,
+                static_cast<std::size_t>(tokens) * static_cast<std::size_t>(padded_rows) * sizeof(float),
+                stream));
+            const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy),
+                            static_cast<unsigned>(sk));
+            router_bf16_mma_kernel<16, 64, true><<<grid, 256, 0, stream>>>(
+                x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+        } else {
+            const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+            router_bf16_mma_kernel<16, 64, false><<<grid, 256, 0, stream>>>(
+                x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+        }
     } else {
-        // High-reuse BM=64, BN=64, BK=64 Tensor Core MMA for large prefill batches
-        const dim3 grid((ctrl_rows + 63) / 64, (tokens + 63) / 64);
-        router_bf16_mma_kernel<64, 64><<<grid, 128, 0, stream>>>(
-            x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+        // High-reuse BM=64, BN=64, BK=64 Tensor Core MMA with automatic Split-K when underfilling SMs
+        const int gx        = (ctrl_rows + 63) / 64;
+        const int gy        = (tokens + 63) / 64;
+        const int base_ctas = gx * gy;
+        const int k_tiles   = spec.hidden / 64;
+        const int target_sk = (base_ctas < sm_count)
+                                  ? std::max(1, (sm_count * 2 + base_ctas - 1) / std::max(base_ctas, 1))
+                                  : 1;
+        const int sk = std::min({target_sk, std::max(1, k_tiles / 2), 8});
+        if (sk > 1 && k_tiles >= 4) {
+            CUDA_CHECK(cudaMemsetAsync(
+                scratch_scores, 0,
+                static_cast<std::size_t>(tokens) * static_cast<std::size_t>(padded_rows) * sizeof(float),
+                stream));
+            const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy),
+                            static_cast<unsigned>(sk));
+            router_bf16_mma_kernel<64, 64, true><<<grid, 128, 0, stream>>>(
+                x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+        } else {
+            const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+            router_bf16_mma_kernel<64, 64, false><<<grid, 128, 0, stream>>>(
+                x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 
     // Stage 2: PDL-chained Warp-Per-Token TopK Selection (4 tokens/CTA, zero barriers)
     const dim3 sel_grid((tokens + 3) / 4);
     auto launch_topk = [&]<MoeRoutingKind K>() {
-        if (tokens <= 32) {
+        if (tokens <= 15) {
             CUDA_CHECK(pdl::launch_dependent(
                 pdl::LaunchConfig{sel_grid, dim3(128), 0, stream}, topk_select_warp_kernel<K>,
                 scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate, spec.experts,

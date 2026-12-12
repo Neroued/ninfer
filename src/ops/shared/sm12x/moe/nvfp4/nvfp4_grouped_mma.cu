@@ -755,7 +755,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               const void* residual, void* out, DType out_dtype,
                               MoeEpilogue epilogue, const Nvfp4MoeScratch& scratch, int sm_count,
                               std::size_t l2_bytes, int grouped_waves_per_sm,
-                              bool enable_swizzled_tma, bool compact_sm_schedule, int tile_n,
+                              int tma_min_avg_load, bool compact_sm_schedule, int tile_n,
                               bool use_atomic, cudaStream_t stream) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
@@ -763,7 +763,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const std::int32_t E = spec.experts;
 
     const int tma_cols = select_nvfp4_tma_cols(spec, experts.bank, preq_scale_tile_tokens,
-                                               tokens, use_atomic, enable_swizzled_tma);
+                                               tokens, use_atomic, tma_min_avg_load);
     const bool use_tma = (tma_cols > 0);
     const int eff_tile_n =
         use_tma ? tma_cols

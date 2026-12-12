@@ -242,10 +242,12 @@ class QwenOutputDecoder final : public StreamingOutputDecoder {
 public:
     QwenOutputDecoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
                       std::vector<std::string> stop_strings, bool starts_in_reasoning,
-                      std::shared_ptr<const Contract> tool_contract, std::string continuation)
+                      std::shared_ptr<const Contract> tool_contract, QwenChatProtocol protocol,
+                      std::string continuation)
         : tok_(std::move(tok)),
           eos_ids_(std::move(eos_ids)),
           matcher_(std::move(stop_strings)),
+          protocol_(protocol),
           in_reasoning_(starts_in_reasoning),
           contract_(std::move(tool_contract)),
           continuation_(std::move(continuation)) {
@@ -490,7 +492,7 @@ private:
                 std::string rest = think_pending_.substr(pos + kThinkClose.size());
                 think_pending_.clear();
                 in_reasoning_              = false;
-                strip_post_think_newlines_ = 2; // Strip canonical \n\n framing after </think>
+                strip_post_think_newlines_ = protocol_ == QwenChatProtocol::Qwen4 ? 0 : 2;
                 if (!rest.empty()) process_post_reasoning(rest);
             } else {
                 const std::size_t hold = suffix_prefix(think_pending_, kThinkClose);
@@ -703,10 +705,12 @@ private:
         case State::Text: {
             const std::size_t marker = input.find(kToolOpen);
             if (marker != std::string::npos) {
-                const std::string_view before  = input.substr(0, marker);
-                const std::string_view trimmed = rtrim_format_whitespace(before);
-                emit_content(std::string(trimmed));
-                preamble_.assign(before.substr(trimmed.size()));
+                const auto before = input.substr(0, marker);
+                const auto visible = protocol_ == QwenChatProtocol::Qwen4
+                                         ? before
+                                         : rtrim_format_whitespace(before);
+                emit_content(std::string(visible));
+                preamble_.assign(before.substr(visible.size()));
                 consume(marker);
                 state_ = State::Header;
                 return true;
@@ -716,7 +720,9 @@ private:
                 return false;
             }
             std::size_t count = input.size() - suffix_prefix(input, kToolOpen);
-            while (count > 0 && is_format_whitespace(input[count - 1])) --count;
+            if (protocol_ == QwenChatProtocol::Legacy) {
+                while (count > 0 && is_format_whitespace(input[count - 1])) --count;
+            }
             std::size_t complete = 0;
             while (complete < count) {
                 const std::size_t n = codepoint_bytes(input.substr(complete, count - complete));
@@ -908,6 +914,7 @@ private:
     text::Utf8IncrementalDecoder utf8_dec_;
     StopStringMatcher matcher_;
 
+    QwenChatProtocol protocol_;
     bool in_reasoning_             = false;
     int strip_post_think_newlines_ = 0;
     std::string think_pending_;
@@ -950,10 +957,11 @@ std::unique_ptr<StreamingOutputDecoder>
 make_qwen_output_decoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
                          std::vector<std::string> stop_strings, bool starts_in_reasoning,
                          std::shared_ptr<const ToolCallOutputContract> tool_contract,
-                         std::string continuation) {
+                         QwenChatProtocol protocol, std::string continuation) {
     return std::make_unique<QwenOutputDecoder>(std::move(tok), std::move(eos_ids),
                                                std::move(stop_strings), starts_in_reasoning,
-                                               std::move(tool_contract), std::move(continuation));
+                                               std::move(tool_contract), protocol,
+                                               std::move(continuation));
 }
 
 } // namespace ninfer::frontend::qwen_detail

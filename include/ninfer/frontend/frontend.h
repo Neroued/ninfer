@@ -20,6 +20,12 @@
 
 namespace ninfer::frontend {
 
+enum class QwenChatProtocol : std::uint8_t { Legacy = 0, Qwen4 = 1 };
+
+[[nodiscard]] QwenChatProtocol detect_qwen_chat_protocol(std::string_view tokenizer_config_json);
+[[nodiscard]] std::span<const std::string_view>
+qwen_visible_added_tokens(QwenChatProtocol protocol) noexcept;
+
 struct PrepareOptions {
     // When true and the request has media, skip dummy placeholder tokenization so L2
     // MultimodalPreprocessor performs single-pass literal_spans-protected segmented tokenization.
@@ -45,6 +51,8 @@ struct PreparedPrompt {
     std::vector<context::MultimodalTag> mm_tags{};
     std::vector<protocol::MediaRef> media_refs{};
     std::vector<text::ByteSpan> literal_spans{};
+    // Byte offsets where tokenization restarts, including between adjacent data parts.
+    std::vector<std::size_t> segment_boundaries{};
     std::vector<MediaPlaceholderSpan> media_placeholders{};
     // Byte boundaries aligned with semantic_boundary_roles (used for deferred multimodal expansion).
     std::vector<std::size_t> semantic_byte_boundaries{};
@@ -57,8 +65,9 @@ struct PreparedPrompt {
     std::optional<OutputConstraint> constraint{};
     std::string reasoning_close;
     std::string continuation;
-    bool starts_in_reasoning = false;
-    bool tokenized           = true;
+    QwenChatProtocol chat_protocol = QwenChatProtocol::Legacy;
+    bool starts_in_reasoning       = false;
+    bool tokenized                 = true;
 
     [[nodiscard]] bool has_multimodal() const noexcept { return !media_refs.empty(); }
 };
@@ -143,6 +152,7 @@ struct TextFrontendConfig {
     // Optional real BPE tokenizer; when null, falls back to deterministic UTF-8 byte tokens
     // (0..255).
     std::shared_ptr<const text::Tokenizer> tokenizer{};
+    std::string tokenizer_config_json;
     // Optional custom Jinja chat template; empty uses the family's canonical template.
     std::string chat_template_source;
     // Optional server-level JSON object merged as defaults into chat_template_kwargs.

@@ -474,14 +474,20 @@ struct RouterRuntime::Impl {
                 }
                 if (need_tok_boot) {
                     try {
+                        const auto proto =
+                            frontend_family == "qwen"
+                                ? frontend::detect_qwen_chat_protocol(h.tokenizer_config_json)
+                                : frontend::QwenChatProtocol::Legacy;
                         text::TokenizerResources tres{};
                         tres.tokenizer_json        = h.tokenizer_json;
                         tres.tokenizer_config_json = h.tokenizer_config_json;
+                        tres.visible_added_tokens  = frontend::qwen_visible_added_tokens(proto);
                         auto tok = std::make_shared<text::Tokenizer>(tres);
                         frontend::TextFrontendConfig fcfg{};
                         fcfg.model_id             = !h.model_id.empty() ? h.model_id : config.model_id;
                         fcfg.tokenizer            = std::move(tok);
-                        fcfg.chat_template_source = h.chat_template_jinja;
+                        fcfg.tokenizer_config_json = h.tokenizer_config_json;
+                        fcfg.chat_template_source  = h.chat_template_jinja;
                         fcfg.block_tokens         = h.block_tokens > 0 ? h.block_tokens : 64U;
                         fcfg.eos_token_ids        = h.eos_token_ids;
                         std::shared_ptr<frontend::TextFrontend> new_fe =
@@ -1086,6 +1092,8 @@ struct RouterRuntime::Impl {
             dreq.media_refs      = s->prepared.media_refs;
             dreq.rendered_prompt = s->prepared.rendered_prompt;
             dreq.literal_spans   = s->prepared.literal_spans;
+            dreq.segment_boundaries.assign(s->prepared.segment_boundaries.begin(),
+                                           s->prepared.segment_boundaries.end());
             dreq.media_placeholders.reserve(s->prepared.media_placeholders.size());
             for (const auto& mp : s->prepared.media_placeholders) {
                 dreq.media_placeholders.push_back(serve::MuxMediaPlaceholder{
@@ -1204,6 +1212,8 @@ struct RouterRuntime::Impl {
             preq.media_refs      = s->prepared.media_refs;
             preq.rendered_prompt = s->prepared.rendered_prompt;
             preq.literal_spans   = s->prepared.literal_spans;
+            preq.segment_boundaries.assign(s->prepared.segment_boundaries.begin(),
+                                           s->prepared.segment_boundaries.end());
             preq.media_placeholders.reserve(s->prepared.media_placeholders.size());
             for (const auto& mp : s->prepared.media_placeholders) {
                 preq.media_placeholders.push_back(serve::MuxMediaPlaceholder{

@@ -31,7 +31,8 @@ std::size_t find_marker(const text::TemplateOutput& output, std::string_view mar
 } // namespace
 
 PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
-                                   std::span<const std::uint8_t> media_is_video) {
+                                   std::span<const std::uint8_t> media_is_video,
+                                   std::span<const std::uint32_t> media_tags) {
     PromptLayout result;
     const std::string_view source = output.text;
 
@@ -72,7 +73,25 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         pos = next;
     }
 
-    // Extract template-emitted Qwen vision placeholders in input order, ignoring any user literal text.
+    // Tool results can be rendered in call order. Anchors distinguish even identical pads.
+    std::vector<std::size_t> media_order;
+    if (!media_tags.empty()) {
+        std::vector<bool> seen(media_is_video.size());
+        for (const auto& region : output.regions) {
+            const auto tag = std::ranges::lower_bound(media_tags, region.tag);
+            if (tag == media_tags.end() || *tag != region.tag) continue;
+            const auto index = static_cast<std::size_t>(tag - media_tags.begin());
+            if (region.begin != region.end || index >= seen.size() || seen[index])
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "chat template emitted an invalid or repeated media anchor");
+            media_order.push_back(index);
+            seen[index] = true;
+        }
+        if (!media_order.empty() && media_order.size() != media_is_video.size())
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "chat template omitted a media anchor");
+    }
+
     for (std::size_t pos = 0; pos < source.size();) {
         const auto image = find_marker(output, kImagePad, pos);
         const auto video = find_marker(output, kVideoPad, pos);
@@ -88,7 +107,8 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
             throw RequestError(RequestErrorKind::InvalidRequest,
                                "chat template media pad requires a complete Qwen vision wrapper");
         }
-        const std::size_t index = result.media_placeholders.size();
+        const auto ordinal = result.media_placeholders.size();
+        const auto index   = ordinal < media_order.size() ? media_order[ordinal] : ordinal;
         if (index >= media_is_video.size() || (media_is_video[index] != 0) != is_video) {
             throw RequestError(RequestErrorKind::InvalidRequest,
                                "chat template media placeholders do not match input media items");
@@ -102,6 +122,44 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                            "chat template did not emit placeholders for all input media items");
     }
     return result;
+}
+
+std::vector<std::size_t> extract_segment_boundaries(text::TemplateOutput& output) {
+    std::vector<std::size_t> boundaries;
+    std::optional<std::size_t> data_begin;
+    const auto end_segment = [&](std::size_t end) {
+        if (data_begin && *data_begin < end) output.literal_spans.push_back({*data_begin, end});
+    };
+    const auto original_literals = output.literal_spans.size();
+    for (const auto& region : output.regions) {
+        if (region.tag != kControlTag && region.tag != kDataTag) continue;
+        if (region.begin != region.end)
+            throw std::logic_error("Qwen4 segment markers must be empty");
+        end_segment(region.begin);
+        if (boundaries.empty() || boundaries.back() != region.begin)
+            boundaries.push_back(region.begin);
+        data_begin = region.tag == kDataTag ? std::optional(region.begin) : std::nullopt;
+    }
+    if (boundaries.empty()) return boundaries;
+    end_segment(output.text.size());
+    if (output.literal_spans.size() != original_literals) {
+        std::inplace_merge(
+            output.literal_spans.begin(),
+            output.literal_spans.begin() + static_cast<std::ptrdiff_t>(original_literals),
+            output.literal_spans.end(), [](auto a, auto b) { return a.begin < b.begin; });
+        std::size_t count = 0;
+        for (auto span : output.literal_spans) {
+            if (count && span.begin <= output.literal_spans[count - 1].end)
+                output.literal_spans[count - 1].end =
+                    std::max(output.literal_spans[count - 1].end, span.end);
+            else
+                output.literal_spans[count++] = span;
+        }
+        output.literal_spans.resize(count);
+    }
+    std::erase_if(boundaries,
+                  [&](auto offset) { return offset == 0 || offset == output.text.size(); });
+    return boundaries;
 }
 
 } // namespace ninfer::frontend::qwen_detail

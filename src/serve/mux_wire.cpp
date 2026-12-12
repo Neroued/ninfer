@@ -356,6 +356,7 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     if (m.rewrite_recovery_frontier.has_value()) w.u32(*m.rewrite_recovery_frontier);
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
+    if (!m.segment_boundaries.empty()) w.u64_vec(m.segment_boundaries);
     return w.take();
 }
 
@@ -394,6 +395,7 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
             }
         }
     }
+    if (r.has_more()) m.segment_boundaries = r.u64_vec();
     return m;
 }
 
@@ -493,6 +495,7 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.u8(m.has_draft_context ? 1U : 0U);
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
+    if (!m.segment_boundaries.empty()) w.u64_vec(m.segment_boundaries);
     return w.take();
 }
 
@@ -542,6 +545,7 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
             }
         }
     }
+    if (r.has_more()) m.segment_boundaries = r.u64_vec();
     return m;
 }
 

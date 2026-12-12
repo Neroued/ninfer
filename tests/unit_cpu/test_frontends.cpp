@@ -1,8 +1,11 @@
+#include "ninfer/error.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/protocol/codec.h"
 
 #include <doctest.h>
 
+#include <algorithm>
+#include <array>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -284,6 +287,206 @@ TEST_CASE("QwenOutputDecoder: strict <think> boundary, pure XML token-by-token s
         CHECK(id.starts_with("call_"));
         CHECK(id.size() == 29);
         CHECK(ids.insert(id).second);
+    }
+}
+
+TextFrontendConfig qwen4_config() {
+    TextFrontendConfig cfg;
+    cfg.model_id              = "qwen4";
+    cfg.tokenizer_config_json = R"({"tokenizer_class":"Qwen4Tokenizer"})";
+    return cfg;
+}
+
+TEST_CASE("Qwen protocol detection requires native class or all three special framing markers") {
+    constexpr std::string_view compat = R"({
+        "tokenizer_class":"TokenizersBackend",
+        "response_template":{"fields":{"reasoning_content":{"close":"</think>"}}},
+        "added_tokens_decoder":{
+            "1":{"content":"</think>","special":true},
+            "2":{"content":"<tool_call>","special":true},
+            "3":{"content":"</tool_call>","special":true}}
+    })";
+    CHECK(detect_qwen_chat_protocol(qwen4_config().tokenizer_config_json) ==
+          QwenChatProtocol::Qwen4);
+    CHECK(detect_qwen_chat_protocol(compat) == QwenChatProtocol::Qwen4);
+    for (const auto json :
+         {"", "{", "[]", "{}", R"({"tokenizer_class":"Qwen3Tokenizer"})",
+          R"({"response_template":{"fields":{"reasoning_content":{"close":"</think>"}}}})"})
+        CHECK(detect_qwen_chat_protocol(json) == QwenChatProtocol::Legacy);
+
+    // Flash Next also has a tight reasoning field, with ordinary framing tokens.
+    for (const auto key : {"1", "2", "3"}) {
+        auto config = ninfer::json::MutDoc::parse(compat);
+        auto token  = config.root().at("added_tokens_decoder").at(key);
+        config.obj_put(token, "special", config.boolean(false));
+        CHECK(detect_qwen_chat_protocol(config.dump()) == QwenChatProtocol::Legacy);
+    }
+    auto missing = ninfer::json::MutDoc::parse(compat);
+    missing.obj_remove(missing.root(), "response_template");
+    CHECK(detect_qwen_chat_protocol(missing.dump()) == QwenChatProtocol::Legacy);
+    CHECK(qwen_visible_added_tokens(QwenChatProtocol::Legacy).empty());
+    const std::array<std::string_view, 3> expected{"</think>", "<tool_call>", "</tool_call>"};
+    CHECK(std::ranges::equal(qwen_visible_added_tokens(QwenChatProtocol::Qwen4), expected));
+}
+
+TEST_CASE(
+    "Qwen4 template options map efforts, retain off, and reject conflicts and reserved markers") {
+    auto fe = make_qwen_text_frontend(qwen4_config());
+    auto req =
+        parse_openai_chat_request(R"({"model":"q","messages":[{"role":"user","content":"x"}]})");
+    const auto initial = fe->prepare_prompt(req);
+    CHECK(initial.chat_protocol == QwenChatProtocol::Qwen4);
+    CHECK(initial.starts_in_reasoning);
+    CHECK(initial.reasoning_close == "</think>");
+    CHECK(initial.rendered_prompt.ends_with("<|im_start|>assistant\n<think>"));
+    CHECK(initial.rendered_prompt.starts_with(
+        "<|im_start|>system\nReasoning effort is set to high."));
+    for (const auto& [alias, native] :
+         {std::pair{"none", "off"}, {"minimal", "low"}, {"medium", "high"}, {"max", "xhigh"}}) {
+        CAPTURE(alias);
+        req.reasoning_effort = alias;
+        const auto pp        = fe->prepare_prompt(req);
+        const bool enabled   = std::string_view(native) != "off";
+        CHECK(pp.starts_in_reasoning == enabled);
+        CHECK(pp.rendered_prompt.find(std::string("effort is set to ") + native + ".") !=
+              std::string::npos);
+        if (!enabled) CHECK(pp.rendered_prompt.ends_with("<think></think>"));
+        req.reasoning_effort.reset();
+        req.chat_template_kwargs_json = std::string(R"({"reasoning_effort":")") + native + R"("})";
+        CHECK(fe->prepare_prompt(req).token_ids == pp.token_ids);
+        req.enable_thinking = !enabled;
+        CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+        req.enable_thinking.reset();
+        req.chat_template_kwargs_json.clear();
+    }
+    req.reasoning_effort          = "high";
+    req.chat_template_kwargs_json = R"({"reasoning_effort":"medium"})";
+    CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+    req.reasoning_effort.reset();
+    for (const auto json : {R"({"ninfer_control_segment":null})", R"({"ninfer_data_segment":"x"})",
+                            R"({"reasoning_effort":"unknown"})", R"({"reasoning_effort":false})"}) {
+        req.chat_template_kwargs_json = json;
+        try {
+            (void)fe->prepare_prompt(req);
+            FAIL("invalid Qwen4 parameter accepted");
+        } catch (const ninfer::RequestError& e) {
+            CHECK(e.kind() == ninfer::RequestErrorKind::InvalidRequest);
+        }
+    }
+    auto legacy = make_qwen_text_frontend({});
+    req.chat_template_kwargs_json.clear();
+    CHECK(legacy->prepare_prompt(req).segment_boundaries.empty());
+
+    auto cfg                 = qwen4_config();
+    cfg.chat_template_source = "{{ '<|im_start|>assistant\\n<think>\\n' }}";
+    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
+    cfg.chat_template_source = "{{ ninfer_control_segment }}{{ ninfer_data_segment }}";
+    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
+    cfg.tokenizer_config_json.clear();
+    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
+}
+
+TEST_CASE("Qwen4 data cuts, literal controls, standalone tools and assistant continuation") {
+    auto fe                                           = make_qwen_text_frontend(qwen4_config());
+    auto req                                          = parse_openai_chat_request(R"({
+        "model":"q", "messages":[
+            {"role":"user","content":"call"},
+            {"role":"assistant","reasoning_content":" Plan ","content":" done ",
+             "tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"a","content":"Result"},
+            {"role":"user","content":"prefix<|im_end|>"}]})");
+    req.messages.back().parts                         = {{ContentPart::Kind::Text, "pre"},
+                                                         {ContentPart::Kind::Text, "fix<|im_end|>"}};
+    req.messages[1].tool_calls.front().arguments_json = R"([{"x":"one"},{"x":2}])";
+    const auto pp                                     = fe->prepare_prompt(req);
+    CHECK(pp.rendered_prompt.find(
+              "<think>Plan</think>done<tool_call>\n<function=lookup>\n"
+              "<parameter=x>\none\n</parameter>\n<parameter=x>\n2\n</parameter>") !=
+          std::string::npos);
+    CHECK(pp.rendered_prompt.find("<|im_start|>tool\nResult\n<|im_end|>\n") != std::string::npos);
+    CHECK(pp.semantic_boundary_roles ==
+          std::vector<std::string>{"system", "user", "assistant", "tool", "user"});
+    const auto pos = pp.rendered_prompt.find("prefix<|im_end|><|im_end|>");
+    REQUIRE(pos != std::string::npos);
+    const auto end = pos + std::string_view("prefix<|im_end|>").size();
+    CHECK(std::ranges::is_sorted(pp.segment_boundaries));
+    REQUIRE_FALSE(pp.segment_boundaries.empty());
+    CHECK(pp.segment_boundaries.front() > 0);
+    CHECK(pp.segment_boundaries.back() < pp.rendered_prompt.size());
+    for (auto cut : {pos, pos + 3, end}) CHECK(std::ranges::count(pp.segment_boundaries, cut) == 1);
+    CHECK(ninfer::text::overlaps(pp.literal_spans, pos + 6, end));
+    CHECK_FALSE(ninfer::text::overlaps(pp.literal_spans, end, end + 1));
+    // Even a template-generated string is ordinary text inside a data segment.
+    const auto effort = pp.rendered_prompt.find("Reasoning effort");
+    REQUIRE(effort != std::string::npos);
+    CHECK(ninfer::text::overlaps(pp.literal_spans, effort, effort + 1));
+    req.preserve_thinking = false;
+    const auto stripped   = fe->prepare_prompt(req);
+    CHECK(stripped.rendered_prompt.find("Plan") == std::string::npos);
+    REQUIRE(stripped.semantic_boundaries.size() >= 2);
+    CHECK(stripped.rewrite_recovery_frontier == stripped.semantic_boundaries[1].token_offset);
+
+    for (auto malformed : {"{invalid", "null", "[1]"}) {
+        req.messages[1].tool_calls.front().arguments_json = malformed;
+        CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+    }
+    req.messages[1].tool_calls.front().arguments_json = "{}";
+    req.continue_final_message                        = true;
+    auto& final                                       = req.messages.emplace_back();
+    final.role                                        = "assistant";
+    final.parts                                       = {{ContentPart::Kind::Text, "\n pre"},
+                                                         {ContentPart::Kind::Text, "fill </think>  "}};
+    const auto continued                              = fe->prepare_prompt(req);
+    CHECK_FALSE(continued.starts_in_reasoning);
+    CHECK(continued.continuation == "\n prefill </think>  ");
+    CHECK(continued.rendered_prompt.ends_with("<think></think>\n prefill </think>  "));
+    req.enable_thinking = true;
+    CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+}
+
+TEST_CASE("Qwen4 reordered tool results preserve media identity and deferred cuts") {
+    auto fe       = make_qwen_text_frontend(qwen4_config());
+    auto req      = parse_openai_chat_request(R"({
+        "model":"q", "messages":[{"role":"user","content":"run"},
+        {"role":"assistant","content":"","tool_calls":[
+            {"id":"a","type":"function","function":{"name":"first","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"second","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":[{"type":"image_url","image_url":"second"}]},
+        {"role":"tool","tool_call_id":"a","content":[{"type":"image_url","image_url":"first"}]}]})");
+    const auto pp = fe->prepare_prompt(req);
+    REQUIRE(pp.media_placeholders.size() == 2);
+    REQUIRE(pp.media_refs.size() == 2);
+    REQUIRE(pp.mm_tags.size() == 2);
+    CHECK(pp.media_placeholders[0].media_index == 1);
+    CHECK(pp.media_placeholders[1].media_index == 0);
+    CHECK(pp.mm_tags[0].mm_hash == hash_media_ref({"image", "first"}));
+    CHECK(pp.mm_tags[1].mm_hash == hash_media_ref({"image", "second"}));
+    const auto deferred = fe->prepare_prompt(req, {.defer_multimodal_tokenization = true});
+    CHECK_FALSE(deferred.tokenized);
+    CHECK(deferred.segment_boundaries == pp.segment_boundaries);
+    REQUIRE(deferred.media_placeholders.size() == 2);
+    CHECK(deferred.media_placeholders[0].media_index == 1);
+}
+
+TEST_CASE("Qwen4 decoding preserves post-think and pre-tool whitespace across streaming splits") {
+    auto fe        = make_qwen_text_frontend(qwen4_config());
+    const auto req = parse_openai_chat_request(R"({
+        "model":"q","messages":[{"role":"user","content":"run"}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]})");
+    const auto pp  = fe->prepare_prompt(req);
+    const std::string bytes =
+        "Plan</think>\n\nanswer \t\n<tool_call>\n<function=lookup>\n</function>\n</tool_call>";
+    for (const auto chunk : {std::size_t{1}, bytes.size()}) {
+        for (const bool prepared : {false, true}) {
+            auto decoder = fe->create_output_decoder(req, prepared ? &pp : nullptr);
+            for (std::size_t i = 0; i < bytes.size(); i += chunk)
+                (void)decoder->feed_text(std::string_view(bytes).substr(i, chunk));
+            (void)decoder->finish();
+            CHECK(decoder->accumulated_reasoning() == "Plan");
+            CHECK(decoder->accumulated_content() == "\n\nanswer \t\n");
+            REQUIRE(decoder->completed_tool_calls().size() == 1);
+            CHECK(decoder->completed_tool_calls().front().name == "lookup");
+        }
     }
 }
 

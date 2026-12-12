@@ -1881,6 +1881,8 @@ struct ServingRuntime::Impl {
                 prep->mm_tags         = std::move(rspec.mm_tags);
                 prep->media_refs      = std::move(preq.media_refs);
                 prep->literal_spans   = std::move(preq.literal_spans);
+                prep->segment_boundaries.assign(preq.segment_boundaries.begin(),
+                                                preq.segment_boundaries.end());
                 prep->media_placeholders.reserve(preq.media_placeholders.size());
                 for (const auto& mp : preq.media_placeholders) {
                     prep->media_placeholders.push_back(frontend::MediaPlaceholderSpan{
@@ -2128,6 +2130,8 @@ struct ServingRuntime::Impl {
                 prep->mm_tags         = std::move(rspec.mm_tags);
                 prep->media_refs      = std::move(dreq.media_refs);
                 prep->literal_spans   = std::move(dreq.literal_spans);
+                prep->segment_boundaries.assign(dreq.segment_boundaries.begin(),
+                                                dreq.segment_boundaries.end());
                 prep->media_placeholders.reserve(dreq.media_placeholders.size());
                 for (const auto& mp : dreq.media_placeholders) {
                     prep->media_placeholders.push_back(frontend::MediaPlaceholderSpan{

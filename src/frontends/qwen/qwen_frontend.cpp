@@ -1,4 +1,6 @@
 #include "qwen/internal.h"
+#include "qwen4_template.h"
+#include "text_unicode.h"
 
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
@@ -6,6 +8,7 @@
 #include "ninfer/text/jinja.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -15,6 +18,41 @@
 #include <vector>
 
 namespace ninfer::frontend {
+
+std::span<const std::string_view> qwen_visible_added_tokens(QwenChatProtocol protocol) noexcept {
+    static constexpr std::array markers{qwen_detail::kThinkClose, qwen_detail::kToolOpen,
+                                        qwen_detail::kToolClose};
+    if (protocol == QwenChatProtocol::Qwen4) return markers;
+    return {};
+}
+
+QwenChatProtocol detect_qwen_chat_protocol(std::string_view tokenizer_config_json) {
+    if (tokenizer_config_json.empty()) return QwenChatProtocol::Legacy;
+    try {
+        const auto doc    = json::Doc::parse(tokenizer_config_json);
+        const auto config = doc.root();
+        if (config.find("tokenizer_class").try_string() == "Qwen4Tokenizer")
+            return QwenChatProtocol::Qwen4;
+        const auto added = config.find("added_tokens_decoder");
+        if (!added.is_object() ||
+            config.ptr("/response_template/fields/reasoning_content/close").try_string() !=
+                qwen_detail::kThinkClose)
+            return QwenChatProtocol::Legacy;
+        for (auto marker : qwen_visible_added_tokens(QwenChatProtocol::Qwen4)) {
+            bool found = false;
+            for (const auto& [id, token] : added.object()) {
+                if (token.find("content").try_string() == marker &&
+                    token.find("special").try_bool() == true) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return QwenChatProtocol::Legacy;
+        }
+        return QwenChatProtocol::Qwen4;
+    } catch (const json::JsonError&) { return QwenChatProtocol::Legacy; }
+}
+
 namespace {
 
 using namespace qwen_detail;
@@ -108,13 +146,20 @@ constexpr std::string_view kDefaultQwenChatTemplate = R"JINJA(
 
 bool is_reserved_template_key(std::string_view key) noexcept {
     static const std::unordered_set<std::string_view> kReserved{
-        "messages",        "tools",
+        "messages",
+        "tools",
+        kControlSegment,
+        kDataSegment,
         "add_generation_prompt",
         "continue_final_message",
-        "bos_token",       "eos_token",
-        "pad_token",       "unk_token",
-        "sep_token",       "cls_token",
-        "mask_token",      "additional_special_tokens",
+        "bos_token",
+        "eos_token",
+        "pad_token",
+        "unk_token",
+        "sep_token",
+        "cls_token",
+        "mask_token",
+        "additional_special_tokens",
     };
     return kReserved.contains(key);
 }
@@ -131,6 +176,134 @@ void merge_json_object(json::MutDoc& doc, json::MutVal dst, json::Val src, bool 
                                    std::string(k));
         }
         doc.obj_put(dst, k, doc.copy(v));
+    }
+}
+
+std::string_view qwen4_effort(std::string_view effort) {
+    if (effort == "none") return "off";
+    if (effort == "minimal") return "low";
+    if (effort == "medium") return "high";
+    if (effort == "max") return "xhigh";
+    if (effort == "off" || effort == "low" || effort == "high" || effort == "xhigh") return effort;
+    throw RequestError(RequestErrorKind::InvalidRequest,
+                       "invalid reasoning_effort template parameter");
+}
+
+void validate_qwen4_tokenizer(const text::Tokenizer& tokenizer) {
+    const auto visible = qwen_visible_added_tokens(QwenChatProtocol::Qwen4);
+    for (const auto marker : {std::string_view("<|im_start|>"), std::string_view("<|im_end|>"),
+                              kThinkOpen, kThinkClose, kToolOpen, kToolClose}) {
+        const auto ids = tokenizer.encode(marker);
+        if (ids.size() != 1 || ids == tokenizer.encode(marker, {.parse_added_tokens = false}))
+            throw std::invalid_argument("Qwen4 tokenizer must provide an added token for " +
+                                        std::string(marker));
+        if (std::ranges::find(visible, marker) != visible.end() &&
+            tokenizer.decoded_token(ids.front()).special)
+            throw std::invalid_argument("Qwen4 tokenizer must expose " + std::string(marker) +
+                                        " via visible_added_tokens");
+    }
+}
+
+void add_segment_markers(json::MutDoc& ctx, json::MutVal root,
+                         std::vector<text::TemplateInputRegion>& regions) {
+    ctx.obj_put(root, kControlSegment, ctx.str(""));
+    ctx.obj_put(root, kDataSegment, ctx.str(""));
+    regions.push_back({"/" + std::string(kControlSegment), kControlTag});
+    regions.push_back({"/" + std::string(kDataSegment), kDataTag});
+}
+
+std::optional<text::ByteSpan> unique_region(const text::TemplateOutput& output, std::uint32_t tag) {
+    std::optional<text::ByteSpan> result;
+    for (const auto& region : output.regions) {
+        if (region.tag != tag) continue;
+        if (result) return std::nullopt;
+        result = text::ByteSpan{region.begin, region.end};
+    }
+    return result;
+}
+
+void validate_protocol(const text::JinjaTemplate& tmpl, QwenChatProtocol protocol,
+                       json::MutVal special_tokens, std::span<const std::string> controls) {
+    auto ctx = json::MutDoc::parse(R"({
+        "add_generation_prompt":false, "continue_final_message":false,
+        "messages":[
+            {"role":"user","content":"Question"},
+            {"role":"assistant","content":"","reasoning_content":"Plan","tool_calls":[
+                {"type":"function","id":"call","function":{"name":"lookup","arguments":{}}}]},
+            {"role":"tool","tool_call_id":"call","content":"Result"}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+    })");
+    for (const auto& [key, value] : special_tokens.object())
+        ctx.obj_put(ctx.root(), key, ctx.copy(value));
+    constexpr std::uint32_t tool_tag = 3;
+    std::vector<text::TemplateInputRegion> regions{{"/messages/2/content", tool_tag}};
+    add_segment_markers(ctx, ctx.root(), regions);
+    bool tight = false, standalone = false, control = false, data = false;
+    try {
+        const auto probe = tmpl.render(
+            ctx.root(), {.checkpoint = {}, .regions = regions, .control_variables = controls});
+        for (const auto& region : probe.regions) {
+            control |= region.tag == kControlTag;
+            data |= region.tag == kDataTag;
+        }
+        const auto tool   = unique_region(probe, tool_tag);
+        const auto layout = inspect_prompt_layout(probe, {});
+        for (const auto& turn : layout.messages) {
+            if (!turn.closed) continue;
+            const auto body =
+                std::string_view(probe.text)
+                    .substr(turn.content_begin, turn.content_end - turn.content_begin);
+            if (turn.role == "assistant" && body.starts_with("<think>Plan</think>")) tight = true;
+            if (turn.role == "tool" && tool && tool->begin == turn.content_begin &&
+                tool->end + 1 == turn.content_end && body == "Result\n")
+                standalone = true;
+        }
+    } catch (const std::invalid_argument& error) {
+        // Legacy custom templates may support only a subset of conversations.
+        if (protocol == QwenChatProtocol::Qwen4)
+            throw std::invalid_argument(
+                std::string("Qwen4 chat template tool-turn probe failed: ") + error.what());
+    }
+    if (protocol == QwenChatProtocol::Qwen4 && !(tight && standalone && control && data))
+        throw std::invalid_argument("Qwen4 tokenizer requires tight thinking, standalone tool "
+                                    "turns, and Qwen4 segment markers");
+    if (protocol == QwenChatProtocol::Legacy && (control || data || (tight && standalone)))
+        throw std::invalid_argument("legacy tokenizer cannot use a Qwen4 chat template");
+}
+
+json::MutVal tool_arguments(json::MutDoc& ctx, const protocol::ToolCallRecord& call,
+                            std::size_t message, std::size_t index, QwenChatProtocol protocol) {
+    const bool qwen4   = protocol == QwenChatProtocol::Qwen4;
+    const auto invalid = [&](std::string reason) {
+        auto diagnostic = "messages[" + std::to_string(message) + "].tool_calls[" +
+                          std::to_string(index) + "] ('" + call.name + "'): arguments " + reason;
+        if (qwen4) throw RequestError(RequestErrorKind::InvalidRequest, std::move(diagnostic));
+        // Legacy callers rely on replaying truncated history with an empty argument object.
+        ninfer::log::warn("qwen_frontend", diagnostic + "; coercing history entry to {}");
+        return ctx.obj();
+    };
+    std::string_view bytes = call.arguments_json;
+    if (qwen4) {
+        namespace uni = text::unicode_internal;
+        const auto range =
+            uni::trim_utf8(bytes, true, true, uni::is_python_whitespace, "tool call arguments");
+        bytes = bytes.substr(range.begin, range.end - range.begin);
+    }
+    if (bytes.empty()) return ctx.obj();
+    try {
+        const auto doc   = json::Doc::parse(bytes);
+        const auto value = doc.root();
+        if (value.is_object()) return ctx.copy(value);
+        if (!qwen4) return invalid("must contain a JSON object");
+        if (value.is_array()) {
+            for (auto item : value.array())
+                if (!item.is_object())
+                    return invalid("must contain an object or an array of objects");
+            return ctx.copy(value);
+        }
+        return invalid("must contain an object or an array of objects");
+    } catch (const json::JsonError& e) {
+        return invalid(std::string("contain invalid JSON: ") + e.what());
     }
 }
 
@@ -154,11 +327,31 @@ std::vector<std::string> resolve_default_stops(const TextFrontendConfig& cfg) {
 class QwenTextFrontend final : public TextFrontend {
 public:
     explicit QwenTextFrontend(TextFrontendConfig cfg)
-        : cfg_(std::move(cfg)),
-          tmpl_(cfg_.chat_template_source.empty() ? std::string(kDefaultQwenChatTemplate)
-                                                  : cfg_.chat_template_source,
+        : cfg_(std::move(cfg)), protocol_(detect_qwen_chat_protocol(cfg_.tokenizer_config_json)),
+          tmpl_(cfg_.chat_template_source.empty()
+                    ? std::string(protocol_ == QwenChatProtocol::Qwen4
+                                      ? std::string_view(kDefaultQwen4ChatTemplate)
+                                      : kDefaultQwenChatTemplate)
+                    : std::move(cfg_.chat_template_source),
                 "qwen_chat_template"),
           default_stops_(resolve_default_stops(cfg_)) {
+        if (protocol_ == QwenChatProtocol::Qwen4 && cfg_.tokenizer)
+            validate_qwen4_tokenizer(*cfg_.tokenizer);
+        special_tokens_.set_root(special_tokens_.obj());
+        if (!cfg_.tokenizer_config_json.empty() && cfg_.tokenizer) {
+            const auto config = json::Doc::parse(cfg_.tokenizer_config_json);
+            for (const auto key : {"bos_token", "eos_token", "pad_token", "unk_token", "sep_token",
+                                   "cls_token", "mask_token", "additional_special_tokens"}) {
+                auto value = config.root().find(key);
+                if (value.is_object()) value = value.find("content");
+                if (!value.is_string() && !value.is_array()) continue;
+                special_tokens_.obj_put(special_tokens_.root(), key, special_tokens_.copy(value));
+                controls_.emplace_back(key);
+            }
+        }
+        controls_.emplace_back(kControlSegment);
+        controls_.emplace_back(kDataSegment);
+        validate_protocol(tmpl_, protocol_, special_tokens_.root(), controls_);
         if (!cfg_.default_chat_template_kwargs_json.empty()) {
             const auto doc = json::Doc::parse(cfg_.default_chat_template_kwargs_json);
             if (!doc.root().is_object()) {
@@ -182,6 +375,8 @@ public:
     PreparedPrompt prepare_prompt(const protocol::CanonicalRequest& request,
                                   const PrepareOptions& options) const override {
         PreparedPrompt pp;
+        const bool qwen4 = protocol_ == QwenChatProtocol::Qwen4;
+        pp.chat_protocol = protocol_;
         pp.namespace_id = cfg_.cache_namespace_id;
         pp.constraint   = request.constraint;
 
@@ -203,6 +398,9 @@ public:
             return pp;
         }
 
+        if (qwen4 && request.messages.empty())
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "chat requires at least one message");
         if (request.continue_final_message &&
             (request.messages.empty() || request.messages.back().role != "assistant")) {
             throw RequestError(RequestErrorKind::InvalidRequest,
@@ -227,70 +425,18 @@ public:
             }
         }
 
-        json::MutDoc ctx;
-        auto root = ctx.obj();
+        auto ctx  = template_parameters(request);
+        auto root = ctx.root();
+        std::vector<text::TemplateInputRegion> regions;
+        std::vector<std::uint32_t> media_tags, continuation_tags;
+        if (qwen4) add_segment_markers(ctx, root, regions);
+        const auto tag = [&](std::string pointer) {
+            const auto id = static_cast<std::uint32_t>(regions.size() + 1);
+            regions.push_back({std::move(pointer), id});
+            return id;
+        };
 
-        // 1. Server-level --default-chat-template-kwargs
-        if (!cfg_.default_chat_template_kwargs_json.empty()) {
-            const auto ddoc = json::Doc::parse(cfg_.default_chat_template_kwargs_json);
-            merge_json_object(ctx, root, ddoc.root(), /*reject_reserved=*/true);
-        }
-
-        // 2. Request-level chat_template_kwargs
-        if (!request.chat_template_kwargs_json.empty()) {
-            const auto rdoc = json::Doc::parse(request.chat_template_kwargs_json);
-            merge_json_object(ctx, root, rdoc.root(), /*reject_reserved=*/true);
-        }
-
-        // Normalize null template options out so template defaults apply cleanly.
-        for (const char* key :
-             {"enable_thinking", "preserve_thinking", "reasoning_effort", "add_vision_id"}) {
-            const auto v = root.find(key);
-            if (v.valid() && v.is_null()) ctx.obj_remove(root, key);
-        }
-
-        // 3. Explicit normalized request options override defaults.
-        if (request.enable_thinking.has_value()) {
-            ctx.obj_put(root, "enable_thinking", ctx.boolean(*request.enable_thinking));
-        }
-        if (request.preserve_thinking.has_value()) {
-            ctx.obj_put(root, "preserve_thinking", ctx.boolean(*request.preserve_thinking));
-        }
-        if (request.reasoning_effort.has_value()) {
-            const bool implies_thinking = (*request.reasoning_effort != "none");
-            const auto existing_et      = root.find("enable_thinking");
-            if (existing_et.is_bool() && existing_et.as_bool() != implies_thinking &&
-                request.enable_thinking.has_value()) {
-                throw RequestError(RequestErrorKind::ConflictingPromptOptions,
-                                   "reasoning_effort conflicts with enable_thinking");
-            }
-            ctx.obj_put(root, "enable_thinking", ctx.boolean(implies_thinking));
-            if (implies_thinking) {
-                ctx.obj_put(root, "reasoning_effort", ctx.str(*request.reasoning_effort));
-            } else {
-                ctx.obj_remove(root, "reasoning_effort");
-            }
-        } else if (const auto eff = root.find("reasoning_effort"); eff.is_string()) {
-            const bool implies_thinking = (eff.as_string() != "none");
-            const auto existing_et      = root.find("enable_thinking");
-            if (existing_et.is_bool() && existing_et.as_bool() != implies_thinking) {
-                throw RequestError(RequestErrorKind::ConflictingPromptOptions,
-                                   "reasoning_effort conflicts with enable_thinking");
-            }
-            ctx.obj_put(root, "enable_thinking", ctx.boolean(implies_thinking));
-            if (!implies_thinking) ctx.obj_remove(root, "reasoning_effort");
-        }
-
-        // Validate boolean types for standard Qwen template kwargs.
-        for (const char* key : {"enable_thinking", "preserve_thinking", "add_vision_id"}) {
-            const auto v = root.find(key);
-            if (v.valid() && !v.is_bool()) {
-                throw RequestError(RequestErrorKind::InvalidRequest,
-                                   std::string(key) + " must be a boolean");
-            }
-        }
-
-        // 4. Build messages array with exact ContentPart ordering (zero fake <|vision_0|> strings).
+        // Keep each Qwen4 content part separate so the template can mark its boundaries.
         std::vector<std::uint8_t> media_is_video;
         auto msgs = ctx.arr();
         std::vector<bool> input_msg_had_reasoning;
@@ -303,52 +449,66 @@ public:
             auto mo = ctx.obj();
             ctx.obj_put(mo, "role", ctx.str(m.role));
 
-            if (!m.has_media()) {
-                std::string text;
-                if (m.role == "tool" && m.tool_result_is_error) text.append("[tool_error]\n");
-                text.append(m.content);
-                ctx.obj_put(mo, "content", ctx.str(text));
+            if (qwen4 && (m.role == "system" || m.role == "developer") &&
+                (m.has_media() || !m.reasoning_content.empty() || !m.tool_calls.empty() ||
+                 !m.tool_call_id.empty()))
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "system and developer messages may contain only text");
+            const bool continuing =
+                qwen4 && request.continue_final_message && mi + 1 == request.messages.size();
+            if (continuing &&
+                (m.has_media() || !m.reasoning_content.empty() || !m.tool_calls.empty()))
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "assistant continuation requires a text-only final turn");
+            const auto content_path = [&] {
+                return "/messages/" + std::to_string(mi) + "/content";
+            };
+            const bool tool_error = m.role == "tool" && m.tool_result_is_error;
+            if (!m.has_media() && (!qwen4 || m.parts.size() < 2)) {
+                std::string content;
+                if (tool_error) content.append("[tool_error]\n");
+                content.append(qwen4 && !m.parts.empty() ? m.parts.front().text : m.content);
+                ctx.obj_put(mo, "content", ctx.str(content));
+                if (continuing) continuation_tags.push_back(tag(content_path()));
             } else {
                 auto content_arr = ctx.arr();
-                if (m.role == "tool" && m.tool_result_is_error) {
-                    auto err_item = ctx.obj();
-                    ctx.obj_put(err_item, "type", ctx.str("text"));
-                    ctx.obj_put(err_item, "text", ctx.str("[tool_error]\n"));
-                    ctx.arr_push(content_arr, err_item);
-                }
+                const auto item_path = [&] {
+                    return content_path() + "/" + std::to_string(content_arr.size());
+                };
+                const auto append_text = [&](std::string_view bytes) {
+                    auto item = ctx.obj();
+                    ctx.obj_put(item, "type", ctx.str("text"));
+                    ctx.obj_put(item, "text", ctx.str(bytes));
+                    if (continuing) continuation_tags.push_back(tag(item_path() + "/text"));
+                    ctx.arr_push(content_arr, item);
+                };
+                const auto append_media = [&](const protocol::MediaRef& ref) {
+                    const bool video = ref.kind == "video";
+                    pp.media_refs.push_back(ref);
+                    media_is_video.push_back(video ? 1U : 0U);
+                    auto item = ctx.obj();
+                    ctx.obj_put(item, "type", ctx.str(video ? "video" : "image"));
+                    if (qwen4) {
+                        ctx.obj_put(item, "ninfer_media_anchor", ctx.str(""));
+                        media_tags.push_back(tag(item_path() + "/ninfer_media_anchor"));
+                    }
+                    ctx.arr_push(content_arr, item);
+                };
+                if (tool_error) append_text("[tool_error]\n");
                 if (!m.parts.empty()) {
                     for (const auto& part : m.parts) {
-                        if (part.kind == protocol::ContentPart::Kind::Text) {
-                            auto item = ctx.obj();
-                            ctx.obj_put(item, "type", ctx.str("text"));
-                            ctx.obj_put(item, "text", ctx.str(part.text));
-                            ctx.arr_push(content_arr, item);
-                        } else if (part.media_index < m.media.size()) {
-                            const auto& ref = m.media[part.media_index];
-                            const bool is_vid = (ref.kind == "video");
-                            pp.media_refs.push_back(ref);
-                            media_is_video.push_back(is_vid ? 1U : 0U);
-                            auto item = ctx.obj();
-                            ctx.obj_put(item, "type", ctx.str(is_vid ? "video" : "image"));
-                            ctx.arr_push(content_arr, item);
-                        }
+                        if (part.kind == protocol::ContentPart::Kind::Text)
+                            append_text(part.text);
+                        else if (part.media_index < m.media.size())
+                            append_media(m.media[part.media_index]);
+                        else
+                            throw RequestError(RequestErrorKind::InvalidRequest,
+                                               "content part refers to missing media");
                     }
                 } else {
-                    // Fallback for C++ callers that populated m.media + m.content without m.parts.
-                    for (const auto& ref : m.media) {
-                        const bool is_vid = (ref.kind == "video");
-                        pp.media_refs.push_back(ref);
-                        media_is_video.push_back(is_vid ? 1U : 0U);
-                        auto item = ctx.obj();
-                        ctx.obj_put(item, "type", ctx.str(is_vid ? "video" : "image"));
-                        ctx.arr_push(content_arr, item);
-                    }
-                    if (!m.content.empty()) {
-                        auto item = ctx.obj();
-                        ctx.obj_put(item, "type", ctx.str("text"));
-                        ctx.obj_put(item, "text", ctx.str(m.content));
-                        ctx.arr_push(content_arr, item);
-                    }
+                    // Direct C++ callers may supply media and content without structured parts.
+                    for (const auto& ref : m.media) append_media(ref);
+                    if (!m.content.empty()) append_text(m.content);
                 }
                 ctx.obj_put(mo, "content", content_arr);
             }
@@ -363,38 +523,12 @@ public:
                 for (std::size_t j = 0; j < m.tool_calls.size(); ++j) {
                     const auto& tc = m.tool_calls[j];
                     auto tco       = ctx.obj();
-                    ctx.obj_put(tco, "id", ctx.str(tc.id));
+                    if (!qwen4 || !tc.id.empty()) ctx.obj_put(tco, "id", ctx.str(tc.id));
                     ctx.obj_put(tco, "type", ctx.str("function"));
                     auto fn = ctx.obj();
                     ctx.obj_put(fn, "name", ctx.str(tc.name));
 
-                    // Qwen official templates iterate `tool_call.arguments|items` (requires object).
-                    // If history contains truncated/malformed arguments from an earlier failed turn,
-                    // degrade cleanly to {} instead of returning 400 and bricking the conversation.
-                    json::MutVal args_val = ctx.obj();
-                    if (!tc.arguments_json.empty()) {
-                        try {
-                            const auto adoc = json::Doc::parse(tc.arguments_json);
-                            if (adoc.root().is_object()) {
-                                args_val = ctx.copy(adoc.root());
-                            } else {
-                                ninfer::log::warn(
-                                    "qwen_frontend",
-                                    "messages[" + std::to_string(mi) + "].tool_calls[" +
-                                        std::to_string(j) + "] ('" + tc.name +
-                                        "') arguments is not a JSON object; coercing history entry "
-                                        "to {} so harness can recover");
-                            }
-                        } catch (const std::exception& e) {
-                            ninfer::log::warn(
-                                "qwen_frontend",
-                                "messages[" + std::to_string(mi) + "].tool_calls[" +
-                                    std::to_string(j) + "] ('" + tc.name +
-                                    "') has malformed JSON arguments (" + e.what() +
-                                    "); coercing history entry to {} so harness can recover");
-                        }
-                    }
-                    ctx.obj_put(fn, "arguments", args_val);
+                    ctx.obj_put(fn, "arguments", tool_arguments(ctx, tc, mi, j, protocol_));
                     ctx.obj_put(tco, "function", fn);
                     ctx.arr_push(tcs, tco);
                 }
@@ -404,7 +538,7 @@ public:
         }
         ctx.obj_put(root, "messages", msgs);
 
-        // 5. Always keep declared tools in prompt (including when tool_choice == None) so
+        // Always keep declared tools in prompt (including when tool_choice == None) so
         // multi-turn conversations preserve prefix cache; output grammar/decoder enforces None.
         if (!request.tools.empty()) {
             auto tools_arr = ctx.arr();
@@ -413,7 +547,8 @@ public:
                 ctx.obj_put(to, "type", ctx.str("function"));
                 auto fn = ctx.obj();
                 ctx.obj_put(fn, "name", ctx.str(t.name));
-                ctx.obj_put(fn, "description", ctx.str(t.description));
+                if (!qwen4 || !t.description.empty())
+                    ctx.obj_put(fn, "description", ctx.str(t.description));
                 if (!t.parameters_json.empty()) {
                     const auto pdoc = json::Doc::parse(t.parameters_json);
                     ctx.obj_put(fn, "parameters", ctx.copy(pdoc.root()));
@@ -427,16 +562,17 @@ public:
         }
 
         const bool add_gen =
-            request.add_generation_prompt.value_or(!request.continue_final_message);
+            !request.continue_final_message && request.add_generation_prompt.value_or(true);
         ctx.obj_put(root, "add_generation_prompt", ctx.boolean(add_gen));
-        if (request.continue_final_message) {
-            ctx.obj_put(root, "continue_final_message", ctx.boolean(true));
-        }
-        ctx.set_root(root);
+        if (qwen4 || request.continue_final_message)
+            ctx.obj_put(root, "continue_final_message",
+                        ctx.boolean(request.continue_final_message));
 
         text::TemplateOutput rendered;
         try {
-            rendered = tmpl_.render(ctx.root());
+            rendered = tmpl_.render(
+                root, {.checkpoint = {}, .regions = regions, .control_variables = controls_});
+            if (qwen4) pp.segment_boundaries = extract_segment_boundaries(rendered);
         } catch (const RequestError&) {
             throw;
         } catch (const std::exception& e) {
@@ -446,7 +582,7 @@ public:
 
         // Handle continue_final_message when template appended trailing <|im_end|>\n to the final
         // assistant turn.
-        if (request.continue_final_message) {
+        if (!qwen4 && request.continue_final_message) {
             constexpr std::string_view kImEndNl = "<|im_end|>\n";
             constexpr std::string_view kImEnd   = "<|im_end|>";
             const auto trim_if_template_tail    = [&](std::string_view suffix) -> bool {
@@ -461,16 +597,45 @@ public:
             if (!trim_if_template_tail(kImEndNl)) { (void)trim_if_template_tail(kImEnd); }
         }
 
-        const auto layout = inspect_prompt_layout(rendered, media_is_video);
+        auto layout = inspect_prompt_layout(rendered, media_is_video, media_tags);
+        if (qwen4 && request.continue_final_message) {
+            // Keep the exact rendered assistant content, including any framing-like user bytes.
+            std::optional<text::ByteSpan> content;
+            for (const auto id : continuation_tags) {
+                const auto part = unique_region(rendered, id);
+                if (!part || (content && part->begin != content->end))
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "ambiguous assistant continuation in chat template");
+                if (!content) content = part;
+                content->end = part->end;
+            }
+            if (!content || layout.messages.empty() || layout.messages.back().role != "assistant" ||
+                content->begin < layout.messages.back().content_begin ||
+                content->end > layout.messages.back().content_end)
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "chat template does not expose the final assistant content");
+            pp.continuation = rendered.text.substr(content->begin, content->end - content->begin);
+            if (content->end < rendered.text.size()) {
+                rendered.text.resize(content->end);
+                std::erase_if(rendered.literal_spans,
+                              [&](auto span) { return span.begin >= content->end; });
+                if (!rendered.literal_spans.empty()) {
+                    auto& last = rendered.literal_spans.back();
+                    last.end   = std::min(last.end, content->end);
+                }
+                std::erase_if(pp.segment_boundaries, [&](auto cut) { return cut >= content->end; });
+                layout = inspect_prompt_layout(rendered, media_is_video, media_tags);
+            }
+        }
 
         pp.rendered_prompt     = std::move(rendered.text);
         pp.literal_spans       = std::move(rendered.literal_spans);
-        pp.media_placeholders  = layout.media_placeholders;
+        pp.media_placeholders  = std::move(layout.media_placeholders);
         pp.starts_in_reasoning = layout.starts_in_reasoning;
         if (pp.starts_in_reasoning) {
-            pp.reasoning_close = std::string(kCanonicalReasoningCloseSerialization);
+            pp.reasoning_close = qwen4 ? kThinkClose : kCanonicalReasoningCloseSerialization;
         }
-        if (request.continue_final_message && !layout.messages.empty() &&
+        if (!qwen4 && request.continue_final_message && !layout.messages.empty() &&
             layout.messages.back().role == "assistant") {
             const auto& final_msg = layout.messages.back();
             const std::string_view body =
@@ -517,7 +682,8 @@ public:
                     const std::string_view body =
                         std::string_view(pp.rendered_prompt)
                             .substr(lm.content_begin, lm.content_end - lm.content_begin);
-                    if (!body.starts_with(kThinkOpen)) {
+                    if (!body.starts_with(kThinkOpen) ||
+                        (qwen4 && body.starts_with("<think></think>"))) {
                         // This assistant message's <think> was stripped by template!
                         // The last unrewritten boundary is the previous closed message (if any).
                         if (!pp.semantic_byte_boundaries.empty()) {
@@ -545,9 +711,9 @@ public:
 
         const std::uint32_t bt = std::max(1U, cfg_.block_tokens);
         if (cfg_.tokenizer) {
-            const auto bres = cfg_.tokenizer->encode_with_boundaries(
-                pp.rendered_prompt, all_byte_offsets, {}, pp.literal_spans);
-            pp.token_ids = bres.input_ids;
+            auto bres = cfg_.tokenizer->encode_segmented_with_boundaries(
+                pp.rendered_prompt, all_byte_offsets, pp.segment_boundaries, {}, pp.literal_spans);
+            pp.token_ids = std::move(bres.input_ids);
 
             const std::size_t n_media = pp.media_placeholders.size();
             for (std::size_t i = 0; i < n_media; ++i) {
@@ -557,7 +723,8 @@ public:
                               bres.boundaries[i].stable_frontier)
                         : 0U;
                 pp.mm_tags.push_back(context::MultimodalTag{
-                    static_cast<std::uint32_t>(tok_off / bt), hash_media_ref(pp.media_refs[i])});
+                    static_cast<std::uint32_t>(tok_off / bt),
+                    hash_media_ref(pp.media_refs[pp.media_placeholders[i].media_index])});
             }
             for (std::size_t j = 0; j < pp.semantic_byte_boundaries.size(); ++j) {
                 const std::size_t bi = n_media + j;
@@ -578,7 +745,7 @@ public:
             for (std::size_t i = 0; i < pp.media_placeholders.size(); ++i) {
                 pp.mm_tags.push_back(context::MultimodalTag{
                     static_cast<std::uint32_t>(pp.media_placeholders[i].byte_begin / bt),
-                    hash_media_ref(pp.media_refs[i])});
+                    hash_media_ref(pp.media_refs[pp.media_placeholders[i].media_index])});
             }
             for (std::size_t j = 0; j < pp.semantic_byte_boundaries.size(); ++j) {
                 const bool is_sys = (j == 0 && pp.semantic_boundary_roles[j] == "system");
@@ -612,7 +779,10 @@ public:
             continuation        = prepared->continuation;
         } else {
             // Standalone call (e.g., unit test without passing PreparedPrompt): derive faithfully.
-            if (request.enable_thinking.has_value()) {
+            if (protocol_ == QwenChatProtocol::Qwen4) {
+                const auto ctx      = template_parameters(request);
+                starts_in_reasoning = ctx.root().at("enable_thinking").as_bool();
+            } else if (request.enable_thinking.has_value()) {
                 starts_in_reasoning = *request.enable_thinking;
             } else if (request.reasoning_effort.has_value()) {
                 starts_in_reasoning = (*request.reasoning_effort != "none");
@@ -626,12 +796,103 @@ public:
 
         return make_qwen_output_decoder(cfg_.tokenizer, cfg_.eos_token_ids, std::move(stops),
                                         starts_in_reasoning, std::move(contract),
+                                        prepared ? prepared->chat_protocol : protocol_,
                                         std::move(continuation));
     }
 
 private:
+    json::MutDoc template_parameters(const protocol::CanonicalRequest& request) const {
+        const bool qwen4 = protocol_ == QwenChatProtocol::Qwen4;
+        json::MutDoc ctx;
+        auto root = ctx.copy(special_tokens_.root());
+
+        // 1. Server-level --default-chat-template-kwargs
+        if (!cfg_.default_chat_template_kwargs_json.empty()) {
+            const auto ddoc = json::Doc::parse(cfg_.default_chat_template_kwargs_json);
+            merge_json_object(ctx, root, ddoc.root(), /*reject_reserved=*/true);
+        }
+
+        // 2. Request-level chat_template_kwargs
+        if (!request.chat_template_kwargs_json.empty()) {
+            const auto rdoc = json::Doc::parse(request.chat_template_kwargs_json);
+            merge_json_object(ctx, root, rdoc.root(), /*reject_reserved=*/true);
+            // Compare the request's raw options before folding Qwen4 aliases.
+            if (qwen4) {
+                const auto effort = rdoc.root().find("reasoning_effort").try_string();
+                if (request.reasoning_effort && effort && *request.reasoning_effort != *effort)
+                    throw RequestError(RequestErrorKind::ConflictingPromptOptions,
+                                       "conflicting reasoning_effort values");
+                const auto check_bool = [&](std::string_view key, std::optional<bool> option) {
+                    const auto value = rdoc.root().find(key).try_bool();
+                    if (option && value && option != value)
+                        throw RequestError(RequestErrorKind::ConflictingPromptOptions,
+                                           "conflicting " + std::string(key) + " values");
+                };
+                check_bool("enable_thinking", request.enable_thinking);
+                check_bool("preserve_thinking", request.preserve_thinking);
+            }
+        }
+
+        // Normalize null template options out so template defaults apply cleanly.
+        for (const char* key :
+             {"enable_thinking", "preserve_thinking", "reasoning_effort", "add_vision_id"}) {
+            const auto v = root.find(key);
+            if (v.valid() && v.is_null()) ctx.obj_remove(root, key);
+        }
+
+        // 3. Explicit normalized request options override defaults.
+        if (request.enable_thinking.has_value()) {
+            ctx.obj_put(root, "enable_thinking", ctx.boolean(*request.enable_thinking));
+        }
+        if (request.preserve_thinking.has_value()) {
+            ctx.obj_put(root, "preserve_thinking", ctx.boolean(*request.preserve_thinking));
+        }
+        // Validate boolean types for standard Qwen template kwargs.
+        for (const char* key : {"enable_thinking", "preserve_thinking", "add_vision_id"}) {
+            const auto v = root.find(key);
+            if (v.valid() && !v.is_bool()) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   std::string(key) + " must be a boolean");
+            }
+        }
+
+        if (request.reasoning_effort)
+            ctx.obj_put(root, "reasoning_effort", ctx.str(*request.reasoning_effort));
+        if (const auto value = root.find("reasoning_effort"); value) {
+            if (!value.is_string())
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "invalid reasoning_effort template parameter");
+            const auto effort   = qwen4 ? qwen4_effort(value.as_string()) : value.as_string();
+            const bool thinking = effort != (qwen4 ? "off" : "none");
+            const auto enabled  = root.find("enable_thinking").try_bool();
+            if (enabled && *enabled != thinking &&
+                (qwen4 || !request.reasoning_effort || request.enable_thinking))
+                throw RequestError(RequestErrorKind::ConflictingPromptOptions,
+                                   "reasoning_effort conflicts with enable_thinking");
+            ctx.obj_put(root, "enable_thinking", ctx.boolean(thinking));
+            if (qwen4)
+                ctx.obj_put(root, "reasoning_effort", ctx.str(effort));
+            else if (!thinking)
+                ctx.obj_remove(root, "reasoning_effort");
+        }
+        if (qwen4) {
+            if (!root.contains("enable_thinking"))
+                ctx.obj_put(root, "enable_thinking", ctx.boolean(!request.continue_final_message));
+            if (!root.contains("preserve_thinking"))
+                ctx.obj_put(root, "preserve_thinking", ctx.boolean(true));
+            if (request.continue_final_message && root.at("enable_thinking").as_bool())
+                throw RequestError(RequestErrorKind::UnsupportedPromptContinuation,
+                                   "assistant continuation requires disabled thinking");
+        }
+        ctx.set_root(root);
+        return ctx;
+    }
+
     TextFrontendConfig cfg_;
+    QwenChatProtocol protocol_;
     text::JinjaTemplate tmpl_;
+    json::MutDoc special_tokens_;
+    std::vector<std::string> controls_;
     std::vector<std::string> default_stops_;
 };
 

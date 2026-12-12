@@ -74,7 +74,8 @@ std::int32_t basic_arguments(xgrammar::GrammarBuilder& builder, const Contract::
 }
 
 xgrammar::Grammar build_qwen_tool_xgrammar(const Contract& contract,
-                                           const std::optional<OutputConstraint>& body) {
+                                           const std::optional<OutputConstraint>& body,
+                                           QwenChatProtocol protocol) {
     std::optional<xgrammar::Grammar> json_gram;
     if (body.has_value()) {
         json_gram = text::detail::build_json_xgrammar(*body);
@@ -123,8 +124,12 @@ xgrammar::Grammar build_qwen_tool_xgrammar(const Contract& contract,
     }
 
     const auto call_body = builder.AddRuleWithHint("call_body", builder.AddChoices(choices));
-    const auto next_call = builder.AddSequence(
-        {builder.AddByteString("\n<tool_call>"), builder.AddRuleRef(call_body)});
+    const auto with_newline = builder.AddByteString("\n<tool_call>");
+    const auto next_open =
+        protocol == QwenChatProtocol::Qwen4
+            ? builder.AddChoices({builder.AddByteString(std::string(kToolOpen)), with_newline})
+            : with_newline;
+    const auto next_call = builder.AddSequence({next_open, builder.AddRuleRef(call_body)});
     const auto tail  = contract.parallel ? builder.AddRepeatFromExpr("calls", next_call, 0, -1)
                                          : builder.AddEmptyStr();
     const auto first = builder.AddRuleWithHint(
@@ -143,11 +148,14 @@ xgrammar::Grammar build_qwen_tool_xgrammar(const Contract& contract,
 }
 
 std::string build_cache_identity(const Contract& contract,
-                                 const std::optional<OutputConstraint>& body) {
+                                 const std::optional<OutputConstraint>& body,
+                                 QwenChatProtocol protocol) {
     std::string out;
     out.reserve(256);
     json::Writer w(out);
     w.begin_obj();
+    w.key("protocol");
+    w.val_u64(static_cast<std::uint64_t>(protocol));
     w.key("required");
     w.val_bool(contract.required);
     w.key("parallel");
@@ -228,7 +236,7 @@ compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& 
         return compiler.compile(*body, prepared.reasoning_close, prepared.continuation);
     }
 
-    const std::string identity = build_cache_identity(*tc, body);
+    const std::string identity = build_cache_identity(*tc, body, prepared.chat_protocol);
     const bool combined_body   = body.has_value() && !tc->required;
     auto state = tc->tools.empty()
                      ? nullptr
@@ -238,7 +246,8 @@ compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& 
     return compiler.compile_model(
         identity,
         [&]() -> text::CompiledGrammarSpec {
-            return text::detail::wrap_xgrammar(build_qwen_tool_xgrammar(*tc, body));
+            return text::detail::wrap_xgrammar(
+                build_qwen_tool_xgrammar(*tc, body, prepared.chat_protocol));
         },
         prepared.reasoning_close, prepared.continuation, std::move(state));
 }

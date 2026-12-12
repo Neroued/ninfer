@@ -51,6 +51,7 @@ struct MuxPrefillRequest {
     std::vector<MuxSemanticBoundary> semantic_boundaries{};
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::optional<std::uint32_t> target_replica_id{};
+    std::vector<std::uint64_t> segment_boundaries{};
 };
 
 struct MuxPrefillManifest {
@@ -103,6 +104,7 @@ struct MuxDecodeRequest {
     std::optional<model::TokenLogprob> first_token_logprob{};
     bool has_draft_context = false;
     std::optional<std::uint32_t> target_replica_id{};
+    std::vector<std::uint64_t> segment_boundaries{};
 };
 
 struct MuxTokenChunk {

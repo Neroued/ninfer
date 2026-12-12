@@ -394,8 +394,12 @@ public:
             }
 
             if (!seg.empty()) {
-                const auto bres =
-                    tok_->encode_with_boundaries(seg, seg_sem_offsets, {}, seg_lits);
+                std::vector<std::size_t> seg_cuts;
+                for (const auto cut : input.segment_boundaries) {
+                    if (seg_begin < cut && cut < seg_end) seg_cuts.push_back(cut - seg_begin);
+                }
+                const auto bres = tok_->encode_segmented_with_boundaries(
+                    seg, seg_sem_offsets, seg_cuts, {}, seg_lits);
                 expanded.insert(expanded.end(), bres.input_ids.begin(), bres.input_ids.end());
                 for (std::size_t k = 0; k < seg_sem_indices.size(); ++k) {
                     const std::size_t rel_tok =

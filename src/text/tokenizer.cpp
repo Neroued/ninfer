@@ -959,6 +959,30 @@ struct IndexedByteBoundary {
     std::size_t index  = 0;
 };
 
+std::vector<IndexedByteBoundary> index_boundaries(std::string_view text,
+                                                  std::span<const std::size_t> byte_boundaries,
+                                                  std::span<const ByteSpan> literal_spans) {
+    std::size_t previous_end = 0;
+    for (const auto span : literal_spans) {
+        if (span.begin < previous_end || span.begin >= span.end || span.end > text.size())
+            throw std::invalid_argument(
+                "Tokenizer literal spans must be ordered disjoint input ranges");
+        previous_end = span.end;
+    }
+    std::vector<IndexedByteBoundary> boundaries;
+    boundaries.reserve(byte_boundaries.size());
+    for (std::size_t index = 0; index < byte_boundaries.size(); ++index) {
+        if (byte_boundaries[index] > text.size()) {
+            throw std::out_of_range("Tokenizer byte boundary exceeds input text");
+        }
+        boundaries.push_back(IndexedByteBoundary{.offset = byte_boundaries[index], .index = index});
+    }
+    std::stable_sort(
+        boundaries.begin(), boundaries.end(),
+        [](IndexedByteBoundary lhs, IndexedByteBoundary rhs) { return lhs.offset < rhs.offset; });
+    return boundaries;
+}
+
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
@@ -1147,26 +1171,9 @@ std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options)
 BoundaryEncodedText Tokenizer::encode_with_boundaries(
     std::string_view text, std::span<const std::size_t> byte_boundaries, EncodeOptions options,
     std::span<const text::ByteSpan> literal_spans) const {
-    std::size_t previous_end = 0;
-    for (const auto span : literal_spans) {
-        if (span.begin < previous_end || span.begin >= span.end || span.end > text.size())
-            throw std::invalid_argument(
-                "Tokenizer literal spans must be ordered disjoint input ranges");
-        previous_end = span.end;
-    }
+    const auto boundaries = index_boundaries(text, byte_boundaries, literal_spans);
     BoundaryEncodedText encoded;
     encoded.boundaries.resize(byte_boundaries.size());
-    std::vector<IndexedByteBoundary> boundaries;
-    boundaries.reserve(byte_boundaries.size());
-    for (std::size_t index = 0; index < byte_boundaries.size(); ++index) {
-        if (byte_boundaries[index] > text.size()) {
-            throw std::out_of_range("Tokenizer byte boundary exceeds input text");
-        }
-        boundaries.push_back(IndexedByteBoundary{.offset = byte_boundaries[index], .index = index});
-    }
-    std::stable_sort(
-        boundaries.begin(), boundaries.end(),
-        [](IndexedByteBoundary lhs, IndexedByteBoundary rhs) { return lhs.offset < rhs.offset; });
     if (options.max_tokens == 0) { return encoded; }
 
     BpeScratch scratch;
@@ -1237,6 +1244,69 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
     }
     (void)append_ordinary(ordinary_begin, text.size());
     return encoded;
+}
+
+BoundaryEncodedText Tokenizer::encode_segmented_with_boundaries(
+    std::string_view text, std::span<const std::size_t> byte_boundaries,
+    std::span<const std::size_t> segment_boundaries, EncodeOptions options,
+    std::span<const ByteSpan> literal_spans) const {
+    if (segment_boundaries.empty())
+        return encode_with_boundaries(text, byte_boundaries, options, literal_spans);
+
+    const auto markers = index_boundaries(text, byte_boundaries, literal_spans);
+    std::vector<std::size_t> sorted;
+    if (!std::ranges::is_sorted(segment_boundaries)) {
+        sorted.assign(segment_boundaries.begin(), segment_boundaries.end());
+        std::ranges::sort(sorted);
+        segment_boundaries = sorted;
+    }
+    if (segment_boundaries.back() > text.size())
+        throw std::out_of_range("Tokenizer segment boundary exceeds input text");
+
+    BoundaryEncodedText result;
+    result.boundaries.resize(markers.size());
+    std::size_t begin = 0, request = 0, literal = 0;
+    std::vector<std::size_t> local_markers;
+    std::vector<ByteSpan> local_literals;
+    const auto append_segment = [&](std::size_t end) {
+        local_markers.clear();
+        local_literals.clear();
+        const auto first = request;
+        while (request < markers.size() && markers[request].offset <= end)
+            local_markers.push_back(markers[request++].offset - begin);
+        while (literal < literal_spans.size() && literal_spans[literal].end <= begin) ++literal;
+        for (auto i = literal; i < literal_spans.size() && literal_spans[i].begin < end; ++i) {
+            const auto span = literal_spans[i];
+            local_literals.push_back(
+                {std::max(begin, span.begin) - begin, std::min(end, span.end) - begin});
+        }
+
+        const auto base     = result.input_ids.size();
+        const bool ordinary = local_literals.size() == 1 && local_literals.front().begin == 0 &&
+                              local_literals.front().end == end - begin;
+        const auto segment = encode_with_boundaries(
+            text.substr(begin, end - begin), local_markers,
+            {.parse_added_tokens = options.parse_added_tokens && !ordinary,
+             .max_tokens         = options.max_tokens - base},
+            ordinary ? std::span<const ByteSpan>{} : std::span(local_literals));
+        result.input_ids.insert(result.input_ids.end(), segment.input_ids.begin(),
+                                segment.input_ids.end());
+        // A segment that exhausted the budget has no proven complete frontiers.
+        if (result.input_ids.size() == options.max_tokens) return false;
+        for (std::size_t i = 0; i < local_markers.size(); ++i) {
+            auto frontier = segment.boundaries[i];
+            if (frontier.exact_frontier) *frontier.exact_frontier += base;
+            frontier.stable_frontier += base;
+            result.boundaries[markers[first + i].index] = frontier;
+        }
+        begin = end;
+        return true;
+    };
+    for (const auto end : segment_boundaries) {
+        if (end != begin && end != text.size() && !append_segment(end)) return result;
+    }
+    (void)append_segment(text.size());
+    return result;
 }
 
 std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) const {

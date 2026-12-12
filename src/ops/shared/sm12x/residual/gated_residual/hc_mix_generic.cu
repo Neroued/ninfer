@@ -49,7 +49,7 @@ __global__ __launch_bounds__(256) void hc_inject_activate_kernel(
     }
 }
 
-std::size_t generic_workspace_bytes(bool combine, const HcMixWeights& weights, std::int32_t H,
+std::size_t generic_workspace_bytes(bool combine, const common::HcMixWeightView& weights, std::int32_t H,
                                     std::int32_t min_m, std::int32_t max_m, HcMixOptions opts) {
     if (max_m <= 0) { return 0; }
     const std::int32_t R = weights.down.shape[0];
@@ -59,13 +59,13 @@ std::size_t generic_workspace_bytes(bool combine, const HcMixWeights& weights, s
     };
     const std::size_t ws_down = ws_of(weights.down);
     const std::size_t ws_up   = ws_of(weights.up);
-    const std::size_t ws_inj  = ws_of(weights.inject);
+    const std::size_t ws_inj  = weights.inject ? ws_of(*weights.inject) : 0;
     const std::size_t lin_ws = std::max({ws_down, ws_up, ws_inj});
 
     std::size_t persistent =
         common::align_up<256U>(static_cast<std::size_t>(R) * max_m * 2U) +
         common::align_up<256U>(static_cast<std::size_t>(D) * max_m * 2U) +
-        common::align_up<256U>(static_cast<std::size_t>(kStreams) * max_m * 2U);
+        (weights.inject ? common::align_up<256U>(static_cast<std::size_t>(kStreams) * max_m * 2U) : 0);
     if (combine) {
         persistent += common::align_up<256U>(static_cast<std::size_t>(D) * max_m * 2U);
     }
@@ -74,8 +74,8 @@ std::size_t generic_workspace_bytes(bool combine, const HcMixWeights& weights, s
 
 void run_generic(bool combine, const Tensor& input_or_res, const Tensor* block_output,
                  const Tensor* injection, const Tensor* next_norm_weight, float epsilon,
-                 const HcMixWeights& weights, WorkspaceArena& workspace, Tensor* updated_residual,
-                 Tensor& x_out, Tensor& next_injection_out,
+                 const common::HcMixWeightView& weights, WorkspaceArena& workspace, Tensor* updated_residual,
+                 Tensor& x_out, float* next_injection_out,
                  const common::ValidatedHcMixOperands& v, HcMixOptions opts,
                  const common::ChipHardwareProfile& hw, const ExecutionView& exec) {
     const int H          = v.hidden_size;
@@ -100,7 +100,8 @@ void run_generic(bool combine, const Tensor& input_or_res, const Tensor* block_o
 
     Tensor u_buf   = workspace.alloc_tensor(DType::BF16, {R, M});
     Tensor g_buf   = workspace.alloc_tensor(DType::BF16, {D, M});
-    Tensor inj_buf = workspace.alloc_tensor(DType::BF16, {kStreams, M});
+    Tensor inj_buf{};
+    if (weights.inject) { inj_buf = workspace.alloc_tensor(DType::BF16, {kStreams, M}); }
 
     linear(z_2d, weights.down, u_buf, opts.policy, workspace, exec);
 
@@ -114,7 +115,7 @@ void run_generic(bool combine, const Tensor& input_or_res, const Tensor* block_o
     }
 
     linear(u_buf, weights.up, g_buf, opts.policy, workspace, exec);
-    linear(z_2d, weights.inject, inj_buf, opts.policy, workspace, exec);
+    if (weights.inject) { linear(z_2d, *weights.inject, inj_buf, opts.policy, workspace, exec); }
 
     {
         const std::int64_t total = static_cast<std::int64_t>(M) * H;
@@ -126,33 +127,34 @@ void run_generic(bool combine, const Tensor& input_or_res, const Tensor* block_o
             static_cast<__nv_bfloat16*>(x_out.data), H, M);
         CUDA_CHECK(cudaGetLastError());
     }
-    {
+    if (weights.inject) {
         const std::int64_t total = static_cast<std::int64_t>(M) * kStreams;
         const int blocks         = static_cast<int>((total + 255) / 256);
         hc_inject_activate_kernel<<<blocks, 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(inj_buf.data),
-            static_cast<float*>(next_injection_out.data), total);
+            next_injection_out, total);
         CUDA_CHECK(cudaGetLastError());
     }
 }
 
 } // namespace
 
-std::size_t hc_mix_workspace_bytes(const HcMixWeights& weights, std::int32_t hidden_size,
+std::size_t hc_mix_workspace_bytes(const common::HcMixWeightView& weights, std::int32_t hidden_size,
                                    std::int32_t min_tokens, std::int32_t max_tokens,
                                    HcMixOptions opts, const common::ChipHardwareProfile& hw) {
+    common::validate_hc_weight_shapes(weights, hidden_size, "HC workspace");
     const std::int32_t R = weights.down.shape[0];
     if (is_fp8_fast_hc(weights, hidden_size, R)) {
-        return hc_fp8_workspace_bytes(false, hidden_size, R, min_tokens, max_tokens, opts, hw);
+        return hc_fp8_workspace_bytes(false, weights.inject != nullptr, hidden_size, R, min_tokens, max_tokens, opts, hw);
     }
     if (is_bf16_fast_hc(weights, hidden_size, R)) {
-        return hc_bf16_workspace_bytes(false, hidden_size, R, min_tokens, max_tokens, opts, hw);
+        return hc_bf16_workspace_bytes(false, weights.inject != nullptr, hidden_size, R, min_tokens, max_tokens, opts, hw);
     }
     return generic_workspace_bytes(false, weights, hidden_size, min_tokens, max_tokens, opts);
 }
 
-void launch_hc_mix(const Tensor& normalized, const HcMixWeights& weights, WorkspaceArena& workspace,
-                   Tensor& x_out, Tensor& injection_out, const common::ValidatedHcMixOperands& v,
+void launch_hc_mix(const Tensor& normalized, const common::HcMixWeightView& weights, WorkspaceArena& workspace,
+                   Tensor& x_out, float* injection_out, const common::ValidatedHcMixOperands& v,
                    HcMixOptions opts, const common::ChipHardwareProfile& hw,
                    const ExecutionView& exec) {
     if (is_fp8_fast_hc(weights, v.hidden_size, v.bottleneck)) {
@@ -169,24 +171,25 @@ void launch_hc_mix(const Tensor& normalized, const HcMixWeights& weights, Worksp
                 x_out, injection_out, v, opts, hw, exec);
 }
 
-std::size_t hc_combine_mix_workspace_bytes(const HcMixWeights& weights, std::int32_t hidden_size,
+std::size_t hc_combine_mix_workspace_bytes(const common::HcMixWeightView& weights, std::int32_t hidden_size,
                                            std::int32_t min_tokens, std::int32_t max_tokens,
                                            HcMixOptions opts,
                                            const common::ChipHardwareProfile& hw) {
+    common::validate_hc_weight_shapes(weights, hidden_size, "HC workspace");
     const std::int32_t R = weights.down.shape[0];
     if (is_fp8_fast_hc(weights, hidden_size, R)) {
-        return hc_fp8_workspace_bytes(true, hidden_size, R, min_tokens, max_tokens, opts, hw);
+        return hc_fp8_workspace_bytes(true, weights.inject != nullptr, hidden_size, R, min_tokens, max_tokens, opts, hw);
     }
     if (is_bf16_fast_hc(weights, hidden_size, R)) {
-        return hc_bf16_workspace_bytes(true, hidden_size, R, min_tokens, max_tokens, opts, hw);
+        return hc_bf16_workspace_bytes(true, weights.inject != nullptr, hidden_size, R, min_tokens, max_tokens, opts, hw);
     }
     return generic_workspace_bytes(true, weights, hidden_size, min_tokens, max_tokens, opts);
 }
 
 void launch_hc_combine_mix(const Tensor& residual, const Tensor& block_output,
                            const Tensor& injection, const Tensor& next_norm_weight, float epsilon,
-                           const HcMixWeights& weights, WorkspaceArena& workspace,
-                           Tensor& updated_residual, Tensor& x_out, Tensor& next_injection_out,
+                           const common::HcMixWeightView& weights, WorkspaceArena& workspace,
+                           Tensor& updated_residual, Tensor& x_out, float* next_injection_out,
                            const common::ValidatedHcMixOperands& v, HcMixOptions opts,
                            const common::ChipHardwareProfile& hw, const ExecutionView& exec) {
     if (is_fp8_fast_hc(weights, v.hidden_size, v.bottleneck)) {

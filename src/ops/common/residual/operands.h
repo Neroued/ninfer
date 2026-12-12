@@ -34,15 +34,21 @@ struct ValidatedHcGeometry {
     std::int32_t tokens      = 0;
 };
 
+struct HcMixWeightView {
+    const Weight& down;
+    const Weight& up;
+    const Weight* inject;
+
+    HcMixWeightView(const HcMixWeights& w) : down(w.down), up(w.up), inject(&w.inject) {}
+    HcMixWeightView(const HcFinalMixWeights& w) : down(w.down), up(w.up), inject(nullptr) {}
+};
+
 struct ValidatedHcMixOperands {
     std::int32_t hidden_size     = 0;
     std::int32_t bottleneck      = 0;
     std::int32_t tokens          = 0;
     bool has_injection           = false; // for hc_combine_mix
     bool in_place_residual       = false;
-    QType down_qtype             = QType::BF16;
-    QType up_qtype               = QType::BF16;
-    QType inject_qtype           = QType::BF16;
 };
 
 [[nodiscard]] ValidatedHcGeometry validate_hc_expand_norm(const Tensor& embedding,
@@ -71,20 +77,22 @@ struct ValidatedHcMixOperands {
                                                            const Tensor& updated_residual,
                                                            const Tensor& normalized);
 
+void validate_hc_weight_shapes(const HcMixWeightView& weights, int hidden_size, const char* op);
+
 [[nodiscard]] ValidatedHcMixOperands validate_hc_mix(const Tensor& normalized,
-                                                     const HcMixWeights& weights,
+                                                     const HcMixWeightView& weights,
                                                      const Tensor& x_out,
-                                                     const Tensor& injection_out);
+                                                     const Tensor* injection_out);
 
 [[nodiscard]] ValidatedHcMixOperands validate_hc_combine_mix(const Tensor& residual,
                                                              const Tensor& block_output,
                                                              const Tensor& injection,
                                                              const Tensor& next_norm_weight,
                                                              float epsilon,
-                                                             const HcMixWeights& weights,
+                                                             const HcMixWeightView& weights,
                                                              const Tensor& updated_residual,
                                                              const Tensor& x_out,
-                                                             const Tensor& next_injection_out);
+                                                             const Tensor* next_injection_out);
 
 struct ValidatedPleLookupOperands {
     std::int32_t tokens        = 0;

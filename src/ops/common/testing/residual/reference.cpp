@@ -113,9 +113,8 @@ void reference_hc_stream_mean_f64(std::span<const std::uint16_t> residual_bf16, 
 }
 
 void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const HostWeightView& w_down,
-                          const HostWeightView& w_up, const HostWeightView& w_inject,
-                          std::int32_t H, std::int32_t M, std::vector<double>& x_out_f64,
-                          std::vector<double>& injection_out_f64) {
+                          const HostWeightView& w_up,
+                          std::int32_t H, std::int32_t M, std::vector<double>& x_out_f64) {
     const std::int32_t D = H * kHcStreams;
     const std::int32_t R = w_down.n;
 
@@ -146,7 +145,13 @@ void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const 
             }
         }
     }
+}
 
+void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const HostWeightView& w_down,
+                          const HostWeightView& w_up, const HostWeightView& w_inject,
+                          std::int32_t H, std::int32_t M, std::vector<double>& x_out_f64,
+                          std::vector<double>& injection_out_f64) {
+    reference_hc_mix_f64(normalized_bf16, w_down, w_up, H, M, x_out_f64);
     // 3. injection = 2.0 * sigmoid(0.25 * W_inject @ z)
     std::vector<std::int32_t> inj_rows{0, 1, 2, 3};
     std::vector<double> inj_raw;
@@ -155,6 +160,40 @@ void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const 
     for (std::size_t i = 0; i < injection_out_f64.size(); ++i) {
         injection_out_f64[i] = 2.0 * sigmoid_f64(0.25 * inj_raw[i]);
     }
+}
+
+static std::vector<std::uint16_t> combine_normalized(std::span<const std::uint16_t> residual_bf16,
+                                  std::span<const std::uint16_t> block_output_bf16,
+                                  std::span<const float> injection_f32,
+                                  std::span<const std::uint16_t> next_norm_weight_bf16,
+                                  float epsilon,
+                                  std::int32_t H, std::int32_t M,
+                                  std::vector<std::uint16_t>& updated_residual_bf16_out) {
+    reference_hc_combine_f64(residual_bf16, block_output_bf16, injection_f32, H, M,
+                             updated_residual_bf16_out);
+    std::vector<double> norm_f64;
+    reference_hc_grouped_rmsnorm_f64(updated_residual_bf16_out, next_norm_weight_bf16, H, M,
+                                     epsilon, norm_f64);
+    std::vector<std::uint16_t> norm_bf16(norm_f64.size());
+    for (std::size_t i = 0; i < norm_f64.size(); ++i) {
+        norm_bf16[i] = float_to_bf16_bits_rn(static_cast<float>(norm_f64[i]));
+    }
+    return norm_bf16;
+}
+
+void reference_hc_combine_mix_f64(std::span<const std::uint16_t> residual_bf16,
+                                  std::span<const std::uint16_t> block_output_bf16,
+                                  std::span<const float> injection_f32,
+                                  std::span<const std::uint16_t> next_norm_weight_bf16,
+                                  float epsilon, const HostWeightView& w_down,
+                                  const HostWeightView& w_up,
+                                  std::int32_t H, std::int32_t M,
+                                  std::vector<std::uint16_t>& updated_residual_bf16_out,
+                                  std::vector<double>& x_out_f64) {
+    const auto norm_bf16 = combine_normalized(residual_bf16, block_output_bf16, injection_f32,
+                                               next_norm_weight_bf16, epsilon, H, M,
+                                               updated_residual_bf16_out);
+    reference_hc_mix_f64(norm_bf16, w_down, w_up, H, M, x_out_f64);
 }
 
 void reference_hc_combine_mix_f64(std::span<const std::uint16_t> residual_bf16,
@@ -167,15 +206,9 @@ void reference_hc_combine_mix_f64(std::span<const std::uint16_t> residual_bf16,
                                   std::vector<std::uint16_t>& updated_residual_bf16_out,
                                   std::vector<double>& x_out_f64,
                                   std::vector<double>& next_injection_out_f64) {
-    reference_hc_combine_f64(residual_bf16, block_output_bf16, injection_f32, H, M,
-                             updated_residual_bf16_out);
-    std::vector<double> norm_f64;
-    reference_hc_grouped_rmsnorm_f64(updated_residual_bf16_out, next_norm_weight_bf16, H, M,
-                                     epsilon, norm_f64);
-    std::vector<std::uint16_t> norm_bf16(norm_f64.size());
-    for (std::size_t i = 0; i < norm_f64.size(); ++i) {
-        norm_bf16[i] = float_to_bf16_bits_rn(static_cast<float>(norm_f64[i]));
-    }
+    const auto norm_bf16 = combine_normalized(residual_bf16, block_output_bf16, injection_f32,
+                                               next_norm_weight_bf16, epsilon, H, M,
+                                               updated_residual_bf16_out);
     reference_hc_mix_f64(norm_bf16, w_down, w_up, w_inject, H, M, x_out_f64,
                          next_injection_out_f64);
 }

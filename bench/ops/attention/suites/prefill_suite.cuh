@@ -16,9 +16,11 @@ inline void run_prefill_suite(const DeviceContext& dev, const bench::HardwareRoo
         (cfg.profile == "full")
             ? std::vector<std::pair<std::int32_t, std::int32_t>>{
                   {64, 0},   {128, 0},  {256, 0},  {512, 0},   {1024, 0}, {2048, 0}, {4096, 0},
-                  {256, 4096}, {512, 16384}, {1024, 32768}}
+                  {256, 4096}, {512, 16384}, {1024, 32768},
+                  {2048, 65536}, {512, 131072}, {512, 262144}}
             : std::vector<std::pair<std::int32_t, std::int32_t>>{
-                  {128, 0}, {512, 0}, {2048, 0}, {4096, 0}, {512, 16384}};
+                  {128, 0}, {512, 0}, {2048, 0}, {4096, 0},
+                  {512, 16384}, {2048, 65536}, {512, 131072}, {512, 262144}};
 
     for (const auto& fname : fmts) {
         if (!want_format(cfg, fname.c_str())) { continue; }
@@ -27,6 +29,9 @@ inline void run_prefill_suite(const DeviceContext& dev, const bench::HardwareRoo
         const double kvb = kv_bytes_per_token_head(codec, g.head_dim);
 
         for (const auto& [W, P] : wp_list) {
+            const std::size_t est_b = static_cast<std::size_t>(P + W + 64) * g.kv_heads *
+                                      static_cast<std::size_t>(kvb) + (128ULL << 20);
+            if (!fits_vram(est_b)) { continue; }
             const std::uint32_t pages = static_cast<std::uint32_t>((P + W + 63) / 64);
             auto kv                   = BenchPagedKv::create(dev, g, fmt, 1, pages);
             const std::size_t q_el    = static_cast<std::size_t>(W) * g.query_heads * g.head_dim;

@@ -164,6 +164,11 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         {"Q4-27B G=6  FP8G128 B=1  T=1   K=512", 24, 4,  1,   1, 1},
         {"Q4-27B G=6  K8V4    B=1  T=1   K=512", 24, 4,  1,   1, 3},
         {"Q4-27B G=6  FP8G128 B=1  T=512 K=512", 24, 4,  1, 512, 1},
+        {"V1-Ref G=12 FP8G128 B=16 T=1   K=512", 24, 2, 16,   1, 1},
+        {"V1-Ref G=12 K8V4    B=16 T=1   K=512", 24, 2, 16,   1, 3},
+        {"V1-Ref G=12 FP8G128 B=1  T=8   K=512", 24, 2,  1,   8, 1},
+        {"V1-Ref G=12 FP8G128 B=1  T=512 K=512", 24, 2,  1, 512, 1},
+        {"V1-Ref G=12 K8V4    B=1  T=512 K=512", 24, 2,  1, 512, 3},
     };
 
     for (const auto& c : gqa_cases) {
@@ -210,6 +215,19 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
 
         DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(tot_pg) * pb);
         CUDA_CHECK(cudaMemset(arena.data(), 0x3c, arena.span().bytes));
+        if (has_sc) {
+            // Fill UE8M0 FP8 scale planes with 0x7f (1.0) so FP8 uses realistic in-range exponents
+            const int k_sc_byte = (fmt.k_quant == context::KvQuantFormat::Fp8Group128Ue8m0) ? 0x7f : 0x38;
+            const int v_sc_byte = (fmt.v_quant == context::KvQuantFormat::Fp8Group128Ue8m0) ? 0x7f : 0x38;
+            std::vector<std::uint8_t> h_pg(pb, 0x3c);
+            std::fill(h_pg.begin() + kb + vb, h_pg.begin() + kb + vb + ksb, static_cast<std::uint8_t>(k_sc_byte));
+            std::fill(h_pg.begin() + kb + vb + ksb, h_pg.end(), static_cast<std::uint8_t>(v_sc_byte));
+            std::vector<std::uint8_t> h_all(static_cast<std::size_t>(tot_pg) * pb);
+            for (std::uint32_t i = 0; i < tot_pg; ++i) {
+                std::copy(h_pg.begin(), h_pg.end(), h_all.begin() + static_cast<std::size_t>(i) * pb);
+            }
+            CUDA_CHECK(cudaMemcpy(arena.data(), h_all.data(), h_all.size(), cudaMemcpyHostToDevice));
+        }
         std::vector<std::int32_t> h_pt(tot_pg);
         for (std::uint32_t i = 0; i < tot_pg; ++i) {
             h_pt[i] = static_cast<std::int32_t>((static_cast<std::uint64_t>(i) * pb) >> 8);

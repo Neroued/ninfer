@@ -2,6 +2,17 @@
 import argparse, subprocess, sys, time
 from pathlib import Path
 
+FAST_8_SHAPES = [
+    ("sq_5k",       5120,  5120,  "1,4,8,16,32,64,256,1024"),
+    ("wide_16k",   16384,  4096,  "1,4,8,16,32,64,256,1024"),
+    ("vocab_128k",131072,  4096,  "1,4,8,16,32,64"),
+    ("deep_16k",    4096, 16384,  "1,4,8,16,32,64,256,1024"),
+    ("skinny_256",   256,  5120,  "1,4,8,16,32,64,256,1024"),
+    ("shortk_256",  8192,   256,  "1,4,8,16,32,64,256,1024"),
+    ("nonpow2",     9856,  2048,  "1,4,8,16,32,64,256,1024"),
+    ("l2small",     1024,  1024,  "1,4,8,16,32,64,256,1024"),
+]
+
 ALL_14_SHAPES = [
     ("sq_4k",       4096,  4096,  "1,2,4,8,16,32,64,128,256,512,1024,2048"),
     ("sq_5k",       5120,  5120,  "1,2,4,8,16,32,64,128,256,512,1024,2048"),
@@ -9,6 +20,7 @@ ALL_14_SHAPES = [
     ("wide_16k",   16384,  4096,  "1,2,4,8,16,32,64,128,256,512,1024,2048"),
     ("wide_32k",   32768,  4096,  "1,4,8,16,32,64,128,512,2048"),
     ("vocab_64k",  65536,  2048,  "1,2,4,8,16,32,64,128"),
+    ("vocab_128k",131072,  4096,  "1,4,8,16,32,64,256"),
     ("deep_16k",    4096, 16384,  "1,2,4,8,16,32,64,128,256,512,1024,2048"),
     ("deep_14k",    5120, 14336,  "1,2,4,8,16,32,64,128,256,512,1024,2048"),
     ("skinny_256",   256,  5120,  "1,2,4,8,16,32,64,128,256,512,1024,2048,4096"),
@@ -20,7 +32,7 @@ ALL_14_SHAPES = [
 ]
 
 LEGACY_7_NAMES = {"sq_4k", "wide_16k", "deep_16k", "skinny_256", "shortk_256", "nonpow2", "l2small"}
-VOCAB_QTYPES   = {"BF16", "FP8", "NVFP4", "Q8", "Q4"}
+VOCAB_QTYPES   = {"BF16", "FP8", "NVFP4", "Q8", "Q4", "Q5", "Q6", "MXFP8", "FP8_BLOCK_FP32"}
 
 QTYPES = [
     ("BF16",           "a16"),
@@ -39,7 +51,10 @@ def main():
     ap.add_argument("--bench", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--graph-batch", type=int, default=8)
+    ap.add_argument("--qtypes", default="all", help="Comma-separated QType names or 'all'")
+    ap.add_argument("--profile", choices=("full", "fast"), default="full")
     args = ap.parse_args()
+    qt_filter = None if args.qtypes == "all" else {x.strip() for x in args.qtypes.split(",") if x.strip()}
 
     out_path = Path(args.out)
     tmp_csv  = Path(str(args.out) + ".part.csv")
@@ -47,11 +62,12 @@ def main():
     t0 = time.time()
 
     jobs = []
+    shape_list = FAST_8_SHAPES if args.profile == "fast" else ALL_14_SHAPES
     for qt, pol in QTYPES:
-        for name, n, k, toks in ALL_14_SHAPES:
-            if qt in ("Q5", "Q6") and name not in LEGACY_7_NAMES:
-                continue
-            if name == "vocab_64k" and qt not in VOCAB_QTYPES:
+        if qt_filter is not None and qt not in qt_filter:
+            continue
+        for name, n, k, toks in shape_list:
+            if name in ("vocab_64k", "vocab_128k") and qt not in VOCAB_QTYPES:
                 continue
             jobs.append((qt, pol, name, n, k, toks))
 
@@ -60,14 +76,17 @@ def main():
         for idx, (qt, pol, name, n, k, toks) in enumerate(jobs, 1):
             if tmp_csv.exists():
                 tmp_csv.unlink()
+            is_vocab = (n >= 65536)
+            gb = 1 if is_vocab else args.graph_batch
+            iters = 2 if is_vocab else (3 if args.profile == "fast" else 4)
             cmd = [
                 args.bench,
                 "--qtype", qt, "--policy", pol,
                 "--n", str(n), "--k", str(k), "--t", toks,
                 "--graph", "1", "--cache", "cold",
-                "--body-timing", "--graph-batch", str(args.graph_batch),
+                "--body-timing", "--graph-batch", str(gb),
                 "--sweep-pool", "--dump-candidates", str(tmp_csv),
-                "--warmup", "1", "--iters", "4",
+                "--warmup", "1", "--iters", str(iters),
             ]
             j0 = time.time()
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=240)

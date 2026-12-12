@@ -51,9 +51,9 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ8Simt_R4_T4_W2, "q8_simt_r4_t4_w2", KernelArchetype::Simt, 4, 4, 512,  2, 2, 8704,  1, 8, 2, 8,  0.90, 0.05, 0.6),
     mk(kQ8Simt_R8_T4_W1, "q8_simt_r8_t4_w1", KernelArchetype::Simt, 8, 4, 1024, 1, 1, 17408, 1, 8, 2, 8,  0.90, 0.05, 0.6),
     // Sliced-K & Grouped Sliced-K MMA (T=2..48)
-    mk(kQ8Sliced_T8_KW4, "q8_sliced_t8_kw4", KernelArchetype::SlicedKMma, 16, 8, 256, 4, 1, 16384, 1, 8, 2, kMaxT, 0.91, 0.55, 0.7),
-    mk(kQ8Sliced_T8_KW8, "q8_sliced_t8_kw8", KernelArchetype::SlicedKMma, 16, 8, 512, 8, 1, 32768, 1, 8, 2, kMaxT, 0.92, 0.58, 0.7),
-    mk(kQ8Sliced_T8_KW16, "q8_sliced_t8_kw16", KernelArchetype::SlicedKMma, 16, 8, 1024, 16, 1, 32768, 1, 8, 2, kMaxT, 0.92, 0.58, 0.7),
+    mk(kQ8Sliced_T8_KW4, "q8_sliced_t8_kw4", KernelArchetype::SlicedKMma, 16, 8, 256, 4, 1, 16384, 1, 8, 1, kMaxT, 0.91, 0.55, 0.7),
+    mk(kQ8Sliced_T8_KW8, "q8_sliced_t8_kw8", KernelArchetype::SlicedKMma, 16, 8, 512, 8, 1, 32768, 1, 8, 1, kMaxT, 0.92, 0.58, 0.7),
+    mk(kQ8Sliced_T8_KW16, "q8_sliced_t8_kw16", KernelArchetype::SlicedKMma, 16, 8, 1024, 16, 1, 32768, 1, 8, 1, kMaxT, 0.92, 0.58, 0.7),
     mk(kQ8Sliced_T16_KW4, "q8_sliced_t16_kw4", KernelArchetype::SlicedKMma, 16, 16, 256, 4, 1, 24576, 1, 8, 2, kMaxT, 0.92, 0.64, 0.8),
     mk(kQ8Sliced_T16_KW8, "q8_sliced_t16_kw8", KernelArchetype::SlicedKMma, 16, 16, 512, 8, 1, 49152, 1, 8, 2, kMaxT, 0.93, 0.66, 0.8),
     mk(kQ8Sliced_T24_KW4, "q8_sliced_t24_kw4", KernelArchetype::SlicedKMma, 16, 24, 256, 4, 1, 16384, 1, 8, 2, kMaxT, 0.92, 0.68, 0.8),

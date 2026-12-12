@@ -44,6 +44,8 @@ enum Q4KernelId : std::uint32_t {
     kQ4Sliced_32x32_W2  = 7030,
     kQ4Sliced_32x32_W4  = 7031,
     kQ4Sliced_32x64_W2  = 7032,
+    kQ4Sliced_32x16_W4_S1 = 7033,
+    kQ4Sliced_32x32_W4_S1 = 7034,
     // CpAsync MMA (T=1..inf, universal K % 128 == 0 fallback)
     kQ4Mma_32x32_K64    = 7041,
     kQ4Mma_32x32_K128   = 7042,

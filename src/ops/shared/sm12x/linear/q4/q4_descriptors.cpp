@@ -62,8 +62,10 @@ constexpr std::array kDefaultQ4Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ4Sliced_16x32_W4, "q4_sliced_16x32_w4", KernelArchetype::SlicedKMma, 16, 32, 256, 4, 2, 40960, 1, 128, 1, kMaxT, 0.92, 0.72, 0.9, SplitKCapability::Uniform),
     mk(kQ4Sliced_32x8_W4, "q4_sliced_32x8_w4", KernelArchetype::SlicedKMma, 32, 8, 256, 4, 2, 20480, 1, 128, 1, kMaxT, 0.92, 0.60, 0.7, SplitKCapability::Uniform),
     mk(kQ4Sliced_32x16_W4, "q4_sliced_32x16_w4", KernelArchetype::SlicedKMma, 32, 16, 256, 4, 2, 28672, 1, 128, 1, kMaxT, 0.92, 0.68, 0.8, SplitKCapability::Uniform),
+    mk(kQ4Sliced_32x16_W4_S1, "q4_sliced_32x16_w4_s1", KernelArchetype::SlicedKMma, 32, 16, 256, 4, 4, 14336, 1, 128, 1, kMaxT, 0.92, 0.68, 0.8, SplitKCapability::Uniform),
     mk(kQ4Sliced_32x32_W2, "q4_sliced_32x32_w2", KernelArchetype::SlicedKMma, 32, 32, 128, 2, 2, 24576, 1, 128, 1, kMaxT, 0.92, 0.72, 0.9, SplitKCapability::Uniform),
     mk(kQ4Sliced_32x32_W4, "q4_sliced_32x32_w4", KernelArchetype::SlicedKMma, 32, 32, 256, 4, 2, 45056, 1, 128, 1, kMaxT, 0.92, 0.74, 0.9, SplitKCapability::Uniform),
+    mk(kQ4Sliced_32x32_W4_S1, "q4_sliced_32x32_w4_s1", KernelArchetype::SlicedKMma, 32, 32, 256, 4, 4, 22528, 1, 128, 1, kMaxT, 0.92, 0.74, 0.9, SplitKCapability::Uniform),
     // CpAsync MMA (universal K % 128 == 0 fallback)
     mk(kQ4Mma_64x64_K64, "q4_mma_64x64_k64", KernelArchetype::CpAsyncMma, 64, 64, 64, 1, 2, 28672, 1, 128, 1, kMaxT, 0.90, 0.82, 1.0),
     mk(kQ4Mma_64x128_K64, "q4_mma_64x128_k64", KernelArchetype::CpAsyncMma, 64, 128, 64, 1, 1, 45056, 1, 128, 1, kMaxT, 0.91, 0.86, 1.0),

@@ -433,7 +433,12 @@ compute_resident_wave_factors(const TargetHardwareProfile& hw, const KernelDescr
     if (sko.tw_valid) {
         mem_wave_factor = std::max(1.03, sko.tw_wave_mult);
     } else if (!d.internal_tail_split_k) {
-        const double bw_sat = std::max(1.0, sm_f * hw.bw_sat_fraction);
+        const double warp_sat_boost =
+            (d.warps_per_cta >= 8)
+                ? 1.0
+                : std::sqrt(8.0 / static_cast<double>(std::max<std::int32_t>(2, d.warps_per_cta)));
+        const double bw_sat =
+            std::clamp(sm_f * hw.bw_sat_fraction * warp_sat_boost, 1.0, sm_f);
         double equiv_ctas   = static_cast<double>(full_rw) * static_cast<double>(res_slots);
         if (rem_rw > 0) {
             const std::int32_t rem_full_layers = rem_rw / sm_i;
@@ -516,7 +521,8 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
         if (p.n < d.bn) {
             const double oob_frac  = static_cast<double>(d.bn - p.n) / static_cast<double>(d.bn);
             const double oob_coeff = 0.15 * (ax_elem / 2.0);
-            tma_oob_mult *= (1.0 + oob_coeff * oob_frac);
+            const double severe    = std::max(0.0, oob_frac - 0.50) * 2.0;
+            tma_oob_mult *= (1.0 + oob_coeff * oob_frac + 0.95 * severe * severe);
         }
         const std::int32_t padded_m_i = tiles_m * d.bm;
         if (padded_m_i > p.m) {

@@ -22,7 +22,9 @@ bool dispatch_q4_sliced(std::uint32_t id, const Q4LaunchArgs& a) {
     case kQ4Sliced_32x16_W4:  return go.template operator()<Q4A16SlicedKMmaSchedule<32, 16, 4, 2, Cache::cg, Cache::ca, 2>>();
     case kQ4Sliced_32x32_W2:  return go.template operator()<Q4A16SlicedKMmaSchedule<32, 32, 2, 2, Cache::cg, Cache::ca, 2>>();
     case kQ4Sliced_32x32_W4:  return go.template operator()<Q4A16SlicedKMmaSchedule<32, 32, 4, 2, Cache::cg, Cache::ca, 2>>();
-    case kQ4Sliced_32x64_W2:  return go.template operator()<Q4A16SlicedKMmaSchedule<32, 64, 2, 1, Cache::cg, Cache::ca, 2>>();
+    case kQ4Sliced_32x64_W2:    return go.template operator()<Q4A16SlicedKMmaSchedule<32, 64, 2, 1, Cache::cg, Cache::ca, 2>>();
+    case kQ4Sliced_32x16_W4_S1: return go.template operator()<Q4A16SlicedKMmaSchedule<32, 16, 4, 1, Cache::cg, Cache::ca, 2>>();
+    case kQ4Sliced_32x32_W4_S1: return go.template operator()<Q4A16SlicedKMmaSchedule<32, 32, 4, 1, Cache::cg, Cache::ca, 2>>();
     default: return false;
     }
 }

@@ -1,5 +1,6 @@
 #include "ninfer/ops/residual/ple.h"
 
+#include "ninfer/context/types.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
@@ -70,6 +71,11 @@ NgramHashParameters make_hash_params(std::uint32_t vocab_per_head) {
         p.offsets[h]     = (h == 0) ? 0U : (p.offsets[h - 1] + p.vocab_sizes[h - 1]);
     }
     return p;
+}
+
+void invalidate_offset(OwnedTensor& offsets, int seq) {
+    constexpr auto invalid = static_cast<std::int64_t>(context::kInvalidByteOffset);
+    h2d_sync(static_cast<std::int64_t*>(offsets.tensor.data) + seq, &invalid, sizeof(invalid));
 }
 
 struct OwnedStateArena {
@@ -239,6 +245,8 @@ TEST_CASE("ngram_embedding_lookup all 3 formats (NF4 / Q8 RowSplit & RowPagedG32
         }
 
         auto st_tail = make_state_arena(dev, B, DType::I32, 2 * sizeof(std::int32_t), h_tails.data());
+        invalidate_offset(st_tail.src_offs, 3);
+        h_tails[6] = h_tails[7] = eos;
         PleTokenTailView before_view{st_tail.view, st_tail.field, 0};
 
         if (!ragged) {
@@ -323,7 +331,7 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
     const auto exec = dev.compute_view();
 
     auto run_gate_conv = [&](int H, int T, int B, bool with_norm, bool update_state,
-                             bool inplace_state, bool inplace_res, bool use_graph) {
+                             bool inplace_state, bool inplace_res, bool use_graph, bool cold = false) {
         const int D = H * 4;
         const std::uint64_t seed = static_cast<std::uint64_t>(H) * 17 + T * 31 + B * 7;
         const auto hkey  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 1, 0.7F);
@@ -339,10 +347,18 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         for (int b = 0; b < B; ++b) { hvalid[b] = std::max(1, T - (b % std::max(1, T))); }
         if (B > 1) { hlive[B - 1] = 0; }
 
+        auto st = make_state_arena(dev, B, DType::BF16, static_cast<std::size_t>(D) * 9 * 2U,
+                                   hhist.data());
+        auto ref_hist = hhist;
+        if (cold) {
+            invalidate_offset(st.src_offs, 1);
+            invalidate_offset(st.dst_offs, 2);
+            std::fill_n(ref_hist.begin() + D * 9, D * 9, 0);
+        }
         std::vector<std::uint16_t> ref_gated, ref_rec, ref_upd, ref_after;
         std::vector<double> ref_norm;
         reference_ple_gate_conv_add_f64(
-            hkey, hval, hres, hnk, hnq, hnc, hkern, hhist, hvalid, H, T, B, 1e-6F,
+            hkey, hval, hres, hnk, hnq, hnc, hkern, ref_hist, hvalid, H, T, B, 1e-6F,
             with_norm ? std::span<const std::uint16_t>(hhcw) : std::span<const std::uint16_t>{},
             1e-6F, ref_gated, ref_rec, ref_upd, with_norm ? &ref_norm : nullptr, &ref_after);
         // If live[b]==0 and in-place state update, after state stays equal to before history!
@@ -367,8 +383,6 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
         auto drec  = alloc_tensor(dev, DType::BF16, {D, T, B});
 
-        auto st = make_state_arena(dev, B, DType::BF16, static_cast<std::size_t>(D) * 9 * 2U,
-                                   hhist.data());
         // Pre-copy before into dst slot too so live[b]==0 verification is deterministic
         if (!inplace_state) {
             for (int b = 0; b < B; ++b) {
@@ -435,6 +449,14 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
                 CUDA_CHECK(cudaMemcpy(got_h.data(),
                                       static_cast<const std::byte*>(st.arena.data()) + off_b,
                                       got_h.size() * 2U, cudaMemcpyDeviceToHost));
+                if (cold && b == 2) {
+                    CHECK(std::equal(got_h.begin(), got_h.end(), hhist.begin() + b * D * 9));
+                    continue;
+                }
+                if (cold && b == 1 && hvalid[b] < 9) {
+                    CHECK(std::all_of(got_h.begin(), got_h.begin() + D * (9 - hvalid[b]),
+                                      [](auto word) { return word == 0; }));
+                }
                 std::vector<double> ref_h(got_h.size());
                 for (std::size_t i = 0; i < got_h.size(); ++i) {
                     ref_h[i] = static_cast<double>(
@@ -454,6 +476,75 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
     run_gate_conv(2048, 20, 3, true, true, true, false, false);
     run_gate_conv(2048, 4, 12, false, true, false, true, false);
     run_gate_conv(512, 4, 2, true, true, true, false, false);
+    for (const int t : {1, 4, 20}) {
+        run_gate_conv(2048, t, 4, true, true, false, false, true, true);
+    }
+    run_gate_conv(512, 4, 4, false, true, false, false, false, true);
+}
+
+TEST_CASE("PLE cold convolution and exact extraction with independently absent destinations") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr int H = 512, D = H * kPleStreams, B = 4, T = 5;
+    constexpr int words = kPleConvHistory * D;
+    const auto one = float_to_bf16_bits_rn(1.0F);
+    const auto two = float_to_bf16_bits_rn(2.0F);
+    const auto warm = float_to_bf16_bits_rn(2.0F / (1.0F + std::exp(-2.0F)));
+    std::vector<std::uint16_t> history(B * words, two);
+    // Only t-9 contributes, so all five outputs directly distinguish cold and warm.
+    std::vector<std::uint16_t> kernel(D * kPleConvTaps);
+    std::fill_n(kernel.begin(), D, one);
+    auto dkern = upload_bf16(dev, {D, kPleConvTaps}, kernel);
+    auto counts = upload_i32(dev, {B}, {T, T, T, T});
+    auto accepted = upload_i32(dev, {B}, {2, 0, 3, T});
+    auto live = upload_i32(dev, {B}, {1, 1, 1, 1});
+    auto offsets = upload_i32(dev, {B}, {0, 0, 0, 0});
+    auto cu = upload_i32(dev, {B + 1}, {0, T, 2*T, 3*T, B*T});
+    RaggedBatchView batch{};
+    batch.cu_seqlens = cu.tensor;
+    batch.num_seqs = B;
+    batch.total_tokens = B * T;
+    batch.max_seqlen = T;
+    for (const bool ragged : {false, true}) {
+        auto st = make_state_arena(dev, B, DType::BF16, words * 2U, history.data());
+        invalidate_offset(st.src_offs, 1);
+        invalidate_offset(st.src_offs, 2);
+        invalidate_offset(st.dst_offs, 3);
+        PleConvStateView state{st.view, st.field, 0};
+        auto* dst = static_cast<std::byte*>(st.arena.data()) + B * st.view.image_bytes;
+        h2d_sync(dst, history.data(), history.size() * 2U);
+        const int tokens = ragged ? B * T : T;
+        const int rows = ragged ? 1 : B;
+        auto zero = upload_bf16(dev, {H, 4, tokens, rows}, std::vector<std::uint16_t>(D * T * B));
+        auto gated = upload_bf16(dev, {H, 4, tokens, rows}, std::vector<std::uint16_t>(D * T * B));
+        auto updated = alloc_tensor(dev, DType::BF16, {H, 4, tokens, rows});
+        auto rec = upload_bf16(dev, {D, tokens, rows}, std::vector<std::uint16_t>(D * T * B, one));
+        if (ragged) {
+            ple_conv_add(zero.tensor, gated.tensor, dkern.tensor, batch, state, rec.tensor,
+                         updated.tensor, exec);
+            ple_state_extract(state, rec.tensor, batch, state, exec);
+        } else {
+            ple_conv_add(zero.tensor, gated.tensor, dkern.tensor, counts.tensor, state,
+                         {rec.tensor, offsets.tensor}, updated.tensor, exec);
+            ple_state_extract(state, {rec.tensor, counts.tensor}, accepted.tensor, state,
+                              live.tensor, exec);
+        }
+        dev.synchronize();
+        std::vector<std::uint16_t> got(D * T * B), after(B * words), before(B * words);
+        CUDA_CHECK(cudaMemcpy(got.data(), updated.tensor.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(after.data(), dst, after.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(before.data(), st.arena.data(), before.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(before == history);
+        const int kept[] = {ragged ? T : 2, ragged ? T : 0, ragged ? T : 3, 0};
+        for (int b = 0; b < B; ++b) {
+            const bool cold = b == 1 || b == 2;
+            std::vector<std::uint16_t> expected(words, cold ? 0 : two);
+            std::fill(expected.end() - kept[b] * D, expected.end(), one);
+            CHECK(std::equal(expected.begin(), expected.end(), after.begin() + b * words));
+            CHECK(std::all_of(got.begin() + b * T * D, got.begin() + (b + 1) * T * D,
+                              [&](auto x) { return x == (cold ? 0 : warm); }));
+        }
+    }
 }
 
 TEST_CASE("ple_gate + ple_conv_add + ple_state_extract (Ragged Prefill & Batched Spec Verify)") {

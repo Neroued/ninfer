@@ -1,6 +1,7 @@
 #include "shared/sm12x/residual/ple/launch.h"
 
 #include "cuda_bridge.h"
+#include "ninfer/context/types.h"
 #include "ninfer/core/weight_view.h"
 #include "shared/cuda/primitives/memory.cuh"
 
@@ -169,13 +170,18 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
                 ids    = a.ids + static_cast<std::int64_t>(b) * a.id_stride;
             }
             if (active) {
-                const auto* tail =
-                    (t < 2) ? reinterpret_cast<const std::int32_t*>(a.tail_base + a.state_offsets[b])
-                            : nullptr;
                 const std::int32_t x_i = ids[t];
-                const std::int32_t p_i = (t >= 1) ? ids[t - 1] : tail[1];
-                const std::int32_t o_i =
-                    (p_i == a.eos) ? a.eos : (t >= 2 ? ids[t - 2] : (t == 1 ? tail[1] : tail[0]));
+                std::int32_t p_i = t >= 1 ? ids[t - 1] : a.eos;
+                std::int32_t o_i = t >= 2 ? ids[t - 2] : a.eos;
+                if (t < 2) {
+                    const auto offset = a.state_offsets[b];
+                    if (offset != static_cast<std::int64_t>(context::kInvalidByteOffset)) {
+                        const auto* tail = reinterpret_cast<const std::int32_t*>(a.tail_base + offset);
+                        if (t == 0) { p_i = tail[1]; }
+                        o_i = tail[t];
+                    }
+                }
+                if (p_i == a.eos) { o_i = a.eos; }
                 std::uint64_t word =
                     (static_cast<std::uint64_t>(static_cast<std::int64_t>(x_i)) * a.multipliers[0]) ^
                     (static_cast<std::uint64_t>(static_cast<std::int64_t>(p_i)) * a.multipliers[1]);

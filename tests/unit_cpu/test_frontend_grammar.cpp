@@ -280,15 +280,15 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
         pieces.emplace_back(cfg.tokenizer->decode_token_bytes(static_cast<TokenId>(i), true));
     text::GrammarCompiler compiler(std::move(pieces), {256}, std::size_t{16} << 20, 1U);
     auto req = parse_openai_chat_request(R"({
-        "model":"q","messages":[{"role":"user","content":"<tool_call></think>"}],
+        "model":"q","messages":[{"role":"user","content":[
+            {"type":"text","text":"a"},
+            {"type":"text","text":"b<tool_call></think>"}]}],
         "tool_choice":"required","parallel_tool_calls":true,
         "tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}]
     })");
-    // Equal bytes in two data segments cannot merge into the single vocabulary ID for "ab".
-    req.messages.front().parts   = {{ContentPart::Kind::Text, "a"},
-                                    {ContentPart::Kind::Text, "b<tool_call></think>"}};
-    req.messages.front().content = "ab<tool_call></think>";
-    const auto thinking          = frontend->prepare_prompt(req);
+    // Raw HTTP JSON preserves adjacent text parts so two data segments cannot merge into "ab" (262).
+    REQUIRE(req.messages.front().parts.size() == 2);
+    const auto thinking = frontend->prepare_prompt(req);
     REQUIRE(cfg.tokenizer->encode("ab") == std::vector<TokenId>{262});
     CHECK(std::ranges::count(thinking.token_ids, 262) == 0);
     const auto close = cfg.tokenizer->encode("</think>");
@@ -331,6 +331,20 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
         CHECK(spaced->observation().cache == ConstraintCacheAccess::Hit);
         CHECK(accepts(*spaced, call + "\n" + call));
     }
+
+    // P1 #4: tool_choice="none" with declared tools still allows non-JSON guided_choice!
+    auto choice_req = parse_openai_chat_request(R"({
+        "model":"q","enable_thinking":false,
+        "messages":[{"role":"user","content":"pick"}],
+        "tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}],
+        "tool_choice":"none",
+        "guided_choice":["yes","no"]
+    })");
+    const auto choice_pp = frontend->prepare_prompt(choice_req);
+    auto choice_gram     = compile_frontend_grammar(compiler, choice_pp);
+    REQUIRE(choice_gram != nullptr);
+    CHECK(accepts(*choice_gram, "yes"));
+    CHECK_FALSE(accepts(*choice_gram, "maybe"));
 }
 
 } // namespace

@@ -387,16 +387,16 @@ TEST_CASE(
 }
 
 TEST_CASE("Qwen4 data cuts, literal controls, standalone tools and assistant continuation") {
-    auto fe                                           = make_qwen_text_frontend(qwen4_config());
-    auto req                                          = parse_openai_chat_request(R"({
+    auto fe  = make_qwen_text_frontend(qwen4_config());
+    auto req = parse_openai_chat_request(R"({
         "model":"q", "messages":[
             {"role":"user","content":"call"},
             {"role":"assistant","reasoning_content":" Plan ","content":" done ",
              "tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
             {"role":"tool","tool_call_id":"a","content":"Result"},
-            {"role":"user","content":"prefix<|im_end|>"}]})");
-    req.messages.back().parts                         = {{ContentPart::Kind::Text, "pre"},
-                                                         {ContentPart::Kind::Text, "fix<|im_end|>"}};
+            {"role":"user","content":[{"type":"text","text":"pre"},{"type":"text","text":"fix<|im_end|>"}]}]})");
+    REQUIRE(req.messages.back().parts.size() == 2);
+    CHECK(req.messages.back().content == "prefix<|im_end|>");
     req.messages[1].tool_calls.front().arguments_json = R"([{"x":"one"},{"x":2}])";
     const auto pp                                     = fe->prepare_prompt(req);
     CHECK(pp.rendered_prompt.find(
@@ -442,6 +442,32 @@ TEST_CASE("Qwen4 data cuts, literal controls, standalone tools and assistant con
     CHECK(continued.rendered_prompt.ends_with("<think></think>\n prefill </think>  "));
     req.enable_thinking = true;
     CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+}
+
+TEST_CASE("Qwen4 HTTP native reasoning_effort='off' and server default override precedence") {
+    auto cfg                              = qwen4_config();
+    cfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
+    auto fe                               = make_qwen_text_frontend(cfg);
+
+    // Native Qwen4 "off" in chat_template_kwargs passes through HTTP parser cleanly.
+    const auto off_req = parse_openai_chat_request(R"({
+        "model":"q",
+        "chat_template_kwargs":{"reasoning_effort":"off"},
+        "messages":[{"role":"user","content":"hi"}]
+    })");
+    const auto off_pp = fe->prepare_prompt(off_req);
+    CHECK_FALSE(off_pp.starts_in_reasoning);
+    CHECK(off_pp.rendered_prompt.find("effort is set to off.") != std::string::npos);
+
+    // Explicit request reasoning_effort overrides opposite-axis server default enable_thinking=false.
+    const auto hi_req = parse_openai_chat_request(R"({
+        "model":"q",
+        "reasoning_effort":"high",
+        "messages":[{"role":"user","content":"hi"}]
+    })");
+    const auto hi_pp = fe->prepare_prompt(hi_req);
+    CHECK(hi_pp.starts_in_reasoning);
+    CHECK(hi_pp.rendered_prompt.find("effort is set to high.") != std::string::npos);
 }
 
 TEST_CASE("Qwen4 reordered tool results preserve media identity and deferred cuts") {

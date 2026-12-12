@@ -113,14 +113,10 @@ void parse_openai_tool_calls(Val tc_arr, std::vector<ToolCallRecord>& out) {
 void append_text_part(ChatMessage& msg, std::string_view txt) {
     if (txt.empty()) return;
     msg.content.append(txt);
-    if (!msg.parts.empty() && msg.parts.back().kind == ContentPart::Kind::Text) {
-        msg.parts.back().text.append(txt);
-    } else {
-        ContentPart p;
-        p.kind = ContentPart::Kind::Text;
-        p.text.assign(txt);
-        msg.parts.push_back(std::move(p));
-    }
+    ContentPart p;
+    p.kind = ContentPart::Kind::Text;
+    p.text.assign(txt);
+    msg.parts.push_back(std::move(p));
 }
 
 void append_media_part(ChatMessage& msg, std::string kind, std::string uri) {
@@ -419,17 +415,19 @@ void parse_template_and_thinking_options(Val r, CanonicalRequest& req,
 
         const Val nested_effort = ctk.find("reasoning_effort");
         if (nested_effort.valid() && !nested_effort.is_null()) {
-            if (!nested_effort.is_string() ||
-                !is_valid_reasoning_effort(nested_effort.as_string())) {
-                bad_request("chat_template_kwargs.reasoning_effort must be one of none, minimal, "
-                            "low, medium, high, xhigh, or max",
+            if (!nested_effort.is_string()) {
+                bad_request("chat_template_kwargs.reasoning_effort must be a string",
                             "/chat_template_kwargs/reasoning_effort");
             }
             if (req.reasoning_effort.has_value() &&
                 *req.reasoning_effort != nested_effort.as_string()) {
                 bad_request("conflicting reasoning_effort values", "/reasoning_effort");
             }
-            req.reasoning_effort = std::string(nested_effort.as_string());
+            // Leave model-native effort values (e.g. Qwen4 "off") in chat_template_kwargs_json
+            // for family-specific validation; promote standard OpenAI values to req.reasoning_effort.
+            if (is_valid_reasoning_effort(nested_effort.as_string())) {
+                req.reasoning_effort = std::string(nested_effort.as_string());
+            }
         }
     }
 

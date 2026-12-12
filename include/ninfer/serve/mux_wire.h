@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/context/store.h"
+#include "ninfer/frontend/frontend.h"
 #include "ninfer/hash.h"
 #include "ninfer/protocol/types.h"
 #include "ninfer/model/contract.h"
@@ -52,6 +53,8 @@ struct MuxPrefillRequest {
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::optional<std::uint32_t> target_replica_id{};
     std::vector<std::uint64_t> segment_boundaries{};
+    frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
+    std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
 };
 
 struct MuxPrefillManifest {
@@ -105,6 +108,8 @@ struct MuxDecodeRequest {
     bool has_draft_context = false;
     std::optional<std::uint32_t> target_replica_id{};
     std::vector<std::uint64_t> segment_boundaries{};
+    frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
+    std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
 };
 
 struct MuxTokenChunk {

@@ -1068,7 +1068,10 @@ struct AsyncStepExecutor final : GpuStepExecutor {
     std::size_t released_keys     = 0;
     unsigned decision_polls       = 0;
     bool hold_first_reader        = false;
-    mutable unsigned cancel_polls = 0;
+    bool throw_on_progress        = false;
+    mutable std::atomic<bool> hold_cancel_reader{false};
+    mutable std::atomic<unsigned> cancel_polls{0};
+    mutable std::atomic<bool> saw_cancel{false};
 
     static void copy_token(const GpuStepContext& ctx) {
         copy_bytes_async(ctx.output_staging.subspan(0, sizeof(TokenId)),
@@ -1093,6 +1096,7 @@ struct AsyncStepExecutor final : GpuStepExecutor {
         CHECK(ctx.envelope->step_id == ctx.command.step_id);
         CHECK(ctx.workspace.used_bytes() == 0);
         (void)ctx.workspace.alloc_bytes(256);
+        if (throw_on_progress) { throw std::runtime_error("simulated async PLE IO error"); }
         if (progress == StepSubmitStatus::Completed ||
             progress == StepSubmitStatus::TokensRecordedEarly) {
             copy_token(ctx);
@@ -1123,10 +1127,16 @@ struct AsyncStepExecutor final : GpuStepExecutor {
         released_keys += keys.size();
     }
 
-    void on_cancel_step(std::uint32_t slot) override { cancelled.push_back(slot); }
+    void on_cancel_step(std::uint32_t slot) noexcept override {
+        cancelled.push_back(slot);
+        saw_cancel.store(true, std::memory_order_release);
+    }
 
-    bool is_step_retired(std::uint32_t slot) const override {
-        if (!cancelled.empty()) { return ++cancel_polls >= 3; }
+    bool is_step_retired(std::uint32_t slot) const noexcept override {
+        if (saw_cancel.load(std::memory_order_acquire)) {
+            const auto polls = cancel_polls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            return !hold_cancel_reader.load(std::memory_order_acquire) && polls >= 3;
+        }
         return !hold_first_reader || slot != first_envelope->flight_slot;
     }
 
@@ -1224,6 +1234,10 @@ TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and read
         CHECK(out.outputs.front().generated_tokens.front() == (out.step_id == 10 ? initial : 0));
     }
     CHECK(tokens[0].step_id != tokens[1].step_id);
+    // Completed flights awaiting reader retirement must never be polled for decisions.
+    const auto polls_after_complete = executor.decision_polls;
+    CHECK(backend.poll_decisions(8).empty());
+    CHECK(executor.decision_polls == polls_after_complete);
     CHECK(backend.poll_outcomes(8).empty());
     CHECK_THROWS_AS(backend.submit_envelope(second), std::logic_error);
 
@@ -1243,13 +1257,80 @@ TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and read
 TEST_CASE("GpuExecutionBackend cancels only dispatched steps and drains their readers") {
     Rung0Harness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
     AsyncStepExecutor executor;
+    executor.hold_cancel_reader.store(true, std::memory_order_release);
+    std::atomic<model::StepId> observed_step{0};
+    std::thread reader_thread;
     {
         GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
                                     executor);
         backend.submit_envelope(decode_envelope(10, 2));
         backend.submit_envelope(decode_envelope(11, 0));
+        // Background reader keeps dereferencing flight-owned envelope until after cancel fires.
+        reader_thread = std::thread([&]() {
+            while (!executor.saw_cancel.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            observed_step.store(executor.first_envelope->step_id, std::memory_order_release);
+            executor.hold_cancel_reader.store(false, std::memory_order_release);
+        });
     }
+    reader_thread.join();
+    CHECK(observed_step.load(std::memory_order_acquire) == 10);
     CHECK(executor.dispatched == std::vector<model::StepId>{10});
     CHECK(executor.cancelled == std::vector<std::uint32_t>{2});
-    CHECK(executor.cancel_polls >= 3);
+    CHECK(executor.cancel_polls.load(std::memory_order_acquire) >= 3);
+}
+
+TEST_CASE("GpuExecutionBackend queues early distributed decisions and reports continuation errors") {
+    Rung0Harness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
+    const TokenId initial = 55;
+    copy_bytes(h.device_arena.span().subspan(0, sizeof(initial)),
+               ConstMemorySpan{reinterpret_cast<const std::byte*>(&initial), sizeof(initial),
+                               MemoryKind::Cpu, -1},
+               h.ctx.compute_view());
+
+    SUBCASE("Early decision arriving while InProgress is queued and applied upon AwaitingDecision") {
+        AsyncStepExecutor executor;
+        GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
+                                    executor);
+        backend.submit_envelope(decode_envelope(20, 1));
+        model::DecisionBatch early;
+        early.step_id     = 20;
+        early.flight_slot = 1;
+        // Arrives from authority rank BEFORE this rank transitions to AwaitingDecision.
+        executor.decision = StepSubmitStatus::InProgress;
+        backend.submit_decisions(early);
+
+        // Transition InProgress -> AwaitingDecision immediately consumes queued decision -> InProgress.
+        executor.progress = StepSubmitStatus::AwaitingDecision;
+        CHECK(backend.poll_outcomes(1).empty());
+        CHECK(executor.decision_polls == 0);
+
+        // Final progress completes and emits the token.
+        executor.progress = StepSubmitStatus::Completed;
+        (void)backend.poll_outcomes(2);
+        h.ctx.synchronize();
+        const auto done = backend.poll_outcomes(3);
+        REQUIRE_FALSE(done.empty());
+        CHECK(done.front().tokens_ready);
+        CHECK(done.front().outputs.front().generated_tokens.front() == initial);
+    }
+
+    SUBCASE("Throwing continuation cancels dispatched flights and reports fatal StepOutcome") {
+        AsyncStepExecutor executor;
+        executor.throw_on_progress = true;
+        GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
+                                    executor);
+        backend.submit_envelope(decode_envelope(30, 0));
+        backend.submit_envelope(decode_envelope(31, 1));
+        const auto errs = backend.poll_outcomes(1);
+        REQUIRE(errs.size() == 1);
+        CHECK_FALSE(errs.front().ok());
+        CHECK(errs.front().error.find("simulated async PLE IO error") != std::string::npos);
+        CHECK(executor.cancelled == std::vector<std::uint32_t>{0});
+        // Subsequent poll is quiescent; submit rejects new envelopes once fatal.
+        CHECK(backend.poll_outcomes(2).empty());
+        CHECK_THROWS_AS(backend.submit_envelope(decode_envelope(32, 2)), std::runtime_error);
+    }
 }

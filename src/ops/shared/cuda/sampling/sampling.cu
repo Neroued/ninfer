@@ -2098,6 +2098,11 @@ __device__ int path_draw_rank(float edge, float temperature, unsigned long long 
                               float* q, float* confidence) {
     const int lane      = static_cast<int>(threadIdx.x) & 31;
     const float maximum = warp_max(edge);
+    if (!isfinite(maximum)) {
+        if (lane < kPathCands) { q[lane] = 0.0F; }
+        if (confidence && lane == 0) { *confidence = 0.0F; }
+        return -1;
+    }
     if (!(temperature > 0.0F)) {
         if (confidence) {
             const float w    = isfinite(edge) ? __expf(edge - maximum) : 0.0F;
@@ -2240,6 +2245,17 @@ __launch_bounds__(kPathCands * 32) __global__ void candidate_selector_path_kerne
             if (i < count) {
                 const auto col = first + base + i;
                 const int pred = selected;
+                if (pred < 0) {
+                    if (warp == 0) {
+                        if (lane < kPathCands) { proposal_q[col * kPathCands + lane] = 0.0F; }
+                        if (lane == 0) {
+                            drafts[col] = 0;
+                            if (confidence) { confidence[col] = 0.0F; }
+                        }
+                    }
+                    __syncthreads();
+                    continue;
+                }
                 Chunk p{previous[i][pred][lane], 1.0F};
                 if constexpr (Q8) { p.scale = scales[i][pred][lane / 4]; }
                 float acc = 0.0F;
@@ -2258,7 +2274,7 @@ __launch_bounds__(kPathCands * 32) __global__ void candidate_selector_path_kerne
                                                    proposal_q + col * kPathCands,
                                                    confidence ? confidence + col : nullptr);
                     if (lane == 0) {
-                        drafts[col] = ids[i][sel];
+                        drafts[col] = sel >= 0 ? ids[i][sel] : 0;
                         selected = sel;
                     }
                 }
@@ -2381,7 +2397,7 @@ __global__ void path_walk_kernel(const int* ids, const PathTransition* transitio
         int selected = 0;
         for (int s = 0; s < steps; ++s) {
             predecessor[s] = selected;
-            selected = choices[s][selected];
+            selected = selected >= 0 ? choices[s][selected] : -1;
         }
     }
     __syncthreads();
@@ -2389,12 +2405,21 @@ __global__ void path_walk_kernel(const int* ids, const PathTransition* transitio
         const int s = tid / kPathCands;
         const int c = tid % kPathCands;
         const int col = first + s;
-        const int prev = active ? predecessor[s] : 0;
-        const auto& result = transitions[col * kPathCands + prev];
-        q[col * kPathCands + c] = active ? result.probabilities[c] : 0.0F;
-        if (c == 0) {
-            drafts[col] = active ? ids[col * kPathCands + result.selected] : 0;
-            if (confidence) { confidence[col] = active ? result.confidence : 0.0F; }
+        const int prev = active ? predecessor[s] : -1;
+        const bool ok  = active && prev >= 0 && transitions[col * kPathCands + prev].selected >= 0;
+        if (ok) {
+            const auto& result = transitions[col * kPathCands + prev];
+            q[col * kPathCands + c] = result.probabilities[c];
+            if (c == 0) {
+                drafts[col] = ids[col * kPathCands + result.selected];
+                if (confidence) { confidence[col] = result.confidence; }
+            }
+        } else {
+            q[col * kPathCands + c] = 0.0F;
+            if (c == 0) {
+                drafts[col] = 0;
+                if (confidence) { confidence[col] = 0.0F; }
+            }
         }
     }
 }

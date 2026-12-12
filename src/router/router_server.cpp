@@ -1102,6 +1102,8 @@ struct RouterRuntime::Impl {
         }
         dreq.reasoning_close = s->prepared.reasoning_close;
         dreq.continuation    = s->prepared.continuation;
+        dreq.chat_protocol   = s->prepared.chat_protocol;
+        dreq.tool_contract   = s->prepared.tool_contract;
         if (is_pd && !s->manifest.semantic_boundaries.empty()) {
             dreq.semantic_boundaries = s->manifest.semantic_boundaries;
         } else if (s->prepared.media_refs.empty()) {
@@ -1200,6 +1202,8 @@ struct RouterRuntime::Impl {
         preq.mm_tags           = s->prepared.mm_tags;
         preq.reasoning_close   = s->prepared.reasoning_close;
         preq.continuation      = s->prepared.continuation;
+        preq.chat_protocol     = s->prepared.chat_protocol;
+        preq.tool_contract     = s->prepared.tool_contract;
         if (s->prepared.media_refs.empty()) {
             preq.semantic_boundaries.reserve(s->prepared.semantic_boundaries.size());
             for (const auto& sb : s->prepared.semantic_boundaries) {

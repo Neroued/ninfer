@@ -33,7 +33,7 @@ struct Nvfp4MmaTile {
     static constexpr int kWarps    = kThreads / 32;
     static constexpr int kWarpCols = (TileN >= 64) ? (TileN / 2) : TileN;
     static constexpr int kMmaCols  = kWarpCols / 8;
-    static constexpr int kMinBlks  = (TileN >= 64) ? 2 : ((Stages >= 3) ? 1 : 3);
+    static constexpr int kMinBlks  = (TileN >= 64) ? 2 : ((Stages >= 3) ? 1 : ((KStep >= 256) ? 2 : 3));
 
     alignas(16) std::uint8_t w[Stages][128][KStep / 2];
     alignas(16) std::uint8_t x[Stages][TileN][KStep / 2];
@@ -809,7 +809,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         const bool small_sm   = compact_sm_schedule;
         const std::int64_t avg_load =
             (static_cast<std::int64_t>(tokens) * K) / std::max<std::int32_t>(1, E);
-        const int max_jobs    = (tokens * K) / eff_tile_n + E;
+        const int max_jobs    = std::min(tokens * K, (tokens * K) / eff_tile_n + E);
 
         int dn_row_win = 0;
         if (use_atomic && l2_bytes > 0) {
@@ -864,6 +864,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                         } else {
                             run_gu.template operator()<256, 3>();
                         }
+                    } else if (!IsCsf && TN <= 32) {
+                        run_gu.template operator()<256, 2>();
                     } else {
                         run_gu.template operator()<128, 2>();
                     }
@@ -899,6 +901,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                         } else {
                             run_dn.template operator()<256, 3>();
                         }
+                    } else if (!IsCsf && TN <= 32) {
+                        run_dn.template operator()<256, 2>();
                     } else {
                         run_dn.template operator()<128, 2>();
                     }

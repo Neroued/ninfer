@@ -189,6 +189,166 @@ __global__ void scatter_routes_kernel(const std::int32_t* __restrict__ route_ids
     }
 }
 
+
+// Single-CTA fused grouping (clear + count + scan + build_jobs + scatter) in SMEM:
+// Replaces 4 serial kernel launches and eliminates all global count/cursor atomics.
+// Dynamic SMEM layout: [s_counts: experts] [s_offsets: experts] [s_ranks: total_a]
+__global__ void moe_group_single_block_kernel(
+    const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
+    std::int32_t tokens, std::int32_t experts, std::int32_t top_k, std::int32_t tile_n,
+    DeviceSubset subset, DeviceValidity validity, MoeHitCounter hit_counter,
+    GroupedRoutingBuffers buf) {
+    constexpr int kThreads = 256;
+    extern __shared__ std::int32_t s_dyn[];
+    std::int32_t* s_counts  = s_dyn;
+    std::int32_t* s_offsets = s_counts + experts;
+    std::int32_t* s_ranks   = s_offsets + experts;
+
+    __shared__ std::int32_t s_cnt[kThreads];
+    __shared__ std::int32_t s_job[kThreads];
+    __shared__ std::int32_t s_warp_cnt[8];
+    __shared__ std::int32_t s_warp_job[8];
+    __shared__ std::int32_t s_carry_off;
+    __shared__ std::int32_t s_carry_job;
+    __shared__ std::int32_t s_active;
+    __shared__ std::int32_t s_max_load;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int e = tid; e < experts; e += kThreads) { s_counts[e] = 0; }
+    if (tid == 0) {
+        s_carry_off = 0;
+        s_carry_job = 0;
+        s_active    = 0;
+        s_max_load  = 0;
+    }
+    __syncthreads();
+
+    const std::int32_t live  = validity.live_tokens(tokens);
+    const std::int32_t total = live * top_k;
+    std::uint32_t* hits      = nullptr;
+    if (hit_counter.base) {
+        const std::uint32_t bank = hit_counter.bank_dev ? (*hit_counter.bank_dev & 1U) : 0U;
+        hits                     = hit_counter.base +
+               static_cast<std::size_t>(bank) * hit_counter.bank_stride;
+    }
+
+    // 1. Count + assign per-expert intra-group rank in SMEM (0 global count atomics)
+    for (int a = tid; a < total; a += kThreads) {
+        const std::int32_t t = a / top_k;
+        std::int32_t rk      = -1;
+        if (validity.is_valid(t, tokens)) {
+            const std::int32_t e = route_ids[a];
+            if (e >= 0 && e < experts) {
+                if (hits) { atomicAdd(&hits[e], 1U); }
+                if (subset.selects(e, t)) { rk = atomicAdd(&s_counts[e], 1); }
+            }
+        }
+        s_ranks[a] = rk;
+    }
+    __syncthreads();
+
+    // 2. Exclusive scan over experts + emit job descriptors + publish counts/offsets
+    for (int base = 0; base < experts; base += kThreads) {
+        const int e          = base + tid;
+        const std::int32_t c = (e < experts) ? s_counts[e] : 0;
+        const std::int32_t j = (c > 0) ? ((c + tile_n - 1) / tile_n) : 0;
+
+        std::int32_t wc = c;
+        std::int32_t wj = j;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const std::int32_t pc = __shfl_up_sync(0xFFFFFFFFU, wc, d);
+            const std::int32_t pj = __shfl_up_sync(0xFFFFFFFFU, wj, d);
+            if (lane >= d) {
+                wc += pc;
+                wj += pj;
+            }
+        }
+        s_cnt[tid] = wc;
+        s_job[tid] = wj;
+        if (lane == 31) {
+            s_warp_cnt[warp] = wc;
+            s_warp_job[warp] = wj;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            std::int32_t vc = (lane < 8) ? s_warp_cnt[lane] : 0;
+            std::int32_t vj = (lane < 8) ? s_warp_job[lane] : 0;
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                const std::int32_t pc = __shfl_up_sync(0xFFFFFFFFU, vc, d);
+                const std::int32_t pj = __shfl_up_sync(0xFFFFFFFFU, vj, d);
+                if (lane >= d) {
+                    vc += pc;
+                    vj += pj;
+                }
+            }
+            if (lane < 8) {
+                s_warp_cnt[lane] = vc;
+                s_warp_job[lane] = vj;
+            }
+        }
+        __syncthreads();
+
+        const std::int32_t warp_c_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+        const std::int32_t warp_j_off = (warp > 0) ? s_warp_job[warp - 1] : 0;
+        const std::int32_t ex_off     = s_carry_off + warp_c_off + (s_cnt[tid] - c);
+        const std::int32_t ex_job     = s_carry_job + warp_j_off + (s_job[tid] - j);
+
+        if (e < experts) {
+            s_offsets[e]   = ex_off;
+            buf.counts[e]  = c;
+            buf.offsets[e] = ex_off;
+            for (int k = 0; k < j; ++k) {
+                const std::int32_t jb  = ex_job + k;
+                const std::int32_t rem = c - k * tile_n;
+                buf.job_experts[jb]    = e;
+                buf.job_starts[jb]     = ex_off + k * tile_n;
+                buf.job_counts[jb]     = rem < tile_n ? rem : tile_n;
+            }
+            if (c > 0) {
+                atomicAdd(&s_active, 1);
+                atomicMax(&s_max_load, c);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            s_carry_off += s_warp_cnt[7];
+            s_carry_job += s_warp_job[7];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        buf.counts[experts]  = 0;
+        buf.offsets[experts] = s_carry_off;
+        buf.meta[0]          = s_carry_job;
+        buf.meta[1]          = s_carry_off;
+        buf.meta[2]          = s_active;
+        buf.meta[3]          = s_max_load;
+    }
+
+    // 3. Direct lock-free scatter using SMEM offsets + ranks
+    for (int a = tid; a < total; a += kThreads) {
+        const std::int32_t rk = s_ranks[a];
+        if (rk >= 0) {
+            const std::int32_t e    = route_ids[a];
+            const std::int32_t pos  = s_offsets[e] + rk;
+            buf.sorted_assign[pos]  = a;
+            buf.sorted_tokens[pos]  = a / top_k;
+            buf.sorted_weights[pos] = route_weights[a];
+            if (buf.assign_to_packed) { buf.assign_to_packed[a] = pos; }
+        } else if (buf.assign_to_packed) {
+            buf.assign_to_packed[a] = -1;
+        }
+    }
+}
+
 } // namespace
 
 void launch_moe_grouping(const std::int32_t* route_ids, const float* route_weights,
@@ -196,13 +356,23 @@ void launch_moe_grouping(const std::int32_t* route_ids, const float* route_weigh
                          std::int32_t tile_n, DeviceSubset subset, DeviceValidity validity,
                          MoeHitCounter hit_counter, GroupedRoutingBuffers buf,
                          cudaStream_t stream) {
-    constexpr int kThr = 256;
+    constexpr int kThr    = 256;
+    const int total_a     = tokens * top_k;
+    const std::size_t dyn_smem =
+        (static_cast<std::size_t>(experts) * 2U + static_cast<std::size_t>(total_a)) *
+        sizeof(std::int32_t);
+    if (experts > 0 && dyn_smem <= 44U * 1024U) {
+        moe_group_single_block_kernel<<<1, kThr, dyn_smem, stream>>>(
+            route_ids, route_weights, tokens, experts, top_k, tile_n, subset, validity, hit_counter,
+            buf);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const int clear_blocks = (experts + 1 + kThr - 1) / kThr;
     clear_counts_and_meta_kernel<<<clear_blocks, kThr, 0, stream>>>(buf.counts, buf.cursors,
                                                                     buf.meta, experts);
     CUDA_CHECK(cudaGetLastError());
 
-    const int total_a     = tokens * top_k;
     const int route_blocks = (total_a + kThr - 1) / kThr;
     if (route_blocks > 0) {
         count_routes_kernel<<<route_blocks, kThr, 0, stream>>>(

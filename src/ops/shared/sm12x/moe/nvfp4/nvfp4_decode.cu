@@ -16,6 +16,12 @@
 namespace ninfer::ops::sm12x::moe {
 namespace {
 
+__device__ __forceinline__ int2 ld_cg_int2(const void* ptr) {
+    int2 v;
+    asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+}
+
 __device__ __forceinline__ void decode_nvfp4_group_bf16(int2 codes, unsigned scale_code,
                                                         unsigned (&w)[8]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
@@ -100,16 +106,26 @@ __device__ __forceinline__ float dot16_nvfp4_bf16(uint2 packed_codes, const floa
 __device__ __forceinline__ float dot16_nvfp4_f32_scaled(int2 packed_codes,
                                                         std::uint8_t scale_code,
                                                         const float (&xv)[16], float acc) {
-    const auto dec     = common::nvfp4_dequant_f16x16(packed_codes, scale_code);
-    const int words[8] = {dec.lo.x, dec.lo.y, dec.lo.z, dec.lo.w,
-                          dec.hi.x, dec.hi.y, dec.hi.z, dec.hi.w};
+    const unsigned w0 = static_cast<unsigned>(packed_codes.x);
+    const unsigned w1 = static_cast<unsigned>(packed_codes.y);
+    float s0          = 0.0F;
+    float s1          = 0.0F;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float2 w = __half22float2(*reinterpret_cast<const __half2*>(&words[i]));
-        acc            = fmaf(w.x, xv[2 * i], acc);
-        acc            = fmaf(w.y, xv[2 * i + 1], acc);
+    for (int i = 0; i < 4; ++i) {
+        const float2 c = common::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(w0 >> (i * 8)));
+        s0             = fmaf(c.x, xv[2 * i], s0);
+        s1             = fmaf(c.y, xv[2 * i + 1], s1);
     }
-    return acc;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 c = common::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(w1 >> (i * 8)));
+        s0             = fmaf(c.x, xv[8 + 2 * i], s0);
+        s1             = fmaf(c.y, xv[8 + 2 * i + 1], s1);
+    }
+    __nv_fp8_e4m3 enc_s;
+    enc_s.__x         = scale_code;
+    const float scale = static_cast<float>(enc_s);
+    return fmaf(scale, s0 + s1, acc);
 }
 
 __device__ __forceinline__ float dot16_nvfp4_f32(uint2 packed_codes, const float (&xv)[16]) {
@@ -172,6 +188,9 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     const std::int32_t* __restrict__ route_ids, DeviceSubset subset, DeviceValidity validity,
     MoeHitCounter hit_counter, Act act, float* __restrict__ mid_fp32, std::int32_t hidden,
     std::int32_t intermediate, bool is_mul, std::int32_t tokens, std::int32_t top_k) {
+    if constexpr (UsePdl) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
     const std::int32_t t = blockIdx.z;
     const std::int32_t j = blockIdx.y;
     if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
@@ -207,15 +226,15 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     std::int32_t g = lane;
     for (; g + 32 < grps; g += 64) {
         // Issue 2x contiguous K-bursts for gate & up together for high DRAM MLP!
-        const int2 gc0 = common::load_vec<int2>(g_codes + (g << 3));
-        const int2 uc0 = common::load_vec<int2>(u_codes + (g << 3));
+        const int2 gc0 = ld_cg_int2(g_codes + (g << 3));
+        const int2 uc0 = ld_cg_int2(u_codes + (g << 3));
         const auto gs0 = static_cast<unsigned>(
             static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(row, g, hidden)]));
         const auto us0 = static_cast<unsigned>(
             static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(urow, g, hidden)]));
         const std::int32_t g1 = g + 32;
-        const int2 gc1 = common::load_vec<int2>(g_codes + (g1 << 3));
-        const int2 uc1 = common::load_vec<int2>(u_codes + (g1 << 3));
+        const int2 gc1 = ld_cg_int2(g_codes + (g1 << 3));
+        const int2 uc1 = ld_cg_int2(u_codes + (g1 << 3));
         const auto gs1 = static_cast<unsigned>(
             static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(row, g1, hidden)]));
         const auto us1 = static_cast<unsigned>(
@@ -237,8 +256,8 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
         dot_nvfp4_bf16_dual(wu, x1a, x1b, u_e, u_o);
     }
     if (g < grps) {
-        const int2 gc = common::load_vec<int2>(g_codes + (g << 3));
-        const int2 uc = common::load_vec<int2>(u_codes + (g << 3));
+        const int2 gc = ld_cg_int2(g_codes + (g << 3));
+        const int2 uc = ld_cg_int2(u_codes + (g << 3));
         const auto gs = static_cast<unsigned>(
             static_cast<std::uint8_t>(mat.scales[common::nvfp4_scale_byte_offset(row, g, hidden)]));
         const auto us = static_cast<unsigned>(
@@ -260,9 +279,6 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
         const float uv = isfinite(alpha) && alpha != 0.0F ? (u_acc * alpha)
                                                           : scale_wide_f32(u_acc, alpha, 1.0F);
         mid_fp32[static_cast<std::int64_t>(a) * intermediate + row] = act(gv, uv);
-    }
-    if constexpr (UsePdl) {
-        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     }
 }
 
@@ -373,7 +389,7 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
 // Rows = 4 with 16 elements/lane (uint2 = 8B -> full 32-lane warp on I=640 + 4x mid reuse!).
 // ============================================================================
 template <int kWarps, int Rows, bool UsePdl>
-__global__ __launch_bounds__(kWarps * 32, (kWarps >= 8) ? 2 : 4) void
+__global__ __launch_bounds__(kWarps * 32, (kWarps >= 8) ? 2 : ((kWarps <= 2) ? 8 : 4)) void
 nvfp4_swizzled_direct_down_fused_kernel(
     const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
@@ -417,7 +433,7 @@ nvfp4_swizzled_direct_down_fused_kernel(
 #pragma unroll
                     for (int r = 0; r < Rows; ++r) {
                         if (r < valid_rows) {
-                            wc_pref[r] = common::load_vec<int2>(c0 + static_cast<std::int64_t>(r) * rstr);
+                            wc_pref[r] = ld_cg_int2(c0 + static_cast<std::int64_t>(r) * rstr);
                             ws_pref[r] = static_cast<std::uint8_t>(s0[r * 16]);
                         }
                     }
@@ -462,13 +478,19 @@ nvfp4_swizzled_direct_down_fused_kernel(
             }
             const std::byte* c_ptr = code_row0 + (g << 3);
             const std::byte* s_ptr = scale_row0 + (static_cast<std::int64_t>(g >> 2) << 9) + (g & 3);
+            int2 wc_burst[Rows];
+            std::uint8_t ws_burst[Rows];
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 if (r < valid_rows) {
-                    const int2 wc =
-                        common::load_vec<int2>(c_ptr + static_cast<std::int64_t>(r) * rstr);
-                    const auto ws = static_cast<std::uint8_t>(s_ptr[r * 16]);
-                    acc[r]        = dot16_nvfp4_f32_scaled(wc, ws, xv, acc[r]);
+                    wc_burst[r] = ld_cg_int2(c_ptr + static_cast<std::int64_t>(r) * rstr);
+                    ws_burst[r] = static_cast<std::uint8_t>(s_ptr[r * 16]);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                if (r < valid_rows) {
+                    acc[r] = dot16_nvfp4_f32_scaled(wc_burst[r], ws_burst[r], xv, acc[r]);
                 }
             }
         }
@@ -763,7 +785,7 @@ void launch_nvfp4_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
     const bool dn_mul    = (spec.ffn.down_qtype == QType::NVFP4_MUL);
     const bool gu_csf    = (bank.gate_up.layout == QuantLayout::Csf32);
     const bool dn_csf    = (bank.down.layout == QuantLayout::Csf32);
-    const bool use_pdl   = (tokens == 1 && enable_decode_pdl);
+    const bool use_pdl   = enable_decode_pdl;
 
     dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
         if (gu_csf) {
@@ -827,8 +849,8 @@ void launch_nvfp4_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                 CUDA_CHECK(cudaGetLastError());
             }
         };
-        if (compact_sm_schedule && use_10w) {
-            run_swz_dn.template operator()<5, 8>();
+        if (compact_sm_schedule) {
+            run_swz_dn.template operator()<2, 8>();
         } else if (use_10w) {
             run_swz_dn.template operator()<10, 4>();
         } else {

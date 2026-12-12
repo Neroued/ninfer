@@ -1216,8 +1216,10 @@ void dispatch_tile_n(int tile_n, Fn&& fn) {
         fn.template operator()<64>();
     } else if (tile_n >= 32) {
         fn.template operator()<32>();
-    } else {
+    } else if (tile_n >= 16) {
         fn.template operator()<16>();
+    } else {
+        fn.template operator()<8>();
     }
 }
 
@@ -1242,7 +1244,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
     const bool is_mxfp8     = (gu_m == Fp8ScaleMode::Mxfp8);
 
     const bool use_tma   = can_use_fp8_tma_grouped(spec, experts.bank, tokens, use_atomic);
-    const int eff_tile_n = use_tma ? 128 : ((tile_n >= 128) ? 128 : (tile_n >= 64 ? 64 : (tile_n >= 32 ? 32 : 16)));
+    const int eff_tile_n = use_tma ? 128 : ((tile_n >= 128) ? 128 : (tile_n >= 64 ? 64 : (tile_n >= 32 ? 32 : (tile_n >= 16 ? 16 : 8))));
     launch_moe_grouping(route_ids, route_weights, tokens, E, K, eff_tile_n, subset, validity,
                         hit_counter, scratch.grp, stream);
 
@@ -1261,7 +1263,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
         launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
     }
 
-    const int max_jobs = (tokens * K) / eff_tile_n + E;
+    const int max_jobs = std::min(tokens * K, (tokens * K) / eff_tile_n + E);
     const int block_cap = std::max(sm_count * std::max(grouped_waves_per_sm, 1), 64);
     const int gu_blocks = std::min(max_jobs * ((I + 63) / 64), block_cap);
     const int dn_blocks = std::min(max_jobs * ((H + 127) / 128), block_cap);

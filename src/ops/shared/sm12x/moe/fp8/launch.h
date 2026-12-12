@@ -50,7 +50,7 @@ void launch_fp8_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                               MoeHitCounter hit_counter, const __nv_bfloat16* shared_out,
                               const float* shared_coeff, const void* residual, void* out,
                               DType out_dtype, MoeEpilogue epilogue, float* mid_fp32,
-                              cudaStream_t stream);
+                              bool enable_decode_pdl, cudaStream_t stream);
 
 // Medium/Large-M Persistent Grouped FP8/MXFP8 MMA (m16n8k32.f8f6f4 / kind::mxf8f6f4.block_scale).
 // preq_group_k: 0 = per-token FP32 (Fp8RowA8), 32 = MXFP8 UE8M0, 64 = per-64 FP32, 128 = per-128 FP32.

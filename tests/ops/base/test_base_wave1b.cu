@@ -1025,7 +1025,12 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
         spec.rope.rotary_dim  = 32; // partial RoPE too!
         spec.unit_offset      = true;
         spec.store_v_as_f16   = true;
-        CHECK(context_kv_materialize_workspace_capacity_bytes(spec, 64) == 0);
+        const std::size_t ws_cap_1 = context_kv_materialize_workspace_capacity_bytes(spec, 16, 1);
+        const std::size_t ws_cap_2 = context_kv_materialize_workspace_capacity_bytes(spec, 64, 1);
+        const std::size_t ws_cap_3 = context_kv_materialize_workspace_capacity_bytes(spec, 64, 5);
+        CHECK(ws_cap_1 > 0);
+        CHECK(ws_cap_2 >= ws_cap_1);
+        CHECK(ws_cap_3 >= ws_cap_2);
 
         auto h_ctx = make_host_bf16(hidden * width * num_seqs, 13001ULL, 0.8F);
         const std::vector<std::int32_t> h_pos = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -1039,7 +1044,8 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
         Tensor t_ctx(d_ctx.span(), DType::BF16, {hidden, width, num_seqs});
         Tensor t_pos(d_pos.span(), DType::I32, {width, num_seqs});
         Tensor t_cnt(d_cnt.span(), DType::I32, {num_seqs});
-        WorkspaceArena ws{};
+        DeviceBuffer d_ws1(dev0, context_kv_materialize_workspace_capacity_bytes(spec, width * num_seqs, num_layers));
+        WorkspaceArena ws(d_ws1.span());
 
         capture_and_replay_graph(cuda_stream_of(exec), [&]() {
             context_kv_materialize(t_ctx, t_pos, t_cnt, KvPrefixEnvelope{0, 3}, layers, spec, ws,
@@ -1206,7 +1212,8 @@ TEST_CASE("kv_cache: context_kv_materialize Prefill MMA (BT=16/32/64, BF16/Q8/FP
         auto h_ctx = make_host_bf16(hidden * total_tokens, 23001ULL + total_tokens, 0.8F);
         DeviceBuffer d_ctx(dev0, h_ctx.size() * 2);
         h2d_sync(d_ctx.data(), h_ctx.data(), h_ctx.size() * 2);
-        WorkspaceArena ws{};
+        DeviceBuffer d_ws2(dev0, context_kv_materialize_workspace_capacity_bytes(spec, total_tokens, num_layers));
+        WorkspaceArena ws(d_ws2.span());
 
         std::vector<std::int32_t> h_pos(total_tokens);
         std::vector<int> tok_seq(total_tokens);
@@ -1343,4 +1350,99 @@ TEST_CASE("kv_cache: context_kv_materialize Prefill MMA (BT=16/32/64, BF16/Q8/FP
     run_case(256, 2, 256, 96, true, false, true, false);
     // BT=64 Ragged, head_dim=128, unit_offset=true, F16 V
     run_case(256, 2, 128, 320, true, true, false, true);
+    // Small-T SIMT GEMV (T=2, T=4) + Split-K MMA (T=16, T=64) + Large-T 64x128 MMA (T=256)
+    run_case(512, 4, 128, 2, true, false, false, true);
+    run_case(512, 4, 128, 4, false, true, false, true);
+    run_case(512, 4, 128, 16, true, false, false, true);
+    run_case(512, 4, 128, 64, true, false, true, false);
+    run_case(512, 4, 128, 256, true, false, false, true);
+
+    // 5-layer homogeneous multi-layer batching (matches production DFlash 5L) across BF16/Q8/FP8
+    for (QType qt : qtypes) {
+        const int hidden = 512, hkv = 4, head_dim = 128, kv_rows = hkv * head_dim;
+        const int num_layers = 5, total_tokens = 16, cap = 64, pcap = 64;
+        const std::size_t plane_bytes = static_cast<std::size_t>(head_dim) * pcap * hkv * 2ULL;
+        const std::size_t layer_str   = align_up(plane_bytes, 256);
+        const std::size_t k_base_off  = 0;
+        const std::size_t v_base_off  = layer_str * num_layers;
+        const std::size_t img_bytes   = v_base_off + layer_str * num_layers;
+        CanaryDeviceBuffer arena(dev0, img_bytes);
+        const std::int64_t zero_off = 0;
+        DeviceBuffer d_offs(dev0, 8);
+        h2d_sync(d_offs.data(), &zero_off, 8);
+        StateImageBatchView state{arena.span(), Tensor(d_offs.span(), DType::I64, {1}),
+                                  Tensor(d_offs.span(), DType::I64, {1}), img_bytes, 1};
+        StateFieldSlice kf{k_base_off, layer_str, plane_bytes, DType::BF16, num_layers};
+        StateFieldSlice vf{v_base_off, layer_str, plane_bytes, DType::FP16, num_layers};
+        std::vector<TestWeightBundle> wk_b, wv_b;
+        std::vector<DeviceBuffer> nw_bufs;
+        std::vector<std::vector<double>> nw_f64(num_layers);
+        std::vector<KvMaterializeLayer> layers(num_layers);
+        for (int l = 0; l < num_layers; ++l) {
+            wk_b.push_back(make_test_weight(dev, qt, kv_rows, hidden, 33000ULL + l * 10, 0.2F));
+            wv_b.push_back(make_test_weight(dev, qt, kv_rows, hidden, 33005ULL + l * 10, 0.2F));
+            auto h_nw = make_host_bf16(head_dim, 33100ULL + l, 0.5F);
+            nw_f64[l].resize(head_dim);
+            for (int i = 0; i < head_dim; ++i) nw_f64[l][i] = bf16_bits_to_float(h_nw[i]);
+            nw_bufs.emplace_back(dev0, static_cast<std::size_t>(head_dim) * 2);
+            h2d_sync(nw_bufs.back().data(), h_nw.data(), head_dim * 2);
+            layers[l] = {wk_b.back().weight, wv_b.back().weight,
+                         Tensor(nw_bufs.back().span(), DType::BF16, {head_dim}), state, kf, vf,
+                         static_cast<std::uint32_t>(l), static_cast<std::uint32_t>(cap),
+                         static_cast<std::uint32_t>(pcap)};
+        }
+        KvMaterializeSpec spec{};
+        spec.hidden_size = hidden; spec.head_dim = head_dim; spec.kv_heads = hkv;
+        spec.epsilon = 1e-6F; spec.rope.theta = 100000.0F; spec.rope.rotary_dim = 128;
+        spec.store_v_as_f16 = true;
+        auto h_ctx = make_host_bf16(hidden * total_tokens, 34001ULL, 0.7F);
+        std::vector<std::int32_t> h_cu = {0, total_tokens}, h_pos(total_tokens);
+        for (int t = 0; t < total_tokens; ++t) h_pos[t] = t + 3;
+        DeviceBuffer d_ctx(dev0, h_ctx.size() * 2), d_cu(dev0, 8), d_pos(dev0, total_tokens * 4);
+        h2d_sync(d_ctx.data(), h_ctx.data(), h_ctx.size() * 2);
+        h2d_sync(d_cu.data(), h_cu.data(), 8);
+        h2d_sync(d_pos.data(), h_pos.data(), total_tokens * 4);
+        Tensor t_ctx(d_ctx.span(), DType::BF16, {hidden, total_tokens});
+        RaggedBatchView rb{Tensor(d_cu.span(), DType::I32, {2}), {},
+                           Tensor(d_pos.span(), DType::I32, {total_tokens}), 1, total_tokens,
+                           total_tokens};
+        DeviceBuffer d_ws(dev0, context_kv_materialize_workspace_capacity_bytes(spec, total_tokens, num_layers));
+        WorkspaceArena ws(d_ws.span());
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
+            context_kv_materialize(t_ctx, rb, layers, spec, ws, exec);
+        });
+        CHECK(arena.verify_guards());
+        // Verify layer 0 & layer 4 V against FP64 reference
+        std::vector<std::uint8_t> ha(arena.payload_bytes);
+        CUDA_CHECK(cudaMemcpy(ha.data(), arena.span().data, ha.size(), cudaMemcpyDeviceToHost));
+        std::vector<std::int32_t> all_rows(kv_rows);
+        for (int r = 0; r < kv_rows; ++r) all_rows[r] = r;
+        for (int l : {0, 4}) {
+            std::vector<double> v_proj;
+            reference_linear_f64(wv_b[l].host_view, h_ctx.data(), total_tokens, nullptr, nullptr,
+                                 all_rows, v_proj);
+            const auto* v_base = reinterpret_cast<const std::uint16_t*>(
+                ha.data() + v_base_off + static_cast<std::size_t>(l) * layer_str);
+            double ev = 0.0, rv = 0.0;
+            for (int tok = 0; tok < total_tokens; ++tok) {
+                const int slot = h_pos[tok] % cap;
+                for (int hd = 0; hd < hkv; ++hd) {
+                    const auto* vg = v_base + (static_cast<std::size_t>(hd) * pcap + slot) * head_dim;
+                    for (int d = 0; d < head_dim; ++d) {
+                        const double g = fp16_bits_to_float(vg[d]);
+                        const double r = v_proj[static_cast<std::size_t>(tok) * kv_rows + hd * head_dim + d];
+                        ev += (g - r) * (g - r);
+                        rv += r * r;
+                    }
+                }
+            }
+            CHECK(std::sqrt(ev / std::max(rv, 1e-12)) < 2e-2);
+        }
+        // Also verify 0-byte WorkspaceArena fallback still works cleanly!
+        WorkspaceArena empty_ws{};
+        context_kv_materialize(t_ctx, rb, std::span<const KvMaterializeLayer>(layers.data(), 1),
+                               spec, empty_ws, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CHECK(arena.verify_guards());
+    }
 }

@@ -103,7 +103,8 @@ struct KvMaterializeSpec {
 
 [[nodiscard]] std::size_t
 context_kv_materialize_workspace_capacity_bytes(const KvMaterializeSpec& spec,
-                                                std::int32_t max_tokens);
+                                                std::int32_t max_tokens,
+                                                std::int32_t max_layers = 1);
 
 // Batched prefix form: context BF16 [H, C, B], positions I32 [C, B], counts I32 [B].
 void context_kv_materialize(const Tensor& context, const Tensor& positions, const Tensor& counts,

@@ -1408,7 +1408,7 @@ TEST_CASE("indexing: concat_outer_to_inner and extract_inner_slice (BF16 & FP32)
     }
 }
 
-TEST_CASE("wave1c: all-zero grammar mask degrades safely without device trap") {
+TEST_CASE("all-zero grammar mask degrades safely without device trap") {
     using namespace ninfer;
     using namespace ninfer::ops;
 

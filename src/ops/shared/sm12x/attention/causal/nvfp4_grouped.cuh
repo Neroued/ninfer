@@ -8,6 +8,7 @@
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/attention/causal/common_dev.cuh"
 #include "shared/sm12x/attention/causal/launch.h"
 #include "shared/sm12x/attention/core/hadamard.cuh"
 #include "shared/sm12x/attention/core/kv_codec.cuh"
@@ -76,8 +77,10 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
     constexpr int ProducerThreads = RowTiles * 32;
     constexpr int VLoaderThreads  = Threads - ProducerThreads;
     constexpr int PStride         = Bc;
-    constexpr bool kRegQ          = (RowTiles == 1); // Keep Q in warp 0 regs (0 q_f16 SMEM -> 2 blk/SM!)
+    constexpr bool kRegQ          = (RowTiles == 1); // Keep Q in producer warp regs (0 q_f16 SMEM -> 2 blk/SM!)
     constexpr bool kDualBufF16    = kRegQ;           // Separate k_f16 & v_f16 when q_f16 is in regs!
+    constexpr bool kPipeV         = (kDualBufF16 && Bc == 32); // 2-stage v_raw + v_scale -> overlap DRAM across QK+V+PV (47.7 KiB, 2 blk/SM!)
+    constexpr bool kQuadQK        = (kPipeV && Wc == 8);       // 4 warps split QKNt=4 (16 MMAs/warp) || 4 warps decode V (4 groups/thread)!
     constexpr unsigned FullMask   = 0xffffffffU;
 
     static_assert(Wc % RowTiles == 0);
@@ -87,20 +90,24 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
     static_assert(Bc == 32 || Bc == 64);
 
     // Dynamic SMEM:
-    //   kDualBufF16 (TokenTile==1 Bc=32 -> 40 KB, fits 2 blocks/SM! | Bc=64 -> 80 KB, 1 block/SM):
+    //   kPipeV (TokenTile==1 Bc=32 -> 44 KB + 3.7 KB static = 47.7 KB <= 49 KB, fits 2 blocks/SM!):
+    //     k_raw (Bc*128) + 2*v_raw (2*Bc*128) + k_f16 (Bc*512) + v_f16 (Bc*512)
+    //   kDualBufF16 && !kPipeV (Bc=64 -> 80 KB, 1 block/SM):
     //     k_raw (Bc*128) + v_raw (Bc*128) + k_f16 (Bc*512) + v_f16 (Bc*512)
     //   Compact (!kDualBufF16, e.g. RowTiles==2 Bc=32 -> 24 KB + 16 KB q_f16 = 40 KB, 2 blocks/SM):
     //     k_raw (Bc*128) + v_raw (Bc*128) + kv_f16 (Bc*512)
+    constexpr int kVStages = kPipeV ? 2 : 1;
     extern __shared__ std::uint8_t dyn_smem[];
-    std::uint8_t* k_raw = dyn_smem;
-    std::uint8_t* v_raw = k_raw + Bc * RawRowBytes;
-    __half* k_f16       = reinterpret_cast<__half*>(v_raw + Bc * RawRowBytes);
-    __half* v_f16       = kDualBufF16 ? (k_f16 + Bc * D) : k_f16;
+    std::uint8_t* k_raw      = dyn_smem;
+    std::uint8_t* v_raw_base = k_raw + Bc * RawRowBytes;
+    __half* k_f16            = reinterpret_cast<__half*>(v_raw_base + kVStages * Bc * RawRowBytes);
+    __half* v_f16            = kDualBufF16 ? (k_f16 + Bc * D) : k_f16;
 
     __shared__ alignas(16) __half q_f16_s[kRegQ ? 1 : (Br * D)];
     __shared__ alignas(16) __half p_s[Br * PStride];
     __shared__ alignas(16) std::uint8_t k_scale_s[Bc * ScaleGroups];
-    __shared__ alignas(16) std::uint8_t v_scale_s[Bc * ScaleGroups];
+    __shared__ alignas(16) std::uint8_t v_scale_s[kVStages * Bc * ScaleGroups];
+    __shared__ float qk_red_s[kQuadQK ? 64 : 1];
     __shared__ float alpha_s[Br];
     __shared__ float final_l_s[Br];
     __shared__ int slice_info[5];
@@ -332,7 +339,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
 
     unsigned q_reg[kRegQ ? QKKs : 1][4];
     if constexpr (kRegQ) {
-        if (warp == 0) {
+        if (warp < (kQuadQK ? 4 : 1)) {
 #pragma unroll
             for (int kk = 0; kk < QKKs; ++kk) {
                 const int acol = kk * 16 + a_coloff;
@@ -359,8 +366,11 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
     std::uint32_t cached_lp      = 0xffffffffU;
     std::uint64_t cached_poff    = context::kInvalidByteOffset;
 
-    auto issue_kv_tile = [&](int k0) {
-        const std::uint32_t lp  = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
+    auto issue_kv_tile = [&](int k0, int stage) {
+        const int vs_idx         = kPipeV ? stage : 0;
+        std::uint8_t* v_raw_dst  = v_raw_base + vs_idx * Bc * RawRowBytes;
+        std::uint8_t* v_sc_dst   = v_scale_s + vs_idx * Bc * ScaleGroups;
+        const std::uint32_t lp   = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
         const std::uint32_t tip = static_cast<std::uint32_t>(k0) & args.paged.page_mask;
         if (lp != cached_lp) {
             cached_lp   = lp;
@@ -379,9 +389,9 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
         // Async 16B scale loads per row
         for (int kl = tid; kl < Bc; kl += Threads) {
             const int vb = (k0 + kl < eff_end) ? 16 : 0;
-            common::cp_async_zfill<16, Cache::cg>(k_scale_s + kl * ScaleGroups,
+            common::cp_async_zfill<16, quant_kv_load_cache()>(k_scale_s + kl * ScaleGroups,
                                                   ks + kl * ScaleGroups, vb);
-            common::cp_async_zfill<16, Cache::cg>(v_scale_s + kl * ScaleGroups,
+            common::cp_async_zfill<16, quant_kv_load_cache()>(v_sc_dst + kl * ScaleGroups,
                                                   vs + kl * ScaleGroups, vb);
         }
         // Async 16B code loads (Bc * 8 chunks = 256 chunks for Bc=32 -> 1 chunk/thread!)
@@ -391,9 +401,9 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
             for (int chunk = tid; chunk < Bc * (RawRowBytes / 16); chunk += Threads) {
                 const int kl = chunk / (RawRowBytes / 16);
                 const int dc = chunk - kl * (RawRowBytes / 16);
-                common::cp_async<16, Cache::cg>(k_raw + kl * RawRowBytes + dc * 16,
+                common::cp_async<16, quant_kv_load_cache()>(k_raw + kl * RawRowBytes + dc * 16,
                                                 kp + kl * RawRowBytes + dc * 16);
-                common::cp_async<16, Cache::cg>(v_raw + kl * RawRowBytes + dc * 16,
+                common::cp_async<16, quant_kv_load_cache()>(v_raw_dst + kl * RawRowBytes + dc * 16,
                                                 vp + kl * RawRowBytes + dc * 16);
             }
         } else {
@@ -402,9 +412,9 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
                 const int kl = chunk / (RawRowBytes / 16);
                 const int dc = chunk - kl * (RawRowBytes / 16);
                 const int vb = (k0 + kl < eff_end) ? 16 : 0;
-                common::cp_async_zfill<16, Cache::cg>(k_raw + kl * RawRowBytes + dc * 16,
+                common::cp_async_zfill<16, quant_kv_load_cache()>(k_raw + kl * RawRowBytes + dc * 16,
                                                       kp + kl * RawRowBytes + dc * 16, vb);
-                common::cp_async_zfill<16, Cache::cg>(v_raw + kl * RawRowBytes + dc * 16,
+                common::cp_async_zfill<16, quant_kv_load_cache()>(v_raw_dst + kl * RawRowBytes + dc * 16,
                                                       vp + kl * RawRowBytes + dc * 16, vb);
             }
         }
@@ -412,7 +422,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
     };
 
     if (key_blocks > 0) {
-        issue_kv_tile(split_lo);
+        issue_kv_tile(split_lo, 0);
         common::cp_wait<0>();
         __syncthreads();
     }
@@ -425,7 +435,11 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
     OnlineSoftmaxRow state0, state1;
 
     for (int kb = 0; kb < key_blocks; ++kb) {
-        const int k0 = split_lo + kb * Bc;
+        const int k0                  = split_lo + kb * Bc;
+        const int cur                 = kPipeV ? (kb & 1) : 0;
+        const int nxt                 = kPipeV ? (cur ^ 1) : 0;
+        const std::uint8_t* v_raw_cur = v_raw_base + cur * Bc * RawRowBytes;
+        const std::uint8_t* v_sc_cur  = v_scale_s + cur * Bc * ScaleGroups;
 
         // Decode K (NVFP4 -> swizzled FP16) across ALL Wc warps (only 2 groups/thread on Bc=32!)
 #pragma unroll 1
@@ -440,8 +454,114 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
         }
         __syncthreads();
 
-        // CONCURRENT PHASE (kDualBufF16): QK+Softmax in producer warps || V dequant in loader warps!
-        if (warp < RowTiles) {
+        // k_raw/k_scale_s and v_raw[nxt]/v_scale_s[nxt] are now dead: fire NEXT DRAM prefetch
+        // immediately so it overlaps 100% of (QK + Softmax || V-dequant) AND PV MMA!
+        if constexpr (kPipeV) {
+            if (kb + 1 < key_blocks) { issue_kv_tile(k0 + Bc, nxt); }
+        }
+
+        // CONCURRENT PHASE:
+        //   kQuadQK: warps 0..3 split QKNt=4 (16 HMMA + 4 exp2 each, 1 named barrier) || warps 4..7 decode V (4 grps/thr)!
+        //   else   : warps 0..RowTiles-1 do QK+Softmax || remaining warps decode V (when kDualBufF16).
+        if constexpr (kQuadQK) {
+            if (warp < 4) {
+                const int nt = warp;
+                float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
+                const int br = nt * 8 + b_rin;
+#pragma unroll
+                for (int kk = 0; kk < QKKs; ++kk) {
+                    const int bcol = kk * 16 + b_koff;
+                    unsigned bf[2];
+                    common::ldmatrix_x2(bf[0], bf[1],
+                                        common::smem_addr(k_f16 + br * D +
+                                                          common::swizzle_xor_64(br, bcol)));
+                    common::mma_f16(s0, s1, s2, s3, q_reg[kk][0], q_reg[kk][1], q_reg[kk][2],
+                                    q_reg[kk][3], bf[0], bf[1]);
+                }
+
+                const int row0  = gid;
+                const int row1  = gid + 8;
+                const int tok0  = tok_base + row0 / GroupSize;
+                const int tok1  = tok_base + row1 / GroupSize;
+                const int qabs0 = (row0 < live_rows) ? pos[tok0] : -1;
+                const int qabs1 = (row1 < live_rows) ? pos[tok1] : -1;
+                const int swa_min0 = (PagedSwa && args.mod.sliding_window > 0U)
+                                         ? (qabs0 - static_cast<int>(args.mod.sliding_window) + 1)
+                                         : 0;
+                const int swa_min1 = (PagedSwa && args.mod.sliding_window > 0U)
+                                         ? (qabs1 - static_cast<int>(args.mod.sliding_window) + 1)
+                                         : 0;
+
+                const int col0 = nt * 8 + 2 * lid;
+                const int key0 = k0 + col0;
+                const int key1 = key0 + 1;
+                s0 = (row0 < live_rows && key0 < eff_end && key0 <= qabs0 &&
+                      (!PagedSwa || key0 >= swa_min0))
+                         ? (s0 * scale_l2)
+                         : -CUDART_INF_F;
+                s1 = (row0 < live_rows && key1 < eff_end && key1 <= qabs0 &&
+                      (!PagedSwa || key1 >= swa_min0))
+                         ? (s1 * scale_l2)
+                         : -CUDART_INF_F;
+                s2 = (row1 < live_rows && key0 < eff_end && key0 <= qabs1 &&
+                      (!PagedSwa || key0 >= swa_min1))
+                         ? (s2 * scale_l2)
+                         : -CUDART_INF_F;
+                s3 = (row1 < live_rows && key1 < eff_end && key1 <= qabs1 &&
+                      (!PagedSwa || key1 >= swa_min1))
+                         ? (s3 * scale_l2)
+                         : -CUDART_INF_F;
+
+                float bm0 = common::warp_max<4>(fmaxf(s0, s1), FullMask);
+                float bm1 = common::warp_max<4>(fmaxf(s2, s3), FullMask);
+                if (lid == 0) {
+                    qk_red_s[warp * 16 + row0] = bm0;
+                    qk_red_s[warp * 16 + row1] = bm1;
+                }
+                asm volatile("bar.sync 1, 128;");
+
+                bm0 = fmaxf(fmaxf(qk_red_s[0 * 16 + row0], qk_red_s[1 * 16 + row0]),
+                            fmaxf(qk_red_s[2 * 16 + row0], qk_red_s[3 * 16 + row0]));
+                bm1 = fmaxf(fmaxf(qk_red_s[0 * 16 + row1], qk_red_s[1 * 16 + row1]),
+                            fmaxf(qk_red_s[2 * 16 + row1], qk_red_s[3 * 16 + row1]));
+
+                const float alpha0 = state0.update<true>(bm0, 1.0F);
+                const float alpha1 = state1.update<true>(bm1, 1.0F);
+                const float nm0    = state0.scaled_maximum;
+                const float nm1    = state1.scaled_maximum;
+
+                const float p00 = s0 > -CUDART_INF_F ? common::exp2_approx(s0 - nm0) : 0.0F;
+                const float p01 = s1 > -CUDART_INF_F ? common::exp2_approx(s1 - nm0) : 0.0F;
+                const float p10 = s2 > -CUDART_INF_F ? common::exp2_approx(s2 - nm1) : 0.0F;
+                const float p11 = s3 > -CUDART_INF_F ? common::exp2_approx(s3 - nm1) : 0.0F;
+
+                *reinterpret_cast<unsigned*>(p_s + gid * PStride + (col0 ^ ((gid & 3) << 3))) =
+                    common::pack_f16x2(p00, p01);
+                *reinterpret_cast<unsigned*>(p_s + (gid + 8) * PStride +
+                                             (col0 ^ (((gid + 8) & 3) << 3))) =
+                    common::pack_f16x2(p10, p11);
+
+                state0.accumulate(alpha0, p00 + p01);
+                state1.accumulate(alpha1, p10 + p11);
+                if (warp == 0 && lid == 0) {
+                    alpha_s[row0] = alpha0;
+                    alpha_s[row1] = alpha1;
+                }
+            } else {
+                const int vtid = tid - 128;
+#pragma unroll
+                for (int step = 0; step < 4; ++step) {
+                    const int task = vtid + step * 128;
+                    const int kl   = task >> 4;
+                    const int grp  = task & 15;
+                    const int d    = grp * 16;
+                    const auto dec = common::nvfp4_dequant_f16x16(
+                        v_raw_cur + kl * RawRowBytes + grp * 8, v_sc_cur[kl * ScaleGroups + grp]);
+                    common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec.lo);
+                    common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d + 8), dec.hi);
+                }
+            }
+        } else if (warp < RowTiles) {
             if (warp < live_row_tiles) {
             const int row_base = warp * 16;
             __half* p_sw       = p_s + row_base * PStride;
@@ -559,7 +679,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
                 const int grp  = task & 15;
                 const int d    = grp * 16;
                 const auto dec = common::nvfp4_dequant_f16x16(
-                    v_raw + kl * RawRowBytes + grp * 8, v_scale_s[kl * ScaleGroups + grp]);
+                    v_raw_cur + kl * RawRowBytes + grp * 8, v_sc_cur[kl * ScaleGroups + grp]);
                 common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec.lo);
                 common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d + 8), dec.hi);
             }
@@ -574,15 +694,17 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
                 const int grp  = task & 15;
                 const int d    = grp * 16;
                 const auto dec = common::nvfp4_dequant_f16x16(
-                    v_raw + kl * RawRowBytes + grp * 8, v_scale_s[kl * ScaleGroups + grp]);
+                    v_raw_cur + kl * RawRowBytes + grp * 8, v_sc_cur[kl * ScaleGroups + grp]);
                 common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec.lo);
                 common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d + 8), dec.hi);
             }
             __syncthreads();
         }
 
-        // Issue NEXT K/V tile NOW (overlapping 100% with D-split PV MMA!)
-        if (kb + 1 < key_blocks) { issue_kv_tile(k0 + Bc); }
+        // Non-pipelined fallback: issue NEXT K/V tile overlapping with D-split PV MMA
+        if constexpr (!kPipeV) {
+            if (kb + 1 < key_blocks) { issue_kv_tile(k0 + Bc, 0); }
+        }
 
         if (c_tile < live_row_tiles) {
         const float a0 = alpha_s[c_row_base + gid];
@@ -635,9 +757,29 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void nvfp4_grouped_mma_kerne
     // 5. Epilogue
     if (write_partial) { ninfer::pdl::trigger_dependents(); }
 
+    if constexpr (kQuadQK) {
+        if (warp < 4) {
+            state0.finish();
+            state1.finish();
+            if (lid == 0) {
+                qk_red_s[warp * 16 + gid]     = state0.sum;
+                qk_red_s[warp * 16 + gid + 8] = state1.sum;
+            }
+            asm volatile("bar.sync 1, 128;");
+            if (warp == 0 && lid == 0) {
+                state0.sum = qk_red_s[0 * 16 + gid] + qk_red_s[1 * 16 + gid] +
+                             qk_red_s[2 * 16 + gid] + qk_red_s[3 * 16 + gid];
+                state1.sum = qk_red_s[0 * 16 + gid + 8] + qk_red_s[1 * 16 + gid + 8] +
+                             qk_red_s[2 * 16 + gid + 8] + qk_red_s[3 * 16 + gid + 8];
+            }
+        }
+    }
+
     if (warp < RowTiles) {
-        state0.finish();
-        state1.finish();
+        if constexpr (!kQuadQK) {
+            state0.finish();
+            state1.finish();
+        }
         if (lid == 0) {
             const int r0 = warp * 16 + gid;
             const int r1 = r0 + 8;
@@ -771,7 +913,8 @@ void invoke_nvfp4_grouped_sched(const CausalBatchedLaunchArgs& args, cudaStream_
     constexpr int RowTiles       = (TokenTile * GroupSize + 15) / 16;
     constexpr int Br             = RowTiles * 16;
     constexpr bool kDualBufF16   = (RowTiles == 1);
-    constexpr int kArenaBytes    = (kDualBufF16 ? 5 : 3) * Bc * 256;
+    constexpr bool kPipeV        = (kDualBufF16 && Bc == 32);
+    constexpr int kArenaBytes    = (kDualBufF16 ? (kPipeV ? 11 : 10) : 6) * Bc * 128;
     constexpr int kMinDirectSmem = ((Br <= 32) ? Br : 32) * 256 * 4;
     constexpr int kDynSmem       = kArenaBytes > kMinDirectSmem ? kArenaBytes : kMinDirectSmem;
 

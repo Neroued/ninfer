@@ -9,6 +9,7 @@
 #include "shared/cuda/primitives/quant/fp8.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/attention/causal/common_dev.cuh"
 #include "shared/sm12x/attention/causal/launch.h"
 #include "shared/sm12x/attention/core/hadamard.cuh"
 #include "shared/sm12x/attention/core/kv_codec.cuh"
@@ -78,7 +79,11 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
     constexpr int kVRawRowBytes   = VIsNvfp4 ? 128 : 256;
     constexpr int kVScalePerRow   = VIsNvfp4 ? 16 : 2;
     constexpr bool kSingleFactorFast = (!VIsNvfp4 && TokenTile > 1);
-    constexpr unsigned FullMask   = 0xffffffffU;
+    constexpr bool kPipeDecode       = (TokenTile == 1 && RowTiles == 1 && Bc == 32);
+    constexpr bool kRegQ             = kPipeDecode;
+    constexpr int kKStages           = kPipeDecode ? 2 : 1;
+    constexpr int kVStages           = (kPipeDecode && VIsNvfp4) ? 2 : 1;
+    constexpr unsigned FullMask      = 0xffffffffU;
 
     static_assert(Wc % RowTiles == 0);
     static_assert(PVNtTotal % PVSlices == 0);
@@ -86,17 +91,20 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
     static_assert(VLoaderThreads > 0);
     static_assert(Bc == 32 || Bc == 64);
 
-    // Dynamic SMEM: K_fp8 (Bc*256) + V_raw (Bc*128 or Bc*256) + V_f16 (Bc*512)
+    // Dynamic SMEM:
+    //   kPipeDecode (40 KiB dyn + 2.5-3.4 KiB static <= 49 KiB -> 2 blocks/SM!):
+    //     K8V4: 2*K_fp8 (16K) + 2*V_raw (8K) + V_f16 (16K)
+    //     FP8 : 2*K_fp8 (16K) + 1*V_raw (8K) + V_f16 (16K)
     extern __shared__ std::uint8_t dyn_smem[];
-    std::uint8_t* k_fp8 = dyn_smem;
-    std::uint8_t* v_raw = k_fp8 + Bc * D;
-    __half* v_f16       = reinterpret_cast<__half*>(v_raw + Bc * kVRawRowBytes);
+    std::uint8_t* k_fp8_base = dyn_smem;
+    std::uint8_t* v_raw_base = k_fp8_base + kKStages * Bc * D;
+    __half* v_f16            = reinterpret_cast<__half*>(v_raw_base + kVStages * Bc * kVRawRowBytes);
 
-    // Static SMEM: Q_fp8, P_s, scales, alpha, split_info
-    __shared__ alignas(16) std::uint8_t q_s[Br * D];
+    // Static SMEM: Q_fp8 (in warp 0 regs when kRegQ), P_s, scales, alpha, split_info
+    __shared__ alignas(16) std::uint8_t q_s[kRegQ ? 1 : (Br * D)];
     __shared__ alignas(16) __half p_s[Br * PStride];
-    __shared__ alignas(16) std::uint8_t k_scale_s[Bc * 2];
-    __shared__ alignas(16) std::uint8_t v_scale_raw_s[Bc * kVScalePerRow];
+    __shared__ alignas(16) std::uint8_t k_scale_s[kKStages * Bc * 2];
+    __shared__ alignas(16) std::uint8_t v_scale_raw_s[kVStages * Bc * kVScalePerRow];
     __shared__ float q_scale_tmp[Br];
     __shared__ float alpha_s[Br];
     __shared__ float final_l_s[Br];
@@ -295,9 +303,10 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
         return;
     }
 
-    // 3. Load + Hadamard (if enabled) + MXFP8 quantize Q rows into swizzled q_s
+    // 3. Load + Hadamard (if enabled) + MXFP8 quantize Q rows (reusing v_f16 transiently when kRegQ)
+    std::uint8_t* q_stage = kRegQ ? reinterpret_cast<std::uint8_t*>(v_f16) : q_s;
     for (int i = tid; i < Br * (D / 16); i += Threads) {
-        common::store_vec(q_s + i * 16, make_int4(0, 0, 0, 0));
+        common::store_vec(q_stage + i * 16, make_int4(0, 0, 0, 0));
     }
     if (tid < Br) { q_scale_tmp[tid] = 0.0F; }
     __syncthreads();
@@ -335,7 +344,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
         const int d8       = lane * 8;
         const int sw_chunk = ((d8 >> 4) ^ (r & 7)) << 4;
         const int sw_col   = sw_chunk + (d8 & 8);
-        *reinterpret_cast<uint2*>(q_s + r * D + sw_col) = make_uint2(p0, p1);
+        *reinterpret_cast<uint2*>(q_stage + r * D + sw_col) = make_uint2(p0, p1);
         if (lane == 0) { q_scale_tmp[r] = qs; }
     }
     __syncthreads();
@@ -348,6 +357,21 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
     const int a_coloff = (a_mat >> 1) << 3; // in 2B units -> *2 = byte offset (0 or 16)
     const int b_rin    = lane & 7;
     const int b_koff   = ((lane >> 3) & 1) << 3;
+
+    unsigned q_reg[kRegQ ? QKKs : 1][4];
+    if constexpr (kRegQ) {
+        if (warp == 0) {
+            const int ar = a_rowoff;
+#pragma unroll
+            for (int kk = 0; kk < QKKs; ++kk) {
+                const int acol_b = kk * 32 + a_coloff * 2;
+                const int a_sw   = ((acol_b >> 4) ^ (ar & 7)) << 4;
+                common::ldmatrix_x4(q_reg[kk][0], q_reg[kk][1], q_reg[kk][2], q_reg[kk][3],
+                                    common::smem_addr(q_stage + ar * D + a_sw));
+            }
+        }
+        __syncthreads();
+    }
 
     const float scale_l2 = args.mod.scale * common::kLog2E;
     float q_scale_l2_r0  = 0.0F;
@@ -370,15 +394,21 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
     const unsigned v_as   = (lane >> 4) << 4;
     const unsigned v_r    = (lane & 7) << 4;
 
-    // 4. Async KV tile loader 鈥?ALL scales AND codes via cp_async_zfill<16, Cache::cg> (0 stall!)
+    // 4. Async KV tile loader 鈥?ALL scales AND codes via cp_async_zfill<16, quant_kv_load_cache()> (0 stall!)
     const int key_blocks         = common::div_up(eff_end - split_lo, Bc);
     const std::uint32_t blk_toks = args.paged.block_tokens;
     const std::size_t kv_stride  = static_cast<std::size_t>(kv_head) * blk_toks;
     std::uint32_t cached_lp      = 0xffffffffU;
     std::uint64_t cached_poff    = context::kInvalidByteOffset;
 
-    auto issue_kv_tile = [&](int k0) {
-        const std::uint32_t lp  = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
+    auto issue_kv_tile = [&](int k0, int stage) {
+        const int ks_idx         = (kKStages == 2) ? stage : 0;
+        const int vs_idx         = (kVStages == 2) ? stage : 0;
+        std::uint8_t* k_fp8_dst  = k_fp8_base + ks_idx * Bc * D;
+        std::uint8_t* k_sc_dst   = k_scale_s + ks_idx * Bc * 2;
+        std::uint8_t* v_raw_dst  = v_raw_base + vs_idx * Bc * kVRawRowBytes;
+        std::uint8_t* v_sc_dst   = v_scale_raw_s + vs_idx * Bc * kVScalePerRow;
+        const std::uint32_t lp   = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
         const std::uint32_t tip = static_cast<std::uint32_t>(k0) & args.paged.page_mask;
         if (lp != cached_lp) {
             cached_lp   = lp;
@@ -396,35 +426,35 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
         const std::uint8_t* vs =
             page_ptr + args.paged.v_scale_off + (kv_stride + tip) * kVScalePerRow;
 
-        // K scales (Bc * 2B -> Bc/8 chunks of 16B) & V scales via async cp_async_zfill<16, Cache::cg>!
+        // K scales (Bc * 2B -> Bc/8 chunks of 16B) & V scales via async cp_async_zfill<16, quant_kv_load_cache()>!
         for (int chunk = tid; chunk < Bc / 8; chunk += Threads) {
             const int kl         = chunk * 8;
             const int valid_keys = max(0, min(8, eff_end - (k0 + kl)));
-            common::cp_async_zfill<16, Cache::cg>(k_scale_s + kl * 2, ks + kl * 2, valid_keys * 2);
+            common::cp_async_zfill<16, quant_kv_load_cache()>(k_sc_dst + kl * 2, ks + kl * 2, valid_keys * 2);
             if constexpr (!VIsNvfp4) {
-                common::cp_async_zfill<16, Cache::cg>(v_scale_raw_s + kl * 2, vs + kl * 2,
+                common::cp_async_zfill<16, quant_kv_load_cache()>(v_sc_dst + kl * 2, vs + kl * 2,
                                                       valid_keys * 2);
             }
         }
         if constexpr (VIsNvfp4) {
             for (int kl = tid; kl < Bc; kl += Threads) {
                 const int valid_bytes = (k0 + kl < eff_end) ? 16 : 0;
-                common::cp_async_zfill<16, Cache::cg>(v_scale_raw_s + kl * 16, vs + kl * 16,
+                common::cp_async_zfill<16, quant_kv_load_cache()>(v_sc_dst + kl * 16, vs + kl * 16,
                                                       valid_bytes);
             }
         }
 
-        // K codes (swizzled) + V codes (linear) via cp_async<16, Cache::cg>
+        // K codes (swizzled) + V codes (linear) via cp_async<16, quant_kv_load_cache()>
         const bool full = (k0 + Bc <= eff_end);
         if (full) {
 #pragma unroll 1
             for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
                 const int kl     = chunk / (D / 16);
                 const int dc     = chunk - kl * (D / 16);
-                std::uint8_t* kd = k_fp8 + kl * D + ((dc ^ (kl & 7)) << 4);
-                common::cp_async<16, Cache::cg>(kd, kp + kl * D + dc * 16);
+                std::uint8_t* kd = k_fp8_dst + kl * D + ((dc ^ (kl & 7)) << 4);
+                common::cp_async<16, quant_kv_load_cache()>(kd, kp + kl * D + dc * 16);
                 if constexpr (!VIsNvfp4) {
-                    common::cp_async<16, Cache::cg>(v_raw + kl * D + dc * 16,
+                    common::cp_async<16, quant_kv_load_cache()>(v_raw_dst + kl * D + dc * 16,
                                                     vp + kl * D + dc * 16);
                 }
             }
@@ -433,7 +463,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
                 for (int chunk = tid; chunk < Bc * (kVRawRowBytes / 16); chunk += Threads) {
                     const int kl = chunk / (kVRawRowBytes / 16);
                     const int dc = chunk - kl * (kVRawRowBytes / 16);
-                    common::cp_async<16, Cache::cg>(v_raw + kl * kVRawRowBytes + dc * 16,
+                    common::cp_async<16, quant_kv_load_cache()>(v_raw_dst + kl * kVRawRowBytes + dc * 16,
                                                     vp + kl * kVRawRowBytes + dc * 16);
                 }
             }
@@ -442,11 +472,11 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
             for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
                 const int kl     = chunk / (D / 16);
                 const int dc     = chunk - kl * (D / 16);
-                std::uint8_t* kd = k_fp8 + kl * D + ((dc ^ (kl & 7)) << 4);
+                std::uint8_t* kd = k_fp8_dst + kl * D + ((dc ^ (kl & 7)) << 4);
                 const int vb     = (k0 + kl < eff_end) ? 16 : 0;
-                common::cp_async_zfill<16, Cache::cg>(kd, kp + kl * D + dc * 16, vb);
+                common::cp_async_zfill<16, quant_kv_load_cache()>(kd, kp + kl * D + dc * 16, vb);
                 if constexpr (!VIsNvfp4) {
-                    common::cp_async_zfill<16, Cache::cg>(v_raw + kl * D + dc * 16,
+                    common::cp_async_zfill<16, quant_kv_load_cache()>(v_raw_dst + kl * D + dc * 16,
                                                           vp + kl * D + dc * 16, vb);
                 }
             }
@@ -456,7 +486,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
                     const int kl = chunk / (kVRawRowBytes / 16);
                     const int dc = chunk - kl * (kVRawRowBytes / 16);
                     const int vb = (k0 + kl < eff_end) ? 16 : 0;
-                    common::cp_async_zfill<16, Cache::cg>(v_raw + kl * kVRawRowBytes + dc * 16,
+                    common::cp_async_zfill<16, quant_kv_load_cache()>(v_raw_dst + kl * kVRawRowBytes + dc * 16,
                                                           vp + kl * kVRawRowBytes + dc * 16, vb);
                 }
             }
@@ -476,7 +506,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
     };
     const int first_kb = next_owned_kb(0);
     if (first_kb < key_blocks) {
-        issue_kv_tile(split_lo + first_kb * Bc);
+        issue_kv_tile(split_lo + first_kb * Bc, 0);
         common::cp_wait<0>();
         __syncthreads();
     }
@@ -489,9 +519,37 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
     OnlineSoftmaxRow state0, state1;
 
     // Main Producer/Consumer loop
+    int stage = 0;
     for (int kb = first_kb; kb < key_blocks;) {
-        const int next_kb = next_owned_kb(kb + 1);
-        const int k0      = split_lo + kb * Bc;
+        const int next_kb              = next_owned_kb(kb + 1);
+        const int k0                   = split_lo + kb * Bc;
+        const int cur_k                = (kKStages == 2) ? stage : 0;
+        const int cur_v                = (kVStages == 2) ? stage : 0;
+        const int nxt                  = stage ^ 1;
+        const std::uint8_t* k_fp8_cur  = k_fp8_base + cur_k * Bc * D;
+        const std::uint8_t* k_sc_cur   = k_scale_s + cur_k * Bc * 2;
+        const std::uint8_t* v_raw_cur  = v_raw_base + cur_v * Bc * kVRawRowBytes;
+        const std::uint8_t* v_sc_cur   = v_scale_raw_s + cur_v * Bc * kVScalePerRow;
+
+        // K8V4 2-stage decode: BOTH K and V raw buffers are double-buffered -> fire NEXT DRAM
+        // prefetch at the VERY TOP of the loop (100% overlap across QK || V-dequant + PV, 2 barriers)!
+        if constexpr (kPipeDecode && VIsNvfp4) {
+            if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc, nxt); }
+        } else if constexpr (kPipeDecode && !VIsNvfp4) {
+            // FP8 2-stage decode: decode V across ALL 8 warps (4 chunks/thread), then free v_raw &
+            // fire NEXT DRAM prefetch immediately into (k_fp8[nxt], v_raw) before QK + PV!
+#pragma unroll 1
+            for (int chunk = tid; chunk < Bc * 32; chunk += Threads) {
+                const int kl = chunk >> 5;
+                const int c  = chunk & 31;
+                const int d  = c * 8;
+                const int4 dec =
+                    common::fp8_dequant_f16x8(v_raw_cur + kl * D + d, v_sc_cur[2 * kl + (c >> 4)]);
+                common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec);
+            }
+            __syncthreads();
+            if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc, nxt); }
+        }
 
         if (warp < RowTiles) {
             if (warp < live_row_tiles) {
@@ -505,22 +563,27 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
             const int ar = row_base + a_rowoff;
 #pragma unroll
             for (int kk = 0; kk < QKKs; ++kk) {
-                const int acol_b = kk * 32 + a_coloff * 2;
-                const int a_sw   = ((acol_b >> 4) ^ (ar & 7)) << 4;
                 unsigned af[4];
-                common::ldmatrix_x4(af[0], af[1], af[2], af[3],
-                                    common::smem_addr(q_s + ar * D + a_sw));
+                if constexpr (kRegQ) {
+                    af[0] = q_reg[kk][0]; af[1] = q_reg[kk][1];
+                    af[2] = q_reg[kk][2]; af[3] = q_reg[kk][3];
+                } else {
+                    const int acol_b = kk * 32 + a_coloff * 2;
+                    const int a_sw   = ((acol_b >> 4) ^ (ar & 7)) << 4;
+                    common::ldmatrix_x4(af[0], af[1], af[2], af[3],
+                                        common::smem_addr(q_s + ar * D + a_sw));
+                }
 #pragma unroll
                 for (int nt = 0; nt < QKNt; ++nt) {
                     const int br     = nt * 8 + b_rin;
                     const int bcol_b = kk * 32 + b_koff * 2;
                     const int b_sw   = ((bcol_b >> 4) ^ (br & 7)) << 4;
                     unsigned bf[2];
-                    common::ldmatrix_x2(bf[0], bf[1], common::smem_addr(k_fp8 + br * D + b_sw));
+                    common::ldmatrix_x2(bf[0], bf[1], common::smem_addr(k_fp8_cur + br * D + b_sw));
                     common::mma_fp8_e4m3_scaled(score[nt][0], score[nt][1], score[nt][2],
                                                 score[nt][3], af[0], af[1], af[2], af[3], bf[0],
                                                 bf[1], 0x7fu,
-                                                k_scale_s[2 * (nt * 8 + gid) + (kk >> 2)]);
+                                                k_sc_cur[2 * (nt * 8 + gid) + (kk >> 2)]);
                 }
             }
 
@@ -601,7 +664,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
                 alpha_s[row1] = alpha1;
             }
             }
-        } else {
+        } else if constexpr (!kPipeDecode || VIsNvfp4) {
             // Concurrent V dequantization into swizzled v_f16!
             const int vtid = tid - ProducerThreads;
             if constexpr (VIsNvfp4) {
@@ -611,7 +674,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
                     const int grp  = task & 15;
                     const int d    = grp * 16;
                     const auto dec = common::nvfp4_dequant_f16x16(
-                        v_raw + kl * kVRawRowBytes + grp * 8, v_scale_raw_s[kl * 16 + grp]);
+                        v_raw_cur + kl * kVRawRowBytes + grp * 8, v_sc_cur[kl * 16 + grp]);
                     common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec.lo);
                     common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d + 8), dec.hi);
                 }
@@ -621,13 +684,13 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
                     const int kl        = chunk >> 5;
                     const int c         = chunk & 31;
                     const int d         = c * 8;
-                    const std::uint8_t sc = v_scale_raw_s[2 * kl + (c >> 4)];
+                    const std::uint8_t sc = v_sc_cur[2 * kl + (c >> 4)];
                     const int4 dec =
                         (sc >= 103u && sc <= 142u)
                             ? common::fp8_dequant_f16x8_scaled(
-                                  v_raw + kl * D + d,
+                                  v_raw_cur + kl * D + d,
                                   __float2half_rn(__uint_as_float(static_cast<unsigned>(sc) << 23)))
-                            : common::fp8_dequant_f16x8(v_raw + kl * D + d, sc);
+                            : common::fp8_dequant_f16x8(v_raw_cur + kl * D + d, sc);
                     common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec);
                 }
             } else {
@@ -637,7 +700,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
                     const int c  = chunk & 31;
                     const int d  = c * 8;
                     const int4 dec =
-                        common::fp8_dequant_f16x8(v_raw + kl * D + d, v_scale_raw_s[2 * kl + (c >> 4)]);
+                        common::fp8_dequant_f16x8(v_raw_cur + kl * D + d, v_sc_cur[2 * kl + (c >> 4)]);
                     common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec);
                 }
             }
@@ -645,8 +708,10 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
 
         __syncthreads();
 
-        // Issue NEXT K/V tile NOW (overlapping 100% with D-split PV MMA!)
-        if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc); }
+        // Non-pipelined fallback: issue NEXT K/V tile overlapping with D-split PV MMA!
+        if constexpr (!kPipeDecode) {
+            if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc, 0); }
+        }
 
         if (c_tile < live_row_tiles) {
         // Rescale accumulators
@@ -698,6 +763,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
             common::cp_wait<0>();
             __syncthreads();
         }
+        stage = nxt;
         kb = next_kb;
     }
 
@@ -872,9 +938,13 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
 template <int GroupSize, bool VIsNvfp4, int TokenTile, int Warps, int Bc, int MinBlocks>
 void invoke_mxfp8_grouped_sched(const CausalBatchedLaunchArgs& args, cudaStream_t stream) {
     constexpr int D              = 256;
+    constexpr int RowTiles       = (TokenTile * GroupSize + 15) / 16;
+    constexpr bool kPipeDecode   = (TokenTile == 1 && RowTiles == 1 && Bc == 32);
+    constexpr int kKStages       = kPipeDecode ? 2 : 1;
+    constexpr int kVStages       = (kPipeDecode && VIsNvfp4) ? 2 : 1;
     constexpr int kVRawRowBytes  = VIsNvfp4 ? 128 : 256;
-    constexpr int kMinDirectSmem = VIsNvfp4 ? (((TokenTile * GroupSize + 15) / 16) * 16 * D * 4) : 0;
-    constexpr int kArenaBytes    = Bc * (D + kVRawRowBytes + D * 2);
+    constexpr int kMinDirectSmem = VIsNvfp4 ? (RowTiles * 16 * D * 4) : 0;
+    constexpr int kArenaBytes    = Bc * (kKStages * D + kVStages * kVRawRowBytes + D * 2);
     constexpr int kDynSmem       = kArenaBytes > kMinDirectSmem ? kArenaBytes : kMinDirectSmem;
 
     const int q_tiles    = common::div_up(args.width, TokenTile);

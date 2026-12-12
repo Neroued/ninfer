@@ -8,6 +8,7 @@
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/integer.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/attention/causal/common_dev.cuh"
 #include "shared/sm12x/attention/causal/launch.h"
 #include "shared/sm12x/attention/core/hadamard.cuh"
 #include "shared/sm12x/attention/core/kv_codec.cuh"
@@ -75,6 +76,8 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
     constexpr int ProducerThreads = RowTiles * 32;
     constexpr int VLoaderThreads  = Threads - ProducerThreads;
     constexpr int PStride         = Bc;
+    constexpr bool kPipeDecode    = (TokenTile == 1 && RowTiles == 1 && Bc == 32);
+    constexpr int kKStages        = kPipeDecode ? 2 : 1;
     constexpr unsigned FullMask   = 0xffffffffU;
 
     static_assert(Wc % RowTiles == 0);
@@ -83,15 +86,17 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
     static_assert(VLoaderThreads > 0);
     static_assert(Bc == 32 || Bc == 64);
 
-    // Dynamic SMEM: k_i8 (Bc*256) + v_i8 (Bc*256) + v_f16 (Bc*512) = 4 * Bc * 256
+    // Dynamic SMEM:
+    //   kPipeDecode (40 KiB dyn + 7.2 KiB static = 47.2 KiB <= 49 KiB -> 2 blocks/SM, 0 extra regs!):
+    //     2*k_i8 (16K) + v_i8 (8K) + v_f16 (16K)
     extern __shared__ std::uint8_t dyn_smem[];
-    std::int8_t* k_i8 = reinterpret_cast<std::int8_t*>(dyn_smem);
-    std::int8_t* v_i8 = k_i8 + Bc * D;
-    __half* v_f16     = reinterpret_cast<__half*>(v_i8 + Bc * D);
+    std::int8_t* k_i8_base = reinterpret_cast<std::int8_t*>(dyn_smem);
+    std::int8_t* v_i8      = k_i8_base + kKStages * Bc * D;
+    __half* v_f16          = reinterpret_cast<__half*>(v_i8 + Bc * D);
 
     __shared__ alignas(16) std::int8_t q_i8[Br * D];
     __shared__ alignas(16) __half p_s[Br * PStride];
-    __shared__ alignas(16) __half k_scale_s[Bc * Groups];
+    __shared__ alignas(16) __half k_scale_s[kKStages * Bc * Groups];
     __shared__ alignas(16) __half v_scale_s[Bc * Groups];
     __shared__ float q_scale_s[Br * Groups];
     __shared__ float alpha_s[Br];
@@ -372,8 +377,11 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
     std::uint32_t cached_lp      = 0xffffffffU;
     std::uint64_t cached_poff    = context::kInvalidByteOffset;
 
-    auto issue_kv_tile = [&](int k0) {
-        const std::uint32_t lp  = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
+    auto issue_kv_tile = [&](int k0, int stage) {
+        const int ks_idx       = (kKStages == 2) ? stage : 0;
+        std::int8_t* k_i8_dst  = k_i8_base + ks_idx * Bc * D;
+        __half* k_sc_dst       = k_scale_s + ks_idx * Bc * Groups;
+        const std::uint32_t lp = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
         const std::uint32_t tip = static_cast<std::uint32_t>(k0) & args.paged.page_mask;
         if (lp != cached_lp) {
             cached_lp   = lp;
@@ -399,9 +407,9 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
         for (int chunk = tid; chunk < Bc / 2; chunk += Threads) {
             const int kl         = chunk * 2;
             const int valid_keys = max(0, min(2, eff_end - (k0 + kl)));
-            common::cp_async_zfill<16, Cache::cg>(k_scale_s + kl * Groups, ks + kl * Groups,
+            common::cp_async_zfill<16, quant_kv_load_cache()>(k_sc_dst + kl * Groups, ks + kl * Groups,
                                                   valid_keys * 8);
-            common::cp_async_zfill<16, Cache::cg>(v_scale_s + kl * Groups, vs + kl * Groups,
+            common::cp_async_zfill<16, quant_kv_load_cache()>(v_scale_s + kl * Groups, vs + kl * Groups,
                                                   valid_keys * 8);
         }
         const bool full = (k0 + Bc <= eff_end);
@@ -410,19 +418,19 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
             for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
                 const int kl     = chunk / (D / 16);
                 const int dc     = chunk - kl * (D / 16);
-                std::int8_t* kd  = k_i8 + kl * D + ((dc ^ (kl & 7)) << 4);
-                common::cp_async<16, Cache::cg>(kd, kp + kl * D + dc * 16);
-                common::cp_async<16, Cache::cg>(v_i8 + kl * D + dc * 16, vp + kl * D + dc * 16);
+                std::int8_t* kd  = k_i8_dst + kl * D + ((dc ^ (kl & 7)) << 4);
+                common::cp_async<16, quant_kv_load_cache()>(kd, kp + kl * D + dc * 16);
+                common::cp_async<16, quant_kv_load_cache()>(v_i8 + kl * D + dc * 16, vp + kl * D + dc * 16);
             }
         } else {
 #pragma unroll 1
             for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
                 const int kl    = chunk / (D / 16);
                 const int dc    = chunk - kl * (D / 16);
-                std::int8_t* kd = k_i8 + kl * D + ((dc ^ (kl & 7)) << 4);
+                std::int8_t* kd = k_i8_dst + kl * D + ((dc ^ (kl & 7)) << 4);
                 const int vb    = (k0 + kl < eff_end) ? 16 : 0;
-                common::cp_async_zfill<16, Cache::cg>(kd, kp + kl * D + dc * 16, vb);
-                common::cp_async_zfill<16, Cache::cg>(v_i8 + kl * D + dc * 16,
+                common::cp_async_zfill<16, quant_kv_load_cache()>(kd, kp + kl * D + dc * 16, vb);
+                common::cp_async_zfill<16, quant_kv_load_cache()>(v_i8 + kl * D + dc * 16,
                                                       vp + kl * D + dc * 16, vb);
             }
         }
@@ -440,7 +448,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
     };
     const int first_kb = next_owned_kb(0);
     if (first_kb < key_blocks) {
-        issue_kv_tile(split_lo + first_kb * Bc);
+        issue_kv_tile(split_lo + first_kb * Bc, 0);
         common::cp_wait<0>();
         __syncthreads();
     }
@@ -452,9 +460,30 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
     }
     OnlineSoftmaxRow state0, state1;
 
+    int stage = 0;
     for (int kb = first_kb; kb < key_blocks;) {
-        const int next_kb = next_owned_kb(kb + 1);
-        const int k0      = split_lo + kb * Bc;
+        const int next_kb            = next_owned_kb(kb + 1);
+        const int k0                 = split_lo + kb * Bc;
+        const int cur_k              = (kKStages == 2) ? stage : 0;
+        const int nxt                = stage ^ 1;
+        const std::int8_t* k_i8_cur  = k_i8_base + cur_k * Bc * D;
+        const __half* k_sc_cur       = k_scale_s + cur_k * Bc * Groups;
+
+        if constexpr (kPipeDecode) {
+            // Decode V across ALL 8 warps (4 chunks/thread), freeing v_i8 & firing NEXT DRAM
+            // prefetch immediately into (k_i8[nxt], v_i8) before QK + PV!
+#pragma unroll 1
+            for (int chunk = tid; chunk < Bc * 32; chunk += Threads) {
+                const int kl   = chunk >> 5;
+                const int c    = chunk & 31;
+                const int d    = c * 8;
+                const int4 dec = common::int8_dequant_f16x8(v_i8 + kl * D + d,
+                                                            v_scale_s[kl * Groups + (c >> 3)]);
+                common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec);
+            }
+            __syncthreads();
+            if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc, nxt); }
+        }
 
         if (warp < RowTiles) {
             if (warp < live_row_tiles) {
@@ -489,13 +518,13 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
                         const int bcol_b = k * 32 + b_koff * 2;
                         const int b_sw   = ((bcol_b >> 4) ^ (br & 7)) << 4;
                         unsigned bf[2];
-                        common::ldmatrix_x2(bf[0], bf[1], common::smem_addr(k_i8 + br * D + b_sw));
+                        common::ldmatrix_x2(bf[0], bf[1], common::smem_addr(k_i8_cur + br * D + b_sw));
                         common::mma_s8(c0, c1, c2, c3, af[kk][0], af[kk][1], af[kk][2], af[kk][3],
                                        bf[0], bf[1]);
                     }
                     const int col0  = nt * 8 + 2 * lid;
-                    const float ks0 = __half2float(k_scale_s[col0 * Groups + g]);
-                    const float ks1 = __half2float(k_scale_s[(col0 + 1) * Groups + g]);
+                    const float ks0 = __half2float(k_sc_cur[col0 * Groups + g]);
+                    const float ks1 = __half2float(k_sc_cur[(col0 + 1) * Groups + g]);
                     score[nt][0] = __fmaf_rn(static_cast<float>(c0), qs0 * ks0, score[nt][0]);
                     score[nt][1] = __fmaf_rn(static_cast<float>(c1), qs0 * ks1, score[nt][1]);
                     score[nt][2] = __fmaf_rn(static_cast<float>(c2), qs1 * ks0, score[nt][2]);
@@ -578,7 +607,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
                 alpha_s[row1] = alpha1;
             }
             }
-        } else {
+        } else if constexpr (!kPipeDecode) {
             // Concurrent V INT8 -> swizzled FP16 dequantization!
             const int vtid = tid - ProducerThreads;
 #pragma unroll 1
@@ -594,8 +623,10 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
 
         __syncthreads();
 
-        // Issue NEXT K/V tile NOW (overlapping 100% with D-split PV MMA!)
-        if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc); }
+        // Non-pipelined fallback: issue NEXT K/V tile overlapping with D-split PV MMA!
+        if constexpr (!kPipeDecode) {
+            if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc, 0); }
+        }
 
         if (c_tile < live_row_tiles) {
         const float a0 = alpha_s[c_row_base + gid];
@@ -643,6 +674,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
             common::cp_wait<0>();
             __syncthreads();
         }
+        stage = nxt;
         kb = next_kb;
     }
 
@@ -761,7 +793,9 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
 
 template <int GroupSize, int TokenTile, int Warps, int Bc, int MinBlocks>
 void invoke_int8_grouped_sched(const CausalBatchedLaunchArgs& args, cudaStream_t stream) {
-    constexpr int kDynSmem = 4 * Bc * 256;
+    constexpr int RowTiles     = (TokenTile * GroupSize + 15) / 16;
+    constexpr bool kPipeDecode = (TokenTile == 1 && RowTiles == 1 && Bc == 32);
+    constexpr int kDynSmem     = (kPipeDecode ? 5 : 4) * Bc * 256;
     const int q_tiles      = common::div_up(args.width, TokenTile);
     const int workers      = args.split.uses_partials ? args.split.pool_splits : args.batch;
     const bool inline_ap   = (args.k_in != nullptr) && (q_tiles == 1) && (args.ragged_short == nullptr);

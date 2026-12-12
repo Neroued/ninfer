@@ -9,6 +9,7 @@
 #include "shared/cuda/primitives/quant/integer.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/kv_cache/context_kv_materialize.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1568,16 +1569,23 @@ void kv_cache_append_cyclic_prefix(const Tensor& k, const Tensor& v, const Tenso
 }
 
 std::size_t context_kv_materialize_workspace_capacity_bytes(const KvMaterializeSpec& spec,
-                                                            std::int32_t max_tokens) {
+                                                            std::int32_t max_tokens,
+                                                            std::int32_t max_layers) {
     if (spec.hidden_size <= 0 || spec.head_dim <= 0 || (spec.head_dim & 1) != 0 ||
-        spec.kv_heads <= 0 || max_tokens <= 0) {
+        spec.kv_heads <= 0 || max_tokens <= 0 || max_layers <= 0) {
         throw std::invalid_argument("context_kv_materialize_workspace_capacity_bytes: invalid spec");
     }
     common::check_positive_finite(spec.epsilon, "epsilon",
                                   "context_kv_materialize_workspace_capacity_bytes");
     common::check_positive_finite(spec.rope.theta, "rope.theta",
                                   "context_kv_materialize_workspace_capacity_bytes");
-    return 0; // Fused SMEM kernel requires 0 external workspace bytes
+    const std::size_t kv_rows =
+        static_cast<std::size_t>(spec.head_dim) * static_cast<std::size_t>(spec.kv_heads);
+    const std::size_t batch_l =
+        static_cast<std::size_t>(std::min(max_layers, kv_mat_detail::kMaxBatchLayers));
+    const std::size_t k_scratch = common::align_up<256>(batch_l * static_cast<std::size_t>(max_tokens) * kv_rows * sizeof(float));
+    const std::size_t splitk_scratch = common::align_up<256>(4ULL * static_cast<std::size_t>(std::min(max_tokens, 64)) * kv_rows * sizeof(float));
+    return std::max(k_scratch, splitk_scratch);
 }
 
 namespace {
@@ -1586,7 +1594,8 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                                const std::int32_t* cu_seqlens_ptr, const std::int32_t* counts_ptr,
                                int num_seqs, int width, int max_count, int total_tokens,
                                bool is_ragged, std::span<const KvMaterializeLayer> layers,
-                               const KvMaterializeSpec& spec, const ExecutionView& exec) {
+                               const KvMaterializeSpec& spec, WorkspaceArena& workspace,
+                               const ExecutionView& exec) {
     if (layers.empty()) {
         throw std::invalid_argument("context_kv_materialize: layers must not be empty");
     }
@@ -1614,13 +1623,29 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
     const std::size_t smem_b = static_cast<std::size_t>(spec.head_dim) * sizeof(float);
     const int kv_rows        = spec.head_dim * spec.kv_heads;
     const unsigned grid_x    = static_cast<unsigned>(is_ragged ? total_tokens : (num_seqs * max_count));
-    const dim3 grid(grid_x, static_cast<unsigned>(spec.kv_heads));
+    const int total_tasks    = static_cast<int>(grid_x);
+    if (total_tasks <= 0) { return; }
 
+    // Validate all layers up front so we can batch consecutive compatible layers cleanly.
     for (const auto& ly : layers) {
         if (ly.key_weight.qtype != ly.value_weight.qtype || ly.key_weight.n != kv_rows ||
             ly.key_weight.k != spec.hidden_size || ly.value_weight.n != kv_rows ||
             ly.value_weight.k != spec.hidden_size || !ly.key_weight.qdata || !ly.value_weight.qdata) {
             throw std::invalid_argument("context_kv_materialize: layer K/V weight geometry mismatch");
+        }
+        const QType qt = ly.key_weight.qtype;
+        const bool ok_q =
+            (qt == QType::BF16 && ly.key_weight.layout == QuantLayout::Contiguous &&
+             ly.value_weight.layout == QuantLayout::Contiguous) ||
+            (qt == QType::Q8_G32_FP16 && ly.key_weight.layout == QuantLayout::RowSplit &&
+             ly.value_weight.layout == QuantLayout::RowSplit && ly.key_weight.scales &&
+             ly.value_weight.scales) ||
+            (qt == QType::FP8_E4M3FN_ROW_BF16 && ly.key_weight.layout == QuantLayout::RowScale &&
+             ly.value_weight.layout == QuantLayout::RowScale && ly.key_weight.scales &&
+             ly.value_weight.scales);
+        if (!ok_q) {
+            throw std::invalid_argument(
+                "context_kv_materialize: unsupported weight QType/layout (supports BF16, Q8_G32_FP16, FP8_ROW)");
         }
         if (ly.key_norm_weight.dtype != DType::BF16 && ly.key_norm_weight.dtype != DType::FP32) {
             throw std::invalid_argument("context_kv_materialize: key_norm_weight must be BF16 or FP32");
@@ -1641,23 +1666,121 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                                            exec.device_id(), "context_kv_materialize");
         common::validate_state_image_batch(ly.state, ly.v_field, ly.layer_idx, num_seqs, plane_bytes,
                                            exec.device_id(), "context_kv_materialize");
+    }
 
-        const int wk_ph = ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1]
-                                                            : spec.hidden_size;
-        const int wv_ph = ly.value_weight.padded_shape[1] > 0 ? ly.value_weight.padded_shape[1]
-                                                              : spec.hidden_size;
+    const int sm_count        = std::max(1, common::target_chip_profile(exec.device_id()).sm_count);
+    const cudaStream_t stream = cuda_stream_of(exec);
+    const std::size_t one_layer_k_bytes = common::align_up<256>(static_cast<std::size_t>(total_tasks) * static_cast<std::size_t>(kv_rows) * sizeof(float));
+    const std::size_t avail_ws = workspace.remaining_bytes();
+    const bool fast_geom_ok =
+        ((total_tasks <= 4 && (spec.hidden_size & 15) == 0) ||
+         (total_tasks > 4 && (spec.hidden_size & 63) == 0)) &&
+        (spec.head_dim <= 256) && (avail_ws >= one_layer_k_bytes);
+
+    std::size_t idx = 0;
+    while (idx < layers.size()) {
+        const auto& ly0    = layers[idx];
+        const QType qt     = ly0.key_weight.qtype;
+        const bool fp32_nw = ly0.key_norm_weight.dtype == DType::FP32;
+        const int wk0_ph =
+            ly0.key_weight.padded_shape[1] > 0 ? ly0.key_weight.padded_shape[1] : spec.hidden_size;
+        const int wv0_ph = ly0.value_weight.padded_shape[1] > 0 ? ly0.value_weight.padded_shape[1]
+                                                                : spec.hidden_size;
+        const bool ly0_fast = fast_geom_ok && ((wk0_ph & 15) == 0) && ((wv0_ph & 15) == 0);
+
+        if (ly0_fast) {
+            const std::size_t max_l_by_ws = std::max<std::size_t>(1, avail_ws / one_layer_k_bytes);
+            const std::size_t max_batch =
+                std::min<std::size_t>(kv_mat_detail::kMaxBatchLayers, max_l_by_ws);
+            kv_mat_detail::KvMatBatchDev batch{};
+            batch.num_layers = 0;
+            while (idx < layers.size() &&
+                   static_cast<std::size_t>(batch.num_layers) < max_batch) {
+                const auto& ly = layers[idx];
+                const int wk_ph = ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1]
+                                                                    : spec.hidden_size;
+                const int wv_ph = ly.value_weight.padded_shape[1] > 0
+                                      ? ly.value_weight.padded_shape[1]
+                                      : spec.hidden_size;
+                if (ly.key_weight.qtype != qt ||
+                    (ly.key_norm_weight.dtype == DType::FP32) != fp32_nw ||
+                    (wk_ph & 15) != 0 || (wv_ph & 15) != 0) {
+                    break;
+                }
+                auto& dst           = batch.layers[batch.num_layers++];
+                dst.wk_qdata        = ly.key_weight.qdata;
+                dst.wk_scales       = ly.key_weight.scales;
+                dst.wv_qdata        = ly.value_weight.qdata;
+                dst.wv_scales       = ly.value_weight.scales;
+                dst.knorm_w         = ly.key_norm_weight.data;
+                dst.arena_base      = reinterpret_cast<std::uint8_t*>(ly.state.arena_base.data);
+                dst.dst_offs        = static_cast<const std::int64_t*>(ly.state.dst_offsets.data);
+                dst.k_off           = ly.k_field.offset_bytes +
+                                      static_cast<std::size_t>(ly.layer_idx) *
+                                          ly.k_field.layer_stride_bytes;
+                dst.v_off           = ly.v_field.offset_bytes +
+                                      static_cast<std::size_t>(ly.layer_idx) *
+                                          ly.v_field.layer_stride_bytes;
+                dst.wk_ph           = wk_ph;
+                dst.wv_ph           = wv_ph;
+                dst.capacity        = ly.capacity;
+                dst.padded_capacity = ly.padded_capacity;
+                ++idx;
+            }
+
+            auto scope = workspace.scope();
+            const std::size_t batch_k_bytes = common::align_up<256>(static_cast<std::size_t>(batch.num_layers) * static_cast<std::size_t>(total_tasks) * static_cast<std::size_t>(kv_rows) * sizeof(float));
+            const std::size_t splitk_want =
+                (batch.num_layers == 1 && total_tasks > 4 && total_tasks <= 64)
+                    ? common::align_up<256>(4ULL * static_cast<std::size_t>(total_tasks) * static_cast<std::size_t>(kv_rows) * sizeof(float))
+                    : 0ULL;
+            const std::size_t alloc_bytes =
+                (splitk_want > batch_k_bytes && workspace.remaining_bytes() >= splitk_want)
+                    ? splitk_want
+                    : batch_k_bytes;
+            auto ws_span = workspace.alloc_bytes(alloc_bytes, 256ULL);
+            auto* scratch      = reinterpret_cast<float*>(ws_span.data);
+
+            auto dispatch_fast = [&]<QType Q, bool FW>() {
+                kv_mat_detail::launch_fast_batch<Q, FW>(
+                    static_cast<const __nv_bfloat16*>(context.data), positions_ptr, cu_seqlens_ptr,
+                    counts_ptr, batch, scratch, alloc_bytes, num_seqs, width, max_count,
+                    total_tasks, is_ragged, spec.hidden_size, spec.head_dim, spec.kv_heads,
+                    rotary_dim, spec.epsilon, log_theta, spec.rope.attention_scale, inv_freq_ptr,
+                    interleaved, spec.unit_offset, spec.store_v_as_f16, sm_count, stream);
+            };
+            if (qt == QType::BF16) {
+                if (fp32_nw) dispatch_fast.template operator()<QType::BF16, true>();
+                else dispatch_fast.template operator()<QType::BF16, false>();
+            } else if (qt == QType::Q8_G32_FP16) {
+                if (fp32_nw) dispatch_fast.template operator()<QType::Q8_G32_FP16, true>();
+                else dispatch_fast.template operator()<QType::Q8_G32_FP16, false>();
+            } else {
+                if (fp32_nw) dispatch_fast.template operator()<QType::FP8_E4M3FN_ROW_BF16, true>();
+                else dispatch_fast.template operator()<QType::FP8_E4M3FN_ROW_BF16, false>();
+            }
+            continue;
+        }
+
+        // Zero-workspace or odd-geometry fallback: existing self-contained SMEM kernels.
+        const auto& ly          = layers[idx++];
+        const int wk_ph         = ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1]
+                                                                    : spec.hidden_size;
+        const int wv_ph         = ly.value_weight.padded_shape[1] > 0
+                                      ? ly.value_weight.padded_shape[1]
+                                      : spec.hidden_size;
         const std::size_t k_off = ly.k_field.offset_bytes +
-                                  static_cast<std::size_t>(ly.layer_idx) * ly.k_field.layer_stride_bytes;
+                                  static_cast<std::size_t>(ly.layer_idx) *
+                                      ly.k_field.layer_stride_bytes;
         const std::size_t v_off = ly.v_field.offset_bytes +
-                                  static_cast<std::size_t>(ly.layer_idx) * ly.v_field.layer_stride_bytes;
-        const bool fp32_nw = ly.key_norm_weight.dtype == DType::FP32;
-
-        const int total_tasks = static_cast<int>(grid_x);
+                                  static_cast<std::size_t>(ly.layer_idx) *
+                                      ly.v_field.layer_stride_bytes;
+        const dim3 grid(grid_x, static_cast<unsigned>(spec.kv_heads));
         const bool use_mma =
             (total_tasks > 16) && ((spec.hidden_size & 63) == 0) && ((spec.head_dim & 7) == 0) &&
             (spec.head_dim <= 256) && ((wk_ph & 7) == 0) && ((wv_ph & 7) == 0);
 
-        auto launch = [&]<QType QT, bool FW>() {
+        auto launch_fallback = [&]<QType Q, bool FW>() {
             if (use_mma) {
                 auto go_mma = [&]<int BT, bool FH128>() {
                     constexpr int kThr = (BT == 16) ? 128 : 256;
@@ -1671,8 +1794,8 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                     const std::size_t mma_smem = std::max(gemm_smem, epil_smem);
                     const dim3 mma_grid(static_cast<unsigned>(common::div_up(total_tasks, BT)),
                                         static_cast<unsigned>(spec.kv_heads), 2U);
-                    context_kv_materialize_mma_kernel<QT, FW, BT, FH128>
-                        <<<mma_grid, kThr, mma_smem, cuda_stream_of(exec)>>>(
+                    context_kv_materialize_mma_kernel<Q, FW, BT, FH128>
+                        <<<mma_grid, kThr, mma_smem, stream>>>(
                             static_cast<const __nv_bfloat16*>(context.data), positions_ptr,
                             cu_seqlens_ptr, counts_ptr, num_seqs, width, max_count, total_tokens,
                             is_ragged, ly.key_weight.qdata, ly.key_weight.scales, wk_ph,
@@ -1686,54 +1809,45 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                             ly.padded_capacity);
                 };
                 if (spec.head_dim <= 128) {
-                    if (total_tasks >= 256) go_mma.template operator()<32, true>();
-                    else go_mma.template operator()<16, true>();
+                    if (total_tasks <= 64) go_mma.template operator()<16, true>();
+                    else if (total_tasks <= 256) go_mma.template operator()<32, true>();
+                    else go_mma.template operator()<64, true>();
                 } else {
-                    if (total_tasks >= 256) go_mma.template operator()<32, false>();
-                    else go_mma.template operator()<16, false>();
+                    if (total_tasks <= 64) go_mma.template operator()<16, false>();
+                    else go_mma.template operator()<32, false>();
                 }
             } else {
-                context_kv_materialize_layer_kernel<QT, FW>
-                    <<<grid, 256, smem_b, cuda_stream_of(exec)>>>(
-                        static_cast<const __nv_bfloat16*>(context.data), positions_ptr,
-                        cu_seqlens_ptr, counts_ptr, num_seqs, width, max_count, total_tokens,
-                        is_ragged, ly.key_weight.qdata, ly.key_weight.scales, wk_ph,
-                        ly.value_weight.qdata, ly.value_weight.scales, wv_ph,
-                        ly.key_norm_weight.data,
-                        reinterpret_cast<std::uint8_t*>(ly.state.arena_base.data),
-                        static_cast<const std::int64_t*>(ly.state.dst_offsets.data), k_off, v_off,
-                        spec.hidden_size, spec.head_dim, spec.kv_heads, rotary_dim, spec.epsilon,
-                        log_theta, spec.rope.attention_scale, inv_freq_ptr, interleaved,
-                        spec.unit_offset, spec.store_v_as_f16, ly.capacity, ly.padded_capacity);
+                context_kv_materialize_layer_kernel<Q, FW><<<grid, 256, smem_b, stream>>>(
+                    static_cast<const __nv_bfloat16*>(context.data), positions_ptr, cu_seqlens_ptr,
+                    counts_ptr, num_seqs, width, max_count, total_tokens, is_ragged,
+                    ly.key_weight.qdata, ly.key_weight.scales, wk_ph, ly.value_weight.qdata,
+                    ly.value_weight.scales, wv_ph, ly.key_norm_weight.data,
+                    reinterpret_cast<std::uint8_t*>(ly.state.arena_base.data),
+                    static_cast<const std::int64_t*>(ly.state.dst_offsets.data), k_off, v_off,
+                    spec.hidden_size, spec.head_dim, spec.kv_heads, rotary_dim, spec.epsilon,
+                    log_theta, spec.rope.attention_scale, inv_freq_ptr, interleaved,
+                    spec.unit_offset, spec.store_v_as_f16, ly.capacity, ly.padded_capacity);
             }
+            CUDA_CHECK(cudaGetLastError());
         };
-
-        if (ly.key_weight.qtype == QType::BF16 && ly.key_weight.layout == QuantLayout::Contiguous) {
-            if (fp32_nw) launch.template operator()<QType::BF16, true>();
-            else launch.template operator()<QType::BF16, false>();
-        } else if (ly.key_weight.qtype == QType::Q8_G32_FP16 &&
-                   ly.key_weight.layout == QuantLayout::RowSplit && (spec.hidden_size % 32) == 0 &&
-                   ly.key_weight.scales != nullptr && ly.value_weight.scales != nullptr) {
-            if (fp32_nw) launch.template operator()<QType::Q8_G32_FP16, true>();
-            else launch.template operator()<QType::Q8_G32_FP16, false>();
-        } else if (ly.key_weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-                   ly.key_weight.layout == QuantLayout::RowScale &&
-                   ly.key_weight.scales != nullptr && ly.value_weight.scales != nullptr) {
-            if (fp32_nw) launch.template operator()<QType::FP8_E4M3FN_ROW_BF16, true>();
-            else launch.template operator()<QType::FP8_E4M3FN_ROW_BF16, false>();
+        if (qt == QType::BF16) {
+            if (fp32_nw) launch_fallback.template operator()<QType::BF16, true>();
+            else launch_fallback.template operator()<QType::BF16, false>();
+        } else if (qt == QType::Q8_G32_FP16) {
+            if (fp32_nw) launch_fallback.template operator()<QType::Q8_G32_FP16, true>();
+            else launch_fallback.template operator()<QType::Q8_G32_FP16, false>();
         } else {
-            throw std::invalid_argument(
-                "context_kv_materialize: unsupported weight QType/layout (supports BF16, Q8_G32_FP16, FP8_ROW)");
+            if (fp32_nw) launch_fallback.template operator()<QType::FP8_E4M3FN_ROW_BF16, true>();
+            else launch_fallback.template operator()<QType::FP8_E4M3FN_ROW_BF16, false>();
         }
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
 
 void context_kv_materialize(const Tensor& context, const Tensor& positions, const Tensor& counts,
                             KvPrefixEnvelope envelope, std::span<const KvMaterializeLayer> layers,
-                            const KvMaterializeSpec& spec, WorkspaceArena&,
+                            const KvMaterializeSpec& spec, WorkspaceArena& workspace,
                             const ExecutionView& exec) {
     if (!exec.valid()) {
         throw std::invalid_argument("context_kv_materialize: invalid ExecutionView");
@@ -1744,22 +1858,22 @@ void context_kv_materialize(const Tensor& context, const Tensor& positions, cons
                                    "context_kv_materialize", false);
     common::check_contiguous_dtype(counts, DType::I32, "counts", exec.device_id(),
                                    "context_kv_materialize", false);
-    if (context.ne[3] != 1 || context.ne[0] != spec.hidden_size ||
-        positions.ne[0] != context.ne[1] || positions.ne[1] != context.ne[2] ||
-        counts.ne[0] != context.ne[2] || envelope.min_count > envelope.max_count ||
-        envelope.max_count > static_cast<std::uint32_t>(context.ne[1])) {
+    const int width = context.ne[1];
+    const int b     = context.ne[2];
+    if (context.ne[0] != spec.hidden_size || width <= 0 || b <= 0 || positions.ne[0] != width ||
+        positions.ne[1] != b || counts.ne[0] != b || envelope.max_count > static_cast<std::uint32_t>(width)) {
         throw std::invalid_argument("context_kv_materialize: batched shape/envelope mismatch");
     }
-    if (envelope.max_count == 0 || context.ne[2] == 0) { return; }
+    if (envelope.max_count == 0U) { return; }
     launch_materialize_layers(context, static_cast<const std::int32_t*>(positions.data), nullptr,
-                              static_cast<const std::int32_t*>(counts.data), context.ne[2],
-                              context.ne[1], static_cast<int>(envelope.max_count),
-                              context.ne[1] * context.ne[2], false, layers, spec, exec);
+                              static_cast<const std::int32_t*>(counts.data), b, width,
+                              static_cast<int>(envelope.max_count), width * b, false, layers, spec,
+                              workspace, exec);
 }
 
 void context_kv_materialize(const Tensor& context, const RaggedBatchView& batch,
                             std::span<const KvMaterializeLayer> layers,
-                            const KvMaterializeSpec& spec, WorkspaceArena&,
+                            const KvMaterializeSpec& spec, WorkspaceArena& workspace,
                             const ExecutionView& exec) {
     if (!exec.valid()) {
         throw std::invalid_argument("context_kv_materialize: invalid ExecutionView");
@@ -1770,15 +1884,16 @@ void context_kv_materialize(const Tensor& context, const RaggedBatchView& batch,
                                    exec.device_id(), "context_kv_materialize", false);
     common::check_contiguous_dtype(batch.positions, DType::I32, "batch.positions",
                                    exec.device_id(), "context_kv_materialize", false);
-    if (context.ne[2] != 1 || context.ne[3] != 1 || context.ne[0] != spec.hidden_size ||
-        context.ne[1] != batch.total_tokens || batch.cu_seqlens.ne[0] != batch.num_seqs + 1 ||
+    if (context.ne[0] != spec.hidden_size || context.ne[1] != batch.total_tokens ||
+        batch.num_seqs <= 0 || batch.cu_seqlens.ne[0] != batch.num_seqs + 1 ||
         batch.positions.ne[0] != batch.total_tokens) {
         throw std::invalid_argument("context_kv_materialize: ragged shape mismatch");
     }
-    if (batch.num_seqs == 0 || batch.total_tokens == 0) { return; }
+    if (batch.total_tokens <= 0) { return; }
     launch_materialize_layers(context, static_cast<const std::int32_t*>(batch.positions.data),
                               static_cast<const std::int32_t*>(batch.cu_seqlens.data), nullptr,
-                              batch.num_seqs, 0, 0, batch.total_tokens, true, layers, spec, exec);
+                              batch.num_seqs, batch.total_tokens, batch.total_tokens,
+                              batch.total_tokens, true, layers, spec, workspace, exec);
 }
 
 } // namespace ninfer::ops

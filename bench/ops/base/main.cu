@@ -451,7 +451,8 @@ int main(int argc, char** argv) {
         spec.rope.theta     = 100000.0F;
         spec.rope.rotary_dim = 64;
         spec.store_v_as_f16 = true;
-        WorkspaceArena ws{};
+        DeviceBuffer d_ws(dev0, context_kv_materialize_workspace_capacity_bytes(spec, max_t, 1));
+        WorkspaceArena ws(d_ws.span());
 
         struct MatCase { const char* name; QType qt; };
         const MatCase mcases[] = {
@@ -479,6 +480,94 @@ int main(int argc, char** argv) {
                 char shp[64];
                 std::snprintf(shp, sizeof(shp), "H=4096,KV=8x128,T=%d", T);
                 run_case("kv_mat", mc.name, shp, bytes, [&]() {
+                    context_kv_materialize(t_ctx, rb, layers, spec, ws, exec);
+                });
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. context_kv_materialize 5-layer (exact match to v1 BF16 & Q8 benches!)
+    // -------------------------------------------------------------------------
+    {
+        struct MultiCase { const char* name; QType qt; int hidden; int hkv; int layers; };
+        const MultiCase cases[] = {
+            {"ctx_kv_mat_5L(BF16)", QType::BF16, 4096, 4, 5},
+            {"ctx_kv_mat_5L(Q8_G32)", QType::Q8_G32_FP16, 5120, 4, 5},
+            {"ctx_kv_mat_5L(FP8_ROW)", QType::FP8_E4M3FN_ROW_BF16, 4096, 4, 5},
+        };
+        const int head_dim = 128, max_t = 512, cap = 1024;
+        for (const auto& mc : cases) {
+            const int kv_rows             = mc.hkv * head_dim;
+            const std::size_t plane_bytes = static_cast<std::size_t>(head_dim) * cap * mc.hkv * 2ULL;
+            const std::size_t layer_str   = align_up(plane_bytes, 256);
+            const std::size_t v_base_off  = layer_str * mc.layers;
+            const std::size_t img_bytes   = v_base_off + layer_str * mc.layers;
+            DeviceBuffer d_arena(dev0, img_bytes), d_offs(dev0, 8),
+                d_ctx(dev0, std::size_t(mc.hidden) * max_t * 2ULL),
+                d_nw(dev0, std::size_t(head_dim) * 2ULL), d_cu(dev0, 8),
+                d_pos(dev0, std::size_t(max_t) * 4ULL);
+            const std::int64_t zero_off = 0;
+            CUDA_CHECK(cudaMemcpy(d_offs.data(), &zero_off, 8, cudaMemcpyHostToDevice));
+            fill_bf16_uniform_kernel<<<512, 256, 0, cuda_stream_of(exec)>>>(
+                reinterpret_cast<__nv_bfloat16*>(d_ctx.data()), std::size_t(mc.hidden) * max_t, 81,
+                -0.5F, 0.5F);
+            fill_bf16_uniform_kernel<<<16, 256, 0, cuda_stream_of(exec)>>>(
+                reinterpret_cast<__nv_bfloat16*>(d_nw.data()), head_dim, 82, 0.5F, 1.5F);
+            std::vector<std::int32_t> h_pos(max_t);
+            for (int t = 0; t < max_t; ++t) h_pos[t] = t;
+            CUDA_CHECK(cudaMemcpy(d_pos.data(), h_pos.data(), std::size_t(max_t) * 4ULL,
+                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+            StateImageBatchView state{d_arena.span(), Tensor(d_offs.span(), DType::I64, {1}),
+                                      Tensor(d_offs.span(), DType::I64, {1}), img_bytes, 1};
+            StateFieldSlice kf{0, layer_str, plane_bytes, DType::BF16,
+                               static_cast<std::uint32_t>(mc.layers)};
+            StateFieldSlice vf{v_base_off, layer_str, plane_bytes, DType::FP16,
+                               static_cast<std::uint32_t>(mc.layers)};
+            Tensor t_nw(d_nw.span(), DType::BF16, {head_dim});
+            KvMaterializeSpec spec{};
+            spec.hidden_size    = mc.hidden;
+            spec.head_dim       = head_dim;
+            spec.kv_heads       = mc.hkv;
+            spec.epsilon        = 1e-6F;
+            spec.rope.theta     = 100000.0F;
+            spec.rope.rotary_dim = 128;
+            spec.store_v_as_f16 = true;
+            DeviceBuffer d_ws(
+                dev0, context_kv_materialize_workspace_capacity_bytes(spec, max_t, mc.layers));
+            WorkspaceArena ws(d_ws.span());
+
+            std::vector<test_util::TestWeightBundle> wks, wvs;
+            std::vector<KvMaterializeLayer> layers(mc.layers);
+            double weight_bytes = 0.0;
+            for (int l = 0; l < mc.layers; ++l) {
+                wks.push_back(
+                    test_util::make_test_weight(dev, mc.qt, kv_rows, mc.hidden, 810ULL + l, 0.1F, false));
+                wvs.push_back(
+                    test_util::make_test_weight(dev, mc.qt, kv_rows, mc.hidden, 820ULL + l, 0.1F, false));
+                weight_bytes += double(wks.back().model_weight_bytes + wvs.back().model_weight_bytes);
+                layers[l] = {wks.back().weight, wvs.back().weight, t_nw, state, kf, vf,
+                             static_cast<std::uint32_t>(l), cap, cap};
+            }
+            wake_gpu_clocks(dev, flush_ptr, fb);
+            for (int T : {1, 16, 64, 256, 512}) {
+                const std::int32_t h_cu[2] = {0, T};
+                CUDA_CHECK(cudaMemcpy(d_cu.data(), h_cu, 8, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaStreamSynchronize(nullptr));
+                Tensor t_ctx(d_ctx.span().subspan(0, std::size_t(mc.hidden) * T * 2ULL), DType::BF16,
+                             {mc.hidden, T});
+                RaggedBatchView rb{Tensor(d_cu.span(), DType::I32, {2}), {},
+                                   Tensor(d_pos.span().subspan(0, std::size_t(T) * 4ULL), DType::I32,
+                                          {T}),
+                                   1, T, T};
+                const double bytes = weight_bytes + double(T) * (double(mc.hidden) * 2.0 +
+                                                                 double(mc.layers * kv_rows) * 4.0);
+                char shp[64];
+                std::snprintf(shp, sizeof(shp), "L%d,H=%d,KV=%dx128,T=%d", mc.layers, mc.hidden,
+                              mc.hkv, T);
+                run_case("kv_mat_5L", mc.name, shp, bytes, [&]() {
                     context_kv_materialize(t_ctx, rb, layers, spec, ws, exec);
                 });
             }

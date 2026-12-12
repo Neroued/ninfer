@@ -253,6 +253,9 @@ TEST_CASE("GPU BF16 routed_moe covers all activations, subsets, BucketMask32, ac
     run_bf16_routed_case(ctx, 128, 64, 16, 4, 6, {MoeActivationKind::Relu2},
                          ExpertSubsetKind::None, SharedExpertKind::Unscaled, DType::BF16,
                          MoeEpilogue::AddResidual, false, false, false, false, 105);
+    run_bf16_routed_case(ctx, 2560, 320, 16, 4, 8, {MoeActivationKind::SwiGlu},
+                         ExpertSubsetKind::All, SharedExpertKind::Scaled, DType::BF16,
+                         MoeEpilogue::AddResidual, false, false, false, true, 106);
 }
 
 TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend registry integration") {

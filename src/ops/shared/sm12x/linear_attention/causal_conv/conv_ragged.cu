@@ -96,13 +96,12 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_decode_kernel(
     const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
     const __nv_bfloat16* state_in, __nv_bfloat16* state_out, CausalConvOutputDesc out,
     std::int32_t channels, bool apply_silu) {
-    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
-
     const std::int32_t c =
         static_cast<std::int32_t>(blockIdx.x) * static_cast<std::int32_t>(blockDim.x) +
         static_cast<std::int32_t>(threadIdx.x);
     if (c >= channels) { return; }
 
+    // Prefetch independent conv weights and history state BEFORE PDL wait to hide barrier latency!
     const std::int64_t C64 = static_cast<std::int64_t>(channels);
     const float w0         = load_weight_1<WeightFp32>(weight, c);
     const float w1         = load_weight_1<WeightFp32>(weight, C64 + c);
@@ -112,6 +111,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_decode_kernel(
     const __nv_bfloat16 s0 = state_in ? state_in[c] : __float2bfloat16(0.0F);
     const __nv_bfloat16 s1 = state_in ? state_in[C64 + c] : __float2bfloat16(0.0F);
     const __nv_bfloat16 s2 = state_in ? state_in[2 * C64 + c] : __float2bfloat16(0.0F);
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
     const __nv_bfloat16 x0 = x[c];
 
     const float acc = fmaf(
@@ -134,8 +134,6 @@ __global__ void causal_conv_direct_token_parallel_kernel(
     const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
     const __nv_bfloat16* state_in, __nv_bfloat16* state_out, CausalConvOutputDesc out,
     std::int32_t channels, std::int32_t width, bool apply_silu) {
-    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
-
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t t    = static_cast<std::int32_t>(threadIdx.y);
     const std::int32_t c    = static_cast<std::int32_t>(blockIdx.x) * 32 + lane;
@@ -144,6 +142,7 @@ __global__ void causal_conv_direct_token_parallel_kernel(
     __shared__ float sm_w[4][32];
     __shared__ __nv_bfloat16 sm_h[3][32];
 
+    // Prefetch independent weights & history state into SMEM BEFORE PDL wait!
     if (t == 0 && c < channels) {
         sm_w[0][lane] = load_weight_1<WeightFp32>(weight, c);
         sm_w[1][lane] = load_weight_1<WeightFp32>(weight, C64 + c);
@@ -155,6 +154,7 @@ __global__ void causal_conv_direct_token_parallel_kernel(
     }
     __syncthreads();
     if (c >= channels || t >= width) { return; }
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
 
     const std::int32_t p0  = t - 3;
     const std::int32_t p1  = t - 2;
@@ -192,11 +192,10 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
     const __nv_bfloat16* __restrict__ state_in, __nv_bfloat16* __restrict__ state_out,
     CausalConvOutputDesc out, std::int32_t channels, std::int32_t width, std::int32_t time_tile,
     bool apply_silu) {
-    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
-
     const std::int32_t t_start = static_cast<std::int32_t>(blockIdx.y) * time_tile;
     const std::int32_t t_end   = min(width, t_start + time_tile);
     if (t_start >= width) {
+        if constexpr (PdlWait && !PublishState) { pdl::wait_for_dependencies(); }
         if constexpr (!PublishState) { pdl::trigger_dependents(); }
         return;
     }
@@ -208,6 +207,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
              static_cast<std::int32_t>(threadIdx.x)) *
             2;
         if (c_base >= channels) {
+            if constexpr (PdlWait && !PublishState) { pdl::wait_for_dependencies(); }
             if constexpr (!PublishState) { pdl::trigger_dependents(); }
             return;
         }
@@ -216,6 +216,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
         const float2 w1 = load_weight_2<WeightFp32>(weight, C64 + c_base);
         const float2 w2 = load_weight_2<WeightFp32>(weight, 2 * C64 + c_base);
         const float2 w3 = load_weight_2<WeightFp32>(weight, 3 * C64 + c_base);
+        if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
 
         auto load_tap = [&](std::int32_t idx) -> std::uint32_t {
             if (idx < 0) {
@@ -263,6 +264,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
                                    static_cast<std::int32_t>(blockDim.x) +
                                static_cast<std::int32_t>(threadIdx.x);
         if (c >= channels) {
+            if constexpr (PdlWait && !PublishState) { pdl::wait_for_dependencies(); }
             if constexpr (!PublishState) { pdl::trigger_dependents(); }
             return;
         }
@@ -271,6 +273,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
         const float w1 = load_weight_1<WeightFp32>(weight, C64 + c);
         const float w2 = load_weight_1<WeightFp32>(weight, 2 * C64 + c);
         const float w3 = load_weight_1<WeightFp32>(weight, 3 * C64 + c);
+        if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
 
         auto load_tap = [&](std::int32_t idx) -> __nv_bfloat16 {
             if (idx < 0) {
@@ -367,11 +370,10 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
     const std::int64_t* __restrict__ src_offsets, const std::int64_t* __restrict__ dst_offsets,
     std::size_t state_field_offset, CausalConvOutputDesc out, std::int32_t channels,
     std::int32_t total_tokens, std::int32_t num_seqs, std::int32_t time_tile, bool apply_silu) {
-    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
-
     const std::int32_t t_start = static_cast<std::int32_t>(blockIdx.y) * time_tile;
     const std::int32_t t_end   = min(total_tokens, t_start + time_tile);
     if (t_start >= total_tokens && !(PublishState && blockIdx.y == 0)) {
+        if constexpr (PdlWait && !PublishState) { pdl::wait_for_dependencies(); }
         if constexpr (!PublishState) { pdl::trigger_dependents(); }
         return;
     }
@@ -383,6 +385,7 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
              static_cast<std::int32_t>(threadIdx.x)) *
             2;
         if (c_base >= channels) {
+            if constexpr (PdlWait && !PublishState) { pdl::wait_for_dependencies(); }
             if constexpr (!PublishState) { pdl::trigger_dependents(); }
             return;
         }
@@ -394,6 +397,7 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
 
         std::int32_t seg =
             (t_start < total_tokens) ? find_segment(cu_seqlens, num_seqs, t_start) : num_seqs;
+        if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
         std::int32_t t = t_start;
         while (t < t_end && seg < num_seqs) {
             const std::int32_t seg_start = cu_seqlens[seg];
@@ -485,6 +489,7 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
                                    static_cast<std::int32_t>(blockDim.x) +
                                static_cast<std::int32_t>(threadIdx.x);
         if (c >= channels) {
+            if constexpr (PdlWait && !PublishState) { pdl::wait_for_dependencies(); }
             if constexpr (!PublishState) { pdl::trigger_dependents(); }
             return;
         }
@@ -496,6 +501,7 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
 
         std::int32_t seg =
             (t_start < total_tokens) ? find_segment(cu_seqlens, num_seqs, t_start) : num_seqs;
+        if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
         std::int32_t t = t_start;
         while (t < t_end && seg < num_seqs) {
             const std::int32_t seg_start = cu_seqlens[seg];

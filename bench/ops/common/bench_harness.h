@@ -124,7 +124,7 @@ inline void wake_gpu_clocks(const DeviceContext& dev, std::uint64_t* flush_ptr,
         CUDA_CHECK(cudaStreamSynchronize(wake_stream));
     } while (std::chrono::duration_cast<std::chrono::milliseconds>(
                  std::chrono::steady_clock::now() - t_start)
-                 .count() < 150);
+                 .count() < 350);
 }
 
 template <class LaunchFn>

@@ -19,18 +19,28 @@ __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
     const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* out,
     std::int32_t H, std::int32_t W, std::int32_t B, std::int32_t G, std::int32_t group_size,
     std::int32_t delta_stride, std::int32_t delta_side_off) {
-    if constexpr (PdlDependent) { pdl::wait_for_dependencies(); }
-
     const std::int32_t col = static_cast<std::int32_t>(blockIdx.x);
     if (col >= W * B) { return; }
-    const std::int32_t b = col / W;
-    const std::int32_t i = col - b * W;
+    const std::int32_t b        = col / W;
+    const std::int32_t i        = col - b * W;
+    const std::int32_t vecs     = H >> 3;
+    const std::int32_t tid      = static_cast<std::int32_t>(threadIdx.x);
+    const __nv_bfloat16* b0_ptr = base_side;
+    const __nv_bfloat16* b1_ptr = base_side + H;
+
+    // Prefetch first iteration of static base_side weights BEFORE PDL wait!
+    uint4 b0_pref{};
+    uint4 b1_pref{};
+    if (tid < vecs) {
+        b0_pref = reinterpret_cast<const uint4*>(b0_ptr)[tid];
+        if (i > 0) { b1_pref = reinterpret_cast<const uint4*>(b1_ptr)[tid]; }
+    }
+    if constexpr (PdlDependent) { pdl::wait_for_dependencies(); }
 
     const std::int64_t col_off = static_cast<std::int64_t>(col) * H;
     if (valid_columns != nullptr && i >= valid_columns[b]) {
         const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
-        const std::int32_t vecs = H >> 3;
-        for (std::int32_t v = static_cast<std::int32_t>(threadIdx.x); v < vecs; v += 256) {
+        for (std::int32_t v = tid; v < vecs; v += 256) {
             if constexpr (HasResidual) {
                 reinterpret_cast<uint4*>(out + col_off)[v] =
                     reinterpret_cast<const uint4*>(residual + col_off)[v];
@@ -43,22 +53,19 @@ __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
 
     const __nv_bfloat16* x_cur  = x + col_off;
     const __nv_bfloat16* x_prev = (i > 0) ? (x + static_cast<std::int64_t>(col - 1) * H) : nullptr;
-    const __nv_bfloat16* b0_ptr = base_side;
-    const __nv_bfloat16* b1_ptr = base_side + H;
     const __nv_bfloat16* d_col  = delta + static_cast<std::int64_t>(col) * delta_stride + delta_side_off;
     const __nv_bfloat16* d0_ptr = d_col;
     const __nv_bfloat16* d1_ptr = d_col + G;
 
-    const std::int32_t vecs = H >> 3;
-    for (std::int32_t v = static_cast<std::int32_t>(threadIdx.x); v < vecs; v += 256) {
+    for (std::int32_t v = tid; v < vecs; v += 256) {
         const std::int32_t h0 = v << 3;
         const uint4 xv        = reinterpret_cast<const uint4*>(x_cur)[v];
-        const uint4 b0v       = reinterpret_cast<const uint4*>(b0_ptr)[v];
+        const uint4 b0v       = (v == tid) ? b0_pref : reinterpret_cast<const uint4*>(b0_ptr)[v];
         uint4 xpv{};
         uint4 b1v{};
         if (i > 0) {
             xpv = reinterpret_cast<const uint4*>(x_prev)[v];
-            b1v = reinterpret_cast<const uint4*>(b1_ptr)[v];
+            b1v = (v == tid) ? b1_pref : reinterpret_cast<const uint4*>(b1_ptr)[v];
         }
         uint4 resv{};
         if constexpr (HasResidual) { resv = reinterpret_cast<const uint4*>(residual + col_off)[v]; }

@@ -351,29 +351,36 @@ __launch_bounds__(256, 2) __global__ void rmsnorm_to_packet_kernel(
     const int vecs_per_row = k >> 3; // 8 elements per uint4
     const std::int64_t row_vec_base = static_cast<std::int64_t>(token) * vecs_per_row;
 
-    // Pass 1: compute sum of squares (and optional fused residual_add)
+    // Pass 1: compute sum of squares (and optional fused residual_add), register-caching x for k <= 8192
+    const int total_iter_all = (vecs_per_row + 255) / 256;
+    const bool use_reg_cache = (total_iter_all <= 4);
+    uint4 x_cache[4];
     float sum_sq = 0.0F;
-    for (int v = tid; v < vecs_per_row; v += 256) {
-        uint4 xv = x[row_vec_base + v];
-        if constexpr (HasRes) {
-            const uint4 rv = residual[row_vec_base + v];
-            auto add2      = [](std::uint32_t a, std::uint32_t b) {
-                const float2 af = common::bf16x2_bits_to_float2(a);
-                const float2 bf = common::bf16x2_bits_to_float2(b);
-                return common::pack_bf16x2(af.x + bf.x, af.y + bf.y);
-            };
-            xv                        = make_uint4(add2(xv.x, rv.x), add2(xv.y, rv.y),
-                                                   add2(xv.z, rv.z), add2(xv.w, rv.w));
-            residual_out[row_vec_base + v] = xv;
+    for (int iter = 0; iter < total_iter_all; ++iter) {
+        const int v = iter * 256 + tid;
+        if (v < vecs_per_row) {
+            uint4 xv = x[row_vec_base + v];
+            if constexpr (HasRes) {
+                const uint4 rv = residual[row_vec_base + v];
+                auto add2      = [](std::uint32_t a, std::uint32_t b) {
+                    const float2 af = common::bf16x2_bits_to_float2(a);
+                    const float2 bf = common::bf16x2_bits_to_float2(b);
+                    return common::pack_bf16x2(af.x + bf.x, af.y + bf.y);
+                };
+                xv = make_uint4(add2(xv.x, rv.x), add2(xv.y, rv.y), add2(xv.z, rv.z),
+                                add2(xv.w, rv.w));
+                residual_out[row_vec_base + v] = xv;
+            }
+            if (use_reg_cache) { x_cache[iter] = xv; }
+            const float2 f0 = common::bf16x2_bits_to_float2(xv.x);
+            const float2 f1 = common::bf16x2_bits_to_float2(xv.y);
+            const float2 f2 = common::bf16x2_bits_to_float2(xv.z);
+            const float2 f3 = common::bf16x2_bits_to_float2(xv.w);
+            sum_sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sum_sq));
+            sum_sq = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sum_sq));
+            sum_sq = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, sum_sq));
+            sum_sq = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sum_sq));
         }
-        const float2 f0 = common::bf16x2_bits_to_float2(xv.x);
-        const float2 f1 = common::bf16x2_bits_to_float2(xv.y);
-        const float2 f2 = common::bf16x2_bits_to_float2(xv.z);
-        const float2 f3 = common::bf16x2_bits_to_float2(xv.w);
-        sum_sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sum_sq));
-        sum_sq = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sum_sq));
-        sum_sq = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, sum_sq));
-        sum_sq = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sum_sq));
     }
     const float block_sum = common::block_reduce_sum<256>(sum_sq, warp_sums);
     if (tid == 0) {
@@ -382,11 +389,11 @@ __launch_bounds__(256, 2) __global__ void rmsnorm_to_packet_kernel(
         if constexpr (SaveInv) { inv_out[token] = inv; }
     }
     __syncthreads();
-    const float inv      = inv_shared;
-    const uint4* x_src   = HasRes ? residual_out : x;
+    const float inv    = inv_shared;
+    const uint4* x_src = HasRes ? residual_out : x;
 
-    auto compute_vec8 = [&](int v, float (&vals)[8]) {
-        const uint4 xv = x_src[row_vec_base + v];
+    auto compute_vec8_iter = [&](int iter, int v, float (&vals)[8]) {
+        const uint4 xv = use_reg_cache ? x_cache[iter] : x_src[row_vec_base + v];
         float w[8];
         load_weight_vec8<Fp32Weight>(weight, v, w);
         const float2 f0 = common::bf16x2_bits_to_float2(xv.x);
@@ -412,19 +419,29 @@ __launch_bounds__(256, 2) __global__ void rmsnorm_to_packet_kernel(
         vals[6] = apply_norm_epilogue<UnitOffset, GateMode>(f3.x, inv, w[6], g[6]);
         vals[7] = apply_norm_epilogue<UnitOffset, GateMode>(f3.y, inv, w[7], g[7]);
     };
+    auto compute_vec8 = [&](int v, float (&vals)[8]) {
+        compute_vec8_iter(v >> 8, v, vals);
+    };
 
     if constexpr (PktMode == 0) {
-        // FP8_ROW_A8: reduce per-token amax, emit coalesced uint2 FP8 + FP32 scale
+        // FP8_ROW_A8: single-pass register cache for k <= 8192 (zero second HBM read!)
+        float val_cache[4][8];
         float amax = 0.0F;
-        for (int v = tid; v < vecs_per_row; v += 256) {
-            float vals[8];
-            compute_vec8(v, vals);
+        for (int iter = 0; iter < total_iter_all; ++iter) {
+            const int v = iter * 256 + tid;
+            if (v < vecs_per_row) {
+                float vals[8];
+                compute_vec8_iter(iter, v, vals);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) { amax = fmaxf(amax, fabsf(vals[j])); }
-            if constexpr (WriteBf16) {
-                bf16_out[row_vec_base + v] = make_uint4(
-                    common::pack_bf16x2(vals[0], vals[1]), common::pack_bf16x2(vals[2], vals[3]),
-                    common::pack_bf16x2(vals[4], vals[5]), common::pack_bf16x2(vals[6], vals[7]));
+                for (int j = 0; j < 8; ++j) {
+                    amax = fmaxf(amax, fabsf(vals[j]));
+                    if (use_reg_cache) { val_cache[iter][j] = vals[j]; }
+                }
+                if constexpr (WriteBf16) {
+                    bf16_out[row_vec_base + v] = make_uint4(
+                        common::pack_bf16x2(vals[0], vals[1]), common::pack_bf16x2(vals[2], vals[3]),
+                        common::pack_bf16x2(vals[4], vals[5]), common::pack_bf16x2(vals[6], vals[7]));
+                }
             }
         }
         amax = common::warp_max(amax);
@@ -441,14 +458,22 @@ __launch_bounds__(256, 2) __global__ void rmsnorm_to_packet_kernel(
         const float sc     = token_scale_shared;
         const float inv_sc = sc > 0.0F ? 1.0F / sc : 0.0F;
         auto* c_vec        = reinterpret_cast<uint2*>(codes + static_cast<std::int64_t>(token) * k);
-        for (int v = tid; v < vecs_per_row; v += 256) {
-            float vals[8];
-            compute_vec8(v, vals);
-            const std::uint32_t q0 = __nv_cvt_float2_to_fp8x2(make_float2(vals[0] * inv_sc, vals[1] * inv_sc), __NV_SATFINITE, __NV_E4M3);
-            const std::uint32_t q1 = __nv_cvt_float2_to_fp8x2(make_float2(vals[2] * inv_sc, vals[3] * inv_sc), __NV_SATFINITE, __NV_E4M3);
-            const std::uint32_t q2 = __nv_cvt_float2_to_fp8x2(make_float2(vals[4] * inv_sc, vals[5] * inv_sc), __NV_SATFINITE, __NV_E4M3);
-            const std::uint32_t q3 = __nv_cvt_float2_to_fp8x2(make_float2(vals[6] * inv_sc, vals[7] * inv_sc), __NV_SATFINITE, __NV_E4M3);
-            c_vec[v] = make_uint2(q0 | (q1 << 16), q2 | (q3 << 16));
+        for (int iter = 0; iter < total_iter_all; ++iter) {
+            const int v = iter * 256 + tid;
+            if (v < vecs_per_row) {
+                float vals[8];
+                if (use_reg_cache) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) { vals[j] = val_cache[iter][j]; }
+                } else {
+                    compute_vec8_iter(iter, v, vals);
+                }
+                const std::uint32_t q0 = __nv_cvt_float2_to_fp8x2(make_float2(vals[0] * inv_sc, vals[1] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q1 = __nv_cvt_float2_to_fp8x2(make_float2(vals[2] * inv_sc, vals[3] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q2 = __nv_cvt_float2_to_fp8x2(make_float2(vals[4] * inv_sc, vals[5] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q3 = __nv_cvt_float2_to_fp8x2(make_float2(vals[6] * inv_sc, vals[7] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                c_vec[v] = make_uint2(q0 | (q1 << 16), q2 | (q3 << 16));
+            }
         }
         if (tid == 0) { static_cast<float*>(scales)[token] = sc; }
     } else if constexpr (PktMode == 1) {
@@ -650,6 +675,8 @@ __launch_bounds__(256, 2) __global__ void head_rmsnorm_to_packet_kernel(
     };
 
     if constexpr (PktMode == 0) {
+        const bool use_reg_cache = (total_iter <= 4);
+        float val_cache[4][8];
         float amax = 0.0F;
         for (int iter = 0; iter < total_iter; ++iter) {
             const int v      = iter * 256 + tid;
@@ -658,7 +685,10 @@ __launch_bounds__(256, 2) __global__ void head_rmsnorm_to_packet_kernel(
             compute_head_vec8(v, valid, vals);
             if (valid) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) { amax = fmaxf(amax, fabsf(vals[j])); }
+                for (int j = 0; j < 8; ++j) {
+                    amax = fmaxf(amax, fabsf(vals[j]));
+                    if (use_reg_cache) { val_cache[iter][j] = vals[j]; }
+                }
                 if (bf16_out != nullptr) {
                     bf16_out[row_vec_base + v] = make_uint4(
                         common::pack_bf16x2(vals[0], vals[1]), common::pack_bf16x2(vals[2], vals[3]),
@@ -684,7 +714,14 @@ __launch_bounds__(256, 2) __global__ void head_rmsnorm_to_packet_kernel(
             const int v      = iter * 256 + tid;
             const bool valid = v < vecs_per_row;
             float vals[8]{};
-            compute_head_vec8(v, valid, vals);
+            if (use_reg_cache) {
+                if (valid) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) { vals[j] = val_cache[iter][j]; }
+                }
+            } else {
+                compute_head_vec8(v, valid, vals);
+            }
             if (valid) {
                 const std::uint32_t q0 = __nv_cvt_float2_to_fp8x2(
                     make_float2(vals[0] * inv_sc, vals[1] * inv_sc), __NV_SATFINITE, __NV_E4M3);

@@ -84,7 +84,7 @@ __global__ void bf16_direct_gate_up_kernel(const __nv_bfloat16* __restrict__ x,
         const float2 x2 = common::bf16x2_bits_to_float2(xv.z);
         const float2 x3 = common::bf16x2_bits_to_float2(xv.w);
 
-        const uint4 gv  = common::streaming_load(reinterpret_cast<const uint4*>(w_gate + k));
+        const uint4 gv  = common::load_vec<uint4>(w_gate + k);
         const float2 g0 = common::bf16x2_bits_to_float2(gv.x);
         const float2 g1 = common::bf16x2_bits_to_float2(gv.y);
         const float2 g2 = common::bf16x2_bits_to_float2(gv.z);
@@ -98,7 +98,7 @@ __global__ void bf16_direct_gate_up_kernel(const __nv_bfloat16* __restrict__ x,
         g_acc = fmaf(g3.x, x3.x, g_acc);
         g_acc = fmaf(g3.y, x3.y, g_acc);
 
-        const uint4 uv  = common::streaming_load(reinterpret_cast<const uint4*>(w_up + k));
+        const uint4 uv  = common::load_vec<uint4>(w_up + k);
         const float2 u0 = common::bf16x2_bits_to_float2(uv.x);
         const float2 u1 = common::bf16x2_bits_to_float2(uv.y);
         const float2 u2 = common::bf16x2_bits_to_float2(uv.z);
@@ -873,6 +873,160 @@ __global__ void bf16_shared_down_kernel(const __nv_bfloat16* __restrict__ mid_bf
     }
 }
 
+
+template <int MaxT, class Act>
+__global__ __launch_bounds__(128, 6) void bf16_shared_gate_up_multi_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_gu, Act act,
+    DeviceValidity validity, __nv_bfloat16* __restrict__ mid_bf16, std::int32_t hidden,
+    std::int32_t intermediate, std::int32_t tokens) {
+    // 1 CTA = 1 intermediate row; 4 warps (128 threads) split K for full SM occupancy on 170-SM GPUs
+    // while reading W_gate and W_up ONCE across all MaxT tokens (preserving DRAM bandwidth on Spark).
+    const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;
+    const std::int32_t count = min(MaxT, tokens - t0);
+    const std::int32_t i     = static_cast<std::int32_t>(blockIdx.x);
+    if (count <= 0 || i >= intermediate) { return; }
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    bool tok_ok[MaxT];
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        tok_ok[c] = (c < count) && validity.is_valid(t0 + c, tokens);
+    }
+
+    const auto* w_gate = w_gu + static_cast<std::int64_t>(i) * hidden;
+    const auto* w_up   = w_gu + static_cast<std::int64_t>(intermediate + i) * hidden;
+
+    float g[MaxT]{}, u[MaxT]{};
+    for (int k = threadIdx.x * 8; k < hidden; k += 128 * 8) {
+        const uint4 gv  = common::load_vec<uint4>(w_gate + k);
+        const uint4 uv  = common::load_vec<uint4>(w_up + k);
+        const float2 g0 = common::bf16x2_bits_to_float2(gv.x);
+        const float2 g1 = common::bf16x2_bits_to_float2(gv.y);
+        const float2 g2 = common::bf16x2_bits_to_float2(gv.z);
+        const float2 g3 = common::bf16x2_bits_to_float2(gv.w);
+        const float2 u0 = common::bf16x2_bits_to_float2(uv.x);
+        const float2 u1 = common::bf16x2_bits_to_float2(uv.y);
+        const float2 u2 = common::bf16x2_bits_to_float2(uv.z);
+        const float2 u3 = common::bf16x2_bits_to_float2(uv.w);
+#pragma unroll
+        for (int c = 0; c < MaxT; ++c) {
+            if (tok_ok[c]) {
+                const uint4 xv  = common::load_vec<uint4>(x + static_cast<std::int64_t>(t0 + c) * hidden + k);
+                const float2 x0 = common::bf16x2_bits_to_float2(xv.x);
+                const float2 x1 = common::bf16x2_bits_to_float2(xv.y);
+                const float2 x2 = common::bf16x2_bits_to_float2(xv.z);
+                const float2 x3 = common::bf16x2_bits_to_float2(xv.w);
+                g[c] = fmaf(g0.x, x0.x, fmaf(g0.y, x0.y, g[c]));
+                g[c] = fmaf(g1.x, x1.x, fmaf(g1.y, x1.y, g[c]));
+                g[c] = fmaf(g2.x, x2.x, fmaf(g2.y, x2.y, g[c]));
+                g[c] = fmaf(g3.x, x3.x, fmaf(g3.y, x3.y, g[c]));
+                u[c] = fmaf(u0.x, x0.x, fmaf(u0.y, x0.y, u[c]));
+                u[c] = fmaf(u1.x, x1.x, fmaf(u1.y, x1.y, u[c]));
+                u[c] = fmaf(u2.x, x2.x, fmaf(u2.y, x2.y, u[c]));
+                u[c] = fmaf(u3.x, x3.x, fmaf(u3.y, x3.y, u[c]));
+            }
+        }
+    }
+
+    __shared__ float sm_g[4][MaxT];
+    __shared__ float sm_u[4][MaxT];
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        if (tok_ok[c]) {
+            const float gw = common::warp_reduce_sum(g[c]);
+            const float uw = common::warp_reduce_sum(u[c]);
+            if (lane == 0) {
+                sm_g[warp][c] = gw;
+                sm_u[warp][c] = uw;
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < MaxT && tok_ok[lane]) {
+        const float ga = sm_g[0][lane] + sm_g[1][lane] + sm_g[2][lane] + sm_g[3][lane];
+        const float ua = sm_u[0][lane] + sm_u[1][lane] + sm_u[2][lane] + sm_u[3][lane];
+        mid_bf16[static_cast<std::int64_t>(t0 + lane) * intermediate + i] =
+            __float2bfloat16_rn(act(ga, ua));
+    }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+}
+
+template <int MaxT>
+__global__ __launch_bounds__(128, 6) void bf16_shared_down_multi_kernel(
+    const __nv_bfloat16* __restrict__ mid_bf16, const __nv_bfloat16* __restrict__ w_dn,
+    DeviceValidity validity, __nv_bfloat16* __restrict__ out_bf16, std::int32_t hidden,
+    std::int32_t intermediate, std::int32_t tokens) {
+    // 1 CTA = 2 output rows; 2 warps per row split K (64 threads * 8 = 512 elements/step),
+    // prefetching up to 512 elements of W_down BEFORE PDL wait!
+    const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;
+    const std::int32_t count = min(MaxT, tokens - t0);
+    if (count <= 0) { return; }
+
+    const int warp       = threadIdx.x >> 5;
+    const int lane       = threadIdx.x & 31;
+    const int row_local  = warp >> 1; // 0 or 1
+    const int k_subwarp  = warp & 1;  // 0 or 1
+    const std::int32_t h = static_cast<std::int32_t>(blockIdx.x) * 2 + row_local;
+    if (h >= hidden) { return; }
+
+    bool tok_ok[MaxT];
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        tok_ok[c] = (c < count) && validity.is_valid(t0 + c, tokens);
+    }
+
+    const int k0      = (k_subwarp * 32 + lane) * 8;
+    const auto* w_row = w_dn + static_cast<std::int64_t>(h) * intermediate;
+    uint4 w_pref{};
+    if (k0 < intermediate) {
+        w_pref = common::load_vec<uint4>(w_row + k0);
+    }
+    pdl::wait_for_dependencies();
+
+    float acc[MaxT]{};
+    for (int k = k0; k < intermediate; k += 64 * 8) {
+        const uint4 wv =
+            (k == k0) ? w_pref
+                      : common::load_vec<uint4>(w_row + k);
+        const float2 w0 = common::bf16x2_bits_to_float2(wv.x);
+        const float2 w1 = common::bf16x2_bits_to_float2(wv.y);
+        const float2 w2 = common::bf16x2_bits_to_float2(wv.z);
+        const float2 w3 = common::bf16x2_bits_to_float2(wv.w);
+#pragma unroll
+        for (int c = 0; c < MaxT; ++c) {
+            if (tok_ok[c]) {
+                const uint4 mv = common::load_vec<uint4>(
+                    mid_bf16 + static_cast<std::int64_t>(t0 + c) * intermediate + k);
+                const float2 m0 = common::bf16x2_bits_to_float2(mv.x);
+                const float2 m1 = common::bf16x2_bits_to_float2(mv.y);
+                const float2 m2 = common::bf16x2_bits_to_float2(mv.z);
+                const float2 m3 = common::bf16x2_bits_to_float2(mv.w);
+                acc[c] = fmaf(w0.x, m0.x, fmaf(w0.y, m0.y, acc[c]));
+                acc[c] = fmaf(w1.x, m1.x, fmaf(w1.y, m1.y, acc[c]));
+                acc[c] = fmaf(w2.x, m2.x, fmaf(w2.y, m2.y, acc[c]));
+                acc[c] = fmaf(w3.x, m3.x, fmaf(w3.y, m3.y, acc[c]));
+            }
+        }
+    }
+
+    __shared__ float sm_acc[2][2][MaxT];
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        if (tok_ok[c]) {
+            const float sum = common::warp_reduce_sum(acc[c]);
+            if (lane == 0) { sm_acc[row_local][k_subwarp][c] = sum; }
+        }
+    }
+    __syncthreads();
+    if (k_subwarp == 0 && lane < MaxT && tok_ok[lane]) {
+        const float sum = sm_acc[row_local][0][lane] + sm_acc[row_local][1][lane];
+        out_bf16[static_cast<std::int64_t>(t0 + lane) * hidden + h] =
+            __float2bfloat16_rn(sum);
+    }
+}
+
 } // namespace
 
 void launch_bf16_routed_moe(const __nv_bfloat16* x, std::int32_t tokens,
@@ -987,6 +1141,26 @@ void launch_bf16_shared_expert(const __nv_bfloat16* x, std::int32_t tokens,
                 mid_bf16, w_dn, validity, out_bf16, spec.hidden, spec.intermediate, tokens);
             CUDA_CHECK(cudaGetLastError());
         }
+        return;
+    }
+    if ((spec.hidden & 7) == 0 && (spec.intermediate & 7) == 0) {
+        auto go = [&]<int MaxT>() {
+            const dim3 gu_grid(spec.intermediate, (tokens + MaxT - 1) / MaxT);
+            dispatch_moe_activation(spec.activation, [&](auto act) {
+                bf16_shared_gate_up_multi_kernel<MaxT><<<gu_grid, 128, 0, stream>>>(
+                    x, w_gu, act, validity, mid_bf16, spec.hidden, spec.intermediate, tokens);
+            });
+            CUDA_CHECK(cudaGetLastError());
+            const dim3 dn_grid((spec.hidden + 1) / 2, (tokens + MaxT - 1) / MaxT);
+            CUDA_CHECK(pdl::launch_dependent(
+                pdl::LaunchConfig{dn_grid, dim3(128), 0, stream},
+                bf16_shared_down_multi_kernel<MaxT>, mid_bf16, w_dn, validity, out_bf16,
+                spec.hidden, spec.intermediate, tokens));
+        };
+        if (tokens <= 1) go.template operator()<1>();
+        else if (tokens <= 2) go.template operator()<2>();
+        else if (tokens <= 4) go.template operator()<4>();
+        else go.template operator()<8>();
         return;
     }
     const dim3 gu_grid((spec.intermediate + 3) / 4, tokens);

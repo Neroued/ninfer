@@ -8,10 +8,6 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 
-#if NINFER_HAS_GPU
-#include "cuda_bridge.h"
-#endif
-
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -67,14 +63,6 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
         consumer.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
     }
     return ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
-}
-
-[[nodiscard]] std::uint64_t bf16_packet_tag(const ops::MoeRoutingSpec& routing,
-                                            ops::RoutedMoeSpec consumer, std::int32_t min_tokens,
-                                            std::int32_t max_tokens) {
-    consumer.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
-    return ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens)
-        .opaque_encoding_tag;
 }
 #endif
 
@@ -164,7 +152,11 @@ public:
         const std::int32_t max_c  = static_cast<std::int32_t>(chunk_cap_);
         const std::int32_t max_g  = max_c * static_cast<std::int32_t>(spec_.ep_size);
         packet_plan_              = plan_ep_packet(spec_, rtspec, rspec, min_t, max_g);
-        bf16_packet_tag_          = bf16_packet_tag(rtspec, rspec, min_t, max_g);
+        auto bf16_spec = rspec;
+        bf16_spec.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
+        uses_compressed_packet_ = !spec_.calibrated_gate_up &&
+            packet_plan_.opaque_encoding_tag !=
+                ops::plan_moe_token_packet(rtspec, bf16_spec, min_t, max_g).opaque_encoding_tag;
 
         const std::int32_t dev_id =
             spec_.device_context != nullptr ? spec_.device_context->device_id() : 0;
@@ -239,8 +231,7 @@ public:
         if (!prepared_) {
             throw std::logic_error("EpDenseAgRsMoeBackend::dispatch_and_compute before prepare()");
         }
-        if (!spec_.calibrated_gate_up && input.routing_weights.has_value() &&
-            packet_plan_.opaque_encoding_tag != bf16_packet_tag_ &&
+        if (uses_compressed_packet_ && input.routing_weights.has_value() &&
             (input.calibration.gate_up_scales != nullptr ||
              (input.calibration.gate_up_scalar != 0.0F &&
               input.calibration.gate_up_scalar != 1.0F))) {
@@ -250,9 +241,7 @@ public:
         }
         const std::uint32_t raw_local =
             input.hidden.data != nullptr ? static_cast<std::uint32_t>(input.hidden.ne[1]) : 0U;
-        const bool is_zero_src = (raw_local == 0U || input.owned_count == 0U ||
-                                  (input.active_tokens == 0U && input.owned_count == 0U));
-        const std::uint32_t local_tokens = is_zero_src ? 0U : raw_local;
+        const std::uint32_t local_tokens = input.owned_count == 0U ? 0U : raw_local;
         const std::uint32_t slot_total =
             std::max<std::uint32_t>({1U, local_tokens, input.slot_tokens});
         if (slot_total > max_tokens_) {
@@ -700,7 +689,7 @@ private:
     ops::ExpertSubsetKind subset_kind_ = ops::ExpertSubsetKind::MaskOnes;
 #if NINFER_HAS_GPU
     ops::MoeTokenPacketPlan packet_plan_{};
-    std::uint64_t bf16_packet_tag_ = 0;
+    bool uses_compressed_packet_ = false;
     DeviceBuffer d_subset_mask_;
     PinnedHostBuffer h_mask_stage_;
     DeviceBuffer d_zero_x_;

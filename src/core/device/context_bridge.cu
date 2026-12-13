@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "flat_map.h"
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/log.h"
 #include "ninfer/core/nvtx.h"
@@ -107,6 +108,10 @@ void zero_device_bytes_kernel_async(MemorySpan destination, ExecutionView stream
     CUDA_CHECK(cudaGetLastError());
 }
 
+struct ContextPatchApplier::ScatterIndex {
+    FlatMap<std::uint64_t, std::size_t> positions;
+};
+
 ContextPatchApplier::FlightStaging::FlightStaging(std::int32_t device_id, std::size_t scatter_cap,
                                                   std::size_t relocate_cap)
     : host_scatter(scatter_cap * sizeof(DevicePageScatterEntry)),
@@ -118,10 +123,11 @@ ContextPatchApplier::ContextPatchApplier(const DeviceContext& device_ctx,
                                          std::uint32_t max_flight_slots,
                                          std::size_t scatter_capacity_per_slot,
                                          std::size_t relocate_batch_capacity)
-    : device_id_(device_ctx.device_id()) {
+    : device_id_(device_ctx.device_id()), scatter_index_(std::make_unique<ScatterIndex>()) {
     if (max_flight_slots == 0 || scatter_capacity_per_slot == 0 || relocate_batch_capacity == 0) {
         throw std::invalid_argument("ContextPatchApplier requires positive slot and staging sizes");
     }
+    scatter_index_->positions.reserve(scatter_capacity_per_slot);
     slots_.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
         slots_.emplace_back(device_id_, scatter_capacity_per_slot, relocate_batch_capacity);
@@ -147,24 +153,14 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
     ++stats_.patches_applied;
 
     // 1. Execute record_ops in exact sequential order on compute_stream.
-    //    Consecutive non-overlapping RelocatePage ops are batched via CopyBatch; any address
-    //    overlap or non-RelocatePage op flushes the batch first to preserve strict stream ordering.
+    //    CopyBatch detects read/write dependencies while allowing shared sources.
     auto flush_relocate_batch = [&]() {
         if (slot.relocate_batch.size() > 0) {
             slot.relocate_batch.submit(compute_stream);
             slot.relocate_batch.clear();
-            slot.batch_ranges.clear();
         }
     };
-    auto ranges_overlap = [&](std::uintptr_t begin, std::uintptr_t end) noexcept -> bool {
-        for (const auto& [b, e] : slot.batch_ranges) {
-            if (begin < e && b < end) return true;
-        }
-        return false;
-    };
-
     slot.relocate_batch.clear();
-    slot.batch_ranges.clear();
     for (const auto& op : patch.record_ops) {
         if (op.bytes == 0) { continue; }
         if (op.kind == context::RecordOp::Kind::RelocatePage) {
@@ -175,25 +171,10 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
             if (!is_device_memory(src_span.kind) && !is_device_memory(dst_span.kind)) {
                 flush_relocate_batch();
                 copy_bytes(dst_span, src_span);
-            } else {
-                const auto src_b = reinterpret_cast<std::uintptr_t>(src_span.data);
-                const auto src_e = src_b + src_span.bytes;
-                const auto dst_b = reinterpret_cast<std::uintptr_t>(dst_span.data);
-                const auto dst_e = dst_b + dst_span.bytes;
-                if (ranges_overlap(src_b, src_e) || ranges_overlap(dst_b, dst_e)) {
-                    flush_relocate_batch();
-                }
+            } else if (!slot.relocate_batch.try_append(dst_span, src_span)) {
+                flush_relocate_batch();
                 if (!slot.relocate_batch.try_append(dst_span, src_span)) {
-                    flush_relocate_batch();
-                    if (!slot.relocate_batch.try_append(dst_span, src_span)) {
-                        copy_bytes_async(dst_span, src_span, compute_stream);
-                    } else {
-                        slot.batch_ranges.emplace_back(src_b, src_e);
-                        slot.batch_ranges.emplace_back(dst_b, dst_e);
-                    }
-                } else {
-                    slot.batch_ranges.emplace_back(src_b, src_e);
-                    slot.batch_ranges.emplace_back(dst_b, dst_e);
+                    copy_bytes_async(dst_span, src_span, compute_stream);
                 }
             }
             ++stats_.relocate_ops;
@@ -247,7 +228,8 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
         }
         auto* host_entries            = reinterpret_cast<DevicePageScatterEntry*>(slot.host_scatter.data());
         const std::uint32_t row_pages = aux_pool.max_logical_pages();
-        dedup_index_.clear();
+        auto& positions = scatter_index_->positions;
+        positions.clear();
         std::size_t unique_count = 0;
         const std::uint32_t cp_div = std::max(1U, aux_pool.plan().cp_size);
         for (const auto& w : patch.device_page_writes) {
@@ -268,7 +250,7 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
                 flat_idx,
                 w.offset.raw,
             };
-            auto [it, inserted] = dedup_index_.emplace(key, unique_count);
+            auto [it, inserted] = positions.emplace(key, unique_count);
             if (inserted) {
                 host_entries[unique_count++] = entry;
             } else {

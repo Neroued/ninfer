@@ -204,29 +204,46 @@ FixedAuxPoolPlan plan_fixed_aux_pool(const FixedAuxPoolSpec& spec) {
 
 FixedAuxPool::FixedAuxPool(FixedAuxPoolPlan plan, MemorySpan device_backing,
                            MemorySpan host_backing)
-    : plan_(std::move(plan)), device_backing_(device_backing), host_backing_(host_backing) {
-    validate_memory_span(device_backing_);
-    validate_memory_span(host_backing_);
+    : plan_(std::move(plan)) {
+    validate_memory_span(device_backing);
+    validate_memory_span(host_backing);
     if (plan_.device_bytes > 0) {
-        if (device_backing_.bytes < plan_.device_bytes || device_backing_.data == nullptr)
+        if (device_backing.bytes < plan_.device_bytes || device_backing.data == nullptr)
             throw std::invalid_argument("FixedAuxPool device backing is too small or null");
     }
     if (plan_.host_bytes > 0) {
-        if (host_backing_.bytes < plan_.host_bytes || host_backing_.data == nullptr ||
-            !is_host_accessible(host_backing_.kind))
+        if (host_backing.bytes < plan_.host_bytes || host_backing.data == nullptr ||
+            !is_host_accessible(host_backing.kind))
             throw std::invalid_argument("FixedAuxPool host backing is invalid or too small");
+    }
+    const auto bind_tables = [](const auto& regions, MemorySpan backing, auto& tables) {
+        tables.resize(regions.size());
+        for (std::size_t i = 0; i < regions.size(); ++i) {
+            if (regions[i].bytes) tables[i] = regions[i].bind(backing);
+        }
+    };
+    bind_tables(plan_.device_page_tables, device_backing, device_tables_);
+    bind_tables(plan_.host_page_tables, host_backing, host_tables_);
+    row_slots_.reserve(plan_.row_slots.size());
+    for (const auto& slot : plan_.row_slots) {
+        const auto span = slot.region.bind(slot.host_resident ? host_backing : device_backing);
+        row_slots_.emplace(slot.name, RowSlot{span, slot.row_stride});
+    }
+    global_slots_.reserve(plan_.global_slots.size());
+    for (const auto& slot : plan_.global_slots) {
+        global_slots_.emplace(slot.name,
+                              slot.region.bind(slot.host_resident ? host_backing : device_backing));
     }
 }
 
 bool FixedAuxPool::has_device_page_table(std::uint32_t track_id) const noexcept {
-    return track_id < plan_.device_page_tables.size() &&
-           plan_.device_page_tables[track_id].bytes > 0;
+    return track_id < device_tables_.size() && device_tables_[track_id].bytes > 0;
 }
 
 MemorySpan FixedAuxPool::device_page_table_span(std::uint32_t track_id) const {
     if (!has_device_page_table(track_id))
         throw std::out_of_range("track has no device page table in FixedAuxPool");
-    return plan_.device_page_tables[track_id].bind(device_backing_);
+    return device_tables_[track_id];
 }
 
 MemorySpan FixedAuxPool::device_page_table_row(std::uint32_t track_id,
@@ -240,13 +257,13 @@ MemorySpan FixedAuxPool::device_page_table_row(std::uint32_t track_id,
 }
 
 bool FixedAuxPool::has_host_page_table(std::uint32_t track_id) const noexcept {
-    return track_id < plan_.host_page_tables.size() && plan_.host_page_tables[track_id].bytes > 0;
+    return track_id < host_tables_.size() && host_tables_[track_id].bytes > 0;
 }
 
 std::span<std::uint64_t> FixedAuxPool::host_page_table(std::uint32_t track_id) const {
     if (!has_host_page_table(track_id))
         throw std::out_of_range("track has no host page table in FixedAuxPool");
-    const auto span = plan_.host_page_tables[track_id].bind(host_backing_);
+    const auto span = host_tables_[track_id];
     return {reinterpret_cast<std::uint64_t*>(span.data), span.bytes / sizeof(std::uint64_t)};
 }
 
@@ -259,33 +276,27 @@ std::span<std::uint64_t> FixedAuxPool::host_page_table_row(std::uint32_t track_i
     return full.subspan(static_cast<std::size_t>(row) * step, step);
 }
 
-MemorySpan FixedAuxPool::row_aux_span(std::string_view name) const {
-    for (const auto& slot : plan_.row_slots) {
-        if (slot.name == name)
-            return slot.region.bind(slot.host_resident ? host_backing_ : device_backing_);
-    }
-    throw std::out_of_range("unknown FixedAuxPool row slot: " + std::string(name));
+const FixedAuxPool::RowSlot& FixedAuxPool::row_slot(std::string_view name) const {
+    const auto it = row_slots_.find(name);
+    if (it == row_slots_.end())
+        throw std::out_of_range("unknown FixedAuxPool row slot: " + std::string(name));
+    return it->second;
 }
+
+MemorySpan FixedAuxPool::row_aux_span(std::string_view name) const { return row_slot(name).span; }
 
 MemorySpan FixedAuxPool::row_aux_slice(std::string_view name, context::TableRow row) const {
     if (row >= plan_.max_active_seqs)
         throw std::out_of_range("table_row exceeds FixedAuxPool max_active_seqs");
-    for (const auto& slot : plan_.row_slots) {
-        if (slot.name == name) {
-            const auto full =
-                slot.region.bind(slot.host_resident ? host_backing_ : device_backing_);
-            return full.subspan(static_cast<std::size_t>(row) * slot.row_stride, slot.row_stride);
-        }
-    }
-    throw std::out_of_range("unknown FixedAuxPool row slot: " + std::string(name));
+    const auto& slot = row_slot(name);
+    return slot.span.subspan(static_cast<std::size_t>(row) * slot.stride, slot.stride);
 }
 
 MemorySpan FixedAuxPool::global_aux_span(std::string_view name) const {
-    for (const auto& slot : plan_.global_slots) {
-        if (slot.name == name)
-            return slot.region.bind(slot.host_resident ? host_backing_ : device_backing_);
-    }
-    throw std::out_of_range("unknown FixedAuxPool global slot: " + std::string(name));
+    const auto it = global_slots_.find(name);
+    if (it == global_slots_.end())
+        throw std::out_of_range("unknown FixedAuxPool global slot: " + std::string(name));
+    return it->second;
 }
 
 } // namespace ninfer

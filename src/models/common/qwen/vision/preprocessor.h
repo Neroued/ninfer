@@ -55,6 +55,10 @@ struct VisionPrompt {
     std::vector<std::size_t> markers;
 };
 
+// Prefer template offsets. When unavailable, scan only outside literal user text.
+[[nodiscard]] std::vector<model::MediaPlaceholder>
+locate_media(const model::MultimodalExpandInput& input);
+
 [[nodiscard]] VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
                                                 std::span<const model::MediaPlaceholder> pads,
                                                 std::span<const PreparedVisionItem> items);

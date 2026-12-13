@@ -331,38 +331,7 @@ public:
 
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
         model::MultimodalExpandResult result{};
-        constexpr std::string_view image = "<|image_pad|>", video = "<|video_pad|>";
-        std::vector<model::MediaPlaceholder> placeholders(input.placeholders.begin(),
-                                                          input.placeholders.end());
-        std::ranges::sort(placeholders, {}, &model::MediaPlaceholder::byte_begin);
-        std::vector<bool> seen(input.media.size());
-        const auto prompt_text = input.rendered_prompt;
-        std::size_t count      = 0;
-        for (std::size_t pos = 0; pos < prompt_text.size();) {
-            const auto vid = prompt_text.find(video, pos);
-            pos            = std::min(prompt_text.find(image, pos), vid);
-            if (pos == std::string_view::npos) { break; }
-            const bool is_video = pos == vid;
-            const auto end      = pos + (is_video ? video.size() : image.size());
-            if (text::overlaps(input.literal_spans, pos, end)) {
-                throw std::invalid_argument("Qwen35: media placeholder overlaps literal text");
-            }
-            if (input.placeholders.empty()) { placeholders.push_back({pos, end, count, is_video}); }
-            if (count >= placeholders.size()) {
-                throw std::invalid_argument("Qwen35: extra media placeholder");
-            }
-            const auto& ph = placeholders[count++];
-            if (ph.byte_begin != pos || ph.byte_end != end || ph.is_video != is_video ||
-                ph.media_index >= input.media.size() || seen[ph.media_index] ||
-                input.media[ph.media_index].kind != (is_video ? "video" : "image")) {
-                throw std::invalid_argument("Qwen35: invalid media placeholder");
-            }
-            seen[ph.media_index] = true;
-            pos                  = end;
-        }
-        if (count != input.media.size() || count != placeholders.size()) {
-            throw std::invalid_argument("Qwen35: media and placeholder counts differ");
-        }
+        const auto placeholders = qwen::vision::locate_media(input);
         if (input.media.empty()) { return result; }
         if (!model_cfg_.vision) { throw std::invalid_argument("Qwen35: missing vision config"); }
         const auto& vcfg  = *model_cfg_.vision;

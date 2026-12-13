@@ -1752,12 +1752,19 @@ TEST_CASE("Qwen3.5 truncates partial rotary width and respects bounded interleav
     }
 }
 
-TEST_CASE("Qwen3.5 validates all template pads before reading media") {
+TEST_CASE("Qwen3.5 validates media offsets before reading images and preserves literal pads") {
     Qwen35Config cfg{};
     cfg.vision.emplace();
     Qwen35ContextLayout layout{};
     VisionItemStore store;
-    const auto mm = make_qwen35_multimodal_preprocessor(cfg, layout, {}, store);
+    cfg.vision_preprocessor.image_min_pixels = 4096;
+    cfg.vision_preprocessor.image_max_pixels = 4096;
+    auto json = byte_tokenizer(256);
+    json.insert(json.rfind(']'),
+                R"({"id":257,"content":"<|image_pad|>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false})");
+    auto tok = std::make_shared<text::Tokenizer>(
+        text::TokenizerResources{json, R"({"tokenizer_class":"Qwen2Tokenizer"})"});
+    const auto mm = make_qwen35_multimodal_preprocessor(cfg, layout, tok, store);
 
     struct Case {
         std::string prompt, kind;
@@ -1769,7 +1776,6 @@ TEST_CASE("Qwen3.5 validates all template pads before reading media") {
                           Case{"<|image_pad|>", "video", {{0, 13, 0, true}}},
                           Case{"<|image_pad|>", "image", {{0, 13, 0, false}}, {{1, 2}}},
                           Case{"<|image_pad|>", "image", {}, {{0, 13}}},
-                          Case{"<|image_pad|><|video_pad|>", "image", {{0, 13, 0, false}}},
                           Case{"<|image_pad|><|image_pad|>", "image"},
                           Case{"x", "image", {{0, 1, 0, false}}}, Case{"", "video"}}) {
         CAPTURE(c.prompt);
@@ -1778,6 +1784,24 @@ TEST_CASE("Qwen3.5 validates all template pads before reading media") {
                              doctest::Contains("placeholder"), std::invalid_argument);
     }
     CHECK_THROWS_AS(mm->expand({"<|video_pad|>"}), std::invalid_argument);
+
+    const std::array media{model::MediaInput{
+        "image", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+"
+                 "A8AAQUBAScY42YAAAAASUVORK5CYII="}};
+    const std::array literals{text::ByteSpan{0, 13}};
+    const std::array pads{model::MediaPlaceholder{13, 26, 0, false}};
+    for (bool located : {true, false}) {
+        CAPTURE(located);
+        model::MultimodalExpandInput input{"<|image_pad|><|image_pad|>", media, literals};
+        if (located) input.placeholders = pads;
+        const auto result = mm->expand(input);
+        REQUIRE(result.slices.size() == 1U);
+        CHECK(result.slices[0].token_position == 13U);
+        CHECK(result.slices[0].token_count == 4U);
+        REQUIRE(result.expanded_tokens.size() == 17U);
+        CHECK(tok->decode(std::span(result.expanded_tokens).first(13)) == "<|image_pad|>");
+        CHECK(std::ranges::count(result.expanded_tokens, 257) == 4);
+    }
 }
 
 TEST_CASE("DFlash validates prefix dimensions and rejects absent weights on nonempty work") {

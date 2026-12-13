@@ -361,8 +361,8 @@ template <bool Ragged, bool WriteGated, bool WriteScale, bool PdlTrigger = false
 void dispatch_gate(const GateArgs& a, bool wide, const common::ChipHardwareProfile& hw,
                    cudaStream_t stream) {
     const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
-    const int blocks =
-        static_cast<int>(std::min<std::int64_t>(work, static_cast<std::int64_t>(hw.sm_count) * 16));
+    const int blocks        = static_cast<int>(std::min<std::int64_t>(work, 65535));
+    (void)hw;
     if (wide) {
         if (a.features == 2048) {
             ple_gate_static_kernel<2048, 256, 8, Ragged, WriteGated, WriteScale, PdlTrigger>
@@ -611,41 +611,12 @@ __global__ __launch_bounds__(Block) void conv_norm_static_kernel(const __grid_co
 
     const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
 
-    bool preloaded = false;
-    Vec p_w[kPleConvTaps];
-    Vec p_res{}, p_nw{}, p_u{};
-    if constexpr (PdlWait) {
-        const std::int64_t job0 = blockIdx.x;
-        if (job0 < work) {
-            const std::int64_t col0 = job0 / kStreams;
-            const int s0            = static_cast<int>(job0 % kStreams);
-            const int c0            = s0 * StaticH + d;
-            const int b0            = Ragged ? 0 : static_cast<int>(col0 / a.tokens);
-            const int t0            = Ragged ? static_cast<int>(col0) : static_cast<int>(col0 % a.tokens);
-            if (Ragged || t0 < a.valid[b0]) {
-                preloaded = true;
-#pragma unroll
-                for (int tap = 0; tap < kPleConvTaps; ++tap) {
-                    p_w[tap] = Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + c0);
-                }
-                p_res = Vec::load(a.residual + col0 * kChannels + c0);
-                p_nw  = Vec::load(a.norm + c0);
-                if constexpr (Scale) {
-                    p_u = Vec::load(a.value + static_cast<std::int64_t>(b0) * a.value_batch +
-                                    static_cast<std::int64_t>(t0) * a.value_token + d);
-                } else {
-                    p_u = Vec::load(a.gated + col0 * kChannels + c0);
-                }
-            }
-        }
-        pdl::wait_for_dependencies();
-    }
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
     if constexpr (PdlTrigger) {
         if (tid == 0) { pdl::trigger_dependents(); }
     }
 
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
-        const bool use_pre     = PdlWait && (job == static_cast<std::int64_t>(blockIdx.x)) && preloaded;
         const std::int64_t col = job / kStreams;
         const int s            = static_cast<int>(job % kStreams);
         const int c            = s * StaticH + d;
@@ -673,23 +644,20 @@ __global__ __launch_bounds__(Block) void conv_norm_static_kernel(const __grid_co
 #pragma unroll
         for (int tap = 0; tap < kPleConvTaps; ++tap) {
             const auto n = src.load<Width>(c, t - kHistory + tap * kPleConvDilation);
-            const auto w = use_pre ? p_w[tap]
-                                   : Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + c);
+            const auto w = Vec::load(a.kernel + static_cast<std::int64_t>(tap) * kChannels + c);
 #pragma unroll
             for (int v = 0; v < Width; ++v) {
                 conv[v] = fmaf(__bfloat162float(w.word[v]), __bfloat162float(n.word[v]), conv[v]);
             }
         }
-        const auto res = use_pre ? p_res : Vec::load(a.residual + off);
-        const auto nw  = use_pre ? p_nw : Vec::load(a.norm + c);
+        const auto res = Vec::load(a.residual + off);
         Vec u;
         if constexpr (!Scale) {
-            u = use_pre ? p_u : Vec::load(a.gated + off);
+            u = Vec::load(a.gated + off);
         } else {
             const float sc = a.scales[col * kStreams + s];
-            u              = use_pre ? p_u
-                                     : Vec::load(a.value + static_cast<std::int64_t>(b) * a.value_batch +
-                                                 static_cast<std::int64_t>(t) * a.value_token + d);
+            u              = Vec::load(a.value + static_cast<std::int64_t>(b) * a.value_batch +
+                                       static_cast<std::int64_t>(t) * a.value_token + d);
 #pragma unroll
             for (int v = 0; v < Width; ++v) {
                 u.word[v] = __float2bfloat16_rn(sc * __bfloat162float(u.word[v]));
@@ -711,6 +679,7 @@ __global__ __launch_bounds__(Block) void conv_norm_static_kernel(const __grid_co
         if (tid == 0) { inv_s = rsqrtf(ss * (1.0F / StaticH) + a.epsilon); }
         __syncthreads();
         const float inv = inv_s;
+        const auto nw   = Vec::load(a.norm + c);
 
         Vec out;
 #pragma unroll
@@ -807,8 +776,8 @@ void dispatch_conv(const ConvArgs& a, bool wide, bool has_norm,
     const auto launch_w = [&]<int Width>() {
         if (has_norm) {
             const std::int64_t work = static_cast<std::int64_t>(a.tokens) * a.batch * kStreams;
-            const int blocks        = static_cast<int>(
-                std::min<std::int64_t>(work, static_cast<std::int64_t>(hw.sm_count) * 16));
+            const int blocks        = static_cast<int>(std::min<std::int64_t>(work, 65535));
+            (void)hw;
             if constexpr (Width == 8) {
                 if (a.features == 2048) {
                     launch_k(blocks, 256,
@@ -1507,30 +1476,24 @@ void launch_extract_impl(const PleConvStateView& before, const Tensor& record_va
         static_cast<std::int64_t>(v.channels),
         v.channels,
     };
-    const bool align16 = state_aligned(before, 16) && state_aligned(after, 16) &&
-                         tensor_aligned(record_values, 16) && ((v.channels % 8) == 0);
     const bool align4 = state_aligned(before, 4) && state_aligned(after, 4) &&
                         tensor_aligned(record_values, 4) && ((v.channels % 2) == 0);
+    // Prefer 32-bit (2x BF16) per thread over uint4: yields 4x more CTAs (40 vs 10 at H=2560)
+    // and keeps each warp within 1 cache line per history column instead of 4.
     if (v.is_ragged) {
-        if (align16) {
-            dispatch_extract<uint4, true, false>(a, v.batch, stream);
-        } else if (align4) {
+        if (align4) {
             dispatch_extract<std::uint32_t, true, false>(a, v.batch, stream);
         } else {
             dispatch_extract<std::uint16_t, true, false>(a, v.batch, stream);
         }
     } else if (pdl_wait && v.batch <= 65535) {
-        if (align16) {
-            dispatch_extract<uint4, false, true>(a, v.batch, stream);
-        } else if (align4) {
+        if (align4) {
             dispatch_extract<std::uint32_t, false, true>(a, v.batch, stream);
         } else {
             dispatch_extract<std::uint16_t, false, true>(a, v.batch, stream);
         }
     } else {
-        if (align16) {
-            dispatch_extract<uint4, false, false>(a, v.batch, stream);
-        } else if (align4) {
+        if (align4) {
             dispatch_extract<std::uint32_t, false, false>(a, v.batch, stream);
         } else {
             dispatch_extract<std::uint16_t, false, false>(a, v.batch, stream);
@@ -1632,7 +1595,11 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
                               const common::ChipHardwareProfile& hw, cudaStream_t stream) {
     const bool is_static_h =
         (v.hidden_size == 2048 || v.hidden_size == 2560 || v.hidden_size == 5120);
-    const bool use_cluster = is_static_h && v.tokens <= 8 && v.batch <= 65535;
+    const bool small_sm_cluster_cap =
+        (hw.sm_count <= 64) && (v.hidden_size == 2048) && (v.tokens > 4) &&
+        (static_cast<std::int64_t>(v.tokens) * v.batch > 64);
+    const bool use_cluster =
+        is_static_h && v.tokens <= 8 && v.batch <= 65535 && !small_sm_cluster_cap;
     // Adjacent ring chunks recompute their halo from the original residual.
     // For aliasing calls, materialize all gate scales and records before
     // writing residuals, then extract history after the last convolution read.

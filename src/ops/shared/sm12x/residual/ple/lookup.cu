@@ -322,9 +322,10 @@ void dispatch_warps(const LookupArgs& a, const common::ChipHardwareProfile& hw, 
         lookup_kernel<Fmt, StaticWidth, Warps, Ragged>
             <<<blocks, Warps * 32, 0, stream>>>(a);
     };
+    const std::int64_t w8_thresh = (hw.sm_count > 64) ? 256 : 1024;
     if (columns <= 8) {
         launch.template operator()<1>();
-    } else if (columns < 1024) {
+    } else if (columns < w8_thresh) {
         launch.template operator()<4>();
     } else {
         launch.template operator()<8>();

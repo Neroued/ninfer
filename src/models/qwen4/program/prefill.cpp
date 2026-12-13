@@ -345,9 +345,12 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
         st.mtp_exec->materialize_history_ragged(view, ctx_views, min, ws, exec);
     }
 
-    if (st.dflash_exec != nullptr && dflash_cap.data != nullptr) {
-        st.dflash_exec->materialize_ragged(dflash_cap, view.ragged(), view.state(ctx_views),
-                                           nullptr, ws, exec);
+    const bool materialize_draft = st.dflash_exec && dflash_cap.data;
+    std::vector<std::int32_t> draft_offsets;
+    if (materialize_draft && view.batch > 1 &&
+        view.max_seqlen > static_cast<int>(st.ctx_layout.dflash_swa_capacity)) {
+        draft_offsets.reserve(view.batch + 1);
+        draft_offsets.push_back(0);
     }
 
     // Collect rows that request output sampling on this step.
@@ -374,7 +377,12 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
             h_samp_view_idx.push_back(view_idx);
         }
         tok_cursor += len;
+        if (!draft_offsets.empty()) draft_offsets.push_back(tok_cursor);
         ++view_idx;
+    }
+    if (materialize_draft) {
+        st.dflash_exec->materialize_ragged(dflash_cap, view.ragged(), view.state(ctx_views),
+                                           nullptr, ws, exec, draft_offsets);
     }
 
     const std::int32_t B_samp = static_cast<std::int32_t>(h_samp_cols.size());

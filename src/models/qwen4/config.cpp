@@ -401,6 +401,10 @@ Qwen4Config parse_config(const artifact::Reader& reader) {
             out.dflash.sliding_window == 0U) {
             throw ArtifactError("qwen4.dflash2: requires DFlash2 with sliding-window layers only");
         }
+        if (!out.dflash.is_causal || t.hidden_size % out.dflash.conv_group_size != 0U) {
+            throw ArtifactError("qwen4.dflash2: requires causal attention and a convolution group "
+                                "dividing hidden size");
+        }
         for (const std::uint32_t lid : out.dflash.target_layer_ids) {
             if (lid + 1U >= t.num_hidden_layers) {
                 throw ArtifactError(

@@ -1,10 +1,13 @@
 #include "qwen4/weights.h"
 
 #include "ninfer/artifact/binder.h"
+#include "ninfer/core/device.h"
 #include "ninfer/core/nf4.h"
 #include "ninfer/core/transfer.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -23,247 +26,236 @@ inline model::StageLayerRange resolve_stage_range(const model::ExecutionTopology
     return model::StageLayerRange{beg, beg + cnt};
 }
 
+enum class ScaleOp { None, Divide, Multiply };
+
 struct UseMeta {
-    ops::ActivationPolicy policy = ops::ActivationPolicy::A16Only;
-    float input_scale            = 0.0F;
-    bool found                   = false;
+    ops::ActivationPolicy policy;
+    ScaleOp op = ScaleOp::None;
+    std::vector<float> scales;
+
+    float scalar() const { return scales.size() == 1 ? scales.front() : 0.F; }
 };
 
-UseMeta resolve_use_meta(const artifact::Reader& reader, artifact::Binder& binder,
-                         std::string_view param_name, std::string_view input_filter = {}) {
-    UseMeta out{};
-    const auto& uses = reader.directory().uses;
-    for (const auto& [key, use] : uses) {
-        if (key.first != param_name) { continue; }
-        if (!input_filter.empty() && key.second != input_filter) { continue; }
-        out.found = true;
-        if (use.activation_policy.has_value()) {
-            switch (*use.activation_policy) {
-            case artifact::ActivationPolicy::A16Only:
-                out.policy = ops::ActivationPolicy::A16Only;
-                break;
-            case artifact::ActivationPolicy::AllowA8:
-                out.policy = ops::ActivationPolicy::AllowA8;
-                break;
-            case artifact::ActivationPolicy::AllowA4:
-                out.policy = ops::ActivationPolicy::AllowA4;
-                break;
-            }
-        }
-        for (const auto& [role, binding] : use.auxiliaries) {
-            if (role == "activation_input_divisor" || role == "activation_input_multiplier") {
-                const auto vals = binder.values(binding, QType::FP32);
-                if (vals.elements >= 1U) { out.input_scale = vals.scalar_f32(); }
-            }
-        }
+UseMeta resolve_use(artifact::Binder& binder, const std::string& parameter,
+                    const std::string& input, std::uint32_t matrices = 1) {
+    const auto& use  = binder.use(parameter, input);
+    const auto label = parameter + "@" + input;
+    if (!use.activation_policy) throw std::invalid_argument(label + ": missing activation policy");
+
+    UseMeta meta{};
+    switch (*use.activation_policy) {
+    case artifact::ActivationPolicy::A16Only:
+        meta.policy = ops::ActivationPolicy::A16Only;
+        break;
+    case artifact::ActivationPolicy::AllowA8:
+        meta.policy = ops::ActivationPolicy::AllowA8;
+        break;
+    case artifact::ActivationPolicy::AllowA4:
+        meta.policy = ops::ActivationPolicy::AllowA4;
         break;
     }
-    return out;
-}
-
-ops::ActivationPolicy stricter_policy(ops::ActivationPolicy a, ops::ActivationPolicy b) noexcept {
-    if (a == ops::ActivationPolicy::A16Only || b == ops::ActivationPolicy::A16Only) {
-        return ops::ActivationPolicy::A16Only;
-    }
-    if (a == ops::ActivationPolicy::AllowA8 || b == ops::ActivationPolicy::AllowA8) {
-        return ops::ActivationPolicy::AllowA8;
-    }
-    return ops::ActivationPolicy::AllowA4;
-}
-
-UseMeta resolve_fused_use_meta(const artifact::Reader& reader, artifact::Binder& binder,
-                               std::initializer_list<std::string_view> param_names,
-                               std::string_view input_filter = {}) {
-    UseMeta out{};
-    bool any = false;
-    for (const auto p : param_names) {
-        auto m = resolve_use_meta(reader, binder, p, input_filter);
-        if (!m.found && !input_filter.empty()) { m = resolve_use_meta(reader, binder, p); }
-        if (!m.found) { continue; }
-        if (!any) {
-            out = m;
-            any = true;
-        } else {
-            out.policy = stricter_policy(out.policy, m.policy);
-            if (out.input_scale == 0.0F && m.input_scale != 0.0F) {
-                out.input_scale = m.input_scale;
-            }
+    for (const auto& [role, binding] : use.auxiliaries) {
+        if (meta.op != ScaleOp::None)
+            throw std::invalid_argument(label + ": duplicate calibration");
+        if (role == "activation_input_multiplier")
+            meta.op = ScaleOp::Multiply;
+        else if (role == "activation_input_divisor")
+            meta.op = ScaleOp::Divide;
+        else
+            throw std::invalid_argument(label + ": unknown auxiliary " + role);
+        if (binding.elements != 1 && binding.elements != matrices)
+            throw std::invalid_argument(label +
+                                        ": expected a scalar or one scale per logical matrix");
+        const auto words = binder.values(binding, QType::FP32);
+        for (std::size_t i = 0; i < words.elements; ++i) {
+            const float value =
+                std::bit_cast<float>(artifact::read_u32_le(words.data.data() + 4 * i));
+            if (!std::isfinite(value) || value <= 0)
+                throw std::invalid_argument(label +
+                                            ": activation scale must be finite and positive");
+            meta.scales.push_back(value);
         }
     }
-    return out;
+    const auto& reader = binder.reader();
+    const auto format =
+        reader.geometry(reader.directory().bindings.at(parameter).parts.front().object).format;
+    if (meta.op == ScaleOp::None && meta.policy == ops::ActivationPolicy::AllowA4)
+        throw std::invalid_argument(label + ": missing A4 calibration");
+    if ((format == QType::NVFP4 && meta.op == ScaleOp::Multiply) ||
+        (format == QType::NVFP4_MUL && meta.op == ScaleOp::Divide))
+        throw std::invalid_argument(label + ": calibration operation differs from weight format");
+    return meta;
 }
 
-ProjWeight bind_proj(const artifact::Reader& reader, artifact::Binder& binder,
-                     const common::ParallelWeightLoader& loader, std::string_view weight_name,
-                     std::string_view use_param_name, std::string_view input_filter = {}) {
-    auto meta = resolve_use_meta(reader, binder, use_param_name, input_filter);
-    if (!meta.found && !input_filter.empty()) {
-        meta = resolve_use_meta(reader, binder, use_param_name);
+// A single activation packet must obey all consumers. Compare broadcast values
+// before retaining the most specific representation in logical expert order.
+UseMeta fused_use(artifact::Binder& binder, std::initializer_list<std::string> parameters,
+                  const std::string& input, std::uint32_t matrices = 1) {
+    auto it     = parameters.begin();
+    auto result = resolve_use(binder, *it++, input, matrices);
+    for (; it != parameters.end(); ++it) {
+        auto next     = resolve_use(binder, *it, input, matrices);
+        result.policy = std::min(result.policy, next.policy);
+        if (result.op != next.op)
+            throw std::invalid_argument(*it + "@" + input + ": incompatible fused calibration");
+        if (next.scales.size() > result.scales.size()) result.scales.swap(next.scales);
+        for (std::size_t i = 0; i < result.scales.size(); ++i) {
+            if (result.scales[i] != next.scales[next.scales.size() == 1 ? 0 : i])
+                throw std::invalid_argument(*it + "@" + input +
+                                            ": unequal fused activation scales");
+        }
     }
-    const auto& p = loader.parent(weight_name);
-    float scale   = meta.input_scale;
-    if ((p.geometry.format == QType::NVFP4 || p.geometry.format == QType::NVFP4_MUL) &&
-        scale == 0.0F) {
-        scale = 1.0F;
-    }
-    ProjWeight out{};
-    out.weight = loader.bind_weight(weight_name, scale);
-    out.policy = meta.policy;
-    return out;
+    return result;
 }
 
-ProjWeight bind_fused_proj(const artifact::Reader& reader, artifact::Binder& binder,
-                           const common::ParallelWeightLoader& loader, std::string_view weight_name,
-                           std::initializer_list<std::string_view> use_param_names,
-                           std::string_view input_filter = {}) {
-    const auto meta = resolve_fused_use_meta(reader, binder, use_param_names, input_filter);
-    const auto& p   = loader.parent(weight_name);
-    float scale     = meta.input_scale;
-    if ((p.geometry.format == QType::NVFP4 || p.geometry.format == QType::NVFP4_MUL) &&
-        scale == 0.0F) {
-        scale = 1.0F;
-    }
-    ProjWeight out{};
-    out.weight = loader.bind_weight(weight_name, scale);
-    out.policy = meta.policy;
-    return out;
+ProjWeight projection(const common::ParallelWeightLoader& loader, const std::string& name,
+                      const UseMeta& meta) {
+    return {loader.bind_weight(name, meta.scalar()), meta.policy};
 }
 
-HcWeights bind_hc(const artifact::Reader& reader, artifact::Binder& binder,
-                  const common::ParallelWeightLoader& loader, const TextConfig& tc,
-                  const std::string& hc_prefix, bool fused) {
+ProjWeight bind_proj(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                     const std::string& parameter, const std::string& input) {
+    return projection(loader, parameter, resolve_use(binder, parameter, input));
+}
+
+void require_shared(const artifact::Reader& reader, const std::string& alias,
+                    const std::string& source) {
+    const auto& bindings = reader.directory().bindings;
+    const auto it        = bindings.find(alias);
+    if (it == bindings.end() || !std::ranges::equal(it->second.parts, bindings.at(source).parts,
+                                                    [](const auto& a, const auto& b) {
+                                                        return a.object == b.object &&
+                                                               a.begin == b.begin && a.end == b.end;
+                                                    })) {
+        throw std::invalid_argument(alias + " must share storage with " + source);
+    }
+}
+
+ProjWeight bind_draft_head(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                           const std::string& component, bool optimized) {
+    const auto alias = component + "/output_head";
+    const auto input = component + "/final_hidden";
+    require_shared(binder.reader(), alias, "text/output_head");
+    if (optimized) return bind_proj(binder, loader, "proposal/head", input);
+    return projection(loader, "text/output_head", resolve_use(binder, alias, input));
+}
+
+HcWeights bind_hc(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                  const TextConfig& tc, const std::string& p, bool fused) {
     HcWeights out{};
-    out.norm = loader.bind_tensor(hc_prefix + "norm");
-    const auto dn_meta = resolve_use_meta(reader, binder, hc_prefix + "down");
-    const auto up_meta = resolve_use_meta(reader, binder, hc_prefix + "up");
-    out.policy         = (dn_meta.policy == ops::ActivationPolicy::AllowA8 &&
-                          up_meta.policy == ops::ActivationPolicy::AllowA8)
-                             ? ops::ActivationPolicy::AllowA8
-                             : ops::ActivationPolicy::A16Only;
+    out.norm          = loader.bind_tensor(p + "norm");
+    const auto down   = resolve_use(binder, p + "down", p + "normalized_streams");
+    const auto inject = resolve_use(binder, p + "inject", p + "normalized_streams");
+    const auto up     = resolve_use(binder, p + "up", p + "lowrank_activation");
+    out.policy        = std::min({down.policy, up.policy, inject.policy});
     if (fused) {
-        const std::string di = hc_prefix + "down_inject";
-        out.mix.down =
-            loader.bind_weight_row_slice(di, 0U, tc.hc.lowrank, dn_meta.input_scale);
-        out.mix.inject = loader.bind_weight_row_slice(di, tc.hc.lowrank, tc.hc.streams);
+        const auto di = p + "down_inject";
+        out.mix.down  = loader.bind_weight_row_slice(di, 0U, tc.hc.lowrank, down.scalar());
+        out.mix.inject =
+            loader.bind_weight_row_slice(di, tc.hc.lowrank, tc.hc.streams, inject.scalar());
     } else {
-        out.mix.down   = loader.bind_weight(hc_prefix + "down", dn_meta.input_scale);
-        out.mix.inject = loader.bind_weight(hc_prefix + "inject");
+        out.mix.down   = loader.bind_weight(p + "down", down.scalar());
+        out.mix.inject = loader.bind_weight(p + "inject", inject.scalar());
     }
-    out.mix.up = loader.bind_weight(hc_prefix + "up", up_meta.input_scale);
+    out.mix.up = loader.bind_weight(p + "up", up.scalar());
     return out;
 }
 
-HcFinalWeights bind_final_hc(const artifact::Reader& reader, artifact::Binder& binder,
-                             const common::ParallelWeightLoader& loader,
-                             const std::string& hc_prefix) {
+HcFinalWeights bind_final_hc(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                             const std::string& p) {
     HcFinalWeights out{};
-    out.norm           = loader.bind_tensor(hc_prefix + "norm");
-    const auto dn_meta = resolve_use_meta(reader, binder, hc_prefix + "down");
-    const auto up_meta = resolve_use_meta(reader, binder, hc_prefix + "up");
-    out.policy         = (dn_meta.policy == ops::ActivationPolicy::AllowA8 &&
-                          up_meta.policy == ops::ActivationPolicy::AllowA8)
-                             ? ops::ActivationPolicy::AllowA8
-                             : ops::ActivationPolicy::A16Only;
-    out.mix.down       = loader.bind_weight(hc_prefix + "down", dn_meta.input_scale);
-    out.mix.up         = loader.bind_weight(hc_prefix + "up", up_meta.input_scale);
+    out.norm        = loader.bind_tensor(p + "norm");
+    const auto down = bind_proj(binder, loader, p + "down", p + "normalized_streams");
+    const auto up   = bind_proj(binder, loader, p + "up", p + "lowrank_activation");
+    out.policy      = std::min(down.policy, up.policy);
+    out.mix.down    = down.weight;
+    out.mix.up      = up.weight;
     return out;
 }
 
-QsaLayerWeights bind_qsa(const artifact::Reader& reader, artifact::Binder& binder,
-                         const common::ParallelWeightLoader& loader, const TextConfig& tc,
-                         const model::ExecutionTopology& topo, const std::string& p,
-                         const LayerProjectionLayout& lay) {
+QsaLayerWeights bind_qsa(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                         const TextConfig& tc, const model::ExecutionTopology& topo,
+                         const std::string& p, const LayerProjectionLayout& lay) {
     QsaLayerWeights q{};
     q.packing = lay.qsa_packing;
-
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
-    const std::uint32_t dcp_sz  = std::max<std::uint32_t>(1U, topo.config.dcp_size);
-    const std::uint32_t kv_tp   = std::max<std::uint32_t>(1U, attn_tp / dcp_sz);
-    const std::uint64_t l_hk    = ((tc.qsa.kv_heads >= kv_tp) ? (tc.qsa.kv_heads / kv_tp) : 1U) *
-                                  static_cast<std::uint64_t>(tc.qsa.head_dim);
-    const std::uint64_t IK = tc.qsa.index_key_width();
-
-    if (lay.qsa_packing == QsaProjPacking::Fused6Way) {
-        const std::string f6 = p + "attention/qsa_fused6";
-        const std::string s_k = p + "attention/key", s_v = p + "attention/value",
-                          s_ik = p + "attention/index_key", s_q = p + "attention/query",
-                          s_g = p + "attention/output_gate", s_iq = p + "attention/index_query";
-        q.proj0 = bind_fused_proj(reader, binder, loader, f6, {s_k, s_v, s_ik, s_q, s_g, s_iq});
-        // First 3 contiguous segments are [key, value, index_key] -> zero-copy view for mtp_history!
-        const auto hist_meta = resolve_fused_use_meta(reader, binder, {s_k, s_v, s_ik});
-        float hist_scale     = hist_meta.input_scale != 0.0F ? hist_meta.input_scale
-                                                             : q.proj0.weight.input_scale;
-        q.history_kv_proj.weight =
-            loader.bind_weight_row_slice(f6, 0U, 2U * l_hk + IK, hist_scale);
-        q.history_kv_proj.policy = hist_meta.found ? hist_meta.policy : q.proj0.policy;
-    } else if (lay.qsa_packing == QsaProjPacking::Split2And4) {
-        const std::string s_q = p + "attention/query", s_g = p + "attention/output_gate",
-                          s_k = p + "attention/key", s_v = p + "attention/value",
-                          s_ik = p + "attention/index_key", s_iq = p + "attention/index_query";
-        q.proj0 = bind_fused_proj(reader, binder, loader, p + "attention/q_gate", {s_q, s_g});
-        q.proj1 =
-            bind_fused_proj(reader, binder, loader, p + "attention/kv_index", {s_k, s_v, s_ik, s_iq});
+    const auto input = p + "attention_input", a = p + "attention/";
+    const auto k = a + "key", v = a + "value", ik = a + "index_key", query = a + "query",
+               gate = a + "output_gate", iq = a + "index_query";
+    if (q.packing == QsaProjPacking::Fused6Way) {
+        const auto kv_tp =
+            std::max(1U, topo.config.resolved_attn_tp() / std::max(1U, topo.config.dcp_size));
+        const auto kv   = std::max(1U, tc.qsa.kv_heads / kv_tp) * std::uint64_t{tc.qsa.head_dim};
+        const auto name = a + "qsa_fused6";
+        q.proj0 = projection(loader, name, fused_use(binder, {k, v, ik, query, gate, iq}, input));
+        const auto hist   = fused_use(binder, {k, v, ik}, input);
+        q.history_kv_proj = {loader.bind_weight_row_slice(
+                                 name, 0U, 2 * kv + tc.qsa.index_key_width(), hist.scalar()),
+                             hist.policy};
+    } else if (q.packing == QsaProjPacking::Split2And4) {
+        q.proj0 = projection(loader, a + "q_gate", fused_use(binder, {query, gate}, input));
+        q.proj1 = projection(loader, a + "kv_index", fused_use(binder, {k, v, ik, iq}, input));
         q.history_kv_proj = q.proj1;
     } else {
-        q.q_proj  = bind_proj(reader, binder, loader, p + "attention/query", p + "attention/query");
-        q.g_proj  = bind_proj(reader, binder, loader, p + "attention/output_gate",
-                              p + "attention/output_gate");
-        q.k_proj  = bind_proj(reader, binder, loader, p + "attention/key", p + "attention/key");
-        q.v_proj  = bind_proj(reader, binder, loader, p + "attention/value", p + "attention/value");
-        q.iq_proj = bind_proj(reader, binder, loader, p + "attention/index_query",
-                              p + "attention/index_query");
-        q.ik_proj = bind_proj(reader, binder, loader, p + "attention/index_key",
-                              p + "attention/index_key");
+        q.q_proj  = bind_proj(binder, loader, query, input);
+        q.g_proj  = bind_proj(binder, loader, gate, input);
+        q.k_proj  = bind_proj(binder, loader, k, input);
+        q.v_proj  = bind_proj(binder, loader, v, input);
+        q.iq_proj = bind_proj(binder, loader, iq, input);
+        q.ik_proj = bind_proj(binder, loader, ik, input);
     }
-
-    q.query_norm       = loader.bind_tensor(p + "attention/query_norm");
-    q.key_norm         = loader.bind_tensor(p + "attention/key_norm");
-    q.index_query_norm = loader.bind_tensor(p + "attention/index_query_norm");
-    q.index_key_norm   = loader.bind_tensor(p + "attention/index_key_norm");
-    q.output = bind_proj(reader, binder, loader, p + "attention/output", p + "attention/output");
+    q.query_norm       = loader.bind_tensor(a + "query_norm");
+    q.key_norm         = loader.bind_tensor(a + "key_norm");
+    q.index_query_norm = loader.bind_tensor(a + "index_query_norm");
+    q.index_key_norm   = loader.bind_tensor(a + "index_key_norm");
+    q.output           = bind_proj(binder, loader, a + "output", a + "gated_output");
     return q;
 }
 
-DenseMlpWeights bind_dense_ffn(const artifact::Reader& reader, artifact::Binder& binder,
-                               const common::ParallelWeightLoader& loader, const std::string& p) {
+DenseMlpWeights bind_dense_ffn(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                               const std::string& p) {
     DenseMlpWeights m{};
-    const std::string sg = p + "ffn/gate", su = p + "ffn/up";
-    m.gate_up = bind_fused_proj(reader, binder, loader, p + "ffn/gate_up", {sg, su});
-    m.down    = bind_proj(reader, binder, loader, p + "ffn/down", p + "ffn/down");
+    m.gate_up = projection(loader, p + "ffn/gate_up",
+                           fused_use(binder, {p + "ffn/gate", p + "ffn/up"}, p + "ffn_input"));
+    m.down    = bind_proj(binder, loader, p + "ffn/down", p + "ffn/product");
     return m;
 }
 
-MoeFfnWeights bind_moe_ffn(const artifact::Reader& reader, artifact::Binder& binder,
-                           common::ParallelWeightLoader& dev_loader,
-                           common::ParallelWeightLoader& host_loader, const std::string& p,
-                           bool offload_experts) {
+MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, const std::string& p,
+                           bool offload_experts, std::uint32_t experts, const ExecutionView& exec) {
+    auto& dev_loader  = weights.device_loader;
+    auto& host_loader = weights.host_expert_loader;
+    const auto input = p + "moe_input", shared = p + "moe/shared/", bank = p + "moe/experts/";
     MoeFfnWeights m{};
-    m.control        = dev_loader.bind_weight(p + "moe/control");
-    m.shared_gate_up = bind_proj(reader, binder, dev_loader, p + "moe/shared/gate_up",
-                                 p + "moe/shared/gate");
-    m.shared_down =
-        bind_proj(reader, binder, dev_loader, p + "moe/shared/down", p + "moe/shared/down");
+    const auto control = fused_use(binder, {p + "moe/router", p + "moe/shared_score"}, input);
+    m.control          = dev_loader.bind_weight(p + "moe/control", control.scalar());
+    m.shared_gate_up   = projection(dev_loader, shared + "gate_up",
+                                    fused_use(binder, {shared + "gate", shared + "up"}, input));
+    m.shared_down      = bind_proj(binder, dev_loader, shared + "down", shared + "product");
 
-    // Bank-level Use calibration (gate/up <- moe_input, down <- moe/experts/product)
-    const auto g_meta  = resolve_use_meta(reader, binder, p + "moe/experts/gate", p + "moe_input");
-    const auto u_meta  = resolve_use_meta(reader, binder, p + "moe/experts/up", p + "moe_input");
-    const auto dn_meta =
-        resolve_use_meta(reader, binder, p + "moe/experts/down", p + "moe/experts/product");
-    m.calibration.gate_up_scalar = g_meta.input_scale > 0.0F ? g_meta.input_scale : 1.0F;
-    m.calibration.down_scalar    = dn_meta.input_scale > 0.0F ? dn_meta.input_scale : 1.0F;
-    if (g_meta.found && u_meta.found) {
-        const auto stricter = (g_meta.policy == ops::ActivationPolicy::A16Only ||
-                               u_meta.policy == ops::ActivationPolicy::A16Only)
-                                  ? ops::ActivationPolicy::A16Only
-                                  : ((g_meta.policy == ops::ActivationPolicy::AllowA8 ||
-                                      u_meta.policy == ops::ActivationPolicy::AllowA8)
-                                         ? ops::ActivationPolicy::AllowA8
-                                         : ops::ActivationPolicy::AllowA4);
-        m.gate_up_policy = stricter;
-    } else if (g_meta.found) {
-        m.gate_up_policy = g_meta.policy;
-    }
-    if (dn_meta.found) { m.down_policy = dn_meta.policy; }
+    const auto gu    = fused_use(binder, {bank + "gate", bank + "up"}, input, experts);
+    const auto dn    = resolve_use(binder, bank + "down", bank + "product", experts);
+    m.gate_up_policy = gu.policy;
+    m.down_policy    = dn.policy;
+    // The cache and EP remap weights to slots. Calibration stays indexed by
+    // global logical expert id and is owned by the model for every dispatch.
+    const auto bind_scales = [&](const UseMeta& meta, float& scalar, const float*& values,
+                                 std::uint32_t& count) {
+        if (meta.scales.size() <= 1) {
+            scalar = meta.scalar();
+            return;
+        }
+        auto& storage = weights.expert_scales.emplace_back(exec.device_id(),
+                                                           meta.scales.size() * sizeof(float));
+        copy_bytes(storage.span(),
+                   {reinterpret_cast<const std::byte*>(meta.scales.data()), storage.size(),
+                    MemoryKind::Cpu},
+                   exec);
+        values = reinterpret_cast<const float*>(storage.data());
+        count  = experts;
+    };
+    auto& cal = m.calibration;
+    bind_scales(gu, cal.gate_up_scalar, cal.gate_up_scales, cal.gate_up_count);
+    bind_scales(dn, cal.down_scalar, cal.down_scales, cal.down_count);
 
     if (!offload_experts) {
         m.device_experts = dev_loader.bind_expert_bank(p + "moe/experts/gate_up",
@@ -362,9 +354,9 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
     }
     if (out.device_loader.owns("text/final_hc/norm")) {
         out.owns_lm_head = true;
-        out.final_hc     = bind_final_hc(reader, binder, out.device_loader, "text/final_hc/");
-        out.output_head  = bind_proj(reader, binder, out.device_loader, "text/output_head",
-                                     "text/output_head", "text/final_hidden");
+        out.final_hc     = bind_final_hc(binder, out.device_loader, "text/final_hc/");
+        out.output_head =
+            bind_proj(binder, out.device_loader, "text/output_head", "text/final_hidden");
         const auto& a    = out.device_loader.assignment("text/output_head");
         if (!a.axis_slices.empty()) {
             out.vocab_shard_begin = static_cast<std::int32_t>(a.axis_slices[0].begin);
@@ -387,20 +379,24 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
         lw.global_layer_idx = l;
         lw.kind             = tc.layer_types[l];
         lw.attention_hc =
-            bind_hc(reader, binder, out.device_loader, tc, p + "attention_hc/", lay.attn_hc_fused);
+            bind_hc(binder, out.device_loader, tc, p + "attention_hc/", lay.attn_hc_fused);
 
         if (lw.kind == MixerKind::Gdn) {
             lw.gdn.single_parent = lay.gdn_single_parent;
             lw.gdn.ab_combined   = lay.gdn_ab_combined;
+            const auto g = p + "gdn/", input = p + "attention_input";
             if (lay.gdn_single_parent) {
-                lw.gdn.proj0 = bind_proj(reader, binder, out.device_loader, p + "gdn/qkvz",
-                                         p + "gdn/query");
+                lw.gdn.proj0 = projection(
+                    out.device_loader, g + "qkvz",
+                    fused_use(binder, {g + "query", g + "key", g + "value", g + "z"}, input));
             } else {
-                lw.gdn.proj0 =
-                    bind_proj(reader, binder, out.device_loader, p + "gdn/qk", p + "gdn/query");
-                lw.gdn.proj1 =
-                    bind_proj(reader, binder, out.device_loader, p + "gdn/vz", p + "gdn/value");
+                lw.gdn.proj0 = projection(out.device_loader, g + "qk",
+                                          fused_use(binder, {g + "query", g + "key"}, input));
+                lw.gdn.proj1 = projection(out.device_loader, g + "vz",
+                                          fused_use(binder, {g + "value", g + "z"}, input));
             }
+            (void)resolve_use(binder, g + "a_projection", input);
+            (void)resolve_use(binder, g + "b_projection", input);
             if (lay.gdn_ab_combined) {
                 lw.gdn.a_proj = out.device_loader.bind_tensor(p + "gdn/ab");
             } else {
@@ -412,9 +408,9 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             lw.gdn.convolution = out.device_loader.bind_tensor(p + "gdn/convolution");
             lw.gdn.norm        = out.device_loader.bind_tensor(p + "gdn/norm");
             lw.gdn.output =
-                bind_proj(reader, binder, out.device_loader, p + "gdn/output", p + "gdn/output");
+                bind_proj(binder, out.device_loader, p + "gdn/output", g + "gated_output");
         } else {
-            lw.qsa = bind_qsa(reader, binder, out.device_loader, tc, topo, p, lay);
+            lw.qsa = bind_qsa(binder, out.device_loader, tc, topo, p, lay);
         }
 
         // PLE layer projection/conv/norm weights (+ Device PLE table shards if active)
@@ -426,21 +422,18 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             pw.layer_idx         = l;
             if (plan.ple_kv_fused) {
                 const std::string sk = pp + "key", sv = pp + "value";
-                pw.key_value = bind_fused_proj(reader, binder, out.device_loader, pp + "key_value",
-                                               {sk, sv});
-                const auto km = resolve_use_meta(reader, binder, sk);
-                const auto vm = resolve_use_meta(reader, binder, sv);
-                pw.key.weight = out.device_loader.bind_weight_row_slice(
-                    pp + "key_value", 0U, tc.residual_width(),
-                    km.input_scale != 0.0F ? km.input_scale : pw.key_value.weight.input_scale);
-                pw.key.policy   = km.found ? km.policy : pw.key_value.policy;
-                pw.value.weight = out.device_loader.bind_weight_row_slice(
-                    pp + "key_value", tc.residual_width(), tc.hidden_size,
-                    vm.input_scale != 0.0F ? vm.input_scale : pw.key_value.weight.input_scale);
-                pw.value.policy = vm.found ? vm.policy : pw.key_value.policy;
+                const auto meta = fused_use(binder, {sk, sv}, pp + "embedding");
+                pw.key_value    = projection(out.device_loader, pp + "key_value", meta);
+                pw.key          = {out.device_loader.bind_weight_row_slice(
+                              pp + "key_value", 0U, tc.residual_width(), meta.scalar()),
+                                   meta.policy};
+                pw.value        = {out.device_loader.bind_weight_row_slice(pp + "key_value",
+                                                                           tc.residual_width(),
+                                                                           tc.hidden_size, meta.scalar()),
+                                   meta.policy};
             } else {
-                pw.key   = bind_proj(reader, binder, out.device_loader, pp + "key", pp + "key");
-                pw.value = bind_proj(reader, binder, out.device_loader, pp + "value", pp + "value");
+                pw.key   = bind_proj(binder, out.device_loader, pp + "key", pp + "embedding");
+                pw.value = bind_proj(binder, out.device_loader, pp + "value", pp + "embedding");
             }
             pw.norm_key    = out.device_loader.bind_tensor(pp + "norm_key");
             pw.norm_query  = out.device_loader.bind_tensor(pp + "norm_query");
@@ -504,13 +497,13 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             }
         }
 
-        lw.ffn_hc = bind_hc(reader, binder, out.device_loader, tc,
-                            p + (tc.is_moe ? "moe_hc/" : "ffn_hc/"), lay.ffn_hc_fused);
+        lw.ffn_hc = bind_hc(binder, out.device_loader, tc, p + (tc.is_moe ? "moe_hc/" : "ffn_hc/"),
+                            lay.ffn_hc_fused);
         if (!tc.is_moe) {
-            lw.dense = bind_dense_ffn(reader, binder, out.device_loader, p);
+            lw.dense = bind_dense_ffn(binder, out.device_loader, p);
         } else {
-            lw.moe = bind_moe_ffn(reader, binder, out.device_loader, out.host_expert_loader, p,
-                                  opts.offload_moe_experts);
+            lw.moe =
+                bind_moe_ffn(binder, out, p, opts.offload_moe_experts, tc.num_experts, upload_exec);
         }
     }
 
@@ -520,37 +513,39 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
         out.vision = qwen::vision::bind_vision_weights(reader, out.device_loader, *cfg.vision);
     }
 
-    // 4. Optional Full-Vocab Proposal Head (indexed == false)
-    if (opts.load_proposal && tc.has_proposal_head && out.device_loader.owns("proposal/head")) {
-        out.proposal.loaded  = true;
-        out.proposal.indexed = false;
-        out.proposal.head =
-            bind_proj(reader, binder, out.device_loader, "proposal/head", "proposal/head");
+    const bool optimized = opts.load_proposal && tc.has_proposal_head;
+    if (optimized && out.owns_lm_head && !out.device_loader.owns("proposal/head")) {
+        throw std::invalid_argument("Qwen4: missing optimized proposal head");
     }
 
     // 5. Optional MTP
     if (opts.load_mtp && cfg.mtp.present && out.device_loader.owns("mtp/pre_fc_embedding_norm")) {
         auto& m                  = out.mtp;
         m.loaded                 = true;
+        m.output_head            = bind_draft_head(binder, out.device_loader, "mtp", false);
+        if (optimized) {
+            m.proposal.head   = bind_draft_head(binder, out.device_loader, "mtp", true);
+            m.proposal.loaded = true;
+        }
         m.pre_fc_embedding_norm  = out.device_loader.bind_tensor("mtp/pre_fc_embedding_norm");
         m.pre_fc_hidden_norm     = out.device_loader.bind_tensor("mtp/pre_fc_hidden_norm");
         m.fc_embedding =
-            bind_proj(reader, binder, out.device_loader, "mtp/fc_embedding", "mtp/fc_embedding");
+            bind_proj(binder, out.device_loader, "mtp/fc_embedding", "mtp/normalized_embedding");
         m.fc_hidden =
-            bind_proj(reader, binder, out.device_loader, "mtp/fc_hidden", "mtp/fc_hidden");
+            bind_proj(binder, out.device_loader, "mtp/fc_hidden", "mtp/normalized_hidden_streams");
         const std::string mp = "mtp/layers/0/";
-        m.attention_hc       = bind_hc(reader, binder, out.device_loader, tc, mp + "attention_hc/",
+        m.attention_hc       = bind_hc(binder, out.device_loader, tc, mp + "attention_hc/",
                                        plan.mtp_layout.attn_hc_fused);
-        m.qsa      = bind_qsa(reader, binder, out.device_loader, tc, topo, mp, plan.mtp_layout);
-        m.ffn_hc   = bind_hc(reader, binder, out.device_loader, tc,
-                             mp + (tc.is_moe ? "moe_hc/" : "ffn_hc/"), plan.mtp_layout.ffn_hc_fused);
+        m.qsa                = bind_qsa(binder, out.device_loader, tc, topo, mp, plan.mtp_layout);
+        m.ffn_hc = bind_hc(binder, out.device_loader, tc, mp + (tc.is_moe ? "moe_hc/" : "ffn_hc/"),
+                           plan.mtp_layout.ffn_hc_fused);
         if (!tc.is_moe) {
-            m.dense = bind_dense_ffn(reader, binder, out.device_loader, mp);
+            m.dense = bind_dense_ffn(binder, out.device_loader, mp);
         } else {
-            m.moe = bind_moe_ffn(reader, binder, out.device_loader, out.host_expert_loader, mp,
-                                 /*offload_experts=*/false);
+            m.moe = bind_moe_ffn(binder, out, mp, /*offload_experts=*/false, tc.num_experts,
+                                 upload_exec);
         }
-        m.final_hc = bind_final_hc(reader, binder, out.device_loader, "mtp/final_hc/");
+        m.final_hc = bind_final_hc(binder, out.device_loader, "mtp/final_hc/");
     }
 
     // 6. Optional Causal DFlash2
@@ -561,9 +556,14 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
         auto& dw                = out.dflash;
         dw.loaded               = true;
         dw.is_v2                = df.is_v2;
-        dw.feature_projection   = bind_proj(reader, binder, out.device_loader,
-                                            pref + "/feature_projection",
-                                            pref + "/feature_projection");
+        if (optimized) {
+            out.dflash_proposal.head   = bind_draft_head(binder, out.device_loader, pref, true);
+            out.dflash_proposal.loaded = true;
+        } else {
+            out.dflash_output_head = bind_draft_head(binder, out.device_loader, pref, false);
+        }
+        dw.feature_projection = bind_proj(binder, out.device_loader, pref + "/feature_projection",
+                                          pref + "/target_features");
         dw.context_norm = out.device_loader.bind_tensor(pref + "/context_norm");
         dw.final_norm   = out.device_loader.bind_tensor(pref + "/final_norm");
 
@@ -579,49 +579,43 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             dl.post_attention_norm = out.device_loader.bind_tensor(lp + "post_attention_norm");
             const std::string dq = lp + "attention/query", dk = lp + "attention/key",
                               dv = lp + "attention/value";
-            dl.qkv = bind_fused_proj(reader, binder, out.device_loader, lp + "attention/qkv",
-                                     {dq, dk, dv});
-            const auto ck_meta = resolve_use_meta(reader, binder, lp + "attention/context_key",
-                                                  pref + "/context_input");
-            const auto cv_meta = resolve_use_meta(reader, binder, lp + "attention/context_value",
-                                                  pref + "/context_input");
-            const float ck_scale =
-                ck_meta.input_scale != 0.0F ? ck_meta.input_scale : dl.qkv.weight.input_scale;
-            const float cv_scale =
-                cv_meta.input_scale != 0.0F ? cv_meta.input_scale : dl.qkv.weight.input_scale;
-            dl.context_k =
-                out.device_loader.bind_weight_row_slice(lp + "attention/qkv", l_hq, l_hk, ck_scale);
+            dl.qkv               = projection(out.device_loader, lp + "attention/qkv",
+                                              fused_use(binder, {dq, dk, dv}, lp + "query_projection_input"));
+            const auto ck = lp + "attention/context_key", cv = lp + "attention/context_value";
+            require_shared(reader, ck, dk);
+            require_shared(reader, cv, dv);
+            const auto key   = resolve_use(binder, ck, pref + "/context_input");
+            const auto value = resolve_use(binder, cv, pref + "/context_input");
+            dl.context_k = out.device_loader.bind_weight_row_slice(lp + "attention/qkv", l_hq, l_hk,
+                                                                   key.scalar());
             dl.context_v = out.device_loader.bind_weight_row_slice(
-                lp + "attention/qkv", l_hq + l_hk, l_hk, cv_scale);
-            if (ck_meta.found) { dl.qkv.policy = stricter_policy(dl.qkv.policy, ck_meta.policy); }
-            if (cv_meta.found) { dl.qkv.policy = stricter_policy(dl.qkv.policy, cv_meta.policy); }
+                lp + "attention/qkv", l_hq + l_hk, l_hk, value.scalar());
+            out.dflash_context_policies.push_back({key.policy, value.policy});
             dl.query_norm = out.device_loader.bind_tensor(lp + "attention/query_norm");
             dl.key_norm   = out.device_loader.bind_tensor(lp + "attention/key_norm");
-            dl.output     = bind_proj(reader, binder, out.device_loader, lp + "attention/output",
-                                      lp + "attention/output");
-            const std::string dmg = lp + "mlp/gate", dmu = lp + "mlp/up";
-            dl.mlp.gate_up = bind_fused_proj(reader, binder, out.device_loader, lp + "mlp/gate_up",
-                                             {dmg, dmu});
-            dl.mlp.down =
-                bind_proj(reader, binder, out.device_loader, lp + "mlp/down", lp + "mlp/down");
+            dl.output     = bind_proj(binder, out.device_loader, lp + "attention/output",
+                                      lp + "attention_output");
+            dl.mlp.gate_up =
+                projection(out.device_loader, lp + "mlp/gate_up",
+                           fused_use(binder, {lp + "mlp/gate", lp + "mlp/up"}, lp + "mlp_input"));
+            dl.mlp.down = bind_proj(binder, out.device_loader, lp + "mlp/down", lp + "mlp_product");
 
             if (df.is_v2) {
                 dl.attn_conv_base = out.device_loader.bind_tensor(lp + "attention_conv/base_kernel");
-                dl.attn_conv_proj = bind_proj(reader, binder, out.device_loader,
-                                              lp + "attention_conv/kernel_projection",
-                                              lp + "attention_conv/kernel_projection");
+                dl.attn_conv_proj =
+                    bind_proj(binder, out.device_loader, lp + "attention_conv/kernel_projection",
+                              lp + "attention_conv_input");
                 dl.mlp_conv_base  = out.device_loader.bind_tensor(lp + "mlp_conv/base_kernel");
-                dl.mlp_conv_proj  = bind_proj(reader, binder, out.device_loader,
-                                              lp + "mlp_conv/kernel_projection",
-                                              lp + "mlp_conv/kernel_projection");
+                dl.mlp_conv_proj =
+                    bind_proj(binder, out.device_loader, lp + "mlp_conv/kernel_projection",
+                              lp + "mlp_conv_input");
             }
         }
 
         if (df.is_v2) {
             dw.selector_hidden_proj =
-                bind_proj(reader, binder, out.device_loader,
-                          pref + "/candidate_selector/hidden_projection",
-                          pref + "/candidate_selector/hidden_projection");
+                bind_proj(binder, out.device_loader, pref + "/candidate_selector/hidden_projection",
+                          pref + "/final_hidden");
             dw.selector_pred_codebook =
                 out.device_loader.bind_weight(pref + "/candidate_selector/predecessor_codebook");
             dw.selector_succ_codebook =

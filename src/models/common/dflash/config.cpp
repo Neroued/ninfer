@@ -21,9 +21,8 @@ std::uint32_t dimension(json::Val obj, std::string_view key) {
     return static_cast<std::uint32_t>(n);
 }
 
-float positive_float(json::Val obj, std::string_view key, float fallback) {
-    const auto value = obj.find(key);
-    if (!value.valid()) { return fallback; }
+float positive_float(json::Val obj, std::string_view key) {
+    const auto value   = obj.find(key);
     const float result = value.is_number() ? static_cast<float>(value.as_f64()) : 0.F;
     if (!std::isfinite(result) || result <= 0.F) {
         throw ArtifactError("DFlash: " + std::string(key) + " must be positive finite FP32");
@@ -42,7 +41,17 @@ DFlashConfig parse_dflash_config(const artifact::Reader& reader, std::uint32_t t
 
     df.present             = true;
     df.binding_prefix      = df.is_v2 ? "dflash2" : "dflash";
-    const auto dc          = dir.component(df.binding_prefix).config;
+    const auto& component  = dir.component(df.binding_prefix);
+    if (component.target != "text") { throw ArtifactError("DFlash: expected text target"); }
+    const auto dc    = component.config;
+    const auto names = dc.find("architectures");
+    if (!names.is_array() || names.size() != 1 ||
+        artifact::require_id(names.at(0), "architecture") !=
+            (df.is_v2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
+        artifact::require_id(dc.find("model_type"), "model_type") != "qwen3") {
+        throw ArtifactError("DFlash: architecture/model type mismatch");
+    }
+    (void)dimension(dc, "max_position_embeddings");
     df.num_hidden_layers   = dimension(dc, "num_hidden_layers");
     df.intermediate_size   = dimension(dc, "intermediate_size");
     df.num_attention_heads = dimension(dc, "num_attention_heads");
@@ -52,11 +61,14 @@ DFlashConfig parse_dflash_config(const artifact::Reader& reader, std::uint32_t t
         throw ArtifactError("DFlash: query heads must be divisible by KV heads");
     }
     if (df.head_dim % 2 != 0) { throw ArtifactError("DFlash: head_dim must be even"); }
-    df.rms_norm_eps = positive_float(dc, "rms_norm_eps", df.rms_norm_eps);
-    if (const auto rp = dc.find("rope_parameters"); rp.valid()) {
-        if (!rp.is_object()) { throw ArtifactError("DFlash: invalid rope_parameters"); }
-        df.rope_theta = positive_float(rp, "rope_theta", df.rope_theta);
+    if ((df.num_attention_heads + 2ULL * df.num_key_value_heads) * df.head_dim >
+        std::numeric_limits<std::int32_t>::max()) {
+        throw ArtifactError("DFlash: QKV projection width exceeds tensor dimension range");
     }
+    df.rms_norm_eps = positive_float(dc, "rms_norm_eps");
+    const auto rp   = dc.find("rope_parameters");
+    artifact::require_members(rp, {"rope_theta"}, {}, "DFlash RoPE");
+    df.rope_theta = positive_float(rp, "rope_theta");
     if (const auto causal = dc.find("is_causal"); causal.valid()) {
         if (!causal.is_bool()) { throw ArtifactError("DFlash: is_causal must be boolean"); }
         df.is_causal = causal.as_bool();
@@ -79,6 +91,7 @@ DFlashConfig parse_dflash_config(const artifact::Reader& reader, std::uint32_t t
     }
 
     const auto draft = dc.find("dflash_config");
+    if (draft.contains("block_size")) { (void)dimension(draft, "block_size"); }
     const auto taps  = draft.find("target_layer_ids");
     if (!taps.is_array() || taps.empty()) {
         throw ArtifactError("DFlash: target_layer_ids must be a nonempty array");
@@ -101,6 +114,9 @@ DFlashConfig parse_dflash_config(const artifact::Reader& reader, std::uint32_t t
         df.conv_group_size  = dimension(draft, "conv_group_size");
         df.selector_rank    = dimension(draft, "selector_rank");
         df.selector_top_k   = dimension(draft, "selector_top_k");
+        if (df.selector_top_k > vocab_size) {
+            throw ArtifactError("DFlash2: selector_top_k exceeds target vocabulary");
+        }
         if (df.conv_kernel_size != 2) {
             throw ArtifactError("DFlash2: expected two-tap convolution");
         }

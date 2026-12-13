@@ -9,7 +9,10 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/views.h"
 
+#include <array>
 #include <cstddef>
+#include <optional>
+#include <span>
 #include <cstdint>
 
 namespace ninfer {
@@ -42,6 +45,9 @@ struct DFlashBindings {
     std::uint32_t vtp_size           = 1;
     comm::CollectiveGroup* tp_group  = nullptr;
     comm::CollectiveGroup* vtp_group = nullptr;
+    // Optional independent context K/V policies, one pair per layer.
+    std::span<const std::array<ops::ActivationPolicy, 2>> context_policies{};
+    std::optional<model::ProposalHeadMode> proposal_mode{};
 };
 
 struct DFlashProposeInput {
@@ -81,10 +87,13 @@ public:
                                               std::int32_t max_block_width) const;
 
     // Materialize captured target features into the cyclic and paged KV tracks.
+    // Optional host_cu mirrors batch.cu_seqlens during the call and avoids a
+    // device readback for packed prefill with overlong rows.
     void materialize_ragged(const Tensor& captured_features, const ops::RaggedBatchView& batch,
                             const ops::StateImageBatchView& state,
                             const ops::PagedKvTrackView* full_kv, WorkspaceArena& workspace,
-                            const ExecutionView& exec) const;
+                            const ExecutionView& exec,
+                            std::span<const std::int32_t> host_cu = {}) const;
 
     void materialize_prefix(const Tensor& captured_features, const Tensor& positions,
                             const Tensor& counts, const Tensor& table_rows, std::uint32_t min_count,
@@ -102,7 +111,12 @@ private:
                      const ops::RaggedBatchView* ragged, const Tensor& counts,
                      const Tensor& table_rows, ops::KvPrefixEnvelope envelope,
                      const ops::StateImageBatchView& state, const ops::PagedKvTrackView* full_kv,
-                     WorkspaceArena& workspace, const ExecutionView& exec) const;
+                     WorkspaceArena& workspace, const ExecutionView& exec,
+                     std::span<const std::int32_t> host_cu = {}) const;
+
+    std::array<ops::ActivationPolicy, 2> context_policies(std::size_t i) const;
+    std::span<const std::array<ops::ActivationPolicy, 2>> context_policies_;
+    std::optional<model::ProposalHeadMode> proposal_mode_;
 
     const DFlashConfig& cfg_;
     const DFlashWeights& w_;

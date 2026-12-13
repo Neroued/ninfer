@@ -40,14 +40,8 @@ DeviceEmbeddingView UploadSlots::upload(std::uint32_t index, std::uint32_t token
                   {static_cast<int>(width_), static_cast<int>(tokens), static_cast<int>(rows)});
     const auto transfer = context_.transfer_view();
     slot.unfenced       = true;
-    try {
-        copy_bytes_async(tensor.memory_span(), slot.host.span().subspan(0, bytes), transfer);
-        slot.ready.record(transfer);
-    } catch (...) {
-        try { context_.synchronize(StreamDomain::Transfer); } catch (...) {}
-        slot.unfenced = false;
-        throw;
-    }
+    copy_bytes_async(tensor.memory_span(), slot.host.span().subspan(0, bytes), transfer);
+    slot.ready.record(transfer);
     slot.unfenced = false;
     slot.uploaded = true;
     return {tensor, index, &slot.ready, &slot.consumed};
@@ -65,21 +59,29 @@ void UploadSlots::mark_consumed(std::uint32_t index, ExecutionView compute) {
 
 bool UploadSlots::try_release(std::uint32_t index) {
     auto& slot = slots_.at(index);
-    if (slot.unfenced || (slot.uploaded && !slot.ready.ready()) ||
+    if (slot.unfenced) {
+        release_after_sync(index);
+        return true;
+    }
+    if ((slot.uploaded && !slot.ready.ready()) ||
         (slot.consumed_recorded && !slot.consumed.ready()))
         return false;
     slot.uploaded = slot.consumed_recorded = false;
     return true;
 }
 
-void UploadSlots::drain() {
-    for (auto& slot : slots_) {
+void UploadSlots::release_after_sync(std::uint32_t index) {
+    auto& slot = slots_.at(index);
+    if (slot.unfenced || slot.uploaded) context_.synchronize(StreamDomain::Transfer);
+    if (slot.consumed_recorded) slot.consumed.synchronize();
+    slot.uploaded = slot.consumed_recorded = slot.unfenced = false;
+}
+
+void UploadSlots::drain() noexcept {
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
         try {
-            if (slot.unfenced) context_.synchronize(StreamDomain::Transfer);
-            if (slot.uploaded) slot.ready.synchronize();
-            if (slot.consumed_recorded) slot.consumed.synchronize();
+            release_after_sync(i);
         } catch (...) {}
-        slot.uploaded = slot.consumed_recorded = slot.unfenced = false;
     }
 }
 

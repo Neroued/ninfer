@@ -1160,7 +1160,9 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
     }
 
     // 2A. Large-M Single-Launch Paired-AB Intra-CTA Warp-Split-K MMA (M >= 128):
+    // On high-SM GPUs (>64 SMs), M > 1024 uses 2B splitk_mma with BT=64 for full SM wave saturation.
     if (v.tokens >= 128 && v.hidden_dim <= 2560 &&
+        (policy.hw.sm_count <= 64 || v.tokens <= 1024) &&
         ((v.hidden_dim & 255) == 0 || (v.hidden_dim & 127) == 0)) {
         const __nv_bfloat16* proj_in = x_p;
         if (v.with_norm) {
@@ -1200,7 +1202,13 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
     // 2B. Fast Zero-Workspace PDL Split-K cp.async Double-Buffered BF16 MMA (hidden_dim % 64 == 0)
     if ((v.hidden_dim & 63) == 0) {
         const int block_t =
-            (v.tokens <= 16) ? 16 : (v.tokens <= 64 ? 32 : (v.tokens >= 256 ? 128 : 64));
+            (v.tokens <= 16)
+                ? 16
+                : (v.tokens <= 64
+                       ? 32
+                       : ((policy.hw.sm_count > 64 && v.hidden_dim <= 2560 && v.tokens >= 1024)
+                              ? 64
+                              : (v.tokens >= 256 ? 128 : 64)));
         const int h_tiles   = common::div_up(v.value_heads, 16);
         const int t_tiles   = common::div_up(v.tokens, block_t);
         const int base_ctas = std::max(1, h_tiles * t_tiles);

@@ -18,6 +18,33 @@ namespace ninfer::ops::sm12x::linear_attn {
 namespace {
 
 template <int Lanes, int Cols, bool Normalize>
+__device__ __forceinline__ void normalize_qk_pair(float (&k)[Cols], float (&q)[Cols], int slane) {
+    if constexpr (Normalize) {
+        float ks = 0.0F;
+        float qs = 0.0F;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            ks = fmaf(k[i], k[i], ks);
+            qs = fmaf(q[i], q[i], qs);
+        }
+#pragma unroll
+        for (int off = Lanes / 2; off > 0; off >>= 1) {
+            ks += __shfl_down_sync(common::kFullWarpMask, ks, off, Lanes);
+            qs += __shfl_down_sync(common::kFullWarpMask, qs, off, Lanes);
+        }
+        float inv_k = (slane == 0) ? rsqrtf(ks + common::kLinearQkL2NormEps) : 0.0F;
+        float inv_q = (slane == 0) ? rsqrtf(qs + common::kLinearQkL2NormEps) : 0.0F;
+        inv_k       = __shfl_sync(common::kFullWarpMask, inv_k, 0, Lanes);
+        inv_q       = __shfl_sync(common::kFullWarpMask, inv_q, 0, Lanes);
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            k[i] *= inv_k;
+            q[i] *= inv_q;
+        }
+    }
+}
+
+template <int Lanes, int Cols, bool Normalize>
 __device__ __forceinline__ void normalize_qk_lanes(float (&x)[Cols], int slane) {
     if constexpr (Normalize) {
         float sum = 0.0F;
@@ -60,7 +87,7 @@ __device__ __forceinline__ void run_gdn_seq_32(
         float query[4];
         load_bf16_4(key, k + qk_o + col);
         load_bf16_4(query, q + qk_o + col);
-        const float g_raw   = (lane == 0) ? g[gb_o] : 0.0F;
+        const float g_raw   = g[gb_o];
         const float bv      = beta[gb_o];
         const float v_local = (lane < RowsPerWarp) ? __bfloat162float(v[v_o + warp_dv_base + lane])
                                                    : 0.0F;
@@ -79,11 +106,9 @@ __device__ __forceinline__ void run_gdn_seq_32(
             }
         }
 
-        // Compute both Q/K L2 norms & expf(g) while state loads are in flight from HBM!
-        normalize_qk_lanes<32, 4, Normalize>(key, lane);
-        normalize_qk_lanes<32, 4, Normalize>(query, lane);
-        float alpha = (lane == 0) ? expf(g_raw) : 0.0F;
-        alpha       = __shfl_sync(common::kFullWarpMask, alpha, 0);
+        // Compute interleaved Q/K L2 norms & uniform expf(g) while state loads are in flight!
+        normalize_qk_pair<32, 4, Normalize>(key, query, lane);
+        const float alpha = expf(g_raw);
 
         // Compute all 4 k-dots first -> 4x interleaved SHFL.BFLY ILP!
         float kdots[RowsPerWarp];
@@ -282,14 +307,14 @@ __device__ __forceinline__ void run_gdn_seq_16(
                 common::cp_async<16, Cache::cg>(sm_v + tid * 8, v + v_o + tile_dv_base + tid * 8);
             }
             if (tid == 0) {
-                sm_gb[0] = g[gb_o];
+                sm_gb[0] = expf(g[gb_o]);
                 sm_gb[1] = beta[gb_o];
             }
             common::cp_commit();
         } else {
             load_bf16_16lane<StateT>(key, k + qk_o, slane);
             load_bf16_16lane<StateT>(query, q + qk_o, slane);
-            g_raw   = (slane == 0) ? g[gb_o] : 0.0F;
+            g_raw   = g[gb_o];
             bv      = beta[gb_o];
             v_local = (slane < RowsPerSub) ? __bfloat162float(v[v_o + dv_row + slane]) : 0.0F;
         }
@@ -308,22 +333,22 @@ __device__ __forceinline__ void run_gdn_seq_16(
             }
         }
 
+        float alpha = 0.0F;
         if constexpr (Prefetch) {
             common::cp_wait<0>();
             __syncthreads();
             load_bf16_16lane<StateT>(key, sm_k, slane);
             load_bf16_16lane<StateT>(query, sm_q, slane);
-            g_raw = (slane == 0) ? sm_gb[0] : 0.0F;
+            alpha = sm_gb[0];
             bv    = sm_gb[1];
             if (slane < RowsPerSub) {
                 v_local = __bfloat162float(sm_v[(dv_row - tile_dv_base) + slane]);
             }
+        } else {
+            alpha = expf(g_raw);
         }
 
-        normalize_qk_lanes<16, 8, Normalize>(key, slane);
-        normalize_qk_lanes<16, 8, Normalize>(query, slane);
-        float alpha = (slane == 0) ? expf(g_raw) : 0.0F;
-        alpha       = __shfl_sync(common::kFullWarpMask, alpha, 0, 16);
+        normalize_qk_pair<16, 8, Normalize>(key, query, slane);
 
         float kdots[RowsPerSub];
 #pragma unroll
@@ -632,13 +657,13 @@ void launch_gdn_recurrent_impl(const GdnKernelArgs& args, const TargetPolicy& po
                                      dtype_size(args.state_dtype);
     const bool streaming = (state_bytes * 2 >
                             static_cast<std::size_t>(static_cast<double>(policy.hw.l2_bytes) * 0.85));
-    const bool exceeds_l2 = (policy.hw.sm_count <= 64) && (args.batch >= 16);
+    const bool is_lpddr   = (policy.hw.sm_count <= 64);
+    const bool use_grp_tiles = is_lpddr && (args.batch == 1 || args.batch >= 16);
     const bool single_tok = (args.width == 1);
     const int group       = args.value_heads / args.qk_heads;
     const auto group_div  = common::FastDivisorU31::make(static_cast<std::uint32_t>(group));
     const auto qk_div     = common::FastDivisorU31::make(static_cast<std::uint32_t>(args.qk_heads));
-    const bool is_lpddr   = (policy.hw.sm_count <= 64);
-    const bool use_lane16 = (args.state_dtype == DType::BF16) || is_lpddr;
+    const bool use_lane16 = is_lpddr || (args.state_dtype == DType::BF16 && streaming);
     const bool aligned16  = ((reinterpret_cast<std::uintptr_t>(args.q) |
                               reinterpret_cast<std::uintptr_t>(args.k) |
                               reinterpret_cast<std::uintptr_t>(args.v)) &
@@ -678,8 +703,8 @@ void launch_gdn_recurrent_impl(const GdnKernelArgs& args, const TargetPolicy& po
             dispatch_shape.template operator()<L, R, N, S, ST, P, G, float>();
     };
     const auto d_grp = [&]<int L, int R, bool N, bool S, bool ST, bool P>() {
-        if constexpr (S) {
-            if (exceeds_l2) d_state.template operator()<L, R, N, S, ST, P, true>();
+        if constexpr (L == 16) {
+            if (use_grp_tiles) d_state.template operator()<L, R, N, S, ST, P, true>();
             else d_state.template operator()<L, R, N, S, ST, P, false>();
         } else {
             d_state.template operator()<L, R, N, S, ST, P, false>();

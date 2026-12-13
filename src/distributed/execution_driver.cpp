@@ -493,7 +493,9 @@ struct DistributedExecutionDriver::Impl {
     };
     std::unordered_map<StepReplicaKey, PendingRetire, StepReplicaKeyHash> pending_retires;
 
-    std::deque<std::pair<std::uint32_t, model::StepOutcome>> remote_outcomes;
+    using RemoteOutcomes = std::vector<std::pair<std::uint32_t, model::StepOutcome>>;
+    RemoteOutcomes remote_outcomes;
+    RemoteOutcomes polled_outcomes;
     std::deque<model::StepOutcome> local_error_outcomes;
     std::deque<model::DecisionNeeded> remote_decisions;
     struct RankMaskPlan {
@@ -532,6 +534,7 @@ struct DistributedExecutionDriver::Impl {
     };
 
     std::mutex bus_mu;
+    std::chrono::steady_clock::time_point next_liveness_check{};
     std::unordered_map<std::uint64_t, PendingArenaTx> pending_arena_txs;
     std::unordered_map<std::uint64_t, PendingPdTx> pending_pd_txs;
     std::unordered_map<std::uint64_t, PdRpcReply> pd_rpc_replies;
@@ -1118,6 +1121,15 @@ struct DistributedExecutionDriver::Impl {
         }
     }
 
+    // Serialized by bus_mu. The backend's now_ns may be a simulated clock and
+    // must not control detection of a real worker exit.
+    void check_liveness_if_due() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_liveness_check) { return; }
+        next_liveness_check = now + std::chrono::milliseconds(50);
+        check_liveness();
+    }
+
     void check_liveness() {
         if (!fatal_error.empty()) { return; }
         const auto dead = launcher.poll_exited();
@@ -1225,12 +1237,13 @@ struct DistributedExecutionDriver::Impl {
 
     bool try_broadcast_control_locked(std::span<const std::byte> frame,
                                       std::span<const engine::RankDelta> deltas = {}) {
-        check_liveness();
+        check_liveness_if_due();
         if (!fatal_error.empty()) { return false; }
         try {
             bus->broadcast_step(next_ctrl_seq++, frame, deltas);
             return true;
         } catch (const std::exception& ex) {
+            check_liveness();
             record_fatal(std::string("DistributedExecutionDriver broadcast failed: ") + ex.what());
             return false;
         }
@@ -1496,15 +1509,16 @@ void DistributedExecutionDriver::submit_decisions(const model::DecisionBatch& ba
 std::vector<model::StepOutcome> DistributedExecutionDriver::poll_outcomes(std::uint64_t now_ns) {
     std::vector<model::StepOutcome> emit;
     auto loc = impl_->local_backend->poll_outcomes(now_ns);
-    std::deque<std::pair<std::uint32_t, model::StepOutcome>> rem;
+    auto& rem = impl_->polled_outcomes;
     {
         std::lock_guard lk(impl_->bus_mu);
         impl_->drain_bus_acks();
-        impl_->check_liveness();
+        impl_->check_liveness_if_due();
         rem.swap(impl_->remote_outcomes);
     }
     for (auto& o : loc) { impl_->process_outcome(0U, std::move(o), emit); }
     for (auto& [rk, o] : rem) { impl_->process_outcome(rk, std::move(o), emit); }
+    rem.clear();
 
     while (!impl_->local_error_outcomes.empty()) {
         emit.push_back(std::move(impl_->local_error_outcomes.front()));
@@ -1671,6 +1685,7 @@ std::vector<std::byte> DistributedExecutionDriver::pd_prepare_connect_offer(
         {
             std::lock_guard lk(impl_->bus_mu);
             impl_->drain_bus_acks();
+            impl_->check_liveness_if_due();
             if (!impl_->fatal_error.empty()) { throw std::runtime_error(impl_->fatal_error); }
             if (auto it = impl_->pd_rpc_replies.find(rpc_id); it != impl_->pd_rpc_replies.end()) {
                 auto rep = std::move(it->second);
@@ -1717,6 +1732,7 @@ std::vector<std::byte> DistributedExecutionDriver::pd_accept_peer(
         {
             std::lock_guard lk(impl_->bus_mu);
             impl_->drain_bus_acks();
+            impl_->check_liveness_if_due();
             if (!impl_->fatal_error.empty()) { throw std::runtime_error(impl_->fatal_error); }
             if (auto it = impl_->pd_rpc_replies.find(rpc_id); it != impl_->pd_rpc_replies.end()) {
                 auto rep = std::move(it->second);
@@ -1766,6 +1782,7 @@ std::string DistributedExecutionDriver::pd_connect_peer(
             {
                 std::lock_guard lk(impl_->bus_mu);
                 impl_->drain_bus_acks();
+                impl_->check_liveness_if_due();
                 if (!impl_->fatal_error.empty()) { throw std::runtime_error(impl_->fatal_error); }
                 if (auto it = impl_->pd_rpc_replies.find(rpc_id);
                     it != impl_->pd_rpc_replies.end()) {

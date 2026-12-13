@@ -579,6 +579,7 @@ __global__ __launch_bounds__((QueryTile > 16) ? (QueryTile * 8) : (QueryTile == 
         const int limit   = min(max(0, max_vis - a.col_offset), a.slab_cols);
         const int first_g = k_stripe * kKeyTile;
         if (max_vis <= a.geom.top_k || first_g >= limit) {
+            __syncthreads();
             sub_q0 = sub_end;
             continue;
         }

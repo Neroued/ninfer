@@ -45,7 +45,7 @@ struct DFlashBindings {
     std::uint32_t vtp_size           = 1;
     comm::CollectiveGroup* tp_group  = nullptr;
     comm::CollectiveGroup* vtp_group = nullptr;
-    // Optional independent context K/V policies, one pair per layer.
+    // Independent context K/V policies, one pair per layer. Empty selects A16 for both.
     std::span<const std::array<ops::ActivationPolicy, 2>> context_policies{};
     std::optional<model::ProposalHeadMode> proposal_mode{};
 };

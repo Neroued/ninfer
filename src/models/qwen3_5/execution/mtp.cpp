@@ -74,13 +74,16 @@ Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35Contex
     vtp_replicas_                 = (vtp_size_ > rep_stage) ? (vtp_size_ / rep_stage) : 1U;
 
     (void)max_batch;
-    if (cfg_.text.is_moe && w_.mtp.loaded &&
-        (comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend) != nullptr) {
-        const auto mspec = make_qwen35_moe_topology_spec(
+    if (cfg_.text.is_moe && w_.mtp.loaded) {
+        auto spec = make_qwen35_moe_topology_spec(
             cfg_, w_.mtp.moe, rid, comm_, max_tokens, w_.mtp.moe.host_experts.has_value(), nullptr,
             nullptr, ops::EpWireFormat::Bf16, nullptr, ep_sharing_.fully_replicated);
-        moe_ws_bytes_ =
-            (comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend)->workspace_bytes(mspec);
+        for (auto regime : {comm::MoeRegime::Decode, comm::MoeRegime::Prefill}) {
+            if (auto* backend = comm_.mtp_backend(regime)) {
+                spec.regime   = regime;
+                moe_ws_bytes_ = std::max(moe_ws_bytes_, backend->workspace_bytes(spec));
+            }
+        }
     }
 }
 
@@ -104,7 +107,20 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
     (void)s.alloc_tensor(DType::BF16, {Hk * D, max_tokens});
     (void)s.alloc_tensor(DType::BF16, {HqD * D, max_tokens});
     (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
-    if (vtp_size_ > 1U && vtp_replicas_ > 1U) {
+    if (kv_cp_ > 1U) {
+        const int cp = static_cast<int>(kv_cp_);
+        (void)s.alloc_tensor(DType::FP32, {HqD, max_tokens});
+        (void)s.alloc_tensor(DType::BF16, {D, HqD, max_tokens, cp});
+        (void)s.alloc_tensor(DType::FP32, {HqD, max_tokens, cp});
+        if (dcp_size_ > 1U) {
+            (void)s.alloc_tensor(DType::BF16, {D, HqD, max_tokens});
+            (void)s.alloc_tensor(DType::BF16, {D, Hq, max_tokens});
+            (void)s.alloc_tensor(DType::BF16, {D, Hq, max_tokens});
+            (void)s.alloc_tensor(DType::BF16, {D, Hq, max_tokens, cp});
+            (void)s.alloc_tensor(DType::FP32, {Hq, max_tokens, cp});
+        }
+    }
+    if (vtp_size_ > 1U && (vtp_replicas_ > 1U || adp_size_ > 1U)) {
         (void)s.alloc_tensor(DType::BF16, {H, max_tokens * static_cast<std::int32_t>(vtp_size_)});
         (void)s.alloc_tensor(DType::I32, {max_tokens * static_cast<std::int32_t>(vtp_size_)});
     }
@@ -115,6 +131,8 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
         ops::causal_paged_attention_ragged_workspace_capacity_bytes(geom, ctx_.mtp_kv_format, 1,
                                                                     max_tokens, 1, max_batch));
     aux = std::max(aux, moe_ws_bytes_);
+    aux = std::max(aux, attention_projection_workspace_bytes(w_.mtp.attn, Hq * D, Hk * D,
+                                                             max_tokens, attn_tp_ == 1U));
     aux = std::max(aux, ops::linear_workspace_capacity_bytes(
                             w_.mtp.input_projection.weight.qtype,
                             w_.mtp.input_projection.weight.layout, w_.mtp.input_projection.weight.n,
@@ -131,25 +149,29 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
             (void)s.alloc_tensor(DType::BF16, {H, ffn_t});
         }
         (void)s.alloc_tensor(DType::BF16, {local_I, ffn_t});
+        const auto& down = w_.mtp.dense.down;
+        aux              = std::max(aux, ops::linear_workspace_capacity_bytes(
+                                down.weight.qtype, down.weight.layout, down.weight.n, down.weight.k,
+                                down.policy, 1, ffn_t, false, tp_size_ == 1U));
         aux = std::max(aux, ops::linear_swiglu_workspace_capacity_bytes(
                                 w_.mtp.dense.gate_up.weight.qtype,
                                 w_.mtp.dense.gate_up.weight.layout, w_.mtp.dense.gate_up.weight.n,
                                 w_.mtp.dense.gate_up.weight.k, w_.mtp.dense.gate_up.policy, 1,
                                 ffn_t));
     }
-    if (w_.proposal.loaded) {
-        const ops::CandidateSpec cspec{ops::CandidateKind::Top1, 1,
-                                       w_.proposal.indexed ? 0 : w_.vocab_shard_begin,
-                                       static_cast<std::int32_t>(w_.token_domain()),
-                                       w_.proposal.indexed ? &w_.proposal.token_ids : nullptr};
+    if (w_.mtp_proposal.loaded) {
+        const ops::CandidateSpec cspec{
+            ops::CandidateKind::Top1, 1, w_.mtp_proposal.indexed ? 0 : w_.vocab_shard_begin,
+            static_cast<std::int32_t>(w_.token_domain()),
+            w_.mtp_proposal.indexed ? &w_.mtp_proposal.token_ids : nullptr};
         aux = std::max(aux, ops::linear_candidates_workspace_capacity_bytes(
-                                w_.proposal.head.weight.qtype, w_.proposal.head.weight.layout,
-                                w_.proposal.head.weight.n, w_.proposal.head.weight.k, cspec,
-                                w_.proposal.head.policy, 1,
-                                max_batch * static_cast<std::int32_t>(vtp_size_)));
+                                w_.mtp_proposal.head.weight.qtype,
+                                w_.mtp_proposal.head.weight.layout, w_.mtp_proposal.head.weight.n,
+                                w_.mtp_proposal.head.weight.k, cspec, w_.mtp_proposal.head.policy,
+                                1, max_batch * static_cast<std::int32_t>(vtp_size_)));
     }
     (void)s.alloc_bytes(aux);
-    return s.peak_bytes(256) + (std::size_t{2} << 20);
+    return s.peak_bytes(256);
 }
 
 void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,
@@ -175,6 +197,7 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
 
     auto scope = ws.scope();
 
+    const auto regime      = ragged ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode;
     auto run_adp_dense_ffn = [&](Tensor* res_inout, std::int32_t n_tok, bool is_zsrc) {
         auto afsc               = ws.scope();
         const std::int32_t pad  = std::max(1, T_slot);
@@ -245,8 +268,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
             din.ep_input_replicated = ep_sharing_.fully_replicated;
             din.graph_capture_mode  = graph_capture;
             const MemorySpan mws    = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
-            (void)(comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend)
-                ->dispatch_and_compute(din, m.moe.device_experts, z_out, mws, exec);
+            (void)comm_.mtp_backend(regime)->dispatch_and_compute(din, m.moe.device_experts, z_out,
+                                                                  mws, exec);
         }
         return;
     }
@@ -315,20 +338,22 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
         }
 
         const ops::RopeSpec rspec{
-            .layout         = ops::RopeLayout::SplitHalf,
-            .rotary_dim     = static_cast<std::int32_t>(tc.rotary_dim),
-            .theta          = tc.rope_theta,
-            .mrope_sections = tc.mrope_interleaved ? std::array<std::int32_t, 3>{0, 0, 0} : tc.mrope_section,
+            .layout            = ops::RopeLayout::SplitHalf,
+            .rotary_dim        = static_cast<std::int32_t>(tc.rotary_dim),
+            .theta             = tc.rope_theta,
+            .mrope_sections    = tc.mrope_section,
+            .mrope_interleaved = tc.mrope_interleaved,
         };
         ops::AttentionMathOptions aopts{};
         aopts.hadamard_k = ctx_.mtp_kv_format.hadamard_k;
         aopts.hadamard_v = ctx_.mtp_kv_format.hadamard_v;
 
         Tensor attn_out = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+        const Tensor& rope_pos = rope_positions.data ? rope_positions : positions;
         if (ragged != nullptr) {
             Tensor q3 = q.view({D, Hq, T}), k3 = k.view({D, Hk, T}), v3 = v.view({D, Hk, T});
             Tensor g3 = g.view({D, Hq, T}), o3 = attn_out.view({D, Hq, T});
-            ops::rmsnorm_rope(positions, m.attn.query_norm, m.attn.key_norm, tc.rms_norm_eps, rspec,
+            ops::rmsnorm_rope(rope_pos, m.attn.query_norm, m.attn.key_norm, tc.rms_norm_eps, rspec,
                               q3, k3, exec, true);
             if (kv_cp_ == 1U) {
                 aopts.output_gate = &g3;
@@ -365,7 +390,6 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
         } else {
             Tensor q4 = q.view({D, Hq, W, B}), k4 = k.view({D, Hk, W, B}), v4 = v.view({D, Hk, W, B});
             Tensor g4 = g.view({D, Hq, W, B}), o4 = attn_out.view({D, Hq, W, B});
-            const Tensor& rope_pos = (rope_positions.data != nullptr) ? rope_positions : positions;
             ops::rmsnorm_rope(rope_pos, m.attn.query_norm, m.attn.key_norm, tc.rms_norm_eps, rspec,
                               q4, k4, exec, true);
             if (kv_cp_ == 1U) {
@@ -461,8 +485,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
             din.ep_input_replicated = ep_sharing_.fully_replicated;
             din.graph_capture_mode  = graph_capture;
             const MemorySpan mws    = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
-            (void)(comm_.mtp_moe_backend ? comm_.mtp_moe_backend : comm_.moe_backend)
-                ->dispatch_and_compute(din, m.moe.device_experts, residual, mws, exec);
+            (void)comm_.mtp_backend(regime)->dispatch_and_compute(din, m.moe.device_experts,
+                                                                  residual, mws, exec);
         }
     }
 
@@ -486,15 +510,15 @@ void Qwen35MtpExecutor::forward_batched(const MtpStepInput& in, Tensor& norm_out
 
 void Qwen35MtpExecutor::forward_ragged_history(const Tensor& token_ids, const Tensor& conditioning,
                                                const Tensor& embedding_enabled,
-                                               const Tensor& positions,
+                                               const Tensor& rope_positions,
                                                const ops::RaggedBatchView& batch,
                                                const ops::PagedKvTrackView& mtp_kv,
                                                WorkspaceArena& workspace, const ExecutionView& exec,
                                                std::int32_t slot_tokens, bool zero_source) const {
     Tensor empty_norm{};
-    run_mtp_core(token_ids, conditioning, embedding_enabled, positions, positions, Tensor{}, Tensor{}, &batch,
-                 mtp_kv, 1, batch.num_seqs, slot_tokens, false, zero_source, empty_norm, nullptr,
-                 workspace, exec);
+    run_mtp_core(token_ids, conditioning, embedding_enabled, batch.positions, rope_positions,
+                 Tensor{}, Tensor{}, &batch, mtp_kv, 1, batch.num_seqs, slot_tokens, false,
+                 zero_source, empty_norm, nullptr, workspace, exec);
 }
 
 void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
@@ -503,12 +527,15 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
                                      model::ProposalHeadMode proposal_head, Tensor& out_tokens,
                                      WorkspaceArena& workspace, const ExecutionView& exec) const {
     if (proposal_head == model::ProposalHeadMode::Full) {
-        vocab.propose_top1(norm_hidden, w_.output_head.weight, logical_positions, live_rows,
-                           out_tokens, workspace, exec);
+        auto cfg   = vocab.config();
+        cfg.policy = w_.mtp_output_head.policy;
+        common::CoupledVocabExecutor(cfg).propose_top1(norm_hidden, w_.mtp_output_head.weight,
+                                                       logical_positions, live_rows, out_tokens,
+                                                       workspace, exec);
         return;
     }
 
-    if (!w_.proposal.loaded) {
+    if (!w_.mtp_proposal.loaded) {
         throw std::invalid_argument("Qwen35: optimized MTP proposal head is missing");
     }
     const std::int32_t B = norm_hidden.ne[1];
@@ -518,24 +545,24 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
     const ops::CandidateSpec cspec{
         .kind              = ops::CandidateKind::Top1,
         .k                 = 1,
-        .token_begin       = w_.proposal.indexed ? 0 : w_.vocab_shard_begin,
+        .token_begin       = w_.mtp_proposal.indexed ? 0 : w_.vocab_shard_begin,
         .token_domain      = static_cast<std::int32_t>(w_.token_domain()),
-        .row_to_global_ids = w_.proposal.indexed ? &w_.proposal.token_ids : nullptr,
+        .row_to_global_ids = w_.mtp_proposal.indexed ? &w_.mtp_proposal.token_ids : nullptr,
     };
     Tensor gathered_4d{};
     if (vtp_size_ > 1U && vtp_replicas_ > 1U && comm_.vtp_group != nullptr) {
         Tensor h_all = workspace.alloc_tensor(DType::BF16, {H, B * G});
         group_all_gather(comm_.vtp_group, norm_hidden, h_all, exec);
         Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, B * G});
-        ops::linear_candidates(h_all, w_.proposal.head.weight, local_keys, cspec,
-                               w_.proposal.head.policy, workspace, exec);
+        ops::linear_candidates(h_all, w_.mtp_proposal.head.weight, local_keys, cspec,
+                               w_.mtp_proposal.head.policy, workspace, exec);
         gathered_4d = workspace.alloc_tensor(DType::I64, {1, 1, B, G});
         group_all_to_all(comm_.vtp_group, local_keys, gathered_4d, static_cast<std::size_t>(B),
                          exec);
     } else {
         Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, B});
-        ops::linear_candidates(norm_hidden, w_.proposal.head.weight, local_keys, cspec,
-                               w_.proposal.head.policy, workspace, exec);
+        ops::linear_candidates(norm_hidden, w_.mtp_proposal.head.weight, local_keys, cspec,
+                               w_.mtp_proposal.head.policy, workspace, exec);
         if (vtp_size_ > 1U && comm_.vtp_group != nullptr) {
             gathered_4d = workspace.alloc_tensor(DType::I64, {1, 1, B, G});
             group_all_gather(comm_.vtp_group, local_keys, gathered_4d, exec);

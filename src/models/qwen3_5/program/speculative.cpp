@@ -619,7 +619,8 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            common::SamplingPathKind::FastGreedy, // Shared across sampling modes!
+            b.tcnt_t.data ? common::SamplingPathKind::CandidateMasked
+                          : common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             false,
             1,
@@ -632,7 +633,8 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            common::SamplingPathKind::FastGreedy,
+            b.tcnt_t.data ? common::SamplingPathKind::CandidateMasked
+                          : common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             false,
             1,

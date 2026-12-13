@@ -16,8 +16,6 @@ namespace ninfer::models::qwen3_5 {
 
 namespace {
 
-constexpr std::size_t kWorkspaceAlignPadBytes = std::size_t{4} << 20; // 4 MiB deterministic alignment cushion
-
 KvQuantMode to_qwen_kv_quant(model::KvQuantKind k) noexcept {
     switch (k) {
         case model::KvQuantKind::Bf16: return KvQuantMode::Bf16;
@@ -247,14 +245,15 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     tok                     = weights.tokenizer;
     const auto token_domain = weights.token_domain();
+    const auto& proposal    = enable_mtp ? weights.mtp_proposal : weights.dflash_proposal;
     if (weights.owns_lm_head &&
-        ((optimized && !weights.proposal.loaded) || (enable_mtp && !weights.mtp.loaded) ||
+        ((optimized && !proposal.loaded) || (enable_mtp && !weights.mtp.loaded) ||
          (enable_dflash && !weights.dflash.loaded))) {
         throw std::invalid_argument("Qwen35Instance: missing requested draft or proposal weights");
     }
-    if (weights.proposal.indexed) {
-        const auto& ids = weights.proposal.token_ids;
-        if (ids.dtype != DType::I32 || ids.numel() != weights.proposal.head.weight.n) {
+    if (proposal.indexed) {
+        const auto& ids = proposal.token_ids;
+        if (ids.dtype != DType::I32 || ids.numel() != proposal.head.weight.n) {
             throw std::invalid_argument("Qwen35Instance: invalid proposal token mapping");
         }
         std::vector<TokenId> mapping(static_cast<std::size_t>(ids.numel()));
@@ -413,7 +412,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const std::size_t rmeta_bytes =
         ragged_graph_layout.total_bytes +
         align_up(static_cast<std::size_t>(max_tok) * 8U * sizeof(std::int32_t) +
-                     static_cast<std::size_t>(max_seqs + 2U) * 16U * sizeof(std::int32_t) + 4096U,
+                     static_cast<std::size_t>(max_seqs + 2U) * 19U * sizeof(std::int32_t) + 4096U,
                  256U);
     ragged_meta_dev = DeviceBuffer(config.device_id, rmeta_bytes);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, ragged_meta_dev.size());
@@ -489,6 +488,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         (void)plan.alloc_tensor(DType::BF16, {hidden, max_tok}); // paired hidden states
         (void)plan.alloc_tensor(DType::I32, {max_tok});          // token IDs
         (void)plan.alloc_tensor(DType::I32, {max_tok});          // positions
+        (void)plan.alloc_tensor(DType::I32, {max_tok, 3});       // paired M-RoPE positions
         (void)plan.alloc_bytes(mtp_exec->workspace_bytes(max_tok, max_graph_batch));
     }
     if (dflash_exec) {
@@ -515,7 +515,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         (void)plan.alloc_tensor(DType::I32, {max_b});
         (void)plan.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
     }
-    const auto llm_ws_bytes = align_up(plan.peak_bytes() + kWorkspaceAlignPadBytes, 256U);
+    const auto llm_ws_bytes = plan.peak_bytes(256U);
 
     const auto max_staging =
         OutputStagingLayout::compute(max_graph_batch, max_w, true, true, kMaxTopLogprobs);
@@ -582,8 +582,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
             mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, init_stage_bytes);
         }
 
-        ws_bytes = align_up(
-            std::max(llm_ws_bytes, vision_pool_plan.workspace_bytes + kWorkspaceAlignPadBytes), 256U);
+        ws_bytes = align_up(std::max(llm_ws_bytes, vision_pool_plan.workspace_bytes), 256U);
     }
 
     ws_dev   = DeviceBuffer(config.device_id, ws_bytes);
@@ -776,7 +775,7 @@ void Qwen35InstanceState::init_comm_groups() {
             config.max_prefill_tokens,
             static_cast<std::size_t>(max_graph_batch) *
                 static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
-        const std::size_t mrope_bytes = pp_max_toks * 3U * sizeof(std::int32_t);
+        const std::size_t mrope_bytes = (pp_max_toks + max_graph_batch) * 3U * sizeof(std::int32_t);
         const std::size_t slot_bytes  = align_up(
             static_cast<std::size_t>(model_cfg.text.hidden_size) * pp_max_toks * 2U + mrope_bytes,
             4096U);
@@ -877,31 +876,11 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
     const std::string pre_req = resolve_req(config.moe_prefill_backend);
 
     struct CacheKey {
-        std::array<int, 7> fmt{};
+        std::array<int, 14> fmt{};
         std::string plugin_name;
         bool operator==(const CacheKey&) const = default;
     };
     std::vector<std::pair<CacheKey, comm::MoeBackend*>> cache;
-
-    auto resolve_plugin = [&](const comm::MoeTopologySpec& mspec,
-                              const std::string& requested) -> std::shared_ptr<comm::MoeBackendPlugin> {
-        if (!requested.empty() && requested != "auto") {
-            auto pl = comm::MoeBackendRegistry::instance().find(requested);
-            if (!pl) {
-                throw std::invalid_argument("Qwen35Backend: unknown moe_backend '" + requested + "'");
-            }
-            if (pl->priority(mspec) < 0) {
-                throw std::invalid_argument("Qwen35Backend: moe_backend '" + requested +
-                                            "' is incompatible with this topology/transport");
-            }
-            return pl;
-        }
-        auto pl = comm::MoeBackendRegistry::instance().select(mspec);
-        if (!pl) {
-            throw std::runtime_error("Qwen35Backend: no matching MoeBackend plugin");
-        }
-        return pl;
-    };
 
     auto get_or_make = [&](const MoeFfnWeights& mw, comm::MoeRegime regime,
                            const std::string& requested) -> comm::MoeBackend* {
@@ -910,7 +889,8 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
             model_cfg, mw, rid, comm_bindings, max_tok, layer_offload, &dev_ctx,
             layer_offload ? &expert_cache->cache() : nullptr, ep_wire_format,
             config.host_offload_busy, ep_sharing.fully_replicated, regime);
-        auto plugin = resolve_plugin(mspec, requested);
+        auto plugin = comm::MoeBackendRegistry::instance().resolve(
+            mspec, requested == "auto" ? std::string_view{} : std::string_view{requested});
         const CacheKey key{
             {
                 static_cast<int>(mw.device_experts.gate_up.format),
@@ -918,7 +898,14 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
                 static_cast<int>(mw.device_experts.down.format),
                 static_cast<int>(mw.device_experts.down.layout),
                 static_cast<int>(mw.shared_gate_up.weight.qtype),
+                static_cast<int>(mw.shared_gate_up.weight.layout),
                 static_cast<int>(mw.shared_down.weight.qtype),
+                static_cast<int>(mw.shared_down.weight.layout),
+                static_cast<int>(mw.gate_up_policy),
+                static_cast<int>(mw.down_policy),
+                static_cast<int>(mw.shared_gate_up.policy),
+                static_cast<int>(mw.shared_down.policy),
+                static_cast<int>(regime),
                 static_cast<int>(layer_offload),
             },
             std::string(plugin->name()),
@@ -948,8 +935,10 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
         comm_bindings.moe_backend = comm_bindings.layer_moe_backends[0];
     }
     if (weights.mtp.loaded) {
-        comm_bindings.mtp_moe_backend =
+        comm_bindings.mtp_moe_decode_backend =
             get_or_make(weights.mtp.moe, comm::MoeRegime::Decode, dec_req);
+        comm_bindings.mtp_moe_prefill_backend =
+            get_or_make(weights.mtp.moe, comm::MoeRegime::Prefill, pre_req);
     }
     if (comm_bindings.moe_backend != nullptr && rid.ep.size > 1U) {
         auto* dec0 = comm_bindings.moe_backend_for_layer(0, comm::MoeRegime::Decode);

@@ -74,44 +74,71 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     auto& ws         = ctx.workspace;
     const auto& rid  = st.topo.rank(st.config.rank);
 
+    if (!any_mrope) { return {}; }
+
+    // Pack in lane order, retaining command order within each lane. Both the feature
+    // columns and the [N,3] + [3,S] coordinate tables then have contiguous local views.
+    const auto lanes = use_adp ? rid.adp.size : 1U;
+    const auto local = use_adp ? rid.adp.rank : 0U;
+    std::vector<std::vector<std::size_t>> rows(lanes);
+    if (use_adp) {
+        for (std::size_t i = 0; i < cmd.work.size(); ++i) {
+            rows[cmd.work[i].seq_id % lanes].push_back(i);
+        }
+    } else {
+        rows[0] = active_indices;
+    }
+    if (rows[local].size() != static_cast<std::size_t>(S) || h_cu.back() != N ||
+        (adp_zero_local && N != 0)) {
+        throw std::invalid_argument("Qwen35: inconsistent ragged vision batch");
+    }
+    const bool producer = st.weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U;
     std::vector<std::int32_t> h_pos_3d;
-    if (any_mrope && N > 0) {
-        h_pos_3d.resize(static_cast<std::size_t>(N) * 3U, 0);
-        for (std::int32_t s = 0; s < S; ++s) {
-            const auto& w         = cmd.work[active_indices[static_cast<std::size_t>(s)]];
-            const std::int32_t b0 = h_cu[static_cast<std::size_t>(s)];
-            const std::int32_t n  = h_cu[static_cast<std::size_t>(s + 1)] - b0;
-            std::shared_ptr<const VisionHostEntry> mrope_src;
-            if (w.mrope.host_positions_handle != 0U) {
-                if (auto ent = st.vision_store.find(w.mrope.host_positions_handle);
-                    ent != nullptr && !ent->mrope_positions.empty()) {
-                    mrope_src = std::move(ent);
-                }
-            }
-            if (mrope_src == nullptr && !w.multimodal_slices.empty()) {
-                for (const auto& sl : w.multimodal_slices) {
-                    if (auto ent = st.vision_store.find(sl.media_handle);
-                        ent != nullptr && !ent->mrope_positions.empty()) {
-                        mrope_src = std::move(ent);
-                        break;
+    {
+        const auto length = [](const model::SequenceStepWork& w) {
+            return w.kind == model::SequenceWorkKind::Prefill ? w.input_tokens.size() : 1U;
+        };
+        for (const auto& lane : rows) {
+            std::size_t n = 0;
+            for (auto idx : lane) { n += length(cmd.work[idx]); }
+            const auto base = h_pos_3d.size();
+            h_pos_3d.resize(base + 3 * (n + lane.size()));
+            if (!producer) { continue; }
+            std::size_t col = 0;
+            for (std::size_t s = 0; s < lane.size(); ++s) {
+                const auto& w = cmd.work[lane[s]];
+                const auto& m = w.mrope;
+                auto source   = st.vision_store.find(m.host_positions_handle);
+                if (!source && !m.host_positions_handle) {
+                    for (const auto& slice : w.multimodal_slices) {
+                        auto entry = st.vision_store.find(slice.media_handle);
+                        if (entry && !entry->mrope_positions.empty()) {
+                            source = std::move(entry);
+                            break;
+                        }
                     }
                 }
-            }
-            for (std::int32_t i = 0; i < n; ++i) {
-                const std::uint32_t lp = w.token_offset + static_cast<std::uint32_t>(i);
-                const std::size_t col  = static_cast<std::size_t>(b0 + i);
-                if (mrope_src != nullptr && lp < mrope_src->seq_len) {
-                    const std::size_t slen = mrope_src->seq_len;
-                    h_pos_3d[0 * N + col]  = mrope_src->mrope_positions[0 * slen + lp];
-                    h_pos_3d[1 * N + col]  = mrope_src->mrope_positions[1 * slen + lp];
-                    h_pos_3d[2 * N + col]  = mrope_src->mrope_positions[2 * slen + lp];
-                } else {
-                    const std::int32_t p = static_cast<std::int32_t>(lp) +
-                                           (w.mrope.enabled ? w.mrope.t_delta : 0);
-                    h_pos_3d[0 * N + col] = p;
-                    h_pos_3d[1 * N + col] = p;
-                    h_pos_3d[2 * N + col] = p;
+                if (((m.host_positions_handle || !w.multimodal_slices.empty()) && !source) ||
+                    (source && (!source->seq_len ||
+                                source->mrope_positions.size() != 3ULL * source->seq_len))) {
+                    throw std::invalid_argument(
+                        "Qwen35: missing or malformed M-RoPE prompt positions");
                 }
+                const std::array delta{m.t_delta, m.h_delta, m.w_delta};
+                for (std::size_t a = 0; a < 3; ++a) {
+                    const auto position = [&](std::size_t p) {
+                        if (source && p < source->seq_len) {
+                            return source->mrope_positions[a * source->seq_len + p];
+                        }
+                        return static_cast<std::int32_t>(p) + (m.enabled ? delta[a] : 0);
+                    };
+                    for (std::size_t i = 0; i < length(w); ++i) {
+                        h_pos_3d[base + a * n + col + i] = position(w.token_offset + i);
+                    }
+                    h_pos_3d[base + 3 * (n + s) + a] =
+                        w.token_offset ? position(w.token_offset - 1U) : 0;
+                }
+                col += length(w);
             }
         }
     }
@@ -120,10 +147,9 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     // Under TP/PCP > 1, Stage-0 producer (tp.rank==0 && pcp.rank==0) encodes/gathers and broadcasts vis_feats_t.
     Tensor vis_feats_t{};
     std::vector<std::int32_t> h_vis_cols;
-    if (!adp_zero_local && st.weights.owns_embedding && st.model_cfg.vision.has_value()) {
-        const bool is_vis_producer =
-            (rid.tp.rank == 0U && rid.pcp.rank == 0U && st.vision_encoder != nullptr &&
-             st.vision_output_pool.has_value());
+    if (st.weights.owns_embedding && st.model_cfg.vision.has_value()) {
+        std::int32_t total = 0;
+        std::int32_t first = 0;
         struct VisGatherCopy {
             std::vector<std::uint32_t> blocks;
             std::uint32_t src_col = 0;
@@ -139,54 +165,63 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         std::vector<VisEncodeMiss> misses;
         std::size_t total_staging_bytes = 0U;
 
-        for (std::int32_t s = 0; s < S; ++s) {
-            const auto& w             = cmd.work[active_indices[static_cast<std::size_t>(s)]];
-            const std::int32_t b0     = h_cu[static_cast<std::size_t>(s)];
-            const std::uint32_t c_beg = w.token_offset;
-            const std::uint32_t c_end =
-                w.token_offset + static_cast<std::uint32_t>(w.input_tokens.size());
-            for (const auto& sl : w.multimodal_slices) {
-                const std::uint32_t ov_beg = std::max(c_beg, sl.token_position);
-                const std::uint32_t ov_end =
-                    std::min(c_end, sl.token_position + sl.token_count);
-                if (ov_end <= ov_beg) { continue; }
-                const std::uint32_t cnt = ov_end - ov_beg;
-                for (std::uint32_t k = 0; k < cnt; ++k) {
-                    h_vis_cols.push_back(b0 + static_cast<std::int32_t>((ov_beg - c_beg) + k));
-                }
-                if (is_vis_producer) {
-                    const Hash128 key = resolve_slice_vision_key(sl);
-                    auto acq          = st.vision_output_pool->acquire_or_lookup(key, sl.token_count);
-                    if (!acq.cache_hit) {
-                        const auto ent = st.vision_store.find(sl.media_handle);
-                        if (ent == nullptr || ent->item == nullptr) {
-                            throw std::runtime_error(
-                                "Qwen35 vision cache miss without resident host VisionHostEntry");
+        for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+            if (lane == local) { first = total; }
+            for (std::size_t s = 0; s < rows[lane].size(); ++s) {
+                const auto& w             = cmd.work[rows[lane][s]];
+                const std::uint32_t c_beg = w.token_offset;
+                const std::uint32_t c_end =
+                    w.token_offset + static_cast<std::uint32_t>(w.input_tokens.size());
+                for (const auto& sl : w.multimodal_slices) {
+                    const std::uint32_t ov_beg = std::max(c_beg, sl.token_position);
+                    const std::uint32_t ov_end =
+                        std::min(c_end, sl.token_position + sl.token_count);
+                    if (ov_end <= ov_beg) { continue; }
+                    const std::uint32_t cnt = ov_end - ov_beg;
+                    total += static_cast<std::int32_t>(cnt);
+                    if (lane == local) {
+                        for (std::uint32_t k = 0; k < cnt; ++k) {
+                            h_vis_cols.push_back(h_cu[s] +
+                                                 static_cast<std::int32_t>(ov_beg - c_beg + k));
                         }
-                        auto vb = qwen::vision::build_unit_encoder_batch(
-                            *ent->item, sl.temporal_index, *st.model_cfg.vision);
-                        const std::size_t req_stage =
-                            align_up(st.vision_encoder->staging_bytes(vb.patches, 1U), 256U);
-                        total_staging_bytes += req_stage;
-                        misses.push_back(VisEncodeMiss{
-                            .batch         = std::move(vb),
-                            .blocks        = acq.blocks,
-                            .feature_count = sl.token_count,
-                            .staging_bytes = req_stage,
+                    }
+                    if (producer) {
+                        if (!st.vision_output_pool || !st.vision_encoder) {
+                            throw std::runtime_error("Qwen35: vision producer is unavailable");
+                        }
+                        const Hash128 key = resolve_slice_vision_key(sl);
+                        auto acq = st.vision_output_pool->acquire_or_lookup(key, sl.token_count);
+                        if (!acq.cache_hit) {
+                            const auto ent = st.vision_store.find(sl.media_handle);
+                            if (ent == nullptr || ent->item == nullptr) {
+                                throw std::runtime_error("Qwen35 vision cache miss without "
+                                                         "resident host VisionHostEntry");
+                            }
+                            auto vb = qwen::vision::build_unit_encoder_batch(
+                                *ent->item, sl.temporal_index, *st.model_cfg.vision);
+                            const std::size_t req_stage =
+                                align_up(st.vision_encoder->staging_bytes(vb.patches, 1U), 256U);
+                            total_staging_bytes += req_stage;
+                            misses.push_back(VisEncodeMiss{
+                                .batch         = std::move(vb),
+                                .blocks        = acq.blocks,
+                                .feature_count = sl.token_count,
+                                .staging_bytes = req_stage,
+                            });
+                        }
+                        vcopies.push_back(VisGatherCopy{
+                            .blocks  = std::move(acq.blocks),
+                            .src_col = ov_beg - sl.token_position,
+                            .count   = cnt,
                         });
                     }
-                    vcopies.push_back(VisGatherCopy{
-                        .blocks  = std::move(acq.blocks),
-                        .src_col = ov_beg - sl.token_position,
-                        .count   = cnt,
-                    });
                 }
             }
         }
 
         // 1. Encode all cache misses inside a temporary ws scope using disjoint per-unit pinned staging
         //    (zero host-device sync, zero DMA aliasing), then scatter async D2D into paged pool blocks.
-        if (is_vis_producer && !misses.empty()) {
+        if (!misses.empty()) {
             auto& slot_stage = st.slot_vision_staging_pinned[cmd.flight_slot];
             if (slot_stage.size() < total_staging_bytes) {
                 slot_stage = PinnedHostBuffer(total_staging_bytes);
@@ -219,11 +254,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             }
         }
 
-        // 2. Gather overlapping features from paged VisionOutputPool blocks into vis_feats_t (async D2D).
-        if (!h_vis_cols.empty()) {
-            const std::int32_t vf_n = static_cast<std::int32_t>(h_vis_cols.size());
-            vis_feats_t             = ws.alloc_tensor(DType::BF16, {H, vf_n});
-            if (is_vis_producer) {
+        // Broadcast the same extent on every TP/PCP rank, including lanes with no rows.
+        if (total > 0) {
+            Tensor all_vis_feats = ws.alloc_tensor(DType::BF16, {H, total});
+            if (producer) {
                 const std::size_t feat_bytes = static_cast<std::size_t>(H) * 2U;
                 const std::uint32_t blk_f    = st.vision_output_pool->block_features();
                 std::uint32_t dst_col        = 0U;
@@ -236,7 +270,7 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                         const std::uint32_t take   = std::min(rem, blk_f - in_blk);
                         const std::size_t bytes    = static_cast<std::size_t>(take) * feat_bytes;
                         copy_bytes_async(
-                            vis_feats_t.memory_span().subspan(
+                            all_vis_feats.memory_span().subspan(
                                 static_cast<std::size_t>(dst_col) * feat_bytes, bytes),
                             st.vision_output_pool->const_block_span(vc.blocks[bi])
                                 .subspan(static_cast<std::size_t>(in_blk) * feat_bytes, bytes),
@@ -247,11 +281,12 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                     }
                 }
             }
-            if (st.comm_bindings.tp_group != nullptr && !use_adp) {
-                group_broadcast(st.comm_bindings.tp_group, vis_feats_t, 0U, exec);
-            }
-            if (st.comm_bindings.pcp_group != nullptr) {
-                group_broadcast(st.comm_bindings.pcp_group, vis_feats_t, 0U, exec);
+            // ADP lanes are a partition of TP. Broadcasting over TP reaches every lane.
+            group_broadcast(st.comm_bindings.tp_group, all_vis_feats, 0U, exec);
+            group_broadcast(st.comm_bindings.pcp_group, all_vis_feats, 0U, exec);
+            if (!h_vis_cols.empty()) {
+                vis_feats_t =
+                    all_vis_feats.slice(1, first, static_cast<std::int32_t>(h_vis_cols.size()));
             }
         }
     }
@@ -286,7 +321,40 @@ public:
 
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
         model::MultimodalExpandResult result{};
-        if (!model_cfg_.vision.has_value() || input.media.empty()) { return result; }
+        constexpr std::string_view image = "<|image_pad|>", video = "<|video_pad|>";
+        std::vector<model::MediaPlaceholder> placeholders(input.placeholders.begin(),
+                                                          input.placeholders.end());
+        std::ranges::sort(placeholders, {}, &model::MediaPlaceholder::byte_begin);
+        std::vector<bool> seen(input.media.size());
+        const auto prompt_text = input.rendered_prompt;
+        std::size_t count      = 0;
+        for (std::size_t pos = 0; pos < prompt_text.size();) {
+            const auto vid = prompt_text.find(video, pos);
+            pos            = std::min(prompt_text.find(image, pos), vid);
+            if (pos == std::string_view::npos) { break; }
+            const bool is_video = pos == vid;
+            const auto end      = pos + (is_video ? video.size() : image.size());
+            if (text::overlaps(input.literal_spans, pos, end)) {
+                throw std::invalid_argument("Qwen35: media placeholder overlaps literal text");
+            }
+            if (input.placeholders.empty()) { placeholders.push_back({pos, end, count, is_video}); }
+            if (count >= placeholders.size()) {
+                throw std::invalid_argument("Qwen35: extra media placeholder");
+            }
+            const auto& ph = placeholders[count++];
+            if (ph.byte_begin != pos || ph.byte_end != end || ph.is_video != is_video ||
+                ph.media_index >= input.media.size() || seen[ph.media_index] ||
+                input.media[ph.media_index].kind != (is_video ? "video" : "image")) {
+                throw std::invalid_argument("Qwen35: invalid media placeholder");
+            }
+            seen[ph.media_index] = true;
+            pos                  = end;
+        }
+        if (count != input.media.size() || count != placeholders.size()) {
+            throw std::invalid_argument("Qwen35: media and placeholder counts differ");
+        }
+        if (input.media.empty()) { return result; }
+        if (!model_cfg_.vision) { throw std::invalid_argument("Qwen35: missing vision config"); }
         const auto& vcfg  = *model_cfg_.vision;
         const auto& vopts = model_cfg_.vision_preprocessor;
         const std::uint32_t m2 = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
@@ -321,51 +389,6 @@ public:
                     {}, RequestErrorSource::Frontend);
             }
             items.push_back(std::move(item));
-        }
-
-        // 2. Resolve template-level media placeholders (strictly outside literal_spans).
-        std::vector<model::MediaPlaceholder> placeholders;
-        if (!input.placeholders.empty()) {
-            placeholders.assign(input.placeholders.begin(), input.placeholders.end());
-        } else {
-            // Fallback for direct L2 callers: locate template-only <|image_pad|>/<|video_pad|>.
-            constexpr std::string_view kImg = "<|image_pad|>";
-            constexpr std::string_view kVid = "<|video_pad|>";
-            const std::string_view src      = input.rendered_prompt;
-            for (std::size_t pos = 0; pos < src.size() && placeholders.size() < input.media.size();) {
-                const auto p_img = src.find(kImg, pos);
-                const auto p_vid = src.find(kVid, pos);
-                const auto p     = std::min(p_img, p_vid);
-                if (p == std::string_view::npos) break;
-                const bool is_vid      = (p == p_vid && p != p_img);
-                const std::size_t plen = is_vid ? kVid.size() : kImg.size();
-                if (!text::overlaps(input.literal_spans, p, p + plen)) {
-                    placeholders.push_back(model::MediaPlaceholder{
-                        p, p + plen, placeholders.size(), is_vid});
-                }
-                pos = p + plen;
-            }
-        }
-        if (placeholders.size() != input.media.size()) {
-            throw std::invalid_argument(
-                "multimodal expansion placeholder count does not match media input count");
-        }
-        std::sort(placeholders.begin(), placeholders.end(),
-                  [](const model::MediaPlaceholder& a, const model::MediaPlaceholder& b) {
-                      return a.byte_begin < b.byte_begin;
-                  });
-        {
-            std::size_t prev_end = 0;
-            std::vector<bool> seen(items.size(), false);
-            for (const auto& ph : placeholders) {
-                if (ph.byte_begin < prev_end || ph.byte_end > input.rendered_prompt.size() ||
-                    ph.byte_end <= ph.byte_begin || ph.media_index >= items.size() ||
-                    seen[ph.media_index]) {
-                    throw std::invalid_argument("invalid multimodal placeholder byte range");
-                }
-                seen[ph.media_index] = true;
-                prev_end             = ph.byte_end;
-            }
         }
 
         // 3. Expand per-temporal-unit video timestamps (<X.X seconds><|vision_start|>...<|vision_end|>)

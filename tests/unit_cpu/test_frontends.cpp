@@ -536,9 +536,13 @@ TEST_CASE("Sampling overrides preserve explicit zeros independently of the rende
     CHECK(explicit_zero.sampling.top_k == 0);
     auto fe = make_qwen_text_frontend(qwen4_config());
     for (const auto penalty : {0.0f, 1.5f}) {
+        ninfer::ModelSamplingDefaults defaults{};
+        defaults.thinking     = {.temperature = 1.0f, .top_k = 20, .top_p = 0.95f, .presence_penalty = penalty};
+        defaults.non_thinking = {.temperature = 0.7f, .top_k = 20, .top_p = 0.8f, .presence_penalty = 1.5f};
+        defaults.has_presets  = true;
         for (const auto enabled : {false, true}) {
             req.enable_thinking = enabled;
-            const auto pp       = fe->prepare_prompt(req, {.thinking_presence_penalty = penalty});
+            const auto pp       = fe->prepare_prompt(req, {.sampling_defaults = defaults});
             const auto& preset  = pp.sampling_defaults;
             CHECK(preset.temperature == doctest::Approx(enabled ? 1.0f : 0.7f));
             CHECK(preset.top_p == doctest::Approx(enabled ? 0.95f : 0.8f));

@@ -1621,7 +1621,11 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
         frontend::TextFrontendConfig cfg;
         cfg.model_id = "opaque";
         auto scfg    = make_serve_cfg("u", 19, ServingRole::Unified, cfg.model_id);
-        scfg.engine.model_spec.thinking_presence_penalty = penalty;
+        scfg.engine.model_spec.sampling_defaults.has_presets = true;
+        scfg.engine.model_spec.sampling_defaults.thinking = {
+            .temperature = 1.0f, .top_k = 20, .top_p = 0.95f, .presence_penalty = penalty};
+        scfg.engine.model_spec.sampling_defaults.non_thinking = {
+            .temperature = 0.7f, .top_k = 20, .top_p = 0.8f, .presence_penalty = 1.5f};
         serve::ServingRuntime server(scfg, backend, frontend::make_qwen_text_frontend(cfg));
         server.start();
         router_service::RouterServerConfig rcfg;

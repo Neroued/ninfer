@@ -254,7 +254,7 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
 #pragma unroll
         for (int s = 0; s < kStages; ++s) {
             common::cta_mbarrier_init(&tile.full[s], S::kPureTma ? 1 : (kProdThreads + 1));
-            common::cta_mbarrier_init(&tile.empty[s], active_consumers);
+            common::cta_mbarrier_init(&tile.empty[s], active_consumers * 32);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -511,8 +511,7 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
                 }
             }
         }
-        __syncwarp();
-        if (lane == 0) { common::cta_mbarrier_arrive(&tile.empty[st]); }
+        common::cta_mbarrier_arrive(&tile.empty[st]);
         if (++st == kStages) {
             st = 0;
             phase ^= 1;
@@ -708,7 +707,7 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
 #pragma unroll
         for (int s = 0; s < kStages; ++s) {
             common::cta_mbarrier_init(&tile.full[s], S::kPureTma ? 1 : (kProdThreads + 1));
-            common::cta_mbarrier_init(&tile.empty[s], active_consumers);
+            common::cta_mbarrier_init(&tile.empty[s], active_consumers * 32);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -952,8 +951,7 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                 }
             }
         }
-        __syncwarp();
-        if (lane == 0) { common::cta_mbarrier_arrive(&tile.empty[st]); }
+        common::cta_mbarrier_arrive(&tile.empty[st]);
         if (++st == kStages) {
             st = 0;
             phase ^= 1;

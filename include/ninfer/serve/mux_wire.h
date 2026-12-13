@@ -22,7 +22,7 @@ namespace ninfer::serve {
 
 // Resolve the same sampling policy for direct execution, retries, and both PD stages.
 [[nodiscard]] model::SamplingConfig resolve_sampling(const protocol::SamplingParams& params,
-                                                     const frontend::SamplingPreset& defaults);
+                                                     const SamplingPreset& defaults);
 
 struct MuxMediaPlaceholder {
     std::uint64_t byte_begin  = 0;
@@ -197,7 +197,7 @@ struct MuxHello {
     Hash128 draft_abi_hash{};
     std::vector<std::byte> pd_layout_blob{};
     std::uint32_t replica_count      = 1;
-    float thinking_presence_penalty  = 0.0f;
+    ModelSamplingDefaults sampling_defaults{};
 };
 
 struct MuxTelemetryDelta {

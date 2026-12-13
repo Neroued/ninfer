@@ -91,9 +91,9 @@ struct SamplingParams {
     std::optional<float> temperature{};
     std::optional<std::int32_t> top_k{};
     std::optional<float> top_p{};
-    float min_p = 0.0f;
+    std::optional<float> min_p{};
     std::optional<float> presence_penalty{};
-    float frequency_penalty    = 0.0f;
+    std::optional<float> frequency_penalty{};
     float repetition_penalty   = 1.0f;
     std::optional<std::uint32_t> max_tokens{};
     std::uint32_t min_tokens   = 0;

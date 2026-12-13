@@ -375,8 +375,29 @@ public:
         pp.chat_protocol = protocol_;
         pp.namespace_id = cfg_.cache_namespace_id;
         pp.constraint   = request.constraint;
-        pp.sampling_defaults = {
-            .temperature = 0.7f, .top_p = 0.8f, .top_k = 20, .presence_penalty = 1.5f};
+        const SamplingPreset fallback_thinking{
+            .temperature       = 1.0f,
+            .top_k             = 20,
+            .top_p             = 0.95f,
+            .min_p             = 0.0f,
+            .presence_penalty  = 0.0f,
+            .frequency_penalty = 0.0f,
+        };
+        const SamplingPreset fallback_non_thinking =
+            qwen4 ? SamplingPreset{.temperature       = 0.7f,
+                                   .top_k             = 20,
+                                   .top_p             = 0.8f,
+                                   .min_p             = 0.0f,
+                                   .presence_penalty  = 1.5f,
+                                   .frequency_penalty = 0.0f}
+                  : fallback_thinking;
+        const SamplingPreset thinking_preset =
+            options.sampling_defaults.has_presets ? options.sampling_defaults.thinking
+                                                  : fallback_thinking;
+        const SamplingPreset non_thinking_preset =
+            options.sampling_defaults.has_presets ? options.sampling_defaults.non_thinking
+                                                  : fallback_non_thinking;
+        pp.sampling_defaults = non_thinking_preset;
 
         // Raw completions bypass chat template rendering.
         if (request.api == protocol::ApiFormat::OpenAiCompletions) {
@@ -634,11 +655,8 @@ public:
         pp.media_placeholders  = std::move(layout.media_placeholders);
         pp.starts_in_reasoning = layout.starts_in_reasoning;
         if (pp.starts_in_reasoning) {
-            pp.sampling_defaults = {.temperature      = 1.0f,
-                                    .top_p            = 0.95f,
-                                    .top_k            = 20,
-                                    .presence_penalty = options.thinking_presence_penalty};
-            pp.reasoning_close = qwen4 ? kThinkClose : kCanonicalReasoningCloseSerialization;
+            pp.sampling_defaults = thinking_preset;
+            pp.reasoning_close   = qwen4 ? kThinkClose : kCanonicalReasoningCloseSerialization;
         }
         if (!qwen4 && request.continue_final_message && !layout.messages.empty() &&
             layout.messages.back().role == "assistant") {
@@ -700,6 +718,7 @@ public:
             pp.semantic_byte_boundaries.push_back(lm.end);
             pp.semantic_boundary_roles.push_back(lm.role);
         }
+        pp.rewrite_recovery_boundary_index = rewrite_boundary_idx;
 
         // Deferred multimodal tokenization: skip dummy placeholder encoding when caller (Serve)
         // will immediately run single-pass literal_spans-protected segmented tokenization!

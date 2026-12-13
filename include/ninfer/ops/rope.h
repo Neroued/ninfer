@@ -23,7 +23,8 @@ struct RopeSpec {
     float theta                               = 10000.0F;
     float attention_scale                     = 1.0F;    // YaRN mscale multiplier applied to cos/sin
     const Tensor* inv_freq                    = nullptr; // Optional Device FP32 [rotary_dim / 2] (YaRN / LongRoPE)
-    std::array<std::int32_t, 3> mrope_sections = {0, 0, 0}; // 3D M-RoPE [T,3]: {0,0,0}=interleaved (i%3), else contiguous sections
+    std::array<std::int32_t, 3> mrope_sections = {0, 0, 0}; // 3D M-RoPE [T,3]: {0,0,0}=unbounded interleaved (i%3), else sections
+    bool mrope_interleaved                    = false;   // 3D M-RoPE with non-zero sections: false=contiguous, true=bounded interleaved
     bool vision_2d_swap_axes                  = false;   // 2D [T,2]: false => first half axis 0, second half axis 1; true => axis 1 then axis 0
 };
 

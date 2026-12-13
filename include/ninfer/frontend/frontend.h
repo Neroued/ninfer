@@ -4,6 +4,7 @@
 #include "ninfer/frontend/tool_contract.h"
 #include "ninfer/hash.h"
 #include "ninfer/protocol/types.h"
+#include "ninfer/sampling_defaults.h"
 #include "ninfer/text/byte_span.h"
 #include "ninfer/text/constraint.h"
 #include "ninfer/text/tokenizer.h"
@@ -30,7 +31,7 @@ struct PrepareOptions {
     // When true and the request has media, skip dummy placeholder tokenization so L2
     // MultimodalPreprocessor performs single-pass literal_spans-protected segmented tokenization.
     bool defer_multimodal_tokenization = false;
-    float thinking_presence_penalty    = 0.0f;
+    ModelSamplingDefaults sampling_defaults{};
 };
 
 struct MediaPlaceholderSpan {
@@ -46,13 +47,6 @@ struct SemanticBoundary {
     bool is_system_or_tools_end = false;
 };
 
-struct SamplingPreset {
-    float temperature      = 0.0f;
-    float top_p            = 1.0f;
-    std::int32_t top_k     = 0;
-    float presence_penalty = 0.0f;
-};
-
 struct PreparedPrompt {
     std::string rendered_prompt;
     std::vector<TokenId> token_ids{};
@@ -65,6 +59,7 @@ struct PreparedPrompt {
     // Byte boundaries aligned with semantic_boundary_roles (used for deferred multimodal expansion).
     std::vector<std::size_t> semantic_byte_boundaries{};
     std::vector<std::string> semantic_boundary_roles{};
+    std::optional<std::size_t> rewrite_recovery_boundary_index{};
     std::vector<SemanticBoundary> semantic_boundaries{};
     // Last unrewritten message token boundary when multi-turn history strips earlier <think> blocks.
     std::optional<std::uint32_t> rewrite_recovery_frontier{};

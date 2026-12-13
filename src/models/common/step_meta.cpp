@@ -142,19 +142,17 @@ AdpSlotPlan compute_adp_slot_plan(const model::StepCommand& cmd, std::uint32_t a
                                   std::uint32_t adp_rank, bool use_graph,
                                   std::span<const std::uint32_t> graph_buckets,
                                   std::uint32_t forced_b_slot) {
-    if (adp_size > 64U) {
-        throw std::invalid_argument("compute_adp_slot_plan: adp_size exceeds supported limit (64)");
-    }
-    if (cmd.work.size() > static_cast<std::size_t>(kMaxAdpStackBatch)) {
-        throw std::invalid_argument("compute_adp_slot_plan: batch exceeds kMaxAdpStackBatch (" +
-                                    std::to_string(kMaxAdpStackBatch) + ")");
+    if (adp_size == 0U || adp_rank >= adp_size) {
+        throw std::invalid_argument("compute_adp_slot_plan: invalid adp_size/adp_rank");
     }
     AdpSlotPlan plan{};
-    plan.adp_size = std::max<std::int32_t>(1, static_cast<std::int32_t>(adp_size));
+    plan.adp_size = static_cast<std::int32_t>(adp_size);
     plan.adp_rank = static_cast<std::int32_t>(adp_rank);
     plan.B_all    = static_cast<std::int32_t>(cmd.work.size());
-    std::array<std::int32_t, kMaxAdpStackBatch> owners{};
-    std::array<std::int32_t, kMaxAdpStackBatch> ords{};
+    plan.per_lane.assign(static_cast<std::size_t>(adp_size), 0);
+    plan.work_to_slot.assign(cmd.work.size(), 0);
+    std::vector<std::int32_t> owners(cmd.work.size(), 0);
+    std::vector<std::int32_t> ords(cmd.work.size(), 0);
 
     for (std::int32_t i = 0; i < plan.B_all; ++i) {
         const std::int32_t ow =

@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer {
@@ -177,9 +178,23 @@ public:
     [[nodiscard]] MemorySpan global_aux_span(std::string_view name) const;
 
 private:
+    struct SlotNameHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view name) const noexcept {
+            return std::hash<std::string_view>{}(name);
+        }
+    };
+    struct RowSlot {
+        MemorySpan span;
+        std::size_t stride;
+    };
+    [[nodiscard]] const RowSlot& row_slot(std::string_view name) const;
+
     FixedAuxPoolPlan plan_;
-    MemorySpan device_backing_{};
-    MemorySpan host_backing_{};
+    std::vector<MemorySpan> device_tables_;
+    std::vector<MemorySpan> host_tables_;
+    std::unordered_map<std::string, RowSlot, SlotNameHash, std::equal_to<>> row_slots_;
+    std::unordered_map<std::string, MemorySpan, SlotNameHash, std::equal_to<>> global_slots_;
 };
 
 } // namespace ninfer

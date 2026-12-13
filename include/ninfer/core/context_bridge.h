@@ -90,7 +90,6 @@ private:
         PinnedHostBuffer host_scatter;
         DeviceBuffer device_scatter;
         CopyBatch relocate_batch;
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> batch_ranges;
         std::size_t scatter_capacity = 0;
 
         FlightStaging(std::int32_t device_id, std::size_t scatter_cap, std::size_t relocate_cap);
@@ -98,7 +97,8 @@ private:
 
     std::int32_t device_id_ = 0;
     std::vector<FlightStaging> slots_;
-    std::unordered_map<std::uint64_t, std::size_t> dedup_index_;
+    struct ScatterIndex;
+    std::unique_ptr<ScatterIndex> scatter_index_;
     ContextPatchStats stats_{};
 };
 

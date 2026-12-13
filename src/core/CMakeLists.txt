@@ -53,7 +53,7 @@ if(NINFER_HAS_GPU)
     device/context_bridge.cu)
   target_link_libraries(ninfer_device
     PUBLIC ninfer_weight_meta ninfer_model_contract
-    PRIVATE ninfer_gpu_internal)
+    PRIVATE ninfer_gpu_internal ninfer_internal_containers)
   ninfer_gpu_library(ninfer_device)
   ninfer_apply_target_private_defines(ninfer_device)
   ninfer_apply_warnings(ninfer_device)

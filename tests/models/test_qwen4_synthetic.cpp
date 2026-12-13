@@ -1,7 +1,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "common/dflash/executor.h"
 #include "ninfer/artifact/reader.h"
+#include "qwen4/program/internal.h"
 #include "ninfer/artifact/schema.h"
 #include "ninfer/model/sharding.h"
 #include "ninfer/model/topology.h"
@@ -12,7 +14,10 @@
 #include "qwen4/sharding.h"
 #include "qwen4/weights.h"
 
+#include <algorithm>
 #include <array>
+#include <functional>
+#include <limits>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -112,6 +117,78 @@ struct Qwen4SynthBuilder {
         text_resources.emplace_back(role, id);
     }
 
+    struct Use {
+        std::string parameter, input;
+        std::string policy = "A16Only";
+        std::vector<std::pair<std::string, std::string>> auxiliaries{};
+    };
+
+    std::vector<Use> uses;
+
+    Bind& binding(const std::string& name) {
+        auto it = std::ranges::find(bindings, name, &Bind::name);
+        if (it == bindings.end()) throw std::logic_error("missing synthetic binding " + name);
+        return *it;
+    }
+
+    void alias(const std::string& name, const std::string& source) {
+        auto b = binding(source);
+        b.name = name;
+        bindings.push_back(std::move(b));
+    }
+
+    void add_model_uses() {
+        const auto add = [&](const std::string& prefix, const std::string& input,
+                             std::initializer_list<const char*> names) {
+            for (const auto* name : names) {
+                const auto param = prefix + name;
+                if (std::ranges::find(bindings, param, &Bind::name) != bindings.end())
+                    uses.push_back({param, prefix + input});
+            }
+        };
+        const auto hc = [&](const std::string& p) {
+            add(p, "normalized_streams", {"down", "inject"});
+            add(p, "lowrank_activation", {"up"});
+        };
+        for (const std::string component : {"text/", "mtp/"}) {
+            add(component, "final_hidden", {"output_head"});
+            hc(component + "final_hc/");
+            for (int layer = 0; layer < 4; ++layer) {
+                const auto p = component + "layers/" + std::to_string(layer) + "/";
+                hc(p + "attention_hc/");
+                hc(p + "ffn_hc/");
+                hc(p + "moe_hc/");
+                add(p, "attention_input",
+                    {"gdn/query", "gdn/key", "gdn/value", "gdn/z", "gdn/a_projection",
+                     "gdn/b_projection", "attention/query", "attention/key", "attention/value",
+                     "attention/output_gate", "attention/index_query", "attention/index_key"});
+                add(p, "gdn/gated_output", {"gdn/output"});
+                add(p, "attention/gated_output", {"attention/output"});
+                add(p, "ple/embedding", {"ple/key", "ple/value"});
+                add(p, "ffn_input", {"ffn/gate", "ffn/up"});
+                add(p, "ffn/product", {"ffn/down"});
+                add(p, "moe_input",
+                    {"moe/router", "moe/shared_score", "moe/shared/gate", "moe/shared/up",
+                     "moe/experts/gate", "moe/experts/up"});
+                add(p, "moe/shared/product", {"moe/shared/down"});
+                add(p, "moe/experts/product", {"moe/experts/down"});
+            }
+        }
+        add("mtp/", "normalized_embedding", {"fc_embedding"});
+        add("mtp/", "normalized_hidden_streams", {"fc_hidden"});
+        add("dflash2/", "target_features", {"feature_projection"});
+        add("dflash2/", "final_hidden", {"output_head", "candidate_selector/hidden_projection"});
+        add("dflash2/", "context_input",
+            {"layers/0/attention/context_key", "layers/0/attention/context_value"});
+        const std::string dp = "dflash2/layers/0/";
+        add(dp, "query_projection_input", {"attention/query", "attention/key", "attention/value"});
+        add(dp, "attention_output", {"attention/output"});
+        add(dp, "mlp_input", {"mlp/gate", "mlp/up"});
+        add(dp, "mlp_product", {"mlp/down"});
+        add(dp, "attention_conv_input", {"attention_conv/kernel_projection"});
+        add(dp, "mlp_conv_input", {"mlp_conv/kernel_projection"});
+    }
+
     void write_to(const std::filesystem::path& path, const std::string& text_cfg_json,
                   const std::string& extra_components = "", bool include_text_proposal = false) {
         const std::uint64_t payload_total = artifact::align_up(payload.size(), 4096, "total");
@@ -165,7 +242,21 @@ struct Qwen4SynthBuilder {
                 json += "]}";
             }
         }
-        json += R"(},"uses":[],"metadata":{"name":"synthetic-qwen4"}})";
+        json += R"(},"uses":[)";
+        for (std::size_t i = 0; i < uses.size(); ++i) {
+            const auto& u = uses[i];
+            if (i) json += ",";
+            json += R"({"parameter":")" + u.parameter + R"(","input":")" + u.input + "\"";
+            if (!u.policy.empty()) json += R"(,"activation_policy":")" + u.policy + "\"";
+            json += R"(,"auxiliaries":{)";
+            for (std::size_t j = 0; j < u.auxiliaries.size(); ++j) {
+                if (j) json += ",";
+                const auto& [role, obj] = u.auxiliaries[j];
+                json += "\"" + role + R"(":{"object":")" + obj + R"("})";
+            }
+            json += "}}";
+        }
+        json += R"(],"metadata":{"name":"synthetic-qwen4"}})";
 
         std::array<std::byte, 32> header{};
         std::copy(artifact::kEntryMagic.begin(), artifact::kEntryMagic.end(), header.begin());
@@ -347,6 +438,7 @@ void populate_minimal_qwen4_artifact(const std::filesystem::path& path, bool is_
         cfg_json += R"("intermediate_size":512})";
     }
 
+    b.add_model_uses();
     b.write_to(path, cfg_json, "", true);
 }
 
@@ -1031,6 +1123,7 @@ void populate_text_execution(const std::filesystem::path& path, bool moe, bool f
         }
     }
     b.add_resource("ple_hash_controls", make_ple_controls(256));
+    b.add_model_uses();
     b.write_to(path, config);
 }
 
@@ -1789,10 +1882,9 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
             });
         };
         weights.output_head.weight = head(3);
-        REQUIRE(weights.proposal.loaded);
-        CHECK_FALSE(weights.proposal.indexed);
-        weights.proposal.head.weight = head(5);
-        if (offload) weights.proposal.loaded = false;
+        m.output_head              = weights.output_head;
+        m.proposal.loaded          = !offload;
+        m.proposal.head.weight     = head(5);
         std::unique_ptr<ExpertCache> cache;
         std::vector<ExpertBankSource> banks;
         if (offload) {
@@ -1896,10 +1988,16 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
         Tensor drafts(drafts_mem.span(), DType::I32, {3, 2});
         for (auto mode : {model::ProposalHeadMode::Optimized, model::ProposalHeadMode::Full}) {
             CAPTURE(mode);
+            if (offload && mode == model::ProposalHeadMode::Optimized) {
+                CHECK_THROWS_AS(
+                    mtp.propose_chain(verify, ctx, verify.anchors, mode, drafts, ws, exec),
+                    std::invalid_argument);
+                continue;
+            }
             mtp.propose_chain(verify, ctx, verify.anchors, mode, drafts, ws, exec);
             dev.synchronize(StreamDomain::Compute);
             const auto ids   = q4_download<int>(drafts.const_memory_span(), exec);
-            const int winner = begin + (mode == model::ProposalHeadMode::Full || offload ? 3 : 5);
+            const int winner = begin + (mode == model::ProposalHeadMode::Full ? 3 : 5);
             CHECK(ids[0] == winner);
             CHECK(ids[1] == winner + 1);
             CHECK(ids[2] == winner);
@@ -1941,9 +2039,10 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
 
 namespace {
 
-void populate_full_qwen4_instance_artifact(const std::filesystem::path& path, bool is_moe,
-                                           bool fused6_qsa, bool include_mtp,
-                                           bool include_dflash2) {
+void populate_full_qwen4_instance_artifact(
+    const std::filesystem::path& path, bool is_moe, bool fused6_qsa, bool include_mtp,
+    bool include_dflash2, const std::function<void(Qwen4SynthBuilder&)>& customize = {},
+    bool optimized = false) {
     populate_text_execution(path, is_moe, fused6_qsa);
     Qwen4SynthBuilder b;
     std::string text_cfg;
@@ -1996,6 +2095,7 @@ void populate_full_qwen4_instance_artifact(const std::filesystem::path& path, bo
     };
 
     if (include_mtp) {
+        b.alias("mtp/output_head", "text/output_head");
         b.bind_bf16("mtp/pre_fc_embedding_norm", {H});
         b.bind_bf16("mtp/pre_fc_hidden_norm", {W4H});
         b.bind_bf16("mtp/fc_embedding", {H, H});
@@ -2050,6 +2150,7 @@ void populate_full_qwen4_instance_artifact(const std::filesystem::path& path, bo
 
     if (include_dflash2) {
         const std::string dp = "dflash2/";
+        b.alias(dp + "output_head", "text/output_head");
         b.bind_bf16(dp + "feature_projection", {H, 2 * H}); // 2 target layers: [0, 2] -> captures at [1, 3]
         b.bind_bf16(dp + "context_norm", {H});
         b.bind_bf16(dp + "final_norm", {H});
@@ -2064,6 +2165,8 @@ void populate_full_qwen4_instance_artifact(const std::filesystem::path& path, bo
             {lp + "attention/key", "", {{qkv_oid, dfHq * H, (dfHq + dfHk) * H}}});
         b.bindings.push_back(
             {lp + "attention/value", "", {{qkv_oid, (dfHq + dfHk) * H, (dfHq + 2 * dfHk) * H}}});
+        b.alias(lp + "attention/context_key", lp + "attention/key");
+        b.alias(lp + "attention/context_value", lp + "attention/value");
         b.bind_bf16(lp + "attention/query_norm", {64});
         b.bind_bf16(lp + "attention/key_norm", {64});
         b.bind_bf16(lp + "attention/output", {H, dfHq});
@@ -2115,7 +2218,8 @@ void populate_full_qwen4_instance_artifact(const std::filesystem::path& path, bo
     if (include_dflash2) {
         if (!extra_components.empty()) extra_components += ",";
         extra_components +=
-            R"("dflash2":{"config":{"num_hidden_layers":1,"intermediate_size":256,)"
+            R"("dflash2":{"target":"text","config":{"num_hidden_layers":1,"intermediate_size":256,)"
+            R"("architectures":["DFlash2DraftModel"],"model_type":"qwen3","max_position_embeddings":4096,)"
             R"("num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,)"
             R"("rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000},)"
             R"("is_causal":true,"layer_types":["sliding_attention"],"sliding_window":64,)"
@@ -2123,7 +2227,433 @@ void populate_full_qwen4_instance_artifact(const std::filesystem::path& path, bo
             R"("conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}},)"
             R"("resources":{}})";
     }
-    b.write_to(path, text_cfg, extra_components);
+    b.add_model_uses();
+    if (optimized) {
+        if (include_mtp) b.uses.push_back({"proposal/head", "mtp/final_hidden"});
+        if (include_dflash2) b.uses.push_back({"proposal/head", "dflash2/final_hidden"});
+    }
+    if (customize) customize(b);
+    b.write_to(path, text_cfg, extra_components, optimized);
+}
+
+TEST_CASE("Qwen4 draft configuration requires causal sliding layers and explicit RoPE geometry") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_draft_config_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, false, true, false, true);
+    std::string text_cfg, draft;
+    {
+        const artifact::Reader reader(file.path);
+        text_cfg = reader.directory().component("text").config.dump();
+        draft    = reader.directory().component("dflash2").config.dump();
+    }
+    Qwen4SynthBuilder builder;
+    builder.bind_bf16("text/token_embedding", {1, 1});
+    const auto parse = [&](const std::string& config) {
+        builder.write_to(file.path, text_cfg,
+                         R"("dflash2":{"target":"text","config":)" + config + "}");
+        return parse_config(artifact::Reader(file.path));
+    };
+    REQUIRE(parse(draft).dflash.is_causal);
+    for (const auto& [from, to] : std::array{
+             std::pair{"DFlash2DraftModel", "UnknownDraft"}, std::pair{"rope_theta", "other"},
+             std::pair{"rms_norm_eps", "other"}, std::pair{"max_position_embeddings", "other"},
+             std::pair{"true", "false"}, std::pair{"sliding_attention", "full_attention"},
+             std::pair{R"("conv_group_size":16)", R"("conv_group_size":15)"}}) {
+        CAPTURE(from);
+        auto invalid = draft;
+        invalid.replace(invalid.find(from), std::strlen(from), to);
+        CHECK_THROWS_AS((void)parse(invalid), artifact::ArtifactError);
+    }
+}
+
+TEST_CASE("DFlash2 materializes only the committed tail of each cyclic window") {
+    using namespace ninfer::models::common::dflash;
+    constexpr int D = 128, capacity = 64, width = 160;
+    constexpr std::size_t plane = capacity * D * 2, image = 2 * plane;
+    DeviceContext dev;
+    const auto exec = dev.compute_view();
+    Q4Matrices matrices{{}, exec};
+    const auto identity = matrices.make(D, D, [](int r, int c) { return r == c ? 1.F : 0.F; });
+    DeviceBuffer gain(0, 2 * D);
+    q4_upload(gain.span(), std::vector<std::uint16_t>(D, q4_bf16(1)), exec);
+    DFlashConfig cfg{};
+    cfg.present = cfg.is_v2 = cfg.is_causal = true;
+    cfg.num_hidden_layers = cfg.num_key_value_heads = cfg.num_attention_heads = 1;
+    cfg.intermediate_size = cfg.head_dim = D;
+    cfg.sliding_window                   = capacity;
+    cfg.layer_types                      = {DraftLayerKind::SlidingAttention};
+    cfg.conv_group_size                  = 16;
+    DFlashWeights weights{};
+    weights.loaded = weights.is_v2    = true;
+    weights.feature_projection.weight = identity;
+    weights.context_norm              = Tensor(gain.span(), DType::BF16, {D});
+    auto& layer                       = weights.layers.emplace_back();
+    layer.context_k = layer.context_v = identity;
+    layer.key_norm                    = weights.context_norm;
+    const DFlashGeometry geometry{.hidden_size    = D,
+                                  .vocab_size     = D,
+                                  .swa_capacity   = capacity,
+                                  .swa_padded_cap = capacity,
+                                  .swa_k_field    = {0, plane, plane, DType::BF16, 1},
+                                  .swa_v_field    = {plane, plane, plane, DType::FP16, 1},
+                                  .has_swa_fields = true};
+    const ProposalHeadView proposal{};
+    const ProjWeight head{identity};
+    DFlashBindings bindings{cfg, weights, proposal, identity, head, geometry};
+    bindings.proposal_mode = model::ProposalHeadMode::Optimized;
+    CHECK_THROWS_AS((void)DFlashExecutor(bindings), std::invalid_argument);
+    bindings.proposal_mode = model::ProposalHeadMode::Full;
+    const DFlashExecutor executor(bindings);
+    const auto sign = [](int column, int d) { return (column >> (d % 10)) & 1 ? -1.F : 1.F; };
+
+    struct Case {
+        bool prefix;
+        std::vector<int> lengths;
+        int base;
+    };
+
+    for (const auto& [prefix, lengths, base] :
+         std::array{Case{false, {160}, 0}, Case{false, {9, 160, 65}, 13}, Case{true, {160}, 0},
+                    Case{true, {139, 17, 0}, 27}}) {
+        const int rows = static_cast<int>(lengths.size());
+        CAPTURE(prefix);
+        CAPTURE(rows);
+        CAPTURE(base);
+        std::vector<int> cu{0}, positions, table;
+        std::vector<std::int64_t> dst;
+        std::vector<std::uint16_t> features;
+        for (int b = 0; b < rows; ++b) {
+            dst.push_back(b * image);
+            table.push_back(b);
+            for (int i = 0; i < (prefix ? width : lengths[b]); ++i) {
+                positions.push_back(base + b * 200 + i);
+                for (int d = 0; d < D; ++d) features.push_back(q4_bf16(sign(b * width + i, d)));
+            }
+            cu.push_back(static_cast<int>(positions.size()));
+        }
+        const auto tokens = cu.back();
+        DeviceBuffer ring(0, rows * image), metadata(0, 16384 + features.size() * 2);
+        zero_device_bytes_kernel_async(ring.span(), exec);
+        WorkspaceArena data(metadata.span());
+        const auto tensor = [&](const auto& values, DType type) {
+            auto t = data.alloc_tensor(type, {static_cast<int>(values.size())});
+            q4_upload(t.memory_span(), values, exec);
+            return t;
+        };
+        const ops::StateImageBatchView state{ring.span(), {}, tensor(dst, DType::I64), image, rows};
+        const auto x   = tensor(features, DType::BF16).view({D, tokens});
+        const auto pos = tensor(positions, DType::I32), tables = tensor(table, DType::I32);
+        DeviceBuffer scratch(0, executor.workspace_bytes(tokens, rows, 1));
+        WorkspaceArena ws(scratch.span());
+        ExecutionGraph graph;
+        if (prefix && rows > 1) {
+            const auto counts = tensor(std::vector<int>(rows, 0), DType::I32);
+            graph.capture(exec, [&] {
+                executor.materialize_prefix(x, pos.view({width, rows}), counts, tables, 0, width,
+                                            state, nullptr, ws, exec);
+            });
+            q4_upload(counts.memory_span(), lengths, exec);
+            graph.launch(exec);
+        } else if (prefix) {
+            executor.materialize_prefix(x, pos.view({width, rows}), tensor(lengths, DType::I32),
+                                        tables, width, width, state, nullptr, ws, exec);
+        } else {
+            const ops::RaggedBatchView batch{
+                tensor(cu, DType::I32), tables, pos, rows, tokens, width};
+            executor.materialize_ragged(x, batch, state, nullptr, ws, exec, cu);
+        }
+        const auto result = q4_download<std::uint16_t>(ring.span(), exec);
+        // Identity projections and unit RMS give +/-1 after BF16 rounding.
+        // Populate a reference in logical time, including the absolute RoPE phase.
+        for (int b = 0; b < rows; ++b) {
+            std::vector<std::uint16_t> v(capacity * D);
+            std::vector<float> k(capacity * D);
+            for (int i = std::max(0, lengths[b] - capacity); i < lengths[b]; ++i) {
+                const int position = base + 200 * b + i;
+                const int start    = (position % capacity) * D;
+                for (int d = 0; d < D; ++d)
+                    v[start + d] = sign(b * width + i, d) < 0 ? 0xbc00 : 0x3c00;
+                for (int d = 0; d < D / 2; ++d) {
+                    const float angle = position * std::pow(cfg.rope_theta, -2.F * d / D);
+                    const float lo = sign(b * width + i, d), hi = sign(b * width + i, d + D / 2);
+                    k[start + d]         = lo * std::cos(angle) - hi * std::sin(angle);
+                    k[start + d + D / 2] = hi * std::cos(angle) + lo * std::sin(angle);
+                }
+            }
+            auto* row = result.data() + b * image / 2;
+            CHECK(std::equal(v.begin(), v.end(), row + plane / 2));
+            CHECK(std::equal(k.begin(), k.end(), row, [](float ref, std::uint16_t word) {
+                return std::abs(decode_bf16(word) - ref) < 0.009F;
+            }));
+        }
+    }
+}
+
+TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibrations") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_uses_" + std::to_string(::getpid()) + ".ninfer")};
+    DeviceContext dev;
+    auto exec                = dev.compute_view();
+    const auto topo          = model::build_topology({});
+    const std::string bank   = "text/layers/0/moe/experts/";
+    const std::string shared = "text/layers/0/moe/shared/";
+    const std::vector<float> gu{8, 6, 4, 2, 7, 5, 3, 1}, dn{12, 9, 13, 11, 10, 16, 14, 15};
+    const std::string mul = "activation_input_multiplier", div = "activation_input_divisor";
+    using Builder  = Qwen4SynthBuilder;
+    const auto use = [](Builder& b, const std::string& name) -> Builder::Use& {
+        auto it = std::ranges::find(b.uses, name, &Builder::Use::parameter);
+        if (it == b.uses.end()) throw std::logic_error("missing fixture use " + name);
+        return *it;
+    };
+    const auto aux = [](Builder& b, const std::vector<float>& values) {
+        auto id = b.add_tensor_obj(
+            values.size() == 1 ? artifact::Shape{} : artifact::Shape{values.size()}, "fp32", 4);
+        std::memcpy(b.payload.data() + b.objs.back().offset, values.data(), values.size() * 4);
+        return id;
+    };
+    const auto calibrated = [&](Builder& b) {
+        // Encode actual NVFP4_MUL banks and NVFP4 shared matrices, including
+        // matrix scales. Calibration is a separate activation-side resource.
+        const auto encode = [&](const std::string& name, QType type) {
+            auto& binding = b.binding(name);
+            auto& obj     = *std::ranges::find(
+                b.objs, binding.single_obj.empty() ? binding.parts.front().obj : binding.single_obj,
+                &Builder::Obj::id);
+            const auto layout   = obj.shape.size() == 3 ? QuantLayout::BatchedBlockScaleK16M128x4
+                                                        : QuantLayout::BlockScaleK16M128x4;
+            const auto geometry = weight_geometry(type, layout, obj.shape);
+            REQUIRE(geometry.bytes <= obj.bytes);
+            obj.layout = artifact::layout_name(layout);
+            obj.format = artifact::format_name(type);
+            obj.bytes  = geometry.bytes;
+            auto* base = b.payload.data() + obj.offset;
+            std::memset(base, 0, obj.bytes);
+            const float one = 1;
+            for (std::size_t i = 0; i < geometry.matrix_scale_count; ++i)
+                std::memcpy(base + geometry.matrix_scale_offset + 4 * i, &one, 4);
+        };
+        encode(bank + "gate", QType::NVFP4_MUL); // gate and up share one object
+        encode(bank + "down", QType::NVFP4_MUL);
+        // Fused NVFP4 rows must share the same matrix scale source.
+        const auto parent          = b.add_tensor_obj({256, 256}, "bf16", 2);
+        b.binding(shared + "gate") = {shared + "gate", "", {{parent, 0, 128 * 256}}};
+        b.binding(shared + "up")   = {shared + "up", "", {{parent, 128 * 256, 256 * 256}}};
+        encode(shared + "gate", QType::NVFP4);
+        encode(shared + "down", QType::NVFP4);
+        for (const auto* name : {"gate", "up", "down"}) {
+            auto& routed  = use(b, bank + name);
+            auto& dense   = use(b, shared + name);
+            routed.policy = dense.policy = "AllowA4";
+            const bool down              = std::string_view(name) == "down";
+            routed.auxiliaries           = {{mul, aux(b, down ? dn : gu)}};
+            dense.auxiliaries            = {{div, aux(b, {down ? 3.F : 2.F})}};
+        }
+        encode("text/output_head", QType::NVFP4);
+        auto& mtp       = use(b, "mtp/output_head");
+        mtp.policy      = "AllowA4";
+        mtp.auxiliaries = {{div, aux(b, {4.F})}};
+        auto& df        = use(b, "dflash2/output_head");
+        df.policy       = "AllowA8";
+        df.auxiliaries  = {{div, aux(b, {5.F})}};
+        for (auto& u : b.uses) {
+            if (u.parameter == "proposal/head" && u.input == "mtp/final_hidden")
+                u.policy = "AllowA8";
+        }
+    };
+    const auto load = [&](bool optimized, bool offload) {
+        artifact::Reader reader(file.path);
+        return load_weights(reader, parse_config(reader), topo, 0, 0, exec,
+                            {.load_proposal = optimized, .offload_moe_experts = offload});
+    };
+    populate_full_qwen4_instance_artifact(file.path, true, true, true, true, calibrated, true);
+    for (bool offload : {false, true}) {
+        CAPTURE(offload);
+        const auto w    = load(false, offload);
+        const auto& m   = w.layers[0].moe;
+        const auto& cal = m.calibration;
+        CHECK(m.host_experts.has_value() == offload);
+        CHECK(m.shared_gate_up.weight.input_scale == 2.F);
+        CHECK(m.shared_down.weight.input_scale == 3.F);
+        CHECK(m.gate_up_policy == ops::ActivationPolicy::AllowA4);
+        REQUIRE(cal.gate_up_count == gu.size());
+        REQUIRE(cal.down_count == dn.size());
+        const auto read = [&](const float* ptr) {
+            return q4_download<float>(
+                {reinterpret_cast<const std::byte*>(ptr), gu.size() * 4, MemoryKind::Device, 0},
+                exec);
+        };
+        CHECK(read(cal.gate_up_scales) == gu);
+        CHECK(read(cal.down_scales) == dn);
+        CHECK(w.output_head.policy == ops::ActivationPolicy::A16Only);
+        CHECK(w.mtp.output_head.policy == ops::ActivationPolicy::AllowA4);
+        CHECK(w.dflash_output_head.policy == ops::ActivationPolicy::AllowA8);
+        REQUIRE(w.output_head.weight.payload != nullptr);
+        CHECK(w.mtp.output_head.weight.payload == w.output_head.weight.payload);
+        CHECK(w.dflash_output_head.weight.payload == w.output_head.weight.payload);
+        CHECK(w.mtp.output_head.weight.input_scale == 4.F);
+        CHECK(w.dflash_output_head.weight.input_scale == 5.F);
+    }
+    {
+        const auto w = load(true, false);
+        CHECK(w.mtp.proposal.head.policy == ops::ActivationPolicy::AllowA8);
+        CHECK(w.dflash_proposal.head.policy == ops::ActivationPolicy::A16Only);
+        CHECK(w.dflash_proposal.head.weight.payload == w.mtp.proposal.head.weight.payload);
+    }
+    populate_full_qwen4_instance_artifact(file.path, true, true, true, true, [&](Builder& b) {
+        calibrated(b);
+        for (const auto* role : {"gate", "up", "down"})
+            use(b, bank + role).auxiliaries = {{mul, aux(b, {7.F})}};
+        use(b, bank + "up").policy = "AllowA8";
+    });
+    {
+        const auto w  = load(false, false);
+        const auto& m = w.layers.front().moe;
+        CHECK(m.gate_up_policy == ops::ActivationPolicy::AllowA8);
+        CHECK(m.calibration.gate_up_scalar == 7.F);
+        CHECK(m.calibration.down_scalar == 7.F);
+        CHECK(m.calibration.gate_up_scales == nullptr);
+    }
+    for (const auto& fault :
+         {"missing input", "missing policy", "missing calibration", "zero", "negative", "nan",
+          "infinite", "size", "duplicate", "unknown", "operation", "routed", "shared", "head alias",
+          "mtp input", "draft input", "part"}) {
+        CAPTURE(fault);
+        const std::string_view bad = fault;
+        populate_full_qwen4_instance_artifact(file.path, true, true, true, true, [&](Builder& b) {
+            calibrated(b);
+            auto& u = use(b, bank + "up");
+            if (bad == "missing input") u.input = "wrong/input";
+            if (bad == "missing policy") u.policy.clear();
+            if (bad == "missing calibration") u.auxiliaries.clear();
+            if (bad == "duplicate") u.auxiliaries.emplace_back(div, aux(b, gu));
+            if (bad == "unknown") u.auxiliaries.front().first = "mystery";
+            if (bad == "operation") u.auxiliaries.front().first = div;
+            if (bad == "routed") u.auxiliaries.front().second = aux(b, dn);
+            if (bad == "shared") use(b, shared + "up").auxiliaries = {{div, aux(b, {9.F})}};
+            if (bad == "head alias")
+                b.binding("mtp/output_head").single_obj =
+                    b.binding("text/token_embedding").single_obj;
+            if (bad == "mtp input") use(b, "mtp/output_head").input = "text/final_hidden";
+            if (bad == "draft input") use(b, "dflash2/output_head").input = "text/final_hidden";
+            if (bad == "part") {
+                auto& parts = b.binding(bank + "gate").parts;
+                --parts[0].end;
+                ++parts[1].end;
+            }
+            auto values = dn;
+            if (bad == "zero") values.back() = 0;
+            if (bad == "negative") values.back() = -1;
+            if (bad == "nan") values.back() = std::numeric_limits<float>::quiet_NaN();
+            if (bad == "infinite") values.back() = std::numeric_limits<float>::infinity();
+            if (bad == "size") values.pop_back();
+            use(b, bank + "down").auxiliaries = {{mul, aux(b, values)}};
+        });
+        if (bad == "part" || bad.ends_with("input")) {
+            CHECK_THROWS_AS((void)load(false, false), artifact::ArtifactError);
+        } else {
+            CHECK_THROWS_AS((void)load(false, false), std::invalid_argument);
+        }
+    }
+}
+
+TEST_CASE("Qwen4 resource startup warms the trunk cache and keeps MTP experts resident") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_warm_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, true, true, true, false);
+    model::ModelLoadOptions opt{};
+    opt.artifact_path              = file.path.string();
+    opt.max_batch_size             = 2;
+    opt.max_prefill_tokens         = 128;
+    opt.max_context_tokens         = 256;
+    opt.speculative                = model::SpeculativeKind::Mtp;
+    opt.proposal_head              = model::ProposalHeadMode::Full;
+    opt.enable_graph               = false;
+    opt.ple_placement              = model::PlePlacement::Device;
+    opt.memory.kv_cache_budget     = std::size_t{64} << 20;
+    opt.memory.expert_cache_budget = 1U << 20; // Five 192 KiB BF16 entries, across four banks.
+    Qwen4InstanceState state(opt);
+    REQUIRE(state.expert_cache);
+    const auto usage = state.expert_cache->usage();
+    CHECK(usage.ready_experts_per_bank == std::vector<std::uint32_t>{2, 1, 1, 1});
+    CHECK(usage.in_flight_bytes == 0);
+    CHECK(usage.ready_cache_bytes == 5 * 192 * 1024);
+    for (const auto& layer : state.weights.layers) CHECK(layer.moe.host_experts.has_value());
+    const auto& mtp = state.weights.mtp;
+    REQUIRE(mtp.loaded);
+    CHECK_FALSE(mtp.moe.host_experts.has_value());
+    const auto& bank = mtp.moe.device_experts;
+    CHECK(bank.count == 8);
+    CHECK(bank.memory_kind == MemoryKind::Device);
+    CHECK(bank.gate_up.codes != nullptr);
+    CHECK(bank.down.codes != nullptr);
+}
+
+TEST_CASE("Qwen4 PLE retires failed decode, upload and reader fences before slot reuse") {
+    DeviceContext dev;
+    const PleFixture fixture(kPleEncodings[0]);
+    ple::DiskTable table(fixture.reader, fixture.params, {.cache_bytes = 0, .io_depth = 1});
+    ple::PleDriver driver(dev, table, kPleEos, 4);
+    const std::array<ple::TokenTail, 1> tail{{{-1, -1}}};
+    const std::array<TokenId, 4> ids{5, 11, 7, 3};
+    const auto begin = [&](std::uint32_t key) {
+        REQUIRE(driver.begin_batched(key, 1, ids.size(), tail, ids, false));
+    };
+    const auto reuse_both = [&] {
+        begin(1);
+        begin(2);
+        const auto first  = acquire_ple(driver, 1);
+        const auto second = acquire_ple(driver, 2);
+        CHECK(first.upload_slot != second.upload_slot);
+        for (auto key : {1, 2}) {
+            (key == 1 ? first : second).ready_event->wait(dev.compute_view());
+            driver.mark_consumed(key, dev.compute_view());
+        }
+        wait_for_ple(driver, [&] { return driver.is_retired(1) && driver.is_retired(2); });
+    };
+    // Induce a real short read, then restore the same temporary inode.
+    std::filesystem::resize_file(fixture.file.path, 0);
+    begin(1);
+    CHECK_THROWS_AS((void)acquire_ple(driver, 1), std::runtime_error);
+    write_ple_table(fixture.file.path, kPleEncodings[0]);
+    driver.cancel(1);
+    reuse_both();
+
+    // With no outstanding transfers, temporarily withdraw the context's streams.
+    // The H2D submission must surface its failure and relinquish the pinned slot.
+    begin(1);
+    auto suspended = std::move(dev);
+    CHECK_THROWS_AS((void)acquire_ple(driver, 1), std::invalid_argument);
+    dev = std::move(suspended);
+    driver.cancel(1);
+    reuse_both();
+
+    // Simulate an unavailable reader event. Cancellation must fence compute
+    // and retire both halves even if event recording also fails on retry.
+    begin(1);
+    const auto borrowed = acquire_ple(driver, 1);
+    borrowed.ready_event->wait(dev.compute_view());
+    DeviceBuffer copy(0, borrowed.embedding.bytes());
+    copy_bytes_async(copy.span(), borrowed.embedding.const_memory_span(), dev.compute_view());
+    auto event = std::move(*borrowed.consumed_event);
+    CHECK_THROWS_AS(driver.mark_consumed(1, dev.compute_view()), std::logic_error);
+    driver.cancel(1);
+    *borrowed.consumed_event = std::move(event);
+    wait_for_ple(driver, [&] { return driver.is_retired(1); });
+    reuse_both();
+    begin(1);
+    const auto retiring = acquire_ple(driver, 1);
+    retiring.ready_event->wait(dev.compute_view());
+    driver.mark_consumed(1, dev.compute_view());
+    auto fence = std::move(*retiring.consumed_event);
+    driver.progress();
+    CHECK_FALSE(driver.is_retired(1));
+    *retiring.consumed_event = std::move(fence);
+    wait_for_ple(driver, [&] { return driver.is_retired(1); });
+    reuse_both();
+    begin(1);
+    driver.cancel(1);
+    driver.drain();
+    CHECK(driver.is_retired(1));
 }
 
 std::vector<model::SequenceStepOutput> run_backend_step_blocking(model::ExecutionBackend& backend,

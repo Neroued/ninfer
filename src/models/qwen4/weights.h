@@ -17,6 +17,7 @@
 #include "qwen4/ple/parameters.h"
 #include "qwen4/sharding.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -118,6 +119,8 @@ struct TextLayerWeights {
 
 struct MtpWeights {
     bool loaded = false;
+    ProjWeight output_head;
+    ProposalHeadView proposal;
     Tensor pre_fc_embedding_norm; // [H] BF16
     Tensor pre_fc_hidden_norm;    // [4*H] BF16
     ProjWeight fc_embedding;      // [H, H]
@@ -161,12 +164,17 @@ struct Qwen4Weights {
     std::optional<qwen::vision::VisionWeights> vision;
     MtpWeights mtp;
     DFlashWeights dflash;
-    ProposalHeadView proposal; // Qwen4 full-vocab proposal/head (indexed == false)
+    ProjWeight dflash_output_head;
+    ProposalHeadView dflash_proposal;
+    std::vector<std::array<ops::ActivationPolicy, 2>> dflash_context_policies;
+    std::vector<DeviceBuffer> expert_scales;
     EmbeddedResources resources;
 
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept {
-        return static_cast<std::size_t>(device_loader.stats().device_capacity_bytes) +
-               ple.nf4_luts_dev.size();
+        auto bytes = static_cast<std::size_t>(device_loader.stats().device_capacity_bytes) +
+                     ple.nf4_luts_dev.size();
+        for (const auto& buffer : expert_scales) bytes += buffer.size();
+        return bytes;
     }
     [[nodiscard]] std::size_t host_weight_bytes() const noexcept {
         return static_cast<std::size_t>(host_expert_loader.stats().host_capacity_bytes);

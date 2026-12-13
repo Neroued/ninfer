@@ -213,11 +213,11 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
                                              .policy         = head.policy,
                                              .vtp_group      = comm_.vocab_tp});
     };
-    full_vocab_ = make_vocab(w_.output_head);
-    if (w_.proposal.loaded) {
-        if (w_.proposal.indexed)
+    full_vocab_ = make_vocab(w_.mtp.output_head);
+    if (w_.mtp.proposal.loaded) {
+        if (w_.mtp.proposal.indexed)
             throw std::invalid_argument("Qwen4 requires a full-vocabulary proposal head");
-        proposal_vocab_ = make_vocab(w_.proposal.head);
+        proposal_vocab_ = make_vocab(w_.mtp.proposal.head);
     }
     if (!text_.is_moe) return;
     replicated_     = model::compute_ep_input_sharing(topo, rank).fully_replicated;
@@ -533,9 +533,11 @@ void Qwen4MtpExecutor::propose_chain_zero_source(int batch, int draft_steps,
     const bool has_ep  = (text_.is_moe && rank_.ep.size > 1U && backend_ != nullptr);
     if (!has_vtp && !has_ep) { return; }
     const int h          = static_cast<int>(text_.hidden_size);
-    const bool optimized = mode == model::ProposalHeadMode::Optimized && w_.proposal.loaded;
+    const bool optimized = mode == model::ProposalHeadMode::Optimized;
+    if (optimized && !w_.mtp.proposal.loaded)
+        throw std::invalid_argument("Qwen4 MTP missing optimized proposal head");
     const auto& vocab    = optimized ? proposal_vocab_ : full_vocab_;
-    const auto& head     = optimized ? w_.proposal.head : w_.output_head;
+    const auto& head     = optimized ? w_.mtp.proposal.head : w_.mtp.output_head;
     auto scope           = ws.scope();
     Tensor z_x           = ws.alloc_tensor(DType::BF16, {h, batch});
     Tensor z_y           = ws.alloc_tensor(DType::BF16, {h, batch});
@@ -562,9 +564,11 @@ void Qwen4MtpExecutor::propose_chain(const Qwen4StepView& s, const Qwen4ContextV
     if (b <= 0 || b > max_batch_ || k <= 0 || drafts.dtype != DType::I32 || drafts.ne[0] != k ||
         drafts.ne[1] != b || !drafts.is_contiguous())
         throw std::invalid_argument("Invalid Qwen4 draft shape");
-    const bool optimized = mode == model::ProposalHeadMode::Optimized && w_.proposal.loaded;
+    const bool optimized = mode == model::ProposalHeadMode::Optimized;
+    if (optimized && !w_.mtp.proposal.loaded)
+        throw std::invalid_argument("Qwen4 MTP missing optimized proposal head");
     const auto& vocab    = optimized ? proposal_vocab_ : full_vocab_;
-    const auto& head     = optimized ? w_.proposal.head : w_.output_head;
+    const auto& head     = optimized ? w_.mtp.proposal.head : w_.mtp.output_head;
     const auto& m        = w_.mtp;
     auto scope           = ws.scope();
     auto residual        = ws.alloc_tensor(DType::BF16, {h, ops::kHcStreams, b});
@@ -741,7 +745,7 @@ std::size_t Qwen4MtpExecutor::workspace_bytes(int max_tokens, int max_batch) con
     reserve(
         ops::hc_combine_mix_workspace_capacity_bytes(m.final_hc.mix, h, 1, b, {m.final_hc.policy}));
     reserve(common::CoupledVocabExecutor::workspace_bytes(full_vocab_.config()));
-    if (w_.proposal.loaded)
+    if (w_.mtp.proposal.loaded)
         reserve(common::CoupledVocabExecutor::workspace_bytes(proposal_vocab_.config()));
     return ws.peak_bytes();
 }

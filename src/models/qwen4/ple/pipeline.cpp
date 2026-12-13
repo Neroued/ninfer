@@ -23,7 +23,7 @@ struct Flight {
     std::uint32_t rows = 0, tokens = 0, filled = 0;
     PinnedHostBuffer inputs;
     CompletionEvent produced, copied;
-    bool copying = false, unfenced = false;
+    bool copying = false, unfenced = false, unfenced_reader = false;
     std::vector<TokenTail> tails;
     std::vector<std::uint32_t> offsets, valid;
     DeviceEmbeddingView view{};
@@ -60,9 +60,13 @@ public:
             f.done.store(true, std::memory_order_release);
         };
         f.done.store(false, std::memory_order_relaxed);
-        if (worker_.try_enqueue(task) != EnqueueResult::Accepted) {
+        try {
+            if (worker_.try_enqueue(task) != EnqueueResult::Accepted) {
+                throw std::logic_error("PLE worker admission failed");
+            }
+        } catch (...) {
             f.done.store(true, std::memory_order_release);
-            throw std::logic_error("PLE worker admission failed");
+            throw;
         }
         f.state = State::Preparing;
     }
@@ -186,8 +190,37 @@ struct PleDriver::Handoff {
 
     void submit(Flight& f) { prepare.submit(f, uploads.host_output(f.slot, f.ids().size())); }
 
+    // A slot has three possible owners: the decoder, transfer and the final
+    // reader. Only this transition returns both halves of a flight to the pool.
+    void retire(Flight& f, bool blocking) noexcept {
+        if (!f.done.load(std::memory_order_acquire)) return;
+        if (!blocking && !f.unfenced && !f.unfenced_reader) {
+            try {
+                if (f.copying && !f.copied.ready()) return;
+                if (!uploads.try_release(f.slot)) return;
+            } catch (...) { blocking = true; }
+        } else {
+            blocking = true;
+        }
+        if (blocking) {
+            try {
+                if (f.unfenced || f.copying) ctx.synchronize(StreamDomain::Transfer);
+                if (f.unfenced_reader) ctx.synchronize(StreamDomain::Compute);
+                uploads.release_after_sync(f.slot);
+            } catch (...) {
+                // Keep the flight quarantined until synchronization succeeds.
+                return;
+            }
+        }
+        f.unfenced_reader = f.unfenced = f.copying = false;
+        f.error                                    = nullptr;
+        f.view                                     = {};
+        f.state                                    = State::Idle;
+    }
+
     void advance_noexcept(Flight& f) noexcept {
-        if (f.state == State::Idle || f.state == State::Failed || f.unfenced) return;
+        if (f.state == State::Retiring) return retire(f, false);
+        if (f.state != State::Appending && f.state != State::Preparing) return;
         try {
             if (f.copying) {
                 if (!f.copied.ready()) return;
@@ -203,42 +236,22 @@ struct PleDriver::Handoff {
                 f.view  = uploads.upload(f.slot, f.tokens, f.rows);
                 f.state = State::Uploaded;
             }
-            if (f.state == State::Retiring && uploads.try_release(f.slot)) {
-                f.error = nullptr;
-                f.state = State::Idle;
-            }
         } catch (...) {
-            if (f.state == State::Retiring) {
-                try {
-                    if (f.copying) f.copied.synchronize();
-                } catch (...) {}
-                f.copying = false;
-                f.error   = nullptr;
-                f.state   = State::Idle;
-            } else {
-                f.error = std::current_exception();
-                f.state = State::Failed;
-            }
+            f.error = std::current_exception();
+            f.state = State::Failed;
         }
     }
 
     void cancel(Flight& f) noexcept {
         if (f.state == State::Idle) return;
         f.cancelled.store(true, std::memory_order_relaxed);
-        if (f.state == State::Failed) {
-            f.error = nullptr;
-            f.state = State::Idle;
-            return;
-        }
         if (f.state == State::Borrowed) {
             try {
                 uploads.mark_consumed(f.slot, ctx.compute_view());
-            } catch (...) {
-                try { ctx.synchronize(StreamDomain::Compute); } catch (...) {}
-            }
+            } catch (...) { f.unfenced_reader = true; }
         }
         f.state = State::Retiring;
-        advance_noexcept(f);
+        retire(f, false);
     }
 
     void drain() noexcept {
@@ -246,16 +259,7 @@ struct PleDriver::Handoff {
         for (auto& f : flights) cancel(f);
         try { prepare.drain(); } catch (...) {}
         for (auto& f : flights) {
-            try {
-                if (f.unfenced) ctx.synchronize(StreamDomain::Transfer);
-                if (f.copying) f.copied.synchronize();
-            } catch (...) {}
-            f.unfenced = f.copying = false;
-        }
-        uploads.drain();
-        for (auto& f : flights) {
-            f.error = nullptr;
-            f.state = State::Idle;
+            if (f.state == State::Retiring) retire(f, true);
         }
         drained = true;
     }
@@ -370,8 +374,8 @@ void PleDriver::append_device_tokens(std::uint32_t key, const Tensor& ids, std::
         copy_rows_async(dst, f->tokens * sizeof(TokenId), source, pitch, width, f->rows, transfer);
         f->copied.record(transfer); // The last record covers all appends on the same transfer stream.
     } catch (...) {
-        try { handoff_->ctx.synchronize(StreamDomain::Transfer); } catch (...) {}
-        f->unfenced = false;
+        f->error = std::current_exception();
+        f->state = State::Failed;
         throw;
     }
     f->unfenced = false;
@@ -389,8 +393,8 @@ std::optional<DeviceEmbeddingView> PleDriver::try_consume(std::uint32_t key) {
     if (!f) return std::nullopt;
     handoff_->advance_noexcept(*f);
     if (f->state == State::Failed) {
-        auto err = std::move(f->error);
-        f->state = State::Idle;
+        const auto err = f->error;
+        handoff_->cancel(*f);
         std::rethrow_exception(err);
     }
     if (f->state != State::Uploaded) return std::nullopt;

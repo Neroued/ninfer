@@ -1,5 +1,7 @@
 #include "common/dflash/executor.h"
 
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/transfer.h"
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/sliding_window.h"
 #include "ninfer/ops/elementwise.h"
@@ -65,13 +67,134 @@ std::size_t linear_scratch(const Weight& weight, ops::ActivationPolicy policy, s
                                                 policy, 1, tokens, false, residual);
 }
 
+// A clipped window maps each destination column back to the same source
+// column for both the absolute position and the captured features.
+struct Window {
+    Tensor indices;
+    Tensor positions;
+    Tensor counts;
+    ops::RaggedBatchView ragged{};
+    ops::KvPrefixEnvelope envelope{};
+    int begin   = 0; // Single contiguous range when indices is empty.
+    int columns = 0, batch = 1;
+
+    Tensor select(const Tensor& source, int width, WorkspaceArena& ws,
+                  const ExecutionView& exec) const {
+        const int tokens = columns * batch;
+        const auto flat  = source.view({width, static_cast<int>(source.numel() / width)});
+        if (!indices.data) return flat.slice(1, begin, tokens);
+        auto dst = ws.alloc_tensor(source.dtype, {width, 1, tokens});
+        ops::gather_batch_rows(flat.view({width, 1, flat.ne[1]}), indices, dst, exec);
+        return dst.view({width, tokens});
+    }
+};
+
+Window ragged_window(const ops::RaggedBatchView& batch, int capacity, std::span<const int> cu,
+                     WorkspaceArena& ws, const ExecutionView& exec) {
+    Window out{};
+    out.ragged      = batch;
+    const auto rows = batch.num_seqs;
+    std::vector<int> boundaries;
+    if (rows == 1) {
+        out.begin   = batch.total_tokens - capacity;
+        out.columns = capacity;
+    } else {
+        // Device-only callers have no host lengths. Read just the boundaries
+        // for oversized, multi-row prefill. Normal decode never enters here.
+        if (cu.empty()) {
+            boundaries.resize(rows + 1);
+            copy_bytes({reinterpret_cast<std::byte*>(boundaries.data()),
+                        boundaries.size() * sizeof(int), MemoryKind::Cpu},
+                       batch.cu_seqlens.const_memory_span(), exec);
+            cu = boundaries;
+        }
+        if (cu.size() != std::size_t(rows) + 1 || cu.front() != 0 ||
+            cu.back() != batch.total_tokens || !std::ranges::is_sorted(cu)) {
+            throw std::invalid_argument("DFlash: invalid packed sequence boundaries");
+        }
+        for (int b = 0; b < rows; ++b) out.columns += std::min(capacity, cu[b + 1] - cu[b]);
+        out.indices = ws.alloc_tensor(DType::I32, {out.columns});
+    }
+    auto offsets = ws.alloc_tensor(DType::I32, {rows + 1});
+    int cursor   = 0;
+    for (int b = 0; b <= rows; ++b) {
+        auto offset = offsets.slice(0, b, 1);
+        ops::set_i32_scalar(offset, cursor, exec);
+        if (b == rows) break;
+        if (rows == 1) {
+            cursor = capacity;
+        } else {
+            const int n = std::min(capacity, cu[b + 1] - cu[b]);
+            if (!n) continue;
+            auto range = out.indices.slice(0, cursor, n);
+            ops::fill_i32_positions(range, cu[b + 1] - n, exec);
+            cursor += n;
+        }
+    }
+    out.positions           = out.select(batch.positions, 1, ws, exec).view({out.columns});
+    out.ragged.cu_seqlens   = offsets;
+    out.ragged.positions    = out.positions;
+    out.ragged.total_tokens = out.columns;
+    out.ragged.max_seqlen   = capacity;
+    return out;
+}
+
+Window prefix_window(const Tensor& positions, const Tensor& counts, ops::KvPrefixEnvelope env,
+                     int capacity, WorkspaceArena& ws, const ExecutionView& exec) {
+    Window out{};
+    const int width = positions.ne[0], rows = positions.ne[1];
+    out.columns  = capacity;
+    out.batch    = rows;
+    out.envelope = {std::min(env.min_count, static_cast<unsigned>(capacity)),
+                    static_cast<unsigned>(capacity)};
+    out.counts   = ws.alloc_tensor(DType::I32, {rows});
+    if (rows == 1 && env.min_count == env.max_count) {
+        out.begin = static_cast<int>(env.max_count) - capacity;
+        ops::set_i32_scalar(out.counts, capacity, exec);
+    } else {
+        // Counts change on graph replay. Build lookup tables on the stream
+        // for start(n) = max(n - capacity, 0) and length(n) = min(n, capacity).
+        out.indices  = ws.alloc_tensor(DType::I32, {capacity * rows});
+        auto scratch = ws.scope();
+        auto map     = ws.alloc_tensor(DType::I32, {width + 1});
+        auto starts  = ws.alloc_tensor(DType::I32, {rows});
+        auto low     = map.slice(0, 0, capacity + 1);
+        auto high    = map.slice(0, capacity + 1, width - capacity);
+        zero_device_bytes_kernel_async(low.memory_span(), exec);
+        ops::fill_i32_positions(high, 1, exec);
+        const auto lookup = [&](Tensor& result) {
+            auto dst = result.view({1, 1, rows});
+            ops::gather_batch_rows(map.view({1, 1, width + 1}), counts, dst, exec);
+        };
+        lookup(starts);
+        ops::fill_i32_positions(low, 0, exec);
+        zero_device_bytes_kernel_async(high.memory_span(), exec);
+        ops::offset_i32_positions(high, low.slice(0, capacity, 1), high, exec);
+        lookup(out.counts);
+        for (int b = 0; b < rows; ++b) {
+            auto range = out.indices.slice(0, b * capacity, capacity);
+            ops::fill_i32_positions(range, b * width, exec);
+            ops::offset_i32_positions(range, starts.slice(0, b, 1), range, exec);
+        }
+    }
+    out.positions = out.select(positions, 1, ws, exec).view({capacity, rows});
+    return out;
+}
+
 } // namespace
 
 DFlashExecutor::DFlashExecutor(const DFlashBindings& b)
-    : cfg_(b.config), w_(b.weights), proposal_(b.proposal), token_embedding_(b.token_embedding),
+    : context_policies_(b.context_policies), proposal_mode_(b.proposal_mode), cfg_(b.config),
+      w_(b.weights), proposal_(b.proposal), token_embedding_(b.token_embedding),
       output_head_(b.output_head), geom_(b.geometry), tp_size_(b.tp_size), vtp_size_(b.vtp_size),
       tp_group_(b.tp_group), vtp_group_(b.vtp_group) {
     if (!w_.loaded) { return; }
+    if (proposal_mode_ == model::ProposalHeadMode::Optimized && !proposal_.loaded) {
+        throw std::invalid_argument("DFlash: missing optimized proposal head");
+    }
+    if (!context_policies_.empty() && context_policies_.size() != w_.layers.size()) {
+        throw std::invalid_argument("DFlash: inconsistent context policy count");
+    }
     if (!tp_size_ || !vtp_size_ || (tp_size_ > 1 && !tp_group_) || (vtp_size_ > 1 && !vtp_group_)) {
         throw std::invalid_argument("DFlash: invalid TP or VTP collective bindings");
     }
@@ -79,7 +202,9 @@ DFlashExecutor::DFlashExecutor(const DFlashBindings& b)
         cfg_.intermediate_size % tp_size_) {
         throw std::invalid_argument("DFlash: TP must evenly shard query heads, KV heads and MLP");
     }
-    if (cfg_.num_sliding_layers() && !geom_.has_swa_fields) {
+    if (cfg_.num_sliding_layers() &&
+        (!geom_.has_swa_fields || !geom_.swa_capacity || geom_.swa_capacity > INT32_MAX ||
+         geom_.swa_padded_cap < geom_.swa_capacity)) {
         throw std::invalid_argument("DFlash: missing sliding attention state fields");
     }
     if (cfg_.is_v2 && (!cfg_.conv_group_size || geom_.hidden_size % cfg_.conv_group_size)) {
@@ -89,10 +214,17 @@ DFlashExecutor::DFlashExecutor(const DFlashBindings& b)
     local_hk_ = static_cast<std::int32_t>(cfg_.num_key_value_heads / tp_size_);
 }
 
+std::array<ops::ActivationPolicy, 2> DFlashExecutor::context_policies(std::size_t i) const {
+    if (!context_policies_.empty()) return context_policies_[i];
+    const auto policy = w_.layers[i].qkv.policy;
+    return {policy, policy};
+}
+
 std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_t max_batch,
                                             std::int32_t max_block_width) const {
     if (!w_.loaded) { return 0; }
-    if (max_tokens < 1 || max_batch < 1 || max_block_width < 1) {
+    if (max_tokens < 1 || max_batch < 1 || max_block_width < 1 || max_tokens == INT32_MAX ||
+        max_batch == INT32_MAX) {
         throw std::invalid_argument("DFlash: invalid workspace dimensions");
     }
     const auto& df = cfg_;
@@ -106,6 +238,19 @@ std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_
     // Prefill and committed prefixes share the same projected context and two KV temporaries.
     {
         auto scope = s.scope();
+        if (df.num_sliding_layers() && std::uint32_t(max_tokens) > geom_.swa_capacity) {
+            const auto kept = static_cast<int>(
+                std::min<std::int64_t>(max_tokens, std::int64_t{max_batch} * geom_.swa_capacity));
+            (void)s.alloc_tensor(DType::I32, {max_batch + 1}); // offsets or counts
+            (void)s.alloc_tensor(DType::I32, {kept});          // source columns
+            {
+                auto lookup = s.scope();
+                (void)s.alloc_tensor(DType::I32, {max_tokens + 1});
+                (void)s.alloc_tensor(DType::I32, {max_batch});
+            }
+            (void)s.alloc_tensor(DType::I32, {kept}); // positions
+            (void)s.alloc_tensor(DType::BF16, {std::max(H, w_.feature_projection.weight.k), kept});
+        }
         (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
         {
             auto projection = s.scope();
@@ -114,9 +259,11 @@ std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_
                                                w_.feature_projection.policy, max_tokens));
         }
         std::size_t scratch = 0;
-        for (const auto& l : w_.layers) {
-            scratch = std::max({scratch, linear_scratch(l.context_k, l.qkv.policy, max_tokens),
-                                linear_scratch(l.context_v, l.qkv.policy, max_tokens)});
+        for (std::size_t i = 0; i < w_.layers.size(); ++i) {
+            const auto policies = context_policies(i);
+            const auto& l       = w_.layers[i];
+            scratch = std::max({scratch, linear_scratch(l.context_k, policies[0], max_tokens),
+                                linear_scratch(l.context_v, policies[1], max_tokens)});
         }
         (void)s.alloc_tensor(DType::BF16, {kv, max_tokens});
         (void)s.alloc_tensor(DType::BF16, {kv, max_tokens});
@@ -206,8 +353,8 @@ std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_
     const auto K = df.is_v2 ? static_cast<std::int32_t>(df.selector_top_k) : 1;
     (void)s.alloc_tensor(DType::BF16, {H, tail});
     (void)s.alloc_tensor(DType::I64, {K, tail});
-    auto scratch = head_scratch(false);
-    if (proposal_.loaded) { scratch = std::max(scratch, head_scratch(true)); }
+    auto scratch = head_scratch(proposal_mode_ == model::ProposalHeadMode::Optimized);
+    if (!proposal_mode_ && proposal_.loaded) { scratch = std::max(scratch, head_scratch(true)); }
     if (vtp_size_ > 1U) {
         (void)s.alloc_tensor(DType::I64, {K, tail, static_cast<std::int32_t>(vtp_size_)});
     }
@@ -225,11 +372,16 @@ void DFlashExecutor::materialize_ragged(const Tensor& captured_features,
                                         const ops::RaggedBatchView& batch,
                                         const ops::StateImageBatchView& state,
                                         const ops::PagedKvTrackView* full_kv,
-                                        WorkspaceArena& workspace,
-                                        const ExecutionView& exec) const {
+                                        WorkspaceArena& workspace, const ExecutionView& exec,
+                                        std::span<const std::int32_t> host_cu) const {
     if (!w_.loaded || batch.total_tokens <= 0) { return; }
+    if (batch.num_seqs <= 0 || batch.num_seqs == INT32_MAX ||
+        batch.cu_seqlens.ne[0] != batch.num_seqs + 1 ||
+        batch.positions.numel() != batch.total_tokens) {
+        throw std::invalid_argument("DFlash: invalid ragged materialization shape");
+    }
     materialize(captured_features, batch.positions, &batch, {}, {}, {}, state, full_kv, workspace,
-                exec);
+                exec, host_cu);
 }
 
 void DFlashExecutor::materialize_prefix(const Tensor& captured_features, const Tensor& positions,
@@ -240,6 +392,11 @@ void DFlashExecutor::materialize_prefix(const Tensor& captured_features, const T
                                         WorkspaceArena& workspace,
                                         const ExecutionView& exec) const {
     if (!w_.loaded || max_count == 0U) { return; }
+    if (min_count > max_count || max_count > std::uint32_t(positions.ne[0]) ||
+        positions.ne[0] == INT32_MAX || positions.ne[0] > INT32_MAX / positions.ne[1] ||
+        counts.numel() != positions.ne[1]) {
+        throw std::invalid_argument("DFlash: invalid prefix materialization shape");
+    }
     materialize(captured_features, positions, nullptr, counts, table_rows, {min_count, max_count},
                 state, full_kv, workspace, exec);
 }
@@ -249,26 +406,45 @@ void DFlashExecutor::materialize(const Tensor& captured_features, const Tensor& 
                                  const Tensor& table_rows, ops::KvPrefixEnvelope env,
                                  const ops::StateImageBatchView& state,
                                  const ops::PagedKvTrackView* full_kv, WorkspaceArena& workspace,
-                                 const ExecutionView& exec) const {
-    const auto& df       = cfg_;
-    const auto C         = ragged ? ragged->total_tokens : positions.ne[0];
-    const auto B         = ragged ? 1 : positions.ne[1];
-    const auto T         = C * B;
-    const std::int32_t H = static_cast<std::int32_t>(geom_.hidden_size);
-    const std::int32_t D = static_cast<std::int32_t>(df.head_dim);
-
-    auto scope   = workspace.scope();
-    Tensor ctx_h = workspace.alloc_tensor(DType::BF16, {H, T});
+                                 const ExecutionView& exec,
+                                 std::span<const std::int32_t> host_cu) const {
+    const auto& df     = cfg_;
+    const int C        = ragged ? ragged->total_tokens : positions.ne[0];
+    const int B        = ragged ? 1 : positions.ne[1];
+    const int T        = C * B;
+    const int H        = static_cast<int>(geom_.hidden_size);
+    const int D        = static_cast<int>(df.head_dim);
+    const int capacity = static_cast<int>(geom_.swa_capacity);
+    auto scope         = workspace.scope();
+    if (captured_features.numel() != std::int64_t{captured_features.ne[0]} * T) {
+        throw std::invalid_argument("DFlash: captured features and positions differ in length");
+    }
+    const bool clip = df.num_sliding_layers() &&
+                      (ragged ? C > capacity && (ragged->num_seqs == 1 || ragged->max_seqlen <= 0 ||
+                                                 ragged->max_seqlen > capacity)
+                              : env.max_count > geom_.swa_capacity);
+    Window window{};
+    if (clip) {
+        window = ragged ? ragged_window(*ragged, capacity, host_cu, workspace, exec)
+                        : prefix_window(positions, counts, env, capacity, workspace, exec);
+    }
+    // Paged layers still need every token. Share their feature projection
+    // with sliding layers, then select the latter's tail before projecting KV.
+    const bool need_full = full_kv && df.num_full_layers();
+    const auto features =
+        clip && !need_full
+            ? window.select(captured_features, captured_features.ne[0], workspace, exec)
+            : captured_features.view({captured_features.ne[0], T});
+    Tensor ctx_h = workspace.alloc_tensor(DType::BF16, {H, features.ne[1]});
     {
         auto projection = workspace.scope();
-        Tensor ctx_raw  = workspace.alloc_tensor(DType::BF16, {H, T});
-        ops::linear(captured_features.view({captured_features.ne[0], T}),
-                    w_.feature_projection.weight, ctx_raw, w_.feature_projection.policy, workspace,
-                    exec);
+        Tensor ctx_raw  = workspace.alloc_tensor(DType::BF16, {H, features.ne[1]});
+        ops::linear(features, w_.feature_projection.weight, ctx_raw, w_.feature_projection.policy,
+                    workspace, exec);
         ops::rmsnorm(ctx_raw, w_.context_norm, ctx_h, exec,
                      ops::RmsNormOptions{.epsilon = df.rms_norm_eps, .unit_offset = false});
     }
-
+    const auto swa_ctx    = clip && need_full ? window.select(ctx_h, H, workspace, exec) : ctx_h;
     std::uint32_t swa_ord = 0, full_ord = 0;
     const ops::RopeSpec rspec{
         .layout     = ops::RopeLayout::SplitHalf,
@@ -276,27 +452,32 @@ void DFlashExecutor::materialize(const Tensor& captured_features, const Tensor& 
         .theta      = df.rope_theta,
     };
     copy_swa_if_cow(geom_, state, exec);
-    for (const auto& dl : w_.layers) {
+    for (std::size_t i = 0; i < w_.layers.size(); ++i) {
+        const auto& dl     = w_.layers[i];
         const bool sliding = dl.kind == DraftLayerKind::SlidingAttention;
         if (!sliding && !full_kv) { continue; }
+        const auto& ctx     = sliding ? swa_ctx : ctx_h;
+        const auto& pos     = sliding && clip ? window.positions : positions;
+        const int columns   = sliding && clip ? window.columns : C;
         auto lsc = workspace.scope();
-        Tensor k = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, T});
-        Tensor v = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, T});
-        ops::linear(ctx_h, dl.context_k, k, dl.qkv.policy, workspace, exec);
-        ops::linear(ctx_h, dl.context_v, v, dl.qkv.policy, workspace, exec);
-        Tensor keys   = k.view({D, local_hk_, C, B});
-        Tensor values = v.view({D, local_hk_, C, B});
-        ops::rmsnorm_rope(positions, dl.key_norm, df.rms_norm_eps, rspec, keys, exec, false);
+        Tensor k            = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, ctx.ne[1]});
+        Tensor v            = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, ctx.ne[1]});
+        const auto policies = context_policies(i);
+        ops::linear(ctx, dl.context_k, k, policies[0], workspace, exec);
+        ops::linear(ctx, dl.context_v, v, policies[1], workspace, exec);
+        Tensor keys   = k.view({D, local_hk_, columns, B});
+        Tensor values = v.view({D, local_hk_, columns, B});
+        ops::rmsnorm_rope(pos, dl.key_norm, df.rms_norm_eps, rspec, keys, exec, false);
         if (sliding) {
             if (ragged) {
-                ops::kv_cache_append_cyclic(keys, values, *ragged, state, geom_.swa_k_field,
-                                            geom_.swa_v_field, swa_ord, geom_.swa_capacity,
-                                            geom_.swa_padded_cap, exec, true);
+                ops::kv_cache_append_cyclic(keys, values, clip ? window.ragged : *ragged, state,
+                                            geom_.swa_k_field, geom_.swa_v_field, swa_ord,
+                                            geom_.swa_capacity, geom_.swa_padded_cap, exec, true);
             } else {
-                ops::kv_cache_append_cyclic_prefix(keys, values, positions, counts, env, state,
-                                                   geom_.swa_k_field, geom_.swa_v_field, swa_ord,
-                                                   geom_.swa_capacity, geom_.swa_padded_cap, exec,
-                                                   true);
+                ops::kv_cache_append_cyclic_prefix(
+                    keys, values, pos, clip ? window.counts : counts, clip ? window.envelope : env,
+                    state, geom_.swa_k_field, geom_.swa_v_field, swa_ord, geom_.swa_capacity,
+                    geom_.swa_padded_cap, exec, true);
             }
             ++swa_ord;
         } else {
@@ -316,6 +497,11 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                    DFlashProposeOutputs& out, WorkspaceArena& workspace,
                                    const ExecutionView& exec) const {
     if (!w_.loaded) { throw std::logic_error("DFlash weights not loaded"); }
+    const bool use_prop = in.proposal_head == model::ProposalHeadMode::Optimized;
+    if ((proposal_mode_ && *proposal_mode_ != in.proposal_head) ||
+        (use_prop && !proposal_.loaded)) {
+        throw std::invalid_argument("DFlash: requested proposal head is not bound");
+    }
     const auto& df       = cfg_;
     const std::int32_t W = in.block_width;
     const std::int32_t B = in.anchors.ne[0];
@@ -363,8 +549,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                   ops::DynamicGroupedConvOptions{
                                       .group_size = static_cast<std::int32_t>(df.conv_group_size),
                                       .side       = 0,
-                                      .valid_columns = &in.valid_columns,
-                                      .pdl_dependent = true});
+                                      .valid_columns = &in.valid_columns});
         return prepared.view({H, T});
     };
     const auto finish = [&](const Tensor& input, const ProjWeight& projection, const Tensor& base,
@@ -388,8 +573,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                       .group_size = static_cast<std::int32_t>(df.conv_group_size),
                                       .side       = 1,
                                       .residual   = &res3,
-                                      .valid_columns = &in.valid_columns,
-                                      .pdl_dependent = true});
+                                      .valid_columns = &in.valid_columns});
     };
     std::uint32_t swa_ord = 0, full_ord = 0;
     for (const auto& dl : w_.layers) {
@@ -454,8 +638,6 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
     ops::rmsnorm_pack_tail(residual.view({H, W, B}), w_.final_norm, df.rms_norm_eps, tail_h, exec,
                            /*unit_offset=*/false);
 
-    const bool use_prop =
-        in.proposal_head == model::ProposalHeadMode::Optimized && proposal_.loaded;
     if (!df.is_v2 && !use_prop) {
         Tensor out_flat = out.drafts.view({g_tok * B});
         vocab.propose_top1(tail_h, output_head_.weight, Tensor{}, Tensor{}, out_flat, workspace,

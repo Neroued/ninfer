@@ -140,6 +140,12 @@ artifact::Binding build_interleaved_expert_gate_up_binding(const artifact::Reade
 
     if (gb.parts.size() == E && ub.parts.size() == E) {
         for (std::uint64_t e = 0; e < E; ++e) {
+            if (gb.parts[e].end - gb.parts[e].begin != per_expert_elems ||
+                ub.parts[e].end - ub.parts[e].begin != per_expert_elems) {
+                throw artifact::ArtifactError("qwen4: invalid gate/up matrix extent for " +
+                                              std::string(gate_name) + " expert " +
+                                              std::to_string(e));
+            }
             coalesce_append_part(merged, gb.parts[e]);
             coalesce_append_part(merged, ub.parts[e]);
         }

@@ -27,7 +27,10 @@ public:
     void mark_consumed(std::uint32_t slot, ExecutionView compute);
     // Also retires an abandoned upload with no consumer, once its H2D completes.
     [[nodiscard]] bool try_release(std::uint32_t slot);
-    void drain();
+    // Blocking retirement after an error or at shutdown. The caller must fence
+    // any borrowed reader for which no consumption event was recorded.
+    void release_after_sync(std::uint32_t slot);
+    void drain() noexcept;
 
 private:
     struct Slot {

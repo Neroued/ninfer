@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -160,12 +161,11 @@ std::string sync_node_ple_shared_key(const model::ModelLoadOptions::EndpointExch
     return key;
 }
 
-common::dflash::DFlashBindings bind_dflash(const Qwen4Config& config,
-                                           const Qwen4ContextLayout& layout,
-                                           const Qwen4Weights& weights,
-                                           const model::RankIdentity& rank,
-                                           const ParallelCommBindings& comm,
-                                           std::uint32_t public_vocab_size) {
+common::dflash::DFlashBindings
+bind_dflash(const Qwen4Config& config, const Qwen4ContextLayout& layout,
+            const Qwen4Weights& weights, const model::RankIdentity& rank,
+            const ParallelCommBindings& comm, std::uint32_t public_vocab_size,
+            model::ProposalHeadMode mode) {
     common::dflash::DFlashGeometry geometry{
         .hidden_size       = config.text.hidden_size,
         .vocab_size        = public_vocab_size,
@@ -180,16 +180,18 @@ common::dflash::DFlashBindings bind_dflash(const Qwen4Config& config,
         geometry.has_swa_fields = true;
     }
     return {
-        .config          = config.dflash,
-        .weights         = weights.dflash,
-        .proposal        = weights.proposal,
-        .token_embedding = weights.draft_token_embedding,
-        .output_head     = weights.output_head,
-        .geometry        = geometry,
-        .tp_size         = rank.tp.size,
-        .vtp_size        = rank.vocab_tp.size,
-        .tp_group        = comm.tp_group,
-        .vtp_group       = comm.vtp_group,
+        .config           = config.dflash,
+        .weights          = weights.dflash,
+        .proposal         = weights.dflash_proposal,
+        .token_embedding  = weights.draft_token_embedding,
+        .output_head      = weights.dflash_output_head,
+        .geometry         = geometry,
+        .tp_size          = rank.tp.size,
+        .vtp_size         = rank.vocab_tp.size,
+        .tp_group         = comm.tp_group,
+        .vtp_group        = comm.vtp_group,
+        .context_policies = weights.dflash_context_policies,
+        .proposal_mode    = mode,
     };
 }
 
@@ -685,7 +687,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
     if (has_dflash_weights) {
         dflash_exec = std::make_unique<common::dflash::DFlashExecutor>(
-            bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings, public_vocab_size));
+            bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings, public_vocab_size,
+                        config.proposal_head));
     }
 
     // Account for simultaneously live ragged outputs + vision chunk alongside inner executor peaks.
@@ -1167,11 +1170,18 @@ void Qwen4InstanceState::init_expert_cache(std::size_t capacity_bytes) {
         }
         if (!initial.empty()) {
             expert_cache->replace(LayoutRegion{0U, reqs.config.capacity_bytes, 256U}, initial);
-            while (expert_cache->has_pending_uploads()) {
-                (void)expert_cache->progress();
-                if (expert_cache->has_pending_uploads()) { expert_cache->wait_for_progress(); }
+            std::vector<ExpertKey> keys;
+            keys.reserve(initial.size());
+            for (const auto& placement : initial) { keys.push_back(placement.key); }
+            expert_cache->prepare({keys, {}});
+            while (!expert_cache->progress().required_published) {
+                expert_cache->wait_for_progress();
             }
             dev_ctx.synchronize(StreamDomain::Transfer);
+            const auto ready = expert_cache->usage().ready_experts_per_bank;
+            if (std::accumulate(ready.begin(), ready.end(), std::size_t{}) != initial.size()) {
+                throw std::runtime_error("Qwen4 ExpertCache failed to warm all initial placements");
+            }
             log::info("qwen4",
                       "ExpertCache pre-warmed " + std::to_string(initial.size()) + " experts (" +
                           std::to_string(cursor >> 20) + " / " +

@@ -557,7 +557,7 @@ __launch_bounds__(kBlockThreads, 4) __global__
                                    int domain, const SamplingConfig* configs, const int* valid,
                                    int tokens, std::int64_t column_offset,
                                    unsigned long long* __restrict__ output, int partials,
-                                   int slice_len, int capacity) {
+                                   int slice_len, int capacity, bool logits_aligned, bool counts_aligned) {
     constexpr bool RelativeLse = (Format != CandidateFormat::Keys);
     constexpr bool UnitTempLse = (Format == CandidateFormat::KeysWithLogprobLse);
     const int tid              = static_cast<int>(threadIdx.x);
@@ -585,7 +585,6 @@ __launch_bounds__(kBlockThreads, 4) __global__
     const int available  = static_cast<int>(
         min(static_cast<std::int64_t>(min(rows - start, slice_len)), remaining));
     const auto* row_ptr       = logits + base + start;
-    const bool logits_aligned = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
 
     SamplingConfig cfg{};
     if (configs) { cfg = configs[b]; }
@@ -683,8 +682,6 @@ __launch_bounds__(kBlockThreads, 4) __global__
             best_key = bf16_ord_to_key(best_ord, best_tok);
         } else {
             const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
-            const bool counts_aligned =
-                counts_ptr != nullptr && (reinterpret_cast<std::uintptr_t>(counts_ptr) & 15U) == 0U;
             for (int base_idx = tid * 8; base_idx < available; base_idx += kChunkElems) {
                 const int avail = available - base_idx;
                 __nv_bfloat16 vals[8];
@@ -914,8 +911,6 @@ __launch_bounds__(kBlockThreads, 4) __global__
         }
     } else {
         const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
-        const bool counts_aligned =
-            counts_ptr != nullptr && (reinterpret_cast<std::uintptr_t>(counts_ptr) & 15U) == 0U;
         for (int chunk_start = 0; chunk_start < available; chunk_start += kChunkElems) {
             const int prev_count = snapshot_count();
             const int base_idx   = chunk_start + tid * 8;
@@ -992,7 +987,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     void threshold_partial_bf16(const __nv_bfloat16* logits, int rows, int begin, int domain,
                                 const SamplingConfig* configs, const int* valid, TokenRows drafts,
                                 int tokens, std::int64_t column_offset, unsigned long long* output,
-                                int partials, int capacity) {
+                                int partials, int capacity, bool logits_aligned, bool counts_aligned) {
     static_assert(Items % 8 == 0);
     constexpr bool RelativeLse  = (Format != CandidateFormat::Keys);
     constexpr bool UnitTempLse  = (Format == CandidateFormat::KeysWithLogprobLse);
@@ -1017,7 +1012,6 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     const auto remaining = static_cast<std::int64_t>(domain) - begin - start;
     const int available  = remaining > 0 ? static_cast<int>(min(static_cast<std::int64_t>(rows - start), remaining)) : 0;
     const auto* row_ptr  = logits + base + start;
-    const bool logits_aligned = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
 
     SamplingConfig cfg{};
     if (configs) { cfg = configs[b]; }
@@ -1120,8 +1114,6 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
         const bool use_tile_overlay = static_cast<bool>(drafts_row) && t <= DraftCountTile<kTile>::kMaxPrefix;
         if (use_tile_overlay) { storage.overlay.prepare(drafts_row, t, origin); }
         const int* counts_ptr = cfg.token_counts ? cfg.token_counts + origin : nullptr;
-        const bool counts_aligned =
-            counts_ptr != nullptr && (reinterpret_cast<std::uintptr_t>(counts_ptr) & 15U) == 0U;
 
         if (cap == 1) {
             unsigned long long best = 0ULL;
@@ -1214,7 +1206,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     void threshold_partial_f32(const float* logits, int rows, int begin, int domain,
                                const SamplingConfig* configs, const int* valid, TokenRows drafts,
                                int tokens, std::int64_t column_offset, unsigned long long* output,
-                               int partials, int capacity) {
+                               int partials, int capacity, bool logits_aligned, bool counts_aligned) {
     static_assert(Items % 8 == 0);
     constexpr bool RelativeLse = (Format != CandidateFormat::Keys);
     constexpr bool UnitTempLse = (Format == CandidateFormat::KeysWithLogprobLse);
@@ -1239,7 +1231,6 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     const auto remaining = static_cast<std::int64_t>(domain) - begin - start;
     const int available  = remaining > 0 ? static_cast<int>(min(static_cast<std::int64_t>(rows - start), remaining)) : 0;
     const float* row_ptr = logits + base + start;
-    const bool logits_aligned = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
 
     SamplingConfig cfg{};
     if (configs) { cfg = configs[b]; }
@@ -1272,8 +1263,6 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     const bool use_tile_overlay = penalties && static_cast<bool>(drafts_row) && t <= DraftCountTile<kTile>::kMaxPrefix;
     if (use_tile_overlay) { storage.overlay.prepare(drafts_row, t, origin); }
     const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
-    const bool counts_aligned =
-        counts_ptr != nullptr && (reinterpret_cast<std::uintptr_t>(counts_ptr) & 15U) == 0U;
 
     SoftmaxMass mass;
     if (cap == 1) {
@@ -2572,6 +2561,11 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
     const bool fp32      = logits.dtype == DType::FP32;
     const auto stream    = cuda_stream_of(exec);
 
+    // Every partial starts on an eight-element boundary. Check the row and
+    // shard strides once, including odd vocabularies and non-vector shard starts.
+    const bool logits_aligned = is_aligned_ptr(logits.data, 16) &&
+                                (columns == 1 || rows % (fp32 ? 4 : 8) == 0);
+    const bool counts_aligned = ((token_domain | token_begin) & 3) == 0;
     const bool use_streaming_bf16 = (!fp32 && columns >= 48 && rows >= 8192 && !drafts.data);
     const int run_partials =
         use_streaming_bf16
@@ -2588,26 +2582,31 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
         if (use_streaming_bf16) {
             streaming_candidates_bf16<Format><<<grid, kBlockThreads, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(logits.data), rows, token_begin, token_domain,
-                configs, valid_ptr, tokens, offset, partial, run_partials, stream_slice, cap);
+                configs, valid_ptr, tokens, offset, partial, run_partials, stream_slice, cap,
+                logits_aligned, counts_aligned);
         } else if (!fp32) {
             if (selected.tile == kWideTile) {
                 threshold_partial_bf16<16, Format, 3><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(logits.data), rows, token_begin, token_domain,
-                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
+                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap,
+                    logits_aligned, counts_aligned);
             } else {
                 threshold_partial_bf16<8, Format, 4><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(logits.data), rows, token_begin, token_domain,
-                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
+                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap,
+                    logits_aligned, counts_aligned);
             }
         } else {
             if (selected.tile == kWideTile) {
                 threshold_partial_f32<16, Format, 3><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const float*>(logits.data), rows, token_begin, token_domain,
-                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
+                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap,
+                    logits_aligned, counts_aligned);
             } else {
                 threshold_partial_f32<8, Format, 4><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const float*>(logits.data), rows, token_begin, token_domain,
-                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
+                    configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap,
+                    logits_aligned, counts_aligned);
             }
         }
 

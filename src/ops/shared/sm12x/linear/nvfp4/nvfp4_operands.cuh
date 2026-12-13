@@ -30,19 +30,8 @@ struct Nvfp4A4Operands {
 
 template <class Schedule, class Operands>
 inline void validate_nvfp4_operands(const Operands& p) {
-    const auto aligned = [](const void* v, int alignment) {
-        return v && (reinterpret_cast<std::uintptr_t>(v) % alignment) == 0;
-    };
-    if (p.rows <= 0 || (p.rows % 128) != 0 || p.k <= 0 || (p.k % 64) != 0 || p.tokens <= 0 ||
-        !aligned(p.x, 16) || !aligned(p.codes, 16) || !aligned(p.scales, 16) ||
-        !std::isfinite(p.alpha) || p.alpha <= 0.0F) {
-        throw std::invalid_argument(
-            "NVFP4 kernels require N % 128 == 0, K % 64 == 0, positive alpha, and 16B alignment");
-    }
-    if constexpr (requires { p.x_scales; }) {
-        if (!aligned(p.x_scales, 16)) {
-            throw std::invalid_argument("NVFP4 A4 scales require 16-byte alignment");
-        }
+    if (p.rows <= 0 || (p.rows % 128) != 0 || p.k <= 0 || (p.k % 64) != 0 || p.tokens <= 0) {
+        throw std::invalid_argument("NVFP4 kernels require N % 128 == 0 and K % 64 == 0");
     }
     if constexpr (Schedule::kStaticK > 0) {
         if (p.k != Schedule::kStaticK) {

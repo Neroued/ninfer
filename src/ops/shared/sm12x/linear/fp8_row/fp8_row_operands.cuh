@@ -26,17 +26,8 @@ struct Fp8A8Operands {
 
 template <class Schedule, class Operands>
 inline void validate_fp8_operands(const Operands& p) {
-    const auto aligned = [](const void* v, int alignment) {
-        return v && reinterpret_cast<std::uintptr_t>(v) % alignment == 0;
-    };
-    if (p.rows <= 0 || p.k <= 0 || p.tokens <= 0 || p.k % 32 || !aligned(p.x, 16) ||
-        !aligned(p.codes, 16) || !aligned(p.scales, 2)) {
-        throw std::invalid_argument("FP8 templates require positive N/K/T and aligned operands");
-    }
-    if constexpr (requires { p.x_scales; }) {
-        if (!aligned(p.x_scales, 4) || !aligned(p.scales, 4)) {
-            throw std::invalid_argument("FP8 A8 requires scales aligned to four bytes");
-        }
+    if (p.rows <= 0 || p.k <= 0 || p.tokens <= 0 || p.k % 32) {
+        throw std::invalid_argument("FP8 templates require positive N/K/T and K aligned to 32");
     }
     if constexpr (Schedule::kStaticK > 0) {
         if (p.k != Schedule::kStaticK) {

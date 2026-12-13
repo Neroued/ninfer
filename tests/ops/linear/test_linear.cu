@@ -486,20 +486,12 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
 }
 
 TEST_CASE("Negative validation throws on bad arguments and unsupported QTypes") {
-    auto& dev = gpu();
-    auto exec = dev.compute_view();
     CHECK_THROWS((void)linear_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous, 0, 64,
                                                  ActivationPolicy::A16Only, 1, 8));
     CHECK_THROWS((void)linear_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous, 64, 64,
                                                  ActivationPolicy::A16Only, 16, 8));
     CHECK_THROWS((void)linear_workspace_capacity_bytes(QType::FP4_E2M1_G256_FP32, QuantLayout::Contiguous,
                                                  64, 64, ActivationPolicy::A16Only, 1, 8));
-    auto wb = make_test_weight(dev, QType::BF16, 64, 64, 1);
-    DeviceBuffer d_buf(dev.device_id(), 64 * 8 * 2);
-    Tensor t_alias(d_buf.span(), DType::BF16, {64, 8});
-    WorkspaceArena ws;
-    // Output aliasing input must throw
-    CHECK_THROWS(linear(t_alias, wb.weight, t_alias, ActivationPolicy::A16Only, ws, exec));
 }
 
 

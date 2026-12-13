@@ -31,16 +31,10 @@ struct Q8MmaIdentityRows {
 };
 
 inline void validate_q8_operands(const Q8LinearOperands& operands) {
-    const auto aligned = [](const void* pointer, std::uintptr_t alignment) {
-        return pointer && (reinterpret_cast<std::uintptr_t>(pointer) % alignment) == 0;
-    };
     if (operands.rows <= 0 || operands.tokens <= 0 || operands.k <= 0 ||
         operands.padded_k < operands.k || operands.padded_k % 128 != 0) {
         throw std::invalid_argument(
             "Q8 templates require positive N/K/T and padded K aligned to 128");
-    }
-    if (!aligned(operands.x, 16) || !aligned(operands.codes, 16) || !aligned(operands.scales, 16)) {
-        throw std::invalid_argument("Q8 templates require aligned activation and weight planes");
     }
 }
 

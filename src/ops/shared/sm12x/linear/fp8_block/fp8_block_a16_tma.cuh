@@ -227,11 +227,8 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a16
 template <class S, bool PairedRows = false>
 Fp8TmaDescriptors fp8_block_a16_tma_descriptors(const Fp8BlockA16Operands<>& p) {
     validate_native_fp8<S>(p);
-    if (p.rows % 128 || reinterpret_cast<std::uintptr_t>(p.x) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.codes) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.scales) % (p.scale_is_bf16 ? 2 : 4))
-        throw std::invalid_argument(
-            "FP8 block TMA requires N128, aligned codes/activations and aligned scales");
+    if (p.rows % 128)
+        throw std::invalid_argument("FP8 block TMA requires N aligned to 128");
     return Fp8TmaDescriptors{
         bf16_tma_map<S>(p.x, p.tokens, p.k, S::kBlockTokens, S::kBlockK),
         fp8_tma_map(p.codes, p.rows, p.k, S::kBlockRows / (PairedRows ? 2 : 1), S::kBlockK)};
@@ -256,10 +253,8 @@ void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilog
     common::for_each_token_slice(p.tokens, S::kBlockTokens, [&](int offset, int count) {
         auto slice        = p;
         slice.tokens      = count;
-        const auto blocks = std::int64_t(common::div_up(p.rows, S::kBlockRows)) *
+        const auto blocks = common::div_up(p.rows, S::kBlockRows) *
                             common::div_up(count, S::kBlockTokens);
-        if (blocks > 2147483647LL)
-            throw std::invalid_argument("FP8 block TMA grid exceeds CUDA grid.x");
         const auto run = [&]<bool Full>() {
             constexpr auto fn = fp8_block_a16_tma_kernel<S, Full, O, E, PairedRows>;
             common::prepare_shared<bytes, fn, true>(dev);

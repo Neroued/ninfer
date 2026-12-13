@@ -142,35 +142,17 @@ VisionOutputPool::VisionOutputPool(VisionOutputPoolConfig cfg, MemorySpan backin
 }
 
 VisionOutputPool::Batch::~Batch() {
-    while (!repinned_.empty()) {
-        auto node = repinned_.begin();
-        auto it   = pool_.entries_.find(*node);
-        if (it == pool_.entries_.end() || !it->second.pinned || it->second.producer) {
-            repinned_.erase(node);
-            continue;
-        }
-        pool_.cold_lru_.splice(pool_.cold_lru_.end(), repinned_, node);
-        it->second.lru_it = node;
-        it->second.pinned = false;
-    }
     for (auto key : pending_) {
         auto it = pool_.entries_.find(key);
-        if (it == pool_.entries_.end() || it->second.producer != this) continue;
+        if (it == pool_.entries_.end()) continue;
         for (auto block : it->second.blocks) pool_.free_blocks_.push_back(block);
         pool_.entries_.erase(it);
     }
-    if (pool_.active_batch_ == this) { pool_.active_batch_ = nullptr; }
 }
 
 void VisionOutputPool::Batch::commit() noexcept {
-    for (auto key : pending_) {
-        auto it = pool_.entries_.find(key);
-        if (it != pool_.entries_.end() && it->second.producer == this)
-            it->second.producer = nullptr;
-    }
+    for (auto key : pending_) pool_.entries_.at(key).pending = false;
     pending_.clear();
-    repinned_.clear();
-    if (pool_.active_batch_ == this) { pool_.active_batch_ = nullptr; }
 }
 
 VisionAcquireResult VisionOutputPool::Batch::acquire_or_lookup(Hash128 key,
@@ -178,21 +160,13 @@ VisionAcquireResult VisionOutputPool::Batch::acquire_or_lookup(Hash128 key,
     if (feature_count == 0U) {
         throw std::invalid_argument("VisionOutputPool::acquire_or_lookup: zero feature_count");
     }
-    if (pool_.active_batch_ != nullptr && pool_.active_batch_ != this) {
-        throw std::logic_error("VisionOutputPool: overlapping uncommitted batch on same pool");
-    }
     if (auto it = pool_.entries_.find(key); it != pool_.entries_.end()) {
         Entry& ent = it->second;
         if (ent.feature_count == feature_count) {
-            if (ent.producer) {
-                if (ent.producer != this)
-                    throw std::logic_error("VisionOutputPool: key reserved by another batch");
-                return {.blocks = ent.blocks};
-            }
+            if (ent.pending) return {.blocks = ent.blocks};
             if (!ent.pinned) {
-                repinned_.splice(repinned_.end(), pool_.cold_lru_, ent.lru_it);
-                ent.pinned         = true;
-                pool_.active_batch_ = this;
+                pool_.cold_lru_.erase(ent.lru_it);
+                ent.pinned = true;
             }
             ++pool_.hits_;
             return VisionAcquireResult{.cache_hit = true, .blocks = ent.blocks};
@@ -232,18 +206,17 @@ VisionAcquireResult VisionOutputPool::Batch::acquire_or_lookup(Hash128 key,
     ent.blocks        = blocks;
     ent.feature_count = feature_count;
     ent.pinned        = true;
-    ent.producer      = this;
+    ent.pending       = true;
     pending_.push_back(key);
     pool_.entries_.emplace(key, std::move(ent));
     free.resize(free.size() - need_blocks);
-    pool_.active_batch_ = this;
     ++pool_.misses_;
     return VisionAcquireResult{.needs_encode = true, .blocks = std::move(blocks)};
 }
 
 void VisionOutputPool::release_pin(Hash128 key) noexcept {
     auto it = entries_.find(key);
-    if (it == entries_.end() || it->second.producer || !it->second.pinned) return;
+    if (it == entries_.end() || it->second.pending || !it->second.pinned) return;
     it->second.pinned = false;
     cold_lru_.push_back(key);
     it->second.lru_it = std::prev(cold_lru_.end());
@@ -252,7 +225,6 @@ void VisionOutputPool::release_pin(Hash128 key) noexcept {
 void VisionOutputPool::reset_all() noexcept {
     entries_.clear();
     cold_lru_.clear();
-    active_batch_ = nullptr;
     free_blocks_.clear();
     free_blocks_.reserve(cfg_.total_blocks);
     for (std::uint32_t b = cfg_.total_blocks; b-- > 0U;) {

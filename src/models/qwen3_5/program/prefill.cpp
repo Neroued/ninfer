@@ -141,6 +141,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                                               h_cu[static_cast<std::size_t>(s)]);
     }
 
+    std::optional<WorkspaceArena::Scope> vision_scope(ws.scope());
     auto vis_art       = prepare_vision_and_mrope(ctx, active_indices, h_cu, S, N, H, any_mrope,
                                                   adp_zero_local, use_adp);
     auto& h_pos_3d     = vis_art.h_pos_3d;
@@ -420,7 +421,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         // Capture previous chunk's continuation_hidden BEFORE forward_ragged overwrites it
         Tensor mtp_prev_h{};
         if (has_mtp_local) {
-            mtp_prev_h   = ws.alloc_tensor(DType::BF16, {H, S});
+            mtp_prev_h   = Tensor(st.ragged_mtp_previous_hidden.span(), DType::BF16, {H, S});
             Tensor act_t = rdev(mtp_act_off, DType::I32, {S});
             ops::gather_state_field(state_view_act,
                                     st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx),
@@ -522,6 +523,9 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                 false,
                 -1,
             };
+            // Vision scatter has populated the fixed embedding buffer. Restore the same
+            // workspace base for every capture and replay, independent of media count.
+            vision_scope.reset();
             (void)st.graph_suite.run_phase(rag_key, exec, [&]() {
                 st.text_exec->forward_ragged(rin, norm_g, raw_g.data != nullptr ? &raw_g : nullptr,
                                              ws, exec);

@@ -58,6 +58,26 @@ using common::OutputStagingLayout;
 using common::RaggedGraphMetaLayout;
 using common::StepMetaLayout;
 
+// Local token partitions must agree on the column order before an expert reduction.
+// The same layout drives backend preparation, workspace sizing and both FFN callers.
+struct MoeTokenLayout {
+    explicit MoeTokenLayout(const model::RankIdentity& rank, const ParallelCommBindings& comm);
+
+    [[nodiscard]] int capacity(int max_tokens) const;
+    [[nodiscard]] std::size_t workspace_bytes(int hidden, int max_tokens,
+                                              std::size_t backend_bytes) const;
+    void forward(const MoeFfnWeights& weights, ExpertBankId bank, const Tensor& norm, float epsilon,
+                 comm::MoeBackend& backend, std::size_t backend_bytes, Tensor residual, int tokens,
+                 int slot_tokens, ops::MoeTokenValidity validity, bool sp_active, bool replicated,
+                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec) const;
+
+private:
+    const model::RankIdentity& rank_;
+    const ParallelCommBindings& comm_;
+    bool gather_adp_;
+    bool gather_sp_;
+};
+
 struct Qwen35InstanceState;
 
 struct VisionHostEntry {
@@ -429,6 +449,7 @@ struct Qwen35InstanceState {
     DeviceBuffer fixed_meta_dev;
     DeviceBuffer graph_scratch_dev;
     DeviceBuffer ragged_meta_dev;
+    DeviceBuffer ragged_mtp_previous_hidden; // Live across the captured text trunk
     std::vector<PinnedHostBuffer> slot_ragged_meta_pinned;
     ArenaBacking zone3_device_arena;
     std::optional<ArenaBacking> zone3_host_arena;

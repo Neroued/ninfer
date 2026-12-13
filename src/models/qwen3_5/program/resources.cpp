@@ -433,7 +433,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         (void)plan.alloc_tensor(DType::BF16, {hidden, max_tok}); // gathered visual features
     }
     if (has_mtp_weights) {
-        (void)plan.alloc_tensor(DType::BF16, {hidden, max_b}); // previous chunk continuation
+        ragged_mtp_previous_hidden = DeviceBuffer(
+            config.device_id, static_cast<std::size_t>(hidden) * max_b * sizeof(std::uint16_t));
+        mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                         ragged_mtp_previous_hidden.size());
     }
     const auto outputs = PrefillOutputs::allocate(plan, hidden, max_tok, weights.owns_lm_head,
                                                   has_mtp_weights, capture_layers);
@@ -868,6 +871,7 @@ StageExpertCache::StageExpertCache(Qwen35Weights& weights, const DeviceContext& 
 void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_moe_flag) {
     const auto& rid        = topo.rank(config.rank);
     const auto ep_sharing  = compute_ep_input_sharing(topo, config.rank);
+    const auto moe_tokens  = MoeTokenLayout(rid, comm_bindings).capacity(max_tok);
     const auto resolve_req = [&](const std::string& specific) -> std::string {
         if (!specific.empty() && specific != "inherit") { return specific; }
         return config.moe_backend;
@@ -886,7 +890,7 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
                            const std::string& requested) -> comm::MoeBackend* {
         const bool layer_offload = offload_moe_flag && mw.host_experts.has_value();
         const auto mspec         = make_qwen35_moe_topology_spec(
-            model_cfg, mw, rid, comm_bindings, max_tok, layer_offload, &dev_ctx,
+            model_cfg, mw, rid, comm_bindings, moe_tokens, layer_offload, &dev_ctx,
             layer_offload ? &expert_cache->cache() : nullptr, ep_wire_format,
             config.host_offload_busy, ep_sharing.fully_replicated, regime);
         auto plugin = comm::MoeBackendRegistry::instance().resolve(

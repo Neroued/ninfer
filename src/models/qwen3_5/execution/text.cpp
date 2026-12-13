@@ -1,4 +1,5 @@
 #include "qwen3_5/execution/text.h"
+#include "qwen3_5/program/internal.h"
 
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"
@@ -95,6 +96,132 @@ std::size_t attention_projection_workspace_bytes(const FullAttnLayerWeights& att
                      split_scratch(attn.proj1, {q, kv}, tokens)});
 }
 
+namespace {
+bool full_sp(const model::RankIdentity& rank) {
+    // A lone ReduceScatter has to include every attention and FFN projection shard.
+    return rank.sp.size > 1 && rank.sp.size == rank.tp.size && rank.sp.size == rank.attn_tp.size;
+}
+} // namespace
+
+MoeTokenLayout::MoeTokenLayout(const model::RankIdentity& rank, const ParallelCommBindings& comm)
+    : rank_(rank), comm_(comm), gather_adp_(rank.attn_tp.size % rank.etp.size != 0),
+      gather_sp_(full_sp(rank) && rank.etp.size > 1 && comm.sp_group) {
+    // EP=1 fuses the TP-sharded shared expert with the routed ETP shards.
+    if (rank.ep.size == 1 && rank.etp.size != rank.tp.size) {
+        throw std::invalid_argument("Qwen35: local shared and routed experts require ETP = TP");
+    }
+    // ADP slots are padded to the busiest lane of this replica. A cross-replica
+    // collective would also need a shared slot width across replica commands.
+    const auto replica = rank.tp.size * rank.pcp.size;
+    if (gather_adp_ && (rank.ep.size * rank.etp.size > replica || rank.vocab_tp.size > replica)) {
+        throw std::invalid_argument(
+            "Qwen35: ADP expert gathering lacks cross-replica slot alignment");
+    }
+    if ((gather_adp_ && !comm.adp_group) || (rank.etp.size > 1 && !comm.etp_group)) {
+        throw std::invalid_argument(
+            "Qwen35: missing group for expert token alignment or reduction");
+    }
+}
+
+int MoeTokenLayout::capacity(int max_tokens) const {
+    if (gather_adp_) return max_tokens * static_cast<int>(rank_.adp.size);
+    return gather_sp_ ? align_up_i32(max_tokens, rank_.sp.size) : max_tokens;
+}
+
+std::size_t MoeTokenLayout::workspace_bytes(int hidden, int max_tokens,
+                                            std::size_t backend_bytes) const {
+    SizingArena plan;
+    const int cols = capacity(max_tokens);
+    if (gather_adp_) {
+        (void)plan.alloc_tensor(DType::BF16, {hidden, max_tokens}); // padded lane
+        (void)plan.alloc_tensor(DType::I32, {max_tokens});          // masked row indices
+    }
+    if (gather_adp_ || gather_sp_ || rank_.ep.size > 1) {
+        (void)plan.alloc_tensor(DType::BF16, {hidden, cols}); // gathered or empty residual
+    }
+    (void)plan.alloc_tensor(DType::BF16, {hidden, cols}); // normalized input
+    (void)plan.alloc_bytes(std::max<std::size_t>(256, backend_bytes));
+    return plan.peak_bytes();
+}
+
+void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, const Tensor& norm,
+                             float epsilon, comm::MoeBackend& backend, std::size_t backend_bytes,
+                             Tensor residual, int tokens, int slot_tokens,
+                             ops::MoeTokenValidity validity, bool sp_active, bool replicated,
+                             bool graph_capture, WorkspaceArena& ws,
+                             const ExecutionView& exec) const {
+    if (!tokens && !gather_adp_ && rank_.ep.size == 1) return;
+    auto scope       = ws.scope();
+    const int hidden = norm.ne[0];
+    int slots        = std::max({1, tokens, slot_tokens});
+    int active       = tokens;
+    int offset       = 0;
+    Tensor output    = residual;
+    Tensor rows{};
+    // For a masked batch, copy only valid tokens in both directions. Empty and padded
+    // columns enter the router as zeros and never replace a local residual.
+    const auto copy_local = [&](Tensor src, Tensor dst) {
+        if (rows.data) {
+            const int width = validity.tokens_per_row;
+            auto target     = dst.view({hidden, width, rows.ne[0]});
+            ops::scatter_batch(src.view({hidden, width, rows.ne[0]}), rows, validity.valid_columns,
+                               target, exec);
+        } else {
+            copy_bytes_async(dst.memory_span(), src.const_memory_span(), exec);
+        }
+    };
+    if (gather_adp_) {
+        auto lane = ws.alloc_tensor(DType::BF16, {hidden, slots});
+        if (tokens && validity.valid_columns.data) {
+            rows = ws.alloc_tensor(DType::I32, {validity.valid_columns.ne[0]});
+            ops::fill_i32_positions(rows, 0, exec);
+        }
+        zero_tail_cols(lane, rows.data ? 0 : tokens, slots, exec);
+        if (tokens) copy_local(residual, lane.slice(1, 0, tokens));
+        offset = slots * static_cast<int>(rank_.adp.rank);
+        slots *= static_cast<int>(rank_.adp.size);
+        active = slots;
+        output = ws.alloc_tensor(DType::BF16, {hidden, active});
+        group_all_gather(comm_.adp_group, lane, output, exec);
+    } else if (gather_sp_ && sp_active) {
+        offset = tokens * static_cast<int>(rank_.sp.rank);
+        slots  = tokens * static_cast<int>(rank_.sp.size);
+        active = slots;
+        output = ws.alloc_tensor(DType::BF16, {hidden, active});
+        common::TokenPartition::all_gather_uniform(residual, output, *comm_.sp_group, exec);
+    } else if (!tokens) {
+        output = ws.alloc_tensor(DType::BF16, {hidden, slots});
+    }
+
+    auto hnorm = ws.alloc_tensor(DType::BF16, {hidden, active ? active : slots});
+    if (active) {
+        ops::rmsnorm(output, norm, hnorm, exec,
+                     ops::RmsNormOptions{.epsilon = epsilon, .unit_offset = true});
+    } else {
+        zero_device_bytes_kernel_async(hnorm.memory_span(), exec);
+    }
+    comm::MoeDispatchInput din{};
+    din.hidden          = hnorm;
+    din.routing_weights = ops::MoeRoutingInputs{weights.control, Tensor{}};
+    din.shared_weights =
+        ops::SharedExpertWeights{weights.shared_gate_up.weight, weights.shared_down.weight};
+    din.calibration = weights.calibration;
+    din.epilogue    = ops::MoeEpilogue::AddResidual;
+    if (active && !gather_adp_) din.exec_options.validity = validity;
+    din.active_tokens       = static_cast<std::uint32_t>(active);
+    din.host_experts        = weights.host_experts;
+    din.offload_bank        = bank;
+    din.owned_count         = active ? UINT32_MAX : 0U;
+    din.slot_tokens         = static_cast<std::uint32_t>(slots);
+    din.ep_input_replicated = replicated;
+    din.graph_capture_mode  = graph_capture;
+    auto scratch            = ws.alloc_bytes(std::max<std::size_t>(256, backend_bytes));
+    (void)backend.dispatch_and_compute(din, weights.device_experts, output, scratch, exec);
+    if (tokens && (gather_adp_ || (gather_sp_ && sp_active))) {
+        copy_local(output.slice(1, offset, tokens), residual);
+    }
+}
+
 Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
                                        const Qwen35ContextLayout& ctx_layout,
                                        const Qwen35Weights& weights,
@@ -111,7 +238,7 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
     dcp_size_       = rid.dcp.size;
     dcp_rank_       = rid.dcp.rank;
     kv_cp_          = rid.kv_cp.size;
-    sp_size_        = rid.sp.size;
+    sp_size_        = full_sp(rid) ? rid.sp.size : 1U;
     sp_rank_        = rid.sp.rank;
     ep_size_        = rid.ep.size;
     etp_size_       = rid.etp.size;
@@ -161,9 +288,10 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
     }
 
     if (cfg_.text.is_moe && !w_.layers.empty() && comm_.moe_backend != nullptr) {
+        const auto moe_tokens = MoeTokenLayout(rid, comm_).capacity(max_tokens);
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
             auto mspec = make_qwen35_moe_topology_spec(
-                cfg_, w_.layers[i].moe, rid, comm_, max_tokens,
+                cfg_, w_.layers[i].moe, rid, comm_, moe_tokens,
                 w_.layers[i].moe.host_experts.has_value(), nullptr, nullptr,
                 ops::EpWireFormat::Bf16, nullptr, ep_sharing_.fully_replicated);
             for (const auto regime : {comm::MoeRegime::Decode, comm::MoeRegime::Prefill}) {
@@ -332,18 +460,16 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
             (void)s.alloc_tensor(DType::BF16, {H, cols}); // hnorm
             (void)s.alloc_bytes(ffn_linear);
         } else {
-            (void)s.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
             if (ep_sharing_.partially_replicated) {
-                auto partial     = s.scope();
+                (void)s.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
                 const auto lanes = ep_sharing_.shared_lanes;
                 const auto cols  = local_cols(lanes);
                 (void)s.alloc_tensor(DType::BF16, {H, cols}); // slice_out
                 (void)s.alloc_tensor(DType::BF16, {H, cols}); // hnorm
                 (void)s.alloc_tensor(DType::BF16, {H, cols * static_cast<int>(lanes)});
-            }
-            (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
-            if (ep_size_ > 1U && !ep_sharing_.partially_replicated) {
-                (void)s.alloc_tensor(DType::BF16, {H, max_tokens}); // empty lane output
+            } else {
+                const MoeTokenLayout layout(topo_.rank(rank_), comm_);
+                (void)s.alloc_bytes(layout.workspace_bytes(H, max_tokens, moe_ws_bytes_));
             }
         }
     }
@@ -1046,15 +1172,13 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
         if (comm_.moe_backend == nullptr) {
             throw std::logic_error("Qwen35TextExecutor: MoE model requires comm::MoeBackend");
         }
-        if (zero_source && ep_size_ <= 1U) { return; }
 
         const std::int32_t T_loc = sp_active ? residual.ne[1] : tokens;
         const std::int32_t T_slot_eff =
             std::max<std::int32_t>(1, slot_tokens > 0 ? slot_tokens : T_loc);
-        auto* mb                = comm_.moe_backend_for_layer(local_idx, regime);
-        const MemorySpan moe_ws = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
-
+        auto* mb = comm_.moe_backend_for_layer(local_idx, regime);
         if (ep_sharing_.partially_replicated && !sp_active) {
+            const auto moe_ws         = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
             const std::uint32_t lanes = ep_sharing_.shared_lanes;
             const std::uint32_t lane  = ep_sharing_.my_shared_lane;
             const std::int32_t slice_slot =
@@ -1126,38 +1250,11 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
             return;
         }
 
-        Tensor hnorm{};
-        Tensor moe_out = residual;
-        if (!zero_source && T_loc > 0) {
-            hnorm = ws.alloc_tensor(DType::BF16, {H, T_loc});
-            ops::rmsnorm(residual, lw.post_attention_norm, hnorm, exec,
-                         ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
-        } else {
-            hnorm   = ws.alloc_tensor(DType::BF16, {H, T_slot_eff});
-            moe_out = ws.alloc_tensor(DType::BF16, {H, T_slot_eff});
-        }
-
-        comm::MoeDispatchInput din{};
-        din.hidden          = hnorm;
-        din.routing_weights = ops::MoeRoutingInputs{lw.moe.control, Tensor{}};
-        din.shared_weights  = ops::SharedExpertWeights{lw.moe.shared_gate_up.weight,
-                                                       lw.moe.shared_down.weight};
-        din.calibration     = lw.moe.calibration;
-        din.epilogue        = ops::MoeEpilogue::AddResidual;
-        if (valid_columns.data != nullptr && !zero_source) {
-            din.exec_options.validity.valid_columns  = valid_columns;
-            din.exec_options.validity.tokens_per_row = tokens_per_row;
-        }
-        din.active_tokens       = zero_source ? 0U : static_cast<std::uint32_t>(T_loc);
-        din.host_experts        = lw.moe.host_experts;
-        din.offload_bank        = lw.moe.offload_bank;
-        din.owned_begin         = 0U;
-        din.owned_count         = zero_source ? 0U : UINT32_MAX;
-        din.slot_tokens         = static_cast<std::uint32_t>(T_slot_eff);
-        din.ep_input_replicated = ep_sharing_.fully_replicated;
-        din.graph_capture_mode  = graph_capture;
-
-        (void)mb->dispatch_and_compute(din, lw.moe.device_experts, moe_out, moe_ws, exec);
+        MoeTokenLayout(topo_.rank(rank_), comm_)
+            .forward(lw.moe, lw.moe.offload_bank, lw.post_attention_norm, tc.rms_norm_eps, *mb,
+                     moe_ws_bytes_, residual, zero_source ? 0 : T_loc, T_slot_eff,
+                     {valid_columns, tokens_per_row}, sp_active, ep_sharing_.fully_replicated,
+                     graph_capture, ws, exec);
     }
 }
 

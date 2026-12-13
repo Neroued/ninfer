@@ -51,7 +51,8 @@ plan_vision_pool_capacity(const VisionPoolPlanInputs& in,
                           const std::function<std::size_t(std::uint32_t)>& query_workspace_bytes);
 
 struct VisionAcquireResult {
-    bool cache_hit = false;            // true = features already resident; false = producer must encode
+    bool cache_hit    = false;
+    bool needs_encode = false;         // false for another use of a pending key in the same batch
     std::vector<std::uint32_t> blocks; // Ordered block indices covering [0, feature_count)
 };
 
@@ -69,7 +70,24 @@ class VisionOutputPool {
 public:
     VisionOutputPool(VisionOutputPoolConfig cfg, MemorySpan backing);
 
-    [[nodiscard]] VisionAcquireResult acquire_or_lookup(Hash128 key, std::uint32_t feature_count);
+    // All block writes, reads and reuse must be ordered on the producer stream.
+    // Publish after enqueueing every write. Destruction aborts outstanding reservations.
+    class Batch {
+    public:
+        explicit Batch(VisionOutputPool& pool) : pool_(pool) {}
+
+        Batch(const Batch&)            = delete;
+        Batch& operator=(const Batch&) = delete;
+        ~Batch();
+        [[nodiscard]] VisionAcquireResult acquire_or_lookup(Hash128 key,
+                                                            std::uint32_t feature_count);
+        void commit() noexcept;
+
+    private:
+        VisionOutputPool& pool_;
+        std::vector<Hash128> pending_;
+        std::list<Hash128> repinned_; // Retain LRU nodes until the batch succeeds.
+    };
 
     // Idempotently unpins `key` (transitions pinned -> cold LRU for opportunistic reuse/eviction).
     void release_pin(Hash128 key) noexcept;
@@ -94,6 +112,7 @@ private:
         std::vector<std::uint32_t> blocks;
         std::uint32_t feature_count = 0;
         bool pinned                 = false;
+        const Batch* producer       = nullptr;
         std::list<Hash128>::iterator lru_it{};
     };
 

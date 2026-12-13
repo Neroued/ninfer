@@ -244,15 +244,15 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, cons
     // The cache and EP remap weights to slots. Calibration stays indexed by
     // global logical expert id and is owned by the model for every dispatch.
     const auto bind_scales = [&](const UseMeta& meta, float& scalar, const float*& values,
-                                 std::uint32_t& count, bool set_shared_scalar) {
+                                 std::uint32_t& count) {
         scalar = meta.scalar();
         values = nullptr;
         count  = 0;
         if (meta.scales.size() <= 1) { return; }
-        if (set_shared_scalar && std::ranges::all_of(meta.scales, [&](float value) {
-                return value == meta.scales.front();
-            })) {
+        if (std::ranges::all_of(meta.scales,
+                                [&](float value) { return value == meta.scales.front(); })) {
             scalar = meta.scales.front();
+            return;
         }
         auto& storage = weights.expert_scales.emplace_back(exec.device_id(),
                                                            meta.scales.size() * sizeof(float));
@@ -264,8 +264,8 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, cons
         count  = experts;
     };
     auto& cal = m.calibration;
-    bind_scales(gu, cal.gate_up_scalar, cal.gate_up_scales, cal.gate_up_count, true);
-    bind_scales(dn, cal.down_scalar, cal.down_scales, cal.down_count, false);
+    bind_scales(gu, cal.gate_up_scalar, cal.gate_up_scales, cal.gate_up_count);
+    bind_scales(dn, cal.down_scalar, cal.down_scales, cal.down_count);
 
     if (!offload_experts) {
         m.device_experts = dev_loader.bind_expert_bank(p + "moe/experts/gate_up",

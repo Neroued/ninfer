@@ -171,7 +171,9 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen35Weights& weights, con
         if (std::ranges::find(scales, 0.F) != scales.end()) { return; }
         if (std::ranges::all_of(scales, [&](float v) { return v == scales.front(); })) {
             scalar = scales.front();
+            return;
         }
+        scalar = 0.F;
         auto& storage =
             weights.expert_scales.emplace_back(exec.device_id(), scales.size() * sizeof(float));
         copy_bytes(

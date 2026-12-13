@@ -548,6 +548,10 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             throw std::invalid_argument(
                 "Qwen4Instance: tokenizer vocab_size exceeds model physical vocab_size");
         }
+        if (!tok->has_exact_token_domain(tok->vocab_size())) {
+            throw std::invalid_argument(
+                "Qwen4Instance: tokenizer must cover a contiguous token domain");
+        }
         public_vocab_size = tok->vocab_size();
     }
     for (const TokenId eos_id : model_cfg.eos_token_ids) {

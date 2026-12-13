@@ -44,6 +44,9 @@
 #include <unordered_map>
 #include <string>
 #include <string_view>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1835,6 +1838,12 @@ TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {
                 }
                 b.use(ep + "down").auxiliary = ep + "dn_scale";
             }
+            b.add_fp32("uniform_scale", {1}, 4.F);
+            for (int e = 0; e < 8; ++e) {
+                const auto ep = "text/layers/1/moe/experts/" + std::to_string(e) + "/";
+                for (auto role : {"gate", "up", "down"})
+                    b.use(ep + role).auxiliary = "uniform_scale";
+            }
             const std::string a = "dflash2/layers/0/attention/";
             b.encode_zero_nvfp4({a + "query", a + "key", a + "value"}, true);
             b.add_fp32("ks", {1}, 0.125F);
@@ -1854,6 +1863,13 @@ TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {
     using Policy    = ops::ActivationPolicy;
     CHECK(w.layers.front().gdn.output.policy == Policy::AllowA8);
     CHECK(w.mtp_proposal.head.policy == Policy::AllowA8);
+    const auto& uniform = w.layers.at(1).moe.calibration;
+    CHECK(uniform.gate_up_scalar == 4.F);
+    CHECK(uniform.gate_up_scales == nullptr);
+    CHECK(uniform.gate_up_count == 0);
+    CHECK(uniform.down_scalar == 4.F);
+    CHECK(uniform.down_scales == nullptr);
+    CHECK(uniform.down_count == 0);
     const auto& m    = w.layers.front().moe;
     const auto mspec = make_qwen35_moe_topology_spec(cfg, m, topo.rank(0), {}, 8);
     CHECK(mspec.gate_up_policy == Policy::AllowA4);
@@ -1913,33 +1929,6 @@ TEST_CASE("Qwen3.5 rejects conflicting fused uses and missing required calibrati
     }
 }
 
-TEST_CASE("Qwen3.5 isolates same-format MoE layer and regime policies in either order") {
-    for (bool reverse : {false, true}) {
-        const SyntheticArtifact file{build_synthetic_qwen35(
-            true, false, {.edit = [reverse](SynthBuilder& b) {
-                const auto p = std::string("text/layers/") + (reverse ? "1/" : "0/");
-                b.use(p + "moe/shared/down").policy = "AllowA8";
-            }})};
-        Qwen35InstanceState state(load_options(file));
-        const auto& comm = state.comm_bindings;
-        auto* p0         = comm.moe_backend_for_layer(0, comm::MoeRegime::Prefill);
-        auto* p1         = comm.moe_backend_for_layer(1, comm::MoeRegime::Prefill);
-        auto* d0         = comm.moe_backend_for_layer(0, comm::MoeRegime::Decode);
-        auto* d1         = comm.moe_backend_for_layer(1, comm::MoeRegime::Decode);
-        CHECK(p0 != p1);
-        CHECK(d0 != d1);
-        CHECK(p0 != d0);
-        CHECK(p1 != d1);
-        for (int i : {0, 1}) {
-            const auto spec = make_qwen35_moe_topology_spec(
-                state.model_cfg, state.weights.layers[i].moe, state.topo.rank(0), comm, 128);
-            CHECK(spec.shared.ffn.down_policy == (i == int(reverse)
-                                                      ? ops::ActivationPolicy::AllowA8
-                                                      : ops::ActivationPolicy::A16Only));
-        }
-    }
-}
-
 namespace {
 float as_float(std::uint16_t x) { return std::bit_cast<float>(std::uint32_t{x} << 16); }
 
@@ -1949,6 +1938,79 @@ std::vector<T> download(ConstMemorySpan src, const ExecutionView& exec) {
     copy_bytes({reinterpret_cast<std::byte*>(out.data()), src.bytes}, src, exec);
     return out;
 }
+
+// The four-process tests start fresh CUDA contexts and exchange small fixture
+// tensors over packet sockets. Child tests inherit just their three peer sockets.
+struct ProcessRanks;
+ProcessRanks* process_ranks = nullptr;
+
+struct ProcessRanks {
+    int rank = 0;
+    std::array<int, 4> peers{};
+    std::vector<pid_t> children;
+
+    explicit ProcessRanks(std::string filter) {
+        process_ranks = this;
+        if (const char* spec = std::getenv("NINFER_TEST_RANK_FDS")) {
+            REQUIRE(std::sscanf(spec, "%d,%d,%d,%d,%d", &rank, &peers[0], &peers[1], &peers[2],
+                                &peers[3]) == 5);
+            return;
+        }
+        int links[4][4]{};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = i + 1; j < 4; ++j) {
+                int pair[2];
+                REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
+                const timeval timeout{30, 0};
+                for (int fd : pair) {
+                    REQUIRE(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ==
+                            0);
+                    REQUIRE(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ==
+                            0);
+                }
+                links[i][j] = pair[0];
+                links[j][i] = pair[1];
+            }
+        }
+        filter             = "--test-case=" + filter;
+        std::string binary = "/proc/self/exe";
+        char* args[]{binary.data(), filter.data(), nullptr};
+        for (int i = 1; i < 4; ++i) {
+            std::string spec = "NINFER_TEST_RANK_FDS=" + std::to_string(i);
+            for (int fd : links[i]) spec += "," + std::to_string(fd);
+            std::vector<char*> env;
+            for (auto e = environ; *e; ++e) env.push_back(*e);
+            env.insert(env.end(), {spec.data(), nullptr});
+            posix_spawn_file_actions_t actions;
+            REQUIRE(posix_spawn_file_actions_init(&actions) == 0);
+            for (int j = 0; j < 4; ++j) {
+                if (i == j) continue;
+                for (int fd : links[j]) {
+                    if (fd) REQUIRE(posix_spawn_file_actions_addclose(&actions, fd) == 0);
+                }
+            }
+            pid_t pid;
+            REQUIRE(posix_spawn(&pid, binary.c_str(), &actions, nullptr, args, env.data()) == 0);
+            posix_spawn_file_actions_destroy(&actions);
+            children.push_back(pid);
+        }
+        std::ranges::copy(links[0], peers.begin());
+        for (int i = 1; i < 4; ++i)
+            for (int fd : links[i])
+                if (fd) close(fd);
+    }
+
+    ~ProcessRanks() {
+        process_ranks = nullptr;
+        for (int fd : peers)
+            if (fd) close(fd);
+        for (auto pid : children) {
+            int status = 0;
+            CHECK(waitpid(pid, &status, 0) == pid);
+            CHECK(status == 0);
+        }
+    }
+};
 
 // Two ranks on one GPU. The transport exchanges actual inputs, and checks the
 // operation, type and extent at every rendezvous, including empty-source steps.
@@ -1972,7 +2034,7 @@ struct PairGroup final : comm::CollectiveGroup {
 
     std::uint32_t rank() const noexcept override { return params.local_group_rank; }
 
-    std::uint32_t size() const noexcept override { return 2; }
+    std::uint32_t size() const noexcept override { return params.description.members.size(); }
 
     StreamDomain stream_domain() const noexcept override {
         return params.description.stream_domain;
@@ -2003,50 +2065,81 @@ struct PairGroup final : comm::CollectiveGroup {
         using Op = comm::Collective;
         // The PP test drives only the last stage, the sender of the acceptance counts.
         if (c.operation == Op::Broadcast && c.root == 1 && rank() == 1) { return; }
-        static std::mutex mu;
-        static std::unordered_map<model::GroupId, std::weak_ptr<PairExchange>> waiting;
-        std::shared_ptr<PairExchange> round;
-        {
-            std::lock_guard lock(mu);
-            round = waiting[group_id()].lock();
-            if (round) {
-                waiting.erase(group_id());
-            } else {
-                round               = std::make_shared<PairExchange>();
-                waiting[group_id()] = round;
+        const auto local = (c.operation == Op::Broadcast && rank() != c.root)
+                               ? std::vector<std::byte>(src.bytes)
+                               : download<std::byte>(src, *exec);
+        std::vector<std::vector<std::byte>> packets(size());
+        packets[rank()] = local;
+        if (process_ranks) {
+            if (c.operation == Op::Broadcast && rank() == c.root && c.dtype == DType::BF16) {
+                // The receiver may eventually overwrite a bad broadcast. Inspect the actual
+                // source on every use, including the first use of a poisoned arena.
+                for (std::size_t j = 0; j < local.size(); j += 2) {
+                    std::uint16_t word;
+                    std::memcpy(&word, local.data() + j, 2);
+                    REQUIRE(std::isfinite(as_float(word)));
+                }
             }
+            const auto peer_fd = [&](unsigned i) {
+                return process_ranks->peers.at(params.description.members.at(i));
+            };
+            for (unsigned i = 0; i < size(); ++i) {
+                if (i == rank()) continue;
+                REQUIRE(send(peer_fd(i), local.data(), src.bytes, MSG_NOSIGNAL) ==
+                        static_cast<ssize_t>(src.bytes));
+            }
+            for (unsigned i = 0; i < size(); ++i) {
+                if (i == rank()) continue;
+                packets[i].resize(src.bytes);
+                REQUIRE(recv(peer_fd(i), packets[i].data(), src.bytes, MSG_TRUNC) ==
+                        static_cast<ssize_t>(src.bytes));
+            }
+        } else {
+            static std::mutex mu;
+            static std::unordered_map<model::GroupId, std::weak_ptr<PairExchange>> waiting;
+            std::shared_ptr<PairExchange> round;
+            {
+                std::lock_guard lock(mu);
+                round = waiting[group_id()].lock();
+                if (round) {
+                    waiting.erase(group_id());
+                } else {
+                    round               = std::make_shared<PairExchange>();
+                    waiting[group_id()] = round;
+                }
+            }
+            auto peer = round->packets[1 - rank()].get_future();
+            round->packets[rank()].set_value({c, local});
+            if (peer.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+                throw std::runtime_error("missing collective participant");
+            }
+            const auto other = peer.get();
+            if (other.call != c || local.size() != other.data.size()) {
+                throw std::runtime_error("mismatched collective");
+            }
+            packets[1 - rank()] = other.data;
         }
-        auto peer        = round->packets[1 - rank()].get_future();
-        const auto local = download<std::byte>(src, *exec);
-        round->packets[rank()].set_value({c, local});
-        if (peer.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-            throw std::runtime_error("missing collective participant");
-        }
-        const auto other = peer.get();
-        if (other.call != c || local.size() != other.data.size()) {
-            throw std::runtime_error("mismatched collective");
-        }
-        const auto& left  = rank() == 0 ? local : other.data;
-        const auto& right = rank() == 1 ? local : other.data;
         std::vector<std::byte> out(dst.bytes);
         if (c.operation == Op::Broadcast) {
-            out = left;
+            out = packets.at(c.root);
         } else if (c.operation == Op::AllGather || c.operation == Op::AllToAll) {
-            const auto n     = out.size() / 2;
+            const auto n     = out.size() / size();
             const auto start = c.operation == Op::AllGather ? 0 : rank() * n;
-            if (start + n > left.size()) { throw std::logic_error("invalid peer size"); }
-            std::memcpy(out.data(), left.data() + start, n);
-            std::memcpy(out.data() + n, right.data() + start, n);
+            if (start + n > src.bytes) throw std::logic_error("invalid peer size");
+            for (unsigned i = 0; i < size(); ++i)
+                std::memcpy(out.data() + i * n, packets[i].data() + start, n);
         } else {
             const auto start = c.operation == Op::AllReduce ? 0 : rank() * out.size();
-            if (c.dtype != DType::BF16 || start + out.size() > left.size()) {
+            if (c.dtype != DType::BF16 || start + out.size() > src.bytes)
                 throw std::logic_error("invalid BF16 reduction");
-            }
             for (std::size_t j = 0; j < out.size(); j += 2) {
-                std::uint16_t a, b;
-                std::memcpy(&a, left.data() + start + j, 2);
-                std::memcpy(&b, right.data() + start + j, 2);
-                auto v = f32_to_bf16(as_float(a) + as_float(b));
+                float sum = 0;
+                for (const auto& packet : packets) {
+                    std::uint16_t word;
+                    std::memcpy(&word, packet.data() + start + j, 2);
+                    sum += as_float(word);
+                }
+                const auto v = f32_to_bf16(sum);
                 std::memcpy(out.data() + j, &v, 2);
             }
         }
@@ -2058,7 +2151,10 @@ struct PairPlugin final : comm::CommBackendPlugin {
     std::string_view name() const noexcept override { return "synthetic_pair"; }
 
     int priority(const comm::CommGroupCreateParams& p) const noexcept override {
-        return p.policy.backend_name == name() && p.description.members.size() == 2 ? 1 : -1;
+        return p.policy.backend_name == name() &&
+                       (p.description.members.size() == 2 || p.description.members.size() == 4)
+                   ? 1
+                   : -1;
     }
 
     std::unique_ptr<comm::CollectiveGroup>
@@ -2292,7 +2388,8 @@ void coordinate_keys(SynthBuilder& b) {
     b.fill_bf16("text/layers/0/mlp/down");
     b.fill_bf16("text/layers/1/attention/output");
     b.fill_bf16("text/layers/1/mlp/down");
-    b.fill_bf16("mtp/input_projection")[0] = f32_to_bf16(1);
+    // MTP keys observe the preceding hidden column, independent of the new token embedding.
+    b.fill_bf16("mtp/input_projection")[512] = f32_to_bf16(1);
     for (auto name : {"text/layers/1/attention/key", "mtp/layers/0/attention/key"}) {
         auto k = b.fill_bf16(name);
         for (auto i : axis_pairs) { k[i * 512] = f32_to_bf16(1); }
@@ -2365,12 +2462,95 @@ TEST_CASE("Qwen3.5 MTP history rotates at preceding visual coordinates across ch
     }
 }
 
+namespace {
+using VisionCoordinates = std::array<std::vector<Coordinates>, 2>;
+
+struct SignedVision {
+    std::vector<DeviceBuffer> buffers;
+    std::vector<std::uint64_t> handles;
+    std::shared_ptr<void> guard;
+
+    SignedVision(Qwen35InstanceState& a, const VisionCoordinates& coords) {
+        using namespace qwen::vision;
+        // A patch's first component becomes a signed feature via two opposite
+        // channels and GELU(x)-GELU(-x). Only rank 0 owns the encoder and host entries.
+        VisionConfig cfg{};
+        cfg.depth             = 0;
+        cfg.hidden_size       = 128;
+        cfg.num_heads         = 2;
+        cfg.intermediate_size = cfg.output_hidden_size = 512;
+        cfg.patch_size                                 = 8;
+        cfg.position_grid_side                         = 2;
+        cfg.num_position_embeddings                    = 4;
+        a.model_cfg.vision                             = cfg;
+        if (a.config.rank != 0) return;
+        const auto upload = [&](const std::vector<std::uint16_t>& host) {
+            auto dst = buffers.emplace_back(0, host.size() * 2).span();
+            copy_bytes(dst, {reinterpret_cast<const std::byte*>(host.data()), dst.bytes},
+                       a.dev_ctx.compute_view());
+            return dst;
+        };
+        const auto matrix = [&](unsigned rows, unsigned cols, bool subtract) {
+            const auto g = weight_geometry(QType::BF16, QuantLayout::Contiguous,
+                                           std::array<std::uint64_t, 2>{rows, cols});
+            std::vector<std::uint16_t> host(rows * cols);
+            host[0]                   = f32_to_bf16(1);
+            host[subtract ? 1 : cols] = f32_to_bf16(-1);
+            const WeightParent parent{g, MemoryKind::Device, 0, upload(host).data, {}};
+            return native_weight({g.shape, {{&parent, 0, g.elements}}});
+        };
+        const auto constant = [&](int n, float v = 0.F) {
+            return Tensor(upload(std::vector<std::uint16_t>(n, f32_to_bf16(v))), DType::BF16, {n});
+        };
+        VisionWeights weights{};
+        weights.patch_embedding      = matrix(128, cfg.patch_width(), false);
+        weights.patch_embedding_bias = constant(128);
+        weights.position_embedding   = constant(512).view({128, 4});
+        weights.merger_norm_weight   = constant(128, 1);
+        weights.merger_norm_bias     = constant(128);
+        weights.merger_fc1           = matrix(512, 512, false);
+        weights.merger_fc1_bias      = constant(512);
+        weights.merger_fc2           = matrix(512, 512, true);
+        weights.merger_fc2_bias      = constant(512);
+        a.vision_encoder             = std::make_unique<QwenVisionEncoder>(cfg, std::move(weights));
+        a.vision_output_dev          = DeviceBuffer(0, 4096);
+        a.vision_output_pool.emplace(vision::VisionOutputPoolConfig{1024, 1, 4},
+                                     a.vision_output_dev.span());
+        a.slot_vision_staging_pinned.resize(a.max_flight_slots);
+
+        std::vector<VisionHostEntry> entries;
+        for (int row = 0; row < 2; ++row) {
+            auto item                = std::make_shared<PreparedVisionItem>();
+            item->grid               = {1, 2, 2 * (row + 1)};
+            item->features_per_patch = cfg.patch_width();
+            item->feature_count      = row + 1;
+            item->patch_count        = item->grid.total_patches();
+            item->patches_bf16.resize(item->features_per_patch * item->patch_count);
+            for (int j = 0; j <= row; ++j) {
+                item->patches_bf16[4 * j * item->features_per_patch] =
+                    f32_to_bf16(row == j ? 1 : -1);
+            }
+            auto& entry = entries.emplace_back(positions_entry(coords[row]));
+            entry.item  = std::move(item);
+        }
+        guard = a.vision_store.insert_batch(std::move(entries), handles);
+    }
+};
+
+float continuation(Qwen35InstanceState& st, int row, int channel) {
+    const auto& layout = st.ctx_layout;
+    const auto field   = layout.state_field(layout.continuation_field_idx);
+    const auto offset  = (row * (4U << 20)) + field.offset_bytes + 2 * channel;
+    return as_float(download<std::uint16_t>(st.zone3_device_arena.span().subspan(offset, 2),
+                                            st.dev_ctx.compute_view())
+                        .front());
+}
+} // namespace
+
 TEST_CASE(
     "Qwen3.5 ADP routes unequal cached and uncached media and coordinates to their own rows") {
-    using namespace qwen::vision;
     const SyntheticArtifact file{
         build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
-    std::vector<DeviceBuffer> buffers;
     auto opt             = parallel_options(file);
     opt.parallel.tp_size = opt.parallel.adp_size = 2;
     Qwen35InstanceState a(opt);
@@ -2401,69 +2581,11 @@ TEST_CASE(
         second.get();
     }
 
-    // A patch's first component becomes a signed feature via two opposite
-    // channels and GELU(x)-GELU(-x). Only rank 0 owns the encoder and host entries.
-    VisionConfig cfg{};
-    cfg.depth             = 0;
-    cfg.hidden_size       = 128;
-    cfg.num_heads         = 2;
-    cfg.intermediate_size = cfg.output_hidden_size = 512;
-    cfg.patch_size                                 = 8;
-    cfg.position_grid_side                         = 2;
-    cfg.num_position_embeddings                    = 4;
-    a.model_cfg.vision = b.model_cfg.vision = cfg;
-    const auto upload                       = [&](const std::vector<std::uint16_t>& host) {
-        auto dst = buffers.emplace_back(0, host.size() * 2).span();
-        copy_bytes(dst, {reinterpret_cast<const std::byte*>(host.data()), dst.bytes},
-                                         a.dev_ctx.compute_view());
-        return dst;
-    };
-    const auto matrix = [&](unsigned rows, unsigned cols, bool subtract) {
-        const auto g = weight_geometry(QType::BF16, QuantLayout::Contiguous,
-                                       std::array<std::uint64_t, 2>{rows, cols});
-        std::vector<std::uint16_t> host(rows * cols);
-        host[0]                   = f32_to_bf16(1);
-        host[subtract ? 1 : cols] = f32_to_bf16(-1);
-        const WeightParent parent{g, MemoryKind::Device, 0, upload(host).data, {}};
-        return native_weight({g.shape, {{&parent, 0, g.elements}}});
-    };
-    const auto constant = [&](int n, float v = 0.F) {
-        return Tensor(upload(std::vector<std::uint16_t>(n, f32_to_bf16(v))), DType::BF16, {n});
-    };
-    VisionWeights weights{};
-    weights.patch_embedding      = matrix(128, cfg.patch_width(), false);
-    weights.patch_embedding_bias = constant(128);
-    weights.position_embedding   = constant(512).view({128, 4});
-    weights.merger_norm_weight   = constant(128, 1);
-    weights.merger_norm_bias     = constant(128);
-    weights.merger_fc1           = matrix(512, 512, false);
-    weights.merger_fc1_bias      = constant(512);
-    weights.merger_fc2           = matrix(512, 512, true);
-    weights.merger_fc2_bias      = constant(512);
-    a.vision_encoder             = std::make_unique<QwenVisionEncoder>(cfg, std::move(weights));
-    a.vision_output_dev          = DeviceBuffer(0, 4096);
-    a.vision_output_pool.emplace(vision::VisionOutputPoolConfig{1024, 1, 4},
-                                 a.vision_output_dev.span());
-    a.slot_vision_staging_pinned.emplace_back(65536);
-
     std::array<std::vector<Coordinates>, 2> coords{
         {{{0, 0, 0}, {1, 3, 4}, {2, 2, 2}}, {{0, 0, 0}, {2, 5, 1}, {2, 5, 2}, {3, 3, 3}}}};
-    std::vector<VisionHostEntry> entries;
-    for (int row = 0; row < 2; ++row) {
-        auto item                = std::make_shared<PreparedVisionItem>();
-        item->grid               = {1, 2, 2 * (row + 1)};
-        item->features_per_patch = cfg.patch_width();
-        item->feature_count      = row + 1;
-        item->patch_count        = item->grid.total_patches();
-        item->patches_bf16.resize(item->features_per_patch * item->patch_count);
-        for (int j = 0; j <= row; ++j) {
-            item->patches_bf16[4 * j * item->features_per_patch] = f32_to_bf16(row == j ? 1 : -1);
-        }
-        auto& entry = entries.emplace_back(positions_entry(coords[row]));
-        entry.item  = std::move(item);
-    }
-    std::vector<std::uint64_t> handles;
-    auto guard = a.vision_store.insert_batch(std::move(entries), handles);
+    SignedVision vision(a, coords);
+    b.model_cfg.vision  = a.model_cfg.vision;
+    const auto& handles = vision.handles;
     for (bool both : {false, true}) {
         model::StepCommand cmd{};
         cmd.mode = model::StepMode::Prefill;
@@ -2491,4 +2613,558 @@ TEST_CASE(
     const auto stats = a.vision_output_pool->stats();
     CHECK(stats.misses == 2);
     CHECK(stats.hits == 4);
+}
+
+TEST_CASE("Qwen3.5 four ranks sum all projection shards and broadcast only from valid roots") {
+    ProcessRanks ranks("Qwen3.5 four ranks*");
+    CAPTURE(ranks.rank);
+    {
+        const SyntheticArtifact file{
+            build_synthetic_qwen35(false, false, {.edit = [](SynthBuilder& b) {
+                                       b.fill_bf16("text/token_embedding", 1);
+                                       b.fill_bf16("text/layers/0/gdn/output");
+                                       b.fill_bf16("text/layers/0/mlp/down");
+                                       b.fill_bf16("text/layers/1/attention/output");
+                                       auto gate = b.fill_bf16("text/layers/1/mlp/gate");
+                                       auto up   = b.fill_bf16("text/layers/1/mlp/up");
+                                       auto down = b.fill_bf16("text/layers/1/mlp/down");
+                                       for (int shard = 0; shard < 4; ++shard) {
+                                           const int k   = shard * 256;
+                                           gate[k * 512] = up[k * 512] = f32_to_bf16(1);
+                                           down[shard * 1024 + k]      = f32_to_bf16(shard + 1);
+                                       }
+                                   }})};
+        auto opt                   = parallel_options(file);
+        opt.parallel.tp_size       = 4;
+        opt.parallel.sp_size       = 2;
+        opt.parallel.vocab_tp_size = 1;
+        opt.rank                   = ranks.rank;
+        Qwen35InstanceState state(opt);
+        bind_pages(state);
+        model::StepCommand cmd{};
+        cmd.mode = model::StepMode::Prefill;
+        cmd.work.push_back(prompt_row(0, 0, 3));
+        run_ragged(state, cmd);
+        for (int shard = 0; shard < 4; ++shard) {
+            CHECK(continuation(state, 0, shard) ==
+                  doctest::Approx(1 + (shard + 1) / (1 + std::exp(-1.))).epsilon(.01));
+        }
+    }
+    const SyntheticArtifact file{
+        build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
+    auto opt             = parallel_options(file);
+    opt.parallel.tp_size = opt.parallel.adp_size = opt.parallel.pcp_size = 2;
+    opt.rank                                                             = ranks.rank;
+    Qwen35InstanceState state(opt);
+    bind_pages(state);
+    const VisionCoordinates coords{{{{0, 0, 0}}, {{0, 0, 0}, {1, 1, 1}, {1, 1, 2}}}};
+    SignedVision vision(state, coords);
+    model::StepCommand cmd{};
+    cmd.mode          = model::StepMode::Prefill;
+    auto& row         = cmd.work.emplace_back(prompt_row(1, 0, 2));
+    const auto handle = ranks.rank == 0 ? vision.handles[1] : 0;
+    row.mrope         = {0, 0, 0, true, handle};
+    row.multimodal_slices.push_back({handle, {77, 1}, 0, 1, 2});
+    for (int pass = 0; pass < 2; ++pass) {
+        fill_bytes_async(state.ws_dev.span(), 0xff, state.dev_ctx.compute_view());
+        run_ragged(state, cmd);
+        if (state.topo.rank(opt.rank).adp.rank == 1) { CHECK(continuation(state, 1, 0) < 0); }
+    }
+    if (ranks.rank == 0) {
+        CHECK(state.vision_output_pool->stats().misses == 1);
+        CHECK(state.vision_output_pool->stats().hits == 1);
+    }
+}
+
+TEST_CASE(
+    "Qwen3.5 ragged MTP replay pairs each row with its preceding text or image hidden state") {
+    const SyntheticArtifact file{
+        build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = [](SynthBuilder& b) {
+                                                  coordinate_keys(b);
+                                                  auto emb = b.fill_bf16("text/token_embedding", 1);
+                                                  emb[20 * 512] = f32_to_bf16(-1);
+                                              }})};
+    auto opt         = load_options(file);
+    opt.enable_graph = true;
+    opt.kv_quant     = model::KvQuantKind::Bf16;
+    opt.speculative  = model::SpeculativeKind::Mtp;
+    Qwen35InstanceState state(opt);
+    bind_pages(state);
+    VisionCoordinates coords;
+    for (int row = 0; row < 2; ++row) {
+        for (int t = 0; t < 10; ++t) coords[row].push_back({t, t + row, 2 * t + row});
+    }
+    SignedVision vision(state, coords);
+    const auto track = state.ctx_layout.mtp_kv_track_id;
+    std::array<std::vector<int>, 2> signs;
+    const auto prefill = [&](std::initializer_list<int> order, int image_row) {
+        model::StepCommand cmd{};
+        cmd.mode = model::StepMode::Prefill;
+        for (int row : order) {
+            const auto start  = signs[row].size();
+            auto& w           = cmd.work.emplace_back(prompt_row(row, start, 2));
+            const auto handle = vision.handles[row];
+            w.mrope           = {0, 0, 0, true, handle};
+            w.input_tokens.assign(2, row ? 20 : 10);
+            signs[row].insert(signs[row].end(), 2, row ? -1 : 1);
+            if (row == image_row) {
+                w.multimodal_slices.push_back(
+                    {handle, {}, 0, static_cast<unsigned>(start), static_cast<unsigned>(row + 1)});
+                signs[row][start] = row ? -1 : 1;
+                if (row == 1) signs[row][start + 1] = 1;
+            }
+        }
+        run_ragged(state, cmd);
+        for (int row : order) {
+            for (unsigned t = 0; t + 1 < signs[row].size(); ++t) {
+                check_key(state, track, row, t, coords[row][t], signs[row][t]);
+            }
+        }
+    };
+    prefill({0}, -1); // Capture bucket 64 with a single sequence.
+    prefill({1}, -1);
+    prefill({0, 1}, -1);
+    prefill({0, 1}, 1);
+    prefill({1, 0}, 0);
+    CHECK(state.graph_suite.body_hits() >= 4);
+}
+
+TEST_CASE("Qwen3.5 retries a failed vision batch and encodes duplicate keys once") {
+    const SyntheticArtifact file{
+        build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
+    auto opt     = load_options(file);
+    opt.kv_quant = model::KvQuantKind::Bf16;
+    Qwen35InstanceState state(opt);
+    bind_pages(state);
+    const VisionCoordinates coords{{{{0, 0, 0}, {1, 1, 1}, {2, 2, 2}, {2, 2, 3}}, {{0, 0, 0}}}};
+    SignedVision vision(state, coords);
+    model::StepCommand cmd{};
+    cmd.mode              = model::StepMode::Prefill;
+    auto& row             = cmd.work.emplace_back(prompt_row(0, 0, 4));
+    row.mrope             = {0, 0, 0, true, vision.handles[0]};
+    row.multimodal_slices = {{vision.handles[0], {1, 2}, 0, 0, 1},
+                             {vision.handles[0], {1, 2}, 0, 1, 1},
+                             {0, {3, 4}, 0, 2, 2}};
+    CHECK_THROWS_AS(run_ragged(state, cmd), std::runtime_error);
+    CHECK(state.vision_output_pool->stats().free_blocks == 4);
+    row.multimodal_slices.back().media_handle = vision.handles[1];
+    run_ragged(state, cmd);
+    for (int t = 0; t < 4; ++t) {
+        check_key(state, state.ctx_layout.main_kv_track_id, 0, t, coords[0][t], t == 2 ? -1 : 1);
+    }
+    CHECK(state.vision_output_pool->stats().misses == 4);
+    CHECK(state.vision_output_pool->stats().hits == 0);
+}
+
+namespace {
+// Each expert applies the same function. Thus the normalized top-k mixture
+// sums to one regardless of routing, and the shared sigmoid gate is 1/2.
+// Each half of the intermediate axis contributes a different nonzero term.
+void signed_experts(SynthBuilder& b) {
+    auto emb = b.fill_bf16("text/token_embedding", 1);
+    for (int token = 1; token < 512; token += 2) emb[token * 512] = f32_to_bf16(-1);
+    b.fill_bf16("text/layers/0/gdn/output");
+    b.fill_bf16("text/layers/1/attention/output");
+    b.fill_bf16("mtp/layers/0/attention/output");
+    auto stem = b.fill_bf16("mtp/input_projection");
+    for (int i = 0; i < 512; ++i) stem[i * 1024 + i] = f32_to_bf16(1);
+    for (int layer = 0; layer < 3; ++layer) {
+        const auto prefix =
+            layer == 2 ? "mtp/layers/0/moe/" : "text/layers/" + std::to_string(layer) + "/moe/";
+        b.fill_bf16(prefix + "shared_score");
+        for (int expert = -1; expert < 8; ++expert) {
+            const auto name =
+                prefix + (expert < 0 ? "shared/" : "experts/" + std::to_string(expert) + "/");
+            auto gate         = b.fill_bf16(name + "gate");
+            auto up           = b.fill_bf16(name + "up");
+            auto down         = b.fill_bf16(name + "down");
+            const int channel = 2 + 2 * layer + (expert < 0);
+            for (int shard : {0, 1}) {
+                const int k       = 128 * shard;
+                gate[k * 512 + 1] = up[k * 512] = f32_to_bf16(1);
+                down[channel * 256 + k]         = f32_to_bf16((shard + 1) * .5F);
+            }
+        }
+    }
+}
+
+// MTP history only publishes KV (before the FFN). Exercise the raw draft
+// output as well, with unequal valid prefixes and a completely empty peer.
+void check_mtp_experts(Qwen35InstanceState& st, bool empty_peer) {
+    auto& ws          = st.ws_arena;
+    auto scope        = ws.scope();
+    const auto exec   = st.dev_ctx.compute_view();
+    const int row     = st.config.rank;
+    const auto upload = [&](std::initializer_list<int> values) {
+        Tensor t = ws.alloc_tensor(DType::I32, {static_cast<int>(values.size())});
+        copy_bytes(t.memory_span(), {reinterpret_cast<const std::byte*>(values.begin()), t.bytes()},
+                   exec);
+        return t;
+    };
+    MtpStepInput in{};
+    in.slot_tokens  = 2;
+    in.zero_source  = row == 0 && empty_peer;
+    in.token_ids    = upload({10 + row, 11 + row}).view({2, 1});
+    in.conditioning = ws.alloc_tensor(DType::BF16, {512, 2});
+    zero_device_bytes_kernel_async(in.conditioning.memory_span(), exec);
+    in.embedding_enabled = upload({1, 1});
+    in.positions         = upload({0, 1}).view({2, 1});
+    in.valid_columns     = upload({1 + row});
+    in.table_rows        = upload({row});
+    in.mtp_kv            = st.ctx_layout.bind_paged_track(st.ctx_layout.mtp_kv_track_id,
+                                                          st.zone3_device_arena.span(), st.aux_pool);
+    Tensor norm{};
+    auto raw     = ws.alloc_tensor(DType::BF16, {512, 2});
+    auto scratch = ws.sub_arena(st.mtp_exec->workspace_bytes(2, 1));
+    st.mtp_exec->forward_batched(in, norm, &raw, scratch, exec);
+    if (in.zero_source) return;
+    const auto output = download<std::uint16_t>(raw.const_memory_span(), exec);
+    for (int col = 0; col <= row; ++col) {
+        const double delta = ((row + col) % 2 ? -1.5 : 1.5) / (1 + std::exp(-1.));
+        CHECK(as_float(output[col * 512 + 6]) == doctest::Approx(1 + delta).epsilon(.01));
+        CHECK(as_float(output[col * 512 + 7]) == doctest::Approx(1 + delta / 2).epsilon(.01));
+    }
+}
+
+void check_experts(Qwen35InstanceState& st, int row, int token) {
+    const double sign = token % 2 ? -1. : 1.;
+    double sum_sq     = 512;
+    for (int layer : {0, 1}) {
+        const double x     = 1 / std::sqrt(sum_sq / 512 + 1.e-6);
+        const double delta = 1.5 * sign * x * x / (1 + std::exp(-x));
+        for (int shared : {0, 1}) {
+            const auto value = 1 + (shared ? delta / 2 : delta);
+            CHECK(continuation(st, row, 2 + 2 * layer + shared) ==
+                  doctest::Approx(value).epsilon(.015));
+            sum_sq += value * value - 1;
+        }
+    }
+}
+
+void submit_step(Qwen35InstanceState& st, const model::StepCommand& cmd) {
+    model::CollectiveEnvelope env{};
+    env.step_id     = cmd.step_id;
+    env.flight_slot = cmd.flight_slot;
+    env.replica_commands.push_back(cmd);
+    st.gpu_backend->submit_envelope(env);
+}
+
+std::vector<model::SequenceStepOutput> finish_step(Qwen35InstanceState& st) {
+    st.dev_ctx.synchronize();
+    std::vector<model::SequenceStepOutput> outputs;
+    bool retired = false;
+    for (auto& result : st.gpu_backend->poll_outcomes(0)) {
+        REQUIRE_MESSAGE(result.ok(), result.error);
+        if (result.tokens_ready) outputs = std::move(result.outputs);
+        retired |= result.device_retired;
+    }
+    REQUIRE(retired);
+    return outputs;
+}
+
+template <class F>
+void on_pair(Qwen35InstanceState& a, Qwen35InstanceState& b, F fn) {
+    auto other = std::async(std::launch::async, [&] { fn(b); });
+    fn(a);
+    other.get();
+}
+
+// Observe the public backend contract at actual dispatch, leaving all arithmetic
+// and scratch allocation requirements to the production resident implementation.
+using PolicyCall = std::pair<comm::MoeRegime, ops::ActivationPolicy>;
+
+struct PolicyObserver final : comm::MoeBackendPlugin {
+    std::shared_ptr<comm::MoeBackendPlugin> resident = comm::make_local_resident_moe_plugin();
+    mutable std::vector<PolicyCall> calls;
+
+    struct Backend final : comm::MoeBackend {
+        std::unique_ptr<comm::MoeBackend> impl;
+        std::vector<PolicyCall>* calls;
+        PolicyCall call{};
+        std::size_t needed = 0;
+
+        std::string_view name() const noexcept override { return "observed"; }
+
+        std::size_t workspace_bytes(const comm::MoeTopologySpec& spec) const override {
+            return impl->workspace_bytes(spec);
+        }
+
+        void prepare(const comm::MoeTopologySpec& spec) override {
+            impl->prepare(spec);
+            call   = {spec.regime, spec.shared.ffn.down_policy};
+            needed = workspace_bytes(spec);
+        }
+
+        comm::MoeOverflowResult dispatch_and_compute(const comm::MoeDispatchInput& input,
+                                                     const ExpertBankDeviceView& experts,
+                                                     Tensor out, MemorySpan workspace,
+                                                     const ExecutionView& exec) override {
+            REQUIRE(workspace.bytes >= needed);
+            calls->push_back(call);
+            return impl->dispatch_and_compute(input, experts, out, workspace, exec);
+        }
+
+        void update_eplb(const comm::MoeEplbTable& table, const ExecutionView& exec) override {
+            impl->update_eplb(table, exec);
+        }
+    };
+
+    std::string_view name() const noexcept override { return "observed"; }
+
+    int priority(const comm::MoeTopologySpec& spec) const noexcept override {
+        return resident->priority(spec) >= 0 ? 0 : -1;
+    }
+
+    std::unique_ptr<comm::MoeBackend> create(const comm::MoeTopologySpec& spec) const override {
+        auto backend   = std::make_unique<Backend>();
+        backend->calls = &calls;
+        backend->impl  = resident->create(spec);
+        return backend;
+    }
+};
+} // namespace
+
+TEST_CASE("Qwen3.5 dispatches same-format expert layers with their own policies and scratch") {
+    const auto observer = std::make_shared<PolicyObserver>();
+    comm::MoeBackendRegistry::instance().register_plugin(observer);
+    for (bool reverse : {false, true}) {
+        const SyntheticArtifact file{build_synthetic_qwen35(
+            true, false, {.edit = [reverse](SynthBuilder& b) {
+                signed_experts(b);
+                const auto p = std::string("text/layers/") + (reverse ? "1/" : "0/");
+                b.use(p + "moe/shared/down").policy = "AllowA8";
+            }})};
+        auto opt        = load_options(file);
+        opt.moe_backend = observer->name();
+        opt.speculative = model::SpeculativeKind::Mtp;
+        Qwen35InstanceState state(opt);
+        bind_pages(state);
+        for (bool decode : {false, true}) {
+            observer->calls.clear();
+            model::StepCommand cmd{};
+            cmd.step_id = 1 + decode;
+            cmd.mode    = decode ? model::StepMode::Decode : model::StepMode::Prefill;
+            auto& w     = cmd.work.emplace_back(prompt_row(0, decode ? 63 : 0, decode ? 1 : 63));
+            if (decode) {
+                w.kind   = model::SequenceWorkKind::Decode;
+                w.sample = true;
+            }
+            submit_step(state, cmd);
+            (void)finish_step(state);
+            check_experts(state, 0, w.input_tokens.back());
+            const auto regime = decode ? comm::MoeRegime::Decode : comm::MoeRegime::Prefill;
+            using enum ops::ActivationPolicy;
+            CHECK(observer->calls == std::vector<PolicyCall>{{regime, reverse ? A16Only : AllowA8},
+                                                             {regime, reverse ? AllowA8 : A16Only},
+                                                             {regime, A16Only}});
+        }
+    }
+}
+
+TEST_CASE("Qwen3.5 rejects incompatible shared-expert reductions and replica slot widths") {
+    const SyntheticArtifact file{build_synthetic_qwen35(true, false)};
+    auto opt             = parallel_options(file);
+    opt.parallel.tp_size = opt.parallel.adp_size = 2;
+    opt.parallel.etp_size                        = 1;
+    CHECK_THROWS_WITH_AS(Qwen35InstanceState{opt}, doctest::Contains("ETP = TP"),
+                         std::invalid_argument);
+    opt.parallel.etp_size = opt.parallel.dp_size = opt.parallel.ep_size = 2;
+    CHECK_THROWS_WITH_AS(Qwen35InstanceState{opt}, doctest::Contains("cross-replica"),
+                         std::invalid_argument);
+}
+
+TEST_CASE("Qwen3.5 expert reductions keep ADP lanes and SP slices aligned in prefill and decode") {
+    const SyntheticArtifact file{build_synthetic_qwen35(true, false, {.edit = signed_experts})};
+    for (bool adp : {true, false}) {
+        CAPTURE(adp);
+        auto opt             = parallel_options(file);
+        opt.parallel.tp_size = 2;
+        if (adp)
+            opt.parallel.adp_size = 2;
+        else
+            opt.parallel.sp_size = 2;
+        opt.speculative = model::SpeculativeKind::Mtp;
+        Qwen35InstanceState a(opt);
+        opt.rank = 1;
+        Qwen35InstanceState b(opt);
+        bind_pages(a);
+        bind_pages(b);
+        for (bool single : {true, false}) {
+            if (adp) on_pair(a, b, [&](auto& st) { check_mtp_experts(st, single); });
+            model::StepCommand cmd{};
+            cmd.mode = model::StepMode::Prefill;
+            cmd.work.push_back(prompt_row(1, 0, 3));
+            if (!single) cmd.work.push_back(prompt_row(0, 0, 2));
+            run_pair(a, b, cmd);
+            for (auto& w : cmd.work) {
+                for (auto* st : {&a, &b}) {
+                    if (!adp || st->config.rank == w.seq_id)
+                        check_experts(*st, w.table_row, w.input_tokens.back());
+                }
+                w.token_offset    = w.input_tokens.size();
+                w.kind            = model::SequenceWorkKind::Decode;
+                w.input_tokens    = {static_cast<int>(20 + w.seq_id)};
+                w.token_count     = 1;
+                w.zero_init_state = false;
+                w.sample          = true;
+            }
+            cmd.mode    = model::StepMode::Decode;
+            cmd.step_id = single ? 1 : 2;
+            on_pair(a, b, [&](auto& st) { submit_step(st, cmd); });
+            for (auto* st : {&a, &b}) {
+                (void)finish_step(*st);
+                for (const auto& w : cmd.work) {
+                    if (!adp || st->config.rank == w.seq_id)
+                        check_experts(*st, w.table_row, w.input_tokens.back());
+                }
+            }
+        }
+    }
+}
+
+namespace {
+void check_token_counts(Qwen35InstanceState& state, int row, std::span<const TokenId> history) {
+    std::vector<int> expected(state.weights.token_domain());
+    for (auto id : history) ++expected.at(id);
+    const std::size_t bytes = expected.size() * sizeof(int);
+    const auto actual = download<int>(state.token_counts_dev.span().subspan(row * bytes, bytes),
+                                      state.dev_ctx.compute_view());
+    CHECK(actual == expected);
+}
+} // namespace
+
+TEST_CASE("Qwen3.5 ADP grammar commits follow sequence IDs across reordered rows and slots") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
+    auto opt             = parallel_options(file);
+    opt.parallel.tp_size = opt.parallel.adp_size = 2;
+    opt.parallel.vocab_tp_size                   = 1;
+    opt.speculative                              = model::SpeculativeKind::Mtp;
+    opt.draft_tokens                             = 2;
+    Qwen35InstanceState a(opt);
+    opt.rank = 1;
+    Qwen35InstanceState b(opt);
+    bind_pages(a);
+    bind_pages(b);
+    model::StepCommand pre{};
+    pre.mode = model::StepMode::Prefill;
+    pre.work = {prompt_row(1, 0, 4), prompt_row(0, 0, 4)};
+    run_pair(a, b, pre);
+
+    std::array<std::vector<TokenId>, 2> history{{{13, 13, 17}, {3, 4, 4, 7, 3}}};
+    const auto words = (a.weights.token_domain() + 31) / 32;
+    for (int round = 0; round < 2; ++round) {
+        model::StepCommand cmd{};
+        cmd.mode         = model::StepMode::SpeculativeVerify;
+        cmd.step_id      = 2 + round;
+        cmd.flight_slot  = round;
+        cmd.verify_width = 3;
+        for (int row : {1 - round, round}) {
+            const int restored = row ? 5 : 3;
+            auto& w = cmd.work.emplace_back(prompt_row(row, 4 + history[row].size() - restored, 1));
+            w.kind  = model::SequenceWorkKind::SpecVerify;
+            w.token_count                = 3;
+            w.input_tokens               = {history[row].back()};
+            w.sample                     = true;
+            w.draft_budget               = 2;
+            w.has_grammar_mask           = true;
+            w.sampling.frequency_penalty = .25F;
+            w.reset_penalties            = round == 0;
+            if (w.reset_penalties) w.own_generated_tokens(history[row]);
+        }
+        on_pair(a, b, [&](auto& state) { submit_step(state, cmd); });
+        a.dev_ctx.synchronize();
+        const auto decisions = a.gpu_backend->poll_decisions(0);
+        REQUIRE(decisions.size() == 1);
+        const auto& decision = decisions.front();
+        REQUIRE(decision.requests.size() == 2);
+        REQUIRE(decision.stage == model::DecisionStage::DraftProposal);
+        REQUIRE(decision.flight_slot == cmd.flight_slot);
+        model::DecisionBatch answer{};
+        answer.step_id     = decision.step_id;
+        answer.flight_slot = decision.flight_slot;
+        answer.stage       = decision.stage;
+        std::array<std::vector<TokenId>, 2> licensed;
+        for (const auto& request : decision.requests) {
+            const auto row     = request.seq_id;
+            const int approved = row == 1 ? 2 : 1;
+            REQUIRE(request.proposed_drafts.size() == 2);
+            auto& input       = answer.inputs.emplace_back();
+            input.request_id  = request.request_id;
+            input.seq_id      = row;
+            input.mask_active = true;
+            input.approved_drafts.assign(request.proposed_drafts.begin(),
+                                         request.proposed_drafts.begin() + approved);
+            auto& tokens = licensed.at(row);
+            tokens       = input.approved_drafts;
+            tokens.push_back(50 + row + round * 2);
+            input.grammar_mask.resize(tokens.size() * words);
+            for (unsigned i = 0; i < tokens.size(); ++i) {
+                const auto id = static_cast<unsigned>(tokens[i]);
+                REQUIRE(id < a.weights.token_domain());
+                input.grammar_mask[i * words + id / 32] = 1U << (id % 32);
+            }
+        }
+        std::ranges::reverse(answer.inputs);
+        on_pair(a, b, [&](auto& state) { state.gpu_backend->submit_decisions(answer); });
+        const auto outputs = finish_step(a);
+        (void)finish_step(b);
+        REQUIRE(outputs.size() == 2);
+        for (const auto& out : outputs) {
+            const auto row = out.seq_id;
+            CHECK(std::ranges::equal(out.generated_tokens, licensed.at(row)));
+            auto& expected = history.at(row);
+            expected.insert(expected.end(), licensed[row].begin(), licensed[row].end());
+        }
+        for (auto* state : {&a, &b}) {
+            for (int row : {0, 1}) check_token_counts(*state, row, history[row]);
+        }
+    }
+}
+
+TEST_CASE("Qwen3.5 restores independent histories with two unretired decode submissions") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.drafts = false})};
+    auto opt         = load_options(file);
+    opt.enable_graph = true;
+    Qwen35InstanceState state(opt);
+    bind_pages(state);
+    model::StepCommand pre{};
+    pre.mode = model::StepMode::Prefill;
+    pre.work = {prompt_row(0, 0, 4), prompt_row(1, 0, 4)};
+    run_ragged(state, pre);
+    std::array<std::vector<TokenId>, 2> history{{{11, 11, 12}, {23, 23, 23, 28, 28}}};
+    for (int slot : {0, 1}) {
+        const int row = 1 - slot;
+        model::StepCommand cmd{};
+        cmd.mode                     = model::StepMode::Decode;
+        cmd.step_id                  = 2 + slot;
+        cmd.flight_slot              = slot;
+        cmd.use_graph                = true;
+        auto& w                      = cmd.work.emplace_back(prompt_row(row, 4, 1));
+        w.kind                       = model::SequenceWorkKind::Decode;
+        w.input_tokens               = {history[row].back()};
+        w.sample                     = true;
+        w.sampling.frequency_penalty = .25F;
+        w.reset_penalties            = true;
+        w.own_generated_tokens(history[row]);
+        submit_step(state, cmd);
+    }
+    state.dev_ctx.synchronize();
+    std::array<bool, 2> retired{}, ready{};
+    for (const auto& result : state.gpu_backend->poll_outcomes(0)) {
+        REQUIRE_MESSAGE(result.ok(), result.error);
+        const auto row = 1 - result.flight_slot;
+        if (result.device_retired) retired.at(row) = true;
+        if (!result.tokens_ready) continue;
+        REQUIRE(result.outputs.size() == 1);
+        const auto& output = result.outputs.front();
+        REQUIRE(output.seq_id == row);
+        REQUIRE(output.generated_tokens.size() == 1);
+        history.at(row).push_back(output.generated_tokens.front());
+        ready.at(row) = true;
+    }
+    for (int row : {0, 1}) {
+        CHECK(ready[row]);
+        CHECK(retired[row]);
+        check_token_counts(state, row, history[row]);
+    }
 }

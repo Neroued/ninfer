@@ -1718,6 +1718,29 @@ TEST_CASE("Qwen3.5 truncates partial rotary width and respects bounded interleav
         CHECK(cfg.text.rotary_dim == 64U);
         CHECK(cfg.text.mrope_interleaved);
         CHECK(cfg.text.mrope_section[0] == (std::string_view(axes) == "[16,8,8]" ? 16 : 11));
+        if (std::string_view(axes) == "[16,8,8]") {
+            auto opt      = load_options(file);
+            auto instance = create_qwen3_5_instance(opt);
+            model::StepCommand cmd{};
+            cmd.step_id = 1U;
+            cmd.mode    = model::StepMode::Prefill;
+            auto& w     = cmd.work.emplace_back();
+            w.request_id      = 1U;
+            w.seq_id          = 1U;
+            w.kind            = model::SequenceWorkKind::Prefill;
+            w.table_row       = 0U;
+            w.token_offset    = 0U;
+            w.token_count     = 4U;
+            w.input_tokens    = {3, 5, 7, 11};
+            w.zero_init_state = true;
+            w.dst_state_offset = 0U;
+            w.sampling.temperature = 0.0F;
+            const auto out = run_step(*instance, cmd);
+            REQUIRE(out.generated_tokens.size() == 1U);
+            CHECK(out.generated_tokens.front() >= 0);
+            CHECK(static_cast<std::uint32_t>(out.generated_tokens.front()) <
+                  instance->descriptor().model_spec.vocab_size);
+        }
     }
     for (const auto& opt :
          {SynthOptions{.axes = "[10,12,10]"}, SynthOptions{.factor = "0.2490234375"}}) { // 63.75

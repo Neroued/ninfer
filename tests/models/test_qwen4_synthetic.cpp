@@ -2389,6 +2389,12 @@ TEST_CASE("DFlash2 materializes only the committed tail of each cyclic window") 
     }
 }
 
+std::vector<model::SequenceStepOutput> run_backend_step_blocking(
+    model::ExecutionBackend& backend, const model::StepCommand& cmd,
+    model::DecisionBatch* dec_to_send = nullptr);
+model::ModelLoadOptions speculative_options(const TempArtifact& file);
+model::StepCommand start_prompt(const model::ModelRuntimeDescriptor& desc, std::uint32_t rows);
+
 TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibrations") {
     const TempArtifact file{std::filesystem::temp_directory_path() /
                             ("q4_uses_" + std::to_string(::getpid()) + ".ninfer")};
@@ -2438,6 +2444,8 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
         const auto parent          = b.add_tensor_obj({256, 256}, "bf16", 2);
         b.binding(shared + "gate") = {shared + "gate", "", {{parent, 0, 128 * 256}}};
         b.binding(shared + "up")   = {shared + "up", "", {{parent, 128 * 256, 256 * 256}}};
+        const auto sh_down         = b.add_tensor_obj({256, 128}, "bf16", 2);
+        b.binding(shared + "down") = {shared + "down", sh_down, {}};
         encode(shared + "gate", QType::NVFP4);
         encode(shared + "down", QType::NVFP4);
         for (const auto* name : {"gate", "up", "down"}) {
@@ -2539,6 +2547,18 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
         CHECK(q4_download<float>({reinterpret_cast<const std::byte*>(cal.gate_up_scales),
                                   divisors.size() * sizeof(float), MemoryKind::Device, 0},
                                  exec) == divisors);
+        // Exercise the integrated L2 -> L1 per-logical-expert NVFP4 execution path end to end.
+        auto inst_opt        = speculative_options(file);
+        inst_opt.speculative = model::SpeculativeKind::None;
+        inst_opt.enable_graph = false;
+        Qwen4InstanceState program(inst_opt);
+        const auto pre_out = run_backend_step_blocking(
+            *program.gpu_backend, start_prompt(program.runtime_desc, 1));
+        REQUIRE(pre_out.size() == 1);
+        REQUIRE(pre_out[0].generated_tokens.size() == 1);
+        CHECK(pre_out[0].generated_tokens[0] >= 0);
+        CHECK(static_cast<std::uint32_t>(pre_out[0].generated_tokens[0]) <
+              program.runtime_desc.model_spec.vocab_size);
     }
     for (const auto& fault :
          {"missing input", "missing policy", "missing calibration", "zero", "negative", "nan",
@@ -2721,7 +2741,7 @@ TEST_CASE("Qwen4 PLE preserves the first failed reader fence through backend shu
 
 std::vector<model::SequenceStepOutput> run_backend_step_blocking(model::ExecutionBackend& backend,
                                                                  const model::StepCommand& cmd,
-                                                                 model::DecisionBatch* dec_to_send = nullptr) {
+                                                                 model::DecisionBatch* dec_to_send) {
     model::CollectiveEnvelope env{};
     env.step_id     = cmd.step_id;
     env.flight_slot = cmd.flight_slot;
@@ -2872,7 +2892,12 @@ struct HeadStageGroup final : comm::CollectiveGroup {
         for (const auto& transfer : transfers) {
             REQUIRE(transfer.peer == 0);
             REQUIRE(transfer.receive.bytes > 0);
-            zero_device_bytes_kernel_async(transfer.receive, *exec);
+            if (is_device_memory(transfer.receive.kind)) {
+                zero_device_bytes_kernel_async(transfer.receive, *exec);
+            } else {
+                std::vector<std::byte> zeros(transfer.receive.bytes, std::byte{0});
+                copy_bytes(transfer.receive, {zeros.data(), zeros.size(), MemoryKind::Cpu}, *exec);
+            }
         }
     }
 

@@ -1286,7 +1286,7 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                 (void)mb->dispatch_and_compute(din, lw.moe.device_experts, slice_out, moe_ws, exec);
             }
             if (!zero_source && T_loc > 0) {
-                zero_tail_cols(slice_out, slice_len, slice_slot, exec);
+                // The gather is a copy. Only the contiguous T_loc prefix is consumed.
                 Tensor full_out =
                     ws.alloc_tensor(DType::BF16, {H, slice_slot * static_cast<std::int32_t>(lanes)});
                 group_all_gather(comm_.tp_group, slice_out, full_out, exec);

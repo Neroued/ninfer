@@ -96,6 +96,13 @@ struct OutputStagingLayout {
                                                      std::int32_t top_lp_k) noexcept;
 };
 
+struct PenaltyRowRebuild {
+    std::uint32_t table_row = 0;
+    std::size_t work_index  = 0;
+    std::size_t seed_offset = 0;
+    std::size_t seed_count  = 0;
+};
+
 struct AdpSlotPlan {
     std::int32_t adp_size  = 1;
     std::int32_t adp_rank  = 0;

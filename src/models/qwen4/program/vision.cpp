@@ -70,46 +70,6 @@ std::shared_ptr<const VisionHostEntry> VisionItemStore::find(std::uint64_t handl
 }
 
 namespace {
-constexpr std::string_view image_pad = "<|image_pad|>";
-constexpr std::string_view video_pad = "<|video_pad|>";
-
-std::vector<model::MediaPlaceholder> locate_media(const model::MultimodalExpandInput& input) {
-    std::vector<model::MediaPlaceholder> pads;
-    const auto text = input.rendered_prompt;
-    if (input.placeholders.empty()) {
-        std::size_t pos = 0;
-        while (pos < text.size()) {
-            const auto v = text.find(video_pad, pos);
-            pos          = std::min(text.find(image_pad, pos), v);
-            if (pos == std::string_view::npos) break;
-            const auto end = pos + (pos == v ? video_pad : image_pad).size();
-            if (!text::overlaps(input.literal_spans, pos, end))
-                pads.push_back({pos, end, pads.size(), pos == v});
-            pos = end;
-        }
-    } else {
-        for (const auto& ph : input.placeholders)
-            if (!text::overlaps(input.literal_spans, ph.byte_begin, ph.byte_end))
-                pads.push_back(ph);
-        std::ranges::sort(pads, {}, &model::MediaPlaceholder::byte_begin);
-    }
-    if (pads.size() != input.media.size())
-        throw std::invalid_argument("Qwen4 media and placeholder counts differ");
-    std::size_t cursor = 0;
-    std::vector<bool> seen(pads.size());
-    for (const auto& ph : pads) {
-        if (ph.byte_begin < cursor || ph.byte_end > text.size() || ph.byte_end <= ph.byte_begin ||
-            ph.media_index >= pads.size() || seen[ph.media_index] ||
-            input.media[ph.media_index].kind != (ph.is_video ? "video" : "image") ||
-            text.substr(ph.byte_begin, ph.byte_end - ph.byte_begin) !=
-                (ph.is_video ? video_pad : image_pad))
-            throw std::invalid_argument("Invalid Qwen4 media placeholder");
-        seen[ph.media_index] = true;
-        cursor               = ph.byte_end;
-    }
-    return pads;
-}
-
 class Qwen4MultimodalPreprocessor final : public model::MultimodalPreprocessor {
 public:
     Qwen4MultimodalPreprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
@@ -125,7 +85,7 @@ public:
 
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
         if (input.media.empty()) return {};
-        const auto pads = locate_media(input);
+        const auto pads = qwen::vision::locate_media(input);
         model::MultimodalExpandResult result;
         auto& tokens = result.expanded_tokens;
         std::vector<Hash128> contents(pads.size());

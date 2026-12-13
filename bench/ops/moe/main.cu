@@ -359,17 +359,29 @@ struct GpuBenchBank {
         parent.device_id   = dev_id;
         parent.data        = storage.data();
         if (!host_matrix_scales.empty()) { parent.matrix_scales = host_matrix_scales; }
-        WeightBankRegion region{};
-        region.row_begin  = 0;
-        region.count      = static_cast<std::uint32_t>(E);
-        region.rows       = rows;
-        region.row_stride = rows;
-        layout            = describe_weight_bank(parent.geometry, region);
-        view              = bind_weight_bank(parent, layout);
-        bytes_per_expert  = g.bytes / E;
+        if (E == 1 && qlayout == QuantLayout::RowScale) {
+            single_only = true;
+        } else {
+            WeightBankRegion region{};
+            region.row_begin  = 0;
+            region.count      = static_cast<std::uint32_t>(E);
+            region.rows       = rows;
+            region.row_stride = rows;
+            layout            = describe_weight_bank(parent.geometry, region);
+            view              = bind_weight_bank(parent, layout);
+        }
+        bytes_per_expert = g.bytes / E;
     }
 
+    bool single_only = false;
+
     Weight as_single_weight(std::uint32_t idx = 0) const {
+        if (single_only) {
+            WeightView wv{};
+            wv.shape = parent.geometry.shape;
+            wv.parts.push_back(WeightRegion{&parent, 0U, parent.geometry.elements});
+            return native_weight(wv, 1.0F);
+        }
         return matrix_weight(view, idx);
     }
 };

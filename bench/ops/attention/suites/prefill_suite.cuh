@@ -60,8 +60,8 @@ inline void run_prefill_suite(const DeviceContext& dev, const bench::HardwareRoo
             opts.hadamard_v = fmt.hadamard_v;
             const Tensor empty_t{};
 
-            auto ts = bench::measure_op(
-                dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+            auto ts = time_attn_op(
+                dev, cfg, use_graph, flush_bytes, flush_buf,
                 [&]() {
                     ws.reset();
                     causal_paged_attention(dq, dk, dv, dpos.tensor, empty_t, dtbl.tensor, g,

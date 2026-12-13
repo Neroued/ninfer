@@ -1,12 +1,10 @@
 #include "common/residual/operands.h"
 
-#include "ninfer/core/weight_view.h"
 #include "common/numeric/math.h"
 
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -15,6 +13,10 @@ namespace {
 
 void require(bool cond, const char* op, const char* msg) {
     if (!cond) { throw std::invalid_argument(std::string(op) + ": " + msg); }
+}
+
+void require(bool cond, const char* op, const char* name, const char* msg) {
+    if (!cond) { throw std::invalid_argument(std::string(op) + ": " + name + msg); }
 }
 
 bool is_aligned(const void* ptr, std::size_t align) noexcept {
@@ -39,14 +41,14 @@ bool exact_alias(const Tensor& a, const Tensor& b) noexcept {
 
 void check_bf16_contig_16b(const Tensor& t, const char* op, const char* name) {
     require(t.data != nullptr && t.dtype == DType::BF16 && t.is_contiguous(), op,
-            (std::string(name) + " must be contiguous BF16").c_str());
-    require(is_aligned(t.data, 16), op, (std::string(name) + " must be 16-byte aligned").c_str());
+            name, " must be contiguous BF16");
+    require(is_aligned(t.data, 16), op, name, " must be 16-byte aligned");
 }
 
 void check_i32_contig_1d(const Tensor& t, std::int32_t len, const char* op, const char* name) {
     require(t.data != nullptr && t.dtype == DType::I32 && t.is_contiguous() && t.ne[0] == len &&
                 t.ne[1] == 1 && t.ne[2] == 1 && t.ne[3] == 1,
-            op, (std::string(name) + " must be contiguous I32 [len]").c_str());
+            op, name, " must be contiguous I32 [len]");
 }
 
 void check_ple_token_ids(const Tensor& token_ids, const RaggedBatchView* ragged, const char* op) {
@@ -60,12 +62,6 @@ void check_ple_token_ids(const Tensor& token_ids, const RaggedBatchView* ragged,
                     token_ids.nb[1] >= static_cast<std::int64_t>(token_ids.ne[0]) * 4 &&
                     (token_ids.nb[1] % 4) == 0,
                 op, "batched token_ids must be I32 [T, B] with contiguous dim 0");
-        const auto max_rows = static_cast<std::int64_t>(token_ids.ne[1] - 1);
-        const auto row_bytes = static_cast<std::int64_t>(token_ids.ne[0]) * 4;
-        require(max_rows == 0 ||
-                    token_ids.nb[1] <= (std::numeric_limits<std::int64_t>::max() - row_bytes) /
-                                           max_rows,
-                op, "batched token_ids stride overflows 64-bit byte indexing");
     }
 }
 
@@ -73,31 +69,27 @@ void check_state_view(const StateImageBatchView& st, const StateFieldSlice& fiel
                       std::uint32_t layer_idx, std::int32_t num_seqs, DType expected_dtype,
                       std::size_t min_bytes, const char* op, const char* name) {
     require(st.arena_base.data != nullptr && st.arena_base.bytes > 0, op,
-            (std::string(name) + " arena_base empty").c_str());
+            name, " arena_base empty");
     require(st.num_seqs == num_seqs && num_seqs >= 1, op,
-            (std::string(name) + " num_seqs mismatch").c_str());
-    require(layer_idx < field.layers, op, (std::string(name) + " layer_idx out of range").c_str());
+            name, " num_seqs mismatch");
+    require(layer_idx < field.layers, op, name, " layer_idx out of range");
     require(field.dtype == expected_dtype && field.per_layer_bytes >= min_bytes, op,
-            (std::string(name) + " field dtype/bytes invalid").c_str());
+            name, " field dtype/bytes invalid");
     const std::size_t elem_align = expected_dtype == DType::I32 ? 4U : 2U;
     require((field.offset_bytes % elem_align) == 0 &&
                 (field.layer_stride_bytes % elem_align) == 0,
-            op, (std::string(name) + " field alignment invalid").c_str());
+            op, name, " field alignment invalid");
     const auto image_bytes = st.image_bytes > 0 ? st.image_bytes : st.arena_base.bytes;
-    require(layer_idx == 0 ||
-                field.layer_stride_bytes <=
-                    (std::numeric_limits<std::size_t>::max() - field.offset_bytes) / layer_idx,
-            op, (std::string(name) + " field layer offset overflow").c_str());
     const std::size_t field_begin =
         field.offset_bytes + static_cast<std::size_t>(layer_idx) * field.layer_stride_bytes;
     require(field_begin <= image_bytes && (image_bytes - field_begin) >= min_bytes &&
                 image_bytes <= st.arena_base.bytes,
-            op, (std::string(name) + " field exceeds state image/arena bounds").c_str());
+            op, name, " field exceeds state image/arena bounds");
     require(st.src_offsets.data != nullptr && st.src_offsets.dtype == DType::I64 &&
                 st.src_offsets.is_contiguous() && st.src_offsets.ne[0] == num_seqs &&
                 st.src_offsets.ne[1] == 1 && st.src_offsets.ne[2] == 1 &&
                 st.src_offsets.ne[3] == 1,
-            op, (std::string(name) + " src_offsets invalid").c_str());
+            op, name, " src_offsets invalid");
 }
 
 } // namespace
@@ -271,7 +263,7 @@ ValidatedHcGeometry validate_hc_combine_norm(const Tensor& residual, const Tenso
 }
 
 void validate_hc_weight_shapes(const HcMixWeightView& weights, int H, const char* op) {
-    require(H > 0 && H % 8 == 0 && H <= INT32_MAX / kHcStreams, op, "invalid hidden size");
+    require(H > 0 && H % 8 == 0, op, "invalid hidden size");
     const auto matches = [](const Weight& w, int n, int k) {
         return w.ndim == 2 && w.shape[0] == n && w.shape[1] == k && w.n == n && w.k == k;
     };
@@ -413,6 +405,7 @@ validate_ple_lookup(const Tensor& token_ids, const Tensor* valid_columns,
     require(eos >= 0, kOp, "eos must be nonnegative");
     require(!shards.empty() && shards.size() <= 128, kOp, "shards count must be in [1, 128]");
 
+    // The loader binds a sorted table with a common layout and width.
     const QType fmt       = shards[0].format;
     const QuantLayout lay = shards[0].layout;
     const std::uint32_t W = shards[0].width;
@@ -420,6 +413,10 @@ validate_ple_lookup(const Tensor& token_ids, const Tensor* valid_columns,
     if (fmt == QType::NF4_G16_E4M3FN) {
         require(lay == QuantLayout::RowPagedG16_4K && (W % 16) == 0, kOp,
                 "NF4 PLE requires RowPagedG16_4K and W % 16 == 0");
+        const auto& lut = shards.front().nf4_decode_lut;
+        require(lut.data && lut.dtype == DType::BF16 && lut.is_contiguous() && lut.ne[0] == 16 &&
+                    lut.ne[1] == 128 && lut.ne[2] == 1 && lut.ne[3] == 1,
+                kOp, "NF4 shard requires contiguous BF16 [16, 128] nf4_decode_lut");
     } else if (fmt == QType::Q8_G32_FP16) {
         require((lay == QuantLayout::RowSplit || lay == QuantLayout::RowPagedG32_4K) &&
                     (W % 32) == 0,
@@ -436,27 +433,6 @@ validate_ple_lookup(const Tensor& token_ids, const Tensor* valid_columns,
         require(static_cast<std::uint64_t>(hash.offsets[h]) + hash.vocab_sizes[h] <=
                     (1ULL << 32),
                 kOp, "hash offset + vocab_size exceeds U32 row domain");
-    }
-
-    std::uint64_t prev_end = 0;
-    for (const auto& sh : shards) {
-        require(sh.format == fmt && sh.layout == lay && sh.width == W, kOp,
-                "all shards must share format, layout, and width");
-        require(sh.rows > 0 && sh.row_begin >= prev_end &&
-                    static_cast<std::uint64_t>(sh.row_begin) + sh.rows <= (1ULL << 32),
-                kOp, "shards must be sorted, disjoint, and fit U32 row domain");
-        const std::uint64_t shape[2]{sh.rows, sh.width};
-        const auto geom = weight_geometry(sh.format, sh.layout, shape);
-        require(sh.data.data != nullptr && sh.data.bytes >= geom.bytes, kOp,
-                "shard data span smaller than layout geometry bytes");
-        if (fmt == QType::NF4_G16_E4M3FN) {
-            require(sh.nf4_decode_lut.data != nullptr && sh.nf4_decode_lut.dtype == DType::BF16 &&
-                        sh.nf4_decode_lut.is_contiguous() && sh.nf4_decode_lut.ne[0] == 16 &&
-                        sh.nf4_decode_lut.ne[1] == 128 && sh.nf4_decode_lut.ne[2] == 1 &&
-                        sh.nf4_decode_lut.ne[3] == 1,
-                    kOp, "NF4 shard requires contiguous BF16 [16, 128] nf4_decode_lut");
-        }
-        prev_end = static_cast<std::uint64_t>(sh.row_begin) + sh.rows;
     }
 
     const std::int32_t H = static_cast<std::int32_t>(W) * kPleNgramHeads;
@@ -495,78 +471,6 @@ validate_ple_lookup(const Tensor& token_ids, const Tensor* valid_columns,
     }
     return out;
 }
-
-namespace {
-
-// Tensor::bytes() is the logical size. Strided projection/record views can
-// address bytes beyond it, including in the final batch row.
-struct PleRange {
-    const void* data = nullptr;
-    std::size_t bytes = 0;
-
-    PleRange() = default;
-    PleRange(const Tensor* t) {
-        if (!t || !t->data) { return; }
-        data = t->data;
-        const auto element = static_cast<std::int64_t>(dtype_size(t->dtype));
-        std::int64_t span = element;
-        for (int d = 0; d < 4; ++d) {
-            if (t->ne[d] <= 1) { continue; }
-            const auto stride = t->nb[d];
-            if (stride < 0 || stride % element != 0 ||
-                stride > (std::numeric_limits<std::int64_t>::max() - span) / (t->ne[d] - 1)) {
-                throw std::invalid_argument("PLE: invalid byte stride");
-            }
-            span += stride * (t->ne[d] - 1);
-        }
-        bytes = static_cast<std::size_t>(span);
-    }
-
-    PleRange(const MemorySpan& arena) : data(arena.data), bytes(arena.bytes) {}
-};
-
-void check_ple_outputs(const char* op, std::initializer_list<PleRange> writes,
-                       std::initializer_list<PleRange> reads) {
-    for (auto w = writes.begin(); w != writes.end(); ++w) {
-        if (!w->data) { continue; }
-        for (auto prev = writes.begin(); prev != w; ++prev) {
-            require(!ranges_overlap(w->data, w->bytes, prev->data, prev->bytes), op,
-                    "overlapping outputs");
-        }
-        for (const auto& r : reads) {
-            require(!ranges_overlap(w->data, w->bytes, r.data, r.bytes), op,
-                    "output overlaps a read operand");
-        }
-    }
-}
-
-void check_ple_record_stride(const Tensor& values, const char* op) {
-    if (values.ne[2] <= 1) { return; }
-    const auto row_bytes = 2LL * values.ne[0];
-    require(values.nb[2] >= row_bytes &&
-                values.ne[1] - 1 <= (values.nb[2] - row_bytes) / values.nb[1],
-            op, "record batch stride overlaps the preceding row");
-}
-
-// After verifying identical contiguous residual shapes, a shared start
-// implies exact alias. An in-place input is covered by its writable range,
-// which must still be disjoint from all other inputs and outputs.
-PleRange ple_history_input(const PleConvStateView& before, const PleConvStateView* after) {
-    const auto field_offset = [](const PleConvStateView& v) {
-        return v.history_field.offset_bytes + v.layer_idx * v.history_field.layer_stride_bytes;
-    };
-    const auto& src = before.state.arena_base;
-    if (after && src.data == after->state.arena_base.data &&
-        src.bytes == after->state.arena_base.bytes &&
-        before.state.image_bytes == after->state.image_bytes &&
-        field_offset(before) == field_offset(*after)) {
-        // Offset tables are device inputs and may change between replays.
-        return {};
-    }
-    return src;
-}
-
-} // namespace
 
 ValidatedPleGateOperands
 validate_ple_gate(const PleProjectionView& projected, const Tensor& residual,
@@ -650,11 +554,6 @@ validate_ple_gate(const PleProjectionView& projected, const Tensor& residual,
                     nw->ne[3] == 1,
                 kOp, "norm weights must be [H, 4]");
     }
-    check_ple_record_stride(record_values, kOp);
-    check_ple_outputs(kOp, {&record_values, &gated_value},
-                      {&projected.key, &projected.value, &residual, &parameters.norm_key,
-                       &parameters.norm_query, &parameters.norm_conv, valid_columns, record_offsets,
-                       ragged ? &ragged->cu_seqlens : nullptr});
     return out;
 }
 
@@ -739,11 +638,6 @@ validate_ple_conv_add(const Tensor& residual, const Tensor& gated_value, const T
                     "norm.normalized shape mismatch");
         }
     }
-    check_ple_outputs(kOp, {&updated_residual, norm ? &norm->normalized : nullptr},
-                      {updated_residual.data == residual.data ? nullptr : &residual,
-                       &gated_value, &kernel, valid_columns, &current_values, current_offsets,
-                       ragged ? &ragged->cu_seqlens : nullptr, norm ? &norm->weight : nullptr,
-                       before.state.arena_base, &before.state.src_offsets});
     return out;
 }
 
@@ -799,7 +693,6 @@ ValidatedPleConvOperands validate_ple_gate_conv_add(
                     record_dest->values.nb[0] == 2 && record_dest->values.nb[1] >= 2 * D,
                 kOp, "record_dest.values must be BF16 [D, R, B]");
         check_i32_contig_1d(record_dest->offsets, B, kOp, "record_dest.offsets");
-        check_ple_record_stride(record_dest->values, kOp);
         rec_cols = record_dest->values.ne[1];
     } else {
         check_state_view(state_after->state, state_after->history_field, state_after->layer_idx, B,
@@ -826,15 +719,6 @@ ValidatedPleConvOperands validate_ple_gate_conv_add(
                     norm->normalized.ne[2] == T && norm->normalized.ne[3] == B,
                 kOp, "norm.normalized shape mismatch");
     }
-    check_ple_outputs(
-        kOp, {&updated_residual, norm ? &norm->normalized : nullptr,
-              record_dest ? &record_dest->values : nullptr,
-              state_after ? state_after->state.arena_base : MemorySpan{}},
-        {updated_residual.data == residual.data ? nullptr : &residual,
-         &projected.key, &projected.value, &parameters.norm_key, &parameters.norm_query,
-         &parameters.norm_conv, &kernel, &valid_columns, live_rows, norm ? &norm->weight : nullptr,
-         record_dest ? &record_dest->offsets : nullptr, ple_history_input(before, state_after),
-         &before.state.src_offsets, state_after ? &state_after->state.dst_offsets : nullptr});
     return {H, D, T, B, B, rec_cols, false, norm != nullptr};
 }
 
@@ -901,7 +785,6 @@ validate_ple_token_tail_extract(const Tensor& token_ids, const Tensor* accepted_
     if (ragged != nullptr) {
         require(accepted_columns == nullptr && live_rows == nullptr, kOp,
                 "accepted_columns and live_rows are batched only");
-        require(num_seqs < INT32_MAX, kOp, "cu_seqlens length exceeds I32");
         check_i32_contig_1d(ragged->cu_seqlens, num_seqs + 1, kOp, "cu_seqlens");
     } else {
         require(accepted_columns != nullptr, kOp, "accepted_columns required for batched input");

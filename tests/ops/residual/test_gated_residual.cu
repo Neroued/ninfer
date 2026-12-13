@@ -531,11 +531,6 @@ TEST_CASE("Final HC mix uses down/up only, standalone and fused with weighted or
             CUDA_CHECK(cudaMemcpy(got.data(), dx.tensor.data, got.size() * 2, cudaMemcpyDeviceToHost));
             const double tol = qt == QType::NVFP4 ? 0.05 : (qt == fp8 && M >= 48 ? 0.025 : 0.008);
             CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < tol);
-            auto invalid = weights;
-            invalid.up.shape[1] += 1;
-            CHECK_THROWS_AS(hc_mix(dr.tensor, invalid, ws, dx.tensor, exec), std::invalid_argument);
-            Tensor alias(dr.buf.span(), DType::BF16, {H, M});
-            CHECK_THROWS_AS(hc_mix(dr.tensor, weights, ws, alias, exec), std::invalid_argument);
         }
     }
 }

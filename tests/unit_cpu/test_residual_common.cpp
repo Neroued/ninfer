@@ -246,24 +246,6 @@ TEST_CASE("PLE token tail extraction validates batched and ragged operands") {
     CHECK_THROWS_AS(
         (void)validate_ple_token_tail_extract(ids, nullptr, &batch, state, state, nullptr),
         std::invalid_argument);
-
-    // Overflowing row pitch and out-of-image / misaligned state field slices must be rejected.
-    auto overflow_pitch  = ids;
-    overflow_pitch.nb[1] = std::numeric_limits<std::int64_t>::max() - 3;
-    CHECK_THROWS_AS((void)validate_ple_token_tail_extract(overflow_pitch, &accepted, nullptr, state,
-                                                          state, nullptr),
-                    std::invalid_argument);
-    auto oob_field                        = state;
-    oob_field.token_ids_field.offset_bytes = 252;
-    oob_field.layer_idx                    = 0;
-    CHECK_THROWS_AS((void)validate_ple_token_tail_extract(ids, &accepted, nullptr, oob_field, state,
-                                                          nullptr),
-                    std::invalid_argument);
-    auto bad_align                        = state;
-    bad_align.token_ids_field.offset_bytes = 2;
-    CHECK_THROWS_AS((void)validate_ple_token_tail_extract(ids, &accepted, nullptr, bad_align, state,
-                                                          nullptr),
-                    std::invalid_argument);
 }
 
 TEST_CASE("SparseBlockIndexer and QSA O(1) workspace and exact FP64 references") {

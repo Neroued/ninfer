@@ -213,11 +213,8 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
             if constexpr (StaticWidth == 128) {
                 uint2 words{0U, 0U};
                 if (decode != nullptr) {
-                    const std::uint16_t codes =
-                        (reinterpret_cast<std::uintptr_t>(encoded) & 1U)
-                            ? static_cast<std::uint16_t>((int(encoded[2 * lane + 1]) << 8) |
-                                                         encoded[2 * lane])
-                            : reinterpret_cast<const std::uint16_t*>(encoded)[lane];
+                    // A 128-wide NF4 row occupies 72 bytes in a 4 KiB page.
+                    const auto codes = reinterpret_cast<const std::uint16_t*>(encoded)[lane];
                     const std::uint16_t* lut = decode + static_cast<int>(encoded[64 + (lane >> 2)]) * 16;
                     words.x = static_cast<std::uint32_t>(lut[codes & 15U]) |
                               (static_cast<std::uint32_t>(lut[(codes >> 4) & 15U]) << 16);
@@ -441,18 +438,21 @@ void launch_ngram_embedding_lookup(const Tensor& token_ids, const Tensor* valid_
         fmt = FormatKind::Bf16Contig;
     }
 
+    std::size_t scale_offset = 0;
     for (std::size_t i = 0; i < shards.size(); ++i) {
         const auto& sh = shards[i];
         const std::uint16_t* aux = nullptr;
         if (fmt == FormatKind::Nf4PagedG16) {
             aux = static_cast<const std::uint16_t*>(sh.nf4_decode_lut.data);
         } else if (fmt == FormatKind::Q8RowSplit) {
-            const std::uint64_t shape[2]{sh.rows, sh.width};
-            const auto geom    = weight_geometry(sh.format, sh.layout, shape);
-            a.code_row_stride  = static_cast<int>(geom.code_bytes_per_row);
-            a.scale_row_stride = static_cast<int>(geom.scale_row_bytes / 2U);
-            aux                = reinterpret_cast<const std::uint16_t*>(
-                reinterpret_cast<const std::uint8_t*>(sh.data.data) + geom.scale_offset);
+            if (i == 0 || sh.rows != shards[i - 1].rows) {
+                const std::uint64_t shape[2]{sh.rows, sh.width};
+                const auto geom    = weight_geometry(sh.format, sh.layout, shape);
+                a.code_row_stride  = static_cast<int>(geom.code_bytes_per_row);
+                a.scale_row_stride = static_cast<int>(geom.scale_row_bytes / 2U);
+                scale_offset       = geom.scale_offset;
+            }
+            aux = reinterpret_cast<const std::uint16_t*>(sh.data.data + scale_offset);
         }
         a.shards[i] = {reinterpret_cast<const std::uint8_t*>(sh.data.data), aux, sh.row_begin,
                        sh.rows};

@@ -99,11 +99,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     h_sample_work_idx.clear();
 
     bool any_mrope = false;
-    for (const auto& w : cmd.work) {
-        if (w.table_row < static_cast<std::uint32_t>(max_active_seqs) && w.reset_penalties) {
-            st.row_penalties_zeroed[w.table_row] = false;
-        }
-    }
+    prepare_penalty_rows(cmd.work, cmd.flight_slot, exec);
     for (std::int32_t s = 0; s < S; ++s) {
         const std::size_t widx = active_indices[static_cast<std::size_t>(s)];
         const auto& w          = cmd.work[widx];

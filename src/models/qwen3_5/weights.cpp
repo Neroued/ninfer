@@ -52,7 +52,18 @@ UseMeta resolve_use_meta(const artifact::Reader& reader, artifact::Binder& binde
             if (role == "activation_input_divisor" || role == "activation_input_multiplier") {
                 const auto vals = binder.values(binding, QType::FP32);
                 if (vals.elements >= 1U) {
-                    out.input_scale = vals.scalar_f32();
+                    const float raw = vals.scalar_f32();
+                    if (!std::isfinite(raw) || raw <= 0.0F) {
+                        throw std::invalid_argument(std::string(param_name) +
+                                                    ": activation scale must be finite and positive");
+                    }
+                    const float div = (role == "activation_input_multiplier") ? (1.0F / raw) : raw;
+                    if (!std::isfinite(div) || div <= 0.0F) {
+                        throw std::invalid_argument(
+                            std::string(param_name) +
+                            ": inverted activation scale must be finite and positive");
+                    }
+                    out.input_scale = div;
                 }
             }
         }

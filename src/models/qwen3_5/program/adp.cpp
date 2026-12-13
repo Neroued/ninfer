@@ -81,14 +81,13 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
         }
     }
 
+    prepare_penalty_rows(cmd.work, cmd.flight_slot, exec);
+
     bool any_pen = false, any_ms = false, any_lp = false;
     std::int32_t max_top_lp_k = 0;
     std::size_t compact_words = 0;
     for (std::int32_t i = 0; i < B_all; ++i) {
         const auto& w       = cmd.work[static_cast<std::size_t>(i)];
-        if (w.table_row < static_cast<std::uint32_t>(max_active_seqs) && w.reset_penalties) {
-            st.row_penalties_zeroed[w.table_row] = false;
-        }
         const std::int32_t s = plan.work_to_slot[static_cast<std::size_t>(i)];
         const std::int32_t pos_kv   = static_cast<std::int32_t>(w.token_offset);
         const std::int32_t pos_rope = pos_kv + (w.mrope.enabled ? w.mrope.t_delta : 0);

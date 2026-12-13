@@ -9,11 +9,13 @@ namespace {
 
 __global__ void nvfp4_quantize_input_kernel(const __nv_bfloat16* __restrict__ x,
                                             std::int32_t tokens, std::int32_t hidden,
-                                            float input_divisor, DeviceValidity validity,
+                                            float explicit_divisor, ExpertActivationCalibration cal,
+                                            DeviceValidity validity,
                                             std::uint8_t* __restrict__ out_codes,
                                             std::uint8_t* __restrict__ out_scales,
                                             std::int32_t scale_stride,
                                             float* __restrict__ zero_routed_sum) {
+    const float input_divisor = resolve_gate_up_input_divisor(explicit_divisor, cal);
     const std::int64_t tid    = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
 
@@ -52,10 +54,10 @@ __global__ void nvfp4_quantize_input_kernel(const __nv_bfloat16* __restrict__ x,
 } // namespace
 
 void launch_nvfp4_quantize_input(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t hidden,
-                                 float input_divisor, DeviceValidity validity,
-                                 std::uint8_t* out_codes, std::uint8_t* out_scales,
-                                 std::int32_t scale_stride, float* zero_routed_sum,
-                                 cudaStream_t stream) {
+                                 float input_divisor, ExpertActivationCalibration calibration,
+                                 DeviceValidity validity, std::uint8_t* out_codes,
+                                 std::uint8_t* out_scales, std::int32_t scale_stride,
+                                 float* zero_routed_sum, cudaStream_t stream) {
     const std::int64_t groups = static_cast<std::int64_t>(tokens) * (hidden >> 4);
     const std::int64_t work   = zero_routed_sum
                                     ? std::max(groups, (static_cast<std::int64_t>(tokens) * hidden) >> 2)
@@ -63,8 +65,8 @@ void launch_nvfp4_quantize_input(const __nv_bfloat16* x, std::int32_t tokens, st
     const int threads         = 256;
     const int blocks = static_cast<int>(std::min<std::int64_t>((work + threads - 1) / threads, 65535));
     nvfp4_quantize_input_kernel<<<std::max(blocks, 1), threads, 0, stream>>>(
-        x, tokens, hidden, input_divisor, validity, out_codes, out_scales, scale_stride,
-        zero_routed_sum);
+        x, tokens, hidden, input_divisor, calibration, validity, out_codes, out_scales,
+        scale_stride, zero_routed_sum);
     CUDA_CHECK(cudaGetLastError());
 }
 

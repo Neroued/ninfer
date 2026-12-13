@@ -145,6 +145,20 @@ resolve_activation_divisor(const ExpertActivationCalibration& cal, bool is_down,
     return scalar > 0.0F ? scalar : 1.0F;
 }
 
+// Resolves the shared gate/up input quantization divisor consistently across inline
+// BF16->NVFP4 quantization and both grouped/TMA MMA consumers (graph-capture safe).
+__device__ __forceinline__ float
+resolve_gate_up_input_divisor(float explicit_div,
+                              const ExpertActivationCalibration& cal) noexcept {
+    if (explicit_div > 0.0F) { return explicit_div; }
+    if (cal.gate_up_scalar > 0.0F) { return cal.gate_up_scalar; }
+    if (cal.gate_up_scales != nullptr && cal.gate_up_count > 0U) {
+        const float v = cal.gate_up_scales[0];
+        return v > 0.0F ? v : 1.0F;
+    }
+    return 1.0F;
+}
+
 // High-precision FP64 widened rescaling when combining extreme finite NVFP4 factors.
 __device__ __forceinline__ float scale_wide_f32(float v, float a, float b, float c = 1.0F) noexcept {
     const float prod = (a * b) * c;

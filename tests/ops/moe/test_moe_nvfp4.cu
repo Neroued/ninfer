@@ -540,4 +540,96 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
         CHECK(m40.cosine > 0.9995);
         CHECK(m40.rel_l2 < 0.015);
     }
+
+    // Device-only gate_up_scales array (gate_up_scalar == 0) must drive both inline input
+    // quantization and grouped/TMA MMA unscaling without E4M3 underflow on small activations.
+    for (auto qt : {QType::NVFP4, QType::NVFP4_MUL}) {
+        CAPTURE(qt);
+        constexpr std::int32_t T_cal = 64;
+        auto gu_dev_bank = DeviceSyntheticBank::create(
+            ctx, qt, QuantLayout::BatchedBlockScaleK16M128x4, E, 2 * I, H, 8801, 0.25F);
+        auto dn_dev_bank = DeviceSyntheticBank::create(
+            ctx, qt, QuantLayout::BatchedBlockScaleK16M128x4, E, H, I, 8802, 0.25F);
+
+        std::uint64_t s_cal = 0;
+        std::vector<std::uint16_t> hx_small(static_cast<std::size_t>(H) * T_cal);
+        for (auto& v : hx_small) {
+            // Magnitude ~2e-3: with divisor 1.0 -> max_abs/6 ~= 3.3e-4 < E4M3 min subnormal (2^-9),
+            // rounding to ZERO unless device gate_up_scales (~512.0F) is actually applied!
+            v = float_to_bf16_bits_rn(test_util::uniform_f32(s_cal++, 8803, -2.5e-3F, 2.5e-3F));
+        }
+        std::vector<std::int32_t> hids_c(static_cast<std::size_t>(K) * T_cal);
+        std::vector<float> hwts_c(static_cast<std::size_t>(K) * T_cal);
+        for (std::int32_t t = 0; t < T_cal; ++t) {
+            for (std::int32_t j = 0; j < K; ++j) {
+                hids_c[static_cast<std::size_t>(t) * K + j] = (t * 3 + j) % E;
+                hwts_c[static_cast<std::size_t>(t) * K + j] = (j == 0) ? 0.65F : 0.35F;
+            }
+        }
+        std::vector<float> h_gu_cal(E, 512.0F);
+        std::vector<float> h_dn_cal(E);
+        for (std::int32_t e = 0; e < E; ++e) {
+            // SwiGLU(gate, up) scales quadratically (~5e-5 for x ~ 2.5e-3), so calibrate down accordingly.
+            h_dn_cal[e] = 8192.0F + 1024.0F * static_cast<float>(e);
+        }
+
+        DeviceBuffer dx_c(ctx.device_id(), hx_small.size() * 2);
+        DeviceBuffer did_c(ctx.device_id(), hids_c.size() * 4);
+        DeviceBuffer dwt_c(ctx.device_id(), hwts_c.size() * 4);
+        DeviceBuffer dgu_c(ctx.device_id(), h_gu_cal.size() * 4);
+        DeviceBuffer ddn_c(ctx.device_id(), h_dn_cal.size() * 4);
+        DeviceBuffer dout_c(ctx.device_id(), hx_small.size() * 2);
+        CUDA_CHECK(cudaMemcpy(dx_c.data(), hx_small.data(), dx_c.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(did_c.data(), hids_c.data(), did_c.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dwt_c.data(), hwts_c.data(), dwt_c.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dgu_c.data(), h_gu_cal.data(), dgu_c.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ddn_c.data(), h_dn_cal.data(), ddn_c.size(), cudaMemcpyHostToDevice));
+
+        RoutedMoeSpec cal_spec      = mspec;
+        cal_spec.ffn.gate_up_qtype  = qt;
+        cal_spec.ffn.down_qtype     = qt;
+        cal_spec.ffn.gate_up_policy = ActivationPolicy::AllowA4;
+        cal_spec.ffn.down_policy    = ActivationPolicy::AllowA4;
+
+        MoeExpertsView cal_exp{};
+        cal_exp.bank.gate_up                = gu_dev_bank.dev_matrix_view;
+        cal_exp.bank.down                   = dn_dev_bank.dev_matrix_view;
+        cal_exp.bank.count                  = static_cast<std::uint32_t>(E);
+        cal_exp.bank.memory_kind            = MemoryKind::Device;
+        cal_exp.bank.device_id              = ctx.device_id();
+        cal_exp.calibration.gate_up_scalar  = 0.0F;
+        cal_exp.calibration.down_scalar     = 0.0F;
+        cal_exp.calibration.gate_up_scales  = reinterpret_cast<const float*>(dgu_c.data());
+        cal_exp.calibration.gate_up_count   = static_cast<std::uint32_t>(E);
+        cal_exp.calibration.down_scales     = reinterpret_cast<const float*>(ddn_c.data());
+        cal_exp.calibration.down_count      = static_cast<std::uint32_t>(E);
+
+        const std::size_t ws_c = routed_moe_workspace_capacity_bytes(
+            cal_spec, SharedExpertSpec{}, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, 1,
+            T_cal);
+        DeviceBuffer dws_c(ctx.device_id(), ws_c);
+        WorkspaceArena arena_c(dws_c.span());
+
+        Tensor tx_c   = make_dev_tensor(dx_c, DType::BF16, {H, T_cal});
+        Tensor tout_c = make_dev_tensor(dout_c, DType::BF16, {H, T_cal});
+        ExpertRoutes rt_c{make_dev_tensor(did_c, DType::I32, {K, T_cal}),
+                          make_dev_tensor(dwt_c, DType::FP32, {K, T_cal})};
+        routed_moe(tx_c, cal_spec, cal_exp, rt_c, ExpertSubset{}, SharedExpertTerm{},
+                   MoeEpilogue::Write, tout_c, arena_c, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        std::vector<std::uint16_t> got_c(hx_small.size());
+        CUDA_CHECK(cudaMemcpy(got_c.data(), dout_c.data(), dout_c.size(), cudaMemcpyDeviceToHost));
+        std::vector<double> ref_c;
+        HostMoeBankRef hbank_c{&gu_dev_bank.host.parent, &dn_dev_bank.host.parent, nullptr,
+                               static_cast<std::uint32_t>(E)};
+        reference_routed_moe_f64(hx_small.data(), T_cal, cal_spec, hbank_c, hids_c.data(),
+                                 hwts_c.data(), ExpertSubsetKind::All, nullptr,
+                                 HostSharedExpertRef{}, MoeEpilogue::Write, nullptr, nullptr, 1,
+                                 static_cast<std::uint32_t>(T_cal), 0U, ref_c, nullptr);
+        const auto mc = compare_f64_vs_bf16(ref_c, got_c);
+        CHECK(mc.nonfinite == 0);
+        CHECK(mc.cosine > 0.980);
+        CHECK(mc.rel_l2 < 0.20);
+    }
 }

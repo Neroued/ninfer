@@ -557,8 +557,8 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
         if (first_token < job.columns) {
             const float w_scale =
                 bank.matrix_scales[static_cast<std::uint64_t>(job.phys) * bank.matrix_scale_stride];
-            const float in_div =
-                Gate ? in_quant_div : resolve_activation_divisor(cal, true, job.expert);
+            const float in_div = Gate ? resolve_gate_up_input_divisor(in_quant_div, cal)
+                                      : resolve_activation_divisor(cal, true, job.expert);
             const float alpha = is_mul ? (w_scale / in_div) : (1.0F / (in_div * w_scale));
 
             if constexpr (Gate) {

@@ -603,6 +603,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         static_cast<std::size_t>(model_cfg.text.vocab_size) * max_seqs * sizeof(std::int32_t);
     token_counts_dev = DeviceBuffer(config.device_id, tc_bytes);
     zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
+    slot_penalty_seed_pinned.resize(max_flight_slots);
+    slot_penalty_seed_dev.resize(max_flight_slots);
     row_penalties_zeroed.assign(max_seqs, true);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, token_counts_dev.size());
 

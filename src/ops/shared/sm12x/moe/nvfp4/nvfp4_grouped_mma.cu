@@ -375,7 +375,7 @@ nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
             tile, row0, mat, x_codes, x_scales, x_scale_stride, x_scale_tile_tokens, hidden,
             2 * intermediate, intermediate, count, stream_pol, retained_pol, acc);
 
-        const float in_div   = in_quant_div;
+        const float in_div   = resolve_gate_up_input_divisor(in_quant_div, cal);
         const float prod_div = resolve_activation_divisor(cal, true, expert);
         const float alpha =
             is_mul ? (mat.matrix_scale / in_div) : (1.0F / (in_div * mat.matrix_scale));
@@ -778,18 +778,15 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const std::uint8_t* in_scales = preq_scales;
     std::int32_t in_scale_stride  = preq_scale_stride;
     std::int32_t in_scale_tile_t  = (in_codes && in_scales) ? preq_scale_tile_tokens : 0;
-    const float in_quant_div = (in_codes && in_scales && preq_divisor > 0.0F)
-                                   ? preq_divisor
-                                   : (experts.calibration.gate_up_scalar > 0.0F
-                                          ? experts.calibration.gate_up_scalar
-                                          : 1.0F);
+    const float in_quant_div =
+        (in_codes && in_scales && preq_divisor > 0.0F) ? preq_divisor : 0.0F;
 
     const bool fuse_zero_in_quant =
         (!use_tma) && use_atomic && compact_sm_schedule && (!in_codes || !in_scales);
     if (!in_codes || !in_scales) {
         in_scale_stride = ((H >> 4) + 7) & ~7;
-        launch_nvfp4_quantize_input(x_bf16, tokens, H, in_quant_div, validity, scratch.in_codes,
-                                    scratch.in_scales, in_scale_stride,
+        launch_nvfp4_quantize_input(x_bf16, tokens, H, in_quant_div, experts.calibration, validity,
+                                    scratch.in_codes, scratch.in_scales, in_scale_stride,
                                     fuse_zero_in_quant ? scratch.routed_sum : nullptr, stream);
         in_codes  = scratch.in_codes;
         in_scales = scratch.in_scales;
@@ -945,11 +942,11 @@ void launch_nvfp4_shared_expert(const __nv_bfloat16* x, std::int32_t tokens,
 
     const std::int32_t in_scale_stride  = ((H >> 4) + 7) & ~7;
     const std::int32_t mid_scale_stride = ((I >> 4) + 7) & ~7;
-    const float gu_div = 1.0F;
-    const float dn_div = 1.0F;
+    const float gu_div = weights.gate_up.input_scale > 0.0F ? weights.gate_up.input_scale : 1.0F;
+    const float dn_div = weights.down.input_scale > 0.0F ? weights.down.input_scale : 1.0F;
 
-    launch_nvfp4_quantize_input(x, tokens, H, gu_div, validity, in_codes, in_scales, in_scale_stride,
-                                nullptr, stream);
+    launch_nvfp4_quantize_input(x, tokens, H, gu_div, ExpertActivationCalibration{}, validity,
+                                in_codes, in_scales, in_scale_stride, nullptr, stream);
 
     const float gu_ws = weights.gate_up.weight_scale > 0.0F ? weights.gate_up.weight_scale : 1.0F;
     const float dn_ws = weights.down.weight_scale > 0.0F ? weights.down.weight_scale : 1.0F;

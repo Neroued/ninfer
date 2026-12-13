@@ -193,7 +193,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
     void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                              const ExecutionView& exec);
+                              std::uint32_t flight_slot, const ExecutionView& exec);
     [[nodiscard]] ops::LogprobOutputs
     make_batched_logprob_outputs(std::int32_t B, std::int32_t W, bool enabled,
                                  std::int32_t top_lp_k = kMaxTopLogprobs) const;
@@ -317,7 +317,8 @@ struct Qwen4InstanceState {
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
     DeviceBuffer token_counts_dev;
-    PinnedHostBuffer penalty_seed_one_pinned;
+    std::vector<PinnedHostBuffer> slot_penalty_seed_pinned;
+    std::vector<DeviceBuffer> slot_penalty_seed_dev;
     std::vector<bool> row_penalties_zeroed;
     std::unique_ptr<Qwen4StepMeta> step_meta;
     DeviceBuffer graph_scratch_dev;

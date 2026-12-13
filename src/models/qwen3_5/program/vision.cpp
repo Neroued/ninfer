@@ -282,14 +282,7 @@ public:
                             ? qwen::vision::hash_vision_options(*model_cfg.vision,
                                                                 model_cfg.vision_preprocessor)
                             : Hash128{}),
-          max_unit_tokens_(max_vision_unit_tokens) {
-        auto resolve_tok = [&](std::string_view str, TokenId fallback) -> TokenId {
-            const auto ids = tok_->encode(str);
-            return ids.size() == 1U ? ids[0] : fallback;
-        };
-        img_pad_id_ = resolve_tok("<|image_pad|>", 248056);
-        vid_pad_id_ = resolve_tok("<|video_pad|>", 248057);
-    }
+          max_unit_tokens_(max_vision_unit_tokens) {}
 
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
         model::MultimodalExpandResult result{};
@@ -298,19 +291,23 @@ public:
         const auto& vopts = model_cfg_.vision_preprocessor;
         const std::uint32_t m2 = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
 
-        // 1. Fetch or build preprocessed BF16 patches via bounded LRU + Singleflight cache.
+        // 1. Snapshot raw media bytes once per URI, hash the exact decoded snapshot, and fetch/build
+        //    preprocessed BF16 patches via bounded LRU + Singleflight cache (zero TOCTOU / empty-hash collisions).
+        std::vector<Hash128> content_hashes(input.media.size());
         std::vector<std::shared_ptr<const qwen::vision::PreparedVisionItem>> items;
         items.reserve(input.media.size());
-        for (const auto& ref : input.media) {
+        for (std::size_t mi = 0; mi < input.media.size(); ++mi) {
+            const auto& ref     = input.media[mi];
             const auto modality = (ref.kind == "video") ? qwen::vision::MediaModality::Video
                                                         : qwen::vision::MediaModality::Image;
-            const qwen::vision::MediaCacheKey key{ref.content_hash, modality, options_hash_};
+            const auto snapshot = qwen::vision::read_media_snapshot(ref.uri);
+            content_hashes[mi]  = snapshot.content_hash;
+            const qwen::vision::MediaCacheKey key{snapshot.content_hash, modality, options_hash_};
             auto item = media_cache_.get_or_build(key, [&]() -> qwen::vision::PreparedVisionItem {
-                const auto raw_bytes = qwen::vision::decode_media_uri(ref.uri);
                 if (modality == qwen::vision::MediaModality::Video) {
-                    return qwen::vision::preprocess_video_bytes(raw_bytes, vcfg, vopts);
+                    return qwen::vision::preprocess_video_bytes(snapshot.bytes, vcfg, vopts);
                 }
-                return qwen::vision::preprocess_image_bytes(raw_bytes, vcfg, vopts);
+                return qwen::vision::preprocess_image_bytes(snapshot.bytes, vcfg, vopts);
             });
             const std::uint32_t frame_features = item->grid.patches_per_frame() / m2;
             if (max_unit_tokens_ > 0U && frame_features > max_unit_tokens_) {
@@ -357,123 +354,22 @@ public:
                   [](const model::MediaPlaceholder& a, const model::MediaPlaceholder& b) {
                       return a.byte_begin < b.byte_begin;
                   });
-
-        // 3. Single-pass literal_spans-protected segmented tokenization + semantic boundary mapping.
-        const std::uint32_t bt = std::max(1U, ctx_layout_.compiled.block_tokens);
-        std::vector<TokenId> expanded;
-        std::vector<context::MultimodalTag> tags;
-        std::vector<model::MultimodalSliceRef> slices;
-        std::vector<qwen::vision::MediaTokenRun> runs;
-        result.semantic_token_boundaries.assign(input.semantic_byte_boundaries.size(), 0U);
-        std::vector<bool> sem_resolved(input.semantic_byte_boundaries.size(), false);
-
-        auto encode_segment = [&](std::size_t seg_begin, std::size_t seg_end) {
-            const std::size_t base_tok = expanded.size();
-            if (seg_begin > seg_end || seg_end > input.rendered_prompt.size()) return;
-            const std::string_view seg =
-                input.rendered_prompt.substr(seg_begin, seg_end - seg_begin);
-
-            std::vector<text::ByteSpan> seg_lits;
-            for (const auto& sp : input.literal_spans) {
-                if (sp.end <= seg_begin) continue;
-                if (sp.begin >= seg_end) break;
-                const std::size_t b = std::max(sp.begin, seg_begin) - seg_begin;
-                const std::size_t e = std::min(sp.end, seg_end) - seg_begin;
-                if (b < e) seg_lits.push_back(text::ByteSpan{b, e});
-            }
-
-            std::vector<std::size_t> seg_sem_indices;
-            std::vector<std::size_t> seg_sem_offsets;
-            for (std::size_t si = 0; si < input.semantic_byte_boundaries.size(); ++si) {
-                if (sem_resolved[si]) continue;
-                const std::size_t sb = input.semantic_byte_boundaries[si];
-                if (sb >= seg_begin && sb <= seg_end) {
-                    seg_sem_indices.push_back(si);
-                    seg_sem_offsets.push_back(sb - seg_begin);
+        {
+            std::size_t prev_end = 0;
+            std::vector<bool> seen(items.size(), false);
+            for (const auto& ph : placeholders) {
+                if (ph.byte_begin < prev_end || ph.byte_end > input.rendered_prompt.size() ||
+                    ph.byte_end <= ph.byte_begin || ph.media_index >= items.size() ||
+                    seen[ph.media_index]) {
+                    throw std::invalid_argument("invalid multimodal placeholder byte range");
                 }
-            }
-
-            if (!seg.empty()) {
-                std::vector<std::size_t> seg_cuts;
-                for (const auto cut : input.segment_boundaries) {
-                    if (seg_begin < cut && cut < seg_end) seg_cuts.push_back(cut - seg_begin);
-                }
-                const auto bres = tok_->encode_segmented_with_boundaries(
-                    seg, seg_sem_offsets, seg_cuts, {}, seg_lits);
-                expanded.insert(expanded.end(), bres.input_ids.begin(), bres.input_ids.end());
-                for (std::size_t k = 0; k < seg_sem_indices.size(); ++k) {
-                    const std::size_t rel_tok =
-                        (k < bres.boundaries.size())
-                            ? bres.boundaries[k].exact_frontier.value_or(
-                                  bres.boundaries[k].stable_frontier)
-                            : bres.input_ids.size();
-                    result.semantic_token_boundaries[seg_sem_indices[k]] =
-                        static_cast<std::uint32_t>(base_tok + rel_tok);
-                    sem_resolved[seg_sem_indices[k]] = true;
-                }
-            } else {
-                for (std::size_t si : seg_sem_indices) {
-                    result.semantic_token_boundaries[si] = static_cast<std::uint32_t>(base_tok);
-                    sem_resolved[si]                     = true;
-                }
-            }
-        };
-
-        std::size_t cursor = 0;
-        for (const auto& ph : placeholders) {
-            if (ph.byte_begin < cursor || ph.byte_end > input.rendered_prompt.size() ||
-                ph.media_index >= items.size()) {
-                throw std::invalid_argument("invalid multimodal placeholder byte range");
-            }
-            encode_segment(cursor, ph.byte_begin);
-
-            const auto& item            = *items[ph.media_index];
-            const std::uint32_t pad_beg = static_cast<std::uint32_t>(expanded.size());
-            const TokenId pad_tok =
-                (item.modality == qwen::vision::MediaModality::Video) ? vid_pad_id_ : img_pad_id_;
-            expanded.insert(expanded.end(), item.feature_count, pad_tok);
-
-            const std::uint32_t num_frames =
-                static_cast<std::uint32_t>(std::max<std::int32_t>(1, item.grid.temporal));
-            const std::uint32_t frame_features = item.grid.patches_per_frame() / m2;
-            const auto mod_u32                 = static_cast<std::uint32_t>(item.modality);
-            for (std::uint32_t t = 0U; t < num_frames; ++t) {
-                const std::uint32_t unit_beg = pad_beg + t * frame_features;
-                Hasher128 kh;
-                kh.update(std::string_view("qwen35.vis.unit.v1"));
-                kh.update_value(input.media[ph.media_index].content_hash.lo);
-                kh.update_value(input.media[ph.media_index].content_hash.hi);
-                kh.update_value(mod_u32);
-                kh.update_value(options_hash_.lo);
-                kh.update_value(options_hash_.hi);
-                kh.update_value(t);
-                const Hash128 unit_key = kh.finish();
-
-                runs.push_back({unit_beg, frame_features,
-                                static_cast<std::uint32_t>(ph.media_index), t});
-                slices.push_back(model::MultimodalSliceRef{
-                    .media_handle   = 0,
-                    .cache_key      = unit_key,
-                    .temporal_index = t,
-                    .token_position = unit_beg,
-                    .token_count    = frame_features,
-                    .grid_t         = 1U,
-                    .grid_h         = static_cast<std::uint32_t>(item.grid.height),
-                    .grid_w         = static_cast<std::uint32_t>(item.grid.width),
-                });
-            }
-            tags.push_back(context::MultimodalTag{pad_beg / bt,
-                                                  input.media[ph.media_index].content_hash});
-            cursor = ph.byte_end;
-        }
-        encode_segment(cursor, input.rendered_prompt.size());
-        for (std::size_t si = 0; si < sem_resolved.size(); ++si) {
-            if (!sem_resolved[si]) {
-                result.semantic_token_boundaries[si] = static_cast<std::uint32_t>(expanded.size());
+                seen[ph.media_index] = true;
+                prev_end             = ph.byte_end;
             }
         }
 
-        // 4. Compute 3D M-RoPE positions & attach zero-copy shared_ptr items to VisionItemStore.
+        // 3. Expand per-temporal-unit video timestamps (<X.X seconds><|vision_start|>...<|vision_end|>)
+        //    and rebase cuts, literal spans, and semantic boundaries before BPE encoding.
         std::vector<qwen::vision::PreparedVisionItem> grid_meta;
         grid_meta.reserve(items.size());
         for (const auto& sp : items) {
@@ -483,8 +379,86 @@ public:
             meta.patch_count        = sp->patch_count;
             meta.feature_count      = sp->feature_count;
             meta.features_per_patch = sp->features_per_patch;
-            grid_meta.push_back(meta);
+            meta.timestamps         = sp->timestamps;
+            grid_meta.push_back(std::move(meta));
         }
+
+        auto prompt               = qwen::vision::expand_vision_prompt(input, placeholders, grid_meta);
+        const auto semantic_count = prompt.markers.size();
+        for (const auto& ph : prompt.units) {
+            prompt.markers.insert(prompt.markers.end(), {ph.byte_begin, ph.byte_end});
+            prompt.cuts.insert(prompt.cuts.end(), {ph.byte_begin, ph.byte_end});
+        }
+        const auto encoded = tok_->encode_segmented_with_boundaries(
+            prompt.text, prompt.markers, prompt.cuts, {}, prompt.literals);
+
+        const std::uint32_t bt = std::max(1U, ctx_layout_.compiled.block_tokens);
+        std::vector<TokenId> expanded;
+        std::vector<context::MultimodalTag> tags;
+        std::vector<model::MultimodalSliceRef> slices;
+        std::vector<qwen::vision::MediaTokenRun> runs;
+        std::vector<std::size_t> expanded_ends;
+        expanded_ends.reserve(prompt.units.size());
+        std::size_t cursor = 0;
+        for (std::size_t i = 0; i < prompt.units.size(); ++i) {
+            const auto& ph   = prompt.units[i];
+            const auto t     = ph.temporal_index;
+            const auto begin = encoded.boundaries[semantic_count + 2 * i].exact_frontier;
+            const auto end   = encoded.boundaries[semantic_count + 2 * i + 1].exact_frontier;
+            if (!begin || !end || *end != *begin + 1) {
+                throw std::invalid_argument("Qwen3.5 media pad must encode as one token");
+            }
+            expanded.insert(expanded.end(), encoded.input_ids.begin() + cursor,
+                            encoded.input_ids.begin() + *begin);
+            cursor = *end;
+
+            const auto& item                   = grid_meta[ph.media_index];
+            const std::uint32_t frame_features = item.grid.patches_per_frame() / m2;
+            const std::uint32_t unit_beg       = static_cast<std::uint32_t>(expanded.size());
+            const Hash128 content              = content_hashes[ph.media_index];
+            if (t == 0U) { tags.push_back(context::MultimodalTag{unit_beg / bt, content}); }
+            expanded.insert(expanded.end(), frame_features, encoded.input_ids[*begin]);
+            expanded_ends.push_back(expanded.size());
+
+            Hasher128 kh;
+            kh.update(std::string_view("qwen35.vis.unit.v1"));
+            kh.update_value(content.lo);
+            kh.update_value(content.hi);
+            kh.update_value(static_cast<std::uint32_t>(item.modality));
+            kh.update_value(options_hash_.lo);
+            kh.update_value(options_hash_.hi);
+            kh.update_value(t);
+            const Hash128 unit_key = kh.finish();
+
+            runs.push_back({unit_beg, frame_features,
+                            static_cast<std::uint32_t>(ph.media_index), t});
+            slices.push_back(model::MultimodalSliceRef{
+                .media_handle   = 0,
+                .cache_key      = unit_key,
+                .temporal_index = t,
+                .token_position = unit_beg,
+                .token_count    = frame_features,
+                .grid_t         = 1U,
+                .grid_h         = static_cast<std::uint32_t>(item.grid.height),
+                .grid_w         = static_cast<std::uint32_t>(item.grid.width),
+            });
+        }
+        expanded.insert(expanded.end(), encoded.input_ids.begin() + cursor, encoded.input_ids.end());
+
+        result.semantic_token_boundaries.reserve(semantic_count);
+        for (std::size_t i = 0; i < semantic_count; ++i) {
+            const auto& b       = encoded.boundaries[i];
+            const auto frontier = b.exact_frontier.value_or(b.stable_frontier);
+            auto mapped         = frontier;
+            for (std::size_t j = 0; j < prompt.units.size(); ++j) {
+                const auto end = *encoded.boundaries[semantic_count + 2 * j + 1].exact_frontier;
+                if (end > frontier) break;
+                mapped = expanded_ends[j] + (frontier - end);
+            }
+            result.semantic_token_boundaries.push_back(static_cast<std::uint32_t>(mapped));
+        }
+
+        // 4. Compute 3D M-RoPE positions & attach zero-copy shared_ptr items to VisionItemStore.
         const auto mrope = qwen::vision::compute_mrope_positions(
             static_cast<std::uint32_t>(expanded.size()), grid_meta, runs, vcfg);
 
@@ -524,8 +498,6 @@ private:
     qwen::vision::MediaPreprocessCache media_cache_;
     Hash128 options_hash_{};
     std::uint32_t max_unit_tokens_ = 0U;
-    TokenId img_pad_id_            = 248056;
-    TokenId vid_pad_id_            = 248057;
 };
 
 } // namespace

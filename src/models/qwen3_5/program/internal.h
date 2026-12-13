@@ -287,6 +287,9 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
 
+    void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
+                              std::uint32_t flight_slot, const ExecutionView& exec);
+
     // Builds per-row SamplingConfig (excluding compact grammar mask pointer, bound via pack_compact_grammar_masks).
     [[nodiscard]] ops::SamplingConfig build_row_sampling(const model::SequenceStepWork& w,
                                                          bool& any_pen, bool& any_ms, bool& any_lp,
@@ -415,7 +418,8 @@ struct Qwen35InstanceState {
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
     DeviceBuffer token_counts_dev;
-    PinnedHostBuffer penalty_seed_one_pinned;
+    std::vector<PinnedHostBuffer> slot_penalty_seed_pinned;
+    std::vector<DeviceBuffer> slot_penalty_seed_dev;
     std::vector<bool> row_penalties_zeroed;
     StepMetaLayout meta_layout{};
     RaggedGraphMetaLayout ragged_graph_layout{};

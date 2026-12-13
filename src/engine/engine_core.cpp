@@ -1561,6 +1561,72 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         // Realign CollectiveGeometry & verify_width across ALL coupled replicas AFTER pruning!
         recompute_collective_geometry(env, coupled_domain);
 
+        // If AdaptiveHybrid demoted a SpeculativeVerify command to ordinary Decode (W=1) AFTER
+        // synchronous grammar masks were skipped for SpecVerify, fill those masks synchronously now!
+        {
+            std::vector<text::GrammarBatchItem> demoted_gitems;
+            std::vector<GrammarJobRef> demoted_gjobs;
+            for (std::size_t ci = 0; ci < env.replica_commands.size(); ++ci) {
+                auto& cmd = env.replica_commands[ci];
+                if (cmd.mode != model::StepMode::Decode || cmd.split_head_decision) { continue; }
+                for (std::size_t wi = 0; wi < cmd.work.size(); ++wi) {
+                    auto& w = cmd.work[wi];
+                    if (!w.has_grammar_mask || !w.grammar_mask.empty()) { continue; }
+                    auto it = requests.find(w.request_id);
+                    if (it == requests.end() || it->second.grammar == nullptr) {
+                        w.has_grammar_mask = false;
+                        continue;
+                    }
+                    auto& req = it->second;
+                    w.grammar_mask.assign(req.grammar->mask_words(), 0U);
+                    text::GrammarBatchItem item;
+                    item.session = req.grammar.get();
+                    item.drafts  = {};
+                    item.words   = w.grammar_mask;
+                    demoted_gitems.push_back(item);
+                    demoted_gjobs.push_back({ci, wi, req.id});
+                }
+            }
+            if (!demoted_gitems.empty()) {
+                std::vector<model::RequestId> demoted_dead_ids;
+                const auto results = text::fill_grammar_masks_batch(demoted_gitems, grammar_pool);
+                for (std::size_t k = 0; k < results.size(); ++k) {
+                    auto& w =
+                        env.replica_commands[demoted_gjobs[k].cmd_idx].work[demoted_gjobs[k].work_idx];
+                    if (results[k].dead_mask != 0) {
+                        demoted_dead_ids.push_back(demoted_gjobs[k].req_id);
+                        w.grammar_mask.clear();
+                        w.has_grammar_mask = false;
+                    } else if (results[k].active_mask != 0) {
+                        w.has_grammar_mask = true;
+                    } else {
+                        w.grammar_mask.clear();
+                        w.has_grammar_mask = false;
+                    }
+                }
+                if (!demoted_dead_ids.empty()) {
+                    for (auto& cmd : env.replica_commands) {
+                        std::erase_if(cmd.work, [&](const model::SequenceStepWork& w) {
+                            return std::ranges::find(demoted_dead_ids, w.request_id) !=
+                                   demoted_dead_ids.end();
+                        });
+                        if (cmd.work.empty() && cmd.mode != model::StepMode::Idle) {
+                            cmd.mode = model::StepMode::ZeroSource;
+                        }
+                    }
+                    for (model::RequestId id : demoted_dead_ids) {
+                        const auto it = requests.find(id);
+                        if (it != requests.end()) {
+                            const std::uint32_t rid = it->second.replica_id;
+                            finish_request_by_id(id, FinishReason::Error,
+                                                 safe_fence_for_replica(rid), "ConstraintDeadEnd");
+                        }
+                    }
+                    recompute_collective_geometry(env, coupled_domain);
+                }
+            }
+        }
+
         const bool any_real_work =
             std::ranges::any_of(env.replica_commands, [](const model::StepCommand& c) {
                 return c.mode != model::StepMode::ZeroSource && c.mode != model::StepMode::Idle &&
@@ -2009,7 +2075,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                     // P-02 rollback safety: skip optimistic k+1 when token-count penalties are active
                     // so discarding k+1 cannot double-count surviving rows' token_counts_dev.
                     if (w.sampling.presence_penalty != 0.0f ||
-                        w.sampling.frequency_penalty != 0.0f) {
+                        w.sampling.frequency_penalty != 0.0f ||
+                        w.sampling.repetition_penalty != 1.0f) {
                         return false;
                     }
                 }

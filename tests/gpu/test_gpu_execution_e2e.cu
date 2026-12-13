@@ -630,8 +630,9 @@ TEST_CASE("GPU Execution E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache 
     // 1. Prime prefix cache with 1 warm request first (ending on block boundary when tokenized + decoded).
     auto make_chat_body = [&](const std::string& suffix, int max_tokens, bool stream) {
         return std::string(R"({"model":"synth-gpu","stream":)") + (stream ? "true" : "false") +
-               R"(,"max_tokens":)" + std::to_string(max_tokens) +
-               R"(,"messages":[{"role":"user","content":")" + shared_prefix + suffix + R"("}]})";
+               R"(,"temperature":0,"presence_penalty":0,"max_tokens":)" +
+               std::to_string(max_tokens) + R"(,"messages":[{"role":"user","content":")" +
+               shared_prefix + suffix + R"("}]})";
     };
 
     auto oracle_for = [&](const std::string& suffix, int max_tokens) {

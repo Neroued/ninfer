@@ -81,7 +81,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         return StepSubmitStatus::Completed;
     }
 
-    prepare_penalty_rows(cmd.work, exec);
+    prepare_penalty_rows(cmd.work, cmd.flight_slot, exec);
 
     const bool use_adp = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
     std::vector<model::SequenceStepWork> active_work;

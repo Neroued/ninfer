@@ -62,6 +62,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     auto* h_scfg    = reinterpret_cast<ops::SamplingConfig*>(pin + st.meta_layout.sampling_cfgs_off);
     auto* h_gmask   = reinterpret_cast<std::uint32_t*>(pin + st.meta_layout.grammar_masks_off);
 
+    if (!is_zero_src) { prepare_penalty_rows(cmd.work, cmd.flight_slot, exec); }
+
     bool any_pen = false, any_ms = false, any_lp = false;
     std::int32_t max_top_lp_k = 0;
     std::size_t compact_words = 0;
@@ -75,9 +77,6 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     for (std::int32_t b = 0; b < B; ++b) {
         if (b < B_act) {
             const auto& w = cmd.work[static_cast<std::size_t>(b)];
-            if (w.table_row < static_cast<std::uint32_t>(max_active_seqs) && w.reset_penalties) {
-                st.row_penalties_zeroed[w.table_row] = false;
-            }
             const std::int32_t pos_kv   = static_cast<std::int32_t>(w.token_offset);
             const std::int32_t pos_rope =
                 pos_kv + (w.mrope.enabled ? w.mrope.t_delta : 0);

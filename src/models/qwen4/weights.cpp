@@ -68,11 +68,16 @@ UseMeta resolve_use(artifact::Binder& binder, const std::string& parameter,
                                         ": expected a scalar or one scale per logical matrix");
         const auto words = binder.values(binding, QType::FP32);
         for (std::size_t i = 0; i < words.elements; ++i) {
-            const float value =
+            const float raw =
                 std::bit_cast<float>(artifact::read_u32_le(words.data.data() + 4 * i));
-            if (!std::isfinite(value) || value <= 0)
+            if (!std::isfinite(raw) || raw <= 0.0F)
                 throw std::invalid_argument(label +
                                             ": activation scale must be finite and positive");
+            // L1 NVFP4/NVFP4_MUL kernels consume activation quantization divisors uniformly.
+            const float value = (meta.op == ScaleOp::Multiply) ? (1.0F / raw) : raw;
+            if (!std::isfinite(value) || value <= 0.0F)
+                throw std::invalid_argument(label +
+                                            ": inverted activation scale must be finite and positive");
             meta.scales.push_back(value);
         }
     }
@@ -239,10 +244,16 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, cons
     // The cache and EP remap weights to slots. Calibration stays indexed by
     // global logical expert id and is owned by the model for every dispatch.
     const auto bind_scales = [&](const UseMeta& meta, float& scalar, const float*& values,
-                                 std::uint32_t& count) {
+                                 std::uint32_t& count, bool set_shared_scalar) {
         if (meta.scales.size() <= 1) {
             scalar = meta.scalar();
             return;
+        }
+        if (set_shared_scalar) {
+            const auto [mn, mx] = std::minmax_element(meta.scales.begin(), meta.scales.end());
+            const float mid     = static_cast<float>(
+                std::sqrt(static_cast<double>(*mn) * static_cast<double>(*mx)));
+            scalar = (std::isfinite(mid) && mid > 0.0F) ? mid : meta.scales.front();
         }
         auto& storage = weights.expert_scales.emplace_back(exec.device_id(),
                                                            meta.scales.size() * sizeof(float));
@@ -254,8 +265,8 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, cons
         count  = experts;
     };
     auto& cal = m.calibration;
-    bind_scales(gu, cal.gate_up_scalar, cal.gate_up_scales, cal.gate_up_count);
-    bind_scales(dn, cal.down_scalar, cal.down_scales, cal.down_count);
+    bind_scales(gu, cal.gate_up_scalar, cal.gate_up_scales, cal.gate_up_count, true);
+    bind_scales(dn, cal.down_scalar, cal.down_scales, cal.down_count, false);
 
     if (!offload_experts) {
         m.device_experts = dev_loader.bind_expert_bank(p + "moe/experts/gate_up",

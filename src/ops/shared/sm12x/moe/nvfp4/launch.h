@@ -28,10 +28,10 @@ struct Nvfp4MoeScratch {
 // Quantizes BF16 x [H, T] -> NVFP4 codes [H/2, T] + E4M3 scales [scale_stride, T].
 // Optionally zeroes `zero_routed_sum` [H, T] in the same kernel launch.
 void launch_nvfp4_quantize_input(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t hidden,
-                                 float input_divisor, DeviceValidity validity,
-                                 std::uint8_t* out_codes, std::uint8_t* out_scales,
-                                 std::int32_t scale_stride, float* zero_routed_sum,
-                                 cudaStream_t stream);
+                                 float input_divisor, ExpertActivationCalibration calibration,
+                                 DeviceValidity validity, std::uint8_t* out_codes,
+                                 std::uint8_t* out_scales, std::int32_t scale_stride,
+                                 float* zero_routed_sum, cudaStream_t stream);
 
 // Small-M Direct-Route A16 NVFP4 / NVFP4_MUL decode (2 kernels: GateUp -> PDL -> Fused Down+Epilogue).
 // Supports both Swizzled (BlockScaleK16M128x4) and Csf32, all 5 activations, all 5 subsets.

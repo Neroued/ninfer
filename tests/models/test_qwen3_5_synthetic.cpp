@@ -387,8 +387,8 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
 
     std::string df_cfg =
         dflash_v2
-            ? R"("dflash2":{"config":{"num_hidden_layers":1,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})"
-            : R"("dflash":{"config":{"num_hidden_layers":2,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention","full_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500}}})";
+            ? R"("dflash2":{"target":"text","config":{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","max_position_embeddings":4096,"num_hidden_layers":1,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})"
+            : R"("dflash":{"target":"text","config":{"architectures":["DFlashDraftModel"],"model_type":"qwen3","max_position_embeddings":4096,"num_hidden_layers":2,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention","full_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500}}})";
 
     replace(df_cfg, "500", std::to_string(opt.mask_id));
     std::string targets = "[0";
@@ -1183,13 +1183,13 @@ TEST_CASE("Shared DFlash parser checks the draft geometry and target domain") {
     };
     CHECK_FALSE(parse("").present);
     const std::string base =
-        R"("dflash2":{"config":{"num_hidden_layers":1,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"layer_types":["sliding_attention"],"sliding_window":64,"is_causal":true,"dflash_config":{"target_layer_ids":[1,0],"mask_token_id":511,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})";
+        R"("dflash2":{"target":"text","config":{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","max_position_embeddings":4096,"num_hidden_layers":1,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention"],"sliding_window":64,"is_causal":true,"dflash_config":{"target_layer_ids":[1,0],"mask_token_id":511,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})";
     const auto df = parse(base);
     CHECK(df.is_causal);
     CHECK(df.num_sliding_layers() == 1);
     CHECK(df.target_layer_ids == std::vector<std::uint32_t>{1, 0});
     const auto full = parse(
-        R"("dflash":{"config":{"num_hidden_layers":1,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"layer_types":["full_attention"],"dflash_config":{"target_layer_ids":[0],"mask_token_id":0}}})");
+        R"("dflash":{"target":"text","config":{"architectures":["DFlashDraftModel"],"model_type":"qwen3","max_position_embeddings":4096,"num_hidden_layers":1,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["full_attention"],"dflash_config":{"target_layer_ids":[0],"mask_token_id":0}}})");
     CHECK_FALSE(full.is_causal);
     CHECK(full.num_full_layers() == 1);
 
@@ -1483,4 +1483,89 @@ TEST_CASE("MediaPreprocessCache enforces bounded LRU eviction and concurrent sin
         CHECK(rebuilt_k1 == 0);
         CHECK(rebuilt_k2 == 1);
     }
+}
+
+TEST_CASE("Qwen3.5 penalty rows rebuild from explicit generated_tokens without counting prompt tails") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.drafts = false})};
+    auto opt        = load_options(file);
+    auto instance   = create_qwen3_5_instance(opt);
+    const auto mask = [&](TokenId a, TokenId b) {
+        const auto domain = instance->descriptor().model_spec.vocab_size;
+        std::vector<std::uint32_t> words((domain + 31U) / 32U, 0U);
+        words[static_cast<std::size_t>(a) / 32U] |= (1U << (static_cast<std::uint32_t>(a) % 32U));
+        words[static_cast<std::size_t>(b) / 32U] |= (1U << (static_cast<std::uint32_t>(b) % 32U));
+        return words;
+    };
+
+    // Establish initial state for positions [0..4).
+    auto init_cmd = prefill_command(*instance, 4U);
+    init_cmd.step_id = 1U;
+    (void)run_step(*instance, init_cmd);
+
+    // Baseline unpenalized 1-token prefill tail at offset 4 restricted to {10, 11}.
+    auto make_tail = [&](model::StepId sid, TokenId tok, float pres, float freq,
+                         std::vector<TokenId> history) {
+        auto cmd = prefill_command(*instance, 1U);
+        cmd.step_id = sid;
+        auto& w     = cmd.work.front();
+        w.token_offset     = 4U;
+        w.input_tokens     = {tok};
+        w.zero_init_state  = false;
+        w.src_state_offset = 0U;
+        w.dst_state_offset = 0U;
+        w.reset_penalties  = true;
+        w.has_grammar_mask = true;
+        w.grammar_mask     = mask(10, 11);
+        w.sampling.temperature       = 0.0F;
+        w.sampling.presence_penalty  = pres;
+        w.sampling.frequency_penalty = freq;
+        if (!history.empty()) { w.own_generated_tokens(std::move(history)); }
+        return cmd;
+    };
+
+    const auto base_out = run_step(*instance, make_tail(2U, 10, 0.0F, 0.0F, {}));
+    REQUIRE(base_out.generated_tokens.size() == 1U);
+    const TokenId winner = base_out.generated_tokens.front();
+    const TokenId runner = (winner == 10) ? 11 : 10;
+    REQUIRE((winner == 10 || winner == 11));
+
+    // 1. Prompt-tail 1-token prefill with reset_penalties=true and empty generated_tokens
+    //    must clear counts only and never penalize the prompt input token.
+    const auto tail_out = run_step(*instance, make_tail(3U, winner, 50.0F, 0.0F, {}));
+    REQUIRE(tail_out.generated_tokens.size() == 1U);
+    CHECK(tail_out.generated_tokens.front() == winner);
+
+    // 2. Preemption recovery with frequency_penalty=50 and {winner, winner, runner}
+    //    penalizes winner by -100 vs runner by -50, deterministically flipping to runner.
+    auto make_decode = [&](model::StepId sid, TokenId tok, std::vector<TokenId> history) {
+        model::StepCommand cmd{};
+        cmd.step_id = sid;
+        cmd.mode    = model::StepMode::Decode;
+        auto& w     = cmd.work.emplace_back();
+        w.request_id = 1U;
+        w.seq_id     = 1U;
+        w.kind       = model::SequenceWorkKind::Decode;
+        w.table_row  = 0U;
+        w.token_offset     = 5U;
+        w.token_count      = 1U;
+        w.input_tokens     = {tok};
+        w.zero_init_state  = false;
+        w.src_state_offset = 0U;
+        w.dst_state_offset = 0U;
+        w.reset_penalties  = true;
+        w.has_grammar_mask = true;
+        w.grammar_mask     = mask(10, 11);
+        w.sampling.temperature       = 0.0F;
+        w.sampling.frequency_penalty = 50.0F;
+        w.own_generated_tokens(std::move(history));
+        return cmd;
+    };
+
+    const auto rec_a = run_step(*instance, make_decode(4U, runner, {winner, winner, runner}));
+    REQUIRE(rec_a.generated_tokens.size() == 1U);
+    CHECK(rec_a.generated_tokens.front() == runner);
+
+    const auto rec_b = run_step(*instance, make_decode(5U, winner, {runner, runner, winner}));
+    REQUIRE(rec_b.generated_tokens.size() == 1U);
+    CHECK(rec_b.generated_tokens.front() == winner);
 }

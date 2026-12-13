@@ -2482,8 +2482,16 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
                 {reinterpret_cast<const std::byte*>(ptr), gu.size() * 4, MemoryKind::Device, 0},
                 exec);
         };
-        CHECK(read(cal.gate_up_scales) == gu);
-        CHECK(read(cal.down_scales) == dn);
+        const auto inv = [](const std::vector<float>& values) {
+            std::vector<float> out(values.size());
+            for (std::size_t i = 0; i < values.size(); ++i) { out[i] = 1.0F / values[i]; }
+            return out;
+        };
+        const auto gu_div = inv(gu);
+        const auto dn_div = inv(dn);
+        CHECK(read(cal.gate_up_scales) == gu_div);
+        CHECK(read(cal.down_scales) == dn_div);
+        CHECK(cal.gate_up_scalar == doctest::Approx(std::sqrt(0.125F * 1.0F)));
         CHECK(w.output_head.policy == ops::ActivationPolicy::A16Only);
         CHECK(w.mtp.output_head.policy == ops::ActivationPolicy::AllowA4);
         CHECK(w.dflash_output_head.policy == ops::ActivationPolicy::AllowA8);
@@ -2509,8 +2517,8 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
         const auto w  = load(false, false);
         const auto& m = w.layers.front().moe;
         CHECK(m.gate_up_policy == ops::ActivationPolicy::AllowA8);
-        CHECK(m.calibration.gate_up_scalar == 7.F);
-        CHECK(m.calibration.down_scalar == 7.F);
+        CHECK(m.calibration.gate_up_scalar == 1.0F / 7.F);
+        CHECK(m.calibration.down_scalar == 1.0F / 7.F);
         CHECK(m.calibration.gate_up_scales == nullptr);
     }
     for (const auto& fault :
@@ -3237,4 +3245,139 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
         wopt.speculative = false;
         CHECK(inst->warmup(wopt).graphs_captured > 0U);
     }
+}
+
+TEST_CASE("Qwen4 penalty rows rebuild from explicit generated_tokens without counting prompt tails") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("synth_qwen4_pen_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, false, true, false, false);
+    model::ModelLoadOptions opt{};
+    opt.artifact_path          = file.path.string();
+    opt.max_batch_size         = 2U;
+    opt.max_prefill_tokens     = 64U;
+    opt.max_context_tokens     = 128U;
+    opt.enable_graph           = false;
+    opt.enable_vision          = false;
+    opt.ple_placement          = model::PlePlacement::Device;
+    opt.memory.kv_cache_budget = std::size_t{64} << 20;
+    auto inst    = create_qwen4_instance(opt);
+    auto& backend = inst->execution_backend();
+    const auto& desc   = inst->descriptor();
+    const auto& schema = desc.model_spec.context_schema;
+    const auto mask = [&](TokenId a, TokenId b) {
+        const auto domain = desc.model_spec.vocab_size;
+        std::vector<std::uint32_t> words((domain + 31U) / 32U, 0U);
+        words[static_cast<std::size_t>(a) / 32U] |= (1U << (static_cast<std::uint32_t>(a) % 32U));
+        words[static_cast<std::size_t>(b) / 32U] |= (1U << (static_cast<std::uint32_t>(b) % 32U));
+        return words;
+    };
+
+    // Map pages for row 0 and prefill initial 4 prompt tokens.
+    model::StepCommand init_cmd{};
+    init_cmd.step_id = 1U;
+    init_cmd.mode    = model::StepMode::Prefill;
+    {
+        std::size_t cursor = 2U * schema.state_image.value().stride_bytes;
+        const auto pages =
+            (desc.effective_max_context_tokens + schema.block_tokens - 1U) / schema.block_tokens;
+        for (const auto& track : schema.paged_tracks) {
+            for (std::uint32_t pg = 0U; pg < pages; ++pg) {
+                init_cmd.context_patch.device_page_writes.push_back({
+                    .track_id     = track.track_id,
+                    .table_row    = 0U,
+                    .logical_page = pg,
+                    .offset       = context::PageOffset256::from_bytes(cursor),
+                });
+                cursor += track.stride_bytes;
+            }
+        }
+        model::SequenceStepWork w{};
+        w.request_id       = 1U;
+        w.seq_id           = 1U;
+        w.kind             = model::SequenceWorkKind::Prefill;
+        w.table_row        = 0U;
+        w.token_offset     = 0U;
+        w.token_count      = 4U;
+        w.input_tokens     = {5, 6, 7, 8};
+        w.ple_token_ids    = {-1, -1};
+        w.zero_init_state  = true;
+        w.dst_state_offset = 0U;
+        w.sample           = true;
+        init_cmd.work.push_back(std::move(w));
+    }
+    REQUIRE(run_backend_step_blocking(backend, init_cmd).size() == 1U);
+
+    auto make_tail = [&](model::StepId sid, TokenId tok, float pres, std::vector<TokenId> history) {
+        model::StepCommand cmd{};
+        cmd.step_id = sid;
+        cmd.mode    = model::StepMode::Prefill;
+        model::SequenceStepWork w{};
+        w.request_id       = 1U;
+        w.seq_id           = 1U;
+        w.kind             = model::SequenceWorkKind::Prefill;
+        w.table_row        = 0U;
+        w.token_offset     = 4U;
+        w.token_count      = 1U;
+        w.input_tokens     = {tok};
+        w.ple_token_ids    = {7, 8};
+        w.zero_init_state  = false;
+        w.src_state_offset = 0U;
+        w.dst_state_offset = 0U;
+        w.reset_penalties  = true;
+        w.has_grammar_mask = true;
+        w.grammar_mask     = mask(10, 11);
+        w.sampling.temperature      = 0.0F;
+        w.sampling.presence_penalty = pres;
+        if (!history.empty()) { w.own_generated_tokens(std::move(history)); }
+        cmd.work.push_back(std::move(w));
+        return cmd;
+    };
+
+    const auto base = run_backend_step_blocking(backend, make_tail(2U, 10, 0.0F, {}));
+    REQUIRE(base.size() == 1U);
+    REQUIRE(base[0].generated_tokens.size() == 1U);
+    const TokenId winner = base[0].generated_tokens.front();
+    const TokenId runner = (winner == 10) ? 11 : 10;
+    REQUIRE((winner == 10 || winner == 11));
+
+    // 1-token prompt tail with reset_penalties=true and empty generated_tokens clears only.
+    const auto tail = run_backend_step_blocking(backend, make_tail(3U, winner, 50.0F, {}));
+    REQUIRE(tail.size() == 1U);
+    CHECK(tail[0].generated_tokens.front() == winner);
+
+    auto make_decode = [&](model::StepId sid, TokenId tok, std::vector<TokenId> history) {
+        model::StepCommand cmd{};
+        cmd.step_id = sid;
+        cmd.mode    = model::StepMode::Decode;
+        model::SequenceStepWork w{};
+        w.request_id       = 1U;
+        w.seq_id           = 1U;
+        w.kind             = model::SequenceWorkKind::Decode;
+        w.table_row        = 0U;
+        w.token_offset     = 5U;
+        w.token_count      = 1U;
+        w.input_tokens     = {tok};
+        w.ple_token_ids    = {8, tok};
+        w.zero_init_state  = false;
+        w.src_state_offset = 0U;
+        w.dst_state_offset = 0U;
+        w.reset_penalties  = true;
+        w.has_grammar_mask = true;
+        w.grammar_mask     = mask(10, 11);
+        w.sampling.temperature       = 0.0F;
+        w.sampling.frequency_penalty = 50.0F;
+        w.own_generated_tokens(std::move(history));
+        cmd.work.push_back(std::move(w));
+        return cmd;
+    };
+
+    const auto rec_a =
+        run_backend_step_blocking(backend, make_decode(4U, runner, {winner, winner, runner}));
+    REQUIRE(rec_a.size() == 1U);
+    CHECK(rec_a[0].generated_tokens.front() == runner);
+
+    const auto rec_b =
+        run_backend_step_blocking(backend, make_decode(5U, winner, {runner, runner, winner}));
+    REQUIRE(rec_b.size() == 1U);
+    CHECK(rec_b[0].generated_tokens.front() == winner);
 }

@@ -579,35 +579,45 @@ int main(int argc, char** argv) {
                                 DType::BF16, {segments[si], t});
                     slices.push_back(SplitOutputSlice{st_t, 0, segments[si]});
                 }
-                st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
-                                [&]() {
-                                    dws.reset();
-                                    linear_split(x_t, wb.weight, slices, policy, dws, exec, bptr);
-                                });
+                auto launch = [&]() {
+                    dws.reset();
+                    linear_split(x_t, wb.weight, slices, policy, dws, exec, bptr);
+                };
+                st = body_timing
+                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
+                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                      flush_ptr, launch);
             } else if (op_mode == "swiglu") {
                 Tensor out_t(d_out.span().subspan(0, static_cast<std::size_t>(n / 2) * t * 2ULL),
                              DType::BF16, {n / 2, t});
-                st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
-                                [&]() {
-                                    dws.reset();
-                                    linear_swiglu(x_t, wb.weight, out_t, policy, dws, exec, bptr,
-                                                  clamp_limit);
-                                });
+                auto launch = [&]() {
+                    dws.reset();
+                    linear_swiglu(x_t, wb.weight, out_t, policy, dws, exec, bptr, clamp_limit);
+                };
+                st = body_timing
+                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
+                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                      flush_ptr, launch);
             } else {
                 CandidateSpec spec{.kind = (cand_kind == "top1" ? CandidateKind::Top1
                                         : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
                                                                   : CandidateKind::TopK),
-                               .k    = topk};
+                                   .k    = topk};
                 const std::int32_t out_rows = (spec.kind == CandidateKind::Top1WithLse) ? 2 : topk;
                 Tensor keys_t(d_keys.span().subspan(
                                   0, static_cast<std::size_t>(out_rows) * t * sizeof(std::int64_t)),
                               DType::I64, {out_rows, t});
-                st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
-                                [&]() {
-                                    dws.reset();
-                                    linear_candidates(x_t, wb.weight, keys_t, spec, policy, dws,
-                                                      exec, bptr);
-                                });
+                auto launch = [&]() {
+                    dws.reset();
+                    linear_candidates(x_t, wb.weight, keys_t, spec, policy, dws, exec, bptr);
+                };
+                st = body_timing
+                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
+                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                      flush_ptr, launch);
             }
             std::printf("%-6d %10.3f %10.3f %10.3f\n", t, st.median_us, st.min_us, st.p95_us);
             if (csv.is_open()) {

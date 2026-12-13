@@ -147,12 +147,13 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         Tensor pos_t(pos_b.span(), DType::I32, {c.T, c.B});
         Tensor tr_t(tr_b.span(), DType::I32, {c.B});
 
+        const int gbatch = cfg.cold_cache ? 1 : 4;
         auto stats = ops::bench::measure_op_body(
             dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
             [&]() {
                 sparse_block_indexer(q_t, w_t, tr, 0, pos_t, Tensor{}, tr_t, g, ws, sel, exec);
             },
-            4);
+            gbatch);
         // True unique cold bytes touched (keys + queries + output ids)
         const double unique_bytes =
             (c.L <= 2048)
@@ -428,13 +429,14 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         Tensor pos_t(pos_b.span(), DType::I32, {c.T, c.B});
         Tensor tr_t(tr_b.span(), DType::I32, {c.B});
 
-        const int rep = (c.T >= 2048) ? std::min(cfg.repeat, 10) : cfg.repeat;
-        auto stats    = ops::bench::measure_op_body(
+        const int rep    = (c.T >= 2048) ? std::min(cfg.repeat, 10) : cfg.repeat;
+        const int gbatch = cfg.cold_cache ? 1 : 4;
+        auto stats       = ops::bench::measure_op_body(
             dev, use_graph, cfg.cold_cache, cfg.warmup, rep, flush_bytes, flush_ptr,
             [&]() {
                 qsa_sparse_gqa(q_t, g_t, tr, 0, pos_t, Tensor{}, tr_t, sel, g, ws, o_t, exec);
             },
-            4);
+            gbatch);
 
         // True cold unique bytes (unique KV tokens + Q + Gate + Output + block_ids)
         const double unique_bytes =
@@ -596,10 +598,11 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         Tensor tr_t(tr_b.span(), DType::I32, {c.B});
         Tensor rope_t(rope_b.span(), DType::I32, {c.T, 3, c.B});
 
+        const int gbatch = cfg.cold_cache ? 1 : 4;
         auto st_p = ops::bench::measure_op_body(
             dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
             [&]() { qsa_prepare(proj, params, pos_t, val_t, tr_t, rope_t, tsv, mtr, itr, 0, rec_w, q_t, iq_t, exec); },
-            4);
+            gbatch);
         const double kv_out_b = static_cast<double>(Q) * c.Hkv * (k_rb + v_rb + ks_rb + vs_rb);
         const double prep_bytes = static_cast<double>(q_el) * 4.0 + static_cast<double>(iq_el) * 4.0 +
                                   static_cast<double>(kv_el) * 4.0 + kv_out_b +
@@ -614,7 +617,7 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
             auto st_kv = ops::bench::measure_op_body(
                 dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
                 [&]() { qsa_prepare_kv(kvp, params.kv, pos_t, val_t, tr_t, rope_t, tsv, mtr, itr, 0, rec_w, exec); },
-                4);
+                gbatch);
             const double kv_only_b = static_cast<double>(kv_el) * 4.0 + kv_out_b + static_cast<double>(ik_el) * 4.5;
             const double bw_kv = (kv_only_b / (st_kv.median_us * 1e-6)) / 1e9;
             char kvn[64];
@@ -635,7 +638,7 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
             Tensor lv_t(lv_b.span(), DType::I32, {c.B});
             auto st_te = ops::bench::measure_op_body(
                 dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
-                [&]() { qsa_tail_extract(tsv, rec_r, acc_t, tsv, lv_t, exec); }, 4);
+                [&]() { qsa_tail_extract(tsv, rec_r, acc_t, tsv, lv_t, exec); }, gbatch);
             const double te_b = static_cast<double>(c.B) * (128.0 * 3.0 * 2.0 * 2.0 + 24.0);
             const double bw_te = (te_b / (st_te.median_us * 1e-6)) / 1e9;
             char ten[64];

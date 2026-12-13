@@ -357,6 +357,22 @@ void GpuExecutionBackend::cancel_dispatched_flights() noexcept {
     }
 }
 
+namespace {
+
+std::string describe_failure(const GpuStepFailure& failure) {
+    const auto prefix = "Unrecoverable GPU reader failure in flight slot " +
+                        std::to_string(failure.flight_slot) + ": ";
+    try {
+        std::rethrow_exception(failure.cause);
+    } catch (const std::exception& ex) {
+        return prefix + ex.what();
+    } catch (...) {
+        return prefix + "unknown exception";
+    }
+}
+
+} // namespace
+
 GpuExecutionBackend::~GpuExecutionBackend() {
     bool any_active = false;
     for (const auto& f : flights_) {
@@ -394,6 +410,13 @@ GpuExecutionBackend::~GpuExecutionBackend() {
                 drained = false;
             }
         }
+        if (const auto* failure = executor_.unrecoverable_error()) {
+            try {
+                log::error("gpu", describe_failure(*failure) +
+                                      ". Stopping teardown wait with unretired readers.");
+            } catch (...) {}
+            break;
+        }
         if (drained) { break; }
         const auto now = Clock::now();
         if (now >= next_warn) {
@@ -411,6 +434,9 @@ GpuExecutionBackend::~GpuExecutionBackend() {
 }
 
 void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envelope) {
+    if (const auto* failure = executor_.unrecoverable_error()) {
+        throw std::runtime_error(describe_failure(*failure));
+    }
     if (envelope.replica_commands.empty()) {
         throw std::invalid_argument("GpuExecutionBackend expects at least 1 replica_command");
     }
@@ -565,6 +591,9 @@ std::vector<model::DecisionNeeded> GpuExecutionBackend::poll_decisions(std::uint
 }
 
 void GpuExecutionBackend::submit_decisions(const model::DecisionBatch& batch) {
+    if (const auto* failure = executor_.unrecoverable_error()) {
+        throw std::runtime_error(describe_failure(*failure));
+    }
     if (!fatal_error_.empty()) { return; }
     FlightState* target = nullptr;
     for (auto& f : flights_) {
@@ -601,6 +630,24 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
 
     std::vector<model::StepOutcome> outcomes;
     if (!fatal_error_.empty()) { return outcomes; }
+    const auto report_error = [&](const FlightState& flight, std::string error) {
+        fatal_error_ = std::move(error);
+        cancel_dispatched_flights();
+        model::StepOutcome err_out;
+        err_out.step_id      = flight.command.step_id;
+        err_out.flight_slot  = flight.command.flight_slot;
+        err_out.replica_id   = flight.command.replica_id;
+        err_out.completed_ns = now_ns;
+        err_out.error        = fatal_error_;
+        outcomes.push_back(std::move(err_out));
+    };
+    const auto reader_failed = [&] {
+        const auto* failure = executor_.unrecoverable_error();
+        if (!failure) { return false; }
+        report_error(flights_.at(failure->flight_slot), describe_failure(*failure));
+        return true;
+    };
+    if (reader_failed()) { return outcomes; }
     // Submission order protects stream dependencies. Retirement order protects resource reuse.
     bool earlier_stream_open = false;
     bool prefix_retired      = true;
@@ -618,15 +665,7 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
                 drain_queued_decisions(flight);
             }
         } catch (const std::exception& ex) {
-            fatal_error_ = ex.what();
-            cancel_dispatched_flights();
-            model::StepOutcome err_out;
-            err_out.step_id      = flight.command.step_id;
-            err_out.flight_slot  = flight.command.flight_slot;
-            err_out.replica_id   = flight.command.replica_id;
-            err_out.completed_ns = now_ns;
-            err_out.error        = fatal_error_;
-            outcomes.push_back(std::move(err_out));
+            if (!reader_failed()) { report_error(flight, ex.what()); }
             return outcomes;
         }
         if (flight.submission_open()) {
@@ -661,6 +700,7 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
         if (flight.tokens_emitted && !flight.retired_emitted) {
             if (!prefix_retired || !flight.retire_event.ready() ||
                 !executor_.is_step_retired(flight.command.flight_slot)) {
+                if (reader_failed()) { return outcomes; }
                 prefix_retired = false;
                 continue;
             }

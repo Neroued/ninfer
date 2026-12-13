@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -142,6 +143,15 @@ struct GpuDecisionContext {
     const model::CollectiveEnvelope* envelope = nullptr;
 };
 
+// Set once when the executor cannot establish a safe retirement boundary.
+// The affected flight must remain unavailable, even during cancellation.
+struct GpuStepFailure {
+    std::uint32_t flight_slot = 0;
+    std::exception_ptr cause;
+
+    explicit operator bool() const noexcept { return cause != nullptr; }
+};
+
 // Narrow GPU model execution plugin driven by GpuExecutionBackend.
 class GpuStepExecutor {
 public:
@@ -163,6 +173,11 @@ public:
         return true;
     }
 
+    // A failed reader fence is distinct from a reader that is still progressing.
+    [[nodiscard]] virtual const GpuStepFailure* unrecoverable_error() const noexcept {
+        return failure_ && *failure_ ? failure_ : nullptr;
+    }
+
     // Reads sampled outputs from ctx.output_staging after tokens_event is ready.
     virtual std::vector<model::SequenceStepOutput>
     decode_outputs(const model::StepCommand& command, ConstMemorySpan output_staging) = 0;
@@ -180,6 +195,14 @@ public:
                                 std::span<const std::vector<std::uint32_t>> /*expert_to_ranks*/) {}
     virtual void on_release_vision_keys(std::span<const Hash128> /*keys*/) {}
     virtual void on_release_sequence(std::uint32_t /*replica_id*/, context::SequenceId /*seq_id*/) {}
+
+protected:
+    // Optional status borrowed from a subordinate reader through backend teardown.
+    explicit GpuStepExecutor(const GpuStepFailure* failure = nullptr) noexcept
+        : failure_(failure) {}
+
+private:
+    const GpuStepFailure* failure_;
 };
 
 struct GpuExecutionBackendConfig {

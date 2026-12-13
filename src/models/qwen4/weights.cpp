@@ -245,15 +245,14 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, cons
     // global logical expert id and is owned by the model for every dispatch.
     const auto bind_scales = [&](const UseMeta& meta, float& scalar, const float*& values,
                                  std::uint32_t& count, bool set_shared_scalar) {
-        if (meta.scales.size() <= 1) {
-            scalar = meta.scalar();
-            return;
-        }
-        if (set_shared_scalar) {
-            const auto [mn, mx] = std::minmax_element(meta.scales.begin(), meta.scales.end());
-            const float mid     = static_cast<float>(
-                std::sqrt(static_cast<double>(*mn) * static_cast<double>(*mx)));
-            scalar = (std::isfinite(mid) && mid > 0.0F) ? mid : meta.scales.front();
+        scalar = meta.scalar();
+        values = nullptr;
+        count  = 0;
+        if (meta.scales.size() <= 1) { return; }
+        if (set_shared_scalar && std::ranges::all_of(meta.scales, [&](float value) {
+                return value == meta.scales.front();
+            })) {
+            scalar = meta.scales.front();
         }
         auto& storage = weights.expert_scales.emplace_back(exec.device_id(),
                                                            meta.scales.size() * sizeof(float));

@@ -749,7 +749,6 @@ void Qwen35InstanceState::init_expert_cache(std::size_t capacity_bytes) {
     for (const auto& lw : weights.layers) {
         add_bank("text/layers/" + std::to_string(lw.global_layer_idx) + "/", lw.moe);
     }
-    if (weights.mtp.loaded) { add_bank("mtp/layers/0/", weights.mtp.moe); }
     ExpertCacheConfig ecfg{};
     ecfg.capacity_bytes = (capacity_bytes / 256U) * 256U;
     const auto reqs     = describe_expert_cache(offload_sources, ecfg);
@@ -777,7 +776,7 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
     const std::string pre_req = resolve_req(config.moe_prefill_backend);
 
     struct CacheKey {
-        std::array<int, 6> fmt{};
+        std::array<int, 7> fmt{};
         std::string plugin_name;
         bool operator==(const CacheKey&) const = default;
     };
@@ -805,9 +804,10 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
 
     auto get_or_make = [&](const MoeFfnWeights& mw, comm::MoeRegime regime,
                            const std::string& requested) -> comm::MoeBackend* {
+        const bool layer_offload = offload_moe_flag && mw.host_experts.has_value();
         const auto mspec = make_qwen35_moe_topology_spec(
-            model_cfg, mw, rid, comm_bindings, max_tok, offload_moe_flag, &dev_ctx,
-            expert_cache.get(), ep_wire_format, config.host_offload_busy,
+            model_cfg, mw, rid, comm_bindings, max_tok, layer_offload, &dev_ctx,
+            layer_offload ? expert_cache.get() : nullptr, ep_wire_format, config.host_offload_busy,
             ep_sharing.fully_replicated, regime);
         auto plugin = resolve_plugin(mspec, requested);
         const CacheKey key{
@@ -818,6 +818,7 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
                 static_cast<int>(mw.device_experts.down.layout),
                 static_cast<int>(mw.shared_gate_up.weight.qtype),
                 static_cast<int>(mw.shared_down.weight.qtype),
+                static_cast<int>(layer_offload),
             },
             std::string(plugin->name()),
         };

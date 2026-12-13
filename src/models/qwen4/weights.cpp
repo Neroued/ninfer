@@ -548,7 +548,7 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             m.dense = bind_dense_ffn(reader, binder, out.device_loader, mp);
         } else {
             m.moe = bind_moe_ffn(reader, binder, out.device_loader, out.host_expert_loader, mp,
-                                 opts.offload_moe_experts);
+                                 /*offload_experts=*/false);
         }
         m.final_hc = bind_final_hc(reader, binder, out.device_loader, "mtp/final_hc/");
     }

@@ -800,7 +800,8 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
             register_dense_ffn_block(reader, tc, topo, mp, mrole, 0, plan.device_specs,
                                      plan.device_composites);
         } else {
-            register_moe_block(reader, tc, topo, mp, mrole, 0, opts.offload_moe_experts,
+            // Keep MTP experts GPU-resident so speculative draft steps never stall on CPU offload.
+            register_moe_block(reader, tc, topo, mp, mrole, 0, /*offload_experts=*/false,
                                plan.device_specs, plan.device_composites, plan.host_expert_specs,
                                plan.host_expert_composites);
         }

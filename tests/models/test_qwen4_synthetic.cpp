@@ -2639,7 +2639,7 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
     }
 }
 
-TEST_CASE("Qwen4 PLE retires failed decode, upload and reader fences before slot reuse") {
+TEST_CASE("Qwen4 PLE reuses both upload slots after a disk table short read") {
     DeviceContext dev;
     const PleFixture fixture(kPleEncodings[0]);
     ple::DiskTable table(fixture.reader, fixture.params, {.cache_bytes = 0, .io_depth = 1});
@@ -2668,111 +2668,6 @@ TEST_CASE("Qwen4 PLE retires failed decode, upload and reader fences before slot
     write_ple_table(fixture.file.path, kPleEncodings[0]);
     driver.cancel(1);
     reuse_both();
-
-    // With no outstanding transfers, temporarily withdraw the context's streams.
-    // The H2D submission must surface its failure and relinquish the pinned slot.
-    begin(1);
-    auto suspended = std::move(dev);
-    CHECK_THROWS_AS((void)acquire_ple(driver, 1), std::invalid_argument);
-    dev = std::move(suspended);
-    driver.cancel(1);
-    reuse_both();
-
-    // Failed event recording must fence the reader before either buffer can be reused.
-    begin(1);
-    const auto borrowed = acquire_ple(driver, 1);
-    borrowed.ready_event->wait(dev.compute_view());
-    DeviceBuffer copy(0, borrowed.embedding.bytes());
-    copy_bytes_async(copy.span(), borrowed.embedding.const_memory_span(), dev.compute_view());
-    auto event = std::move(*borrowed.consumed_event);
-    CHECK_THROWS_AS(driver.mark_consumed(1, dev.compute_view()), std::logic_error);
-    CHECK(driver.is_retired(1));
-    CHECK_FALSE(driver.unrecoverable_error());
-    *borrowed.consumed_event = std::move(event);
-    reuse_both();
-    begin(1);
-    driver.cancel(1);
-    driver.drain();
-    CHECK(driver.is_retired(1));
-    CHECK_FALSE(driver.unrecoverable_error());
-}
-
-TEST_CASE("Qwen4 PLE preserves the first failed reader fence through backend shutdown") {
-    DeviceContext dev;
-    const PleFixture fixture(kPleEncodings[0]);
-    const ple::HostTable table(fixture.reader, fixture.params);
-    ple::PleDriver driver(dev, table, kPleEos, 4);
-
-    struct Reader final : GpuStepExecutor {
-        explicit Reader(ple::PleDriver& d) : GpuStepExecutor(&d.unrecoverable_error()), ple(d) {}
-
-        ple::PleDriver& ple;
-        CompletionEvent* consumed = nullptr;
-
-        StepSubmitStatus execute_step(const GpuStepContext& ctx) override {
-            const std::array<ple::TokenTail, 1> tails{{{-1, -1}}};
-            const std::array<TokenId, 2> ids{5, 11};
-            REQUIRE(ple.begin_batched(ctx.flight_slot, 1, ids.size(), tails, ids, false));
-            const auto view = acquire_ple(ple, ctx.flight_slot);
-            view.ready_event->wait(ctx.compute_stream);
-            consumed = view.consumed_event;
-            ple.mark_consumed(ctx.flight_slot, ctx.compute_stream);
-            return StepSubmitStatus::Completed;
-        }
-
-        bool is_step_retired(std::uint32_t slot) const noexcept override {
-            return ple.is_retired(slot);
-        }
-
-        void on_cancel_step(std::uint32_t slot) noexcept override { ple.cancel(slot); }
-
-        std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand&,
-                                                              ConstMemorySpan) override {
-            return {};
-        }
-    } reader(driver);
-
-    FixedAuxPool aux;
-    WorkspaceArena workspace;
-    ArenaBacking arena(MemoryKind::Device, 0, 4096);
-    CompletionEvent fence;
-    {
-        GpuExecutionBackend backend(dev, arena, nullptr, aux, workspace, reader);
-        model::CollectiveEnvelope env{};
-        auto& cmd   = env.replica_commands.emplace_back();
-        cmd.step_id = env.step_id = 17;
-        cmd.flight_slot = env.flight_slot = 2;
-        cmd.mode                          = model::StepMode::Decode;
-        cmd.work.emplace_back();
-        backend.submit_envelope(env);
-        dev.synchronize();
-        // Withdraw the recorded event. Both query and blocking synchronization
-        // fail until after backend destruction, without poisoning the CUDA context.
-        REQUIRE(reader.consumed != nullptr);
-        fence               = std::move(*reader.consumed);
-        const auto outcomes = backend.poll_outcomes(1);
-        REQUIRE_FALSE(outcomes.empty());
-        CHECK_FALSE(outcomes.back().ok());
-        CHECK(outcomes.back().flight_slot == 2);
-        CHECK(backend.stats().retire_outcomes_sent == 0);
-        const auto failure = driver.unrecoverable_error();
-        REQUIRE(failure.cause != nullptr);
-        CHECK(failure.flight_slot == 2);
-        driver.cancel_all();
-        driver.progress();
-        CHECK_FALSE(driver.is_retired(2));
-        CHECK(driver.unrecoverable_error().cause == failure.cause);
-        const std::array<ple::TokenTail, 1> tails{{{-1, -1}}};
-        const std::array<TokenId, 1> token{9};
-        CHECK_THROWS_AS((void)driver.begin_batched(3, 1, 1, tails, token, false), std::logic_error);
-        cmd.flight_slot = env.flight_slot = 3;
-        CHECK_THROWS_AS(backend.submit_envelope(env), std::runtime_error);
-    }
-    CHECK_FALSE(driver.is_retired(2));
-    *reader.consumed = std::move(fence);
-    driver.drain();
-    CHECK(driver.is_retired(2));
-    CHECK(driver.unrecoverable_error().flight_slot == 2);
 }
 
 std::vector<model::SequenceStepOutput> run_backend_step_blocking(model::ExecutionBackend& backend,

@@ -82,10 +82,7 @@ public:
     void cancel(std::uint32_t flight_slot) noexcept;
     void cancel_all() noexcept;
     [[nodiscard]] bool is_retired(std::uint32_t flight_slot) const noexcept;
-    // Normal progress/cancellation only query events. A failed fence may block
-    // for synchronization. If that too fails, preserve the first error and flight
-    // slot, refuse new work and keep the slot quarantined. Drain joins producers
-    // and makes a final blocking retirement attempt without clearing the error.
+    // Report device fence errors to the execution backend. Preparation errors stay per flight.
     [[nodiscard]] const GpuStepFailure& unrecoverable_error() const noexcept;
     void drain() noexcept; // Terminal.
 

@@ -4,6 +4,7 @@
 #include "ninfer/core/device.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_split.h"
+#include "qwen4/ple/pipeline.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -23,18 +24,14 @@ void lookup(const TextConfig& cfg, const PleLayerWeights& w, const TextBatch& st
             const ops::PleTokenTailView& tail, const Tensor& ids, const ParallelCommBindings& comm,
             Tensor embedding, const ExecutionView& exec) {
     if (!comm.ple_hash) throw std::invalid_argument("Qwen4 Device PLE requires hash parameters");
-    if (w.device_shards.empty()) {
-        if (!comm.ple_group) throw std::invalid_argument("Qwen4 missing PLE table or embedding");
-        zero_device_bytes_kernel_async(embedding.memory_span(), exec);
-    } else if (step.ragged) {
-        ops::ngram_embedding_lookup(ids, *step.ragged, tail, *comm.ple_hash, cfg.eos,
-                                    w.device_shards, embedding, exec);
+    if (step.ragged) {
+        ple::run_device_ple_lookup_ragged(w, *comm.ple_hash, cfg.eos, comm.ple_group, ids,
+                                          *step.ragged, tail, embedding, exec);
     } else {
         auto dst = embedding.view({embedding.ne[0], step.width, step.batch});
-        ops::ngram_embedding_lookup(ids, step.valid_columns, tail, *comm.ple_hash, cfg.eos,
-                                    w.device_shards, dst, exec);
+        ple::run_device_ple_lookup_batched(w, *comm.ple_hash, cfg.eos, comm.ple_group, ids,
+                                           step.valid_columns, tail, dst, exec);
     }
-    group_all_reduce_sum(comm.ple_group, embedding, exec);
 }
 } // namespace
 

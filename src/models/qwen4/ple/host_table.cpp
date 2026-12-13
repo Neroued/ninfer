@@ -91,14 +91,35 @@ struct RightsMessage {
 
     Fd receive(int socket) {
         const auto n = ::recvmsg(socket, &msg, MSG_CMSG_CLOEXEC);
+        std::vector<int> fds;
+        struct FdGuard {
+            std::vector<int>& list;
+            ~FdGuard() {
+                for (int fd : list) {
+                    if (fd >= 0) { ::close(fd); }
+                }
+            }
+        } guard{fds};
+        if (n >= 0) {
+            for (auto* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+                    c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                    const std::size_t payload = c->cmsg_len - CMSG_LEN(0);
+                    const std::size_t count   = payload / sizeof(int);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        int fd = -1;
+                        std::memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(fd));
+                        if (fd >= 0) { fds.push_back(fd); }
+                    }
+                }
+            }
+        }
         checked(static_cast<int>(n), "receive PLE descriptor");
-        auto* c = CMSG_FIRSTHDR(&msg);
-        if (n != 1 || !c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
-            c->cmsg_len != CMSG_LEN(sizeof(int)) || (msg.msg_flags & MSG_CTRUNC))
+        if (n != 1 || fds.size() != 1U || (msg.msg_flags & MSG_CTRUNC))
             throw std::runtime_error("invalid PLE descriptor message");
-        int fd;
-        std::memcpy(&fd, CMSG_DATA(c), sizeof(fd));
-        return Fd(fd);
+        const int result = fds.front();
+        fds.front()      = -1;
+        return Fd(result);
     }
 };
 

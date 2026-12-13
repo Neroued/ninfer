@@ -239,9 +239,9 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     dev_comp.emplace(c_name, artifact::concat_bindings(reader, ctrl_parts));
     add_spec(dev_specs, c_name, {E + 1U, H}, stage_replicated(role, layer_idx));
 
-    // Shared expert: gate_up [2*Is, H], down [H, Is]
-    const model::ParallelAxis shared_axis =
-        (use_ep ? model::ParallelAxis::Etp : model::ParallelAxis::Tp);
+    // Shared expert: gate_up [2*Is, H], down [H, Is].
+    // Always shard over ETP to match the fused MoE backend's reduction domain for all (TP, EP, ETP).
+    const model::ParallelAxis shared_axis = model::ParallelAxis::Etp;
     const std::string sg_name  = prefix + "moe/shared/gate";
     const std::string su_name  = prefix + "moe/shared/up";
     const std::string sgu_name = prefix + "moe/shared/gate_up";

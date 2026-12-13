@@ -1,6 +1,7 @@
 #include "qwen4/ple/pipeline.h"
 
 #include "ninfer/comm/collective.h"
+#include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"
 #include "qwen4/ple/disk_table.h"
 #include "qwen4/ple/host_table.h"
@@ -14,7 +15,7 @@
 namespace ninfer::models::qwen4::ple {
 namespace {
 
-enum class State { Idle, Appending, Preparing, Uploaded, Borrowed, Retiring };
+enum class State { Idle, Appending, Preparing, Uploaded, Borrowed, Retiring, Failed };
 
 struct Flight {
     std::uint32_t slot = 0, key = 0;
@@ -82,28 +83,51 @@ private:
 
 } // namespace
 
+void run_device_ple_lookup_batched(const PleLayerWeights& weights,
+                                   const ops::NgramHashParameters& hash, TokenId eos,
+                                   comm::CollectiveGroup* ple_group, const Tensor& token_ids,
+                                   const Tensor& valid_columns,
+                                   const ops::PleTokenTailView& before, Tensor& embedding,
+                                   const ExecutionView& exec) {
+    if (weights.device_shards.empty()) {
+        if (!ple_group) { throw std::invalid_argument("Qwen4 missing PLE table or embedding"); }
+        zero_device_bytes_kernel_async(embedding.memory_span(), exec);
+    } else {
+        ops::ngram_embedding_lookup(token_ids, valid_columns, before, hash, eos,
+                                    weights.device_shards, embedding, exec);
+    }
+    if (ple_group) {
+        ple_group->enqueue({comm::Collective::AllReduce, embedding.dtype,
+                            static_cast<std::size_t>(embedding.numel()), comm::Reduction::Sum},
+                           embedding.const_memory_span(), embedding.memory_span(), &exec);
+    }
+}
+
+void run_device_ple_lookup_ragged(const PleLayerWeights& weights,
+                                  const ops::NgramHashParameters& hash, TokenId eos,
+                                  comm::CollectiveGroup* ple_group, const Tensor& token_ids,
+                                  const ops::RaggedBatchView& batch,
+                                  const ops::PleTokenTailView& before, Tensor& embedding,
+                                  const ExecutionView& exec) {
+    if (weights.device_shards.empty()) {
+        if (!ple_group) { throw std::invalid_argument("Qwen4 missing PLE table or embedding"); }
+        zero_device_bytes_kernel_async(embedding.memory_span(), exec);
+    } else {
+        ops::ngram_embedding_lookup(token_ids, batch, before, hash, eos, weights.device_shards,
+                                    embedding, exec);
+    }
+    if (ple_group) {
+        ple_group->enqueue({comm::Collective::AllReduce, embedding.dtype,
+                            static_cast<std::size_t>(embedding.numel()), comm::Reduction::Sum},
+                           embedding.const_memory_span(), embedding.memory_span(), &exec);
+    }
+}
+
 struct PleDriver::DeviceLookup {
     const PleLayerWeights& weights;
     ops::NgramHashParameters hash;
     TokenId eos;
     comm::CollectiveGroup* group;
-
-    template <class Layout>
-    void run(const Tensor& ids, const Layout& layout, const ops::PleTokenTailView& before,
-             Tensor& embedding, const ExecutionView& exec) const {
-        if (weights.device_shards.empty()) {
-            // A group larger than the number of shards has zero-contribution ranks.
-            fill_bytes_async(embedding.memory_span(), 0, exec);
-        } else {
-            ops::ngram_embedding_lookup(ids, layout, before, hash, eos, weights.device_shards,
-                                        embedding, exec);
-        }
-        if (group) {
-            group->enqueue({comm::Collective::AllReduce, embedding.dtype,
-                            static_cast<std::size_t>(embedding.numel()), comm::Reduction::Sum},
-                           embedding.const_memory_span(), embedding.memory_span(), &exec);
-        }
-    }
 };
 
 struct PleDriver::Handoff {
@@ -111,7 +135,8 @@ struct PleDriver::Handoff {
     UploadSlots uploads;
     std::array<Flight, kUploadSlotCount> flights;
     PrepareService prepare;
-    bool drained = false;
+    std::uint32_t next_slot_cursor = 0;
+    bool drained                   = false;
 
     template <class Table, class... Args>
     Handoff(const DeviceContext& context, Table& table, TokenId eos, std::uint32_t max_tokens,
@@ -137,7 +162,9 @@ struct PleDriver::Handoff {
                   std::span<const std::uint32_t> valid) {
         if (drained) throw std::logic_error("PLE driver already drained");
         if (find(key)) return nullptr;
-        for (auto& f : flights) {
+        for (std::size_t off = 0; off < flights.size(); ++off) {
+            const std::size_t idx = (next_slot_cursor + off) % flights.size();
+            auto& f               = flights[idx];
             if (f.state != State::Idle) continue;
             if (!rows || !tokens || std::size_t{rows} * tokens > f.inputs.size() / sizeof(TokenId))
                 throw std::out_of_range("PLE input exceeds slot capacity");
@@ -149,8 +176,9 @@ struct PleDriver::Handoff {
             f.batch().validate();
             f.key = key;
             f.cancelled.store(false, std::memory_order_relaxed);
-            f.error = nullptr;
-            f.state = State::Appending;
+            f.error          = nullptr;
+            f.state          = State::Appending;
+            next_slot_cursor = static_cast<std::uint32_t>((idx + 1U) % flights.size());
             return &f;
         }
         return nullptr;
@@ -158,42 +186,77 @@ struct PleDriver::Handoff {
 
     void submit(Flight& f) { prepare.submit(f, uploads.host_output(f.slot, f.ids().size())); }
 
-    void advance(Flight& f) {
-        if (f.state == State::Idle || f.unfenced) return;
-        if (f.copying) {
-            if (!f.copied.ready()) return;
-            f.copying = false;
-        }
-        if (f.state == State::Appending && f.filled == f.tokens) submit(f);
-        if (!f.done.load(std::memory_order_acquire)) return;
-        if (f.state == State::Preparing) {
-            if (f.error) {
-                f.state = State::Idle;
-                std::rethrow_exception(f.error);
+    void advance_noexcept(Flight& f) noexcept {
+        if (f.state == State::Idle || f.state == State::Failed || f.unfenced) return;
+        try {
+            if (f.copying) {
+                if (!f.copied.ready()) return;
+                f.copying = false;
             }
-            f.view  = uploads.upload(f.slot, f.tokens, f.rows);
-            f.state = State::Uploaded;
+            if (f.state == State::Appending && f.filled == f.tokens) submit(f);
+            if (!f.done.load(std::memory_order_acquire)) return;
+            if (f.state == State::Preparing) {
+                if (f.error) {
+                    f.state = State::Failed;
+                    return;
+                }
+                f.view  = uploads.upload(f.slot, f.tokens, f.rows);
+                f.state = State::Uploaded;
+            }
+            if (f.state == State::Retiring && uploads.try_release(f.slot)) {
+                f.error = nullptr;
+                f.state = State::Idle;
+            }
+        } catch (...) {
+            if (f.state == State::Retiring) {
+                try {
+                    if (f.copying) f.copied.synchronize();
+                } catch (...) {}
+                f.copying = false;
+                f.error   = nullptr;
+                f.state   = State::Idle;
+            } else {
+                f.error = std::current_exception();
+                f.state = State::Failed;
+            }
         }
-        if (f.state == State::Retiring && uploads.try_release(f.slot)) f.state = State::Idle;
     }
 
-    void cancel(Flight& f) {
+    void cancel(Flight& f) noexcept {
         if (f.state == State::Idle) return;
         f.cancelled.store(true, std::memory_order_relaxed);
-        if (f.state == State::Borrowed) uploads.mark_consumed(f.slot, ctx.compute_view());
+        if (f.state == State::Failed) {
+            f.error = nullptr;
+            f.state = State::Idle;
+            return;
+        }
+        if (f.state == State::Borrowed) {
+            try {
+                uploads.mark_consumed(f.slot, ctx.compute_view());
+            } catch (...) {
+                try { ctx.synchronize(StreamDomain::Compute); } catch (...) {}
+            }
+        }
         f.state = State::Retiring;
+        advance_noexcept(f);
     }
 
-    void drain() {
+    void drain() noexcept {
         if (drained) return;
         for (auto& f : flights) cancel(f);
-        prepare.drain();
+        try { prepare.drain(); } catch (...) {}
         for (auto& f : flights) {
-            if (f.unfenced) ctx.synchronize(StreamDomain::Transfer);
-            if (f.copying) f.copied.synchronize();
+            try {
+                if (f.unfenced) ctx.synchronize(StreamDomain::Transfer);
+                if (f.copying) f.copied.synchronize();
+            } catch (...) {}
+            f.unfenced = f.copying = false;
         }
         uploads.drain();
-        for (auto& f : flights) f.state = State::Idle;
+        for (auto& f : flights) {
+            f.error = nullptr;
+            f.state = State::Idle;
+        }
         drained = true;
     }
 };
@@ -230,14 +293,16 @@ void PleDriver::run_device_lookup_batched(const Tensor& ids, const Tensor& valid
                                           const ops::PleTokenTailView& before, Tensor& embedding,
                                           const ExecutionView& exec) const {
     if (!device_) throw std::logic_error("PLE device lookup is inactive");
-    device_->run(ids, valid, before, embedding, exec);
+    run_device_ple_lookup_batched(device_->weights, device_->hash, device_->eos, device_->group,
+                                  ids, valid, before, embedding, exec);
 }
 
 void PleDriver::run_device_lookup_ragged(const Tensor& ids, const ops::RaggedBatchView& batch,
                                          const ops::PleTokenTailView& before, Tensor& embedding,
                                          const ExecutionView& exec) const {
     if (!device_) throw std::logic_error("PLE device lookup is inactive");
-    device_->run(ids, batch, before, embedding, exec);
+    run_device_ple_lookup_ragged(device_->weights, device_->hash, device_->eos, device_->group, ids,
+                                 batch, before, embedding, exec);
 }
 
 bool PleDriver::begin_batched(std::uint32_t key, std::uint32_t rows, std::uint32_t tokens,
@@ -301,21 +366,34 @@ void PleDriver::append_device_tokens(std::uint32_t key, const Tensor& ids, std::
     f->produced.record(compute);
     f->produced.wait(transfer);
     f->unfenced = true;
-    copy_rows_async(dst, f->tokens * sizeof(TokenId), source, pitch, width, f->rows, transfer);
-    f->copied.record(transfer); // The last record covers all appends on the same transfer stream.
+    try {
+        copy_rows_async(dst, f->tokens * sizeof(TokenId), source, pitch, width, f->rows, transfer);
+        f->copied.record(transfer); // The last record covers all appends on the same transfer stream.
+    } catch (...) {
+        try { handoff_->ctx.synchronize(StreamDomain::Transfer); } catch (...) {}
+        f->unfenced = false;
+        throw;
+    }
     f->unfenced = false;
     f->copying  = true;
     f->filled += count;
 }
 
-void PleDriver::progress() {
+void PleDriver::progress() noexcept {
     if (handoff_)
-        for (auto& f : handoff_->flights) handoff_->advance(f);
+        for (auto& f : handoff_->flights) handoff_->advance_noexcept(f);
 }
 
 std::optional<DeviceEmbeddingView> PleDriver::try_consume(std::uint32_t key) {
     auto* f = handoff_ ? handoff_->find(key) : nullptr;
-    if (!f || f->state != State::Uploaded) return std::nullopt;
+    if (!f) return std::nullopt;
+    handoff_->advance_noexcept(*f);
+    if (f->state == State::Failed) {
+        auto err = std::move(f->error);
+        f->state = State::Idle;
+        std::rethrow_exception(err);
+    }
+    if (f->state != State::Uploaded) return std::nullopt;
     f->state = State::Borrowed;
     return f->view;
 }
@@ -327,15 +405,24 @@ void PleDriver::mark_consumed(std::uint32_t key, ExecutionView compute) {
     f->state = State::Retiring;
 }
 
-void PleDriver::cancel(std::uint32_t key) {
+void PleDriver::cancel(std::uint32_t key) noexcept {
     if (auto* f = handoff_ ? handoff_->find(key) : nullptr) handoff_->cancel(*f);
 }
 
-bool PleDriver::is_retired(std::uint32_t key) const noexcept {
-    return !handoff_ || !handoff_->find(key);
+void PleDriver::cancel_all() noexcept {
+    if (!handoff_) return;
+    for (auto& f : handoff_->flights) handoff_->cancel(f);
 }
 
-void PleDriver::drain() {
+bool PleDriver::is_retired(std::uint32_t key) const noexcept {
+    if (!handoff_) return true;
+    auto* f = handoff_->find(key);
+    if (!f) return true;
+    if (f->state == State::Retiring) { handoff_->advance_noexcept(*f); }
+    return f->state == State::Idle;
+}
+
+void PleDriver::drain() noexcept {
     if (handoff_) handoff_->drain();
 }
 

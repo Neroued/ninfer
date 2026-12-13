@@ -175,7 +175,7 @@ comm::MoeTopologySpec make_moe_spec(const TextConfig& text, const MoeFfnWeights&
 Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
                                    const Qwen4Weights& weights,
                                    const model::ExecutionTopology& topo, model::RankId rank,
-                                   MtpCommBindings bindings, int max_batch)
+                                   MtpCommBindings bindings, int max_batch, int public_vocab_size)
     : text_(cfg.text), w_(weights), comm_(bindings), rank_(topo.rank(rank)),
       kv_format_(layout.mtp_kv_format), max_batch_(max_batch) {
     if (!w_.mtp.loaded || layout.mtp_kv_track_id == UINT32_MAX || max_batch <= 0)
@@ -183,6 +183,10 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
     if ((rank_.attn_tp.size > 1 && !comm_.attn_tp) || (rank_.tp.size > 1 && !comm_.tp) ||
         (rank_.adp.size > 1 && !comm_.adp))
         throw std::invalid_argument("Missing Qwen4 MTP collective group");
+    const int eff_vocab = (public_vocab_size > 0 &&
+                           static_cast<std::uint32_t>(public_vocab_size) <= text_.vocab_size)
+                              ? public_vocab_size
+                              : static_cast<int>(text_.vocab_size);
     const auto& q = text_.qsa;
     const auto& a = w_.mtp.qsa;
     geometry_ = {static_cast<int>(q.head_dim), static_cast<int>(q.query_heads / rank_.attn_tp.size),
@@ -196,7 +200,7 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
     const auto make_vocab = [&](const ProjWeight& head) {
         const auto replicas =
             std::max(1U, rank_.vocab_tp.size / (rank_.attn_tp.size * rank_.pcp.size));
-        return common::CoupledVocabExecutor({.vocab_size     = static_cast<int>(text_.vocab_size),
+        return common::CoupledVocabExecutor({.vocab_size     = eff_vocab,
                                              .shard_begin    = w_.vocab_shard_begin,
                                              .shard_rows     = w_.vocab_shard_rows,
                                              .vtp_rank       = rank_.vocab_tp.rank,
@@ -500,6 +504,54 @@ void Qwen4MtpExecutor::feed_forward(const Tensor& x, const Tensor& valid, Tensor
     const auto result  = backend_->dispatch_and_compute(input, moe.device_experts, output,
                                                         ws.alloc_bytes(moe_bytes_), exec);
     if (result.overflowed) throw std::runtime_error("Qwen4 MTP expert dispatch overflow");
+}
+
+void Qwen4MtpExecutor::materialize_history_zero_source(int slot_tokens, WorkspaceArena& ws,
+                                                     const ExecutionView& exec) const {
+    if (slot_tokens <= 0 || full_vocab_.config().vtp_replicas <= 1U) { return; }
+    auto scratch   = ws.scope();
+    const int h    = static_cast<int>(text_.hidden_size);
+    const int slot = slot_tokens;
+    const int all  = slot * static_cast<int>(rank_.vocab_tp.size);
+    auto ids       = ws.alloc_tensor(DType::I32, {slot});
+    auto emb       = ws.alloc_tensor(DType::BF16, {h, slot});
+    auto all_ids   = ws.alloc_tensor(DType::I32, {all});
+    auto all_emb   = ws.alloc_tensor(DType::BF16, {h, all});
+    zero_device_bytes_kernel_async(ids.memory_span(), exec);
+    collective(comm_.vocab_tp, comm::Collective::AllGather, ids, all_ids, exec);
+    ops::embedding(all_ids, w_.draft_token_embedding, all_emb, exec,
+                   {.vocab_begin = w_.vocab_shard_begin});
+    collective(comm_.vocab_tp, comm::Collective::ReduceScatter, all_emb, emb, exec);
+}
+
+void Qwen4MtpExecutor::propose_chain_zero_source(int batch, int draft_steps,
+                                                 model::ProposalHeadMode mode, WorkspaceArena& ws,
+                                                 const ExecutionView& exec,
+                                                 bool graph_capture) const {
+    if (batch <= 0 || draft_steps <= 0) { return; }
+    const bool has_vtp = (full_vocab_.config().vtp_replicas > 1U);
+    const bool has_ep  = (text_.is_moe && rank_.ep.size > 1U && backend_ != nullptr);
+    if (!has_vtp && !has_ep) { return; }
+    const int h          = static_cast<int>(text_.hidden_size);
+    const bool optimized = mode == model::ProposalHeadMode::Optimized && w_.proposal.loaded;
+    const auto& vocab    = optimized ? proposal_vocab_ : full_vocab_;
+    const auto& head     = optimized ? w_.proposal.head : w_.output_head;
+    auto scope           = ws.scope();
+    Tensor z_x           = ws.alloc_tensor(DType::BF16, {h, batch});
+    Tensor z_y           = ws.alloc_tensor(DType::BF16, {h, batch});
+    Tensor z_valid       = ws.alloc_tensor(DType::I32, {batch});
+    Tensor z_pos         = ws.alloc_tensor(DType::I32, {batch});
+    Tensor z_out         = ws.alloc_tensor(DType::I32, {batch});
+    zero_device_bytes_kernel_async(z_x.memory_span(), exec);
+    zero_device_bytes_kernel_async(z_valid.memory_span(), exec);
+    zero_device_bytes_kernel_async(z_pos.memory_span(), exec);
+    for (int j = 0; j < draft_steps; ++j) {
+        if (has_vtp) { materialize_history_zero_source(batch, ws, exec); }
+        if (has_ep) { feed_forward(z_x, z_valid, z_y, ws, exec, graph_capture); }
+        if (has_vtp) {
+            vocab.propose_top1(z_x, head.weight, z_pos, z_valid, z_out, ws, exec);
+        }
+    }
 }
 
 void Qwen4MtpExecutor::propose_chain(const Qwen4StepView& s, const Qwen4ContextViews& ctx,

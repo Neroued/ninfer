@@ -48,7 +48,8 @@ class Qwen4MtpExecutor {
 public:
     Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
                      const Qwen4Weights& weights, const model::ExecutionTopology& topology,
-                     model::RankId rank, MtpCommBindings comm, std::int32_t max_batch);
+                     model::RankId rank, MtpCommBindings comm, std::int32_t max_batch,
+                     std::int32_t public_vocab_size = 0);
 
     // max_tokens bounds the total physical columns of a history step including padding.
     [[nodiscard]] std::size_t workspace_bytes(std::int32_t max_tokens,
@@ -61,12 +62,18 @@ public:
                                      const MtpHistoryInput& input, WorkspaceArena& ws,
                                      const ExecutionView& exec) const;
 
+    void materialize_history_zero_source(std::int32_t slot_tokens, WorkspaceArena& ws,
+                                         const ExecutionView& exec) const;
+
     // anchors [B] may be resolved on device. drafts [K,B] can feed prepare_verify_ids directly.
     // Working state is private to this call. Only history materialization advances durable state.
     void propose_chain(const Qwen4StepView& step, const Qwen4ContextViews& ctx,
                        const Tensor& anchors, model::ProposalHeadMode proposal_head, Tensor& drafts,
                        WorkspaceArena& ws, const ExecutionView& exec,
                        bool graph_capture = false) const;
+    void propose_chain_zero_source(std::int32_t batch, std::int32_t draft_steps,
+                                   model::ProposalHeadMode proposal_head, WorkspaceArena& ws,
+                                   const ExecutionView& exec, bool graph_capture = false) const;
 
 private:
     void materialize(const Qwen4StepView&, const Qwen4ContextViews&, const MtpHistoryInput&,

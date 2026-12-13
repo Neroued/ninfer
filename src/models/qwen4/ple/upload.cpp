@@ -40,8 +40,14 @@ DeviceEmbeddingView UploadSlots::upload(std::uint32_t index, std::uint32_t token
                   {static_cast<int>(width_), static_cast<int>(tokens), static_cast<int>(rows)});
     const auto transfer = context_.transfer_view();
     slot.unfenced       = true;
-    copy_bytes_async(tensor.memory_span(), slot.host.span().subspan(0, bytes), transfer);
-    slot.ready.record(transfer);
+    try {
+        copy_bytes_async(tensor.memory_span(), slot.host.span().subspan(0, bytes), transfer);
+        slot.ready.record(transfer);
+    } catch (...) {
+        try { context_.synchronize(StreamDomain::Transfer); } catch (...) {}
+        slot.unfenced = false;
+        throw;
+    }
     slot.unfenced = false;
     slot.uploaded = true;
     return {tensor, index, &slot.ready, &slot.consumed};
@@ -68,9 +74,11 @@ bool UploadSlots::try_release(std::uint32_t index) {
 
 void UploadSlots::drain() {
     for (auto& slot : slots_) {
-        if (slot.unfenced) context_.synchronize(StreamDomain::Transfer);
-        if (slot.uploaded) slot.ready.synchronize();
-        if (slot.consumed_recorded) slot.consumed.synchronize();
+        try {
+            if (slot.unfenced) context_.synchronize(StreamDomain::Transfer);
+            if (slot.uploaded) slot.ready.synchronize();
+            if (slot.consumed_recorded) slot.consumed.synchronize();
+        } catch (...) {}
         slot.uploaded = slot.consumed_recorded = slot.unfenced = false;
     }
 }

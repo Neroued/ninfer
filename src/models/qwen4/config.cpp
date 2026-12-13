@@ -327,16 +327,13 @@ Qwen4Config parse_config(const artifact::Reader& reader) {
         t.ple = ple;
     }
 
-    // Proposal head (Qwen4 uses full-vocab proposal/head)
+    // Proposal head (Qwen4 requires explicit v3 text.proposal descriptor; full-vocab only)
     if (tcomp.proposal.has_value()) {
         if (tcomp.proposal->indexed) {
             throw ArtifactError("qwen4.text: indexed proposal head is unsupported (requires full-vocab)");
         }
-        t.has_proposal_head = true;
-        t.proposal_indexed  = false;
-    } else if (dir.bindings.contains("proposal/head")) {
-        if (dir.bindings.contains("proposal/token_ids")) {
-            throw ArtifactError("qwen4.text: indexed proposal head is unsupported (requires full-vocab)");
+        if (!dir.bindings.contains("proposal/head")) {
+            throw ArtifactError("qwen4.text: proposal descriptor declared but proposal/head binding is missing");
         }
         t.has_proposal_head = true;
         t.proposal_indexed  = false;
@@ -365,6 +362,28 @@ Qwen4Config parse_config(const artifact::Reader& reader) {
         }
         if (mtp_layers != 1U) {
             throw ArtifactError("qwen4.mtp: requires exactly 1 MTP layer");
+        }
+        if (auto hyb = mc.find("hybrid"); hyb.valid() && !hyb.is_null()) {
+            expect_bool(mc, "hybrid", true, "qwen4.mtp");
+        }
+        auto check_mtp_layer_types = [&](std::string_view key) {
+            if (auto lt_v = mc.find(key); lt_v.valid() && !lt_v.is_null()) {
+                if (!lt_v.is_array() || lt_v.size() != 1U || !lt_v.at(0).is_string()) {
+                    throw ArtifactError("qwen4.mtp: " + std::string(key) + " must be a 1-element string array");
+                }
+                const auto kind = lt_v.at(0).as_string();
+                if (kind != "indexed_attention" && kind != "full_attention") {
+                    throw ArtifactError("qwen4.mtp: requires an indexed_attention/full_attention layer, got " +
+                                        std::string(kind));
+                }
+            }
+        };
+        check_mtp_layer_types("mtp_layer_types");
+        check_mtp_layer_types("layer_types");
+        if (auto src_l = mc.find("mtp_use_hidden_state_from_layer");
+            src_l.valid() && !src_l.is_null()) {
+            throw ArtifactError(
+                "qwen4.mtp: mtp_use_hidden_state_from_layer must be null (final pre-collapse residual)");
         }
         if (auto rt = mc.find("rope_theta"); rt.valid() && !rt.is_null()) {
             if (req_pos_f32(mc, "rope_theta", "qwen4.mtp") != t.qsa.rope_theta) {

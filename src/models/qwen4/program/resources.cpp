@@ -164,10 +164,11 @@ common::dflash::DFlashBindings bind_dflash(const Qwen4Config& config,
                                            const Qwen4ContextLayout& layout,
                                            const Qwen4Weights& weights,
                                            const model::RankIdentity& rank,
-                                           const ParallelCommBindings& comm) {
+                                           const ParallelCommBindings& comm,
+                                           std::uint32_t public_vocab_size) {
     common::dflash::DFlashGeometry geometry{
         .hidden_size       = config.text.hidden_size,
-        .vocab_size        = config.text.vocab_size,
+        .vocab_size        = public_vocab_size,
         .vocab_shard_begin = weights.vocab_shard_begin,
         .swa_capacity      = layout.dflash_swa_capacity,
         .swa_padded_cap    = layout.dflash_swa_padded_cap,
@@ -213,16 +214,36 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
     model_cfg = parse_config(reader);
 
-    // Normalize speculative config against artifact capabilities.
+    // Validate explicit PP stage_layers against actual model depth BEFORE any planning/rendezvous.
+    if (!config.parallel.stage_layers.empty()) {
+        const auto L = model_cfg.text.num_hidden_layers;
+        if (config.parallel.stage_layers.size() != config.parallel.pp_size) {
+            throw std::invalid_argument("Qwen4Instance: stage_layers count must equal pp_size");
+        }
+        std::uint32_t cursor = 0U;
+        for (const auto& r : config.parallel.stage_layers) {
+            if (r.begin != cursor || r.end <= r.begin || r.end > L) {
+                throw std::invalid_argument(
+                    "Qwen4Instance: explicit stage_layers must be a valid contiguous partition of [0," +
+                    std::to_string(L) + ")");
+            }
+            cursor = r.end;
+        }
+        if (cursor != L) {
+            throw std::invalid_argument(
+                "Qwen4Instance: explicit stage_layers covers [0," + std::to_string(cursor) +
+                "), expected [0," + std::to_string(L) + ")");
+        }
+    }
+
+    // Fail-fast on requested speculative/proposal capabilities missing from artifact.
     if (config.speculative == model::SpeculativeKind::Mtp && !model_cfg.mtp.present) {
-        log::warn("qwen4", "MTP requested but absent in artifact; falling back to None");
-        config.speculative  = model::SpeculativeKind::None;
-        config.draft_tokens = 0U;
+        throw std::invalid_argument(
+            "Qwen4Instance: --spec mtp requested but artifact has no mtp component");
     }
     if (config.speculative == model::SpeculativeKind::DFlash && !model_cfg.dflash.present) {
-        log::warn("qwen4", "DFlash requested but absent in artifact; falling back to None");
-        config.speculative  = model::SpeculativeKind::None;
-        config.draft_tokens = 0U;
+        throw std::invalid_argument(
+            "Qwen4Instance: --spec dflash requested but artifact has no dflash2 component");
     }
     if (config.speculative == model::SpeculativeKind::Mtp && config.draft_tokens == 0U) {
         config.draft_tokens = 3U;
@@ -236,6 +257,37 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
     const bool has_ple       = model_cfg.text.ple.has_value();
+
+    if ((enable_mtp || enable_dflash) &&
+        config.proposal_head == model::ProposalHeadMode::Optimized &&
+        !model_cfg.text.has_proposal_head) {
+        throw std::invalid_argument(
+            "Qwen4Instance: --proposal-head optimized requested but artifact declares no proposal/head");
+    }
+
+    // Fail-fast on unsupported parallel/modality layouts instead of silently producing wrong output.
+    if (rid.kv_cp.size > 1U) {
+        throw std::invalid_argument(
+            "Qwen4Instance: PCP/DCP (kv_cp > 1) is unsupported for QSA sparse block attention");
+    }
+    if (rid.adp.size > 1U) {
+        throw std::invalid_argument("Qwen4Instance: ADP > 1 is unsupported on Qwen4");
+    }
+    const std::uint32_t rep_stage_check = std::max(1U, rid.tp.size * rid.pcp.size);
+    const std::uint32_t vtp_rep_check =
+        (rid.vocab_tp.size > rep_stage_check) ? (rid.vocab_tp.size / rep_stage_check) : 1U;
+    if (enable_dflash && vtp_rep_check > 1U) {
+        throw std::invalid_argument(
+            "Qwen4Instance: cross-replica VTP (DP x VTP) is unsupported with DFlash2");
+    }
+    if (config.enable_vision && model_cfg.vision.has_value() && rid.dp.size > 1U) {
+        throw std::invalid_argument(
+            "Qwen4Instance: --vision is unsupported with coupled DP > 1 (process-local media handles)");
+    }
+    if (config.enable_vision && model_cfg.vision.has_value() && enable_mtp && rid.pp.size > 1U) {
+        throw std::invalid_argument(
+            "Qwen4Instance: --vision with --spec mtp is unsupported across PP > 1");
+    }
 
     if (!has_ple && config.ple_placement != model::PlePlacement::Auto) {
         throw std::invalid_argument(
@@ -342,9 +394,13 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         ple_params.emplace(
             ple::load_lookup_parameters(reader, model_cfg.text, embedded.ple_hash_controls));
         ple_device_assignment = ple::compute_device_shard_assignment(
-            model_cfg.text, topo, config.rank, model_cfg.text.ple->shards);
+            model_cfg.text, topo, config.rank,
+            static_cast<std::uint32_t>(ple_params->shards.size()));
         ple_node_sharing = ple::compute_node_sharing_info(model_cfg.text, topo, config.rank);
 
+        ple::PlePlacementBudgetInput b_in{};
+        std::size_t dev_avail_for_ple = 0U;
+        std::size_t host_avail_node   = 0U;
         if (ple_device_assignment.owns_ple_layer) {
             const auto [non_ple_dev_bytes, non_ple_host_bytes] = estimate_non_ple_weight_bytes(
                 reader, model_cfg, topo, config.rank, config.device_id, lopts);
@@ -354,7 +410,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                 (initial_snap.available_bytes() > pre_w_snap.available_bytes())
                     ? (initial_snap.available_bytes() - pre_w_snap.available_bytes())
                     : 0U;
-            // Conservative reservation for Zone 2 workspace/aux/graphs + minimum Zone 3 KV floor.
+            // Geometry-derived reservation for Zone 2 workspace/aux/graphs + minimum Zone 3 KV floor.
             const std::size_t min_kv_toks = std::max<std::size_t>(
                 config.memory.min_kv_tokens, static_cast<std::size_t>(config.max_batch_size) * 256U);
             std::size_t kv_bytes_per_block = 0U;
@@ -367,21 +423,28 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             const std::size_t kv_floor = align_up(
                 std::max(provisional_min_zone3, min_kv_toks * per_tok_kv + (std::size_t{256} << 20)),
                 context::kChunkBytes);
-            const std::size_t est_zone2 = std::size_t{768} << 20;
+            const std::size_t est_ws = align_up(
+                static_cast<std::size_t>(max_tok) * model_cfg.text.hidden_size * 48U +
+                    (std::size_t{256} << 20),
+                context::kChunkBytes);
+            const std::size_t est_aux =
+                static_cast<std::size_t>(model_cfg.text.vocab_size) *
+                    std::max<std::uint32_t>(config.max_batch_size * 2U, 16U) * sizeof(std::int32_t) +
+                (std::size_t{192} << 20);
+            const std::size_t est_zone2 = est_ws + est_aux;
             const std::size_t dev_needed_without_ple =
                 dev_used + non_ple_dev_bytes + est_zone2 + kv_floor;
-            const std::size_t dev_avail_for_ple =
+            dev_avail_for_ple =
                 (dev_ceil > dev_needed_without_ple) ? (dev_ceil - dev_needed_without_ple) : 0U;
 
             const std::size_t host_reserve = config.memory.host_memory_reserve;
             const std::size_t host_non_ple_node =
                 non_ple_host_bytes * std::max<std::uint32_t>(1U, node_info.local_ranks_on_node);
-            const std::size_t host_avail_node =
+            host_avail_node =
                 (pre_w_snap.system_available_bytes > host_reserve + host_non_ple_node)
                     ? (pre_w_snap.system_available_bytes - host_reserve - host_non_ple_node)
                     : 0U;
 
-            ple::PlePlacementBudgetInput b_in{};
             b_in.requested                 = config.ple_placement;
             b_in.shared_physical_memory    = dev_ctx.properties().shared_physical_memory;
             b_in.offload_moe_experts       = offload_moe;
@@ -395,19 +458,24 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             ple_decision  = ple::resolve_ple_placement(*ple_params, ple_device_assignment,
                                                        ple_node_sharing, b_in);
             ple_placement = ple_decision.placement;
-            if (config.ple_placement == model::PlePlacement::Auto && topo.world_size() > 1U) {
-                const auto synced = ple::sync_ple_placement_across_stage(
-                    config.endpoint_exchange, topo, config.rank, model_cfg.text, ple_placement);
-                if (synced != ple_placement) {
-                    b_in.requested = to_explicit_ple_placement(synced);
-                    ple_decision   = ple::resolve_ple_placement(*ple_params, ple_device_assignment,
-                                                                ple_node_sharing, b_in);
-                    ple_placement  = ple_decision.placement;
-                }
+        } else {
+            ple_placement = ple::ResolvedPlacement::Device;
+        }
+        // All world ranks MUST participate in Auto PLE placement consensus (non-owners vote 0).
+        if (config.ple_placement == model::PlePlacement::Auto && topo.world_size() > 1U) {
+            const auto synced = ple::sync_ple_placement_across_stage(
+                config.endpoint_exchange, topo, config.rank, model_cfg.text, ple_placement);
+            if (ple_device_assignment.owns_ple_layer && synced != ple_placement) {
+                b_in.requested = to_explicit_ple_placement(synced);
+                ple_decision   = ple::resolve_ple_placement(*ple_params, ple_device_assignment,
+                                                            ple_node_sharing, b_in);
+                ple_placement  = ple_decision.placement;
             }
+        }
+        if (ple_device_assignment.owns_ple_layer) {
             lopts.load_device_ple   = (ple_placement == ple::ResolvedPlacement::Device);
             lopts.ple_device_shards = ple_device_assignment;
-            lopts.ple_total_shards  = model_cfg.text.ple->shards;
+            lopts.ple_total_shards  = static_cast<std::uint32_t>(ple_params->shards.size());
             if (lopts.load_device_ple && ple_device_assignment.needs_all_reduce()) {
                 init_ple_device_group();
             }
@@ -480,6 +548,20 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
 
     tok = make_qwen4_tokenizer(model_cfg, weights.resources);
+    public_vocab_size = model_cfg.text.vocab_size;
+    if (tok != nullptr && tok->vocab_size() > 0U) {
+        if (tok->vocab_size() > model_cfg.text.vocab_size) {
+            throw std::invalid_argument(
+                "Qwen4Instance: tokenizer vocab_size exceeds model physical vocab_size");
+        }
+        public_vocab_size = tok->vocab_size();
+    }
+    for (const TokenId eos_id : model_cfg.eos_token_ids) {
+        if (eos_id < 0 || static_cast<std::uint32_t>(eos_id) >= public_vocab_size) {
+            throw std::invalid_argument(
+                "Qwen4Instance: EOS token ID outside public tokenizer vocabulary domain");
+        }
+    }
 
     const bool split_ple = (ple_driver != nullptr && ple_driver->requires_handoff());
     const GraphCaptureMemorySpec graph_spec = build_graph_capture_spec(
@@ -523,7 +605,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, token_counts_dev.size());
 
     common::CoupledVocabConfig vcfg{};
-    vcfg.vocab_size  = static_cast<std::int32_t>(model_cfg.text.vocab_size);
+    vcfg.vocab_size  = static_cast<std::int32_t>(public_vocab_size);
     vcfg.shard_begin = weights.vocab_shard_begin;
     vcfg.shard_rows  = weights.owns_lm_head ? weights.vocab_shard_rows
                                             : static_cast<std::int32_t>(model_cfg.text.vocab_size);
@@ -547,7 +629,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         !weights.owns_lm_head || (vcfg.vtp_replicas > 1U && vcfg.vtp_size > 1U);
     step_meta = std::make_unique<Qwen4StepMeta>(model_cfg, weights, max_tok, max_graph_batch, max_w,
                                                 config.device_id, max_flight_slots,
-                                                force_full_vocab_mask);
+                                                force_full_vocab_mask, public_vocab_size);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, step_meta->device_bytes());
     mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                    step_meta->pinned_bytes_total());
@@ -597,23 +679,57 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         mb.device_context    = &dev_ctx;
         mb.host_offload_busy = config.host_offload_busy;
         mb.ep_wire_format    = ep_wire_format;
-        mtp_exec = std::make_unique<Qwen4MtpExecutor>(model_cfg, ctx_layout, weights, topo,
-                                                      config.rank, mb, max_graph_batch);
+        mtp_exec = std::make_unique<Qwen4MtpExecutor>(
+            model_cfg, ctx_layout, weights, topo, config.rank, mb, max_graph_batch,
+            static_cast<std::int32_t>(public_vocab_size));
     }
     if (has_dflash_weights) {
         dflash_exec = std::make_unique<common::dflash::DFlashExecutor>(
-            bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings));
+            bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings, public_vocab_size));
     }
 
-    std::size_t llm_ws_bytes = text_exec->workspace_bytes(max_tok, max_graph_batch);
-    if (mtp_exec) {
-        llm_ws_bytes = std::max(llm_ws_bytes, mtp_exec->workspace_bytes(max_tok, max_graph_batch));
+    // Account for simultaneously live ragged outputs + vision chunk alongside inner executor peaks.
+    std::size_t llm_ws_bytes = 0U;
+    {
+        const std::int32_t H = static_cast<std::int32_t>(model_cfg.text.hidden_size);
+        const std::int32_t D = static_cast<std::int32_t>(model_cfg.text.residual_width());
+        const bool has_vis_b = (weights.owns_embedding && config.enable_vision && model_cfg.vision.has_value());
+        SizingArena sa;
+        if (has_vis_b) {
+            (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
+            (void)sa.alloc_tensor(DType::I32, {max_tok});
+            if (mtp_exec) {
+                (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
+                (void)sa.alloc_tensor(DType::I32, {max_tok});
+            }
+        }
+        if (weights.owns_lm_head) { (void)sa.alloc_tensor(DType::BF16, {H, max_tok}); }
+        if (weights.owns_lm_head && mtp_exec) { (void)sa.alloc_tensor(DType::BF16, {D, max_tok}); }
+        if (weights.owns_lm_head && dflash_exec && !model_cfg.dflash.target_layer_ids.empty()) {
+            const std::int32_t nt =
+                static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size());
+            (void)sa.alloc_tensor(DType::BF16, {nt * H, max_tok});
+        }
+        {
+            auto s1 = sa.scope();
+            (void)sa.alloc_bytes(text_exec->workspace_bytes(max_tok, max_graph_batch));
+        }
+        if (mtp_exec) {
+            auto s2 = sa.scope();
+            (void)sa.alloc_bytes(mtp_exec->workspace_bytes(max_tok, max_graph_batch));
+        }
+        if (dflash_exec) {
+            auto s3 = sa.scope();
+            (void)sa.alloc_bytes(dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w));
+        }
+        {
+            auto s4 = sa.scope();
+            (void)sa.alloc_tensor(DType::BF16, {H, max_graph_batch});
+            (void)sa.alloc_bytes(static_cast<std::size_t>(max_graph_batch) * sizeof(ops::SamplingConfig));
+            (void)sa.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
+        }
+        llm_ws_bytes = sa.peak_bytes();
     }
-    if (dflash_exec) {
-        llm_ws_bytes =
-            std::max(llm_ws_bytes, dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w));
-    }
-    llm_ws_bytes = std::max(llm_ws_bytes, common::CoupledVocabExecutor::workspace_bytes(vcfg));
     llm_ws_bytes = align_up(llm_ws_bytes + kWorkspaceAlignPadBytes, 256U);
 
     const auto max_staging =
@@ -625,13 +741,38 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                                  static_cast<int>(model_cfg.text.hidden_size), max_tok),
                              256U)
                   : 0U;
+    const std::size_t ple_dflash_dev_bytes =
+        (split_ple && weights.owns_lm_head && dflash_exec != nullptr &&
+         !model_cfg.dflash.target_layer_ids.empty())
+            ? align_up(static_cast<std::size_t>(model_cfg.dflash.target_layer_ids.size()) *
+                           model_cfg.text.hidden_size * static_cast<std::size_t>(max_tok) * 2U,
+                       256U)
+            : 0U;
+    const bool split_ple_vis =
+        (split_ple && weights.owns_embedding && config.enable_vision && model_cfg.vision.has_value());
+    const std::size_t ple_vis_dev_bytes =
+        split_ple_vis
+            ? align_up(static_cast<std::size_t>(max_tok) *
+                           (model_cfg.text.hidden_size * 2U + sizeof(std::int32_t)) *
+                           (mtp_exec ? 2U : 1U),
+                       256U)
+            : 0U;
+    const std::size_t draft_readback_per_slot =
+        align_up(static_cast<std::size_t>(max_graph_batch) *
+                         static_cast<std::size_t>(std::max<std::int32_t>(1, max_w - 1)) *
+                         sizeof(std::int32_t) +
+                     64U,
+                 256U);
+    const std::size_t ragged_samp_per_slot =
+        align_up(static_cast<std::size_t>(max_graph_batch) * 4U * sizeof(std::int32_t) + 256U, 256U);
     const std::size_t backend_staging_dev_bytes =
         static_cast<std::size_t>(max_flight_slots) * scatter_cap_per_slot *
             sizeof(DevicePageScatterEntry) +
-        ple_cont_dev_bytes;
+        ple_cont_dev_bytes + ple_dflash_dev_bytes + ple_vis_dev_bytes;
     const std::size_t backend_staging_host_bytes =
         static_cast<std::size_t>(max_flight_slots) *
-        (output_staging_bytes_per_slot + scatter_cap_per_slot * sizeof(DevicePageScatterEntry));
+        (output_staging_bytes_per_slot + scatter_cap_per_slot * sizeof(DevicePageScatterEntry) +
+         draft_readback_per_slot + ragged_samp_per_slot);
 
     // Stage-0 VisionOutputPool + Qwen4VisionRunner
     std::size_t ws_bytes = llm_ws_bytes;
@@ -806,6 +947,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
 Qwen4InstanceState::~Qwen4InstanceState() {
     comm_stop->store(true, std::memory_order_release);
+    if (ple_driver) { ple_driver->cancel_all(); }
     gpu_backend.reset();
     if (ple_driver) { ple_driver->drain(); }
     ple_driver.reset();
@@ -1050,7 +1192,7 @@ void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_mo
     const std::string pre_req = resolve_req(config.moe_prefill_backend);
 
     struct CacheKey {
-        std::array<int, 8> fmt{};
+        std::array<int, 13> fmt{};
         std::string plugin_name;
         bool operator==(const CacheKey&) const = default;
     };
@@ -1088,9 +1230,14 @@ void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_mo
                 static_cast<int>(mw.device_experts.down.format),
                 static_cast<int>(mw.device_experts.down.layout),
                 static_cast<int>(mw.shared_gate_up.weight.qtype),
+                static_cast<int>(mw.shared_gate_up.weight.layout),
                 static_cast<int>(mw.shared_down.weight.qtype),
+                static_cast<int>(mw.shared_down.weight.layout),
                 static_cast<int>(mw.gate_up_policy),
                 static_cast<int>(mw.down_policy),
+                static_cast<int>(mw.shared_gate_up.policy),
+                static_cast<int>(mw.shared_down.policy),
+                static_cast<int>(regime),
             },
             std::string(plugin->name()),
         };

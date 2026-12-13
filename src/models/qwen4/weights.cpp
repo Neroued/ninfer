@@ -61,6 +61,38 @@ UseMeta resolve_use_meta(const artifact::Reader& reader, artifact::Binder& binde
     return out;
 }
 
+ops::ActivationPolicy stricter_policy(ops::ActivationPolicy a, ops::ActivationPolicy b) noexcept {
+    if (a == ops::ActivationPolicy::A16Only || b == ops::ActivationPolicy::A16Only) {
+        return ops::ActivationPolicy::A16Only;
+    }
+    if (a == ops::ActivationPolicy::AllowA8 || b == ops::ActivationPolicy::AllowA8) {
+        return ops::ActivationPolicy::AllowA8;
+    }
+    return ops::ActivationPolicy::AllowA4;
+}
+
+UseMeta resolve_fused_use_meta(const artifact::Reader& reader, artifact::Binder& binder,
+                               std::initializer_list<std::string_view> param_names,
+                               std::string_view input_filter = {}) {
+    UseMeta out{};
+    bool any = false;
+    for (const auto p : param_names) {
+        auto m = resolve_use_meta(reader, binder, p, input_filter);
+        if (!m.found && !input_filter.empty()) { m = resolve_use_meta(reader, binder, p); }
+        if (!m.found) { continue; }
+        if (!any) {
+            out = m;
+            any = true;
+        } else {
+            out.policy = stricter_policy(out.policy, m.policy);
+            if (out.input_scale == 0.0F && m.input_scale != 0.0F) {
+                out.input_scale = m.input_scale;
+            }
+        }
+    }
+    return out;
+}
+
 ProjWeight bind_proj(const artifact::Reader& reader, artifact::Binder& binder,
                      const common::ParallelWeightLoader& loader, std::string_view weight_name,
                      std::string_view use_param_name, std::string_view input_filter = {}) {
@@ -70,6 +102,23 @@ ProjWeight bind_proj(const artifact::Reader& reader, artifact::Binder& binder,
     }
     const auto& p = loader.parent(weight_name);
     float scale   = meta.input_scale;
+    if ((p.geometry.format == QType::NVFP4 || p.geometry.format == QType::NVFP4_MUL) &&
+        scale == 0.0F) {
+        scale = 1.0F;
+    }
+    ProjWeight out{};
+    out.weight = loader.bind_weight(weight_name, scale);
+    out.policy = meta.policy;
+    return out;
+}
+
+ProjWeight bind_fused_proj(const artifact::Reader& reader, artifact::Binder& binder,
+                           const common::ParallelWeightLoader& loader, std::string_view weight_name,
+                           std::initializer_list<std::string_view> use_param_names,
+                           std::string_view input_filter = {}) {
+    const auto meta = resolve_fused_use_meta(reader, binder, use_param_names, input_filter);
+    const auto& p   = loader.parent(weight_name);
+    float scale     = meta.input_scale;
     if ((p.geometry.format == QType::NVFP4 || p.geometry.format == QType::NVFP4_MUL) &&
         scale == 0.0F) {
         scale = 1.0F;
@@ -136,15 +185,24 @@ QsaLayerWeights bind_qsa(const artifact::Reader& reader, artifact::Binder& binde
 
     if (lay.qsa_packing == QsaProjPacking::Fused6Way) {
         const std::string f6 = p + "attention/qsa_fused6";
-        q.proj0              = bind_proj(reader, binder, loader, f6, p + "attention/query");
+        const std::string s_k = p + "attention/key", s_v = p + "attention/value",
+                          s_ik = p + "attention/index_key", s_q = p + "attention/query",
+                          s_g = p + "attention/output_gate", s_iq = p + "attention/index_query";
+        q.proj0 = bind_fused_proj(reader, binder, loader, f6, {s_k, s_v, s_ik, s_q, s_g, s_iq});
         // First 3 contiguous segments are [key, value, index_key] -> zero-copy view for mtp_history!
+        const auto hist_meta = resolve_fused_use_meta(reader, binder, {s_k, s_v, s_ik});
+        float hist_scale     = hist_meta.input_scale != 0.0F ? hist_meta.input_scale
+                                                             : q.proj0.weight.input_scale;
         q.history_kv_proj.weight =
-            loader.bind_weight_row_slice(f6, 0U, 2U * l_hk + IK, q.proj0.weight.input_scale);
-        q.history_kv_proj.policy = q.proj0.policy;
+            loader.bind_weight_row_slice(f6, 0U, 2U * l_hk + IK, hist_scale);
+        q.history_kv_proj.policy = hist_meta.found ? hist_meta.policy : q.proj0.policy;
     } else if (lay.qsa_packing == QsaProjPacking::Split2And4) {
-        q.proj0 = bind_proj(reader, binder, loader, p + "attention/q_gate", p + "attention/query");
+        const std::string s_q = p + "attention/query", s_g = p + "attention/output_gate",
+                          s_k = p + "attention/key", s_v = p + "attention/value",
+                          s_ik = p + "attention/index_key", s_iq = p + "attention/index_query";
+        q.proj0 = bind_fused_proj(reader, binder, loader, p + "attention/q_gate", {s_q, s_g});
         q.proj1 =
-            bind_proj(reader, binder, loader, p + "attention/kv_index", p + "attention/key");
+            bind_fused_proj(reader, binder, loader, p + "attention/kv_index", {s_k, s_v, s_ik, s_iq});
         q.history_kv_proj = q.proj1;
     } else {
         q.q_proj  = bind_proj(reader, binder, loader, p + "attention/query", p + "attention/query");
@@ -169,7 +227,8 @@ QsaLayerWeights bind_qsa(const artifact::Reader& reader, artifact::Binder& binde
 DenseMlpWeights bind_dense_ffn(const artifact::Reader& reader, artifact::Binder& binder,
                                const common::ParallelWeightLoader& loader, const std::string& p) {
     DenseMlpWeights m{};
-    m.gate_up = bind_proj(reader, binder, loader, p + "ffn/gate_up", p + "ffn/gate");
+    const std::string sg = p + "ffn/gate", su = p + "ffn/up";
+    m.gate_up = bind_fused_proj(reader, binder, loader, p + "ffn/gate_up", {sg, su});
     m.down    = bind_proj(reader, binder, loader, p + "ffn/down", p + "ffn/down");
     return m;
 }
@@ -366,15 +425,19 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             pw.kv_fused          = plan.ple_kv_fused;
             pw.layer_idx         = l;
             if (plan.ple_kv_fused) {
-                pw.key_value = bind_proj(reader, binder, out.device_loader, pp + "key_value",
-                                         pp + "key");
+                const std::string sk = pp + "key", sv = pp + "value";
+                pw.key_value = bind_fused_proj(reader, binder, out.device_loader, pp + "key_value",
+                                               {sk, sv});
+                const auto km = resolve_use_meta(reader, binder, sk);
+                const auto vm = resolve_use_meta(reader, binder, sv);
                 pw.key.weight = out.device_loader.bind_weight_row_slice(
-                    pp + "key_value", 0U, tc.residual_width(), pw.key_value.weight.input_scale);
-                pw.key.policy   = pw.key_value.policy;
+                    pp + "key_value", 0U, tc.residual_width(),
+                    km.input_scale != 0.0F ? km.input_scale : pw.key_value.weight.input_scale);
+                pw.key.policy   = km.found ? km.policy : pw.key_value.policy;
                 pw.value.weight = out.device_loader.bind_weight_row_slice(
                     pp + "key_value", tc.residual_width(), tc.hidden_size,
-                    pw.key_value.weight.input_scale);
-                pw.value.policy = pw.key_value.policy;
+                    vm.input_scale != 0.0F ? vm.input_scale : pw.key_value.weight.input_scale);
+                pw.value.policy = vm.found ? vm.policy : pw.key_value.policy;
             } else {
                 pw.key   = bind_proj(reader, binder, out.device_loader, pp + "key", pp + "key");
                 pw.value = bind_proj(reader, binder, out.device_loader, pp + "value", pp + "value");
@@ -391,6 +454,10 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
                 }
                 const std::uint32_t s_beg = opts.ple_device_shards.shard_begin;
                 const std::uint32_t s_end = opts.ple_device_shards.shard_end;
+                if (s_beg > s_end || s_end > ple_params->shards.size()) {
+                    throw std::out_of_range(
+                        "qwen4::load_weights: PLE device shard range exceeds table shard count");
+                }
                 const std::uint32_t count = s_end - s_beg;
                 pw.device_shards.reserve(count);
 
@@ -510,19 +577,31 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             dl.kind                = df.layer_types[l];
             dl.input_norm          = out.device_loader.bind_tensor(lp + "input_norm");
             dl.post_attention_norm = out.device_loader.bind_tensor(lp + "post_attention_norm");
-            dl.qkv =
-                bind_proj(reader, binder, out.device_loader, lp + "attention/qkv",
-                          lp + "attention/query");
+            const std::string dq = lp + "attention/query", dk = lp + "attention/key",
+                              dv = lp + "attention/value";
+            dl.qkv = bind_fused_proj(reader, binder, out.device_loader, lp + "attention/qkv",
+                                     {dq, dk, dv});
+            const auto ck_meta = resolve_use_meta(reader, binder, lp + "attention/context_key",
+                                                  pref + "/context_input");
+            const auto cv_meta = resolve_use_meta(reader, binder, lp + "attention/context_value",
+                                                  pref + "/context_input");
+            const float ck_scale =
+                ck_meta.input_scale != 0.0F ? ck_meta.input_scale : dl.qkv.weight.input_scale;
+            const float cv_scale =
+                cv_meta.input_scale != 0.0F ? cv_meta.input_scale : dl.qkv.weight.input_scale;
             dl.context_k =
-                out.device_loader.bind_weight_row_slice(lp + "attention/qkv", l_hq, l_hk);
-            dl.context_v =
-                out.device_loader.bind_weight_row_slice(lp + "attention/qkv", l_hq + l_hk, l_hk);
+                out.device_loader.bind_weight_row_slice(lp + "attention/qkv", l_hq, l_hk, ck_scale);
+            dl.context_v = out.device_loader.bind_weight_row_slice(
+                lp + "attention/qkv", l_hq + l_hk, l_hk, cv_scale);
+            if (ck_meta.found) { dl.qkv.policy = stricter_policy(dl.qkv.policy, ck_meta.policy); }
+            if (cv_meta.found) { dl.qkv.policy = stricter_policy(dl.qkv.policy, cv_meta.policy); }
             dl.query_norm = out.device_loader.bind_tensor(lp + "attention/query_norm");
             dl.key_norm   = out.device_loader.bind_tensor(lp + "attention/key_norm");
             dl.output     = bind_proj(reader, binder, out.device_loader, lp + "attention/output",
                                       lp + "attention/output");
-            dl.mlp.gate_up =
-                bind_proj(reader, binder, out.device_loader, lp + "mlp/gate_up", lp + "mlp/gate");
+            const std::string dmg = lp + "mlp/gate", dmu = lp + "mlp/up";
+            dl.mlp.gate_up = bind_fused_proj(reader, binder, out.device_loader, lp + "mlp/gate_up",
+                                             {dmg, dmu});
             dl.mlp.down =
                 bind_proj(reader, binder, out.device_loader, lp + "mlp/down", lp + "mlp/down");
 

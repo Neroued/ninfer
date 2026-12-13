@@ -164,10 +164,9 @@ void CoupledVocabExecutor::sample_step(const Tensor& hidden, const Weight& lm_he
             static_cast<std::size_t>(k_rows) * static_cast<std::size_t>(B) * sizeof(std::int64_t);
         for (std::int32_t s = 0; s < G; ++s) {
             const std::int32_t sb = s * cfg_.shard_rows;
-            const std::int32_t sr = std::min(cfg_.shard_rows, cfg_.vocab_size - sb);
             Tensor sl(recv_logits.memory_span().subspan(static_cast<std::size_t>(s) * l_chunk_bytes,
                                                         l_chunk_bytes),
-                      DType::BF16, {sr, 1, B});
+                      DType::BF16, {cfg_.shard_rows, 1, B});
             Tensor sc(gathered_4d.memory_span().subspan(static_cast<std::size_t>(s) * c_chunk_bytes,
                                                         c_chunk_bytes),
                       DType::I64, {k_rows, 1, B});
@@ -295,10 +294,9 @@ void CoupledVocabExecutor::verify_and_accept(
             static_cast<std::size_t>(k_rows) * static_cast<std::size_t>(T) * sizeof(std::int64_t);
         for (std::int32_t s = 0; s < G; ++s) {
             const std::int32_t sb = s * cfg_.shard_rows;
-            const std::int32_t sr = std::min(cfg_.shard_rows, cfg_.vocab_size - sb);
             Tensor sl(recv_logits.memory_span().subspan(static_cast<std::size_t>(s) * l_chunk_bytes,
                                                         l_chunk_bytes),
-                      DType::BF16, {sr, W, B});
+                      DType::BF16, {cfg_.shard_rows, W, B});
             Tensor sc(gathered_4d.memory_span().subspan(static_cast<std::size_t>(s) * c_chunk_bytes,
                                                         c_chunk_bytes),
                       DType::I64, {k_rows, W, B});

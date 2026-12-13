@@ -121,9 +121,8 @@ __device__ __forceinline__ void publish_conv_tail3(const LinearFoldArgs<StateT>&
     const auto* rec           = a.conv_record + column * C;
     const std::int32_t commit = row.commit_columns;
 
-    if ((C & 7LL) == 0LL && ((reinterpret_cast<std::uintptr_t>(conv_dst) & 15U) == 0U) &&
-        ((reinterpret_cast<std::uintptr_t>(rec) & 15U) == 0U) &&
-        (!valid_src || (reinterpret_cast<std::uintptr_t>(conv_src) & 15U) == 0U)) {
+    // State fields and replay records start aligned. Only the channel stride varies.
+    if ((C & 7LL) == 0LL) {
         constexpr std::int64_t kVec = 8;
         const std::int64_t stride   = static_cast<std::int64_t>(num_stripes) * 32 * kVec;
         for (std::int64_t c = (static_cast<std::int64_t>(stripe) * 32 + lane) * kVec; c < C;

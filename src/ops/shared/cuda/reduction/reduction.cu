@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -42,11 +43,14 @@ __launch_bounds__(BlockSize) __global__
     const std::int64_t base = static_cast<std::int64_t>(col) * physical_rows;
     const int tid           = static_cast<int>(threadIdx.x);
 
+    using Logit = std::conditional_t<Fp32Logits, float, __nv_bfloat16>;
+    constexpr int kVec = 16 / sizeof(Logit);
+    const auto* row_ptr = static_cast<const Logit*>(logits) + base;
+    const bool aligned  = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
+    const int vec_n     = aligned ? valid_rows / kVec : 0;
+
     float local_max = -CUDART_INF_F;
     if constexpr (!Fp32Logits) {
-        const auto* row_ptr = static_cast<const __nv_bfloat16*>(logits) + base;
-        const bool aligned  = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
-        const int vec_n     = aligned ? (valid_rows >> 3) : 0;
         for (int v = tid; v < vec_n; v += BlockSize) {
             const uint4 raw = common::load_vec<uint4>(row_ptr + v * 8);
             const auto* h2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -60,9 +64,6 @@ __launch_bounds__(BlockSize) __global__
             local_max = fmaxf(local_max, __bfloat162float(row_ptr[r]));
         }
     } else {
-        const auto* row_ptr = static_cast<const float*>(logits) + base;
-        const bool aligned  = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
-        const int vec_n     = aligned ? (valid_rows >> 2) : 0;
         for (int v = tid; v < vec_n; v += BlockSize) {
             const float4 f = common::load_vec<float4>(row_ptr + v * 4);
             local_max      = fmaxf(local_max, fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w)));
@@ -76,9 +77,6 @@ __launch_bounds__(BlockSize) __global__
 
     float local_sum = 0.0F;
     if constexpr (!Fp32Logits) {
-        const auto* row_ptr = static_cast<const __nv_bfloat16*>(logits) + base;
-        const bool aligned  = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
-        const int vec_n     = aligned ? (valid_rows >> 3) : 0;
         for (int v = tid; v < vec_n; v += BlockSize) {
             const uint4 raw = common::load_vec<uint4>(row_ptr + v * 8);
             const auto* h2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -92,9 +90,6 @@ __launch_bounds__(BlockSize) __global__
             local_sum += __expf(__bfloat162float(row_ptr[r]) - maximum);
         }
     } else {
-        const auto* row_ptr = static_cast<const float*>(logits) + base;
-        const bool aligned  = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
-        const int vec_n     = aligned ? (valid_rows >> 2) : 0;
         for (int v = tid; v < vec_n; v += BlockSize) {
             const float4 f = common::load_vec<float4>(row_ptr + v * 4);
             local_sum += __expf(f.x - maximum) + __expf(f.y - maximum) + __expf(f.z - maximum) +

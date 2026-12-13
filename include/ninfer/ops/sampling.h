@@ -40,6 +40,7 @@ struct SamplingMask {
 
 // Device-resident per-request sampling parameters.
 // token_counts is an optional Device I32 [token_domain] committed token occurrence-count array.
+// It is a row of a 16-byte-aligned table with a token_domain element stride.
 struct SamplingConfig {
     static constexpr std::int32_t kMaxBannedTokens = 8;
 

@@ -167,6 +167,9 @@ struct EpOwnerMap {
     std::uint32_t global_token_offset    = 0;
 };
 
+// BF16 token rows use the MoE hidden width (a multiple of 16). Token buffers,
+// peer bases and peer strides must be 16-byte aligned throughout dispatch and combine.
+//
 // 1. Device-driven dispatch count, header finalize, and unique-token + route packing.
 //    Zero Host sync, 100% CUDA Graph capturable, trap-free.
 //    When `owned_count == 0` (ZeroSource), never dereferences x_bf16 / route_ids / route_weights /

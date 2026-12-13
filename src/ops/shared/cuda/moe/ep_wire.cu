@@ -201,6 +201,14 @@ __device__ __forceinline__ void quantize_token_fp8_group128(const __nv_bfloat16*
     }
 }
 
+// The MoE hidden width, wire header and peer stride preserve uint4 alignment.
+__device__ __forceinline__ void copy_bf16_token(const __nv_bfloat16* src, __nv_bfloat16* dst,
+                                                std::uint32_t hidden) {
+    const auto* src_v = reinterpret_cast<const uint4*>(src);
+    auto* dst_v       = reinterpret_cast<uint4*>(dst);
+    for (std::uint32_t i = threadIdx.x; i < hidden / 8U; i += blockDim.x) { dst_v[i] = src_v[i]; }
+}
+
 template <bool Fp8Wire>
 __global__ void pack_tokens_and_routes_fused_kernel(
     const __nv_bfloat16* x_bf16, const std::int32_t* route_ids, const float* route_weights,
@@ -222,22 +230,7 @@ __global__ void pack_tokens_and_routes_fused_kernel(
             quantize_token_fp8_group128(src, base + std::size_t(u) * tok_wire, hidden);
         } else {
             auto* dst = reinterpret_cast<__nv_bfloat16*>(base) + std::size_t(u) * hidden;
-            const bool aligned16 =
-                ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) &
-                 15U) == 0U;
-            if (aligned16) {
-                const std::uint32_t vec_cnt = hidden / 8U;
-                const auto* src_v           = reinterpret_cast<const uint4*>(src);
-                auto* dst_v                 = reinterpret_cast<uint4*>(dst);
-                for (std::uint32_t i = threadIdx.x; i < vec_cnt; i += blockDim.x) {
-                    dst_v[i] = src_v[i];
-                }
-                for (std::uint32_t h = vec_cnt * 8U + threadIdx.x; h < hidden; h += blockDim.x) {
-                    dst[h] = src[h];
-                }
-            } else {
-                for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) { dst[h] = src[h]; }
-            }
+            copy_bf16_token(src, dst, hidden);
         }
         return;
     }
@@ -420,20 +413,7 @@ __global__ void unpack_routed_tokens_device_kernel(
         }
     } else {
         const auto* src = reinterpret_cast<const __nv_bfloat16*>(base) + std::size_t(u) * hidden;
-        const bool aligned16 =
-            ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) &
-             15U) == 0U;
-        if (aligned16) {
-            const std::uint32_t vecs = hidden / 8U;
-            const auto* src_v        = reinterpret_cast<const uint4*>(src);
-            auto* dst_v              = reinterpret_cast<uint4*>(dst);
-            for (std::uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) { dst_v[i] = src_v[i]; }
-            for (std::uint32_t h = vecs * 8U + threadIdx.x; h < hidden; h += blockDim.x) {
-                dst[h] = src[h];
-            }
-        } else {
-            for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) { dst[h] = src[h]; }
-        }
+        copy_bf16_token(src, dst, hidden);
     }
 }
 
@@ -499,75 +479,46 @@ __global__ void combine_outputs_bf16_device_kernel(
     const std::uint32_t loc_base = meta.unique_offsets[ep_rank];
     const std::uint32_t live     = *meta.live_recv_tokens;
 
-    const bool vec_ok =
-        (hidden % 8U == 0U) &&
-        ((reinterpret_cast<std::uintptr_t>(output + base) & 15U) == 0U) &&
-        (!add_residual || ((reinterpret_cast<std::uintptr_t>(res_src + base) & 15U) == 0U)) &&
-        (shared_out == nullptr || ((reinterpret_cast<std::uintptr_t>(shared_out + base) & 15U) == 0U));
-    if (vec_ok) {
-        const std::uint32_t vecs = hidden / 8U;
-        for (std::uint32_t v = threadIdx.x; v < vecs; v += blockDim.x) {
-            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (shared_out != nullptr) {
-                const uint4 sv = reinterpret_cast<const uint4*>(shared_out + base)[v];
-                const auto* sb = reinterpret_cast<const __nv_bfloat16*>(&sv);
+    const std::uint32_t vecs = hidden / 8U;
+    for (std::uint32_t v = threadIdx.x; v < vecs; v += blockDim.x) {
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (shared_out != nullptr) {
+            const uint4 sv = reinterpret_cast<const uint4*>(shared_out + base)[v];
+            const auto* sb = reinterpret_cast<const __nv_bfloat16*>(&sv);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) { acc[j] = __bfloat162float(sb[j]); }
-            }
-            if (is_owned) {
-                for (std::uint32_t p = 0; p < ep_size; ++p) {
-                    const std::int32_t u = peer_token_index[std::size_t(p) * owned_count + idx];
-                    if (u < 0) { continue; }
-                    const __nv_bfloat16* src_row = nullptr;
-                    if (p == ep_rank) {
-                        const std::uint32_t g_u = loc_base + static_cast<std::uint32_t>(u);
-                        if (g_u >= live) { continue; }
-                        src_row = local_partial_bf16 + std::size_t(g_u) * hidden;
-                    } else {
-                        src_row = reinterpret_cast<const __nv_bfloat16*>(
-                                      recv_buf + std::size_t(p) * peer_stride) +
-                                  std::size_t(u) * hidden;
-                    }
-                    const uint4 pv = reinterpret_cast<const uint4*>(src_row)[v];
-                    const auto* pb = reinterpret_cast<const __nv_bfloat16*>(&pv);
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(pb[j]); }
-                }
-            }
-            if (add_residual) {
-                const uint4 rv = reinterpret_cast<const uint4*>(res_src + base)[v];
-                const auto* rb = reinterpret_cast<const __nv_bfloat16*>(&rv);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(rb[j]); }
-            }
-            uint4 out_v;
-            auto* ob = reinterpret_cast<__nv_bfloat16*>(&out_v);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) { ob[j] = __float2bfloat16_rn(acc[j]); }
-            reinterpret_cast<uint4*>(output + base)[v] = out_v;
+            for (int j = 0; j < 8; ++j) { acc[j] = __bfloat162float(sb[j]); }
         }
-        return;
-    }
-
-    for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-        float acc = shared_out != nullptr ? __bfloat162float(shared_out[base + h]) : 0.0F;
         if (is_owned) {
             for (std::uint32_t p = 0; p < ep_size; ++p) {
                 const std::int32_t u = peer_token_index[std::size_t(p) * owned_count + idx];
                 if (u < 0) { continue; }
+                const __nv_bfloat16* src_row = nullptr;
                 if (p == ep_rank) {
                     const std::uint32_t g_u = loc_base + static_cast<std::uint32_t>(u);
                     if (g_u >= live) { continue; }
-                    acc += __bfloat162float(local_partial_bf16[std::size_t(g_u) * hidden + h]);
+                    src_row = local_partial_bf16 + std::size_t(g_u) * hidden;
                 } else {
-                    const auto* peer_buf = reinterpret_cast<const __nv_bfloat16*>(
-                        recv_buf + std::size_t(p) * peer_stride);
-                    acc += __bfloat162float(peer_buf[std::size_t(u) * hidden + h]);
+                    src_row = reinterpret_cast<const __nv_bfloat16*>(
+                                  recv_buf + std::size_t(p) * peer_stride) +
+                              std::size_t(u) * hidden;
                 }
+                const uint4 pv = reinterpret_cast<const uint4*>(src_row)[v];
+                const auto* pb = reinterpret_cast<const __nv_bfloat16*>(&pv);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(pb[j]); }
             }
         }
-        if (add_residual) { acc += __bfloat162float(res_src[base + h]); }
-        output[base + h] = __float2bfloat16_rn(acc);
+        if (add_residual) {
+            const uint4 rv = reinterpret_cast<const uint4*>(res_src + base)[v];
+            const auto* rb = reinterpret_cast<const __nv_bfloat16*>(&rv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(rb[j]); }
+        }
+        uint4 out_v;
+        auto* ob = reinterpret_cast<__nv_bfloat16*>(&out_v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { ob[j] = __float2bfloat16_rn(acc[j]); }
+        reinterpret_cast<uint4*>(output + base)[v] = out_v;
     }
 }
 
@@ -598,49 +549,32 @@ __global__ void add_shared_and_epilogue_bf16_kernel(
         }
     }
 
-    const bool vec_ok =
-        (hidden % 8U == 0U) &&
-        ((reinterpret_cast<std::uintptr_t>(output + base) & 15U) == 0U) &&
-        (!add_residual || ((reinterpret_cast<std::uintptr_t>(res_src + base) & 15U) == 0U)) &&
-        (routed == nullptr || ((reinterpret_cast<std::uintptr_t>(routed + base) & 15U) == 0U)) &&
-        (shared_out == nullptr || ((reinterpret_cast<std::uintptr_t>(shared_out + base) & 15U) == 0U));
-    if (vec_ok) {
-        const std::uint32_t vecs = hidden / 8U;
-        for (std::uint32_t v = threadIdx.x; v < vecs; v += blockDim.x) {
-            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (routed != nullptr) {
-                const uint4 rv = reinterpret_cast<const uint4*>(routed + base)[v];
-                const auto* rb = reinterpret_cast<const __nv_bfloat16*>(&rv);
+    const std::uint32_t vecs = hidden / 8U;
+    for (std::uint32_t v = threadIdx.x; v < vecs; v += blockDim.x) {
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (routed != nullptr) {
+            const uint4 rv = reinterpret_cast<const uint4*>(routed + base)[v];
+            const auto* rb = reinterpret_cast<const __nv_bfloat16*>(&rv);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(rb[j]); }
-            }
-            if (shared_out != nullptr) {
-                const uint4 sv = reinterpret_cast<const uint4*>(shared_out + base)[v];
-                const auto* sb = reinterpret_cast<const __nv_bfloat16*>(&sv);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(sb[j]); }
-            }
-            if (add_residual) {
-                const uint4 av = reinterpret_cast<const uint4*>(res_src + base)[v];
-                const auto* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(ab[j]); }
-            }
-            uint4 out_v;
-            auto* ob = reinterpret_cast<__nv_bfloat16*>(&out_v);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) { ob[j] = __float2bfloat16_rn(acc[j]); }
-            reinterpret_cast<uint4*>(output + base)[v] = out_v;
+            for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(rb[j]); }
         }
-        return;
-    }
-
-    for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-        float acc = 0.0F;
-        if (routed != nullptr) { acc += __bfloat162float(routed[base + h]); }
-        if (shared_out != nullptr) { acc += __bfloat162float(shared_out[base + h]); }
-        if (add_residual) { acc += __bfloat162float(res_src[base + h]); }
-        output[base + h] = __float2bfloat16_rn(acc);
+        if (shared_out != nullptr) {
+            const uint4 sv = reinterpret_cast<const uint4*>(shared_out + base)[v];
+            const auto* sb = reinterpret_cast<const __nv_bfloat16*>(&sv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(sb[j]); }
+        }
+        if (add_residual) {
+            const uint4 av = reinterpret_cast<const uint4*>(res_src + base)[v];
+            const auto* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { acc[j] += __bfloat162float(ab[j]); }
+        }
+        uint4 out_v;
+        auto* ob = reinterpret_cast<__nv_bfloat16*>(&out_v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { ob[j] = __float2bfloat16_rn(acc[j]); }
+        reinterpret_cast<uint4*>(output + base)[v] = out_v;
     }
 }
 

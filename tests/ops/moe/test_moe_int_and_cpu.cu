@@ -357,12 +357,17 @@ TEST_CASE("fused integer MoE concurrent stream submission and simultaneous graph
             cudaGraphExec_t graph_exec{};
             CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
             rendezvous.arrive_and_wait();
+            // Reuse the same fork and join dependencies for consecutive layers.
+            launch();
+            CUDA_CHECK(cudaMemsetAsync(scratch.data(), 0, capacity, s));
             launch();
             rendezvous.arrive_and_wait();
             CUDA_CHECK(cudaStreamEndCapture(s, &graph));
             rendezvous.arrive_and_wait();
             CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphDestroy(graph));
+            // Re-record the dependencies in eager mode before replaying the graph.
+            launch();
             rendezvous.arrive_and_wait();
             for (int i = 1; i <= replays; ++i) {
                 CUDA_CHECK(cudaMemsetAsync(y.data, 0, bytes, s));

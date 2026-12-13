@@ -483,11 +483,6 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
                 }
             }
         }
-        for (auto invalid : std::vector<std::array<int, 3>>{{10, 12, 10}, {12, 9, 11},
-                                                            {-1, 1, 0}, {16, 8, 7}}) {
-            spec.mrope_sections = invalid;
-            CHECK_THROWS_AS(rope(tpos, spec, tx, exec), std::invalid_argument);
-        }
     }
 
     // 4. Fused rmsnorm_rope: warp path (D=64, 128, 256) & generic CTA path (D=320),

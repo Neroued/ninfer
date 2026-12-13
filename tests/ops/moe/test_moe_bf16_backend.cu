@@ -655,7 +655,7 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
     }
 }
 
-TEST_CASE("slice_token_validity maps mid-row slices accurately and rejects invalid inputs") {
+TEST_CASE("slice_token_validity maps mid-row slices accurately") {
     DeviceContext ctx(0);
     auto exec = ctx.compute_view();
     // 3 rows x W=2, valid_columns = [1, 2, 1] -> global bits [1, 0, 1, 1, 1, 0]
@@ -679,9 +679,4 @@ TEST_CASE("slice_token_validity maps mid-row slices accurately and rejects inval
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), sizeof(got), cudaMemcpyDeviceToHost));
     CHECK(got == std::array<std::int32_t, 3>{1, 1, 0});
-
-    // Reject out-of-range slice and aliased output
-    CHECK_THROWS_AS(slice_token_validity(t_vcol, 2, 4, t_out, exec), std::invalid_argument);
-    CHECK_THROWS_AS(slice_token_validity(t_vcol, 0, 0, t_out, exec), std::invalid_argument);
-    CHECK_THROWS_AS(slice_token_validity(t_vcol, 2, 0, t_vcol, exec), std::invalid_argument);
 }

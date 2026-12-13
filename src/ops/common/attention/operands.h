@@ -93,7 +93,7 @@ struct ValidatedCyclicSwaOperands {
 
 void validate_math_options(const AttentionMathOptions& opts, AttentionHeadGeometry geometry,
                            std::int32_t tokens, std::int32_t batch, bool is_ragged,
-                           std::int32_t exec_device, const Tensor& out, const char* op_name);
+                           std::int32_t exec_device, const char* op_name);
 
 [[nodiscard]] ValidatedDenseOperands
 validate_dense_attention(const Tensor& q, const Tensor& k, const Tensor& v,

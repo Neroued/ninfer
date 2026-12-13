@@ -76,10 +76,6 @@ void check_device_tensor(const Tensor& t, const char* name, std::int32_t exec_de
     if (exec_device >= 0 && t.device_id != exec_device) {
         throw std::invalid_argument(std::string(op_name) + ": " + name + " device mismatch");
     }
-    const std::size_t es = dtype_size(t.dtype);
-    if (es > 1 && !is_aligned_ptr(t.data, es)) {
-        throw std::invalid_argument(std::string(op_name) + ": " + name + " is not naturally aligned");
-    }
 }
 
 void check_contiguous_dtype(const Tensor& t, DType expected, const char* name,
@@ -327,23 +323,6 @@ void validate_embedding_interpolate_add(const Tensor& table, const Tensor& indic
     check_disjoint(x, weights, "x and weights", "embedding_interpolate_add");
 }
 
-bool validate_mrope_sections(const RopeSpec& spec, int rotary_dim, const char* op_name) {
-    const auto [t, h, w] = spec.mrope_sections;
-    if (t == 0 && h == 0 && w == 0) { return false; }
-    const int pairs = rotary_dim / 2;
-    if (t < 0 || h < 0 || w < 0 || static_cast<std::int64_t>(t) + h + w != pairs) {
-        throw std::invalid_argument(std::string(op_name) +
-                                    ": expected nonnegative mrope_sections summing to rotary_dim / 2");
-    }
-    // Of pairs 0..N-1, (N+1)/3 have residue 1 and N/3 have residue 2. All
-    // unclaimed positions go to time, whose count is fixed by the sum above.
-    if (spec.mrope_interleaved && (h > (pairs + 1) / 3 || w > pairs / 3)) {
-        throw std::invalid_argument(std::string(op_name) +
-                                    ": mrope_sections exceed interleaved axis ranges");
-    }
-    return true;
-}
-
 void validate_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* out, const Tensor* gate,
                       const RmsNormOptions& opts, std::int32_t exec_device, const char* op_name) {
     check_positive_finite(opts.epsilon, "epsilon", op_name);
@@ -364,7 +343,6 @@ void validate_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* out, 
             throw std::invalid_argument(std::string(op_name) + ": out shape mismatch");
         }
         check_disjoint(*out, x, "out and x", op_name);
-        check_disjoint(*out, weight, "out and weight", op_name);
     }
     if (gate != nullptr) {
         check_contiguous_dtype(*gate, DType::BF16, "gate", exec_device, op_name);
@@ -387,7 +365,6 @@ void validate_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* out, 
         check_disjoint_or_exact_alias(*opts.residual_out, *opts.residual,
                                       "residual_out and residual", op_name);
         check_disjoint_or_exact_alias(*opts.residual_out, x, "residual_out and x", op_name);
-        check_disjoint(*opts.residual_out, weight, "residual_out and weight", op_name);
         if (gate) { check_disjoint(*opts.residual_out, *gate, "residual_out and gate", op_name); }
         if (out != nullptr) {
             check_disjoint(*out, *opts.residual_out, "out and residual_out", op_name);
@@ -402,7 +379,6 @@ void validate_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* out, 
                                         ": inv_rms_out shape must be [x.ne[1], x.ne[2], x.ne[3]]");
         }
         check_disjoint(*opts.inv_rms_out, x, "inv_rms_out and x", op_name);
-        check_disjoint(*opts.inv_rms_out, weight, "inv_rms_out and weight", op_name);
         if (gate) { check_disjoint(*opts.inv_rms_out, *gate, "inv_rms_out and gate", op_name); }
         if (opts.residual) {
             check_disjoint(*opts.inv_rms_out, *opts.residual, "inv_rms_out and residual", op_name);
@@ -435,7 +411,6 @@ void validate_layer_norm(const Tensor& x, const Tensor& weight, const Tensor* bi
         throw std::invalid_argument("layer_norm: weight must be 1D [x.ne[0]]");
     }
     check_disjoint(out, x, "out and x", "layer_norm");
-    check_disjoint(out, weight, "out and weight", "layer_norm");
     if (bias != nullptr) {
         if (bias->dtype != DType::BF16 && bias->dtype != DType::FP32) {
             throw std::invalid_argument("layer_norm: bias must be BF16 or FP32");
@@ -447,7 +422,6 @@ void validate_layer_norm(const Tensor& x, const Tensor& weight, const Tensor* bi
         if (bias->ne[0] != x.ne[0] || bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1) {
             throw std::invalid_argument("layer_norm: bias must be 1D [x.ne[0]]");
         }
-        check_disjoint(out, *bias, "out and bias", "layer_norm");
     }
     if ((opts.residual != nullptr) != (opts.residual_out != nullptr)) {
         throw std::invalid_argument("layer_norm: residual and residual_out must be paired");
@@ -462,10 +436,6 @@ void validate_layer_norm(const Tensor& x, const Tensor& weight, const Tensor* bi
         check_disjoint_or_exact_alias(*opts.residual_out, *opts.residual,
                                       "residual_out and residual", "layer_norm");
         check_disjoint(*opts.residual_out, x, "residual_out and x", "layer_norm");
-        check_disjoint(*opts.residual_out, weight, "residual_out and weight", "layer_norm");
-        if (bias) {
-            check_disjoint(*opts.residual_out, *bias, "residual_out and bias", "layer_norm");
-        }
         check_disjoint(out, *opts.residual, "out and residual", "layer_norm");
         check_disjoint(out, *opts.residual_out, "out and residual_out", "layer_norm");
         if (opts.residual_gamma != nullptr) {
@@ -479,9 +449,6 @@ void validate_layer_norm(const Tensor& x, const Tensor& weight, const Tensor* bi
                 opts.residual_gamma->ne[2] != 1 || opts.residual_gamma->ne[3] != 1) {
                 throw std::invalid_argument("layer_norm: residual_gamma must be 1D [x.ne[0]]");
             }
-            check_disjoint(out, *opts.residual_gamma, "out and residual_gamma", "layer_norm");
-            check_disjoint(*opts.residual_out, *opts.residual_gamma,
-                           "residual_out and residual_gamma", "layer_norm");
         }
     }
 }

@@ -14,9 +14,6 @@
 #include <string>
 
 namespace ninfer::ops {
-namespace common {
-bool validate_mrope_sections(const RopeSpec& spec, int rotary_dim, const char* op_name);
-}
 namespace {
 
 enum class PosMode : int {
@@ -493,7 +490,8 @@ RopeDeviceParams validate_and_build_rope_params(const Tensor& positions, const R
         inv_freq_ptr = static_cast<const float*>(spec.inv_freq->data);
     }
 
-    const bool sectioned = common::validate_mrope_sections(spec, rotary_dim, op_name);
+    const auto [time, height, width] = spec.mrope_sections;
+    const bool sectioned = (time | height | width) != 0;
 
     out_hq = hq;
     out_hk = hk;
@@ -507,7 +505,7 @@ RopeDeviceParams validate_and_build_rope_params(const Tensor& positions, const R
         .half_r          = rotary_dim / 2,
         .tokens          = tokens,
         .pos_mode        = static_cast<int>(pm),
-        .mrope_sec       = {spec.mrope_sections[0], spec.mrope_sections[1], spec.mrope_sections[2]},
+        .mrope_sec       = {time, height, width},
         .mrope_sectioned = sectioned,
         .mrope_interleaved = spec.mrope_interleaved,
         .vision_2d_swap  = spec.vision_2d_swap_axes,

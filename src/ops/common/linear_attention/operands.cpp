@@ -2,7 +2,6 @@
 #include "common/base/operands.h"
 
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -24,18 +23,11 @@ void check_shape_eq(const Tensor& t, std::initializer_list<std::int32_t> expecte
     }
 }
 
-void check_aligned(const Tensor& t, std::size_t align, const char* name, const char* op_name) {
-    if (t.data != nullptr && !is_aligned_ptr(t.data, align)) {
-        throw std::invalid_argument(std::string(op_name) + ": " + name + " misaligned");
-    }
-}
-
 void check_valid_columns(const Tensor& valid_columns, std::int32_t batch, std::int32_t exec_device,
                          const char* op_name) {
     if (valid_columns.data == nullptr) { return; }
     check_contiguous_dtype(valid_columns, DType::I32, "valid_columns", exec_device, op_name, false);
     check_shape_eq(valid_columns, {batch, 1, 1, 1}, "valid_columns", op_name);
-    check_aligned(valid_columns, 4, "valid_columns", op_name);
 }
 
 void check_disjoint_list(const Tensor& target, const char* target_name,
@@ -68,7 +60,6 @@ void validate_causal_conv_weight(const Tensor& weight, std::int32_t channels, st
         throw std::invalid_argument(std::string(op_name) + ": weight must be BF16 or FP32");
     }
     check_shape_eq(weight, {channels, width, 1, 1}, "weight", op_name);
-    check_aligned(weight, weight_is_fp32 ? 4U : 2U, "weight", op_name);
 }
 
 void validate_causal_conv_outputs(std::int32_t channels, std::int32_t dim1, std::int32_t dim2,
@@ -83,7 +74,6 @@ void validate_causal_conv_outputs(std::int32_t channels, std::int32_t dim1, std:
         res.is_split = false;
         check_contiguous_dtype(*out_single, DType::BF16, "out", exec_device, op_name, false);
         check_shape_eq(*out_single, {channels, dim1, dim2, 1}, "out", op_name);
-        check_aligned(*out_single, 2, "out", op_name);
         return;
     }
     res.is_split = true;
@@ -95,7 +85,6 @@ void validate_causal_conv_outputs(std::int32_t channels, std::int32_t dim1, std:
             outs[i]->ne[3] != 1) {
             throw std::invalid_argument(std::string(op_name) + ": invalid split output shape");
         }
-        check_aligned(*outs[i], 2, "split_out", op_name);
         res.split[i] = outs[i]->ne[0];
         sum_c += outs[i]->ne[0];
     }
@@ -133,10 +122,6 @@ void validate_replay_record_planes(LinearReplayKind expected_kind, bool expected
         check_shape_eq(planes.alpha, {geom.key_dim, geom.value_heads, width, batch}, "record.alpha",
                        op_name);
     }
-    check_aligned(planes.key, 16, "record.key", op_name);
-    check_aligned(planes.delta, 16, "record.delta", op_name);
-    check_aligned(planes.alpha, expected_kind == LinearReplayKind::Gdn ? 4U : 16U, "record.alpha",
-                  op_name);
     check_disjoint(planes.key, planes.delta, "record.key/delta", op_name);
     check_disjoint(planes.key, planes.alpha, "record.key/alpha", op_name);
     check_disjoint(planes.delta, planes.alpha, "record.delta/alpha", op_name);
@@ -294,7 +279,6 @@ void validate_linear_ragged_batch(const RaggedBatchView& batch, std::int32_t exe
     check_contiguous_dtype(batch.cu_seqlens, DType::I32, "batch.cu_seqlens", exec_device, op_name,
                            false);
     check_shape_eq(batch.cu_seqlens, {batch.num_seqs + 1, 1, 1, 1}, "batch.cu_seqlens", op_name);
-    check_aligned(batch.cu_seqlens, 4, "batch.cu_seqlens", op_name);
 }
 
 std::size_t validate_linear_state_view(const LinearStateView& view, DType expected_dtype,
@@ -366,12 +350,12 @@ validate_causal_conv_direct(const Tensor& x, const Tensor& weight, const Tensor&
     validate_causal_conv_outputs(res.channels, res.width, 1, out_single, out_split, res,
                                  exec_device, op_name);
 
-    check_disjoint_list(state_out, "state_out", {&x, &weight}, op_name);
+    check_disjoint(state_out, x, "state_out/x", op_name);
     if (out_single != nullptr) {
-        check_disjoint_list(*out_single, "out", {&x, &weight, &state_in, &state_out}, op_name);
+        check_disjoint_list(*out_single, "out", {&x, &state_in, &state_out}, op_name);
     } else {
         for (const Tensor* o : {&out_split->out0, &out_split->out1, &out_split->out2}) {
-            check_disjoint_list(*o, "split_out", {&x, &weight, &state_in, &state_out}, op_name);
+            check_disjoint_list(*o, "split_out", {&x, &state_in, &state_out}, op_name);
         }
     }
     return res;
@@ -387,10 +371,6 @@ validate_causal_conv_batched(const Tensor& x, const Tensor& weight, const Linear
     check_contiguous_dtype(x, DType::BF16, "x", exec_device, op_name, false);
     if (x.ne[0] <= 0 || x.ne[1] <= 0 || x.ne[2] <= 0 || x.ne[3] != 1) {
         throw std::invalid_argument(std::string(op_name) + ": x must be contiguous BF16 [C, W, B]");
-    }
-    const std::int64_t total_cols = static_cast<std::int64_t>(x.ne[1]) * x.ne[2];
-    if (total_cols > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument(std::string(op_name) + ": W * B overflows int32");
     }
     ValidatedCausalConv res{};
     res.channels      = x.ne[0];
@@ -416,17 +396,17 @@ validate_causal_conv_batched(const Tensor& x, const Tensor& weight, const Linear
         check_shape_eq(*conv_record, {res.channels, res.width, res.batch, 1}, "conv_record",
                        op_name);
         check_disjoint_list(*conv_record, "conv_record",
-                            {&x, &weight, &valid_columns, &state.state.src_offsets}, op_name);
+                            {&x, &valid_columns, &state.state.src_offsets}, op_name);
     }
     if (out_single != nullptr) {
         check_disjoint_list(*out_single, "out",
-                            {&x, &weight, &valid_columns, &state.state.src_offsets,
+                            {&x, &valid_columns, &state.state.src_offsets,
                              &state.state.dst_offsets, conv_record},
                             op_name);
     } else {
         for (const Tensor* o : {&out_split->out0, &out_split->out1, &out_split->out2}) {
             check_disjoint_list(*o, "split_out",
-                                {&x, &weight, &valid_columns, &state.state.src_offsets,
+                                {&x, &valid_columns, &state.state.src_offsets,
                                  &state.state.dst_offsets, conv_record},
                                 op_name);
         }
@@ -463,13 +443,13 @@ validate_causal_conv_ragged(const Tensor& x, const Tensor& weight, const RaggedB
                                  exec_device, op_name);
     if (out_single != nullptr) {
         check_disjoint_list(*out_single, "out",
-                            {&x, &weight, &batch.cu_seqlens, &state.state.src_offsets,
+                            {&x, &batch.cu_seqlens, &state.state.src_offsets,
                              &state.state.dst_offsets},
                             op_name);
     } else {
         for (const Tensor* o : {&out_split->out0, &out_split->out1, &out_split->out2}) {
             check_disjoint_list(*o, "split_out",
-                                {&x, &weight, &batch.cu_seqlens, &state.state.src_offsets,
+                                {&x, &batch.cu_seqlens, &state.state.src_offsets,
                                  &state.state.dst_offsets},
                                 op_name);
         }
@@ -506,14 +486,12 @@ validate_gdn_direct(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
     check_shape_eq(beta, {geometry.value_heads, tokens, 1, 1}, "beta", op_name);
     check_shape_eq(state_out, {geometry.key_dim, geometry.value_dim, geometry.value_heads, 1},
                    "state_out", op_name);
-    check_aligned(state_out, 16, "state_out", op_name);
 
     const bool has_state_in = state_in.data != nullptr;
     if (has_state_in) {
         check_contiguous_dtype(state_in, state_out.dtype, "state_in", exec_device, op_name, false);
         check_shape_eq(state_in, {geometry.key_dim, geometry.value_dim, geometry.value_heads, 1},
                        "state_in", op_name);
-        check_aligned(state_in, 16, "state_in", op_name);
         check_disjoint_or_exact_alias(state_in, state_out, "state_in/state_out", op_name);
     }
     check_disjoint_list(out, "out", {&q, &k, &v, &g, &beta, &state_in, &state_out}, op_name);
@@ -675,19 +653,17 @@ validate_kda_direct(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
     check_shape_eq(out, {geometry.value_dim, geometry.value_heads, tokens, 1}, "out", op_name);
     check_shape_eq(state_out, {geometry.key_dim, geometry.value_dim, geometry.value_heads, 1},
                    "state_out", op_name);
-    check_aligned(state_out, 16, "state_out", op_name);
 
     const bool has_state_in = state_in.data != nullptr;
     if (has_state_in) {
         check_contiguous_dtype(state_in, state_out.dtype, "state_in", exec_device, op_name, false);
         check_shape_eq(state_in, {geometry.key_dim, geometry.value_dim, geometry.value_heads, 1},
                        "state_in", op_name);
-        check_aligned(state_in, 16, "state_in", op_name);
         check_disjoint_or_exact_alias(state_in, state_out, "state_in/state_out", op_name);
     }
-    check_disjoint_list(out, "out", {&q, &k, &v, &g, &beta, &a_log, &dt_bias, &state_in, &state_out},
+    check_disjoint_list(out, "out", {&q, &k, &v, &g, &beta, &state_in, &state_out},
                         op_name);
-    check_disjoint_list(state_out, "state_out", {&q, &k, &v, &g, &beta, &a_log, &dt_bias}, op_name);
+    check_disjoint_list(state_out, "state_out", {&q, &k, &v, &g, &beta}, op_name);
 
     return {geometry,    tokens, 1, state_out.dtype, opts.lower_bound, scale, opts.normalize_qk,
             false,       has_state_in, 0};
@@ -745,7 +721,7 @@ validate_kda_batched(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     }
 
     check_disjoint_list(out, "out",
-                        {&q, &k, &v, &g, &beta, &a_log, &dt_bias, &valid_columns,
+                        {&q, &k, &v, &g, &beta, &valid_columns,
                          &state.state.src_offsets, &state.state.dst_offsets},
                         op_name);
     if (record != nullptr) {
@@ -754,7 +730,7 @@ validate_kda_batched(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         const auto planes = LinearReplayRecordAccess::planes(*record);
         for (const Tensor* p : {&planes.key, &planes.delta, &planes.alpha}) {
             check_disjoint_list(*p, "record",
-                                {&q, &k, &v, &g, &beta, &a_log, &dt_bias, &out, &valid_columns,
+                                {&q, &k, &v, &g, &beta, &out, &valid_columns,
                                  &state.state.src_offsets},
                                 op_name);
         }
@@ -811,7 +787,7 @@ validate_kda_ragged(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
         throw std::invalid_argument(std::string(op_name) + ": state field offset must be 16B aligned");
     }
     check_disjoint_list(out, "out",
-                        {&q, &k, &v, &g, &beta, &a_log, &dt_bias, &batch.cu_seqlens,
+                        {&q, &k, &v, &g, &beta, &batch.cu_seqlens,
                          &state.state.src_offsets, &state.state.dst_offsets},
                         op_name);
     return {geometry,         batch.total_tokens, batch.num_seqs, state_dtype, opts.lower_bound,
@@ -898,8 +874,8 @@ std::int32_t validate_gdn_control(const Tensor& a, const Tensor& b, const Tensor
     check_shape_eq(out.beta, {heads, tokens, 1, 1}, "out.beta", op_name);
 
     check_disjoint(out.g, out.beta, "out.g/beta", op_name);
-    check_disjoint_list(out.g, "out.g", {&a, &b, &a_log, &dt_bias}, op_name);
-    check_disjoint_list(out.beta, "out.beta", {&a, &b, &a_log, &dt_bias}, op_name);
+    check_disjoint_list(out.g, "out.g", {&a, &b}, op_name);
+    check_disjoint_list(out.beta, "out.beta", {&a, &b}, op_name);
     return tokens;
 }
 
@@ -932,13 +908,6 @@ validate_gdn_control_proj(const Tensor& x, const Tensor* norm_weight, float epsi
     check_shape_eq(dt_bias, {heads, 1, 1, 1}, "dt_bias", op_name);
     check_shape_eq(out.g, {heads, tokens, 1, 1}, "out.g", op_name);
     check_shape_eq(out.beta, {heads, tokens, 1, 1}, "out.beta", op_name);
-    check_aligned(x, (k % 8 == 0) ? 16U : 2U, "x", op_name);
-    check_aligned(a_weight, (k % 8 == 0) ? 16U : 2U, "a_weight", op_name);
-    check_aligned(b_weight, (k % 8 == 0) ? 16U : 2U, "b_weight", op_name);
-    check_aligned(a_log, 4, "a_log", op_name);
-    check_aligned(dt_bias, 4, "dt_bias", op_name);
-    check_aligned(out.g, 4, "out.g", op_name);
-    check_aligned(out.beta, 4, "out.beta", op_name);
 
     const bool with_norm = norm_weight != nullptr || normalized_out != nullptr;
     if (with_norm) {
@@ -950,14 +919,11 @@ validate_gdn_control_proj(const Tensor& x, const Tensor* norm_weight, float epsi
         check_contiguous_dtype(*norm_weight, DType::BF16, "norm_weight", exec_device, op_name,
                                false);
         check_shape_eq(*norm_weight, {k, 1, 1, 1}, "norm_weight", op_name);
-        check_aligned(*norm_weight, (k % 8 == 0) ? 16U : 2U, "norm_weight", op_name);
         check_contiguous_dtype(*normalized_out, DType::BF16, "normalized_out", exec_device,
                                op_name, false);
         check_shape_eq(*normalized_out, {k, tokens, 1, 1}, "normalized_out", op_name);
-        check_aligned(*normalized_out, (k % 8 == 0) ? 16U : 2U, "normalized_out", op_name);
         check_disjoint_list(*normalized_out, "normalized_out",
-                            {&x, norm_weight, &a_weight, &b_weight, &a_log, &dt_bias, &out.g,
-                             &out.beta},
+                            {&x, &out.g, &out.beta},
                             op_name);
     }
     const bool has_residual = residual != nullptr || residual_out != nullptr;
@@ -972,27 +938,22 @@ validate_gdn_control_proj(const Tensor& x, const Tensor* norm_weight, float epsi
         }
         check_contiguous_dtype(*residual, DType::BF16, "residual", exec_device, op_name, false);
         check_shape_eq(*residual, {k, tokens, 1, 1}, "residual", op_name);
-        check_aligned(*residual, (k % 8 == 0) ? 16U : 2U, "residual", op_name);
         check_disjoint_list(*normalized_out, "normalized_out", {residual, residual_out}, op_name);
         if (residual_out != nullptr) {
             check_contiguous_dtype(*residual_out, DType::BF16, "residual_out", exec_device,
                                    op_name, false);
             check_shape_eq(*residual_out, {k, tokens, 1, 1}, "residual_out", op_name);
-            check_aligned(*residual_out, (k % 8 == 0) ? 16U : 2U, "residual_out", op_name);
             check_disjoint_list(*residual_out, "residual_out",
-                                {norm_weight, &a_weight, &b_weight, &a_log, &dt_bias, &out.g,
-                                 &out.beta, normalized_out},
+                                {&out.g, &out.beta, normalized_out},
                                 op_name);
         }
     }
     check_disjoint(out.g, out.beta, "out.g/beta", op_name);
     check_disjoint_list(out.g, "out.g",
-                        {&x, norm_weight, &a_weight, &b_weight, &a_log, &dt_bias, residual,
-                         residual_out},
+                        {&x, residual, residual_out},
                         op_name);
     check_disjoint_list(out.beta, "out.beta",
-                        {&x, norm_weight, &a_weight, &b_weight, &a_log, &dt_bias, residual,
-                         residual_out},
+                        {&x, residual, residual_out},
                         op_name);
 
     return {heads, k, tokens, with_norm, unit_offset, has_residual, epsilon};

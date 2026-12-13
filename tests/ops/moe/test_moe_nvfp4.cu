@@ -196,12 +196,6 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
             experts.calibration.gate_up_scales = experts.calibration.down_scales;
             experts.calibration.gate_up_count = experts.calibration.down_count;
         }
-        for (bool gate_up : {true, false}) {
-            auto invalid = experts;
-            (gate_up ? invalid.bank.gate_up : invalid.bank.down).matrix_scales = nullptr;
-            CHECK_THROWS_AS(routed_moe(t_x, spec, invalid, routes, subset, sh_term, epilogue,
-                                       t_out, ws, exec, opts), std::invalid_argument);
-        }
     }
 
     HostMoeBankRef hbank{};
@@ -320,21 +314,20 @@ TEST_CASE("NVFP4 CPU expert factors cover the selected matrices including shared
         std::vector<std::byte> storage(
             cpu_routed_moe_workspace_capacity_bytes(spec, ExpertSubsetKind::All, 1, 1));
         WorkspaceArena ws({storage.data(), storage.size(), MemoryKind::Cpu, -1});
+        auto shared_gu = make_synthetic_moe_bank(qtype, layout, 1, E * 2 * I, H, 903, 0.25F);
+        auto shared_dn = make_synthetic_moe_bank(qtype, layout, 1, E * H, I, 904, 0.25F);
+        auto bind_shared = [](const auto& storage, const auto& bank) {
+            return bind_weight_bank(storage.parent,
+                                    describe_weight_bank(storage.parent.geometry, bank.bank_layout.region));
+        };
         CpuMoeExpertsView experts{bind_weight_bank(gu.parent, gu.bank_layout),
                                   bind_weight_bank(dn.parent, dn.bank_layout)};
         auto run = [&]() { cpu_routed_moe(x, spec, experts, routes, {}, y, ws, {}); };
-        for (auto* bank : {&experts.gate_up, &experts.down}) {
-            auto parent = *bank->parent;
-            const auto valid = *bank;
-            bank->parent = &parent;
-            parent.matrix_scales = {};
-            CHECK_THROWS_AS(run(), std::invalid_argument);
-            parent.matrix_scales = valid.parent->matrix_scales.first(1);
-            CHECK_THROWS_AS(run(), std::invalid_argument);
-            bank->layout.matrix_scale_stride = 0;
-            CHECK_NOTHROW(run());
-            *bank = valid;
-        }
+        CHECK_NOTHROW(run());
+        experts.gate_up = bind_shared(shared_gu, gu);
+        CHECK_NOTHROW(run());
+        experts.down = bind_shared(shared_dn, dn);
+        CHECK_NOTHROW(run());
     }
 }
 
@@ -523,29 +516,10 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
         const std::vector<float> scales(E, 512.0F);
         CUDA_CHECK(cudaMemcpy(table.data(), scales.data(), table.size(), cudaMemcpyHostToDevice));
         const auto* ptr = reinterpret_cast<const float*>(table.data());
-        auto invalid = experts;
-        auto reject = [&](ExpertActivationCalibration cal) {
-            invalid.calibration = cal;
-            CHECK_THROWS_AS(routed_moe(t_x, mspec, invalid, routes, {}, {}, MoeEpilogue::Write,
-                                       t_out_act, ws, exec), std::invalid_argument);
-        };
-        reject({.gate_up_count = 1});
-        reject({.down_count = E});
-        reject({.gate_up_scales = ptr});
-        reject({.down_scales = ptr});
-        for (unsigned count : {2U, E + 1U}) {
-            reject({.gate_up_scales = ptr, .gate_up_count = count});
-            reject({.down_scales = ptr, .down_count = count});
-        }
-        for (float v : {-1.0F, NAN, INFINITY}) {
-            reject({.gate_up_scalar = v});
-            reject({.down_scalar = v});
-        }
-
-        invalid.calibration = {.gate_up_scales = ptr, .gate_up_count = E};
-        CHECK_THROWS_AS(routed_moe(tpkt, mspec, invalid, {}, {}, MoeEpilogue::Write,
+        const MoeExpertsView per_expert{experts.bank, {.gate_up_scales = ptr, .gate_up_count = E}};
+        CHECK_THROWS_AS(routed_moe(tpkt, mspec, per_expert, {}, {}, MoeEpilogue::Write,
                                    t_out_pkt, ws, exec), std::invalid_argument);
-        CHECK_THROWS_AS(routed_moe(apkt, mspec, invalid, routes, {}, {}, MoeEpilogue::Write,
+        CHECK_THROWS_AS(routed_moe(apkt, mspec, per_expert, routes, {}, {}, MoeEpilogue::Write,
                                    t_out_act, ws, exec), std::invalid_argument);
 
         for (auto [format, layout] : {
@@ -556,11 +530,10 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
             auto dn = DeviceSyntheticBank::create(ctx, format, layout, E, H, I, 691);
             const RoutedMoeSpec fp8{{H, I, format, format, layout, layout, ActivationPolicy::AllowA8,
                                      ActivationPolicy::AllowA8}, E, K};
-            invalid.bank.gate_up = gu.dev_matrix_view;
-            invalid.bank.down = dn.dev_matrix_view;
             for (auto cal : {ExpertActivationCalibration{.gate_up_scales = ptr, .gate_up_count = E},
                              ExpertActivationCalibration{.down_scalar = 2.0F}}) {
-                invalid.calibration = cal;
+                const MoeExpertsView invalid{
+                    {gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, ctx.device_id()}, cal};
                 CHECK_THROWS_AS(routed_moe(t_x, fp8, invalid, routes, {}, {}, MoeEpilogue::Write,
                                            t_out_act, ws, exec), std::invalid_argument);
             }

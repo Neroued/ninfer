@@ -9,7 +9,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 
 namespace ninfer::ops {
@@ -860,16 +859,8 @@ void slice_token_validity(const Tensor& valid_columns, std::int32_t tokens_per_r
         static_cast<std::int64_t>(valid_columns.ne[0]) * static_cast<std::int64_t>(tokens_per_row);
     const std::int64_t slice_end =
         static_cast<std::int64_t>(col_begin) + static_cast<std::int64_t>(local_tokens);
-    if (slice_end > total_cols ||
-        slice_end > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())) {
+    if (slice_end > total_cols) {
         throw std::invalid_argument("slice_token_validity: slice exceeds valid_columns domain");
-    }
-    const auto src_lo = reinterpret_cast<std::uintptr_t>(valid_columns.data);
-    const auto src_hi = src_lo + valid_columns.bytes();
-    const auto dst_lo = reinterpret_cast<std::uintptr_t>(local_valid.data);
-    const auto dst_hi = dst_lo + local_valid.bytes();
-    if (src_lo < dst_hi && dst_lo < src_hi) {
-        throw std::invalid_argument("slice_token_validity: output must not alias valid_columns");
     }
     const std::uint32_t grid = (static_cast<std::uint32_t>(local_tokens) + 127U) / 128U;
     slice_token_validity_kernel<<<grid, 128U, 0, cuda_stream_of(exec)>>>(

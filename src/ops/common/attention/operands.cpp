@@ -34,21 +34,6 @@ void check_geometry_common(AttentionHeadGeometry g, const char* op_name) {
             "head_dim must be a multiple of 8 in [16, 256]");
 }
 
-void check_16b_aligned(const Tensor& t, const char* op_name, const char* name) {
-    if (t.data != nullptr) {
-        require((reinterpret_cast<std::uintptr_t>(t.data) & 15U) == 0U, op_name,
-                (std::string(name) + " must be 16-byte aligned").c_str());
-    }
-}
-
-void check_disjoint_arena(const Tensor& t, const MemorySpan& arena, const char* op_name,
-                          const char* name) {
-    if (t.data != nullptr && arena.data != nullptr && arena.bytes > 0) {
-        require(!ranges_overlap(t.data, t.bytes(), arena.data, arena.bytes), op_name,
-                (std::string(name) + " must not overlap KV/State arena").c_str());
-    }
-}
-
 } // namespace
 
 float resolve_attention_scale(AttentionHeadGeometry geometry, float requested_scale,
@@ -175,7 +160,7 @@ ResolvedKvPlanes validate_paged_kv_track(const PagedKvTrackView& track, std::uin
 
 void validate_math_options(const AttentionMathOptions& opts, AttentionHeadGeometry geometry,
                            std::int32_t tokens, std::int32_t batch, bool is_ragged,
-                           std::int32_t exec_device, const Tensor& out, const char* op_name) {
+                           std::int32_t exec_device, const char* op_name) {
     if (opts.logit_softcap != 0.0F) {
         check_positive_finite(opts.logit_softcap, "logit_softcap", op_name);
     }
@@ -186,7 +171,6 @@ void validate_math_options(const AttentionMathOptions& opts, AttentionHeadGeomet
                 op_name, "sinks must be contiguous Device FP32 or BF16");
         require(s.ne[0] == geometry.query_heads && s.ne[1] == 1 && s.ne[2] == 1 && s.ne[3] == 1,
                 op_name, "sinks shape must be [Hq]");
-        check_disjoint(s, out, "sinks/out", op_name);
     }
     if (opts.output_gate != nullptr) {
         const Tensor& g = *opts.output_gate;
@@ -200,7 +184,6 @@ void validate_math_options(const AttentionMathOptions& opts, AttentionHeadGeomet
                         g.ne[2] == tokens && g.ne[3] == batch,
                     op_name, "output_gate batched shape must be [D, Hq, W, B]");
         }
-        check_disjoint(g, out, "output_gate/out", op_name);
     }
     if (opts.lse_out != nullptr) {
         const Tensor& lse = *opts.lse_out;
@@ -214,7 +197,6 @@ void validate_math_options(const AttentionMathOptions& opts, AttentionHeadGeomet
                         lse.ne[2] == batch && lse.ne[3] == 1,
                     op_name, "lse_out batched shape must be [Hq, W, B]");
         }
-        check_disjoint(lse, out, "lse_out/out", op_name);
     }
 }
 
@@ -237,10 +219,7 @@ ValidatedDenseOperands validate_dense_attention(const Tensor& q, const Tensor& k
     require(out.ne[0] == geometry.head_dim && out.ne[1] == geometry.query_heads &&
                 out.ne[2] == tokens && out.ne[3] == 1,
             op_name, "out shape must be contiguous BF16 [D, Hq, T]");
-    check_disjoint(q, out, "q/out", op_name);
-    check_disjoint(k, out, "k/out", op_name);
-    check_disjoint(v, out, "v/out", op_name);
-    validate_math_options(opts, geometry, tokens, 1, true, exec_device, out, op_name);
+    validate_math_options(opts, geometry, tokens, 1, true, exec_device, op_name);
     return ValidatedDenseOperands{
         .tokens   = tokens,
         .q_stride = static_cast<std::int64_t>(q.nb[2] / 2),
@@ -262,7 +241,6 @@ ValidatedDenseOperands validate_packed_varlen_attention(
             kOp, "cu_seqlens must be contiguous I32 [S + 1] with S >= 1");
     out_segments = cu_seqlens.ne[0] - 1;
     require(out_segments <= base.tokens, kOp, "segment count S cannot exceed total tokens T");
-    check_disjoint(cu_seqlens, out, "cu_seqlens/out", kOp);
     return base;
 }
 
@@ -297,8 +275,6 @@ ValidatedCausalBatchedOperands validate_causal_paged_batched(
     require(out.ne[0] == geometry.head_dim && out.ne[1] == geometry.query_heads &&
                 out.ne[2] == width && out.ne[3] == batch,
             kOp, "out shape must match q [D, Hq, W, B]");
-    check_16b_aligned(q, kOp, "q");
-    check_16b_aligned(out, kOp, "out");
 
     const bool has_k = k.data != nullptr;
     const bool has_v = v.data != nullptr;
@@ -312,10 +288,6 @@ ValidatedCausalBatchedOperands validate_causal_paged_batched(
         require(v.ne[0] == geometry.head_dim && v.ne[1] == geometry.kv_heads &&
                     v.ne[2] == width && v.ne[3] == batch,
                 kOp, "v shape must be [D, Hkv, W, B]");
-        check_16b_aligned(k, kOp, "k");
-        check_16b_aligned(v, kOp, "v");
-        check_disjoint(k, out, "k/out", kOp);
-        check_disjoint(v, out, "v/out", kOp);
     }
 
     check_contiguous_dtype(positions, DType::I32, "positions", exec_device, kOp, false);
@@ -329,7 +301,6 @@ ValidatedCausalBatchedOperands validate_causal_paged_batched(
         require(valid_columns.ne[0] == batch && valid_columns.ne[1] == 1 &&
                     valid_columns.ne[2] == 1 && valid_columns.ne[3] == 1,
                 kOp, "valid_columns shape must be [B]");
-        check_disjoint(valid_columns, out, "valid_columns/out", kOp);
     }
 
     check_contiguous_dtype(table_rows, DType::I32, "table_rows", exec_device, kOp, false);
@@ -338,17 +309,7 @@ ValidatedCausalBatchedOperands validate_causal_paged_batched(
             kOp, "table_rows shape must be [B]");
 
     const auto kv = validate_paged_kv_track(track, layer_idx, geometry, opts, exec_device, kOp);
-    check_disjoint(q, out, "q/out", kOp);
-    check_disjoint(positions, out, "positions/out", kOp);
-    check_disjoint(table_rows, out, "table_rows/out", kOp);
-    check_disjoint(track.page_table, out, "page_table/out", kOp);
-    check_disjoint_arena(out, track.arena_base, kOp, "out");
-    check_disjoint_arena(q, track.arena_base, kOp, "q");
-    if (has_k) {
-        check_disjoint_arena(k, track.arena_base, kOp, "k");
-        check_disjoint_arena(v, track.arena_base, kOp, "v");
-    }
-    validate_math_options(opts, geometry, width, batch, false, exec_device, out, kOp);
+    validate_math_options(opts, geometry, width, batch, false, exec_device, kOp);
     return ValidatedCausalBatchedOperands{
         .width      = width,
         .batch      = batch,
@@ -391,8 +352,6 @@ ValidatedCausalRaggedOperands validate_causal_paged_ragged(
     require(out.ne[0] == geometry.head_dim && out.ne[1] == geometry.query_heads &&
                 out.ne[2] == batch.total_tokens && out.ne[3] == 1,
             kOp, "out shape must be [D, Hq, total_tokens]");
-    check_16b_aligned(q, kOp, "q");
-    check_16b_aligned(out, kOp, "out");
 
     const bool has_k = k.data != nullptr;
     const bool has_v = v.data != nullptr;
@@ -406,21 +365,10 @@ ValidatedCausalRaggedOperands validate_causal_paged_ragged(
         require(v.ne[0] == geometry.head_dim && v.ne[1] == geometry.kv_heads &&
                     v.ne[2] == batch.total_tokens && v.ne[3] == 1,
                 kOp, "v shape must be [D, Hkv, total_tokens]");
-        check_16b_aligned(k, kOp, "k");
-        check_16b_aligned(v, kOp, "v");
-        check_disjoint(k, out, "k/out", kOp);
-        check_disjoint(v, out, "v/out", kOp);
     }
 
     const auto kv = validate_paged_kv_track(track, layer_idx, geometry, opts, exec_device, kOp);
-    check_disjoint(q, out, "q/out", kOp);
-    check_disjoint_arena(out, track.arena_base, kOp, "out");
-    check_disjoint_arena(q, track.arena_base, kOp, "q");
-    if (has_k) {
-        check_disjoint_arena(k, track.arena_base, kOp, "k");
-        check_disjoint_arena(v, track.arena_base, kOp, "v");
-    }
-    validate_math_options(opts, geometry, batch.total_tokens, 1, true, exec_device, out, kOp);
+    validate_math_options(opts, geometry, batch.total_tokens, 1, true, exec_device, kOp);
     return ValidatedCausalRaggedOperands{
         .total_tokens = batch.total_tokens,
         .num_seqs     = batch.num_seqs,
@@ -458,10 +406,6 @@ ValidatedContextQueryOperands validate_context_query_attention(
     require(out.ne[0] == geometry.head_dim && out.ne[1] == geometry.query_heads &&
                 out.ne[2] == tokens && out.ne[3] == batch,
             kOp, "out shape must be [D, Hq, T, B]");
-    check_16b_aligned(q, kOp, "q");
-    check_16b_aligned(query_k, kOp, "query_k");
-    check_16b_aligned(query_v, kOp, "query_v");
-    check_16b_aligned(out, kOp, "out");
 
     check_contiguous_dtype(context_lengths, DType::I32, "context_lengths", exec_device, kOp, false);
     check_contiguous_dtype(valid_columns, DType::I32, "valid_columns", exec_device, kOp, false);
@@ -479,11 +423,7 @@ ValidatedContextQueryOperands validate_context_query_attention(
     const auto kv = validate_paged_kv_track(context, layer_idx, geometry, opts, exec_device, kOp);
     require(kv.codec == KvCodecKind::Bf16F16 || kv.codec == KvCodecKind::Bf16Bf16, kOp,
             "context_query_attention requires unquantized BF16 K + FP16/BF16 V context");
-    check_disjoint(q, out, "q/out", kOp);
-    check_disjoint(query_k, out, "query_k/out", kOp);
-    check_disjoint(query_v, out, "query_v/out", kOp);
-    check_disjoint_arena(out, context.arena_base, kOp, "out");
-    validate_math_options(opts, geometry, tokens, batch, false, exec_device, out, kOp);
+    validate_math_options(opts, geometry, tokens, batch, false, exec_device, kOp);
     return ValidatedContextQueryOperands{
         .tokens = tokens,
         .batch  = batch,
@@ -520,10 +460,6 @@ ValidatedCyclicSwaOperands validate_cyclic_swa_attention(
     require(out.ne[0] == geometry.head_dim && out.ne[1] == geometry.query_heads &&
                 out.ne[2] == tokens && out.ne[3] == batch,
             kOp, "out shape must be [D, Hq, T, B]");
-    check_16b_aligned(q, kOp, "q");
-    check_16b_aligned(query_k, kOp, "query_k");
-    check_16b_aligned(query_v, kOp, "query_v");
-    check_16b_aligned(out, kOp, "out");
 
     check_contiguous_dtype(valid_columns, DType::I32, "valid_columns", exec_device, kOp, false);
     require(valid_columns.ne[0] == batch && valid_columns.ne[1] == 1 && valid_columns.ne[2] == 1 &&
@@ -567,13 +503,7 @@ ValidatedCyclicSwaOperands validate_cyclic_swa_attention(
     require((k_off & 15U) == 0U && (v_off & 15U) == 0U, kOp,
             "CyclicKvRingView K/V field offsets must be 16-byte aligned");
 
-    check_disjoint(q, out, "q/out", kOp);
-    check_disjoint(query_k, out, "query_k/out", kOp);
-    check_disjoint(query_v, out, "query_v/out", kOp);
-    check_disjoint(anchor.data, out, "anchor/out", kOp);
-    check_disjoint(valid_columns, out, "valid_columns/out", kOp);
-    check_disjoint_arena(out, context.state.arena_base, kOp, "out");
-    validate_math_options(opts, geometry, tokens, batch, false, exec_device, out, kOp);
+    validate_math_options(opts, geometry, tokens, batch, false, exec_device, kOp);
 
     return ValidatedCyclicSwaOperands{
         .tokens      = tokens,

@@ -304,7 +304,8 @@ struct EngineRuntime::Impl {
 
     void publish_snapshot(std::uint64_t now_ns) {
         EngineRuntimeSnapshot snap;
-        snap.running                = running_flag.load(std::memory_order_acquire);
+        snap.running                = running_flag.load(std::memory_order_acquire) &&
+                                      !stop_flag.load(std::memory_order_acquire);
         snap.healthy                = core.healthy();
         snap.fatal_error            = core.fatal_error();
         snap.paused                 = active_refit.has_value();
@@ -327,7 +328,7 @@ struct EngineRuntime::Impl {
         snap.export_leases_released = export_leases_released;
         snap.snapshot_ns            = now_ns;
         std::lock_guard lk(snap_mu);
-        latest_snapshot = snap;
+        latest_snapshot = std::move(snap);
     }
 
     void emit_events(std::vector<RequestDeltaEvent> evs) {
@@ -1233,7 +1234,18 @@ struct EngineRuntime::Impl {
                 progressed = true;
             }
             if (progressed) poll_and_emit_prefix_deltas();
-            publish_snapshot(now_ns);
+
+            // Only the RT thread writes latest_snapshot. Readers take snap_mu during publication.
+            constexpr std::uint64_t kSnapshotIntervalNs = 20'000'000;
+            if (progressed || !latest_snapshot.running ||
+                now_ns - latest_snapshot.snapshot_ns >= kSnapshotIntervalNs ||
+                core.healthy() != latest_snapshot.healthy ||
+                core.is_drained() != latest_snapshot.drained ||
+                core.serving_role() != latest_snapshot.role ||
+                core.pending_role_switch() != latest_snapshot.pending_role ||
+                active_refit.has_value() != latest_snapshot.paused) {
+                publish_snapshot(now_ns);
+            }
 
             if (!progressed && !stop_flag.load(std::memory_order_acquire)) {
                 if (core.has_in_flight() || !active_pd_pulls.empty()) {

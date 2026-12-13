@@ -1407,8 +1407,10 @@ TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapsho
     const auto snap = runtime.snapshot();
     CHECK(snap.healthy);
     CHECK(snap.engine_stats.weight_epoch == 5);
+    CHECK(snap.running);
     runtime.stop();
     CHECK_FALSE(runtime.running());
+    CHECK_FALSE(runtime.snapshot().running);
 }
 
 

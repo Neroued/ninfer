@@ -419,7 +419,10 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
         std::max<std::int32_t>(1, static_cast<std::int32_t>(st.config.draft_tokens + 1U));
     const bool use_graph = cmd.use_graph && st.config.enable_graph &&
                            (!is_spec || W == max_w) &&
-                           !(si.coupled && (si.max_tokens > T || si.max_samp > B));
+                           !(si.coupled && (si.domain_any_ragged || si.max_tokens > T ||
+                                            si.max_samp > B));
+    const auto moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
+                                                                 : comm::MoeRegime::Decode;
 
     BatchedStepBinding out{};
     out.is_zero_src         = is_zero_src;
@@ -438,6 +441,8 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     out.W                   = W;
     out.H                   = H;
     out.T                   = T;
+    out.collective_slot_tokens = si.coupled ? std::max(T, si.max_tokens) : T;
+    out.moe_regime          = moe_regime;
     out.spath               = spath;
     out.view                = std::move(view);
     out.ctx_views =
@@ -611,8 +616,8 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
 
     const bool zero_src_pure_decode =
-        is_zero_src && si.coupled && !si.domain_is_spec && cmd.is_decode_step && si.max_batch > 0 &&
-        si.max_tokens == si.max_batch;
+        is_zero_src && si.coupled && !si.domain_is_spec && !si.domain_any_ragged &&
+        cmd.is_decode_step && si.max_batch > 0 && si.max_tokens == si.max_batch;
     if (is_zero_src && si.coupled && !si.domain_is_spec && !zero_src_pure_decode) {
         execute_zero_source_non_spec(ctx, si);
         return StepSubmitStatus::Completed;
@@ -668,6 +673,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
             bin.dflash_features_out  = dfc_b;
             bin.microbatch_id        = cmd.microbatch_id;
             bin.slot_tokens          = si.coupled ? std::max(B, si.max_tokens) : B;
+            bin.moe_regime           = b.moe_regime;
             bin.graph_capture_mode   = cap_mode;
             bin.zero_source          = b.is_zero_src;
             return bin;
@@ -939,6 +945,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
             bin.dflash_features_out = dfc_b;
             bin.microbatch_id       = cmd.microbatch_id;
             bin.slot_tokens         = pp.si.coupled ? std::max(b.B, pp.si.max_tokens) : b.B;
+            bin.moe_regime          = b.moe_regime;
             bin.graph_capture_mode  = use_trunk_graph;
             bin.zero_source         = false;
             st.text_exec->forward_batched_prefix(bin, cont, ws, exec);
@@ -1073,6 +1080,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
             bin.dflash_features_out  = dfc_b;
             bin.microbatch_id        = cmd.microbatch_id;
             bin.slot_tokens          = state.si.coupled ? std::max(B, state.si.max_tokens) : B;
+            bin.moe_regime           = b.moe_regime;
             bin.graph_capture_mode   = use_trunk_graph;
             bin.zero_source          = false;
             st.text_exec->forward_batched_suffix(bin, state.cont, ple_v->embedding, norm_b, ws, exec);

@@ -75,6 +75,10 @@ struct MoeTopologySpec {
     // True iff every member of ep_group holds identical input tokens (e.g. single-replica TP x EP
     // without SP/ADP), enabling 0-AG + 1-AR fast path.
     bool ep_input_replicated             = false;
+    // True when gate_up NVFP4 activation calibration may be non-unit or per-expert device-table.
+    // Locks uncompressed BF16 packet transport uniformly across all EP peers regardless of whether
+    // an individual call supplies a host scalar or device calibration table.
+    bool calibrated_gate_up              = false;
 };
 
 // Group-consistent overflow indicator across all EP participants.

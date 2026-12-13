@@ -236,7 +236,7 @@ public:
 
         // 2. Launch SharedExpert on secondary stream overlapped with Dispatch A2A (or inline if no aux stream).
         Tensor shared_out{};
-        bool shared_overlapped = false;
+        SharedExpertJoin shared_join(exec, shared_join_ev_);
         if (need_shared) {
             shared_out = alloc_2d(arena, DType::BF16, spec_.hidden_size, local_tokens);
             ops::SharedExpertTerm sh{};
@@ -251,13 +251,11 @@ public:
 
             if (shared_view_.has_value()) {
                 const ExecutionView& sh_view = *shared_view_;
-                shared_fork_ev_.record(exec);
-                shared_fork_ev_.wait(sh_view);
+                shared_join.fork(shared_fork_ev_, sh_view);
                 ops::routed_moe(input.hidden, rspec, exp_view, routes,
                                 ops::ExpertSubset{ops::ExpertSubsetKind::None, {}}, sh,
                                 ops::MoeEpilogue::Write, shared_out, sh_arena, sh_view, sh_opts);
-                shared_join_ev_.record(sh_view);
-                shared_overlapped = true;
+                shared_join.record();
             } else {
                 ops::routed_moe(input.hidden, rspec, exp_view, routes,
                                 ops::ExpertSubset{ops::ExpertSubsetKind::None, {}}, sh,
@@ -342,7 +340,7 @@ public:
         combine_desc.max_peer_receive_bytes = peer_stride_;
         spec_.ep_group->variable_all_to_all(combine_desc, &exec);
 
-        if (shared_overlapped) { shared_join_ev_.wait(exec); }
+        shared_join.join();
 
         // 8. Combine local + remote partials, run tight [H, local_tokens] ETP/Shared AllReduce
         //    (fusing routed + shared into ONE single ETP AllReduce when shared_tp_group == etp_group),

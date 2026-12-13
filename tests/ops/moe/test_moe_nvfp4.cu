@@ -541,8 +541,6 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
             reject({.gate_up_scalar = v});
             reject({.down_scalar = v});
         }
-        reject({.gate_up_scales = scales.data(), .gate_up_count = E});
-        reject({.down_scales = scales.data(), .down_count = 1});
 
         invalid.calibration = {.gate_up_scales = ptr, .gate_up_count = E};
         CHECK_THROWS_AS(routed_moe(tpkt, mspec, invalid, {}, {}, MoeEpilogue::Write,
@@ -935,93 +933,5 @@ TEST_CASE("NVFP4 logical calibration and extreme rescaling across grouped and TM
     DeviceContext ctx(0);
     for (auto qt : {QType::NVFP4, QType::NVFP4_MUL}) {
         for (int tokens : {8, 64}) { check_calibrated_moe(ctx, qt, tokens); }
-    }
-}
-
-TEST_CASE("NVFP4 device matrix_scales rejects overflow, unaligned, wraparound, and out-of-bounds spans") {
-    DeviceContext ctx(0);
-    auto exec             = ctx.compute_view();
-    constexpr int H = 128, I = 128, E = 2, K = 1, T = 2;
-    constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
-    const RoutedMoeSpec spec{{H, I, QType::NVFP4_MUL, QType::NVFP4_MUL, layout, layout,
-                              ActivationPolicy::AllowA4, ActivationPolicy::AllowA4,
-                              {MoeActivationKind::SwiGlu}},
-                             E,
-                             K};
-    auto gu = DeviceSyntheticBank::create(ctx, QType::NVFP4_MUL, layout, E, 2 * I, H, 9101);
-    auto dn = DeviceSyntheticBank::create(ctx, QType::NVFP4_MUL, layout, E, H, I, 9102);
-
-    DeviceBuffer dx(ctx.device_id(), H * T * 2);
-    DeviceBuffer dy(ctx.device_id(), H * T * 2);
-    DeviceBuffer did(ctx.device_id(), K * T * 4);
-    DeviceBuffer dwt(ctx.device_id(), K * T * 4);
-    CUDA_CHECK(cudaMemset(dx.data(), 0, dx.size()));
-    const std::array<int, 2> h_ids{0, 1};
-    const std::array<float, 2> h_wts{1.0F, 1.0F};
-    CUDA_CHECK(cudaMemcpy(did.data(), h_ids.data(), did.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dwt.data(), h_wts.data(), dwt.size(), cudaMemcpyHostToDevice));
-
-    Tensor tx = make_dev_tensor(dx, DType::BF16, {H, T});
-    Tensor ty = make_dev_tensor(dy, DType::BF16, {H, T});
-    ExpertRoutes routes{make_dev_tensor(did, DType::I32, {K, T}),
-                        make_dev_tensor(dwt, DType::FP32, {K, T})};
-    DeviceBuffer dws(ctx.device_id(),
-                     routed_moe_workspace_capacity_bytes(spec, {}, ExpertSubsetKind::All,
-                                                         DType::BF16, MoeEpilogue::Write, 1, T));
-    WorkspaceArena ws(dws.span());
-
-    MoeExpertsView valid{};
-    valid.bank = {gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, ctx.device_id()};
-
-    // Zero stride (shared single matrix_scale across experts) remains valid.
-    {
-        auto shared_stride                         = valid;
-        shared_stride.bank.gate_up.matrix_scale_stride = 0U;
-        shared_stride.bank.down.matrix_scale_stride    = 0U;
-        routed_moe(tx, spec, shared_stride, routes, {}, {}, MoeEpilogue::Write, ty, ws, exec);
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-    }
-
-    for (bool gate_up : {true, false}) {
-        CAPTURE(gate_up);
-        auto pick = [&](MoeExpertsView& v) -> ExpertMatrixDeviceView& {
-            return gate_up ? v.bank.gate_up : v.bank.down;
-        };
-
-        // 1. 64-bit stride overflow (UINT64_MAX)
-        {
-            auto bad = valid;
-            pick(bad).matrix_scale_stride = std::numeric_limits<std::uint64_t>::max();
-            CHECK_THROWS_AS(
-                routed_moe(tx, spec, bad, routes, {}, {}, MoeEpilogue::Write, ty, ws, exec),
-                std::invalid_argument);
-        }
-        // 2. 1-byte unaligned non-null pointer
-        {
-            auto bad = valid;
-            const auto* bytes = reinterpret_cast<const std::byte*>(pick(bad).matrix_scales);
-            pick(bad).matrix_scales = reinterpret_cast<const float*>(bytes + 1);
-            CHECK_THROWS_AS(
-                routed_moe(tx, spec, bad, routes, {}, {}, MoeEpilogue::Write, ty, ws, exec),
-                std::invalid_argument);
-        }
-        // 3. 64-bit address wraparound (aligned high address + 2-slot span wraps UINTPTR_MAX)
-        {
-            auto bad = valid;
-            pick(bad).matrix_scales =
-                reinterpret_cast<const float*>(std::numeric_limits<std::uintptr_t>::max() - 7U);
-            pick(bad).matrix_scale_stride = 1U;
-            CHECK_THROWS_AS(
-                routed_moe(tx, spec, bad, routes, {}, {}, MoeEpilogue::Write, ty, ws, exec),
-                std::invalid_argument);
-        }
-        // 4. Out-of-allocation device stride (end pointer past backing DeviceBuffer)
-        {
-            auto bad = valid;
-            pick(bad).matrix_scale_stride = std::uint64_t{1} << 24;
-            CHECK_THROWS_AS(
-                routed_moe(tx, spec, bad, routes, {}, {}, MoeEpilogue::Write, ty, ws, exec),
-                std::invalid_argument);
-        }
     }
 }

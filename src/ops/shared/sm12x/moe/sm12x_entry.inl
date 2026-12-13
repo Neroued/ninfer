@@ -498,46 +498,6 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
         scores, exec.multiprocessor_count(), trigger_pdl, cuda_stream_of(exec));
 }
 
-void validate_experts(const MoeExpertsView& experts, const RoutedMoeSpec& spec,
-                      ExpertSubsetKind subset, int device) {
-    common::validate_moe_experts_device(experts, spec, subset, device);
-    const auto check_device_ptr = [&](const void* ptr, const char* msg) {
-        if (!ptr) { return; }
-        cudaPointerAttributes attr{};
-        const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
-        if (err != cudaSuccess) {
-            (void)cudaGetLastError();
-            throw std::invalid_argument(msg);
-        }
-        if (!attr.devicePointer || (attr.type != cudaMemoryTypeManaged &&
-                                    (attr.type != cudaMemoryTypeDevice || attr.device != device))) {
-            throw std::invalid_argument(msg);
-        }
-    };
-    for (const auto* table : {experts.calibration.gate_up_scales, experts.calibration.down_scales}) {
-        check_device_ptr(table, "routed_moe: calibration must be accessible on execution device");
-    }
-    if (subset != ExpertSubsetKind::None) {
-        for (const auto* m : {&experts.bank.gate_up, &experts.bank.down}) {
-            if (!common::is_moe_nvfp4_qtype(m->format)) { continue; }
-            const std::uint64_t slots =
-                m->offsets ? static_cast<std::uint64_t>(spec.experts)
-                           : (m->expert_indices ? static_cast<std::uint64_t>(m->physical_count)
-                                                : std::max<std::uint64_t>(
-                                                      static_cast<std::uint64_t>(m->physical_count),
-                                                      static_cast<std::uint64_t>(spec.experts)));
-            const std::uint64_t max_slot = slots > 0U ? (slots - 1U) : 0U;
-            check_device_ptr(m->matrix_scales,
-                             "routed_moe: NVFP4 matrix_scales must reside on execution device");
-            if (m->matrix_scale_stride > 0U && max_slot > 0U) {
-                check_device_ptr(
-                    m->matrix_scales + max_slot * m->matrix_scale_stride,
-                    "routed_moe: NVFP4 matrix_scales end exceeds device allocation");
-            }
-        }
-    }
-}
-
 SharedExpertSpec validate_routed_common(const Tensor* x_bf16, std::int32_t tokens,
                                         const RoutedMoeSpec& spec, const MoeExpertsView& experts,
                                         const ExpertRoutes* routes, ExpertSubset subset,
@@ -551,7 +511,7 @@ SharedExpertSpec validate_routed_common(const Tensor* x_bf16, std::int32_t token
     if (routes != nullptr && subset.kind != ExpertSubsetKind::None) {
         common::validate_moe_routes(*routes, spec.top_k, tokens, true, exec.device_id());
     }
-    validate_experts(experts, spec, subset.kind, exec.device_id());
+    common::validate_moe_experts_device(experts, spec, subset.kind, exec.device_id());
     const auto shared_spec = infer_shared_spec(shared, spec.ffn.hidden, spec.ffn.activation);
     common::validate_shared_expert_spec(shared_spec, spec.ffn.hidden);
     common::validate_shared_expert_term(shared, shared_spec, tokens, exec.device_id());
@@ -839,7 +799,7 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
                                     true, exec.device_id());
     common::validate_moe_subset(subset, spec.routed.experts, true, exec.device_id());
     common::validate_moe_hit_counter(opts.hit_counter, spec.routed.experts);
-    validate_experts(weights.routed, spec.routed, subset.kind, exec.device_id());
+    common::validate_moe_experts_device(weights.routed, spec.routed, subset.kind, exec.device_id());
 
     auto scope = workspace.scope();
 

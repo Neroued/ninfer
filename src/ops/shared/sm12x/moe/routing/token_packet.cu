@@ -41,6 +41,8 @@ __global__ void pack_token_packet_kernel(const __nv_bfloat16* __restrict__ x,
     }
 
     // 2. Pack activation payload according to opaque layout tag
+    std::size_t act_written   = 0;
+    std::size_t scale_written = 0;
     if (layout.tag == common::kMoePacketTagBf16) {
         auto* dst4       = reinterpret_cast<uint4*>(pkt + layout.act_offset);
         const auto* src4 = reinterpret_cast<const uint4*>(xt);
@@ -48,6 +50,7 @@ __global__ void pack_token_packet_kernel(const __nv_bfloat16* __restrict__ x,
         for (int i = tid; i < vecs; i += blockDim.x) {
             dst4[i] = valid ? src4[i] : make_uint4(0, 0, 0, 0);
         }
+        act_written = static_cast<std::size_t>(vecs) * sizeof(uint4);
     } else if (layout.tag == common::kMoePacketTagFp8Group128) {
         // 1 warp per 128-element group (4 elements per lane)
         auto* q_dst       = reinterpret_cast<std::uint8_t*>(pkt + layout.act_offset);
@@ -83,6 +86,8 @@ __global__ void pack_token_packet_kernel(const __nv_bfloat16* __restrict__ x,
                 static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8) |
                 (static_cast<std::uint32_t>(b[2]) << 16) | (static_cast<std::uint32_t>(b[3]) << 24);
         }
+        act_written   = static_cast<std::size_t>(groups) * 128U;
+        scale_written = static_cast<std::size_t>(groups) * sizeof(float);
     } else if (layout.tag == common::kMoePacketTagMxfp8) {
         // 1 thread per 32-element MXFP8 group
         auto* q_dst      = reinterpret_cast<std::uint8_t*>(pkt + layout.act_offset);
@@ -117,6 +122,8 @@ __global__ void pack_token_packet_kernel(const __nv_bfloat16* __restrict__ x,
                 q_dst[base + j] = __nv_cvt_float_to_fp8(vals[j] * inv, __NV_SATFINITE, __NV_E4M3);
             }
         }
+        act_written   = static_cast<std::size_t>(groups) * 32U;
+        scale_written = static_cast<std::size_t>(groups);
     } else if (layout.tag == common::kMoePacketTagNvfp4) {
         auto* q_dst      = reinterpret_cast<std::uint8_t*>(pkt + layout.act_offset);
         auto* s_dst      = reinterpret_cast<std::uint8_t*>(pkt + layout.scale_offset);
@@ -131,6 +138,24 @@ __global__ void pack_token_packet_kernel(const __nv_bfloat16* __restrict__ x,
                 s_dst[g]                                 = 0;
             }
         }
+        act_written   = static_cast<std::size_t>(groups) * 8U;
+        scale_written = static_cast<std::size_t>(groups);
+    }
+
+    // 3. Zero alignment padding so whole-packet AllGather never reads uninitialized bytes.
+    for (std::size_t b = act_written + static_cast<std::size_t>(tid); b < layout.act_bytes;
+         b += blockDim.x) {
+        pkt[layout.act_offset + b] = std::byte{0};
+    }
+    for (std::size_t b = scale_written + static_cast<std::size_t>(tid); b < layout.scale_bytes;
+         b += blockDim.x) {
+        pkt[layout.scale_offset + b] = std::byte{0};
+    }
+    const std::size_t tail_begin =
+        layout.id_offset + static_cast<std::size_t>(top_k) * sizeof(std::int32_t);
+    for (std::size_t b = tail_begin + static_cast<std::size_t>(tid); b < layout.bytes_per_token;
+         b += blockDim.x) {
+        pkt[b] = std::byte{0};
     }
 }
 

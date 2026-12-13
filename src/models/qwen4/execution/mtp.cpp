@@ -157,6 +157,9 @@ comm::MoeTopologySpec make_moe_spec(const TextConfig& text, const MoeFfnWeights&
     spec.host_offload_busy    = bindings.host_offload_busy;
     spec.cpu_exec             = bindings.cpu_exec;
     spec.ep_input_replicated  = replicated;
+    spec.calibrated_gate_up   = (m.calibration.gate_up_scales != nullptr ||
+                                 (m.calibration.gate_up_scalar != 0.0F &&
+                                  m.calibration.gate_up_scalar != 1.0F));
     spec.routing = {static_cast<int>(text.hidden_size),         static_cast<int>(text.num_experts),
                     static_cast<int>(text.num_experts_per_tok), ops::MoeRoutingKind::TopKSoftmax,
                     text.shared_expert_intermediate_size != 0,  true};

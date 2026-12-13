@@ -146,6 +146,8 @@ struct BatchedStepBinding {
     std::int32_t W              = 1;
     std::int32_t H              = 0;
     std::int32_t T              = 1; // W * B
+    std::int32_t collective_slot_tokens = 0;
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
     AdpSlotPlan adp_plan{};
 
@@ -247,6 +249,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     CompletionEvent pp_ctrl_ev_b;
     std::vector<bool> slot_had_output;
     std::vector<OutputStagingLayout> slot_output_layout;
+    std::vector<AdpSlotPlan> slot_adp_plan;
     std::vector<PendingDecisionState> pending_decisions;
     std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
                        common::DecodeGraphKeyHash>

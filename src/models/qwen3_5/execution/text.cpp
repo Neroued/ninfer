@@ -1286,6 +1286,7 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                 (void)mb->dispatch_and_compute(din, lw.moe.device_experts, slice_out, moe_ws, exec);
             }
             if (!zero_source && T_loc > 0) {
+                zero_tail_cols(slice_out, slice_len, slice_slot, exec);
                 Tensor full_out =
                     ws.alloc_tensor(DType::BF16, {H, slice_slot * static_cast<std::int32_t>(lanes)});
                 group_all_gather(comm_.tp_group, slice_out, full_out, exec);
@@ -1330,7 +1331,7 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
             run_layer_ffn(i, dummy_res, 0, pad, Tensor{}, 1, false, in.graph_capture_mode, true,
-                          comm::MoeRegime::Prefill, workspace, exec);
+                          in.moe_regime, workspace, exec);
         }
         return;
     }
@@ -1424,7 +1425,7 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
         }
         const std::int32_t ffn_toks = (pcp_split_active || sp_active) ? n_loc : N;
         run_layer_ffn(i, active_res, ffn_toks, T_slot, Tensor{}, 1, sp_active,
-                      in.graph_capture_mode, false, comm::MoeRegime::Prefill, workspace, exec);
+                      in.graph_capture_mode, false, in.moe_regime, workspace, exec);
         auto* partition =
             pcp_split_active ? comm_.pcp_group : (sp_active ? comm_.sp_group : nullptr);
         finish_layer(i, active_res, residual, in.dflash_captures, n_pad, partition, workspace,
@@ -1486,7 +1487,7 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
             run_layer_ffn(i, dummy_res, 0, pad, Tensor{}, 1, false, in.graph_capture_mode, true,
-                          comm::MoeRegime::Decode, workspace, exec);
+                          in.moe_regime, workspace, exec);
         }
         return;
     }
@@ -1551,7 +1552,7 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
                                    workspace, exec);
         }
         run_layer_ffn(i, active_res, sp_active ? active_res.ne[1] : T, T_slot, in.valid_columns, W,
-                      sp_active, in.graph_capture_mode, false, comm::MoeRegime::Decode, workspace,
+                      sp_active, in.graph_capture_mode, false, in.moe_regime, workspace,
                       exec);
         finish_layer(i, active_res, residual, in.dflash_captures, T,
                      sp_active ? comm_.sp_group : nullptr, workspace, exec);
@@ -1608,7 +1609,7 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
     const auto& tc = cfg_.text;
     for (std::size_t i = 0; i < w_.layers.size(); ++i) {
         const auto& lw = w_.layers[i];
-        auto* mb       = comm_.moe_backend_for_layer(i);
+        auto* mb       = comm_.moe_backend_for_layer(i, in.moe_regime);
         auto lsc       = workspace.scope();
         // Fixed deterministic workspace offsets before capture so graph replay matches Phase 2!
         Tensor hnorm            = workspace.alloc_tensor(DType::BF16, {H, T});

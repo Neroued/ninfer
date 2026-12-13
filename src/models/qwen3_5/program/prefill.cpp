@@ -18,6 +18,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const auto& rid          = st.topo.rank(st.config.rank);
     const std::int32_t H     = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t S_all = static_cast<std::int32_t>(cmd.work.size());
+    slot_adp_plan[cmd.flight_slot] = AdpSlotPlan{};
     if (S_all <= 0) { return StepSubmitStatus::Completed; }
 
     auto work_token_len = [](const model::SequenceStepWork& w) -> std::int32_t {
@@ -395,9 +396,14 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         si.coupled ? std::max(use_adp ? adp_max_mtp_pairs : n_pairs, si.max_mtp_pairs)
                    : (use_adp ? adp_max_mtp_pairs : n_pairs);
 
+    const auto moe_regime =
+        si.coupled ? (si.domain_any_ragged ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode)
+                   : comm::MoeRegime::Prefill;
+
     if (adp_zero_local) {
         RaggedTextStepInput rin{};
         rin.slot_tokens   = text_slot;
+        rin.moe_regime    = moe_regime;
         rin.zero_source   = true;
         rin.microbatch_id = cmd.microbatch_id;
         st.text_exec->forward_ragged(rin, norm_h, nullptr, ws, exec);
@@ -406,7 +412,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             ops::RaggedBatchView empty_rb{};
             ops::PagedKvTrackView empty_kv{};
             st.mtp_exec->forward_ragged_history(Tensor{}, Tensor{}, Tensor{}, Tensor{}, empty_rb,
-                                                empty_kv, ws, exec, mtp_slot, true);
+                                                empty_kv, ws, exec, mtp_slot, true, moe_regime);
         }
     } else {
         state_view_act.arena_base  = arena_span(ctx.device_arena);
@@ -523,6 +529,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             rin.dflash_captures     = dfc_g;
             rin.microbatch_id       = cmd.microbatch_id;
             rin.slot_tokens         = N_bucket;
+            rin.moe_regime          = moe_regime;
             rin.graph_capture_mode  = true;
 
             const common::DecodeGraphKey rag_key{
@@ -578,6 +585,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             rin.vision_dst_cols = vis_cols_t;
             rin.microbatch_id   = cmd.microbatch_id;
             rin.slot_tokens     = text_slot;
+            rin.moe_regime      = moe_regime;
 
             const auto outputs = PrefillOutputs::allocate(
                 ws, H, N, st.weights.owns_lm_head && B_samp > 0, st.mtp_exec != nullptr,
@@ -640,12 +648,13 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                     st.ctx_layout.mtp_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
                     local_cp_rank, local_cp_size);
                 st.mtp_exec->forward_ragged_history(pids_t, phid_t, pen_t, cpout.rope, cpout.ragged,
-                                                    mtp_kv, ws, exec, mtp_slot, false);
+                                                    mtp_kv, ws, exec, mtp_slot, false, moe_regime);
             } else if (mtp_slot > 0 && (use_adp || si.coupled)) {
                 ops::RaggedBatchView empty_rb{};
                 ops::PagedKvTrackView empty_kv{};
                 st.mtp_exec->forward_ragged_history(Tensor{}, Tensor{}, Tensor{}, Tensor{},
-                                                    empty_rb, empty_kv, ws, exec, mtp_slot, true);
+                                                    empty_rb, empty_kv, ws, exec, mtp_slot, true,
+                                                    moe_regime);
             }
         }
 

@@ -53,6 +53,7 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
             for (std::int32_t d = 0; d < K; ++d) {
                 MtpStepInput min{};
                 min.slot_tokens        = B;
+                min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = cap_prop;
                 min.zero_source        = true;
                 Tensor dn{};
@@ -103,6 +104,7 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
                 min.valid_columns      = b.d_live;
                 min.table_rows         = b.d_rows;
                 min.mtp_kv             = b.mtp_kv;
+                min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = cap_prop;
                 min.zero_source        = false;
 
@@ -239,7 +241,8 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
         auto z_target_fn = [&]() {
             auto phase_scope = ws.scope();
             BatchedTextStepInput bin{};
-            bin.slot_tokens        = T;
+            bin.slot_tokens        = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
+            bin.moe_regime         = b.moe_regime;
             bin.microbatch_id      = cmd.microbatch_id;
             bin.graph_capture_mode = cap_z;
             bin.zero_source        = true;
@@ -269,6 +272,8 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
         bin.external_hidden_out = pp_out_wb;
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr || st.offload_moe) ? raw_wb : Tensor{};
+        bin.slot_tokens         = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
+        bin.moe_regime          = b.moe_regime;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.graph_capture_mode  = cap_mode;
         bin.zero_source         = false;
@@ -446,6 +451,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             if (z_has_mtp) {
                 MtpStepInput ain{};
                 ain.slot_tokens        = K * B;
+                ain.moe_regime         = b.moe_regime;
                 ain.graph_capture_mode = cap_z_dec;
                 ain.zero_source        = true;
                 Tensor dn{};
@@ -545,6 +551,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         ain.valid_columns      = accept_cnt;
         ain.table_rows         = b.d_rows;
         ain.mtp_kv             = b.mtp_kv;
+        ain.moe_regime         = b.moe_regime;
         ain.graph_capture_mode = cap_mode;
         ain.zero_source        = false;
         Tensor dummy_norm{};

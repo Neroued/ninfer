@@ -147,7 +147,8 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
         auto z_fn = [&]() {
             auto sc = ws.scope();
             BatchedTextStepInput bin{};
-            bin.slot_tokens        = T;
+            bin.slot_tokens        = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
+            bin.moe_regime         = b.moe_regime;
             bin.microbatch_id      = cmd.microbatch_id;
             bin.graph_capture_mode = use_trunk_graph;
             bin.zero_source        = true;
@@ -195,7 +196,8 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
         bin.mtp_conditioning_out = mtp_c;
         bin.dflash_features_out  = dfc_wb;
         bin.microbatch_id        = cmd.microbatch_id;
-        bin.slot_tokens          = T;
+        bin.slot_tokens          = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
+        bin.moe_regime           = b.moe_regime;
         bin.graph_capture_mode   = use_trunk_graph;
         bin.zero_source          = false;
         st.text_exec->forward_batched(bin, norm_wb, ws, exec);
@@ -265,7 +267,8 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
         bin.external_hidden_in  = pp_in_wb;
         bin.dflash_features_out = dfc_wb;
         bin.microbatch_id       = cmd.microbatch_id;
-        bin.slot_tokens         = T;
+        bin.slot_tokens         = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
+        bin.moe_regime          = b.moe_regime;
         bin.graph_capture_mode  = use_trunk_graph;
         bin.zero_source         = false;
         st.text_exec->forward_batched_prefix(bin, cont, ws, exec);
@@ -334,7 +337,8 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
         bin.mtp_conditioning_out = mtp_c;
         bin.dflash_features_out  = dfc_wb;
         bin.microbatch_id        = cmd.microbatch_id;
-        bin.slot_tokens          = T;
+        bin.slot_tokens          = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
+        bin.moe_regime           = b.moe_regime;
         bin.graph_capture_mode   = use_trunk_graph;
         bin.zero_source          = false;
         st.text_exec->forward_batched_suffix(bin, cont, ple_v.embedding, norm_wb, ws, exec);

@@ -86,6 +86,7 @@ struct RaggedTextStepInput {
     Tensor dflash_features_out;                     // [H * num_targets,N]
     std::uint64_t microbatch_id = 0;
     int slot_tokens             = 0;
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Prefill;
     bool graph_capture_mode     = false;
     bool zero_source            = false;
 };
@@ -102,6 +103,7 @@ struct BatchedTextStepInput {
     Tensor mtp_conditioning_out, dflash_features_out;
     std::uint64_t microbatch_id = 0;
     int slot_tokens             = 0;
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     bool graph_capture_mode     = false;
     bool zero_source            = false;
 };

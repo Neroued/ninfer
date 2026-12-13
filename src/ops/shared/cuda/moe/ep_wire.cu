@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace ninfer::ops {
@@ -857,8 +858,10 @@ void slice_token_validity(const Tensor& valid_columns, std::int32_t tokens_per_r
     if (local_tokens <= 0) { return; }
     const std::int64_t total_cols =
         static_cast<std::int64_t>(valid_columns.ne[0]) * static_cast<std::int64_t>(tokens_per_row);
-    if (static_cast<std::int64_t>(col_begin) + static_cast<std::int64_t>(local_tokens) >
-        total_cols) {
+    const std::int64_t slice_end =
+        static_cast<std::int64_t>(col_begin) + static_cast<std::int64_t>(local_tokens);
+    if (slice_end > total_cols ||
+        slice_end > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("slice_token_validity: slice exceeds valid_columns domain");
     }
     const auto src_lo = reinterpret_cast<std::uintptr_t>(valid_columns.data);

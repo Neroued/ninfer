@@ -142,11 +142,7 @@ ExpertMatrixDeviceView device_weight_bank(const WeightBankView& bank) {
     if (layout.has_matrix_scales) {
         const auto& g = bank.parent->geometry;
         if (g.matrix_scale_offset > g.bytes ||
-            g.matrix_scale_count > (g.bytes - g.matrix_scale_offset) / sizeof(float) ||
-            layout.matrix_scale_begin >= g.matrix_scale_count ||
-            (layout.matrix_scale_stride &&
-             (g.matrix_scale_count - 1 - layout.matrix_scale_begin) / layout.matrix_scale_stride <
-                 static_cast<std::uint64_t>(layout.region.count - 1))) {
+            g.matrix_scale_count > (g.bytes - g.matrix_scale_offset) / sizeof(float)) {
             throw std::out_of_range("device weight bank matrix scales exceed backing");
         }
         out.matrix_scales = reinterpret_cast<const float*>(bank.parent->data + g.matrix_scale_offset) +

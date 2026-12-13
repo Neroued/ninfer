@@ -5,6 +5,7 @@
 #include "ninfer/comm/transfer.h"
 
 #include <memory>
+#include <string_view>
 
 namespace ninfer::comm::detail {
 
@@ -15,7 +16,8 @@ void register_target_transfer_plugins(TransferBackendRegistry& reg);
 
 // Plugin factories compiled only into targets that pull in their transport/moe sources.
 [[nodiscard]] std::shared_ptr<CommBackendPlugin> make_noop_comm_plugin();
-[[nodiscard]] std::shared_ptr<CommBackendPlugin> make_nccl_comm_plugin();
+[[nodiscard]] std::shared_ptr<CommBackendPlugin>
+make_nccl_comm_plugin(std::string_view label = "nccl");
 [[nodiscard]] std::shared_ptr<CommBackendPlugin> make_roce_verbs_comm_plugin();
 
 [[nodiscard]] std::shared_ptr<TransferBackendPlugin> make_tcp_transfer_plugin();

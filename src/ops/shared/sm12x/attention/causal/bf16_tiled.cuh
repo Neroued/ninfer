@@ -22,7 +22,7 @@ namespace ninfer::ops::sm12x_attn {
 
 template <int D, int Br, int Bc, bool VIsF16, bool PagedSwa>
 __launch_bounds__((Br / 16) * 32, 1) __global__
-    void bf16_tiled_mma_kernel(CausalBatchedLaunchArgs args) {
+    void bf16_tiled_mma_kernel(const __grid_constant__ CausalBatchedLaunchArgs args) {
     constexpr int Warps   = Br / 16;
     constexpr int Threads = Warps * 32;
     constexpr int QKNt    = Bc / 8;
@@ -37,7 +37,8 @@ __launch_bounds__((Br / 16) * 32, 1) __global__
     __nv_bfloat16* k_s = q_s + Br * D;
     ValueT* v_s        = reinterpret_cast<ValueT*>(k_s + Bc * D);
 
-    const int q_head  = static_cast<int>(blockIdx.x);
+    const bool qblock_first = (args.ragged_long == nullptr && !args.split.uses_partials);
+    const int q_head  = static_cast<int>(qblock_first ? blockIdx.y : blockIdx.x);
     const int split   = static_cast<int>(blockIdx.z);
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
@@ -65,10 +66,12 @@ __launch_bounds__((Br / 16) * 32, 1) __global__
         live      = desc.seq_end;
         table_row = desc.tbl_row;
     } else {
-        const int q_block = (static_cast<int>(gridDim.y) - 1) - static_cast<int>(blockIdx.y);
-        live              = (args.valid != nullptr) ? args.valid[0] : width;
-        q0                = q_block * Br;
-        table_row         = args.tbl_rows != nullptr ? args.tbl_rows[0] : 0;
+        const int q_block =
+            qblock_first ? static_cast<int>(blockIdx.x)
+                         : ((static_cast<int>(gridDim.y) - 1) - static_cast<int>(blockIdx.y));
+        live      = (args.valid != nullptr) ? args.valid[0] : width;
+        q0        = q_block * Br;
+        table_row = args.tbl_rows != nullptr ? args.tbl_rows[0] : 0;
         if (q0 >= width) { return; }
     }
 
@@ -472,8 +475,12 @@ inline void launch_bf16_tiled_for_d(const CausalBatchedLaunchArgs& args, cudaStr
     constexpr int Bc = 64;
     const int q_blocks = args.ragged_long != nullptr ? args.ragged_max_tiles : common::div_up(args.width, Br);
     const int splits   = args.split.uses_partials ? args.split.pool_splits : 1;
-    const dim3 grid(static_cast<unsigned>(args.geom.query_heads), static_cast<unsigned>(q_blocks),
-                    static_cast<unsigned>(splits));
+    const bool qblock_first = (args.ragged_long == nullptr && !args.split.uses_partials);
+    const dim3 grid = qblock_first
+                          ? dim3(static_cast<unsigned>(q_blocks),
+                                 static_cast<unsigned>(args.geom.query_heads), 1U)
+                          : dim3(static_cast<unsigned>(args.geom.query_heads),
+                                 static_cast<unsigned>(q_blocks), static_cast<unsigned>(splits));
     const bool swa = (args.paged.swa_blocks > 0U || args.mod.sliding_window > 0U);
     constexpr std::size_t kSmem = static_cast<std::size_t>(Br + 2 * Bc) * D * 2;
     static_assert(kSmem <= 99 * 1024);

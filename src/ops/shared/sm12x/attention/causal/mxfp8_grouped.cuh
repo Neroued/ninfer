@@ -61,7 +61,7 @@ __device__ __forceinline__ int mxfp8_seq_visible_tiles(const CausalBatchedLaunch
 template <int GroupSize, bool VIsNvfp4, int TokenTile, int Warps, int Bc, int MinBlocks,
           bool FusedAppend, bool PagedSwa>
 __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kernel(
-    CausalBatchedLaunchArgs args) {
+    const __grid_constant__ CausalBatchedLaunchArgs args) {
     constexpr int D               = 256;
     constexpr int Wc              = Warps;
     constexpr int Threads         = Wc * 32;

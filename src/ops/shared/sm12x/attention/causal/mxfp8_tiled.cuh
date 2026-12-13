@@ -29,7 +29,7 @@ namespace ninfer::ops::sm12x_attn {
 
 template <bool VIsNvfp4, bool DirectOut>
 __global__ __launch_bounds__(256, 1) void causal_mxfp8_tiled_mma_kernel(
-    CausalBatchedLaunchArgs args) {
+    const __grid_constant__ CausalBatchedLaunchArgs args) {
     constexpr int D             = 256;
     constexpr int Br            = 128; // 8 warps x 16 rows
     constexpr int Bc            = 64;

@@ -1939,6 +1939,20 @@ struct ProcessRanks {
     std::array<int, 4> peers{};
     std::vector<pid_t> children;
 
+    // The socket transport synchronizes the GPU, which is illegal inside capture.
+    // Save one eager exchange at the target shape. During capture verify every
+    // collective extent and inject its recorded result via a graph-safe copy.
+    struct Exchange {
+        model::GroupId group;
+        comm::CollectiveCall call;
+        std::size_t source_bytes;
+        PinnedHostBuffer result;
+    };
+
+    std::vector<Exchange> exchanges;
+    bool record        = false;
+    std::size_t cursor = 0;
+
     explicit ProcessRanks(std::string filter) {
         process_ranks = this;
         if (const char* spec = std::getenv("NINFER_TEST_RANK_FDS")) {
@@ -2055,6 +2069,15 @@ struct PairGroup final : comm::CollectiveGroup {
         using Op = comm::Collective;
         // The PP test drives only the last stage, the sender of the acceptance counts.
         if (c.operation == Op::Broadcast && c.root == 1 && rank() == 1) { return; }
+        if (process_ranks && !process_ranks->record && !process_ranks->exchanges.empty()) {
+            const auto& ref = process_ranks->exchanges.at(process_ranks->cursor++);
+            REQUIRE(ref.group == group_id());
+            REQUIRE(ref.call == c);
+            REQUIRE(ref.source_bytes == src.bytes);
+            REQUIRE(ref.result.size() == dst.bytes);
+            copy_bytes_async(dst, ref.result.span(), *exec);
+            return;
+        }
         const auto local = (c.operation == Op::Broadcast && rank() != c.root)
                                ? std::vector<std::byte>(src.bytes)
                                : download<std::byte>(src, *exec);
@@ -2132,6 +2155,11 @@ struct PairGroup final : comm::CollectiveGroup {
                 const auto v = f32_to_bf16(sum);
                 std::memcpy(out.data() + j, &v, 2);
             }
+        }
+        if (process_ranks && process_ranks->record) {
+            auto& ref = process_ranks->exchanges.emplace_back(group_id(), c, src.bytes,
+                                                              PinnedHostBuffer(out.size()));
+            std::memcpy(ref.result.data(), out.data(), out.size());
         }
         copy_bytes(dst, {out.data(), out.size()}, *exec);
     }
@@ -2270,7 +2298,7 @@ TEST_CASE("Qwen3.5 PP and ADP replay commits count every licensed token across r
                     {reinterpret_cast<const std::byte*>(positions.data()), sizeof(positions)},
                     exec);
                 if (adp) {
-                    steps.run_adp_spec_decision({}, b, st.ws_arena, exec);
+                    steps.run_adp_spec_decision(b, st.ws_arena, exec);
                 } else {
                     steps.run_spec_decision_stage(b, st.ws_arena, exec);
                 }
@@ -3333,6 +3361,21 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         }
     }
 
+    // Check eager execution, first capture and replay on every rank, including ZeroSource.
+    enum class Wave { Eager, Record, Capture, Replay };
+    auto run_wave = [&](Qwen35InstanceState& state, model::CollectiveEnvelope& env, Wave wave) {
+        ranks.record      = wave == Wave::Record;
+        const auto misses = state.graph_suite.body_misses();
+        const auto hits   = state.graph_suite.body_hits();
+        state.gpu_backend->submit_envelope(env);
+        auto outputs = finish_step(state);
+        CHECK(state.graph_suite.body_misses() == misses + (wave == Wave::Capture));
+        CHECK(state.graph_suite.body_hits() == hits + (wave == Wave::Replay));
+        if (ranks.record) REQUIRE_FALSE(ranks.exchanges.empty());
+        if (wave == Wave::Capture) CHECK(ranks.cursor == ranks.exchanges.size());
+        return outputs;
+    };
+
     // 2. ADP + cross-replica EP (DP=TP=ADP=2, EP=4, ETP=1):
     //    active replica with 1+1 balanced ADP lanes vs ZeroSource in both Prefill (+MTP) and Decode.
     {
@@ -3345,6 +3388,8 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         opt.parallel.vocab_tp_size = 1;
         opt.moe_backend            = "ep_dense_agrs";
         opt.speculative            = model::SpeculativeKind::Mtp;
+        opt.enable_graph           = true;
+        opt.draft_tokens           = 1;
         opt.rank                   = ranks.rank;
         Qwen35InstanceState state(opt);
         bind_pages(state);
@@ -3373,7 +3418,7 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
             check_experts(state, row, pre0.work[static_cast<std::size_t>(row)].input_tokens.back());
         }
 
-        // Follow with coupled Decode (active replica has Bs=1, si.max_tokens=2 vs ZeroSource)
+        // The busiest lane has one row on this two-row replica.
         model::StepCommand dec0{};
         dec0.step_id        = 21U;
         dec0.replica_id     = 0U;
@@ -3402,7 +3447,31 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
             const auto row = static_cast<int>(rid.adp.rank);
             check_experts(state, row, dec0.work[static_cast<std::size_t>(row)].input_tokens.back());
         }
+
+        dec0.mode         = model::StepMode::SpeculativeVerify;
+        dec0.verify_width = dec1.verify_width = 2;
+        for (auto& row : dec0.work) {
+            row.kind         = model::SequenceWorkKind::SpecVerify;
+            row.draft_budget = 1;
+            row.token_offset = 3;
+        }
+        for (auto wave : {Wave::Record, Wave::Capture, Wave::Replay}) {
+            dec0.use_graph = dec1.use_graph = wave != Wave::Record;
+            dec0.graph_bucket_rows = dec1.graph_bucket_rows = dec0.use_graph ? 2U : 0U;
+            dec0.step_id = dec1.step_id = ++env.step_id;
+            env.replica_commands        = {dec0, dec1};
+            const auto outs             = run_wave(state, env, wave);
+            REQUIRE(outs.size() == (replica == 0U ? 2U : 0U));
+            for (const auto& out : outs) {
+                CHECK_FALSE(out.generated_tokens.empty());
+                CHECK(out.generated_tokens.size() <= 2U);
+                for (auto tok : out.generated_tokens)
+                    CHECK(static_cast<std::uint32_t>(tok) < state.weights.token_domain());
+            }
+        }
     }
+    ranks.exchanges.clear();
+    ranks.cursor = 0;
 
     // 3. Coupled ADP decode with 9 odd-seq_id rows (eager B_slot=9 vs graph bucket 10) and
     //    distinct per-row grammar masks -> decode_outputs must return exact per-request tokens.
@@ -3440,9 +3509,8 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         dec0.replica_id        = 0U;
         dec0.mode              = model::StepMode::Decode;
         dec0.is_decode_step    = true;
-        dec0.use_graph         = true;
         dec0.graph_bucket_rows = 10U;
-        for (int i = 0; i < 9; ++i) {
+        for (int i = 0; i < 10; ++i) {
             model::SequenceStepWork w{};
             w.request_id       = static_cast<std::uint64_t>(2 * i + 1);
             w.seq_id           = static_cast<std::uint64_t>(2 * i + 1); // all on adp_rank = 1
@@ -3467,24 +3535,34 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         dec1.replica_id        = 1U;
         dec1.mode              = model::StepMode::ZeroSource;
         dec1.is_decode_step    = true;
-        dec1.use_graph         = true;
         dec1.graph_bucket_rows = 10U;
 
         model::CollectiveEnvelope env{};
-        env.step_id          = 30U;
-        env.flight_slot      = 0U;
-        env.replica_commands = {dec0, dec1};
-        state.gpu_backend->submit_envelope(env);
-        const auto outs = finish_step(state);
-        if (replica == 0U) {
-            REQUIRE(outs.size() == 9U);
-            for (std::size_t i = 0; i < 9U; ++i) {
-                REQUIRE(outs[i].generated_tokens.size() == 1U);
-                CHECK(outs[i].seq_id == static_cast<std::uint64_t>(2 * i + 1));
-                CHECK(outs[i].generated_tokens[0] == static_cast<TokenId>(100 + i));
+        // A peer veto must keep the 9-row wave eager. Record a full bucket
+        // for the graph transport, then drop the last row and vary the live
+        // grammar masks between capture and replay.
+        env.step_id = 29U;
+        for (auto wave : {Wave::Eager, Wave::Record, Wave::Capture, Wave::Replay}) {
+            dec0.step_id = dec1.step_id = ++env.step_id;
+            dec0.flight_slot = dec1.flight_slot = env.flight_slot = env.step_id % 2;
+            dec0.use_graph       = wave != Wave::Record;
+            dec1.use_graph       = wave == Wave::Capture || wave == Wave::Replay;
+            env.replica_commands = {dec0, dec1};
+            auto& rows           = env.replica_commands.front().work;
+            if (wave != Wave::Record) rows.pop_back();
+            if (wave == Wave::Replay) std::ranges::reverse(rows);
+            const auto outs = run_wave(state, env, wave);
+            REQUIRE(outs.size() == (replica == 0U ? rows.size() : 0U));
+            for (std::size_t j = 0; j < outs.size(); ++j) {
+                const auto& row = rows[j];
+                REQUIRE(outs[j].generated_tokens.size() == 1U);
+                CHECK(outs[j].request_id == row.request_id);
+                CHECK(outs[j].seq_id == row.seq_id);
+                CHECK(outs[j].generated_tokens[0] == static_cast<TokenId>(100 + row.table_row));
             }
         }
     }
+    ranks.exchanges.clear();
 
     // 4. Coupled hybrid Decode (Replica 0) + Prefill (Replica 1) must select ONE uniform
     //    MoeRegime::Prefill across both replicas, even after pure-Decode graph capture.

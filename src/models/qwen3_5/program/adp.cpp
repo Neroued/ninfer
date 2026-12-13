@@ -10,6 +10,21 @@
 
 namespace ninfer::models::qwen3_5 {
 
+const AdpSlotPlan& Qwen35StepExecutor::plan_adp_step(const model::StepCommand& cmd,
+                                                     const EnvelopeSyncInfo& si) {
+    // Both active and ZeroSource replicas use the domain lane maximum. This
+    // makes the captured collective extent a function of the graph key (B_slot, W).
+    auto& plan = slot_adp_plan[cmd.flight_slot];
+    std::span<const std::uint32_t> buckets;
+    if (cmd.use_graph && st.config.enable_graph && !st.offload_moe && si.domain_use_graph &&
+        !si.domain_any_ragged) {
+        buckets = st.runtime_desc.model_spec.graph_buckets;
+    }
+    const auto min_slot = std::max(si.max_batch, static_cast<std::int32_t>(forced_adp_b_slot));
+    compute_adp_slot_plan(cmd, adp_lane_counts, std::max(1, min_slot), buckets, plan);
+    return plan;
+}
+
 BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContext& ctx,
                                                              const EnvelopeSyncInfo& si,
                                                              bool is_spec) {
@@ -17,15 +32,12 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     const auto& exec       = ctx.compute_stream;
     const auto& rid        = st.topo.rank(st.config.rank);
     const std::int32_t H   = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
-    const std::int32_t W   = is_spec ? std::max<std::int32_t>(1, static_cast<std::int32_t>(cmd.verify_width)) : 1;
-    const bool use_graph   = cmd.use_graph && st.config.enable_graph && !st.offload_moe && !si.coupled;
-
-    const auto plan = compute_adp_slot_plan(
-        cmd, rid.adp.size, rid.adp.rank, use_graph,
-        st.runtime_desc.model_spec.graph_buckets, forced_adp_b_slot);
-    const std::int32_t B_all     = plan.B_all;
+    const std::int32_t W =
+        is_spec ? std::max(static_cast<std::int32_t>(cmd.verify_width), si.verify_w) : 1;
+    const auto& plan             = plan_adp_step(cmd, si);
+    const std::int32_t B_all     = static_cast<std::int32_t>(cmd.work.size());
     const std::int32_t B_slot    = plan.B_slot;
-    const std::int32_t B_all_pad = plan.B_all_pad;
+    const std::int32_t B_all_pad = static_cast<std::int32_t>(rid.adp.size) * B_slot;
     const std::int32_t T_all     = W * B_all_pad;
 
     const bool split_head_decision = (!is_spec && cmd.split_head_decision);
@@ -137,29 +149,28 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     const std::size_t lane_off_emb = lane_off_i32 * static_cast<std::size_t>(W);
 
     BatchedStepBinding out{};
-    out.is_zero_src         = false;
-    out.is_spec             = is_spec;
-    out.any_pen             = any_pen;
-    out.any_ms              = any_ms;
-    out.any_lp              = any_lp;
-    out.max_top_lp_k        = max_top_lp_k;
-    out.any_spec_grammar    = any_spec_grammar;
-    out.split_head_decision = split_head_decision;
-    out.use_graph           = use_graph;
-    out.is_adp              = true;
-    out.B_act               = B_all;
-    out.B                   = B_all_pad;
-    out.B_slot              = B_slot;
-    out.W                   = W;
-    out.H                   = H;
-    out.T                   = T_all;
+    out.is_zero_src            = false;
+    out.is_spec                = is_spec;
+    out.any_pen                = any_pen;
+    out.any_ms                 = any_ms;
+    out.any_lp                 = any_lp;
+    out.max_top_lp_k           = max_top_lp_k;
+    out.any_spec_grammar       = any_spec_grammar;
+    out.split_head_decision    = split_head_decision;
+    out.use_graph              = plan.use_graph;
+    out.B_act                  = B_all;
+    out.B                      = B_all_pad;
+    out.B_slot                 = B_slot;
+    out.W                      = W;
+    out.H                      = H;
+    out.T                      = T_all;
     out.collective_slot_tokens = si.coupled ? std::max(W * B_slot, si.max_tokens) : (W * B_slot);
-    out.moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
-                                                          : comm::MoeRegime::Decode;
-    out.adp_plan            = plan;
-    out.spath               = any_lp ? common::SamplingPathKind::CandidateLogprob
-                                     : (any_ms ? common::SamplingPathKind::CandidateMasked
-                                               : common::SamplingPathKind::FastGreedy);
+    out.moe_regime =
+        (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode;
+    out.adp_plan = &plan;
+    out.spath    = any_lp ? common::SamplingPathKind::CandidateLogprob
+                          : (any_ms ? common::SamplingPathKind::CandidateMasked
+                                    : common::SamplingPathKind::FastGreedy);
 
     // Global slot-aligned tensors [B_all_pad]
     out.d_host_tok = meta_tensor(st.meta_layout.tokens_off, DType::I32, {B_all_pad});
@@ -259,7 +270,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
     };
 
     auto body_fn = [&]() {
-        const std::size_t lane_i32_off = static_cast<std::size_t>(b.adp_plan.adp_rank) *
+        const std::size_t lane_i32_off = static_cast<std::size_t>(b.adp_plan->adp_rank) *
                                          static_cast<std::size_t>(Bs) * sizeof(std::int32_t);
         Tensor tok_loc(
             g_resolved_tok.memory_span().subspan(lane_i32_off, static_cast<std::size_t>(Bs) * 4U),
@@ -296,7 +307,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
         bin.external_hidden_out = pp_out_loc;
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr) ? raw_loc : Tensor{};
-        bin.slot_tokens         = si.coupled ? std::max(Bs, si.max_tokens) : Bs;
+        bin.slot_tokens         = b.collective_slot_tokens;
         bin.moe_regime          = b.moe_regime;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.graph_capture_mode  = b.use_graph;
@@ -392,9 +403,7 @@ void Qwen35StepExecutor::run_adp_decode_head(const BatchedStepBinding& b, Worksp
     }
 }
 
-void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/,
-                                               const EnvelopeSyncInfo& si,
-                                               const BatchedStepBinding& b, WorkspaceArena& ws,
+void Qwen35StepExecutor::run_adp_spec_proposal(const BatchedStepBinding& b, WorkspaceArena& ws,
                                                const ExecutionView& exec) {
     const std::int32_t H    = b.H;
     const std::int32_t Bs   = b.B_slot;
@@ -402,7 +411,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
     const std::int32_t W    = b.W;
     const std::int32_t K    = W - 1;
     const std::size_t lane_slot_off =
-        static_cast<std::size_t>(b.adp_plan.adp_rank) * static_cast<std::size_t>(Bs);
+        static_cast<std::size_t>(b.adp_plan->adp_rank) * static_cast<std::size_t>(Bs);
 
     const common::DecodeGraphKey prop_key{
         static_cast<std::uint32_t>(Bs),
@@ -460,7 +469,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                 min.valid_columns      = b.d_llive;
                 min.table_rows         = b.d_lrows;
                 min.mtp_kv             = b.mtp_kv;
-                min.slot_tokens        = si.coupled ? std::max(Bs, si.max_batch) : Bs;
+                min.slot_tokens        = Bs;
                 min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = b.use_graph;
                 min.zero_source        = false;
@@ -561,7 +570,6 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
 }
 
 void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
-                                             const EnvelopeSyncInfo& si,
                                              const BatchedStepBinding& b, WorkspaceArena& ws,
                                              const ExecutionView& exec) {
     const auto& rid          = st.topo.rank(st.config.rank);
@@ -573,7 +581,7 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
     const std::int32_t T_loc = W * Bs;
     const std::int32_t T_all = W * Ball;
     const std::size_t lane_slot_off =
-        static_cast<std::size_t>(b.adp_plan.adp_rank) * static_cast<std::size_t>(Bs);
+        static_cast<std::size_t>(b.adp_plan->adp_rank) * static_cast<std::size_t>(Bs);
     const bool has_pp = (rid.pp.size > 1U && st.stage_rt != nullptr);
     const ExecutionView& p_exec =
         st.comm_bindings.pipeline_exec ? *st.comm_bindings.pipeline_exec : exec;
@@ -648,7 +656,7 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
         bin.external_hidden_out = pp_out_loc;
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr) ? raw_loc : Tensor{};
-        bin.slot_tokens         = si.coupled ? std::max(T_loc, si.max_tokens) : T_loc;
+        bin.slot_tokens         = b.collective_slot_tokens;
         bin.moe_regime          = b.moe_regime;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.graph_capture_mode  = b.use_graph;
@@ -678,8 +686,7 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
     }
 }
 
-void Qwen35StepExecutor::run_adp_spec_decision(const EnvelopeSyncInfo& si,
-                                               const BatchedStepBinding& b, WorkspaceArena& ws,
+void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, WorkspaceArena& ws,
                                                const ExecutionView& exec,
                                                bool capture_verify_head_only) {
     const auto& rid          = st.topo.rank(st.config.rank);
@@ -692,7 +699,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const EnvelopeSyncInfo& si,
     const std::int32_t T_all = W * Ball;
     const bool fast_g        = (b.spath == common::SamplingPathKind::FastGreedy);
     const std::size_t lane_slot_off =
-        static_cast<std::size_t>(b.adp_plan.adp_rank) * static_cast<std::size_t>(Bs);
+        static_cast<std::size_t>(b.adp_plan->adp_rank) * static_cast<std::size_t>(Bs);
 
     Tensor norm_all(g_norm_h.memory_span(), DType::BF16, {H, T_all});
     Tensor raw_loc(g_raw_h.memory_span(), DType::BF16, {H, T_loc});
@@ -803,7 +810,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const EnvelopeSyncInfo& si,
             ain.valid_columns      = accept_cnt_loc;
             ain.table_rows         = b.d_lrows;
             ain.mtp_kv             = b.mtp_kv;
-            ain.slot_tokens        = si.coupled ? std::max(K * Bs, K * si.max_batch) : (K * Bs);
+            ain.slot_tokens        = K * Bs;
             ain.moe_regime         = b.moe_regime;
             ain.graph_capture_mode = b.use_graph;
             ain.zero_source        = false;

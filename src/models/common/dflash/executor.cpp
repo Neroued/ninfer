@@ -19,7 +19,6 @@
 
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <stdexcept>
 
 namespace ninfer::models::common::dflash {
@@ -108,10 +107,6 @@ Window ragged_window(const ops::RaggedBatchView& batch, int capacity, std::span<
                        batch.cu_seqlens.const_memory_span(), exec);
             cu = boundaries;
         }
-        if (cu.size() != std::size_t(rows) + 1 || cu.front() != 0 ||
-            cu.back() != batch.total_tokens || !std::ranges::is_sorted(cu)) {
-            throw std::invalid_argument("DFlash: invalid packed sequence boundaries");
-        }
         for (int b = 0; b < rows; ++b) out.columns += std::min(capacity, cu[b + 1] - cu[b]);
         out.indices = ws.alloc_tensor(DType::I32, {out.columns});
     }
@@ -188,7 +183,7 @@ DFlashExecutor::DFlashExecutor(const DFlashBindings& b)
       w_(b.weights), proposal_(b.proposal), token_embedding_(b.token_embedding),
       output_head_(b.output_head), geom_(b.geometry), tp_size_(b.tp_size), vtp_size_(b.vtp_size),
       tp_group_(b.tp_group), vtp_group_(b.vtp_group) {
-    if (!w_.loaded) { return; }
+    if (!w_.loaded) { throw std::invalid_argument("DFlash weights not loaded"); }
     if (proposal_mode_ == model::ProposalHeadMode::Optimized && !proposal_.loaded) {
         throw std::invalid_argument("DFlash: missing optimized proposal head");
     }
@@ -221,9 +216,7 @@ std::array<ops::ActivationPolicy, 2> DFlashExecutor::context_policies(std::size_
 
 std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_t max_batch,
                                             std::int32_t max_block_width) const {
-    if (!w_.loaded) { return 0; }
-    if (max_tokens < 1 || max_batch < 1 || max_block_width < 1 || max_tokens == INT32_MAX ||
-        max_batch == INT32_MAX) {
+    if (max_tokens < 1 || max_batch < 1 || max_block_width < 1) {
         throw std::invalid_argument("DFlash: invalid workspace dimensions");
     }
     const auto& df = cfg_;
@@ -374,12 +367,6 @@ void DFlashExecutor::materialize_ragged(const Tensor& captured_features,
                                         WorkspaceArena& workspace, const ExecutionView& exec,
                                         std::span<const std::int32_t> host_cu) const {
     if (batch.total_tokens == 0) { return; }
-    if (!w_.loaded) { throw std::runtime_error("DFlash weights not loaded"); }
-    if (batch.total_tokens < 0 || batch.num_seqs <= 0 || batch.num_seqs == INT32_MAX ||
-        batch.cu_seqlens.ne[0] != batch.num_seqs + 1 ||
-        batch.positions.numel() != batch.total_tokens) {
-        throw std::invalid_argument("DFlash: invalid ragged materialization shape");
-    }
     materialize(captured_features, batch.positions, &batch, {}, {}, {}, state, full_kv, workspace,
                 exec, host_cu);
 }
@@ -391,13 +378,7 @@ void DFlashExecutor::materialize_prefix(const Tensor& captured_features, const T
                                         const ops::PagedKvTrackView* full_kv,
                                         WorkspaceArena& workspace,
                                         const ExecutionView& exec) const {
-    if (positions.ne[1] <= 0 || positions.ne[0] <= 0 || min_count > max_count ||
-        max_count > static_cast<std::uint32_t>(positions.ne[0]) || positions.ne[0] == INT32_MAX ||
-        positions.ne[0] > INT32_MAX / positions.ne[1] || counts.numel() != positions.ne[1]) {
-        throw std::invalid_argument("DFlash: invalid prefix materialization shape");
-    }
     if (max_count == 0U) { return; }
-    if (!w_.loaded) { throw std::runtime_error("DFlash weights not loaded"); }
     materialize(captured_features, positions, nullptr, counts, table_rows, {min_count, max_count},
                 state, full_kv, workspace, exec);
 }
@@ -497,7 +478,6 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                    const common::CoupledVocabExecutor& vocab,
                                    DFlashProposeOutputs& out, WorkspaceArena& workspace,
                                    const ExecutionView& exec) const {
-    if (!w_.loaded) { throw std::runtime_error("DFlash weights not loaded"); }
     const bool use_prop = in.proposal_head == model::ProposalHeadMode::Optimized;
     if ((proposal_mode_ && *proposal_mode_ != in.proposal_head) ||
         (use_prop && !proposal_.loaded)) {
@@ -506,9 +486,6 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
     const auto& df       = cfg_;
     const std::int32_t W = in.block_width;
     const std::int32_t B = in.anchors.ne[0];
-    if (W < 2 || B <= 0 || W > std::numeric_limits<std::int32_t>::max() / B) {
-        throw std::invalid_argument("DFlash: invalid proposal block shape");
-    }
     const std::int32_t T = W * B;
     const std::int32_t H = static_cast<std::int32_t>(geom_.hidden_size);
     const std::int32_t D = static_cast<std::int32_t>(df.head_dim);

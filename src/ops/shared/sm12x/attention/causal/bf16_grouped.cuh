@@ -88,7 +88,7 @@ __device__ __forceinline__ int bf16_seq_visible_tiles(const CausalBatchedLaunchA
 
 template <int D, int GroupSize, bool VIsF16, class S, bool FusedAppend, bool PagedSwa>
 __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
-    void bf16_grouped_mma_kernel(CausalBatchedLaunchArgs args) {
+    void bf16_grouped_mma_kernel(const __grid_constant__ CausalBatchedLaunchArgs args) {
     constexpr int M          = S::kQueryRows;
     constexpr int N          = S::kKeyRows;
     constexpr int NK         = N / S::kWarpsKV;

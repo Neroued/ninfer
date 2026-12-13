@@ -222,7 +222,8 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     }
 
     if (batch_size == 1 && width > grouped_cap) {
-        return plan_causal_tiled_schedule(policy, geometry, codec, width, 0, sms);
+        return plan_causal_tiled_schedule(policy, geometry, codec, width, 0, sms,
+                                          /*allow_4wave_mxfp8=*/true);
     }
     return plan_causal_grouped_schedule(policy, geometry, codec, batch_size, width, sms);
 }
@@ -348,9 +349,21 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
             std::max<std::int32_t>(1, div_up(window_tiles, policy.swa_min_tiles));
         max_splits = std::min(max_splits, win_split_cap);
     }
-    const auto split = compute_persistent_split_config(
+    auto split = compute_persistent_split_config(
         batch_size, geometry.kv_heads, q_tiles, sms, policy.swa_waves, max_splits,
         policy.swa_min_tiles, key_tile);
+    if (batch_size > 1 && split.pool_splits > batch_size &&
+        split.pool_splits < batch_size * 2) {
+        if (max_splits >= 2 && window_cap > 0U) {
+            const std::int32_t target_per_seq = std::clamp<std::int32_t>(
+                div_up(sms * 4, batch_size * geometry.kv_heads * q_tiles), 2, max_splits);
+            split.pool_splits   = batch_size * target_per_seq;
+            split.uses_partials = true;
+        } else {
+            split.pool_splits   = batch_size;
+            split.uses_partials = false;
+        }
+    }
     const std::size_t bytes = compute_partial_workspace_bytes(
         geometry.head_dim, geometry.query_heads, tokens, split.pool_splits, split.uses_partials);
     return ContextSwaPlan{

@@ -1141,8 +1141,601 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
 }
 
 // ============================================================================
-// REGIME 1B: PDL-Chained 1-Warp-Per-(q,h) Split Merge + Hadamard-V + Sigmoid Gate
+// REGIME 1A-WIDE: Split-D (DimWarps=2) Kernel for G == 8 (Hq/Hkv == 8)
+//   Splits D=256 across 2 warps (qf[8][2], acc[8][4]) to halve register pressure
+//   (~112 regs -> 2-4 CTAs/SM = 16 warps/SM) and reuses dead kv_dec for partial
+//   QK score exchange (<= 48.5 KiB SMEM even at N=64 FP8 -> 2 CTAs/SM!).
+//   - Warps=4, N=32: Decode/short-Q (T=1..8) and small-SM random fallback
+//   - Warps=8, N=64: Large-SM random prefill fallback (OnlyFallback=true)
 // ============================================================================
+template <common::KvCodecKind Codec, int N>
+__host__ __device__ constexpr int qsa_split_d_smem_bytes() {
+    constexpr int kDecBytes = N * 256 * static_cast<int>(sizeof(std::uint16_t));
+    constexpr int kMlBytes  = (N / 16) * 8 * 2 * static_cast<int>(sizeof(float)); // SeqWarps * G * 2
+    constexpr int kTail     = qsa_kv_raw_bytes<Codec>(N) + qsa_kv_scale_smem_bytes<Codec>(N);
+    return kDecBytes + (kTail > kMlBytes ? kTail : kMlBytes);
+}
+
+template <common::KvCodecKind Codec, int Warps, int N, bool IsRagged, bool OnlyFallback>
+__global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_gqa_split_d_kernel(
+    const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+    static_assert(Warps == 4 || Warps == 8);
+    static_assert((Warps == 4 && N == 32) || (Warps == 8 && N == 64));
+    constexpr int G              = 8;
+    constexpr int kDimWarps      = 2;
+    constexpr int kSeqWarps      = Warps / kDimWarps; // 2 or 4
+    constexpr int kThreads       = Warps * 32;
+    constexpr int kBlocksPerTile = N / 4; // 8 or 16
+    constexpr int kD             = 256;
+    constexpr int kHalfD         = 128;
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int seq_w  = warp >> 1; // 0..kSeqWarps-1
+    const int slice  = warp & 1;  // 0: d=0..127, 1: d=128..255
+    const int d_base = slice * kHalfD;
+    const int gid    = lane >> 2;
+    const int lid    = lane & 3;
+
+    const int Q = a.is_ragged ? a.tokens : (a.tokens * a.batch);
+    int q       = 0;
+    int hkv     = 0;
+    int split   = 0;
+    if constexpr (OnlyFallback) {
+        const int sp_stride = a.max_splits_q;
+        const int qh_pair   = static_cast<int>(blockIdx.x) / sp_stride;
+        split               = static_cast<int>(blockIdx.x) - qh_pair * sp_stride;
+        q                   = qh_pair / a.geom.kv_heads;
+        hkv                 = qh_pair - q * a.geom.kv_heads;
+        const auto* tiles   = static_cast<const QsaUnionTile*>(a.ws_union_tiles);
+        int tile_idx        = 0;
+        if constexpr (IsRagged) {
+            tile_idx = q >> 3;
+        } else {
+            const int b = q / a.tokens;
+            const int t = q - b * a.tokens;
+            tile_idx    = b * ((a.tokens + 7) >> 3) + (t >> 3);
+        }
+        if (tiles[tile_idx].kind != QsaUnionTile::kKindFallback) { return; }
+    } else {
+        const int qh_pair = static_cast<int>(blockIdx.x) / a.max_splits_q;
+        split             = static_cast<int>(blockIdx.x) - qh_pair * a.max_splits_q;
+        q                 = qh_pair / a.geom.kv_heads;
+        hkv               = qh_pair - q * a.geom.kv_heads;
+    }
+    if (q >= Q || hkv >= a.geom.kv_heads) { return; }
+
+    int seg = 0;
+    if constexpr (IsRagged) {
+        seg = locate_ragged_seq_gqa(a.cu_seqlens, a.num_seqs, q);
+    } else {
+        seg         = q / a.tokens;
+        const int t = q - seg * a.tokens;
+        if (a.valid_cols != nullptr && t >= a.valid_cols[seg]) {
+            if (a.max_splits_q > 1 && split == 0 && tid == 0) {
+                for (int h = 0; h < G; ++h) {
+                    const std::int64_t slot0 =
+                        (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads +
+                        hkv * G + h;
+                    a.ws_ml[slot0 * 2 + 1] = -1.0F;
+                }
+            }
+            if (a.max_splits_q > 1 && tid == 0) { pdl::trigger_dependents(); }
+            return;
+        }
+    }
+
+    const int pos      = a.positions[q];
+    const int first_qh = hkv * G;
+    if (pos < 0) {
+        if (split == 0) {
+            auto* ob = static_cast<__nv_bfloat16*>(a.out) +
+                       (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
+            for (int i = tid; i < G * (kD / 8); i += kThreads) {
+                common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
+            }
+            if (a.max_splits_q > 1 && tid < G) {
+                const std::int64_t slot0 =
+                    (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads +
+                    first_qh + tid;
+                a.ws_ml[slot0 * 2 + 1] = -1.0F;
+            }
+        }
+        if (a.max_splits_q > 1 && tid == 0) { pdl::trigger_dependents(); }
+        return;
+    }
+
+    const int C        = (pos + 1) / 4;
+    const int tail_len = (pos + 1) & 3;
+    const int bcnt     = min(a.top_k, min(C, a.block_counts[q]));
+    const int total_b  = bcnt + (tail_len > 0 ? 1 : 0);
+    const int n_splits = a.max_splits_q;
+    const int min_blk  = (n_splits > 32) ? 8 : 16;
+    const int eff_splits =
+        (OnlyFallback || n_splits <= 1)
+            ? n_splits
+            : ((total_b <= min_blk) ? 1 : min(n_splits, (total_b + min_blk - 1) / min_blk));
+    if (split >= eff_splits) {
+        if (n_splits > 1 && tid == 0) { pdl::trigger_dependents(); }
+        return;
+    }
+
+    const int blk_begin = (eff_splits > 1) ? ((split * total_b) / eff_splits) : 0;
+    const int blk_end   = (eff_splits > 1) ? (((split + 1) * total_b) / eff_splits) : total_b;
+    if (blk_begin >= blk_end) {
+        if (n_splits > 1) {
+            if (tid < G) {
+                const std::int64_t slot =
+                    (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads +
+                    first_qh + tid;
+                a.ws_ml[slot * 2 + 0] = -CUDART_INF_F;
+                a.ws_ml[slot * 2 + 1] = 0.0F;
+            }
+            if (tid == 0) { pdl::trigger_dependents(); }
+        } else {
+            auto* ob = static_cast<__nv_bfloat16*>(a.out) +
+                       (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
+            for (int i = tid; i < G * (kD / 8); i += kThreads) {
+                common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
+            }
+        }
+        return;
+    }
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    auto* kv_dec = reinterpret_cast<std::uint16_t*>(smem);
+    auto* kv_raw = smem + N * kD * sizeof(std::uint16_t);
+    auto* sm_sc  = kv_raw + qsa_kv_raw_bytes<Codec>(N);
+
+    __shared__ const std::uint8_t* sm_ptrs[2][kBlocksPerTile];
+    __shared__ std::uint16_t sm_tok0[2][kBlocksPerTile];
+    __shared__ std::uint8_t sm_lens[2][kBlocksPerTile];
+
+    // Stage 8 query heads into kv_dec[0..7] and load half-D transposed Matrix-B qf[8][2]
+    for (int h = warp; h < G; h += Warps) {
+        const auto* q_in =
+            static_cast<const __nv_bfloat16*>(a.query) +
+            (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh + h) * kD;
+        auto* dst = kv_dec + h * kD + common::swizzle_xor_64(h, lane * 8);
+        prepare_q_head_to_smem_warp<Codec>(q_in, dst, lane);
+    }
+    __syncthreads();
+
+    unsigned qf[8][2];
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int r = lane & 7;
+        const int d = d_base + ks * 16 + ((lane >> 3) & 1) * 8;
+        common::ldmatrix_x2(qf[ks][0], qf[ks][1],
+                            common::smem_addr(kv_dec + r * kD + common::swizzle_xor_64(r, d)));
+    }
+    __syncthreads();
+
+    const int table_row         = a.table_rows[seg];
+    const std::int32_t* my_bids = a.block_ids + static_cast<std::int64_t>(q) * a.top_k;
+
+    auto resolve_meta = [&](int slot, int b_base) {
+        if (tid < kBlocksPerTile) {
+            const int nb = min(kBlocksPerTile, blk_end - b_base);
+            if (tid < nb) {
+                const int idx                = b_base + tid;
+                const bool is_tail           = (idx == bcnt);
+                const int g_blk              = is_tail ? C : __ldg(my_bids + idx);
+                const std::uint32_t p0_tok   = static_cast<std::uint32_t>(g_blk) * 4U;
+                const std::uint32_t page_idx = p0_tok >> a.main_desc.page_shift;
+                const std::uint64_t pg_off =
+                    resolve_logical_page_offset_any(a.main_desc, table_row, page_idx);
+                sm_ptrs[slot][tid] = (pg_off != context::kInvalidByteOffset)
+                                         ? (a.main_desc.arena_base + pg_off)
+                                         : nullptr;
+                sm_tok0[slot][tid] = static_cast<std::uint16_t>(p0_tok & a.main_desc.page_mask);
+                sm_lens[slot][tid] = static_cast<std::uint8_t>(is_tail ? tail_len : 4);
+            } else {
+                sm_ptrs[slot][tid] = nullptr;
+                sm_tok0[slot][tid] = 0U;
+                sm_lens[slot][tid] = 0U;
+            }
+        }
+    };
+
+    float acc[8][4]{};
+    float m_head[2] = {-CUDART_INF_F, -CUDART_INF_F};
+    float l_head[2] = {0.0F, 0.0F};
+
+    int cur_slot = 0;
+    resolve_meta(cur_slot, blk_begin);
+    __syncthreads();
+    qsa_stage_kv_async<Codec, N, false, kThreads>(
+        a, hkv, sm_ptrs[cur_slot], sm_tok0[cur_slot], sm_lens[cur_slot], false, kv_dec, kv_raw,
+        sm_sc, tid);
+
+    const int src_lane      = lid * 8 + (gid >> 1);
+    const unsigned sel_perm = (gid & 1) ? 0x7632U : 0x5410U;
+
+    for (int b0 = blk_begin; b0 < blk_end; b0 += kBlocksPerTile) {
+        const int nxt_slot = cur_slot ^ 1;
+        const bool has_nxt = (b0 + kBlocksPerTile < blk_end);
+
+        common::cp_wait<0>();
+        __syncthreads();
+        if constexpr (kCodecQuantized<Codec>()) {
+            qsa_expand_kv_from_raw<Codec, N, false, kThreads>(kv_raw, kv_dec, sm_sc, tid);
+            __syncthreads();
+            qsa_stage_kv_async<Codec, N, true, kThreads>(
+                a, hkv, sm_ptrs[cur_slot], sm_tok0[cur_slot], sm_lens[cur_slot], false, kv_dec,
+                kv_raw, sm_sc, tid);
+        }
+        if (has_nxt) { resolve_meta(nxt_slot, b0 + kBlocksPerTile); }
+
+        // Half-D QK MMA: each DimWarp computes 128 dims (ks=0..7)
+        float sc[4]{};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int r = seq_w * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+            const int d = d_base + ks * 16 + (lane >> 4) * 8;
+            unsigned kf[4];
+            common::ldmatrix_x4(kf[0], kf[1], kf[2], kf[3],
+                                common::smem_addr(kv_dec + r * kD + common::swizzle_xor_64(r, d)));
+            qsa_mma_qk<Codec>(sc[0], sc[1], sc[2], sc[3], kf[0], kf[1], kf[2], kf[3], qf[ks][0],
+                              qf[ks][1]);
+        }
+
+        // Reuse dead kv_dec (first 4 KiB) to sum partial QK scores across the 2 DimWarps!
+        __syncthreads();
+        auto* sm_scores = reinterpret_cast<float4*>(kv_dec);
+        sm_scores[warp * 32 + lane] = make_float4(sc[0], sc[1], sc[2], sc[3]);
+        __syncthreads();
+        const float4 partner = sm_scores[(warp ^ 1) * 32 + lane];
+        sc[0] += partner.x;
+        sc[1] += partner.y;
+        sc[2] += partner.z;
+        sc[3] += partner.w;
+
+        // Validity mask & online softmax (identical across both DimWarps of each seq_w!)
+        const int k0  = seq_w * 16 + gid;
+        const int k1  = k0 + 8;
+        const bool v0 = (sm_ptrs[cur_slot][k0 >> 2] != nullptr) &&
+                        ((k0 & 3) < static_cast<int>(sm_lens[cur_slot][k0 >> 2]));
+        const bool v1 = (sm_ptrs[cur_slot][k1 >> 2] != nullptr) &&
+                        ((k1 & 3) < static_cast<int>(sm_lens[cur_slot][k1 >> 2]));
+        if (!v0) {
+            sc[0] = -CUDART_INF_F;
+            sc[1] = -CUDART_INF_F;
+        }
+        if (!v1) {
+            sc[2] = -CUDART_INF_F;
+            sc[3] = -CUDART_INF_F;
+        }
+        float tmax[2] = {fmaxf(sc[0], sc[2]), fmaxf(sc[1], sc[3])};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            tmax[j] = fmaxf(tmax[j], __shfl_xor_sync(0xffffffffU, tmax[j], 4));
+            tmax[j] = fmaxf(tmax[j], __shfl_xor_sync(0xffffffffU, tmax[j], 8));
+            tmax[j] = fmaxf(tmax[j], __shfl_xor_sync(0xffffffffU, tmax[j], 16));
+        }
+
+        float alpha[2] = {1.0F, 1.0F};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            if (tmax[j] > m_head[j]) {
+                alpha[j]  = (m_head[j] == -CUDART_INF_F)
+                                ? 0.0F
+                                : exp2f((m_head[j] - tmax[j]) * kQsaScaleLog2E);
+                m_head[j] = tmax[j];
+                l_head[j] *= alpha[j];
+            }
+        }
+
+        const float p0     = (sc[0] > -1e30F) ? exp2f((sc[0] - m_head[0]) * kQsaScaleLog2E) : 0.0F;
+        const float p1     = (sc[1] > -1e30F) ? exp2f((sc[1] - m_head[1]) * kQsaScaleLog2E) : 0.0F;
+        const float p2     = (sc[2] > -1e30F) ? exp2f((sc[2] - m_head[0]) * kQsaScaleLog2E) : 0.0F;
+        const float p3     = (sc[3] > -1e30F) ? exp2f((sc[3] - m_head[1]) * kQsaScaleLog2E) : 0.0F;
+        float psum[2]      = {p0 + p2, p1 + p3};
+        const unsigned pk0 = qsa_pack_p<Codec>(p0, p1);
+        const unsigned pk1 = qsa_pack_p<Codec>(p2, p3);
+        const unsigned pf0 = __byte_perm(__shfl_sync(0xffffffffU, pk0, src_lane),
+                                         __shfl_sync(0xffffffffU, pk0, src_lane + 4), sel_perm);
+        const unsigned pf1 = __byte_perm(__shfl_sync(0xffffffffU, pk1, src_lane),
+                                         __shfl_sync(0xffffffffU, pk1, src_lane + 4), sel_perm);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            psum[j] += __shfl_xor_sync(0xffffffffU, psum[j], 4);
+            psum[j] += __shfl_xor_sync(0xffffffffU, psum[j], 8);
+            psum[j] += __shfl_xor_sync(0xffffffffU, psum[j], 16);
+            l_head[j] += psum[j];
+        }
+
+        if constexpr (kCodecQuantized<Codec>()) {
+            common::cp_wait<0>();
+            __syncthreads();
+            qsa_expand_kv_from_raw<Codec, N, true, kThreads>(kv_raw, kv_dec, sm_sc, tid);
+            __syncthreads();
+            if (has_nxt) {
+                qsa_stage_kv_async<Codec, N, false, kThreads>(
+                    a, hkv, sm_ptrs[nxt_slot], sm_tok0[nxt_slot], sm_lens[nxt_slot], false, kv_dec,
+                    kv_raw, sm_sc, tid);
+            }
+        } else {
+            __syncthreads();
+            qsa_stage_kv_async<Codec, N, true, kThreads>(
+                a, hkv, sm_ptrs[cur_slot], sm_tok0[cur_slot], sm_lens[cur_slot], false, kv_dec,
+                kv_raw, sm_sc, tid);
+            common::cp_wait<0>();
+            __syncthreads();
+        }
+
+        // Half-D PV MMA: each DimWarp owns 8 output tiles (128 dims)
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            acc[n][0] *= alpha[0];
+            acc[n][1] *= alpha[1];
+            acc[n][2] *= alpha[0];
+            acc[n][3] *= alpha[1];
+            const int r = seq_w * 16 + (lane & 7) + (lane >> 4) * 8;
+            const int d = d_base + n * 16 + ((lane >> 3) & 1) * 8;
+            unsigned vf[4];
+            common::ldmatrix_x4_t(
+                vf[0], vf[1], vf[2], vf[3],
+                common::smem_addr(kv_dec + r * kD + common::swizzle_xor_64(r, d)));
+            qsa_mma_pv<Codec>(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[0], vf[1], vf[2],
+                              vf[3], pf0, pf1);
+        }
+
+        if constexpr (!kCodecQuantized<Codec>()) {
+            __syncthreads();
+            if (has_nxt) {
+                qsa_stage_kv_async<Codec, N, false, kThreads>(
+                    a, hkv, sm_ptrs[nxt_slot], sm_tok0[nxt_slot], sm_lens[nxt_slot], false, kv_dec,
+                    kv_raw, sm_sc, tid);
+            }
+        }
+        cur_slot = nxt_slot;
+    }
+
+    // Epilogue in dead kv_dec (kSeqWarps * 8 * 256 * 4 == N * 256 * 2 bytes exact!)
+    auto* red_acc = reinterpret_cast<float*>(smem);
+    auto* red_ml  = reinterpret_cast<float*>(smem + N * kD * sizeof(std::uint16_t));
+    __syncthreads();
+
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int h = lid * 2 + j;
+        if (slice == 0 && gid == 0) {
+            red_ml[(seq_w * G + h) * 2 + 0] = m_head[j];
+            red_ml[(seq_w * G + h) * 2 + 1] = l_head[j];
+        }
+        float* dst = red_acc + (seq_w * G + h) * kD + d_base;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            dst[n * 16 + gid]     = acc[n][j];
+            dst[n * 16 + gid + 8] = acc[n][j + 2];
+        }
+    }
+    __syncthreads();
+
+    const int d0 = lane * 8;
+    for (int h = warp; h < G; h += Warps) {
+        const int qh_id = first_qh + h;
+        float m_all     = -CUDART_INF_F;
+#pragma unroll
+        for (int sw = 0; sw < kSeqWarps; ++sw) {
+            const float ls = red_ml[(sw * G + h) * 2 + 1];
+            if (ls > 0.0F) { m_all = fmaxf(m_all, red_ml[(sw * G + h) * 2 + 0]); }
+        }
+        float vals[8]{};
+        float l_all = 0.0F;
+#pragma unroll
+        for (int sw = 0; sw < kSeqWarps; ++sw) {
+            const float ms = red_ml[(sw * G + h) * 2 + 0];
+            const float ls = red_ml[(sw * G + h) * 2 + 1];
+            if (ls > 0.0F && m_all > -1e30F) {
+                const float w   = exp2f((ms - m_all) * kQsaScaleLog2E);
+                l_all += w * ls;
+                const float* sp = red_acc + (sw * G + h) * kD + d0;
+                const float4 a0 = common::load_vec<float4>(sp);
+                const float4 a1 = common::load_vec<float4>(sp + 4);
+                vals[0]         = fmaf(w, a0.x, vals[0]);
+                vals[1]         = fmaf(w, a0.y, vals[1]);
+                vals[2]         = fmaf(w, a0.z, vals[2]);
+                vals[3]         = fmaf(w, a0.w, vals[3]);
+                vals[4]         = fmaf(w, a1.x, vals[4]);
+                vals[5]         = fmaf(w, a1.y, vals[5]);
+                vals[6]         = fmaf(w, a1.z, vals[6]);
+                vals[7]         = fmaf(w, a1.w, vals[7]);
+            }
+        }
+        if (n_splits > 1) {
+            const std::int64_t slot =
+                (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads + qh_id;
+            float* dst = a.ws_acc + slot * kD + d0;
+            common::store_vec(dst, make_float4(vals[0], vals[1], vals[2], vals[3]));
+            common::store_vec(dst + 4, make_float4(vals[4], vals[5], vals[6], vals[7]));
+            if (lane == 0) {
+                a.ws_ml[slot * 2 + 0] = m_all;
+                a.ws_ml[slot * 2 + 1] = l_all;
+            }
+        } else {
+            const float inv_l = (l_all > 0.0F) ? (1.0F / l_all) : 0.0F;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { vals[i] *= inv_l; }
+            if constexpr (kCodecHadV<Codec>()) { hadamard_d256_warp_contiguous(vals, lane); }
+            const auto* gate =
+                static_cast<const __nv_bfloat16*>(a.output_gate) +
+                (static_cast<std::int64_t>(q) * a.geom.query_heads + qh_id) * kD + d0;
+            const uint4 graw = common::load_vec<uint4>(gate);
+            const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
+            const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
+            const float2 g2  = common::bf16x2_bits_to_float2(graw.z);
+            const float2 g3  = common::bf16x2_bits_to_float2(graw.w);
+            vals[0] *= common::sigmoid(g0.x);
+            vals[1] *= common::sigmoid(g0.y);
+            vals[2] *= common::sigmoid(g1.x);
+            vals[3] *= common::sigmoid(g1.y);
+            vals[4] *= common::sigmoid(g2.x);
+            vals[5] *= common::sigmoid(g2.y);
+            vals[6] *= common::sigmoid(g3.x);
+            vals[7] *= common::sigmoid(g3.y);
+            auto* out = static_cast<__nv_bfloat16*>(a.out) +
+                        (static_cast<std::int64_t>(q) * a.geom.query_heads + qh_id) * kD + d0;
+            common::store_vec(out, make_uint4(common::pack_bf16x2(vals[0], vals[1]),
+                                              common::pack_bf16x2(vals[2], vals[3]),
+                                              common::pack_bf16x2(vals[4], vals[5]),
+                                              common::pack_bf16x2(vals[6], vals[7])));
+        }
+    }
+
+    if (n_splits > 1 && tid == 0) { pdl::trigger_dependents(); }
+}
+
+// ============================================================================
+// REGIME 1B: PDL-Chained Split Merge + Hadamard-V + Sigmoid Gate
+//   - Standard 1-warp-per-(q,h) merge for large Q
+//   - Dimension-parallel 4-warp merge (4 blocks/head for !HadV, 1 block/head for HadV)
+//     for small Q (up to 16x higher merge parallelism on decode!)
+// ============================================================================
+template <bool IsUnionSplit, bool HadV>
+__global__ __launch_bounds__(128) void qsa_sparse_gqa_dim_merge_kernel(
+    const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+    constexpr int kD = 256;
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int qh_idx = static_cast<int>(blockIdx.x);
+    const int q      = qh_idx / a.geom.query_heads;
+    const int h      = qh_idx % a.geom.query_heads;
+
+    pdl::wait_for_dependencies();
+
+    const std::int64_t slot0 =
+        (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads + h;
+    if (a.ws_ml[slot0 * 2 + 1] < 0.0F) { return; }
+
+    int eff_splits = a.max_splits_q;
+    if constexpr (!IsUnionSplit) {
+        const int pos        = a.positions[q];
+        const int C          = (pos >= 0) ? ((pos + 1) / 4) : 0;
+        const int tail_len   = (pos >= 0) ? ((pos + 1) - 4 * C) : 0;
+        const int blk_cnt    = min(a.top_k, max(0, a.block_counts[q]));
+        const int total_blks = blk_cnt + (tail_len > 0 ? 1 : 0);
+        const int min_blk    = (a.max_splits_q > 32) ? 8 : 16;
+        eff_splits = (total_blks <= min_blk) ? 1 : min(a.max_splits_q, (total_blks + min_blk - 1) / min_blk);
+    }
+
+    // All 4 warps compute global m_all across eff_splits in parallel via warp_max + SMEM
+    float m_local = -CUDART_INF_F;
+    for (int sp = tid; sp < eff_splits; sp += 128) {
+        const std::int64_t slot = slot0 + static_cast<std::int64_t>(sp) * a.geom.query_heads;
+        if (a.ws_ml[slot * 2 + 1] > 0.0F) { m_local = fmaxf(m_local, a.ws_ml[slot * 2 + 0]); }
+    }
+    m_local = common::warp_max(m_local);
+    __shared__ float sm_m[4];
+    if (lane == 0) { sm_m[warp] = m_local; }
+    __syncthreads();
+    const float m_all = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+
+    if constexpr (!HadV) {
+        // 4 blocks per head, each block handles 64 dims (2 dims per lane); 4 warps split sp!
+        const int d0 = static_cast<int>(blockIdx.y) * 64 + lane * 2;
+        float v0 = 0.0F, v1 = 0.0F, l_part = 0.0F;
+        for (int sp = warp; sp < eff_splits; sp += 4) {
+            const std::int64_t slot = slot0 + static_cast<std::int64_t>(sp) * a.geom.query_heads;
+            const float ls          = a.ws_ml[slot * 2 + 1];
+            if (ls > 0.0F && m_all > -1e30F) {
+                const float w   = exp2f((a.ws_ml[slot * 2 + 0] - m_all) * kQsaScaleLog2E);
+                l_part += w * ls;
+                const float2 a2 = common::load_vec<float2>(a.ws_acc + slot * kD + d0);
+                v0              = fmaf(w, a2.x, v0);
+                v1              = fmaf(w, a2.y, v1);
+            }
+        }
+        __shared__ float sm_v0[4][32];
+        __shared__ float sm_v1[4][32];
+        __shared__ float sm_l[4];
+        sm_v0[warp][lane] = v0;
+        sm_v1[warp][lane] = v1;
+        if (lane == 0) { sm_l[warp] = l_part; }
+        __syncthreads();
+        if (warp == 0) {
+            const float l_all = sm_l[0] + sm_l[1] + sm_l[2] + sm_l[3];
+            const float inv_l = (l_all > 0.0F) ? (1.0F / l_all) : 0.0F;
+            float r0          = (sm_v0[0][lane] + sm_v0[1][lane] + sm_v0[2][lane] + sm_v0[3][lane]) * inv_l;
+            float r1          = (sm_v1[0][lane] + sm_v1[1][lane] + sm_v1[2][lane] + sm_v1[3][lane]) * inv_l;
+            const auto* gate  = static_cast<const __nv_bfloat16*>(a.output_gate) +
+                                static_cast<std::int64_t>(qh_idx) * kD + d0;
+            const std::uint32_t graw = *reinterpret_cast<const std::uint32_t*>(gate);
+            const float2 g2          = common::bf16x2_bits_to_float2(graw);
+            r0 *= common::sigmoid(g2.x);
+            r1 *= common::sigmoid(g2.y);
+            auto* out = static_cast<__nv_bfloat16*>(a.out) + static_cast<std::int64_t>(qh_idx) * kD + d0;
+            *reinterpret_cast<std::uint32_t*>(out) = common::pack_bf16x2(r0, r1);
+        }
+    } else {
+        // 1 block per head (4 warps split sp across 256 dims), reduce in SMEM, warp 0 Hadamard + gate!
+        const int d0  = lane * 8;
+        float vals[8]{};
+        float l_part = 0.0F;
+        for (int sp = warp; sp < eff_splits; sp += 4) {
+            const std::int64_t slot = slot0 + static_cast<std::int64_t>(sp) * a.geom.query_heads;
+            const float ls          = a.ws_ml[slot * 2 + 1];
+            if (ls > 0.0F && m_all > -1e30F) {
+                const float w   = exp2f((a.ws_ml[slot * 2 + 0] - m_all) * kQsaScaleLog2E);
+                l_part += w * ls;
+                const float4 a0 = common::load_vec<float4>(a.ws_acc + slot * kD + d0);
+                const float4 a1 = common::load_vec<float4>(a.ws_acc + slot * kD + d0 + 4);
+                vals[0]         = fmaf(w, a0.x, vals[0]);
+                vals[1]         = fmaf(w, a0.y, vals[1]);
+                vals[2]         = fmaf(w, a0.z, vals[2]);
+                vals[3]         = fmaf(w, a0.w, vals[3]);
+                vals[4]         = fmaf(w, a1.x, vals[4]);
+                vals[5]         = fmaf(w, a1.y, vals[5]);
+                vals[6]         = fmaf(w, a1.z, vals[6]);
+                vals[7]         = fmaf(w, a1.w, vals[7]);
+            }
+        }
+        __shared__ float sm_acc[4][kD];
+        __shared__ float sm_l[4];
+        common::store_vec(sm_acc[warp] + d0, make_float4(vals[0], vals[1], vals[2], vals[3]));
+        common::store_vec(sm_acc[warp] + d0 + 4, make_float4(vals[4], vals[5], vals[6], vals[7]));
+        if (lane == 0) { sm_l[warp] = l_part; }
+        __syncthreads();
+        if (warp == 0) {
+            const float l_all = sm_l[0] + sm_l[1] + sm_l[2] + sm_l[3];
+            const float inv_l = (l_all > 0.0F) ? (1.0F / l_all) : 0.0F;
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                const float4 b0 = common::load_vec<float4>(sm_acc[w] + d0);
+                const float4 b1 = common::load_vec<float4>(sm_acc[w] + d0 + 4);
+                vals[0] += b0.x; vals[1] += b0.y; vals[2] += b0.z; vals[3] += b0.w;
+                vals[4] += b1.x; vals[5] += b1.y; vals[6] += b1.z; vals[7] += b1.w;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { vals[i] *= inv_l; }
+            hadamard_d256_warp_contiguous(vals, lane);
+            const auto* gate = static_cast<const __nv_bfloat16*>(a.output_gate) +
+                               static_cast<std::int64_t>(qh_idx) * kD + d0;
+            const uint4 graw = common::load_vec<uint4>(gate);
+            const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
+            const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
+            const float2 g2  = common::bf16x2_bits_to_float2(graw.z);
+            const float2 g3  = common::bf16x2_bits_to_float2(graw.w);
+            vals[0] *= common::sigmoid(g0.x);
+            vals[1] *= common::sigmoid(g0.y);
+            vals[2] *= common::sigmoid(g1.x);
+            vals[3] *= common::sigmoid(g1.y);
+            vals[4] *= common::sigmoid(g2.x);
+            vals[5] *= common::sigmoid(g2.y);
+            vals[6] *= common::sigmoid(g3.x);
+            vals[7] *= common::sigmoid(g3.y);
+            auto* out = static_cast<__nv_bfloat16*>(a.out) + static_cast<std::int64_t>(qh_idx) * kD + d0;
+            common::store_vec(out, make_uint4(common::pack_bf16x2(vals[0], vals[1]),
+                                              common::pack_bf16x2(vals[2], vals[3]),
+                                              common::pack_bf16x2(vals[4], vals[5]),
+                                              common::pack_bf16x2(vals[6], vals[7])));
+        }
+    }
+}
+
 template <bool IsUnionSplit>
 __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
     const __grid_constant__ QsaSparseGqaLaunchArgs a) {
@@ -1165,7 +1758,8 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
         const int tail_len   = (pos >= 0) ? ((pos + 1) - 4 * C) : 0;
         const int blk_cnt    = min(a.top_k, max(0, a.block_counts[q]));
         const int total_blks = blk_cnt + (tail_len > 0 ? 1 : 0);
-        eff_splits = (total_blks <= 16) ? 1 : min(a.max_splits_q, (total_blks + 15) / 16);
+        const int min_blk    = (a.max_splits_q > 32) ? 8 : 16;
+        eff_splits = (total_blks <= min_blk) ? 1 : min(a.max_splits_q, (total_blks + min_blk - 1) / min_blk);
     }
 
     float m_all = -CUDART_INF_F;
@@ -2249,14 +2843,41 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
             kUnion, la));
 
         const int fb_grid = Q * la.geom.kv_heads * split_u;
-        if (la.is_ragged) {
-            constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, true, true>;
-            const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
-            kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
+        if constexpr (G == 8) {
+            // Wide Split-D fallback: 8-warp N=64 on large SM (>= 64), 4-warp N=32 on compact SM
+            if (hw.sm_count > 64) {
+                constexpr int kSdSmem = qsa_split_d_smem_bytes<Codec, 64>();
+                if (la.is_ragged) {
+                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 8, 64, true, true>;
+                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
+                    kFb<<<fb_grid, 256, static_cast<std::size_t>(f_smem), stream>>>(la);
+                } else {
+                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 8, 64, false, true>;
+                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
+                    kFb<<<fb_grid, 256, static_cast<std::size_t>(f_smem), stream>>>(la);
+                }
+            } else {
+                constexpr int kSdSmem = qsa_split_d_smem_bytes<Codec, 32>();
+                if (la.is_ragged) {
+                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, true, true>;
+                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
+                    kFb<<<fb_grid, 128, static_cast<std::size_t>(f_smem), stream>>>(la);
+                } else {
+                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, false, true>;
+                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
+                    kFb<<<fb_grid, 128, static_cast<std::size_t>(f_smem), stream>>>(la);
+                }
+            }
         } else {
-            constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, false, true>;
-            const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
-            kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
+            if (la.is_ragged) {
+                constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, true, true>;
+                const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
+                kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
+            } else {
+                constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, false, true>;
+                const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
+                kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -2270,6 +2891,59 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
 
     QsaSparseGqaLaunchArgs la = args;
     const int base_q          = std::max(1, Q * args.geom.kv_heads);
+    if constexpr (G == 8) {
+        if (args.max_splits_q > 1) {
+            int want = 1;
+            if (hw.sm_count <= 64) {
+                // Compact SM (e.g. Spark 48 SM): exact wave fit at T=1 (24 splits=48 CTAs),
+                // 3 waves at T=8 (9 splits=144 CTAs).
+                const int waves = (Q == 1) ? 1 : 3;
+                want            = std::max(1, (hw.sm_count * waves) / base_q);
+            } else {
+                // Large SM (e.g. 5090 170 SM): BF16 uses 64 splits at T=1 (128 CTAs), quant 32.
+                if (Q == 1) {
+                    want = kCodecQuantized<Codec>() ? 32 : 64;
+                } else {
+                    want = std::max(1, (hw.sm_count * 2) / base_q);
+                }
+            }
+            la.max_splits_q = std::clamp(want, 1, args.max_splits_q);
+        }
+
+        const int grid        = Q * la.geom.kv_heads * la.max_splits_q;
+        constexpr int kSdSmem = qsa_split_d_smem_bytes<Codec, 32>();
+        if (la.is_ragged) {
+            constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, true, false>;
+            const int smem_b = common::prepare_shared<kSdSmem, k, true>(dev);
+            k<<<grid, 128, static_cast<std::size_t>(smem_b), stream>>>(la);
+        } else {
+            constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, false, false>;
+            const int smem_b = common::prepare_shared<kSdSmem, k, true>(dev);
+            k<<<grid, 128, static_cast<std::size_t>(smem_b), stream>>>(la);
+        }
+        CUDA_CHECK(cudaGetLastError());
+
+        if (la.max_splits_q > 1) {
+            const int total_qh = Q * la.geom.query_heads;
+            if (total_qh <= hw.sm_count * 2) {
+                if constexpr (kCodecHadV<Codec>()) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {dim3(static_cast<unsigned>(total_qh)), dim3(128), 0, stream},
+                        qsa_sparse_gqa_dim_merge_kernel<false, true>, la));
+                } else {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {dim3(static_cast<unsigned>(total_qh), 4U), dim3(128), 0, stream},
+                        qsa_sparse_gqa_dim_merge_kernel<false, false>, la));
+                }
+            } else {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(static_cast<unsigned>(total_qh)), dim3(32), 0, stream},
+                    qsa_sparse_gqa_merge_kernel<false>, la));
+            }
+        }
+        return;
+    }
+
     if (args.max_splits_q > 1) {
         const int wave_splits = (hw.sm_count * kCompactCt) / base_q;
         la.max_splits_q       = std::clamp(wave_splits, 1, args.max_splits_q);

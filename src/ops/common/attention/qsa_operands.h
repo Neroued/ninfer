@@ -14,10 +14,21 @@ inline constexpr std::size_t kQsaUnionTileMaxBytes = 16384;
 [[nodiscard]] inline std::int32_t compute_qsa_max_splits_per_query(
     std::int32_t kv_heads, std::int32_t queries, std::int32_t sm_count) noexcept {
     const std::int32_t sms = sm_count > 0 ? sm_count : 1;
+    const std::int32_t hkv = std::max(1, kv_heads);
     const std::int64_t denom =
-        std::max<std::int64_t>(1, static_cast<std::int64_t>(queries) * std::max(1, kv_heads));
-    const std::int64_t raw = (static_cast<std::int64_t>(sms) * 2 + denom - 1) / denom;
-    return static_cast<std::int32_t>(std::clamp<std::int64_t>(raw, 1, 32));
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(queries) * hkv);
+    const std::int64_t cap   = (queries <= 2) ? 64 : 32;
+    const std::int64_t raw_q = (static_cast<std::int64_t>(sms) * 2 + denom - 1) / denom;
+    std::int64_t res         = std::clamp<std::int64_t>(raw_q, 1, cap);
+    if (queries >= 8) {
+        const std::int64_t u_denom =
+            ((static_cast<std::int64_t>(queries) + 7) / 8) * static_cast<std::int64_t>(hkv);
+        if (u_denom < static_cast<std::int64_t>(sms) * 2) {
+            const std::int64_t raw_u = (static_cast<std::int64_t>(sms) * 2) / u_denom;
+            res                      = std::max(res, std::clamp<std::int64_t>(raw_u, 1, 4));
+        }
+    }
+    return static_cast<std::int32_t>(res);
 }
 
 struct ValidatedQsaPrepare {

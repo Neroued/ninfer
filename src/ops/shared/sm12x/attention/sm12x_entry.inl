@@ -915,6 +915,16 @@ std::size_t qsa_sparse_gqa_workspace_capacity_bytes(AttentionHeadGeometry geomet
             check_t(t_peak + 1);
         }
     }
+    for (std::int32_t su = 2; su <= 4; ++su) {
+        const std::int64_t u_tiles =
+            (static_cast<std::int64_t>(sms) * 2) /
+            (static_cast<std::int64_t>(su) * std::max<std::int64_t>(1, geometry.kv_heads));
+        if (u_tiles >= 1) {
+            const std::int64_t q_u = u_tiles * 8;
+            check_t(static_cast<std::int32_t>(q_u / batch_size));
+            check_t(static_cast<std::int32_t>(q_u / batch_size) + 1);
+        }
+    }
     return peak;
 }
 
@@ -944,6 +954,14 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(
         if (q_peak >= 1) {
             check_t(static_cast<std::int32_t>(q_peak));
             check_t(static_cast<std::int32_t>(q_peak + 1));
+        }
+    }
+    for (std::int32_t su = 2; su <= 4; ++su) {
+        const std::int64_t u_tiles =
+            (static_cast<std::int64_t>(sms) * 2) /
+            (static_cast<std::int64_t>(su) * std::max<std::int64_t>(1, geometry.kv_heads));
+        if (u_tiles >= 1) {
+            check_t(static_cast<std::int32_t>(u_tiles * 8));
         }
     }
     return peak;

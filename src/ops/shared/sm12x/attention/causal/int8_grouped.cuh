@@ -60,7 +60,7 @@ __device__ __forceinline__ int int8_seq_visible_tiles(const CausalBatchedLaunchA
 template <int GroupSize, int TokenTile, int Warps, int Bc, int MinBlocks, bool FusedAppend,
           bool PagedSwa>
 __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel(
-    CausalBatchedLaunchArgs args) {
+    const __grid_constant__ CausalBatchedLaunchArgs args) {
     constexpr int D               = 256;
     constexpr int Groups          = 4; // 64 elems per group
     constexpr int GroupKc         = 2; // 64 / 32

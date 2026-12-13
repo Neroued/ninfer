@@ -427,6 +427,57 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
     CHECK(mp.nonfinite == 0);
     CHECK(mp.rel_l2 < 1e-4);
 
+    {
+        DeviceBuffer table(ctx.device_id(), E * sizeof(float));
+        const std::vector<float> scales(E, 512.0F);
+        CUDA_CHECK(cudaMemcpy(table.data(), scales.data(), table.size(), cudaMemcpyHostToDevice));
+        const auto* ptr = reinterpret_cast<const float*>(table.data());
+        auto invalid = experts;
+        auto reject = [&](ExpertActivationCalibration cal) {
+            invalid.calibration = cal;
+            CHECK_THROWS_AS(routed_moe(t_x, mspec, invalid, routes, {}, {}, MoeEpilogue::Write,
+                                       t_out_act, ws, exec), std::invalid_argument);
+        };
+        reject({.gate_up_count = 1});
+        reject({.down_count = E});
+        reject({.gate_up_scales = ptr});
+        reject({.down_scales = ptr});
+        for (unsigned count : {2U, E + 1U}) {
+            reject({.gate_up_scales = ptr, .gate_up_count = count});
+            reject({.down_scales = ptr, .down_count = count});
+        }
+        for (float v : {-1.0F, NAN, INFINITY}) {
+            reject({.gate_up_scalar = v});
+            reject({.down_scalar = v});
+        }
+        reject({.gate_up_scales = scales.data(), .gate_up_count = E});
+        reject({.down_scales = scales.data(), .down_count = 1});
+
+        invalid.calibration = {.gate_up_scales = ptr, .gate_up_count = E};
+        CHECK_THROWS_AS(routed_moe(tpkt, mspec, invalid, {}, {}, MoeEpilogue::Write,
+                                   t_out_pkt, ws, exec), std::invalid_argument);
+        CHECK_THROWS_AS(routed_moe(apkt, mspec, invalid, routes, {}, {}, MoeEpilogue::Write,
+                                   t_out_act, ws, exec), std::invalid_argument);
+
+        for (auto [format, layout] : {
+                 std::pair{QType::MXFP8, QuantLayout::RowGroupScale},
+                 std::pair{QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128},
+                 std::pair{QType::FP8_E4M3FN_BLOCK64X64_BF16, QuantLayout::BlockScaleM64K64}}) {
+            auto gu = DeviceSyntheticBank::create(ctx, format, layout, E, 2 * I, H, 690);
+            auto dn = DeviceSyntheticBank::create(ctx, format, layout, E, H, I, 691);
+            const RoutedMoeSpec fp8{{H, I, format, format, layout, layout, ActivationPolicy::AllowA8,
+                                     ActivationPolicy::AllowA8}, E, K};
+            invalid.bank.gate_up = gu.dev_matrix_view;
+            invalid.bank.down = dn.dev_matrix_view;
+            for (auto cal : {ExpertActivationCalibration{.gate_up_scales = ptr, .gate_up_count = E},
+                             ExpertActivationCalibration{.down_scalar = 2.0F}}) {
+                invalid.calibration = cal;
+                CHECK_THROWS_AS(routed_moe(t_x, fp8, invalid, routes, {}, {}, MoeEpilogue::Write,
+                                           t_out_act, ws, exec), std::invalid_argument);
+            }
+        }
+    }
+
     // P0 regression: MoeTokenPacket with non-unit calibration.gate_up_scalar + SharedExpert using EXACT workspace.
     {
         auto cal_experts                       = experts;
@@ -631,5 +682,167 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
         CHECK(mc.nonfinite == 0);
         CHECK(mc.cosine > 0.980);
         CHECK(mc.rel_l2 < 0.20);
+    }
+}
+
+namespace {
+
+// Each group has 16 identical nonnegative entries. Select the nearest
+// representable values from the two codebooks, breaking ties to even.
+double represented_uniform_group(double x, double divisor) {
+    auto nearest = [](double value, int last, auto decode) {
+        int best = 0;
+        for (int code = 1; code <= last; ++code) {
+            const double error = std::abs(value - decode(code));
+            const double prev = std::abs(value - decode(best));
+            if (error < prev || (error == prev && code % 2 == 0)) { best = code; }
+        }
+        return static_cast<double>(decode(best));
+    };
+    const double scale = nearest(x * divisor / 6.0, 126, fp8_e4m3fn_to_float);
+    if (scale == 0.0) { return 0.0; }
+    return nearest(x * divisor / scale, 7, fp4_e2m1_to_float) * scale / divisor;
+}
+
+void check_calibrated_moe(DeviceContext& ctx, QType qt, int tokens) {
+    CAPTURE(qt);
+    CAPTURE(tokens);
+    constexpr int H = 128, I = 128, E = 8, K = 2;
+    constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
+    const bool mul = qt == QType::NVFP4_MUL;
+    auto exec = ctx.compute_view();
+    const auto device = ctx.device_id();
+    const auto stream = cuda_stream_of(exec);
+    const RoutedMoeSpec spec{{H, I, qt, qt, layout, layout, ActivationPolicy::AllowA4,
+                              ActivationPolicy::AllowA4, {MoeActivationKind::Relu2}}, E, K};
+
+    // All represented matrix entries are +1 before the per-physical-slot
+    // matrix factors. This gives a closed form for every output channel.
+    auto gu = DeviceSyntheticBank::create(ctx, qt, layout, E, 2 * I, H, 1021);
+    auto dn = DeviceSyntheticBank::create(ctx, qt, layout, E, H, I, 1022);
+    for (auto* bank : {&gu, &dn}) {
+        const auto& view = bank->dev_matrix_view;
+        CUDA_CHECK(cudaMemset(bank->dev_buf.data(), 0x22, E * view.code_stride));
+        CUDA_CHECK(cudaMemset(bank->dev_buf.data() + bank->host.parent.geometry.scale_offset,
+                              0x38, E * view.scale_stride));
+    }
+    std::vector<std::uint32_t> slots{7, 6, 5, 4, 3, 2, 1, 0};
+    std::vector<float> gate_w{1, 1, 1, 1, 1, 2, 0.5F, 1};
+    std::vector<float> down_w{1, 1, 1, 1, 1, 4, 2, 0.5F};
+    std::vector<float> gate_div{1, 512, 8, 128, 32, 64, 256, 16};
+    std::vector<float> down_div{1, 0x1p18F, 0x1p20F, 0x1p16F, 1, 1, 1, 1};
+    std::vector<std::uint16_t> input(tokens * H);
+    std::vector<int> ids(tokens * K);
+    std::vector<float> weights(tokens * K), result(tokens * H);
+    DeviceBuffer dx(device, input.size() * 2), dy(device, result.size() * 4);
+    DeviceBuffer did(device, ids.size() * 4), dwt(device, weights.size() * 4);
+    DeviceBuffer dslots(device, E * 4), dgu(device, E * 4), ddn(device, E * 4);
+    const auto upload = [](DeviceBuffer& d, const auto& v) {
+        CUDA_CHECK(cudaMemcpy(d.data(), v.data(), d.size(), cudaMemcpyHostToDevice));
+    };
+    gu.dev_matrix_view.expert_indices = reinterpret_cast<const std::uint32_t*>(dslots.data());
+    dn.dev_matrix_view.expert_indices = gu.dev_matrix_view.expert_indices;
+    const MoeExpertsView experts{
+        {gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, device},
+        {reinterpret_cast<const float*>(dgu.data()), reinterpret_cast<const float*>(ddn.data()),
+         E, E, 16.0F, 8.0F}};
+    auto x = make_dev_tensor(dx, DType::BF16, {H, tokens});
+    auto y = make_dev_tensor(dy, DType::FP32, {H, tokens});
+    const ExpertRoutes routes{make_dev_tensor(did, DType::I32, {K, tokens}),
+                              make_dev_tensor(dwt, DType::FP32, {K, tokens})};
+    DeviceBuffer scratch(device, routed_moe_workspace_capacity_bytes(
+        spec, {}, ExpertSubsetKind::All, DType::FP32, MoeEpilogue::Write, tokens, tokens));
+    WorkspaceArena ws(scratch.span());
+
+    cudaGraph_t graph{};
+    cudaGraphExec_t replay{};
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    routed_moe(x, spec, experts, routes, {}, {}, MoeEpilogue::Write, y, ws, exec);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+
+    for (int pass = 0; pass < 4; ++pass) {
+        CAPTURE(pass);
+        // Change only a non-leading divisor, then change routes and slots.
+        if (pass == 1) { gate_div[2] = 64; }
+        if (pass == 2) { std::swap(slots[1], slots[2]); }
+        const bool extreme = pass == 3;
+        if (extreme) {
+            // The FP32 down divisor product or multiplier ratio overflows.
+            // For MUL even the unweighted result overflows before routing.
+            std::fill(gate_w.begin(), gate_w.end(), 1.0F);
+            std::fill(down_w.begin(), down_w.end(), 0x1p64F);
+            std::fill(gate_div.begin(), gate_div.end(), mul ? 0x1p-12F : 0x1p27F);
+            std::fill(down_div.begin(), down_div.end(), mul ? 0x1p-64F : 0x1p64F);
+        }
+        for (int t = 0; t < tokens; ++t) {
+            const float value = extreme ? (mul ? 0x1p12F : 0x1p-27F) : (1 + t % 3) * 0x1p-13F;
+            std::fill_n(input.begin() + t * H, H, float_to_bf16_bits_rn(value));
+            ids[t * K] = pass < 2 ? 0 : 3;
+            ids[t * K + 1] = 1 + ((t + (pass >= 2)) % 2);
+            weights[t * K] = extreme ? 0.0625F : 0.25F;
+            weights[t * K + 1] = extreme ? 0.125F : 0.75F;
+        }
+        upload(dx, input);
+        upload(did, ids);
+        upload(dwt, weights);
+        upload(dgu, gate_div);
+        upload(ddn, down_div);
+        upload(dslots, slots);
+        upload(gu.dev_matrix_scales, gate_w);
+        upload(dn.dev_matrix_scales, down_w);
+
+        auto verify = [&] {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(result.data(), dy.data(), dy.size(), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < tokens; ++t) {
+                CAPTURE(t);
+                double expected = 0;
+                for (int j = 0; j < K; ++j) {
+                    const auto e = ids[t * K + j];
+                    const auto slot = slots[e];
+                    const auto factor = [mul](double w) { return mul ? w : 1.0 / w; };
+                    const double q = represented_uniform_group(bf16_bits_to_float(input[t * H]), gate_div[e]);
+                    const double gate = H * q * factor(gate_w[slot]);
+                    const double mid = represented_uniform_group(gate * gate * gate, down_div[e]);
+                    expected += weights[t * K + j] * I * mid * factor(down_w[slot]);
+                }
+                if (extreme) { REQUIRE(expected > 0.0); }
+                for (int h = 0; h < H; ++h) {
+                    const double actual = result[t * H + h];
+                    REQUIRE(std::isfinite(actual));
+                    REQUIRE(std::abs(actual - expected) <= std::abs(expected) * 1e-5);
+                }
+            }
+        };
+        CUDA_CHECK(cudaGraphLaunch(replay, stream));
+        verify();
+
+        if (pass == 1 && !mul) {
+            // Unit-divisor packing erases these inputs. The BF16 fallback
+            // must recover them for expert-specific quantization.
+            const ActivationConsumerDesc desc{qt, QuantLayout::BlockScaleK16M128x4,
+                                                ActivationPolicy::AllowA4, H, 1.0F, 2 * I};
+            const auto plan = plan_activation_packet({&desc, 1}, tokens, tokens);
+            REQUIRE(plan.packet_bytes > 0);
+            DeviceBuffer packed(device, plan.packet_bytes);
+            ActivationPacket packet{};
+            packet.opaque_storage = packed.span();
+            prepare_activation_packet(x, plan, packet, ws, exec);
+            packet.bf16_view = x;
+            routed_moe(packet, spec, experts, routes, {}, {}, MoeEpilogue::Write, y, ws, exec);
+            verify();
+        }
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(replay));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+}
+
+} // namespace
+
+TEST_CASE("NVFP4 logical calibration and extreme rescaling across grouped and TMA routes") {
+    DeviceContext ctx(0);
+    for (auto qt : {QType::NVFP4, QType::NVFP4_MUL}) {
+        for (int tokens : {8, 64}) { check_calibrated_moe(ctx, qt, tokens); }
     }
 }

@@ -286,11 +286,12 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
 
     if (common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) && common::is_moe_nvfp4_qtype(spec.ffn.down_qtype)) {
         const auto A = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
+        const bool per_assignment = sm12x::moe::per_assignment_input(experts.calibration);
         const bool has_preq_a4 =
             (preq.kind == cuda_detail::kPktTagNvfp4RowMajor && preq.codes && preq.scales);
         const bool use_direct_a16 =
             (x_bf16 != nullptr) &&
-            (force_a16 || (!has_preq_a4 && tokens <= pol.nvfp4_small_t_limit));
+            (force_a16 || (!per_assignment && !has_preq_a4 && tokens <= pol.nvfp4_small_t_limit));
 
         if (use_direct_a16) {
             auto* mid_fp32 = reinterpret_cast<float*>(
@@ -307,7 +308,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         sc.grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
         const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
         const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
-        if (!has_preq_a4) {
+        if (!per_assignment && !has_preq_a4) {
             const std::size_t in_ss = ((H >> 4) + 7U) & ~7U;
             sc.in_codes  = reinterpret_cast<std::uint8_t*>(
                 ws.alloc_bytes(static_cast<std::size_t>(tokens) * (H >> 1)).data);
@@ -319,10 +320,11 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         sc.mid_scales = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * mid_ss).data);
 
         const bool use_atomic = (tokens >= pol.atomic_t_thresh);
-        if (sm12x::moe::select_nvfp4_tma_cols(spec, experts.bank,
-                                                  has_preq_a4 ? preq.scale_tile_tokens : 0, tokens,
-                                                  use_atomic, pol.nvfp4_tma_min_avg_load) > 0) {
-            const std::size_t g_ss = ((H >> 4) + 15U) & ~15U;
+        if (per_assignment ||
+            sm12x::moe::select_nvfp4_tma_cols(spec, experts.bank,
+                                               has_preq_a4 ? preq.scale_tile_tokens : 0, tokens,
+                                               use_atomic, pol.nvfp4_tma_min_avg_load) > 0) {
+            const std::size_t g_ss = common::nvfp4_sorted_scale_stride(H);
             sc.gathered_codes =
                 reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
             sc.gathered_scales =
@@ -496,6 +498,20 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
         scores, exec.multiprocessor_count(), trigger_pdl, cuda_stream_of(exec));
 }
 
+void validate_experts(const MoeExpertsView& experts, const RoutedMoeSpec& spec,
+                      ExpertSubsetKind subset, int device) {
+    common::validate_moe_experts_device(experts, spec, subset, device);
+    for (const auto* table : {experts.calibration.gate_up_scales, experts.calibration.down_scales}) {
+        if (!table) { continue; }
+        cudaPointerAttributes attr{};
+        CUDA_CHECK(cudaPointerGetAttributes(&attr, table));
+        if (!attr.devicePointer || (attr.type != cudaMemoryTypeManaged &&
+                                    (attr.type != cudaMemoryTypeDevice || attr.device != device))) {
+            throw std::invalid_argument("routed_moe: calibration must be accessible on execution device");
+        }
+    }
+}
+
 SharedExpertSpec validate_routed_common(const Tensor* x_bf16, std::int32_t tokens,
                                         const RoutedMoeSpec& spec, const MoeExpertsView& experts,
                                         const ExpertRoutes* routes, ExpertSubset subset,
@@ -509,7 +525,7 @@ SharedExpertSpec validate_routed_common(const Tensor* x_bf16, std::int32_t token
     if (routes != nullptr && subset.kind != ExpertSubsetKind::None) {
         common::validate_moe_routes(*routes, spec.top_k, tokens, true, exec.device_id());
     }
-    common::validate_moe_experts_device(experts, spec, subset.kind, exec.device_id());
+    validate_experts(experts, spec, subset.kind, exec.device_id());
     const auto shared_spec = infer_shared_spec(shared, spec.ffn.hidden, spec.ffn.activation);
     common::validate_shared_expert_spec(shared_spec, spec.ffn.hidden);
     common::validate_shared_expert_term(shared, shared_spec, tokens, exec.device_id());
@@ -621,6 +637,14 @@ void routed_moe(const ActivationPacket& x, const RoutedMoeSpec& spec,
         throw std::invalid_argument("routed_moe(packet): ActivationPacket geometry disagrees");
     }
     const std::int32_t T     = x.tokens;
+    if (sm12x::moe::per_assignment_input(experts.calibration)) {
+        if (!x.bf16_view.data || x.bf16_view.ne[1] != T) {
+            throw std::invalid_argument("routed_moe: per-expert calibration requires original BF16 input");
+        }
+        routed_moe(x.bf16_view, spec, experts, routes, subset, shared, epilogue, out, workspace,
+                   exec, opts);
+        return;
+    }
     const std::uint32_t kind = common::packet_tag_kind(x.opaque_encoding_tag);
     PreQuantizedInput preq{};
     if (x.opaque_storage.data != nullptr && cuda_detail::is_nvfp4_packet_kind(kind) &&
@@ -705,7 +729,8 @@ void routed_moe(const MoeTokenPacket& packet, const RoutedMoeSpec& spec,
         packet.opaque_storage.bytes < layout.bytes_per_token * static_cast<std::size_t>(T)) {
         throw std::invalid_argument("routed_moe(MoeTokenPacket): corrupt packet layout/size");
     }
-    if (layout.tag != common::kMoePacketTagBf16 && common::moe_requires_a16(spec.ffn)) {
+    if (layout.tag != common::kMoePacketTagBf16 &&
+        (common::moe_requires_a16(spec.ffn) || sm12x::moe::per_assignment_input(experts.calibration))) {
         throw std::invalid_argument("routed_moe: activation policy requires a BF16 token packet");
     }
     const auto shared_spec = validate_routed_common(nullptr, T, spec, experts, nullptr, subset,
@@ -788,7 +813,7 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
                                     true, exec.device_id());
     common::validate_moe_subset(subset, spec.routed.experts, true, exec.device_id());
     common::validate_moe_hit_counter(opts.hit_counter, spec.routed.experts);
-    common::validate_moe_experts_device(weights.routed, spec.routed, subset.kind, exec.device_id());
+    validate_experts(weights.routed, spec.routed, subset.kind, exec.device_id());
 
     auto scope = workspace.scope();
 

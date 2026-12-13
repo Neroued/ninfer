@@ -413,6 +413,24 @@ void validate_routing_tensors(const Tensor& x, const MoeRoutingSpec& spec,
 
 void validate_moe_experts_device(const MoeExpertsView& experts, const RoutedMoeSpec& spec,
                                  ExpertSubsetKind subset, std::int32_t device_id) {
+    const auto validate_calibration = [&](const float* scales, std::uint32_t count,
+                                          float scalar, QType format) {
+        if ((scales == nullptr) != (count == 0) ||
+            (count && count != 1 && count != static_cast<std::uint32_t>(spec.experts)) ||
+            !is_aligned_ptr(scales, alignof(float))) {
+            throw std::invalid_argument("routed_moe: expected a scalar or full logical calibration table");
+        }
+        if (scalar != 0.0F && (!std::isfinite(scalar) || scalar < 0.0F)) {
+            throw std::invalid_argument("routed_moe: calibration divisor must be finite and positive");
+        }
+        if (!is_moe_nvfp4_qtype(format) && (scales || (scalar != 0.0F && scalar != 1.0F))) {
+            throw std::invalid_argument("routed_moe: activation calibration requires NVFP4 weights");
+        }
+    };
+    const auto& cal = experts.calibration;
+    validate_calibration(cal.gate_up_scales, cal.gate_up_count, cal.gate_up_scalar,
+                         spec.ffn.gate_up_qtype);
+    validate_calibration(cal.down_scales, cal.down_count, cal.down_scalar, spec.ffn.down_qtype);
     if (subset == ExpertSubsetKind::None) { return; }
     const auto& b = experts.bank;
     if (!is_device_memory(b.memory_kind) || (device_id >= 0 && b.device_id != device_id)) {

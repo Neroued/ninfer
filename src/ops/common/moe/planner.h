@@ -20,6 +20,11 @@ inline constexpr std::uint64_t kMoePacketTagNvfp4       = 0x4D4F455F4E563431ULL;
 // one must also govern packet production and intermediate scratch sizing.
 [[nodiscard]] bool moe_requires_a16(const MoeFfnSpec& ffn) noexcept;
 
+// Sorted A4 input is either gathered for TMA or quantized directly per assignment.
+[[nodiscard]] constexpr std::size_t nvfp4_sorted_scale_stride(std::size_t hidden) noexcept {
+    return ((hidden + 15) / 16 + 15) & ~std::size_t{15};
+}
+
 inline constexpr int kIntSharedOverlapMaxTokens = 4;
 
 struct MoeTokenPacketLayout {

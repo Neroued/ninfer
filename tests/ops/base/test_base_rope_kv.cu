@@ -453,6 +453,41 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
             reference_rope_f64(h_x, h_pos, 3, d, h, t, spec, nullptr, ref);
             CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
         }
+
+        // Eight complete T/H/W triples followed by eight time pairs. Keep the
+        // frequency constant so even late pairs (especially 25) distinguish axes.
+        std::vector<float> freqs(32, 0.25F);
+        DeviceBuffer d_freq(dev0, freqs.size() * sizeof(float));
+        h2d_sync(d_freq.data(), freqs.data(), freqs.size() * sizeof(float));
+        Tensor freq(d_freq.span(), DType::FP32, {32});
+        Tensor tx(d_x.span(), DType::BF16, {d, h, t});
+        RopeSpec spec{.rotary_dim = 64, .inv_freq = &freq, .mrope_sections = {16, 8, 8},
+                      .mrope_interleaved = true};
+        h2d_sync(tx.data, h_x.data(), h_x.size() * 2);
+        rope(tpos, spec, tx, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        std::vector<std::uint16_t> got(h_x.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), tx.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        for (int tok = 0; tok < t; ++tok) {
+            for (int head = 0; head < h; ++head) {
+                for (int pair = 0; pair < 32; ++pair) {
+                    const int axis = pair < 24 ? pair % 3 : 0;
+                    const double angle = h_pos[axis * t + tok] * 0.25;
+                    const int i = (tok * h + head) * d + pair;
+                    const double x = bf16_bits_to_float(h_x[i]);
+                    const double y = bf16_bits_to_float(h_x[i + 32]);
+                    CHECK(std::abs(bf16_bits_to_float(got[i]) -
+                                   (x * std::cos(angle) - y * std::sin(angle))) < 0.005);
+                    CHECK(std::abs(bf16_bits_to_float(got[i + 32]) -
+                                   (x * std::sin(angle) + y * std::cos(angle))) < 0.005);
+                }
+            }
+        }
+        for (auto invalid : std::vector<std::array<int, 3>>{{10, 12, 10}, {12, 9, 11},
+                                                            {-1, 1, 0}, {16, 8, 7}}) {
+            spec.mrope_sections = invalid;
+            CHECK_THROWS_AS(rope(tpos, spec, tx, exec), std::invalid_argument);
+        }
     }
 
     // 4. Fused rmsnorm_rope: warp path (D=64, 128, 256) & generic CTA path (D=320),

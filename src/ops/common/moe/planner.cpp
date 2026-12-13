@@ -187,8 +187,9 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
         routed_acc.add(T * ((H + 15) / 16) * sizeof(float)); // worst-case input scales
     }
     if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype)) {
-        routed_acc.add(A * (H / 2));                         // TMA sorted input NVFP4 codes
-        routed_acc.add(A * moe_align_up((H + 15) / 16, 16)); // TMA sorted input NVFP4 scales (16B aligned)
+        // Calibration is bound at execution, so reserve all assignments even for non-TMA jobs.
+        routed_acc.add(A * (H / 2));
+        routed_acc.add(A * nvfp4_sorted_scale_stride(H));
     }
 
     // 3. Intermediate gate_up -> activation output [I, A].

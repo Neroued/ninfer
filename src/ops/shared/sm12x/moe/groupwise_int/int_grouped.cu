@@ -1605,7 +1605,7 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
                             const IntMoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
                             bool compact_sm_schedule, int tile_n, bool use_atomic,
-                            cudaStream_t stream) {
+                            int dev, cudaStream_t stream) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     const std::int32_t K = spec.top_k;
@@ -1637,12 +1637,10 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                     using Smem = IntGroupedSmem<Q, TN, BK, Stages>;
                     const std::size_t smem_bytes =
                         ((sizeof(Smem) + 15U) & ~15U) + (Preload ? gu_sr : 0U);
-                    auto k = int_grouped_gate_up_mma_kernel<Q, TN, Stages, Preload, BK, Warps,
+                    constexpr auto k = int_grouped_gate_up_mma_kernel<Q, TN, Stages, Preload, BK, Warps,
                                                             decltype(act)>;
                     if (smem_bytes > 48U * 1024U) {
-                        CUDA_CHECK(cudaFuncSetAttribute(
-                            k, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                            static_cast<int>(smem_bytes)));
+                        common::prepare_shared<99 * 1024, k>(dev);
                     }
                     k<<<gate_blocks, Warps * 32, smem_bytes, stream>>>(x, bank.gate_up, scratch.grp,
                                                                        act, scratch.mid_bf16, H, I);
@@ -1700,10 +1698,9 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                 using Smem = IntGroupedSmem<Q, TN, BK, Stages>;
                 const std::size_t smem_bytes =
                     ((sizeof(Smem) + 15U) & ~15U) + (Preload ? dn_sr : 0U);
-                auto k = int_grouped_down_mma_kernel<Q, TN, Stages, Preload, Mode, BK, Warps>;
+                constexpr auto k = int_grouped_down_mma_kernel<Q, TN, Stages, Preload, Mode, BK, Warps>;
                 if (smem_bytes > 48U * 1024U) {
-                    CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                    static_cast<int>(smem_bytes)));
+                    common::prepare_shared<99 * 1024, k>(dev);
                 }
                 k<<<down_blocks, Warps * 32, smem_bytes, stream>>>(
                     scratch.mid_bf16, bank.down, scratch.grp, dst, H, I, dn_row_win);

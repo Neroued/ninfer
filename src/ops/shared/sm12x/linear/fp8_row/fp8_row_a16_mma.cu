@@ -6,7 +6,7 @@ bool dispatch_fp8_row_a16_mma(std::uint32_t id, const Fp8RowLaunchArgs& a) {
     const Fp8A16Operands ops{a.x, a.codes, a.scales, a.m, a.k, a.n};
     auto go = [&]<class S>() {
         with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_a16_mma<S>(ops, out, ep, a.stream);
+            launch_fp8_a16_mma<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

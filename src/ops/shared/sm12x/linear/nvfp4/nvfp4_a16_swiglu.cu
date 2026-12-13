@@ -10,7 +10,7 @@ namespace {
 
 template <class Schedule, class Output, class Epilogue>
 void launch_sliced_k_swiglu(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
-                            cudaStream_t stream) {
+                            int dev, cudaStream_t stream) {
     validate_nvfp4_operands<Schedule>(p);
     constexpr int capacity = Schedule::kBlockTokens;
     if ((p.rows % Schedule::kBlockRows) != 0 || (p.k % Schedule::kBlockK) != 0) {
@@ -18,7 +18,7 @@ void launch_sliced_k_swiglu(const Nvfp4A16Operands& p, Output output, Epilogue e
     }
     using Rows            = SwiGluBranchRows<Schedule::kBlockRows / 2>;
     constexpr auto kernel = nvfp4_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Rows>;
-    const int bytes       = common::prepare_shared<Schedule::kSharedBytes, kernel>();
+    const int bytes       = common::prepare_shared<Schedule::kSharedBytes, kernel>(dev);
     common::for_each_token_slice(p.tokens, capacity, [&](int offset, int count) {
         const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                         static_cast<unsigned>(common::div_up(count, capacity)));
@@ -30,7 +30,7 @@ void launch_sliced_k_swiglu(const Nvfp4A16Operands& p, Output output, Epilogue e
 
 template <class Schedule, class Output, class Epilogue>
 void launch_a16_mma_swiglu(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
-                           cudaStream_t stream) {
+                           int dev, cudaStream_t stream) {
     validate_nvfp4_operands<Schedule>(p);
     if ((p.rows % Schedule::kBlockRows) != 0 || (p.k % Schedule::kBlockK) != 0) {
         throw std::invalid_argument("NVFP4 A16 MMA SwiGLU requires aligned rows and K");
@@ -42,7 +42,7 @@ void launch_a16_mma_swiglu(const Nvfp4A16Operands& p, Output output, Epilogue ep
         auto run = [&]<bool Full>() {
             constexpr auto kernel = nvfp4_a16_mma_kernel<Schedule, Full, Output, Epilogue, Rows>;
             const int bytes =
-                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>();
+                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>(dev);
             kernel<<<grid, Schedule::kThreads, static_cast<std::size_t>(bytes), stream>>>(
                 p.x, p.codes, p.scales, p.alpha, output, epilogue, Rows{}, p.rows, p.k, offset,
                 count);
@@ -73,7 +73,7 @@ bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float cla
         if (pkt != nullptr && pkt->kind != SwiGluPacketKind::None) { return false; }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_nvfp4_a16_gemv_rt<S, true>(ops, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod},
-                                              a.stream);
+                                              a.device_id, a.stream);
         });
         return true;
     };
@@ -81,7 +81,7 @@ bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float cla
         if (pkt != nullptr && pkt->kind != SwiGluPacketKind::None) { return false; }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_nvfp4_a16_simt_rt<S, ActiveTokens, true>(
-                ops, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.stream);
+                ops, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.device_id, a.stream);
         });
         return true;
     };
@@ -89,7 +89,7 @@ bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float cla
         if (pkt != nullptr && pkt->kind != SwiGluPacketKind::None) { return false; }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_sliced_k_swiglu<S>(ops, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod},
-                                      a.stream);
+                                      a.device_id, a.stream);
         });
         return true;
     };
@@ -101,7 +101,7 @@ bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float cla
                     pkt->tokens, pkt->padded_tokens, pkt->input_scale};
                 with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
                     launch_a16_mma_swiglu<S>(ops, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod},
-                                             a.stream);
+                                             a.device_id, a.stream);
                 });
                 return true;
             }
@@ -109,7 +109,7 @@ bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float cla
         }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_a16_mma_swiglu<S>(ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod},
-                                     a.stream);
+                                     a.device_id, a.stream);
         });
         return true;
     };

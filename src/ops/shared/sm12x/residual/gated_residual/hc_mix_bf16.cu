@@ -1019,7 +1019,7 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                     make_bf16_tma_2d(down_w, R, H * kStreams, BR, 64),
                     make_bf16_tma_2d(z_ptr, sm, H * kStreams, BT, 64),
                 };
-                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>();
+                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
                 const int blocks   = sk * (R / BR) * ((sm + BT - 1) / BT);
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(blocks), dim3((WarpsR * WarpsT + 1) * 32),
@@ -1060,7 +1060,7 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                     make_bf16_striped_up_tma_4d(up_w, H, R, kF, 64),
                     make_bf16_tma_2d(latent_buf, sm, R, kBT, 64),
                 };
-                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>();
+                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
                 const int blocks   = (H / kF) * ((sm + kBT - 1) / kBT);
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(blocks), dim3((kStreams * WarpsT + 1) * 32),

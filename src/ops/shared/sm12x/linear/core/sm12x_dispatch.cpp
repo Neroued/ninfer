@@ -161,20 +161,20 @@ bool try_launch_fused_candidates(const __nv_bfloat16* x_bf16, const Weight& w,
         candidates::launch_fused_q4_candidates(
             x_bf16, static_cast<const std::uint8_t*>(w.qdata),
             static_cast<const std::uint8_t*>(w.scales), bias_ptr, out_keys, ws_ptr, w.n, w.k,
-            w.padded_shape[1], t, spec, strm);
+            w.padded_shape[1], t, spec, exec.device_id(), strm);
         return true;
     }
     if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
         candidates::launch_fused_fp8_row_candidates(
             x_bf16, static_cast<const std::uint8_t*>(w.qdata),
             static_cast<const __nv_bfloat16*>(w.scales), bias_ptr, out_keys, ws_ptr, w.n, w.k, t,
-            spec, strm);
+            spec, exec.device_id(), strm);
         return true;
     }
     if (w.qtype == QType::BF16) {
         candidates::launch_fused_bf16_candidates(
             x_bf16, static_cast<const __nv_bfloat16*>(w.qdata), bias_ptr, out_keys, ws_ptr, w.n,
-            w.k, t, spec, strm);
+            w.k, t, spec, exec.device_id(), strm);
         return true;
     }
     return false;

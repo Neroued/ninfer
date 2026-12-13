@@ -1,8 +1,8 @@
+#include "common/target_hardware.h"
 #include "cuda_bridge.h"
 #include "shared/sm12x/moe/core/epilogue.cuh"
 
 #include <algorithm>
-#include <atomic>
 
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
@@ -11,23 +11,6 @@
 
 namespace ninfer::ops::sm12x::moe {
 namespace {
-
-std::size_t current_device_l2_bytes() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { return 32ULL << 20; }
-    static std::atomic<std::size_t> cache[64]{};
-    std::size_t v = cache[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        int l2 = 0;
-        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess && l2 > 0) {
-            v = static_cast<std::size_t>(l2);
-        } else {
-            v = 32ULL << 20;
-        }
-        cache[dev].store(v, std::memory_order_relaxed);
-    }
-    return v;
-}
 
 template <bool Streaming>
 __global__ void zero_fp32_vec4_kernel(float* __restrict__ dst, std::size_t count) {
@@ -356,7 +339,7 @@ void launch_zero_fp32_buffer(float* ptr, std::size_t count, cudaStream_t stream)
     constexpr int kThr = 256;
     const std::size_t vec_cnt = (count + 3) >> 2;
     const int blocks          = static_cast<int>(std::min<std::size_t>((vec_cnt + kThr - 1) / kThr, 4096));
-    const bool streaming      = (count * sizeof(float) > current_device_l2_bytes() / 10U);
+    const bool streaming      = (count * sizeof(float) > common::target_chip_profile().l2_bytes / 10U);
     if (streaming) {
         zero_fp32_vec4_kernel<true><<<blocks, kThr, 0, stream>>>(ptr, count);
     } else {
@@ -443,7 +426,7 @@ void launch_finalize_routed_sum(const float* routed_sum, const __nv_bfloat16* sh
     const std::size_t routed_bytes =
         static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden) * sizeof(float);
     const bool streaming_routed =
-        (routed_sum != nullptr) && (routed_bytes > current_device_l2_bytes() / 10U);
+        (routed_sum != nullptr) && (routed_bytes > common::target_chip_profile().l2_bytes / 10U);
     if (fp32 && res) {
         finalize_routed_sum_kernel<true, true><<<grid, kThr, 0, stream>>>(
             routed_sum, shared_out, shared_coeff, res_ptr, out, validity, hidden, tokens,

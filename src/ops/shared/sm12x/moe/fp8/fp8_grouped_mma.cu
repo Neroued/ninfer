@@ -1236,7 +1236,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
                             const Fp8MoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
-                            int tile_n, bool use_atomic, cudaStream_t stream) {
+                            int tile_n, bool use_atomic, int dev, cudaStream_t stream) {
     const std::int32_t H    = spec.ffn.hidden;
     const std::int32_t I    = spec.ffn.intermediate;
     const std::int32_t K    = spec.top_k;
@@ -1272,13 +1272,13 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
 
     if (use_tma) {
         launch_fp8_tma_grouped_pair(in_codes, in_scales, in_group_k, tokens, spec, experts.bank,
-                                    scratch, stream);
+                                    scratch, dev, stream);
     } else if (is_mxfp8) {
         dispatch_tile_n(eff_tile_n, [&]<int TN>() {
             dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
                 using ActT = decltype(act);
                 constexpr auto kGu = mxfp8_grouped_gate_up_mma_kernel<TN, ActT>;
-                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kGu, true>();
+                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kGu, true>(dev);
                 kGu<<<std::max(gu_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     in_codes, static_cast<const std::uint8_t*>(in_scales), experts.bank.gate_up,
                     scratch.grp, act, scratch.mid_codes,
@@ -1288,13 +1288,13 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
 
             if (use_atomic) {
                 constexpr auto kDn = mxfp8_grouped_down_mma_kernel<TN, true>;
-                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>();
+                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>(dev);
                 kDn<<<std::max(dn_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     scratch.mid_codes, static_cast<const std::uint8_t*>(scratch.mid_scales),
                     experts.bank.down, scratch.grp, scratch.routed_sum, H, I);
             } else {
                 constexpr auto kDn = mxfp8_grouped_down_mma_kernel<TN, false>;
-                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>();
+                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>(dev);
                 kDn<<<std::max(dn_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     scratch.mid_codes, static_cast<const std::uint8_t*>(scratch.mid_scales),
                     experts.bank.down, scratch.grp, scratch.contributions, H, I);
@@ -1306,7 +1306,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
             dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
                 using ActT = decltype(act);
                 constexpr auto kGu = fp8_grouped_gate_up_mma_kernel<TN, ActT>;
-                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kGu, true>();
+                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kGu, true>(dev);
                 kGu<<<std::max(gu_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     in_codes, static_cast<const float*>(in_scales), in_group_k,
                     experts.bank.gate_up, gu_m, scratch.grp, act, scratch.mid_codes,
@@ -1316,13 +1316,13 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
 
             if (use_atomic) {
                 constexpr auto kDn = fp8_grouped_down_mma_kernel<TN, true>;
-                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>();
+                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>(dev);
                 kDn<<<std::max(dn_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
                     experts.bank.down, dn_m, scratch.grp, scratch.routed_sum, H, I);
             } else {
                 constexpr auto kDn = fp8_grouped_down_mma_kernel<TN, false>;
-                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>();
+                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>(dev);
                 kDn<<<std::max(dn_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
                     experts.bank.down, dn_m, scratch.grp, scratch.contributions, H, I);
@@ -1345,7 +1345,7 @@ void launch_fp8_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const
                               const SharedExpertWeights& weights, DeviceValidity validity,
                               float* mid_fp32, std::uint8_t* in_codes, void* in_scales,
                               std::uint8_t* mid_codes, void* mid_scales, __nv_bfloat16* out_bf16,
-                              int small_t_limit, cudaStream_t stream) {
+                              int small_t_limit, int dev, cudaStream_t stream) {
     if (common::moe_requires_a16(spec) || tokens <= small_t_limit) {
         if (mid_fp32 == nullptr || tokens > 65535) {
             throw std::invalid_argument("FP8 shared A16 requires FP32 scratch and at most 65535 tokens");
@@ -1373,14 +1373,14 @@ void launch_fp8_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const
             dispatch_moe_activation(spec.activation, [&](auto act) {
                 using ActT = decltype(act);
                 constexpr auto kGu = mxfp8_shared_gate_up_mma_kernel<TN, ActT>;
-                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kGu, true>();
+                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kGu, true>(dev);
                 kGu<<<gu_grid, Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     in_codes, static_cast<const std::uint8_t*>(in_scales), gu_view, validity, act,
                     mid_codes, static_cast<std::uint8_t*>(mid_scales), H, I, tokens);
             });
             CUDA_CHECK(cudaGetLastError());
             constexpr auto kDn = mxfp8_shared_down_mma_kernel<TN>;
-            const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>();
+            const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>(dev);
             kDn<<<dn_grid, Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
                 mid_codes, static_cast<const std::uint8_t*>(mid_scales), dn_view, validity,
                 out_bf16, H, I, tokens);
@@ -1389,14 +1389,14 @@ void launch_fp8_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const
             dispatch_moe_activation(spec.activation, [&](auto act) {
                 using ActT = decltype(act);
                 constexpr auto kGu = fp8_shared_gate_up_mma_kernel<TN, ActT>;
-                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kGu, true>();
+                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kGu, true>(dev);
                 kGu<<<gu_grid, Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
                     in_codes, static_cast<const float*>(in_scales), gu_view, gu_m, validity, act,
                     mid_codes, static_cast<float*>(mid_scales), H, I, tokens);
             });
             CUDA_CHECK(cudaGetLastError());
             constexpr auto kDn = fp8_shared_down_mma_kernel<TN>;
-            const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>();
+            const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>(dev);
             kDn<<<dn_grid, Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
                 mid_codes, static_cast<const float*>(mid_scales), dn_view, dn_m, validity, out_bf16,
                 H, I, tokens);

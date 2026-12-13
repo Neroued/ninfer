@@ -454,7 +454,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
 
 template <class Schedule, class Output, class Epilogue, class Rows = Nvfp4IdentityRows>
 void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue epilogue,
-                             cudaStream_t stream, int raster_order = 1, int group_size = 1,
+                             int dev, cudaStream_t stream, int raster_order = 1, int group_size = 1,
                              Rows = {}, bool join_pdl = false) {
     if (sm12x::maybe_capture_occ(
             nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows, Nvfp4A4TmaDescriptors, false, false>,
@@ -487,7 +487,7 @@ void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue e
     auto run = [&]<bool Pdl>() {
         constexpr auto kernel =
             nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows, Nvfp4A4TmaDescriptors, Pdl, false>;
-        (void)common::prepare_shared<bytes, kernel, true>();
+        (void)common::prepare_shared<bytes, kernel, true>(dev);
         common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
             const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                             static_cast<unsigned>(common::div_up(count, Schedule::kBlockTokens)));

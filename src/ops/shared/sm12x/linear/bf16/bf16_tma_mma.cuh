@@ -931,7 +931,7 @@ template <GemmKernelSpec Spec, bool Paired = false, class Output, class Epilogue
 inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, Output output,
                                 Epilogue epilogue, float* split_partials,
                                 const RuntimeTileSchedule& sched, std::int32_t m, std::int32_t k,
-                                std::int32_t n, int sm_count, cudaStream_t stream) {
+                                std::int32_t n, int sm_count, int dev, cudaStream_t stream) {
     constexpr int BK = Spec.tile.k;
     if (sm12x::occ_probe_active()) [[unlikely]] {
         constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output>;
@@ -971,7 +971,7 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
             constexpr auto kernel =
                 bf16_tma_regb_kernel<Spec, FT, PR, PK, ST, Output, Epilogue, Paired>;
-            common::prepare_shared<kSmem, kernel, true>();
+            common::prepare_shared<kSmem, kernel, true>(dev);
             kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched, m,
                                                    n);
         } else {
@@ -980,19 +980,19 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             if constexpr (Spec.split_k == common::SplitKCapability::None) {
                 constexpr auto kernel =
                     bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue, Paired>;
-                common::prepare_shared<kSmem, kernel, true>();
+                common::prepare_shared<kSmem, kernel, true>(dev);
                 kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched,
                                                        m, n);
             } else if (sched.split_k_mode == common::SplitKMode::None) {
                 constexpr auto kernel =
                     bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue, Paired>;
-                common::prepare_shared<kSmem, kernel, true>();
+                common::prepare_shared<kSmem, kernel, true>(dev);
                 kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched,
                                                        m, n);
             } else {
                 constexpr auto kernel =
                     bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, true, Output, Epilogue, Paired>;
-                common::prepare_shared<kSmem, kernel, true>();
+                common::prepare_shared<kSmem, kernel, true>(dev);
                 kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched,
                                                        m, n);
             }

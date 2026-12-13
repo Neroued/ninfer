@@ -755,7 +755,7 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                                    std::int32_t mid_scale_stride, std::int32_t tokens,
                                    const RoutedMoeSpec& spec, const MoeExpertsView& experts,
                                    const Nvfp4MoeScratch& scratch, int tma_cols, int sm_count,
-                                   std::size_t l2_bytes, cudaStream_t stream) {
+                                   std::size_t l2_bytes, int dev, cudaStream_t stream) {
     const std::int32_t H            = spec.ffn.hidden;
     const std::int32_t I            = spec.ffn.intermediate;
     const std::int32_t total_assign = tokens * spec.top_k;
@@ -819,7 +819,7 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
             auto run_gu = [&]<bool IsCsf, int TC, int RW, int TW, int Stg, bool Pers>() {
                 using S            = Nvfp4TmaSmem<true, IsCsf, TC, 128, RW, TW, Stg>;
                 constexpr auto kGu = nvfp4_tma_grouped_kernel<true, IsCsf, TC, 128, RW, TW, Stg, Pers, ActT>;
-                const int smem     = common::prepare_shared<sizeof(S), kGu, true>();
+                const int smem     = common::prepare_shared<sizeof(S), kGu, true>(dev);
                 const int blocks   = Pers ? std::min((gu_tasks + 1) / 2, sm_count) : gu_tasks;
                 kGu<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
                     gu_maps, gu_bank, in_quant_div, experts.calibration, scratch.grp, act,
@@ -887,7 +887,7 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
         auto run_dn = [&]<bool IsCsf, int TC, int F, int RW, int TW, int Stg, bool Pers>() {
             using S            = Nvfp4TmaSmem<false, IsCsf, TC, F, RW, TW, Stg>;
             constexpr auto kDn = nvfp4_tma_grouped_kernel<false, IsCsf, TC, F, RW, TW, Stg, Pers, SwiGluAct>;
-            const int smem     = common::prepare_shared<sizeof(S), kDn, true>();
+            const int smem     = common::prepare_shared<sizeof(S), kDn, true>(dev);
             const int blocks   = Pers ? std::min((dn_tasks + 1) / 2, sm_count) : dn_tasks;
             kDn<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
                 dn_maps, dn_bank, 1.0F, experts.calibration, scratch.grp, SwiGluAct{}, nullptr,

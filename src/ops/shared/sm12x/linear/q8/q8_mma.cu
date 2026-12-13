@@ -9,7 +9,7 @@ namespace {
 
 template <class Schedule, class Output, class Epilogue>
 void launch_mma(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                cudaStream_t stream) {
+                int dev, cudaStream_t stream) {
     using RowPolicy = Q8MmaIdentityRows<Schedule>;
     if (sm12x::maybe_capture_occ(
             q8_a16_mma_kernel<Schedule, true, true, Output, Epilogue, RowPolicy>,
@@ -29,7 +29,7 @@ void launch_mma(const Q8LinearOperands& operands, Output output, Epilogue epilog
                 constexpr auto kernel =
                     q8_a16_mma_kernel<Schedule, Full, FullK, Output, Epilogue, RowPolicy>;
                 const int shared =
-                    common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>();
+                    common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>(dev);
                 kernel<<<grid, Schedule::kThreads, shared, stream>>>(
                     operands, output, epilogue, RowPolicy{}, offset, count);
                 CUDA_CHECK(cudaGetLastError());
@@ -52,7 +52,7 @@ bool dispatch_q8_mma(std::uint32_t id, const Q8LaunchArgs& a) {
     const Q8LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_mma<S>(ops, out, ep, a.stream);
+            launch_mma<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

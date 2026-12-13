@@ -212,6 +212,7 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     }
 
     const sm12x_attn::CausalBatchedLaunchArgs args{
+        .device_id = q.device_id,
         .q        = static_cast<const __nv_bfloat16*>(q.data),
         .k_in     = val.appends_kv ? static_cast<const __nv_bfloat16*>(k.data) : nullptr,
         .v_in     = val.appends_kv ? static_cast<const __nv_bfloat16*>(v.data) : nullptr,
@@ -721,7 +722,7 @@ void run_qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
         .max_splits_q   = max_splits_q,
         .is_ragged      = v.is_ragged,
     };
-    sm12x_attn::launch_qsa_sparse_gqa(args, target_hw::kChipProfile, cuda_stream_of(exec));
+    sm12x_attn::launch_qsa_sparse_gqa(args, target_hw::kChipProfile, exec.device_id(), cuda_stream_of(exec));
 }
 
 } // namespace

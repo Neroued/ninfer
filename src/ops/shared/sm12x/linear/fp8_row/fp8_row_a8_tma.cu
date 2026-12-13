@@ -10,7 +10,7 @@ bool dispatch_fp8_row_a8_tma(std::uint32_t id, const Fp8RowLaunchArgs& a) {
         }
         const Fp8A8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_a8_tma_mma_scheduled<S>(ops, a.sched, out, ep, a.stream, a.a8_ws.partials,
+            launch_fp8_a8_tma_mma_scheduled<S>(ops, a.sched, out, ep, a.device_id, a.stream, a.a8_ws.partials,
                                                join_pdl);
         });
         return true;
@@ -22,7 +22,7 @@ bool dispatch_fp8_row_a8_tma(std::uint32_t id, const Fp8RowLaunchArgs& a) {
         }
         const Fp8A8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_a8_tma_mma<S>(ops, out, ep, a.stream, a.a8_ws.partials, a.sm_count,
+            launch_fp8_a8_tma_mma<S>(ops, out, ep, a.device_id, a.stream, a.a8_ws.partials, a.sm_count,
                                      Fp8IdentityRows{}, static_cast<int>(a.raster.order),
                                      std::max<int>(1, a.raster.group_size), join_pdl);
         });

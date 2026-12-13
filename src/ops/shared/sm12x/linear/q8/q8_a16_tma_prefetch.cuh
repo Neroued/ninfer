@@ -320,7 +320,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
 template <class Schedule, class RowPolicy = Q8MmaIdentityRows<Schedule>, class Output,
           class Epilogue, class ScalarEpilogue = Epilogue>
 void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                                cudaStream_t stream, int raster_order = -1, int group_size = 1,
+                                int dev, cudaStream_t stream, int raster_order = -1, int group_size = 1,
                                 float* split_partials = nullptr,
                                 const RuntimeTileSchedule* sched = nullptr,
                                 ScalarEpilogue scalar_epilogue = {}) {
@@ -366,7 +366,7 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
                                                    Q8SplitKNullTag, true>;
                     constexpr int bytes = sizeof(Q8A16TmaPrefetchStorage<Schedule>);
                     static_assert(bytes <= 99 * 1024);
-                    (void)common::prepare_shared<bytes, kernel>();
+                    (void)common::prepare_shared<bytes, kernel>(dev);
                     kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
                         operands, maps, Q8SplitKNullTag{}, Q8SplitKNullTag{}, offset, count,
                         raster_order, group_size, split_partials, operands.tokens);
@@ -381,7 +381,7 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
                     constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
                     static_assert(bytes >= sizeof(Q8A16TmaPrefetchStorage<Schedule>) &&
                                   bytes <= 99 * 1024);
-                    (void)common::prepare_shared<bytes, kernel>();
+                    (void)common::prepare_shared<bytes, kernel>(dev);
                     kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
                         operands, maps, output, epilogue, offset, count, raster_order, group_size, nullptr, 0);
                     CUDA_CHECK(cudaGetLastError());

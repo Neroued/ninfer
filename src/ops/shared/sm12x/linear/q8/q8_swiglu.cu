@@ -76,7 +76,7 @@ void launch_q8_simt_swiglu(const Q8LinearOperands& operands, Output output, Epil
 
 template <class Schedule, class Output, class Epilogue>
 void launch_q8_sliced_k_swiglu(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                               cudaStream_t stream) {
+                               int dev, cudaStream_t stream) {
     validate_q8_operands(operands);
     if (operands.k % 8 != 0) {
         throw std::invalid_argument("Q8 sliced-K SwiGLU requires K aligned to 8");
@@ -89,7 +89,7 @@ void launch_q8_sliced_k_swiglu(const Q8LinearOperands& operands, Output output, 
             const auto launch = [&]<bool Full>() {
                 constexpr auto kernel =
                     q8_a16_sliced_k_mma_kernel<Schedule, Full, Output, Epilogue, SwiGluSlicedK8Rows>;
-                const int shared = common::prepare_shared<Schedule::kSharedBytes, kernel>();
+                const int shared = common::prepare_shared<Schedule::kSharedBytes, kernel>(dev);
                 kernel<<<grid, Schedule::kThreads, shared, stream>>>(
                     operands, output, epilogue, row_policy, offset);
                 CUDA_CHECK(cudaGetLastError());
@@ -105,7 +105,7 @@ void launch_q8_sliced_k_swiglu(const Q8LinearOperands& operands, Output output, 
 
 template <class Schedule, class Output, class Epilogue>
 void launch_q8_mma_swiglu(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                          cudaStream_t stream) {
+                          int dev, cudaStream_t stream) {
     validate_q8_operands(operands);
     if (operands.k % 8 != 0 || operands.padded_k % Schedule::kBlockK != 0) {
         throw std::invalid_argument("Q8 MMA SwiGLU requires K % 8 == 0 and padded_k % BlockK == 0");
@@ -120,7 +120,7 @@ void launch_q8_mma_swiglu(const Q8LinearOperands& operands, Output output, Epilo
                     q8_a16_mma_kernel<Schedule, Full, FullK, Output, Epilogue, RowPolicy>;
                 const int shared =
                     common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel,
-                                           true>();
+                                           true>(dev);
                 kernel<<<grid, Schedule::kThreads, shared, stream>>>(
                     operands, output, epilogue, RowPolicy{}, offset, count);
                 CUDA_CHECK(cudaGetLastError());
@@ -163,21 +163,21 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
     auto go_sk = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q8_sliced_k_swiglu<S>(
-                ops, bf16_out, SwiGluSlicedKFragmentEpilogue<decltype(prod)>{prod}, a.stream);
+                ops, bf16_out, SwiGluSlicedKFragmentEpilogue<decltype(prod)>{prod}, a.device_id, a.stream);
         });
         return true;
     };
     auto go_mma = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q8_mma_swiglu<S>(ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod},
-                                    a.stream);
+                                    a.device_id, a.stream);
         });
         return true;
     };
     auto go_tma = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q8_a16_tma_mma<S, SwiGluRowMajorMmaRows<S>>(
-                ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.stream, 0,
+                ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id, a.stream, 0,
                 static_cast<int>(a.raster.order), std::max<int>(1, a.raster.group_size));
         });
         return true;
@@ -185,7 +185,7 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
     auto go_k32 = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q8_a16_tma_k32<S, SwiGluRowMajorMmaRows<S>>(
-                ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.stream,
+                ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
                 static_cast<int>(a.raster.order), std::max<int>(1, a.raster.group_size), nullptr,
                 nullptr);
         });
@@ -194,7 +194,7 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
     auto go_pref = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q8_a16_tma_prefetch<S, SwiGluRowMajorMmaRows<S>>(
-                ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.stream,
+                ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
                 static_cast<int>(a.raster.order), std::max<int>(1, a.raster.group_size), nullptr,
                 nullptr);
         });

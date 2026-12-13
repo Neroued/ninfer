@@ -17,7 +17,7 @@ bool dispatch_q5_swiglu(std::uint32_t id, const Q5LaunchArgs& a, float clamp_lim
     auto go_gemv = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q5_a16_gemv<S, false, false, false, true>(
-                ops, out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.stream);
+                ops, out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.device_id, a.stream);
         });
         return true;
     };
@@ -57,7 +57,7 @@ bool dispatch_q5_swiglu(std::uint32_t id, const Q5LaunchArgs& a, float clamp_lim
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q5_a16_tma_prefetch<S, true>(
                 ops, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, nullptr, a.sched,
-                a.stream);
+                a.device_id, a.stream);
         });
         return true;
     };

@@ -57,7 +57,7 @@ bool dispatch_q4_swiglu(std::uint32_t id, const Q4LaunchArgs& a, float clamp_lim
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q4_a16_tma_prefetch<S, true>(
                 ops, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, nullptr, a.sched,
-                a.stream);
+                a.device_id, a.stream);
         });
         return true;
     };

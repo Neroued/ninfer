@@ -244,7 +244,7 @@ inline constexpr int fp8_block_a16_tma_bytes =
 // Descriptors and scratch are launch-owned. Transfer slices cannot split a K128 scale group.
 template <class S, bool PairedRows = false, class O, class E>
 void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilogue,
-                              cudaStream_t stream) {
+                              int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             fp8_block_a16_tma_kernel<S, true, O, E, PairedRows>,
             S::kThreads, fp8_block_a16_tma_bytes<S, E>)) {
@@ -262,7 +262,7 @@ void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilog
             throw std::invalid_argument("FP8 block TMA grid exceeds CUDA grid.x");
         const auto run = [&]<bool Full>() {
             constexpr auto fn = fp8_block_a16_tma_kernel<S, Full, O, E, PairedRows>;
-            common::prepare_shared<bytes, fn, true>();
+            common::prepare_shared<bytes, fn, true>(dev);
             fn<<<unsigned(blocks), S::kThreads, bytes, stream>>>(maps, slice, output, epilogue,
                                                                  offset);
             CUDA_CHECK(cudaGetLastError());

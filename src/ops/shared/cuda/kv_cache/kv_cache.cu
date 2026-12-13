@@ -1747,7 +1747,7 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                     counts_ptr, batch, scratch, alloc_bytes, num_seqs, width, max_count,
                     total_tasks, is_ragged, spec.hidden_size, spec.head_dim, spec.kv_heads,
                     rotary_dim, spec.epsilon, log_theta, spec.rope.attention_scale, inv_freq_ptr,
-                    interleaved, spec.unit_offset, spec.store_v_as_f16, sm_count, stream);
+                    interleaved, spec.unit_offset, spec.store_v_as_f16, sm_count, exec.device_id(), stream);
             };
             if (qt == QType::BF16) {
                 if (fp32_nw) dispatch_fast.template operator()<QType::BF16, true>();

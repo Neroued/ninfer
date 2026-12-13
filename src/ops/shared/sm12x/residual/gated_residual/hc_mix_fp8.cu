@@ -1848,7 +1848,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                     fp8_row::fp8_tma_map(fp8_z, sm, H * kStreams, BT, 128),
                     fp8_row::fp8_tma_map(down_codes, R, H * kStreams, BR, 128),
                 };
-                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>();
+                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
                 const int blocks   = sk * (R / BR) * ((sm + BT - 1) / BT);
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(blocks), dim3((WarpsT * WarpsR + 1) * 32),
@@ -1887,7 +1887,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                     fp8_row::fp8_tma_map(fp8_u, sm, R, BT, kBK),
                     fp8_row::fp8_tma_map(up_codes, H * kStreams, R, kF, kBK),
                 };
-                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>();
+                const int dyn_smem = common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
                 const int blocks   = (H / kF) * ((sm + BT - 1) / BT);
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(blocks), dim3(WarpsT * WarpsR * 32), static_cast<std::size_t>(dyn_smem),

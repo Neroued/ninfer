@@ -408,7 +408,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
 template <class Traits, class Schedule, bool Paired = false, class Output, class Epilogue>
 void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands, Output output,
                                        Epilogue epilogue, float* split_partials,
-                                       const RuntimeTileSchedule& sched, cudaStream_t stream) {
+                                       const RuntimeTileSchedule& sched, int dev, cudaStream_t stream) {
     if (sm12x::occ_probe_active()) [[unlikely]] {
         if constexpr (!Paired) {
             constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
@@ -464,7 +464,7 @@ void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands
                         constexpr int bytes = Schedule::kSharedBytes;
                         static_assert(bytes == sizeof(RowSplitA16TmaPrefetchStorage<Schedule>) &&
                                       bytes <= 99 * 1024);
-                        (void)common::prepare_shared<bytes, kernel>();
+                        (void)common::prepare_shared<bytes, kernel>(dev);
                         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
                             operands, maps, NullSplitKTag{}, NullSplitKTag{}, split_partials,
                             offset, count);
@@ -508,7 +508,7 @@ void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands
                     }();
                     static_assert(bytes >= sizeof(RowSplitA16TmaPrefetchStorage<Schedule>) &&
                                   bytes <= 99 * 1024);
-                    (void)common::prepare_shared<bytes, kernel>();
+                    (void)common::prepare_shared<bytes, kernel>(dev);
                     kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
                         operands, maps, output, active_ep, nullptr, offset, count);
                     CUDA_CHECK(cudaGetLastError());

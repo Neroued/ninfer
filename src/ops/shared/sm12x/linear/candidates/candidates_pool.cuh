@@ -61,18 +61,18 @@ void launch_fused_q4_candidates(const __nv_bfloat16* x, const std::uint8_t* code
                                 const std::uint8_t* scales, const __nv_bfloat16* bias,
                                 std::int64_t* out_keys, void* workspace, std::int32_t rows,
                                 std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
-                                const CandidateSpec& spec, cudaStream_t stream);
+                                const CandidateSpec& spec, int dev, cudaStream_t stream);
 
 void launch_fused_fp8_row_candidates(const __nv_bfloat16* x, const std::uint8_t* codes,
                                      const __nv_bfloat16* scales, const __nv_bfloat16* bias,
                                      std::int64_t* out_keys, void* workspace, std::int32_t rows,
                                      std::int32_t k, std::int32_t tokens, const CandidateSpec& spec,
-                                     cudaStream_t stream);
+                                     int dev, cudaStream_t stream);
 
 void launch_fused_bf16_candidates(const __nv_bfloat16* x, const __nv_bfloat16* w,
                                   const __nv_bfloat16* bias, std::int64_t* out_keys,
                                   void* workspace, std::int32_t rows, std::int32_t k,
                                   std::int32_t tokens, const CandidateSpec& spec,
-                                  cudaStream_t stream);
+                                  int dev, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x::candidates

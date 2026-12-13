@@ -8,7 +8,7 @@ bool dispatch_q5_small(std::uint32_t id, const Q5LaunchArgs& a) {
     const Q5LinearOperands ops{a.x, a.codes, a.high, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go_gemv = [&]<class S>() {
         with_q5_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q5_a16_gemv<S>(ops, out, ep, a.stream);
+            launch_q5_a16_gemv<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

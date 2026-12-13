@@ -1,3 +1,4 @@
+#include "common/target_hardware.h"
 #include "shared/sm12x/moe/fp8/launch.h"
 
 #include "cuda_bridge.h"
@@ -171,23 +172,10 @@ __device__ __forceinline__ float load_fp8_block_scale(const std::byte* scales, i
     }
 }
 
-int cached_device_l2_bytes() noexcept {
-    static const int l2 = []() {
-        int dev = 0;
-        int val = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&val, cudaDevAttrL2CacheSize, dev) == cudaSuccess && val > 0) {
-            return val;
-        }
-        return 24 * 1024 * 1024;
-    }();
-    return l2;
-}
-
 int compute_down_row_window(std::int32_t tokens, std::int32_t hidden, int features) noexcept {
     const int r_tiles = hidden / features;
     if (r_tiles <= 1 || tokens <= 0) { return r_tiles; }
-    const std::size_t l2_bytes = static_cast<std::size_t>(cached_device_l2_bytes());
+    const std::size_t l2_bytes = common::target_chip_profile().l2_bytes;
     const std::size_t slab_bytes =
         static_cast<std::size_t>(tokens) * static_cast<std::size_t>(features) * sizeof(float);
     if (slab_bytes == 0U) { return r_tiles; }
@@ -1183,7 +1171,7 @@ bool can_use_fp8_tma_grouped(const RoutedMoeSpec& spec, const ExpertBankDeviceVi
 void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_scales,
                                  std::int32_t in_group_k, std::int32_t tokens,
                                  const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
-                                 const Fp8MoeScratch& scratch, cudaStream_t stream) {
+                                 const Fp8MoeScratch& scratch, int dev, cudaStream_t stream) {
     const int max_jobs = std::min(tokens * spec.top_k, spec.experts) + (tokens * spec.top_k) / kTmaCols;
     const std::int32_t H            = spec.ffn.hidden;
     const std::int32_t I            = spec.ffn.intermediate;
@@ -1218,11 +1206,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                         sizeof(SBulk) + static_cast<std::size_t>(2 * F) * (H >> 5);
                     constexpr auto kGu =
                         mxfp8_tma_grouped_kernel<true, F, RW, 4, true, false, ActT>;
-                    CUDA_CHECK(cudaFuncSetAttribute(kGu, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                    static_cast<int>(smem_sz)));
-                    CUDA_CHECK(cudaFuncSetAttribute(
-                        kGu, cudaFuncAttributePreferredSharedMemoryCarveout,
-                        cudaSharedmemCarveoutMaxShared));
+                    common::prepare_shared<kMaxDynamicSmem, kGu, true, true>(dev);
                     kGu<<<gu_grid, SBulk::kTotalThr, smem_sz, stream>>>(
                         gu_maps, bank.gate_up, in_codes,
                         static_cast<const std::uint8_t*>(in_scales), scratch.grp, act,
@@ -1231,7 +1215,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                 } else {
                     constexpr auto kGu =
                         mxfp8_tma_grouped_kernel<true, F, RW, 4, false, false, ActT>;
-                    const int smem = common::prepare_shared<sizeof(SStaged), kGu, true>();
+                    const int smem = common::prepare_shared<sizeof(SStaged), kGu, true>(dev);
                     kGu<<<gu_grid, SStaged::kTotalThr, smem, stream>>>(
                         gu_maps, bank.gate_up, in_codes,
                         static_cast<const std::uint8_t*>(in_scales), scratch.grp, act,
@@ -1264,11 +1248,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                     sizeof(SBulk) + static_cast<std::size_t>(F) * (I >> 5);
                 constexpr auto kDn =
                     mxfp8_tma_grouped_kernel<false, F, RW, 4, true, Swapped, SwiGluAct>;
-                CUDA_CHECK(cudaFuncSetAttribute(kDn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                static_cast<int>(smem_sz)));
-                CUDA_CHECK(cudaFuncSetAttribute(
-                    kDn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared));
+                common::prepare_shared<kMaxDynamicSmem, kDn, true, true>(dev);
                 kDn<<<dn_grid, SBulk::kTotalThr, smem_sz, stream>>>(
                     dn_maps, bank.down, scratch.mid_codes,
                     static_cast<const std::uint8_t*>(scratch.mid_scales), scratch.grp, SwiGluAct{},
@@ -1276,7 +1256,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
             } else {
                 constexpr auto kDn =
                     mxfp8_tma_grouped_kernel<false, F, RW, 4, false, Swapped, SwiGluAct>;
-                const int smem = common::prepare_shared<sizeof(SStaged), kDn, true>();
+                const int smem = common::prepare_shared<sizeof(SStaged), kDn, true>(dev);
                 kDn<<<dn_grid, SStaged::kTotalThr, smem, stream>>>(
                     dn_maps, bank.down, scratch.mid_codes,
                     static_cast<const std::uint8_t*>(scratch.mid_scales), scratch.grp, SwiGluAct{},
@@ -1298,7 +1278,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                 using ActT         = decltype(act);
                 using S            = Fp8TmaSmem<true, false, 64, 2, 4, 3, false>;
                 constexpr auto kGu = fp8_tma_grouped_kernel<M, true, 64, 2, 4, 3, ActT>;
-                const int smem     = common::prepare_shared<sizeof(S), kGu, true>();
+                const int smem     = common::prepare_shared<sizeof(S), kGu, true>(dev);
                 kGu<<<gu_grid, S::kTotalThr, smem, stream>>>(
                     gu_maps, bank.gate_up, in_codes, static_cast<const float*>(in_scales),
                     in_group_k, scratch.grp, act, scratch.mid_codes,
@@ -1317,7 +1297,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         dispatch_fp8_tma_mode(dn_m, [&]<Fp8ScaleMode M>() {
             using S            = Fp8TmaSmem<false, false, 128, 2, 4, 3, false>;
             constexpr auto kDn = fp8_tma_grouped_kernel<M, false, 128, 2, 4, 3, SwiGluAct>;
-            const int smem     = common::prepare_shared<sizeof(S), kDn, true>();
+            const int smem     = common::prepare_shared<sizeof(S), kDn, true>(dev);
             kDn<<<dn_grid, S::kTotalThr, smem, stream>>>(
                 dn_maps, bank.down, scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
                 64, scratch.grp, SwiGluAct{}, nullptr, nullptr, scratch.routed_sum, H, I, dn_win,

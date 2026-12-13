@@ -71,9 +71,9 @@ struct Q5TmaPrefetchTraits {
 template <class Schedule, bool Paired = false, class Output, class Epilogue>
 void launch_q5_a16_tma_prefetch(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
                                 float* split_partials, const RuntimeTileSchedule& sched,
-                                cudaStream_t stream) {
+                                int dev, cudaStream_t stream) {
     row_split::launch_row_split_a16_tma_prefetch<Q5TmaPrefetchTraits, Schedule, Paired>(
-        operands, output, epilogue, split_partials, sched, stream);
+        operands, output, epilogue, split_partials, sched, dev, stream);
 }
 
 } // namespace ninfer::ops::sm12x::q5

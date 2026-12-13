@@ -37,7 +37,7 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
     auto go_sk = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_native_fp8_a16_sliced_k<S>(
-                ops16, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.stream,
+                ops16, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
                 SwiGluBranchRows<S::kBlockRows / 2>{});
         });
         return true;
@@ -45,7 +45,7 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
     auto go_mma = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_native_fp8_a16_mma<RegisterWeights<S>>(
-                ops16, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.stream,
+                ops16, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
                 SwiGluRowMajorMmaRows<S>{});
         });
         return true;
@@ -53,7 +53,7 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
     auto go_a16_tma = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_block_a16_tma<S, true>(
-                ops16, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.stream);
+                ops16, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id, a.stream);
         });
         return true;
     };
@@ -69,7 +69,7 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_block_a8_tma<S, true>(
                 ops8, bf16_out, SwiGluTokenMajorSplitWarpEpilogue<decltype(prod)>{prod}, nullptr,
-                no_split, a.stream, join_pdl);
+                no_split, a.device_id, a.stream, join_pdl);
         });
         return true;
     };

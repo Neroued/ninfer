@@ -354,6 +354,7 @@ struct Bf16LaunchArgs {
     std::int32_t k                = 0;
     RuntimeTileSchedule sched{};
     int sm_count                  = 0;
+    int device_id                 = 0;
     cudaStream_t stream           = nullptr;
 };
 

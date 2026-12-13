@@ -18,7 +18,7 @@ bool dispatch_fp8_row_a16_small(std::uint32_t id, const Fp8RowLaunchArgs& a) {
     };
     auto go_sliced = [&]<class S>() {
         with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_a16_sliced_k_mma<S>(ops, out, ep, a.stream);
+            launch_fp8_a16_sliced_k_mma<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

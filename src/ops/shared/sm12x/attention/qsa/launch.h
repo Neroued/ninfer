@@ -116,6 +116,6 @@ struct QsaSparseGqaLaunchArgs {
 void launch_qsa_prepare(const QsaPrepareLaunchArgs& args, cudaStream_t stream);
 void launch_qsa_tail_extract(const QsaTailExtractLaunchArgs& args, cudaStream_t stream);
 void launch_qsa_sparse_gqa(const QsaSparseGqaLaunchArgs& args,
-                           const common::ChipHardwareProfile& hw, cudaStream_t stream);
+                           const common::ChipHardwareProfile& hw, int dev, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x_attn

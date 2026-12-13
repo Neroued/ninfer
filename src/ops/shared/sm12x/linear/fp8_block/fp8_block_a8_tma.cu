@@ -11,7 +11,7 @@ bool dispatch_fp8_block_a8_tma(std::uint32_t id, const Fp8BlockLaunchArgs& a) {
         const Fp8BlockA8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales,
                                      a.m,           a.k,            a.n,     a.scale_is_bf16};
         with_fp8_block_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_block_a8_tma<S>(ops, out, ep, a.split_partials, a.sched, a.stream, join_pdl);
+            launch_fp8_block_a8_tma<S>(ops, out, ep, a.split_partials, a.sched, a.device_id, a.stream, join_pdl);
         });
         return true;
     };

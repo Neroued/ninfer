@@ -145,6 +145,7 @@ struct Fp8RowLaunchArgs {
     std::int32_t n                = 0;
     std::int32_t k                = 0;
     std::int32_t sm_count         = 170;
+    int device_id                 = 0;
     cudaStream_t stream           = nullptr;
     common::RasterPlan raster{};
     RuntimeTileSchedule sched{};

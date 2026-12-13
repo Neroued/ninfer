@@ -291,7 +291,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
 
 template <class Schedule, class Output, class Epilogue>
 void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSchedule& sched,
-                                     Output output, Epilogue epilogue, cudaStream_t stream,
+                                     Output output, Epilogue epilogue, int dev, cudaStream_t stream,
                                      float* partials = nullptr, bool join_pdl = false) {
     if (sm12x::maybe_capture_occ(
             fp8_a8_tma_scheduled_kernel<Schedule, true, Output, Epilogue, false>,
@@ -316,7 +316,7 @@ void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSc
             constexpr auto kernel = fp8_a8_tma_uniform_splitk_kernel<Schedule, Full>;
             constexpr int bytes =
                 fp8_tma_storage_aligned_bytes<Schedule> + Schedule::kBarrierBytes;
-            const int dynamic = common::prepare_shared<bytes, kernel, true>();
+            const int dynamic = common::prepare_shared<bytes, kernel, true>(dev);
             if (join_pdl) {
                 const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(sched.grid_ctas)),
                                              dim3(Schedule::kThreads),
@@ -339,7 +339,7 @@ void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSc
         constexpr auto kernel =
             fp8_a8_tma_scheduled_kernel<Schedule, Full, Output, Epilogue, Tail>;
         constexpr int bytes = fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
-        const int dynamic   = common::prepare_shared<bytes, kernel, true>();
+        const int dynamic   = common::prepare_shared<bytes, kernel, true>(dev);
         if (join_pdl) {
             const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(sched.grid_ctas)),
                                          dim3(Schedule::kThreads),
@@ -568,7 +568,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy = Fp8IdentityRows>
 void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
-                           cudaStream_t stream, float* partials = nullptr,
+                           int dev, cudaStream_t stream, float* partials = nullptr,
                            int wave_ctas = Schedule::kSplitWaveCtas,
                            RowPolicy row_policy = {}, int raster_order = -1,
                            int group_size = 1, bool join_pdl = false) {
@@ -598,7 +598,7 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
                 fp8_a8_tma_mma_kernel<Schedule, Full, Output, Epilogue, Split, RowPolicy>;
             constexpr int bytes =
                 fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
-            const int dynamic = common::prepare_shared<bytes, kernel, true>();
+            const int dynamic = common::prepare_shared<bytes, kernel, true>(dev);
             const int grid    = Split ? plan.full_tiles + plan.split_ctas : blocks;
             if (join_pdl) {
                 const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(grid)),

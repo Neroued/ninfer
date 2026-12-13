@@ -1,6 +1,7 @@
 #include "comm/moe/moe_spec_helpers.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/buffer.h"
+#include "ninfer/core/context_bridge.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
@@ -367,12 +368,17 @@ private:
             route_opts.validity = live_val;
         } else {
             x_slot = alloc_2d(arena, DType::BF16, spec_.hidden_size, chunk_slot);
-            copy_bytes_async(x_slot.memory_span().subspan(0U, x_live.bytes()),
-                             x_live.const_memory_span(), exec);
-            copy_bytes_async(x_slot.memory_span().subspan(x_live.bytes(), x_slot.bytes() - x_live.bytes()),
-                             ConstMemorySpan{d_zero_x_.data(), x_slot.bytes() - x_live.bytes(),
-                                             MemoryKind::Device, exec.device_id()},
-                             exec);
+            const auto slot = x_slot.memory_span();
+            const auto live = x_live.const_memory_span();
+            const auto tail = slot.subspan(live.bytes, slot.bytes - live.bytes);
+            copy_bytes_async(slot.subspan(0U, live.bytes), live, exec);
+            if (input.routing_weights) {
+                // Router GEMM reads every column before TopK applies active_tokens_dev.
+                // Clear only the missing columns without reading a second buffer.
+                zero_device_bytes_kernel_async(tail, exec);
+            } else {
+                copy_bytes_async(tail, d_zero_x_.span().subspan(0U, tail.bytes), exec);
+            }
             route_opts.active_tokens_dev = &count_table_dev[take_local];
             if (live_val.valid_columns.data != nullptr && live_val.tokens_per_row > 0) {
                 const auto tpr = static_cast<std::uint32_t>(live_val.tokens_per_row);

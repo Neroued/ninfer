@@ -651,6 +651,7 @@ struct ServingRuntime::Impl {
         h.role                 = engine_rt.snapshot().role;
         h.model_id             = config.model_id;
         h.sampling_defaults    = config.engine.model_spec.sampling_defaults;
+        h.vocab_size            = config.engine.model_spec.vocab_size;
         h.kv_abi_fingerprint   = engine_rt.context_schema().kv_abi_fingerprint;
         h.locality             = config.locality;
         h.coupled_ep_domain_id  = config.coupled_ep_domain_id;
@@ -899,7 +900,7 @@ struct ServingRuntime::Impl {
         }
         comp.usage = {sess->prompt_tokens, sess->completion_toks, 0, sess->cached_prompt_tokens};
 
-        protocol::store_response(response_store, sess->creq, comp);
+        protocol::store_response(response_store, sess->creq, comp, sess->emitter.response_output());
 
         if (ev.finish_reason != engine::FinishReason::Cancelled && now_ns >= sess->started_ns) {
             e2e_hist.observe_ns(now_ns - sess->started_ns);
@@ -983,6 +984,7 @@ struct ServingRuntime::Impl {
                 mf.mrope                 = ep.mrope;
                 mf.expanded_prompt_tokens = ep.expanded_prompt_tokens;
                 mf.mm_tags               = ep.mm_tags;
+                mf.rewrite_recovery_frontier = ep.rewrite_recovery_frontier;
                 mf.semantic_boundaries.reserve(ep.semantic_boundaries.size());
                 for (const auto& sb : ep.semantic_boundaries) {
                     mf.semantic_boundaries.push_back(
@@ -1499,6 +1501,32 @@ struct ServingRuntime::Impl {
             protocol::encode_error_json(404, "not_found", "unknown endpoint")});
     }
 
+    template <class Prompt>
+    static void copy_boundaries(engine::RequestSpec& spec, const Prompt& prompt) {
+        spec.semantic_boundaries.reserve(prompt.semantic_boundaries.size());
+        for (const auto& sb : prompt.semantic_boundaries) {
+            if (sb.token_offset <= spec.prompt_tokens.size()) {
+                spec.semantic_boundaries.push_back({sb.token_offset, sb.is_system_or_tools_end});
+            }
+        }
+        if (prompt.rewrite_recovery_frontier &&
+            *prompt.rewrite_recovery_frontier <= spec.prompt_tokens.size()) {
+            spec.rewrite_recovery_frontier = prompt.rewrite_recovery_frontier;
+        }
+    }
+
+    void expand_media(const protocol::CanonicalRequest& request, frontend::PreparedPrompt& prompt,
+                      engine::RequestSpec& spec) {
+        config.multimodal_hook(request, prompt, spec);
+        protocol::validate_prompt_tokens(prompt.token_ids, config.engine.model_spec.vocab_size);
+        // The template identifies the last intact turn by ordinal. Its token offset
+        // is meaningful only after the preprocessor has inserted all visual units.
+        prompt.rewrite_recovery_frontier.reset();
+        if (const auto idx = prompt.rewrite_recovery_boundary_index) {
+            prompt.rewrite_recovery_frontier = prompt.semantic_boundaries.at(*idx).token_offset;
+        }
+    }
+
     void prepare_and_submit_direct(net::HttpRequest http_req,
                                    std::shared_ptr<net::ResponseStream> stream) {
         const auto thdrs = trace_headers(http_req);
@@ -1513,12 +1541,11 @@ struct ServingRuntime::Impl {
                        http_req.path == "/v1/responses/input_tokens") {
                 creq = protocol::parse_openai_responses_request(http_req.body, &response_store);
             } else {
-                creq = protocol::parse_anthropic_messages_request(http_req.body);
+                creq = protocol::parse_anthropic_messages_request(http_req.body, count_only);
             }
         } catch (const std::exception& e) {
-            stream->send_response(net::HttpResponse{
-                400, "application/json", thdrs,
-                protocol::encode_error_json(400, "invalid_request_error", e.what())});
+            stream->send_response(net::HttpResponse{400, "application/json", thdrs,
+                                                    protocol::encode_request_error(e)});
             return;
         }
 
@@ -1532,12 +1559,17 @@ struct ServingRuntime::Impl {
                 .sampling_defaults             = config.engine.model_spec.sampling_defaults,
             };
             prepared = frontend->prepare_prompt(creq, prep_opts);
+            if (prepared.has_multimodal() && !config.multimodal_hook) {
+                throw std::invalid_argument("model cannot process media inputs");
+            }
+            if (!prepared.has_multimodal()) {
+                protocol::validate_prompt_tokens(prepared.token_ids,
+                                                 config.engine.model_spec.vocab_size);
+            }
             if (count_only) {
                 if (prepared.has_multimodal()) {
-                    if (!config.multimodal_hook)
-                        throw std::invalid_argument("model cannot count media tokens");
                     engine::RequestSpec scratch;
-                    config.multimodal_hook(creq, prepared, scratch);
+                    expand_media(creq, prepared, scratch);
                 }
                 stream->send_response(net::HttpResponse{
                     200, "application/json", thdrs,
@@ -1568,9 +1600,9 @@ struct ServingRuntime::Impl {
 
         engine::RequestSpec rspec;
         rspec.request_id = eng_id;
-        if (prepared.has_multimodal() && config.multimodal_hook) {
+        if (prepared.has_multimodal()) {
             try {
-                config.multimodal_hook(creq, prepared, rspec);
+                expand_media(creq, prepared, rspec);
             } catch (const std::exception& e) {
                 requests_active.fetch_sub(1, std::memory_order_relaxed);
                 stream->send_response(net::HttpResponse{
@@ -1598,17 +1630,7 @@ struct ServingRuntime::Impl {
         rspec.reasoning_close   = std::move(prepared.reasoning_close);
         rspec.continuation      = std::move(prepared.continuation);
         rspec.grammar_session   = std::move(grammar_session);
-        rspec.semantic_boundaries.reserve(prepared.semantic_boundaries.size());
-        for (const auto& sb : prepared.semantic_boundaries) {
-            if (sb.token_offset <= prompt_n) {
-                rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
-                    sb.token_offset, sb.is_system_or_tools_end});
-            }
-        }
-        if (prepared.rewrite_recovery_frontier.has_value() &&
-            *prepared.rewrite_recovery_frontier <= prompt_n) {
-            rspec.rewrite_recovery_frontier = prepared.rewrite_recovery_frontier;
-        }
+        copy_boundaries(rspec, prepared);
         const std::uint64_t arrival_ns = steady_now_ns();
         rspec.arrival_ns               = arrival_ns;
 
@@ -1698,6 +1720,10 @@ struct ServingRuntime::Impl {
         prompt.mm_tags         = std::move(tags);
         prompt.media_refs      = std::move(req.media_refs);
         prompt.literal_spans   = std::move(req.literal_spans);
+        prompt.semantic_byte_boundaries.assign(req.semantic_byte_boundaries.begin(),
+                                               req.semantic_byte_boundaries.end());
+        prompt.semantic_boundary_roles         = std::move(req.semantic_boundary_roles);
+        prompt.rewrite_recovery_boundary_index = req.rewrite_recovery_boundary_index;
         prompt.chat_protocol   = req.chat_protocol;
         prompt.segment_boundaries.assign(req.segment_boundaries.begin(),
                                          req.segment_boundaries.end());
@@ -1716,7 +1742,7 @@ struct ServingRuntime::Impl {
                 if (!config.multimodal_hook || !prompt.has_multimodal())
                     throw std::invalid_argument("model cannot count media tokens");
                 engine::RequestSpec scratch;
-                config.multimodal_hook({}, prompt, scratch);
+                expand_media({}, prompt, scratch);
                 const auto count = static_cast<std::uint32_t>(prompt.token_ids.size());
                 (void)sess->send_frame(sid, net::MuxTag::StreamEnd,
                                        encode_mux_stream_end({"stop", count}),
@@ -1843,10 +1869,14 @@ struct ServingRuntime::Impl {
             MuxPrefillRequest preq;
             try {
                 preq = decode_mux_prefill_req(frame.payload);
+                if (!preq.media_refs.empty() && !config.multimodal_hook) {
+                    throw std::invalid_argument("model cannot process media inputs");
+                }
+                protocol::validate_prompt_tokens(preq.tokens, config.engine.model_spec.vocab_size);
             } catch (const std::exception& e) {
                 (void)sess->send_frame(
                     sid, net::MuxTag::Error,
-                    encode_mux_error(MuxErrorPayload{400, "invalid_request", e.what()}),
+                    encode_mux_error(MuxErrorPayload{400, "invalid_request_error", e.what()}),
                     net::kMuxFlagEndStream | net::kMuxFlagError);
                 return;
             }
@@ -1898,19 +1928,7 @@ struct ServingRuntime::Impl {
             rspec.continuation      = std::move(preq.continuation);
             rspec.lora_id           = preq.lora_id;
             rspec.target_replica_id = preq.target_replica_id;
-            if (preq.media_refs.empty()) {
-                rspec.semantic_boundaries.reserve(preq.semantic_boundaries.size());
-                for (const auto& sb : preq.semantic_boundaries) {
-                    if (sb.token_offset <= rspec.prompt_tokens.size()) {
-                        rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
-                            sb.token_offset, sb.is_system_or_tools_end});
-                    }
-                }
-                if (preq.rewrite_recovery_frontier.has_value() &&
-                    *preq.rewrite_recovery_frontier <= rspec.prompt_tokens.size()) {
-                    rspec.rewrite_recovery_frontier = preq.rewrite_recovery_frontier;
-                }
-            }
+            if (preq.media_refs.empty()) copy_boundaries(rspec, preq);
             rspec.arrival_ns        = steady_now_ns();
             const auto preq_proto = preq.chat_protocol;
             auto preq_tc          = std::move(preq.tool_contract);
@@ -1927,7 +1945,7 @@ struct ServingRuntime::Impl {
                 target.grammar_session =
                     frontend::compile_frontend_grammar(*grammar_compiler, gprep);
             };
-            if (!preq.media_refs.empty() && config.multimodal_hook) {
+            if (!preq.media_refs.empty()) {
                 auto prep        = std::make_shared<frontend::PreparedPrompt>(take_mux_prompt(
                     preq, std::move(rspec.prompt_tokens), std::move(rspec.mm_tags)));
                 auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
@@ -1945,8 +1963,7 @@ struct ServingRuntime::Impl {
                                        preq_proto, preq_tc = std::move(preq_tc),
                                        prep = std::move(prep), rsp = std::move(rsp)]() mutable {
                     try {
-                        protocol::CanonicalRequest dummy_req{};
-                        config.multimodal_hook(dummy_req, *prep, *rsp);
+                        expand_media({}, *prep, *rsp);
                         DeliveryItem upd;
                         upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
                         upd.req_id        = req_id;
@@ -1955,6 +1972,7 @@ struct ServingRuntime::Impl {
                         push_delivery(std::move(upd));
                         rsp->prompt_tokens = std::move(prep->token_ids);
                         rsp->mm_tags       = std::move(prep->mm_tags);
+                        copy_boundaries(*rsp, *prep);
                         if (const auto limit_err = validate_request_limits(
                                 static_cast<std::uint32_t>(rsp->prompt_tokens.size()),
                                 rsp->multimodal_slices, config.engine.model_spec)) {
@@ -2048,10 +2066,16 @@ struct ServingRuntime::Impl {
             MuxDecodeRequest dreq;
             try {
                 dreq = decode_mux_decode_req(frame.payload);
+                if (!dreq.media_refs.empty() &&
+                    (!config.multimodal_hook || !dreq.is_unified_direct)) {
+                    throw std::invalid_argument("model cannot process media inputs");
+                }
+                protocol::validate_prompt_tokens(
+                    dreq.prompt_tokens, config.engine.model_spec.vocab_size, dreq.first_token);
             } catch (const std::exception& e) {
                 (void)sess->send_frame(
                     sid, net::MuxTag::Error,
-                    encode_mux_error(MuxErrorPayload{400, "invalid_request", e.what()}),
+                    encode_mux_error(MuxErrorPayload{400, "invalid_request_error", e.what()}),
                     net::kMuxFlagEndStream | net::kMuxFlagError);
                 return;
             }
@@ -2105,19 +2129,7 @@ struct ServingRuntime::Impl {
             rspec.imported_from_pd  = !dreq.is_unified_direct;
             rspec.pd_imported_nodes = std::move(dreq.exported_node_ids);
             rspec.pd_first_token    = dreq.first_token;
-            if (dreq.media_refs.empty()) {
-                rspec.semantic_boundaries.reserve(dreq.semantic_boundaries.size());
-                for (const auto& sb : dreq.semantic_boundaries) {
-                    if (sb.token_offset <= rspec.prompt_tokens.size()) {
-                        rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
-                            sb.token_offset, sb.is_system_or_tools_end});
-                    }
-                }
-                if (dreq.rewrite_recovery_frontier.has_value() &&
-                    *dreq.rewrite_recovery_frontier <= rspec.prompt_tokens.size()) {
-                    rspec.rewrite_recovery_frontier = dreq.rewrite_recovery_frontier;
-                }
-            }
+            if (dreq.media_refs.empty()) copy_boundaries(rspec, dreq);
             rspec.arrival_ns        = steady_now_ns();
 
             rspec.mrope             = dreq.mrope;
@@ -2282,7 +2294,7 @@ struct ServingRuntime::Impl {
                     (void)engine_rt.start_pd_import(std::move(rspec), ppeer, dreq.export_lease_id,
                                                     {});
                 }
-            } else if (!dreq.media_refs.empty() && config.multimodal_hook) {
+            } else if (!dreq.media_refs.empty()) {
                 auto prep        = std::make_shared<frontend::PreparedPrompt>(take_mux_prompt(
                     dreq, std::move(rspec.prompt_tokens), std::move(rspec.mm_tags)));
                 auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
@@ -2300,8 +2312,7 @@ struct ServingRuntime::Impl {
                                        dreq_proto, dreq_tc = std::move(dreq_tc),
                                        prep = std::move(prep), rsp = std::move(rsp)]() mutable {
                     try {
-                        protocol::CanonicalRequest dummy_req{};
-                        config.multimodal_hook(dummy_req, *prep, *rsp);
+                        expand_media({}, *prep, *rsp);
                         DeliveryItem upd;
                         upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
                         upd.req_id        = req_id;
@@ -2310,6 +2321,7 @@ struct ServingRuntime::Impl {
                         push_delivery(std::move(upd));
                         rsp->prompt_tokens = std::move(prep->token_ids);
                         rsp->mm_tags       = std::move(prep->mm_tags);
+                        copy_boundaries(*rsp, *prep);
                         if (const auto limit_err = validate_request_limits(
                                 static_cast<std::uint32_t>(rsp->prompt_tokens.size()),
                                 rsp->multimodal_slices, config.engine.model_spec)) {

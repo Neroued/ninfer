@@ -13,6 +13,197 @@ namespace {
 using namespace ninfer::protocol;
 using ninfer::json::Doc;
 
+TEST_CASE("Sampling and raw prompt validation precedes numeric narrowing") {
+    for (const auto field :
+         {R"("temperature":2.5)", R"("temperature":"1")", R"("top_p":false)",
+          R"("top_p":1.000000001)", R"("min_p":[])", R"("min_p":-0.1)", R"("top_k":21)",
+          R"("top_k":4294967297)", R"("top_k":0.5)", R"("frequency_penalty":2.1)",
+          R"("frequency_penalty":"1")", R"("presence_penalty":-3)", R"("presence_penalty":true)"}) {
+        CAPTURE(field);
+        CHECK_THROWS_AS(
+            (void)parse_openai_completions_request(std::string(R"({"prompt":[1],)") + field + "}"),
+            ninfer::RequestError);
+    }
+    const auto request = parse_openai_completions_request(R"({
+        "prompt":[0,2147483647],"temperature":2,"top_k":20,"top_p":0,"min_p":null,
+        "presence_penalty":-2,"frequency_penalty":2})");
+    CHECK(request.raw_prompt_tokens == std::vector<ninfer::TokenId>{0, INT32_MAX});
+    CHECK(request.sampling.top_p == 0.0f);
+    CHECK_FALSE(request.sampling.min_p);
+    for (const auto value :
+         {"-1", "1.0", "2147483648", "4294967297", "18446744073709551615", "true"}) {
+        CAPTURE(value);
+        CHECK_THROWS_AS(
+            (void)parse_openai_completions_request(std::string(R"({"prompt":[1,)") + value + "]}"),
+            ninfer::RequestError);
+    }
+}
+
+TEST_CASE("Anthropic format constrains generation and leaves counting prompt-only") {
+    const auto prompt  = R"({"messages":[{"role":"user","content":"text"}],"stop_sequences":["x"],
+                             "output_config":{"format":{"type":"json_schema",
+                              "schema":{"type":"number","const":0.10000000000000001}}}})";
+    const auto request = parse_anthropic_messages_request(prompt);
+    REQUIRE(request.constraint);
+    CHECK(request.constraint->source.find("0.10000000000000001") != std::string::npos);
+    CHECK(request.sampling.stop_strings == std::vector<std::string>{"x"});
+    const auto count = parse_anthropic_messages_request(prompt, true);
+    CHECK_FALSE(count.constraint);
+    CHECK(count.sampling.stop_strings.empty());
+    for (const auto format : {"42", R"({"type":"json_object"})", R"({"type":"json_schema"})",
+                              R"({"type":"json_schema","schema":42})"}) {
+        const auto body =
+            std::string(
+                R"({"messages":[{"role":"user","content":"hi"}],"output_config":{"format":)") +
+            format + "}}";
+        CHECK_THROWS_AS((void)parse_anthropic_messages_request(body), ninfer::RequestError);
+        CHECK_NOTHROW((void)parse_anthropic_messages_request(body, true));
+    }
+}
+
+TEST_CASE("Responses stores this turn's normalized input independently of the assistant run") {
+    CHECK_THROWS_AS((void)parse_openai_responses_request(R"({"input":"hi","background":true})"),
+                    ninfer::RequestError);
+    CHECK_THROWS_AS((void)parse_openai_responses_request(R"({"input":"hi","background":0})"),
+                    ninfer::RequestError);
+    const auto req = parse_openai_responses_request(R"({"input":[
+        {"type":"reasoning","id":"rs","content":[{"type":"reasoning_text","text":"why"}]},
+        {"role":"assistant","id":"msg","content":"yes"},
+        {"type":"function_call","id":"fc","call_id":"c","name":"f","arguments":"{}"},
+        {"type":"function_call_output","id":"out","call_id":"c",
+         "output":[{"type":"input_image","image_url":"secret","detail":"high"}]}]})");
+    REQUIRE(req.messages.size() == 2);
+    CHECK(req.messages.front().reasoning_content == "why");
+    CHECK(req.messages.front().content == "yes");
+    REQUIRE(req.messages.front().tool_calls.size() == 1);
+    CHECK(req.messages.front().tool_calls.front().id == "c");
+    CHECK(req.messages.back().tool_call_id == "c");
+    REQUIRE(req.input_items.size() == 4);
+    InMemoryResponseStore store;
+    CanonicalCompletion completion;
+    completion.response_id = "r";
+    completion.content     = "next";
+    store_response(store, req, completion);
+    const auto page = response_resource(store, "GET", "/v1/responses/r/input_items", "order=asc");
+    REQUIRE(page);
+    const auto doc = Doc::parse(page->body);
+    CHECK(doc.ptr("/data/0/content/0/type").as_string() == "reasoning_text");
+    CHECK(doc.ptr("/data/1/content/0/type").as_string() == "output_text");
+    CHECK(doc.ptr("/data/2/call_id").as_string() == "c");
+    CHECK(doc.ptr("/data/3/output/0/detail").as_string() == "high");
+    CHECK_FALSE(doc.ptr("/data/3/output/0/image_url").valid());
+    const auto chained = parse_openai_responses_request(
+        R"({"previous_response_id":"r","input":"continue","background":false})", &store);
+    REQUIRE(chained.messages.size() == 4);
+    CHECK(chained.messages[2].content == "next");
+    CHECK(chained.messages[3].content == "continue");
+    CHECK(chained.input_items.size() == 1);
+    InMemoryResponseStore limited(2, 512);
+    StoredResponseRecord large;
+    large.response_id = "huge";
+    large.input_items.push_back({"id", std::string(1024, 'x')});
+    limited.put(std::move(large));
+    CHECK(limited.size() == 0);
+}
+
+TEST_CASE("Responses streams each function call in output order with a distinct lifecycle") {
+    for (const int calls : {1, 2}) {
+        for (const bool truncate : {false, true}) {
+            CAPTURE(calls);
+            CAPTURE(truncate);
+            SseStreamEmitter emitter(ApiFormat::OpenAiResponses, "resp", "test", 1);
+            std::string wire;
+            emitter.emit_start(wire, 2);
+            if (calls == 2)
+                emitter.emit_delta(wire, {.content_delta = "run", .reasoning_delta = {}});
+            for (int i = 0; i < calls; ++i) {
+                emitter.emit_delta(wire, {.content_delta   = {},
+                                          .reasoning_delta = {},
+                                          .tool_delta = ToolCallDelta{static_cast<std::uint32_t>(i),
+                                                                      "call" + std::to_string(i),
+                                                                      "tool", "{", true, false}});
+            }
+            // Interleave parallel calls and finish in reverse order. Truncation
+            // inside the closing marker means the parser never signals is_end.
+            for (int i = calls - 1; i >= 0; --i) {
+                emitter.emit_delta(wire, {.content_delta   = {},
+                                          .reasoning_delta = {},
+                                          .tool_delta = ToolCallDelta{static_cast<std::uint32_t>(i),
+                                                                      {},
+                                                                      {},
+                                                                      truncate ? " " : "}",
+                                                                      false,
+                                                                      !truncate}});
+            }
+            CanonicalCompletion comp;
+            comp.response_id   = "resp";
+            comp.content       = calls == 2 ? "run" : "";
+            comp.finish_reason = truncate ? "length" : "tool_calls";
+            emitter.emit_finish(wire, comp);
+
+            std::vector<Doc> events;
+            std::string_view remaining(wire);
+            while (!remaining.empty()) {
+                const auto data = remaining.find("\ndata: ");
+                const auto end  = remaining.find("\n\n");
+                REQUIRE(data < end);
+                REQUIRE(end != remaining.npos);
+                events.push_back(Doc::parse(remaining.substr(data + 7, end - data - 7)));
+                remaining.remove_prefix(end + 2);
+            }
+            REQUIRE_FALSE(events.empty());
+            const auto& final = events.back();
+            CHECK(final.ptr("/type").as_string() ==
+                  (truncate ? "response.incomplete" : "response.completed"));
+            const auto output = final.ptr("/response/output");
+            const auto first  = calls == 2 ? 1 : 0;
+            REQUIRE(output.size() == static_cast<std::size_t>(first + calls));
+            if (first) CHECK(output.at(0).at("type").as_string() == "message");
+            for (int i = 0; i < calls; ++i) {
+                const auto index = static_cast<std::size_t>(first + i);
+                const auto item  = output.at(index);
+                const auto id    = item.at("id").as_string();
+                CHECK_FALSE(id.empty());
+                if (i) CHECK(id != output.at(index - 1).at("id").as_string());
+                CHECK(item.at("call_id").as_string() == "call" + std::to_string(i));
+                CHECK(item.at("status").as_string() == (truncate ? "incomplete" : "completed"));
+                CHECK(item.at("arguments").as_string() == (truncate ? "{ " : "{}"));
+                std::vector<std::string_view> types;
+                std::string arguments;
+                for (const auto& event : events) {
+                    if (event.ptr("/output_index").try_u64() != index) continue;
+                    const auto type = event.ptr("/type").as_string();
+                    types.push_back(type);
+                    if (event.ptr("/item").valid()) {
+                        CHECK(event.ptr("/item/id").as_string() == id);
+                        CHECK(event.ptr("/item/type").as_string() == "function_call");
+                        if (type == "response.output_item.added") {
+                            CHECK(event.ptr("/item/status").as_string() == "in_progress");
+                        } else {
+                            CHECK(event.ptr("/item").dump() == item.dump());
+                        }
+                    } else {
+                        CHECK(event.ptr("/item_id").as_string() == id);
+                        if (type == "response.function_call_arguments.delta")
+                            arguments += event.ptr("/delta").as_string();
+                        else
+                            CHECK(event.ptr("/arguments").as_string() == arguments);
+                    }
+                }
+                CHECK(arguments == item.at("arguments").as_string());
+                std::vector<std::string_view> expected{"response.output_item.added",
+                                                       "response.function_call_arguments.delta",
+                                                       "response.function_call_arguments.delta"};
+                if (!truncate) {
+                    expected.push_back("response.function_call_arguments.done");
+                    expected.push_back("response.output_item.done");
+                }
+                CHECK(types == expected);
+            }
+        }
+    }
+}
+
 TEST_CASE("Protocol parsers handle OpenAI Chat, Completions, Responses chaining, and Anthropic "
           "Messages") {
     // 1. OpenAI Chat + multimodal ref + json_schema constraint + tools.
@@ -181,7 +372,7 @@ TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn t
             "model": "claude-compat",
             "max_tokens": 128,
             "temperature": 0.5,
-            "top_k": 40,
+            "top_k": 20,
             "messages": [
                 {"role": "user", "content": [
                     {"type": "text", "text": "Analyze"},

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,7 +20,11 @@ namespace ninfer::protocol {
 [[nodiscard]] CanonicalRequest parse_openai_completions_request(std::string_view body);
 [[nodiscard]] CanonicalRequest
 parse_openai_responses_request(std::string_view body, const ResponseStateStore* store = nullptr);
-[[nodiscard]] CanonicalRequest parse_anthropic_messages_request(std::string_view body);
+[[nodiscard]] CanonicalRequest parse_anthropic_messages_request(std::string_view body,
+                                                                bool count_only = false);
+[[nodiscard]] std::string encode_request_error(const std::exception& error);
+void validate_prompt_tokens(std::span<const TokenId> tokens, std::uint32_t vocab_size,
+                            std::optional<TokenId> first_token = {});
 
 [[nodiscard]] bool is_input_count_path(std::string_view path) noexcept;
 [[nodiscard]] std::string encode_input_count(ApiFormat api, std::size_t tokens);
@@ -30,7 +35,8 @@ struct ResponseResourceReply {
 };
 
 void store_response(ResponseStateStore& store, const CanonicalRequest& request,
-                    const CanonicalCompletion& comp);
+                    const CanonicalCompletion& comp,
+                    std::span<const ResponseOutputItem> output = {});
 [[nodiscard]] std::optional<ResponseResourceReply> response_resource(ResponseStateStore& store,
                                                                      std::string_view method,
                                                                      std::string_view path,
@@ -48,9 +54,11 @@ void append_openai_completions_sse_chunk(std::string& out, std::string_view resp
 
 void append_openai_responses_sse_created(std::string& out, std::string_view response_id,
                                          std::string_view model, std::int64_t created_ts);
-void append_openai_responses_sse_delta(std::string& out, std::string_view response_id,
-                                       const CanonicalStreamDelta& delta);
-void append_openai_responses_sse_completed(std::string& out, const CanonicalCompletion& comp);
+[[nodiscard]] std::string encode_response_function_call(const ResponseOutputItem& item,
+                                                        std::string_view status);
+void append_openai_responses_sse_completed(std::string& out, const CanonicalCompletion& comp,
+                                           std::span<const ResponseOutputItem> output,
+                                           std::uint32_t sequence_number);
 
 // Full Anthropic Messages SSE lifecycle (message_start -> content_block_start/delta/stop ->
 // message_delta -> message_stop).
@@ -79,7 +87,9 @@ void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
 // Non-streaming JSON encoders (also zero-DOM via ninfer::json::Writer).
 [[nodiscard]] std::string encode_openai_chat_response(const CanonicalCompletion& comp);
 [[nodiscard]] std::string encode_openai_completions_response(const CanonicalCompletion& comp);
-[[nodiscard]] std::string encode_openai_responses_response(const CanonicalCompletion& comp);
+[[nodiscard]] std::string
+encode_openai_responses_response(const CanonicalCompletion& comp,
+                                 std::span<const ResponseOutputItem> output = {});
 [[nodiscard]] std::string encode_anthropic_messages_response(const CanonicalCompletion& comp);
 [[nodiscard]] std::string encode_completion_response(ApiFormat api, const CanonicalCompletion& comp);
 

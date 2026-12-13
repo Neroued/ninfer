@@ -266,10 +266,11 @@ build_multimodal_hook(model::ModelInstance& instance) {
         prepared.token_ids      = std::move(res.expanded_tokens);
         prepared.mm_tags        = std::move(res.mm_tags);
         prepared.tokenized      = true;
+        if (res.semantic_token_boundaries.size() != prepared.semantic_boundary_roles.size()) {
+            throw std::invalid_argument("media expansion lost semantic boundaries");
+        }
         prepared.semantic_boundaries.clear();
-        for (std::size_t j = 0;
-             j < res.semantic_token_boundaries.size() && j < prepared.semantic_boundary_roles.size();
-             ++j) {
+        for (std::size_t j = 0; j < res.semantic_token_boundaries.size(); ++j) {
             const bool is_sys = (j == 0 && prepared.semantic_boundary_roles[j] == "system");
             prepared.semantic_boundaries.push_back(frontend::SemanticBoundary{
                 res.semantic_token_boundaries[j], prepared.semantic_boundary_roles[j], is_sys});

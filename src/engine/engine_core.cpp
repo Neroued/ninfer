@@ -539,6 +539,7 @@ EngineCore::Impl::export_prefill_sequence(ReplicaState& rep, RequestRecord& req)
                                       req.tokens.begin() + static_cast<std::ptrdiff_t>(req.prompt_len));
     out.mm_tags                = req.mm_tags;
     out.semantic_boundaries    = req.semantic_boundaries;
+    out.rewrite_recovery_frontier = req.rewrite_recovery_frontier;
     out.first_token            = req.pd_first_token;
     out.first_token_logprob    = req.pd_first_token_logprob;
 
@@ -2363,7 +2364,18 @@ EngineCore::~EngineCore()                                = default;
 EngineCore::EngineCore(EngineCore&&) noexcept            = default;
 EngineCore& EngineCore::operator=(EngineCore&&) noexcept = default;
 
+static void validate_token_domain(const RequestSpec& spec, std::uint32_t vocab_size) {
+    const auto invalid = [vocab_size](TokenId id) {
+        return id < 0 || (vocab_size && static_cast<std::uint32_t>(id) >= vocab_size);
+    };
+    if (std::ranges::any_of(spec.prompt_tokens, invalid) ||
+        (spec.pd_first_token && invalid(*spec.pd_first_token))) {
+        throw std::invalid_argument("token id outside model vocabulary");
+    }
+}
+
 model::RequestId EngineCore::submit(RequestSpec spec) {
+    validate_token_domain(spec, impl_->config.model_spec.vocab_size);
     if (impl_->backend_fatal) {
         throw std::runtime_error("EngineCore fatal backend error: " + impl_->fatal_error_msg);
     }
@@ -2449,6 +2461,7 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
 
 model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
                                                      AdoptedPdSequence adopted) {
+    validate_token_domain(spec, impl_->config.model_spec.vocab_size);
     if (!impl_->fatal_error_msg.empty()) {
         throw std::runtime_error("EngineCore is unhealthy: " + impl_->fatal_error_msg);
     }

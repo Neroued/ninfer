@@ -392,7 +392,11 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
         };
         read_patch(cmd.context_patch);
         const std::uint32_t n_sc = r.u32();
-        r.require(static_cast<std::size_t>(n_sc) * 29U);
+        constexpr std::size_t capture_bytes =
+            3 * sizeof(std::uint32_t) + 3 * sizeof(std::uint64_t) + 1;
+        if (n_sc > (r.data.size() - r.off) / capture_bytes) {
+            throw std::runtime_error("ControlBus truncated spec capture targets");
+        }
         cmd.spec_capture_targets.reserve(n_sc);
         for (std::uint32_t si = 0; si < n_sc; ++si) {
             model::SpecCaptureTarget sc;

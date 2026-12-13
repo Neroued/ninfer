@@ -16,6 +16,24 @@
 
 namespace ninfer::distributed {
 
+namespace {
+
+pid_t fork_launcher_child() {
+#ifdef __linux__
+    const pid_t parent_pid = ::getpid();
+#endif
+    const pid_t pid = ::fork();
+#ifdef __linux__
+    // Cover the interval between fork and arming the parent-death signal.
+    if (pid == 0 && (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent_pid)) {
+        ::_exit(1);
+    }
+#endif
+    return pid;
+}
+
+} // namespace
+
 ProcessLauncher::~ProcessLauncher() { teardown_all(1500); }
 
 std::int32_t ProcessLauncher::launch_local_worker(
@@ -34,10 +52,7 @@ std::int32_t ProcessLauncher::launch_local_worker(
     // Parent side CLOEXEC; child side stays open across exec().
     ::fcntl(sv[0], F_SETFD, FD_CLOEXEC);
 
-#ifdef __linux__
-    const pid_t parent_pid = ::getpid();
-#endif
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_launcher_child();
     if (pid < 0) {
         ::close(sv[0]);
         ::close(sv[1]);
@@ -45,10 +60,6 @@ std::int32_t ProcessLauncher::launch_local_worker(
         throw std::runtime_error("ProcessLauncher: fork() failed");
     }
     if (pid == 0) {
-#ifdef __linux__
-        // The launcher could already have died between fork and prctl.
-        if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent_pid) { ::_exit(127); }
-#endif
         ::setpgid(0, 0);
         ::close(sv[0]);
         ::setenv("NINFER_SHM_SOCK_FD", std::to_string(sv[1]).c_str(), 1);
@@ -100,7 +111,7 @@ std::int32_t ProcessLauncher::launch_remote_ssh(const NodeLaunchSpec& node,
     argv.push_back(target);
     argv.push_back(remote_cmd);
 
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_launcher_child();
     if (pid < 0) { throw std::runtime_error("ProcessLauncher: fork() for ssh failed"); }
     if (pid == 0) {
         ::setpgid(0, 0);

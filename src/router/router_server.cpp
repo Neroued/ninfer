@@ -3,6 +3,7 @@
 
 #include "ninfer/core/log.h"
 #include "ninfer/core/task_pool.h"
+#include "ninfer/error.h"
 #include "ninfer/hash.h"
 #include "ninfer/json/json.h"
 #include "ninfer/net/mux.h"
@@ -117,6 +118,7 @@ struct RouterRuntime::Impl {
         std::atomic<std::uint32_t> replica_count{1};
         std::atomic<std::uint32_t> next_replica_rr{0};
         std::atomic<bool> hello_received{false};
+        router::ReplicaTelemetry initial_telemetry;
         Hash128 kv_abi_fingerprint{};
         mutable std::mutex layout_mu;
         Hash128 draft_abi_hash{};
@@ -161,6 +163,7 @@ struct RouterRuntime::Impl {
         frontend::PreparedPrompt prepared;
         model::SamplingConfig sampling;
         bool count_only = false;
+        std::uint32_t vocab_size = 0;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         std::shared_ptr<net::ResponseStream> stream;
         std::vector<net::HttpHeader> thdrs;
@@ -288,7 +291,13 @@ struct RouterRuntime::Impl {
     mutable std::mutex meta_mu;
     Hash128 learned_kv_abi{};
     std::uint32_t learned_block_tokens = 16;
-    ModelSamplingDefaults learned_sampling_defaults{};
+
+    struct ModelDefaults {
+        ModelSamplingDefaults sampling;
+        std::uint32_t vocab_size;
+    };
+
+    FlatMap<std::string, ModelDefaults> learned_defaults;
 
     mutable std::mutex peers_mu;
     FlatMap<std::string, std::shared_ptr<WorkerPeer>> peers;
@@ -406,7 +415,9 @@ struct RouterRuntime::Impl {
     std::shared_ptr<WorkerPeer> find_peer(const std::string& id) const {
         std::lock_guard lk(peers_mu);
         const auto it = peers.find(id);
-        return it == peers.end() ? nullptr : it->second;
+        if (it == peers.end() || !it->second->hello_received.load(std::memory_order_acquire))
+            return nullptr;
+        return it->second;
     }
 
     std::shared_ptr<WorkerPeer> find_peer_by_numeric(std::uint64_t num_id,
@@ -448,6 +459,24 @@ struct RouterRuntime::Impl {
         if (frame.header.tag == net::MuxTag::Hello) {
             try {
                 const auto h = serve::decode_mux_hello(frame.payload);
+                {
+                    std::lock_guard lk(meta_mu);
+                    const auto& model_id = h.model_id.empty() ? peer->ep.model_id : h.model_id;
+                    auto [it, inserted]  = learned_defaults.try_emplace(
+                        model_id, ModelDefaults{h.sampling_defaults, h.vocab_size});
+                    if (!inserted && (it->second.sampling != h.sampling_defaults ||
+                                      it->second.vocab_size != h.vocab_size)) {
+                        peer->hello_received.store(false, std::memory_order_release);
+                        auto rejected    = peer->initial_telemetry;
+                        rejected.healthy = false;
+                        replica_router.update_telemetry(peer->ep.instance_id, rejected);
+                        mux_errors.fetch_add(1, std::memory_order_relaxed);
+                        ninfer::log::warn("router",
+                                          "inconsistent sampling defaults or vocabulary for " +
+                                              model_id + " from " + peer->ep.instance_id);
+                        return;
+                    }
+                }
                 peer->numeric_instance_id.store(h.numeric_instance_id, std::memory_order_release);
                 peer->incarnation_epoch.store(h.incarnation_epoch, std::memory_order_release);
                 if (h.block_tokens > 0) {
@@ -463,7 +492,6 @@ struct RouterRuntime::Impl {
                     peer->draft_abi_hash = h.draft_abi_hash;
                     peer->pd_layout_blob = h.pd_layout_blob;
                 }
-                peer->hello_received.store(true, std::memory_order_release);
                 replica_router.update_endpoint_metadata(peer->ep.instance_id, h.kv_abi_fingerprint,
                                                         h.locality, h.coupled_ep_domain_id);
                 bool need_tok_boot = false;
@@ -474,12 +502,12 @@ struct RouterRuntime::Impl {
                         learned_kv_abi           = h.kv_abi_fingerprint;
                     }
                     if (h.block_tokens > 0) learned_block_tokens = h.block_tokens;
-                    if (h.sampling_defaults.has_presets) {
-                        learned_sampling_defaults = h.sampling_defaults;
-                    }
                     if (!frontend_bootstrapped && !h.tokenizer_json.empty()) {
                         need_tok_boot = true;
                     }
+                }
+                if (!peer->hello_received.exchange(true, std::memory_order_acq_rel)) {
+                    replica_router.update_telemetry(peer->ep.instance_id, peer->initial_telemetry);
                 }
                 if (need_tok_boot) {
                     try {
@@ -523,6 +551,7 @@ struct RouterRuntime::Impl {
             } catch (...) {}
             return;
         }
+        if (!peer->hello_received.load(std::memory_order_acquire)) return;
         if (frame.header.tag == net::MuxTag::TelemetryDelta) {
             try {
                 const auto td = serve::decode_mux_telemetry(frame.payload);
@@ -648,7 +677,11 @@ struct RouterRuntime::Impl {
 
     void connect_worker_now(const router::DiscoveredEndpoint& ep,
                             const router::ReplicaTelemetry& initial) {
-        const std::uint32_t slot = replica_router.register_instance(ep, initial);
+        // A new endpoint cannot be selected, even by in-flight retries, before
+        // its model contract has been checked.
+        auto pending             = initial;
+        pending.healthy          = false;
+        const std::uint32_t slot = replica_router.register_instance(ep, pending);
 
         net::MuxSessionConfig mcfg;
         mcfg.heartbeat_interval_ms = config.mux_heartbeat_interval_ms;
@@ -657,6 +690,7 @@ struct RouterRuntime::Impl {
         auto peer     = std::make_shared<WorkerPeer>();
         peer->ep      = ep;
         peer->slot_id = slot;
+        peer->initial_telemetry = initial;
         peer->incarnation_epoch.store(ep.incarnation_epoch, std::memory_order_relaxed);
         peer->pool = std::make_unique<net::MuxPool>(
             *mux_client, ep.host, ep.port, config.mux_connections_per_peer, mcfg, "/internal/mux");
@@ -1015,6 +1049,33 @@ struct RouterRuntime::Impl {
         return rreq;
     }
 
+    // Only the worker doing prefill receives raw media and unexpanded byte positions.
+    template <class Request>
+    static void copy_prompt_metadata(Request& req, const frontend::PreparedPrompt& prompt) {
+        if (!prompt.has_multimodal()) {
+            req.semantic_boundaries.reserve(prompt.semantic_boundaries.size());
+            for (const auto& sb : prompt.semantic_boundaries) {
+                req.semantic_boundaries.push_back({sb.token_offset, sb.is_system_or_tools_end});
+            }
+            req.rewrite_recovery_frontier = prompt.rewrite_recovery_frontier;
+            return;
+        }
+        req.media_refs      = prompt.media_refs;
+        req.rendered_prompt = prompt.rendered_prompt;
+        req.literal_spans   = prompt.literal_spans;
+        req.segment_boundaries.assign(prompt.segment_boundaries.begin(),
+                                      prompt.segment_boundaries.end());
+        req.semantic_byte_boundaries.assign(prompt.semantic_byte_boundaries.begin(),
+                                            prompt.semantic_byte_boundaries.end());
+        req.semantic_boundary_roles         = prompt.semantic_boundary_roles;
+        req.rewrite_recovery_boundary_index = prompt.rewrite_recovery_boundary_index;
+        req.media_placeholders.reserve(prompt.media_placeholders.size());
+        for (const auto& mp : prompt.media_placeholders) {
+            req.media_placeholders.push_back(
+                {mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
+        }
+    }
+
     void begin_decode_phase(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns,
                             bool late_bind = false) {
         const bool is_pd = (s->decision.mode == router::RouteMode::DisaggregatedPd);
@@ -1099,10 +1160,8 @@ struct RouterRuntime::Impl {
         dreq.prefill_epoch       = s->manifest.prefill_epoch;
         dreq.export_lease_id     = s->manifest.export_lease_id;
         dreq.namespace_id        = s->prepared.namespace_id;
-        dreq.prompt_tokens =
-            (is_pd && !s->manifest.expanded_prompt_tokens.empty())
-                ? s->manifest.expanded_prompt_tokens
-                : s->prepared.token_ids;
+        const bool expanded      = is_pd && !s->manifest.expanded_prompt_tokens.empty();
+        dreq.prompt_tokens = expanded ? s->manifest.expanded_prompt_tokens : s->prepared.token_ids;
         dreq.max_output_tokens   = s->creq.sampling.max_tokens.value_or(0U);
         dreq.first_token         = s->manifest.first_token;
         dreq.traceparent         = s->traceparent;
@@ -1110,35 +1169,16 @@ struct RouterRuntime::Impl {
         dreq.sampling            = s->sampling;
         dreq.count_only          = s->count_only;
         dreq.constraint          = s->prepared.constraint;
-        dreq.mm_tags =
-            (is_pd && !s->manifest.mm_tags.empty()) ? s->manifest.mm_tags : s->prepared.mm_tags;
-        // Stage 5: Strip raw media_refs on PD Decode path (P already ran Vision and handed off
-        // expanded_prompt_tokens + mm_tags + MRopeDelta!). Only DirectUnified carries media_refs.
-        if (!is_pd && !s->prepared.media_refs.empty()) {
-            dreq.media_refs      = s->prepared.media_refs;
-            dreq.rendered_prompt = s->prepared.rendered_prompt;
-            dreq.literal_spans   = s->prepared.literal_spans;
-            dreq.segment_boundaries.assign(s->prepared.segment_boundaries.begin(),
-                                           s->prepared.segment_boundaries.end());
-            dreq.media_placeholders.reserve(s->prepared.media_placeholders.size());
-            for (const auto& mp : s->prepared.media_placeholders) {
-                dreq.media_placeholders.push_back(serve::MuxMediaPlaceholder{
-                    mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
-            }
-        }
+        dreq.mm_tags             = expanded ? s->manifest.mm_tags : s->prepared.mm_tags;
         dreq.reasoning_close = s->prepared.reasoning_close;
         dreq.continuation    = s->prepared.continuation;
         dreq.chat_protocol   = s->prepared.chat_protocol;
         dreq.tool_contract   = s->prepared.tool_contract;
-        if (is_pd && !s->manifest.semantic_boundaries.empty()) {
+        if (is_pd) {
             dreq.semantic_boundaries = s->manifest.semantic_boundaries;
-        } else if (s->prepared.media_refs.empty()) {
-            dreq.semantic_boundaries.reserve(s->prepared.semantic_boundaries.size());
-            for (const auto& sb : s->prepared.semantic_boundaries) {
-                dreq.semantic_boundaries.push_back(serve::MuxSemanticBoundary{
-                    sb.token_offset, sb.is_system_or_tools_end});
-            }
-            dreq.rewrite_recovery_frontier = s->prepared.rewrite_recovery_frontier;
+            dreq.rewrite_recovery_frontier = s->manifest.rewrite_recovery_frontier;
+        } else {
+            copy_prompt_metadata(dreq, s->prepared);
         }
         dreq.exported_node_ids = s->manifest.exported_node_ids;
         if (is_pd) {
@@ -1231,26 +1271,7 @@ struct RouterRuntime::Impl {
         preq.continuation      = s->prepared.continuation;
         preq.chat_protocol     = s->prepared.chat_protocol;
         preq.tool_contract     = s->prepared.tool_contract;
-        if (s->prepared.media_refs.empty()) {
-            preq.semantic_boundaries.reserve(s->prepared.semantic_boundaries.size());
-            for (const auto& sb : s->prepared.semantic_boundaries) {
-                preq.semantic_boundaries.push_back(serve::MuxSemanticBoundary{
-                    sb.token_offset, sb.is_system_or_tools_end});
-            }
-            preq.rewrite_recovery_frontier = s->prepared.rewrite_recovery_frontier;
-        }
-        if (!s->prepared.media_refs.empty()) {
-            preq.media_refs      = s->prepared.media_refs;
-            preq.rendered_prompt = s->prepared.rendered_prompt;
-            preq.literal_spans   = s->prepared.literal_spans;
-            preq.segment_boundaries.assign(s->prepared.segment_boundaries.begin(),
-                                           s->prepared.segment_boundaries.end());
-            preq.media_placeholders.reserve(s->prepared.media_placeholders.size());
-            for (const auto& mp : s->prepared.media_placeholders) {
-                preq.media_placeholders.push_back(serve::MuxMediaPlaceholder{
-                    mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
-            }
-        }
+        copy_prompt_metadata(preq, s->prepared);
         // Leave decode_instance_id = 0 for true Phase-2 Late-Bind (bound via BindLeasePeer).
         preq.decode_instance_id = 0;
         preq.decode_epoch       = 0;
@@ -1400,6 +1421,24 @@ struct RouterRuntime::Impl {
             }
             try {
                 s->manifest = serve::decode_mux_prefill_manifest(frame.payload);
+            } catch (const std::exception& e) {
+                fail_session(s, 502, "bad_gateway", e.what(), false);
+                return;
+            }
+            // Until decode starts, the router can immediately release an invalid export.
+            if (s->manifest.export_lease_id != 0) {
+                replica_router.reserve_export_lease(s->decision.prefill_slot);
+                s->lease_reserved = true;
+            }
+            if (!s->manifest.hit_eos && s->prepared.has_multimodal() &&
+                s->manifest.expanded_prompt_tokens.empty()) {
+                fail_session(s, 502, "protocol_error", "prefill omitted expanded media prompt",
+                             false, true);
+                return;
+            }
+            try {
+                protocol::validate_prompt_tokens(s->manifest.expanded_prompt_tokens, s->vocab_size,
+                                                 s->manifest.first_token);
                 if (s->manifest.cached_prompt_tokens > 0U) {
                     s->cached_prompt_tokens = s->manifest.cached_prompt_tokens;
                 }
@@ -1409,8 +1448,8 @@ struct RouterRuntime::Impl {
                     s->est_kv_bytes =
                         std::max<std::size_t>(4096, static_cast<std::size_t>(s->prompt_tok_n) * 1024);
                 }
-            } catch (const std::exception& e) {
-                fail_session(s, 502, "bad_gateway", e.what(), false);
+            } catch (const RequestError& e) {
+                fail_session(s, 400, "invalid_request_error", e.what(), false, true);
                 return;
             }
             const bool done_on_prefill =
@@ -1420,6 +1459,8 @@ struct RouterRuntime::Impl {
             if (done_on_prefill) {
                 if (s->manifest.export_lease_id != 0) {
                     send_or_enqueue_lease_release(s->prefill_peer, s->manifest.export_lease_id);
+                    replica_router.release_export_lease(s->decision.prefill_slot);
+                    s->lease_reserved = false;
                     s->lease_released = true;
                 }
                 if (s->manifest.first_token.has_value() && !s->manifest.hit_eos) {
@@ -1474,7 +1515,8 @@ struct RouterRuntime::Impl {
                 comp.logprobs      = std::move(s->token_logprobs);
                 comp.finish_reason = fr;
                 comp.usage         = {s->prompt_tok_n, s->completion_toks, 0, s->cached_prompt_tokens};
-                protocol::store_response(response_store, s->creq, comp);
+                protocol::store_response(response_store, s->creq, comp,
+                                         s->emitter.response_output());
                 if (s->started_ns > 0 && now_ns >= s->started_ns) {
                     e2e_hist.observe_ns(now_ns - s->started_ns);
                 }
@@ -1498,10 +1540,6 @@ struct RouterRuntime::Impl {
                     complete_and_erase_session(s);
                 }
                 return;
-            }
-            if (s->manifest.export_lease_id != 0) {
-                replica_router.reserve_export_lease(s->decision.prefill_slot);
-                s->lease_reserved = true;
             }
             begin_decode_phase(s, now_ns, /*late_bind=*/true);
             return;
@@ -1638,7 +1676,7 @@ struct RouterRuntime::Impl {
                                                          : s->completion_toks,
                           0, eff_cached};
 
-            protocol::store_response(response_store, s->creq, comp);
+            protocol::store_response(response_store, s->creq, comp, s->emitter.response_output());
 
             if (s->started_ns > 0 && now_ns >= s->started_ns) {
                 e2e_hist.observe_ns(now_ns - s->started_ns);
@@ -1938,6 +1976,13 @@ struct RouterRuntime::Impl {
         if (draining.load(std::memory_order_acquire)) return false;
         if (ha_role.load(std::memory_order_acquire) != RouterHaRole::Active) return false;
         if (!frontend_ready.load(std::memory_order_acquire)) return false;
+        // A conflicting handshake keeps the configured pool unready until removed.
+        {
+            std::lock_guard lk(peers_mu);
+            for (const auto& [_, peer] : peers) {
+                if (!peer->hello_received.load(std::memory_order_acquire)) return false;
+            }
+        }
         const auto snap = replica_router.snapshot();
         bool has_p = false, has_d = false, has_u = false;
         for (const auto& r : snap->replicas) {
@@ -2078,27 +2123,29 @@ struct RouterRuntime::Impl {
                        http_req.path == "/v1/responses/input_tokens") {
                 creq = protocol::parse_openai_responses_request(http_req.body, &response_store);
             } else {
-                creq = protocol::parse_anthropic_messages_request(http_req.body);
+                creq = protocol::parse_anthropic_messages_request(http_req.body, count_only);
             }
         } catch (const std::exception& e) {
-            stream->send_response(net::HttpResponse{
-                400, "application/json", thdrs,
-                protocol::encode_error_json(400, "invalid_request_error", e.what())});
+            stream->send_response(net::HttpResponse{400, "application/json", thdrs,
+                                                    protocol::encode_request_error(e)});
             return;
         }
         if (creq.model.empty()) creq.model = config.model_id;
 
-        ModelSamplingDefaults sampling_defaults{};
+        ModelDefaults defaults{};
         std::shared_ptr<frontend::TextFrontend> fe_local;
         {
             std::lock_guard lk(meta_mu);
             fe_local          = frontend;
-            sampling_defaults = learned_sampling_defaults;
+            if (auto it = learned_defaults.find(creq.model); it != learned_defaults.end()) {
+                defaults = it->second;
+            }
         }
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         try {
-            prepared = fe_local->prepare_prompt(creq, {.sampling_defaults = sampling_defaults});
+            prepared = fe_local->prepare_prompt(creq, {.sampling_defaults = defaults.sampling});
+            protocol::validate_prompt_tokens(prepared.token_ids, defaults.vocab_size);
             if (count_only && !prepared.has_multimodal()) {
                 stream->send_response(net::HttpResponse{
                     200, "application/json", thdrs,
@@ -2167,6 +2214,7 @@ struct RouterRuntime::Impl {
             block_toks, est_kv_bytes, warming_key, std::move(prefix_keys), std::move(mm_hashes));
 
         sess->count_only = count_only;
+        sess->vocab_size = defaults.vocab_size;
         sess->sampling =
             serve::resolve_sampling(sess->creq.sampling, sess->prepared.sampling_defaults);
         DeliveryEvent ev;

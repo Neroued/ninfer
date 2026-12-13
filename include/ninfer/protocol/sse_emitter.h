@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 
 namespace ninfer::protocol {
 
@@ -29,7 +30,12 @@ public:
     [[nodiscard]] bool started() const noexcept { return started_; }
     [[nodiscard]] bool finished() const noexcept { return finished_; }
 
+    [[nodiscard]] std::span<const ResponseOutputItem> response_output() const noexcept {
+        return resp_output_;
+    }
+
 private:
+    void emit_response_tool(std::string& out, const ToolCallDelta& delta);
     enum class BlockKind : std::uint8_t {
         None,
         Thinking,
@@ -60,7 +66,10 @@ private:
     bool resp_msg_item_open_        = false;
     bool resp_text_part_open_       = false;
     std::uint32_t resp_seq_no_      = 0;
-    std::uint32_t resp_output_idx_  = 0;
+    std::size_t resp_msg_index_     = 0;
+    std::optional<std::size_t> resp_reasoning_index_;
+    std::vector<ResponseOutputItem> resp_output_;
+    std::unordered_map<std::uint32_t, std::size_t> resp_tool_indices_;
     std::string resp_msg_item_id_;
 };
 

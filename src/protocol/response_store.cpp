@@ -11,6 +11,8 @@ namespace {
 
 std::size_t estimate_record_bytes(const StoredResponseRecord& r) noexcept {
     std::size_t bytes = r.response_id.size() + r.model.size() + r.compact_json_utf8.size() + 64;
+    bytes += r.input_items.size() * sizeof(ResponseInputItem);
+    for (const auto& item : r.input_items) bytes += item.id.size() + item.json_utf8.size();
     for (const auto& m : r.conversation_history) {
         bytes += m.role.size() + m.content.size() + m.tool_call_id.size() + m.name.size() + 32;
         for (const auto& med : m.media) { bytes += med.kind.size() + med.uri.size() + 24; }

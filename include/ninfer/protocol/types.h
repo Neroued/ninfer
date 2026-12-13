@@ -73,8 +73,6 @@ struct ChatMessage {
     std::string name{};
     std::vector<ToolCallRecord> tool_calls{};
     bool tool_result_is_error = false;
-    std::string input_item_id{};
-    bool tool_output_parts = false;
 
     [[nodiscard]] bool has_media() const noexcept { return !media.empty(); }
 };
@@ -104,6 +102,12 @@ struct SamplingParams {
     std::vector<std::string> stop_strings{};
 };
 
+// One normalized Responses item. Assistant items may merge into one model turn.
+struct ResponseInputItem {
+    std::string id;
+    std::string json_utf8;
+};
+
 struct CanonicalRequest {
     ApiFormat api = ApiFormat::OpenAiChat;
     std::string model;
@@ -125,7 +129,7 @@ struct CanonicalRequest {
     std::optional<OutputConstraint> constraint{};
     SamplingParams sampling{};
     std::optional<std::string> previous_response_id{};
-    std::size_t input_item_count = 0;
+    std::vector<ResponseInputItem> input_items{};
 };
 
 struct UsageStats {
@@ -167,6 +171,14 @@ struct CanonicalStreamDelta {
     std::optional<UsageStats> usage{};
 };
 
+struct ResponseOutputItem {
+    enum class Kind { Reasoning, Message, FunctionCall };
+    Kind kind;
+    std::string id;
+    ToolCallRecord call{};
+    bool completed = false;
+};
+
 struct CanonicalCompletion {
     std::string response_id;
     std::string model;
@@ -186,7 +198,7 @@ struct StoredResponseRecord {
     std::string model;
     std::string compact_json_utf8;
     std::vector<ChatMessage> conversation_history{};
-    std::size_t input_item_count = 0;
+    std::vector<ResponseInputItem> input_items{};
 };
 
 class ResponseStateStore {

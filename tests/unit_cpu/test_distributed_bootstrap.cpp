@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -161,7 +162,27 @@ TEST_CASE("BootstrapCoordinator + BootstrapClient multi-group exchange, mismatch
 }
 
 #ifdef __linux__
-TEST_CASE("ProcessLauncher kills the local worker when the launcher dies") {
+TEST_CASE("ProcessLauncher kills local workers and SSH clients when the launcher dies") {
+    bool remote = false;
+    SUBCASE("local worker") {}
+    SUBCASE("remote connection") { remote = true; }
+    const auto bin =
+        std::filesystem::temp_directory_path() / ("ninfer-test-ssh-" + std::to_string(::getpid()));
+
+    struct RemoveBin {
+        std::filesystem::path path;
+
+        ~RemoveBin() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    REQUIRE(std::filesystem::create_directory(bin));
+    RemoveBin cleanup{bin};
+    // A stopped stand-in lets us observe the SSH exec path without a remote host.
+    std::ofstream(bin / "ssh") << "#!/bin/sh\nkill -STOP $$\n";
+    std::filesystem::permissions(bin / "ssh", std::filesystem::perms::owner_all);
     // Adopt the orphan so we can observe the actual terminating signal and reap it.
     int old_subreaper = 0;
     REQUIRE(::prctl(PR_GET_CHILD_SUBREAPER, &old_subreaper) == 0);
@@ -182,8 +203,11 @@ TEST_CASE("ProcessLauncher kills the local worker when the launcher dies") {
         cfg.rank_count = 1;
         engine::ShmControlBus bus(cfg);
         ProcessLauncher launcher;
-        const pid_t worker = launcher.launch_local_worker(0, bus.take_worker_fds(0),
-                                                          {"/bin/sh", "-c", "kill -STOP $$"});
+        if (remote && ::setenv("PATH", bin.c_str(), 1) != 0) ::_exit(1);
+        const pid_t worker = remote
+                                 ? launcher.launch_remote_ssh(NodeLaunchSpec{}, "unused")
+                                 : launcher.launch_local_worker(0, bus.take_worker_fds(0),
+                                                                {"/bin/sh", "-c", "kill -STOP $$"});
         int st             = 0;
         if (::waitpid(worker, &st, WUNTRACED) != worker || !WIFSTOPPED(st)) ::_exit(1);
         if (::write(channel[1], &worker, sizeof(worker)) != sizeof(worker)) ::_exit(1);

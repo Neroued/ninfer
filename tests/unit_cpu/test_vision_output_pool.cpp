@@ -195,7 +195,7 @@ TEST_CASE("Video sampling pads short tails and expands time, frame guards and by
     using namespace ninfer::models::qwen::vision;
     const VisionConfig cfg;
     VisionPreprocessorOptions opts;
-    opts.video_min_pixels   = 1024;
+    std::size_t frame_count = 0;
     const std::string first = "<0.5 seconds><|vision_start|><|video_pad|><|vision_end|>";
     const std::array<std::string, 4> expected{
         "<0.0 seconds><|vision_start|><|video_pad|><|vision_end|>", first,
@@ -207,7 +207,15 @@ TEST_CASE("Video sampling pads short tails and expands time, frame guards and by
         y4m += "FRAME\n";
         y4m.append(64 * 64 * 3 / 2, '\x80');
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(y4m.data()), y4m.size());
-        const auto item  = preprocess_video_bytes(bytes, cfg, opts);
+        ++frame_count;
+        const auto item = preprocess_video_bytes(bytes, cfg, opts);
+        const std::array<int, 4> sides{256, 192, 160, 128};
+        const auto side      = sides.at(frame_count - 1);
+        const auto grid      = static_cast<std::uint32_t>(side / 32);
+        const auto per_frame = grid * grid;
+        REQUIRE(item.grid.height * cfg.patch_size == side);
+        REQUIRE(item.grid.width * cfg.patch_size == side);
+        REQUIRE(item.feature_count == per_frame * ((frame_count + 1) / 2));
         constexpr std::string_view source = "a<|video_pad|>xy";
         const auto end                    = source.size() - 2;
         const std::array pads{model::MediaPlaceholder{1, end, 0, true}};
@@ -230,20 +238,24 @@ TEST_CASE("Video sampling pads short tails and expands time, frame guards and by
             CHECK(prompt.text.substr(pad.byte_begin, pad.byte_end - pad.byte_begin) ==
                   "<|video_pad|>");
             tokens += static_cast<std::uint32_t>(pad.byte_begin - cursor);
-            runs.push_back({tokens, 4, 0, static_cast<std::uint32_t>(runs.size())});
-            tokens += 4;
+            runs.push_back({tokens, per_frame, 0, static_cast<std::uint32_t>(runs.size())});
+            tokens += per_frame;
             cursor = pad.byte_end;
         }
         tokens += static_cast<std::uint32_t>(prompt.text.size() - cursor);
         const auto rope = compute_mrope_positions(tokens, std::span(&item, 1), runs, cfg);
-        CHECK(rope.rope_delta == -2 * item.grid.temporal);
+        const auto shrink = static_cast<std::int32_t>(per_frame - grid);
+        CHECK(rope.rope_delta == -shrink * item.grid.temporal);
         for (const auto& run : runs) {
-            const auto i    = run.token_begin;
-            const auto base = static_cast<std::int32_t>(i - 2 * run.frame_index);
-            CHECK(rope.positions.at(i + 3) == base);
-            CHECK(rope.positions.at(tokens + i + 3) == base + 1);
-            CHECK(rope.positions.at(2 * tokens + i + 3) == base + 1);
-            CHECK(rope.positions.at(i + 4) == base + 2);
+            const auto i = run.token_begin;
+            const auto base =
+                static_cast<std::int32_t>(i) - shrink * static_cast<std::int32_t>(run.frame_index);
+            for (std::uint32_t j = 0; j < per_frame; ++j) {
+                CHECK(rope.positions.at(i + j) == base);
+                CHECK(rope.positions.at(tokens + i + j) == base + static_cast<int>(j / grid));
+                CHECK(rope.positions.at(2 * tokens + i + j) == base + static_cast<int>(j % grid));
+            }
+            CHECK(rope.positions.at(i + per_frame) == base + static_cast<int>(grid));
         }
     }
 }

@@ -1,5 +1,6 @@
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/json/json.h"
+#include "ninfer/net/mux.h"
 #include "ninfer/protocol/codec.h"
 #include "ninfer/serve/router_server.h"
 #include "ninfer/serve/mux_wire.h"
@@ -18,6 +19,7 @@
 #include <cerrno>
 #include <cstring>
 #include <mutex>
+#include <future>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -43,12 +45,21 @@ public:
         return last_sampling_;
     }
 
+    std::vector<std::uint32_t> prefill_ends() {
+        std::lock_guard lk(mu_);
+        return prefill_ends_;
+    }
+
     void set_stall(bool v) noexcept { stall_forever_.store(v, std::memory_order_release); }
 
     void submit_envelope(const model::CollectiveEnvelope& env) override {
         std::lock_guard lk(mu_);
         for (const auto& cmd : env.replica_commands) {
             if (!cmd.work.empty()) last_sampling_ = cmd.work.front().sampling;
+            for (const auto& work : cmd.work) {
+                if (work.kind == model::SequenceWorkKind::Prefill)
+                    prefill_ends_.push_back(work.token_offset + work.token_count);
+            }
         }
         pending_.push_back(env);
     }
@@ -109,6 +120,7 @@ public:
 
 private:
     model::SamplingConfig last_sampling_{};
+    std::vector<std::uint32_t> prefill_ends_;
     std::string output_;
     std::uint32_t step_delay_ms_ = 0;
     std::atomic<bool> stall_forever_{false};
@@ -460,9 +472,8 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
 
     router.register_worker(ep_p, healthy_tel);
     router.register_worker(ep_d, healthy_tel);
+    REQUIRE(wait_until([&]() { return router.ready(); }));
     CHECK(http_call(router.port(), "GET", "/ready").status == 200);
-
-    CHECK(wait_until([&]() { return router.ready(); }));
 
     // Send a prompt > 16 tokens so Prefill publishes full Radix blocks & issues a real L3 ExportLease!
     const std::string tp = "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01";
@@ -1305,11 +1316,169 @@ TEST_CASE("E2E Stage 2: multimodal_hook defers tokenization and usage.prompt_tok
     server.stop();
 }
 
+TEST_CASE("Video expansion and history anchors agree for direct, routed and split requests") {
+    const auto body = R"({"model":"video","preserve_thinking":false,"max_tokens":4,"messages":[
+        {"role":"system","content":"Instructions"},
+        {"role":"user","content":[{"type":"video_url","video_url":"video.mp4"}]},
+        {"role":"assistant","reasoning_content":"old reasoning","content":"answer"},
+        {"role":"user","content":"continue"}]})";
+    const auto count_body = R"({"model":"video","input":[{"role":"user",
+        "content":[{"type":"input_video","video_url":"video.mp4"}]}]})";
+    frontend::TextFrontendConfig cfg;
+    cfg.model_id        = "video";
+    const auto expected = frontend::make_qwen_text_frontend(cfg)->prepare_prompt(
+        protocol::parse_openai_chat_request(body), {.defer_multimodal_tokenization = true});
+    REQUIRE(expected.semantic_boundary_roles ==
+            std::vector<std::string>{"system", "user", "assistant", "user"});
+    REQUIRE(expected.rewrite_recovery_boundary_index == 1);
+    enum class Route { Direct, Unified, Split };
+    for (auto route : {Route::Direct, Route::Unified, Route::Split}) {
+        CAPTURE(static_cast<int>(route));
+        for (bool enabled : {false, true}) {
+            CAPTURE(enabled);
+            const auto role =
+                route == Route::Split ? ServingRole::PrefillOnly : ServingRole::Unified;
+            auto scfg = make_serve_cfg("p", 181, role, cfg.model_id);
+            context::ContextSchema schema;
+            schema.model_id     = "video";
+            schema.paged_tracks = {
+                {"kv", context::TrackResidency::DeviceResident, 16, 0, 256, {}, 65536}};
+            schema.state_image = context::StateImageSpec{
+                "state", context::StatePersistence::Durable, 0, 256, {}, 65536};
+            scfg.engine.model_spec.context_schema = context::compile_schema(schema);
+            std::atomic<bool> received{false};
+            if (enabled) {
+                scfg.multimodal_hook = [&](const auto&, frontend::PreparedPrompt& pp,
+                                           engine::RequestSpec& spec) {
+                    received.store(
+                        pp.semantic_byte_boundaries == expected.semantic_byte_boundaries &&
+                        pp.semantic_boundary_roles == expected.semantic_boundary_roles &&
+                        pp.rewrite_recovery_boundary_index ==
+                            expected.rewrite_recovery_boundary_index &&
+                        pp.media_refs.size() == 1 && pp.media_refs.front().kind == "video");
+                    pp.token_ids.assign(159, 'v');
+                    pp.mm_tags             = {{2, {111, 222}}};
+                    pp.semantic_boundaries = {{33, "system", true},
+                                              {101, "user", false},
+                                              {124, "assistant", false},
+                                              {150, "user", false}};
+                    spec.mrope             = {-21, -21, -21, true};
+                };
+            }
+            ScriptedCpuBackend backend("ok"), decode_backend("ok");
+            serve::ServingRuntime worker(scfg, backend, frontend::make_qwen_text_frontend(cfg));
+            worker.start();
+            auto port = worker.port();
+            std::unique_ptr<serve::ServingRuntime> decoder;
+            router_service::RouterServerConfig rcfg;
+            rcfg.model_id                 = cfg.model_id;
+            rcfg.http.bind_host           = "127.0.0.1";
+            rcfg.http.io_threads          = 1;
+            rcfg.http.port                = 0;
+            rcfg.mux_connections_per_peer = 1;
+            router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(cfg));
+            if (route != Route::Direct) {
+                router.start();
+                router::ReplicaTelemetry tel;
+                tel.healthy            = true;
+                tel.device_avail_bytes = 256ULL * 1024 * 1024;
+                router.register_worker(
+                    {"p", 1, "127.0.0.1", port, role, cfg.model_id, {}, {}, 0, ""}, tel);
+                if (route == Route::Split) {
+                    auto dcfg = make_serve_cfg("d", 182, ServingRole::DecodeOnly, cfg.model_id);
+                    dcfg.engine.model_spec.context_schema = scfg.engine.model_spec.context_schema;
+                    decoder                               = std::make_unique<serve::ServingRuntime>(
+                        dcfg, decode_backend, frontend::make_qwen_text_frontend(cfg));
+                    decoder->start();
+                    router.register_worker({"d",
+                                            1,
+                                            "127.0.0.1",
+                                            decoder->port(),
+                                            ServingRole::DecodeOnly,
+                                            cfg.model_id,
+                                            {},
+                                            {},
+                                            0,
+                                            ""},
+                                           tel);
+                }
+                REQUIRE(wait_until([&] { return router.ready(); }));
+                port = router.port();
+            }
+            const auto response = http_call(port, "POST", "/v1/chat/completions", body);
+            INFO(response.body);
+            if (!enabled) {
+                CHECK(response.status == 400);
+                CHECK(response.body.find("media") != std::string::npos);
+                const auto count =
+                    http_call(port, "POST", "/v1/responses/input_tokens", count_body);
+                CHECK(count.status == 400);
+                CHECK(count.body.find("media") != std::string::npos);
+                CHECK(backend.prefill_ends().empty());
+            } else {
+                REQUIRE(response.status == 200);
+                CHECK(received.load());
+                CHECK(json::Doc::parse(response.body).ptr("/usage/prompt_tokens").as_u64() == 159);
+                // Durable-state checkpoints must end at the complete 16-token
+                // blocks before the system and pre-rewrite user boundaries.
+                CHECK(backend.prefill_ends() == std::vector<std::uint32_t>{32, 96, 159});
+                if (decoder) {
+                    CHECK(decoder->pd_stats().imports_completed == 1);
+                    // Observe the actual prefill worker's exported manifest on a new stream.
+                    net::MuxClient client;
+                    auto session      = client.connect("127.0.0.1", worker.port());
+                    auto pending      = std::make_shared<std::promise<net::MuxFrame>>();
+                    auto result       = pending->get_future();
+                    const auto stream = session->allocate_stream_id();
+                    session->set_callbacks(
+                        [pending, stream](net::MuxFrame frame) {
+                            if (frame.header.stream_id == stream &&
+                                (frame.header.flags & net::kMuxFlagEndStream))
+                                pending->set_value(std::move(frame));
+                        },
+                        [](std::string) {});
+                    session->start();
+                    serve::MuxPrefillRequest request;
+                    request.media_refs               = expected.media_refs;
+                    request.rendered_prompt          = expected.rendered_prompt;
+                    request.semantic_byte_boundaries = expected.semantic_byte_boundaries;
+                    request.semantic_boundary_roles  = expected.semantic_boundary_roles;
+                    request.rewrite_recovery_boundary_index =
+                        expected.rewrite_recovery_boundary_index;
+                    REQUIRE(session->send_frame(stream, net::MuxTag::PrefillRequest,
+                                                serve::encode_mux_prefill_req(request)));
+                    REQUIRE(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+                    const auto frame = result.get();
+                    REQUIRE(frame.header.tag == net::MuxTag::PrefillManifest);
+                    const auto manifest = serve::decode_mux_prefill_manifest(frame.payload);
+                    REQUIRE(manifest.semantic_boundaries.size() == 4);
+                    CHECK(manifest.semantic_boundaries[0].is_system_or_tools_end);
+                    CHECK(manifest.semantic_boundaries[0].token_offset == 33);
+                    CHECK(manifest.semantic_boundaries[1].token_offset == 101);
+                    CHECK(manifest.semantic_boundaries[2].token_offset == 124);
+                    CHECK(manifest.semantic_boundaries[3].token_offset == 150);
+                    CHECK(manifest.rewrite_recovery_frontier == 101);
+                    CHECK(manifest.expanded_prompt_tokens.size() == 159);
+                    CHECK(manifest.mm_tags == std::vector<context::MultimodalTag>{{2, {111, 222}}});
+                    CHECK(manifest.mrope.t_delta == -21);
+                    session->close();
+                }
+            }
+            if (route != Route::Direct) router.stop();
+            if (decoder) decoder->stop();
+            worker.stop();
+        }
+    }
+}
+
 TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") {
     const auto round_trip = [](auto request, auto encode, auto decode) {
         for (const auto replica : {std::optional<std::uint32_t>{}, std::optional{7U}}) {
             request.target_replica_id         = replica;
             request.rewrite_recovery_frontier = 4;
+            request.semantic_byte_boundaries        = {15, 1ULL << 33};
+            request.semantic_boundary_roles         = {"system", "user"};
+            request.rewrite_recovery_boundary_index = 1;
             for (const auto& cuts : {std::vector<std::uint64_t>{}, {1, 8, 1ULL << 33}}) {
                 request.segment_boundaries = cuts;
                 request.chat_protocol      = frontend::QwenChatProtocol::Qwen4;
@@ -1332,6 +1501,9 @@ TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") 
                 auto wire             = encode(request);
                 const auto result     = decode(wire);
                 CHECK(result.segment_boundaries == cuts);
+                CHECK(result.semantic_byte_boundaries == request.semantic_byte_boundaries);
+                CHECK(result.semantic_boundary_roles == request.semantic_boundary_roles);
+                CHECK(result.rewrite_recovery_boundary_index == 1);
                 CHECK(result.chat_protocol == frontend::QwenChatProtocol::Qwen4);
                 REQUIRE(result.tool_contract != nullptr);
                 CHECK(result.tool_contract->required == true);
@@ -1615,17 +1787,22 @@ TEST_CASE("MuxTokenChunk and Router forward OpenAI logprobs in Unified and PD mo
 }
 
 TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both serving paths") {
-    for (float penalty : {0.0f, 1.5f}) {
-        CAPTURE(penalty);
+    const SamplingPreset greedy{0.0f, 9, 0.67f, 0.11f, 0.25f, -0.7f};
+    const SamplingPreset non_thinking{0.7f, 20, 0.8f, 0.0f, 1.5f, 0.0f};
+    for (const auto& presets :
+         {ModelSamplingDefaults{{1.0f, 20, 0.95f, 0.12f, 0.0f, -0.45f}, non_thinking, true},
+          ModelSamplingDefaults{{1.0f, 20, 0.95f, 0.0f, 1.5f, 0.0f}, non_thinking, true},
+          ModelSamplingDefaults{greedy, greedy, true}}) {
+        CAPTURE(presets.thinking.temperature);
+        CAPTURE(presets.thinking.presence_penalty);
         ScriptedCpuBackend backend("ok");
         frontend::TextFrontendConfig cfg;
         cfg.model_id = "opaque";
         auto scfg    = make_serve_cfg("u", 19, ServingRole::Unified, cfg.model_id);
-        scfg.engine.model_spec.sampling_defaults.has_presets = true;
-        scfg.engine.model_spec.sampling_defaults.thinking = {
-            .temperature = 1.0f, .top_k = 20, .top_p = 0.95f, .presence_penalty = penalty};
-        scfg.engine.model_spec.sampling_defaults.non_thinking = {
-            .temperature = 0.7f, .top_k = 20, .top_p = 0.8f, .presence_penalty = 1.5f};
+        scfg.engine.model_spec.sampling_defaults = presets;
+        scfg.multimodal_hook = [](const auto&, frontend::PreparedPrompt& pp, auto&) {
+            pp.token_ids.assign(100, 'm');
+        };
         serve::ServingRuntime server(scfg, backend, frontend::make_qwen_text_frontend(cfg));
         server.start();
         router_service::RouterServerConfig rcfg;
@@ -1651,18 +1828,22 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
 
             struct Case {
                 std::string fields;
-                float temperature, top_p, presence;
-                int top_k;
+                SamplingPreset expected;
             };
 
+            auto zero_p  = presets.thinking;
+            zero_p.top_p = zero_p.min_p = zero_p.frequency_penalty = 0;
+            auto zero_t                                            = presets.thinking;
+            zero_t.temperature                                     = 0;
             for (
                 const auto& c :
-                {Case{"", 1.0f, 0.95f, penalty, 20},
-                 Case{R"(,"enable_thinking":false)", 0.7f, 0.8f, 1.5f, 20},
-                 Case{R"(,"temperature":0)", 0.0f, 0.95f, penalty, 20},
+                {Case{"", presets.thinking},
+                 Case{R"(,"top_p":0,"min_p":0,"frequency_penalty":0)", zero_p},
+                 Case{R"(,"enable_thinking":false)", presets.non_thinking},
+                 Case{R"(,"temperature":0)", zero_t},
                  Case{
-                     R"(,"enable_thinking":false,"presence_penalty":0,"temperature":0,"top_p":1,"top_k":0)",
-                     0.0f, 1.0f, 0.0f, 0}}) {
+                     R"(,"enable_thinking":false,"presence_penalty":0,"temperature":0,"top_p":1,"top_k":0,"min_p":0,"frequency_penalty":0)",
+                     SamplingPreset{}}}) {
                 CAPTURE(c.fields);
                 const auto reply =
                     post("/v1/chat/completions",
@@ -1670,10 +1851,46 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
                              c.fields + "}");
                 REQUIRE(reply.status == 200);
                 const auto sampling = backend.last_sampling();
-                CHECK(sampling.temperature == doctest::Approx(c.temperature));
-                CHECK(sampling.top_p == doctest::Approx(c.top_p));
-                CHECK(sampling.presence_penalty == doctest::Approx(c.presence));
-                CHECK(sampling.top_k == c.top_k);
+                CHECK(sampling.temperature == doctest::Approx(c.expected.temperature));
+                CHECK(sampling.top_p == doctest::Approx(c.expected.top_p));
+                CHECK(sampling.presence_penalty == doctest::Approx(c.expected.presence_penalty));
+                CHECK(sampling.top_k == c.expected.top_k);
+                CHECK(sampling.min_p == doctest::Approx(c.expected.min_p));
+                CHECK(sampling.frequency_penalty == doctest::Approx(c.expected.frequency_penalty));
+            }
+            for (auto field : {R"("top_k":21)", R"("top_k":4294967297)", R"("temperature":2.5)",
+                               R"("top_p":"0")", R"("presence_penalty":false)"}) {
+                CAPTURE(field);
+                const auto r =
+                    post("/v1/completions",
+                         std::string(R"({"model":"opaque","prompt":[1],)") + field + "}");
+                REQUIRE(r.status == 400);
+                CHECK(json::Doc::parse(r.body).ptr("/error/type").as_string() ==
+                      "invalid_request_error");
+            }
+            for (auto id : {"-1", "256", "257", "4294967297"}) {
+                CAPTURE(id);
+                const auto r = post("/v1/completions",
+                                    std::string(R"({"model":"opaque","prompt":[0,)") + id + "]}");
+                CHECK(r.status == (std::string_view(id) == "256" ? 200 : 400));
+            }
+            const auto format_stop =
+                R"({"model":"opaque","messages":[{"role":"user","content":"hi"}],
+                "stop_sequences":["no"],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}})";
+            CHECK(post("/v1/messages", format_stop).status == 400);
+            CHECK(post("/v1/messages/count_tokens", format_stop).status == 200);
+            const auto bg =
+                post("/v1/responses", R"({"model":"opaque","background":true,"input":"hello"})");
+            REQUIRE(bg.status == 400);
+            CHECK(json::Doc::parse(bg.body).ptr("/error/code").as_string() ==
+                  "background_not_supported");
+            for (auto item :
+                 {R"({"type":"unknown","role":"user","content":"hi"})",
+                  R"({"role":"user","content":[{"type":"unknown"}]})",
+                  R"({"type":"reasoning","content":[{"type":"input_text","text":"x"}]})"}) {
+                const auto invalid = std::string(R"({"model":"opaque","input":[)") + item + "]}";
+                CHECK(post("/v1/responses", invalid).status == 400);
+                CHECK(post("/v1/responses/input_tokens", invalid).status == 400);
             }
             for (
                 const auto* constraint :
@@ -1711,6 +1928,37 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
             CHECK_FALSE(page2.root().at("has_more").as_bool());
             CHECK(page2.root().at("last_id").as_string() == "msg_one");
             CHECK(http_call(port, "GET", path + "/input_items?limit=0").status == 400);
+            const auto follow = std::string(R"({"model":"opaque","previous_response_id":")") +
+                                std::string(result.root().at("id").as_string()) + R"(","input":[
+                {"id":"rs1","type":"reasoning","content":[{"type":"reasoning_text","text":"plan"}]},
+                {"id":"fc1","type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+                {"id":"fo1","type":"function_call_output","call_id":"c","output":"found"},
+                {"id":"msg3","type":"message","role":"user","content":[
+                 {"type":"input_image","image_url":"private","detail":"high"}]}]})";
+            const auto chained = post("/v1/responses", follow);
+            INFO(chained.body);
+            REQUIRE(chained.status == 200);
+            const auto chain_doc  = json::Doc::parse(chained.body);
+            const auto items_path = "/v1/responses/" +
+                                    std::string(chain_doc.ptr("/id").as_string()) +
+                                    "/input_items?order=asc";
+            const auto history = http_call(port, "GET", items_path);
+            REQUIRE(history.status == 200);
+            const auto items = json::Doc::parse(history.body);
+            REQUIRE(items.ptr("/data").size() == 4);
+            CHECK(items.ptr("/data/0/id").as_string() == "rs1");
+            CHECK(items.ptr("/data/0/type").as_string() == "reasoning");
+            CHECK(items.ptr("/data/0/content/0/type").as_string() == "reasoning_text");
+            CHECK(items.ptr("/data/0/content/0/text").as_string() == "plan");
+            CHECK(items.ptr("/data/1/call_id").as_string() == "c");
+            CHECK(items.ptr("/data/2/id").as_string() == "fo1");
+            CHECK(items.ptr("/data/3/content/0/detail").as_string() == "high");
+            CHECK_FALSE(items.ptr("/data/3/content/0/image_url").valid());
+            const auto with_url = http_call(
+                port, "GET", items_path + "&after=fo1&include=message.input_image.image_url");
+            REQUIRE(with_url.status == 200);
+            CHECK(json::Doc::parse(with_url.body).ptr("/data/0/content/0/image_url").as_string() ==
+                  "private");
             CHECK(http_call(port, "GET", "/v1/responses/missing/input_items").status == 404);
             CHECK(post("/v1/responses/missing/cancel", "{}").status == 404);
             const auto cancel = post(path + "/cancel", "{}");
@@ -1730,7 +1978,39 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
             CHECK(json::Doc::parse(ant.body).root().at("input_tokens").as_u64() ==
                   json::Doc::parse(reply.body).root().ptr("/usage/input_tokens").as_u64());
         }
+        auto other                                                               = scfg;
+        other.instance_id                                                        = "conflict";
+        other.numeric_instance_id                                                = 21;
+        other.engine.model_spec.sampling_defaults.non_thinking.frequency_penalty = 0.5f;
+        ScriptedCpuBackend other_backend("bad");
+        serve::ServingRuntime conflict(other, other_backend,
+                                       frontend::make_qwen_text_frontend(cfg));
+        conflict.start();
+        router.register_worker({"conflict",
+                                1,
+                                "127.0.0.1",
+                                conflict.port(),
+                                ServingRole::Unified,
+                                cfg.model_id,
+                                {},
+                                {},
+                                0,
+                                ""},
+                               healthy);
+        REQUIRE(wait_until([&] {
+            return http_call(router.port(), "GET", "/metrics")
+                       .body.find("ninfer_mux_errors_total 1") != std::string::npos;
+        }));
+        CHECK_FALSE(router.ready());
+        CHECK(http_call(router.port(), "GET", "/ready").status == 503);
+        CHECK(router.remove_worker("conflict"));
+        REQUIRE(wait_until([&] { return router.ready(); }));
+        CHECK(http_call(router.port(), "POST", "/v1/completions",
+                        R"({"model":"opaque","prompt":[1]})")
+                  .status == 200);
+        CHECK(backend.last_sampling().frequency_penalty == presets.non_thinking.frequency_penalty);
         router.stop();
+        conflict.stop();
         server.stop();
     }
 }

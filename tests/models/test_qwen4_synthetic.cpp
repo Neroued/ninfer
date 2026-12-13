@@ -910,3 +910,477 @@ TEST_CASE(
         CHECK_FALSE(busy.load());
     }
 }
+
+#include "ninfer/core/device.h"
+#include "ninfer/core/expert_cache.h"
+#include "ninfer/core/transfer.h"
+#include "qwen4/execution/ffn.h"
+#include "qwen4/execution/text.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+
+namespace {
+
+constexpr int exec_h      = 256;
+constexpr int exec_rows   = 2;
+constexpr int exec_width  = 6;
+constexpr int exec_tokens = exec_rows * exec_width;
+
+float decode_bf16(std::uint16_t word) { return std::bit_cast<float>(std::uint32_t(word) << 16); }
+
+// Extend the existing two-layer artifact with another GDN/QSA pair. Give the
+// two QSA index-key projections distinct unit rows, so their raw records are
+// independent witnesses of the exact attention HC feature and slot order.
+void populate_text_execution(const std::filesystem::path& path, bool moe, bool fused6) {
+    populate_minimal_qwen4_artifact(path, moe, fused6);
+    Qwen4SynthBuilder b;
+    std::string config;
+    {
+        artifact::Reader reader(path);
+        const auto& dir = reader.directory();
+        config          = dir.component("text").config.dump();
+        for (const auto& obj : dir.objects) {
+            if (auto* t = std::get_if<artifact::TensorObject>(&obj)) {
+                REQUIRE(b.add_tensor_obj(t->shape, t->format, t->format == "bf16" ? 2 : 4) ==
+                        t->id);
+            }
+        }
+        for (const auto& [name, binding] : dir.bindings) {
+            Qwen4SynthBuilder::Bind bind{name, {}, {}};
+            if (binding.whole_object) {
+                bind.single_obj = dir.tensor(binding.parts.front().object).id;
+            } else {
+                for (const auto& p : binding.parts)
+                    bind.parts.push_back({dir.tensor(p.object).id, p.begin, p.end});
+            }
+            if (!fused6 && (name.ends_with("/ple/key") || name.ends_with("/ple/value"))) {
+                b.bind_bf16(name, {binding.elements / exec_h, exec_h});
+            } else
+                b.bindings.push_back(bind);
+            if (name.starts_with("text/layers/0/")) {
+                if (name.ends_with("/query") || name.ends_with("/key") ||
+                    name.ends_with("/value") || name.ends_with("/z") ||
+                    name.ends_with("_projection"))
+                    continue;
+                bind.name = "text/layers/2/" + name.substr(14);
+                b.bindings.push_back(bind);
+            }
+            if (name.starts_with("text/layers/1/") && name.find("/ple/") == std::string::npos) {
+                bind.name = "text/layers/3/" + name.substr(14);
+                if (name.find("/attention/") != std::string::npos && !name.ends_with("_norm") &&
+                    !name.ends_with("/output")) {
+                    b.bind_bf16(bind.name, {binding.elements / exec_h, exec_h});
+                } else
+                    b.bindings.push_back(bind);
+            }
+        }
+    }
+    auto pack = [&](std::initializer_list<std::pair<std::string, std::uint64_t>> parts) {
+        std::uint64_t rows = 0;
+        for (const auto& p : parts) rows += p.second;
+        const auto oid    = b.add_tensor_obj({rows, exec_h}, "bf16", 2);
+        std::uint64_t off = 0;
+        for (const auto& [name, n] : parts) {
+            b.bindings.push_back({"text/layers/2/gdn/" + name, "", {{oid, off, off + n * exec_h}}});
+            off += n * exec_h;
+        }
+    };
+    pack({{"query", 512}, {"key", 512}, {"value", 1024}, {"z", 1024}});
+    pack({{"a_projection", 8}, {"b_projection", 8}});
+    auto replace = [&](const std::string& from, const std::string& to) {
+        const auto start = config.find(from);
+        REQUIRE(start != std::string::npos);
+        config.replace(start, from.size(), to);
+    };
+    replace("\"num_hidden_layers\":2", "\"num_hidden_layers\":4");
+    replace(R"(["linear_attention","indexed_attention"])",
+            R"(["linear_attention","indexed_attention","linear_attention","indexed_attention"])");
+    if (!fused6) replace("\"sigmoid\"", "\"silu\"");
+    std::uint32_t seed = 41;
+    for (const auto& obj : b.objs) {
+        if (obj.format != "bf16") continue;
+        const bool embedding = obj.shape[0] == 512 || obj.shape.back() == 16;
+        const float scale    = embedding ? 1.F / 512 : obj.shape[0] == 4 ? 1.F / 1024 : 1.F / 4096;
+        for (std::size_t offset = obj.offset; offset < obj.offset + obj.bytes; offset += 2) {
+            seed            = seed * 1664525U + 1013904223U;
+            const float val = obj.shape.size() == 1 ? (obj.shape[0] == 128 ? 1.F : 0.F)
+                                                    : float(int(seed >> 24) - 128) * scale;
+            const auto word = std::uint16_t(std::bit_cast<std::uint32_t>(val) >> 16);
+            std::memcpy(b.payload.data() + offset, &word, sizeof(word));
+        }
+    }
+    for (const auto& bind : b.bindings) {
+        const bool index = bind.name.ends_with("attention/index_key");
+        if (!index && bind.name != "text/final_hc/down") continue;
+        const auto& id = bind.single_obj.empty() ? bind.parts.front().obj : bind.single_obj;
+        const auto& obj =
+            *std::find_if(b.objs.begin(), b.objs.end(), [&](const auto& o) { return o.id == id; });
+        auto* bytes = b.payload.data() + obj.offset +
+                      (bind.single_obj.empty() ? 2 * bind.parts.front().begin : 0);
+        std::memset(bytes, 0, index ? 128 * exec_h * 2 : obj.bytes);
+        if (index) {
+            const std::uint16_t one = 0x3f80;
+            const int start         = bind.name.starts_with("text/layers/1/") ? 0 : 128;
+            for (int i = 0; i < 128; ++i)
+                std::memcpy(bytes + 2 * (i * exec_h + start + i), &one, 2);
+        }
+    }
+    b.add_resource("ple_hash_controls", make_ple_controls(256));
+    b.write_to(path, config);
+}
+
+template <class T>
+std::vector<T> download(ConstMemorySpan span, const ExecutionView& exec) {
+    std::vector<T> data(span.bytes / sizeof(T));
+    copy_bytes({reinterpret_cast<std::byte*>(data.data()), span.bytes, MemoryKind::Cpu}, span,
+               exec);
+    return data;
+}
+
+template <class T>
+Tensor upload(WorkspaceArena& a, std::initializer_list<T> data, const ExecutionView& exec) {
+    auto t = a.alloc_tensor(sizeof(T) == 8 ? DType::I64 : DType::I32, {int(data.size())});
+    copy_bytes(t.memory_span(),
+               {reinterpret_cast<const std::byte*>(data.begin()), t.bytes(), MemoryKind::Cpu},
+               exec);
+    return t;
+}
+
+struct Outputs {
+    Tensor hidden, conditioning, features;
+
+    Outputs(WorkspaceArena& a, int m)
+        : hidden(a.alloc_tensor(DType::BF16, {exec_h, m})),
+          conditioning(a.alloc_tensor(DType::BF16, {4 * exec_h, m})),
+          features(a.alloc_tensor(DType::BF16, {2 * exec_h, m})) {}
+
+    void compare(const Outputs& rhs, const ExecutionView& exec) const {
+        for (const auto& [x, y] :
+             {std::pair{hidden, rhs.hidden}, std::pair{conditioning, rhs.conditioning},
+              std::pair{features, rhs.features}}) {
+            const auto actual   = download<std::uint16_t>(x.const_memory_span(), exec);
+            const auto expected = download<std::uint16_t>(y.const_memory_span(), exec);
+            CHECK(actual == expected);
+            CHECK(std::any_of(actual.begin(), actual.end(),
+                              [](auto word) { return decode_bf16(word) != 0.F; }));
+            CHECK(std::all_of(actual.begin(), actual.end(),
+                              [](auto word) { return std::isfinite(decode_bf16(word)); }));
+        }
+    }
+
+    // Zero terminal down weights imply sigmoid(0)=1/2. The final hidden must
+    // be one eighth of the sum of separately normalized conditioning streams.
+    void check_terminal(const ExecutionView& exec) const {
+        const auto residual = download<std::uint16_t>(conditioning.const_memory_span(), exec);
+        const auto result   = download<std::uint16_t>(hidden.const_memory_span(), exec);
+        float max_error     = 0;
+        for (int t = 0; t < hidden.ne[1]; ++t) {
+            std::array<float, exec_h> expected{};
+            for (int s = 0; s < 4; ++s) {
+                const auto* r = residual.data() + (4 * t + s) * exec_h;
+                float sum     = 0.F;
+                for (int i = 0; i < exec_h; ++i) sum += decode_bf16(r[i]) * decode_bf16(r[i]);
+                const float scale = 0.125F / std::sqrt(sum / exec_h + 1.e-6F);
+                for (int i = 0; i < exec_h; ++i) expected[i] += decode_bf16(r[i]) * scale;
+            }
+            for (int i = 0; i < exec_h; ++i)
+                max_error = std::max(max_error,
+                                     std::abs(decode_bf16(result[t * exec_h + i]) - expected[i]));
+        }
+        CHECK(max_error < 0.012F);
+    }
+};
+
+void compare_fold(const Qwen4ContextLayout& ctx, MemorySpan arena, std::size_t expected,
+                  std::size_t actual, const ExecutionView& exec) {
+    for (auto idx : {ctx.gdn_recurrent_field_idx, ctx.gdn_conv_field_idx,
+                     ctx.main_qsa_raw_keys_field_idx, ctx.main_qsa_first_rope_field_idx,
+                     ctx.ple_conv_history_field_idx, ctx.ple_raw_tail_field_idx}) {
+        CAPTURE(idx);
+        auto field = ctx.state_field(idx);
+        for (std::uint32_t l = 0; l < field.layers; ++l) {
+            CAPTURE(l);
+            auto values = [&](std::size_t start) {
+                return arena.subspan(start + field.offset_bytes + l * field.layer_stride_bytes,
+                                     field.per_layer_bytes);
+            };
+            if (field.dtype == DType::I32) {
+                CHECK(download<int>(values(actual), exec) == download<int>(values(expected), exec));
+                continue;
+            }
+            auto decode = [&](std::size_t off) {
+                if (field.dtype == DType::FP32) return download<float>(values(off), exec);
+                const auto bf = download<std::uint16_t>(values(off), exec);
+                std::vector<float> result(bf.size());
+                std::transform(bf.begin(), bf.end(), result.begin(), decode_bf16);
+                return result;
+            };
+            const auto x = decode(actual), ref = decode(expected);
+            float error = 0, peak = 0;
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                if (!std::isfinite(x[i]) || !std::isfinite(ref[i])) FAIL("nonfinite folded state");
+                error = std::max(error, std::abs(x[i] - ref[i]));
+                peak  = std::max(peak, std::abs(ref[i]));
+            }
+            CAPTURE(peak);
+            CHECK(error <= 0.00001F + 0.016F * peak);
+        }
+    }
+}
+
+void exercise_text(bool moe, bool fused6, bool offload) {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("synth_qwen4_exec_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_text_execution(file.path, moe, fused6);
+    artifact::Reader reader(file.path);
+    auto cfg                    = parse_config(reader);
+    cfg.dflash.present          = true;
+    cfg.dflash.target_layer_ids = {2, 0};
+    const auto params           = ple::load_lookup_parameters(
+        reader, cfg.text, load_embedded_resources(reader).ple_hash_controls);
+    const auto topo = model::build_topology({});
+    DeviceContext device(0);
+    auto exec = device.compute_view();
+    Qwen4LoadOptions opts{};
+    opts.load_dflash         = false;
+    opts.offload_moe_experts = offload;
+    opts.load_device_ple     = true;
+    opts.ple_device_shards   = ple::compute_device_shard_assignment(cfg.text, topo, 0, 4);
+    opts.ple_total_shards    = 4;
+    const auto weights       = load_weights(reader, cfg, topo, 0, 0, exec, opts, &params);
+    REQUIRE(weights.layers.size() == 4);
+    REQUIRE(weights.layers[3].qsa.packing == QsaProjPacking::Individual);
+    REQUIRE(weights.layers[2].gdn.single_parent);
+    REQUIRE(weights.layers[2].gdn.ab_combined);
+
+    ContextBuildOptions options{};
+    if (!moe) options.kv_quant = model::KvQuantKind::Bf16;
+    const auto ctx = build_context_layout(cfg, topo, 0, options);
+    ParallelCommBindings groups{};
+    groups.ple_hash = params.hash.to_ops();
+    std::vector<ExpertBankSource> sources;
+    std::unique_ptr<ExpertCache> cache;
+    if (offload) {
+        std::vector<ExpertKey> hot;
+        for (const auto& l : weights.layers) {
+            const auto p = "text/layers/" + std::to_string(l.global_layer_idx) + "/moe/experts/";
+            const auto& host = l.moe.host_experts.value();
+            sources.push_back({host.gate_up, host.down,
+                               weights.host_expert_loader.host_transfer_view(p + "gate_up"),
+                               weights.host_expert_loader.host_transfer_view(p + "down")});
+            for (std::uint32_t e = 0; e < cfg.text.num_experts / 2; ++e)
+                hot.push_back({ExpertBankId{l.global_layer_idx}, e});
+        }
+        const auto req = describe_expert_cache(sources, {.capacity_bytes = 4U << 20});
+        cache = std::make_unique<ExpertCache>(sources, req, device, device.transfer_view());
+        std::vector<ExpertPlacement> placements;
+        std::size_t offset = 0;
+        for (auto k : hot) {
+            placements.push_back({k, offset});
+            offset += req.banks.at(k.bank.index).entry_bytes;
+        }
+        cache->replace({0, req.config.capacity_bytes, 256}, placements);
+        cache->prepare({hot, {}});
+        while (!cache->progress().required_published) cache->wait_for_progress();
+    }
+    std::unique_ptr<comm::MoeBackend> backend;
+    if (moe && fused6) {
+        auto spec =
+            make_qwen4_moe_topology_spec(cfg, weights.layers.front().moe, topo.rank(0), groups,
+                                         exec_tokens, offload, &device, cache.get());
+        auto plugin = offload ? comm::make_local_offload_moe_plugin()
+                              : comm::make_local_resident_moe_plugin();
+        backend     = plugin->create(spec);
+        backend->prepare(spec);
+        groups.moe_backend = backend.get();
+    }
+    Qwen4TextExecutor model(cfg, ctx, weights, topo, 0, groups, exec_tokens, exec_rows);
+    DeviceBuffer scratch(0, model.workspace_bytes(exec_tokens, exec_rows));
+    WorkspaceArena ws(scratch.span());
+    DeviceBuffer saved(0, ResidualContinuation::bytes(exec_h, exec_tokens));
+    DeviceBuffer buffers(0, 1U << 20);
+    WorkspaceArena io(buffers.span());
+    FixedAuxPoolSpec spec{};
+    spec.schema            = ctx.compiled;
+    spec.max_active_seqs   = exec_rows;
+    spec.max_logical_pages = 1;
+    const auto plan        = plan_fixed_aux_pool(spec);
+    DeviceBuffer aux(0, plan.device_bytes);
+    FixedAuxPool pool(plan, aux.span());
+    const auto stride = ctx.compiled.state_image->stride_bytes;
+    const auto image  = ctx.compiled.state_image->image_bytes;
+    std::size_t bytes = stride * 8 * exec_rows;
+    for (const auto& track : ctx.compiled.paged_tracks) {
+        for (int i = 0; i < exec_rows; ++i) {
+            int page   = int(bytes / 256);
+            auto table = pool.device_page_table_span(track.track_id);
+            copy_bytes(table.subspan(i * 4, 4),
+                       {reinterpret_cast<std::byte*>(&page), 4, MemoryKind::Cpu}, exec);
+            bytes += track.stride_bytes;
+        }
+    }
+    DeviceBuffer arena(0, bytes);
+    arena.fill();
+    auto kv      = ctx.bind_paged_track(ctx.main_kv_track_id, arena.span(), pool);
+    auto index   = ctx.bind_paged_track(ctx.main_qsa_index_track_id, arena.span(), pool);
+    auto rows    = upload(io, {0, 1}, exec);
+    auto off     = [&](int slot, int row = 0) { return stride * (slot * exec_rows + row); };
+    auto offsets = [&](int slot) {
+        if (slot < 0) return upload<std::int64_t>(io, {-1, -1}, exec);
+        return upload<std::int64_t>(io, {std::int64_t(off(slot)), std::int64_t(off(slot, 1))},
+                                    exec);
+    };
+    auto state = [&](int src, int dst) {
+        return ops::StateImageBatchView{arena.span(), offsets(src), offsets(dst), image, exec_rows};
+    };
+    auto snapshot = [&](int slot) {
+        return download<std::byte>(arena.span().subspan(off(slot), stride * exec_rows), exec);
+    };
+    auto tail = [&](const auto& in) {
+        return ops::PleTokenTailView{in.state, ctx.state_field(ctx.ple_raw_tail_field_idx)};
+    };
+    const auto& shards = weights.ple.device_shards;
+    const auto& hash   = *groups.ple_hash;
+    const int e        = int(cfg.text.ple->embedding);
+    {
+        INFO("ragged prefill");
+        constexpr int n = 8;
+        RaggedTextStepInput in{};
+        in.token_ids = upload(io, {3, 9, 14, 20, 24, 1, 26, 28}, exec);
+        in.batch     = {upload(io, {0, 3, 8}, exec),
+                        rows,
+                        upload(io, {0, 1, 2, 0, 1, 2, 3, 4}, exec),
+                        exec_rows,
+                        n,
+                        5};
+        in.positions = upload(io, {0, 1, 2,  0,  1, 2,  3,  4,  3,  4,  5,  7,
+                                   8, 9, 10, 11, 9, 10, 11, 12, 13, 14, 15, 16},
+                              exec)
+                           .view({n, 3});
+        in.main_kv        = kv;
+        in.main_qsa_index = index;
+        in.state          = state(-1, 0);
+        Outputs full(io, n), split(io, n);
+        in.mtp_conditioning_out = full.conditioning;
+        in.dflash_features_out  = full.features;
+        model.forward_ragged(in, full.hidden, ws, exec);
+        in.state                = state(-1, 1);
+        in.mtp_conditioning_out = split.conditioning;
+        in.dflash_features_out  = split.features;
+        auto emb                = io.alloc_tensor(DType::BF16, {e, n});
+        ops::ngram_embedding_lookup(in.token_ids, in.batch, tail(in), hash, cfg.text.eos, shards,
+                                    emb, exec);
+        WorkspaceArena slot(saved.span());
+        auto continuation = ResidualContinuation::allocate(slot, exec_h, n);
+        model.forward_ragged_prefix(in, continuation, ws, exec);
+        fill_bytes_async(scratch.span(), 0xFF, exec);
+        model.forward_ragged_suffix(in, continuation, emb, split.hidden, ws, exec);
+        full.compare(split, exec);
+        full.check_terminal(exec);
+        CHECK(snapshot(0) == snapshot(1));
+    }
+    BatchedTextStepInput bat{};
+    bat.main_kv        = kv;
+    bat.main_qsa_index = index;
+    bat.table_rows     = rows;
+    {
+        INFO("batched decode");
+        bat.token_ids = upload(io, {33, 36}, exec).view({1, exec_rows});
+        bat.positions = upload(io, {3, 5}, exec).view({1, exec_rows});
+        bat.state     = state(0, 2);
+        Outputs full(io, 2), split(io, 2);
+        bat.mtp_conditioning_out = full.conditioning;
+        bat.dflash_features_out  = full.features;
+        model.forward_batched(bat, full.hidden, ws, exec);
+        bat.state                = state(1, 3);
+        bat.mtp_conditioning_out = split.conditioning;
+        bat.dflash_features_out  = split.features;
+        auto emb                 = io.alloc_tensor(DType::BF16, {e, 1, exec_rows});
+        ops::ngram_embedding_lookup(bat.token_ids, upload(io, {1, 1}, exec), tail(bat), hash,
+                                    cfg.text.eos, shards, emb, exec);
+        WorkspaceArena slot(saved.span());
+        auto continuation = ResidualContinuation::allocate(slot, exec_h, exec_rows);
+        model.forward_batched_prefix(bat, continuation, ws, exec);
+        fill_bytes_async(scratch.span(), 0xFF, exec);
+        model.forward_batched_suffix(bat, continuation, emb, split.hidden, ws, exec);
+        full.compare(split, exec);
+        full.check_terminal(exec);
+        CHECK(snapshot(2) == snapshot(3));
+    }
+    INFO("verify and fold");
+    const auto layout = plan_qwen4_replay_records(cfg.text, ctx, exec_width + 2, exec_rows + 1);
+    DeviceBuffer storage(0, layout.total_bytes);
+    const auto records = layout.bind(storage.span(), exec_width, exec_rows);
+    bat.state          = state(2, 4);
+    const auto before = snapshot(2), untouched = snapshot(4);
+    bat.token_ids = upload(io, {40, 41, 42, 43, 44, 45, 50, 51, 52, 53, 54, 55}, exec)
+                        .view({exec_width, exec_rows});
+    bat.positions =
+        upload(io, {4, 5, 6, 7, 8, 9, 6, 7, 8, 9, 10, 11}, exec).view({exec_width, exec_rows});
+    bat.valid_columns  = upload(io, {6, 5}, exec);
+    bat.replay_records = &records;
+    Outputs verify(io, exec_tokens);
+    bat.mtp_conditioning_out = verify.conditioning;
+    bat.dflash_features_out  = verify.features;
+    model.forward_batched(bat, verify.hidden, ws, exec);
+    CHECK(snapshot(2) == before);
+    CHECK(snapshot(4) == untouched);
+    const auto features = download<std::uint16_t>(verify.features.const_memory_span(), exec);
+    for (int l = 0; l < 2; ++l) {
+        auto keys =
+            download<std::uint16_t>(records.qsa_layer(l).raw_keys.const_memory_span(), exec);
+        for (int i = 0; i < exec_tokens - 1; ++i) {
+            const int start = i * exec_h * 2 + (1 - l) * exec_h + 128 * l;
+            CHECK(std::equal(keys.begin() + i * 128, keys.begin() + (i + 1) * 128,
+                             features.begin() + start));
+        }
+    }
+    const auto cap      = upload(io, {3, 2}, exec);
+    const auto accepted = upload(io, {6, 4}, exec);
+    model.fold_speculative_state(records, state(2, 4), cap, exec);
+    model.fold_speculative_state(records, state(2, 5), accepted, exec);
+    CHECK(snapshot(2) == before);
+
+    bat.replay_records       = nullptr;
+    bat.mtp_conditioning_out = {};
+    bat.dflash_features_out  = {};
+    bat.valid_columns        = {};
+    auto single              = io.alloc_tensor(DType::BF16, {exec_h, exec_rows});
+    for (int t = 1; t <= exec_width; ++t) {
+        CAPTURE(t);
+        bat.state     = state(3, 3);
+        bat.token_ids = upload(io, {39 + t, 49 + t}, exec).view({1, exec_rows});
+        bat.positions = upload(io, {3 + t, 5 + t}, exec).view({1, exec_rows});
+        model.forward_batched(bat, single, ws, exec);
+        if (t == 3) compare_fold(ctx, arena.span(), off(3), off(4), exec);
+        if (t == 2) compare_fold(ctx, arena.span(), off(3, 1), off(4, 1), exec);
+        if (t == 6) compare_fold(ctx, arena.span(), off(3), off(5), exec);
+        if (t == 4) compare_fold(ctx, arena.span(), off(3, 1), off(5, 1), exec);
+    }
+    const auto raw = ctx.state_field(ctx.ple_raw_tail_field_idx);
+    CHECK(download<int>(arena.span().subspan(off(5) + raw.offset_bytes, 8), exec) ==
+          std::vector<int>{44, 45});
+    CHECK(download<int>(arena.span().subspan(off(5, 1) + raw.offset_bytes, 8), exec) ==
+          std::vector<int>{52, 53});
+    device.synchronize();
+}
+} // namespace
+
+TEST_CASE(
+    "Qwen4 text unifies Device and split PLE, captures HC features and folds speculative windows") {
+    struct Case {
+        bool moe, fused6, offload;
+    };
+
+    for (auto [moe, fused6, offload] : std::array<Case, 4>{{{false, true, false},
+                                                            {true, true, false},
+                                                            {true, false, false},
+                                                            {true, true, true}}}) {
+        CAPTURE(moe);
+        CAPTURE(fused6);
+        CAPTURE(offload);
+        exercise_text(moe, fused6, offload);
+    }
+}

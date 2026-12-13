@@ -4,6 +4,11 @@ add_library(ninfer_qwen4 STATIC
   sharding.cpp
   context_schema.cpp
   weights.cpp
+  execution/gdn.cpp
+  execution/qsa.cpp
+  execution/ffn.cpp
+  execution/ple.cpp
+  execution/text.cpp
   ple/parameters.cpp
   ple/hash.cpp
   ple/host_table.cpp

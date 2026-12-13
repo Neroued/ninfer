@@ -106,39 +106,93 @@ TEST_CASE("Responses stores this turn's normalized input independently of the as
     CHECK(limited.size() == 0);
 }
 
-TEST_CASE("Responses streams each function call in output order with a distinct lifecycle") {
-    for (const int calls : {1, 2}) {
+TEST_CASE("Responses reasoning inputs restore only raw reasoning_text") {
+    const auto parse = [](std::string_view fields) {
+        return parse_openai_responses_request(std::string(R"({"input":[{"type":"reasoning",)") +
+                                              std::string(fields) + "}]}");
+    };
+    for (const auto fields :
+         {R"("summary":[])", R"("summary":[{"type":"summary_text","text":"plan"}])",
+          R"("summary":[{"type":"summary_text","text":"plan"}],"content":[])",
+          R"("encrypted_content":"secret","content":[{"type":"reasoning_text","text":""}])",
+          R"("summary":{},"content":[])", R"("encrypted_content":123,"content":[])",
+          R"("content":null)", R"("content":[{"type":"summary_text","text":"plan"}])",
+          R"("content":[{"type":"reasoning_text","text":42}])"}) {
+        CAPTURE(fields);
+        CHECK_THROWS_AS((void)parse(fields), ninfer::RequestError);
+    }
+    const auto raw = parse(R"("summary":[{"type":"summary_text","text":"short"}],
+        "encrypted_content":"secret","content":[{"type":"reasoning_text","text":"first"},
+        {"type":"reasoning_text","text":" second"}])");
+    REQUIRE(raw.messages.size() == 1);
+    CHECK(raw.messages[0].reasoning_content == "first second");
+    const auto empty = parse(R"("content":[],"summary":null)");
+    REQUIRE(empty.input_items.size() == 1);
+    CHECK(Doc::parse(empty.input_items[0].json_utf8).ptr("/summary").is_array());
+    CHECK(empty.messages.empty());
+    CHECK_THROWS_AS((void)parse_openai_responses_request(R"({"input":[
+        {"type":"reasoning","content":[]},{"type":"reasoning","content":[]}]})"),
+                    ninfer::RequestError);
+}
+
+TEST_CASE("Responses closes text before the next item and preserves parallel tool indices") {
+    using ninfer::json::Val;
+
+    struct Scenario {
+        bool reasoning;
+        bool message;
+        int calls;
+    };
+
+    for (const auto [reasoning, message, calls] :
+         {Scenario{true, false, 0}, Scenario{true, true, 0}, Scenario{false, false, 1},
+          Scenario{true, false, 1}, Scenario{false, true, 2}, Scenario{true, true, 2}}) {
         for (const bool truncate : {false, true}) {
+            CAPTURE(reasoning);
+            CAPTURE(message);
             CAPTURE(calls);
             CAPTURE(truncate);
             SseStreamEmitter emitter(ApiFormat::OpenAiResponses, "resp", "test", 1);
             std::string wire;
             emitter.emit_start(wire, 2);
-            if (calls == 2)
+            if (reasoning) {
+                emitter.emit_delta(wire, {.content_delta = {}, .reasoning_delta = "plan "});
+                emitter.emit_delta(wire, {.content_delta = {}, .reasoning_delta = "\"A\""});
+            }
+            if (message) {
                 emitter.emit_delta(wire, {.content_delta = "run", .reasoning_delta = {}});
-            for (int i = 0; i < calls; ++i) {
-                emitter.emit_delta(wire, {.content_delta   = {},
-                                          .reasoning_delta = {},
-                                          .tool_delta = ToolCallDelta{static_cast<std::uint32_t>(i),
-                                                                      "call" + std::to_string(i),
-                                                                      "tool", "{", true, false}});
+                emitter.emit_delta(wire, {.content_delta = "!", .reasoning_delta = {}});
             }
-            // Interleave parallel calls and finish in reverse order. Truncation
-            // inside the closing marker means the parser never signals is_end.
-            for (int i = calls - 1; i >= 0; --i) {
-                emitter.emit_delta(wire, {.content_delta   = {},
-                                          .reasoning_delta = {},
-                                          .tool_delta = ToolCallDelta{static_cast<std::uint32_t>(i),
-                                                                      {},
-                                                                      {},
-                                                                      truncate ? " " : "}",
-                                                                      false,
-                                                                      !truncate}});
-            }
+
+            const auto partial = [&](int i) { return truncate && (!reasoning || i == 0); };
+            const auto tool    = [&](int i, bool start) {
+                const auto frag = start ? "{" : partial(i) ? " " : "}";
+                emitter.emit_delta(
+                    wire, {.content_delta   = {},
+                              .reasoning_delta = {},
+                              .tool_delta      = ToolCallDelta{static_cast<std::uint32_t>(i),
+                                                       start ? "call" + std::to_string(i) : "",
+                                                       start ? "tool" : "", frag, start,
+                                                       !start && !partial(i)}});
+            };
+            for (int i = 0; i < calls; ++i) tool(i, true);
+            for (int i = calls - 1; i >= 0; --i) tool(i, false);
+
             CanonicalCompletion comp;
             comp.response_id   = "resp";
-            comp.content       = calls == 2 ? "run" : "";
-            comp.finish_reason = truncate ? "length" : "tool_calls";
+            comp.model         = "test";
+            comp.created_ts    = 1;
+            comp.reasoning     = reasoning ? "plan \"A\"" : "";
+            comp.content       = message ? "run!" : "";
+            comp.finish_reason = truncate ? "length" : calls ? "tool_calls" : "stop";
+            for (int i = 0; i < calls; ++i)
+                if (!partial(i))
+                    comp.tool_calls.push_back({"call" + std::to_string(i), "tool", "{}"});
+
+            InMemoryResponseStore store;
+            const auto req = parse_openai_responses_request(R"({"input":"start"})");
+            store_response(store, req, comp, emitter.response_output());
+            emitter.emit_finish(wire, comp);
             emitter.emit_finish(wire, comp);
 
             std::vector<Doc> events;
@@ -149,57 +203,124 @@ TEST_CASE("Responses streams each function call in output order with a distinct 
                 REQUIRE(data < end);
                 REQUIRE(end != remaining.npos);
                 events.push_back(Doc::parse(remaining.substr(data + 7, end - data - 7)));
+                const auto& event = events.back();
+                CHECK(remaining.substr(0, data) ==
+                      "event: " + std::string(event.ptr("/type").as_string()));
+                CHECK(event.ptr("/sequence_number").as_u64() == events.size() - 1);
                 remaining.remove_prefix(end + 2);
             }
-            REQUIRE_FALSE(events.empty());
+            REQUIRE(events.size() >= 2);
+            CHECK(events.front().ptr("/type").as_string() == "response.created");
             const auto& final = events.back();
             CHECK(final.ptr("/type").as_string() ==
                   (truncate ? "response.incomplete" : "response.completed"));
+            CHECK(final.ptr("/response/status").as_string() ==
+                  (truncate ? "incomplete" : "completed"));
+            const auto stored = store.get("resp");
+            REQUIRE(stored);
+            CHECK(
+                Val::equals(Doc::parse(stored->compact_json_utf8).root(), final.ptr("/response")));
+            if (!truncate || !calls)
+                CHECK(Val::equals(Doc::parse(encode_openai_responses_response(comp)).root(),
+                                  final.ptr("/response")));
+
             const auto output = final.ptr("/response/output");
-            const auto first  = calls == 2 ? 1 : 0;
-            REQUIRE(output.size() == static_cast<std::size_t>(first + calls));
-            if (first) CHECK(output.at(0).at("type").as_string() == "message");
-            for (int i = 0; i < calls; ++i) {
-                const auto index = static_cast<std::size_t>(first + i);
-                const auto item  = output.at(index);
-                const auto id    = item.at("id").as_string();
+            const auto first_call =
+                static_cast<std::size_t>(reasoning) + static_cast<std::size_t>(message);
+            REQUIRE(output.size() == first_call + static_cast<std::size_t>(calls));
+            std::size_t cursor = 1;
+            const auto next    = [&](std::string_view type, std::size_t index) {
+                CAPTURE(cursor);
+                REQUIRE(cursor < events.size() - 1);
+                const auto event = events[cursor++].root();
+                REQUIRE(event.at("type").as_string() == type);
+                CHECK(event.at("output_index").as_u64() == index);
+                const auto item = output.at(index);
+                const auto id   = item.at("id").as_string();
                 CHECK_FALSE(id.empty());
-                if (i) CHECK(id != output.at(index - 1).at("id").as_string());
-                CHECK(item.at("call_id").as_string() == "call" + std::to_string(i));
-                CHECK(item.at("status").as_string() == (truncate ? "incomplete" : "completed"));
-                CHECK(item.at("arguments").as_string() == (truncate ? "{ " : "{}"));
-                std::vector<std::string_view> types;
-                std::string arguments;
-                for (const auto& event : events) {
-                    if (event.ptr("/output_index").try_u64() != index) continue;
-                    const auto type = event.ptr("/type").as_string();
-                    types.push_back(type);
-                    if (event.ptr("/item").valid()) {
-                        CHECK(event.ptr("/item/id").as_string() == id);
-                        CHECK(event.ptr("/item/type").as_string() == "function_call");
-                        if (type == "response.output_item.added") {
-                            CHECK(event.ptr("/item/status").as_string() == "in_progress");
-                        } else {
-                            CHECK(event.ptr("/item").dump() == item.dump());
-                        }
-                    } else {
-                        CHECK(event.ptr("/item_id").as_string() == id);
-                        if (type == "response.function_call_arguments.delta")
-                            arguments += event.ptr("/delta").as_string();
-                        else
-                            CHECK(event.ptr("/arguments").as_string() == arguments);
-                    }
+                if (type == "response.output_item.added") {
+                    CHECK(event.ptr("/item/id").as_string() == id);
+                    CHECK(event.ptr("/item/type").as_string() == item.at("type").as_string());
+                    CHECK(event.ptr("/item/status").as_string() == "in_progress");
+                } else if (type == "response.output_item.done") {
+                    CHECK(Val::equals(event.at("item"), item));
+                } else {
+                    CHECK(event.at("item_id").as_string() == id);
+                    if (index < first_call)
+                        CHECK(event.at("content_index").as_u64() == 0);
+                    else
+                        CHECK(event.at("call_id").as_string() == item.at("call_id").as_string());
                 }
-                CHECK(arguments == item.at("arguments").as_string());
-                std::vector<std::string_view> expected{"response.output_item.added",
-                                                       "response.function_call_arguments.delta",
-                                                       "response.function_call_arguments.delta"};
-                if (!truncate) {
-                    expected.push_back("response.function_call_arguments.done");
-                    expected.push_back("response.output_item.done");
+                return event;
+            };
+            const auto check_text = [&](std::size_t index, bool thinking) {
+                const auto item      = output.at(index);
+                const auto text      = thinking ? comp.reasoning : comp.content;
+                const auto part_type = thinking ? "reasoning_text" : "output_text";
+                const auto added     = next("response.output_item.added", index).at("item");
+                CHECK(added.at("type").as_string() == (thinking ? "reasoning" : "message"));
+                CHECK(added.at("content").array().size() == 0);
+                if (thinking) {
+                    CHECK(added.at("summary").array().size() == 0);
+                    CHECK(item.at("summary").array().size() == 0);
+                    const auto replay =
+                        parse_openai_responses_request(R"({"input":[)" + item.dump() + "]}");
+                    REQUIRE(replay.messages.size() == 1);
+                    CHECK(replay.messages[0].reasoning_content == text);
+                } else {
+                    CHECK(added.at("role").as_string() == "assistant");
+                    CHECK(item.at("role").as_string() == "assistant");
                 }
-                CHECK(types == expected);
+                const auto part = next("response.content_part.added", index).at("part");
+                CHECK(part.at("type").as_string() == part_type);
+                CHECK(part.at("text").as_string().empty());
+                const auto prefix = std::string("response.") + part_type;
+                CHECK(next(prefix + ".delta", index).at("delta").as_string() ==
+                      (thinking ? "plan " : "run"));
+                CHECK(next(prefix + ".delta", index).at("delta").as_string() ==
+                      (thinking ? "\"A\"" : "!"));
+                CHECK(next(prefix + ".done", index).at("text").as_string() == text);
+                const auto done = next("response.content_part.done", index).at("part");
+                CHECK(done.at("type").as_string() == part_type);
+                CHECK(done.at("text").as_string() == text);
+                REQUIRE(item.at("content").size() == 1);
+                CHECK(Val::equals(done, item.ptr("/content/0")));
+                CHECK(item.at("status").as_string() ==
+                      (truncate && index + 1 == output.size() ? "incomplete" : "completed"));
+                next("response.output_item.done", index);
+            };
+            if (reasoning) check_text(0, true);
+            if (message) check_text(reasoning ? 1 : 0, false);
+            for (int i = 0; i < calls; ++i) {
+                const auto index = first_call + static_cast<std::size_t>(i);
+                const auto added = next("response.output_item.added", index).at("item");
+                CHECK(added.at("type").as_string() == "function_call");
+                CHECK(added.at("call_id").as_string() == "call" + std::to_string(i));
+                CHECK(added.at("name").as_string() == "tool");
+                CHECK(added.at("arguments").as_string().empty());
+                if (i)
+                    CHECK(added.at("id").as_string() != output.at(index - 1).at("id").as_string());
+                CHECK(
+                    next("response.function_call_arguments.delta", index).at("delta").as_string() ==
+                    "{");
             }
+            // Calls finish in reverse order. An unfinished call has no arguments.done or item.done.
+            for (int i = calls - 1; i >= 0; --i) {
+                const auto index = first_call + static_cast<std::size_t>(i);
+                const auto item  = output.at(index);
+                CHECK(item.at("call_id").as_string() == "call" + std::to_string(i));
+                CHECK(item.at("status").as_string() == (partial(i) ? "incomplete" : "completed"));
+                CHECK(item.at("arguments").as_string() == (partial(i) ? "{ " : "{}"));
+                CHECK(
+                    next("response.function_call_arguments.delta", index).at("delta").as_string() ==
+                    (partial(i) ? " " : "}"));
+                if (partial(i)) continue;
+                CHECK(next("response.function_call_arguments.done", index)
+                          .at("arguments")
+                          .as_string() == "{}");
+                next("response.output_item.done", index);
+            }
+            CHECK(cursor == events.size() - 1);
         }
     }
 }

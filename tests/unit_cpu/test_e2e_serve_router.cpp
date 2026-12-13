@@ -72,8 +72,20 @@ public:
                         o.seq_id         = w.seq_id;
                         std::size_t& pos = cursors_[w.request_id];
                         if (pos < output_.size()) {
-                            o.generated_tokens.push_back(
-                                static_cast<TokenId>(static_cast<unsigned char>(output_[pos++])));
+                            const TokenId tid =
+                                static_cast<TokenId>(static_cast<unsigned char>(output_[pos++]));
+                            o.generated_tokens.push_back(tid);
+                            if (w.sampling.return_logprobs) {
+                                model::TokenLogprob lp{};
+                                lp.token_id = tid;
+                                lp.logprob  = -0.125f;
+                                for (std::uint32_t k = 0; k < w.sampling.top_logprobs; ++k) {
+                                    lp.top_logprobs.emplace_back(
+                                        static_cast<TokenId>((tid + static_cast<TokenId>(k)) % 256),
+                                        -0.125f - 0.25f * static_cast<float>(k));
+                                }
+                                o.token_logprobs.push_back(std::move(lp));
+                            }
                         } else {
                             o.generated_tokens.push_back(256); // EOS
                             o.hit_eos = true;
@@ -1422,5 +1434,159 @@ TEST_CASE("Qwen4 MuxHello bootstrap forwards prompt cuts to unified and prefill 
         router.stop();
         if (decoder) decoder->stop();
         worker.stop();
+    }
+}
+
+TEST_CASE("MuxTokenChunk and Router forward OpenAI logprobs in Unified and PD modes") {
+    // 1. Wire contract round-trip for MuxTokenChunk::token_logprobs.
+    {
+        serve::MuxTokenChunk empty_tc{};
+        empty_tc.tokens.push_back(65);
+        const auto wire_empty = serve::encode_mux_token_chunk(empty_tc);
+        const auto dec_empty  = serve::decode_mux_token_chunk(wire_empty);
+        REQUIRE(dec_empty.tokens.size() == 1);
+        CHECK(dec_empty.tokens[0] == 65);
+        CHECK(dec_empty.token_logprobs.empty());
+
+        serve::MuxTokenChunk tc{};
+        tc.tokens.push_back(65);
+        tc.tokens.push_back(66);
+        tc.token_logprobs.push_back(model::TokenLogprob{65, -0.25f, {{65, -0.25f}, {67, -1.5f}}});
+        tc.token_logprobs.push_back(model::TokenLogprob{66, -0.5f, {{66, -0.5f}}});
+        auto wire      = serve::encode_mux_token_chunk(tc);
+        const auto dec = serve::decode_mux_token_chunk(wire);
+        REQUIRE(dec.tokens.size() == 2);
+        REQUIRE(dec.token_logprobs.size() == 2);
+        CHECK(dec.token_logprobs[0].token_id == 65);
+        CHECK(dec.token_logprobs[0].logprob == doctest::Approx(-0.25f));
+        REQUIRE(dec.token_logprobs[0].top_logprobs.size() == 2);
+        CHECK(dec.token_logprobs[0].top_logprobs[1].first == 67);
+        CHECK(dec.token_logprobs[1].token_id == 66);
+        wire.pop_back();
+        CHECK_THROWS((void)serve::decode_mux_token_chunk(wire));
+    }
+
+    // 2. End-to-end Router forwarding across Unified and Disaggregated PD (stream & non-stream).
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id                          = "qwen4-lp";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
+
+    router::ReplicaTelemetry healthy;
+    healthy.healthy            = true;
+    healthy.device_avail_bytes = 256ULL * 1024 * 1024;
+
+    // 2a. Unified worker behind Router
+    {
+        ScriptedCpuBackend unified_be("AB");
+        serve::ServingRuntime worker(
+            make_serve_cfg("u-lp", 501, ServingRole::Unified, fcfg.model_id), unified_be,
+            frontend::make_qwen_text_frontend(fcfg));
+        worker.start();
+
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                 = fcfg.model_id;
+        rcfg.http.bind_host           = "127.0.0.1";
+        rcfg.http.port                = 0;
+        rcfg.http.io_threads          = 1;
+        rcfg.mux_connections_per_peer = 1;
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+        router.start();
+        router.register_worker(
+            {"u-lp", 1, "127.0.0.1", worker.port(), ServingRole::Unified, fcfg.model_id, {}, {}, 0, ""},
+            healthy);
+        REQUIRE(wait_until([&]() { return router.ready(); }));
+
+        const auto ns = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen4-lp","stream":false,"logprobs":true,"top_logprobs":2,"messages":[{"role":"user","content":"hi"}],"max_tokens":8})");
+        REQUIRE(ns.status == 200);
+        const auto ns_doc = json::Doc::parse(ns.body);
+        const auto lp_arr = ns_doc.ptr("/choices/0/logprobs/content");
+        REQUIRE(lp_arr.is_array());
+        REQUIRE(lp_arr.size() == 2);
+        CHECK(lp_arr.at(0).at("token").as_string() == "A");
+        CHECK(lp_arr.at(0).at("logprob").as_f64() == doctest::Approx(-0.125));
+        CHECK(lp_arr.at(0).at("top_logprobs").size() == 2);
+        CHECK(lp_arr.at(1).at("token").as_string() == "B");
+
+        const auto st = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen4-lp","stream":true,"logprobs":true,"top_logprobs":2,"messages":[{"role":"user","content":"hi"}],"max_tokens":8})");
+        REQUIRE(st.status == 200);
+        CHECK(st.body.find(R"("logprobs":{"content":[{"token":"A")") != std::string::npos);
+        CHECK(st.body.find(R"("token":"B")") != std::string::npos);
+
+        router.stop();
+        worker.stop();
+    }
+
+    // 2b. Disaggregated PD (Prefill first_token_logprob + Decode TokenChunk logprobs + max_tokens=1)
+    {
+        ScriptedCpuBackend prefill_be("P", 0, false, /*emit_on_prefill=*/true);
+        ScriptedCpuBackend decode_be("DQ");
+        serve::ServingRuntime prefill_w(
+            make_serve_cfg("p-lp", 502, ServingRole::PrefillOnly, fcfg.model_id), prefill_be,
+            frontend::make_qwen_text_frontend(fcfg));
+        serve::ServingRuntime decode_w(
+            make_serve_cfg("d-lp", 503, ServingRole::DecodeOnly, fcfg.model_id), decode_be,
+            frontend::make_qwen_text_frontend(fcfg));
+        prefill_w.start();
+        decode_w.start();
+
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                 = fcfg.model_id;
+        rcfg.http.bind_host           = "127.0.0.1";
+        rcfg.http.port                = 0;
+        rcfg.http.io_threads          = 1;
+        rcfg.mux_connections_per_peer = 1;
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+        router.start();
+        router.register_worker(
+            {"p-lp", 1, "127.0.0.1", prefill_w.port(), ServingRole::PrefillOnly, fcfg.model_id, {}, {}, 0, ""},
+            healthy);
+        router.register_worker(
+            {"d-lp", 1, "127.0.0.1", decode_w.port(), ServingRole::DecodeOnly, fcfg.model_id, {}, {}, 0, ""},
+            healthy);
+        REQUIRE(wait_until([&]() { return router.ready(); }));
+
+        // Multi-token PD non-streaming: token 0 ("P") from PrefillManifest + tokens 1..2 ("D","Q") from Decode.
+        const auto pd_ns = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen4-lp","stream":false,"logprobs":true,"top_logprobs":2,"messages":[{"role":"user","content":"pd"}],"max_tokens":8})");
+        REQUIRE(pd_ns.status == 200);
+        const auto pd_doc = json::Doc::parse(pd_ns.body);
+        CHECK(pd_doc.ptr("/choices/0/message/content").as_string() == "PDQ");
+        const auto pd_lp = pd_doc.ptr("/choices/0/logprobs/content");
+        REQUIRE(pd_lp.is_array());
+        REQUIRE(pd_lp.size() == 3);
+        CHECK(pd_lp.at(0).at("token").as_string() == "P");
+        CHECK(pd_lp.at(1).at("token").as_string() == "D");
+        CHECK(pd_lp.at(2).at("token").as_string() == "Q");
+        CHECK(pd_lp.at(0).at("top_logprobs").size() == 2);
+
+        // Multi-token PD streaming.
+        const auto pd_st = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen4-lp","stream":true,"logprobs":true,"top_logprobs":2,"messages":[{"role":"user","content":"pd-s"}],"max_tokens":8})");
+        REQUIRE(pd_st.status == 200);
+        CHECK(pd_st.body.find(R"("logprobs":{"content":[{"token":"P")") != std::string::npos);
+        CHECK(pd_st.body.find(R"("token":"D")") != std::string::npos);
+        CHECK(pd_st.body.find(R"("token":"Q")") != std::string::npos);
+
+        // PD max_tokens=1 finishes directly on Prefill and still emits first_token_logprob!
+        const auto pd_one = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen4-lp","stream":false,"logprobs":true,"top_logprobs":1,"messages":[{"role":"user","content":"one"}],"max_tokens":1})");
+        REQUIRE(pd_one.status == 200);
+        const auto one_doc = json::Doc::parse(pd_one.body);
+        const auto one_lp  = one_doc.ptr("/choices/0/logprobs/content");
+        REQUIRE(one_lp.is_array());
+        REQUIRE(one_lp.size() == 1);
+        CHECK(one_lp.at(0).at("token").as_string() == "P");
+        CHECK(one_lp.at(0).at("top_logprobs").size() == 1);
+
+        router.stop();
+        decode_w.stop();
+        prefill_w.stop();
     }
 }

@@ -320,6 +320,7 @@ struct ServingRuntime::Impl {
         context::PeerId decode_peer{};
         std::chrono::steady_clock::time_point started_at;
         std::optional<TokenId> first_token{};
+        std::optional<model::TokenLogprob> first_token_logprob{};
         std::uint32_t completion_toks      = 0;
         std::uint32_t cached_prompt_tokens = 0;
     };
@@ -957,6 +958,9 @@ struct ServingRuntime::Impl {
             if (!ev.new_tokens.empty() && !ms->first_token.has_value()) {
                 ms->first_token = ev.new_tokens.front();
             }
+            if (!ev.token_logprobs.empty() && !ms->first_token_logprob.has_value()) {
+                ms->first_token_logprob = ev.token_logprobs.front();
+            }
             if (!ev.finished) return;
             erase_mux_tracking(*ms);
             if (mux_requests.erase(ms->req_id) > 0) {
@@ -989,7 +993,8 @@ struct ServingRuntime::Impl {
                 mf.prefill_instance_id   = config.numeric_instance_id;
                 mf.prefill_epoch         = config.incarnation_epoch;
                 mf.first_token           = ep.first_token.has_value() ? ep.first_token : ms->first_token;
-                mf.first_token_logprob   = ep.first_token_logprob;
+                mf.first_token_logprob =
+                    ep.first_token_logprob.has_value() ? ep.first_token_logprob : ms->first_token_logprob;
                 mf.hit_eos               = hit_eos;
                 mf.cached_prompt_tokens  = ms->cached_prompt_tokens;
                 mf.prefill_ms =
@@ -1021,6 +1026,7 @@ struct ServingRuntime::Impl {
                 mf.prefill_instance_id  = config.numeric_instance_id;
                 mf.prefill_epoch        = config.incarnation_epoch;
                 mf.first_token          = ms->first_token;
+                mf.first_token_logprob  = ms->first_token_logprob;
                 mf.hit_eos              = true;
                 mf.cached_prompt_tokens = ms->cached_prompt_tokens;
                 mf.prefill_ms =
@@ -1040,7 +1046,7 @@ struct ServingRuntime::Impl {
                 ms->namespace_id, ms->prompt_tokens, ms->mm_tags, target_decode_peer,
                 30'000'000'000ULL,
                 [this, sess = ms->sess, sid = ms->stream_id, t0 = ms->started_at,
-                 ft = ms->first_token, hit_eos,
+                 ft = ms->first_token, ft_lp = ms->first_token_logprob, hit_eos,
                  cached_toks = ms->cached_prompt_tokens](engine::ExportedPrefixLease lease) {
                     MuxPrefillManifest mf;
                     mf.export_lease_id      = lease.lease_id;
@@ -1049,6 +1055,7 @@ struct ServingRuntime::Impl {
                     mf.prefill_epoch        = config.incarnation_epoch;
                     mf.exported_node_ids    = std::move(lease.node_ids);
                     mf.first_token          = ft;
+                    mf.first_token_logprob  = ft_lp;
                     mf.hit_eos              = hit_eos;
                     mf.cached_prompt_tokens = cached_toks;
                     mf.prefill_ms =
@@ -1067,10 +1074,13 @@ struct ServingRuntime::Impl {
 
         if (!ev.new_tokens.empty()) {
             ms->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
-            if (!ms->sess->send_frame(
-                    ms->stream_id, net::MuxTag::TokenChunk,
-                    encode_mux_token_chunk(MuxTokenChunk{
-                        SmallVector<TokenId, 16>(std::span<const TokenId>(ev.new_tokens))}))) {
+            MuxTokenChunk chunk;
+            chunk.tokens = SmallVector<TokenId, 16>(std::span<const TokenId>(ev.new_tokens));
+            if (!ev.token_logprobs.empty()) {
+                chunk.token_logprobs.assign(ev.token_logprobs.begin(), ev.token_logprobs.end());
+            }
+            if (!ms->sess->send_frame(ms->stream_id, net::MuxTag::TokenChunk,
+                                      encode_mux_token_chunk(chunk))) {
                 if (!ev.finished) engine_rt.cancel(ms->req_id);
                 erase_mux_tracking(*ms);
                 if (mux_requests.erase(ms->req_id) > 0) {

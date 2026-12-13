@@ -37,6 +37,25 @@ std::uint64_t steady_now_ns() noexcept {
                                           .count());
 }
 
+protocol::TokenLogprobEntry materialize_token_logprob(const frontend::TextFrontend& fe,
+                                                      const model::TokenLogprob& src) {
+    protocol::TokenLogprobEntry e{};
+    const std::string raw = fe.decode_token_bytes(src.token_id);
+    e.token               = protocol::sanitize_utf8_lossy(raw);
+    e.logprob             = src.logprob;
+    e.bytes.assign(raw.begin(), raw.end());
+    e.top_logprobs.reserve(src.top_logprobs.size());
+    for (const auto& [tid, lp] : src.top_logprobs) {
+        protocol::TopLogprobEntry top{};
+        const std::string traw = fe.decode_token_bytes(tid);
+        top.token              = protocol::sanitize_utf8_lossy(traw);
+        top.logprob            = lp;
+        top.bytes.assign(traw.begin(), traw.end());
+        e.top_logprobs.push_back(std::move(top));
+    }
+    return e;
+}
+
 model::SamplingConfig to_sampling_config(const protocol::SamplingParams& p) {
     model::SamplingConfig s;
     s.temperature        = p.temperature;
@@ -209,10 +228,14 @@ struct RouterRuntime::Impl {
         std::deque<std::string> pending_writes;
         std::size_t pending_bytes          = 0;
         std::uint64_t backpressure_since_ns = 0;
+        std::shared_ptr<frontend::TextFrontend> fe;
+        std::vector<protocol::TokenLogprobEntry> token_logprobs;
+        std::vector<protocol::TokenLogprobEntry> pending_stream_logprobs;
 
         RoutedRequestSession(std::uint64_t seq, protocol::CanonicalRequest req,
                              frontend::PreparedPrompt pp,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
+                             std::shared_ptr<frontend::TextFrontend> frontend_ref,
                              std::shared_ptr<net::ResponseStream> st,
                              std::vector<net::HttpHeader> hdrs, std::string tp, std::string rid,
                              std::int64_t ts, router::RouteDecision rdec, std::uint32_t btoks,
@@ -234,7 +257,8 @@ struct RouterRuntime::Impl {
               est_kv_bytes(kv_b),
               warming_key(wk),
               prefix_keys(std::move(pkeys)),
-              mm_hashes(std::move(mmh)) {}
+              mm_hashes(std::move(mmh)),
+              fe(std::move(frontend_ref)) {}
     };
 
     struct DeliveryEvent {
@@ -934,7 +958,9 @@ struct RouterRuntime::Impl {
     static constexpr std::size_t kMaxRouterPendingSseBytes = 4ULL * 1024 * 1024;
 
     void feed_decoded_tokens(const std::shared_ptr<RoutedRequestSession>& s,
-                             std::span<const TokenId> toks, std::uint64_t now_ns) {
+                             std::span<const TokenId> toks,
+                             std::span<const model::TokenLogprob> logprobs,
+                             std::uint64_t now_ns) {
         if (toks.empty()) return;
         if (!s->saw_first_token) {
             s->saw_first_token = true;
@@ -950,6 +976,16 @@ struct RouterRuntime::Impl {
             fail_session(s, 500, "decode_error", ex.what(), true);
             return;
         }
+        if (s->creq.sampling.return_logprobs && !logprobs.empty() && s->fe) {
+            for (const auto& tlp : logprobs) {
+                auto entry = materialize_token_logprob(*s->fe, tlp);
+                if (s->creq.stream) {
+                    s->pending_stream_logprobs.push_back(std::move(entry));
+                } else {
+                    s->token_logprobs.push_back(std::move(entry));
+                }
+            }
+        }
         if (s->creq.stream && !s->stream->is_cancelled()) {
             if (!s->headers_written) {
                 s->headers_written = true;
@@ -957,6 +993,10 @@ struct RouterRuntime::Impl {
                 std::string start_buf;
                 s->emitter.emit_start(start_buf, s->prompt_tok_n);
                 enqueue_sse(s, std::move(start_buf));
+            }
+            if (!s->pending_stream_logprobs.empty() && !deltas.empty()) {
+                deltas.back().logprobs = std::move(s->pending_stream_logprobs);
+                s->pending_stream_logprobs.clear();
             }
             for (const auto& d : deltas) {
                 std::string chunk;
@@ -1393,7 +1433,11 @@ struct RouterRuntime::Impl {
                 }
                 if (s->manifest.first_token.has_value() && !s->manifest.hit_eos) {
                     const TokenId ft = *s->manifest.first_token;
-                    feed_decoded_tokens(s, std::span(&ft, 1), now_ns);
+                    const std::span<const model::TokenLogprob> lp_span =
+                        s->manifest.first_token_logprob.has_value()
+                            ? std::span<const model::TokenLogprob>(&*s->manifest.first_token_logprob, 1)
+                            : std::span<const model::TokenLogprob>{};
+                    feed_decoded_tokens(s, std::span(&ft, 1), lp_span, now_ns);
                     if (s->phase == RoutedRequestSession::Phase::Done) return;
                 }
                 const std::string fr = s->manifest.hit_eos ? "stop" : "length";
@@ -1413,6 +1457,16 @@ struct RouterRuntime::Impl {
                         s->emitter.emit_start(start_buf, s->prompt_tok_n);
                         enqueue_sse(s, std::move(start_buf));
                     }
+                    if (!s->pending_stream_logprobs.empty()) {
+                        if (!tail.empty()) {
+                            tail.back().logprobs = std::move(s->pending_stream_logprobs);
+                        } else {
+                            protocol::CanonicalStreamDelta lp_tail{};
+                            lp_tail.logprobs = std::move(s->pending_stream_logprobs);
+                            tail.push_back(std::move(lp_tail));
+                        }
+                        s->pending_stream_logprobs.clear();
+                    }
                     for (const auto& d : tail) {
                         std::string chunk;
                         s->emitter.emit_delta(chunk, d);
@@ -1426,6 +1480,7 @@ struct RouterRuntime::Impl {
                 comp.content       = s->decoder->accumulated_content();
                 comp.reasoning     = s->decoder->accumulated_reasoning();
                 comp.tool_calls    = s->decoder->completed_tool_calls();
+                comp.logprobs      = std::move(s->token_logprobs);
                 comp.finish_reason = fr;
                 comp.usage         = {s->prompt_tok_n, s->completion_toks, 0, s->cached_prompt_tokens};
                 if (s->started_ns > 0 && now_ns >= s->started_ns) {
@@ -1491,7 +1546,11 @@ struct RouterRuntime::Impl {
             // If Prefill sampled a first token, emit it immediately into the decoder stream!
             if (s->manifest.first_token.has_value()) {
                 const TokenId ft = *s->manifest.first_token;
-                feed_decoded_tokens(s, std::span(&ft, 1), now_ns);
+                const std::span<const model::TokenLogprob> lp_span =
+                    s->manifest.first_token_logprob.has_value()
+                        ? std::span<const model::TokenLogprob>(&*s->manifest.first_token_logprob, 1)
+                        : std::span<const model::TokenLogprob>{};
+                feed_decoded_tokens(s, std::span(&ft, 1), lp_span, now_ns);
             }
             return;
         }
@@ -1504,7 +1563,7 @@ struct RouterRuntime::Impl {
             }
             try {
                 const auto tc = serve::decode_mux_token_chunk(frame.payload);
-                feed_decoded_tokens(s, tc.tokens, now_ns);
+                feed_decoded_tokens(s, tc.tokens, tc.token_logprobs, now_ns);
             } catch (const std::exception& ex) {
                 fail_session(s, 502, "bad_gateway", ex.what(), true);
             }
@@ -1537,6 +1596,16 @@ struct RouterRuntime::Impl {
                     s->emitter.emit_start(start_buf, s->prompt_tok_n);
                     enqueue_sse(s, std::move(start_buf));
                 }
+                if (!s->pending_stream_logprobs.empty()) {
+                    if (!tail.empty()) {
+                        tail.back().logprobs = std::move(s->pending_stream_logprobs);
+                    } else {
+                        protocol::CanonicalStreamDelta lp_tail{};
+                        lp_tail.logprobs = std::move(s->pending_stream_logprobs);
+                        tail.push_back(std::move(lp_tail));
+                    }
+                    s->pending_stream_logprobs.clear();
+                }
                 for (const auto& d : tail) {
                     std::string chunk;
                     s->emitter.emit_delta(chunk, d);
@@ -1551,6 +1620,7 @@ struct RouterRuntime::Impl {
             comp.content       = s->decoder->accumulated_content();
             comp.reasoning     = s->decoder->accumulated_reasoning();
             comp.tool_calls    = s->decoder->completed_tool_calls();
+            comp.logprobs      = std::move(s->token_logprobs);
             comp.finish_reason = s->decoder->stopped_by_stop_string()
                                      ? "stop"
                                      : (end_info.finish_reason.empty() ? "stop"
@@ -2105,9 +2175,9 @@ struct RouterRuntime::Impl {
             prefix_keys.empty() ? std::nullopt : std::optional<Hash128>(prefix_keys.back());
 
         auto sess = std::make_shared<RoutedRequestSession>(
-            rseq, std::move(creq), std::move(prepared), std::move(decoder), std::move(stream),
-            thdrs, http_req.trace.traceparent, resp_id, now_ts, decision, block_toks, est_kv_bytes,
-            warming_key, std::move(prefix_keys), std::move(mm_hashes));
+            rseq, std::move(creq), std::move(prepared), std::move(decoder), std::move(fe_local),
+            std::move(stream), thdrs, http_req.trace.traceparent, resp_id, now_ts, decision,
+            block_toks, est_kv_bytes, warming_key, std::move(prefix_keys), std::move(mm_hashes));
 
         DeliveryEvent ev;
         ev.kind    = DeliveryEvent::Kind::StartSession;

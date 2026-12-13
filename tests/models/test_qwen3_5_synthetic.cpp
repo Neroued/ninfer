@@ -32,6 +32,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -144,6 +145,13 @@ struct SynthBuilder {
         }
     }
 
+    void add_resource(const std::string& name, std::string_view value) {
+        const auto offset = artifact::align_up(payload.size(), 64, "resource");
+        payload.resize(offset + value.size());
+        std::memcpy(payload.data() + offset, value.data(), value.size());
+        objs.push_back(Obj{name, {}, "resource", offset, value.size()});
+    }
+
     void write_to(const std::filesystem::path& path, const std::string& components_json) {
         const std::uint64_t payload_total = artifact::align_up(payload.size(), 4096, "total");
         payload.resize(static_cast<std::size_t>(payload_total), std::byte{0});
@@ -154,6 +162,12 @@ struct SynthBuilder {
         for (std::size_t i = 0; i < objs.size(); ++i) {
             if (i > 0) { json += ","; }
             const auto& o = objs[i];
+            if (o.format == "resource") {
+                json += R"({"id":")" + o.id +
+                        R"(","kind":"resource","encoding":"raw_bytes_v1","offset":)" +
+                        std::to_string(o.offset) + R"(,"bytes":)" + std::to_string(o.bytes) + "}";
+                continue;
+            }
             json += R"({"id":")" + o.id + R"(","kind":"tensor","shape":[)";
             for (std::size_t j = 0; j < o.shape.size(); ++j) {
                 if (j > 0) { json += ","; }
@@ -186,7 +200,40 @@ struct SynthBuilder {
     }
 };
 
-std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2) {
+std::string byte_tokenizer(std::uint32_t merge_id) {
+    std::string json = R"({"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        {"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated"},
+        {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},
+        "decoder":{"type":"ByteLevel"},"model":{"type":"BPE","merges":[["a","b"]],"vocab":{)";
+    int next         = 256;
+    for (int b = 0; b < 256; ++b) {
+        const int cp = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 ? b : next++;
+        char field[32];
+        std::snprintf(field, sizeof(field), R"("\u%04x":%d,)", cp, b);
+        json += field;
+    }
+    return json + R"("ab":)" + std::to_string(merge_id) + R"(}},"added_tokens":[]})";
+}
+
+struct SynthOptions {
+    bool tied              = false;
+    bool drafts            = true;
+    bool proposal          = true;
+    bool full_proposal     = false;
+    bool invalid_index     = false;
+    bool zero_context      = false;
+    bool padded_logits     = false;
+    bool capture_all       = false;
+    std::uint32_t layers   = 2;
+    std::uint32_t merge_id = 256;
+    std::uint32_t mask_id  = 256;
+    std::string generation = R"({"eos_token_id":255})";
+    std::string mtp_config = "{}";
+    std::string axes       = "[11,11,10]";
+};
+
+std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
+                                             const SynthOptions& opt = {}) {
     const std::filesystem::path p =
         std::filesystem::temp_directory_path() /
         ("synth_qwen35_" + std::string(is_moe ? "moe_" : "dense_") +
@@ -214,9 +261,28 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2) {
     SynthBuilder b;
     b.add_bf16("text/token_embedding", {V, H});
     b.add_bf16("text/final_norm", {H}, 0.0F);
-    b.add_bf16("text/output_head", {V, H});
-    b.add_bf16("proposal/head", {256, H});
-    b.add_i32_seq("proposal/token_ids", 256);
+    auto add_head = [&](const std::string& name) {
+        b.add_bf16(name, {V, H}, opt.padded_logits ? 0.0F : 0.02F);
+        if (opt.padded_logits) {
+            // Uniform public logits. Opposite extreme padding rows would dominate the partition.
+            auto* head = reinterpret_cast<std::uint16_t*>(b.payload.data() + b.objs.back().offset);
+            head[(V - 1) * H] = f32_to_bf16(1000.F);
+            head[(V - 2) * H] = f32_to_bf16(-1000.F);
+        }
+    };
+    if (!opt.tied) { add_head("text/output_head"); }
+    if (opt.proposal) {
+        if (opt.full_proposal) {
+            add_head("proposal/head");
+        } else {
+            b.add_bf16("proposal/head", {256, H});
+            b.add_i32_seq("proposal/token_ids", 256);
+            if (opt.invalid_index) {
+                const std::int32_t invalid = 257;
+                std::memcpy(b.payload.data() + b.objs.back().offset, &invalid, sizeof(invalid));
+            }
+        }
+    }
 
     // Layer 0: GDN, Layer 1: FullAttention
     for (std::uint32_t l = 0; l < 2; ++l) {
@@ -245,6 +311,17 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2) {
         }
     }
 
+    // Reuse the full-attention layer objects when adding synthetic pipeline stages.
+    const auto base = b.bindings;
+    for (std::uint32_t layer = 2; layer < opt.layers; ++layer) {
+        for (const auto& [name, object] : base) {
+            if (name.starts_with("text/layers/1/")) {
+                b.bindings.emplace_back("text/layers/" + std::to_string(layer) + name.substr(13),
+                                        object);
+            }
+        }
+    }
+
     // MTP 1-layer
     b.add_bf16("mtp/embedding_norm", {H}, 0.0F);
     b.add_bf16("mtp/hidden_norm", {H}, 0.0F);
@@ -262,7 +339,8 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2) {
     // DFlash1 (2 layers: 1 SWA + 1 Full) or DFlash2 (1 layer SWA + dynamic_grouped_conv + candidate_selector)
     const std::string dfp = dflash_v2 ? "dflash2" : "dflash";
     const std::uint32_t df_layers = dflash_v2 ? 1U : 2U;
-    b.add_bf16(dfp + "/feature_projection", {H, 2 * H});
+    const auto captured           = opt.capture_all ? opt.layers : 2U;
+    b.add_bf16(dfp + "/feature_projection", {H, captured * H}, opt.zero_context ? 0.F : 0.02F);
     b.add_bf16(dfp + "/context_norm", {H}, 1.0F);
     b.add_bf16(dfp + "/final_norm", {H}, 1.0F);
     for (std::uint32_t l = 0; l < df_layers; ++l) {
@@ -296,12 +374,35 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2) {
         (is_moe ? R"("num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":256,"shared_expert_intermediate_size":256)"
                 : R"("intermediate_size":1024)");
 
+    auto replace = [](std::string& str, std::string_view old, const std::string& value) {
+        str.replace(str.find(old), old.size(), value);
+    };
+    if (opt.tied) { replace(text_cfg, "false", "true"); }
+    replace(text_cfg, "[11,11,10]", opt.axes);
+    replace(text_cfg, R"("num_hidden_layers":2)",
+            R"("num_hidden_layers":)" + std::to_string(opt.layers));
+    std::string layers = R"(["linear_attention")";
+    for (std::uint32_t i = 1; i < opt.layers; ++i) { layers += R"(,"full_attention")"; }
+    replace(text_cfg, R"(["linear_attention","full_attention"])", layers + "]");
+
     std::string df_cfg =
         dflash_v2
             ? R"("dflash2":{"config":{"num_hidden_layers":1,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})"
             : R"("dflash":{"config":{"num_hidden_layers":2,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention","full_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500}}})";
 
-    std::string comps = R"("text":{"config":{)" + text_cfg + R"(}},"mtp":{"config":{}},)" + df_cfg;
+    replace(df_cfg, "500", std::to_string(opt.mask_id));
+    std::string targets = "[0";
+    for (std::uint32_t i = 1; i < captured; ++i) { targets += "," + std::to_string(i); }
+    replace(df_cfg, "[0,1]", targets + "]");
+    b.add_resource("generation", opt.generation);
+    b.add_resource("tokenizer", byte_tokenizer(opt.merge_id));
+    b.add_resource("tokenizer_config", R"({"tokenizer_class":"Qwen2Tokenizer"})");
+    std::string comps =
+        R"("text":{"config":{)" + text_cfg +
+        R"(},"resources":{"generation_config.json":"generation","tokenizer.json":"tokenizer","tokenizer_config.json":"tokenizer_config"})";
+    if (opt.full_proposal) { comps += R"(,"proposal":{"domain":"full"})"; }
+    comps += "}";
+    if (opt.drafts) { comps += R"(,"mtp":{"config":)" + opt.mtp_config + "}," + df_cfg; }
     b.write_to(p, comps);
     return p;
 }
@@ -313,6 +414,106 @@ struct SyntheticArtifact {
         std::filesystem::remove(path, ec);
     }
 };
+
+model::ModelLoadOptions load_options(const SyntheticArtifact& file) {
+    model::ModelLoadOptions opt{};
+    opt.artifact_path          = file.path.string();
+    opt.enable_graph           = false;
+    opt.enable_vision          = false;
+    opt.max_batch_size         = 2;
+    opt.max_prefill_tokens     = 128;
+    opt.max_context_tokens     = 256;
+    opt.memory.kv_cache_budget = std::size_t{128} << 20;
+    return opt;
+}
+
+model::StepCommand prefill_command(const model::ModelInstance& instance, std::uint32_t tokens,
+                                   std::uint32_t slots = 1) {
+    const auto& desc   = instance.descriptor();
+    const auto& schema = desc.model_spec.context_schema;
+    model::StepCommand cmd{};
+    cmd.step_id   = 1;
+    cmd.mode      = model::StepMode::Prefill;
+    auto& w       = cmd.work.emplace_back();
+    w.request_id  = 1;
+    w.seq_id      = 1;
+    w.table_row   = 0;
+    w.token_count = tokens;
+    w.input_tokens.assign(tokens, 7);
+    w.zero_init_state  = true;
+    w.dst_state_offset = 0;
+    std::size_t cursor = slots * schema.state_image.value().stride_bytes;
+    for (const auto& track : schema.paged_tracks) {
+        const auto pages =
+            (desc.effective_max_context_tokens + schema.block_tokens - 1) / schema.block_tokens;
+        for (std::uint32_t page = 0; page < pages; ++page) {
+            cmd.context_patch.device_page_writes.push_back({
+                .track_id     = track.track_id,
+                .table_row    = 0,
+                .logical_page = page,
+                .offset       = context::PageOffset256::from_bytes(cursor),
+            });
+            cursor += track.stride_bytes;
+        }
+    }
+    REQUIRE(cursor <= desc.zone3_device_bytes);
+    return cmd;
+}
+
+model::SequenceStepOutput run_step(model::ModelInstance& instance, const model::StepCommand& cmd,
+                                   std::uint32_t approved = 0) {
+    auto& backend = instance.execution_backend();
+    model::CollectiveEnvelope envelope{};
+    envelope.step_id = cmd.step_id;
+    envelope.replica_commands.push_back(cmd);
+    backend.submit_envelope(envelope);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    std::vector<model::SequenceStepOutput> outputs;
+    for (;;) {
+        for (const auto& decision : backend.poll_decisions(0)) {
+            REQUIRE(decision.requests.size() == 1);
+            const auto& request = decision.requests.front();
+            REQUIRE(request.proposed_drafts.size() >= approved);
+            model::DecisionBatch answer{};
+            answer.step_id  = decision.step_id;
+            answer.stage    = decision.stage;
+            auto& row       = answer.inputs.emplace_back();
+            row.seq_id      = request.seq_id;
+            row.request_id  = request.request_id;
+            row.mask_active = true;
+            row.approved_drafts.assign(request.proposed_drafts.begin(),
+                                       request.proposed_drafts.begin() + approved);
+            const auto domain = instance.descriptor().model_spec.vocab_size;
+            const auto words  = (domain + 31) / 32;
+            row.grammar_mask.resize((approved + 1) * words);
+            for (auto draft : request.proposed_drafts) {
+                REQUIRE(draft >= 0);
+                REQUIRE(static_cast<std::uint32_t>(draft) < domain);
+            }
+            // Admit only the actual draft in each requested column, then a single bonus token.
+            for (std::uint32_t col = 0; col <= approved; ++col) {
+                const auto id = col == approved
+                                    ? domain - 1
+                                    : static_cast<std::uint32_t>(row.approved_drafts[col]);
+
+                row.grammar_mask[col * words + id / 32] = 1U << (id % 32);
+            }
+            backend.submit_decisions(answer);
+        }
+        for (auto& result : backend.poll_outcomes(0)) {
+            REQUIRE_MESSAGE(result.ok(), result.error);
+            if (result.tokens_ready) { outputs = std::move(result.outputs); }
+            if (result.device_retired) {
+                REQUIRE(outputs.size() == 1);
+                return std::move(outputs.front());
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("step timed out");
+        }
+        std::this_thread::yield();
+    }
+}
 
 void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
     const SyntheticArtifact file{build_synthetic_qwen35(is_moe, dflash_v2)};
@@ -360,7 +561,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
     common::dflash::DFlashExecutor dflash_exec(bind_dflash(cfg, ctx_layout, weights, rid, comm));
 
     common::CoupledVocabConfig vcfg{};
-    vcfg.vocab_size     = static_cast<std::int32_t>(cfg.text.vocab_size);
+    vcfg.vocab_size     = static_cast<std::int32_t>(weights.token_domain());
     vcfg.shard_begin    = 0;
     vcfg.shard_rows     = static_cast<std::int32_t>(cfg.text.vocab_size);
     vcfg.hidden_size    = static_cast<std::int32_t>(cfg.text.hidden_size);
@@ -460,7 +661,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
                    out_tok.const_memory_span(), exec);
         dev.synchronize(StreamDomain::Compute);
         CHECK(tok0 >= 0);
-        CHECK(tok0 < 512);
+        CHECK(tok0 < 257);
     }
 
     // 2. SpecVerify (W=4) with MTP propose + ReplaySSM record/fold + DFlash propose!
@@ -591,6 +792,381 @@ TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement fail-fast") {
         opt.artifact_path = synth.path.string();
         opt.ple_placement = placement;
         CHECK_THROWS_AS((void)models::qwen3_5::create_qwen3_5_instance(opt), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Qwen3.5 rejects missing draft components, invalid geometry and invalid token IDs") {
+    using Kind = model::SpeculativeKind;
+
+    struct Case {
+        const char* rejected_field;
+        SynthOptions options;
+        Kind kind = Kind::None;
+    };
+
+    for (const auto& test : std::array{
+             Case{"MTP", {.drafts = false}, Kind::Mtp},
+             Case{"DFlash", {.drafts = false}, Kind::DFlash},
+             Case{"optimized", {.proposal = false}, Kind::Mtp},
+             Case{"optimized", {.proposal = false}, Kind::DFlash},
+             Case{"proposal ID", {.invalid_index = true}, Kind::Mtp},
+             Case{"tokenizer", {.merge_id = 257}},
+             Case{"tokenizer", {.merge_id = 512}},
+             Case{"DFlash mask", {.mask_id = 257}, Kind::DFlash},
+             Case{"EOS", {.generation = "{}"}},
+             Case{"EOS", {.generation = R"({"eos_token_id":[12,257]})"}},
+             Case{"mrope_section", {.axes = "[11,10,10]"}},
+             Case{"mrope_section", {.axes = "[-1,22,11]"}},
+             Case{"hidden_size", {.mtp_config = R"({"hidden_size":256})"}},
+             Case{"num_attention_heads", {.mtp_config = R"({"num_attention_heads":8})"}},
+             Case{"num_key_value_heads", {.mtp_config = R"({"num_key_value_heads":4})"}},
+             Case{"head_dim", {.mtp_config = R"({"head_dim":128})"}},
+         }) {
+        CAPTURE(test.kind);
+        CAPTURE(test.options.mtp_config);
+        CAPTURE(test.options.generation);
+        CAPTURE(test.options.axes);
+        const SyntheticArtifact file{build_synthetic_qwen35(false, false, test.options)};
+        auto opt        = load_options(file);
+        opt.speculative = test.kind;
+        CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains(test.rejected_field),
+                             std::invalid_argument);
+    }
+}
+
+TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attempting rendezvous") {
+    const SyntheticArtifact file{build_synthetic_qwen35(true, false)};
+    auto opt                   = load_options(file);
+    opt.speculative            = model::SpeculativeKind::DFlash;
+    opt.parallel.dp_size       = 2;
+    opt.parallel.vocab_tp_size = 2;
+    // Without the planning guards the next error would be a missing endpoint exchange.
+    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("DFlash"),
+                         std::invalid_argument);
+
+    opt                            = load_options(file);
+    opt.parallel.tp_size           = 2;
+    opt.parallel.adp_size          = 2;
+    opt.enable_graph               = true;
+    opt.memory.expert_cache_budget = 4U << 20;
+    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("ADP"),
+                         std::invalid_argument);
+}
+
+TEST_CASE("Qwen3.5 pipeline stages share the tied vocabulary shard without repeating embedding") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.tied = true})};
+    artifact::Reader reader(file.path);
+    const auto cfg = parse_config(reader);
+    DeviceContext device(0);
+    const auto exec = device.compute_view();
+    model::ParallelConfig pc{};
+    pc.pp_size          = 2;
+    pc.tp_size          = 2;
+    pc.vocab_tp_size    = 2;
+    pc.stage_layers     = {{0, 1}, {1, 2}};
+    const auto topology = model::build_topology(pc);
+    for (const bool draft : {false, true}) {
+        Qwen35LoadOptions opts{};
+        opts.load_mtp      = draft;
+        opts.load_dflash   = false;
+        opts.load_proposal = false;
+        for (std::uint32_t shard = 0; shard < 2; ++shard) {
+            CAPTURE(shard);
+            CAPTURE(draft);
+            auto stem = load_weights(reader, cfg, topology, shard, 0, exec, opts);
+            auto head = load_weights(reader, cfg, topology, shard + 2, 0, exec, opts);
+            REQUIRE(stem.owns_embedding);
+            CHECK_FALSE(stem.owns_lm_head);
+            CHECK_FALSE(head.owns_embedding);
+            REQUIRE(head.owns_lm_head);
+            REQUIRE(head.vocab_shard_begin == static_cast<int>(shard * 256));
+            REQUIRE(head.vocab_shard_rows == 256);
+            const auto& w = head.output_head.weight;
+            REQUIRE(w.qdata != nullptr);
+            REQUIRE(w.n == 256);
+            REQUIRE(w.k == 512);
+            const auto read = [&](const Weight& weight) {
+                std::vector<std::uint16_t> values(256 * 512);
+                copy_bytes({reinterpret_cast<std::byte*>(values.data()), values.size() * 2,
+                            MemoryKind::Cpu},
+                           {static_cast<const std::byte*>(weight.qdata), values.size() * 2,
+                            weight.memory_kind, weight.device_id},
+                           exec);
+                return values;
+            };
+            const auto rows = read(w);
+            CHECK(rows == read(stem.token_embedding));
+            CHECK(rows.front() != 0);
+            if (draft) { CHECK(rows == read(head.mtp_token_embedding)); }
+        }
+    }
+}
+
+TEST_CASE("Qwen3.5 host experts are ready in local banks on a late pipeline stage") {
+    const SyntheticArtifact file{build_synthetic_qwen35(true, false, {.layers = 22})};
+    artifact::Reader reader(file.path);
+    const auto cfg = parse_config(reader);
+    DeviceContext device(0);
+    model::ParallelConfig pc{};
+    pc.pp_size          = 2;
+    pc.stage_layers     = {{0, 20}, {20, 22}};
+    const auto topology = model::build_topology(pc);
+    Qwen35LoadOptions opts{};
+    opts.load_mtp = opts.load_dflash = opts.load_proposal = false;
+    opts.offload_moe_experts                              = true;
+    auto stage = load_weights(reader, cfg, topology, 1, 0, device.compute_view(), opts);
+    device.synchronize();
+    REQUIRE(stage.layers.size() == 2);
+    REQUIRE(stage.layers[0].global_layer_idx == 20);
+    REQUIRE(stage.layers[1].global_layer_idx == 21);
+    StartupMemoryPlanner planner(device_memory_snapshot(0), MemoryPolicyConfig{});
+    constexpr std::size_t entry_bytes = 3 * 512 * 256 * sizeof(std::uint16_t);
+    CHECK_THROWS_AS(StageExpertCache(stage, device, planner, entry_bytes - 1),
+                    std::invalid_argument);
+    StageExpertCache local(stage, device, planner, 5 * entry_bytes + 255);
+    auto& cache      = local.cache();
+    const auto usage = cache.usage();
+    CHECK(usage.ready_cache_bytes == 5 * entry_bytes);
+    CHECK(usage.in_flight_bytes == 0);
+    CHECK(cache.uploaded_bytes() >= 5 * entry_bytes);
+    CHECK_FALSE(cache.has_pending_uploads());
+    CHECK(stage.layers[0].moe.offload_bank != stage.layers[1].moe.offload_bank);
+    for (const auto& layer : stage.layers) {
+        std::vector<ExpertKey> ready;
+        cache.ready_keys(layer.moe.offload_bank, ready);
+        REQUIRE(ready.size() >= 2);
+        REQUIRE(ready.size() <= 3);
+        CHECK(cache.view(layer.moe.offload_bank).count == 8);
+        const auto use = cache.acquire(ready, device.compute_view());
+        REQUIRE(use.has_value());
+        cache.release(*use, device.compute_view());
+    }
+    device.synchronize();
+    // Submit a real last-stage decode with a supplied pipeline activation. This also
+    // exercises the bank ID passed by the text executor to the host-offload backend.
+    const auto layout = build_context_layout(cfg, topology, 1, ContextBuildOptions{});
+    ParallelCommBindings groups{};
+    const auto spec = make_qwen35_moe_topology_spec(cfg, stage.layers.front().moe, topology.rank(1),
+                                                    groups, 1, true, &device, &cache);
+    auto plugin     = comm::MoeBackendRegistry::instance().select(spec);
+    REQUIRE(plugin != nullptr);
+    auto backend = plugin->create(spec);
+    backend->prepare(spec);
+    groups.moe_backend = backend.get();
+    Qwen35TextExecutor text(cfg, layout, stage, topology, 1, groups, 1, 1);
+    DeviceBuffer storage(0, text.workspace_bytes(1, 1));
+    WorkspaceArena ws(storage.span());
+    FixedAuxPoolSpec aux{};
+    aux.schema            = layout.compiled;
+    aux.max_active_seqs   = 1;
+    aux.max_logical_pages = 1;
+    const auto plan       = plan_fixed_aux_pool(aux);
+    DeviceBuffer tables(0, plan.device_bytes);
+    FixedAuxPool pool(plan, tables.span());
+    const auto exec = device.compute_view();
+    zero_device_bytes_kernel_async(tables.span(), exec); // row 0 points to page 0 at arena offset 0
+    DeviceBuffer pages(0, layout.compiled.paged_tracks.at(layout.main_kv_track_id).stride_bytes);
+    DeviceBuffer io(0, 4096);
+    WorkspaceArena inputs(io.span());
+    Tensor zero              = inputs.alloc_tensor(DType::I32, {1});
+    Tensor one               = inputs.alloc_tensor(DType::I32, {1});
+    const std::int32_t valid = 1;
+    zero_device_bytes_kernel_async(zero.memory_span(), exec);
+    copy_bytes(one.memory_span(),
+               {reinterpret_cast<const std::byte*>(&valid), sizeof(valid), MemoryKind::Cpu}, exec);
+    BatchedTextStepInput in{};
+    in.token_ids          = zero.view({1, 1});
+    in.positions          = zero.view({1, 1});
+    in.valid_columns      = one;
+    in.table_rows         = zero;
+    in.main_kv            = layout.bind_paged_track(layout.main_kv_track_id, pages.span(), pool);
+    in.external_pp_io     = true;
+    in.external_hidden_in = inputs.alloc_tensor(DType::BF16, {512, 1});
+    // Zero activation and bias-free projections have a zero output regardless of routing.
+    zero_device_bytes_kernel_async(in.external_hidden_in.memory_span(), exec);
+    auto norm = inputs.alloc_tensor(DType::BF16, {512, 1});
+    text.forward_batched(in, norm, ws, exec);
+    std::array<std::uint16_t, 512> result{};
+    copy_bytes({reinterpret_cast<std::byte*>(result.data()), sizeof(result), MemoryKind::Cpu},
+               norm.const_memory_span(), exec);
+    CHECK(
+        std::all_of(result.begin(), result.end(), [](auto bits) { return (bits & 0x7fff) == 0; }));
+}
+
+TEST_CASE("Qwen3.5 long prefill keeps capture buffers live and excludes padded logits") {
+    using Kind = model::SpeculativeKind;
+    for (const auto kind : {Kind::Mtp, Kind::DFlash}) {
+        CAPTURE(kind);
+        const SyntheticArtifact file{build_synthetic_qwen35(
+            false, kind == Kind::DFlash,
+            {.full_proposal = true, .padded_logits = true, .capture_all = true, .layers = 6})};
+        auto opt                   = load_options(file);
+        opt.max_prefill_tokens     = 4096;
+        opt.max_context_tokens     = 4096;
+        opt.memory.kv_cache_budget = 256U << 20;
+        opt.speculative            = kind;
+        opt.draft_tokens           = 3;
+        auto instance              = create_qwen3_5_instance(opt);
+        const auto& desc           = instance->descriptor();
+        REQUIRE(desc.model_spec.vocab_size == 257U);
+        CHECK(desc.local_mask_word_count == 9U);
+        auto cmd = prefill_command(*instance, opt.max_prefill_tokens);
+        cmd.work.front().sampling.return_logprobs = true;
+        cmd.work.front().sampling.top_logprobs    = 4;
+        const auto out                            = run_step(*instance, cmd);
+        REQUIRE(out.token_logprobs.size() == 1);
+        const auto& lp = out.token_logprobs.front();
+        CHECK(lp.token_id >= 0);
+        CHECK(lp.token_id < 257);
+        CHECK(lp.logprob == doctest::Approx(-std::log(257.F)).epsilon(1.e-4));
+        REQUIRE(lp.top_logprobs.size() == 4);
+        for (const auto& [id, score] : lp.top_logprobs) {
+            CHECK(id >= 0);
+            CHECK(id < 257);
+            CHECK(score == doctest::Approx(-std::log(257.F)).epsilon(1.e-4));
+        }
+
+        // Also exercise the separate full-domain optimized proposal head. The grammar
+        // handshake exposes every proposed ID before any target verification decision.
+        auto short_prompt    = prefill_command(*instance, 12);
+        short_prompt.step_id = 2;
+        const auto prompt    = run_step(*instance, short_prompt);
+        REQUIRE(prompt.generated_tokens.size() == 1);
+        model::StepCommand verify{};
+        verify.step_id       = 3;
+        verify.mode          = model::StepMode::SpeculativeVerify;
+        verify.verify_width  = 1 + opt.draft_tokens;
+        auto& row            = verify.work.emplace_back();
+        row.seq_id           = 1;
+        row.request_id       = 1;
+        row.kind             = model::SequenceWorkKind::SpecVerify;
+        row.table_row        = 0;
+        row.token_offset     = 12;
+        row.token_count      = verify.verify_width;
+        row.input_tokens     = {prompt.generated_tokens.front()};
+        row.draft_budget     = opt.draft_tokens;
+        row.has_grammar_mask = true;
+        row.src_state_offset = row.dst_state_offset = 0;
+        auto result                                 = run_step(*instance, verify);
+        REQUIRE(result.generated_tokens.size() == 1);
+        CHECK(result.generated_tokens.front() == 256);
+    }
+}
+
+TEST_CASE("Qwen3.5 DFlash snapshots retain the full history at the intermediate block boundary") {
+    // Zero context projection gives an independent exact mathematical reference for new K and V.
+    // Pre-existing slots carry distinct finite values per position, head and plane.
+    const SyntheticArtifact file{build_synthetic_qwen35(
+        false, false, {.proposal = false, .zero_context = true, .padded_logits = true})};
+    auto opt          = load_options(file);
+    opt.speculative   = model::SpeculativeKind::DFlash;
+    opt.proposal_head = model::ProposalHeadMode::Full;
+    opt.draft_tokens  = 4;
+    opt.enable_graph  = true;
+    auto instance     = create_qwen3_5_instance(opt);
+    DeviceContext device(0);
+    const auto exec              = device.compute_view();
+    const auto& schema           = instance->descriptor().model_spec.context_schema;
+    const auto& image            = schema.state_image.value();
+    const auto arena             = instance->device_arena()->span();
+    const auto stride            = image.stride_bytes;
+    const auto checkpoint        = 2 * stride;
+    const auto boundary          = 2 * schema.block_tokens;
+    constexpr std::size_t window = 64, heads = 2, dim = 256;
+    std::vector<context::CompiledStateFieldLayout> rings;
+    for (const auto& field : image.fields) {
+        if (field.spec.name == "dflash_swa_k" || field.spec.name == "dflash_swa_v") {
+            REQUIRE(field.total_bytes == heads * window * dim * 2);
+            rings.push_back(field);
+        }
+    }
+    REQUIRE(rings.size() == 2);
+    auto run_id = model::StepId{1};
+    for (const auto cap : {1U, 2U}) {
+        const auto start = boundary - cap;
+        for (std::uint32_t accepted = 0; accepted <= opt.draft_tokens; ++accepted) {
+            CAPTURE(cap);
+            CAPTURE(accepted);
+            const auto live   = accepted % 2 ? stride : 0;
+            auto pre          = prefill_command(*instance, start, 3);
+            pre.step_id       = run_id++;
+            const auto prompt = run_step(*instance, pre);
+            REQUIRE(prompt.generated_tokens.size() == 1);
+            REQUIRE(prompt.generated_tokens.front() >= 0);
+            REQUIRE(prompt.generated_tokens.front() < 257);
+
+            auto history = [&](const auto& field, std::uint32_t end) {
+                std::vector<std::uint16_t> values(heads * window * dim);
+                for (auto pos = end - window; pos < end; ++pos) {
+                    for (std::size_t head = 0; head < heads; ++head) {
+                        const auto tag = (field.spec.dtype == DType::BF16 ? 0x3e00U : 0x3400U) +
+                                         head * 128 + pos;
+                        const auto index = (head * window + pos % window) * dim;
+                        std::fill_n(values.begin() + index, dim, pos < start ? tag : 0U);
+                    }
+                }
+                return values;
+            };
+            for (const auto& field : rings) {
+                const auto initial = history(field, start);
+                copy_bytes(arena.subspan(field.offset_bytes, field.total_bytes),
+                           {reinterpret_cast<const std::byte*>(initial.data()), field.total_bytes,
+                            MemoryKind::Cpu},
+                           exec);
+            }
+            model::StepCommand cmd{};
+            cmd.mode              = model::StepMode::SpeculativeVerify;
+            cmd.step_id           = run_id++;
+            cmd.verify_width      = opt.draft_tokens + 1;
+            cmd.use_graph         = (cap == 1);
+            cmd.graph_bucket_rows = 1;
+            auto& w               = cmd.work.emplace_back();
+            w.kind                = model::SequenceWorkKind::SpecVerify;
+            w.seq_id = w.request_id = 1;
+            w.token_offset          = start;
+            w.token_count           = cmd.verify_width;
+            w.input_tokens          = {prompt.generated_tokens.front()};
+            w.draft_budget          = opt.draft_tokens;
+            w.table_row             = 0;
+            w.src_state_offset      = 0;
+            w.dst_state_offset      = live;
+            w.has_grammar_mask      = true;
+            cmd.spec_capture_targets.push_back({.work_index         = 0,
+                                                .cap_cols           = cap,
+                                                .src_state_offset   = 0,
+                                                .live_state_offset  = live,
+                                                .dst_state_offset   = checkpoint,
+                                                .target_block_index = 1});
+            const auto out = run_step(*instance, cmd, accepted);
+            REQUIRE(out.accepted_drafts == accepted);
+            REQUIRE(out.generated_tokens.size() == accepted + 1);
+            CHECK(out.generated_tokens.back() == 256);
+
+            const auto frontier = start + accepted + 1;
+            auto check_history  = [&](std::size_t offset, std::uint32_t end) {
+                for (const auto& field : rings) {
+                    CAPTURE(field.spec.name);
+                    CAPTURE(end);
+                    auto expected = history(field, end);
+                    std::vector<std::uint16_t> actual(expected.size());
+                    copy_bytes({reinterpret_cast<std::byte*>(actual.data()), field.total_bytes,
+                                MemoryKind::Cpu},
+                                arena.subspan(offset + field.offset_bytes, field.total_bytes), exec);
+                    // Both signed zeros represent the same newly projected value.
+                    for (auto& bits : actual) {
+                        if (bits == 0x8000U) { bits = 0; }
+                    }
+                    CHECK(std::equal(actual.begin(), actual.end(), expected.begin()));
+                }
+            };
+            check_history(live, frontier);
+            // Only reached slots can be published and restored by the engine.
+            if (frontier >= boundary) {
+                copy_bytes(arena.subspan(0, image.image_bytes),
+                           arena.subspan(checkpoint, image.image_bytes), exec);
+                check_history(0, boundary);
+            }
+        }
     }
 }
 

@@ -295,18 +295,13 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
     const auto vtp_axis         = model::ParallelAxis::VocabTp;
 
     // 1. Text Stem & Head
+    // A tied head and a draft both consume the same physical embedding shard on the last stage.
+    const auto role = (tc.tie_word_embeddings || (opts.load_mtp && cfg.mtp.present) ||
+                       (opts.load_dflash && cfg.dflash.present))
+                          ? model::StageRole::TiedEmbeddingLmHead
+                          : model::StageRole::Embedding;
     add_spec(plan.device_specs, "text/token_embedding", {V, H},
-             shard_vtp ? stage_row_sharded(model::StageRole::Embedding, vtp_axis)
-                       : stage_replicated(model::StageRole::Embedding));
-    // Under PP > 1 with MTP/DFlash, stage pp-1 also needs token_embedding for draft execution.
-    if (topo.config.pp_size > 1U && (opts.load_mtp || opts.load_dflash)) {
-        const std::array<std::string_view, 1> emb_ref{"text/token_embedding"};
-        plan.device_composites.emplace("mtp/token_embedding",
-                                       artifact::concat_bindings(reader, emb_ref));
-        add_spec(plan.device_specs, "mtp/token_embedding", {V, H},
-                 shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                           : stage_replicated(model::StageRole::LmHead));
-    }
+             shard_vtp ? stage_row_sharded(role, vtp_axis) : stage_replicated(role));
     add_spec(plan.device_specs, "text/final_norm", {H},
              stage_replicated(model::StageRole::LmHead));
     if (!tc.tie_word_embeddings) {
@@ -469,15 +464,17 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                                                    plan.device_composites);
     }
 
-    // 4. Optional Indexed Proposal Head (StageOwned on LmHead stage)
-    if (opts.load_proposal && tc.has_indexed_proposal) {
+    // 4. Optional Proposal Head (StageOwned on LmHead stage)
+    if (opts.load_proposal && tc.proposal_rows > 0) {
         const std::uint64_t PR = tc.proposal_rows;
         add_spec(plan.device_specs, "proposal/head", {PR, H},
                  shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
                            : stage_replicated(model::StageRole::LmHead));
-        add_spec(plan.device_specs, "proposal/token_ids", {PR},
-                 shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                           : stage_replicated(model::StageRole::LmHead));
+        if (tc.has_indexed_proposal) {
+            add_spec(plan.device_specs, "proposal/token_ids", {PR},
+                     shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
+                               : stage_replicated(model::StageRole::LmHead));
+        }
     }
 
     // 5. Optional MTP component (StageOwned on Mtp / last stage)

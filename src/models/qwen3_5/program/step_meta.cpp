@@ -49,7 +49,7 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
     const auto& rid = st.topo.rank(st.config.rank);
     local_cp_rank   = rid.kv_cp.rank;
     local_cp_size   = rid.kv_cp.size;
-    vtp_replicas    = st.topo.config.vocab_tp_size / std::max(1U, st.topo.config.tp_size);
+    vtp_replicas    = std::max(1U, rid.vocab_tp.size / (rid.tp.size * rid.pcp.size));
     slot_had_output.assign(st.max_flight_slots, false);
     slot_output_layout.assign(st.max_flight_slots, OutputStagingLayout{});
     pending_decisions.resize(st.max_flight_slots);
@@ -268,7 +268,7 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
         w.table_row < static_cast<std::uint32_t>(max_active_seqs)) {
         any_penalty = true;
         const std::size_t row_bytes =
-            static_cast<std::size_t>(st.model_cfg.text.vocab_size) * sizeof(std::int32_t);
+            static_cast<std::size_t>(st.weights.token_domain()) * sizeof(std::int32_t);
         const std::size_t row_off = static_cast<std::size_t>(w.table_row) * row_bytes;
         if (!st.row_penalties_zeroed[w.table_row]) {
             zero_device_bytes_kernel_async(st.token_counts_dev.span().subspan(row_off, row_bytes),
@@ -276,7 +276,7 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
             // PD-imported Decode starts with 1 token already sampled on Prefill (w.input_tokens[0]).
             if (w.token_offset > 0U && w.input_tokens.size() == 1U) {
                 const TokenId tok0 = w.input_tokens[0];
-                if (tok0 >= 0 && static_cast<std::uint32_t>(tok0) < st.model_cfg.text.vocab_size) {
+                if (tok0 >= 0 && static_cast<std::uint32_t>(tok0) < st.weights.token_domain()) {
                     if (st.penalty_seed_one_pinned.size() < sizeof(std::int32_t)) {
                         st.penalty_seed_one_pinned = PinnedHostBuffer(sizeof(std::int32_t));
                         const std::int32_t one = 1;
@@ -566,11 +566,10 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     b.spath   = any_lp ? common::SamplingPathKind::CandidateLogprob
                        : (any_ms ? common::SamplingPathKind::CandidateMasked
                                  : common::SamplingPathKind::FastGreedy);
-    b.tcnt_t  = (b.spath != common::SamplingPathKind::FastGreedy)
-                    ? Tensor(st.token_counts_dev.span(), DType::I32,
-                             {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
-                              max_active_seqs})
-                    : Tensor{};
+    b.tcnt_t       = (b.spath != common::SamplingPathKind::FastGreedy)
+                         ? Tensor(st.token_counts_dev.span(), DType::I32,
+                                  {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs})
+                         : Tensor{};
 
     // Single compact async H2D uploading live_rows + extents + valid_cols + sampling_cfgs + shard masks!
     const std::size_t dec_copy_bytes =
@@ -648,10 +647,10 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
     const bool use_adp = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
     AdpSlotPlan adp_plan{};
     if (use_adp) {
-        adp_plan = compute_adp_slot_plan(cmd, rid.adp.size, rid.adp.rank,
-                                         cmd.use_graph && st.config.enable_graph,
-                                         st.runtime_desc.model_spec.graph_buckets,
-                                         forced_adp_b_slot);
+        adp_plan =
+            compute_adp_slot_plan(cmd, rid.adp.size, rid.adp.rank,
+                                  cmd.use_graph && st.config.enable_graph && !st.offload_moe,
+                                  st.runtime_desc.model_spec.graph_buckets, forced_adp_b_slot);
     }
 
     if (cmd.mode == model::StepMode::Decode) {

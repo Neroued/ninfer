@@ -184,6 +184,28 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
     out.stage_layer_begin = range.begin;
     out.stage_layer_end   = range.end;
     out.resources         = load_embedded_resources(reader);
+    out.tokenizer         = std::make_shared<text::Tokenizer>(text::TokenizerResources{
+        out.resources.tokenizer_json, out.resources.tokenizer_config_json});
+    const auto domain     = out.tokenizer->vocab_size();
+    if (!domain || domain > tc.vocab_size || tc.vocab_size > INT32_MAX ||
+        !out.tokenizer->has_exact_token_domain(domain)) {
+        throw std::invalid_argument(
+            "Qwen35: tokenizer must cover a contiguous domain within physical vocabulary");
+    }
+    // Check all ranks against the last shard so no peer starts a vocabulary
+    // collective with a shard that contains only padding.
+    if (domain <= tc.vocab_size - tc.vocab_size / c.vocab_tp.size) {
+        throw std::invalid_argument("Qwen35: VTP shard contains no public tokens");
+    }
+    for (const auto eos : cfg.eos_token_ids) {
+        if (!out.tokenizer->is_valid_token(eos)) {
+            throw std::invalid_argument("Qwen35: EOS outside tokenizer domain");
+        }
+    }
+    if (opts.load_dflash && cfg.dflash.present &&
+        !out.tokenizer->is_valid_token(cfg.dflash.mask_token_id)) {
+        throw std::invalid_argument("Qwen35: DFlash mask outside tokenizer domain");
+    }
 
     out.device_loader.load(reader, topo, rank, plan.device_specs, MemoryKind::Device, device_id,
                            &upload_exec, artifact::HostAccess::CpuOnly, {},
@@ -200,7 +222,7 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
 
     // 1. Embedding & LM head
     if (out.device_loader.owns("text/token_embedding")) {
-        out.owns_embedding      = true;
+        out.owns_embedding      = c.pp.rank == 0U;
         out.token_embedding     = out.device_loader.bind_weight("text/token_embedding");
         out.mtp_token_embedding = out.token_embedding;
         const auto& a       = out.device_loader.assignment("text/token_embedding");
@@ -230,10 +252,6 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
                 out.vocab_shard_rows  = static_cast<std::int32_t>(tc.vocab_size);
             }
         }
-    }
-
-    if (!out.owns_embedding && out.device_loader.owns("mtp/token_embedding")) {
-        out.mtp_token_embedding = out.device_loader.bind_weight("mtp/token_embedding");
     }
 
     // 2. Local Stage Layers
@@ -296,12 +314,14 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
     }
 
     // 4. Optional Indexed Proposal Head
-    if (opts.load_proposal && tc.has_indexed_proposal && out.device_loader.owns("proposal/head")) {
+    if (opts.load_proposal && out.device_loader.owns("proposal/head")) {
         out.proposal.loaded = true;
         out.proposal.head =
             bind_proj(reader, binder, out.device_loader, "proposal/head", "proposal/head");
-        out.proposal.token_ids = out.device_loader.bind_tensor("proposal/token_ids");
-        out.proposal.indexed   = (out.proposal.token_ids.data != nullptr);
+        if (tc.has_indexed_proposal) {
+            out.proposal.token_ids = out.device_loader.bind_tensor("proposal/token_ids");
+            out.proposal.indexed   = true;
+        }
     }
 
     // 5. Optional MTP

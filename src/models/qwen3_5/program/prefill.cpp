@@ -548,16 +548,15 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             rin.microbatch_id   = cmd.microbatch_id;
             rin.slot_tokens     = use_adp ? adp_n_slot : (si.coupled ? si.max_tokens : N);
 
-            if (st.weights.owns_lm_head && B_samp > 0) {
-                norm_h = ws.alloc_tensor(DType::BF16, {H, N});
-            }
-            raw_h  = (st.mtp_exec != nullptr) ? ws.alloc_tensor(DType::BF16, {H, N}) : Tensor{};
-            if (st.dflash_exec != nullptr && st.model_cfg.dflash.present) {
-                const std::int32_t nt =
-                    static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
-                dflash_cap_act      = ws.alloc_tensor(DType::BF16, {nt * H, N});
-                rin.dflash_captures = dflash_cap_act;
-            }
+            const auto outputs = PrefillOutputs::allocate(
+                ws, H, N, st.weights.owns_lm_head && B_samp > 0, st.mtp_exec != nullptr,
+                st.dflash_exec
+                    ? static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size())
+                    : 0);
+            norm_h              = outputs.norm;
+            raw_h               = outputs.raw;
+            dflash_cap_act      = outputs.captures;
+            rin.dflash_captures = dflash_cap_act;
 
             st.text_exec->forward_ragged(rin, norm_h, raw_h.data != nullptr ? &raw_h : nullptr, ws,
                                          exec);
@@ -804,11 +803,10 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                                    ops::kSamplePurposePrefill, sout_t, Tensor{}, ws, exec,
                                    lp.enabled() ? &lp : nullptr);
         if (B_out > 0) {
-            Tensor tcnt_t = any_pen
-                                ? Tensor(st.token_counts_dev.span(), DType::I32,
-                                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
-                                          max_active_seqs})
-                                : Tensor{};
+            Tensor tcnt_t = any_pen ? Tensor(st.token_counts_dev.span(), DType::I32,
+                                             {static_cast<std::int32_t>(st.weights.token_domain()),
+                                              max_active_seqs})
+                                    : Tensor{};
             Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
             ops::commit_row_tokens(sout_t, Tensor{}, srows_t, slive_t, ltok_t, tcnt_t, Tensor{},
                                    Tensor{}, exec);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <type_traits>
 
 namespace ninfer::models::qwen3_5 {
 
@@ -155,7 +156,7 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
             din.table_rows    = b.d_rows;
             din.live_rows     = b.d_live;
             din.state         = b.state_view;
-            if (b.df_full_ptr != nullptr) { din.full_kv = b.df_full_kv; }
+            if (b.df_full_kv) { din.full_kv = *b.df_full_kv; }
             din.block_width      = W;
             din.proposal_head    = st.config.proposal_head;
             din.sampling_configs = b.d_scfg;
@@ -300,6 +301,103 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
     }
 }
 
+std::span<const model::SpecCaptureTarget>
+Qwen35StepExecutor::bind_capture_targets(const model::StepCommand& cmd) {
+    if (cmd.spec_capture_targets.empty()) { return {}; }
+    if (cmd.spec_capture_targets.size() > st.config.max_batch_size) {
+        throw std::invalid_argument("Qwen35: too many speculative checkpoints");
+    }
+    static_assert(std::is_trivially_copyable_v<model::SpecCaptureTarget>);
+    const auto bytes = std::span(cmd.spec_capture_targets).size_bytes();
+    auto pin =
+        st.slot_meta_pinned[cmd.flight_slot].span().subspan(st.meta_layout.total_bytes, bytes);
+    auto* rows = static_cast<model::SpecCaptureTarget*>(
+        std::memcpy(pin.data, cmd.spec_capture_targets.data(), bytes));
+    return {rows, cmd.spec_capture_targets.size()};
+}
+
+// Captures run outside the decision graph, before the live fold can overwrite its source.
+// The engine publishes a slot only if the accepted prefix actually reaches that boundary.
+void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBinding& b,
+                                                         const ops::LinearReplayRecordView* replay,
+                                                         const Tensor& raw, const Tensor& features,
+                                                         const Tensor& positions,
+                                                         WorkspaceArena& ws,
+                                                         const ExecutionView& exec) {
+    using Target = model::SpecCaptureTarget;
+    static_assert(std::is_standard_layout_v<Target>);
+    const auto arena      = b.state_view.arena_base;
+    const auto lane_begin = b.is_adp ? b.adp_plan.adp_rank * b.B_slot : 0;
+    const bool swa        = st.weights.owns_lm_head && st.dflash_exec &&
+                     st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX;
+    auto scope = ws.scope();
+    MemorySpan targets{};
+    if (swa) {
+        targets = ws.alloc_bytes(b.spec_capture_targets.size_bytes());
+        copy_bytes_async(targets,
+                         {reinterpret_cast<const std::byte*>(b.spec_capture_targets.data()),
+                          targets.bytes, MemoryKind::HostPinned},
+                         exec);
+    }
+    for (std::size_t i = 0; i < b.spec_capture_targets.size(); ++i) {
+        const auto& sc = b.spec_capture_targets[i];
+        if (sc.work_index >= static_cast<std::uint32_t>(b.B_act) || !sc.cap_cols ||
+            sc.cap_cols >= static_cast<std::uint32_t>(b.W) ||
+            sc.dst_state_offset == context::kInvalidByteOffset ||
+            sc.dst_state_offset == sc.live_state_offset ||
+            sc.dst_state_offset == sc.src_state_offset) {
+            throw std::invalid_argument("Qwen35: invalid speculative checkpoint");
+        }
+        const auto slot = b.is_adp ? b.adp_plan.work_to_slot[sc.work_index]
+                                   : static_cast<std::int32_t>(sc.work_index);
+        // DFlash materializes the gathered batch on every ADP rank. Its executor copies
+        // just the two SWA fields from the pre-step image before appending cap_cols.
+        if (swa) {
+            const auto offset = i * sizeof(Target);
+            const auto field  = [&](std::size_t member, DType type) {
+                return Tensor(targets.subspan(offset + member, dtype_size(type)), type, {1});
+            };
+            auto one        = b.state_view;
+            one.num_seqs    = 1;
+            one.src_offsets = field(offsetof(Target, src_state_offset), DType::I64);
+            one.dst_offsets = field(offsetof(Target, dst_state_offset), DType::I64);
+            if (sc.src_state_offset == context::kInvalidByteOffset) {
+                for (auto idx :
+                     {st.ctx_layout.dflash_swa_k_field_idx, st.ctx_layout.dflash_swa_v_field_idx}) {
+                    const auto f = st.ctx_layout.state_field(idx);
+                    zero_device_bytes_kernel_async(
+                        arena.subspan(sc.dst_state_offset + f.offset_bytes,
+                                      f.layers * f.layer_stride_bytes),
+                        exec);
+                }
+            }
+            st.dflash_exec->materialize_prefix(
+                features.slice(1, slot * b.W, b.W), positions.slice(1, slot, 1),
+                field(offsetof(Target, cap_cols), DType::I32), b.d_rows.slice(0, slot, 1), 0,
+                static_cast<std::uint32_t>(b.W), one, nullptr, ws, exec);
+        }
+        // Replay records and MTP continuation columns are lane-local.
+        const auto row = slot - lane_begin;
+        if (row < 0 || row >= b.B_slot) { continue; }
+        if (replay) {
+            const ops::LinearReplayFoldRow fold{
+                .source_offset      = static_cast<std::int64_t>(sc.src_state_offset),
+                .destination_offset = static_cast<std::int64_t>(sc.dst_state_offset),
+                .commit_columns     = static_cast<std::int32_t>(sc.cap_cols),
+            };
+            st.text_exec->fold_speculative_state_rows(*replay, arena, {&fold, 1}, exec, row);
+        }
+        if (st.weights.owns_lm_head && st.mtp_exec) {
+            const auto continuation =
+                st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx);
+            const auto bytes = static_cast<std::size_t>(b.H) * sizeof(std::uint16_t);
+            const auto col   = static_cast<std::size_t>(row) * b.W + sc.cap_cols - 1U;
+            copy_bytes_async(arena.subspan(sc.dst_state_offset + continuation.offset_bytes, bytes),
+                             raw.const_memory_span().subspan(col * bytes, bytes), exec);
+        }
+    }
+}
+
 void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
                                                  const ExecutionView& exec,
                                                  bool capture_verify_head_only) {
@@ -415,7 +513,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         if (st.dflash_exec != nullptr && dfc_wb.data != nullptr) {
             st.dflash_exec->materialize_prefix(dfc_wb, v_pos, lic_cnt, b.d_rows, 0,
                                                static_cast<std::uint32_t>(W), b.state_view,
-                                               b.df_full_ptr, ws, exec);
+                                               b.df_full_kv ? &*b.df_full_kv : nullptr, ws, exec);
         }
     };
 
@@ -453,34 +551,8 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         st.mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
     };
 
-    // ReplaySSM cross-boundary checkpoint capture BEFORE SpecDecision overwrites initial_state!
-    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && replay_ptr != nullptr) {
-        for (const auto& sc : b.spec_capture_targets) {
-            const std::int32_t row_b = static_cast<std::int32_t>(sc.work_index);
-            if (row_b < 0 || row_b >= B) { continue; }
-            const ops::LinearReplayFoldRow frow{
-                .source_offset      = static_cast<std::int64_t>(sc.src_state_offset),
-                .destination_offset = static_cast<std::int64_t>(sc.dst_state_offset),
-                .commit_columns     = static_cast<std::int32_t>(sc.cap_cols),
-            };
-            st.text_exec->fold_speculative_state_rows(
-                *replay_ptr, b.state_view.arena_base,
-                std::span<const ops::LinearReplayFoldRow>(&frow, 1), exec, row_b);
-            if (st.mtp_exec != nullptr && st.weights.owns_lm_head &&
-                st.ctx_layout.continuation_field_idx != UINT32_MAX && sc.cap_cols >= 1U &&
-                sc.cap_cols <= static_cast<std::uint32_t>(W) && raw_wb.data != nullptr) {
-                const auto cfield = st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx);
-                const std::size_t col_b = static_cast<std::size_t>(H) * 2U;
-                const std::size_t src_off =
-                    (static_cast<std::size_t>(row_b) * static_cast<std::size_t>(W) +
-                     static_cast<std::size_t>(sc.cap_cols - 1U)) *
-                    col_b;
-                copy_bytes_async(
-                    b.state_view.arena_base.subspan(sc.dst_state_offset + cfield.offset_bytes,
-                                                    col_b),
-                    raw_wb.const_memory_span().subspan(src_off, col_b), exec);
-            }
-        }
+    if (!capture_verify_head_only && !b.spec_capture_targets.empty()) {
+        capture_speculative_checkpoints(b, replay_ptr, raw_wb, dfc_wb, v_pos, ws, exec);
     }
 
     const bool mtp_offload = (st.offload_moe && st.mtp_exec != nullptr);
@@ -519,40 +591,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             run_fold_and_commit();
             run_mtp_align(false);
         }
-    // Sync updated DFlash SWA ring into SpecCheckpointSlot after SpecDecision materializes accepted columns!
-    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && st.dflash_exec != nullptr &&
-        st.weights.owns_lm_head && st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX &&
-        st.ctx_layout.dflash_swa_v_field_idx != UINT32_MAX) {
-        const auto kf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_k_field_idx);
-        const auto vf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_v_field_idx);
-        const std::size_t k_bytes = static_cast<std::size_t>(kf.layers) * kf.layer_stride_bytes;
-        const std::size_t v_bytes = static_cast<std::size_t>(vf.layers) * vf.layer_stride_bytes;
-        for (const auto& sc : b.spec_capture_targets) {
-            if (sc.live_state_offset == context::kInvalidByteOffset ||
-                sc.dst_state_offset == context::kInvalidByteOffset ||
-                sc.live_state_offset == sc.dst_state_offset) {
-                continue;
-            }
-            if (vf.offset_bytes >= kf.offset_bytes) {
-                const std::size_t span_bytes = (vf.offset_bytes - kf.offset_bytes) + v_bytes;
-                copy_bytes_async(
-                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes,
-                                                    span_bytes),
-                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes,
-                                                    span_bytes),
-                    exec);
-            } else {
-                copy_bytes_async(
-                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes, k_bytes),
-                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes, k_bytes),
-                    exec);
-                copy_bytes_async(
-                    b.state_view.arena_base.subspan(sc.dst_state_offset + vf.offset_bytes, v_bytes),
-                    b.state_view.arena_base.subspan(sc.live_state_offset + vf.offset_bytes, v_bytes),
-                    exec);
-            }
-        }
-    }
 
         return;
     }
@@ -605,41 +643,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         run_fold_and_commit();
         run_mtp_align(false);
     }
-    // Sync updated DFlash SWA ring into SpecCheckpointSlot after SpecDecision materializes accepted columns!
-    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && st.dflash_exec != nullptr &&
-        st.weights.owns_lm_head && st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX &&
-        st.ctx_layout.dflash_swa_v_field_idx != UINT32_MAX) {
-        const auto kf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_k_field_idx);
-        const auto vf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_v_field_idx);
-        const std::size_t k_bytes = static_cast<std::size_t>(kf.layers) * kf.layer_stride_bytes;
-        const std::size_t v_bytes = static_cast<std::size_t>(vf.layers) * vf.layer_stride_bytes;
-        for (const auto& sc : b.spec_capture_targets) {
-            if (sc.live_state_offset == context::kInvalidByteOffset ||
-                sc.dst_state_offset == context::kInvalidByteOffset ||
-                sc.live_state_offset == sc.dst_state_offset) {
-                continue;
-            }
-            if (vf.offset_bytes >= kf.offset_bytes) {
-                const std::size_t span_bytes = (vf.offset_bytes - kf.offset_bytes) + v_bytes;
-                copy_bytes_async(
-                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes,
-                                                    span_bytes),
-                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes,
-                                                    span_bytes),
-                    exec);
-            } else {
-                copy_bytes_async(
-                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes, k_bytes),
-                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes, k_bytes),
-                    exec);
-                copy_bytes_async(
-                    b.state_view.arena_base.subspan(sc.dst_state_offset + vf.offset_bytes, v_bytes),
-                    b.state_view.arena_base.subspan(sc.live_state_offset + vf.offset_bytes, v_bytes),
-                    exec);
-            }
-        }
-    }
-
 }
 
 } // namespace ninfer::models::qwen3_5

@@ -169,13 +169,11 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
                                                 arena_span(ctx.device_arena), ctx.aux_pool,
                                                 local_cp_rank, local_cp_size);
     }
-    ops::PagedKvTrackView df_full_kv{};
-    const ops::PagedKvTrackView* df_full_ptr = nullptr;
+    std::optional<ops::PagedKvTrackView> df_full_kv;
     if (st.dflash_exec != nullptr && st.ctx_layout.dflash_full_kv_track_id != UINT32_MAX) {
-        df_full_kv  = st.ctx_layout.bind_paged_track(st.ctx_layout.dflash_full_kv_track_id,
-                                                     arena_span(ctx.device_arena), ctx.aux_pool,
-                                                     local_cp_rank, local_cp_size);
-        df_full_ptr = &df_full_kv;
+        df_full_kv = st.ctx_layout.bind_paged_track(st.ctx_layout.dflash_full_kv_track_id,
+                                                    arena_span(ctx.device_arena), ctx.aux_pool,
+                                                    local_cp_rank, local_cp_size);
     }
 
     if (si.coupled && si.domain_any_lp) { any_lp = true; }
@@ -186,11 +184,11 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
                          : common::SamplingPathKind::FastGreedy);
 
     Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
-    Tensor tcnt_t = (spath != common::SamplingPathKind::FastGreedy)
-                        ? Tensor(st.token_counts_dev.span(), DType::I32,
-                                 {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
-                                  max_active_seqs})
-                        : Tensor{};
+    Tensor tcnt_t =
+        (spath != common::SamplingPathKind::FastGreedy)
+            ? Tensor(st.token_counts_dev.span(), DType::I32,
+                     {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs})
+            : Tensor{};
 
     const bool use_graph = cmd.use_graph && st.config.enable_graph &&
                            !(si.coupled && (si.max_tokens > T || si.max_samp > B));
@@ -230,11 +228,10 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     out.state_view          = state_view;
     out.main_kv             = main_kv;
     out.mtp_kv              = mtp_kv;
-    out.df_full_kv          = df_full_kv;
-    out.df_full_ptr         = df_full_ptr;
+    out.df_full_kv           = df_full_kv;
     out.ltok_t               = ltok_t;
     out.tcnt_t               = tcnt_t;
-    out.spec_capture_targets = cmd.spec_capture_targets;
+    out.spec_capture_targets = bind_capture_targets(cmd);
     return out;
 }
 
@@ -311,7 +308,8 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         }
         if (st.dflash_exec != nullptr && dfc_b.data != nullptr) {
             st.dflash_exec->materialize_prefix(dfc_b, b.d_pos.view({1, B}), b.d_live, b.d_rows, 0,
-                                               1, b.state_view, b.df_full_ptr, ws, exec);
+                                               1, b.state_view,
+                                               b.df_full_kv ? &*b.df_full_kv : nullptr, ws, exec);
         }
     };
 
@@ -524,9 +522,9 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
             return;
         }
         BatchedStepBinding extra = b;
-        extra.tcnt_t             = Tensor(st.token_counts_dev.span(), DType::I32,
-                                          {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
-                                           max_active_seqs});
+        extra.tcnt_t =
+            Tensor(st.token_counts_dev.span(), DType::I32,
+                   {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs});
         extra.any_ms             = true;
         extra.any_lp             = false;
         extra.spath              = common::SamplingPathKind::CandidateMasked;

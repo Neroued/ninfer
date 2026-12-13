@@ -38,10 +38,18 @@ public:
           stall_forever_(stall_forever),
           emit_on_prefill_(emit_on_prefill) {}
 
+    model::SamplingConfig last_sampling() {
+        std::lock_guard lk(mu_);
+        return last_sampling_;
+    }
+
     void set_stall(bool v) noexcept { stall_forever_.store(v, std::memory_order_release); }
 
     void submit_envelope(const model::CollectiveEnvelope& env) override {
         std::lock_guard lk(mu_);
+        for (const auto& cmd : env.replica_commands) {
+            if (!cmd.work.empty()) last_sampling_ = cmd.work.front().sampling;
+        }
         pending_.push_back(env);
     }
 
@@ -100,6 +108,7 @@ public:
     }
 
 private:
+    model::SamplingConfig last_sampling_{};
     std::string output_;
     std::uint32_t step_delay_ms_ = 0;
     std::atomic<bool> stall_forever_{false};
@@ -1287,6 +1296,11 @@ TEST_CASE("E2E Stage 2: multimodal_hook defers tokenization and usage.prompt_tok
         R"({"model":"qwen3-mm","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///x.png"}},{"type":"text","text":"desc"}]}]})");
     CHECK(r.status == 200);
     CHECK(saw_deferred);
+    const auto count = http_call(
+        server.port(), "POST", "/v1/responses/input_tokens",
+        R"({"model":"qwen3-mm","input":[{"role":"user","content":[{"type":"input_image","image_url":"unused"}]}]})");
+    REQUIRE(count.status == 200);
+    CHECK(json::Doc::parse(count.body).root().at("input_tokens").as_u64() == 123);
     CHECK(r.body.find(R"("prompt_tokens":123)") != std::string::npos);
     server.stop();
 }
@@ -1430,6 +1444,15 @@ TEST_CASE("Qwen4 MuxHello bootstrap forwards prompt cuts to unified and prefill 
         const auto response = http_call(router.port(), "POST", "/v1/chat/completions", request);
         CHECK(response.status == 200);
         CHECK(received.load());
+        received.store(false);
+        const auto count = http_call(
+            router.port(), "POST", "/v1/responses/input_tokens",
+            R"({"model":"qwen4-mm","reasoning_effort":"none","input":[{"role":"user","content":[
+                {"type":"input_text","text":"before <|im_end|>"},{"type":"input_image","image_url":"unused"},
+                {"type":"input_text","text":"after"}]}]})");
+        CHECK(received.load());
+        REQUIRE(count.status == 200);
+        CHECK(json::Doc::parse(count.body).root().at("input_tokens").as_u64() == 128);
         CHECK(response.body.find(R"("content":"Z")") != std::string::npos);
         router.stop();
         if (decoder) decoder->stop();
@@ -1588,5 +1611,122 @@ TEST_CASE("MuxTokenChunk and Router forward OpenAI logprobs in Unified and PD mo
         router.stop();
         decode_w.stop();
         prefill_w.stop();
+    }
+}
+
+TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both serving paths") {
+    for (float penalty : {0.0f, 1.5f}) {
+        CAPTURE(penalty);
+        ScriptedCpuBackend backend("ok");
+        frontend::TextFrontendConfig cfg;
+        cfg.model_id = "opaque";
+        auto scfg    = make_serve_cfg("u", 19, ServingRole::Unified, cfg.model_id);
+        scfg.engine.model_spec.thinking_presence_penalty = penalty;
+        serve::ServingRuntime server(scfg, backend, frontend::make_qwen_text_frontend(cfg));
+        server.start();
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                 = cfg.model_id;
+        rcfg.http.bind_host           = "127.0.0.1";
+        rcfg.http.port                = 0;
+        rcfg.http.io_threads          = 1;
+        rcfg.mux_connections_per_peer = 1;
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(cfg));
+        router.start();
+        router::ReplicaTelemetry healthy;
+        healthy.healthy            = true;
+        healthy.device_avail_bytes = 256ULL * 1024 * 1024;
+        router.register_worker(
+            {"u", 1, "127.0.0.1", server.port(), ServingRole::Unified, cfg.model_id, {}, {}, 0, ""},
+            healthy);
+        REQUIRE(wait_until([&] { return router.ready(); }));
+        for (auto port : {server.port(), router.port()}) {
+            CAPTURE(port);
+            const auto post = [port](std::string_view path, std::string_view body) {
+                return http_call(port, "POST", path, body);
+            };
+
+            struct Case {
+                std::string fields;
+                float temperature, top_p, presence;
+                int top_k;
+            };
+
+            for (
+                const auto& c :
+                {Case{"", 1.0f, 0.95f, penalty, 20},
+                 Case{R"(,"enable_thinking":false)", 0.7f, 0.8f, 1.5f, 20},
+                 Case{R"(,"temperature":0)", 0.0f, 0.95f, penalty, 20},
+                 Case{
+                     R"(,"enable_thinking":false,"presence_penalty":0,"temperature":0,"top_p":1,"top_k":0)",
+                     0.0f, 1.0f, 0.0f, 0}}) {
+                CAPTURE(c.fields);
+                const auto reply =
+                    post("/v1/chat/completions",
+                         R"({"model":"opaque","messages":[{"role":"user","content":"hi"}])" +
+                             c.fields + "}");
+                REQUIRE(reply.status == 200);
+                const auto sampling = backend.last_sampling();
+                CHECK(sampling.temperature == doctest::Approx(c.temperature));
+                CHECK(sampling.top_p == doctest::Approx(c.top_p));
+                CHECK(sampling.presence_penalty == doctest::Approx(c.presence));
+                CHECK(sampling.top_k == c.top_k);
+            }
+            for (
+                const auto* constraint :
+                {R"("response_format":{"type":"json_object"})",
+                 R"("tool_choice":"required","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}])"}) {
+                const auto reply = post(
+                    "/v1/chat/completions",
+                    std::string(
+                        R"({"model":"opaque","messages":[{"role":"user","content":"hi"}],"stop":"x",)") +
+                        constraint + "}");
+                CHECK(reply.status == 400);
+            }
+            const std::string input = R"({"model":"opaque","instructions":"test","input":[
+                {"role":"user","content":"first","id":"msg_one"},
+                {"role":"user","content":"second","id":"msg_two"}]})";
+            const auto response     = post("/v1/responses", input);
+            REQUIRE(response.status == 200);
+            const auto result = json::Doc::parse(response.body);
+            const auto path   = "/v1/responses/" + std::string(result.root().at("id").as_string());
+            const auto count  = post("/v1/responses/input_tokens", input);
+            REQUIRE(count.status == 200);
+            const auto n = json::Doc::parse(count.body);
+            CHECK(n.root().at("object").as_string() == "response.input_tokens");
+            CHECK(n.root().at("input_tokens").as_u64() ==
+                  result.root().ptr("/usage/input_tokens").as_u64());
+            const auto list = http_call(port, "GET", path + "/input_items?limit=1");
+            REQUIRE(list.status == 200);
+            const auto page = json::Doc::parse(list.body);
+            CHECK(page.root().at("has_more").as_bool());
+            CHECK(page.root().at("first_id").as_string() == "msg_two");
+            CHECK(page.root().ptr("/data/0/content/0/text").as_string() == "second");
+            const auto next = http_call(port, "GET", path + "/input_items?after=msg_two");
+            REQUIRE(next.status == 200);
+            const auto page2 = json::Doc::parse(next.body);
+            CHECK_FALSE(page2.root().at("has_more").as_bool());
+            CHECK(page2.root().at("last_id").as_string() == "msg_one");
+            CHECK(http_call(port, "GET", path + "/input_items?limit=0").status == 400);
+            CHECK(http_call(port, "GET", "/v1/responses/missing/input_items").status == 404);
+            CHECK(post("/v1/responses/missing/cancel", "{}").status == 404);
+            const auto cancel = post(path + "/cancel", "{}");
+            REQUIRE(cancel.status == 400);
+            CHECK(json::Doc::parse(cancel.body).root().ptr("/error/code").as_string() ==
+                  "background_not_supported");
+            const auto compact = post("/v1/responses/compact", "{}");
+            REQUIRE(compact.status == 400);
+            CHECK(json::Doc::parse(compact.body).root().ptr("/error/code").as_string() ==
+                  "compaction_not_supported");
+            const std::string body =
+                R"({"model":"opaque","messages":[{"role":"user","content":"Hi"}]})";
+            const auto ant = post("/v1/messages/count_tokens", body);
+            REQUIRE(ant.status == 200);
+            const auto reply = post("/v1/messages", body);
+            REQUIRE(reply.status == 200);
+            CHECK(json::Doc::parse(ant.body).root().at("input_tokens").as_u64() ==
+                  json::Doc::parse(reply.body).root().ptr("/usage/input_tokens").as_u64());
+        }
+        router.stop();
+        server.stop();
     }
 }

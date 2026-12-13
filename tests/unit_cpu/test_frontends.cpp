@@ -100,8 +100,8 @@ TEST_CASE("QwenTextFrontend: default thinking follows template, literal_spans an
     CHECK(pp_nt.reasoning_close.empty());
 }
 
-TEST_CASE("QwenTextFrontend: tool_choice Specific/allowed_tools/none, history malformed arguments "
-          "anti-brick, and rewrite_recovery_frontier") {
+TEST_CASE("QwenTextFrontend: tool_choice Specific/allowed_tools/none, history argument validation,"
+          " and rewrite_recovery_frontier") {
     TextFrontendConfig cfg;
     cfg.model_id = "qwen3.5";
     auto fe      = make_qwen_text_frontend(cfg);
@@ -154,8 +154,8 @@ TEST_CASE("QwenTextFrontend: tool_choice Specific/allowed_tools/none, history ma
         CHECK(dec->accumulated_content().find("<tool_call>") != std::string::npos);
     }
 
-    // 3. Malformed history tool_calls.arguments MUST NOT throw 400 or brick the conversation!
-    const auto req_hist2 = parse_openai_chat_request(R"({
+    // 3. Legacy tool history accepts JSON objects only.
+    auto req_hist2 = parse_openai_chat_request(R"({
         "model": "qwen3.5",
         "preserve_thinking": false,
         "messages": [
@@ -166,6 +166,12 @@ TEST_CASE("QwenTextFrontend: tool_choice Specific/allowed_tools/none, history ma
             {"role": "user", "content": "second"}
         ]
     })");
+    for (const auto* args : {"{truncated", "[]", "[{}]", "null", "1", "true", R"("text")"}) {
+        CAPTURE(args);
+        req_hist2.messages[1].tool_calls[0].arguments_json = args;
+        CHECK_THROWS_AS((void)fe->prepare_prompt(req_hist2), ninfer::RequestError);
+    }
+    req_hist2.messages[1].tool_calls[0].arguments_json = "{}";
     const auto pp_hist = fe->prepare_prompt(req_hist2);
     CHECK(pp_hist.rendered_prompt.find("<function=calc>\n</function>") != std::string::npos);
     CHECK(pp_hist.rendered_prompt.find("old thought") == std::string::npos);
@@ -513,6 +519,124 @@ TEST_CASE("Qwen4 decoding preserves post-think and pre-tool whitespace across st
             REQUIRE(decoder->completed_tool_calls().size() == 1);
             CHECK(decoder->completed_tool_calls().front().name == "lookup");
         }
+    }
+}
+
+TEST_CASE("Sampling overrides preserve explicit zeros independently of the rendered preset") {
+    auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"run"}]})");
+    CHECK_FALSE(req.sampling.temperature);
+    CHECK_FALSE(req.sampling.presence_penalty);
+    CHECK_FALSE(req.sampling.top_k);
+    CHECK_FALSE(req.sampling.top_p);
+    const auto explicit_zero = parse_openai_chat_request(R"({
+        "messages":[{"role":"user","content":"run"}],
+        "temperature":0,"presence_penalty":0,"top_k":0})");
+    CHECK(explicit_zero.sampling.temperature == 0.0f);
+    CHECK(explicit_zero.sampling.presence_penalty == 0.0f);
+    CHECK(explicit_zero.sampling.top_k == 0);
+    auto fe = make_qwen_text_frontend(qwen4_config());
+    for (const auto penalty : {0.0f, 1.5f}) {
+        for (const auto enabled : {false, true}) {
+            req.enable_thinking = enabled;
+            const auto pp       = fe->prepare_prompt(req, {.thinking_presence_penalty = penalty});
+            const auto& preset  = pp.sampling_defaults;
+            CHECK(preset.temperature == doctest::Approx(enabled ? 1.0f : 0.7f));
+            CHECK(preset.top_p == doctest::Approx(enabled ? 0.95f : 0.8f));
+            CHECK(preset.top_k == 20);
+            CHECK(preset.presence_penalty == doctest::Approx(enabled ? penalty : 1.5f));
+        }
+    }
+}
+
+TEST_CASE("Qwen JSON and tool branches survive streaming and continuation") {
+    for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
+        auto fe  = make_qwen_text_frontend(cfg);
+        auto req = parse_openai_chat_request(R"({
+            "messages":[{"role":"user","content":"run"}],"enable_thinking":false,
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "response_format":{"type":"json_object"}})");
+        auto pp  = fe->prepare_prompt(req);
+        for (const auto& json :
+             {std::string(R"({"value":"<tool_call><function=lookup></function></tool_call>"})"),
+              std::string(R"(  {"value":"<tool_call> and more"})")}) {
+            for (const auto prefix : {0U, 11U}) {
+                pp.continuation = json.substr(0, prefix);
+                auto decoder    = fe->create_output_decoder(req, &pp);
+                std::string streamed;
+                for (auto ch : json.substr(prefix)) {
+                    for (const auto& d : decoder->feed_text({&ch, 1})) {
+                        CHECK_FALSE(d.tool_delta);
+                        streamed += d.content_delta;
+                    }
+                }
+                for (const auto& d : decoder->finish()) streamed += d.content_delta;
+                CHECK(streamed == json.substr(prefix));
+                CHECK(decoder->accumulated_content() == streamed);
+                CHECK(decoder->completed_tool_calls().empty());
+                CHECK(decoder->tool_output_status() == ToolOutputStatus::Ok);
+            }
+        }
+
+        const std::string start  = "<tool_call>\n<function=lookup>\n";
+        const std::string middle = "</function>\n";
+        const std::string end    = "</tool_call>";
+        for (const bool continued : {false, true}) {
+            pp.continuation = continued ? start : "";
+            for (const auto& suffix : {std::string{}, end.substr(0, 6), end}) {
+                auto decoder = fe->create_output_decoder(req, &pp);
+                std::string args;
+                int opened         = 0;
+                int closed         = 0;
+                const auto collect = [&](const auto& deltas) {
+                    for (const auto& d : deltas) {
+                        REQUIRE(d.tool_delta);
+                        opened += d.tool_delta->is_start;
+                        closed += d.tool_delta->is_end;
+                        args += d.tool_delta->arguments_delta;
+                    }
+                };
+                for (auto ch : (continued ? "" : start) + middle + suffix) {
+                    collect(decoder->feed_text({&ch, 1}));
+                    CHECK(decoder->completed_tool_calls().size() ==
+                          static_cast<std::size_t>(closed));
+                }
+                collect(decoder->finish());
+                CHECK(opened == 1);
+                if (suffix == end) {
+                    CHECK(closed == 1);
+                    CHECK(args == "{}");
+                    REQUIRE(decoder->completed_tool_calls().size() == 1);
+                    CHECK(decoder->completed_tool_calls().front().arguments_json == args);
+                    CHECK(decoder->tool_output_status() == ToolOutputStatus::Ok);
+                } else {
+                    CHECK(closed == 0);
+                    CHECK(decoder->completed_tool_calls().empty());
+                    CHECK(decoder->tool_output_status() == ToolOutputStatus::Incomplete);
+                }
+            }
+        }
+        pp.continuation.clear();
+        for (bool interrupted : {false, true}) {
+            auto decoder = fe->create_output_decoder(req, &pp);
+            (void)decoder->feed_text(start + middle);
+            if (interrupted) {
+                CHECK_NOTHROW((void)decoder->finish_for_response(true));
+            } else {
+                CHECK_THROWS_AS((void)decoder->finish_for_response(false), std::runtime_error);
+            }
+            CHECK(decoder->completed_tool_calls().empty());
+        }
+        for (const auto& invalid : {start + middle + end, start + "bad", start + middle + "wrong",
+                                    std::string("<tool_call><function=unknown>")}) {
+            pp.continuation = invalid;
+            CHECK_THROWS_AS((void)fe->create_output_decoder(req, &pp), ninfer::RequestError);
+        }
+        req.sampling.stop_strings = {"STOP"};
+        CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+        CHECK_THROWS_AS((void)fe->create_output_decoder(req), ninfer::RequestError);
+        req.constraint.reset();
+        req.tool_choice.mode = ToolChoiceMode::Required;
+        CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
     }
 }
 

@@ -1311,6 +1311,9 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 w.min_tokens_remaining =
                     (req.sampling.min_tokens > eff_gen) ? (req.sampling.min_tokens - eff_gen) : 0U;
                 w.reset_penalties = req.penalties_reset_pending;
+                if (w.reset_penalties && req.generated_count() != 0) {
+                    w.own_generated_tokens({req.tokens.begin() + req.prompt_len, req.tokens.end()});
+                }
                 w.lora_id = req.lora_id;
 
                 // E10: Reserve strictly through this step's write frontier (not full 1M prompt)!
@@ -2174,9 +2177,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 s.generated_tokens       = req.generated_count();
                 s.table_row              = req.table_row;
                 s.has_grammar            = (req.grammar != nullptr);
-                s.draft_budget           = (s.has_grammar && !config.model_spec.speculative_grammar_decisions)
-                                               ? 0U
-                                               : req.spec_state.current_budget;
+                s.draft_budget           = req.spec_state.current_budget;
                 s.high_priority_recovery = req.high_priority_recovery;
                 candidates.push_back(s);
             }

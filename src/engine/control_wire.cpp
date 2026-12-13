@@ -173,6 +173,8 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.u64(sw.mrope.host_positions_handle);
             w.u32(static_cast<std::uint32_t>(sw.ple_token_ids.size()));
             for (TokenId pt : sw.ple_token_ids) w.i32(pt);
+            w.u32(static_cast<std::uint32_t>(sw.generated_tokens.size()));
+            for (TokenId t : sw.generated_tokens) w.i32(t);
         }
         const auto write_patch = [&](const context::ContextStepPatch& cp) {
             w.u32(static_cast<std::uint32_t>(cp.device_page_writes.size()));
@@ -338,6 +340,12 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             r.require(static_cast<std::size_t>(nple) * 4U);
             sw.ple_token_ids.resize(nple);
             for (std::uint32_t k = 0; k < nple; ++k) sw.ple_token_ids[k] = r.i32();
+            if (const auto n = r.u32(); n != 0) {
+                r.require(std::size_t{n} * sizeof(TokenId));
+                std::vector<TokenId> history(n);
+                for (auto& t : history) t = r.i32();
+                sw.own_generated_tokens(std::move(history));
+            }
             cmd.work.push_back(std::move(sw));
         }
         const auto read_patch = [&](context::ContextStepPatch& cp) {

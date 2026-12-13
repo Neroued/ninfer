@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -86,7 +87,6 @@ struct ModelSpec {
     std::vector<TokenId> eos_token_ids;
     std::uint32_t max_context_tokens = 4096;
     std::uint32_t max_batch_size     = 64;
-    bool speculative_grammar_decisions = true;
     std::uint32_t max_draft_tokens   = 0;
     // Sorted ascending CUDA/CoreX graph batch buckets (empty = eager only).
     std::vector<std::uint32_t> graph_buckets;
@@ -94,10 +94,8 @@ struct ModelSpec {
     std::uint32_t max_vision_unit_tokens = 0;
     std::uint32_t vision_window_tokens   = 0;
     std::uint32_t vision_block_tokens    = 64;
-    // Scheduling hint populated by L2 from active EP MoeBackend: true when asymmetric
-    // cross-replica token counts (Hybrid Decode+Prefill) would trigger dense AllGather padding.
-    bool ep_requires_homogeneous_tokens  = false;
     bool needs_ple_tokens                = false;
+    float thinking_presence_penalty      = 0.0f;
 };
 
 struct SequenceStepWork {
@@ -126,6 +124,16 @@ struct SequenceStepWork {
     MRopeDelta mrope{};
     // When requested, raw IDs at token_offset - 2 and token_offset - 1, with -1 for missing history.
     std::vector<TokenId> ple_token_ids;
+    // On reset_penalties, rebuild the row from all committed output tokens (including
+    // a PD first token). Empty means clear only. Prompt/replay tokens never count.
+    std::span<const TokenId> generated_tokens{};
+    // Envelopes may outlive the request and are copied for asynchronous execution.
+    std::shared_ptr<const std::vector<TokenId>> generated_tokens_owner{};
+
+    void own_generated_tokens(std::vector<TokenId> history) {
+        generated_tokens_owner = std::make_shared<const std::vector<TokenId>>(std::move(history));
+        generated_tokens       = *generated_tokens_owner;
+    }
 };
 
 // Collective geometry agreed across all ranks in a coupled domain to prevent graph deadlock.

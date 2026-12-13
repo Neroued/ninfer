@@ -126,52 +126,22 @@ public:
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
         if (input.media.empty()) return {};
         const auto pads = locate_media(input);
-        // Byte markers and cuts are in the original prompt. Tokenize it once, then expand
-        // each atomic pad and shift the semantic frontiers that follow it.
-        std::vector<std::size_t> markers(input.semantic_byte_boundaries.begin(),
-                                         input.semantic_byte_boundaries.end());
-        std::vector<std::size_t> cuts(input.segment_boundaries.begin(),
-                                      input.segment_boundaries.end());
-        for (const auto& ph : pads) {
-            markers.insert(markers.end(), {ph.byte_begin, ph.byte_end});
-            cuts.insert(cuts.end(), {ph.byte_begin, ph.byte_end});
-        }
-        const auto encoded = tok_->encode_segmented_with_boundaries(input.rendered_prompt, markers,
-                                                                    cuts, {}, input.literal_spans);
         model::MultimodalExpandResult result;
         auto& tokens = result.expanded_tokens;
+        std::vector<Hash128> contents(pads.size());
         std::vector<VisionHostEntry> entries(pads.size() + 1);
         std::vector<qwen::vision::PreparedVisionItem> grids(pads.size());
         std::vector<qwen::vision::MediaTokenRun> runs;
-        std::vector<std::size_t> frontiers;
-        for (std::size_t i = 0; i < input.semantic_byte_boundaries.size(); ++i) {
-            const auto& b = encoded.boundaries[i];
-            frontiers.push_back(b.exact_frontier.value_or(b.stable_frontier));
-        }
-        std::size_t cursor = 0;
-        for (std::size_t i = 0; i < pads.size(); ++i) {
-            const auto& ph   = pads[i];
-            const auto begin = encoded.boundaries[frontiers.size() + 2 * i].exact_frontier;
-            const auto end   = encoded.boundaries[frontiers.size() + 2 * i + 1].exact_frontier;
-            if (!begin || !end || *end != *begin + 1)
-                throw std::invalid_argument("Qwen4 media pad must encode as one token");
-            tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor,
-                          encoded.input_ids.begin() + *begin);
-            cursor = *end;
-
+        for (const auto& ph : pads) {
             const auto& ref     = input.media[ph.media_index];
             const auto modality = ph.is_video ? qwen::vision::MediaModality::Video
                                               : qwen::vision::MediaModality::Image;
-            auto content        = ref.content_hash;
-            std::vector<std::uint8_t> bytes;
-            if (content == Hash128{}) {
-                bytes   = qwen::vision::decode_media_uri(ref.uri);
-                content = hash128(std::as_bytes(std::span(bytes)));
-            }
-            const qwen::vision::MediaCacheKey key{content, modality, options_hash_};
+            const auto snapshot      = qwen::vision::read_media_snapshot(ref.uri);
+            contents[ph.media_index] = snapshot.content_hash;
+            const qwen::vision::MediaCacheKey key{snapshot.content_hash, modality, options_hash_};
             auto& item        = entries[ph.media_index].item;
             item              = cache_.get_or_build(key, [&] {
-                if (bytes.empty()) bytes = qwen::vision::decode_media_uri(ref.uri);
+                const auto& bytes = snapshot.bytes;
                 if (ph.is_video)
                     return qwen::vision::preprocess_video_bytes(bytes, config_, options_);
                 return qwen::vision::preprocess_image_bytes(bytes, config_, options_);
@@ -188,30 +158,58 @@ public:
             grid.modality      = item->modality;
             grid.feature_count = item->feature_count;
             grid.patch_count   = item->patch_count;
-            const auto start   = static_cast<std::uint32_t>(tokens.size());
-            result.mm_tags.push_back({start / block_tokens_, content});
-            tokens.insert(tokens.end(), item->feature_count, encoded.input_ids[*begin]);
-            for (std::uint32_t t = 0; t < frames; ++t) {
-                Hasher128 hash;
-                hash.update("qwen4.vis.unit.v1");
-                hash.update_value(content);
-                hash.update_value(modality);
-                hash.update_value(options_hash_);
-                hash.update_value(t);
-                const auto pos = start + t * count;
-                runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
-                result.slices.push_back({0, hash.finish(), t, pos, count, 1,
-                                         static_cast<std::uint32_t>(grid.grid.height),
-                                         static_cast<std::uint32_t>(grid.grid.width)});
-            }
+            grid.timestamps    = item->timestamps;
+        }
+
+        // Timestamp text participates in BPE. Rebase cuts, literal spans and message boundaries
+        // before encoding, then expand the single encoded pad of each temporal unit.
+        auto prompt               = qwen::vision::expand_vision_prompt(input, pads, grids);
+        const auto semantic_count = prompt.markers.size();
+        for (const auto& ph : prompt.units) {
+            prompt.markers.insert(prompt.markers.end(), {ph.byte_begin, ph.byte_end});
+            prompt.cuts.insert(prompt.cuts.end(), {ph.byte_begin, ph.byte_end});
+        }
+        const auto encoded = tok_->encode_segmented_with_boundaries(
+            prompt.text, prompt.markers, prompt.cuts, {}, prompt.literals);
+        std::vector<std::size_t> expanded_ends;
+        std::size_t cursor = 0;
+        for (std::size_t i = 0; i < prompt.units.size(); ++i) {
+            const auto& ph   = prompt.units[i];
+            const auto t     = ph.temporal_index;
+            const auto begin = encoded.boundaries[semantic_count + 2 * i].exact_frontier;
+            const auto end   = encoded.boundaries[semantic_count + 2 * i + 1].exact_frontier;
+            if (!begin || !end || *end != *begin + 1)
+                throw std::invalid_argument("Qwen4 media pad must encode as one token");
+            tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor,
+                          encoded.input_ids.begin() + *begin);
+            cursor           = *end;
+            const auto& item = grids[ph.media_index];
+            const auto count = item.feature_count / static_cast<std::uint32_t>(item.grid.temporal);
+            const auto pos   = static_cast<std::uint32_t>(tokens.size());
+            const auto content = contents[ph.media_index];
+            if (t == 0) result.mm_tags.push_back({pos / block_tokens_, content});
+            tokens.insert(tokens.end(), count, encoded.input_ids[*begin]);
+            expanded_ends.push_back(tokens.size());
+            Hasher128 hash;
+            hash.update("qwen4.vis.unit.v1");
+            hash.update_value(content);
+            hash.update_value(item.modality);
+            hash.update_value(options_hash_);
+            hash.update_value(t);
+            runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
+            result.slices.push_back({0, hash.finish(), t, pos, count, 1,
+                                     static_cast<std::uint32_t>(item.grid.height),
+                                     static_cast<std::uint32_t>(item.grid.width)});
         }
         tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor, encoded.input_ids.end());
-        for (const auto frontier : frontiers) {
+        for (std::size_t i = 0; i < semantic_count; ++i) {
+            const auto& b       = encoded.boundaries[i];
+            const auto frontier = b.exact_frontier.value_or(b.stable_frontier);
             auto expanded = frontier;
-            for (std::size_t i = 0; i < pads.size(); ++i) {
-                if (frontier < *encoded.boundaries[frontiers.size() + 2 * i + 1].exact_frontier)
-                    break;
-                expanded += grids[pads[i].media_index].feature_count - 1;
+            for (std::size_t j = 0; j < prompt.units.size(); ++j) {
+                const auto end = *encoded.boundaries[semantic_count + 2 * j + 1].exact_frontier;
+                if (end > frontier) break;
+                expanded = expanded_ends[j] + (frontier - end);
             }
             result.semantic_token_boundaries.push_back(static_cast<std::uint32_t>(expanded));
         }

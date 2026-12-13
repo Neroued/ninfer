@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <stdexcept>
+#ifdef __linux__
+#    include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
@@ -31,6 +34,9 @@ std::int32_t ProcessLauncher::launch_local_worker(
     // Parent side CLOEXEC; child side stays open across exec().
     ::fcntl(sv[0], F_SETFD, FD_CLOEXEC);
 
+#ifdef __linux__
+    const pid_t parent_pid = ::getpid();
+#endif
     const pid_t pid = ::fork();
     if (pid < 0) {
         ::close(sv[0]);
@@ -39,6 +45,10 @@ std::int32_t ProcessLauncher::launch_local_worker(
         throw std::runtime_error("ProcessLauncher: fork() failed");
     }
     if (pid == 0) {
+#ifdef __linux__
+        // The launcher could already have died between fork and prctl.
+        if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent_pid) { ::_exit(127); }
+#endif
         ::setpgid(0, 0);
         ::close(sv[0]);
         ::setenv("NINFER_SHM_SOCK_FD", std::to_string(sv[1]).c_str(), 1);

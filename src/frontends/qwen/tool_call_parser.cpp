@@ -1,6 +1,7 @@
 #include "qwen/internal.h"
 
 #include "ninfer/json/json.h"
+#include "ninfer/error.h"
 
 #include <algorithm>
 #include <cctype>
@@ -243,24 +244,22 @@ public:
     QwenOutputDecoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
                       std::vector<std::string> stop_strings, bool starts_in_reasoning,
                       std::shared_ptr<const Contract> tool_contract, QwenChatProtocol protocol,
-                      std::string continuation)
-        : tok_(std::move(tok)),
-          eos_ids_(std::move(eos_ids)),
-          matcher_(std::move(stop_strings)),
-          protocol_(protocol),
-          in_reasoning_(starts_in_reasoning),
+                      std::string continuation, bool combined)
+        : tok_(std::move(tok)), eos_ids_(std::move(eos_ids)), matcher_(std::move(stop_strings)),
+          protocol_(protocol), in_reasoning_(starts_in_reasoning),
           contract_(std::move(tool_contract)),
-          continuation_(std::move(continuation)) {
-        // When continuing an unclosed assistant prefix, pre-seed the parser without re-emitting
-        // the already-known prefix bytes.
-        if (!in_reasoning_ && !continuation_.empty() && has_active_tools()) {
-            suppress_prefix_bytes_ = continuation_.size();
-            pending_.append(continuation_);
-            while (step_tool_parser(/*at_eof=*/false)) {}
-            compact_pending();
-            // Discard any deltas generated while replaying the continuation prefix.
-            pending_deltas_.clear();
-            content_.clear();
+          constrained_(combined || (contract_ && contract_->constrained)),
+          state_(combined ? State::Branch : State::Text) {
+        if (!in_reasoning_ && !continuation.empty() && has_active_tools()) {
+            suppress_prefix_bytes_ = continuation.size();
+            process_post_reasoning(continuation);
+            if (state_ == State::Failed || !completed_calls_.empty() ||
+                (!combined && state_ == State::Plain)) {
+                throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                                   "tool continuation contains a malformed or completed call");
+            }
+            // Tool start and argument fragments seed the new stream. emit_content already
+            // suppresses text from the prompt, including a withheld partial marker.
         }
     }
 
@@ -320,36 +319,35 @@ public:
         compact_pending();
 
         switch (state_) {
+        case State::Branch:
         case State::Plain:
         case State::Text:
             flush_pending_as_content();
             break;
         case State::Header:
-            if (!contract_->constrained && completed_calls_.empty() && !active_call_.has_value()) {
+            if (!constrained_ && completed_calls_.empty() && !active_call_.has_value()) {
                 emit_content(std::exchange(preamble_, {}));
                 flush_pending_as_content();
             } else {
-                abort_active_call();
+                status_ = ToolOutputStatus::Incomplete;
             }
             break;
         case State::Parameters:
         case State::ValueStart:
         case State::Value:
         case State::ToolClose:
-            // Truncated mid-call (e.g. max_tokens): never fabricate a complete call; leave
-            // recovery to the caller harness.
-            abort_active_call();
+            status_ = ToolOutputStatus::Incomplete;
             break;
         case State::Between:
-            if (!pending_.empty() && trim_format_whitespace(pending_).empty()) {
-                pending_.clear();
-            }
+            if (!trim_format_whitespace(pending_).empty()) status_ = ToolOutputStatus::Incomplete;
             break;
         case State::Failed:
             break;
         }
         return drain_deltas();
     }
+
+    ToolOutputStatus tool_output_status() const noexcept override { return status_; }
 
     bool stopped_by_stop_string() const noexcept override { return matcher_.stopped(); }
     std::string_view matched_stop_string() const noexcept override {
@@ -363,6 +361,7 @@ public:
 
 private:
     enum class State : std::uint8_t {
+        Branch,
         Text,
         Header,
         Parameters,
@@ -451,6 +450,7 @@ private:
 
     void complete_active_call() {
         if (!active_call_.has_value()) return;
+        emit_tool_args("}", /*is_end=*/true);
         completed_calls_.push_back(protocol::ToolCallRecord{
             std::move(active_call_->id), std::move(active_call_->name),
             std::move(active_call_->arguments_json)});
@@ -538,6 +538,7 @@ private:
 
     bool fail_tool_call() {
         abort_active_call();
+        status_ = ToolOutputStatus::Malformed;
         state_ = State::Failed;
         pending_.clear();
         cursor_ = 0;
@@ -545,7 +546,7 @@ private:
     }
 
     bool fallback_header() {
-        if (contract_->constrained || !completed_calls_.empty() || active_call_.has_value()) {
+        if (constrained_ || !completed_calls_.empty() || active_call_.has_value()) {
             return fail_tool_call();
         }
         emit_content(std::exchange(preamble_, {}));
@@ -564,7 +565,7 @@ private:
     }
 
     void emit_raw_string_bytes(std::string_view bytes) {
-        if (contract_->constrained) {
+        if (constrained_) {
             emit_tool_args(escape_json_string_content(bytes));
             return;
         }
@@ -662,7 +663,7 @@ private:
             emit_tool_args((members_++ > 0 ? "," : "") + encode_json_string(parameter_name_) + ":" +
                            encoded);
         } else if (codec_ == Codec::RawString) {
-            if (!contract_->constrained) {
+            if (!constrained_) {
                 if (value_tail_.ends_with("\r\n")) {
                     value_tail_.resize(value_tail_.size() - 2);
                 } else if (value_tail_.ends_with("\n")) {
@@ -697,6 +698,17 @@ private:
         const std::string_view input = std::string_view(pending_).substr(cursor_);
 
         switch (state_) {
+        case State::Branch: {
+            // Same first non-whitespace byte as the grammar's name constraint. Once JSON
+            // wins, no bytes inside it (even a complete XML example) are tool delimiters.
+            const auto first = input.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos) {
+                flush_pending_as_content();
+                return false;
+            }
+            state_ = input[first] == '<' ? State::Text : State::Plain;
+            return true;
+        }
         case State::Plain:
             flush_pending_as_content();
             return false;
@@ -776,7 +788,6 @@ private:
                 return true;
             }
             if (input.starts_with(kFunctionClose)) {
-                emit_tool_args("}", /*is_end=*/true);
                 consume(kFunctionClose.size());
                 state_ = State::ToolClose;
                 return true;
@@ -806,7 +817,7 @@ private:
             if (input == "\r" && !at_eof) return false;
             const std::size_t frame =
                 input.starts_with("\r\n") ? 2U : (input.starts_with('\n') ? 1U : 0U);
-            if (contract_->constrained && frame != 1U) return fail_tool_call();
+            if (constrained_ && frame != 1U) return fail_tool_call();
             consume(frame);
             buffered_value_.clear();
             value_tail_.clear();
@@ -820,20 +831,19 @@ private:
             return true;
         }
         case State::Value: {
-            const std::string_view delimiter = contract_->constrained ? kParameterEnd : kParamClose;
-            if (!(quoted_ &&
-                  (codec_ == Codec::JsonValue || (buffered_json_ && !contract_->constrained)))) {
+            const std::string_view delimiter = constrained_ ? kParameterEnd : kParamClose;
+            if (!(quoted_ && (codec_ == Codec::JsonValue || (buffered_json_ && !constrained_)))) {
                 if (!at_eof && input.size() < delimiter.size() && delimiter.starts_with(input)) {
                     return false;
                 }
                 if (input.starts_with(delimiter)) {
-                    if (!contract_->constrained && nested_ > 0) {
+                    if (!constrained_ && nested_ > 0) {
                         --nested_;
                         feed_value_bytes(delimiter);
                         consume(delimiter.size());
                         return true;
                     }
-                    if (!contract_->constrained) {
+                    if (!constrained_) {
                         // Look ahead past optional whitespace after </parameter>: only confirm
                         // parameter close if followed by <parameter= or </function> (or EOF).
                         // This prevents standalone literal "</parameter>" inside code text from
@@ -862,7 +872,7 @@ private:
                     consume(delimiter.size());
                     return finish_value();
                 }
-                if (!contract_->constrained && codec_ != Codec::JsonValue) {
+                if (!constrained_ && codec_ != Codec::JsonValue) {
                     if (!at_eof && kParamOpen.starts_with(input) &&
                         input.size() < kParamOpen.size()) {
                         return false;
@@ -892,7 +902,7 @@ private:
                 return true;
             }
             const std::string_view marker = (state_ == State::ToolClose) ? kToolClose : kToolOpen;
-            if (!at_eof && marker.starts_with(input) && input.size() < marker.size()) return false;
+            if (marker.starts_with(input) && input.size() < marker.size()) return false;
             if (!input.starts_with(marker)) return fail_tool_call();
             if (state_ == State::ToolClose) {
                 consume(marker.size());
@@ -920,7 +930,8 @@ private:
     std::string think_pending_;
 
     std::shared_ptr<const Contract> contract_;
-    std::string continuation_;
+    bool constrained_;
+    ToolOutputStatus status_           = ToolOutputStatus::Ok;
     std::size_t suppress_prefix_bytes_ = 0;
 
     State state_ = State::Text;
@@ -957,11 +968,10 @@ std::unique_ptr<StreamingOutputDecoder>
 make_qwen_output_decoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
                          std::vector<std::string> stop_strings, bool starts_in_reasoning,
                          std::shared_ptr<const ToolCallOutputContract> tool_contract,
-                         QwenChatProtocol protocol, std::string continuation) {
-    return std::make_unique<QwenOutputDecoder>(std::move(tok), std::move(eos_ids),
-                                               std::move(stop_strings), starts_in_reasoning,
-                                               std::move(tool_contract), protocol,
-                                               std::move(continuation));
+                         QwenChatProtocol protocol, std::string continuation, bool combined) {
+    return std::make_unique<QwenOutputDecoder>(
+        std::move(tok), std::move(eos_ids), std::move(stop_strings), starts_in_reasoning,
+        std::move(tool_contract), protocol, std::move(continuation), combined);
 }
 
 } // namespace ninfer::frontend::qwen_detail

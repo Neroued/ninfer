@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#ifdef __linux__
+#    include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstring>
@@ -156,6 +159,62 @@ TEST_CASE("BootstrapCoordinator + BootstrapClient multi-group exchange, mismatch
     killer.join();
     coord3.stop();
 }
+
+#ifdef __linux__
+TEST_CASE("ProcessLauncher kills the local worker when the launcher dies") {
+    // Adopt the orphan so we can observe the actual terminating signal and reap it.
+    int old_subreaper = 0;
+    REQUIRE(::prctl(PR_GET_CHILD_SUBREAPER, &old_subreaper) == 0);
+    REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+
+    struct Restore {
+        int previous;
+
+        ~Restore() { ::prctl(PR_SET_CHILD_SUBREAPER, previous); }
+    } restore{old_subreaper};
+
+    int channel[2];
+    REQUIRE(::pipe(channel) == 0);
+    const pid_t parent = ::fork();
+    if (parent == 0) {
+        ::close(channel[0]);
+        engine::ShmControlConfig cfg{};
+        cfg.rank_count = 1;
+        engine::ShmControlBus bus(cfg);
+        ProcessLauncher launcher;
+        const pid_t worker = launcher.launch_local_worker(0, bus.take_worker_fds(0),
+                                                          {"/bin/sh", "-c", "kill -STOP $$"});
+        int st             = 0;
+        if (::waitpid(worker, &st, WUNTRACED) != worker || !WIFSTOPPED(st)) ::_exit(1);
+        if (::write(channel[1], &worker, sizeof(worker)) != sizeof(worker)) ::_exit(1);
+        ::kill(::getpid(), SIGKILL);
+        ::_exit(1);
+    }
+    REQUIRE(parent > 0);
+    ::close(channel[1]);
+    pid_t worker = 0;
+    const auto n = ::read(channel[0], &worker, sizeof(worker));
+    ::close(channel[0]);
+    int st = 0;
+    REQUIRE(::waitpid(parent, &st, 0) == parent);
+    REQUIRE(n == sizeof(worker));
+    REQUIRE(worker > 0);
+    CHECK(WIFSIGNALED(st));
+    CHECK(WTERMSIG(st) == SIGKILL);
+    pid_t reaped = 0;
+    for (int i = 0; i < 200 && reaped == 0; ++i) {
+        reaped = ::waitpid(worker, &st, WNOHANG);
+        if (!reaped) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!reaped) {
+        ::kill(worker, SIGKILL);
+        (void)::waitpid(worker, &st, 0);
+    }
+    REQUIRE(reaped == worker);
+    REQUIRE(WIFSIGNALED(st));
+    CHECK(WTERMSIG(st) == SIGKILL);
+}
+#endif
 
 TEST_CASE("ProcessLauncher + ShmControlBus + NodeProxy SIGKILL fault injection & zero-zombie teardown") {
     // Locate sibling ninfer-worker binary next to current build directory.

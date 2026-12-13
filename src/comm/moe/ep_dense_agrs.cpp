@@ -51,10 +51,6 @@ public:
 
     [[nodiscard]] std::string_view name() const noexcept override { return "ep_dense_agrs"; }
 
-    [[nodiscard]] bool prefers_homogeneous_steps() const noexcept override {
-        return !spec_.ep_input_replicated;
-    }
-
     [[nodiscard]] std::size_t workspace_bytes(const MoeTopologySpec& spec) const override {
 #if NINFER_HAS_GPU
         const auto [min_t, max_t] = token_range(spec);

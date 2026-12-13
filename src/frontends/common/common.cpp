@@ -1,6 +1,7 @@
 #include "ninfer/frontend/frontend.h"
 
 #include "ninfer/json/json.h"
+#include "ninfer/error.h"
 #include "ninfer/text/jinja.h"
 
 #include <algorithm>
@@ -148,6 +149,7 @@ public:
 
     PreparedPrompt prepare_prompt(const protocol::CanonicalRequest& request,
                                   const PrepareOptions& /*options*/) const override {
+        validate_output_stops(request, false);
         PreparedPrompt pp;
         pp.namespace_id = cfg_.cache_namespace_id;
         pp.constraint   = request.constraint;
@@ -235,6 +237,7 @@ public:
     std::unique_ptr<StreamingOutputDecoder>
     create_output_decoder(const protocol::CanonicalRequest& request,
                           const PreparedPrompt* /*prepared*/) const override {
+        validate_output_stops(request, false);
         return std::make_unique<GenericOutputDecoder>(cfg_.tokenizer, cfg_.eos_token_ids,
                                                       request.sampling.stop_strings);
     }
@@ -245,6 +248,24 @@ private:
 };
 
 } // namespace
+
+void validate_output_stops(const protocol::CanonicalRequest& request, bool constrained_tools) {
+    if (!request.sampling.stop_strings.empty() && (request.constraint || constrained_tools)) {
+        throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
+                           "constrained output cannot use custom stop strings", "/stop");
+    }
+}
+
+std::vector<protocol::CanonicalStreamDelta>
+StreamingOutputDecoder::finish_for_response(bool interrupted) {
+    auto deltas = finish();
+    if (tool_output_status() == ToolOutputStatus::Malformed)
+        throw std::runtime_error("malformed tool call");
+    if (tool_output_status() == ToolOutputStatus::Incomplete && !interrupted &&
+        !stopped_by_stop_string())
+        throw std::runtime_error("model stopped inside a tool call");
+    return deltas;
+}
 
 StopStringMatcher::StopStringMatcher(std::vector<std::string> stop_strings) {
     for (auto& s : stop_strings) {
@@ -321,6 +342,7 @@ std::string StopStringMatcher::flush() {
 }
 
 Hash128 hash_media_ref(const protocol::MediaRef& ref) noexcept {
+    // Routing must not open local paths or decode payloads.
     Hasher128 h(0x4E494E464D4D4853ULL); // "NINFMMHS"
     h.update(ref.kind);
     const char sep = '\0';

@@ -236,8 +236,8 @@ public:
 
     std::unique_ptr<StreamingOutputDecoder>
     create_output_decoder(const protocol::CanonicalRequest& request,
-                          const PreparedPrompt* /*prepared*/) const override {
-        validate_output_stops(request, false);
+                          const PreparedPrompt* prepared) const override {
+        if (!prepared) validate_output_stops(request, false);
         return std::make_unique<GenericOutputDecoder>(cfg_.tokenizer, cfg_.eos_token_ids,
                                                       request.sampling.stop_strings);
     }

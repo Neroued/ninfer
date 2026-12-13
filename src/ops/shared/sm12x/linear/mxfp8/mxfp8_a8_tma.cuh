@@ -558,14 +558,10 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
     constexpr int panel = mxfp8_tma_panel_rows<S, Rows>;
     static_assert(panel > 0 && panel % 8 == 0 && S::kBlockRows % panel == 0);
     validate_native_fp8<S>(p);
-    if (!p.x_scales || reinterpret_cast<std::uintptr_t>(p.x) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.codes) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.x_scales) % 4 ||
-        reinterpret_cast<std::uintptr_t>(p.scales) % 4 || p.k % S::kBlockK)
-        throw std::invalid_argument("MXFP8 TMA requires aligned codes/scales and complete K tiles");
-    const auto blocks = static_cast<std::int64_t>(common::div_up(p.rows, S::kBlockRows)) *
+    if (!p.x_scales || p.k % S::kBlockK)
+        throw std::invalid_argument("MXFP8 TMA requires input scales and complete K tiles");
+    const auto blocks = common::div_up(p.rows, S::kBlockRows) *
                         common::div_up(p.tokens, S::kBlockTokens);
-    if (blocks > 2147483647LL) throw std::invalid_argument("MXFP8 TMA grid exceeds CUDA grid.x");
 
     const int k_tiles    = p.k / S::kBlockK;
     int effective_splits = 1;

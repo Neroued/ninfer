@@ -11,7 +11,7 @@
 #include "common/numeric/math.h"
 #include "shared/cuda/primitives/quant/fp8.cuh"
 #include "shared/sm12x/linear/epilogue/compat.cuh"
-#include "shared/sm12x/linear/fp8_common/native_schedule.cuh"
+#include "shared/sm12x/linear/fp8_common/native_common.cuh"
 
 #include <type_traits>
 #include <utility>
@@ -403,20 +403,11 @@ void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue e
     }
     static_assert(std::is_same_v<Input, __nv_bfloat16> || std::is_same_v<Input, float>);
     static_assert(std::is_same_v<Scale, std::uint8_t> || std::is_same_v<Scale, float>);
+    validate_native_fp8<S>(p);
     bool scale_is_bf16 = false;
     if constexpr (requires { p.scale_is_bf16; }) { scale_is_bf16 = p.scale_is_bf16; }
-    if (!p.x || !p.codes || !p.scales || p.rows <= 0 || p.k <= 0 || p.k % 128 || p.tokens <= 0 ||
-        reinterpret_cast<std::uintptr_t>(p.x) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.codes) % 16 ||
-        reinterpret_cast<std::uintptr_t>(p.scales) % (scale_is_bf16 ? 2 : 4))
-        throw std::invalid_argument("native FP8 sliced-K requires aligned operands and K128");
-    if constexpr (S::kStaticK)
-        if (p.k != S::kStaticK)
-            throw std::invalid_argument("native FP8 sliced-K static K mismatch");
-    const auto blocks = static_cast<std::int64_t>(common::div_up(p.rows, S::kBlockRows)) *
+    const auto blocks = common::div_up(p.rows, S::kBlockRows) *
                         common::div_up(p.tokens, S::kBlockTokens);
-    if (blocks > 2147483647LL)
-        throw std::invalid_argument("native FP8 sliced-K grid exceeds CUDA grid.x");
     constexpr auto kernel = native_fp8_a16_sliced_k_kernel<S, Input, Scale, Output, Epilogue, Rows>;
     constexpr int bytes   = NativeFp8SlicedKStorage<S, Input, Scale>::kBytes;
     const auto shared     = common::prepare_shared<bytes, kernel>(dev);

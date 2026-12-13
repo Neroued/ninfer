@@ -310,8 +310,8 @@ void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSc
     const bool full_tokens = (p.tokens % Schedule::kBlockTokens) == 0;
 
     if (sched.split_k_mode == common::SplitKMode::Uniform) {
-        if (!partials || reinterpret_cast<std::uintptr_t>(partials) % 16)
-            throw std::invalid_argument("FP8 TMA Uniform Split-K requires aligned partials");
+        if (!partials)
+            throw std::invalid_argument("FP8 TMA Uniform Split-K requires partials");
         auto run_u = [&]<bool Full>() {
             constexpr auto kernel = fp8_a8_tma_uniform_splitk_kernel<Schedule, Full>;
             constexpr int bytes =
@@ -354,8 +354,8 @@ void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSc
     };
 
     if (sched.split_k_mode == common::SplitKMode::TailWave) {
-        if (!partials || reinterpret_cast<std::uintptr_t>(partials) % 16)
-            throw std::invalid_argument("FP8 TMA TailWave Split-K requires aligned partials");
+        if (!partials)
+            throw std::invalid_argument("FP8 TMA TailWave Split-K requires partials");
         if (full_tokens) run_main.template operator()<true, true>();
         else run_main.template operator()<false, true>();
         launch_split_k_reduce(sched, partials, p.rows, p.tokens, Schedule::kBlockRows,
@@ -629,8 +629,8 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
                     (RowPolicy::kPaired && requires { epilogue.apply_pair(0, 0, 0.0f, 0.0f); }),
                 "FP8 TMA split-K requires a scalar or paired epilogue after reduction");
             if (plan.split_ctas) {
-                if (!partials || reinterpret_cast<std::uintptr_t>(partials) % 16)
-                    throw std::invalid_argument("FP8 TMA split-K requires aligned caller partials");
+                if (!partials)
+                    throw std::invalid_argument("FP8 TMA split-K requires caller partials");
                 if (count % Schedule::kBlockTokens == 0)
                     launch.template operator()<true, true>();
                 else

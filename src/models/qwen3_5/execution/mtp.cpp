@@ -1,4 +1,5 @@
 #include "qwen3_5/execution/mtp.h"
+#include "qwen3_5/program/internal.h"
 
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"
@@ -76,8 +77,9 @@ Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35Contex
     (void)max_batch;
     if (cfg_.text.is_moe && w_.mtp.loaded) {
         auto spec = make_qwen35_moe_topology_spec(
-            cfg_, w_.mtp.moe, rid, comm_, max_tokens, w_.mtp.moe.host_experts.has_value(), nullptr,
-            nullptr, ops::EpWireFormat::Bf16, nullptr, ep_sharing_.fully_replicated);
+            cfg_, w_.mtp.moe, rid, comm_, MoeTokenLayout(rid, comm_).capacity(max_tokens),
+            w_.mtp.moe.host_experts.has_value(), nullptr, nullptr, ops::EpWireFormat::Bf16, nullptr,
+            ep_sharing_.fully_replicated);
         for (auto regime : {comm::MoeRegime::Decode, comm::MoeRegime::Prefill}) {
             if (auto* backend = comm_.mtp_backend(regime)) {
                 spec.regime   = regime;
@@ -130,7 +132,7 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
                                                              max_tokens),
         ops::causal_paged_attention_ragged_workspace_capacity_bytes(geom, ctx_.mtp_kv_format, 1,
                                                                     max_tokens, 1, max_batch));
-    aux = std::max(aux, moe_ws_bytes_);
+
     aux = std::max(aux, attention_projection_workspace_bytes(w_.mtp.attn, Hq * D, Hk * D,
                                                              max_tokens, attn_tp_ == 1U));
     aux = std::max(aux, ops::linear_workspace_capacity_bytes(
@@ -171,6 +173,13 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
                                 1, max_batch * static_cast<std::int32_t>(vtp_size_)));
     }
     (void)s.alloc_bytes(aux);
+    if (tc.is_moe) {
+        SizingArena ffn;
+        (void)ffn.alloc_tensor(DType::BF16, {H, max_tokens}); // residual
+        const MoeTokenLayout layout(topo_.rank(rank_), comm_);
+        (void)ffn.alloc_bytes(layout.workspace_bytes(H, max_tokens, moe_ws_bytes_));
+        return std::max(ffn.peak_bytes(), s.peak_bytes());
+    }
     return s.peak_bytes(256);
 }
 
@@ -237,10 +246,19 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
         }
     };
 
+    const auto run_moe = [&](Tensor residual) {
+        MoeTokenLayout(topo_.rank(rank_), comm_)
+            .forward(m.moe, ExpertBankId{tc.num_hidden_layers}, m.post_attention_norm,
+                     tc.rms_norm_eps, *comm_.mtp_backend(regime), moe_ws_bytes_, residual, T,
+                     T_slot, {valid_columns, W}, false, ep_sharing_.fully_replicated, graph_capture,
+                     ws, exec);
+    };
+
     // ZeroSource under coupled DP2 / ADP: participate in VTP embedding + ADP Dense FFN / EP MoE!
     if (zero_source) {
         const std::int32_t pad = std::max(1, T_slot);
         if (vtp_size_ > 1U && (vtp_replicas_ > 1U || adp_size_ > 1U) && comm_.vtp_group != nullptr) {
+            auto embedding = ws.scope();
             Tensor z_ids = ws.alloc_tensor(DType::I32, {pad});
             Tensor z_emb = ws.alloc_tensor(DType::BF16, {H, pad});
             zero_device_bytes_kernel_async(z_ids.memory_span(), exec);
@@ -249,27 +267,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
         }
         if (!tc.is_moe && adp_size_ > 1U && comm_.adp_group != nullptr) {
             run_adp_dense_ffn(nullptr, 0, true);
-        } else if (tc.is_moe && ep_size_ > 1U) {
-            Tensor z_h   = ws.alloc_tensor(DType::BF16, {H, pad});
-            Tensor z_out = ws.alloc_tensor(DType::BF16, {H, pad});
-            zero_device_bytes_kernel_async(z_h.memory_span(), exec);
-            comm::MoeDispatchInput din{};
-            din.hidden          = z_h;
-            din.routing_weights = ops::MoeRoutingInputs{m.moe.control, Tensor{}};
-            din.shared_weights =
-                ops::SharedExpertWeights{m.moe.shared_gate_up.weight, m.moe.shared_down.weight};
-            din.calibration         = m.moe.calibration;
-            din.epilogue            = ops::MoeEpilogue::AddResidual;
-            din.active_tokens       = 0U;
-            din.host_experts        = m.moe.host_experts;
-            din.offload_bank        = ExpertBankId{cfg_.text.num_hidden_layers};
-            din.owned_count         = 0U;
-            din.slot_tokens         = static_cast<std::uint32_t>(pad);
-            din.ep_input_replicated = ep_sharing_.fully_replicated;
-            din.graph_capture_mode  = graph_capture;
-            const MemorySpan mws    = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
-            (void)comm_.mtp_backend(regime)->dispatch_and_compute(din, m.moe.device_experts, z_out,
-                                                                  mws, exec);
+        } else if (tc.is_moe) {
+            run_moe({});
         }
         return;
     }
@@ -443,50 +442,26 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
     }
 
     // Layer 0 FFN (Dense or MoE)
-    if (!tc.is_moe && adp_size_ > 1U && comm_.adp_group != nullptr) {
+    if (tc.is_moe) {
+        run_moe(residual);
+    } else if (adp_size_ > 1U && comm_.adp_group != nullptr) {
         run_adp_dense_ffn(&residual, T, false);
     } else {
         auto fsc = ws.scope();
         Tensor h = ws.alloc_tensor(DType::BF16, {H, T});
         ops::rmsnorm(residual, m.post_attention_norm, h, exec,
                      ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
-        if (!tc.is_moe) {
-            const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
-            Tensor mid                 = ws.alloc_tensor(DType::BF16, {local_I, T});
-            ops::linear_swiglu(h, m.dense.gate_up.weight, mid, m.dense.gate_up.policy, ws, exec);
-            if (tp_size_ == 1U) {
-                ops::linear(mid, m.dense.down.weight, residual, m.dense.down.policy, ws, exec,
-                            ops::LinearEpilogue{.residual = &residual});
-            } else {
-                Tensor proj_out = ws.alloc_tensor(DType::BF16, {H, T});
-                ops::linear(mid, m.dense.down.weight, proj_out, m.dense.down.policy, ws, exec);
-                if (comm_.tp_group != nullptr) {
-                    group_all_reduce_sum(comm_.tp_group, proj_out, exec);
-                }
-                ops::residual_add(proj_out, residual, exec);
-            }
+        const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
+        Tensor mid                 = ws.alloc_tensor(DType::BF16, {local_I, T});
+        ops::linear_swiglu(h, m.dense.gate_up.weight, mid, m.dense.gate_up.policy, ws, exec);
+        if (tp_size_ == 1U) {
+            ops::linear(mid, m.dense.down.weight, residual, m.dense.down.policy, ws, exec,
+                        ops::LinearEpilogue{.residual = &residual});
         } else {
-            comm::MoeDispatchInput din{};
-            din.hidden          = h;
-            din.routing_weights = ops::MoeRoutingInputs{m.moe.control, Tensor{}};
-            din.shared_weights =
-                ops::SharedExpertWeights{m.moe.shared_gate_up.weight, m.moe.shared_down.weight};
-            din.calibration = m.moe.calibration;
-            din.epilogue    = ops::MoeEpilogue::AddResidual;
-            if (valid_columns.data != nullptr) {
-                din.exec_options.validity.valid_columns  = valid_columns;
-                din.exec_options.validity.tokens_per_row = W;
-            }
-            din.active_tokens       = static_cast<std::uint32_t>(T);
-            din.host_experts        = m.moe.host_experts;
-            din.offload_bank        = ExpertBankId{cfg_.text.num_hidden_layers};
-            din.owned_count         = UINT32_MAX;
-            din.slot_tokens         = static_cast<std::uint32_t>(std::max(T, T_slot));
-            din.ep_input_replicated = ep_sharing_.fully_replicated;
-            din.graph_capture_mode  = graph_capture;
-            const MemorySpan mws    = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
-            (void)comm_.mtp_backend(regime)->dispatch_and_compute(din, m.moe.device_experts,
-                                                                  residual, mws, exec);
+            Tensor proj_out = ws.alloc_tensor(DType::BF16, {H, T});
+            ops::linear(mid, m.dense.down.weight, proj_out, m.dense.down.policy, ws, exec);
+            if (comm_.tp_group != nullptr) { group_all_reduce_sum(comm_.tp_group, proj_out, exec); }
+            ops::residual_add(proj_out, residual, exec);
         }
     }
 

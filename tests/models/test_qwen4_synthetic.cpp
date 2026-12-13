@@ -1658,6 +1658,15 @@ TEST_CASE(
             WorkspaceArena ws(storage.span());
             PinnedHostBuffer staging;
             row.multimodal_slices = result.slices;
+            row.input_tokens.assign(result.expanded_tokens.begin(),
+                                    result.expanded_tokens.begin() + 4);
+            row.token_offset                           = 0;
+            row.multimodal_slices.front().media_handle = 0;
+            CHECK_THROWS_AS((void)runner.prepare({&row, 1}, staging, ws, exec), std::runtime_error);
+            dev.synchronize(StreamDomain::Compute);
+            ws.reset();
+            CHECK(pool.stats().free_blocks == 2);
+            row.multimodal_slices = result.slices;
             for (int chunk = 0; chunk < 2; ++chunk) {
                 row.token_offset = 4 * chunk;
                 row.input_tokens.assign(result.expanded_tokens.begin() + row.token_offset,
@@ -1678,7 +1687,7 @@ TEST_CASE(
                 dev.synchronize(StreamDomain::Compute);
                 ws.reset();
             }
-            CHECK(pool.stats().misses == 1);
+            CHECK(pool.stats().misses == 2);
             CHECK(pool.stats().hits == 1);
             CHECK(pool.stats().pinned_entries == 0);
         }
@@ -2395,6 +2404,22 @@ std::vector<model::SequenceStepOutput> run_backend_step_blocking(
 model::ModelLoadOptions speculative_options(const TempArtifact& file);
 model::StepCommand start_prompt(const model::ModelRuntimeDescriptor& desc, std::uint32_t rows);
 
+TEST_CASE("Qwen4 rejects a tokenizer hole below the public vocabulary limit") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_hole_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, false, true, true, false, [](auto& b) {
+        const auto tok = q4_byte_tokenizer();
+        const auto at  = tok.find(R"("id":261)");
+        REQUIRE(at != std::string::npos);
+        const auto obj =
+            std::ranges::find(b.objs, "resource/text/tokenizer.json", &Qwen4SynthBuilder::Obj::id);
+        REQUIRE(obj != b.objs.end());
+        b.payload[obj->offset + at + 7] = std::byte{'2'}; // Move ID 261 to 262.
+    });
+    CHECK_THROWS_WITH_AS(Qwen4InstanceState{speculative_options(file)},
+                         doctest::Contains("contiguous token domain"), std::invalid_argument);
+}
+
 TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibrations") {
     const TempArtifact file{std::filesystem::temp_directory_path() /
                             ("q4_uses_" + std::to_string(::getpid()) + ".ninfer")};
@@ -2538,15 +2563,26 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
             calibrated(b, QType::NVFP4);
             for (const auto* role : {"gate", "up"})
                 use(b, bank + role).auxiliaries = {{div, aux(b, divisors)}};
+            if (uniform)
+                use(b, bank + "down").auxiliaries = {
+                    {div, aux(b, std::vector<float>(dn.size(), 3.F))}};
         });
         const auto w    = load(false, false);
         const auto& cal = w.layers.front().moe.calibration;
         CHECK(cal.gate_up_scalar == (uniform ? 4.F : 0.F));
-        REQUIRE(cal.gate_up_count == divisors.size());
-        REQUIRE(cal.gate_up_scales != nullptr);
-        CHECK(q4_download<float>({reinterpret_cast<const std::byte*>(cal.gate_up_scales),
-                                  divisors.size() * sizeof(float), MemoryKind::Device, 0},
-                                 exec) == divisors);
+        if (uniform) {
+            CHECK(cal.down_scalar == 3.F);
+            CHECK(cal.down_scales == nullptr);
+            CHECK(cal.down_count == 0);
+            CHECK(cal.gate_up_count == 0);
+            CHECK(cal.gate_up_scales == nullptr);
+        } else {
+            REQUIRE(cal.gate_up_count == divisors.size());
+            REQUIRE(cal.gate_up_scales != nullptr);
+            CHECK(q4_download<float>({reinterpret_cast<const std::byte*>(cal.gate_up_scales),
+                                      divisors.size() * sizeof(float), MemoryKind::Device, 0},
+                                     exec) == divisors);
+        }
         // Exercise the integrated L2 -> L1 per-logical-expert NVFP4 execution path end to end.
         auto inst_opt        = speculative_options(file);
         inst_opt.speculative = model::SpeculativeKind::None;
@@ -2896,7 +2932,7 @@ struct HeadStageGroup final : comm::CollectiveGroup {
                 zero_device_bytes_kernel_async(transfer.receive, *exec);
             } else {
                 std::vector<std::byte> zeros(transfer.receive.bytes, std::byte{0});
-                copy_bytes(transfer.receive, {zeros.data(), zeros.size(), MemoryKind::Cpu}, *exec);
+                copy_bytes(transfer.receive, {zeros.data(), zeros.size(), MemoryKind::Cpu});
             }
         }
     }

@@ -256,8 +256,8 @@ Qwen4VisionRunner::Qwen4VisionRunner(const Qwen4Config& cfg, const Qwen4Weights&
                                      vision::VisionOutputPool* pool, comm::CollectiveGroup* tp,
                                      comm::CollectiveGroup* pcp)
     : hidden_(static_cast<std::int32_t>(cfg.text.hidden_size)), store_(std::move(store)),
-      pool_(pool), tp_(tp), pcp_(pcp) {
-    if ((rank.tp.size > 1 && !tp_) || (rank.pcp.size > 1 && !pcp_))
+      pool_(pool), tp_(rank.pcp.rank == 0 ? tp : nullptr), pcp_(pcp) {
+    if ((rank.tp.size > 1 && !tp) || (rank.pcp.size > 1 && !pcp_))
         throw std::invalid_argument("Missing Qwen4 vision broadcast group");
     if (rank.tp.rank == 0 && rank.pcp.rank == 0) {
         if (!pool_ || pool_->bytes_per_feature() != cfg.text.hidden_size * sizeof(std::uint16_t) ||
@@ -325,56 +325,51 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
     auto* ptr    = reinterpret_cast<std::int32_t*>(indices.data);
     std::copy(main_cols.begin(), main_cols.end(), ptr);
     std::copy(hist_cols.begin(), hist_cols.end(), ptr + n);
-    copy_bytes_async(cols.memory_span(), indices, exec);
 
     if (encoder_) {
         const auto block   = pool_->block_features();
         const auto bytes   = pool_->bytes_per_feature();
         std::size_t offset = 0, dest = 0;
+        vision::VisionOutputPool::Batch reservation(*pool_);
         for (const auto& slice : slices) {
             const auto& sl = *slice.ref;
             const auto key = sl.cache_key == Hash128{} ? Hash128{sl.media_handle, sl.temporal_index}
                                                        : sl.cache_key;
-            auto unit      = pool_->acquire_or_lookup(key, sl.token_count);
-            try {
-                if (!unit.cache_hit) {
-                    const auto entry = store_.find(sl.media_handle);
-                    if (!entry || !entry->item)
-                        throw std::runtime_error("Expired Qwen4 media handle");
-                    const auto batch = qwen::vision::build_unit_encoder_batch(
-                        *entry->item, sl.temporal_index, encoder_->config());
-                    if (batch.features != sl.token_count)
-                        throw std::invalid_argument("Qwen4 feature count differs from media slice");
-                    auto scope = ws.scope();
-                    auto output =
-                        ws.alloc_tensor(DType::BF16, {hidden_, static_cast<int>(batch.features)});
-                    const auto size = encoder_->staging_bytes(batch.patches);
-                    encoder_->encode(batch, output, ws, staging.span().subspan(offset, size), exec);
-                    offset += size;
-                    for (std::uint32_t i = 0; i < batch.features; i += block) {
-                        const auto len = bytes * std::min(block, batch.features - i);
-                        copy_bytes_async(pool_->block_span(unit.blocks[i / block]).subspan(0, len),
-                                         output.const_memory_span().subspan(i * bytes, len), exec);
-                    }
+            auto unit      = reservation.acquire_or_lookup(key, sl.token_count);
+            if (unit.needs_encode) {
+                const auto entry = store_.find(sl.media_handle);
+                if (!entry || !entry->item) throw std::runtime_error("Expired Qwen4 media handle");
+                const auto batch = qwen::vision::build_unit_encoder_batch(
+                    *entry->item, sl.temporal_index, encoder_->config());
+                if (batch.features != sl.token_count)
+                    throw std::invalid_argument("Qwen4 feature count differs from media slice");
+                auto scope = ws.scope();
+                auto output =
+                    ws.alloc_tensor(DType::BF16, {hidden_, static_cast<int>(batch.features)});
+                const auto size = encoder_->staging_bytes(batch.patches);
+                encoder_->encode(batch, output, ws, staging.span().subspan(offset, size), exec);
+                offset += size;
+                for (std::uint32_t i = 0; i < batch.features; i += block) {
+                    const auto len = bytes * std::min(block, batch.features - i);
+                    copy_bytes_async(pool_->block_span(unit.blocks[i / block]).subspan(0, len),
+                                     output.const_memory_span().subspan(i * bytes, len), exec);
                 }
-                // Gather now so later units in the same chunk can evict this one.
-                for (auto i = slice.start; i < slice.start + slice.count;) {
-                    const auto len = std::min(block - i % block, slice.start + slice.count - i);
-                    copy_bytes_async(features.memory_span().subspan(dest * bytes, len * bytes),
-                                     pool_->const_block_span(unit.blocks[i / block])
-                                         .subspan((i % block) * bytes, len * bytes),
-                                     exec);
-                    i += len;
-                    dest += len;
-                }
-                pool_->release_pin(key);
-            } catch (...) {
-                // A miss is published on acquisition. Never retain partially encoded features.
-                pool_->reset_all();
-                throw;
             }
+            // Gather now so later units in the same chunk can evict this one.
+            for (auto i = slice.start; i < slice.start + slice.count;) {
+                const auto len = std::min(block - i % block, slice.start + slice.count - i);
+                copy_bytes_async(features.memory_span().subspan(dest * bytes, len * bytes),
+                                 pool_->const_block_span(unit.blocks[i / block])
+                                     .subspan((i % block) * bytes, len * bytes),
+                                 exec);
+                i += len;
+                dest += len;
+            }
+            reservation.commit();
+            pool_->release_pin(key);
         }
     }
+    copy_bytes_async(cols.memory_span(), indices, exec);
     for (auto* group : {tp_, pcp_}) {
         if (group)
             group->enqueue({comm::Collective::Broadcast, features.dtype,

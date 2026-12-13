@@ -161,6 +161,8 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             std::uint32_t feature_count = 0;
             std::size_t staging_bytes   = 0;
         };
+
+        std::optional<vision::VisionOutputPool::Batch> reservations;
         std::vector<VisGatherCopy> vcopies;
         std::vector<VisEncodeMiss> misses;
         std::size_t total_staging_bytes = 0U;
@@ -190,8 +192,9 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                             throw std::runtime_error("Qwen35: vision producer is unavailable");
                         }
                         const Hash128 key = resolve_slice_vision_key(sl);
-                        auto acq = st.vision_output_pool->acquire_or_lookup(key, sl.token_count);
-                        if (!acq.cache_hit) {
+                        if (!reservations) reservations.emplace(*st.vision_output_pool);
+                        auto acq = reservations->acquire_or_lookup(key, sl.token_count);
+                        if (acq.needs_encode) {
                             const auto ent = st.vision_store.find(sl.media_handle);
                             if (ent == nullptr || ent->item == nullptr) {
                                 throw std::runtime_error("Qwen35 vision cache miss without "
@@ -199,6 +202,9 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                             }
                             auto vb = qwen::vision::build_unit_encoder_batch(
                                 *ent->item, sl.temporal_index, *st.model_cfg.vision);
+                            if (vb.features != sl.token_count)
+                                throw std::invalid_argument(
+                                    "Qwen35 feature count differs from media slice");
                             const std::size_t req_stage =
                                 align_up(st.vision_encoder->staging_bytes(vb.patches, 1U), 256U);
                             total_staging_bytes += req_stage;
@@ -254,6 +260,8 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             }
         }
 
+        if (reservations) reservations->commit();
+
         // Broadcast the same extent on every TP/PCP rank, including lanes with no rows.
         if (total > 0) {
             Tensor all_vis_feats = ws.alloc_tensor(DType::BF16, {H, total});
@@ -281,8 +289,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                     }
                 }
             }
-            // ADP lanes are a partition of TP. Broadcasting over TP reaches every lane.
-            group_broadcast(st.comm_bindings.tp_group, all_vis_feats, 0U, exec);
+            // Only the producer's PCP slice has a valid TP root. Populate all PCP roots first.
+            if (rid.pcp.rank == 0U) {
+                group_broadcast(st.comm_bindings.tp_group, all_vis_feats, 0U, exec);
+            }
             group_broadcast(st.comm_bindings.pcp_group, all_vis_feats, 0U, exec);
             if (!h_vis_cols.empty()) {
                 vis_feats_t =

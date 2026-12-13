@@ -131,26 +131,44 @@ TEST_CASE("VisionOutputPool paged allocation, pin/unpin idempotency, cold LRU re
     const Hash128 kB{2, 20};
     const Hash128 kC{3, 30};
 
+    {
+        VisionOutputPool::Batch abandoned(pool);
+        const auto first = abandoned.acquire_or_lookup(kA, 100U);
+        REQUIRE(first.needs_encode);
+        const auto duplicate = abandoned.acquire_or_lookup(kA, 100U);
+        CHECK_FALSE(duplicate.cache_hit);
+        CHECK_FALSE(duplicate.needs_encode);
+        CHECK(duplicate.blocks == first.blocks);
+        CHECK(abandoned.acquire_or_lookup(kB, 128U).needs_encode);
+        CHECK_THROWS_AS((void)abandoned.acquire_or_lookup(kC, 64U), std::runtime_error);
+    }
+    CHECK(pool.stats().free_blocks == 4U);
+    CHECK(pool.stats().hits == 0);
+    VisionOutputPool::Batch batch(pool);
     // Acquire A (100 features -> 2 blocks): miss
-    const auto rA1 = pool.acquire_or_lookup(kA, 100U);
+    const auto rA1 = batch.acquire_or_lookup(kA, 100U);
     CHECK(!rA1.cache_hit);
+    REQUIRE(rA1.needs_encode);
+    batch.commit();
     CHECK(rA1.blocks.size() == 2U);
     CHECK(pool.stats().free_blocks == 2U);
     CHECK(pool.stats().pinned_entries == 1U);
 
     // Re-acquire A while pinned: hit returning exact same blocks
-    const auto rA2 = pool.acquire_or_lookup(kA, 100U);
+    const auto rA2 = batch.acquire_or_lookup(kA, 100U);
     CHECK(rA2.cache_hit);
     CHECK(rA2.blocks == rA1.blocks);
 
     // Acquire B (128 features -> 2 blocks): miss, pool now full (0 free blocks)
-    const auto rB1 = pool.acquire_or_lookup(kB, 128U);
+    const auto rB1 = batch.acquire_or_lookup(kB, 128U);
     CHECK(!rB1.cache_hit);
+    REQUIRE(rB1.needs_encode);
+    batch.commit();
     CHECK(rB1.blocks.size() == 2U);
     CHECK(pool.stats().free_blocks == 0U);
 
     // While both A & B are pinned, acquiring C (64 features) MUST fail (pinned entries never evicted!)
-    CHECK_THROWS_AS((void)pool.acquire_or_lookup(kC, 64U), std::runtime_error);
+    CHECK_THROWS_AS((void)batch.acquire_or_lookup(kC, 64U), std::runtime_error);
 
     // Unpin A (idempotent double release) -> A stays warm in cold LRU
     pool.release_pin(kA);
@@ -159,7 +177,14 @@ TEST_CASE("VisionOutputPool paged allocation, pin/unpin idempotency, cold LRU re
     CHECK(pool.stats().cold_entries == 1U);
 
     // Opportunistic hit on cold LRU entry A re-pins it with zero eviction!
-    const auto rA3 = pool.acquire_or_lookup(kA, 100U);
+    {
+        VisionOutputPool::Batch retry(pool);
+        CHECK(retry.acquire_or_lookup(kA, 100U).cache_hit);
+        CHECK_THROWS_AS((void)retry.acquire_or_lookup(kC, 64U), std::runtime_error);
+    }
+    CHECK(pool.stats().cold_entries == 1);
+    const auto rA3 = batch.acquire_or_lookup(kA, 100U);
+    batch.commit();
     CHECK(rA3.cache_hit);
     CHECK(rA3.blocks == rA1.blocks);
     CHECK(pool.stats().cold_entries == 0U);
@@ -171,13 +196,15 @@ TEST_CASE("VisionOutputPool paged allocation, pin/unpin idempotency, cold LRU re
     CHECK(pool.stats().cold_entries == 2U);
 
     // Acquire C (128 features -> 2 blocks): MUST evict oldest cold entry B, keeping A resident!
-    const auto rC = pool.acquire_or_lookup(kC, 128U);
+    const auto rC = batch.acquire_or_lookup(kC, 128U);
     CHECK(!rC.cache_hit);
+    batch.commit();
     CHECK(rC.blocks.size() == 2U);
     CHECK(pool.stats().evictions == 1U);
 
     // A is still warm in cold LRU -> cache hit!
-    const auto rA4 = pool.acquire_or_lookup(kA, 100U);
+    const auto rA4 = batch.acquire_or_lookup(kA, 100U);
+    batch.commit();
     CHECK(rA4.cache_hit);
     CHECK(rA4.blocks == rA1.blocks);
 

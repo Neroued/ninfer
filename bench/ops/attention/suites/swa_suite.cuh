@@ -61,18 +61,21 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
 
     // Part B: Cyclic-Ring SWA (D=128, Hq=24, Hkv=8 => G=3, DFlash2/DSpark style + Causal/BlockWide)
     {
-        const AttentionHeadGeometry g{128, 24, 8};
-        const std::uint32_t cap = 2048;
-        const std::size_t field_bytes =
-            static_cast<std::size_t>(cap) * g.kv_heads * g.head_dim * 2U;
-        const std::size_t rec_bytes = ((2 * field_bytes) + 255U) & ~std::size_t{255};
-        const std::vector<std::tuple<const char*, CyclicWindowMode, std::int32_t, std::int32_t, std::int32_t, std::uint32_t>> cases = {
-            {"CyclicSym G3 B=1 Q=16 W=1024", CyclicWindowMode::Symmetric, 1, 16, 4096, 1024},
-            {"CyclicSym G3 B=8 Q=16 W=1024", CyclicWindowMode::Symmetric, 8, 16, 4096, 1024},
-            {"CyclicCau G3 B=8 Q=16 W=1024", CyclicWindowMode::Causal,    8, 16, 4096, 1024},
-            {"CyclicBlk G3 B=8 Q=16 W=2048", CyclicWindowMode::BlockWide, 8, 16, 4096, 2048},
+        const std::vector<std::tuple<const char*, AttentionHeadGeometry, CyclicWindowMode, std::int32_t, std::int32_t, std::int32_t, std::uint32_t>> cases = {
+            {"CyclicBlk G3 B=1 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::BlockWide, 1, 16, 4096, 1024},
+            {"CyclicBlk G3 B=8 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::BlockWide, 8, 16, 4096, 1024},
+            {"CyclicSym G3 B=1 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::Symmetric, 1, 16, 4096, 1024},
+            {"CyclicSym G3 B=8 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::Symmetric, 8, 16, 4096, 1024},
+            {"CyclicCau G3 B=8 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::Causal,    8, 16, 4096, 1024},
+            {"CyclicCau G8 B=1 Q=16 W=2048",  {128, 16, 2}, CyclicWindowMode::Causal,    1, 16, 4096, 2048},
+            {"CyclicCau G8 B=8 Q=16 W=2048",  {128, 16, 2}, CyclicWindowMode::Causal,    8, 16, 4096, 2048},
+            {"CyclicBlk G3 B=8 Q=16 W=2048",  {128, 24, 8}, CyclicWindowMode::BlockWide, 8, 16, 4096, 2048},
         };
-        for (const auto& [name, mode, B, Q, L, win] : cases) {
+        for (const auto& [name, g, mode, B, Q, L, win] : cases) {
+            const std::uint32_t cap = std::max<std::uint32_t>(2048U, win);
+            const std::size_t field_bytes =
+                static_cast<std::size_t>(cap) * g.kv_heads * g.head_dim * 2U;
+            const std::size_t rec_bytes = ((2 * field_bytes) + 255U) & ~std::size_t{255};
             DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(B) * rec_bytes);
             fill_u32_pattern_kernel<<<2048, 256, 0, cuda_stream_of(exec)>>>(
                 reinterpret_cast<std::uint32_t*>(arena.data()),

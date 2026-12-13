@@ -198,8 +198,9 @@ int main(int argc, char** argv) {
     std::string desc_csv_out;
     std::string op_mode = "linear"; // linear | split | swiglu | candidates | quant | swiglu_to_packet
     std::vector<std::int32_t> segments;
-    std::int32_t topk   = 16;
-    float clamp_limit   = 0.0F;
+    std::int32_t topk         = 16;
+    std::int32_t token_domain = 0;
+    float clamp_limit         = 0.0F;
     int packet_fanout   = 0; // 0 = off; >=2 = compare raw N*linear vs 1 ActivationPacket + N*linear
 
     for (int i = 1; i < argc; ++i) {
@@ -233,6 +234,7 @@ int main(int argc, char** argv) {
         else if (arg == "--op") op_mode = next();
         else if (arg == "--segments") segments = parse_tokens(next());
         else if (arg == "--topk") topk = std::stoi(next());
+        else if (arg == "--token-domain") token_domain = std::stoi(next());
         else if (arg == "--clamp") clamp_limit = std::stof(next());
         else if (arg == "--packet-fanout") packet_fanout = std::stoi(next());
         else if (arg == "-h" || arg == "--help") {
@@ -526,10 +528,11 @@ int main(int argc, char** argv) {
             derived_ws = linear_swiglu_workspace_capacity_bytes(
                 qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias);
         } else if (op_mode == "candidates") {
-            CandidateSpec spec{.kind = (cand_kind == "top1" ? CandidateKind::Top1
-                                        : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
-                                                                  : CandidateKind::TopK),
-                               .k    = topk};
+            CandidateSpec spec{.kind         = (cand_kind == "top1" ? CandidateKind::Top1
+                                                : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
+                                                                          : CandidateKind::TopK),
+                               .k            = topk,
+                               .token_domain = token_domain > 0 ? token_domain : n};
             derived_ws = linear_candidates_workspace_capacity_bytes(
                 qtype, wb.weight.layout, n, k, spec, policy, min_t, max_t, has_bias);
         } else {
@@ -601,10 +604,11 @@ int main(int argc, char** argv) {
                          : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
                                       flush_ptr, launch);
             } else {
-                CandidateSpec spec{.kind = (cand_kind == "top1" ? CandidateKind::Top1
-                                        : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
-                                                                  : CandidateKind::TopK),
-                                   .k    = topk};
+                CandidateSpec spec{.kind         = (cand_kind == "top1" ? CandidateKind::Top1
+                                                    : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
+                                                                              : CandidateKind::TopK),
+                                   .k            = topk,
+                                   .token_domain = token_domain > 0 ? token_domain : n};
                 const std::int32_t out_rows = (spec.kind == CandidateKind::Top1WithLse) ? 2 : topk;
                 Tensor keys_t(d_keys.span().subspan(
                                   0, static_cast<std::size_t>(out_rows) * t * sizeof(std::int64_t)),

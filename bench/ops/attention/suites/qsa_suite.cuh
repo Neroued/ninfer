@@ -474,6 +474,9 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         {"qsa_prep Q4-35B FP8  B=1   T=2048", 16, 2,   1, 2048, 1},
         {"qsa_prep Q4-35B FP8  B=1   T=4096", 16, 2,   1, 4096, 1},
         {"qsa_prep Q4-35B K8V4 B=1   T=2048", 16, 2,   1, 2048, 3},
+        {"qsa_prep FN     FP8  B=16  T=1",    24, 2,  16,    1, 1},
+        {"qsa_prep FN     FP8  B=1   T=512",  24, 2,   1,  512, 1},
+        {"qsa_prep FN     FP8  B=1   T=2048", 24, 2,   1, 2048, 1},
         {"qsa_prep Q4-27B FP8  B=64  T=1",    24, 4,  64,    1, 1},
         {"qsa_prep Q4-27B FP8  B=1   T=4096", 24, 4,   1, 4096, 1},
     };
@@ -537,13 +540,15 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
             pv_b(dev.device_id(), kv_el * 2U), piq_b(dev.device_id(), iq_el * 2U),
             pik_b(dev.device_id(), ik_el * 2U), qn_b(dev.device_id(), 512), kn_b(dev.device_id(), 512),
             iqn_b(dev.device_id(), 256), ikn_b(dev.device_id(), 256);
-        CUDA_CHECK(cudaMemset(pq_b.data(), 0x3C, pq_b.span().bytes));
-        CUDA_CHECK(cudaMemset(pk_b.data(), 0x3C, pk_b.span().bytes));
-        CUDA_CHECK(cudaMemset(pv_b.data(), 0x3C, pv_b.span().bytes));
-        CUDA_CHECK(cudaMemset(piq_b.data(), 0x3C, piq_b.span().bytes));
-        CUDA_CHECK(cudaMemset(pik_b.data(), 0x3C, pik_b.span().bytes));
-        CUDA_CHECK(cudaMemset(qn_b.data(), 0, 512)); CUDA_CHECK(cudaMemset(kn_b.data(), 0, 512));
-        CUDA_CHECK(cudaMemset(iqn_b.data(), 0, 256)); CUDA_CHECK(cudaMemset(ikn_b.data(), 0, 256));
+        fill_bf16_fast(dev, pq_b.data(), q_el, 811);
+        fill_bf16_fast(dev, pk_b.data(), kv_el, 812);
+        fill_bf16_fast(dev, pv_b.data(), kv_el, 813);
+        fill_bf16_fast(dev, piq_b.data(), iq_el, 814);
+        fill_bf16_fast(dev, pik_b.data(), ik_el, 815);
+        fill_bf16_fast(dev, qn_b.data(), 256, 816);
+        fill_bf16_fast(dev, kn_b.data(), 256, 817);
+        fill_bf16_fast(dev, iqn_b.data(), 128, 818);
+        fill_bf16_fast(dev, ikn_b.data(), 128, 819);
 
         std::vector<std::int32_t> hpos(Q), hval(c.B, c.T), htr(c.B), hrope(static_cast<std::size_t>(Q) * 3U), hro(c.B, 0);
         for (int b = 0; b < c.B; ++b) {

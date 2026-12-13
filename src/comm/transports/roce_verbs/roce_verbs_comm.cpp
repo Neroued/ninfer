@@ -236,8 +236,8 @@ public:
             throw std::invalid_argument("roce_verbs: byte-addressable DType required");
         }
         const std::size_t payload_bytes = call.count * elem_bytes;
-        const auto* src_gpu             = resolve_gpu_ptr(source);
-        auto* dst_gpu                   = resolve_gpu_ptr_mut(destination);
+        const auto* src_gpu = resolve_gpu_ptr(source);
+        auto* dst_gpu = const_cast<std::byte*>(resolve_gpu_ptr(destination));
 
         // Compute TX/RX/local-copy slices for 2-rank collectives.
         const std::byte* tx_src     = nullptr;
@@ -247,25 +247,20 @@ public:
         std::size_t tx_bytes        = 0;
         std::size_t rx_bytes        = 0;
         std::size_t local_copy_len  = 0;
-        const std::byte* raw_tx_ptr = nullptr;
-        const std::byte* raw_rx_ptr = nullptr;
 
         switch (call.operation) {
         case Collective::AllReduce:
             tx_src = src_gpu; local_src = src_gpu; rx_dst = dst_gpu;
             tx_bytes = payload_bytes; rx_bytes = payload_bytes;
-            raw_tx_ptr = source.data; raw_rx_ptr = destination.data;
             break;
         case Collective::Broadcast:
             if (rank_ == call.root) {
                 tx_src = src_gpu; tx_bytes = payload_bytes;
-                raw_tx_ptr = source.data;
                 if (src_gpu != dst_gpu) {
                     local_src = src_gpu; local_copy_dst = dst_gpu; local_copy_len = payload_bytes;
                 }
             } else {
                 rx_dst = dst_gpu; rx_bytes = payload_bytes;
-                raw_rx_ptr = destination.data;
             }
             break;
         case Collective::AllGather: {
@@ -273,8 +268,6 @@ public:
             const std::size_t self_off   = std::size_t(rank_) * payload_bytes;
             tx_src = src_gpu; tx_bytes = payload_bytes;
             rx_dst = dst_gpu + remote_off; rx_bytes = payload_bytes;
-            raw_tx_ptr = source.data;
-            raw_rx_ptr = destination.data + remote_off;
             if (src_gpu != dst_gpu + self_off) {
                 local_src = src_gpu; local_copy_dst = dst_gpu + self_off;
                 local_copy_len = payload_bytes;
@@ -287,8 +280,6 @@ public:
             tx_src = src_gpu + remote_off; tx_bytes = payload_bytes;
             local_src = src_gpu + self_off;
             rx_dst = dst_gpu; rx_bytes = payload_bytes;
-            raw_tx_ptr = source.data + remote_off;
-            raw_rx_ptr = destination.data;
             break;
         }
         case Collective::AllToAll: {
@@ -296,8 +287,6 @@ public:
             const std::size_t self_off   = std::size_t(rank_) * payload_bytes;
             tx_src = src_gpu + remote_off; tx_bytes = payload_bytes;
             rx_dst = dst_gpu + remote_off; rx_bytes = payload_bytes;
-            raw_tx_ptr = source.data + remote_off;
-            raw_rx_ptr = destination.data + remote_off;
             if (src_gpu + self_off != dst_gpu + self_off) {
                 local_src = src_gpu + self_off; local_copy_dst = dst_gpu + self_off;
                 local_copy_len = payload_bytes;
@@ -311,32 +300,10 @@ public:
             (call.operation == Collective::AllGather || call.operation == Collective::AllToAll);
         const std::size_t max_bytes = std::max(tx_bytes, rx_bytes);
         if (is_non_reducing && max_bytes >= kZeroCopyMinBytes) {
-            std::uint32_t src_wid = 0, dst_wid = 0;
-            std::uint64_t src_off = 0, dst_off = 0;
-            const bool tx_ok =
-                (tx_bytes == 0U) || bulk_link_->lookup_window(raw_tx_ptr, tx_bytes, src_wid, src_off);
-            const bool rx_ok =
-                (rx_bytes == 0U) || bulk_link_->lookup_window(raw_rx_ptr, rx_bytes, dst_wid, dst_off);
-            if (tx_ok && rx_ok) {
-                const auto dv = bulk_link_->device_view();
-                DirectOperation dop{};
-                dop.control          = dv.control;
-                dop.state            = dv.state;
-                dop.local_src        = local_src;
-                dop.local_dst        = local_copy_dst;
-                dop.local_copy_bytes = local_copy_len;
-                dop.send_offset      = src_off;
-                dop.recv_offset      = dst_off;
-                dop.send_bytes       = tx_bytes;
-                dop.recv_bytes       = rx_bytes;
-                dop.src_win_id       = src_wid;
-                dop.dst_win_id       = dst_wid;
-                dop.flags            = (tx_bytes ? kDirectFlagSend : 0U) |
-                                       (rx_bytes ? kDirectFlagRecv : 0U);
-                dop.pdl_dependent    = hint.pdl_dependent;
-                launch_direct(dop, *exec);
-                return;
-            }
+            const auto tx = bulk_link_->lookup_window(tx_src, tx_bytes);
+            const auto rx = bulk_link_->lookup_window(rx_dst, rx_bytes);
+            if (try_direct(tx, rx, tx_bytes, rx_bytes, *exec, hint, local_src,
+                           local_copy_dst, local_copy_len)) return;
         }
 
         const bool use_small = (max_bytes <= small_max_bytes());
@@ -398,30 +365,11 @@ public:
         // small_max_bytes() so they never fall back to multi-CTA spinning bulk_transfer_kernel.
         const bool is_one_sided       = (tx_bytes == 0U) || (rx_bytes == 0U);
         const std::size_t zc_min      = is_one_sided ? (small_max_bytes() + 1U) : kZeroCopyMinBytes;
+        WindowLocation tx{}, rx{};
         if (max_bytes >= zc_min) {
-            std::uint32_t src_wid = 0, dst_wid = 0;
-            std::uint64_t src_off = 0, dst_off = 0;
-            const bool tx_ok =
-                (tx_bytes == 0U) || bulk_link_->lookup_window(send_span.data, tx_bytes, src_wid, src_off);
-            const bool rx_ok =
-                (rx_bytes == 0U) || bulk_link_->lookup_window(recv_span.data, rx_bytes, dst_wid, dst_off);
-            if (tx_ok && rx_ok) {
-                const auto dv = bulk_link_->device_view();
-                DirectOperation dop{};
-                dop.control       = dv.control;
-                dop.state         = dv.state;
-                dop.send_offset   = src_off;
-                dop.recv_offset   = dst_off;
-                dop.send_bytes    = tx_bytes;
-                dop.recv_bytes    = rx_bytes;
-                dop.src_win_id    = src_wid;
-                dop.dst_win_id    = dst_wid;
-                dop.flags         = (tx_bytes ? kDirectFlagSend : 0U) |
-                                    (rx_bytes ? kDirectFlagRecv : 0U);
-                dop.pdl_dependent = hint.pdl_dependent;
-                launch_direct(dop, *exec);
-                return;
-            }
+            tx = bulk_link_->lookup_window(send_span.data, tx_bytes);
+            rx = bulk_link_->lookup_window(recv_span.data, rx_bytes);
+            if (try_direct(tx, rx, tx_bytes, rx_bytes, *exec, hint)) return;
         }
 
         const bool use_small = (max_bytes <= small_max_bytes());
@@ -431,8 +379,8 @@ public:
         Operation op{};
         op.send          = dv;
         op.receive       = dv;
-        op.input         = tx_bytes ? resolve_gpu_ptr(send_span) : nullptr;
-        op.output        = rx_bytes ? resolve_gpu_ptr_mut(recv_span) : nullptr;
+        op.input         = tx_bytes ? resolve_gpu_ptr(send_span, tx) : nullptr;
+        op.output        = rx_bytes ? const_cast<std::byte*>(resolve_gpu_ptr(recv_span, rx)) : nullptr;
         op.send_bytes    = tx_bytes;
         op.receive_bytes = rx_bytes;
         op.kind          = kPeerOperation;
@@ -488,22 +436,38 @@ private:
         return static_cast<std::size_t>(dv.capacity);
     }
 
-    const std::byte* resolve_gpu_ptr(ConstMemorySpan span) const {
-        if (span.kind == MemoryKind::HostPinned) {
-            void* dev = nullptr;
-            CUDA_CHECK(cudaHostGetDevicePointer(&dev, const_cast<std::byte*>(span.data), 0));
-            return static_cast<const std::byte*>(dev);
-        }
-        return span.data;
+    bool try_direct(WindowLocation tx, WindowLocation rx, std::size_t tx_bytes,
+                    std::size_t rx_bytes, const ExecutionView& exec, CommExecutionHint hint,
+                    const std::byte* local_src = nullptr, std::byte* local_dst = nullptr,
+                    std::size_t local_bytes = 0) const {
+        if ((tx_bytes && !tx.direct_id) || (rx_bytes && !rx.direct_id)) return false;
+        const auto dv = bulk_link_->device_view();
+        DirectOperation op{};
+        op.control          = dv.control;
+        op.state            = dv.state;
+        op.local_src        = local_src;
+        op.local_dst        = local_dst;
+        op.local_copy_bytes = local_bytes;
+        op.send_offset      = tx.offset;
+        op.recv_offset      = rx.offset;
+        op.send_bytes       = tx_bytes;
+        op.recv_bytes       = rx_bytes;
+        op.src_win_id       = tx.direct_id;
+        op.dst_win_id       = rx.direct_id;
+        op.flags            = (tx_bytes ? kDirectFlagSend : 0U) | (rx_bytes ? kDirectFlagRecv : 0U);
+        op.pdl_dependent    = hint.pdl_dependent;
+        launch_direct(op, exec);
+        return true;
     }
 
-    std::byte* resolve_gpu_ptr_mut(MemorySpan span) const {
-        if (span.kind == MemoryKind::HostPinned) {
-            void* dev = nullptr;
-            CUDA_CHECK(cudaHostGetDevicePointer(&dev, span.data, 0));
-            return static_cast<std::byte*>(dev);
-        }
-        return span.data;
+    const std::byte* resolve_gpu_ptr(ConstMemorySpan span, WindowLocation window = {}) const {
+        if (span.kind != MemoryKind::HostPinned) return span.data;
+        if (!window.gpu_address) window = bulk_link_->lookup_window(span.data, span.bytes);
+        if (window.gpu_address) return window.gpu_address;
+        // Arbitrary, unregistered pinned inputs have no cached mapping.
+        void* dev = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&dev, const_cast<std::byte*>(span.data), 0));
+        return static_cast<const std::byte*>(dev);
     }
 
     model::GroupDescription description_;

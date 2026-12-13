@@ -1,5 +1,6 @@
 #include "comm/internal_plugins.h"
 #include "comm/transports/nccl/varlen_a2a.h"
+#include "comm/transports/window_table.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
 
@@ -14,8 +15,6 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace ninfer::comm {
@@ -165,13 +164,9 @@ public:
     }
 
     void release_device_resources() noexcept {
-        std::lock_guard<std::mutex> lock(win_mu_);
-        for (auto& [id, entry] : sym_windows_) {
-            (void)id;
+        sym_windows_.clear([this](auto& entry) {
             nccl_detail::free_nccl_window(comm_, entry.reg);
-        }
-        sym_windows_.clear();
-        ptr_to_win_.clear();
+        });
         nccl_detail::destroy_device_varlen(comm_, device_varlen_);
     }
 
@@ -220,22 +215,20 @@ public:
         auto reg = nccl_detail::alloc_nccl_window(comm_, bytes, device_id);
         const auto id = next_window_id_.fetch_add(1, std::memory_order_relaxed);
         MemorySpan span{static_cast<std::byte*>(reg.ptr), bytes, MemoryKind::Device, device_id};
-        {
-            std::lock_guard<std::mutex> lock(win_mu_);
-            ptr_to_win_[reg.ptr] = reg.window_opaque;
-            sym_windows_.emplace(id, OwnedWinEntry{reg});
+        try {
+            sym_windows_.add({id, reg});
+        } catch (...) {
+            nccl_detail::free_nccl_window(comm_, reg);
+            throw;
         }
         return SymmetricWindowHandle{id, span, reg.ptr};
     }
 
     void free_symmetric_window(SymmetricWindowHandle handle) noexcept override {
         if (!handle) { return; }
-        std::lock_guard<std::mutex> lock(win_mu_);
-        auto it = sym_windows_.find(handle.id);
-        if (it == sym_windows_.end()) { return; }
-        ptr_to_win_.erase(it->second.reg.ptr);
-        nccl_detail::free_nccl_window(comm_, it->second.reg);
-        sym_windows_.erase(it);
+        sym_windows_.remove(handle.id, [this](auto& entry) {
+            nccl_detail::free_nccl_window(comm_, entry.reg);
+        });
     }
 
     void enqueue(const CollectiveCall& call, ConstMemorySpan source, MemorySpan destination,
@@ -332,13 +325,13 @@ public:
         }
         void* send_win = nullptr;
         void* recv_win = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(win_mu_);
-            auto sit = ptr_to_win_.find(desc.send_base);
-            auto rit = ptr_to_win_.find(desc.recv_base);
-            if (sit != ptr_to_win_.end()) { send_win = sit->second; }
-            if (rit != ptr_to_win_.end()) { recv_win = rit->second; }
-        }
+        sym_windows_.read([&](auto windows) {
+            for (const auto& entry : windows) {
+                if (entry.reg.ptr == desc.send_base) send_win = entry.reg.window_opaque;
+                if (entry.reg.ptr == desc.recv_base) recv_win = entry.reg.window_opaque;
+                if (send_win && recv_win) break;
+            }
+        });
         if (send_win == nullptr || recv_win == nullptr) {
             throw std::invalid_argument(
                 "NcclCollectiveGroup::variable_all_to_all requires buffers allocated via "
@@ -396,12 +389,11 @@ private:
     bool has_unique_id_ = false;
     ncclComm_t comm_    = nullptr;
     struct OwnedWinEntry {
+        std::uint64_t id = 0;
         nccl_detail::NcclRegisteredWindow reg{};
     };
     nccl_detail::DeviceVarlenPtr device_varlen_;
-    mutable std::mutex win_mu_;
-    std::unordered_map<std::uint64_t, OwnedWinEntry> sym_windows_;
-    std::unordered_map<const void*, void*> ptr_to_win_;
+    detail::WindowTable<OwnedWinEntry> sym_windows_;
     std::atomic<std::uint64_t> next_window_id_{1};
 };
 

@@ -679,7 +679,8 @@ void run_qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
          n_tiles * static_cast<std::size_t>(geometry.kv_heads) >= 16U);
     if (use_union) {
         ws_union = workspace.alloc_bytes(n_tiles * common::kQsaUnionTileMaxBytes, 256).data;
-    } else if (is_fast && max_splits_q > 1) {
+    }
+    if (is_fast && max_splits_q > 1) {
         const std::size_t slots =
             static_cast<std::size_t>(Q) * static_cast<std::size_t>(max_splits_q);
         ws_acc = reinterpret_cast<float*>(
@@ -885,18 +886,33 @@ std::size_t qsa_sparse_gqa_workspace_capacity_bytes(AttentionHeadGeometry geomet
     std::size_t peak       = 0;
     const auto check_t     = [&](std::int32_t t) {
         if (t >= min_tokens && t <= max_tokens) {
-            peak = std::max(peak, common::compute_qsa_sparse_gqa_workspace_bytes(
-                                      geometry, kv_format, batch_size * t, sms));
+            const std::int32_t q = batch_size * t;
+            std::size_t bytes =
+                common::compute_qsa_sparse_gqa_workspace_bytes(geometry, kv_format, q, sms);
+            if (t >= 8) {
+                const std::size_t q_tiles = static_cast<std::size_t>(common::div_up(q, 8));
+                const std::size_t b_tiles = static_cast<std::size_t>(batch_size) *
+                                            static_cast<std::size_t>(common::div_up(t, 8));
+                if (b_tiles > q_tiles) {
+                    bytes += common::align_up<256U>((b_tiles - q_tiles) *
+                                                    common::kQsaUnionTileMaxBytes);
+                }
+            }
+            peak = std::max(peak, bytes);
         }
     };
     check_t(min_tokens);
     check_t(max_tokens);
-    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128}) { check_t(bnd); }
-    // Also add headroom for batched union tiles when max_tokens >= 8 (batch * ceil(T/8) > ceil(B*T/8))
-    if (max_tokens >= 8) {
-        const std::size_t b_tiles = static_cast<std::size_t>(batch_size) *
-                                    static_cast<std::size_t>(common::div_up(max_tokens, 8));
-        peak = std::max(peak, common::align_up<256U>(b_tiles * common::kQsaUnionTileMaxBytes));
+    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128, 256, 512}) { check_t(bnd); }
+    for (std::int32_t s = 2; s <= 32; ++s) {
+        const std::int64_t denom =
+            static_cast<std::int64_t>(s - 1) * std::max<std::int64_t>(1, geometry.kv_heads);
+        const std::int64_t q_peak = (static_cast<std::int64_t>(sms) * 2 - 1) / denom;
+        if (q_peak >= 1) {
+            const std::int32_t t_peak = static_cast<std::int32_t>(q_peak / batch_size);
+            check_t(t_peak);
+            check_t(t_peak + 1);
+        }
     }
     return peak;
 }
@@ -919,7 +935,16 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(
     };
     check_t(min_tokens);
     check_t(max_tokens);
-    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128}) { check_t(bnd); }
+    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128, 256, 512}) { check_t(bnd); }
+    for (std::int32_t s = 2; s <= 32; ++s) {
+        const std::int64_t denom =
+            static_cast<std::int64_t>(s - 1) * std::max<std::int64_t>(1, geometry.kv_heads);
+        const std::int64_t q_peak = (static_cast<std::int64_t>(sms) * 2 - 1) / denom;
+        if (q_peak >= 1) {
+            check_t(static_cast<std::int32_t>(q_peak));
+            check_t(static_cast<std::int32_t>(q_peak + 1));
+        }
+    }
     return peak;
 }
 

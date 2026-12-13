@@ -937,5 +937,122 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
                 CHECK(max_abs_diff_bf16_vs_f64(gt, ref_o) < 0.02);
             }
         }
+
+        // 4) Union prefill with split_u > 1 (e.g. N=128 ragged & B=2,T=68 batched with partial/empty valid_cols)
+        {
+            constexpr int N = 128, S = 1;
+            const std::vector<std::int32_t> h_cu = {0, N}, h_tr = {0};
+            std::vector<std::int32_t> h_qp(N, L - 1), h_cnt(N, 64), h_bids(N * 512, 0);
+            for (int q = 0; q < N; ++q) {
+                for (int i = 0; i < 64; ++i) { h_bids[q * 512 + i] = i; }
+            }
+            std::vector<std::uint16_t> h_q(N * geom.query_heads * 256),
+                h_g(N * geom.query_heads * 256);
+            for (auto& x : h_q) { x = float_to_bf16_bits_rn(rng.uniform(-0.7F, 0.7F)); }
+            for (auto& x : h_g) { x = float_to_bf16_bits_rn(rng.uniform(-2.0F, 2.0F)); }
+            DeviceBuffer q_b(dev.device_id(), h_q.size() * 2), g_b(dev.device_id(), h_g.size() * 2),
+                o_b(dev.device_id(), h_q.size() * 2), qp_b(dev.device_id(), N * 4),
+                cu_b(dev.device_id(), (S + 1) * 4), trs_b(dev.device_id(), S * 4),
+                ids_b(dev.device_id(), N * 512 * 4), cnt_b(dev.device_id(), N * 4);
+            h2d_sync(q_b.data(), h_q.data(), q_b.span().bytes);
+            h2d_sync(g_b.data(), h_g.data(), g_b.span().bytes);
+            h2d_sync(qp_b.data(), h_qp.data(), qp_b.span().bytes);
+            h2d_sync(cu_b.data(), h_cu.data(), cu_b.span().bytes);
+            h2d_sync(trs_b.data(), h_tr.data(), trs_b.span().bytes);
+            h2d_sync(ids_b.data(), h_bids.data(), ids_b.span().bytes);
+            h2d_sync(cnt_b.data(), h_cnt.data(), cnt_b.span().bytes);
+
+            RaggedBatchView rb{};
+            rb.cu_seqlens   = Tensor(cu_b.span(), DType::I32, {S + 1});
+            rb.table_rows   = Tensor(trs_b.span(), DType::I32, {S});
+            rb.positions    = Tensor(qp_b.span(), DType::I32, {N});
+            rb.num_seqs     = S;
+            rb.total_tokens = N;
+            rb.max_seqlen   = N;
+
+            const std::size_t ws_b =
+                qsa_sparse_gqa_ragged_workspace_capacity_bytes(geom, fmt, 1, 1024, 1, S, sms);
+            DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+            WorkspaceArena ws(ws_buf.span());
+            SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, N}),
+                                     Tensor(cnt_b.span(), DType::I32, {N})};
+            Tensor out_t(o_b.span(), DType::BF16, {256, geom.query_heads, N});
+            qsa_sparse_gqa(Tensor(q_b.span(), DType::BF16, {256, geom.query_heads, N}),
+                           Tensor(g_b.span(), DType::BF16, {256, geom.query_heads, N}),
+                           main_tr.track, 0, rb, sel, geom, ws, out_t, exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::uint16_t> got_o(h_q.size());
+            d2h_sync(got_o.data(), o_b.data(), o_b.span().bytes);
+            for (int q : {0, 7, 63, 127}) {
+                std::vector<double> ref_o;
+                reference_qsa_sparse_gqa_query_f64(
+                    std::span<const std::uint16_t>(h_q.data() + q * geom.query_heads * 256,
+                                                   geom.query_heads * 256),
+                    std::span<const std::uint16_t>(h_g.data() + q * geom.query_heads * 256,
+                                                   geom.query_heads * 256),
+                    hist_k, hist_v, h_qp[q],
+                    std::span<const std::int32_t>(h_bids.data() + q * 512, 64), geom, true, true,
+                    ref_o);
+                std::vector<std::uint16_t> gt(got_o.begin() + q * geom.query_heads * 256,
+                                              got_o.begin() + (q + 1) * geom.query_heads * 256);
+                CHECK(max_abs_diff_bf16_vs_f64(gt, ref_o) < 0.02);
+            }
+
+            // Batched B=2, T=68 with valid_cols={66, 0}: covers union split_u>1 + padded & empty tiles!
+            constexpr int B = 2, T = 68, Q_bt = B * T;
+            const std::vector<std::int32_t> h_vc = {66, 0}, h_tr2 = {0, 0};
+            std::vector<std::int32_t> h_qp2(Q_bt, L - 1), h_cnt2(Q_bt, 64), h_bids2(Q_bt * 512, 0);
+            for (int q = 0; q < Q_bt; ++q) {
+                for (int i = 0; i < 64; ++i) { h_bids2[q * 512 + i] = i; }
+            }
+            std::vector<std::uint16_t> h_q2(Q_bt * geom.query_heads * 256),
+                h_g2(Q_bt * geom.query_heads * 256);
+            for (auto& x : h_q2) { x = float_to_bf16_bits_rn(rng.uniform(-0.7F, 0.7F)); }
+            for (auto& x : h_g2) { x = float_to_bf16_bits_rn(rng.uniform(-2.0F, 2.0F)); }
+            DeviceBuffer q2_b(dev.device_id(), h_q2.size() * 2),
+                g2_b(dev.device_id(), h_g2.size() * 2), o2_b(dev.device_id(), h_q2.size() * 2),
+                qp2_b(dev.device_id(), Q_bt * 4), vc_b(dev.device_id(), B * 4),
+                tr2_b(dev.device_id(), B * 4), ids2_b(dev.device_id(), Q_bt * 512 * 4),
+                cnt2_b(dev.device_id(), Q_bt * 4);
+            CUDA_CHECK(cudaMemset(o2_b.data(), 0, o2_b.span().bytes));
+            h2d_sync(q2_b.data(), h_q2.data(), q2_b.span().bytes);
+            h2d_sync(g2_b.data(), h_g2.data(), g2_b.span().bytes);
+            h2d_sync(qp2_b.data(), h_qp2.data(), qp2_b.span().bytes);
+            h2d_sync(vc_b.data(), h_vc.data(), vc_b.span().bytes);
+            h2d_sync(tr2_b.data(), h_tr2.data(), tr2_b.span().bytes);
+            h2d_sync(ids2_b.data(), h_bids2.data(), ids2_b.span().bytes);
+            h2d_sync(cnt2_b.data(), h_cnt2.data(), cnt2_b.span().bytes);
+
+            const std::size_t ws_bt =
+                qsa_sparse_gqa_workspace_capacity_bytes(geom, fmt, B, 1, T, sms);
+            DeviceBuffer ws_bt_buf(dev.device_id(), std::max<std::size_t>(ws_bt, 256));
+            WorkspaceArena ws_bt_a(ws_bt_buf.span());
+            SparseBlockSelection sel2{Tensor(ids2_b.span(), DType::I32, {512, T, B}),
+                                      Tensor(cnt2_b.span(), DType::I32, {T, B})};
+            Tensor out2_t(o2_b.span(), DType::BF16, {256, geom.query_heads, T, B});
+            qsa_sparse_gqa(Tensor(q2_b.span(), DType::BF16, {256, geom.query_heads, T, B}),
+                           Tensor(g2_b.span(), DType::BF16, {256, geom.query_heads, T, B}),
+                           main_tr.track, 0, Tensor(qp2_b.span(), DType::I32, {T, B}),
+                           Tensor(vc_b.span(), DType::I32, {B}),
+                           Tensor(tr2_b.span(), DType::I32, {B}), sel2, geom, ws_bt_a, out2_t,
+                           exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::uint16_t> got_o2(h_q2.size());
+            d2h_sync(got_o2.data(), o2_b.data(), o2_b.span().bytes);
+            for (int q : {0, 63, 65}) {
+                std::vector<double> ref_o;
+                reference_qsa_sparse_gqa_query_f64(
+                    std::span<const std::uint16_t>(h_q2.data() + q * geom.query_heads * 256,
+                                                   geom.query_heads * 256),
+                    std::span<const std::uint16_t>(h_g2.data() + q * geom.query_heads * 256,
+                                                   geom.query_heads * 256),
+                    hist_k, hist_v, h_qp2[q],
+                    std::span<const std::int32_t>(h_bids2.data() + q * 512, 64), geom, true, true,
+                    ref_o);
+                std::vector<std::uint16_t> gt(got_o2.begin() + q * geom.query_heads * 256,
+                                              got_o2.begin() + (q + 1) * geom.query_heads * 256);
+                CHECK(max_abs_diff_bf16_vs_f64(gt, ref_o) < 0.02);
+            }
+        }
     }
 }

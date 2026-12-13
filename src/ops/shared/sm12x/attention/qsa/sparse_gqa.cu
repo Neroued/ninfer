@@ -1486,14 +1486,21 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
     const int q_lo_abs = tile.q_start + q_lo_idx;
     const int q_hi_abs = tile.q_start + q_hi_idx;
 
+    const int tile_span = a.is_ragged
+                              ? min(8, a.tokens - tile.q_start)
+                              : min(8, a.tokens - (tile.q_start % a.tokens));
+
     if (tile.kind == QsaUnionTile::kKindEmpty) {
         if (s_idx == 0) {
-            for (int m = 0; m < tile.q_count; ++m) {
+            for (int m = 0; m < tile_span; ++m) {
                 const int q_abs = tile.q_start + m;
-                auto* ob        = static_cast<__nv_bfloat16*>(a.out) +
-                           (static_cast<std::int64_t>(q_abs) * a.geom.query_heads + first_qh) * kD;
-                for (int i = tid; i < G * (kD / 8); i += kThreads) {
-                    common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
+                if (m < tile.q_count) {
+                    auto* ob = static_cast<__nv_bfloat16*>(a.out) +
+                               (static_cast<std::int64_t>(q_abs) * a.geom.query_heads + first_qh) *
+                                   kD;
+                    for (int i = tid; i < G * (kD / 8); i += kThreads) {
+                        common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
+                    }
                 }
                 if (split_u > 1 && tid < G) {
                     const std::int64_t slot0 =
@@ -1510,13 +1517,16 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
     const bool live_hi = kPack2Q ? (((tile.live_mask >> q_hi_idx) & 1U) != 0U) : live_lo;
 
     if (s_idx == 0) {
-        for (int m = warp; m < tile.q_count; m += kWarps) {
-            if (((tile.live_mask >> m) & 1U) == 0U) {
+        for (int m = warp; m < tile_span; m += kWarps) {
+            if (m >= tile.q_count || (((tile.live_mask >> m) & 1U) == 0U)) {
                 const int q_abs = tile.q_start + m;
-                auto* ob        = static_cast<__nv_bfloat16*>(a.out) +
-                           (static_cast<std::int64_t>(q_abs) * a.geom.query_heads + first_qh) * kD;
-                for (int h = 0; h < G; ++h) {
-                    common::store_vec(ob + h * kD + lane * 8, make_uint4(0, 0, 0, 0));
+                if (m < tile.q_count) {
+                    auto* ob = static_cast<__nv_bfloat16*>(a.out) +
+                               (static_cast<std::int64_t>(q_abs) * a.geom.query_heads + first_qh) *
+                                   kD;
+                    for (int h = 0; h < G; ++h) {
+                        common::store_vec(ob + h * kD + lane * 8, make_uint4(0, 0, 0, 0));
+                    }
                 }
                 if (split_u > 1 && lane < G) {
                     const std::int64_t slot0 =

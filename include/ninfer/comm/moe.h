@@ -135,9 +135,6 @@ public:
 
     [[nodiscard]] virtual std::string_view name() const noexcept                         = 0;
     [[nodiscard]] virtual std::size_t workspace_bytes(const MoeTopologySpec& spec) const = 0;
-    // Scheduling hint for L4: true when asymmetric cross-replica token counts (e.g. Hybrid
-    // Decode + Prefill) would amplify collective wire volume via AllGather padding.
-    [[nodiscard]] virtual bool prefers_homogeneous_steps() const noexcept { return false; }
 
     virtual void prepare(const MoeTopologySpec& spec) = 0;
 

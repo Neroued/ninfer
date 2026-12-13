@@ -31,19 +31,12 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.eos_token_ids                 = model_cfg.eos_token_ids;
     runtime_desc.model_spec.max_context_tokens            = effective_max_context_tokens;
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
-    runtime_desc.model_spec.speculative_grammar_decisions = true;
+    runtime_desc.model_spec.thinking_presence_penalty     = model_cfg.text.is_moe ? 1.5f : 0.0f;
     runtime_desc.model_spec.needs_ple_tokens              = model_cfg.text.ple.has_value();
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
     runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
     runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;
     runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
-    if (comm_bindings.moe_backend != nullptr) {
-        auto* dec0 = comm_bindings.moe_backend_for_layer(0, comm::MoeRegime::Decode);
-        auto* pre0 = comm_bindings.moe_backend_for_layer(0, comm::MoeRegime::Prefill);
-        runtime_desc.model_spec.ep_requires_homogeneous_tokens =
-            (dec0 != nullptr && dec0->prefers_homogeneous_steps()) ||
-            (pre0 != nullptr && pre0->prefers_homogeneous_steps());
-    }
     if (config.enable_graph && !offload_moe) {
         runtime_desc.model_spec.graph_buckets =
             common::make_fine_graph_buckets(config.max_batch_size);

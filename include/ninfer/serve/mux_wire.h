@@ -20,6 +20,10 @@
 
 namespace ninfer::serve {
 
+// Resolve the same sampling policy for direct execution, retries, and both PD stages.
+[[nodiscard]] model::SamplingConfig resolve_sampling(const protocol::SamplingParams& params,
+                                                     const frontend::SamplingPreset& defaults);
+
 struct MuxMediaPlaceholder {
     std::uint64_t byte_begin  = 0;
     std::uint64_t byte_end    = 0;
@@ -55,6 +59,7 @@ struct MuxPrefillRequest {
     std::vector<std::uint64_t> segment_boundaries{};
     frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
+    bool count_only = false;
 };
 
 struct MuxPrefillManifest {
@@ -110,6 +115,7 @@ struct MuxDecodeRequest {
     std::vector<std::uint64_t> segment_boundaries{};
     frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
+    bool count_only = false;
 };
 
 struct MuxTokenChunk {
@@ -191,6 +197,7 @@ struct MuxHello {
     Hash128 draft_abi_hash{};
     std::vector<std::byte> pd_layout_blob{};
     std::uint32_t replica_count      = 1;
+    float thinking_presence_penalty  = 0.0f;
 };
 
 struct MuxTelemetryDelta {

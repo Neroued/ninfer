@@ -10,6 +10,14 @@
 
 namespace ninfer::models::qwen::vision {
 
+struct MediaSnapshot {
+    std::vector<std::uint8_t> bytes;
+    Hash128 content_hash;
+};
+
+// One immutable read for both cache identity and decoding, even for mutable local files.
+[[nodiscard]] MediaSnapshot read_media_snapshot(std::string_view uri);
+
 struct MediaCacheKey {
     Hash128 content_hash{};
     MediaModality modality = MediaModality::Image;

@@ -21,6 +21,21 @@ namespace ninfer::protocol {
 parse_openai_responses_request(std::string_view body, const ResponseStateStore* store = nullptr);
 [[nodiscard]] CanonicalRequest parse_anthropic_messages_request(std::string_view body);
 
+[[nodiscard]] bool is_input_count_path(std::string_view path) noexcept;
+[[nodiscard]] std::string encode_input_count(ApiFormat api, std::size_t tokens);
+
+struct ResponseResourceReply {
+    int status;
+    std::string body;
+};
+
+void store_response(ResponseStateStore& store, const CanonicalRequest& request,
+                    const CanonicalCompletion& comp);
+[[nodiscard]] std::optional<ResponseResourceReply> response_resource(ResponseStateStore& store,
+                                                                     std::string_view method,
+                                                                     std::string_view path,
+                                                                     std::string_view query);
+
 // Zero-DOM SSE chunk formatters (append directly to caller's reusable scratch buffer).
 void append_openai_chat_sse_chunk(std::string& out, std::string_view response_id,
                                   std::string_view model, std::int64_t created_ts,

@@ -1,5 +1,6 @@
 #include "common/qwen/vision/media_cache.h"
 
+#include <bit>
 #include <condition_variable>
 #include <exception>
 #include <list>
@@ -20,7 +21,8 @@ struct MediaCacheKeyHash {
 };
 
 std::size_t approx_item_bytes(const PreparedVisionItem& item) noexcept {
-    return sizeof(PreparedVisionItem) + item.patches_bf16.size() * sizeof(std::uint16_t);
+    return sizeof(PreparedVisionItem) + item.patches_bf16.size() * sizeof(std::uint16_t) +
+           item.timestamps.size() * sizeof(double);
 }
 
 struct Flight {
@@ -39,32 +41,26 @@ struct CacheNode {
 
 } // namespace
 
+MediaSnapshot read_media_snapshot(std::string_view uri) {
+    auto bytes        = decode_media_uri(uri);
+    const auto digest = hash128(std::as_bytes(std::span(bytes)));
+    return {std::move(bytes), digest};
+}
+
 Hash128 hash_vision_options(const VisionConfig& cfg,
                             const VisionPreprocessorOptions& opts) noexcept {
-    struct Packed {
-        std::uint32_t patch_size;
-        std::uint32_t temporal_patch_size;
-        std::uint32_t spatial_merge_size;
-        std::uint64_t img_min_px;
-        std::uint64_t img_max_px;
-        std::uint64_t vid_min_px;
-        std::uint64_t vid_max_px;
-        std::uint32_t vid_min_frames;
-        std::uint32_t vid_max_frames;
-        double vid_fps;
-    } packed{
-        cfg.patch_size,
-        cfg.temporal_patch_size,
-        cfg.spatial_merge_size,
-        static_cast<std::uint64_t>(opts.image_min_pixels),
-        static_cast<std::uint64_t>(opts.image_max_pixels),
-        static_cast<std::uint64_t>(opts.video_min_pixels),
-        static_cast<std::uint64_t>(opts.video_max_pixels),
-        static_cast<std::uint32_t>(opts.video_min_frames),
-        static_cast<std::uint32_t>(opts.video_max_frames),
-        opts.video_fps,
-    };
-    return ninfer::hash128(std::as_bytes(std::span<const Packed, 1>(&packed, 1)));
+    Hasher128 h;
+    h.update_value(cfg.patch_size);
+    h.update_value(cfg.temporal_patch_size);
+    h.update_value(cfg.spatial_merge_size);
+    h.update_value(opts.image_min_pixels);
+    h.update_value(opts.image_max_pixels);
+    h.update_value(opts.video_min_pixels);
+    h.update_value(opts.video_max_pixels);
+    h.update_value(opts.video_min_frames);
+    h.update_value(opts.video_max_frames);
+    h.update_value(std::bit_cast<std::uint64_t>(opts.video_fps));
+    return h.finish();
 }
 
 struct MediaPreprocessCache::Impl {

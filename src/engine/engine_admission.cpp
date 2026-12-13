@@ -167,6 +167,8 @@ EngineCore::Impl::try_preempt_victim(ReplicaState& rep, model::RequestId protect
         }
     }
     victim->cp_seq_ids.clear();
+    // Release the imported KV binding but keep tokens[prompt_len:] for exact recovery.
+    victim->imported_from_pd       = false;
     victim->table_row              = context::kInvalidIndex;
     victim->kv_computed_tokens     = 0;
     victim->kv_scheduled_tokens    = 0;

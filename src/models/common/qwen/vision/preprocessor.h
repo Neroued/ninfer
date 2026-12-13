@@ -2,9 +2,11 @@
 
 #include "common/qwen/vision/config.h"
 #include "ninfer/media/decode.h"
+#include "ninfer/model/multimodal.h"
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -35,7 +37,27 @@ struct PreparedVisionItem {
     std::uint32_t feature_count      = 0; // total_patches / (merge * merge)
     std::uint32_t features_per_patch = 0; // 3 * temporal_patch * patch * patch (1536)
     std::vector<std::uint16_t> patches_bf16;
+    std::vector<double> timestamps; // Seconds at the center of each video temporal patch
 };
+
+// A compact prompt keeps one atomic pad per temporal unit until after BPE.
+struct VisionPrompt {
+    std::string text;
+
+    struct Unit {
+        std::size_t byte_begin, byte_end, media_index;
+        std::uint32_t temporal_index;
+    };
+
+    std::vector<Unit> units;
+    std::vector<text::ByteSpan> literals;
+    std::vector<std::size_t> cuts;
+    std::vector<std::size_t> markers;
+};
+
+[[nodiscard]] VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
+                                                std::span<const model::MediaPlaceholder> pads,
+                                                std::span<const PreparedVisionItem> items);
 
 struct VisionEncoderBatch {
     // Non-owning views into PreparedVisionItem::patches_bf16 (caller keeps items alive during encode).

@@ -30,6 +30,7 @@ struct PrepareOptions {
     // When true and the request has media, skip dummy placeholder tokenization so L2
     // MultimodalPreprocessor performs single-pass literal_spans-protected segmented tokenization.
     bool defer_multimodal_tokenization = false;
+    float thinking_presence_penalty    = 0.0f;
 };
 
 struct MediaPlaceholderSpan {
@@ -43,6 +44,13 @@ struct SemanticBoundary {
     std::uint32_t token_offset = 0;
     std::string role;
     bool is_system_or_tools_end = false;
+};
+
+struct SamplingPreset {
+    float temperature      = 0.0f;
+    float top_p            = 1.0f;
+    std::int32_t top_k     = 0;
+    float presence_penalty = 0.0f;
 };
 
 struct PreparedPrompt {
@@ -68,6 +76,7 @@ struct PreparedPrompt {
     QwenChatProtocol chat_protocol = QwenChatProtocol::Legacy;
     bool starts_in_reasoning       = false;
     bool tokenized                 = true;
+    SamplingPreset sampling_defaults{};
 
     [[nodiscard]] bool has_multimodal() const noexcept { return !media_refs.empty(); }
 };
@@ -98,10 +107,14 @@ private:
     std::string matched_;
 };
 
-// Pure-CPU multimodal content fingerprint (XXH3_128bits over canonical kind + URI; zero decoding).
+// Router affinity hint only. Execution-side caches must identify the bytes read by the model.
 [[nodiscard]] Hash128 hash_media_ref(const protocol::MediaRef& ref) noexcept;
 [[nodiscard]] std::vector<context::MultimodalTag>
 build_multimodal_tags(std::span<const protocol::MediaRef> refs, std::uint32_t block_index = 0);
+
+void validate_output_stops(const protocol::CanonicalRequest& request, bool constrained_tools);
+
+enum class ToolOutputStatus : std::uint8_t { Ok, Incomplete, Malformed };
 
 // Incremental per-request output decoder: separates reasoning, content, tool calls, and stops.
 class StreamingOutputDecoder {
@@ -115,6 +128,8 @@ public:
     feed_text(std::string_view text) = 0;
 
     [[nodiscard]] virtual std::vector<protocol::CanonicalStreamDelta> finish() = 0;
+    // A length bound or client stop can interrupt a valid call. A model EOS cannot.
+    [[nodiscard]] std::vector<protocol::CanonicalStreamDelta> finish_for_response(bool interrupted);
 
     [[nodiscard]] virtual bool stopped_by_stop_string() const noexcept              = 0;
     [[nodiscard]] virtual std::string_view matched_stop_string() const noexcept     = 0;
@@ -122,6 +137,11 @@ public:
     [[nodiscard]] virtual const std::string& accumulated_reasoning() const noexcept = 0;
     [[nodiscard]] virtual const std::vector<protocol::ToolCallRecord>&
     completed_tool_calls() const noexcept = 0;
+
+    // After finish(), a partial call has no end delta and never enters completed_tool_calls().
+    [[nodiscard]] virtual ToolOutputStatus tool_output_status() const noexcept {
+        return ToolOutputStatus::Ok;
+    }
 };
 
 // 100% pure-CPU, zero-media text frontend shared by ninfer-serve and ninfer-router.

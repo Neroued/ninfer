@@ -419,12 +419,6 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     }
 
     // Multi-replica coupled execution domain (e.g. DP8 x EP8).
-    // Resolve effective coupled step policy: AG+RS (ep_requires_homogeneous_tokens) auto-upgrades
-    // to StrictHomogeneous so padding never explodes; default HomogeneousFirst preserves Graph+Spec
-    // across pure Decode waves and interleaves ITL-bounded aligned Prefill waves.
-    const CoupledStepMode eff_mode =
-        model_spec.ep_requires_homogeneous_tokens ? CoupledStepMode::StrictHomogeneous
-                                                  : policy.coupled_step_mode;
     const std::uint32_t max_consec_p =
         (policy.coupled_prefill_steps_when_decoding > 0U)
             ? std::min(policy.max_consecutive_prefill_steps,
@@ -452,7 +446,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             choices[i] = Choice::Zero;
             continue;
         }
-        if (eff_mode == CoupledStepMode::AdaptiveHybrid) {
+        if (policy.coupled_step_mode == CoupledStepMode::AdaptiveHybrid) {
             const bool rep_force_prefill =
                 force_prefill || (policy.max_prefill_wait_steps > 0 &&
                                   replica_prefill_wait_steps_[i] >= policy.max_prefill_wait_steps);
@@ -521,7 +515,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     } else if (any_decode && policy.itl_prefill_chunk_cap > 0U) {
         prefill_cap = std::min(prefill_cap, policy.itl_prefill_chunk_cap);
     }
-    const bool allow_pack = (eff_mode == CoupledStepMode::AdaptiveHybrid);
+    const bool allow_pack = (policy.coupled_step_mode == CoupledStepMode::AdaptiveHybrid);
 
     bool any_packed_prefill = false;
     for (std::size_t i = 0; i < offers.size(); ++i) {

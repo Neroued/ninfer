@@ -780,6 +780,59 @@ TEST_CASE("EngineCore triggers Recompute preemption under tight VRAM and recover
     }
 }
 
+TEST_CASE("Recompute restores committed token frequencies across local and remote rows") {
+    EngineConfig cfg;
+    cfg.topology                          = build_topology(ParallelConfig{});
+    cfg.model_spec.context_schema         = make_kv_only_schema(16, 512ULL * 1024);
+    cfg.model_spec.vocab_size             = 512;
+    cfg.enable_prefix_cache               = false;
+    cfg.enable_decode_overlap             = false;
+    cfg.context_config.device_arena_bytes = 4ULL * 1024 * 1024;
+
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+    EngineCore engine(cfg, backend);
+    // Eight one-block rows fill the arena. After three samples the next KV write
+    // crosses the block boundary and forces a new binding for the victims.
+    for (int i = 0; i < 8; ++i) {
+        RequestSpec req;
+        req.prompt_tokens.assign(14, 7 + i);
+        req.max_output_tokens          = 5;
+        req.sampling.frequency_penalty = 0.5f;
+        auto id                        = engine.submit(std::move(req));
+        backend.scripted_tokens[id]    = {'a', 'a', 'b', 'c', 'd'};
+    }
+    int finished = 0;
+    for (int step = 1; step <= 200 && finished < 8; ++step) {
+        (void)engine.tick(step * 1'000'000ULL);
+        for (const auto& ev : engine.poll_events()) {
+            if (ev.finished) {
+                CHECK(ev.finish_reason == FinishReason::Length);
+                ++finished;
+            }
+        }
+    }
+    REQUIRE(finished == 8);
+    REQUIRE(engine.stats().preemptions > 0);
+    std::size_t restored = 0;
+    const std::vector<TokenId> expected{'a', 'a', 'b'};
+    for (const auto& env : backend.submitted_envelopes) {
+        const auto remote = decode_collective_envelope(encode_collective_envelope(env));
+        for (const auto* packet : {&env, &remote}) {
+            for (const auto& row : packet->replica_commands.at(0).work) {
+                if (row.reset_penalties && row.sampling.sampling_position == 3) {
+                    CHECK(row.kind == SequenceWorkKind::Prefill);
+                    CHECK(std::ranges::equal(row.generated_tokens, expected));
+                    ++restored;
+                } else {
+                    CHECK(row.generated_tokens.empty());
+                }
+            }
+        }
+    }
+    CHECK(restored >= 2);
+}
+
 TEST_CASE("EngineCore supports hot ServingRole switch, pause/refit/resume, and StallWatchdog") {
     auto schema = make_kv_only_schema(16, 65536);
 
@@ -1435,6 +1488,9 @@ TEST_CASE("EngineCore sends the two raw tokens preceding each PLE work item") {
             EngineCore engine(cfg, backend);
             run(engine, {41, 42, 43});
             check(0, Kind::Decode, 3, {42, 43});
+            const auto& first = backend.submitted_envelopes.at(0).replica_commands.at(0).work.at(0);
+            REQUIRE(first.reset_penalties);
+            CHECK(std::ranges::equal(first.generated_tokens, std::vector<TokenId>{100}));
             check(1, Kind::Decode, 4, {43, 100});
         }
         {
@@ -1969,7 +2025,6 @@ TEST_CASE("Stage 3: SplitHead+Overlap rollback (abort_discard), penalty guard, 4
         cfg.model_spec.vocab_size                  = 257;
         cfg.model_spec.eos_token_ids               = {kByteEos};
         cfg.model_spec.max_draft_tokens            = 3;
-        cfg.model_spec.speculative_grammar_decisions = true;
         cfg.scheduler.speculative.enabled          = true;
         cfg.scheduler.speculative.max_draft_tokens = 3;
         cfg.context_config.device_arena_bytes      = 16ULL * 1024 * 1024;
@@ -2938,7 +2993,7 @@ TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP 
         CHECK(saw_batch2_rep);
     }
 
-    SUBCASE("ep_requires_homogeneous_tokens forces StrictHomogeneous even when AdaptiveHybrid requested") {
+    SUBCASE("StrictHomogeneous keeps prefill and decode in separate waves") {
         auto schema = make_kv_only_schema(16, 65536);
         ParallelConfig pcfg;
         pcfg.dp_size = 2;
@@ -2950,10 +3005,9 @@ TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP 
         cfg.model_spec.vocab_size                      = 512;
         cfg.model_spec.eos_token_ids                   = {kByteEos};
         cfg.model_spec.graph_buckets                   = {1, 2};
-        cfg.model_spec.ep_requires_homogeneous_tokens  = true;
         cfg.enable_decode_overlap                      = false;
         cfg.context_config.device_arena_bytes          = 16ULL * 1024 * 1024;
-        cfg.scheduler.coupled_step_mode                = CoupledStepMode::AdaptiveHybrid;
+        cfg.scheduler.coupled_step_mode                = CoupledStepMode::StrictHomogeneous;
         cfg.scheduler.max_prefill_wait_steps           = 1;
 
         MockExecutionBackend backend;
@@ -3290,7 +3344,7 @@ TEST_CASE("Pre-PD EngineCore: unlimited max_output_tokens=0, min_tokens, reset_p
         // Second request hits 16-token prefix cache (token_offset > 0) and STILL sets reset_penalties=true!
         const std::size_t prev_envs = backend.submitted_envelopes.size();
         RequestSpec r2;
-        r2.prompt_tokens     = std::vector<TokenId>(20, 7);
+        r2.prompt_tokens     = std::vector<TokenId>(17, 7);
         r2.max_output_tokens = 2;
         (void)engine.submit(std::move(r2));
         (void)engine.tick(100'000'000ULL);
@@ -3298,6 +3352,8 @@ TEST_CASE("Pre-PD EngineCore: unlimited max_output_tokens=0, min_tokens, reset_p
         const auto& w2 = backend.submitted_envelopes[prev_envs].replica_commands[0].work[0];
         CHECK(w2.token_offset > 0U);
         CHECK(w2.reset_penalties);
+        CHECK(w2.input_tokens.size() == 1);
+        CHECK(w2.generated_tokens.empty());
     }
 
     // 2. Idle fatal outcome (step_id == 0, !ok()) latches unhealthy permanently and rejects new submit.

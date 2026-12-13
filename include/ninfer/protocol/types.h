@@ -73,6 +73,8 @@ struct ChatMessage {
     std::string name{};
     std::vector<ToolCallRecord> tool_calls{};
     bool tool_result_is_error = false;
+    std::string input_item_id{};
+    bool tool_output_parts = false;
 
     [[nodiscard]] bool has_media() const noexcept { return !media.empty(); }
 };
@@ -85,11 +87,12 @@ struct ToolDefinition {
 };
 
 struct SamplingParams {
-    float temperature          = 0.0f;
-    std::int32_t top_k         = 0;
-    float top_p                = 1.0f;
-    float min_p                = 0.0f;
-    float presence_penalty     = 0.0f;
+    // Preserve omission until the rendered prompt establishes the reasoning mode.
+    std::optional<float> temperature{};
+    std::optional<std::int32_t> top_k{};
+    std::optional<float> top_p{};
+    float min_p = 0.0f;
+    std::optional<float> presence_penalty{};
     float frequency_penalty    = 0.0f;
     float repetition_penalty   = 1.0f;
     std::optional<std::uint32_t> max_tokens{};
@@ -122,6 +125,7 @@ struct CanonicalRequest {
     std::optional<OutputConstraint> constraint{};
     SamplingParams sampling{};
     std::optional<std::string> previous_response_id{};
+    std::size_t input_item_count = 0;
 };
 
 struct UsageStats {
@@ -182,6 +186,7 @@ struct StoredResponseRecord {
     std::string model;
     std::string compact_json_utf8;
     std::vector<ChatMessage> conversation_history{};
+    std::size_t input_item_count = 0;
 };
 
 class ResponseStateStore {

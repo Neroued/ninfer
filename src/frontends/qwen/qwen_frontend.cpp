@@ -4,7 +4,6 @@
 
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
-#include "ninfer/core/log.h"
 #include "ninfer/text/jinja.h"
 
 #include <algorithm>
@@ -274,13 +273,10 @@ void validate_protocol(const text::JinjaTemplate& tmpl, QwenChatProtocol protoco
 json::MutVal tool_arguments(json::MutDoc& ctx, const protocol::ToolCallRecord& call,
                             std::size_t message, std::size_t index, QwenChatProtocol protocol) {
     const bool qwen4   = protocol == QwenChatProtocol::Qwen4;
-    const auto invalid = [&](std::string reason) {
+    const auto invalid = [&](std::string reason) -> json::MutVal {
         auto diagnostic = "messages[" + std::to_string(message) + "].tool_calls[" +
                           std::to_string(index) + "] ('" + call.name + "'): arguments " + reason;
-        if (qwen4) throw RequestError(RequestErrorKind::InvalidRequest, std::move(diagnostic));
-        // Legacy callers rely on replaying truncated history with an empty argument object.
-        ninfer::log::warn("qwen_frontend", diagnostic + "; coercing history entry to {}");
-        return ctx.obj();
+        throw RequestError(RequestErrorKind::InvalidRequest, std::move(diagnostic));
     };
     std::string_view bytes = call.arguments_json;
     if (qwen4) {
@@ -379,9 +375,12 @@ public:
         pp.chat_protocol = protocol_;
         pp.namespace_id = cfg_.cache_namespace_id;
         pp.constraint   = request.constraint;
+        pp.sampling_defaults = {
+            .temperature = 0.7f, .top_p = 0.8f, .top_k = 20, .presence_penalty = 1.5f};
 
         // Raw completions bypass chat template rendering.
         if (request.api == protocol::ApiFormat::OpenAiCompletions) {
+            validate_output_stops(request, false);
             if (!request.raw_prompt_tokens.empty()) {
                 pp.token_ids = request.raw_prompt_tokens;
             } else {
@@ -413,6 +412,8 @@ public:
         const auto declarations = build_tool_call_output_contract(request.tools);
         pp.tool_contract =
             select_tool_call_contract(declarations, request.tool_choice, cfg_.tool_strict_level);
+
+        validate_output_stops(request, pp.tool_contract && pp.tool_contract->constrained);
 
         // Validate combined constraint + active tools early (both Router & Serve reject non-JSON
         // output constraints combined with active tools).
@@ -633,6 +634,10 @@ public:
         pp.media_placeholders  = std::move(layout.media_placeholders);
         pp.starts_in_reasoning = layout.starts_in_reasoning;
         if (pp.starts_in_reasoning) {
+            pp.sampling_defaults = {.temperature      = 1.0f,
+                                    .top_p            = 0.95f,
+                                    .top_k            = 20,
+                                    .presence_penalty = options.thinking_presence_penalty};
             pp.reasoning_close = qwen4 ? kThinkClose : kCanonicalReasoningCloseSerialization;
         }
         if (!qwen4 && request.continue_final_message && !layout.messages.empty() &&
@@ -794,10 +799,13 @@ public:
                 select_tool_call_contract(decls, request.tool_choice, cfg_.tool_strict_level);
         }
 
+        validate_output_stops(request, contract && contract->constrained);
+        const bool combined =
+            combined_json_tools(prepared ? prepared->constraint : request.constraint, contract);
         return make_qwen_output_decoder(cfg_.tokenizer, cfg_.eos_token_ids, std::move(stops),
                                         starts_in_reasoning, std::move(contract),
                                         prepared ? prepared->chat_protocol : protocol_,
-                                        std::move(continuation));
+                                        std::move(continuation), combined);
     }
 
 private:

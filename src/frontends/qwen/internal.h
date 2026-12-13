@@ -50,10 +50,16 @@ struct PromptLayout {
 
 [[nodiscard]] std::vector<std::size_t> extract_segment_boundaries(text::TemplateOutput& output);
 
+[[nodiscard]] inline bool
+combined_json_tools(const std::optional<OutputConstraint>& body,
+                    const std::shared_ptr<const ToolCallOutputContract>& contract) noexcept {
+    return body && contract && !contract->tools.empty() && !contract->required;
+}
+
 [[nodiscard]] std::unique_ptr<StreamingOutputDecoder>
 make_qwen_output_decoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
                          std::vector<std::string> stop_strings, bool starts_in_reasoning,
                          std::shared_ptr<const ToolCallOutputContract> tool_contract,
-                         QwenChatProtocol protocol, std::string continuation);
+                         QwenChatProtocol protocol, std::string continuation, bool combined);
 
 } // namespace ninfer::frontend::qwen_detail

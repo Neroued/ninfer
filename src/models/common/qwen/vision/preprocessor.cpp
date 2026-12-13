@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -238,25 +239,24 @@ PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
     const int merge                      = static_cast<int>(cfg.spatial_merge_size);
     const int factor                     = patch * merge;
 
-    int target_frames = static_cast<int>(std::llround(src.duration * opts.video_fps));
-    target_frames     = std::clamp(target_frames, static_cast<int>(opts.video_min_frames),
-                                   std::min(static_cast<int>(opts.video_max_frames),
-                                            std::max(1, src.total_frames)));
-    if (target_frames > 1 && (target_frames % tpatch) != 0) {
-        target_frames = std::max(tpatch, (target_frames / tpatch) * tpatch);
+    if (tpatch <= 0 || !std::isfinite(opts.video_fps) || opts.video_fps <= 0 ||
+        !opts.video_min_frames || opts.video_min_frames > opts.video_max_frames) {
+        throw std::invalid_argument("invalid video sampling configuration");
     }
+    const auto total = static_cast<std::uint32_t>(src.total_frames);
+    const auto lo    = std::min(opts.video_min_frames, total);
+    const auto hi    = std::min(opts.video_max_frames, total);
+    const int target_frames =
+        static_cast<int>(std::clamp<double>(src.total_frames / src.fps * opts.video_fps, lo, hi));
     media::decode::VideoSelection sel{};
     sel.source         = src;
-    sel.minimum_frames = 1;
-    if (src.total_frames <= 1 || target_frames <= 1) {
-        sel.indices = {0};
-    } else {
-        sel.indices.reserve(static_cast<std::size_t>(target_frames));
-        for (int i = 0; i < target_frames; ++i) {
-            const int idx = static_cast<int>(
-                std::llround(static_cast<double>(i) * (src.total_frames - 1) / (target_frames - 1)));
-            if (sel.indices.empty() || sel.indices.back() != idx) { sel.indices.push_back(idx); }
-        }
+    sel.minimum_frames = static_cast<int>(lo);
+    sel.indices.reserve(static_cast<std::size_t>(target_frames));
+    for (int i = 0; i < target_frames; ++i) {
+        sel.indices.push_back(target_frames == 1
+                                  ? 0
+                                  : round_even(static_cast<double>(i) * (src.total_frames - 1) /
+                                               (target_frames - 1)));
     }
 
     media::decode::Video video = media::decode::decode_video(bytes, policy, sel);
@@ -264,6 +264,7 @@ PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
     // Pad temporal tail to a multiple of temporal_patch_size by duplicating the last frame.
     while (static_cast<int>(video.frames.size()) % tpatch != 0) {
         video.frames.push_back(video.frames.back());
+        video.indices.push_back(video.indices.back());
     }
     const int num_frames = static_cast<int>(video.frames.size());
     const ResizedDims dims =
@@ -277,6 +278,12 @@ PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
     PreparedVisionItem item{};
     item.modality           = MediaModality::Video;
     item.grid               = {gt, gh, gw};
+    item.timestamps.reserve(static_cast<std::size_t>(gt));
+    for (int t = 0; t < gt; ++t) {
+        const auto first = static_cast<std::size_t>(t * tpatch);
+        const auto last  = static_cast<std::size_t>((t + 1) * tpatch - 1);
+        item.timestamps.push_back((video.indices[first] + video.indices[last]) / (2.0 * video.fps));
+    }
     item.patch_count        = static_cast<std::uint32_t>(gt * gh * gw);
     item.feature_count      = item.patch_count / static_cast<std::uint32_t>(merge * merge);
     item.features_per_patch = static_cast<std::uint32_t>(cfg.patch_width());
@@ -445,6 +452,55 @@ build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionCon
     }
     flush();
     return batches;
+}
+
+VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
+                                  std::span<const model::MediaPlaceholder> pads,
+                                  std::span<const PreparedVisionItem> items) {
+    VisionPrompt out;
+    std::vector<std::size_t> ends;
+    std::size_t cursor = 0;
+    for (const auto& pad : pads) {
+        if (pad.byte_begin < cursor || pad.byte_end > input.rendered_prompt.size() ||
+            pad.byte_end <= pad.byte_begin || pad.media_index >= items.size()) {
+            throw std::invalid_argument("invalid vision placeholder");
+        }
+        out.text.append(input.rendered_prompt.substr(cursor, pad.byte_begin - cursor));
+        const auto& item = items[pad.media_index];
+        if (pad.is_video &&
+            item.timestamps.size() != static_cast<std::size_t>(item.grid.temporal)) {
+            throw std::invalid_argument("video timestamps do not cover temporal grid");
+        }
+        for (std::int32_t t = 0; t < item.grid.temporal; ++t) {
+            if (pad.is_video) {
+                out.text += std::format("<{:.1f} seconds><|vision_start|>", item.timestamps[t]);
+            }
+            const auto begin = out.text.size();
+            out.text.append(
+                input.rendered_prompt.substr(pad.byte_begin, pad.byte_end - pad.byte_begin));
+            out.units.push_back(
+                {begin, out.text.size(), pad.media_index, static_cast<std::uint32_t>(t)});
+            if (pad.is_video) out.text += "<|vision_end|>";
+        }
+        ends.push_back(out.text.size());
+        cursor = pad.byte_end;
+    }
+    out.text.append(input.rendered_prompt.substr(cursor));
+
+    const auto map = [&](std::size_t pos) {
+        const auto next =
+            std::ranges::upper_bound(pads, pos, {}, &model::MediaPlaceholder::byte_end);
+        if (pos > input.rendered_prompt.size() || (next != pads.end() && next->byte_begin < pos)) {
+            throw std::invalid_argument("invalid prompt boundary inside or beyond media");
+        }
+        const auto n = static_cast<std::size_t>(next - pads.begin());
+        return n ? ends[n - 1] + (pos - pads[n - 1].byte_end) : pos;
+    };
+    for (const auto span : input.literal_spans)
+        out.literals.push_back({map(span.begin), map(span.end)});
+    for (const auto cut : input.segment_boundaries) out.cuts.push_back(map(cut));
+    for (const auto marker : input.semantic_byte_boundaries) out.markers.push_back(map(marker));
+    return out;
 }
 
 MropePositions compute_mrope_positions(std::uint32_t seq_len,

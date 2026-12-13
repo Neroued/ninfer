@@ -1,3 +1,7 @@
+#include "common/qwen/vision/media_cache.h"
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include "common/vision/output_pool.h"
 #include "ninfer/context/types.h"
 #include "ninfer/core/memory_planner.h"
@@ -185,6 +189,91 @@ TEST_CASE("VisionOutputPool paged allocation, pin/unpin idempotency, cold LRU re
     CHECK(st.cold_entries == 0U);
     CHECK(st.hits == 0U);
     CHECK(st.misses == 0U);
+}
+
+TEST_CASE("Video sampling pads short tails and expands time, frame guards and byte origins") {
+    using namespace ninfer::models::qwen::vision;
+    const VisionConfig cfg;
+    VisionPreprocessorOptions opts;
+    opts.video_min_pixels   = 1024;
+    const std::string first = "<0.5 seconds><|vision_start|><|video_pad|><|vision_end|>";
+    const std::array<std::string, 4> expected{
+        "<0.0 seconds><|vision_start|><|video_pad|><|vision_end|>", first,
+        first + "<2.0 seconds><|vision_start|><|video_pad|><|vision_end|>",
+        first + "<2.5 seconds><|vision_start|><|video_pad|><|vision_end|>"};
+    std::string y4m = "YUV4MPEG2 W64 H64 F1:1 Ip A1:1 C420jpeg\n";
+    for (const auto& frames : expected) {
+        CAPTURE(frames);
+        y4m += "FRAME\n";
+        y4m.append(64 * 64 * 3 / 2, '\x80');
+        const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(y4m.data()), y4m.size());
+        const auto item  = preprocess_video_bytes(bytes, cfg, opts);
+        constexpr std::string_view source = "a<|video_pad|>xy";
+        const auto end                    = source.size() - 2;
+        const std::array pads{model::MediaPlaceholder{1, end, 0, true}};
+        const std::array spans{text::ByteSpan{end, end + 2}};
+        const std::array<std::size_t, 3> marks{1, end, end + 2};
+        const std::array cuts{end + 1};
+        const model::MultimodalExpandInput input{source, {}, spans, pads, marks, cuts};
+        const auto prompt = expand_vision_prompt(input, pads, std::span(&item, 1));
+        CHECK(prompt.text == "a" + frames + "xy");
+        CHECK(prompt.markers == std::vector<std::size_t>{1, frames.size() + 1, frames.size() + 3});
+        CHECK(prompt.cuts == std::vector<std::size_t>{frames.size() + 2});
+        REQUIRE(prompt.literals.size() == 1);
+        CHECK(prompt.literals.front().begin == frames.size() + 1);
+        CHECK(prompt.literals.front().end == frames.size() + 3);
+        REQUIRE(prompt.units.size() == item.timestamps.size());
+        std::vector<MediaTokenRun> runs;
+        std::uint32_t tokens = 0;
+        std::size_t cursor   = 0;
+        for (const auto& pad : prompt.units) {
+            CHECK(prompt.text.substr(pad.byte_begin, pad.byte_end - pad.byte_begin) ==
+                  "<|video_pad|>");
+            tokens += static_cast<std::uint32_t>(pad.byte_begin - cursor);
+            runs.push_back({tokens, 4, 0, static_cast<std::uint32_t>(runs.size())});
+            tokens += 4;
+            cursor = pad.byte_end;
+        }
+        tokens += static_cast<std::uint32_t>(prompt.text.size() - cursor);
+        const auto rope = compute_mrope_positions(tokens, std::span(&item, 1), runs, cfg);
+        CHECK(rope.rope_delta == -2 * item.grid.temporal);
+        for (const auto& run : runs) {
+            const auto i    = run.token_begin;
+            const auto base = static_cast<std::int32_t>(i - 2 * run.frame_index);
+            CHECK(rope.positions.at(i + 3) == base);
+            CHECK(rope.positions.at(tokens + i + 3) == base + 1);
+            CHECK(rope.positions.at(2 * tokens + i + 3) == base + 1);
+            CHECK(rope.positions.at(i + 4) == base + 2);
+        }
+    }
+}
+
+TEST_CASE("Vision cache identity follows file bytes and preprocessing options") {
+    using namespace ninfer::models::qwen::vision;
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("ninfer-test-media-" + std::to_string(::getpid()));
+    std::ofstream(path) << "abc";
+    const auto file = read_media_snapshot(path.string());
+    std::ofstream(path) << "xyz";
+    const auto changed = read_media_snapshot(path.string());
+    std::filesystem::remove(path);
+    const auto alias = read_media_snapshot("data:;base64,YWJj");
+    CHECK(file.content_hash == alias.content_hash);
+    CHECK(changed.content_hash != file.content_hash);
+    MediaPreprocessCache cache;
+    const auto get = [&](const MediaSnapshot& snapshot, VisionPreprocessorOptions opts = {}) {
+        return cache.get_or_build({snapshot.content_hash, MediaModality::Image,
+                                   hash_vision_options(VisionConfig{}, opts)},
+                                  [] { return PreparedVisionItem{}; });
+    };
+    const auto original = get(file);
+    CHECK(get(alias) == original);
+    CHECK(get(changed) != original);
+    VisionPreprocessorOptions opts;
+    opts.image_max_pixels /= 2;
+    CHECK(get(file, opts) != original);
+    CHECK(cache.stats().hits == 1);
+    CHECK(cache.stats().misses == 3);
 }
 
 } // namespace

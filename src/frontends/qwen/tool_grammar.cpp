@@ -237,7 +237,7 @@ compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& 
     }
 
     const std::string identity = build_cache_identity(*tc, body, prepared.chat_protocol);
-    const bool combined_body   = body.has_value() && !tc->required;
+    const bool combined_body   = combined_json_tools(body, tc);
     auto state = tc->tools.empty()
                      ? nullptr
                      : make_tool_name_constraint(compiler.vocabulary(), prepared.reasoning_close,

@@ -242,9 +242,10 @@ build_multimodal_hook(model::ModelInstance& instance) {
         media.reserve(prepared.media_refs.size());
         for (const auto& ref : prepared.media_refs) {
             media.push_back(model::MediaInput{
-                .kind         = ref.kind,
-                .uri          = ref.uri,
-                .content_hash = frontend::hash_media_ref(ref),
+                .kind = ref.kind,
+                .uri  = ref.uri,
+                // URI hashes are router affinity hints only. The model snapshots the bytes.
+                .content_hash = {},
             });
         }
         std::vector<model::MediaPlaceholder> placeholders;

@@ -3,7 +3,10 @@
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <unordered_set>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -788,6 +791,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
         }
     }
 
+    const auto previous_messages = req.messages.size();
     const Val inp = r.find("input");
     if (inp.is_string()) {
         ChatMessage u;
@@ -795,6 +799,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
         append_text_part(u, inp.as_string());
         req.messages.push_back(std::move(u));
     } else if (inp.is_array()) {
+        std::unordered_set<std::string_view> item_ids;
         for (const Val item : inp.array()) {
             if (!item.is_object()) bad_request("responses input items must be objects", "/input");
             const auto itype = item.find("type").try_string().value_or("");
@@ -803,7 +808,10 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
                 tm.role         = "tool";
                 tm.tool_call_id = std::string(item.find("call_id").try_string().value_or(""));
                 const Val ov    = item.find("output");
-                if (ov.is_string()) {
+                if (ov.is_array()) {
+                    parse_content_into_message(ov, tm);
+                    tm.tool_output_parts = true;
+                } else if (ov.is_string()) {
                     append_text_part(tm, ov.as_string());
                 } else if (ov.valid() && !ov.is_null()) {
                     append_text_part(tm, ov.dump());
@@ -830,10 +838,16 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
                 parse_content_into_message(item.find("content"), cm, false);
                 req.messages.push_back(std::move(cm));
             }
+            if (auto id = item.find("id").try_string()) {
+                if (id->empty() || !item_ids.insert(*id).second)
+                    bad_request("empty or duplicate input item id", "/input");
+                req.messages.back().input_item_id = *id;
+            }
         }
     } else {
         bad_request("responses input must be a string or message array", "/input");
     }
+    req.input_item_count = req.messages.size() - previous_messages;
 
     parse_common_sampling(r, req.sampling);
     parse_tools_openai(r.find("tools"), req.tools);
@@ -1624,6 +1638,244 @@ std::string encode_completion_response(ApiFormat api, const CanonicalCompletion&
         return encode_anthropic_messages_response(comp);
     }
     return encode_openai_chat_response(comp);
+}
+
+bool is_input_count_path(std::string_view path) noexcept {
+    return path == "/v1/responses/input_tokens" || path == "/v1/messages/count_tokens";
+}
+
+std::string encode_input_count(ApiFormat api, std::size_t tokens) {
+    std::string out;
+    Writer w(out);
+    w.begin_obj();
+    if (api == ApiFormat::OpenAiResponses) {
+        w.key("object");
+        w.val_str("response.input_tokens");
+    }
+    w.key("input_tokens");
+    w.val_u64(tokens);
+    w.end_obj();
+    return out;
+}
+
+void store_response(ResponseStateStore& store, const CanonicalRequest& request,
+                    const CanonicalCompletion& comp) {
+    if (request.api != ApiFormat::OpenAiResponses || !request.store_response) return;
+    StoredResponseRecord rec;
+    rec.response_id          = comp.response_id;
+    rec.model                = comp.model;
+    rec.compact_json_utf8    = encode_openai_responses_response(comp);
+    rec.conversation_history = request.messages;
+    rec.input_item_count     = request.input_item_count;
+    rec.conversation_history.push_back(ChatMessage{.role              = "assistant",
+                                                   .content           = comp.content,
+                                                   .reasoning_content = comp.reasoning,
+                                                   .tool_calls        = comp.tool_calls});
+    store.put(std::move(rec));
+}
+
+namespace {
+
+ResponseResourceReply response_error(int status, std::string_view code, std::string_view param,
+                                     std::string_view message) {
+    std::string out;
+    Writer w(out);
+    w.begin_obj();
+    w.key("error");
+    w.begin_obj();
+    w.key("type");
+    w.val_str("invalid_request_error");
+    w.key("code");
+    w.val_str(code);
+    w.key("param");
+    if (param.empty())
+        w.val_null();
+    else
+        w.val_str(param);
+    w.key("message");
+    w.val_str(message);
+    w.end_obj();
+    w.end_obj();
+    return {status, std::move(out)};
+}
+
+void write_input_item(Writer& w, const ChatMessage& msg, std::string_view id, bool include_urls) {
+    w.begin_obj();
+    w.key("id");
+    w.val_str(id);
+    w.key("type");
+    if (!msg.tool_calls.empty()) {
+        const auto& call = msg.tool_calls.front();
+        w.val_str("function_call");
+        w.key("call_id");
+        w.val_str(call.id);
+        w.key("name");
+        w.val_str(call.name);
+        w.key("arguments");
+        w.val_str(call.arguments_json);
+    } else {
+        if (msg.role == "tool") {
+            w.val_str("function_call_output");
+            w.key("call_id");
+            w.val_str(msg.tool_call_id);
+            w.key("output");
+            if (!msg.tool_output_parts) {
+                w.val_str(msg.content);
+                w.end_obj();
+                return;
+            }
+        } else {
+            w.val_str("message");
+            w.key("role");
+            w.val_str(msg.role);
+            w.key("content");
+        }
+        w.begin_arr();
+        for (const auto& part : msg.parts) {
+            w.begin_obj();
+            w.key("type");
+            if (part.kind == ContentPart::Kind::Text) {
+                w.val_str(msg.role == "assistant" ? "output_text" : "input_text");
+                w.key("text");
+                w.val_str(part.text);
+            } else {
+                const auto& ref = msg.media.at(part.media_index);
+                w.val_str("input_" + ref.kind);
+                if (include_urls && ref.kind == "image") {
+                    w.key("image_url");
+                    w.val_str(ref.uri);
+                }
+            }
+            w.end_obj();
+        }
+        w.end_arr();
+    }
+    w.end_obj();
+}
+
+ResponseResourceReply input_page(const StoredResponseRecord& rec, std::string_view query) {
+    std::size_t limit = 20;
+    bool descending   = true;
+    bool include_urls = false;
+    std::optional<std::string_view> after;
+    while (!query.empty()) {
+        const auto amp  = query.find('&');
+        const auto pair = query.substr(0, amp);
+        query.remove_prefix(amp == query.npos ? query.size() : amp + 1);
+        const auto eq    = pair.find('=');
+        const auto key   = pair.substr(0, eq);
+        const auto value = pair.substr(eq == pair.npos ? pair.size() : eq + 1);
+        if (key == "after") {
+            after = value;
+        } else if (key == "limit") {
+            const auto [end, ec] =
+                std::from_chars(value.data(), value.data() + value.size(), limit);
+            if (ec != std::errc{} || end != value.data() + value.size() || !limit || limit > 100)
+                return response_error(400, "invalid_pagination", key, "limit must be in [1,100]");
+        } else if (key == "order") {
+            if (value != "asc" && value != "desc")
+                return response_error(400, "invalid_pagination", key, "order must be asc or desc");
+            descending = value == "desc";
+        } else if (key == "include") {
+            if (!value.empty() && value != "message.input_image.image_url")
+                return response_error(400, "include_not_supported", key, "unsupported include");
+            include_urls = !value.empty();
+        } else {
+            return response_error(400, "unknown_parameter", key, "unknown pagination parameter");
+        }
+    }
+
+    // The last history entry is the generated answer. Earlier turns and instructions
+    // remain available for continuation but are not input items of this response.
+    const auto n     = rec.input_item_count;
+    const auto index = [&](std::size_t i) {
+        return rec.conversation_history.size() - 1 - n + (descending ? n - i - 1 : i);
+    };
+    const auto id = [&](std::size_t i) {
+        const auto& msg = rec.conversation_history[index(i)];
+        if (!msg.input_item_id.empty()) return msg.input_item_id;
+        const char* prefix = msg.role == "tool" ? "fco_" : msg.tool_calls.empty() ? "msg_" : "fc_";
+        return prefix + rec.response_id + "_" + std::to_string(index(i));
+    };
+    std::size_t begin = 0;
+    if (after) {
+        while (begin < n && id(begin) != *after) ++begin;
+        if (begin == n)
+            return response_error(400, "invalid_pagination", "after", "unknown input item");
+        ++begin;
+    }
+    const auto end = std::min(begin + limit, n);
+    std::string out;
+    Writer w(out);
+    w.begin_obj();
+    w.key("object");
+    w.val_str("list");
+    w.key("data");
+    w.begin_arr();
+    for (auto i = begin; i < end; ++i) {
+        write_input_item(w, rec.conversation_history[index(i)], id(i), include_urls);
+    }
+    w.end_arr();
+    w.key("first_id");
+    if (begin == end)
+        w.val_null();
+    else
+        w.val_str(id(begin));
+    w.key("last_id");
+    if (begin == end)
+        w.val_null();
+    else
+        w.val_str(id(end - 1));
+    w.key("has_more");
+    w.val_bool(end < n);
+    w.end_obj();
+    return {200, std::move(out)};
+}
+
+} // namespace
+
+std::optional<ResponseResourceReply> response_resource(ResponseStateStore& store,
+                                                       std::string_view method,
+                                                       std::string_view path,
+                                                       std::string_view query) {
+    constexpr std::string_view base = "/v1/responses/";
+    if (!path.starts_with(base)) return std::nullopt;
+    path.remove_prefix(base.size());
+    if (method == "POST" && path == "compact") {
+        return response_error(400, "compaction_not_supported", "context_management",
+                              "Responses compaction is not supported");
+    }
+    const auto slash  = path.find('/');
+    const auto id     = path.substr(0, slash);
+    const auto action = path.substr(id.size());
+    if (id.empty()) return std::nullopt;
+    const auto missing = [&] {
+        return response_error(404, "response_not_found", "response_id", "response not found");
+    };
+    if (method == "DELETE" && action.empty()) {
+        if (!store.erase(id)) return missing();
+        std::string out;
+        Writer w(out);
+        w.begin_obj();
+        w.key("id");
+        w.val_str(id);
+        w.key("object");
+        w.val_str("response.deleted");
+        w.key("deleted");
+        w.val_bool(true);
+        w.end_obj();
+        return ResponseResourceReply{200, std::move(out)};
+    }
+    if (method == "POST" && action == "/cancel") {
+        if (!store.get(id)) return missing();
+        return response_error(400, "background_not_supported", {},
+                              "only background responses can be cancelled");
+    }
+    if (method != "GET" || (!action.empty() && action != "/input_items")) return std::nullopt;
+    auto rec = store.get(id);
+    if (!rec) return missing();
+    if (action == "/input_items") return input_page(*rec, query);
+    return ResponseResourceReply{200, std::move(rec->compact_json_utf8)};
 }
 
 std::string encode_error_json(int http_status, std::string_view error_type,

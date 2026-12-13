@@ -16,6 +16,10 @@ if(TARGET ninfer_qwen3_5)
   target_link_libraries(ninfer_runtime PRIVATE ninfer_qwen3_5)
   target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_QWEN3_5=1)
 endif()
+if(TARGET ninfer_qwen4)
+  target_link_libraries(ninfer_runtime PRIVATE ninfer_qwen4)
+  target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_QWEN4=1)
+endif()
 ninfer_apply_warnings(ninfer_runtime)
 
 if(TARGET ninfer_device)
@@ -49,6 +53,7 @@ ninfer_assert_no_link_dependency(ninfer-router
   ninfer_media
   ninfer_qwen_vision
   ninfer_qwen3_5
+  ninfer_qwen4
   ninfer_gpu_runtime
   ninfer_gpu_internal
 )

@@ -12,6 +12,11 @@ add_library(ninfer_qwen4 STATIC
   execution/mtp.cpp
   program/vision.cpp
   program/step_meta.cpp
+  program/resources.cpp
+  program/prefill.cpp
+  program/decode.cpp
+  program/speculative.cpp
+  program/model_instance.cpp
   ple/parameters.cpp
   ple/hash.cpp
   ple/host_table.cpp

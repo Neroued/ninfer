@@ -5,8 +5,8 @@
 #include "qwen4/program/vision.h"
 
 #include <algorithm>
-#include <cstring>
 #include <climits>
+#include <cstring>
 #include <stdexcept>
 
 namespace ninfer::models::qwen4 {
@@ -73,7 +73,8 @@ struct Payload {
     }
 
     std::size_t ids, positions, rope, cu, pair_cu, skip, previous_rope, ple, last;
-    std::size_t draft_pos, draft_rope, draft_valid, working, cap, cap_destination, masks;
+    std::size_t draft_pos, draft_rope, draft_valid, working;
+    std::size_t cap, raw_cap, cap_source, cap_destination, masks;
 
     Payload(std::size_t header, std::size_t n, std::size_t b, std::size_t drafts,
             std::size_t caps) {
@@ -92,34 +93,45 @@ struct Payload {
         draft_valid     = add(drafts);
         working         = add(b, sizeof(std::int64_t));
         cap             = add(caps);
+        raw_cap         = add(caps);
+        cap_source      = add(caps, sizeof(std::int64_t));
         cap_destination = add(caps, sizeof(std::int64_t));
         masks           = builder.finish(64);
     }
 };
 
 ops::SamplingConfig sampling(const model::SequenceStepWork& row, const Tensor& counts,
-                             std::span<const TokenId> eos) {
+                             std::span<const TokenId> eos, Qwen4SamplingFlags& flags) {
     const auto& s = row.sampling;
     ops::SamplingConfig sc{};
-    sc.temperature = s.temperature;
-    if (s.top_k > 0) sc.top_k = std::min(s.top_k, ops::kSamplerCandidateCap);
+    sc.temperature        = s.temperature;
+    sc.top_k              = (s.top_k > 0) ? std::min(s.top_k, ops::kSamplerCandidateCap)
+                                          : ops::kSamplerCandidateCap;
     sc.top_p              = s.top_p;
     sc.min_p              = s.min_p;
     sc.presence_penalty   = s.presence_penalty;
     sc.frequency_penalty  = s.frequency_penalty;
     sc.repetition_penalty = s.repetition_penalty;
     sc.seed               = s.seed;
-    if (s.return_logprobs)
-        sc.logprob_top_k = std::min<std::uint32_t>(s.top_logprobs, ops::kSamplerCandidateCap);
-    if (sc.presence_penalty || sc.frequency_penalty || sc.repetition_penalty != 1.0F) {
+    if (s.return_logprobs) {
+        sc.logprob_top_k = std::min<std::int32_t>(static_cast<std::int32_t>(s.top_logprobs),
+                                                  common::kMaxTopLogprobs);
+        flags.any_logprobs     = true;
+        flags.max_top_logprobs = std::max(flags.max_top_logprobs, sc.logprob_top_k);
+    }
+    const bool has_pen = (sc.presence_penalty != 0.0F || sc.frequency_penalty != 0.0F ||
+                          sc.repetition_penalty != 1.0F);
+    if (has_pen) {
         if (!counts.data || counts.dtype != DType::I32 ||
             row.table_row >= static_cast<std::uint32_t>(counts.ne[1]))
             throw std::invalid_argument("Qwen4 sampling penalties require row token counts");
-        sc.token_counts = static_cast<const std::int32_t*>(counts.slice(1, row.table_row, 1).data);
+        sc.token_counts     = static_cast<const std::int32_t*>(counts.slice(1, row.table_row, 1).data);
+        flags.any_penalties = true;
     }
     if (!s.ignore_eos && row.min_tokens_remaining) {
-        sc.min_tokens_remaining = static_cast<std::int32_t>(row.min_tokens_remaining);
-        const auto ban          = [&](TokenId id) {
+        sc.min_tokens_remaining = static_cast<std::int32_t>(
+            std::min<std::uint32_t>(row.min_tokens_remaining, 65536U));
+        const auto ban = [&](TokenId id) {
             const auto end = sc.banned_tokens + sc.num_banned_tokens;
             if (id < 0 || std::find(sc.banned_tokens, end, id) != end) return;
             if (sc.num_banned_tokens == ops::SamplingConfig::kMaxBannedTokens)
@@ -129,25 +141,46 @@ ops::SamplingConfig sampling(const model::SequenceStepWork& row, const Tensor& c
         for (auto id : eos) ban(id);
         for (auto id : s.stop_token_ids) ban(id);
     }
+    if (sc.temperature > 0.0F || has_pen || s.return_logprobs || sc.num_banned_tokens > 0) {
+        flags.any_masked_or_stochastic = true;
+    }
     return sc;
 }
+
 } // namespace
 
 Qwen4StepMeta::Qwen4StepMeta(const Qwen4Config& cfg, const Qwen4Weights& weights,
                              std::int32_t max_tokens, std::int32_t max_batch,
-                             std::int32_t max_width, std::int32_t device_id)
+                             std::int32_t max_width, std::int32_t device_id,
+                             std::uint32_t max_flight_slots, bool force_full_vocab_mask)
     : layout_(common::StepMetaLayout::build(
-          max_batch, max_width, cfg.text.vocab_size, weights.vocab_shard_begin,
-          weights.vocab_shard_rows > 0 ? weights.vocab_shard_rows
-                                       : static_cast<int>(cfg.text.vocab_size))),
+          max_batch, max_width, cfg.text.vocab_size,
+          force_full_vocab_mask ? 0 : weights.vocab_shard_begin,
+          (force_full_vocab_mask || weights.vocab_shard_rows <= 0)
+              ? static_cast<int>(cfg.text.vocab_size)
+              : weights.vocab_shard_rows)),
       eos_(cfg.eos_token_ids), max_tokens_(max_tokens) {
-    if (max_tokens <= 0 || max_batch <= 0 || max_width <= 0)
+    if (max_tokens <= 0 || max_batch <= 0 || max_width <= 0 || max_flight_slots == 0U)
         throw std::invalid_argument("Invalid Qwen4 step capacity");
     const auto drafts = static_cast<std::size_t>(max_batch) * (max_width - 1);
     const Payload p(layout_.header_bytes, max_tokens, max_batch, drafts, max_tokens);
-    const auto bytes = p.masks + (layout_.total_bytes - layout_.grammar_masks_off);
-    pinned_          = PinnedHostBuffer(bytes);
-    device_          = DeviceBuffer(device_id, bytes);
+    const std::size_t mask_bytes = layout_.total_bytes - layout_.grammar_masks_off;
+    const auto bytes             = p.masks + mask_bytes;
+    const std::size_t dec_bytes  = (layout_.header_bytes - layout_.decision_begin_off) + mask_bytes;
+    pinned_slots_.reserve(max_flight_slots);
+    decision_slots_.reserve(max_flight_slots);
+    for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
+        pinned_slots_.emplace_back(bytes);
+        decision_slots_.emplace_back(dec_bytes);
+    }
+    device_ = DeviceBuffer(device_id, bytes);
+}
+
+std::size_t Qwen4StepMeta::pinned_bytes_total() const noexcept {
+    std::size_t sum = 0;
+    for (const auto& b : pinned_slots_) sum += b.size();
+    for (const auto& b : decision_slots_) sum += b.size();
+    return sum;
 }
 
 Qwen4StepView Qwen4StepMeta::stage_ragged(std::span<const model::SequenceStepWork> rows,
@@ -168,8 +201,11 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
                                    const Qwen4StageOptions& opts) {
     const bool ragged = width == 0;
     if (rows.size() > static_cast<std::size_t>(layout_.max_batch) || width > layout_.max_w ||
-        opts.padded_rows > layout_.max_batch || (ragged && opts.padded_rows))
+        opts.padded_rows > layout_.max_batch || (ragged && opts.padded_rows) ||
+        opts.flight_slot >= pinned_slots_.size())
         throw std::invalid_argument("Invalid Qwen4 physical step shape");
+    if (!opts.work_to_slot.empty() && opts.work_to_slot.size() != rows.size())
+        throw std::invalid_argument("Invalid Qwen4 work_to_slot size");
     const int b       = std::max(static_cast<int>(rows.size()), opts.padded_rows);
     std::size_t total = static_cast<std::size_t>(b) * width;
     if (ragged) {
@@ -183,9 +219,10 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
     const int n = static_cast<int>(total);
     const int k = std::max(0, width - 1);
     auto l      = layout_;
-    const Payload p(l.header_bytes, n, b, k * b, opts.captures.size());
+    const Payload p(l.header_bytes, n, b, static_cast<std::size_t>(k) * b, opts.captures.size());
     l.grammar_masks_off = p.masks;
-    auto* host          = pinned_.data();
+    auto& pinned        = pinned_slots_[opts.flight_slot];
+    auto* host          = pinned.data();
     std::memset(host, 0, p.masks);
     const auto i32 = [&](std::size_t off) { return reinterpret_cast<std::int32_t*>(host + off); };
     const auto i64 = [&](std::size_t off) { return reinterpret_cast<std::int64_t*>(host + off); };
@@ -198,21 +235,26 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
     auto* pair_cu          = i32(p.pair_cu);
     std::size_t mask_words = 0;
     Qwen4StepView v{};
-    v.batch  = b;
-    v.width  = width;
-    v.tokens = n;
+    v.batch             = b;
+    v.width             = width;
+    v.tokens            = n;
+    v.grammar_masks_off = p.masks;
+
+    // Initialize every slot to inactive/cold defaults first so work_to_slot gaps stay branchless.
     for (int r = 0; r < b; ++r) {
-        i64(p.working)[r] = r * mtp_tail_stride;
-        i32(p.ple)[2 * r] = i32(p.ple)[2 * r + 1] = -1;
-        if (static_cast<std::size_t>(r) >= rows.size()) {
-            i64(l.state_src_off)[r] = i64(l.state_dst_off)[r] = -1;
-            i32(p.last)[r]                                    = -1;
-            cu[r + 1]                                         = cu[r];
-            pair_cu[r + 1]                                    = pair_cu[r];
-            configs[r]                                        = {};
-            continue;
-        }
-        const auto& row  = rows[r];
+        i64(p.working)[r]       = static_cast<std::int64_t>(r) * static_cast<std::int64_t>(mtp_tail_stride);
+        i32(p.ple)[2 * r]       = -1;
+        i32(p.ple)[2 * r + 1]   = -1;
+        i64(l.state_src_off)[r] = -1;
+        i64(l.state_dst_off)[r] = -1;
+        i32(p.last)[r]          = -1;
+        configs[r]              = {};
+    }
+
+    for (std::size_t wi = 0; wi < rows.size(); ++wi) {
+        const int r = opts.work_to_slot.empty() ? static_cast<int>(wi) : opts.work_to_slot[wi];
+        if (r < 0 || r >= b) throw std::invalid_argument("Invalid Qwen4 remapped row slot");
+        const auto& row  = rows[wi];
         const int extent = std::min<std::uint32_t>(row.draft_budget, k);
         const int count  = ragged ? static_cast<int>(row.input_tokens.size())
                                   : (row.kind == model::SequenceWorkKind::Prefill
@@ -233,8 +275,8 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
         i32(l.tokens_off)[r]       = row.input_tokens.empty() ? 0 : row.input_tokens.front();
         i32(l.positions_off)[r]    = start;
         i32(l.prev_pos_off)[r]     = pair_start;
-        i32(l.table_rows_off)[r]   = row.table_row;
-        i32(l.use_gpu_prev_off)[r] = row.use_gpu_prev_token;
+        i32(l.table_rows_off)[r]   = static_cast<std::int32_t>(row.table_row);
+        i32(l.use_gpu_prev_off)[r] = row.use_gpu_prev_token ? 1 : 0;
         i32(l.live_rows_off)[r]    = 1;
         i32(l.extents_off)[r]      = extent;
         i32(l.valid_cols_off)[r]   = count;
@@ -251,7 +293,7 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
         const auto entry  = opts.vision && delta.host_positions_handle
                                 ? opts.vision->find(delta.host_positions_handle)
                                 : nullptr;
-        if (delta.host_positions_handle && (!entry || entry->mrope_positions.empty()))
+        if (opts.vision && delta.host_positions_handle && (!entry || entry->mrope_positions.empty()))
             throw std::invalid_argument("Missing Qwen4 M-RoPE prompt positions");
         const std::array deltas{delta.t_delta, delta.h_delta, delta.w_delta};
         const auto rope = [&](int axis, int position) {
@@ -287,12 +329,21 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
                 i32(p.draft_rope)[3 * slot + axis] = rope(axis, position);
         }
 
-        configs[r] = sampling(row, opts.token_counts, eos_);
-        if (row.has_grammar_mask && !row.grammar_mask.empty()) {
-            (void)common::pack_compact_grammar_mask_row(
-                l, device_.data(), configs[r], row.grammar_mask, ragged ? 1 : 1 + extent,
-                reinterpret_cast<std::uint32_t*>(host + p.masks), mask_words,
-                row.grammar_mask_word_begin);
+        if (!opts.skip_sampling_configs) {
+            configs[r] = sampling(row, opts.token_counts, eos_, v.sampling_flags);
+            if (row.has_grammar_mask && !row.grammar_mask.empty()) {
+                (void)common::pack_compact_grammar_mask_row(
+                    l, device_.data(), configs[r], row.grammar_mask, ragged ? 1 : 1 + extent,
+                    reinterpret_cast<std::uint32_t*>(host + p.masks), mask_words,
+                    row.grammar_mask_word_begin);
+                v.sampling_flags.any_masked_or_stochastic = true;
+            }
+        }
+    }
+    if (ragged) {
+        for (int r = static_cast<int>(rows.size()); r < b; ++r) {
+            cu[r + 1]      = cu[r];
+            pair_cu[r + 1] = pair_cu[r];
         }
     }
     v.pairs             = pair_cu[b];
@@ -325,22 +376,116 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
         v.draft_valid     = tensor(p.draft_valid, {b, k});
     }
     for (const auto& cap : opts.captures) {
-        const int r = static_cast<int>(cap.work_index);
-        if (cap.work_index >= rows.size() || !cap.cap_cols ||
-            cap.cap_cols > static_cast<std::uint32_t>(cu[r + 1] - cu[r]))
+        if (cap.work_index >= rows.size())
+            throw std::invalid_argument("Invalid Qwen4 checkpoint work_index");
+        const int r = opts.work_to_slot.empty() ? static_cast<int>(cap.work_index)
+                                                : opts.work_to_slot[cap.work_index];
+        const int row_len = i32(l.valid_cols_off)[r];
+        if (!cap.cap_cols || cap.cap_cols > static_cast<std::uint32_t>(row_len))
             throw std::invalid_argument("Invalid Qwen4 checkpoint prefix");
         const auto i              = v.captures.size();
         const int cols            = static_cast<int>(cap.cap_cols);
+        const std::int64_t src_st = static_cast<std::int64_t>(cap.src_state_offset);
+        const std::int64_t dst_st = static_cast<std::int64_t>(cap.dst_state_offset);
+        const std::int64_t liv_st = static_cast<std::int64_t>(cap.live_state_offset);
         i32(p.cap)[i]             = cols - i32(p.skip)[r];
-        i64(p.cap_destination)[i] = static_cast<std::int64_t>(cap.dst_state_offset);
-        v.captures.push_back(
-            {r, (ragged ? cu[r] : width * r) + cols - 1, ragged ? pair_cu[r] : width * r,
-             ragged ? pair_cu[r + 1] - pair_cu[r] : width,
-             tensor(p.cap + sizeof(std::int32_t) * i, {1}),
-             tensor(p.cap_destination + sizeof(std::int64_t) * i, {1}, DType::I64)});
+        i32(p.raw_cap)[i]         = cols;
+        i64(p.cap_source)[i]      = src_st;
+        i64(p.cap_destination)[i] = dst_st;
+        v.captures.push_back(Qwen4Capture{
+            .row                    = r,
+            .conditioning_column    = (ragged ? cu[r] : width * r) + cols - 1,
+            .pair_begin             = ragged ? pair_cu[r] : width * r,
+            .pair_count             = ragged ? pair_cu[r + 1] - pair_cu[r] : width,
+            .raw_cap_cols_host      = cols,
+            .src_state_offset_host  = src_st,
+            .dst_state_offset_host  = dst_st,
+            .live_state_offset_host = liv_st,
+            .cap_cols               = tensor(p.cap + sizeof(std::int32_t) * i, {1}),
+            .raw_cap_cols           = tensor(p.raw_cap + sizeof(std::int32_t) * i, {1}),
+            .source                 = tensor(p.cap_source + sizeof(std::int64_t) * i, {1}, DType::I64),
+            .destination            = tensor(p.cap_destination + sizeof(std::int64_t) * i, {1}, DType::I64),
+        });
     }
     const auto bytes = p.masks + mask_words * sizeof(std::uint32_t);
-    copy_bytes_async(device_.span().subspan(0, bytes), pinned_.span().subspan(0, bytes), exec);
+    copy_bytes_async(device_.span().subspan(0, bytes), pinned.span().subspan(0, bytes), exec);
     return v;
 }
+
+Qwen4SamplingFlags Qwen4StepMeta::stage_decision(
+    std::span<const model::SequenceStepWork> rows, const Qwen4StepView& view,
+    const model::DecisionBatch& batch, bool is_spec, const Tensor& token_counts,
+    std::uint32_t flight_slot, const ExecutionView& exec,
+    std::span<const std::int32_t> work_to_slot) {
+    if (flight_slot >= decision_slots_.size())
+        throw std::invalid_argument("Invalid Qwen4 decision flight_slot");
+    auto l                     = layout_;
+    l.grammar_masks_off        = view.grammar_masks_off;
+    const std::size_t base_off = l.decision_begin_off;
+    const std::size_t hdr_sz   = l.header_bytes - base_off;
+    auto& dpin                 = decision_slots_[flight_slot];
+    auto* base                 = dpin.data();
+    std::memset(base, 0, hdr_sz);
+
+    auto* h_live  = reinterpret_cast<std::int32_t*>(base + (l.live_rows_off - base_off));
+    auto* h_ext   = reinterpret_cast<std::int32_t*>(base + (l.extents_off - base_off));
+    auto* h_vcol  = reinterpret_cast<std::int32_t*>(base + (l.valid_cols_off - base_off));
+    auto* h_scfg  = reinterpret_cast<ops::SamplingConfig*>(base + (l.sampling_cfgs_off - base_off));
+    auto* h_gmask = reinterpret_cast<std::uint32_t*>(base + hdr_sz);
+
+    for (std::int32_t s = 0; s < view.batch; ++s) {
+        h_scfg[s] = ops::SamplingConfig{};
+    }
+
+    auto find_decision = [&](context::SequenceId seq_id) -> const model::SequenceDecisionInput* {
+        for (const auto& inp : batch.inputs) {
+            if (inp.seq_id == seq_id) return &inp;
+        }
+        return nullptr;
+    };
+
+    Qwen4SamplingFlags flags{};
+    std::size_t compact_words = 0;
+    const std::int32_t k_max  = std::max<std::int32_t>(0, view.width - 1);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& w       = rows[i];
+        const std::int32_t s = work_to_slot.empty() ? static_cast<std::int32_t>(i) : work_to_slot[i];
+        const auto* dec      = find_decision(w.seq_id);
+        if (dec != nullptr && dec->dead_end) {
+            h_live[s] = 0;
+            h_ext[s]  = 0;
+            h_vcol[s] = 0;
+            h_scfg[s] = ops::SamplingConfig{};
+            continue;
+        }
+        h_live[s]          = 1;
+        std::int32_t k_eff = 0;
+        if (is_spec) {
+            const std::int32_t k_bud =
+                std::min<std::int32_t>(static_cast<std::int32_t>(w.draft_budget), k_max);
+            k_eff = (dec != nullptr)
+                        ? std::min<std::int32_t>(
+                              static_cast<std::int32_t>(dec->approved_drafts.size()), k_bud)
+                        : k_bud;
+        }
+        h_ext[s]  = k_eff;
+        h_vcol[s] = 1 + k_eff;
+        h_scfg[s] = sampling(w, token_counts, eos_, flags);
+        if (dec != nullptr && dec->mask_active && !dec->grammar_mask.empty()) {
+            (void)common::pack_compact_grammar_mask_row(
+                l, device_.data(), h_scfg[s], dec->grammar_mask, 1 + k_eff, h_gmask, compact_words,
+                dec->grammar_mask_word_begin);
+            flags.any_masked_or_stochastic = true;
+        }
+    }
+
+    copy_bytes_async(device_.span().subspan(base_off, hdr_sz), dpin.span().subspan(0, hdr_sz), exec);
+    if (compact_words > 0U) {
+        const std::size_t gm_bytes = compact_words * sizeof(std::uint32_t);
+        copy_bytes_async(device_.span().subspan(view.grammar_masks_off, gm_bytes),
+                         dpin.span().subspan(hdr_sz, gm_bytes), exec);
+    }
+    return flags;
+}
+
 } // namespace ninfer::models::qwen4

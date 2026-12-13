@@ -134,6 +134,17 @@ public:
     void fold_speculative_state(const Qwen4ReplayRecords&, const ops::StateImageBatchView&,
                                 const Tensor& commit_columns, const ExecutionView&) const;
 
+    // Folds a single verify batch row into an arbitrary checkpoint StateImage destination
+    // (GDN recurrence/conv + Main QSA index tails + PLE conv/raw-token tails) for cap_cols columns
+    // BEFORE live state mutation overwrites src_state_offset.
+    void fold_speculative_checkpoint_row(const Qwen4ReplayRecords& records, MemorySpan arena_base,
+                                         std::size_t state_image_bytes, std::int32_t row,
+                                         std::int64_t src_state_offset,
+                                         std::int64_t dst_state_offset, std::int32_t cap_cols,
+                                         const Tensor& single_src_off, const Tensor& single_dst_off,
+                                         const Tensor& single_cap_cols,
+                                         const ExecutionView& exec) const;
+
 private:
     enum class Range { Full, Prefix, Suffix };
     template <typename Step>

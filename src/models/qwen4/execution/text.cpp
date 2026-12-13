@@ -6,6 +6,7 @@
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/indexing.h"
+#include "ninfer/ops/linear_attention/gdn.h"
 #include "qwen4/execution/ffn.h"
 #include "qwen4/execution/gdn.h"
 #include "qwen4/execution/ple.h"
@@ -586,6 +587,55 @@ void Qwen4TextExecutor::fold_speculative_state(const Qwen4ReplayRecords& records
         fold_qsa(qsa_tail(ctx_, state, i), records.qsa_layer(i), records.base_positions,
                  records.valid_columns, commit, exec);
     if (ctx_.local_owns_ple_layer) fold_ple(cfg_.text, ctx_, state, records, commit, exec);
+}
+
+void Qwen4TextExecutor::fold_speculative_checkpoint_row(
+    const Qwen4ReplayRecords& records, MemorySpan arena_base, std::size_t state_image_bytes,
+    std::int32_t row, std::int64_t src_state_offset, std::int64_t dst_state_offset,
+    std::int32_t cap_cols, const Tensor& single_src_off, const Tensor& single_dst_off,
+    const Tensor& single_cap_cols, const ExecutionView& exec) const {
+    if (row < 0 || row >= records.valid_columns.ne[0] || cap_cols <= 0) { return; }
+    if (ctx_.local_gdn_layers) {
+        const ops::LinearReplayFoldRow frow{
+            .source_offset      = src_state_offset,
+            .destination_offset = dst_state_offset,
+            .commit_columns     = cap_cols,
+        };
+        ops::gated_delta_net_replay_fold(
+            records.gdn,
+            ops::LinearStateAllLayersView{
+                ops::StateImageBatchView{arena_base, {}, {}, state_image_bytes, 0},
+                ctx_.state_field(ctx_.gdn_conv_field_idx),
+                ctx_.state_field(ctx_.gdn_recurrent_field_idx)},
+            std::span<const ops::LinearReplayFoldRow>(&frow, 1), exec, row);
+    }
+    const ops::StateImageBatchView one_state{arena_base, single_src_off, single_dst_off,
+                                             state_image_bytes, 1};
+    const Tensor valid_row = records.valid_columns.slice(0, row, 1);
+    const Tensor base_row  = records.base_positions.slice(0, row, 1);
+    for (std::uint32_t i = 0; i < ctx_.local_qsa_layers; ++i) {
+        const auto layer_rec = records.qsa_layer(i);
+        const ops::QsaRawRecordReadView read_row{
+            layer_rec.raw_keys.slice(2, row, 1),
+            layer_rec.rope_positions.slice(2, row, 1),
+            base_row,
+            valid_row,
+        };
+        const auto tail = qsa_tail(ctx_, one_state, i);
+        ops::qsa_tail_extract(tail, read_row, single_cap_cols, tail, single_cap_cols, exec);
+    }
+    if (ctx_.local_owns_ple_layer) {
+        const ops::PleConvStateView conv_one{one_state,
+                                             ctx_.state_field(ctx_.ple_conv_history_field_idx)};
+        const ops::PleTokenTailView tail_one{one_state,
+                                             ctx_.state_field(ctx_.ple_raw_tail_field_idx)};
+        const Tensor ple_row = records.ple.values.slice(2, row, 1);
+        const Tensor tok_row = records.token_ids.slice(1, row, 1);
+        ops::ple_state_extract(conv_one, {ple_row, valid_row}, single_cap_cols, conv_one,
+                               single_cap_cols, exec);
+        ops::ple_token_tail_extract(tok_row, single_cap_cols, tail_one, cfg_.text.eos, tail_one,
+                                    &single_cap_cols, exec);
+    }
 }
 
 } // namespace ninfer::models::qwen4

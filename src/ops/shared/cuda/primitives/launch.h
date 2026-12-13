@@ -37,6 +37,20 @@ int prepare_shared(int dev) {
     }
 }
 
+inline int cached_sm_count(int dev) {
+    if (static_cast<unsigned>(dev) < 64U) {
+        static std::atomic<int> sm_counts[64]{};
+        int count = sm_counts[dev].load(std::memory_order_relaxed);
+        if (count > 0) { return count; }
+        CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev));
+        sm_counts[dev].store(count, std::memory_order_relaxed);
+        return count;
+    }
+    int count = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev));
+    return count;
+}
+
 // Slice only when the selected kernel would exceed grid.y; this is not model chunking.
 inline constexpr std::int32_t kCudaGridYLimit = 65'535;
 

@@ -138,60 +138,96 @@ __launch_bounds__(128) __global__
 template <int Block, int MaxVecs, bool UnitOffset, bool Fp32Weight, bool HasRes, int GateMode,
           bool SaveInv>
 __launch_bounds__(Block) __global__
-    void rmsnorm_vec8_cta_kernel(const uint4* x, const void* __restrict__ weight,
-                                 const uint4* residual, uint4* residual_out,
+    void rmsnorm_vec8_cta_kernel(const uint4* x_in, const void* __restrict__ weight,
+                                 const uint4* res_in, uint4* res_out,
                                  const uint4* __restrict__ gate, uint4* __restrict__ out,
-                                 float* __restrict__ inv_out, int d, std::int64_t rows, float eps) {
-    const int vecs_per_row = d >> 3;
-    __shared__ float warp_sums[Block / 32];
-    __shared__ float inv_shared;
+                                 float* __restrict__ inv_out, int d, float inv_d,
+                                 std::int64_t rows, float eps) {
+    constexpr int kWarps     = Block / 32;
+    constexpr int kReduceW   = (kWarps <= 8) ? 8 : (kWarps <= 16) ? 16 : 32;
+    constexpr bool kOverW    = (!HasRes && MaxVecs <= 2);
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int lane           = tid & 31;
+    const int warp           = tid >> 5;
+    const int vecs_per_row   = d >> 3;
+    __shared__ float warp_sums[kWarps];
 
     for (std::int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const std::int64_t row_base = row * vecs_per_row;
         uint4 cached[MaxVecs];
+        uint4 w_bf16_ov[kOverW && !Fp32Weight ? MaxVecs : 1]{};
+        float4 w_f32_ov_a[kOverW && Fp32Weight ? MaxVecs : 1]{};
+        float4 w_f32_ov_b[kOverW && Fp32Weight ? MaxVecs : 1]{};
         float sum = 0.0F;
 #pragma unroll
         for (int k = 0; k < MaxVecs; ++k) {
-            const int v = static_cast<int>(threadIdx.x) + k * Block;
+            const int v = tid + k * Block;
             if (v < vecs_per_row) {
-                uint4 xv = x[row_base + v];
+                uint4 xv = x_in[row_base + v];
+                if constexpr (kOverW) {
+                    if constexpr (Fp32Weight) {
+                        w_f32_ov_a[k] = __ldg(reinterpret_cast<const float4*>(weight) + v * 2);
+                        w_f32_ov_b[k] = __ldg(reinterpret_cast<const float4*>(weight) + v * 2 + 1);
+                    } else {
+                        w_bf16_ov[k] = __ldg(reinterpret_cast<const uint4*>(weight) + v);
+                    }
+                }
                 if constexpr (HasRes) {
-                    const uint4 rv = residual[row_base + v];
+                    const uint4 rv = res_in[row_base + v];
                     auto add2      = [](std::uint32_t a, std::uint32_t b) {
                         const float2 af = common::bf16x2_bits_to_float2(a);
                         const float2 bf = common::bf16x2_bits_to_float2(b);
                         return common::pack_bf16x2(af.x + bf.x, af.y + bf.y);
                     };
-                    xv                     = make_uint4(add2(xv.x, rv.x), add2(xv.y, rv.y),
-                                                        add2(xv.z, rv.z), add2(xv.w, rv.w));
-                    residual_out[row_base + v] = xv;
+                    xv                    = make_uint4(add2(xv.x, rv.x), add2(xv.y, rv.y),
+                                                       add2(xv.z, rv.z), add2(xv.w, rv.w));
+                    res_out[row_base + v] = xv;
                 }
-                cached[k]        = xv;
-                const float2 f0  = common::bf16x2_bits_to_float2(xv.x);
-                const float2 f1  = common::bf16x2_bits_to_float2(xv.y);
-                const float2 f2  = common::bf16x2_bits_to_float2(xv.z);
-                const float2 f3  = common::bf16x2_bits_to_float2(xv.w);
-                sum = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sum));
-                sum = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sum));
-                sum = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, sum));
-                sum = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sum));
+                cached[k]       = xv;
+                const float2 f0 = common::bf16x2_bits_to_float2(xv.x);
+                const float2 f1 = common::bf16x2_bits_to_float2(xv.y);
+                const float2 f2 = common::bf16x2_bits_to_float2(xv.z);
+                const float2 f3 = common::bf16x2_bits_to_float2(xv.w);
+                sum             = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sum));
+                sum             = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sum));
+                sum             = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, sum));
+                sum             = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sum));
             }
         }
-        const float block_sum = common::block_reduce_sum<Block>(sum, warp_sums);
-        if (threadIdx.x == 0) {
-            const float inv = rsqrtf(block_sum / static_cast<float>(d) + eps);
-            inv_shared      = inv;
-            if constexpr (SaveInv) { inv_out[row] = inv; }
-        }
+        // Single-barrier reduction: every warp reduces warp_sums locally -> zero second __syncthreads()!
+        sum = common::warp_reduce_sum(sum);
+        if (lane == 0) { warp_sums[warp] = sum; }
         __syncthreads();
-        const float inv = inv_shared;
+        float total = (lane < kWarps) ? warp_sums[lane] : 0.0F;
+        total       = common::warp_reduce_sum<kReduceW>(total);
+        const float inv =
+            rsqrtf(fmaf(__shfl_sync(common::kFullWarpMask, total, 0), inv_d, eps));
+        if constexpr (SaveInv) {
+            if (tid == 0) { inv_out[row] = inv; }
+        }
 #pragma unroll
         for (int k = 0; k < MaxVecs; ++k) {
-            const int v = static_cast<int>(threadIdx.x) + k * Block;
+            const int v = tid + k * Block;
             if (v < vecs_per_row) {
                 const uint4 xv = cached[k];
                 float w[8];
-                load_weight_vec8<Fp32Weight>(weight, v, w);
+                if constexpr (kOverW) {
+                    if constexpr (Fp32Weight) {
+                        w[0] = w_f32_ov_a[k].x; w[1] = w_f32_ov_a[k].y;
+                        w[2] = w_f32_ov_a[k].z; w[3] = w_f32_ov_a[k].w;
+                        w[4] = w_f32_ov_b[k].x; w[5] = w_f32_ov_b[k].y;
+                        w[6] = w_f32_ov_b[k].z; w[7] = w_f32_ov_b[k].w;
+                    } else {
+                        const float2 a = common::bf16x2_bits_to_float2(w_bf16_ov[k].x);
+                        const float2 b = common::bf16x2_bits_to_float2(w_bf16_ov[k].y);
+                        const float2 c = common::bf16x2_bits_to_float2(w_bf16_ov[k].z);
+                        const float2 e = common::bf16x2_bits_to_float2(w_bf16_ov[k].w);
+                        w[0] = a.x; w[1] = a.y; w[2] = b.x; w[3] = b.y;
+                        w[4] = c.x; w[5] = c.y; w[6] = e.x; w[7] = e.y;
+                    }
+                } else {
+                    load_weight_vec8<Fp32Weight>(weight, v, w);
+                }
                 const float2 f0 = common::bf16x2_bits_to_float2(xv.x);
                 const float2 f1 = common::bf16x2_bits_to_float2(xv.y);
                 const float2 f2 = common::bf16x2_bits_to_float2(xv.z);
@@ -310,29 +346,38 @@ void dispatch_rmsnorm_impl(const Tensor& x, const Tensor& weight, const Tensor* 
         common::is_aligned_ptr(weight.data, 16) &&
         (!HasRes || (common::is_aligned_ptr(rp, 16) && common::is_aligned_ptr(rop, 16))) &&
         (GateMode == 0 || common::is_aligned_ptr(gp, 16));
-    const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>(rows, 65535));
-    if (align16 && d <= 4096) {
-        rmsnorm_vec8_cta_kernel<256, 2, UnitOffset, Fp32Weight, HasRes, GateMode, SaveInv>
-            <<<grid, 256, 0, stream>>>(
+    const unsigned grid  = static_cast<unsigned>(std::min<std::int64_t>(rows, 65535));
+    const float inv_d    = 1.0F / static_cast<float>(d);
+    const auto launch_v8 = [&]<int Block, int MaxVecs>() {
+        rmsnorm_vec8_cta_kernel<Block, MaxVecs, UnitOffset, Fp32Weight, HasRes, GateMode, SaveInv>
+            <<<grid, Block, 0, stream>>>(
                 reinterpret_cast<const uint4*>(xp), weight.data,
                 reinterpret_cast<const uint4*>(rp), reinterpret_cast<uint4*>(rop),
-                reinterpret_cast<const uint4*>(gp), reinterpret_cast<uint4*>(op), ip, d, rows, eps);
+                reinterpret_cast<const uint4*>(gp), reinterpret_cast<uint4*>(op), ip, d, inv_d,
+                rows, eps);
+    };
+    if (align16 && d <= 2048) {
+        launch_v8.template operator()<256, 1>();
+        return;
+    }
+    if (align16 && d <= 4096) {
+        launch_v8.template operator()<512, 1>();
+        return;
+    }
+    if (align16 && d == 5120) {
+        launch_v8.template operator()<320, 2>();
+        return;
+    }
+    if (align16 && d <= 8192) {
+        launch_v8.template operator()<512, 2>();
         return;
     }
     if (align16 && d <= 16384) {
-        rmsnorm_vec8_cta_kernel<512, 4, UnitOffset, Fp32Weight, HasRes, GateMode, SaveInv>
-            <<<grid, 512, 0, stream>>>(
-                reinterpret_cast<const uint4*>(xp), weight.data,
-                reinterpret_cast<const uint4*>(rp), reinterpret_cast<uint4*>(rop),
-                reinterpret_cast<const uint4*>(gp), reinterpret_cast<uint4*>(op), ip, d, rows, eps);
+        launch_v8.template operator()<512, 4>();
         return;
     }
     if (align16 && d <= 32768) {
-        rmsnorm_vec8_cta_kernel<512, 8, UnitOffset, Fp32Weight, HasRes, GateMode, SaveInv>
-            <<<grid, 512, 0, stream>>>(
-                reinterpret_cast<const uint4*>(xp), weight.data,
-                reinterpret_cast<const uint4*>(rp), reinterpret_cast<uint4*>(rop),
-                reinterpret_cast<const uint4*>(gp), reinterpret_cast<uint4*>(op), ip, d, rows, eps);
+        launch_v8.template operator()<512, 8>();
         return;
     }
     auto launch_generic = [&]<bool ReplaceX, bool ReplaceResidual>() {

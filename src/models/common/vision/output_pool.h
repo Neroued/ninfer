@@ -71,7 +71,8 @@ public:
     VisionOutputPool(VisionOutputPoolConfig cfg, MemorySpan backing);
 
     // All block writes, reads and reuse must be ordered on the producer stream.
-    // Publish after enqueueing every write. Destruction aborts outstanding reservations.
+    // Publish new entries after enqueueing every write. Destruction releases any
+    // unpublished blocks. Cache hits are pinned immediately until release_pin().
     // Uncommitted batches on the same pool must not overlap.
     class Batch {
     public:
@@ -87,7 +88,6 @@ public:
     private:
         VisionOutputPool& pool_;
         std::vector<Hash128> pending_;
-        std::list<Hash128> repinned_; // Retain LRU nodes until the batch succeeds.
     };
 
     // Idempotently unpins `key` (transitions pinned -> cold LRU for opportunistic reuse/eviction).
@@ -113,7 +113,7 @@ private:
         std::vector<std::uint32_t> blocks;
         std::uint32_t feature_count = 0;
         bool pinned                 = false;
-        const Batch* producer       = nullptr;
+        bool pending                = false;
         std::list<Hash128>::iterator lru_it{};
     };
 
@@ -123,7 +123,6 @@ private:
     std::vector<std::uint32_t> free_blocks_;
     std::unordered_map<Hash128, Entry> entries_;
     std::list<Hash128> cold_lru_;
-    const Batch* active_batch_ = nullptr;
     std::uint64_t hits_        = 0;
     std::uint64_t misses_      = 0;
     std::uint64_t evictions_   = 0;

@@ -6,9 +6,11 @@
 #include "common/quant/nvfp4.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace ninfer::ops::cpu_moe {
 
@@ -60,6 +62,68 @@ inline float fp16_to_f32(std::uint16_t h) noexcept {
 
 inline float bf16_to_f32(std::uint16_t b) noexcept {
     return std::bit_cast<float>(static_cast<std::uint32_t>(b) << 16);
+}
+
+inline float ue8m0_to_f32(std::uint8_t e) noexcept {
+    if (e == 0xFFU) { return 0.0F; }
+    if (e == 0U) { return std::bit_cast<float>(0x00400000U); } // 2^-127 subnormal
+    return std::bit_cast<float>(static_cast<std::uint32_t>(e) << 23);
+}
+
+inline const std::array<float, 256>& fp8_e4m3fn_lut() noexcept {
+    static const std::array<float, 256> kLut = [] {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const float sign = (i & 0x80) ? -1.0F : 1.0F;
+            const int exp    = (i >> 3) & 0x0F;
+            const int man    = i & 0x07;
+            if (exp == 0) {
+                t[i] = sign * std::ldexp(static_cast<float>(man), -9);
+            } else if (exp == 15 && man == 7) {
+                t[i] = 0.0F;
+            } else {
+                t[i] = sign * std::ldexp(1.0F + static_cast<float>(man) * 0.125F, exp - 7);
+            }
+        }
+        return t;
+    }();
+    return kLut;
+}
+
+inline bool is_fp8_family_qtype(QType q) noexcept {
+    return q == QType::FP8_E4M3FN_BLOCK128X128_BF16 || q == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
+           q == QType::FP8_E4M3FN_BLOCK64X64_BF16 || q == QType::MXFP8;
+}
+
+inline int fp8_group_size(QType q, int K) noexcept {
+    switch (q) {
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32: return 128;
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16:   return 64;
+    case QType::MXFP8:                        return 32;
+    default:                                  return K;
+    }
+}
+
+inline float fp8_group_scale(const CpuMoeMatrixView& mat, int row, int g, int k_blks) noexcept {
+    switch (mat.qtype) {
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16: {
+        const auto* sc = reinterpret_cast<const std::uint16_t*>(mat.scales);
+        return bf16_to_f32(sc[static_cast<std::int64_t>(row / 128) * k_blks + g]);
+    }
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32: {
+        const auto* sc = reinterpret_cast<const float*>(mat.scales);
+        return sc[static_cast<std::int64_t>(row / 128) * k_blks + g];
+    }
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16: {
+        const auto* sc = reinterpret_cast<const std::uint16_t*>(mat.scales);
+        return bf16_to_f32(sc[static_cast<std::int64_t>(row / 64) * k_blks + g]);
+    }
+    case QType::MXFP8:
+        return ue8m0_to_f32(mat.scales[static_cast<std::int64_t>(row) * k_blks + g]);
+    default:
+        return 1.0F;
+    }
 }
 
 inline float eval_act_f32(const MoeActivationSpec& spec, float gate, float up) noexcept {

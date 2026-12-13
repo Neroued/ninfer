@@ -69,7 +69,8 @@ CpuMoeKernelTable active_kernel_table() noexcept {
 }
 
 bool is_supported_cpu_qtype(QType q) noexcept {
-    return q == QType::BF16 || common::is_moe_nvfp4_qtype(q) || common::is_moe_int_qtype(q);
+    return q == QType::BF16 || common::is_moe_nvfp4_qtype(q) || common::is_moe_int_qtype(q) ||
+           common::is_moe_fp8_family_qtype(q);
 }
 
 bool host_subset_selects(const ExpertSubset& subset, std::int32_t e, std::int32_t t) noexcept {

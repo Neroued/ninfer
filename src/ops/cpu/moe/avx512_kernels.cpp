@@ -226,6 +226,49 @@ inline void dot_rows_int_avx512(const CpuMoeMatrixView& mat, const int (&rows)[R
 }
 
 template <int Rows, int Cols>
+inline void dot_rows_fp8_avx512(const CpuMoeMatrixView& mat, const int (&rows)[Rows],
+                                const float* const* x_cols, float (&out)[Rows][Cols]) noexcept {
+    const auto& lut  = fp8_e4m3fn_lut();
+    const int K      = mat.cols;
+    const int gsz    = fp8_group_size(mat.qtype, K);
+    const int k_blks = (K + gsz - 1) / gsz;
+
+    __m512 total[Rows][Cols];
+    const std::uint8_t* cp[Rows];
+    for (int r = 0; r < Rows; ++r) {
+        cp[r] = mat.codes + static_cast<std::int64_t>(rows[r]) * K;
+        for (int c = 0; c < Cols; ++c) { total[r][c] = _mm512_setzero_ps(); }
+    }
+
+    for (int g = 0; g < k_blks; ++g) {
+        const int k0 = g * gsz;
+        const int kn = std::min(gsz, K - k0);
+        __m512 psum[Rows][Cols];
+        for (int r = 0; r < Rows; ++r) {
+            for (int c = 0; c < Cols; ++c) { psum[r][c] = _mm512_setzero_ps(); }
+        }
+        for (int j = 0; j < kn; j += 16) {
+            __m512 xv[Cols];
+            for (int c = 0; c < Cols; ++c) { xv[c] = _mm512_loadu_ps(x_cols[c] + k0 + j); }
+            for (int r = 0; r < Rows; ++r) {
+                alignas(64) float wbuf[16];
+                const auto* p = cp[r] + k0 + j;
+                for (int i = 0; i < 16; ++i) { wbuf[i] = lut[p[i]]; }
+                const __m512 wv = _mm512_load_ps(wbuf);
+                for (int c = 0; c < Cols; ++c) { psum[r][c] = _mm512_fmadd_ps(wv, xv[c], psum[r][c]); }
+            }
+        }
+        for (int r = 0; r < Rows; ++r) {
+            const __m512 vs = _mm512_set1_ps(fp8_group_scale(mat, rows[r], g, k_blks));
+            for (int c = 0; c < Cols; ++c) { total[r][c] = _mm512_fmadd_ps(psum[r][c], vs, total[r][c]); }
+        }
+    }
+    for (int r = 0; r < Rows; ++r) {
+        for (int c = 0; c < Cols; ++c) { out[r][c] = _mm512_reduce_add_ps(total[r][c]); }
+    }
+}
+
+template <int Rows, int Cols>
 inline void dot_rows_dispatch(const CpuMoeMatrixView& mat, const int (&rows)[Rows],
                               const float* const* x_cols, float (&out)[Rows][Cols]) noexcept {
     switch (mat.qtype) {
@@ -239,6 +282,12 @@ inline void dot_rows_dispatch(const CpuMoeMatrixView& mat, const int (&rows)[Row
         } else {
             dot_rows_nvfp4_swizzled_avx512<Rows, Cols>(mat, rows, x_cols, out);
         }
+        return;
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16:
+    case QType::MXFP8:
+        dot_rows_fp8_avx512<Rows, Cols>(mat, rows, x_cols, out);
         return;
     case QType::Q4_G64_FP16:
         dot_rows_int_avx512<QType::Q4_G64_FP16, Rows, Cols>(mat, rows, x_cols, out);

@@ -65,6 +65,34 @@ inline void dot_row_avx2(const CpuMoeMatrixView& mat, int row, const float* cons
         return;
     }
 
+    if (is_fp8_family_qtype(mat.qtype) && (K % 8) == 0) {
+        const auto& lut     = fp8_e4m3fn_lut();
+        const int gsz       = fp8_group_size(mat.qtype, K);
+        const int k_blks    = (K + gsz - 1) / gsz;
+        const auto* row_ptr = mat.codes + static_cast<std::int64_t>(row) * K;
+        __m256 total[4];
+        for (int c = 0; c < cols; ++c) { total[c] = _mm256_setzero_ps(); }
+        for (int g = 0; g < k_blks; ++g) {
+            const __m256 vs = _mm256_set1_ps(fp8_group_scale(mat, row, g, k_blks));
+            const int k0    = g * gsz;
+            const int kn    = std::min(gsz, K - k0);
+            __m256 psum[4];
+            for (int c = 0; c < cols; ++c) { psum[c] = _mm256_setzero_ps(); }
+            for (int j = 0; j < kn; j += 8) {
+                alignas(32) float wbuf[8];
+                const auto* cp = row_ptr + k0 + j;
+                for (int i = 0; i < 8; ++i) { wbuf[i] = lut[cp[i]]; }
+                const __m256 wv = _mm256_load_ps(wbuf);
+                for (int c = 0; c < cols; ++c) {
+                    psum[c] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x_cols[c] + k0 + j), psum[c]);
+                }
+            }
+            for (int c = 0; c < cols; ++c) { total[c] = _mm256_fmadd_ps(psum[c], vs, total[c]); }
+        }
+        for (int c = 0; c < cols; ++c) { out_vals[c] = hsum256(total[c]); }
+        return;
+    }
+
     if (mat.qtype == QType::Q4_G64_FP16 || mat.qtype == QType::Q5_G64_FP16 ||
         mat.qtype == QType::Q6_G64_FP16 || mat.qtype == QType::Q8_G32_FP16) {
         const int gsz    = (mat.qtype == QType::Q8_G32_FP16) ? 32 : 64;

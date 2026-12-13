@@ -66,6 +66,25 @@ inline void dot_row_block_scalar(const CpuMoeMatrixView& mat, int row, const flo
         return;
     }
 
+    if (is_fp8_family_qtype(mat.qtype)) {
+        const auto& lut     = fp8_e4m3fn_lut();
+        const int gsz       = fp8_group_size(mat.qtype, K);
+        const int k_blks    = (K + gsz - 1) / gsz;
+        const auto* row_ptr = mat.codes + static_cast<std::int64_t>(row) * K;
+        for (int g = 0; g < k_blks; ++g) {
+            const float scale = fp8_group_scale(mat, row, g, k_blks);
+            const int k0      = g * gsz;
+            const int kn      = std::min(gsz, K - k0);
+            float psum[8]     = {};
+            for (int j = 0; j < kn; ++j) {
+                const float wv = lut[row_ptr[k0 + j]];
+                for (int c = 0; c < cols; ++c) { psum[c] += wv * x_cols[c][k0 + j]; }
+            }
+            for (int c = 0; c < cols; ++c) { out_vals[c] += psum[c] * scale; }
+        }
+        return;
+    }
+
     // Groupwise integer formats: Q4 / Q5 / Q6 (G64) / Q8 (G32)
     const int gsz    = (mat.qtype == QType::Q8_G32_FP16) ? 32 : 64;
     const int pad_k  = mat.padded_cols > 0 ? mat.padded_cols : ((K + gsz - 1) / gsz) * gsz;

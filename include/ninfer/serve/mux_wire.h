@@ -114,6 +114,7 @@ struct MuxDecodeRequest {
 
 struct MuxTokenChunk {
     SmallVector<TokenId, 16> tokens{};
+    std::vector<model::TokenLogprob> token_logprobs{};
 };
 
 struct MuxStreamEnd {

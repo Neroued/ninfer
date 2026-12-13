@@ -46,16 +46,23 @@ public:
         i32(mr.h_delta);
         i32(mr.w_delta);
     }
-    void opt_logprob(const std::optional<model::TokenLogprob>& lp) {
-        u8(lp.has_value() ? 1U : 0U);
-        if (!lp.has_value()) { return; }
-        i32(lp->token_id);
-        f32(lp->logprob);
-        u32(static_cast<std::uint32_t>(lp->top_logprobs.size()));
-        for (const auto& [tid, v] : lp->top_logprobs) {
+    void logprob(const model::TokenLogprob& lp) {
+        i32(lp.token_id);
+        f32(lp.logprob);
+        u32(static_cast<std::uint32_t>(lp.top_logprobs.size()));
+        for (const auto& [tid, v] : lp.top_logprobs) {
             i32(tid);
             f32(v);
         }
+    }
+    void opt_logprob(const std::optional<model::TokenLogprob>& lp) {
+        u8(lp.has_value() ? 1U : 0U);
+        if (!lp.has_value()) { return; }
+        logprob(*lp);
+    }
+    void logprob_vec(std::span<const model::TokenLogprob> lps) {
+        u32(static_cast<std::uint32_t>(lps.size()));
+        for (const auto& lp : lps) { logprob(lp); }
     }
     void str(std::string_view s) {
         u32(static_cast<std::uint32_t>(s.size()));
@@ -210,8 +217,7 @@ public:
         mr.w_delta = i32();
         return mr;
     }
-    std::optional<model::TokenLogprob> opt_logprob() {
-        if (u8() == 0) { return std::nullopt; }
+    model::TokenLogprob logprob() {
         model::TokenLogprob lp{};
         lp.token_id = i32();
         lp.logprob  = f32();
@@ -224,6 +230,18 @@ public:
             lp.top_logprobs.emplace_back(tid, val);
         }
         return lp;
+    }
+    std::optional<model::TokenLogprob> opt_logprob() {
+        if (u8() == 0) { return std::nullopt; }
+        return logprob();
+    }
+    std::vector<model::TokenLogprob> logprob_vec() {
+        const std::uint32_t n = u32();
+        require_array(n, 12);
+        std::vector<model::TokenLogprob> out;
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) { out.push_back(logprob()); }
+        return out;
     }
     std::string str() {
         const std::uint32_t n = u32();
@@ -628,6 +646,7 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
 std::vector<std::byte> encode_mux_token_chunk(const MuxTokenChunk& m) {
     BinWriter w;
     w.tokens(m.tokens);
+    w.logprob_vec(m.token_logprobs);
     return w.take();
 }
 
@@ -638,6 +657,7 @@ MuxTokenChunk decode_mux_token_chunk(std::span<const std::byte> data) {
     MuxTokenChunk out;
     out.tokens.reserve(n);
     for (std::uint32_t i = 0; i < n; ++i) out.tokens.push_back(r.i32());
+    out.token_logprobs = r.logprob_vec();
     return out;
 }
 

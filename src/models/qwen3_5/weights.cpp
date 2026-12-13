@@ -322,7 +322,7 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
             m.dense = bind_dense_mlp(reader, binder, out.device_loader, "mtp/layers/0/");
         } else {
             m.moe = bind_moe_ffn(reader, binder, out.device_loader, out.host_expert_loader,
-                                 "mtp/layers/0/", opts.offload_moe_experts);
+                                 "mtp/layers/0/", /*offload_experts=*/false);
         }
     }
 

@@ -515,8 +515,9 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                          ? stage_col_sharded(model::StageRole::Mtp, model::ParallelAxis::Tp)
                          : stage_replicated(model::StageRole::Mtp));
         } else {
+            // Keep MTP experts GPU-resident so speculative draft steps never stall on CPU offload.
             register_moe_block(reader, tc, topo, p, model::StageRole::Mtp, 0,
-                               opts.offload_moe_experts, plan.device_specs, plan.device_composites,
+                               /*offload_experts=*/false, plan.device_specs, plan.device_composites,
                                plan.host_expert_specs, plan.host_expert_composites);
         }
     }

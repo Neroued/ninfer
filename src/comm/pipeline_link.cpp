@@ -113,15 +113,6 @@ struct PpStageLink::Impl {
         if (slot >= slots) { throw std::out_of_range("PpStageLink recv slot out of range"); }
         return recv_device_base.subspan(static_cast<std::size_t>(slot) * stride_bytes, raw_slot_bytes);
     }
-
-    // Span passed to CollectiveGroup::exchange (uses HostPinned span when unified_memory so
-    // roce_verbs recognizes the registered MR handle directly while GPU uses send_device_base!).
-    MemorySpan send_comm_slot(std::uint32_t slot, std::size_t bytes) const {
-        return send_base.subspan(static_cast<std::size_t>(slot) * stride_bytes, bytes);
-    }
-    MemorySpan recv_comm_slot(std::uint32_t slot, std::size_t bytes) const {
-        return recv_base.subspan(static_cast<std::size_t>(slot) * stride_bytes, bytes);
-    }
 };
 
 PpStageLink::PpStageLink(CollectiveGroup& group, std::uint32_t peer_rank, std::size_t slot_bytes,
@@ -197,7 +188,8 @@ void PpStageLink::send_packed(std::uint32_t slot, std::span<const ConstMemorySpa
         }
     }
     if (off == 0) { return; }
-    send_direct(slot, impl_->send_comm_slot(slot, off), compute_exec, pipeline_exec, hint);
+    // The registered host window and this GPU alias share the same slot offset.
+    send_direct(slot, dst_slot.subspan(0, off), compute_exec, pipeline_exec, hint);
 }
 
 void PpStageLink::receive_packed(std::uint32_t slot, std::span<const MemorySpan> fields,
@@ -210,9 +202,9 @@ void PpStageLink::receive_packed(std::uint32_t slot, std::span<const MemorySpan>
         throw std::out_of_range("PpStageLink::receive_packed exceeds slot_bytes");
     }
     if (total == 0) { return; }
-    receive_direct(slot, impl_->recv_comm_slot(slot, total), pipeline_exec, compute_exec, hint);
+    auto src_slot = impl_->recv_slot(slot);
+    receive_direct(slot, src_slot.subspan(0, total), pipeline_exec, compute_exec, hint);
     std::size_t off = 0;
-    auto src_slot   = impl_->recv_slot(slot);
     for (const auto& f : fields) {
         if (f.bytes > 0) {
 #if NINFER_HAS_GPU

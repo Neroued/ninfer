@@ -1,4 +1,5 @@
 #include "comm/transports/roce_verbs/rdma.h"
+#include "comm/transports/window_table.h"
 
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
@@ -240,6 +241,12 @@ struct UserWindow {
     std::uint64_t remote_addr    = 0;
     std::array<std::uint32_t, kMaxRails> remote_rkey{};
 };
+
+void deregister_memory(UserWindow& window) noexcept {
+    for (auto* mr : window.mrs) {
+        if (mr != nullptr) ibv_dereg_mr(mr);
+    }
+}
 
 // Simple POD serializer/deserializer for endpoint handshake bytes.
 class ByteWriter {
@@ -505,7 +512,7 @@ struct Link::Impl {
 
     // C3 Symmetric window registry & control handshake.
     mutable std::mutex win_mu;
-    std::vector<UserWindow> windows;
+    detail::WindowTable<UserWindow> windows;
     std::atomic<std::uint32_t> next_win_id{1};
     // 64-slot ring for race-free back-to-back symmetric register_window() handshakes.
     static constexpr std::uint32_t kWinRegSlots = 64U;
@@ -644,15 +651,7 @@ struct Link::Impl {
     }
 
     void close_all() noexcept {
-        {
-            std::lock_guard<std::mutex> lock(win_mu);
-            for (auto& w : windows) {
-                for (auto*& mr : w.mrs) {
-                    if (mr != nullptr) { ibv_dereg_mr(mr); mr = nullptr; }
-                }
-            }
-            windows.clear();
-        }
+        windows.clear(deregister_memory);
         rails.clear();
         connected = false;
     }
@@ -1104,48 +1103,48 @@ struct Link::Impl {
             const DirectRtsPacket rts = remote_rts[slot];
             remote_rts_valid[slot]    = false;
 
-            const UserWindow* src_win = nullptr;
-            const UserWindow* dst_win = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(win_mu);
-                for (const auto& w : windows) {
+            windows.read([&](auto registered) {
+                const UserWindow* src_win = nullptr;
+                const UserWindow* dst_win = nullptr;
+                for (const auto& w : registered) {
                     if (w.id == active_direct_req.src_win_id) { src_win = &w; }
                     if (w.id == rts.dst_win_id) { dst_win = &w; }
+                    if (src_win && dst_win) break;
                 }
-            }
-            if (src_win == nullptr || dst_win == nullptr || !src_win->zero_copy || !dst_win->zero_copy) {
-                throw std::runtime_error("roce_verbs direct transfer references unregistered window");
-            }
-            const std::uint64_t total = active_direct_req.send_bytes;
-            const std::uint64_t per_rail = align_up(total / n_rails, 64U);
-            for (unsigned r_idx = 0; r_idx < n_rails; ++r_idx) {
-                const std::uint64_t begin = std::min<std::uint64_t>(total, per_rail * r_idx);
-                const std::uint64_t end =
-                    (r_idx + 1U == n_rails) ? total : std::min<std::uint64_t>(total, begin + per_rail);
-                const std::uint64_t len = end - begin;
+                if (src_win == nullptr || dst_win == nullptr || !src_win->zero_copy || !dst_win->zero_copy) {
+                    throw std::runtime_error("roce_verbs direct transfer references unregistered window");
+                }
+                const std::uint64_t total = active_direct_req.send_bytes;
+                const std::uint64_t per_rail = align_up(total / n_rails, 64U);
+                for (unsigned r_idx = 0; r_idx < n_rails; ++r_idx) {
+                    const std::uint64_t begin = std::min<std::uint64_t>(total, per_rail * r_idx);
+                    const std::uint64_t end =
+                        (r_idx + 1U == n_rails) ? total : std::min<std::uint64_t>(total, begin + per_rail);
+                    const std::uint64_t len = end - begin;
 
-                auto& rail = *rails[r_idx];
-                auto& qp   = rail.queues[0];
-                auto& req  = direct_tx_reqs[r_idx];
-                req.sge.addr   = reinterpret_cast<std::uintptr_t>(src_win->host_begin) +
-                                 active_direct_req.send_offset + begin;
-                req.sge.length = static_cast<std::uint32_t>(len);
-                req.sge.lkey   = src_win->mrs[r_idx]->lkey;
-                req.wr.opcode  = IBV_WR_RDMA_WRITE_WITH_IMM;
-                req.wr.wr_id   = (++qp.next_ticket << 1) | 0ULL;
-                req.wr.imm_data =
-                    htonl(kTagDirectDone | (r_idx << 24) |
-                          static_cast<std::uint32_t>(direct_next_seq & 0xFFFFFFU));
-                req.wr.send_flags        = IBV_SEND_SIGNALED;
-                req.wr.wr.rdma.remote_addr = dst_win->remote_addr + rts.recv_offset + begin;
-                req.wr.wr.rdma.rkey        = dst_win->remote_rkey[r_idx];
-                req.wr.next                = nullptr;
+                    auto& rail = *rails[r_idx];
+                    auto& qp   = rail.queues[0];
+                    auto& req  = direct_tx_reqs[r_idx];
+                    req.sge.addr   = reinterpret_cast<std::uintptr_t>(src_win->host_begin) +
+                                     active_direct_req.send_offset + begin;
+                    req.sge.length = static_cast<std::uint32_t>(len);
+                    req.sge.lkey   = src_win->mrs[r_idx]->lkey;
+                    req.wr.opcode  = IBV_WR_RDMA_WRITE_WITH_IMM;
+                    req.wr.wr_id   = (++qp.next_ticket << 1) | 0ULL;
+                    req.wr.imm_data =
+                        htonl(kTagDirectDone | (r_idx << 24) |
+                              static_cast<std::uint32_t>(direct_next_seq & 0xFFFFFFU));
+                    req.wr.send_flags        = IBV_SEND_SIGNALED;
+                    req.wr.wr.rdma.remote_addr = dst_win->remote_addr + rts.recv_offset + begin;
+                    req.wr.wr.rdma.rkey        = dst_win->remote_rkey[r_idx];
+                    req.wr.next                = nullptr;
 
-                ibv_send_wr* bad = nullptr;
-                check_err(ibv_post_send(qp.qp, &req.wr, &bad), "ibv_post_send(direct_data)");
-                qp.queued.store(qp.next_ticket, std::memory_order_release);
-                direct_tx_tickets[r_idx] = qp.next_ticket;
-            }
+                    ibv_send_wr* bad = nullptr;
+                    check_err(ibv_post_send(qp.qp, &req.wr, &bad), "ibv_post_send(direct_data)");
+                    qp.queued.store(qp.next_ticket, std::memory_order_release);
+                    direct_tx_tickets[r_idx] = qp.next_ticket;
+                }
+            });
             direct_tx_posted = true;
         }
 
@@ -1292,49 +1291,37 @@ SymmetricWindowHandle Link::register_window(MemorySpan local_span) {
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(p.win_mu);
-        p.windows.push_back(win);
+    try {
+        p.windows.add(win);
+    } catch (...) {
+        deregister_memory(win);
+        throw;
     }
     return SymmetricWindowHandle{wid, local_span, dev_alias};
 }
 
 void Link::unregister_window(SymmetricWindowHandle handle) noexcept {
-    if (!handle) { return; }
-    std::lock_guard<std::mutex> lock(impl_->win_mu);
-    auto& wins = impl_->windows;
-    for (auto it = wins.begin(); it != wins.end(); ++it) {
-        if (it->id == handle.id) {
-            for (auto*& mr : it->mrs) {
-                if (mr != nullptr) { ibv_dereg_mr(mr); mr = nullptr; }
-            }
-            wins.erase(it);
-            return;
-        }
-    }
+    if (handle) impl_->windows.remove(handle.id, deregister_memory);
 }
 
-bool Link::lookup_window(const void* ptr, std::size_t bytes, std::uint32_t& out_win_id,
-                         std::uint64_t& out_offset) const noexcept {
-    if (ptr == nullptr || bytes == 0) { return false; }
-    const auto* bp = static_cast<const std::byte*>(ptr);
-    std::lock_guard<std::mutex> lock(impl_->win_mu);
-    for (const auto& w : impl_->windows) {
-        if (!w.zero_copy) { continue; }
-        if (w.host_begin != nullptr && bp >= w.host_begin &&
-            static_cast<std::size_t>(bp - w.host_begin) + bytes <= w.bytes) {
-            out_win_id = w.id;
-            out_offset = static_cast<std::uint64_t>(bp - w.host_begin);
-            return true;
+WindowLocation Link::lookup_window(const void* ptr, std::size_t bytes) const {
+    if (ptr == nullptr || bytes == 0) return {};
+    return impl_->windows.read([&](auto windows) {
+        WindowLocation mapped{};
+        const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+        for (const auto& w : windows) {
+            if (!w.gpu_begin || bytes > w.bytes) continue;
+            for (const auto* base : {w.host_begin, w.gpu_begin}) {
+                if (!base) continue;
+                const auto offset = address - reinterpret_cast<std::uintptr_t>(base);
+                if (offset > w.bytes - bytes) continue;
+                mapped = {w.gpu_begin + offset, w.zero_copy ? w.id : 0U, offset};
+                if (w.zero_copy) return mapped;
+                break;
+            }
         }
-        if (w.gpu_begin != nullptr && bp >= w.gpu_begin &&
-            static_cast<std::size_t>(bp - w.gpu_begin) + bytes <= w.bytes) {
-            out_win_id = w.id;
-            out_offset = static_cast<std::uint64_t>(bp - w.gpu_begin);
-            return true;
-        }
-    }
-    return false;
+        return mapped;
+    });
 }
 
 DeviceView Link::device_view() const noexcept { return impl_->view; }

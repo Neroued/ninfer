@@ -39,12 +39,10 @@ struct PortDiscoveryOptions {
 
 [[nodiscard]] std::vector<Port> discover_ports(const PortDiscoveryOptions& opts = {});
 
-struct RegisteredWindowInfo {
-    std::uint32_t id     = 0;
-    const std::byte* host_begin = nullptr;
-    const std::byte* gpu_begin  = nullptr;
-    std::size_t bytes    = 0;
-    bool zero_copy       = false;
+struct WindowLocation {
+    const std::byte* gpu_address = nullptr;
+    std::uint32_t direct_id      = 0; // Set only after both peers registered their MRs.
+    std::uint64_t offset         = 0;
 };
 
 class Link {
@@ -63,9 +61,7 @@ public:
     // after connect() and progress thread start).
     [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span);
     void unregister_window(SymmetricWindowHandle handle) noexcept;
-    [[nodiscard]] bool lookup_window(const void* ptr, std::size_t bytes,
-                                     std::uint32_t& out_win_id,
-                                     std::uint64_t& out_offset) const noexcept;
+    [[nodiscard]] WindowLocation lookup_window(const void* ptr, std::size_t bytes) const;
 
     [[nodiscard]] DeviceView device_view() const noexcept;
     [[nodiscard]] unsigned rails() const noexcept;

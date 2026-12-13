@@ -190,6 +190,8 @@ struct ExpertCache::Impl {
     std::vector<std::unique_ptr<Use>> uses;
     std::vector<std::size_t> required;
     std::vector<std::size_t> prefetch;
+    std::vector<std::size_t> next_required;
+    std::vector<std::size_t> next_prefetch;
     std::vector<std::size_t> dirty;
     std::vector<std::size_t> completed;
     std::vector<std::size_t> selection;
@@ -219,7 +221,8 @@ struct ExpertCache::Impl {
         outside_capture(transfer);
         offsets.fill(0xff);
         entries.reserve(requirements.entry_count);
-        for (auto* vector : {&required, &prefetch, &dirty, &completed, &selection}) {
+        for (auto* vector : {&required, &prefetch, &next_required, &next_prefetch,
+                             &dirty, &completed, &selection}) {
             vector->reserve(requirements.entry_count);
         }
         for (std::size_t b = 0; b < sources.size(); ++b) {
@@ -336,9 +339,9 @@ struct ExpertCache::Impl {
     }
 
     void prepare(const ExpertCacheRequest& request) {
-        const auto collect = [&](std::span<const ExpertKey> keys) {
-            std::vector<std::size_t> result;
-            result.reserve(keys.size());
+        // Stage both lists so a rejected request leaves the active plan intact.
+        const auto collect = [&](std::span<const ExpertKey> keys, std::vector<std::size_t>& result) {
+            result.clear();
             for (const auto key : keys) {
                 if (auto i = index(key)) {
                     if (entries[*i].state == State::Absent) {
@@ -349,15 +352,14 @@ struct ExpertCache::Impl {
             }
             std::sort(result.begin(), result.end());
             result.erase(std::unique(result.begin(), result.end()), result.end());
-            return result;
         };
-        auto next_required = collect(request.required);
-        auto next_prefetch = collect(request.prefetch);
+        collect(request.required, next_required);
+        collect(request.prefetch, next_prefetch);
         std::erase_if(next_prefetch, [&](auto i) {
             return std::binary_search(next_required.begin(), next_required.end(), i);
         });
-        required = std::move(next_required);
-        prefetch = std::move(next_prefetch);
+        required.swap(next_required);
+        prefetch.swap(next_prefetch);
     }
 
     void reap() {
@@ -700,19 +702,16 @@ ExpertCache::~ExpertCache() = default;
 
 void ExpertCache::replace(LayoutRegion region, std::span<const ExpertPlacement> placements) {
     impl_->healthy();
-    outside_capture(impl_->transfer);
     impl_->replace(region, placements);
 }
 
 void ExpertCache::prepare(const ExpertCacheRequest& request) {
     impl_->healthy();
-    outside_capture(impl_->transfer);
     impl_->prepare(request);
 }
 
 ExpertCacheProgress ExpertCache::progress(ExpertUploadBudget budget) {
     impl_->healthy();
-    outside_capture(impl_->transfer);
     try {
         return impl_->progress(budget);
     } catch (...) {
@@ -737,7 +736,6 @@ void ExpertCache::ready_keys(ExpertBankId bank, std::vector<ExpertKey>& keys) {
 void ExpertCache::wait_for_progress() {
     auto& state = *impl_;
     state.healthy();
-    outside_capture(state.transfer);
     state.reap();
     if (state.slots.empty()) { return; }
     const auto& slot = *state.slots[state.next_slot % state.slots.size()];
@@ -765,7 +763,6 @@ std::optional<ExpertCacheUse> ExpertCache::acquire(std::span<const ExpertKey> ke
     if (execution.device_id() != state.transfer.device_id()) {
         throw std::invalid_argument("expert consumer device differs");
     }
-    outside_capture(execution);
     state.reap();
     state.selection.clear();
     for (const auto key : keys) {
@@ -825,7 +822,6 @@ void ExpertCache::release(ExpertCacheUse token, ExecutionView execution) {
         execution.native_stream() != use.execution->native_stream()) {
         throw std::invalid_argument("expert use must be released once on its consumer stream");
     }
-    outside_capture(execution);
     try {
         use.done.record(execution);
     } catch (...) {

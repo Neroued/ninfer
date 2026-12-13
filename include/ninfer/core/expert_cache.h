@@ -111,6 +111,7 @@ describe_expert_cache(std::span<const ExpertBankSource> sources, const ExpertCac
 describe_expert_cache(std::span<const ExpertBankCacheSpec> banks, const ExpertCacheConfig& config);
 
 // Asynchronous PCIe expert cache for single-GPU host-offload models.
+// All handoffs require explicit streams outside CUDA Graph capture.
 // Sources and DeviceContext must outlive ExpertCache. Optional busy_callback notifies an
 // external transfer pacer (e.g. engine::HostTransferPacer::set_l2_offload_busy) whenever
 // upload slots transition between idle and busy without coupling L1 to L4.

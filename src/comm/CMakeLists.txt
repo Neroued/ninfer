@@ -8,8 +8,8 @@ add_library(ninfer_comm STATIC
   registry.cpp
   ${NINFER_COMM_TARGET_SOURCES})
 
-target_include_directories(ninfer_comm
-  PRIVATE "${PROJECT_SOURCE_DIR}/src" ${NINFER_COMM_TARGET_INCLUDES})
+target_include_directories(ninfer_comm PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_include_directories(ninfer_comm SYSTEM PRIVATE ${NINFER_COMM_TARGET_INCLUDES})
 
 target_link_libraries(ninfer_comm
   PUBLIC ninfer_base ninfer_context ninfer_weight_meta ninfer_model_contract

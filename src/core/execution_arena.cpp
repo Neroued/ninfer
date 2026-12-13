@@ -91,8 +91,7 @@ MemorySpan WorkspaceArena::alloc_bytes(std::size_t bytes, std::size_t alignment)
 
     const auto base_addr = reinterpret_cast<std::uintptr_t>(backing_.data);
     const auto curr_addr = base_addr + cursor_;
-    const auto rem       = curr_addr % alignment;
-    const auto pad       = rem == 0 ? 0 : (alignment - rem);
+    const auto pad       = -curr_addr & (alignment - 1);
     const auto offset    = checked_add(cursor_, pad, "workspace arena");
     const auto next      = checked_add(offset, bytes, "workspace arena");
     if (next > backing_.bytes)
@@ -104,9 +103,12 @@ MemorySpan WorkspaceArena::alloc_bytes(std::size_t bytes, std::size_t alignment)
 
 Tensor WorkspaceArena::alloc_tensor(DType dtype, std::initializer_list<std::int32_t> shape,
                                     std::size_t alignment) {
-    const auto meta = Tensor::metadata(dtype, shape);
-    const auto span = alloc_bytes(meta.bytes(), alignment);
-    return Tensor(span, dtype, shape);
+    auto tensor        = Tensor::metadata(dtype, shape);
+    const auto span    = alloc_bytes(tensor.bytes(), alignment);
+    tensor.data        = span.data;
+    tensor.memory_kind = span.kind;
+    tensor.device_id   = span.device_id;
+    return tensor;
 }
 
 WorkspaceArena WorkspaceArena::sub_arena(std::size_t bytes, std::size_t alignment) {

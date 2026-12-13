@@ -1,7 +1,6 @@
 #include "ninfer/core/tensor.h"
 
 #include <array>
-#include <limits>
 #include <stdexcept>
 
 namespace ninfer {
@@ -9,9 +8,10 @@ namespace {
 
 std::int64_t checked_mul_i64(std::int64_t a, std::int64_t b) {
     if (a < 0 || b < 0) throw std::invalid_argument("tensor dimensions must be positive");
-    if (b != 0 && a > std::numeric_limits<std::int64_t>::max() / b)
+    std::int64_t product;
+    if (__builtin_mul_overflow(a, b, &product))
         throw std::overflow_error("tensor size overflows int64");
-    return a * b;
+    return product;
 }
 
 std::array<std::int32_t, 4> normalize_shape(std::initializer_list<std::int32_t> shape) {
@@ -95,14 +95,10 @@ std::size_t Tensor::bytes() const {
     const std::int64_t elements = numel();
     const std::size_t elem_size = dtype_size(dtype);
     if (elem_size == 0) throw std::invalid_argument("tensor requires a byte-addressable dtype");
-    if (elements < 0 ||
-        static_cast<unsigned long long>(elements) >
-            static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max()))
-        throw std::overflow_error("tensor element count overflows size_t");
-    const auto unsigned_elements = static_cast<std::size_t>(elements);
-    if (unsigned_elements > std::numeric_limits<std::size_t>::max() / elem_size)
+    std::size_t size;
+    if (__builtin_mul_overflow(elements, elem_size, &size))
         throw std::overflow_error("tensor byte size overflows size_t");
-    return unsigned_elements * elem_size;
+    return size;
 }
 
 bool Tensor::is_contiguous() const {
@@ -112,13 +108,7 @@ bool Tensor::is_contiguous() const {
     for (int i = 0; i < 4; ++i) {
         if (ne[i] <= 0) return false;
         if (ne[i] != 1 && nb[i] != expected) return false;
-        if (i < 3 && ne[i] != 1) {
-            try {
-                expected = checked_mul_i64(expected, ne[i]);
-            } catch (const std::overflow_error&) {
-                return false;
-            }
-        }
+        if (i < 3 && __builtin_mul_overflow(expected, ne[i], &expected)) return false;
     }
     return true;
 }

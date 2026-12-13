@@ -4,6 +4,7 @@
 #include "common/base/operands.h"
 #include "common/numeric/math.h"
 #include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 
@@ -196,31 +197,33 @@ __device__ __forceinline__ unsigned long long sampling_expand_bf16_tile_sort_key
     return score_id_order_key(__uint_as_float(bits << 16), token);
 }
 
-__device__ __forceinline__ int sampling_candidate_cap(const SamplingConfig& cfg, int vocab) {
+__device__ __forceinline__ int sampling_candidate_cap(int top_k, int vocab) {
     int cap = kSamplerCandidateCap;
-    if (cfg.top_k > 0 && cfg.top_k < cap) { cap = cfg.top_k; }
+    if (top_k > 0 && top_k < cap) { cap = top_k; }
     if (vocab < cap) { cap = vocab; }
     return cap;
 }
 
-__device__ __forceinline__ float sampling_penalized_logit(float raw, const SamplingConfig& cfg,
-                                                          int count) {
+__device__ __forceinline__ int sampling_candidate_cap(const SamplingConfig& cfg, int vocab) {
+    return sampling_candidate_cap(cfg.top_k, vocab);
+}
+
+__device__ __forceinline__ float sampling_penalized_logit_params(float raw, float pres, float freq,
+                                                                 float rep, int count) {
     if (count > 0) {
-        if (cfg.repetition_penalty != 1.0F) {
-            raw = (raw > 0.0F) ? (raw / cfg.repetition_penalty)
-                               : (raw * cfg.repetition_penalty);
-        }
-        raw -= cfg.presence_penalty;
+        if (rep != 1.0F) { raw = (raw > 0.0F) ? (raw / rep) : (raw * rep); }
+        raw -= pres;
     }
-    if (cfg.frequency_penalty != 0.0F) { raw -= cfg.frequency_penalty * static_cast<float>(count); }
+    if (freq != 0.0F) { raw -= freq * static_cast<float>(count); }
     return raw;
 }
 
-__device__ __forceinline__ unsigned int apply_banned_mask8(unsigned int mb, int first_token, int t,
-                                                           const SamplingConfig& cfg) {
-    if (t < cfg.min_tokens_remaining && cfg.num_banned_tokens > 0) {
-        for (int k = 0; k < cfg.num_banned_tokens; ++k) {
-            const int d = cfg.banned_tokens[k] - first_token;
+__device__ __forceinline__ unsigned int apply_banned_mask8(unsigned int mb, int first_token,
+                                                           const std::int32_t* banned_ptr,
+                                                           int num_banned) {
+    if (num_banned > 0) {
+        for (int k = 0; k < num_banned; ++k) {
+            const int d = banned_ptr[k] - first_token;
             if (static_cast<unsigned int>(d) < 8U) { mb &= ~(1U << d); }
         }
     }
@@ -586,28 +589,30 @@ __launch_bounds__(kBlockThreads, 4) __global__
         min(static_cast<std::int64_t>(min(rows - start, slice_len)), remaining));
     const auto* row_ptr       = logits + base + start;
 
-    SamplingConfig cfg{};
-    if (configs) { cfg = configs[b]; }
-    const bool penalties =
-        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F ||
-                               cfg.repetition_penalty != 1.0F);
-    const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
-                                 ? 1
-                                 : sampling_candidate_cap(cfg, domain);
-    const int lp_cap = (UnitTempLse && capacity > 1 && configs && cfg.logprob_top_k > 0)
-                           ? min(min(cfg.logprob_top_k, capacity), domain)
-                           : 1;
-    const int cap = max(sampling_cap, lp_cap);
-    const float temperature =
-        UnitTempLse ? 1.0F : ((configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F);
+    const SamplingConfig* cfg_ptr = configs ? (configs + b) : nullptr;
+    const float cfg_temp          = cfg_ptr ? cfg_ptr->temperature : 0.0F;
+    const float pres_pen          = cfg_ptr ? cfg_ptr->presence_penalty : 0.0F;
+    const float freq_pen          = cfg_ptr ? cfg_ptr->frequency_penalty : 0.0F;
+    const float rep_pen           = cfg_ptr ? cfg_ptr->repetition_penalty : 1.0F;
+    const bool penalties          = cfg_ptr != nullptr && (pres_pen != 0.0F || freq_pen != 0.0F || rep_pen != 1.0F);
+    const int sampling_cap        = (capacity == 1 || !cfg_ptr || !(cfg_temp > 0.0F))
+                                        ? 1
+                                        : sampling_candidate_cap(cfg_ptr->top_k, domain);
+    const int lp_cap              = (UnitTempLse && capacity > 1 && cfg_ptr && cfg_ptr->logprob_top_k > 0)
+                                        ? min(min(cfg_ptr->logprob_top_k, capacity), domain)
+                                        : 1;
+    const int cap                 = max(sampling_cap, lp_cap);
+    const float temperature       = UnitTempLse ? 1.0F : ((cfg_temp > 0.0F) ? cfg_temp : 1.0F);
     const std::uint32_t* mask_row =
-        (configs && cfg.mask.words)
-            ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
+        (cfg_ptr && cfg_ptr->mask.words)
+            ? cfg_ptr->mask.words + static_cast<std::int64_t>(t) * cfg_ptr->mask.stride
             : nullptr;
-    const int mask_vb     = configs ? cfg.mask.vocab_begin : 0;
-    const int mask_stride = configs ? cfg.mask.stride : 0;
-    const bool has_banned = (t < cfg.min_tokens_remaining && cfg.num_banned_tokens > 0);
-    const bool simple_io  = (!penalties && mask_row == nullptr && !has_banned && logits_aligned);
+    const int mask_vb              = cfg_ptr ? cfg_ptr->mask.vocab_begin : 0;
+    const int mask_stride          = cfg_ptr ? cfg_ptr->mask.stride : 0;
+    const int num_banned           = (cfg_ptr && t < cfg_ptr->min_tokens_remaining) ? cfg_ptr->num_banned_tokens : 0;
+    const std::int32_t* banned_ptr = num_banned > 0 ? cfg_ptr->banned_tokens : nullptr;
+    const std::int32_t* token_cnts = (penalties && cfg_ptr) ? cfg_ptr->token_counts : nullptr;
+    const bool simple_io           = (!penalties && mask_row == nullptr && num_banned == 0 && logits_aligned);
 
     using BlockSort512 = cub::BlockMergeSort<unsigned long long, kBlockThreads, 2>;
     using BlockSort256 = cub::BlockMergeSort<unsigned long long, kBlockThreads, 1>;
@@ -681,7 +686,7 @@ __launch_bounds__(kBlockThreads, 4) __global__
             }
             best_key = bf16_ord_to_key(best_ord, best_tok);
         } else {
-            const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
+            const int* counts_ptr = token_cnts ? token_cnts + origin : nullptr;
             for (int base_idx = tid * 8; base_idx < available; base_idx += kChunkElems) {
                 const int avail = available - base_idx;
                 __nv_bfloat16 vals[8];
@@ -693,14 +698,15 @@ __launch_bounds__(kBlockThreads, 4) __global__
                 }
                 const unsigned int mb = apply_banned_mask8(
                     load_mask8(mask_row, origin + base_idx, mask_vb, mask_stride, avail),
-                    origin + base_idx, t, cfg);
+                    origin + base_idx, banned_ptr, num_banned);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {
                         const int tok = origin + base_idx + j;
                         const float s = penalties
-                                            ? sampling_penalized_logit(__bfloat162float(vals[j]),
-                                                                       cfg, cnts[j])
+                                            ? sampling_penalized_logit_params(
+                                                  __bfloat162float(vals[j]), pres_pen, freq_pen,
+                                                  rep_pen, cnts[j])
                                             : __bfloat162float(vals[j]);
                         best_key      = max(best_key, static_cast<unsigned long long>(
                                                      score_id_order_key(s, tok)));
@@ -910,7 +916,7 @@ __launch_bounds__(kBlockThreads, 4) __global__
             __syncthreads();
         }
     } else {
-        const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
+        const int* counts_ptr = token_cnts ? token_cnts + origin : nullptr;
         for (int chunk_start = 0; chunk_start < available; chunk_start += kChunkElems) {
             const int prev_count = snapshot_count();
             const int base_idx   = chunk_start + tid * 8;
@@ -927,14 +933,15 @@ __launch_bounds__(kBlockThreads, 4) __global__
                 }
                 const unsigned int mb = apply_banned_mask8(
                     load_mask8(mask_row, origin + base_idx, mask_vb, mask_stride, avail),
-                    origin + base_idx, t, cfg);
+                    origin + base_idx, banned_ptr, num_banned);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {
                         const int tok = origin + base_idx + j;
                         const float s = penalties
-                                            ? sampling_penalized_logit(__bfloat162float(vals[j]),
-                                                                       cfg, cnts[j])
+                                            ? sampling_penalized_logit_params(
+                                                  __bfloat162float(vals[j]), pres_pen, freq_pen,
+                                                  rep_pen, cnts[j])
                                             : __bfloat162float(vals[j]);
                         local_keys[j] = score_id_order_key(s, tok);
                         local_max     = max(local_max, local_keys[j]);
@@ -1013,25 +1020,30 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     const int available  = remaining > 0 ? static_cast<int>(min(static_cast<std::int64_t>(rows - start), remaining)) : 0;
     const auto* row_ptr  = logits + base + start;
 
-    SamplingConfig cfg{};
-    if (configs) { cfg = configs[b]; }
-    const bool penalties =
-        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F || cfg.repetition_penalty != 1.0F);
-    const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
-                                 ? 1
-                                 : sampling_candidate_cap(cfg, domain);
-    const int lp_cap = (UnitTempLse && capacity > 1 && configs && cfg.logprob_top_k > 0)
-                           ? min(min(cfg.logprob_top_k, capacity), domain)
-                           : 1;
-    const int cap = max(sampling_cap, lp_cap);
-    const float temperature =
-        UnitTempLse ? 1.0F : ((configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F);
+    const SamplingConfig* cfg_ptr = configs ? (configs + b) : nullptr;
+    const float cfg_temp          = cfg_ptr ? cfg_ptr->temperature : 0.0F;
+    const float pres_pen          = cfg_ptr ? cfg_ptr->presence_penalty : 0.0F;
+    const float freq_pen          = cfg_ptr ? cfg_ptr->frequency_penalty : 0.0F;
+    const float rep_pen           = cfg_ptr ? cfg_ptr->repetition_penalty : 1.0F;
+    const bool penalties          = cfg_ptr != nullptr && (pres_pen != 0.0F || freq_pen != 0.0F || rep_pen != 1.0F);
+    const int sampling_cap        = (capacity == 1 || !cfg_ptr || !(cfg_temp > 0.0F))
+                                        ? 1
+                                        : sampling_candidate_cap(cfg_ptr->top_k, domain);
+    const int lp_cap              = (UnitTempLse && capacity > 1 && cfg_ptr && cfg_ptr->logprob_top_k > 0)
+                                        ? min(min(cfg_ptr->logprob_top_k, capacity), domain)
+                                        : 1;
+    const int cap                 = max(sampling_cap, lp_cap);
+    const float temperature       = UnitTempLse ? 1.0F : ((cfg_temp > 0.0F) ? cfg_temp : 1.0F);
     const std::uint32_t* mask_row =
-        (configs && cfg.mask.words)
-            ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
+        (cfg_ptr && cfg_ptr->mask.words)
+            ? cfg_ptr->mask.words + static_cast<std::int64_t>(t) * cfg_ptr->mask.stride
             : nullptr;
-    const int mask_vb     = configs ? cfg.mask.vocab_begin : 0;
-    const int mask_stride = configs ? cfg.mask.stride : 0;
+    const int mask_vb              = cfg_ptr ? cfg_ptr->mask.vocab_begin : 0;
+    const int mask_stride          = cfg_ptr ? cfg_ptr->mask.stride : 0;
+    const int num_banned           = (cfg_ptr && t < cfg_ptr->min_tokens_remaining) ? cfg_ptr->num_banned_tokens : 0;
+    const std::int32_t* banned_ptr = num_banned > 0 ? cfg_ptr->banned_tokens : nullptr;
+    const std::int32_t* token_cnts = (penalties && cfg_ptr) ? cfg_ptr->token_counts : nullptr;
+    const bool no_mask             = (mask_row == nullptr && num_banned == 0);
 
     using Selector = ThresholdSelection<kBlockThreads, Items>;
     using Compact  = ThresholdSelection<kBlockThreads, Items, unsigned int>;
@@ -1050,20 +1062,53 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     if (!penalties) {
         if (cap == 1) {
             unsigned int best = 0U;
+            if (no_mask && logits_aligned) {
 #pragma unroll
-            for (int v = 0; v < kVecCount; ++v) {
-                const int chunk_base = (v * kBlockThreads + tid) * 8;
-                const int avail      = available - chunk_base;
-                if (avail > 0) {
-                    __nv_bfloat16 vals[8];
-                    load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
-                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
+                for (int v = 0; v < kVecCount; ++v) {
+                    const int chunk_base = (v * kBlockThreads + tid) * 8;
+                    const int avail      = available - chunk_base;
+                    if (avail >= 8) {
+                        __nv_bfloat16 vals[8];
+                        const uint4 raw = *reinterpret_cast<const uint4*>(row_ptr + chunk_base);
+                        std::memcpy(vals, &raw, sizeof(raw));
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        if (mb & (1U << j)) {
+                        for (int j = 0; j < 8; ++j) {
                             best = max(best, sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j));
                             if constexpr (RelativeLse) {
                                 mass.add(__bfloat162float(vals[j]), temperature);
+                            }
+                        }
+                    } else if (avail > 0) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (j < avail) {
+                                const auto val = row_ptr[chunk_base + j];
+                                best = max(best, sampling_bf16_tile_sort_key<Compact>(val, chunk_base + j));
+                                if constexpr (RelativeLse) {
+                                    mass.add(__bfloat162float(val), temperature);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int v = 0; v < kVecCount; ++v) {
+                    const int chunk_base = (v * kBlockThreads + tid) * 8;
+                    const int avail      = available - chunk_base;
+                    if (avail > 0) {
+                        __nv_bfloat16 vals[8];
+                        load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
+                        const unsigned int mb = apply_banned_mask8(
+                            load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail),
+                            origin + chunk_base, banned_ptr, num_banned);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (mb & (1U << j)) {
+                                best = max(best, sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j));
+                                if constexpr (RelativeLse) {
+                                    mass.add(__bfloat162float(vals[j]), temperature);
+                                }
                             }
                         }
                     }
@@ -1080,25 +1125,63 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
             if (tid > 0 && tid < capacity) { result[tid] = 0ULL; }
         } else {
             unsigned int keys[Items];
+            if (no_mask && logits_aligned) {
 #pragma unroll
-            for (int v = 0; v < kVecCount; ++v) {
-                const int chunk_base = (v * kBlockThreads + tid) * 8;
-                const int avail      = available - chunk_base;
-                if (avail > 0) {
-                    __nv_bfloat16 vals[8];
-                    load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
-                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
+                for (int v = 0; v < kVecCount; ++v) {
+                    const int chunk_base = (v * kBlockThreads + tid) * 8;
+                    const int avail      = available - chunk_base;
+                    if (avail >= 8) {
+                        __nv_bfloat16 vals[8];
+                        const uint4 raw = *reinterpret_cast<const uint4*>(row_ptr + chunk_base);
+                        std::memcpy(vals, &raw, sizeof(raw));
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const bool ok   = (mb & (1U << j)) != 0U;
-                        keys[v * 8 + j] = ok ? sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j) : 0U;
-                        if constexpr (RelativeLse) {
-                            if (ok) { mass.add(__bfloat162float(vals[j]), temperature); }
+                        for (int j = 0; j < 8; ++j) {
+                            keys[v * 8 + j] = sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j);
+                            if constexpr (RelativeLse) {
+                                mass.add(__bfloat162float(vals[j]), temperature);
+                            }
                         }
-                    }
-                } else {
+                    } else if (avail > 0) {
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) { keys[v * 8 + j] = 0U; }
+                        for (int j = 0; j < 8; ++j) {
+                            if (j < avail) {
+                                const auto val  = row_ptr[chunk_base + j];
+                                keys[v * 8 + j] = sampling_bf16_tile_sort_key<Compact>(val, chunk_base + j);
+                                if constexpr (RelativeLse) {
+                                    mass.add(__bfloat162float(val), temperature);
+                                }
+                            } else {
+                                keys[v * 8 + j] = 0U;
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) { keys[v * 8 + j] = 0U; }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int v = 0; v < kVecCount; ++v) {
+                    const int chunk_base = (v * kBlockThreads + tid) * 8;
+                    const int avail      = available - chunk_base;
+                    if (avail > 0) {
+                        __nv_bfloat16 vals[8];
+                        load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
+                        const unsigned int mb = apply_banned_mask8(
+                            load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail),
+                            origin + chunk_base, banned_ptr, num_banned);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const bool ok   = (mb & (1U << j)) != 0U;
+                            keys[v * 8 + j] = ok ? sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j) : 0U;
+                            if constexpr (RelativeLse) {
+                                if (ok) { mass.add(__bfloat162float(vals[j]), temperature); }
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) { keys[v * 8 + j] = 0U; }
+                    }
                 }
             }
             Compact::select_values(keys, cap, compact_keys, storage.compact);
@@ -1113,7 +1196,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
         const auto drafts_row       = drafts[b];
         const bool use_tile_overlay = static_cast<bool>(drafts_row) && t <= DraftCountTile<kTile>::kMaxPrefix;
         if (use_tile_overlay) { storage.overlay.prepare(drafts_row, t, origin); }
-        const int* counts_ptr = cfg.token_counts ? cfg.token_counts + origin : nullptr;
+        const int* counts_ptr = token_cnts ? token_cnts + origin : nullptr;
 
         if (cap == 1) {
             unsigned long long best = 0ULL;
@@ -1127,7 +1210,9 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
-                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
+                    const unsigned int mb = apply_banned_mask8(
+                        load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail),
+                        origin + chunk_base, banned_ptr, num_banned);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -1139,8 +1224,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                             } else if (drafts_row) {
                                 for (int d = 0; d < t; ++d) { count += (drafts_row[d] == token); }
                             }
-                            const float score =
-                                sampling_penalized_logit(__bfloat162float(vals[j]), cfg, count);
+                            const float score = sampling_penalized_logit_params(
+                                __bfloat162float(vals[j]), pres_pen, freq_pen, rep_pen, count);
                             best = max(best, static_cast<unsigned long long>(score_id_order_key(score, token)));
                             if constexpr (RelativeLse) { mass.add(score, temperature); }
                         }
@@ -1163,7 +1248,9 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
-                    const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
+                    const unsigned int mb = apply_banned_mask8(
+                        load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail),
+                        origin + chunk_base, banned_ptr, num_banned);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -1175,8 +1262,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                             } else if (drafts_row) {
                                 for (int d = 0; d < t; ++d) { count += (drafts_row[d] == token); }
                             }
-                            const float score =
-                                sampling_penalized_logit(__bfloat162float(vals[j]), cfg, count);
+                            const float score = sampling_penalized_logit_params(
+                                __bfloat162float(vals[j]), pres_pen, freq_pen, rep_pen, count);
                             keys[v * 8 + j] = score_id_order_key(score, token);
                             if constexpr (RelativeLse) { mass.add(score, temperature); }
                         } else {
@@ -1232,25 +1319,29 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     const int available  = remaining > 0 ? static_cast<int>(min(static_cast<std::int64_t>(rows - start), remaining)) : 0;
     const float* row_ptr = logits + base + start;
 
-    SamplingConfig cfg{};
-    if (configs) { cfg = configs[b]; }
-    const bool penalties =
-        configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F || cfg.repetition_penalty != 1.0F);
-    const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
-                                 ? 1
-                                 : sampling_candidate_cap(cfg, domain);
-    const int lp_cap = (UnitTempLse && capacity > 1 && configs && cfg.logprob_top_k > 0)
-                           ? min(min(cfg.logprob_top_k, capacity), domain)
-                           : 1;
-    const int cap = max(sampling_cap, lp_cap);
-    const float temperature =
-        UnitTempLse ? 1.0F : ((configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F);
+    const SamplingConfig* cfg_ptr = configs ? (configs + b) : nullptr;
+    const float cfg_temp          = cfg_ptr ? cfg_ptr->temperature : 0.0F;
+    const float pres_pen          = cfg_ptr ? cfg_ptr->presence_penalty : 0.0F;
+    const float freq_pen          = cfg_ptr ? cfg_ptr->frequency_penalty : 0.0F;
+    const float rep_pen           = cfg_ptr ? cfg_ptr->repetition_penalty : 1.0F;
+    const bool penalties          = cfg_ptr != nullptr && (pres_pen != 0.0F || freq_pen != 0.0F || rep_pen != 1.0F);
+    const int sampling_cap        = (capacity == 1 || !cfg_ptr || !(cfg_temp > 0.0F))
+                                        ? 1
+                                        : sampling_candidate_cap(cfg_ptr->top_k, domain);
+    const int lp_cap              = (UnitTempLse && capacity > 1 && cfg_ptr && cfg_ptr->logprob_top_k > 0)
+                                        ? min(min(cfg_ptr->logprob_top_k, capacity), domain)
+                                        : 1;
+    const int cap                 = max(sampling_cap, lp_cap);
+    const float temperature       = UnitTempLse ? 1.0F : ((cfg_temp > 0.0F) ? cfg_temp : 1.0F);
     const std::uint32_t* mask_row =
-        (configs && cfg.mask.words)
-            ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
+        (cfg_ptr && cfg_ptr->mask.words)
+            ? cfg_ptr->mask.words + static_cast<std::int64_t>(t) * cfg_ptr->mask.stride
             : nullptr;
-    const int mask_vb     = configs ? cfg.mask.vocab_begin : 0;
-    const int mask_stride = configs ? cfg.mask.stride : 0;
+    const int mask_vb              = cfg_ptr ? cfg_ptr->mask.vocab_begin : 0;
+    const int mask_stride          = cfg_ptr ? cfg_ptr->mask.stride : 0;
+    const int num_banned           = (cfg_ptr && t < cfg_ptr->min_tokens_remaining) ? cfg_ptr->num_banned_tokens : 0;
+    const std::int32_t* banned_ptr = num_banned > 0 ? cfg_ptr->banned_tokens : nullptr;
+    const std::int32_t* token_cnts = (penalties && cfg_ptr) ? cfg_ptr->token_counts : nullptr;
 
     using Selector = ThresholdSelection<kBlockThreads, Items>;
     __shared__ union {
@@ -1262,7 +1353,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     const auto drafts_row       = drafts[b];
     const bool use_tile_overlay = penalties && static_cast<bool>(drafts_row) && t <= DraftCountTile<kTile>::kMaxPrefix;
     if (use_tile_overlay) { storage.overlay.prepare(drafts_row, t, origin); }
-    const int* counts_ptr = (penalties && cfg.token_counts) ? cfg.token_counts + origin : nullptr;
+    const int* counts_ptr = token_cnts ? token_cnts + origin : nullptr;
 
     SoftmaxMass mass;
     if (cap == 1) {
@@ -1279,7 +1370,9 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
                 }
-                const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
+                const unsigned int mb = apply_banned_mask8(
+                    load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail),
+                    origin + chunk_base, banned_ptr, num_banned);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {
@@ -1292,7 +1385,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                             else if (drafts_row) {
                                 for (int d = 0; d < t; ++d) { count += (drafts_row[d] == token); }
                             }
-                            score = sampling_penalized_logit(score, cfg, count);
+                            score = sampling_penalized_logit_params(score, pres_pen, freq_pen,
+                                                                    rep_pen, count);
                         }
                         best = max(best, static_cast<unsigned long long>(score_id_order_key(score, token)));
                         if constexpr (RelativeLse) { mass.add(score, temperature); }
@@ -1318,7 +1412,9 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
                 }
-                const unsigned int mb = apply_banned_mask8(load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail), origin + chunk_base, t, cfg);
+                const unsigned int mb = apply_banned_mask8(
+                    load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail),
+                    origin + chunk_base, banned_ptr, num_banned);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {
@@ -1331,7 +1427,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                             else if (drafts_row) {
                                 for (int d = 0; d < t; ++d) { count += (drafts_row[d] == token); }
                             }
-                            score = sampling_penalized_logit(score, cfg, count);
+                            score = sampling_penalized_logit_params(score, pres_pen, freq_pen,
+                                                                    rep_pen, count);
                         }
                         keys[v * 8 + j] = score_id_order_key(score, token);
                         if constexpr (RelativeLse) { mass.add(score, temperature); }
@@ -2296,6 +2393,178 @@ std::size_t path_transition_bytes(int min_steps, int max_steps, int min_batch, i
            std::min(max_batch, kPathMaxParallelBatch);
 }
 
+// Single-predecessor sequential walk kernel: 1 CTA (512 threads = 16 warps) per sequence.
+// Reads ONLY the actual selected predecessor per step (1 row instead of 16) and keeps all 16
+// successor chunks directly in registers across the 16 warps — optimal whenever B already
+// saturates device SMs (e.g. Spark B >= 24) or outside the parallel lattice step/batch range.
+template <bool Gathered, bool Q8>
+__global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_kernel(
+    const unsigned long long* __restrict__ keys, const int* __restrict__ in_ids,
+    const float* __restrict__ in_unary, const __nv_bfloat16* __restrict__ hidden,
+    const int* __restrict__ anchors, PathCodebook pred_cb, PathCodebook succ_cb,
+    const int* __restrict__ base_positions, const SamplingConfig* __restrict__ configs,
+    int* __restrict__ merged_ids, int* __restrict__ drafts, float* __restrict__ proposal_q,
+    float* __restrict__ confidence, const int* __restrict__ live_rows, int steps, int batch,
+    int ranks) {
+    const int row  = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (live_rows && !live_rows[row]) {
+        for (int s = 0; s < steps; ++s) {
+            const auto col = static_cast<std::int64_t>(row) * steps + s;
+            if (tid == 0) {
+                drafts[col] = 0;
+                if (confidence) { confidence[col] = 0.0F; }
+            }
+            if (tid < kPathCands) {
+                proposal_q[col * kPathCands + tid] = 0.0F;
+                if constexpr (Gathered) { merged_ids[col * kPathCands + tid] = 0; }
+            }
+        }
+        return;
+    }
+
+    using Chunk = CodebookChunk<Q8>;
+    __shared__ __align__(16) float product[kPathRank];
+    __shared__ int step_ids[Gathered ? kPathCands : 1];
+    __shared__ float step_unary[Gathered ? kPathCands : 1];
+    __shared__ float edge[kPathCands];
+    __shared__ int pred_token;
+
+    const auto first        = static_cast<std::int64_t>(row) * steps;
+    const float temperature = __ldg(&configs[row].temperature);
+    const auto seed         = __ldg(&configs[row].seed);
+    const int position      = __ldg(base_positions + row);
+    const int anchor_tok    = __ldg(anchors + row);
+    int cur_pred_w0         = anchor_tok;
+    if (tid == 0) { pred_token = anchor_tok; }
+
+#pragma unroll 1
+    for (int s = 0; s < steps; ++s) {
+        const auto col      = first + s;
+        const int* ids_ptr  = nullptr;
+        const float* un_ptr = nullptr;
+        if constexpr (Gathered) {
+            if (warp == 0) {
+                merge_gathered_16(keys, steps, batch, ranks, row, s, step_ids, step_unary,
+                                  merged_ids);
+            }
+            __syncthreads();
+            ids_ptr = step_ids;
+            un_ptr  = step_unary;
+        } else {
+            ids_ptr = in_ids + col * kPathCands;
+            un_ptr  = in_unary + col * kPathCands;
+        }
+
+        // Issue every warp's successor codes + scale + unary load BEFORE warp 0 fills product[].
+        // Warp 0 already holds cur_pred_w0 in registers from step s-1 (all warps synced at end of
+        // step s-1 before draw), so zero pre-product barrier is needed (only 2 barriers per step!).
+        const int cand_tok   = ids_ptr[warp];
+        const int safe_tok   = cand_tok == INT_MAX ? 0 : cand_tok;
+        const auto s_idx     = static_cast<std::int64_t>(safe_tok) * 32 + lane;
+        const auto succ_pack = __ldg(static_cast<const typename Chunk::Pack*>(succ_cb.data) + s_idx);
+        __half succ_scale_h{};
+        if constexpr (Q8) {
+            succ_scale_h = __ldg(succ_cb.scales + static_cast<std::int64_t>(safe_tok) * 8 + (lane >> 2));
+        }
+        const float un_val = (lane == 0) ? un_ptr[warp] : 0.0F;
+
+        if (warp == 0) {
+            if (cur_pred_w0 < 0) {
+                if (lane < kPathCands) { proposal_q[col * kPathCands + lane] = 0.0F; }
+                if (lane == 0) {
+                    drafts[col] = 0;
+                    if (confidence) { confidence[col] = 0.0F; }
+                }
+            } else {
+                const int safe_pred = cur_pred_w0 == INT_MAX ? 0 : cur_pred_w0;
+                const auto p_idx    = static_cast<std::int64_t>(safe_pred) * 32 + lane;
+                const auto p_pack =
+                    __ldg(static_cast<const typename Chunk::Pack*>(pred_cb.data) + p_idx);
+                const auto h_pack =
+                    __ldg(reinterpret_cast<const uint4*>(hidden + col * kPathRank + lane * 8));
+                const float2 h0 = bf16x2_bits_to_float2(h_pack.x);
+                const float2 h1 = bf16x2_bits_to_float2(h_pack.y);
+                const float2 h2 = bf16x2_bits_to_float2(h_pack.z);
+                const float2 h3 = bf16x2_bits_to_float2(h_pack.w);
+                float4 lo, hi;
+                if constexpr (Q8) {
+                    const float p_sc = __half2float(
+                        __ldg(pred_cb.scales + static_cast<std::int64_t>(safe_pred) * 8 + (lane >> 2)));
+                    lo.x = static_cast<float>(static_cast<std::int8_t>(p_pack.x)) * p_sc * h0.x;
+                    lo.y = static_cast<float>(static_cast<std::int8_t>(p_pack.x >> 8)) * p_sc * h0.y;
+                    lo.z = static_cast<float>(static_cast<std::int8_t>(p_pack.x >> 16)) * p_sc * h1.x;
+                    lo.w = static_cast<float>(static_cast<std::int8_t>(p_pack.x >> 24)) * p_sc * h1.y;
+                    hi.x = static_cast<float>(static_cast<std::int8_t>(p_pack.y)) * p_sc * h2.x;
+                    hi.y = static_cast<float>(static_cast<std::int8_t>(p_pack.y >> 8)) * p_sc * h2.y;
+                    hi.z = static_cast<float>(static_cast<std::int8_t>(p_pack.y >> 16)) * p_sc * h3.x;
+                    hi.w = static_cast<float>(static_cast<std::int8_t>(p_pack.y >> 24)) * p_sc * h3.y;
+                } else {
+                    const float2 p0 = bf16x2_bits_to_float2(p_pack.x);
+                    const float2 p1 = bf16x2_bits_to_float2(p_pack.y);
+                    const float2 p2 = bf16x2_bits_to_float2(p_pack.z);
+                    const float2 p3 = bf16x2_bits_to_float2(p_pack.w);
+                    lo              = make_float4(p0.x * h0.x, p0.y * h0.y, p1.x * h1.x, p1.y * h1.y);
+                    hi              = make_float4(p2.x * h2.x, p2.y * h2.y, p3.x * h3.x, p3.y * h3.y);
+                }
+                reinterpret_cast<float4*>(product)[lane * 2]     = lo;
+                reinterpret_cast<float4*>(product)[lane * 2 + 1] = hi;
+            }
+        }
+        __syncthreads();
+        if (pred_token < 0) { continue; }
+
+        const auto* prod4 = reinterpret_cast<const float4*>(product) + lane * 2;
+        const float4 p0   = prod4[0];
+        const float4 p1   = prod4[1];
+        float acc         = 0.0F;
+        if constexpr (Q8) {
+            acc = fmaf(p0.x, static_cast<float>(static_cast<std::int8_t>(succ_pack.x)), acc);
+            acc = fmaf(p0.y, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 8)), acc);
+            acc = fmaf(p0.z, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 16)), acc);
+            acc = fmaf(p0.w, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 24)), acc);
+            acc = fmaf(p1.x, static_cast<float>(static_cast<std::int8_t>(succ_pack.y)), acc);
+            acc = fmaf(p1.y, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 8)), acc);
+            acc = fmaf(p1.z, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 16)), acc);
+            acc = fmaf(p1.w, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 24)), acc);
+            acc *= __half2float(succ_scale_h);
+        } else {
+            const float2 s0 = bf16x2_bits_to_float2(succ_pack.x);
+            const float2 s1 = bf16x2_bits_to_float2(succ_pack.y);
+            const float2 s2 = bf16x2_bits_to_float2(succ_pack.z);
+            const float2 s3 = bf16x2_bits_to_float2(succ_pack.w);
+            acc             = fmaf(p0.x, s0.x, acc);
+            acc             = fmaf(p0.y, s0.y, acc);
+            acc             = fmaf(p0.z, s1.x, acc);
+            acc             = fmaf(p0.w, s1.y, acc);
+            acc             = fmaf(p1.x, s2.x, acc);
+            acc             = fmaf(p1.y, s2.y, acc);
+            acc             = fmaf(p1.z, s3.x, acc);
+            acc             = fmaf(p1.w, s3.y, acc);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) { edge[warp] = (cand_tok == INT_MAX) ? -CUDART_INF_F : (un_val + acc); }
+        __syncthreads();
+
+        if (warp == 0) {
+            const float score = lane < kPathCands ? edge[lane] : -CUDART_INF_F;
+            const int sel     = path_draw_rank(score, temperature, seed, position + s,
+                                               proposal_q + col * kPathCands,
+                                               confidence ? confidence + col : nullptr);
+            int next_tok = -1;
+            if (lane == 0) {
+                next_tok    = sel >= 0 ? ids_ptr[sel] : -1;
+                drafts[col] = sel >= 0 ? next_tok : 0;
+                pred_token  = next_tok;
+            }
+            cur_pred_w0 = __shfl_sync(0xffffffffU, next_tok, 0);
+        }
+    }
+}
+
 template <bool Gathered, bool Q8>
 __global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
     const unsigned long long* keys, const int* ids, const float* unary, int* merged,
@@ -2337,8 +2606,6 @@ __global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
         bias = valid ? unary[index] : 0.0F;
     }
     using Chunk = CodebookChunk<Q8>;
-    const auto p = Chunk::load(pred, prev == INT_MAX ? 0 : prev, lane);
-    const auto h = Bf16Vector<8>::load(hidden + col * kPathRank + lane * 8);
     const auto s = Chunk::load(succ, token == INT_MAX ? 0 : token, lane);
     // Each warp owns a predecessor, broadcasting the same eight features
     // against each successor. Reuse the compressed rows across all warps.
@@ -2348,9 +2615,14 @@ __global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
     codes[warp][lane] = s.codes;
     if (Q8 && lane % 4 == 0) { scales[warp][lane / 4] = s.scale; }
     float product[8];
+    if (step > 0 || warp == 0) {
+        const auto p = Chunk::load(pred, prev == INT_MAX ? 0 : prev, lane);
+        const auto h = Bf16Vector<8>::load(hidden + col * kPathRank + lane * 8);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { product[i] = p.value(i) * __bfloat162float(h.word[i]); }
+        for (int i = 0; i < 8; ++i) { product[i] = p.value(i) * __bfloat162float(h.word[i]); }
+    }
     __syncthreads();
+    if (step == 0 && warp > 0) { return; }
 #pragma unroll
     for (int c = 0; c < kPathCands; ++c) {
         const Chunk chunk{codes[c][lane], Q8 ? scales[c][lane / 4] : 1.0F};
@@ -2566,7 +2838,7 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
     const bool logits_aligned = is_aligned_ptr(logits.data, 16) &&
                                 (columns == 1 || rows % (fp32 ? 4 : 8) == 0);
     const bool counts_aligned = ((token_domain | token_begin) & 3) == 0;
-    const bool use_streaming_bf16 = (!fp32 && columns >= 48 && rows >= 8192 && !drafts.data);
+    const bool use_streaming_bf16 = (!fp32 && cap > 1 && columns >= 48 && rows >= 8192 && !drafts.data);
     const int run_partials =
         use_streaming_bf16
             ? std::min(selected.partials, (columns >= 192) ? 1 : ((columns >= 96) ? 2 : 4))
@@ -2728,10 +3000,12 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
         auto* tokens = static_cast<int*>(drafts.data);
         auto* q = static_cast<float*>(proposal_q.data);
         auto* conf = confidence ? static_cast<float*>(confidence->data) : nullptr;
-        const auto stream = cuda_stream_of(exec);
-        const auto bytes = path_transition_bytes(steps, steps, batch, batch);
-        if (bytes == 0) {
-            candidate_selector_path_kernel<Gathered, Q8><<<batch, kPathCands * 32, 0, stream>>>(
+        const auto stream   = cuda_stream_of(exec);
+        const int sm_count  = common::cached_sm_count(dev);
+        const auto bytes    = path_transition_bytes(steps, steps, batch, batch);
+        const bool use_walk = (bytes == 0) || (batch * 2 >= sm_count);
+        if (use_walk) {
+            candidate_selector_walk_kernel<Gathered, Q8><<<batch, kPathCands * 32, 0, stream>>>(
                 packed, ids, unary, hidden, anchor, pred, succ, positions, configs, merged, tokens,
                 q, conf, live, steps, batch, ranks);
             return;

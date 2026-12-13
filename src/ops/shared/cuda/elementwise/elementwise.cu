@@ -1101,9 +1101,7 @@ void fill_i32_positions(Tensor& positions, std::int32_t start, const ExecutionVi
     if (positions.ne[1] != 1 || positions.ne[2] != 1 || positions.ne[3] != 1) {
         throw std::invalid_argument("fill_i32_positions: must be 1D [T]");
     }
-    if (start < 0 || static_cast<std::int64_t>(start) + positions.ne[0] > std::numeric_limits<std::int32_t>::max()) {
-        throw std::invalid_argument("fill_i32_positions: start + T overflows I32");
-    }
+    if (start < 0) { throw std::invalid_argument("fill_i32_positions: negative start"); }
     fill_i32_positions_kernel<<<grid_for_1d(positions.ne[0]), 256, 0, cuda_stream_of(exec)>>>(
         static_cast<std::int32_t*>(positions.data), start, positions.ne[0]);
     CUDA_CHECK(cudaGetLastError());

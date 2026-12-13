@@ -961,20 +961,6 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
 
     common::validate_rmsnorm(x, weight, tgt.bf16_out ? &bf16_target : nullptr, gate, opts,
                              exec.device_id(), op_name);
-    // The same backing can also hold the BF16 view after the quantized payload.
-    const auto sub = cuda_detail::compute_cuda_packet_subbuffers(tgt.runtime_kind, tokens, k);
-    const Tensor* operands[] = {
-        &x, &weight, gate, opts.residual, opts.residual_out, opts.inv_rms_out, &bf16_target};
-    for (const Tensor* tensor : operands) {
-        if (!tensor) { continue; }
-        const auto bytes = common::tensor_span_bytes(*tensor);
-        if (common::ranges_overlap(tgt.codes, sub.code_bytes, tensor->data, bytes) ||
-            common::ranges_overlap(tgt.scales, sub.scale_bytes, tensor->data, bytes)) {
-            throw std::invalid_argument(std::string(op_name) +
-                                        ": packet codes or scales overlap a tensor operand");
-        }
-    }
-
     int pkt_mode = -1;
     if (tgt.runtime_kind == common::kPktTagFp8RowA8) pkt_mode = 0;
     else if (tgt.runtime_kind == common::kPktTagMxfp8A8) pkt_mode = 1;

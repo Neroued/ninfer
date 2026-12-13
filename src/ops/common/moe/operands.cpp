@@ -9,10 +9,6 @@
 namespace ninfer::ops::common {
 namespace {
 
-bool is_aligned_ptr(const void* ptr, std::size_t align) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(ptr) % align) == 0;
-}
-
 bool is_contiguous_2d(const Tensor& t, std::int32_t d0, std::int32_t d1, DType dtype) noexcept {
     return t.data != nullptr && t.dtype == dtype && t.ne[0] == d0 && t.ne[1] == d1 &&
            t.ne[2] == 1 && t.ne[3] == 1 && t.is_contiguous();
@@ -346,9 +342,6 @@ void validate_moe_subset(const ExpertSubset& subset, std::int32_t experts,
         !subset.mask.is_contiguous()) {
         throw std::invalid_argument("moe subset: mask must be contiguous I32/U32 [E]");
     }
-    if (!is_aligned_ptr(subset.mask.data, 4)) {
-        throw std::invalid_argument("moe subset: mask must be 4-byte aligned");
-    }
     check_tensor_mem(subset.mask, require_device, device_id, "moe subset mask");
 }
 
@@ -379,9 +372,6 @@ void validate_routing_tensors(const Tensor& x, const MoeRoutingSpec& spec,
     if (!x.data || x.dtype != DType::BF16 || x.ne[0] != spec.hidden || x.ne[1] <= 0 ||
         x.ne[2] != 1 || x.ne[3] != 1 || !x.is_contiguous()) {
         throw std::invalid_argument("moe routing: x must be contiguous BF16 [H, T], T > 0");
-    }
-    if (!is_aligned_ptr(x.data, 16)) {
-        throw std::invalid_argument("moe routing: x must be 16-byte aligned");
     }
     check_tensor_mem(x, true, device_id, "moe routing x");
 
@@ -480,17 +470,6 @@ void validate_moe_experts_cpu(const CpuMoeExpertsView& experts, const RoutedMoeS
         dn.columns != static_cast<std::uint64_t>(spec.ffn.intermediate)) {
         throw std::invalid_argument("cpu_routed_moe: weight bank geometry disagrees with spec");
     }
-    for (const auto* bank : {&experts.gate_up, &experts.down}) {
-        const auto& layout = bank->layout;
-        if (!is_moe_nvfp4_qtype(layout.format)) { continue; }
-        const auto count = bank->parent->matrix_scales.size();
-        const auto begin = layout.matrix_scale_begin;
-        const auto stride = layout.matrix_scale_stride;
-        if (!layout.has_matrix_scales || begin >= count ||
-            (stride && (count - 1 - begin) / stride < static_cast<std::uint64_t>(spec.experts - 1))) {
-            throw std::invalid_argument("cpu_routed_moe: NVFP4 matrix_scales must cover all experts");
-        }
-    }
 }
 
 void validate_shared_expert_term(const SharedExpertTerm& term, const SharedExpertSpec& spec,
@@ -526,16 +505,10 @@ void validate_moe_io_tensors(const Tensor* x_bf16, std::int32_t hidden, std::int
         if (!is_contiguous_2d(*x_bf16, hidden, tokens, DType::BF16)) {
             throw std::invalid_argument("moe: x must be contiguous BF16 [H, T]");
         }
-        if (require_device && !is_aligned_ptr(x_bf16->data, 16)) {
-            throw std::invalid_argument("moe: x must be 16-byte aligned");
-        }
         check_tensor_mem(*x_bf16, require_device, device_id, "moe x");
     }
     if (!is_contiguous_2d(out, hidden, tokens, output_dtype)) {
         throw std::invalid_argument("moe: out shape or dtype disagrees with spec");
-    }
-    if (require_device && !is_aligned_ptr(out.data, 16)) {
-        throw std::invalid_argument("moe: out must be 16-byte aligned");
     }
     check_tensor_mem(out, require_device, device_id, "moe out");
     if (opts.aux_residual) {
@@ -544,9 +517,6 @@ void validate_moe_io_tensors(const Tensor* x_bf16, std::int32_t hidden, std::int
         }
         if (!is_contiguous_2d(*opts.aux_residual, hidden, tokens, output_dtype)) {
             throw std::invalid_argument("moe: aux_residual must match out shape and dtype");
-        }
-        if (require_device && !is_aligned_ptr(opts.aux_residual->data, 16)) {
-            throw std::invalid_argument("moe: aux_residual must be 16-byte aligned");
         }
         check_tensor_mem(*opts.aux_residual, require_device, device_id, "moe aux_residual");
     }

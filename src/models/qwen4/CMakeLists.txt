@@ -9,6 +9,9 @@ add_library(ninfer_qwen4 STATIC
   execution/ffn.cpp
   execution/ple.cpp
   execution/text.cpp
+  execution/mtp.cpp
+  program/vision.cpp
+  program/step_meta.cpp
   ple/parameters.cpp
   ple/hash.cpp
   ple/host_table.cpp

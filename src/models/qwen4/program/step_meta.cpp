@@ -1,0 +1,346 @@
+#include "qwen4/program/step_meta.h"
+
+#include "ninfer/core/transfer.h"
+#include "qwen4/execution/mtp.h"
+#include "qwen4/program/vision.h"
+
+#include <algorithm>
+#include <cstring>
+#include <climits>
+#include <stdexcept>
+
+namespace ninfer::models::qwen4 {
+
+Qwen4ContextViews bind_qwen4_context(const Qwen4ContextLayout& layout, MemorySpan arena,
+                                     const FixedAuxPool& aux, std::uint32_t cp_rank) {
+    const auto track = [&](std::uint32_t id) {
+        return id == UINT32_MAX
+                   ? ops::PagedKvTrackView{}
+                   : layout.bind_paged_track(id, arena, aux, cp_rank, aux.plan().cp_size);
+    };
+    const auto field = [&](std::uint32_t id) {
+        return id == UINT32_MAX ? ops::StateFieldSlice{.layers = 0} : layout.state_field(id);
+    };
+    return {
+        .main_kv             = track(layout.main_kv_track_id),
+        .main_qsa_index      = track(layout.main_qsa_index_track_id),
+        .mtp_kv              = track(layout.mtp_kv_track_id),
+        .mtp_qsa_index       = track(layout.mtp_qsa_index_track_id),
+        .gdn_recurrent       = field(layout.gdn_recurrent_field_idx),
+        .gdn_conv            = field(layout.gdn_conv_field_idx),
+        .main_qsa_raw_keys   = field(layout.main_qsa_raw_keys_field_idx),
+        .main_qsa_first_rope = field(layout.main_qsa_first_rope_field_idx),
+        .ple_conv_history    = field(layout.ple_conv_history_field_idx),
+        .ple_raw_tail        = field(layout.ple_raw_tail_field_idx),
+        .sample_hidden       = field(layout.sample_hidden_field_idx),
+        .mtp_conditioning    = field(layout.mtp_conditioning_field_idx),
+        .mtp_qsa_raw_keys    = field(layout.mtp_qsa_raw_keys_field_idx),
+        .mtp_qsa_first_rope  = field(layout.mtp_qsa_first_rope_field_idx),
+        .dflash_swa_k        = field(layout.dflash_swa_k_field_idx),
+        .dflash_swa_v        = field(layout.dflash_swa_v_field_idx),
+        .arena               = arena,
+        .image_bytes         = layout.compiled.device_state_bytes,
+    };
+}
+
+ops::StateImageBatchView Qwen4ContextViews::state(const Tensor& src, const Tensor& dst) const {
+    return {arena, src, dst, image_bytes, src.ne[0]};
+}
+
+ops::QsaTailStateView Qwen4ContextViews::mtp_tail(const ops::StateImageBatchView& state) const {
+    return {state, mtp_qsa_raw_keys, mtp_qsa_first_rope, 0};
+}
+
+ops::StateImageBatchView Qwen4StepView::state(const Qwen4ContextViews& ctx) const {
+    return ctx.state(src_state_offsets, dst_state_offsets);
+}
+
+ops::RaggedBatchView Qwen4StepView::ragged() const {
+    if (width != 0) throw std::logic_error("Batched Qwen4 step has no ragged view");
+    return {cu_seqlens, table_rows, positions, batch, tokens, max_seqlen};
+}
+
+namespace {
+
+// The common header holds row metadata. Place the variable token payload before compact
+// grammar masks so a single DMA transfers just the current shape and active mask words.
+struct Payload {
+    LayoutBuilder builder;
+
+    std::size_t add(std::size_t count, std::size_t element = sizeof(std::int32_t)) {
+        if (!count) return 0;
+        return builder.add(count * element, 64, "Qwen4 step").offset;
+    }
+
+    std::size_t ids, positions, rope, cu, pair_cu, skip, previous_rope, ple, last;
+    std::size_t draft_pos, draft_rope, draft_valid, working, cap, cap_destination, masks;
+
+    Payload(std::size_t header, std::size_t n, std::size_t b, std::size_t drafts,
+            std::size_t caps) {
+        (void)add(header, 1);
+        ids             = add(n);
+        positions       = add(n);
+        rope            = add(3 * n);
+        cu              = add(b + 1);
+        pair_cu         = add(b + 1);
+        skip            = add(b);
+        previous_rope   = add(3 * b);
+        ple             = add(2 * b);
+        last            = add(b);
+        draft_pos       = add(drafts);
+        draft_rope      = add(3 * drafts);
+        draft_valid     = add(drafts);
+        working         = add(b, sizeof(std::int64_t));
+        cap             = add(caps);
+        cap_destination = add(caps, sizeof(std::int64_t));
+        masks           = builder.finish(64);
+    }
+};
+
+ops::SamplingConfig sampling(const model::SequenceStepWork& row, const Tensor& counts,
+                             std::span<const TokenId> eos) {
+    const auto& s = row.sampling;
+    ops::SamplingConfig sc{};
+    sc.temperature = s.temperature;
+    if (s.top_k > 0) sc.top_k = std::min(s.top_k, ops::kSamplerCandidateCap);
+    sc.top_p              = s.top_p;
+    sc.min_p              = s.min_p;
+    sc.presence_penalty   = s.presence_penalty;
+    sc.frequency_penalty  = s.frequency_penalty;
+    sc.repetition_penalty = s.repetition_penalty;
+    sc.seed               = s.seed;
+    if (s.return_logprobs)
+        sc.logprob_top_k = std::min<std::uint32_t>(s.top_logprobs, ops::kSamplerCandidateCap);
+    if (sc.presence_penalty || sc.frequency_penalty || sc.repetition_penalty != 1.0F) {
+        if (!counts.data || counts.dtype != DType::I32 ||
+            row.table_row >= static_cast<std::uint32_t>(counts.ne[1]))
+            throw std::invalid_argument("Qwen4 sampling penalties require row token counts");
+        sc.token_counts = static_cast<const std::int32_t*>(counts.slice(1, row.table_row, 1).data);
+    }
+    if (!s.ignore_eos && row.min_tokens_remaining) {
+        sc.min_tokens_remaining = static_cast<std::int32_t>(row.min_tokens_remaining);
+        const auto ban          = [&](TokenId id) {
+            const auto end = sc.banned_tokens + sc.num_banned_tokens;
+            if (id < 0 || std::find(sc.banned_tokens, end, id) != end) return;
+            if (sc.num_banned_tokens == ops::SamplingConfig::kMaxBannedTokens)
+                throw std::invalid_argument("Too many Qwen4 minimum-length stop tokens");
+            sc.banned_tokens[sc.num_banned_tokens++] = id;
+        };
+        for (auto id : eos) ban(id);
+        for (auto id : s.stop_token_ids) ban(id);
+    }
+    return sc;
+}
+} // namespace
+
+Qwen4StepMeta::Qwen4StepMeta(const Qwen4Config& cfg, const Qwen4Weights& weights,
+                             std::int32_t max_tokens, std::int32_t max_batch,
+                             std::int32_t max_width, std::int32_t device_id)
+    : layout_(common::StepMetaLayout::build(
+          max_batch, max_width, cfg.text.vocab_size, weights.vocab_shard_begin,
+          weights.vocab_shard_rows > 0 ? weights.vocab_shard_rows
+                                       : static_cast<int>(cfg.text.vocab_size))),
+      eos_(cfg.eos_token_ids), max_tokens_(max_tokens) {
+    if (max_tokens <= 0 || max_batch <= 0 || max_width <= 0)
+        throw std::invalid_argument("Invalid Qwen4 step capacity");
+    const auto drafts = static_cast<std::size_t>(max_batch) * (max_width - 1);
+    const Payload p(layout_.header_bytes, max_tokens, max_batch, drafts, max_tokens);
+    const auto bytes = p.masks + (layout_.total_bytes - layout_.grammar_masks_off);
+    pinned_          = PinnedHostBuffer(bytes);
+    device_          = DeviceBuffer(device_id, bytes);
+}
+
+Qwen4StepView Qwen4StepMeta::stage_ragged(std::span<const model::SequenceStepWork> rows,
+                                          const ExecutionView& exec,
+                                          const Qwen4StageOptions& opts) {
+    return stage(rows, 0, exec, opts);
+}
+
+Qwen4StepView Qwen4StepMeta::stage_batched(std::span<const model::SequenceStepWork> rows,
+                                           std::int32_t width, const ExecutionView& exec,
+                                           const Qwen4StageOptions& opts) {
+    if (width <= 0) throw std::invalid_argument("Invalid Qwen4 batch width");
+    return stage(rows, width, exec, opts);
+}
+
+Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows,
+                                   std::int32_t width, const ExecutionView& exec,
+                                   const Qwen4StageOptions& opts) {
+    const bool ragged = width == 0;
+    if (rows.size() > static_cast<std::size_t>(layout_.max_batch) || width > layout_.max_w ||
+        opts.padded_rows > layout_.max_batch || (ragged && opts.padded_rows))
+        throw std::invalid_argument("Invalid Qwen4 physical step shape");
+    const int b       = std::max(static_cast<int>(rows.size()), opts.padded_rows);
+    std::size_t total = static_cast<std::size_t>(b) * width;
+    if (ragged) {
+        for (const auto& row : rows) {
+            if (row.input_tokens.empty()) throw std::invalid_argument("Empty Qwen4 ragged row");
+            total += row.input_tokens.size();
+        }
+    }
+    if (!total || total > static_cast<std::size_t>(max_tokens_) || opts.captures.size() > total)
+        throw std::invalid_argument("Qwen4 step exceeds staged token capacity");
+    const int n = static_cast<int>(total);
+    const int k = std::max(0, width - 1);
+    auto l      = layout_;
+    const Payload p(l.header_bytes, n, b, k * b, opts.captures.size());
+    l.grammar_masks_off = p.masks;
+    auto* host          = pinned_.data();
+    std::memset(host, 0, p.masks);
+    const auto i32 = [&](std::size_t off) { return reinterpret_cast<std::int32_t*>(host + off); };
+    const auto i64 = [&](std::size_t off) { return reinterpret_cast<std::int64_t*>(host + off); };
+    const auto tensor = [&](std::size_t off, std::initializer_list<int> shape,
+                            DType dtype = DType::I32) {
+        return Tensor(device_.span().subspan(off, device_.size() - off), dtype, shape);
+    };
+    auto* configs          = reinterpret_cast<ops::SamplingConfig*>(host + l.sampling_cfgs_off);
+    auto* cu               = i32(p.cu);
+    auto* pair_cu          = i32(p.pair_cu);
+    std::size_t mask_words = 0;
+    Qwen4StepView v{};
+    v.batch  = b;
+    v.width  = width;
+    v.tokens = n;
+    for (int r = 0; r < b; ++r) {
+        i64(p.working)[r] = r * mtp_tail_stride;
+        i32(p.ple)[2 * r] = i32(p.ple)[2 * r + 1] = -1;
+        if (static_cast<std::size_t>(r) >= rows.size()) {
+            i64(l.state_src_off)[r] = i64(l.state_dst_off)[r] = -1;
+            i32(p.last)[r]                                    = -1;
+            cu[r + 1]                                         = cu[r];
+            pair_cu[r + 1]                                    = pair_cu[r];
+            configs[r]                                        = {};
+            continue;
+        }
+        const auto& row  = rows[r];
+        const int extent = std::min<std::uint32_t>(row.draft_budget, k);
+        const int count  = ragged ? static_cast<int>(row.input_tokens.size())
+                                  : (row.kind == model::SequenceWorkKind::Prefill
+                                         ? static_cast<int>(row.input_tokens.size())
+                                         : 1 + extent);
+        if (count <= 0 || (!ragged && count > width) ||
+            row.token_offset > static_cast<std::uint32_t>(INT32_MAX - count))
+            throw std::invalid_argument("Invalid Qwen4 row length or position");
+        const int start            = static_cast<int>(row.token_offset);
+        const int skip             = start == 0;
+        const int pair_start       = static_cast<int>(mtp_history_frontier(start));
+        cu[r + 1]                  = cu[r] + count;
+        pair_cu[r + 1]             = pair_cu[r] + count - skip;
+        v.max_seqlen               = std::max(v.max_seqlen, count);
+        v.max_pairs                = std::max(v.max_pairs, count - skip);
+        i32(p.skip)[r]             = skip;
+        i32(p.last)[r]             = count - 1;
+        i32(l.tokens_off)[r]       = row.input_tokens.empty() ? 0 : row.input_tokens.front();
+        i32(l.positions_off)[r]    = start;
+        i32(l.prev_pos_off)[r]     = pair_start;
+        i32(l.table_rows_off)[r]   = row.table_row;
+        i32(l.use_gpu_prev_off)[r] = row.use_gpu_prev_token;
+        i32(l.live_rows_off)[r]    = 1;
+        i32(l.extents_off)[r]      = extent;
+        i32(l.valid_cols_off)[r]   = count;
+        i64(l.state_src_off)[r] =
+            row.zero_init_state ? -1 : static_cast<std::int64_t>(row.src_state_offset);
+        i64(l.state_dst_off)[r] = static_cast<std::int64_t>(row.dst_state_offset);
+        if (!row.ple_token_ids.empty()) {
+            if (row.ple_token_ids.size() != 2)
+                throw std::invalid_argument("Invalid Qwen4 PLE tail");
+            std::copy(row.ple_token_ids.begin(), row.ple_token_ids.end(), i32(p.ple) + 2 * r);
+        }
+
+        const auto& delta = row.mrope;
+        const auto entry  = opts.vision && delta.host_positions_handle
+                                ? opts.vision->find(delta.host_positions_handle)
+                                : nullptr;
+        if (delta.host_positions_handle && (!entry || entry->mrope_positions.empty()))
+            throw std::invalid_argument("Missing Qwen4 M-RoPE prompt positions");
+        const std::array deltas{delta.t_delta, delta.h_delta, delta.w_delta};
+        const auto rope = [&](int axis, int position) {
+            if (entry) {
+                const auto length = entry->mrope_positions.size() / 3;
+                if (static_cast<std::size_t>(position) < length)
+                    return entry->mrope_positions[length * axis + position];
+            }
+            return position + (delta.enabled ? deltas[axis] : 0);
+        };
+        for (int axis = 0; axis < 3; ++axis)
+            i32(p.previous_rope)[3 * r + axis] = rope(axis, pair_start);
+        // Match the last live token's coordinates on the masked suffix.
+        for (int j = 0; j < (ragged ? count : width); ++j) {
+            const int col      = (ragged ? cu[r] : width * r) + j;
+            const int position = start + std::min(j, count - 1);
+            if (static_cast<std::size_t>(j) < row.input_tokens.size())
+                i32(p.ids)[col] = row.input_tokens[j];
+            else if (j > 0 && static_cast<std::size_t>(j) <= row.draft_tokens.size())
+                i32(p.ids)[col] = row.draft_tokens[j - 1];
+            i32(p.positions)[col] = position;
+            for (int axis = 0; axis < 3; ++axis) {
+                const int idx    = ragged ? axis * n + col : (3 * r + axis) * width + j;
+                i32(p.rope)[idx] = rope(axis, position);
+            }
+        }
+        for (int j = 0; j < k; ++j) {
+            const int slot           = j * b + r;
+            const int position       = pair_start + std::min(j, extent);
+            i32(p.draft_valid)[slot] = j < extent;
+            i32(p.draft_pos)[slot]   = position;
+            for (int axis = 0; axis < 3; ++axis)
+                i32(p.draft_rope)[3 * slot + axis] = rope(axis, position);
+        }
+
+        configs[r] = sampling(row, opts.token_counts, eos_);
+        if (row.has_grammar_mask && !row.grammar_mask.empty()) {
+            (void)common::pack_compact_grammar_mask_row(
+                l, device_.data(), configs[r], row.grammar_mask, ragged ? 1 : 1 + extent,
+                reinterpret_cast<std::uint32_t*>(host + p.masks), mask_words,
+                row.grammar_mask_word_begin);
+        }
+    }
+    v.pairs             = pair_cu[b];
+    v.token_ids         = ragged ? tensor(p.ids, {n}) : tensor(p.ids, {width, b});
+    v.ple_token_ids     = v.token_ids;
+    v.positions         = ragged ? tensor(p.positions, {n}) : tensor(p.positions, {width, b});
+    v.rope_positions    = ragged ? tensor(p.rope, {n, 3}) : tensor(p.rope, {width, 3, b});
+    v.cu_seqlens        = tensor(p.cu, {b + 1});
+    v.pair_cu_seqlens   = tensor(p.pair_cu, {b + 1});
+    v.table_rows        = tensor(l.table_rows_off, {b});
+    v.valid_columns     = tensor(l.valid_cols_off, {b});
+    v.live_rows         = tensor(l.live_rows_off, {b});
+    v.src_state_offsets = tensor(l.state_src_off, {b}, DType::I64);
+    v.dst_state_offsets = tensor(l.state_dst_off, {b}, DType::I64);
+    v.anchors           = tensor(l.tokens_off, {b});
+    v.use_gpu_prev      = tensor(l.use_gpu_prev_off, {b});
+    v.base_positions    = tensor(l.positions_off, {b});
+    v.history_base      = tensor(l.prev_pos_off, {b});
+    v.skip_first        = tensor(p.skip, {b});
+    v.previous_rope     = tensor(p.previous_rope, {3, b});
+    v.ple_prev_tails    = tensor(p.ple, {2, b});
+    v.extents           = tensor(l.extents_off, {b});
+    v.last_columns      = tensor(p.last, {b});
+    v.working_offsets   = tensor(p.working, {b}, DType::I64);
+    v.sampling_configs =
+        reinterpret_cast<const ops::SamplingConfig*>(device_.data() + l.sampling_cfgs_off);
+    if (k) {
+        v.draft_positions = tensor(p.draft_pos, {b, k});
+        v.draft_rope      = tensor(p.draft_rope, {3, b, k});
+        v.draft_valid     = tensor(p.draft_valid, {b, k});
+    }
+    for (const auto& cap : opts.captures) {
+        const int r = static_cast<int>(cap.work_index);
+        if (cap.work_index >= rows.size() || !cap.cap_cols ||
+            cap.cap_cols > static_cast<std::uint32_t>(cu[r + 1] - cu[r]))
+            throw std::invalid_argument("Invalid Qwen4 checkpoint prefix");
+        const auto i              = v.captures.size();
+        const int cols            = static_cast<int>(cap.cap_cols);
+        i32(p.cap)[i]             = cols - i32(p.skip)[r];
+        i64(p.cap_destination)[i] = static_cast<std::int64_t>(cap.dst_state_offset);
+        v.captures.push_back(
+            {r, (ragged ? cu[r] : width * r) + cols - 1, ragged ? pair_cu[r] : width * r,
+             ragged ? pair_cu[r + 1] - pair_cu[r] : width,
+             tensor(p.cap + sizeof(std::int32_t) * i, {1}),
+             tensor(p.cap_destination + sizeof(std::int64_t) * i, {1}, DType::I64)});
+    }
+    const auto bytes = p.masks + mask_words * sizeof(std::uint32_t);
+    copy_bytes_async(device_.span().subspan(0, bytes), pinned_.span().subspan(0, bytes), exec);
+    return v;
+}
+} // namespace ninfer::models::qwen4

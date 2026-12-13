@@ -1384,3 +1384,539 @@ TEST_CASE(
         exercise_text(moe, fused6, offload);
     }
 }
+
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/expert_cache.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/core/weight_view.h"
+#include "ninfer/ops/sequence.h"
+#include "qwen4/execution/mtp.h"
+#include "qwen4/program/step_meta.h"
+#include "qwen4/program/vision.h"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace {
+
+template <class T>
+std::vector<T> q4_download(ConstMemorySpan source, const ExecutionView& exec) {
+    std::vector<T> out(source.bytes / sizeof(T));
+    copy_bytes({reinterpret_cast<std::byte*>(out.data()), source.bytes}, source, exec);
+    return out;
+}
+
+template <class T>
+void q4_upload(MemorySpan destination, const std::vector<T>& data, const ExecutionView& exec) {
+    copy_bytes(destination,
+               {reinterpret_cast<const std::byte*>(data.data()), data.size() * sizeof(T)}, exec);
+}
+
+constexpr std::uint16_t q4_bf16(float value) {
+    return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >> 16);
+}
+
+struct Q4Matrices {
+    std::vector<DeviceBuffer> buffers;
+    ExecutionView exec;
+
+    Weight make(int rows, int cols, const auto& value) {
+        const std::vector<std::uint64_t> shape{static_cast<std::uint64_t>(rows),
+                                               static_cast<std::uint64_t>(cols)};
+        const auto geom = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
+        auto& mem       = buffers.emplace_back(exec.device_id(), geom.bytes);
+        std::vector<std::uint16_t> words(rows * cols);
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) words[r * cols + c] = q4_bf16(value(r, c));
+        q4_upload(mem.span(), words, exec);
+        const WeightParent parent{geom, MemoryKind::Device, exec.device_id(), mem.data(), {}};
+        return native_weight({shape, {{&parent, 0, geom.elements}}});
+    }
+};
+
+std::string q4_byte_tokenizer() {
+    std::string json = R"({"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        {"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated"},
+        {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},
+        "decoder":{"type":"ByteLevel"},"model":{"type":"BPE","merges":[["a","b"]],"vocab":{)";
+    int next         = 256;
+    for (int b = 0; b < 256; ++b) {
+        const int cp = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 ? b : next++;
+        char field[32];
+        std::snprintf(field, sizeof(field), R"("\u%04x":%d,)", cp, b);
+        json += field;
+    }
+    json += R"("ab":256}},"added_tokens":[)";
+    int id = 257;
+    for (const auto marker :
+         {"</think>", "<tool_call>", "</tool_call>", "<|image_pad|>", "<|video_pad|>"}) {
+        if (id != 257) json += ",";
+        json +=
+            R"({"id":)" + std::to_string(id++) + R"(,"content":")" + marker +
+            R"(","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false})";
+    }
+    return json + "]}";
+}
+
+TEST_CASE(
+    "Qwen4 media expansion preserves segmented BPE, protocol markers and M-RoPE across chunks") {
+    EmbeddedResources resources;
+    resources.tokenizer_json = q4_byte_tokenizer();
+    Qwen4Config cfg;
+    cfg.text.vocab_size                      = 512;
+    cfg.text.hidden_size                     = 256;
+    auto& vision                             = cfg.vision.emplace();
+    vision.depth                             = 1;
+    vision.hidden_size                       = 64;
+    vision.intermediate_size                 = 128;
+    vision.num_heads                         = 1;
+    vision.num_position_embeddings           = 16;
+    vision.position_grid_side                = 4;
+    vision.output_hidden_size                = 256;
+    cfg.vision_preprocessor.image_min_pixels = 4096;
+    cfg.vision_preprocessor.image_max_pixels = 4096;
+    Qwen4ContextLayout layout;
+    layout.compiled.block_tokens = 64;
+    const std::array media{
+        model::MediaInput{"image",
+                          "data:image/"
+                          "png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+"
+                          "A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                          {9, 12}}};
+    constexpr std::string_view prompt = "ab<|image_pad|>ab</think>";
+    const auto end                    = prompt.find("ab", 2);
+    const std::array<std::size_t, 2> cuts{1, end + 1};
+    const std::array<std::size_t, 4> markers{end, 2, prompt.size(), end + 1};
+    const model::MultimodalExpandInput input{prompt, media, {}, {}, markers, cuts};
+    VisionItemStore store;
+    for (const auto& [exp, native, visible] : std::array<std::array<bool, 3>, 3>{
+             {{false, false, true}, {true, false, false}, {true, true, true}}}) {
+        CAPTURE(exp);
+        CAPTURE(native);
+        cfg.text.is_exp_family          = exp;
+        resources.tokenizer_config_json = native ? R"({"tokenizer_class":"Qwen4Tokenizer"})" : "{}";
+        auto tok                        = make_qwen4_tokenizer(cfg, resources);
+        for (auto id : {257, 258, 259}) CHECK(tok->is_special_token(id) == !visible);
+        CHECK(tok->is_special_token(260));
+        CHECK(tok->encode("ab") == std::vector<TokenId>{256});
+        auto processor = make_qwen4_multimodal_preprocessor(cfg, layout, tok, store, 1 << 20, 4);
+        auto result    = processor->expand(input);
+        CHECK(result.expanded_tokens ==
+              std::vector<TokenId>{97, 98, 260, 260, 260, 260, 97, 98, 257});
+        CHECK(result.semantic_token_boundaries == std::vector<std::uint32_t>{6, 2, 9, 7});
+        REQUIRE(result.slices.size() == 1U);
+        CHECK(result.slices[0].token_count == 4);
+        CHECK(result.slices[0].token_position == 2);
+        CHECK(result.mrope.t_delta == -2);
+        REQUIRE(store.find(result.slices[0].media_handle) != nullptr);
+        REQUIRE(store.find(result.mrope.host_positions_handle) != nullptr);
+        if (native) {
+            DeviceContext dev(0);
+            auto exec = dev.compute_view();
+            Qwen4Weights w;
+            Qwen4StepMeta meta(cfg, w, 8, 2, 4, 0);
+            model::SequenceStepWork row{};
+            row.token_offset = 4;
+            row.input_tokens = {260, 260, 97};
+            row.mrope        = result.mrope;
+            auto step        = meta.stage_ragged({&row, 1}, exec, {.vision = &store});
+            CHECK(q4_download<int>(step.previous_rope.const_memory_span(), exec) ==
+                  std::vector<int>{2, 2, 3});
+            CHECK(q4_download<int>(step.rope_positions.const_memory_span(), exec) ==
+                  std::vector<int>{2, 2, 4, 3, 3, 4, 2, 3, 4});
+            dev.synchronize(StreamDomain::Compute);
+
+            // A constant merger bias makes the expected injected columns independent of the
+            // input pixels, while still running the encoder and the paged pool.
+            Q4Matrices matrices{{}, exec};
+            auto& vit       = w.vision.emplace();
+            const auto zero = [](int, int) { return 0.F; };
+            auto bias       = [&](int n, float val = 0.F) {
+                return as_dense(matrices.make(1, n, [&](int, int) { return val; })).view({n});
+            };
+            vit.patch_embedding      = matrices.make(64, vision.patch_width(), zero);
+            vit.patch_embedding_bias = bias(64);
+            vit.position_embedding   = as_dense(matrices.make(16, 64, zero)).view({64, 16});
+            auto& layer              = vit.layers.emplace_back();
+            layer.norm1_weight = layer.norm2_weight = bias(64, 1.F);
+            layer.norm1_bias = layer.norm2_bias = bias(64);
+            layer.qkv                           = matrices.make(192, 64, zero);
+            layer.qkv_bias                      = bias(192);
+            layer.output                        = matrices.make(64, 64, zero);
+            layer.output_bias                   = bias(64);
+            layer.fc1                           = matrices.make(128, 64, zero);
+            layer.fc1_bias                      = bias(128);
+            layer.fc2                           = matrices.make(64, 128, zero);
+            layer.fc2_bias                      = bias(64);
+            vit.merger_norm_weight              = bias(64, 1.F);
+            vit.merger_norm_bias                = bias(64);
+            vit.merger_fc1 = vit.merger_fc2 = matrices.make(256, 256, zero);
+            vit.merger_fc1_bias             = bias(256);
+            vit.merger_fc2_bias             = bias(256, 1.F);
+            DeviceBuffer backing(0, 4 * 256 * 2);
+            models::vision::VisionOutputPool pool({256 * 2, 2, 2}, backing.span());
+            Qwen4VisionRunner runner(cfg, w, store, {}, &pool);
+            DeviceBuffer storage(0, runner.workspace_bytes(4, 4)), embeddings(0, 4 * 256 * 2);
+            WorkspaceArena ws(storage.span());
+            PinnedHostBuffer staging;
+            row.multimodal_slices = result.slices;
+            for (int chunk = 0; chunk < 2; ++chunk) {
+                row.token_offset = 4 * chunk;
+                row.input_tokens.assign(result.expanded_tokens.begin() + row.token_offset,
+                                        result.expanded_tokens.begin() + row.token_offset + 4);
+                auto output    = runner.prepare({&row, 1}, staging, ws, exec);
+                const int col  = chunk == 0 ? 2 : 0;
+                const int pair = chunk == 0 ? 1 : 0;
+                CHECK(q4_download<int>(output.main.columns.const_memory_span(), exec) ==
+                      std::vector<int>{col, col + 1});
+                CHECK(q4_download<int>(output.history.columns.const_memory_span(), exec) ==
+                      std::vector<int>{pair, pair + 1});
+                auto emb = Tensor(embeddings.span(), DType::BF16, {256, 4});
+                zero_device_bytes_kernel_async(emb.memory_span(), exec);
+                output.main.inject(emb, exec);
+                std::vector<std::uint16_t> expected(4 * 256);
+                std::fill_n(expected.begin() + 256 * col, 512, q4_bf16(1.F));
+                CHECK(q4_download<std::uint16_t>(emb.const_memory_span(), exec) == expected);
+                dev.synchronize(StreamDomain::Compute);
+                ws.reset();
+            }
+            CHECK(pool.stats().misses == 1);
+            CHECK(pool.stats().hits == 1);
+            CHECK(pool.stats().pinned_entries == 0);
+        }
+        result.host_guard.reset();
+        CHECK_FALSE(store.find(result.slices[0].media_handle));
+        CHECK_FALSE(store.find(result.mrope.host_positions_handle));
+    }
+}
+
+TEST_CASE("Qwen4 step binding preserves all four page tables, twelve field ranges and padded "
+          "verify metadata") {
+    const TempArtifact artifact_file{std::filesystem::temp_directory_path() /
+                                     ("q4_step_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_minimal_qwen4_artifact(artifact_file.path, false, true);
+    artifact::Reader reader(artifact_file.path);
+    auto cfg                       = parse_config(reader);
+    cfg.mtp.present                = true;
+    cfg.dflash.present             = true;
+    cfg.dflash.layer_types         = {DraftLayerKind::SlidingAttention};
+    cfg.dflash.num_hidden_layers   = 1;
+    cfg.dflash.num_key_value_heads = 1;
+    cfg.dflash.sliding_window      = 128;
+    const auto topo                = model::build_topology({});
+    const auto layout =
+        build_context_layout(cfg, topo, 0, {.enable_mtp = true, .enable_dflash = true});
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+    auto plan = plan_fixed_aux_pool({layout.compiled, 4, 2, 1, {}, {}});
+    DeviceBuffer aux_mem(0, plan.device_bytes), arena(0, 4 << 20);
+    FixedAuxPool aux(plan, aux_mem.span());
+    const auto views       = bind_qwen4_context(layout, arena.span(), aux);
+    std::uint32_t track_id = 0;
+    for (const auto* track :
+         {&views.main_kv, &views.main_qsa_index, &views.mtp_kv, &views.mtp_qsa_index}) {
+        CHECK(track->arena_base.data == arena.data());
+        CHECK(track->page_table.data == aux.device_page_table_span(track_id).data);
+        CHECK(track->record_bytes == layout.compiled.paged_tracks.at(track_id).record_bytes);
+        CHECK(track->page_table.ne[0] == 2);
+        CHECK(track->page_table.ne[1] == 4);
+        ++track_id;
+    }
+    const auto& fields = layout.compiled.state_image->fields;
+    REQUIRE(fields.size() == 12U);
+    std::size_t field_id = 0;
+    for (const auto* slice :
+         {&views.gdn_recurrent, &views.gdn_conv, &views.main_qsa_raw_keys,
+          &views.main_qsa_first_rope, &views.ple_conv_history, &views.ple_raw_tail,
+          &views.sample_hidden, &views.mtp_conditioning, &views.mtp_qsa_raw_keys,
+          &views.mtp_qsa_first_rope, &views.dflash_swa_k, &views.dflash_swa_v}) {
+        const auto& field = fields.at(field_id++);
+        CHECK(slice->offset_bytes == field.offset_bytes);
+        CHECK(slice->per_layer_bytes == field.spec.per_layer_bytes);
+        CHECK(slice->dtype == field.spec.dtype);
+        CHECK(slice->layers == field.spec.layers);
+        CHECK(slice->layer_stride_bytes == field.layer_stride_bytes);
+    }
+    CHECK(views.mtp_conditioning.per_layer_bytes == 4U * 256U * 2U);
+    Qwen4Weights weights;
+    weights.vocab_shard_begin = 64;
+    weights.vocab_shard_rows  = 64;
+    Qwen4StepMeta meta(cfg, weights, 16, 4, 4, 0);
+    model::SequenceStepWork row{};
+    row.kind             = model::SequenceWorkKind::SpecVerify;
+    row.token_offset     = 9;
+    row.input_tokens     = {67};
+    row.draft_tokens     = {68, 69};
+    row.draft_budget     = 2;
+    row.ple_token_ids    = {12, 13};
+    row.table_row        = 3;
+    row.src_state_offset = 2048;
+    row.dst_state_offset = 4096;
+    row.mrope            = {1, 2, 3, true, 0};
+    row.sampling.seed    = 401;
+    row.has_grammar_mask = true;
+    row.grammar_mask.resize(3 * 16);
+    row.grammar_mask[2] = 0x100U;
+    const auto s        = meta.stage_batched({&row, 1}, 4, exec, {.padded_rows = 2});
+    const auto read     = [&](const Tensor& t) {
+        return q4_download<int>(t.const_memory_span(), exec);
+    };
+    CHECK(read(s.ple_prev_tails) == std::vector<int>{12, 13, -1, -1});
+    CHECK(read(s.ple_token_ids) == std::vector<int>{67, 68, 69, 0, 0, 0, 0, 0});
+    CHECK(read(s.live_rows) == std::vector<int>{1, 0});
+    CHECK(read(s.valid_columns) == std::vector<int>{3, 0});
+    CHECK(read(s.table_rows) == std::vector<int>{3, 0});
+    CHECK(read(s.positions) == std::vector<int>{9, 10, 11, 11, 0, 0, 0, 0});
+    CHECK(read(s.draft_positions) == std::vector<int>{8, 0, 9, 0, 10, 0});
+    CHECK(read(s.draft_valid) == std::vector<int>{1, 0, 1, 0, 0, 0});
+    CHECK(read(s.previous_rope) == std::vector<int>{9, 10, 11, 0, 0, 0});
+    const auto state = s.state(views);
+    CHECK(q4_download<std::int64_t>(state.src_offsets.const_memory_span(), exec) ==
+          std::vector<std::int64_t>{2048, -1});
+    CHECK(q4_download<std::int64_t>(state.dst_offsets.const_memory_span(), exec) ==
+          std::vector<std::int64_t>{4096, -1});
+    auto configs =
+        q4_download<ops::SamplingConfig>({reinterpret_cast<const std::byte*>(s.sampling_configs),
+                                          sizeof(ops::SamplingConfig), MemoryKind::Device, 0},
+                                         exec);
+    CHECK(configs.front().seed == 401);
+    CHECK(configs.front().mask.vocab_begin == 64);
+    CHECK(configs.front().mask.stride == 2);
+    REQUIRE(configs.front().mask.words != nullptr);
+    CHECK(
+        q4_download<std::uint32_t>({reinterpret_cast<const std::byte*>(configs.front().mask.words),
+                                    24, MemoryKind::Device, 0},
+                                   exec) == std::vector<std::uint32_t>{0x100, 0, 0, 0, 0, 0});
+    dev.synchronize(StreamDomain::Compute);
+}
+} // namespace
+
+namespace {
+
+TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts and verify "
+          "checkpoints") {
+    CHECK(mtp_history_frontier(-1) == 0);
+    CHECK(mtp_history_frontier(0) == 0);
+    CHECK(mtp_history_frontier(1) == 0);
+    CHECK(mtp_history_frontier(4097) == 4096);
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr int H = 256, D = 4 * H, begin = 64;
+    const auto topo = model::build_topology({});
+    for (const auto& [is_moe, packing] : std::array{std::pair{false, QsaProjPacking::Fused6Way},
+                                                    std::pair{false, QsaProjPacking::Split2And4},
+                                                    std::pair{true, QsaProjPacking::Fused6Way},
+                                                    std::pair{true, QsaProjPacking::Split2And4},
+                                                    std::pair{false, QsaProjPacking::Individual},
+                                                    std::pair{true, QsaProjPacking::Individual}}) {
+        CAPTURE(is_moe);
+        CAPTURE(packing);
+        const TempArtifact file{std::filesystem::temp_directory_path() /
+                                ("q4_mtp_" + std::to_string(::getpid()) + ".ninfer")};
+        const bool fused = packing == QsaProjPacking::Fused6Way;
+        populate_minimal_qwen4_artifact(file.path, is_moe, fused);
+        artifact::Reader reader(file.path);
+        auto cfg           = parse_config(reader);
+        const bool offload = is_moe && packing == QsaProjPacking::Individual;
+        auto weights =
+            load_weights(reader, cfg, topo, 0, 0, exec, {.offload_moe_experts = offload});
+        dev.synchronize(StreamDomain::Compute);
+        cfg.mtp           = {true, is_moe};
+        const auto layout = build_context_layout(cfg, topo, 0, {.enable_mtp = true});
+        const auto plan   = plan_fixed_aux_pool({layout.compiled, 2, 1, 1, {}, {}});
+        DeviceBuffer aux_mem(0, plan.device_bytes), arena(0, 8 << 20);
+        FixedAuxPool aux(plan, aux_mem.span());
+        const auto ctx = bind_qwen4_context(layout, arena.span(), aux);
+        zero_device_bytes_kernel_async(arena.span(), exec);
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            const int offset = i * (512 << 10) / 256;
+            q4_upload(aux.device_page_table_span(i), std::vector<int>{offset, offset + 1024}, exec);
+        }
+
+        // Use the loaded layer's real HC, QSA and Dense/MoE geometry. With zero gates
+        // and identity FCs, [2s,0,0,0] repeated over H has global RMS 1. A constant
+        // embedding t in {-1,+1} gives sign streams [s,t,t,t] after HC normalization.
+        // Thus every raw index feature is exactly (s+3t)/8 at the BF16 boundary.
+        Q4Matrices matrices{{}, exec};
+        auto& m                 = weights.mtp;
+        const auto& layer       = weights.layers.at(1);
+        m.loaded                = true;
+        m.pre_fc_embedding_norm = layer.qsa.key_norm;
+        m.pre_fc_hidden_norm    = layer.attention_hc.norm;
+        m.fc_embedding.weight =
+            matrices.make(H, H, [](int r, int c) { return r == c ? 1.F : 0.F; });
+        m.fc_hidden    = m.fc_embedding;
+        m.attention_hc = layer.attention_hc;
+        m.ffn_hc       = layer.ffn_hc;
+        m.dense        = layer.dense;
+        m.moe          = layer.moe;
+        m.final_hc     = weights.final_hc;
+        auto& q        = m.qsa;
+        q              = layer.qsa;
+        REQUIRE(q.packing == (fused ? QsaProjPacking::Fused6Way : QsaProjPacking::Split2And4));
+        const int kv = cfg.text.qsa.kv_width(), iq = cfg.text.qsa.index_query_width();
+        const auto zero = [](int, int) { return 0.F; };
+        if (packing == QsaProjPacking::Individual) {
+            q.packing        = packing;
+            q.q_proj.weight  = matrices.make(cfg.text.qsa.query_width(), H, zero);
+            q.g_proj         = q.q_proj;
+            q.k_proj.weight  = matrices.make(kv, H, zero);
+            q.v_proj         = q.k_proj;
+            q.iq_proj.weight = matrices.make(iq, H, zero);
+            q.ik_proj.weight =
+                matrices.make(128, H, [](int r, int c) { return r == c ? 1.F : 0.F; });
+        } else {
+            auto& full   = fused ? q.proj0 : q.proj1;
+            const int ik = 2 * kv + (fused ? 0 : iq);
+            full.weight  = matrices.make(
+                full.weight.n, H, [&](int r, int c) { return r == ik + c && c < 128 ? 1.F : 0.F; });
+            q.history_kv_proj.weight = full.weight;
+            auto& history            = q.history_kv_proj.weight;
+            history.n = history.shape[0] = history.padded_shape[0] = ik + 128;
+        }
+        weights.vocab_shard_begin = begin;
+        weights.vocab_shard_rows  = 256;
+        weights.draft_token_embedding =
+            matrices.make(256, H, [](int r, int) { return r % 2 ? -1.F : 1.F; });
+        const auto head = [&](int winner) {
+            return matrices.make(256, H, [&](int r, int) {
+                return r == winner ? 1.F : (r == winner + 1 ? -1.F : 0.F);
+            });
+        };
+        weights.output_head.weight = head(3);
+        REQUIRE(weights.proposal.loaded);
+        CHECK_FALSE(weights.proposal.indexed);
+        weights.proposal.head.weight = head(5);
+        if (offload) weights.proposal.loaded = false;
+        std::unique_ptr<ExpertCache> cache;
+        std::vector<ExpertBankSource> banks;
+        if (offload) {
+            const auto add_bank = [&](int layer_id) {
+                const auto& host = weights.layers.at(layer_id).moe.host_experts.value();
+                const auto path  = "text/layers/" + std::to_string(layer_id) + "/moe/experts/";
+                banks.push_back({host.gate_up, host.down,
+                                 weights.host_expert_loader.host_transfer_view(path + "gate_up"),
+                                 weights.host_expert_loader.host_transfer_view(path + "down")});
+            };
+            add_bank(0);
+            add_bank(1);
+            add_bank(1);
+            auto req = describe_expert_cache(banks, {.capacity_bytes = 1 << 20});
+            cache    = std::make_unique<ExpertCache>(banks, req, dev, dev.transfer_view());
+        }
+        Qwen4MtpExecutor mtp(cfg, layout, weights, topo, 0,
+                             {.expert_cache = cache.get(), .device_context = &dev}, 2);
+        const auto bytes                 = mtp.workspace_bytes(8, 2);
+        cfg.text.max_position_embeddings = 1U << 20;
+        CHECK(mtp.workspace_bytes(8, 2) == bytes);
+        DeviceBuffer scratch(0, bytes), hidden(0, D * 8 * 2), drafts_mem(0, 6 * sizeof(int));
+        WorkspaceArena ws(scratch.span());
+        Qwen4StepMeta meta(cfg, weights, 8, 2, 4, 0);
+        const auto make_hidden = [&](std::initializer_list<int> signs) {
+            std::vector<std::uint16_t> data(signs.size() * D);
+            int col = 0;
+            for (auto sign : signs) {
+                std::fill_n(data.begin() + D * col, H, q4_bf16(2.F * sign));
+                ++col;
+            }
+            const auto mem = hidden.span().subspan(0, data.size() * 2);
+            q4_upload(mem, data, exec);
+            return Tensor(mem, DType::BF16, {D, col});
+        };
+        const auto check_state = [&](int slot, std::array<float, 3> raw, std::array<int, 3> rope,
+                                     int sign) {
+            CAPTURE(slot);
+            const auto field = [&](const ops::StateFieldSlice& f) {
+                return arena.span().subspan((slot << 20) + f.offset_bytes, f.per_layer_bytes);
+            };
+            const auto words = q4_download<std::uint16_t>(field(ctx.mtp_qsa_raw_keys), exec);
+            REQUIRE(words.size() == 384);
+            for (int i = 0; i < 3; ++i) {
+                CAPTURE(i);
+                CHECK(std::all_of(words.begin() + 128 * i, words.begin() + 128 * (i + 1),
+                                  [&](auto word) { return word == q4_bf16(raw[i]); }));
+            }
+            CHECK(q4_download<int>(field(ctx.mtp_qsa_first_rope), exec) ==
+                  std::vector<int>(rope.begin(), rope.end()));
+            std::vector<std::uint16_t> expected(D);
+            std::fill_n(expected.begin(), H, q4_bf16(2.F * sign));
+            CHECK(q4_download<std::uint16_t>(field(ctx.mtp_conditioning), exec) == expected);
+        };
+
+        std::array<model::SequenceStepWork, 2> rows{};
+        rows[0].input_tokens = {64, 65, 66};
+        rows[1].input_tokens = {65};
+        for (int i = 0; i < 2; ++i) {
+            rows[i].table_row        = i;
+            rows[i].dst_state_offset = (2 + i) << 20;
+            rows[i].mrope            = {7, 8, 9, true, 0};
+        }
+        const std::array prompt_caps{
+            model::SpecCaptureTarget{.work_index = 0, .cap_cols = 2, .dst_state_offset = 4 << 20}};
+        auto prompt = meta.stage_ragged(rows, exec, {.captures = prompt_caps});
+        CHECK(q4_download<int>(prompt.cu_seqlens.const_memory_span(), exec) ==
+              std::vector<int>{0, 3, 4});
+        CHECK(q4_download<int>(prompt.pair_cu_seqlens.const_memory_span(), exec) ==
+              std::vector<int>{0, 2, 2});
+        mtp.materialize_history_ragged(prompt, ctx, {.conditioning = make_hidden({1, -1, 1, -1})},
+                                       ws, exec);
+        dev.synchronize(StreamDomain::Compute);
+        check_state(2, {-0.25F, 0.25F, 0}, {7, 8, 9}, 1);
+        check_state(3, {0, 0, 0}, {0, 0, 0}, -1);
+        check_state(4, {-0.25F, 0, 0}, {7, 8, 9}, -1);
+
+        for (int i = 0; i < 2; ++i) {
+            rows[i].kind             = model::SequenceWorkKind::SpecVerify;
+            rows[i].src_state_offset = rows[i].dst_state_offset;
+            rows[i].token_offset     = rows[i].input_tokens.size();
+            rows[i].input_tokens     = {64 + i};
+            rows[i].draft_budget     = i == 0 ? 3 : 1;
+        }
+        const std::array caps{
+            model::SpecCaptureTarget{.work_index = 0, .cap_cols = 1, .dst_state_offset = 5 << 20},
+            model::SpecCaptureTarget{.work_index = 0, .cap_cols = 2, .dst_state_offset = 6 << 20},
+            model::SpecCaptureTarget{.work_index = 1, .cap_cols = 2, .dst_state_offset = 7 << 20}};
+        auto verify = meta.stage_batched(rows, 4, exec, {.captures = caps});
+        Tensor drafts(drafts_mem.span(), DType::I32, {3, 2});
+        for (auto mode : {model::ProposalHeadMode::Optimized, model::ProposalHeadMode::Full}) {
+            CAPTURE(mode);
+            mtp.propose_chain(verify, ctx, verify.anchors, mode, drafts, ws, exec);
+            dev.synchronize(StreamDomain::Compute);
+            const auto ids   = q4_download<int>(drafts.const_memory_span(), exec);
+            const int winner = begin + (mode == model::ProposalHeadMode::Full || offload ? 3 : 5);
+            CHECK(ids[0] == winner);
+            CHECK(ids[1] == winner + 1);
+            CHECK(ids[2] == winner);
+            CHECK(ids[3] == winner + 1);
+            check_state(2, {-0.25F, 0.25F, 0}, {7, 8, 9}, 1);
+        }
+        ops::prepare_verify_ids(verify.anchors, drafts, verify.extents, verify.token_ids, exec);
+        DeviceBuffer counts(0, 8), selectors(0, 8);
+        q4_upload(counts.span(), std::vector<int>{3, 1}, exec);
+        q4_upload(selectors.span(), std::vector<int>{2, 0}, exec);
+        mtp.materialize_history_batched(
+            verify, ctx,
+            {.conditioning     = make_hidden({1, -1, 1, -1, 1, 1, 1, 1}),
+             .accepted_columns = Tensor(counts.span(), DType::I32, {2}),
+             .commit_columns   = Tensor(selectors.span(), DType::I32, {2})},
+            ws, exec);
+        dev.synchronize(StreamDomain::Compute);
+        check_state(2, {0.25F, 0, 0}, {11, 12, 13}, 1);
+        check_state(3, {-0.5F, 0, 0}, {7, 8, 9}, 1);
+        check_state(5, {-0.25F, 0.25F, 0.5F}, {7, 8, 9}, 1);
+        check_state(6, {0, 0, 0}, {0, 0, 0}, -1);
+        // A singleton prompt has no causal pairs, yet must replace stale state in a reused slot.
+        rows[0]                  = {};
+        rows[0].table_row        = 0;
+        rows[0].input_tokens     = {65};
+        rows[0].dst_state_offset = 2 << 20;
+        auto singleton           = meta.stage_ragged({rows.data(), 1}, exec);
+        mtp.materialize_history_ragged(singleton, ctx, {.conditioning = make_hidden({-1})}, ws,
+                                       exec);
+        dev.synchronize(StreamDomain::Compute);
+        check_state(2, {0, 0, 0}, {0, 0, 0}, -1);
+        CHECK(ws.used_bytes() == 0);
+    }
+}
+} // namespace

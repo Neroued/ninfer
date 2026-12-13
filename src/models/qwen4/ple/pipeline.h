@@ -19,6 +19,20 @@ namespace ninfer::models::qwen4::ple {
 class HostTable;
 class DiskTable;
 
+// Shared production Device PLE lookup + optional stage/attn_tp AllReduce(Sum).
+void run_device_ple_lookup_batched(const PleLayerWeights& weights,
+                                   const ops::NgramHashParameters& hash, TokenId eos,
+                                   comm::CollectiveGroup* ple_group, const Tensor& token_ids,
+                                   const Tensor& valid_columns,
+                                   const ops::PleTokenTailView& before, Tensor& embedding,
+                                   const ExecutionView& exec);
+void run_device_ple_lookup_ragged(const PleLayerWeights& weights,
+                                  const ops::NgramHashParameters& hash, TokenId eos,
+                                  comm::CollectiveGroup* ple_group, const Tensor& token_ids,
+                                  const ops::RaggedBatchView& batch,
+                                  const ops::PleTokenTailView& before, Tensor& embedding,
+                                  const ExecutionView& exec);
+
 // Single program-thread facade. The device context, weights, group and tables
 // passed by reference are borrowed through drain. Each DiskTable has one driver.
 class PleDriver {
@@ -57,15 +71,17 @@ public:
     void append_device_tokens(std::uint32_t flight_slot, const Tensor& device_tokens_i32,
                               std::uint32_t count_per_row, ExecutionView compute_exec);
 
-    void progress();
+    void progress() noexcept;
     // Once acquired, wait on ready_event on the reader stream before using the tensor.
+    // Throws this flight's deferred preparation/upload error (if any) without affecting peers.
     // Call mark_consumed after the final reader or graph replay. An unmarked borrowed
     // view abandoned via cancel is fenced on the context's default compute stream.
     [[nodiscard]] std::optional<DeviceEmbeddingView> try_consume(std::uint32_t flight_slot);
     void mark_consumed(std::uint32_t flight_slot, ExecutionView compute_exec);
-    void cancel(std::uint32_t flight_slot);
+    void cancel(std::uint32_t flight_slot) noexcept;
+    void cancel_all() noexcept;
     [[nodiscard]] bool is_retired(std::uint32_t flight_slot) const noexcept;
-    void drain(); // Terminal. The only blocking control call.
+    void drain() noexcept; // Terminal. The only blocking control call.
 
 private:
     struct DeviceLookup;

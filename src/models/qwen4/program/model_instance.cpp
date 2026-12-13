@@ -27,7 +27,7 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
 
     runtime_desc.model_spec.context_schema                = ctx_layout.compiled;
     runtime_desc.pd_layout                                = ctx_layout.pd_layout;
-    runtime_desc.model_spec.vocab_size                    = model_cfg.text.vocab_size;
+    runtime_desc.model_spec.vocab_size                    = public_vocab_size;
     runtime_desc.model_spec.eos_token_ids                 = model_cfg.eos_token_ids;
     runtime_desc.model_spec.max_context_tokens            = effective_max_context_tokens;
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
@@ -269,10 +269,14 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         }
 
         if (runtime_desc.graph_enabled && !runtime_desc.model_spec.graph_buckets.empty()) {
+            const bool split_ple = (ple_driver != nullptr && ple_driver->requires_handoff());
+            const int passes     = split_ple ? static_cast<int>(ple::kUploadSlotCount) : 1;
             step_executor->warmup_capture_extra_heads = true;
             for (const std::uint32_t bucket : runtime_desc.model_spec.graph_buckets) {
-                run_step(make_batched(false, bucket, true, false));
-                if (warm_spec) { run_step(make_batched(true, bucket, true, false)); }
+                for (int p = 0; p < passes; ++p) {
+                    run_step(make_batched(false, bucket, true, false));
+                    if (warm_spec) { run_step(make_batched(true, bucket, true, false)); }
+                }
             }
             step_executor->warmup_capture_extra_heads = false;
         }
@@ -326,8 +330,9 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
             warm_enc.encode(vb, dummy_out, ws_arena,
                             slot_vision_staging_pinned[0].span().subspan(0U, req_stage),
                             dev_ctx.compute_view());
+            // Synchronize before recycling slot_vision_staging_pinned[0] on the next warmup grid.
+            dev_ctx.synchronize(StreamDomain::Compute);
         }
-        dev_ctx.synchronize(StreamDomain::Compute);
         report.vision_ms = ms_since(t0);
     }
 
@@ -363,12 +368,31 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
 
 void normalize_qwen4_parallel_config(const std::string& artifact_path,
                                      model::ParallelConfig& parallel) {
-    if (parallel.pp_size <= 1U || !parallel.stage_layers.empty() || artifact_path.empty()) {
-        return;
-    }
+    if (parallel.pp_size <= 1U || artifact_path.empty()) { return; }
     artifact::Reader reader(artifact_path);
     const auto cfg        = parse_config(reader);
     const std::uint32_t L = cfg.text.num_hidden_layers;
+    if (!parallel.stage_layers.empty()) {
+        if (parallel.stage_layers.size() != parallel.pp_size) {
+            throw std::invalid_argument(
+                "normalize_qwen4_parallel_config: stage_layers count must equal pp_size");
+        }
+        std::uint32_t cursor = 0U;
+        for (const auto& r : parallel.stage_layers) {
+            if (r.begin != cursor || r.end <= r.begin || r.end > L) {
+                throw std::invalid_argument(
+                    "normalize_qwen4_parallel_config: invalid stage_layers partition for [0," +
+                    std::to_string(L) + ")");
+            }
+            cursor = r.end;
+        }
+        if (cursor != L) {
+            throw std::invalid_argument(
+                "normalize_qwen4_parallel_config: stage_layers covers [0," +
+                std::to_string(cursor) + "), expected [0," + std::to_string(L) + ")");
+        }
+        return;
+    }
     const std::uint32_t P = parallel.pp_size;
     const auto& dir       = reader.directory();
 

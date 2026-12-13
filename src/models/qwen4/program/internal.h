@@ -87,10 +87,13 @@ struct BatchedStepBinding {
 };
 
 enum class PendingPlePhase : std::uint8_t {
-    None             = 0,
-    RaggedSuffix     = 1,
-    DecodeSuffix     = 2,
-    SpecTargetSuffix = 3,
+    None              = 0,
+    RaggedSuffix      = 1,
+    DecodeSuffix      = 2,
+    SpecTargetSuffix  = 3,
+    WaitingSlotRagged = 4,
+    WaitingSlotDecode = 5,
+    WaitingSlotSpec   = 6,
 };
 
 struct PendingPleState {
@@ -102,8 +105,17 @@ struct PendingPleState {
     Qwen4ContextViews ragged_ctx{};
     std::int32_t ragged_n             = 0;
     std::int32_t ragged_slot_tokens   = 0;
+    bool ragged_has_vis_main          = false;
+    std::int32_t ragged_vis_main_cols = 0;
     bool ragged_has_vis_history       = false;
     std::int32_t ragged_vis_hist_cols = 0;
+    bool ragged_has_dflash_cap        = false;
+    // Deferred PLE submission fields (used when WaitingSlot* backpressure defers acquisition):
+    std::vector<std::uint32_t> ple_seg_offsets;
+    std::vector<ple::TokenTail> ple_tails;
+    std::vector<TokenId> ple_flat_ids;
+    std::vector<std::uint32_t> ple_valid_cols;
+    bool ple_any_gpu_prev = false;
     // Batched / Spec fields:
     BatchedStepBinding binding{};
     ResidualContinuation cont{};
@@ -145,6 +157,9 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
 
     // Persistent Host/Disk PLE continuation frame (survives across execute_step -> poll_step_progress).
     DeviceBuffer ple_cont_dev;
+    DeviceBuffer ple_dflash_cap_dev;
+    DeviceBuffer ple_vis_main_dev;
+    DeviceBuffer ple_vis_main_cols_dev;
     DeviceBuffer ple_vis_hist_dev;
     DeviceBuffer ple_vis_cols_dev;
 
@@ -159,6 +174,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     std::vector<PendingPleState> pending_ple;
     std::vector<PendingDecisionState> pending_decisions;
     std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
+    std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
     bool warmup_capture_extra_heads = false;
     std::uint32_t forced_adp_b_slot = 0U;
@@ -198,7 +214,8 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     // Batched Decode (decode.cpp)
     [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
                                                        const EnvelopeSyncInfo& si, bool is_spec);
-    void run_decode_post_trunk_state(const BatchedStepBinding& b, const Tensor& tok_b,
+    void run_decode_post_trunk_state(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
+                                     const Tensor& tok_b, const Tensor& norm_b,
                                      const Tensor& mtp_cond, const Tensor& dflash_cap,
                                      WorkspaceArena& ws, const ExecutionView& exec);
     void run_decode_split_head(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
@@ -247,6 +264,7 @@ struct Qwen4InstanceState {
     std::int32_t max_active_seqs          = 0;
     std::int32_t max_graph_batch          = 1;
     std::int32_t max_step_tokens          = 1;
+    std::uint32_t public_vocab_size       = 0;
     Qwen4Config model_cfg;
     model::ExecutionTopology topo;
     DeviceContext dev_ctx;

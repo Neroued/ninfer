@@ -91,7 +91,8 @@ class Qwen4StepMeta {
 public:
     Qwen4StepMeta(const Qwen4Config& cfg, const Qwen4Weights& weights, std::int32_t max_tokens,
                   std::int32_t max_batch, std::int32_t max_width, std::int32_t device_id,
-                  std::uint32_t max_flight_slots = 1U, bool force_full_vocab_mask = false);
+                  std::uint32_t max_flight_slots = 1U, bool force_full_vocab_mask = false,
+                  std::uint32_t public_vocab_size = 0U);
 
     [[nodiscard]] Qwen4StepView stage_ragged(std::span<const model::SequenceStepWork> rows,
                                              const ExecutionView& exec,

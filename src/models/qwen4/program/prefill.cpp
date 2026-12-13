@@ -36,6 +36,10 @@ void Qwen4StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
     Tensor dummy_h{};
     st.text_exec->forward_ragged(rin, dummy_h, ws, exec);
 
+    if (st.weights.owns_lm_head && st.mtp_exec != nullptr && si.coupled && si.max_mtp_pairs > 0) {
+        st.mtp_exec->materialize_history_zero_source(si.max_mtp_pairs, ws, exec);
+    }
+
     if (st.weights.owns_lm_head && vtp_replicas > 1U && si.max_samp > 0) {
         auto sc       = ws.scope();
         Tensor zh     = ws.alloc_tensor(DType::BF16, {H, si.max_samp});
@@ -135,8 +139,12 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
     }
     if (any_mrope && st.weights.owns_embedding) {
-        if (!use_adp) { broadcast_tensor_if_needed(st.comm_bindings.tp_group, view.rope_positions, exec); }
+        if (!use_adp) {
+            broadcast_tensor_if_needed(st.comm_bindings.tp_group, view.rope_positions, exec);
+            broadcast_tensor_if_needed(st.comm_bindings.tp_group, view.previous_rope, exec);
+        }
         broadcast_tensor_if_needed(st.comm_bindings.pcp_group, view.rope_positions, exec);
+        broadcast_tensor_if_needed(st.comm_bindings.pcp_group, view.previous_rope, exec);
     }
 
     Qwen4VisionChunk vis_chunk{};
@@ -170,25 +178,6 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
             for (const TokenId tid : w.input_tokens) { flat_ids.push_back(tid); }
             seg_offsets.push_back(static_cast<std::uint32_t>(flat_ids.size()));
         }
-        if (!st.ple_driver->begin_ragged(cmd.flight_slot, static_cast<std::uint32_t>(N),
-                                         seg_offsets, ple_tails, flat_ids)) {
-            throw std::runtime_error("Qwen4StepExecutor: PLE UploadSlots exhausted on ragged prefill");
-        }
-
-        auto cont = bind_ple_continuation(N);
-        RaggedTextStepInput rin{};
-        rin.token_ids       = view.token_ids;
-        rin.positions       = view.rope_positions;
-        rin.batch           = view.ragged();
-        rin.main_kv         = ctx_views.main_kv;
-        rin.main_qsa_index  = ctx_views.main_qsa_index;
-        rin.state           = view.state(ctx_views);
-        rin.vision_features = vis_chunk.main.features;
-        rin.vision_dst_cols = vis_chunk.main.columns;
-        rin.microbatch_id   = cmd.microbatch_id;
-        rin.slot_tokens     = slot_tokens;
-        st.text_exec->forward_ragged_prefix(rin, cont, ws, exec);
-
         // Preserve vision history embeddings outside ctx.workspace if MTP needs them after Suffix.
         bool has_vis_hist   = false;
         std::int32_t vh_cnt = 0;
@@ -212,19 +201,87 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
             }
         }
 
-        pending_ple[cmd.flight_slot] = PendingPleState{
-            .phase                = PendingPlePhase::RaggedSuffix,
-            .step_id              = cmd.step_id,
-            .si                   = si,
-            .ragged_view          = std::move(view),
-            .ragged_ctx           = ctx_views,
-            .ragged_n             = N,
-            .ragged_slot_tokens   = slot_tokens,
-            .ragged_has_vis_history = has_vis_hist,
-            .ragged_vis_hist_cols = vh_cnt,
-            .binding              = {},
-            .cont                 = cont,
-        };
+        const bool has_df_cap =
+            (st.weights.owns_lm_head && st.dflash_exec != nullptr &&
+             !st.model_cfg.dflash.target_layer_ids.empty() && ple_dflash_cap_dev.size() > 0U);
+        Tensor df_persist{};
+        if (has_df_cap) {
+            const std::int32_t nt =
+                static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
+            df_persist = Tensor(ple_dflash_cap_dev.span(), DType::BF16, {nt * H, N});
+        }
+
+        if (!st.ple_driver->begin_ragged(cmd.flight_slot, static_cast<std::uint32_t>(N),
+                                         seg_offsets, ple_tails, flat_ids)) {
+            // All UploadSlots are retiring behind earlier GPU consumers: defer cleanly without error!
+            bool has_vis_main   = false;
+            std::int32_t vm_cnt = 0;
+            if (vis_chunk.main.features.data != nullptr && vis_chunk.main.columns.data != nullptr) {
+                vm_cnt = vis_chunk.main.columns.ne[0];
+                if (vm_cnt > 0) {
+                    const std::size_t fbytes = vis_chunk.main.features.bytes();
+                    const std::size_t cbytes = vis_chunk.main.columns.bytes();
+                    if (ple_vis_main_dev.size() < fbytes) {
+                        ple_vis_main_dev = DeviceBuffer(st.config.device_id, fbytes);
+                    }
+                    if (ple_vis_main_cols_dev.size() < cbytes) {
+                        ple_vis_main_cols_dev = DeviceBuffer(st.config.device_id, cbytes);
+                    }
+                    copy_bytes_async(ple_vis_main_dev.span().subspan(0, fbytes),
+                                     vis_chunk.main.features.const_memory_span(), exec);
+                    copy_bytes_async(ple_vis_main_cols_dev.span().subspan(0, cbytes),
+                                     vis_chunk.main.columns.const_memory_span(), exec);
+                    has_vis_main = true;
+                }
+            }
+            PendingPleState st_wait{};
+            st_wait.phase                  = PendingPlePhase::WaitingSlotRagged;
+            st_wait.step_id                = cmd.step_id;
+            st_wait.si                     = si;
+            st_wait.ragged_view            = std::move(view);
+            st_wait.ragged_ctx             = ctx_views;
+            st_wait.ragged_n               = N;
+            st_wait.ragged_slot_tokens     = slot_tokens;
+            st_wait.ragged_has_vis_main    = has_vis_main;
+            st_wait.ragged_vis_main_cols   = vm_cnt;
+            st_wait.ragged_has_vis_history = has_vis_hist;
+            st_wait.ragged_vis_hist_cols   = vh_cnt;
+            st_wait.ragged_has_dflash_cap  = has_df_cap;
+            st_wait.ple_seg_offsets        = std::move(seg_offsets);
+            st_wait.ple_tails              = std::move(ple_tails);
+            st_wait.ple_flat_ids           = std::move(flat_ids);
+            pending_ple[cmd.flight_slot]   = std::move(st_wait);
+            return StepSubmitStatus::InProgress;
+        }
+
+        auto cont = bind_ple_continuation(N);
+        RaggedTextStepInput rin{};
+        rin.token_ids           = view.token_ids;
+        rin.positions           = view.rope_positions;
+        rin.batch               = view.ragged();
+        rin.main_kv             = ctx_views.main_kv;
+        rin.main_qsa_index      = ctx_views.main_qsa_index;
+        rin.state               = view.state(ctx_views);
+        rin.vision_features     = vis_chunk.main.features;
+        rin.vision_dst_cols     = vis_chunk.main.columns;
+        rin.dflash_features_out = df_persist;
+        rin.microbatch_id       = cmd.microbatch_id;
+        rin.slot_tokens         = slot_tokens;
+        st.text_exec->forward_ragged_prefix(rin, cont, ws, exec);
+
+        PendingPleState st_suf{};
+        st_suf.phase                  = PendingPlePhase::RaggedSuffix;
+        st_suf.step_id                = cmd.step_id;
+        st_suf.si                     = si;
+        st_suf.ragged_view            = std::move(view);
+        st_suf.ragged_ctx             = ctx_views;
+        st_suf.ragged_n               = N;
+        st_suf.ragged_slot_tokens     = slot_tokens;
+        st_suf.ragged_has_vis_history = has_vis_hist;
+        st_suf.ragged_vis_hist_cols   = vh_cnt;
+        st_suf.ragged_has_dflash_cap  = has_df_cap;
+        st_suf.cont                   = cont;
+        pending_ple[cmd.flight_slot]  = std::move(st_suf);
         return StepSubmitStatus::InProgress;
     }
 
@@ -335,27 +392,22 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
         h_samp_live.resize(static_cast<std::size_t>(B_eff), 0);
     }
 
-    auto ssc         = ws.scope();
-    Tensor d_scols   = ws.alloc_tensor(DType::I32, {B_eff});
-    Tensor d_srows   = ws.alloc_tensor(DType::I32, {B_eff});
-    Tensor d_spos    = ws.alloc_tensor(DType::I32, {B_eff});
-    Tensor d_slive   = ws.alloc_tensor(DType::I32, {B_eff});
-    copy_bytes(d_scols.memory_span(),
-               ConstMemorySpan{reinterpret_cast<const std::byte*>(h_samp_cols.data()),
-                               h_samp_cols.size() * 4U, MemoryKind::Cpu, -1},
-               exec);
-    copy_bytes(d_srows.memory_span(),
-               ConstMemorySpan{reinterpret_cast<const std::byte*>(h_samp_rows.data()),
-                               h_samp_rows.size() * 4U, MemoryKind::Cpu, -1},
-               exec);
-    copy_bytes(d_spos.memory_span(),
-               ConstMemorySpan{reinterpret_cast<const std::byte*>(h_samp_pos.data()),
-                               h_samp_pos.size() * 4U, MemoryKind::Cpu, -1},
-               exec);
-    copy_bytes(d_slive.memory_span(),
-               ConstMemorySpan{reinterpret_cast<const std::byte*>(h_samp_live.data()),
-                               h_samp_live.size() * 4U, MemoryKind::Cpu, -1},
-               exec);
+    auto ssc                   = ws.scope();
+    const std::size_t vec_bytes = static_cast<std::size_t>(B_eff) * sizeof(std::int32_t);
+    const std::size_t pack_bytes = 4U * vec_bytes;
+    auto& samp_pin              = slot_ragged_samp_pinned[cmd.flight_slot];
+    if (samp_pin.size() < pack_bytes) { samp_pin = PinnedHostBuffer(pack_bytes); }
+    auto* p_base = reinterpret_cast<std::int32_t*>(samp_pin.data());
+    std::memcpy(p_base + 0 * B_eff, h_samp_cols.data(), vec_bytes);
+    std::memcpy(p_base + 1 * B_eff, h_samp_rows.data(), vec_bytes);
+    std::memcpy(p_base + 2 * B_eff, h_samp_pos.data(), vec_bytes);
+    std::memcpy(p_base + 3 * B_eff, h_samp_live.data(), vec_bytes);
+    MemorySpan d_pack = ws.alloc_bytes(pack_bytes);
+    copy_bytes_async(d_pack, samp_pin.span().subspan(0, pack_bytes), exec);
+    Tensor d_scols(d_pack.subspan(0U * vec_bytes, vec_bytes), DType::I32, {B_eff});
+    Tensor d_srows(d_pack.subspan(1U * vec_bytes, vec_bytes), DType::I32, {B_eff});
+    Tensor d_spos(d_pack.subspan(2U * vec_bytes, vec_bytes), DType::I32, {B_eff});
+    Tensor d_slive(d_pack.subspan(3U * vec_bytes, vec_bytes), DType::I32, {B_eff});
 
     Tensor samp_h = ws.alloc_tensor(DType::BF16, {H, B_eff});
     if (B_samp > 0) {

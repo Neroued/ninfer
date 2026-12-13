@@ -19,7 +19,31 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
     const bool cap_prop =
         b.use_graph && !(st.offload_moe && st.config.speculative == model::SpeculativeKind::Mtp);
 
-    if (b.is_zero_src) { return; }
+    if (b.is_zero_src) {
+        if (st.weights.owns_lm_head && st.config.speculative == model::SpeculativeKind::Mtp &&
+            st.mtp_exec != nullptr && K > 0) {
+            const common::DecodeGraphKey z_prop_key{
+                static_cast<std::uint32_t>(B),
+                static_cast<std::uint32_t>(W),
+                common::SamplingPathKind::FastGreedy,
+                common::GraphPhaseKind::SpecProposal,
+                false,
+                -1,
+                true,
+            };
+            auto z_prop_fn = [&]() {
+                auto sc = ws.scope();
+                st.mtp_exec->propose_chain_zero_source(B, K, st.config.proposal_head, ws, exec,
+                                                       cap_prop);
+            };
+            if (cap_prop) {
+                (void)st.graph_suite.run_phase(z_prop_key, exec, z_prop_fn);
+            } else {
+                z_prop_fn();
+            }
+        }
+        return;
+    }
 
     const common::DecodeGraphKey prop_key{
         static_cast<std::uint32_t>(B),
@@ -151,7 +175,7 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
     if (st.weights.owns_lm_head && st.dflash_exec != nullptr && g_dflash_cap.data != nullptr) {
         const std::int32_t nt =
             static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
-        dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * H, T});
+        dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * b.H, T});
     }
 
     auto target_fn = [&]() {
@@ -211,6 +235,12 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
     const auto replay = st.replay_layout.bind(st.replay_backing.span(), W, B);
     Tensor v_ids(g_verify_ids.memory_span(), DType::I32, {W, B});
     Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
+    Tensor dfc_wb{};
+    if (st.weights.owns_lm_head && st.dflash_exec != nullptr && g_dflash_cap.data != nullptr) {
+        const std::int32_t nt =
+            static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
+        dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * b.H, T});
+    }
 
     const common::DecodeGraphKey pre_key{
         static_cast<std::uint32_t>(B),
@@ -224,20 +254,21 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
     auto pre_fn = [&]() {
         auto sc = ws.scope();
         BatchedTextStepInput bin{};
-        bin.token_ids          = v_ids;
-        bin.positions          = v_pos;
-        bin.rope_positions     = b.view.rope_positions;
-        bin.valid_columns      = b.view.valid_columns;
-        bin.table_rows         = b.view.table_rows;
-        bin.main_kv            = b.ctx_views.main_kv;
-        bin.main_qsa_index     = b.ctx_views.main_qsa_index;
-        bin.state              = b.view.state(b.ctx_views);
-        bin.replay_records     = &replay;
-        bin.external_hidden_in = pp_in_wb;
-        bin.microbatch_id      = cmd.microbatch_id;
-        bin.slot_tokens        = T;
-        bin.graph_capture_mode = use_trunk_graph;
-        bin.zero_source        = false;
+        bin.token_ids           = v_ids;
+        bin.positions           = v_pos;
+        bin.rope_positions      = b.view.rope_positions;
+        bin.valid_columns       = b.view.valid_columns;
+        bin.table_rows          = b.view.table_rows;
+        bin.main_kv             = b.ctx_views.main_kv;
+        bin.main_qsa_index      = b.ctx_views.main_qsa_index;
+        bin.state               = b.view.state(b.ctx_views);
+        bin.replay_records      = &replay;
+        bin.external_hidden_in  = pp_in_wb;
+        bin.dflash_features_out = dfc_wb;
+        bin.microbatch_id       = cmd.microbatch_id;
+        bin.slot_tokens         = T;
+        bin.graph_capture_mode  = use_trunk_graph;
+        bin.zero_source         = false;
         st.text_exec->forward_batched_prefix(bin, cont, ws, exec);
     };
     if (use_trunk_graph) {
@@ -276,7 +307,7 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
     if (st.weights.owns_lm_head && st.dflash_exec != nullptr && g_dflash_cap.data != nullptr) {
         const std::int32_t nt =
             static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
-        dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * H, T});
+        dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * b.H, T});
     }
 
     const common::DecodeGraphKey suf_key{
@@ -354,6 +385,9 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
                                              b.view.base_positions, b.view.valid_columns,
                                              b.view.live_rows, lic_tok, lic_cnt, ws, exec, nullptr,
                                              nullptr, fast_g, lp.enabled() ? &lp : nullptr);
+            if (st.mtp_exec != nullptr) {
+                st.mtp_exec->materialize_history_zero_source(T, ws, exec);
+            }
         }
         return;
     }
@@ -362,7 +396,7 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
     if (st.weights.owns_lm_head && st.dflash_exec != nullptr && g_dflash_cap.data != nullptr) {
         const std::int32_t nt =
             static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
-        dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * H, T});
+        dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * b.H, T});
     }
     Tensor df2_cids_v{};
     Tensor df2_pq_v{};
@@ -382,6 +416,15 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
                 replay, b.ctx_views.arena, b.ctx_views.image_bytes, cap.row,
                 cap.src_state_offset_host, cap.dst_state_offset_host, cap.raw_cap_cols_host,
                 cap.source, cap.destination, cap.raw_cap_cols, exec);
+
+            // Preserve post-final_hc normalized sample_hidden at cap_cols on head stage.
+            if (st.weights.owns_lm_head && b.ctx_views.sample_hidden.layers > 0U &&
+                norm_wb.data != nullptr) {
+                const auto one_st = b.ctx_views.state(cap.source, cap.destination);
+                ops::scatter_state_field(
+                    norm_wb.slice(1, cap.row * W + cap.raw_cap_cols_host - 1, 1), one_st,
+                    b.ctx_views.sample_hidden, 0, {}, exec);
+            }
 
             // Exact DFlash2 SWA ring checkpoint at cap_cols (safe even when F0 >= 2048!).
             if (st.dflash_exec != nullptr && st.weights.owns_lm_head && dfc_wb.data != nullptr &&
@@ -446,6 +489,11 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         Tensor ltok_mut = b.ltok_t;
         ops::commit_row_tokens(lic_tok, lic_cnt, b.view.table_rows, b.view.live_rows, ltok_mut,
                                b.tcnt_t, commit_col, accept_cnt, exec);
+        if (b.ctx_views.sample_hidden.layers > 0U && norm_wb.data != nullptr) {
+            ops::scatter_state_batch_columns(norm_wb.view({H, W, B}), commit_col,
+                                             b.view.state(b.ctx_views), b.ctx_views.sample_hidden,
+                                             0, exec);
+        }
         if (st.mtp_exec != nullptr && mtp_c.data != nullptr) {
             Qwen4StepView v_mtp = b.view;
             v_mtp.token_ids     = v_ids;

@@ -113,7 +113,7 @@ struct Qwen4SynthBuilder {
     }
 
     void write_to(const std::filesystem::path& path, const std::string& text_cfg_json,
-                  const std::string& extra_components = "") {
+                  const std::string& extra_components = "", bool include_text_proposal = false) {
         const std::uint64_t payload_total = artifact::align_up(payload.size(), 4096, "total");
         payload.resize(static_cast<std::size_t>(payload_total), std::byte{0});
 
@@ -143,7 +143,9 @@ struct Qwen4SynthBuilder {
             if (i > 0) { json += ","; }
             json += R"(")" + text_resources[i].first + R"(":")" + text_resources[i].second + R"(")";
         }
-        json += "}}";
+        json += "}";
+        if (include_text_proposal) { json += R"(,"proposal":{"domain":"full"})"; }
+        json += "}";
         if (!extra_components.empty()) { json += "," + extra_components; }
         json += "},";
         json += R"("bindings":{)";
@@ -345,7 +347,7 @@ void populate_minimal_qwen4_artifact(const std::filesystem::path& path, bool is_
         cfg_json += R"("intermediate_size":512})";
     }
 
-    b.write_to(path, cfg_json);
+    b.write_to(path, cfg_json, "", true);
 }
 
 } // namespace
@@ -606,6 +608,7 @@ struct PleFixture {
         TextConfig text;
         text.ple.emplace();
         text.ple->layer     = 1;
+        text.ple->shards    = 3;
         text.ple->row_width = encoding.width;
         const auto controls = reader.read_object(reader.find("resource/text/ple_hash_controls"));
         params              = ple::load_lookup_parameters(reader, text, controls);
@@ -1312,6 +1315,7 @@ void exercise_text(bool moe, bool fused6, bool offload) {
     INFO("verify and fold");
     const auto layout = plan_qwen4_replay_records(cfg.text, ctx, exec_width + 2, exec_rows + 1);
     DeviceBuffer storage(0, layout.total_bytes);
+    storage.fill();
     const auto records = layout.bind(storage.span(), exec_width, exec_rows);
     bat.state          = state(2, 4);
     const auto before = snapshot(2), untouched = snapshot(4);
@@ -1849,6 +1853,7 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
         rows[1].input_tokens = {65};
         for (int i = 0; i < 2; ++i) {
             rows[i].table_row        = i;
+            rows[i].zero_init_state  = true;
             rows[i].dst_state_offset = (2 + i) << 20;
             rows[i].mrope            = {7, 8, 9, true, 0};
         }
@@ -1868,15 +1873,25 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
 
         for (int i = 0; i < 2; ++i) {
             rows[i].kind             = model::SequenceWorkKind::SpecVerify;
+            rows[i].zero_init_state  = false;
             rows[i].src_state_offset = rows[i].dst_state_offset;
             rows[i].token_offset     = rows[i].input_tokens.size();
             rows[i].input_tokens     = {64 + i};
             rows[i].draft_budget     = i == 0 ? 3 : 1;
         }
         const std::array caps{
-            model::SpecCaptureTarget{.work_index = 0, .cap_cols = 1, .dst_state_offset = 5 << 20},
-            model::SpecCaptureTarget{.work_index = 0, .cap_cols = 2, .dst_state_offset = 6 << 20},
-            model::SpecCaptureTarget{.work_index = 1, .cap_cols = 2, .dst_state_offset = 7 << 20}};
+            model::SpecCaptureTarget{.work_index       = 0,
+                                     .cap_cols         = 1,
+                                     .src_state_offset = rows[0].src_state_offset,
+                                     .dst_state_offset = 5 << 20},
+            model::SpecCaptureTarget{.work_index       = 0,
+                                     .cap_cols         = 2,
+                                     .src_state_offset = rows[0].src_state_offset,
+                                     .dst_state_offset = 6 << 20},
+            model::SpecCaptureTarget{.work_index       = 1,
+                                     .cap_cols         = 2,
+                                     .src_state_offset = rows[1].src_state_offset,
+                                     .dst_state_offset = 7 << 20}};
         auto verify = meta.stage_batched(rows, 4, exec, {.captures = caps});
         Tensor drafts(drafts_mem.span(), DType::I32, {3, 2});
         for (auto mode : {model::ProposalHeadMode::Optimized, model::ProposalHeadMode::Full}) {
@@ -2177,7 +2192,8 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
                          ("synth_qwen4_inst_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(f.path, true, true, false, false);
 
-    // Check PP=2 balancing excludes /ple/table so 4 layers balance evenly [0,2) and [2,4).
+    // Check PP=2 balancing excludes /ple/table so 4 layers balance evenly [0,2) and [2,4),
+    // and invalid explicit stage_layers fail fast (P0-02).
     {
         model::ParallelConfig pp{};
         pp.pp_size = 2U;
@@ -2187,8 +2203,44 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         CHECK(pp.stage_layers[0].end == 2U);
         CHECK(pp.stage_layers[1].begin == 2U);
         CHECK(pp.stage_layers[1].end == 4U);
+
+        model::ParallelConfig bad_over{};
+        bad_over.pp_size      = 2U;
+        bad_over.stage_layers = {{0U, 2U}, {2U, 5U}};
+        CHECK_THROWS_AS(normalize_qwen4_parallel_config(f.path.string(), bad_over),
+                        std::invalid_argument);
+
+        model::ParallelConfig bad_short{};
+        bad_short.pp_size      = 2U;
+        bad_short.stage_layers = {{0U, 2U}, {2U, 3U}};
+        CHECK_THROWS_AS(normalize_qwen4_parallel_config(f.path.string(), bad_short),
+                        std::invalid_argument);
     }
 
+    // Check explicit fail-fast contracts: missing MTP/DFlash (P1-08) and unsupported PCP/ADP (P0-03/04).
+    {
+        model::ModelLoadOptions bad{};
+        bad.artifact_path          = f.path.string();
+        bad.max_batch_size         = 2U;
+        bad.max_prefill_tokens     = 64U;
+        bad.max_context_tokens     = 128U;
+        bad.memory.kv_cache_budget = std::size_t{64} << 20;
+
+        bad.speculative = model::SpeculativeKind::Mtp;
+        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+        bad.speculative = model::SpeculativeKind::DFlash;
+        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+
+        bad.speculative          = model::SpeculativeKind::None;
+        bad.parallel.pcp_size    = 2U;
+        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+        bad.parallel.pcp_size    = 1U;
+        bad.parallel.tp_size     = 2U;
+        bad.parallel.adp_size    = 2U;
+        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+    }
+
+    const bool is_uma = DeviceContext(0).properties().shared_physical_memory;
     std::vector<TokenId> ref_tokens;
     float ref_lp0 = 0.0F;
     const std::vector<TokenId> prompt{3, 17, 42, 7, 19, 101, 5, 88};
@@ -2208,11 +2260,18 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         opt.ple_placement          = ple_mode;
         opt.memory.kv_cache_budget = std::size_t{64} << 20;
 
+        if (is_uma && ple_mode == model::PlePlacement::Host) {
+            CHECK_THROWS_AS(create_qwen4_instance(opt), std::invalid_argument);
+            continue;
+        }
+
         auto inst = create_qwen4_instance(opt);
         const auto& desc = inst->descriptor();
         CHECK(desc.architecture == "qwen4");
         CHECK(desc.frontend_family == "qwen");
         CHECK(desc.model_spec.needs_ple_tokens);
+        // P0-09: public vocab domain is tokenizer size (262), strictly smaller than physical 512!
+        CHECK(desc.model_spec.vocab_size == 262U);
         CHECK(desc.pd_layout.tracks.size() == 2U);
         CHECK(desc.pd_layout.state_fields.size() == 7U);
 
@@ -2372,8 +2431,27 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                               ("synth_qwen4_spec_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(f_spec.path, true, true, true, true);
 
+    const bool is_uma = DeviceContext(0).properties().shared_physical_memory;
+    const std::array<model::PlePlacement, 2> spec_ple_modes =
+        is_uma ? std::array{model::PlePlacement::Device, model::PlePlacement::Disk}
+               : std::array{model::PlePlacement::Device, model::PlePlacement::Host};
+
+    // P1-08 / P2-05: Optimized proposal_head fails fast when artifact declares no proposal/head.
+    {
+        model::ModelLoadOptions opt_bad{};
+        opt_bad.artifact_path          = f_spec.path.string();
+        opt_bad.max_batch_size         = 2U;
+        opt_bad.max_prefill_tokens     = 128U;
+        opt_bad.max_context_tokens     = 256U;
+        opt_bad.speculative            = model::SpeculativeKind::Mtp;
+        opt_bad.draft_tokens           = 3U;
+        opt_bad.proposal_head          = model::ProposalHeadMode::Optimized;
+        opt_bad.memory.kv_cache_budget = std::size_t{64} << 20;
+        CHECK_THROWS_AS(create_qwen4_instance(opt_bad), std::invalid_argument);
+    }
+
     for (const auto spec_kind : {model::SpeculativeKind::Mtp, model::SpeculativeKind::DFlash}) {
-        for (const auto ple_mode : {model::PlePlacement::Device, model::PlePlacement::Host}) {
+        for (const auto ple_mode : spec_ple_modes) {
             CAPTURE(static_cast<int>(spec_kind));
             CAPTURE(static_cast<int>(ple_mode));
             model::ModelLoadOptions opt{};
@@ -2384,6 +2462,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
             opt.max_context_tokens     = 256U;
             opt.speculative            = spec_kind;
             opt.draft_tokens           = 3U;
+            opt.proposal_head          = model::ProposalHeadMode::Full;
             opt.enable_graph           = true;
             opt.enable_vision          = false;
             opt.ple_placement          = ple_mode;

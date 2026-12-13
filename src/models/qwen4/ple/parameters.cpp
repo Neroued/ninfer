@@ -130,6 +130,12 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader, const Te
     }
     const Binding& table = bit->second;
     if (table.parts.empty()) { throw ArtifactError("ple: table binding has no shards"); }
+    if (table.parts.size() != ple_cfg.shards) {
+        throw ArtifactError("ple: table binding shard count (" +
+                            std::to_string(table.parts.size()) +
+                            ") does not match config split_ngram_parts (" +
+                            std::to_string(ple_cfg.shards) + ")");
+    }
 
     LookupParameters out{};
     out.shards.reserve(table.parts.size());

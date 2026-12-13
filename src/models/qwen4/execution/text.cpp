@@ -533,7 +533,9 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
     if constexpr (ragged) {
         ops::scatter_ragged_last_columns(final, in.batch, in.state,
                                          ctx_.state_field(ctx_.sample_hidden_field_idx), 0, exec);
-        if (ctx_.mtp_conditioning_field_idx != UINT32_MAX)
+        // When MTP history runs after forward_ragged (mtp_conditioning_out != nullptr), MTP owns
+        // updating mtp_conditioning AFTER reading the previous chunk's vector (avoiding in-place clobber).
+        if (!in.mtp_conditioning_out.data && ctx_.mtp_conditioning_field_idx != UINT32_MAX)
             ops::scatter_ragged_last_columns(conditioning, in.batch, in.state,
                                              ctx_.state_field(ctx_.mtp_conditioning_field_idx), 0,
                                              exec);

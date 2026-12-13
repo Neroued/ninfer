@@ -1,6 +1,5 @@
 #include "qwen4/program/internal.h"
 
-#include "ninfer/core/transfer.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sequence.h"
@@ -431,27 +430,17 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
                 st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX &&
                 st.ctx_layout.dflash_swa_v_field_idx != UINT32_MAX &&
                 cap.dst_state_offset_host >= 0) {
-                const auto kf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_k_field_idx);
-                const auto vf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_v_field_idx);
-                const std::size_t k_bytes =
-                    static_cast<std::size_t>(kf.layers) * kf.layer_stride_bytes;
-                const std::size_t v_bytes =
-                    static_cast<std::size_t>(vf.layers) * vf.layer_stride_bytes;
-                const std::size_t dst_off = static_cast<std::size_t>(cap.dst_state_offset_host);
-                if (cap.src_state_offset_host >= 0 &&
-                    cap.src_state_offset_host != cap.dst_state_offset_host) {
-                    const std::size_t src_off = static_cast<std::size_t>(cap.src_state_offset_host);
-                    copy_bytes_async(b.ctx_views.arena.subspan(dst_off + kf.offset_bytes, k_bytes),
-                                     b.ctx_views.arena.subspan(src_off + kf.offset_bytes, k_bytes),
-                                     exec);
-                    copy_bytes_async(b.ctx_views.arena.subspan(dst_off + vf.offset_bytes, v_bytes),
-                                     b.ctx_views.arena.subspan(src_off + vf.offset_bytes, v_bytes),
-                                     exec);
-                } else if (cap.src_state_offset_host < 0) {
-                    zero_device_bytes_kernel_async(
-                        b.ctx_views.arena.subspan(dst_off + kf.offset_bytes, k_bytes), exec);
-                    zero_device_bytes_kernel_async(
-                        b.ctx_views.arena.subspan(dst_off + vf.offset_bytes, v_bytes), exec);
+                // materialize_prefix performs COW before the SWA writes on this stream.
+                // An absent source has no bytes to copy, so initialize the empty ring here.
+                if (cap.src_state_offset_host < 0) {
+                    const auto dst_off = static_cast<std::size_t>(cap.dst_state_offset_host);
+                    for (auto index : {st.ctx_layout.dflash_swa_k_field_idx,
+                                       st.ctx_layout.dflash_swa_v_field_idx}) {
+                        const auto field = st.ctx_layout.state_field(index);
+                        const auto bytes = std::size_t{field.layers} * field.layer_stride_bytes;
+                        zero_device_bytes_kernel_async(
+                            b.ctx_views.arena.subspan(dst_off + field.offset_bytes, bytes), exec);
+                    }
                 }
                 const auto one_st = b.ctx_views.state(cap.source, cap.destination);
                 const std::int32_t nt =
@@ -566,7 +555,8 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            common::SamplingPathKind::FastGreedy,
+            b.tcnt_t.data != nullptr ? common::SamplingPathKind::CandidateMasked
+                                     : common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             false,
             1,

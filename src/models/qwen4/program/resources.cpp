@@ -1118,9 +1118,19 @@ void Qwen4InstanceState::init_expert_cache(std::size_t capacity_bytes) {
     for (const auto& lw : weights.layers) {
         add_bank("text/layers/" + std::to_string(lw.global_layer_idx) + "/", lw.moe);
     }
+    if (offload_sources.empty()) { return; }
     ExpertCacheConfig ecfg{};
     ecfg.capacity_bytes = (capacity_bytes / 256U) * 256U;
     const auto reqs     = describe_expert_cache(offload_sources, ecfg);
+    if (config.memory.expert_cache_budget > 0U) {
+        const auto smallest =
+            std::ranges::min_element(reqs.banks, {}, &ExpertBankCacheLayout::entry_bytes);
+        if (ecfg.capacity_bytes < smallest->entry_bytes) {
+            throw std::invalid_argument("Qwen4 ExpertCache requires at least " +
+                                        std::to_string(smallest->entry_bytes) +
+                                        " bytes for one local expert");
+        }
+    }
     if (mem_planner.has_value()) {
         mem_planner->validate_host_alloc("ExpertCache pinned index ring", reqs.pinned_bytes);
     }
@@ -1188,8 +1198,9 @@ void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_mo
     const auto& rid        = topo.rank(config.rank);
     const auto ep_sharing  = model::compute_ep_input_sharing(topo, config.rank);
     const auto resolve_req = [&](const std::string& specific) -> std::string {
-        if (!specific.empty() && specific != "inherit") { return specific; }
-        return config.moe_backend;
+        const auto& requested =
+            (specific.empty() || specific == "inherit") ? config.moe_backend : specific;
+        return requested == "auto" ? std::string{} : requested;
     };
     const std::string dec_req = resolve_req(config.moe_decode_backend);
     const std::string pre_req = resolve_req(config.moe_prefill_backend);
@@ -1201,24 +1212,6 @@ void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_mo
     };
     std::vector<std::pair<CacheKey, comm::MoeBackend*>> cache;
 
-    auto resolve_plugin = [&](const comm::MoeTopologySpec& mspec,
-                              const std::string& requested) -> std::shared_ptr<comm::MoeBackendPlugin> {
-        if (!requested.empty() && requested != "auto") {
-            auto pl = comm::MoeBackendRegistry::instance().find(requested);
-            if (!pl) {
-                throw std::invalid_argument("Qwen4Backend: unknown moe_backend '" + requested + "'");
-            }
-            if (pl->priority(mspec) < 0) {
-                throw std::invalid_argument("Qwen4Backend: moe_backend '" + requested +
-                                            "' is incompatible with this topology/transport");
-            }
-            return pl;
-        }
-        auto pl = comm::MoeBackendRegistry::instance().select(mspec);
-        if (!pl) { throw std::runtime_error("Qwen4Backend: no matching MoeBackend plugin"); }
-        return pl;
-    };
-
     auto get_or_make = [&](const MoeFfnWeights& mw, comm::MoeRegime regime,
                            const std::string& requested) -> comm::MoeBackend* {
         const bool layer_offload = offload_moe_flag && mw.host_experts.has_value();
@@ -1226,7 +1219,7 @@ void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_mo
             model_cfg, mw, rid, comm_bindings, max_tok, layer_offload, &dev_ctx,
             layer_offload ? expert_cache.get() : nullptr, ep_wire_format, config.host_offload_busy,
             ep_sharing.fully_replicated, regime);
-        auto plugin = resolve_plugin(mspec, requested);
+        auto plugin = comm::MoeBackendRegistry::instance().resolve(mspec, requested);
         const CacheKey key{
             {
                 static_cast<int>(mw.device_experts.gate_up.format),

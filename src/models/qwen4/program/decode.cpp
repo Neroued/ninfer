@@ -71,7 +71,8 @@ std::size_t Qwen4StepExecutor::required_graph_scratch_bytes(const Qwen4Config& c
 }
 
 Qwen4StepExecutor::Qwen4StepExecutor(Qwen4InstanceState& state)
-    : st(state),
+    : GpuStepExecutor(state.ple_driver ? &state.ple_driver->unrecoverable_error() : nullptr),
+      st(state),
       local_cp_rank(state.topo.rank(state.config.rank).kv_cp.rank),
       local_cp_size(state.topo.rank(state.config.rank).kv_cp.size),
       max_active_seqs(state.max_active_seqs),
@@ -227,8 +228,11 @@ void Qwen4StepExecutor::pp_ctrl_broadcast_backward(Tensor& t, const ExecutionVie
 void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
                                              std::uint32_t flight_slot, const ExecutionView& exec) {
     if (st.token_counts_dev.size() == 0U) { return; }
-    const std::uint32_t vocab_size = st.model_cfg.text.vocab_size;
-    const std::size_t row_bytes    = static_cast<std::size_t>(vocab_size) * sizeof(std::int32_t);
+    const auto phys_vocab_size = st.model_cfg.text.vocab_size;
+    const auto row_bytes       = std::size_t{phys_vocab_size} * sizeof(std::int32_t);
+    const auto in_vocab        = [&](TokenId tok) {
+        return tok >= 0 && static_cast<std::uint32_t>(tok) < st.public_vocab_size;
+    };
     struct RowRebuild {
         std::uint32_t table_row = 0;
         std::size_t work_index  = 0;
@@ -247,10 +251,8 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
                               w.sampling.frequency_penalty != 0.0F ||
                               w.sampling.repetition_penalty != 1.0F);
         if (!has_pen || st.row_penalties_zeroed[w.table_row]) { continue; }
-        std::size_t valid_cnt = 0U;
-        for (const TokenId tok : w.generated_tokens) {
-            if (tok >= 0 && static_cast<std::uint32_t>(tok) < vocab_size) { ++valid_cnt; }
-        }
+        const auto valid_cnt =
+            static_cast<std::size_t>(std::ranges::count_if(w.generated_tokens, in_vocab));
         rebuilds.push_back(RowRebuild{
             .table_row   = w.table_row,
             .work_index  = idx,
@@ -276,12 +278,8 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
         auto* dst = reinterpret_cast<std::int32_t*>(pin.data());
         for (const auto& r : rebuilds) {
             if (r.seed_count == 0U) { continue; }
-            std::size_t out_i = r.seed_offset;
-            for (const TokenId tok : rows[r.work_index].generated_tokens) {
-                if (tok >= 0 && static_cast<std::uint32_t>(tok) < vocab_size) {
-                    dst[out_i++] = tok;
-                }
-            }
+            std::ranges::copy_if(rows[r.work_index].generated_tokens, dst + r.seed_offset,
+                                 in_vocab);
         }
         copy_bytes_async(dev.span().subspan(0, need), pin.span().subspan(0, need), exec);
         seed_dev = &dev;
@@ -295,7 +293,7 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
                                                   r.seed_count * sizeof(std::int32_t)),
                          DType::I32, {static_cast<std::int32_t>(r.seed_count)});
             Tensor row_t(st.token_counts_dev.span().subspan(row_off, row_bytes), DType::I32,
-                         {static_cast<std::int32_t>(vocab_size)});
+                         {static_cast<std::int32_t>(phys_vocab_size)});
             ops::increment_token_counts(ids_t, row_t, exec);
         }
     }
@@ -1105,11 +1103,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
 void Qwen4StepExecutor::on_cancel_step(std::uint32_t flight_slot) noexcept {
     if (flight_slot < pending_ple.size()) { pending_ple[flight_slot].phase = PendingPlePhase::None; }
     if (flight_slot < pending_decisions.size()) { pending_decisions[flight_slot].active = false; }
-    if (st.ple_driver) {
-        try {
-            st.ple_driver->cancel(flight_slot);
-        } catch (...) {}
-    }
+    if (st.ple_driver) { st.ple_driver->cancel(flight_slot); }
 }
 
 bool Qwen4StepExecutor::is_step_retired(std::uint32_t flight_slot) const noexcept {

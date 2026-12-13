@@ -2411,8 +2411,8 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
         std::memcpy(b.payload.data() + b.objs.back().offset, values.data(), values.size() * 4);
         return id;
     };
-    const auto calibrated = [&](Builder& b) {
-        // Encode actual NVFP4_MUL banks and NVFP4 shared matrices, including
+    const auto calibrated = [&](Builder& b, QType routed_type = QType::NVFP4_MUL) {
+        // Encode actual NVFP4_MUL or NVFP4 banks and NVFP4 shared matrices, including
         // matrix scales. Calibration is a separate activation-side resource.
         const auto encode = [&](const std::string& name, QType type) {
             auto& binding = b.binding(name);
@@ -2432,8 +2432,8 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
             for (std::size_t i = 0; i < geometry.matrix_scale_count; ++i)
                 std::memcpy(base + geometry.matrix_scale_offset + 4 * i, &one, 4);
         };
-        encode(bank + "gate", QType::NVFP4_MUL); // gate and up share one object
-        encode(bank + "down", QType::NVFP4_MUL);
+        encode(bank + "gate", routed_type); // gate and up share one object
+        encode(bank + "down", routed_type);
         // Fused NVFP4 rows must share the same matrix scale source.
         const auto parent          = b.add_tensor_obj({256, 256}, "bf16", 2);
         b.binding(shared + "gate") = {shared + "gate", "", {{parent, 0, 128 * 256}}};
@@ -2445,7 +2445,8 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
             auto& dense   = use(b, shared + name);
             routed.policy = dense.policy = "AllowA4";
             const bool down              = std::string_view(name) == "down";
-            routed.auxiliaries           = {{mul, aux(b, down ? dn : gu)}};
+            const auto& role             = routed_type == QType::NVFP4_MUL ? mul : div;
+            routed.auxiliaries           = {{role, aux(b, down ? dn : gu)}};
             dense.auxiliaries            = {{div, aux(b, {down ? 3.F : 2.F})}};
         }
         encode("text/output_head", QType::NVFP4);
@@ -2491,7 +2492,7 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
         const auto dn_div = inv(dn);
         CHECK(read(cal.gate_up_scales) == gu_div);
         CHECK(read(cal.down_scales) == dn_div);
-        CHECK(cal.gate_up_scalar == doctest::Approx(std::sqrt(0.125F * 1.0F)));
+        CHECK(cal.gate_up_scalar == 0.F);
         CHECK(w.output_head.policy == ops::ActivationPolicy::A16Only);
         CHECK(w.mtp.output_head.policy == ops::ActivationPolicy::AllowA4);
         CHECK(w.dflash_output_head.policy == ops::ActivationPolicy::AllowA8);
@@ -2520,6 +2521,24 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
         CHECK(m.calibration.gate_up_scalar == 1.0F / 7.F);
         CHECK(m.calibration.down_scalar == 1.0F / 7.F);
         CHECK(m.calibration.gate_up_scales == nullptr);
+        CHECK(m.calibration.gate_up_count == 0);
+    }
+    for (bool uniform : {false, true}) {
+        CAPTURE(uniform);
+        const auto divisors = uniform ? std::vector<float>(gu.size(), 4.F) : gu;
+        populate_full_qwen4_instance_artifact(file.path, true, true, true, true, [&](Builder& b) {
+            calibrated(b, QType::NVFP4);
+            for (const auto* role : {"gate", "up"})
+                use(b, bank + role).auxiliaries = {{div, aux(b, divisors)}};
+        });
+        const auto w    = load(false, false);
+        const auto& cal = w.layers.front().moe.calibration;
+        CHECK(cal.gate_up_scalar == (uniform ? 4.F : 0.F));
+        REQUIRE(cal.gate_up_count == divisors.size());
+        REQUIRE(cal.gate_up_scales != nullptr);
+        CHECK(q4_download<float>({reinterpret_cast<const std::byte*>(cal.gate_up_scales),
+                                  divisors.size() * sizeof(float), MemoryKind::Device, 0},
+                                 exec) == divisors);
     }
     for (const auto& fault :
          {"missing input", "missing policy", "missing calibration", "zero", "negative", "nan",
@@ -2564,38 +2583,6 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
     }
 }
 
-TEST_CASE("Qwen4 resource startup warms the trunk cache and keeps MTP experts resident") {
-    const TempArtifact file{std::filesystem::temp_directory_path() /
-                            ("q4_warm_" + std::to_string(::getpid()) + ".ninfer")};
-    populate_full_qwen4_instance_artifact(file.path, true, true, true, false);
-    model::ModelLoadOptions opt{};
-    opt.artifact_path              = file.path.string();
-    opt.max_batch_size             = 2;
-    opt.max_prefill_tokens         = 128;
-    opt.max_context_tokens         = 256;
-    opt.speculative                = model::SpeculativeKind::Mtp;
-    opt.proposal_head              = model::ProposalHeadMode::Full;
-    opt.enable_graph               = false;
-    opt.ple_placement              = model::PlePlacement::Device;
-    opt.memory.kv_cache_budget     = std::size_t{64} << 20;
-    opt.memory.expert_cache_budget = 1U << 20; // Five 192 KiB BF16 entries, across four banks.
-    Qwen4InstanceState state(opt);
-    REQUIRE(state.expert_cache);
-    const auto usage = state.expert_cache->usage();
-    CHECK(usage.ready_experts_per_bank == std::vector<std::uint32_t>{2, 1, 1, 1});
-    CHECK(usage.in_flight_bytes == 0);
-    CHECK(usage.ready_cache_bytes == 5 * 192 * 1024);
-    for (const auto& layer : state.weights.layers) CHECK(layer.moe.host_experts.has_value());
-    const auto& mtp = state.weights.mtp;
-    REQUIRE(mtp.loaded);
-    CHECK_FALSE(mtp.moe.host_experts.has_value());
-    const auto& bank = mtp.moe.device_experts;
-    CHECK(bank.count == 8);
-    CHECK(bank.memory_kind == MemoryKind::Device);
-    CHECK(bank.gate_up.codes != nullptr);
-    CHECK(bank.down.codes != nullptr);
-}
-
 TEST_CASE("Qwen4 PLE retires failed decode, upload and reader fences before slot reuse") {
     DeviceContext dev;
     const PleFixture fixture(kPleEncodings[0]);
@@ -2635,8 +2622,7 @@ TEST_CASE("Qwen4 PLE retires failed decode, upload and reader fences before slot
     driver.cancel(1);
     reuse_both();
 
-    // Simulate an unavailable reader event. Cancellation must fence compute
-    // and retire both halves even if event recording also fails on retry.
+    // Failed event recording must fence the reader before either buffer can be reused.
     begin(1);
     const auto borrowed = acquire_ple(driver, 1);
     borrowed.ready_event->wait(dev.compute_view());
@@ -2644,24 +2630,93 @@ TEST_CASE("Qwen4 PLE retires failed decode, upload and reader fences before slot
     copy_bytes_async(copy.span(), borrowed.embedding.const_memory_span(), dev.compute_view());
     auto event = std::move(*borrowed.consumed_event);
     CHECK_THROWS_AS(driver.mark_consumed(1, dev.compute_view()), std::logic_error);
-    driver.cancel(1);
+    CHECK(driver.is_retired(1));
+    CHECK_FALSE(driver.unrecoverable_error());
     *borrowed.consumed_event = std::move(event);
-    wait_for_ple(driver, [&] { return driver.is_retired(1); });
-    reuse_both();
-    begin(1);
-    const auto retiring = acquire_ple(driver, 1);
-    retiring.ready_event->wait(dev.compute_view());
-    driver.mark_consumed(1, dev.compute_view());
-    auto fence = std::move(*retiring.consumed_event);
-    driver.progress();
-    CHECK_FALSE(driver.is_retired(1));
-    *retiring.consumed_event = std::move(fence);
-    wait_for_ple(driver, [&] { return driver.is_retired(1); });
     reuse_both();
     begin(1);
     driver.cancel(1);
     driver.drain();
     CHECK(driver.is_retired(1));
+    CHECK_FALSE(driver.unrecoverable_error());
+}
+
+TEST_CASE("Qwen4 PLE preserves the first failed reader fence through backend shutdown") {
+    DeviceContext dev;
+    const PleFixture fixture(kPleEncodings[0]);
+    const ple::HostTable table(fixture.reader, fixture.params);
+    ple::PleDriver driver(dev, table, kPleEos, 4);
+
+    struct Reader final : GpuStepExecutor {
+        explicit Reader(ple::PleDriver& d) : GpuStepExecutor(&d.unrecoverable_error()), ple(d) {}
+
+        ple::PleDriver& ple;
+        CompletionEvent* consumed = nullptr;
+
+        StepSubmitStatus execute_step(const GpuStepContext& ctx) override {
+            const std::array<ple::TokenTail, 1> tails{{{-1, -1}}};
+            const std::array<TokenId, 2> ids{5, 11};
+            REQUIRE(ple.begin_batched(ctx.flight_slot, 1, ids.size(), tails, ids, false));
+            const auto view = acquire_ple(ple, ctx.flight_slot);
+            view.ready_event->wait(ctx.compute_stream);
+            consumed = view.consumed_event;
+            ple.mark_consumed(ctx.flight_slot, ctx.compute_stream);
+            return StepSubmitStatus::Completed;
+        }
+
+        bool is_step_retired(std::uint32_t slot) const noexcept override {
+            return ple.is_retired(slot);
+        }
+
+        void on_cancel_step(std::uint32_t slot) noexcept override { ple.cancel(slot); }
+
+        std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand&,
+                                                              ConstMemorySpan) override {
+            return {};
+        }
+    } reader(driver);
+
+    FixedAuxPool aux;
+    WorkspaceArena workspace;
+    ArenaBacking arena(MemoryKind::Device, 0, 4096);
+    CompletionEvent fence;
+    {
+        GpuExecutionBackend backend(dev, arena, nullptr, aux, workspace, reader);
+        model::CollectiveEnvelope env{};
+        auto& cmd   = env.replica_commands.emplace_back();
+        cmd.step_id = env.step_id = 17;
+        cmd.flight_slot = env.flight_slot = 2;
+        cmd.mode                          = model::StepMode::Decode;
+        cmd.work.emplace_back();
+        backend.submit_envelope(env);
+        dev.synchronize();
+        // Withdraw the recorded event. Both query and blocking synchronization
+        // fail until after backend destruction, without poisoning the CUDA context.
+        REQUIRE(reader.consumed != nullptr);
+        fence               = std::move(*reader.consumed);
+        const auto outcomes = backend.poll_outcomes(1);
+        REQUIRE_FALSE(outcomes.empty());
+        CHECK_FALSE(outcomes.back().ok());
+        CHECK(outcomes.back().flight_slot == 2);
+        CHECK(backend.stats().retire_outcomes_sent == 0);
+        const auto failure = driver.unrecoverable_error();
+        REQUIRE(failure.cause != nullptr);
+        CHECK(failure.flight_slot == 2);
+        driver.cancel_all();
+        driver.progress();
+        CHECK_FALSE(driver.is_retired(2));
+        CHECK(driver.unrecoverable_error().cause == failure.cause);
+        const std::array<ple::TokenTail, 1> tails{{{-1, -1}}};
+        const std::array<TokenId, 1> token{9};
+        CHECK_THROWS_AS((void)driver.begin_batched(3, 1, 1, tails, token, false), std::logic_error);
+        cmd.flight_slot = env.flight_slot = 3;
+        CHECK_THROWS_AS(backend.submit_envelope(env), std::runtime_error);
+    }
+    CHECK_FALSE(driver.is_retired(2));
+    *reader.consumed = std::move(fence);
+    driver.drain();
+    CHECK(driver.is_retired(2));
+    CHECK(driver.unrecoverable_error().flight_slot == 2);
 }
 
 std::vector<model::SequenceStepOutput> run_backend_step_blocking(model::ExecutionBackend& backend,
@@ -2718,6 +2773,361 @@ context::ContextStepPatch make_synth_slot_patch(const model::ModelRuntimeDescrip
         }
     }
     return patch;
+}
+
+} // namespace
+
+namespace {
+
+model::ModelLoadOptions speculative_options(const TempArtifact& file) {
+    model::ModelLoadOptions opt{};
+    opt.artifact_path          = file.path.string();
+    opt.model_id               = "qwen4-synth";
+    opt.max_batch_size         = 2;
+    opt.max_prefill_tokens     = 128;
+    opt.max_context_tokens     = 256;
+    opt.speculative            = model::SpeculativeKind::Mtp;
+    opt.draft_tokens           = 3;
+    opt.proposal_head          = model::ProposalHeadMode::Full;
+    opt.enable_vision          = false;
+    opt.ple_placement          = model::PlePlacement::Device;
+    opt.memory.kv_cache_budget = std::size_t{64} << 20;
+    return opt;
+}
+
+model::StepCommand start_prompt(const model::ModelRuntimeDescriptor& desc, std::uint32_t rows) {
+    model::StepCommand cmd{};
+    cmd.step_id       = 1;
+    cmd.mode          = model::StepMode::Prefill;
+    cmd.context_patch = make_synth_slot_patch(desc, rows, 4);
+    for (std::uint32_t row = 0; row < rows; ++row) {
+        auto& w      = cmd.work.emplace_back();
+        w.request_id = w.seq_id = row + 1;
+        w.kind                  = model::SequenceWorkKind::Prefill;
+        w.table_row             = row;
+        w.token_count           = 4;
+        w.input_tokens          = {5, 7, 11, 19};
+        w.ple_token_ids         = {-1, -1};
+        w.zero_init_state       = true;
+        w.dst_state_offset = row * align_up(desc.model_spec.context_schema.device_state_bytes, 256);
+        w.sample           = true;
+    }
+    return cmd;
+}
+
+model::StepCommand verify_after_prompt(model::SequenceStepWork row, TokenId anchor) {
+    model::StepCommand cmd{};
+    cmd.step_id              = 2;
+    cmd.mode                 = model::StepMode::SpeculativeVerify;
+    cmd.use_graph            = true;
+    cmd.graph_bucket_rows    = 1;
+    cmd.verify_width         = 4;
+    row.kind                 = model::SequenceWorkKind::SpecVerify;
+    row.token_offset         = row.token_count;
+    row.token_count          = 1;
+    row.input_tokens         = {anchor};
+    row.ple_token_ids        = {11, 19};
+    row.zero_init_state      = false;
+    row.src_state_offset     = row.dst_state_offset;
+    row.draft_budget         = 3;
+    row.sampling.temperature = 0.F;
+    cmd.work.push_back(std::move(row));
+    return cmd;
+}
+
+// Single-device fixture for the head stage of PP=2. The predecessor supplies
+// zero residuals and the head is the root of both reverse broadcasts.
+struct HeadStageGroup final : comm::CollectiveGroup {
+    explicit HeadStageGroup(model::GroupId id) : id_(id) {}
+
+    model::GroupId id_;
+
+    std::string_view backend_name() const noexcept override { return "qwen4_synthetic_pp"; }
+
+    model::GroupId group_id() const noexcept override { return id_; }
+
+    std::uint32_t rank() const noexcept override { return 1; }
+
+    std::uint32_t size() const noexcept override { return 2; }
+
+    StreamDomain stream_domain() const noexcept override { return StreamDomain::Pipeline; }
+
+    Locality locality() const noexcept override { return {}; }
+
+    model::GroupFabricProfile fabric_profile() const noexcept override { return {}; }
+
+    comm::SymmetricWindowHandle register_window(MemorySpan) override { return {}; }
+
+    void unregister_window(comm::SymmetricWindowHandle) noexcept override {}
+
+    void enqueue(const comm::CollectiveCall& call, ConstMemorySpan source, MemorySpan destination,
+                 const ExecutionView*, comm::CommExecutionHint) override {
+        REQUIRE(call.operation == comm::Collective::Broadcast);
+        REQUIRE(call.root == rank());
+        REQUIRE(source.data == destination.data);
+    }
+
+    void exchange(std::span<const comm::PeerTransfer> transfers, const ExecutionView* exec,
+                  comm::CommExecutionHint) override {
+        for (const auto& transfer : transfers) {
+            REQUIRE(transfer.peer == 0);
+            REQUIRE(transfer.receive.bytes > 0);
+            zero_device_bytes_kernel_async(transfer.receive, *exec);
+        }
+    }
+
+    void variable_all_to_all(const comm::DeviceVarlenAllToAll&, const ExecutionView*,
+                             comm::CommExecutionHint) override {
+        FAIL("unexpected PP all-to-all");
+    }
+};
+
+struct HeadStagePlugin final : comm::CommBackendPlugin {
+    std::string_view name() const noexcept override { return "qwen4_synthetic_pp"; }
+
+    int priority(const comm::CommGroupCreateParams& params) const noexcept override {
+        return params.policy.backend_name == name() && params.local_group_rank == 1 &&
+                       params.description.members.size() == 2
+                   ? 0
+                   : -1;
+    }
+
+    std::unique_ptr<comm::CollectiveGroup>
+    create_group(const comm::CommGroupCreateParams& params) const override {
+        return std::make_unique<HeadStageGroup>(params.description.id);
+    }
+};
+
+// The public step outputs expose the licensed prefix. Read its integer histogram
+// from the program backing after retirement, including otherwise invisible padding.
+void check_counts(const Qwen4InstanceState& program, std::uint32_t row,
+                  const std::vector<TokenId>& history) {
+    const auto stride = program.model_cfg.text.vocab_size;
+    std::vector<std::int32_t> expected(stride), actual(stride);
+    for (auto id : history) {
+        REQUIRE(id >= 0);
+        REQUIRE(static_cast<std::uint32_t>(id) < program.runtime_desc.model_spec.vocab_size);
+        ++expected[id];
+    }
+    const auto bytes = stride * sizeof(std::int32_t);
+    program.token_counts_dev.copy_to_host(actual.data(), bytes, row * bytes);
+    CHECK(actual == expected);
+}
+
+TEST_CASE("Qwen4 PP graph replay counts all licensed tokens only on counted commits") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_pp_counts_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, false, true, true, false, [](auto& b) {
+        // Tied zero logits make the draft and target agree across multiple columns.
+        const auto& id = b.binding("text/output_head").single_obj;
+        auto head      = std::ranges::find(b.objs, id, &Qwen4SynthBuilder::Obj::id);
+        REQUIRE(head != b.objs.end());
+        std::memset(b.payload.data() + head->offset, 0, head->bytes);
+    });
+    auto plugin = std::make_shared<HeadStagePlugin>();
+    comm::CommBackendRegistry::instance().register_plugin(plugin);
+    auto opt              = speculative_options(file);
+    opt.parallel.pp_size  = 2;
+    opt.rank              = 1;
+    opt.comm_backend      = plugin->name();
+    opt.endpoint_exchange = [](auto, auto size, auto, auto, auto) {
+        return std::vector<std::vector<std::byte>>(size);
+    };
+    normalize_qwen4_parallel_config(opt.artifact_path, opt.parallel);
+    for (bool counted_first : {false, true}) {
+        CAPTURE(counted_first);
+        Qwen4InstanceState program(opt);
+        auto& backend  = *program.gpu_backend;
+        auto pre       = start_prompt(program.runtime_desc, 1);
+        pre.pp_stage   = 1;
+        const auto out = run_backend_step_blocking(backend, pre);
+        REQUIRE(out.size() == 1);
+        REQUIRE(out[0].generated_tokens.size() == 1);
+        auto cmd     = verify_after_prompt(pre.work.front(), out[0].generated_tokens[0]);
+        cmd.pp_stage = 1;
+        auto& row    = cmd.work.front();
+        std::vector<TokenId> history{row.input_tokens.front()}, expected;
+        bool multiple = false;
+        for (int round = 0; round < 6; ++round) {
+            CAPTURE(round);
+            const bool counted             = (round < 3) == counted_first;
+            row.sampling.frequency_penalty = counted ? -0.25F : 0.F;
+            row.reset_penalties            = counted && (round % 3 == 0);
+            if (row.reset_penalties) {
+                row.own_generated_tokens(history);
+                expected = history;
+            }
+            const auto result = run_backend_step_blocking(backend, cmd);
+            REQUIRE(result.size() == 1);
+            const auto& licensed = result[0].generated_tokens;
+            REQUIRE_FALSE(licensed.empty());
+            REQUIRE(licensed.size() <= cmd.verify_width);
+            if (counted && licensed.size() > 1) multiple = true;
+            for (TokenId tok : licensed) {
+                if (counted) expected.push_back(tok);
+                history.push_back(tok);
+                row.ple_token_ids = {row.ple_token_ids.back(), row.input_tokens.front()};
+                row.input_tokens  = {tok};
+                ++row.token_offset;
+            }
+            check_counts(program, 0, expected);
+            ++cmd.step_id;
+        }
+        CHECK(multiple);
+        CHECK(program.graph_suite.head_hits() > 0);
+    }
+}
+
+TEST_CASE("Qwen4 restores public token counts for paired rows and interleaved flights") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_rows_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, false, true, false, false);
+    auto opt        = speculative_options(file);
+    opt.speculative = model::SpeculativeKind::None;
+    Qwen4InstanceState program(opt);
+    const auto& desc = program.runtime_desc;
+    const auto pad   = static_cast<TokenId>(desc.model_spec.vocab_size);
+    const auto last  = pad - 1;
+    REQUIRE(desc.model_spec.vocab_size < program.model_cfg.text.vocab_size);
+    auto& backend     = *program.gpu_backend;
+    auto cmd          = start_prompt(desc, 2);
+    const auto prompt = run_backend_step_blocking(backend, cmd);
+    REQUIRE(prompt.size() == 2);
+    cmd.context_patch = {};
+    cmd.step_id       = 2;
+    cmd.mode          = model::StepMode::Decode;
+    for (std::uint32_t row = 0; row < 2; ++row) {
+        auto& w = cmd.work[row];
+        REQUIRE(prompt[row].generated_tokens.size() == 1);
+        w.kind                       = model::SequenceWorkKind::Decode;
+        w.input_tokens               = {prompt[row].generated_tokens.front()};
+        w.token_offset               = 4;
+        w.token_count                = 1;
+        w.ple_token_ids              = {11, 19};
+        w.zero_init_state            = false;
+        w.src_state_offset           = w.dst_state_offset;
+        w.reset_penalties            = true;
+        w.sampling.frequency_penalty = 0.5F;
+    }
+    cmd.work[0].own_generated_tokens({last, -1, pad, last, 7, std::numeric_limits<TokenId>::max()});
+    cmd.work[1].own_generated_tokens({0, 0, 9, pad + 1, -37});
+    const auto pair = run_backend_step_blocking(backend, cmd);
+    REQUIRE(pair.size() == 2);
+    REQUIRE(pair[0].generated_tokens.size() == 1);
+    REQUIRE(pair[1].generated_tokens.size() == 1);
+    check_counts(program, 0, {last, last, 7, pair[0].generated_tokens.front()});
+    check_counts(program, 1, {0, 0, 9, pair[1].generated_tokens.front()});
+
+    // Rebuild the rows in reverse order without retiring the first submission.
+    std::array<std::vector<TokenId>, 2> expected{{{21, 21, 12}, {last, 9, 9, 9}}};
+    for (std::uint32_t slot = 0; slot < 2; ++slot) {
+        const auto row = 1 - slot;
+        model::CollectiveEnvelope env{};
+        auto& step   = env.replica_commands.emplace_back();
+        step.step_id = env.step_id = 3 + slot;
+        step.flight_slot = env.flight_slot = slot;
+        step.mode                          = model::StepMode::Decode;
+        auto& w                            = step.work.emplace_back(cmd.work[row]);
+        w.ple_token_ids                    = {19, w.input_tokens.front()};
+        w.input_tokens                     = {pair[row].generated_tokens.front()};
+        ++w.token_offset;
+        w.own_generated_tokens(expected[row]);
+        backend.submit_envelope(env);
+    }
+    program.dev_ctx.synchronize();
+    const auto outcomes = backend.poll_outcomes(0);
+    REQUIRE(outcomes.size() == 4);
+    for (const auto& outcome : outcomes) {
+        REQUIRE(outcome.ok());
+        if (!outcome.tokens_ready) continue;
+        REQUIRE(outcome.outputs.size() == 1);
+        const auto& tokens = outcome.outputs.front().generated_tokens;
+        REQUIRE(tokens.size() == 1);
+        expected.at(1 - outcome.flight_slot).push_back(tokens.front());
+    }
+    for (std::uint32_t row = 0; row < 2; ++row) check_counts(program, row, expected[row]);
+}
+
+// Observe the cache at the public MoE handoff, then use the production offload backend.
+struct CacheConsumer final : comm::MoeBackendPlugin {
+    static constexpr std::size_t entry_bytes = 3 * 256 * 128 * sizeof(std::uint16_t);
+    std::size_t budget                       = 0;
+    mutable bool observed                    = false;
+
+    std::string_view name() const noexcept override { return "qwen4_synthetic_offload"; }
+
+    int priority(const comm::MoeTopologySpec& spec) const noexcept override {
+        return spec.host_offload_enabled ? 0 : -1;
+    }
+
+    std::unique_ptr<comm::MoeBackend> create(const comm::MoeTopologySpec& spec) const override {
+        REQUIRE(spec.expert_cache);
+        REQUIRE(spec.device_context);
+        auto& cache      = *spec.expert_cache;
+        const auto usage = cache.usage();
+        CHECK_FALSE(cache.has_pending_uploads());
+        CHECK(usage.in_flight_bytes == 0);
+        CHECK(usage.ready_cache_bytes == budget / entry_bytes * entry_bytes);
+        CHECK(cache.uploaded_bytes() >= usage.ready_cache_bytes);
+        std::vector<ExpertKey> all, ready;
+        std::size_t banks = 0;
+        for (std::uint32_t bank = 0; bank < usage.ready_experts_per_bank.size(); ++bank) {
+            cache.ready_keys(ExpertBankId{bank}, ready);
+            if (!ready.empty()) ++banks;
+            all.insert(all.end(), ready.begin(), ready.end());
+        }
+        CHECK(all.size() * entry_bytes == usage.ready_cache_bytes);
+        if (budget > entry_bytes) CHECK(banks > 1);
+        const auto stream = spec.device_context->compute_view();
+        const auto use    = cache.acquire(all, stream);
+        REQUIRE(use.has_value());
+        cache.release(*use, stream);
+        spec.device_context->synchronize();
+        observed = true;
+        return comm::make_local_offload_moe_plugin()->create(spec);
+    }
+};
+
+TEST_CASE("Qwen4 explicit cache budgets admit complete, ready experts and support MTP inference") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_warm_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, true, true, true, false);
+    auto opt             = speculative_options(file);
+    opt.enable_graph     = false;
+    constexpr auto entry = CacheConsumer::entry_bytes;
+    for (const auto insufficient : {std::size_t{1}, entry - 1}) {
+        opt.memory.expert_cache_budget = insufficient;
+        CHECK_THROWS_WITH_AS(create_qwen4_instance(opt), doctest::Contains(std::to_string(entry)),
+                             std::invalid_argument);
+    }
+
+    auto consumer = std::make_shared<CacheConsumer>();
+    comm::MoeBackendRegistry::instance().register_plugin(consumer);
+    opt.moe_backend = consumer->name();
+    // Nine entries exceed a whole bank of eight, independent of the placement order.
+    for (const auto budget : {entry, 9 * entry + 255}) {
+        CAPTURE(budget);
+        consumer->budget = opt.memory.expert_cache_budget = budget;
+        consumer->observed                                = false;
+        auto instance                                     = create_qwen4_instance(opt);
+        REQUIRE(consumer->observed);
+        auto& backend    = instance->execution_backend();
+        const auto& desc = instance->descriptor();
+        const auto pre   = start_prompt(desc, 1);
+        const auto out   = run_backend_step_blocking(backend, pre);
+        REQUIRE(out.size() == 1);
+        REQUIRE(out.front().generated_tokens.size() == 1);
+        const auto verify = verify_after_prompt(pre.work.front(), out.front().generated_tokens[0]);
+        const auto result = run_backend_step_blocking(backend, verify);
+        REQUIRE(result.size() == 1);
+        CHECK(result.front().proposed_drafts == 3);
+        REQUIRE_FALSE(result.front().generated_tokens.empty());
+        CHECK(result.front().generated_tokens.size() <= verify.verify_width);
+        for (auto id : result.front().generated_tokens) {
+            CHECK(id >= 0);
+            CHECK(static_cast<std::uint32_t>(id) < desc.model_spec.vocab_size);
+        }
+    }
 }
 
 } // namespace
@@ -3089,7 +3499,33 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                 .dst_state_offset   = st_stride,
                 .target_block_index = 0U,
             });
+            // The checkpoint appends at position 7. Its first seven K/V rows
+            // must be byte copies of the prefix even with unrelated destination data.
+            std::optional<DeviceContext> inspection;
+            std::vector<std::pair<MemorySpan, std::vector<std::uint16_t>>> prefix;
+            if (spec_kind == model::SpeculativeKind::DFlash) {
+                inspection.emplace(opt.device_id);
+                const auto exec    = inspection->compute_view();
+                const auto arena   = inst->device_arena()->span();
+                const auto& fields = desc.model_spec.context_schema.state_image.value().fields;
+                for (const auto& field : fields) {
+                    if (field.spec.name != "dflash_swa_k" && field.spec.name != "dflash_swa_v")
+                        continue;
+                    // First KV head, 64 components per row in this artifact.
+                    const auto bytes = prompt.size() * 64 * sizeof(std::uint16_t);
+                    const auto src   = arena.subspan(field.offset_bytes, bytes);
+                    const auto dst   = arena.subspan(st_stride + field.offset_bytes, bytes);
+                    auto words       = q4_download<std::uint16_t>(src, exec);
+                    prefix.emplace_back(dst, words);
+                    for (auto& word : words) word ^= 0xffffU;
+                    q4_upload(dst, words, exec);
+                }
+                REQUIRE(prefix.size() == 2);
+            }
             const auto sout = run_backend_step_blocking(backend, sv);
+            for (const auto& [dst, words] : prefix) {
+                CHECK(q4_download<std::uint16_t>(dst, inspection->compute_view()) == words);
+            }
             REQUIRE(sout.size() == 1U);
             CHECK(sout[0].proposed_drafts == 3U);
             CHECK(sout[0].generated_tokens.size() >= 1U);

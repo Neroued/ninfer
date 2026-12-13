@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/context_bridge.h"
 #include "qwen4/ple/hash.h"
 #include "qwen4/ple/upload.h"
 
@@ -81,7 +82,12 @@ public:
     void cancel(std::uint32_t flight_slot) noexcept;
     void cancel_all() noexcept;
     [[nodiscard]] bool is_retired(std::uint32_t flight_slot) const noexcept;
-    void drain() noexcept; // Terminal. The only blocking control call.
+    // Normal progress/cancellation only query events. A failed fence may block
+    // for synchronization. If that too fails, preserve the first error and flight
+    // slot, refuse new work and keep the slot quarantined. Drain joins producers
+    // and makes a final blocking retirement attempt without clearing the error.
+    [[nodiscard]] const GpuStepFailure& unrecoverable_error() const noexcept;
+    void drain() noexcept; // Terminal.
 
 private:
     struct DeviceLookup;

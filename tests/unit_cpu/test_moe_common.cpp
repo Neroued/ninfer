@@ -320,4 +320,19 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
     run_cpu(256, 320, 16, 4, 4, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, QType::NVFP4,
             QuantLayout::BatchedBlockScaleK16M128x4, {MoeActivationKind::SwiGlu},
             ExpertSubsetKind::All, 4, 908);
+    // FP8 family CPU offload (block128x128 BF16, block128x128 FP32, block64x64 BF16, MXFP8).
+    run_cpu(256, 256, 8, 2, 4, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+            QuantLayout::BlockScaleM128K128, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+            QuantLayout::BlockScaleM128K128, {MoeActivationKind::SwiGlu},
+            ExpertSubsetKind::MaskOnes, 4, 909);
+    run_cpu(256, 256, 8, 2, 4, QType::FP8_E4M3FN_BLOCK128X128_FP32,
+            QuantLayout::BlockScaleM128K128, QType::FP8_E4M3FN_BLOCK128X128_FP32,
+            QuantLayout::BlockScaleM128K128, {MoeActivationKind::SwiGlu},
+            ExpertSubsetKind::All, 2, 910);
+    run_cpu(256, 128, 8, 2, 4, QType::FP8_E4M3FN_BLOCK64X64_BF16, QuantLayout::BlockScaleM64K64,
+            QType::FP8_E4M3FN_BLOCK64X64_BF16, QuantLayout::BlockScaleM64K64,
+            {MoeActivationKind::SwiGlu}, ExpertSubsetKind::BucketMask32, 4, 911);
+    run_cpu(256, 128, 8, 2, 4, QType::MXFP8, QuantLayout::RowGroupScale, QType::MXFP8,
+            QuantLayout::RowGroupScale, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::MaskZeros,
+            4, 913);
 }

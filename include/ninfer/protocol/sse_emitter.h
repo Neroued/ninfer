@@ -1,13 +1,34 @@
 #pragma once
 
-#include "ninfer/protocol/codec.h"
 #include "ninfer/protocol/types.h"
 
 #include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
+namespace ninfer::json {
+class Writer;
+}
+
 namespace ninfer::protocol {
+
+namespace detail {
+
+// SSE parts and items use the same wire representation as the stored response.
+struct ResponseText {
+    ResponseOutputItem::Kind kind;
+    std::string_view id;
+    std::string_view text;
+
+    void write_part(json::Writer& w) const;
+    void write_item(json::Writer& w, std::string_view status) const;
+};
+
+bool needs_response_message(const CanonicalCompletion& comp);
+
+} // namespace detail
 
 // Stateful shared SSE emitter used by both ServingRuntime and RouterRuntime across all 4 APIs.
 // Guarantees SDK-compliant framing (OpenAI Chat initial role, Anthropic content_block_start/stop
@@ -25,6 +46,7 @@ public:
     void emit_delta(std::string& out, const CanonicalStreamDelta& delta);
 
     // Closes open blocks, emits final finish_reason / usage / terminal events.
+    // The completion carries the decoder's accumulated text and confirmed calls.
     void emit_finish(std::string& out, const CanonicalCompletion& comp);
 
     [[nodiscard]] bool started() const noexcept { return started_; }
@@ -35,6 +57,11 @@ public:
     }
 
 private:
+    void emit_response_event(std::string& out, std::string_view type, std::size_t index,
+                             auto write_payload);
+    void emit_response_text(std::string& out, ResponseOutputItem::Kind kind,
+                            std::string_view delta);
+    void close_response_text(std::string& out, bool completed = true);
     void emit_response_tool(std::string& out, const ToolCallDelta& delta);
     enum class BlockKind : std::uint8_t {
         None,
@@ -62,15 +89,12 @@ private:
     std::uint32_t cur_block_idx_  = 0;
     std::uint32_t cur_tool_idx_   = 0;
 
-    // OpenAI /v1/responses item & content_part lifecycle state machine (D29).
-    bool resp_msg_item_open_        = false;
-    bool resp_text_part_open_       = false;
-    std::uint32_t resp_seq_no_      = 0;
-    std::size_t resp_msg_index_     = 0;
-    std::optional<std::size_t> resp_reasoning_index_;
+    // Reasoning and message each own one part. Only the last item can be an open
+    // text item. Parallel calls retain their original positions until finish.
+    std::uint32_t resp_seq_no_ = 0;
+    std::string resp_text_;
     std::vector<ResponseOutputItem> resp_output_;
     std::unordered_map<std::uint32_t, std::size_t> resp_tool_indices_;
-    std::string resp_msg_item_id_;
 };
 
 } // namespace ninfer::protocol

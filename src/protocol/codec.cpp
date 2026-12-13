@@ -1,4 +1,5 @@
 #include "ninfer/protocol/codec.h"
+#include "ninfer/protocol/sse_emitter.h"
 
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
@@ -840,6 +841,7 @@ void parse_response_content(Val item, json::MutDoc& canonical, ChatMessage& turn
 void parse_response_input(Val input, CanonicalRequest& req) {
     const auto previous_turns = req.messages.size();
     std::unordered_set<std::string> item_ids;
+    bool empty_reasoning = false;
     const auto append = [&](Val item, std::string_view type) {
         auto canonical = item.is_string() ? json::MutDoc{} : json::MutDoc::from(item);
         if (item.is_string()) canonical.set_root(canonical.obj());
@@ -869,7 +871,8 @@ void parse_response_input(Val input, CanonicalRequest& req) {
 
         if (reasoning) {
             prefix = "rs_";
-            if (merge) bad_request("reasoning must precede assistant content and calls", "/input");
+            if (merge || empty_reasoning)
+                bad_request("reasoning must precede assistant content and calls", "/input");
             parse_response_reasoning(item, canonical, turn);
         } else if (call) {
             prefix = "fc_";
@@ -893,6 +896,10 @@ void parse_response_input(Val input, CanonicalRequest& req) {
             }
             parse_response_content(item, canonical, turn, output);
         }
+        // An empty reasoning item still participates in item ordering and pagination,
+        // but contributes no assistant turn to the model prompt.
+        empty_reasoning = reasoning && turn.reasoning_content.empty();
+        if (empty_reasoning) req.messages.pop_back();
         if (call || output) {
             const auto status = item.find("status");
             if (status.valid() && !status.is_null() && status.try_string() != "completed")
@@ -1606,6 +1613,44 @@ std::string encode_response_function_call(const ResponseOutputItem& item, std::s
     return out;
 }
 
+void detail::ResponseText::write_part(Writer& w) const {
+    w.begin_obj();
+    w.key("type");
+    w.val_str(kind == ResponseOutputItem::Kind::Reasoning ? "reasoning_text" : "output_text");
+    w.key("text");
+    w.val_str(text);
+    w.end_obj();
+}
+
+void detail::ResponseText::write_item(Writer& w, std::string_view status) const {
+    const bool reasoning = kind == ResponseOutputItem::Kind::Reasoning;
+    w.begin_obj();
+    w.key("id");
+    w.val_str(id);
+    w.key("type");
+    w.val_str(reasoning ? "reasoning" : "message");
+    w.key("status");
+    w.val_str(status);
+    if (reasoning) {
+        w.key("summary");
+        w.begin_arr();
+        w.end_arr();
+    } else {
+        w.key("role");
+        w.val_str("assistant");
+    }
+    w.key("content");
+    w.begin_arr();
+    if (status != "in_progress") write_part(w);
+    w.end_arr();
+    w.end_obj();
+}
+
+bool detail::needs_response_message(const CanonicalCompletion& comp) {
+    return !comp.content.empty() ||
+           (comp.reasoning.empty() && comp.tool_calls.empty() && comp.finish_reason != "length");
+}
+
 std::string encode_openai_responses_response(const CanonicalCompletion& comp,
                                              std::span<const ResponseOutputItem> output) {
     std::string out;
@@ -1632,48 +1677,20 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
     w.val_str(comp.model);
     w.key("output");
     w.begin_arr();
-    auto write_reasoning = [&](std::string_view id) {
-        w.begin_obj();
-        w.key("id");
-        w.val_str(id);
-        w.key("type");
-        w.val_str("reasoning");
-        w.key("summary");
-        w.begin_arr();
-        w.begin_obj();
-        w.key("type");
-        w.val_str("summary_text");
-        w.key("text");
-        w.val_str(comp.reasoning);
-        w.end_obj();
-        w.end_arr();
-        w.end_obj();
-    };
-    auto write_message = [&](std::string_view id) {
-        w.begin_obj();
-        w.key("id");
-        w.val_str(id);
-        w.key("status");
-        w.val_str(incomplete ? "incomplete" : "completed");
-        w.key("type");
-        w.val_str("message");
-        w.key("role");
-        w.val_str("assistant");
-        w.key("content");
-        w.begin_arr();
-        w.begin_obj();
-        w.key("type");
-        w.val_str("output_text");
-        w.key("text");
-        w.val_str(comp.content);
-        w.end_obj();
-        w.end_arr();
-        w.end_obj();
+    using Kind = ResponseOutputItem::Kind;
+    // Both serving paths store the response before emit_finish. A transition has
+    // already completed earlier items, even if a later item hits the token limit.
+    const auto write_text = [&](Kind kind, std::string_view id, bool completed) {
+        const auto& text = kind == Kind::Reasoning ? comp.reasoning : comp.content;
+        detail::ResponseText{kind, id, text}.write_item(w, completed || !incomplete ? "completed"
+                                                                                    : "incomplete");
     };
     if (output.empty()) {
-        if (!comp.reasoning.empty()) write_reasoning("rs_" + comp.response_id);
-        if (!comp.content.empty() || comp.tool_calls.empty())
-            write_message("msg_" + comp.response_id);
+        if (!comp.reasoning.empty())
+            write_text(Kind::Reasoning, "rs_" + comp.response_id,
+                       !comp.content.empty() || !comp.tool_calls.empty());
+        if (detail::needs_response_message(comp))
+            write_text(Kind::Message, "msg_" + comp.response_id, !comp.tool_calls.empty());
         for (std::size_t i = 0; i < comp.tool_calls.size(); ++i) {
             const auto id = "fc_" + comp.response_id + "_" + std::to_string(i);
             w.val_raw_json(encode_response_function_call(
@@ -1684,10 +1701,8 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
         for (const auto& item : output) {
             switch (item.kind) {
             case ResponseOutputItem::Kind::Reasoning:
-                write_reasoning(item.id);
-                break;
             case ResponseOutputItem::Kind::Message:
-                write_message(item.id);
+                write_text(item.kind, item.id, item.completed);
                 break;
             case ResponseOutputItem::Kind::FunctionCall:
                 w.val_raw_json(encode_response_function_call(item, item.completed ? "completed"

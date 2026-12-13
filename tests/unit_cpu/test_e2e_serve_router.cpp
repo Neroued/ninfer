@@ -1786,6 +1786,153 @@ TEST_CASE("MuxTokenChunk and Router forward OpenAI logprobs in Unified and PD mo
     }
 }
 
+TEST_CASE("Responses replays raw reasoning and stores mixed streams on serve and router") {
+    const std::string call = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>";
+    const auto script      = "Plan</think>\n\nrun" + call + "\n" + call;
+    ScriptedCpuBackend backend(script);
+    frontend::TextFrontendConfig cfg;
+    cfg.model_id = "qwen3-test";
+    serve::ServingRuntime server(make_serve_cfg("u", 19, ServingRole::Unified), backend,
+                                 frontend::make_qwen_text_frontend(cfg));
+    server.start();
+    router_service::RouterServerConfig rcfg;
+    rcfg.model_id                 = cfg.model_id;
+    rcfg.http.bind_host           = "127.0.0.1";
+    rcfg.http.port                = 0;
+    rcfg.http.io_threads          = 1;
+    rcfg.mux_connections_per_peer = 1;
+    router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(cfg));
+    router.start();
+    router::ReplicaTelemetry healthy;
+    healthy.healthy            = true;
+    healthy.device_avail_bytes = 256ULL * 1024 * 1024;
+    router.register_worker(
+        {"u", 1, "127.0.0.1", server.port(), ServingRole::Unified, cfg.model_id, {}, {}, 0, ""},
+        healthy);
+    REQUIRE(wait_until([&] { return router.ready(); }));
+
+    for (auto port : {server.port(), router.port()}) {
+        CAPTURE(port);
+        const auto count = [&](const std::string& body) {
+            const auto reply = http_call(port, "POST", "/v1/responses/input_tokens", body);
+            INFO(reply.body);
+            REQUIRE(reply.status == 200);
+            return json::Doc::parse(reply.body).ptr("/input_tokens").as_u64();
+        };
+        const auto generate = [&](const std::string& body, bool stream, bool truncated = false) {
+            const auto reply = http_call(port, "POST", "/v1/responses", body);
+            INFO(reply.body);
+            REQUIRE(reply.status == 200);
+            std::string_view wire(reply.body);
+            std::vector<json::Doc> events;
+            if (stream) {
+                while (!wire.empty()) {
+                    const auto data = wire.find("\ndata: ");
+                    const auto end  = wire.find("\n\n");
+                    REQUIRE(data < end);
+                    REQUIRE(end != wire.npos);
+                    events.push_back(json::Doc::parse(wire.substr(data + 7, end - data - 7)));
+                    wire.remove_prefix(end + 2);
+                }
+                REQUIRE_FALSE(events.empty());
+                CHECK(events.back().ptr("/type").as_string() ==
+                      (truncated ? "response.incomplete" : "response.completed"));
+            }
+            auto result =
+                json::Doc::parse(stream ? events.back().ptr("/response").dump() : reply.body);
+            const auto path   = "/v1/responses/" + std::string(result.ptr("/id").as_string());
+            const auto stored = http_call(port, "GET", path);
+            REQUIRE(stored.status == 200);
+            CHECK(json::Val::equals(json::Doc::parse(stored.body).root(), result.root()));
+            if (stream) {
+                const auto output = result.ptr("/output");
+                std::size_t added = 0, done = 0;
+                for (const auto& event : events) {
+                    const auto type = event.ptr("/type").as_string();
+                    if (type == "response.output_item.added") {
+                        // This decoder emits the two calls in sequence.
+                        CHECK(added == done);
+                        CHECK(event.ptr("/output_index").as_u64() == added);
+                        CHECK(event.ptr("/item/id").as_string() ==
+                              output.at(added).at("id").as_string());
+                        ++added;
+                    } else if (type == "response.output_item.done") {
+                        CHECK(event.ptr("/output_index").as_u64() == done);
+                        CHECK(json::Val::equals(event.ptr("/item"), output.at(done)));
+                        ++done;
+                    }
+                }
+                CHECK(added == output.size());
+                CHECK(done == output.size() - (truncated ? 1 : 0));
+            }
+            return result;
+        };
+        for (const bool stream : {false, true}) {
+            CAPTURE(stream);
+            const auto first = generate(
+                std::string(R"({"model":"qwen3-test","input":"start","max_output_tokens":64,
+                               "stop":"<tool_call>","stream":)") +
+                    (stream ? "true}" : "false}"),
+                stream);
+            REQUIRE(first.ptr("/output").size() == 2);
+            const auto reasoning = first.ptr("/output/0");
+            CHECK(reasoning.at("type").as_string() == "reasoning");
+            CHECK(reasoning.ptr("/content/0/type").as_string() == "reasoning_text");
+            CHECK(reasoning.ptr("/content/0/text").as_string() == "Plan");
+            CHECK(first.ptr("/output/1/content/0/text").as_string() == "run");
+
+            const std::string common = R"({"model":"qwen3-test","preserve_thinking":true,
+                "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+                "stream":true,)";
+            const auto start =
+                common + R"("input":[{"id":"start","role":"user","content":"start"},)";
+            const auto rest =
+                first.ptr("/output/1").dump() + R"(,{"role":"user","content":"next"}])";
+            const auto replay  = start + reasoning.dump() + "," + rest;
+            const auto chained = common + R"("input":"next","previous_response_id":)" +
+                                 first.ptr("/id").dump() + "}";
+            const auto tokens = count(replay + "}");
+            CHECK(tokens == count(chained));
+            CHECK(tokens > count(start + rest + "}"));
+
+            const auto run = [&](bool truncate) {
+                // The byte tokenizer exposes a length boundary inside the second closing tag.
+                const auto limit = truncate ? script.size() - 1 : script.size() + 1;
+                auto result =
+                    generate(replay + R"(,"max_output_tokens":)" + std::to_string(limit) + "}",
+                             true, truncate);
+                CHECK(result.ptr("/usage/input_tokens").as_u64() == tokens);
+                REQUIRE(result.ptr("/output").size() == 4);
+                CHECK(result.ptr("/output/0/status").as_string() == "completed");
+                CHECK(result.ptr("/output/1/status").as_string() == "completed");
+                CHECK(result.ptr("/output/2/type").as_string() == "function_call");
+                CHECK(result.ptr("/output/2/status").as_string() == "completed");
+                CHECK(result.ptr("/output/3/type").as_string() == "function_call");
+                CHECK(result.ptr("/output/3/status").as_string() ==
+                      (truncate ? "incomplete" : "completed"));
+                return result;
+            };
+            const auto result = run(false);
+            run(true);
+            const auto items = "/v1/responses/" + std::string(result.ptr("/id").as_string()) +
+                               "/input_items?order=asc&limit=1&after=";
+            const auto page = http_call(port, "GET", items + "start");
+            REQUIRE(page.status == 200);
+            const auto doc = json::Doc::parse(page.body);
+            REQUIRE(doc.ptr("/data").size() == 1);
+            CHECK(json::Val::equals(doc.ptr("/data/0"), reasoning));
+            CHECK(doc.ptr("/has_more").as_bool());
+            const auto next =
+                http_call(port, "GET", items + std::string(reasoning.at("id").as_string()));
+            REQUIRE(next.status == 200);
+            CHECK(json::Val::equals(json::Doc::parse(next.body).ptr("/data/0"),
+                                    first.ptr("/output/1")));
+        }
+    }
+    router.stop();
+    server.stop();
+}
+
 TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both serving paths") {
     const SamplingPreset greedy{0.0f, 9, 0.67f, 0.11f, 0.25f, -0.7f};
     const SamplingPreset non_thinking{0.7f, 20, 0.8f, 0.0f, 1.5f, 0.0f};

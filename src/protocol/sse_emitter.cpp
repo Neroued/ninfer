@@ -1,6 +1,7 @@
 #include "ninfer/protocol/sse_emitter.h"
 
 #include "ninfer/json/json.h"
+#include "ninfer/protocol/codec.h"
 
 #include <utility>
 
@@ -8,6 +9,14 @@ namespace ninfer::protocol {
 namespace {
 
 using ninfer::json::Writer;
+using ItemKind = ResponseOutputItem::Kind;
+
+void write_part_position(Writer& w, std::string_view id) {
+    w.key("item_id");
+    w.val_str(id);
+    w.key("content_index");
+    w.val_u64(0);
+}
 
 void append_openai_chat_usage_chunk(std::string& out, std::string_view response_id,
                                     std::string_view model, std::int64_t created_ts,
@@ -56,8 +65,7 @@ void append_openai_chat_usage_chunk(std::string& out, std::string_view response_
 SseStreamEmitter::SseStreamEmitter(ApiFormat api, std::string response_id, std::string model,
                                    std::int64_t created_ts, bool include_usage)
     : api_(api), response_id_(std::move(response_id)), model_(std::move(model)),
-      created_ts_(created_ts), include_usage_(include_usage),
-      resp_msg_item_id_("msg_" + response_id_) {}
+      created_ts_(created_ts), include_usage_(include_usage) {}
 
 void SseStreamEmitter::emit_start(std::string& out, std::uint32_t prompt_tokens,
                                   std::uint32_t cached_tokens) {
@@ -109,10 +117,87 @@ void SseStreamEmitter::ensure_anthropic_block(std::string& out, BlockKind kind,
     }
 }
 
+void SseStreamEmitter::emit_response_event(std::string& out, std::string_view type,
+                                           std::size_t index, auto write_payload) {
+    out.append("event: ").append(type).append("\ndata: ");
+    Writer w(out);
+    w.begin_obj();
+    w.key("type");
+    w.val_str(type);
+    w.key("sequence_number");
+    w.val_u64(resp_seq_no_++);
+    w.key("output_index");
+    w.val_u64(index);
+    write_payload(w);
+    w.end_obj();
+    out.append("\n\n");
+}
+
+void SseStreamEmitter::emit_response_text(std::string& out, ItemKind kind, std::string_view delta) {
+    const bool reasoning = kind == ItemKind::Reasoning;
+    if (resp_output_.empty() || resp_output_.back().kind != kind) {
+        // The only transition between text items is reasoning -> message.
+        if (!resp_output_.empty()) {
+            if (reasoning || resp_output_.back().kind != ItemKind::Reasoning) return;
+            close_response_text(out);
+        }
+        const auto index = resp_output_.size();
+        resp_output_.push_back({kind, (reasoning ? "rs_" : "msg_") + response_id_});
+        const detail::ResponseText text{kind, resp_output_.back().id, {}};
+        emit_response_event(out, "response.output_item.added", index, [&](Writer& w) {
+            w.key("item");
+            text.write_item(w, "in_progress");
+        });
+        emit_response_event(out, "response.content_part.added", index, [&](Writer& w) {
+            write_part_position(w, text.id);
+            w.key("part");
+            text.write_part(w);
+        });
+    }
+    if (delta.empty()) return;
+    resp_text_.append(delta);
+    const auto type = reasoning ? "response.reasoning_text.delta" : "response.output_text.delta";
+    emit_response_event(out, type, resp_output_.size() - 1, [&](Writer& w) {
+        write_part_position(w, resp_output_.back().id);
+        w.key("response_id");
+        w.val_str(response_id_);
+        w.key("delta");
+        w.val_str(delta);
+    });
+}
+
+void SseStreamEmitter::close_response_text(std::string& out, bool completed) {
+    if (resp_output_.empty()) return;
+    auto& item = resp_output_.back();
+    if (item.kind == ItemKind::FunctionCall || item.completed) return;
+
+    item.completed   = completed;
+    const auto index = resp_output_.size() - 1;
+    const detail::ResponseText text{item.kind, item.id, resp_text_};
+    const auto type = item.kind == ItemKind::Reasoning ? "response.reasoning_text.done"
+                                                       : "response.output_text.done";
+    emit_response_event(out, type, index, [&](Writer& w) {
+        write_part_position(w, text.id);
+        w.key("text");
+        w.val_str(text.text);
+    });
+    emit_response_event(out, "response.content_part.done", index, [&](Writer& w) {
+        write_part_position(w, text.id);
+        w.key("part");
+        text.write_part(w);
+    });
+    emit_response_event(out, "response.output_item.done", index, [&](Writer& w) {
+        w.key("item");
+        text.write_item(w, completed ? "completed" : "incomplete");
+    });
+    resp_text_.clear();
+}
+
 void SseStreamEmitter::emit_response_tool(std::string& out, const ToolCallDelta& delta) {
     if (delta.is_start) {
         if (!resp_tool_indices_.emplace(delta.index, resp_output_.size()).second) return;
-        resp_output_.push_back({ResponseOutputItem::Kind::FunctionCall,
+        close_response_text(out);
+        resp_output_.push_back({ItemKind::FunctionCall,
                                 "fc_" + response_id_ + "_" + std::to_string(delta.index),
                                 {delta.id, delta.name, {}}});
     }
@@ -122,20 +207,6 @@ void SseStreamEmitter::emit_response_tool(std::string& out, const ToolCallDelta&
     auto& item       = resp_output_[index];
     if (item.completed) return;
 
-    const auto event = [&](std::string_view type, auto write_payload) {
-        out.append("event: ").append(type).append("\ndata: ");
-        Writer w(out);
-        w.begin_obj();
-        w.key("type");
-        w.val_str(type);
-        w.key("sequence_number");
-        w.val_u64(resp_seq_no_++);
-        w.key("output_index");
-        w.val_u64(index);
-        write_payload(w);
-        w.end_obj();
-        out.append("\n\n");
-    };
     const auto write_item = [&](Writer& w) {
         w.key("item");
         w.val_raw_json(
@@ -158,17 +229,17 @@ void SseStreamEmitter::emit_response_tool(std::string& out, const ToolCallDelta&
             w.val_str(delta.arguments_delta);
         }
     };
-    if (delta.is_start) event("response.output_item.added", write_item);
+    if (delta.is_start) emit_response_event(out, "response.output_item.added", index, write_item);
     if (!delta.arguments_delta.empty()) {
         item.call.arguments_json += delta.arguments_delta;
-        event("response.function_call_arguments.delta", write_arguments);
+        emit_response_event(out, "response.function_call_arguments.delta", index, write_arguments);
     }
     // Only the parser can confirm the complete closing marker. A length
     // finish leaves any open tool incomplete, including partially emitted JSON.
     if (delta.is_end) {
         item.completed = true;
-        event("response.function_call_arguments.done", write_arguments);
-        event("response.output_item.done", write_item);
+        emit_response_event(out, "response.function_call_arguments.done", index, write_arguments);
+        emit_response_event(out, "response.output_item.done", index, write_item);
     }
 }
 
@@ -189,110 +260,13 @@ void SseStreamEmitter::emit_delta(std::string& out, const CanonicalStreamDelta& 
     case ApiFormat::OpenAiCompletions:
         append_openai_completions_sse_chunk(out, response_id_, model_, created_ts_, delta);
         break;
-    case ApiFormat::OpenAiResponses: {
-        // D29: Emit OpenAI Responses item/part lifecycle events with item_id & indices!
-        if (!delta.reasoning_delta.empty()) {
-            if (!resp_reasoning_index_) {
-                resp_reasoning_index_ = resp_output_.size();
-                resp_output_.push_back({ResponseOutputItem::Kind::Reasoning, "rs_" + response_id_});
-            }
-            out.append("event: response.reasoning_text.delta\ndata: ");
-            Writer w(out);
-            w.begin_obj();
-            w.key("type");
-            w.val_str("response.reasoning_text.delta");
-            w.key("output_index");
-            w.val_u64(*resp_reasoning_index_);
-            w.key("item_id");
-            w.val_str(resp_output_[*resp_reasoning_index_].id);
-            w.key("response_id");
-            w.val_str(response_id_);
-            w.key("sequence_number");
-            w.val_u64(resp_seq_no_++);
-            w.key("delta");
-            w.val_str(delta.reasoning_delta);
-            w.end_obj();
-            out.append("\n\n");
-        }
-        if (!delta.content_delta.empty()) {
-            if (!resp_msg_item_open_) {
-                resp_msg_item_open_ = true;
-                resp_msg_index_     = resp_output_.size();
-                resp_output_.push_back({ResponseOutputItem::Kind::Message, resp_msg_item_id_});
-                out.append("event: response.output_item.added\ndata: ");
-                Writer w(out);
-                w.begin_obj();
-                w.key("type");
-                w.val_str("response.output_item.added");
-                w.key("output_index");
-                w.val_u64(resp_msg_index_);
-                w.key("sequence_number");
-                w.val_u64(resp_seq_no_++);
-                w.key("item");
-                w.begin_obj();
-                w.key("id");
-                w.val_str(resp_msg_item_id_);
-                w.key("type");
-                w.val_str("message");
-                w.key("status");
-                w.val_str("in_progress");
-                w.key("role");
-                w.val_str("assistant");
-                w.key("content");
-                w.begin_arr();
-                w.end_arr();
-                w.end_obj();
-                w.end_obj();
-                out.append("\n\n");
-            }
-            if (!resp_text_part_open_) {
-                resp_text_part_open_ = true;
-                out.append("event: response.content_part.added\ndata: ");
-                Writer w(out);
-                w.begin_obj();
-                w.key("type");
-                w.val_str("response.content_part.added");
-                w.key("item_id");
-                w.val_str(resp_msg_item_id_);
-                w.key("output_index");
-                w.val_u64(resp_msg_index_);
-                w.key("content_index");
-                w.val_u64(0);
-                w.key("sequence_number");
-                w.val_u64(resp_seq_no_++);
-                w.key("part");
-                w.begin_obj();
-                w.key("type");
-                w.val_str("output_text");
-                w.key("text");
-                w.val_str("");
-                w.end_obj();
-                w.end_obj();
-                out.append("\n\n");
-            }
-            out.append("event: response.output_text.delta\ndata: ");
-            Writer w(out);
-            w.begin_obj();
-            w.key("type");
-            w.val_str("response.output_text.delta");
-            w.key("response_id");
-            w.val_str(response_id_);
-            w.key("item_id");
-            w.val_str(resp_msg_item_id_);
-            w.key("output_index");
-            w.val_u64(resp_msg_index_);
-            w.key("content_index");
-            w.val_u64(0);
-            w.key("sequence_number");
-            w.val_u64(resp_seq_no_++);
-            w.key("delta");
-            w.val_str(delta.content_delta);
-            w.end_obj();
-            out.append("\n\n");
-        }
+    case ApiFormat::OpenAiResponses:
+        if (!delta.reasoning_delta.empty())
+            emit_response_text(out, ItemKind::Reasoning, delta.reasoning_delta);
+        if (!delta.content_delta.empty())
+            emit_response_text(out, ItemKind::Message, delta.content_delta);
         if (delta.tool_delta) emit_response_tool(out, *delta.tool_delta);
         break;
-    }
     case ApiFormat::AnthropicMessages:
         if (!delta.reasoning_delta.empty()) {
             ensure_anthropic_block(out, BlockKind::Thinking);
@@ -348,88 +322,13 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
         break;
     }
     case ApiFormat::OpenAiResponses:
-        if (resp_text_part_open_) {
-            resp_text_part_open_ = false;
-            out.append("event: response.output_text.done\ndata: ");
-            {
-                Writer w(out);
-                w.begin_obj();
-                w.key("type");
-                w.val_str("response.output_text.done");
-                w.key("item_id");
-                w.val_str(resp_msg_item_id_);
-                w.key("output_index");
-                w.val_u64(resp_msg_index_);
-                w.key("content_index");
-                w.val_u64(0);
-                w.key("sequence_number");
-                w.val_u64(resp_seq_no_++);
-                w.key("text");
-                w.val_str(comp.content);
-                w.end_obj();
-            }
-            out.append("\n\n");
-            out.append("event: response.content_part.done\ndata: ");
-            {
-                Writer w(out);
-                w.begin_obj();
-                w.key("type");
-                w.val_str("response.content_part.done");
-                w.key("item_id");
-                w.val_str(resp_msg_item_id_);
-                w.key("output_index");
-                w.val_u64(resp_msg_index_);
-                w.key("content_index");
-                w.val_u64(0);
-                w.key("sequence_number");
-                w.val_u64(resp_seq_no_++);
-                w.key("part");
-                w.begin_obj();
-                w.key("type");
-                w.val_str("output_text");
-                w.key("text");
-                w.val_str(comp.content);
-                w.end_obj();
-                w.end_obj();
-            }
-            out.append("\n\n");
+        if (resp_output_.empty() && comp.tool_calls.empty()) {
+            if (!comp.reasoning.empty())
+                emit_response_text(out, ItemKind::Reasoning, comp.reasoning);
+            if (detail::needs_response_message(comp))
+                emit_response_text(out, ItemKind::Message, comp.content);
         }
-        if (resp_msg_item_open_) {
-            resp_msg_item_open_ = false;
-            out.append("event: response.output_item.done\ndata: ");
-            {
-                Writer w(out);
-                w.begin_obj();
-                w.key("type");
-                w.val_str("response.output_item.done");
-                w.key("output_index");
-                w.val_u64(resp_msg_index_);
-                w.key("sequence_number");
-                w.val_u64(resp_seq_no_++);
-                w.key("item");
-                w.begin_obj();
-                w.key("id");
-                w.val_str(resp_msg_item_id_);
-                w.key("type");
-                w.val_str("message");
-                w.key("status");
-                w.val_str(comp.finish_reason == "length" ? "incomplete" : "completed");
-                w.key("role");
-                w.val_str("assistant");
-                w.key("content");
-                w.begin_arr();
-                w.begin_obj();
-                w.key("type");
-                w.val_str("output_text");
-                w.key("text");
-                w.val_str(comp.content);
-                w.end_obj();
-                w.end_arr();
-                w.end_obj();
-                w.end_obj();
-            }
-            out.append("\n\n");
-        }
+        close_response_text(out, comp.finish_reason != "length");
         append_openai_responses_sse_completed(out, comp, resp_output_, resp_seq_no_++);
         break;
     case ApiFormat::AnthropicMessages:

@@ -674,7 +674,8 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
         fspec.shared.ffn.gate_up_policy =
             (cfg.shared_q == QType::BF16 || cfg.shared_q == QType::Q8_G32_FP16)
                 ? ActivationPolicy::A16Only
-                : cfg.act_policy;
+                : (cfg.shared_q == QType::FP8_E4M3FN_ROW_BF16 ? ActivationPolicy::AllowA8
+                                                              : cfg.act_policy);
         fspec.shared.ffn.down_policy = fspec.shared.ffn.gate_up_policy;
         fspec.shared.ffn.activation  = cfg.act;
     }
@@ -1197,6 +1198,11 @@ int main(int argc, char** argv) {
 
     if (want_suite(opt, "qwen4")) {
         const std::vector<MoeBenchConfig> cfgs = {
+            {"qwen4", "qwen4_35b", "nvfp4", 2048, 512, 256, 8, QType::NVFP4, QType::NVFP4,
+             QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::BatchedBlockScaleK16M128x4,
+             ActivationPolicy::AllowA4, {MoeActivationKind::SwiGlu}, MoeRoutingKind::TopKSoftmax,
+             true, SharedExpertKind::Scaled, 512, QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
+             256},
             {"qwen4", "qwen4", "nvfp4", 2560, 640, 512, 10, QType::NVFP4, QType::NVFP4,
              QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::BatchedBlockScaleK16M128x4,
              ActivationPolicy::AllowA4, {MoeActivationKind::SwiGlu}, MoeRoutingKind::TopKSoftmax,

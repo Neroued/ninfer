@@ -335,11 +335,7 @@ void cpu_routed_moe(const Tensor& x_cpu, const RoutedMoeSpec& spec,
     common::validate_moe_subset(subset, E, false, -1);
     if (subset.kind != ExpertSubsetKind::None) {
         common::validate_moe_routes(routes, K, T, false, -1);
-        if (!experts.gate_up.parent || !experts.down.parent ||
-            experts.gate_up.parent->memory_kind != MemoryKind::Cpu ||
-            experts.down.parent->memory_kind != MemoryKind::Cpu) {
-            throw std::invalid_argument("cpu_routed_moe: experts must reside in CPU memory");
-        }
+        common::validate_moe_experts_cpu(experts, spec, subset.kind);
     }
 
     auto* out_acc = static_cast<float*>(out_fp32_cpu.data);

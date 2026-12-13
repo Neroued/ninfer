@@ -61,13 +61,34 @@ __device__ __forceinline__ Nvfp4ProductGroup encode_nvfp4_group16(float2 a, floa
     return {make_uint2(lo, hi), sc};
 }
 
-// Fast vectorized gather of token-indexed NVFP4 codes & scales into sorted expert order [A, H/2] & [A, g_ss16]
-__global__ __launch_bounds__(256, 4) void gather_nvfp4_sorted_kernel(
+// TMA zero-fills beyond capacity, but the last tile can also read up to tile_cols - 1
+// unused rows *inside* the allocation. The live prefix can change on each graph replay.
+__device__ __forceinline__ void zero_nvfp4_row(std::uint8_t* base, int row, int stride) {
+    auto* dst = reinterpret_cast<uint4*>(base + static_cast<std::int64_t>(row) * stride);
+    for (int i = threadIdx.x; i < stride / 16; i += blockDim.x) {
+        dst[i] = make_uint4(0, 0, 0, 0);
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void prepare_nvfp4_tma_rows(
     const std::uint8_t* __restrict__ in_codes, const std::uint8_t* __restrict__ in_scales,
     std::int32_t in_scale_stride, GroupedRoutingBuffers grp,
     std::uint8_t* __restrict__ out_codes, std::uint8_t* __restrict__ out_scales,
-    std::int32_t out_scale_stride, std::int32_t hidden) {
+    std::int32_t out_scale_stride, std::int32_t hidden, std::uint8_t* mid_codes,
+    std::uint8_t* mid_scales, int mid_scale_stride, int intermediate, int capacity, int tile_cols) {
     const std::int32_t total_assign = grp.meta[1];
+    if (total_assign == 0) { return; }
+    const int tail = min(capacity - total_assign, tile_cols - 1);
+    for (int i = blockIdx.x; i < tail; i += gridDim.x) {
+        const int row = total_assign + i;
+        zero_nvfp4_row(out_codes, row, hidden >> 1);
+        zero_nvfp4_row(out_scales, row, out_scale_stride);
+        zero_nvfp4_row(mid_codes, row, intermediate >> 1);
+        zero_nvfp4_row(mid_scales, row, mid_scale_stride);
+    }
+
+    // Per-assignment quantization already produced the live prefix in expert order.
+    if (!in_codes) { return; }
     const std::int32_t code_vec16   = hidden >> 5; // (hidden/2) / 16 bytes
     const std::int32_t scale_vec8   = hidden >> 7; // (hidden/16) / 8 bytes
     const std::int32_t out_vec8     = out_scale_stride >> 3;
@@ -752,15 +773,16 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                                    : CU_TENSOR_MAP_L2_PROMOTION_NONE;
 
     const auto g_scale_stride = static_cast<int>(common::nvfp4_sorted_scale_stride(H));
-    if (!per_assignment_input(experts.calibration)) {
-        const int blocks = std::min(total_assign, std::max(sm_count * 16, 64));
-        gather_nvfp4_sorted_kernel<<<std::max(blocks, 1), 256, 0, stream>>>(
-            in_codes, in_scales, in_scale_stride, scratch.grp, scratch.gathered_codes,
-            scratch.gathered_scales, g_scale_stride, H);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    const bool gather = !per_assignment_input(experts.calibration);
+    const int blocks = std::min(total_assign, gather ? std::max(sm_count * 16, 64) : eff_cols);
+    prepare_nvfp4_tma_rows<<<blocks, 256, 0, stream>>>(
+        gather ? in_codes : nullptr, gather ? in_scales : nullptr, in_scale_stride, scratch.grp,
+        scratch.gathered_codes, scratch.gathered_scales, g_scale_stride, H, scratch.mid_codes,
+        scratch.mid_scales, mid_scale_stride, I, total_assign, eff_cols);
+    CUDA_CHECK(cudaGetLastError());
 
-    const std::uint64_t x_rows = std::max<std::uint64_t>(total_assign, static_cast<std::uint64_t>(eff_cols));
+    // TMA zero-fills past the allocation even when the first box is taller than it.
+    const auto x_rows = static_cast<std::uint64_t>(total_assign);
 
     // 1. GateUp Pure TMA
     {

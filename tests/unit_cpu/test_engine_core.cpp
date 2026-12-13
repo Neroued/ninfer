@@ -380,6 +380,66 @@ struct RecordingObserver final : StepObserver {
     }
 };
 
+TEST_CASE("Engine validates prompt and imported tokens against the public vocabulary") {
+    EngineConfig cfg;
+    cfg.topology                          = build_topology(ParallelConfig{});
+    cfg.model_spec.context_schema         = make_hybrid_schema(16, 65536, 65536);
+    cfg.model_spec.vocab_size             = 257;
+    cfg.context_config.device_arena_bytes = 8ULL * 1024 * 1024;
+    MockExecutionBackend backend;
+    EngineCore engine(cfg, backend);
+    for (const auto bad : {-1, 257, 511}) {
+        CAPTURE(bad);
+        for (bool generated : {false, true}) {
+            auto request = [&] {
+                RequestSpec spec;
+                spec.prompt_tokens = {0, generated ? 256 : bad};
+                if (generated) spec.pd_first_token = bad;
+                spec.imported_from_pd = generated;
+                return spec;
+            };
+            CHECK_THROWS_AS((void)engine.submit(request()), std::invalid_argument);
+            EngineCore::AdoptedPdSequence adopted;
+            adopted.seq_id    = 1;
+            adopted.table_row = 0;
+            CHECK_THROWS_AS((void)engine.adopt_imported_sequence(request(), std::move(adopted)),
+                            std::invalid_argument);
+        }
+    }
+    RequestSpec valid;
+    valid.prompt_tokens = {0, 256};
+    CHECK_NOTHROW((void)engine.submit(std::move(valid)));
+}
+
+TEST_CASE("Control wire checks the complete checkpoint array before reservation") {
+    CollectiveEnvelope env;
+    auto& cmd                = env.replica_commands.emplace_back();
+    cmd.spec_capture_targets = {
+        {3, 1, 0x100000002ULL, 97, 261, 9, CheckpointTier::TurnAnchor},
+        {8, 4, 121, 0x200000003ULL, 0x300000004ULL, 17, CheckpointTier::TurnAnchor}};
+    const auto wire    = encode_collective_envelope(env);
+    const auto decoded = decode_collective_envelope(wire);
+    REQUIRE(decoded.replica_commands.size() == 1);
+    const auto& actual = decoded.replica_commands.front().spec_capture_targets;
+    REQUIRE(actual.size() == 2);
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const auto& expected = cmd.spec_capture_targets[i];
+        CHECK(actual[i].work_index == expected.work_index);
+        CHECK(actual[i].cap_cols == expected.cap_cols);
+        CHECK(actual[i].src_state_offset == expected.src_state_offset);
+        CHECK(actual[i].live_state_offset == expected.live_state_offset);
+        CHECK(actual[i].dst_state_offset == expected.dst_state_offset);
+        CHECK(actual[i].target_block_index == expected.target_block_index);
+        CHECK(actual[i].tier == expected.tier);
+    }
+    // Empty CP patches and released vision keys each have a trailing u32 count.
+    for (std::size_t missing = 1; missing <= 8; ++missing) {
+        const auto bytes = std::span(wire).first(wire.size() - 8 - missing);
+        CHECK_THROWS_WITH((void)decode_collective_envelope(bytes),
+                          "ControlBus truncated spec capture targets");
+    }
+}
+
 TEST_CASE(
     "EngineCore Overlap Depth=1 alternates double slots and cleanly rolls back on EOS/cancel") {
     auto schema = make_hybrid_schema(16, 65536, 65536);

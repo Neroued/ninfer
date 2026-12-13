@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -454,51 +455,37 @@ void parse_template_and_thinking_options(Val r, CanonicalRequest& req,
 }
 
 void parse_common_sampling(Val root, SamplingParams& sp) {
-    if (const auto t = root.find("temperature").try_f64()) {
-        if (!std::isfinite(*t) || *t < 0.0) {
-            bad_request("temperature must be finite and >= 0", "/temperature");
+    auto number = [&](std::string_view key, double lo, double hi) -> std::optional<float> {
+        const Val v = root.find(key);
+        if (!v.valid() || v.is_null()) return {};
+        if (!v.is_number())
+            bad_request(std::string(key) + " must be a number", "/" + std::string(key));
+        const double d = v.as_f64();
+        if (!std::isfinite(d) || d < lo || d > hi || !std::isfinite(static_cast<float>(d))) {
+            bad_request(std::string(key) + " is outside the supported range",
+                        "/" + std::string(key));
         }
-        sp.temperature = static_cast<float>(*t);
+        return static_cast<float>(d);
+    };
+    sp.temperature       = number("temperature", 0, 2);
+    sp.top_p             = number("top_p", 0, 1);
+    sp.min_p             = number("min_p", 0, 1);
+    sp.presence_penalty  = number("presence_penalty", -2, 2);
+    sp.frequency_penalty = number("frequency_penalty", -2, 2);
+    if (const auto v = root.find("top_k"); v.valid() && !v.is_null()) {
+        const auto k = v.try_i64();
+        if (!k || *k < 0 || *k > 20) bad_request("top_k must be an integer in [0, 20]", "/top_k");
+        sp.top_k = static_cast<std::int32_t>(*k);
     }
-    if (const auto tk = root.find("top_k").try_i64()) {
-        if (*tk < 0) bad_request("top_k must be >= 0", "/top_k");
-        sp.top_k = static_cast<std::int32_t>(*tk);
-    }
-    if (const auto p = root.find("top_p").try_f64()) {
-        if (!std::isfinite(*p) || *p <= 0.0 || *p > 1.0) {
-            bad_request("top_p must be in (0, 1]", "/top_p");
-        }
-        sp.top_p = static_cast<float>(*p);
-    }
-    if (const auto mp = root.find("min_p").try_f64()) {
-        if (!std::isfinite(*mp) || *mp < 0.0 || *mp > 1.0) {
-            bad_request("min_p must be in [0, 1]", "/min_p");
-        }
-        sp.min_p = static_cast<float>(*mp);
-    }
-    if (const auto pp = root.find("presence_penalty").try_f64()) {
-        if (!std::isfinite(*pp) || *pp < -2.0 || *pp > 2.0) {
-            bad_request("presence_penalty must be in [-2, 2]", "/presence_penalty");
-        }
-        sp.presence_penalty = static_cast<float>(*pp);
-    }
-    if (const auto fp = root.find("frequency_penalty").try_f64()) {
-        if (!std::isfinite(*fp) || *fp < -2.0 || *fp > 2.0) {
-            bad_request("frequency_penalty must be in [-2, 2]", "/frequency_penalty");
-        }
-        sp.frequency_penalty = static_cast<float>(*fp);
-    }
-    if (const auto rp = root.find("repetition_penalty").try_f64()) {
-        if (!std::isfinite(*rp) || *rp <= 0.0) {
-            bad_request("repetition_penalty must be > 0", "/repetition_penalty");
-        }
-        sp.repetition_penalty = static_cast<float>(*rp);
+    if (const auto rp = number("repetition_penalty", 0, std::numeric_limits<float>::max())) {
+        if (*rp <= 0) bad_request("repetition_penalty must be > 0", "/repetition_penalty");
+        sp.repetition_penalty = *rp;
     }
     auto parse_max_tok = [&](const char* key) -> bool {
         const Val v = root.find(key);
         if (!v.valid() || v.is_null()) return false;
         const auto u = v.try_u64();
-        if (!u || *u == 0) {
+        if (!u || *u == 0 || *u > UINT32_MAX) {
             bad_request(std::string(key) + " must be a positive integer", std::string("/") + key);
         }
         sp.max_tokens = static_cast<std::uint32_t>(*u);
@@ -507,23 +494,31 @@ void parse_common_sampling(Val root, SamplingParams& sp) {
     if (!parse_max_tok("max_completion_tokens") && !parse_max_tok("max_tokens")) {
         (void)parse_max_tok("max_output_tokens");
     }
-    if (const auto mt = root.find("min_tokens").try_u64()) {
+    if (const Val v = root.find("min_tokens"); v.valid() && !v.is_null()) {
+        const auto mt = v.try_u64();
+        if (!mt || *mt > UINT32_MAX) bad_request("invalid min_tokens", "/min_tokens");
         sp.min_tokens = static_cast<std::uint32_t>(*mt);
     }
-    if (const auto ie = root.find("ignore_eos").try_bool()) sp.ignore_eos = *ie;
+    sp.ignore_eos = parse_optional_bool(root, "ignore_eos", "/ignore_eos").value_or(false);
     if (const Val lp_v = root.find("logprobs"); lp_v.is_bool()) {
         sp.return_logprobs = lp_v.as_bool();
     } else if (const auto lp_n = lp_v.try_u64()) {
         if (*lp_n > 20) bad_request("logprobs must be <= 20", "/logprobs");
         sp.return_logprobs = true;
         sp.top_logprobs    = static_cast<std::uint32_t>(*lp_n);
+    } else if (lp_v.valid() && !lp_v.is_null()) {
+        bad_request("logprobs must be a boolean or integer in [0, 20]", "/logprobs");
     }
-    if (const auto tlp = root.find("top_logprobs").try_u64()) {
-        if (*tlp > 20) bad_request("top_logprobs must be <= 20", "/top_logprobs");
+    if (const Val v = root.find("top_logprobs"); v.valid() && !v.is_null()) {
+        const auto tlp = v.try_u64();
+        if (!tlp || *tlp > 20) bad_request("top_logprobs must be <= 20", "/top_logprobs");
         sp.top_logprobs    = static_cast<std::uint32_t>(*tlp);
         sp.return_logprobs = true;
     }
-    if (const auto sd = root.find("seed").try_i64()) sp.seed = *sd;
+    if (const Val v = root.find("seed"); v.valid() && !v.is_null()) {
+        sp.seed = v.try_i64();
+        if (!sp.seed) bad_request("seed must be a signed 64-bit integer", "/seed");
+    }
     parse_stop_strings(root.find("stop"), sp.stop_strings);
 }
 
@@ -717,6 +712,16 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
     return req;
 }
 
+void validate_prompt_tokens(std::span<const TokenId> tokens, std::uint32_t vocab_size,
+                            std::optional<TokenId> first_token) {
+    const auto invalid = [vocab_size](TokenId id) {
+        return id < 0 || (vocab_size && static_cast<std::uint32_t>(id) >= vocab_size);
+    };
+    if (std::ranges::any_of(tokens, invalid) || (first_token && invalid(*first_token))) {
+        bad_request("token id outside model vocabulary", "/prompt");
+    }
+}
+
 CanonicalRequest parse_openai_completions_request(std::string_view body) {
     const Doc doc = parse_json_object(body);
     const Val r   = doc.root();
@@ -737,7 +742,8 @@ CanonicalRequest parse_openai_completions_request(std::string_view body) {
             req.raw_prompt_tokens.reserve(p.size());
             for (const Val tok : p.array()) {
                 const auto v = tok.try_i64();
-                if (!v || *v < 0) bad_request("prompt token ids must be non-negative integers");
+                if (!v || *v < 0 || *v > INT32_MAX)
+                    bad_request("prompt token ids must be integers in [0, INT32_MAX]", "/prompt");
                 req.raw_prompt_tokens.push_back(static_cast<TokenId>(*v));
             }
         } else if (p.at(0).is_string()) {
@@ -753,12 +759,185 @@ CanonicalRequest parse_openai_completions_request(std::string_view body) {
     return req;
 }
 
+namespace {
+
+std::string_view required_input_string(Val item, const char* field) {
+    const auto value = item.find(field).try_string();
+    if (!value) bad_request(std::string("input item requires string ") + field, "/input");
+    return *value;
+}
+
+void parse_response_reasoning(Val item, json::MutDoc& canonical, ChatMessage& turn) {
+    const auto root  = canonical.root();
+    const auto parts = item.find("content");
+    if (!parts.is_array()) bad_request("reasoning requires a content array", "/input");
+    for (const auto part : parts.array()) {
+        if (part.find("type").try_string() != "reasoning_text")
+            bad_request("reasoning only supports reasoning_text", "/input");
+        turn.reasoning_content += required_input_string(part, "text");
+    }
+    const auto summary = item.find("summary");
+    if (!summary.valid() || summary.is_null())
+        canonical.obj_put(root, "summary", canonical.arr());
+    else if (!summary.is_array())
+        bad_request("reasoning summary must be an array", "/input");
+    const auto encrypted = item.find("encrypted_content");
+    if (encrypted.valid() && !encrypted.is_null() && !encrypted.is_string())
+        bad_request("encrypted_content must be a string", "/input");
+    if (turn.reasoning_content.empty() && (encrypted.is_string() || summary.size()))
+        bad_request("raw reasoning_text is required to restore reasoning", "/input");
+}
+
+void parse_response_content(Val item, json::MutDoc& canonical, ChatMessage& turn, bool output) {
+    const auto root   = canonical.root();
+    const char* key   = output ? "output" : "content";
+    const Val content = item.is_string() ? item : item.find(key);
+    if (content.is_string()) {
+        append_text_part(turn, content.as_string());
+        if (!output) {
+            auto parts = canonical.arr();
+            auto part  = canonical.obj();
+            canonical.obj_put(
+                part, "type",
+                canonical.str(turn.role == "assistant" ? "output_text" : "input_text"));
+            canonical.obj_put(part, "text", canonical.str(content.as_string()));
+            canonical.arr_push(parts, part);
+            canonical.obj_put(root, key, parts);
+        }
+        return;
+    }
+    if (!content.is_array()) bad_request("input content must be a string or array", "/input");
+    for (auto part : root.at(key).array()) {
+        const auto kind = part.find("type").try_string().value_or("");
+        if (kind == "input_text" || (turn.role == "assistant" && kind == "output_text")) {
+            if (!part.find("text").is_string()) bad_request("missing input text", "/input");
+            append_text_part(turn, part.at("text").as_string());
+        } else if (turn.role == "assistant" && kind == "refusal") {
+            if (!part.find("refusal").is_string()) bad_request("missing refusal", "/input");
+            append_text_part(turn, part.at("refusal").as_string());
+        } else if (kind == "input_image" || kind == "input_video") {
+            const bool image = kind == "input_image";
+            if (turn.role != "user" && !(image && (output || turn.role == "assistant")))
+                bad_request("invalid media role", "/input");
+            const auto url = part.find(image ? "image_url" : "video_url").try_string();
+            if (!url || url->empty()) bad_request("missing media URL", "/input");
+            append_media_part(turn, image ? "image" : "video", std::string(*url));
+            if (image) {
+                const auto detail = part.find("detail");
+                if (!detail.valid() || detail.is_null())
+                    canonical.obj_put(part, "detail", canonical.str("auto"));
+                else if (!detail.is_string())
+                    bad_request("image detail must be a string", "/input");
+            }
+        } else {
+            bad_request("unsupported input content type: " + std::string(kind), "/input");
+        }
+    }
+}
+
+// Keep protocol items intact even when reasoning, content, and parallel calls
+// are rendered together as one assistant message.
+void parse_response_input(Val input, CanonicalRequest& req) {
+    const auto previous_turns = req.messages.size();
+    std::unordered_set<std::string> item_ids;
+    const auto append = [&](Val item, std::string_view type) {
+        auto canonical = item.is_string() ? json::MutDoc{} : json::MutDoc::from(item);
+        if (item.is_string()) canonical.set_root(canonical.obj());
+        auto root = canonical.root();
+        canonical.obj_put(root, "type", canonical.str(type));
+
+        const char* prefix   = "msg_";
+        const bool message   = type == "message";
+        const bool output    = type == "function_call_output";
+        const bool reasoning = type == "reasoning";
+        const bool call      = type == "function_call";
+        if (!message && !output && !reasoning && !call) {
+            bad_request("unsupported input item type: " + std::string(type), "/input");
+        }
+
+        const auto role = message
+                              ? (item.is_string() ? "user" : required_input_string(item, "role"))
+                          : output ? "tool"
+                                   : "assistant";
+        if (role != "assistant" && role != "user" && role != "system" && role != "developer" &&
+            !output)
+            bad_request("invalid message role", "/input");
+        const bool merge = role == "assistant" && req.messages.size() > previous_turns &&
+                           req.messages.back().role == "assistant";
+        if (!merge) req.messages.push_back(ChatMessage{.role = std::string(role)});
+        auto& turn = req.messages.back();
+
+        if (reasoning) {
+            prefix = "rs_";
+            if (merge) bad_request("reasoning must precede assistant content and calls", "/input");
+            parse_response_reasoning(item, canonical, turn);
+        } else if (call) {
+            prefix = "fc_";
+            ToolCallRecord tc;
+            tc.id             = required_input_string(item, "call_id");
+            tc.name           = required_input_string(item, "name");
+            tc.arguments_json = required_input_string(item, "arguments");
+            if (tc.id.empty() || tc.name.empty())
+                bad_request("empty function call identity", "/input");
+            turn.tool_calls.push_back(std::move(tc));
+        } else {
+            if (!turn.tool_calls.empty()) bad_request("message cannot follow calls", "/input");
+            if (output) {
+                prefix            = "fco_";
+                turn.tool_call_id = required_input_string(item, "call_id");
+                if (turn.tool_call_id.empty()) bad_request("empty call_id", "/input");
+            } else {
+                canonical.obj_put(root, "role", canonical.str(role));
+                if (auto rc = item.find("reasoning_content").try_string())
+                    turn.reasoning_content += *rc;
+            }
+            parse_response_content(item, canonical, turn, output);
+        }
+        if (call || output) {
+            const auto status = item.find("status");
+            if (status.valid() && !status.is_null() && status.try_string() != "completed")
+                bad_request("partial function calls cannot enter model history", "/input");
+            canonical.obj_put(root, "status", canonical.str("completed"));
+        }
+        static std::atomic<std::uint64_t> next_item{1};
+        std::string id;
+        if (const auto v = item.find("id"); v.valid() && !v.is_null()) {
+            id = required_input_string(item, "id");
+        } else {
+            id = prefix + std::to_string(next_item.fetch_add(1, std::memory_order_relaxed));
+            canonical.obj_put(root, "id", canonical.str(id));
+        }
+        if (id.empty() || !item_ids.insert(id).second)
+            bad_request("empty or duplicate input item id", "/input");
+        req.input_items.push_back({std::move(id), canonical.dump()});
+    };
+
+    if (input.is_string()) {
+        append(input, "message");
+    } else if (input.is_array()) {
+        for (const Val item : input.array()) {
+            if (!item.is_object()) bad_request("responses input items must be objects", "/input");
+            const auto type = item.find("type");
+            append(item, !type.valid() || type.is_null() ? "message"
+                                                         : required_input_string(item, "type"));
+        }
+    } else {
+        bad_request("responses input must be a string or message array", "/input");
+    }
+}
+
+} // namespace
+
 CanonicalRequest parse_openai_responses_request(std::string_view body,
                                                 const ResponseStateStore* store) {
     const Doc doc = parse_json_object(body);
     const Val r   = doc.root();
 
     CanonicalRequest req;
+    if (parse_optional_bool(r, "background", "/background").value_or(false)) {
+        throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
+                           "background execution is not supported", "/background");
+    }
     req.api            = ApiFormat::OpenAiResponses;
     req.model          = std::string(r.find("model").try_string().value_or(""));
     req.stream         = r.find("stream").try_bool().value_or(false);
@@ -791,63 +970,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
         }
     }
 
-    const auto previous_messages = req.messages.size();
-    const Val inp = r.find("input");
-    if (inp.is_string()) {
-        ChatMessage u;
-        u.role = "user";
-        append_text_part(u, inp.as_string());
-        req.messages.push_back(std::move(u));
-    } else if (inp.is_array()) {
-        std::unordered_set<std::string_view> item_ids;
-        for (const Val item : inp.array()) {
-            if (!item.is_object()) bad_request("responses input items must be objects", "/input");
-            const auto itype = item.find("type").try_string().value_or("");
-            if (itype == "function_call_output") {
-                ChatMessage tm;
-                tm.role         = "tool";
-                tm.tool_call_id = std::string(item.find("call_id").try_string().value_or(""));
-                const Val ov    = item.find("output");
-                if (ov.is_array()) {
-                    parse_content_into_message(ov, tm);
-                    tm.tool_output_parts = true;
-                } else if (ov.is_string()) {
-                    append_text_part(tm, ov.as_string());
-                } else if (ov.valid() && !ov.is_null()) {
-                    append_text_part(tm, ov.dump());
-                }
-                req.messages.push_back(std::move(tm));
-            } else if (itype == "function_call") {
-                ChatMessage am;
-                am.role = "assistant";
-                ToolCallRecord tc;
-                tc.id   = std::string(item.find("call_id").try_string().value_or(
-                    item.find("id").try_string().value_or("")));
-                tc.name = std::string(item.find("name").try_string().value_or(""));
-                const Val av = item.find("arguments");
-                tc.arguments_json =
-                    av.is_string() ? std::string(av.as_string()) : (av.valid() ? av.dump() : "{}");
-                am.tool_calls.push_back(std::move(tc));
-                req.messages.push_back(std::move(am));
-            } else {
-                ChatMessage cm;
-                cm.role = std::string(item.find("role").try_string().value_or("user"));
-                if (const Val rc = item.find("reasoning_content"); rc.is_string()) {
-                    cm.reasoning_content = std::string(rc.as_string());
-                }
-                parse_content_into_message(item.find("content"), cm, false);
-                req.messages.push_back(std::move(cm));
-            }
-            if (auto id = item.find("id").try_string()) {
-                if (id->empty() || !item_ids.insert(*id).second)
-                    bad_request("empty or duplicate input item id", "/input");
-                req.messages.back().input_item_id = *id;
-            }
-        }
-    } else {
-        bad_request("responses input must be a string or message array", "/input");
-    }
-    req.input_item_count = req.messages.size() - previous_messages;
+    parse_response_input(r.find("input"), req);
 
     parse_common_sampling(r, req.sampling);
     parse_tools_openai(r.find("tools"), req.tools);
@@ -859,7 +982,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
     return req;
 }
 
-CanonicalRequest parse_anthropic_messages_request(std::string_view body) {
+CanonicalRequest parse_anthropic_messages_request(std::string_view body, bool count_only) {
     const Doc doc = parse_json_object(body);
     const Val r   = doc.root();
 
@@ -956,8 +1079,27 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body) {
         }
     }
 
-    parse_common_sampling(r, req.sampling);
-    parse_stop_strings(r.find("stop_sequences"), req.sampling.stop_strings);
+    if (!count_only) {
+        parse_common_sampling(r, req.sampling);
+        parse_stop_strings(r.find("stop_sequences"), req.sampling.stop_strings);
+    }
+    if (const Val config = r.find("output_config"); config.valid() && !config.is_null()) {
+        if (!config.is_object()) bad_request("output_config must be an object", "/output_config");
+        const Val format = config.find("format");
+        if (!count_only && format.valid() && !format.is_null()) {
+            if (!format.is_object() || format.find("type").try_string() != "json_schema" ||
+                format.size() != 2 || !format.find("schema").valid()) {
+                bad_request("output_config.format requires type json_schema and schema",
+                            "/output_config/format");
+            }
+            const auto schema = format.find("schema");
+            if (schema.is_bool()) {
+                req.constraint = OutputConstraint::json_schema(schema.dump());
+            } else {
+                parse_response_format(format, req.constraint, body, "/output_config/format");
+            }
+        }
+    }
 
     if (const Val th = r.find("thinking"); th.valid() && !th.is_null()) {
         if (!th.is_object()) bad_request("thinking must be an object", "/thinking");
@@ -1118,6 +1260,8 @@ void append_openai_responses_sse_created(std::string& out, std::string_view resp
     w.begin_obj();
     w.key("type");
     w.val_str("response.created");
+    w.key("sequence_number");
+    w.val_u64(0);
     w.key("response");
     w.begin_obj();
     w.key("id");
@@ -1135,56 +1279,17 @@ void append_openai_responses_sse_created(std::string& out, std::string_view resp
     out.append("\n\n");
 }
 
-void append_openai_responses_sse_delta(std::string& out, std::string_view response_id,
-                                       const CanonicalStreamDelta& delta) {
-    if (!delta.reasoning_delta.empty()) {
-        out.append("event: response.reasoning_text.delta\ndata: ");
-        Writer w(out);
-        w.begin_obj();
-        w.key("type");
-        w.val_str("response.reasoning_text.delta");
-        w.key("response_id");
-        w.val_str(response_id);
-        w.key("delta");
-        w.val_str(delta.reasoning_delta);
-        w.end_obj();
-        out.append("\n\n");
-    }
-    if (!delta.content_delta.empty()) {
-        out.append("event: response.output_text.delta\ndata: ");
-        Writer w(out);
-        w.begin_obj();
-        w.key("type");
-        w.val_str("response.output_text.delta");
-        w.key("response_id");
-        w.val_str(response_id);
-        w.key("delta");
-        w.val_str(delta.content_delta);
-        w.end_obj();
-        out.append("\n\n");
-    }
-    if (delta.tool_delta.has_value()) {
-        const auto& td = *delta.tool_delta;
-        if (!td.arguments_delta.empty()) {
-            out.append("event: response.function_call_arguments.delta\ndata: ");
-            Writer w(out);
-            w.begin_obj();
-            w.key("type");
-            w.val_str("response.function_call_arguments.delta");
-            w.key("response_id");
-            w.val_str(response_id);
-            w.key("call_id");
-            w.val_str(td.id);
-            w.key("delta");
-            w.val_str(td.arguments_delta);
-            w.end_obj();
-            out.append("\n\n");
-        }
-    }
+static bool response_incomplete(const CanonicalCompletion& comp,
+                                std::span<const ResponseOutputItem> output) {
+    return comp.finish_reason == "length" || std::ranges::any_of(output, [](const auto& item) {
+               return item.kind == ResponseOutputItem::Kind::FunctionCall && !item.completed;
+           });
 }
 
-void append_openai_responses_sse_completed(std::string& out, const CanonicalCompletion& comp) {
-    const bool incomplete = (comp.finish_reason == "length");
+void append_openai_responses_sse_completed(std::string& out, const CanonicalCompletion& comp,
+                                           std::span<const ResponseOutputItem> output,
+                                           std::uint32_t sequence_number) {
+    const bool incomplete          = response_incomplete(comp, output);
     const std::string_view ev_type = incomplete ? "response.incomplete" : "response.completed";
     out.append("event: ");
     out.append(ev_type);
@@ -1193,8 +1298,10 @@ void append_openai_responses_sse_completed(std::string& out, const CanonicalComp
     w.begin_obj();
     w.key("type");
     w.val_str(ev_type);
+    w.key("sequence_number");
+    w.val_u64(sequence_number);
     w.key("response");
-    w.val_raw_json(encode_openai_responses_response(comp));
+    w.val_raw_json(encode_openai_responses_response(comp, output));
     w.end_obj();
     out.append("\n\n");
 }
@@ -1479,7 +1586,28 @@ std::string encode_openai_completions_response(const CanonicalCompletion& comp) 
     return out;
 }
 
-std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
+std::string encode_response_function_call(const ResponseOutputItem& item, std::string_view status) {
+    std::string out;
+    Writer w(out);
+    w.begin_obj();
+    w.key("type");
+    w.val_str("function_call");
+    w.key("id");
+    w.val_str(item.id);
+    w.key("status");
+    w.val_str(status);
+    w.key("call_id");
+    w.val_str(item.call.id);
+    w.key("name");
+    w.val_str(item.call.name);
+    w.key("arguments");
+    w.val_str(item.call.arguments_json);
+    w.end_obj();
+    return out;
+}
+
+std::string encode_openai_responses_response(const CanonicalCompletion& comp,
+                                             std::span<const ResponseOutputItem> output) {
     std::string out;
     out.reserve(256 + comp.content.size() + comp.reasoning.size());
     Writer w(out);
@@ -1490,7 +1618,7 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
     w.val_str("response");
     w.key("created_at");
     w.val_i64(comp.created_ts);
-    const bool incomplete = (comp.finish_reason == "length");
+    const bool incomplete = response_incomplete(comp, output);
     w.key("status");
     w.val_str(incomplete ? "incomplete" : "completed");
     if (incomplete) {
@@ -1504,8 +1632,10 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
     w.val_str(comp.model);
     w.key("output");
     w.begin_arr();
-    if (!comp.reasoning.empty()) {
+    auto write_reasoning = [&](std::string_view id) {
         w.begin_obj();
+        w.key("id");
+        w.val_str(id);
         w.key("type");
         w.val_str("reasoning");
         w.key("summary");
@@ -1518,9 +1648,13 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
         w.end_obj();
         w.end_arr();
         w.end_obj();
-    }
-    if (!comp.content.empty() || comp.tool_calls.empty()) {
+    };
+    auto write_message = [&](std::string_view id) {
         w.begin_obj();
+        w.key("id");
+        w.val_str(id);
+        w.key("status");
+        w.val_str(incomplete ? "incomplete" : "completed");
         w.key("type");
         w.val_str("message");
         w.key("role");
@@ -1535,18 +1669,32 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
         w.end_obj();
         w.end_arr();
         w.end_obj();
-    }
-    for (const auto& tc : comp.tool_calls) {
-        w.begin_obj();
-        w.key("type");
-        w.val_str("function_call");
-        w.key("call_id");
-        w.val_str(tc.id);
-        w.key("name");
-        w.val_str(tc.name);
-        w.key("arguments");
-        w.val_str(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
-        w.end_obj();
+    };
+    if (output.empty()) {
+        if (!comp.reasoning.empty()) write_reasoning("rs_" + comp.response_id);
+        if (!comp.content.empty() || comp.tool_calls.empty())
+            write_message("msg_" + comp.response_id);
+        for (std::size_t i = 0; i < comp.tool_calls.size(); ++i) {
+            const auto id = "fc_" + comp.response_id + "_" + std::to_string(i);
+            w.val_raw_json(encode_response_function_call(
+                {ResponseOutputItem::Kind::FunctionCall, id, comp.tool_calls[i], true},
+                "completed"));
+        }
+    } else {
+        for (const auto& item : output) {
+            switch (item.kind) {
+            case ResponseOutputItem::Kind::Reasoning:
+                write_reasoning(item.id);
+                break;
+            case ResponseOutputItem::Kind::Message:
+                write_message(item.id);
+                break;
+            case ResponseOutputItem::Kind::FunctionCall:
+                w.val_raw_json(encode_response_function_call(item, item.completed ? "completed"
+                                                                                  : "incomplete"));
+                break;
+            }
+        }
     }
     w.end_arr();
     w.key("usage");
@@ -1659,14 +1807,14 @@ std::string encode_input_count(ApiFormat api, std::size_t tokens) {
 }
 
 void store_response(ResponseStateStore& store, const CanonicalRequest& request,
-                    const CanonicalCompletion& comp) {
+                    const CanonicalCompletion& comp, std::span<const ResponseOutputItem> output) {
     if (request.api != ApiFormat::OpenAiResponses || !request.store_response) return;
     StoredResponseRecord rec;
     rec.response_id          = comp.response_id;
     rec.model                = comp.model;
-    rec.compact_json_utf8    = encode_openai_responses_response(comp);
+    rec.compact_json_utf8    = encode_openai_responses_response(comp, output);
     rec.conversation_history = request.messages;
-    rec.input_item_count     = request.input_item_count;
+    rec.input_items          = request.input_items;
     rec.conversation_history.push_back(ChatMessage{.role              = "assistant",
                                                    .content           = comp.content,
                                                    .reasoning_content = comp.reasoning,
@@ -1699,58 +1847,21 @@ ResponseResourceReply response_error(int status, std::string_view code, std::str
     return {status, std::move(out)};
 }
 
-void write_input_item(Writer& w, const ChatMessage& msg, std::string_view id, bool include_urls) {
-    w.begin_obj();
-    w.key("id");
-    w.val_str(id);
-    w.key("type");
-    if (!msg.tool_calls.empty()) {
-        const auto& call = msg.tool_calls.front();
-        w.val_str("function_call");
-        w.key("call_id");
-        w.val_str(call.id);
-        w.key("name");
-        w.val_str(call.name);
-        w.key("arguments");
-        w.val_str(call.arguments_json);
-    } else {
-        if (msg.role == "tool") {
-            w.val_str("function_call_output");
-            w.key("call_id");
-            w.val_str(msg.tool_call_id);
-            w.key("output");
-            if (!msg.tool_output_parts) {
-                w.val_str(msg.content);
-                w.end_obj();
-                return;
-            }
-        } else {
-            w.val_str("message");
-            w.key("role");
-            w.val_str(msg.role);
-            w.key("content");
-        }
-        w.begin_arr();
-        for (const auto& part : msg.parts) {
-            w.begin_obj();
-            w.key("type");
-            if (part.kind == ContentPart::Kind::Text) {
-                w.val_str(msg.role == "assistant" ? "output_text" : "input_text");
-                w.key("text");
-                w.val_str(part.text);
-            } else {
-                const auto& ref = msg.media.at(part.media_index);
-                w.val_str("input_" + ref.kind);
-                if (include_urls && ref.kind == "image") {
-                    w.key("image_url");
-                    w.val_str(ref.uri);
-                }
-            }
-            w.end_obj();
-        }
-        w.end_arr();
+void write_input_item(Writer& w, const ResponseInputItem& item, bool include_urls) {
+    if (include_urls) {
+        w.val_raw_json(item.json_utf8);
+        return;
     }
-    w.end_obj();
+    auto doc        = json::MutDoc::parse(item.json_utf8);
+    const auto root = doc.root();
+    const auto content =
+        root.find(root.find("type").try_string() == "function_call_output" ? "output" : "content");
+    if (content.is_array()) {
+        for (auto part : content.array()) {
+            if (part.find("type").try_string() == "input_image") doc.obj_remove(part, "image_url");
+        }
+    }
+    w.val_raw_json(doc.dump());
 }
 
 ResponseResourceReply input_page(const StoredResponseRecord& rec, std::string_view query) {
@@ -1785,18 +1896,9 @@ ResponseResourceReply input_page(const StoredResponseRecord& rec, std::string_vi
         }
     }
 
-    // The last history entry is the generated answer. Earlier turns and instructions
-    // remain available for continuation but are not input items of this response.
-    const auto n     = rec.input_item_count;
-    const auto index = [&](std::size_t i) {
-        return rec.conversation_history.size() - 1 - n + (descending ? n - i - 1 : i);
-    };
-    const auto id = [&](std::size_t i) {
-        const auto& msg = rec.conversation_history[index(i)];
-        if (!msg.input_item_id.empty()) return msg.input_item_id;
-        const char* prefix = msg.role == "tool" ? "fco_" : msg.tool_calls.empty() ? "msg_" : "fc_";
-        return prefix + rec.response_id + "_" + std::to_string(index(i));
-    };
+    const auto n     = rec.input_items.size();
+    const auto index = [&](std::size_t i) { return descending ? n - i - 1 : i; };
+    const auto id = [&](std::size_t i) -> std::string_view { return rec.input_items[index(i)].id; };
     std::size_t begin = 0;
     if (after) {
         while (begin < n && id(begin) != *after) ++begin;
@@ -1813,7 +1915,7 @@ ResponseResourceReply input_page(const StoredResponseRecord& rec, std::string_vi
     w.key("data");
     w.begin_arr();
     for (auto i = begin; i < end; ++i) {
-        write_input_item(w, rec.conversation_history[index(i)], id(i), include_urls);
+        write_input_item(w, rec.input_items[index(i)], include_urls);
     }
     w.end_arr();
     w.key("first_id");
@@ -1876,6 +1978,15 @@ std::optional<ResponseResourceReply> response_resource(ResponseStateStore& store
     if (!rec) return missing();
     if (action == "/input_items") return input_page(*rec, query);
     return ResponseResourceReply{200, std::move(rec->compact_json_utf8)};
+}
+
+std::string encode_request_error(const std::exception& error) {
+    if (const auto* e = dynamic_cast<const RequestError*>(&error);
+        e && e->kind() == RequestErrorKind::UnsupportedOutputCombination &&
+        e->pointer() == "/background") {
+        return response_error(400, "background_not_supported", "background", e->what()).body;
+    }
+    return encode_error_json(400, "invalid_request_error", error.what());
 }
 
 std::string encode_error_json(int http_status, std::string_view error_type,

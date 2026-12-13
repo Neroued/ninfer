@@ -1,6 +1,8 @@
+#include "common/sampling_defaults.h"
 #include "ninfer/error.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/protocol/codec.h"
+#include "ninfer/protocol/sse_emitter.h"
 
 #include <doctest.h>
 
@@ -522,6 +524,36 @@ TEST_CASE("Qwen4 decoding preserves post-think and pre-tool whitespace across st
     }
 }
 
+TEST_CASE("Qwen generation resources and protocol select all six sampling defaults") {
+    using namespace ninfer::models::common;
+    const auto config = R"({"temperature":1.3,"top_k":7,"top_p":0.6,"min_p":0.35,
+                            "presence_penalty":-1.0,"frequency_penalty":0.25})";
+    const ninfer::SamplingPreset custom{1.3f, 7, 0.6f, 0.35f, -1.0f, 0.25f};
+    const ninfer::SamplingPreset non_thinking{0.7f, 20, 0.8f, 0.0f, 1.5f, 0.0f};
+    for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
+        auto fe            = make_qwen_text_frontend(cfg);
+        const bool legacy  = cfg.tokenizer_config_json.empty();
+        const auto presets = parse_qwen_sampling_defaults(config, cfg.tokenizer_config_json);
+        const auto greedy = parse_qwen_sampling_defaults(R"({"temperature":1.9,"do_sample":false})",
+                                                         cfg.tokenizer_config_json);
+        REQUIRE(presets.has_presets);
+        for (bool enabled : {false, true}) {
+            auto req =
+                parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}]})");
+            req.enable_thinking = enabled;
+            const auto pp       = fe->prepare_prompt(req, {.sampling_defaults = presets});
+            CHECK(pp.sampling_defaults == (enabled || legacy ? custom : non_thinking));
+            CHECK(fe->prepare_prompt(req, {.sampling_defaults = greedy})
+                      .sampling_defaults.temperature == 0);
+        }
+    }
+    for (bool moe : {false, true}) {
+        const auto presets = qwen35_sampling_defaults(moe);
+        CHECK(presets.thinking == ninfer::SamplingPreset{1.0f, 20, 0.95f, 0, moe ? 1.5f : 0.0f, 0});
+        CHECK(presets.non_thinking == non_thinking);
+    }
+}
+
 TEST_CASE("Sampling overrides preserve explicit zeros independently of the rendered preset") {
     auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"run"}]})");
     CHECK_FALSE(req.sampling.temperature);
@@ -589,11 +621,14 @@ TEST_CASE("Qwen JSON and tool branches survive streaming and continuation") {
             for (const auto& suffix : {std::string{}, end.substr(0, 6), end}) {
                 auto decoder = fe->create_output_decoder(req, &pp);
                 std::string args;
+                SseStreamEmitter emitter(ApiFormat::OpenAiResponses, "resp", "qwen", 1);
+                std::string events;
                 int opened         = 0;
                 int closed         = 0;
                 const auto collect = [&](const auto& deltas) {
                     for (const auto& d : deltas) {
                         REQUIRE(d.tool_delta);
+                        emitter.emit_delta(events, d);
                         opened += d.tool_delta->is_start;
                         closed += d.tool_delta->is_end;
                         args += d.tool_delta->arguments_delta;
@@ -605,6 +640,15 @@ TEST_CASE("Qwen JSON and tool branches survive streaming and continuation") {
                           static_cast<std::size_t>(closed));
                 }
                 collect(decoder->finish());
+                CanonicalCompletion comp;
+                comp.response_id   = "resp";
+                comp.finish_reason = suffix == end ? "tool_calls" : "length";
+                comp.tool_calls    = decoder->completed_tool_calls();
+                emitter.emit_finish(events, comp);
+                CHECK((events.find("response.function_call_arguments.done") != events.npos) ==
+                      (suffix == end));
+                CHECK((events.find("response.output_item.done") != events.npos) == (suffix == end));
+                CHECK((events.find("response.completed") != events.npos) == (suffix == end));
                 CHECK(opened == 1);
                 if (suffix == end) {
                     CHECK(closed == 1);

@@ -167,6 +167,7 @@ struct ExportedPrefillContext {
     std::vector<TokenId> expanded_prompt_tokens{};
     std::vector<context::MultimodalTag> mm_tags{};
     std::vector<SemanticCacheBoundary> semantic_boundaries{};
+    std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::optional<TokenId> first_token{};
     std::optional<model::TokenLogprob> first_token_logprob{};
 };

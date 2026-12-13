@@ -53,6 +53,9 @@ struct MuxPrefillRequest {
     std::string rendered_prompt;
     std::vector<text::ByteSpan> literal_spans{};
     std::vector<MuxMediaPlaceholder> media_placeholders{};
+    std::vector<std::uint64_t> semantic_byte_boundaries{};
+    std::vector<std::string> semantic_boundary_roles{};
+    std::optional<std::uint64_t> rewrite_recovery_boundary_index{};
     std::vector<MuxSemanticBoundary> semantic_boundaries{};
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::optional<std::uint32_t> target_replica_id{};
@@ -78,6 +81,7 @@ struct MuxPrefillManifest {
     std::vector<TokenId> expanded_prompt_tokens{};
     std::vector<context::MultimodalTag> mm_tags{};
     std::vector<MuxSemanticBoundary> semantic_boundaries{};
+    std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::optional<model::TokenLogprob> first_token_logprob{};
     bool has_draft_context             = false;
     std::uint32_t src_replica_id       = 0;
@@ -104,6 +108,9 @@ struct MuxDecodeRequest {
     std::string rendered_prompt;
     std::vector<text::ByteSpan> literal_spans{};
     std::vector<MuxMediaPlaceholder> media_placeholders{};
+    std::vector<std::uint64_t> semantic_byte_boundaries{};
+    std::vector<std::string> semantic_boundary_roles{};
+    std::optional<std::uint64_t> rewrite_recovery_boundary_index{};
     std::vector<MuxSemanticBoundary> semantic_boundaries{};
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::vector<std::byte> context_manifest_blob{};
@@ -198,6 +205,7 @@ struct MuxHello {
     std::vector<std::byte> pd_layout_blob{};
     std::uint32_t replica_count      = 1;
     ModelSamplingDefaults sampling_defaults{};
+    std::uint32_t vocab_size = 0;
 };
 
 struct MuxTelemetryDelta {

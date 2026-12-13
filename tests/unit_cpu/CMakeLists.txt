@@ -45,7 +45,8 @@ ninfer_add_unit_test(test_net_protocol
 )
 
 ninfer_add_unit_test(test_frontends
-  SOURCES test_frontends.cpp
+  SOURCES test_frontends.cpp "${PROJECT_SOURCE_DIR}/src/models/common/sampling_defaults.cpp"
+  PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
   LIBS ninfer_base ninfer_text ninfer_jinja ninfer_context ninfer_protocol ninfer_frontends
   DEFS NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
 )

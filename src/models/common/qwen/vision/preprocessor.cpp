@@ -261,15 +261,15 @@ PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
 
     media::decode::Video video = media::decode::decode_video(bytes, policy, sel);
     if (video.frames.empty()) { throw std::runtime_error("decoded video contains zero frames"); }
+    const ResizedDims dims = smart_resize_video(
+        static_cast<int>(video.frames.size()), video.frames[0].height, video.frames[0].width,
+        factor, tpatch, opts.video_min_pixels, opts.video_max_pixels);
     // Pad temporal tail to a multiple of temporal_patch_size by duplicating the last frame.
     while (static_cast<int>(video.frames.size()) % tpatch != 0) {
         video.frames.push_back(video.frames.back());
         video.indices.push_back(video.indices.back());
     }
     const int num_frames = static_cast<int>(video.frames.size());
-    const ResizedDims dims =
-        smart_resize_video(num_frames, video.frames[0].height, video.frames[0].width, factor,
-                           tpatch, opts.video_min_pixels, opts.video_max_pixels);
     for (auto& fr : video.frames) { media::resize_bicubic(fr, dims.h, dims.w, policy.checkpoint); }
 
     const int gt = num_frames / tpatch;

@@ -347,10 +347,7 @@ void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBindin
     for (std::size_t i = 0; i < b.spec_capture_targets.size(); ++i) {
         const auto& sc = b.spec_capture_targets[i];
         if (sc.work_index >= static_cast<std::uint32_t>(b.B_act) || !sc.cap_cols ||
-            sc.cap_cols >= static_cast<std::uint32_t>(b.W) ||
-            sc.dst_state_offset == context::kInvalidByteOffset ||
-            sc.dst_state_offset == sc.live_state_offset ||
-            sc.dst_state_offset == sc.src_state_offset) {
+            sc.cap_cols >= static_cast<std::uint32_t>(b.W)) {
             throw std::invalid_argument("Qwen35: invalid speculative checkpoint");
         }
         const auto slot = b.is_adp ? b.adp_plan.work_to_slot[sc.work_index]

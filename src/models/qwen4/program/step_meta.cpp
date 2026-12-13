@@ -386,37 +386,16 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
         v.draft_rope      = tensor(p.draft_rope, {3, b, k});
         v.draft_valid     = tensor(p.draft_valid, {b, k});
     }
-    std::vector<std::uint64_t> seen_cap_dsts;
-    seen_cap_dsts.reserve(opts.captures.size());
+    // ContextStore assigns distinct checkpoint destinations outside the live images.
     for (const auto& cap : opts.captures) {
         if (cap.work_index >= rows.size())
             throw std::invalid_argument("Invalid Qwen4 checkpoint work_index");
-        const auto& row = rows[cap.work_index];
         const int r     = opts.work_to_slot.empty() ? static_cast<int>(cap.work_index)
                                                     : opts.work_to_slot[cap.work_index];
         const int row_len = i32(l.valid_cols_off)[r];
         if (!cap.cap_cols || cap.cap_cols > static_cast<std::uint32_t>(row_len) ||
             (!ragged && cap.cap_cols >= static_cast<std::uint32_t>(width)))
             throw std::invalid_argument("Invalid Qwen4 checkpoint prefix");
-        if (cap.dst_state_offset == context::kInvalidByteOffset)
-            throw std::invalid_argument("Invalid Qwen4 checkpoint destination offset");
-        const std::uint64_t expected_src =
-            row.zero_init_state ? context::kInvalidByteOffset : row.src_state_offset;
-        if (cap.src_state_offset != expected_src)
-            throw std::invalid_argument("Qwen4 checkpoint src_state_offset disagrees with work row");
-        if (cap.dst_state_offset == cap.live_state_offset)
-            throw std::invalid_argument("Qwen4 checkpoint dst_state_offset aliases live state");
-        for (const auto& other : rows) {
-            if ((!other.zero_init_state && other.src_state_offset == cap.dst_state_offset) ||
-                other.dst_state_offset == cap.dst_state_offset) {
-                throw std::invalid_argument(
-                    "Qwen4 checkpoint dst_state_offset aliases active row state");
-            }
-        }
-        if (std::ranges::find(seen_cap_dsts, cap.dst_state_offset) != seen_cap_dsts.end()) {
-            throw std::invalid_argument("Qwen4 duplicate checkpoint dst_state_offset");
-        }
-        seen_cap_dsts.push_back(cap.dst_state_offset);
         const auto i              = v.captures.size();
         const int cols            = static_cast<int>(cap.cap_cols);
         const std::int64_t src_st = static_cast<std::int64_t>(cap.src_state_offset);

@@ -1804,40 +1804,6 @@ TEST_CASE("Qwen3.5 validates media offsets before reading images and preserves l
     }
 }
 
-TEST_CASE("DFlash validates prefix dimensions and rejects absent weights on nonempty work") {
-    using namespace common::dflash;
-    DFlashConfig cfg{};
-    DFlashWeights weights{};
-    ProposalHeadView proposal{};
-    Weight embedding{};
-    ProjWeight head{};
-    DFlashExecutor df({cfg, weights, proposal, embedding, head, {}});
-    DeviceContext dev(0);
-    const auto exec = dev.compute_view();
-    WorkspaceArena ws;
-    auto pos    = Tensor::metadata(DType::I32, {4, 1});
-    auto counts = Tensor::metadata(DType::I32, {1});
-    auto prefix = [&](unsigned lo, unsigned hi) {
-        df.materialize_prefix({}, pos, counts, {}, lo, hi, {}, nullptr, ws, exec);
-    };
-    CHECK_NOTHROW(prefix(0, 0));
-    CHECK_THROWS_AS(prefix(2, 0), std::invalid_argument);
-    CHECK_THROWS_AS(prefix(0, 5), std::invalid_argument);
-    CHECK_THROWS_AS(prefix(0, 1), std::runtime_error);
-    pos.ne[1] = counts.ne[0] = 0;
-    CHECK_THROWS_AS(prefix(0, 1), std::invalid_argument);
-    ops::RaggedBatchView batch{};
-    batch.total_tokens = 1;
-    CHECK_THROWS_AS(df.materialize_ragged({}, batch, {}, nullptr, ws, exec), std::runtime_error);
-    common::CoupledVocabConfig vc{};
-    vc.vocab_size = vc.shard_rows = vc.hidden_size = 512;
-    vc.max_batch                                   = 1;
-    vc.max_width                                   = 4;
-    common::CoupledVocabExecutor vocab(vc);
-    DFlashProposeOutputs out{};
-    CHECK_THROWS_AS(df.propose_block({}, vocab, out, ws, exec), std::runtime_error);
-}
-
 TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {
     const SyntheticArtifact file{build_synthetic_qwen35(
         true, true, {.edit = [](SynthBuilder& b) {

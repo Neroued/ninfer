@@ -203,6 +203,7 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
         }
         std::int32_t rc_toks = 0, rc_samp = 0, rc_pairs = 0;
         const bool rc_ragged = is_ragged_step(rc);
+        if (rc_ragged) { si.domain_any_ragged = true; }
         const std::int32_t rc_w =
             (rc.mode == model::StepMode::SpeculativeVerify)
                 ? static_cast<std::int32_t>(rc.verify_width)

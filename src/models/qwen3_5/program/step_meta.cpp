@@ -52,6 +52,7 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
     vtp_replicas    = std::max(1U, rid.vocab_tp.size / (rid.tp.size * rid.pcp.size));
     slot_had_output.assign(st.max_flight_slots, false);
     slot_output_layout.assign(st.max_flight_slots, OutputStagingLayout{});
+    slot_adp_plan.assign(st.max_flight_slots, AdpSlotPlan{});
     pending_decisions.resize(st.max_flight_slots);
     bind_graph_scratch();
 }
@@ -398,6 +399,7 @@ ops::LogprobOutputs Qwen35StepExecutor::make_batched_logprob_outputs(std::int32_
 void Qwen35StepExecutor::enqueue_batched_output_d2h(std::uint32_t flight_slot,
                                                     const BatchedStepBinding& b, MemorySpan staging,
                                                     const ExecutionView& exec) {
+    slot_adp_plan[flight_slot] = b.is_adp ? b.adp_plan : AdpSlotPlan{};
     const std::int32_t rows = b.is_adp ? b.B : b.B_act;
     if (!st.weights.owns_lm_head || rows <= 0) {
         slot_output_layout[flight_slot] = OutputStagingLayout{};
@@ -436,10 +438,14 @@ void Qwen35StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     slot_had_output[ctx.command.flight_slot]    = false;
     slot_output_layout[ctx.command.flight_slot] = OutputStagingLayout{};
+    slot_adp_plan[ctx.command.flight_slot]      = AdpSlotPlan{};
     if (si.max_tokens <= 0) { return; }
 
+    const auto moe_regime =
+        si.domain_any_ragged ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode;
     RaggedTextStepInput rin{};
     rin.slot_tokens   = si.max_tokens;
+    rin.moe_regime    = moe_regime;
     rin.zero_source   = true;
     rin.microbatch_id = ctx.command.microbatch_id;
     Tensor dummy_norm{};
@@ -449,7 +455,8 @@ void Qwen35StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
         ops::RaggedBatchView empty_rb{};
         ops::PagedKvTrackView empty_kv{};
         st.mtp_exec->forward_ragged_history(Tensor{}, Tensor{}, Tensor{}, Tensor{}, empty_rb,
-                                            empty_kv, ws, exec, si.max_mtp_pairs, true);
+                                            empty_kv, ws, exec, si.max_mtp_pairs, true,
+                                            moe_regime);
     }
     if (st.weights.owns_lm_head && vtp_replicas > 1U && si.max_samp > 0) {
         auto ssc     = ws.scope();
@@ -549,6 +556,7 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     if (ctx.batch.abort_discard) {
         slot_had_output[ctx.flight_slot]    = false;
         slot_output_layout[ctx.flight_slot] = OutputStagingLayout{};
+        slot_adp_plan[ctx.flight_slot]      = AdpSlotPlan{};
         return StepSubmitStatus::Completed;
     }
 
@@ -704,14 +712,12 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
         return out;
     }
 
-    const auto& rid    = st.topo.rank(st.config.rank);
-    const bool use_adp = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
-    AdpSlotPlan adp_plan{};
-    if (use_adp) {
-        adp_plan =
-            compute_adp_slot_plan(cmd, rid.adp.size, rid.adp.rank,
-                                  cmd.use_graph && st.config.enable_graph && !st.offload_moe,
-                                  st.runtime_desc.model_spec.graph_buckets, forced_adp_b_slot);
+    const auto& rid              = st.topo.rank(st.config.rank);
+    const AdpSlotPlan& adp_plan  = slot_adp_plan[cmd.flight_slot];
+    const bool use_adp           = !adp_plan.work_to_slot.empty();
+    if (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr &&
+        adp_plan.work_to_slot.size() != cmd.work.size()) {
+        throw std::logic_error("Qwen35: ADP slot plan missing or mismatched during decode_outputs");
     }
 
     if (cmd.mode == model::StepMode::Decode) {

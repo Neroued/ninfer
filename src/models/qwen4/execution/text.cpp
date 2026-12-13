@@ -361,7 +361,7 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                             const Tensor& embedding, Tensor hidden, WorkspaceArena& ws,
                             const ExecutionView& exec) const {
     constexpr bool ragged = std::is_same_v<Step, RaggedTextStepInput>;
-    constexpr auto regime = ragged ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode;
+    const auto regime     = in.moe_regime;
     auto outer            = ws.scope();
     const auto& c         = cfg_.text;
     const int h = int(c.hidden_size), s = int(c.hc.streams);

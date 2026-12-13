@@ -1,7 +1,11 @@
 #pragma once
 
 #include "ninfer/comm/moe.h"
+#include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
+#if NINFER_HAS_GPU
+#include "cuda_bridge.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -103,5 +107,55 @@ inline Tensor alloc_2d(WorkspaceArena& arena, DType dtype, std::uint32_t n0, std
     return arena.alloc_tensor(dtype,
                               {static_cast<std::int32_t>(n0), static_cast<std::int32_t>(n1)});
 }
+
+#if NINFER_HAS_GPU
+// Exception-safe scope guard joining a forked auxiliary shared-expert stream back onto the main
+// stream before returning or unwinding workspace/borrowed validity masks.
+class SharedExpertJoin {
+public:
+    SharedExpertJoin(const ExecutionView& main, CompletionEvent& done) : main_(main), done_(done) {}
+    SharedExpertJoin(const SharedExpertJoin&) = delete;
+    SharedExpertJoin& operator=(const SharedExpertJoin&) = delete;
+
+    void fork(CompletionEvent& ready, const ExecutionView& aux) {
+        ready.record(main_);
+        ready.wait(aux);
+        aux_ = &aux;
+    }
+
+    void record() {
+        if (!aux_) { return; }
+        done_.record(*aux_);
+        recorded_ = true;
+    }
+
+    void join() {
+        if (!aux_) { return; }
+        if (!recorded_) { record(); }
+        done_.wait(main_);
+        aux_ = nullptr;
+    }
+
+    ~SharedExpertJoin() {
+        try {
+            join();
+        } catch (...) {
+            if (!aux_) { return; }
+            const auto stream = cuda_stream_of(*aux_);
+            cudaStreamCaptureStatus capture{};
+            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+                capture == cudaStreamCaptureStatusNone) {
+                (void)cudaStreamSynchronize(stream);
+            }
+        }
+    }
+
+private:
+    const ExecutionView& main_;
+    CompletionEvent& done_;
+    const ExecutionView* aux_ = nullptr;
+    bool recorded_            = false;
+};
+#endif
 
 } // namespace ninfer::comm::moe_detail

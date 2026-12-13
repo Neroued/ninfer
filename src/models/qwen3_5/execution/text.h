@@ -185,6 +185,9 @@ inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
     mspec.host_offload_busy    = host_offload_busy;
     mspec.regime               = regime;
     mspec.ep_input_replicated  = ep_input_replicated;
+    mspec.calibrated_gate_up   = (moe.calibration.gate_up_scales != nullptr ||
+                                  (moe.calibration.gate_up_scalar != 0.0F &&
+                                   moe.calibration.gate_up_scalar != 1.0F));
 
     mspec.routing.kind            = ops::MoeRoutingKind::TopKSoftmax;
     mspec.routing.experts         = static_cast<std::int32_t>(cfg.text.num_experts);
@@ -232,6 +235,7 @@ struct RaggedTextStepInput {
     Tensor dflash_captures;
     std::uint64_t microbatch_id = 0;
     std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2/ADP2 collectives (0 = N)
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Prefill;
     bool graph_capture_mode     = false;
     bool zero_source            = false;
 };
@@ -256,6 +260,7 @@ struct BatchedTextStepInput {
     Tensor residual_out;
     std::uint64_t microbatch_id = 0;
     std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2/ADP2 collectives (0 = W*B)
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     bool graph_capture_mode     = false;
     bool zero_source            = false;
 };

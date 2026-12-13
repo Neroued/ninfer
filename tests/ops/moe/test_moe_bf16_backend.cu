@@ -592,6 +592,7 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
                 s.ep_group             = g;
                 s.device_context       = &ctx;
                 s.ep_input_replicated  = replicated;
+                s.calibrated_gate_up   = (mode != CalMode::UnitScalar1);
                 return s;
             };
             const auto t0 = make_topo(0U, &g0);

@@ -139,6 +139,9 @@ comm::MoeTopologySpec make_qwen4_moe_topology_spec(const Qwen4Config& cfg, const
     s.host_offload_busy    = busy;
     s.regime               = regime;
     s.ep_input_replicated  = replicated;
+    s.calibrated_gate_up   = (w.calibration.gate_up_scales != nullptr ||
+                              (w.calibration.gate_up_scalar != 0.0F &&
+                               w.calibration.gate_up_scalar != 1.0F));
     return s;
 }
 

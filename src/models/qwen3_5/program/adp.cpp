@@ -153,6 +153,9 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     out.W                   = W;
     out.H                   = H;
     out.T                   = T_all;
+    out.collective_slot_tokens = si.coupled ? std::max(W * B_slot, si.max_tokens) : (W * B_slot);
+    out.moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
+                                                          : comm::MoeRegime::Decode;
     out.adp_plan            = plan;
     out.spath               = any_lp ? common::SamplingPathKind::CandidateLogprob
                                      : (any_ms ? common::SamplingPathKind::CandidateMasked
@@ -294,6 +297,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr) ? raw_loc : Tensor{};
         bin.slot_tokens         = si.coupled ? std::max(Bs, si.max_tokens) : Bs;
+        bin.moe_regime          = b.moe_regime;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.graph_capture_mode  = b.use_graph;
         bin.zero_source         = false;
@@ -316,6 +320,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
                 min.table_rows         = b.d_lrows;
                 min.mtp_kv             = b.mtp_kv;
                 min.slot_tokens        = si.coupled ? std::max(Bs, si.max_mtp_pairs) : Bs;
+                min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = b.use_graph;
                 min.zero_source        = false;
                 Tensor dummy_n{};
@@ -456,6 +461,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                 min.table_rows         = b.d_lrows;
                 min.mtp_kv             = b.mtp_kv;
                 min.slot_tokens        = si.coupled ? std::max(Bs, si.max_batch) : Bs;
+                min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = b.use_graph;
                 min.zero_source        = false;
 
@@ -643,6 +649,7 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr) ? raw_loc : Tensor{};
         bin.slot_tokens         = si.coupled ? std::max(T_loc, si.max_tokens) : T_loc;
+        bin.moe_regime          = b.moe_regime;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.graph_capture_mode  = b.use_graph;
         bin.zero_source         = false;
@@ -797,6 +804,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const EnvelopeSyncInfo& si,
             ain.table_rows         = b.d_lrows;
             ain.mtp_kv             = b.mtp_kv;
             ain.slot_tokens        = si.coupled ? std::max(K * Bs, K * si.max_batch) : (K * Bs);
+            ain.moe_regime         = b.moe_regime;
             ain.graph_capture_mode = b.use_graph;
             ain.zero_source        = false;
             Tensor dummy_norm{};

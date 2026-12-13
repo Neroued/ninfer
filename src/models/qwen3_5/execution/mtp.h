@@ -29,9 +29,10 @@ struct MtpStepInput {
     Tensor valid_columns;     // Empty or Device I32 [B]
     Tensor table_rows;        // Device I32 [B]
     ops::PagedKvTrackView mtp_kv{};
-    std::int32_t slot_tokens = 0;
-    bool graph_capture_mode  = false;
-    bool zero_source         = false;
+    std::int32_t slot_tokens   = 0;
+    comm::MoeRegime moe_regime = comm::MoeRegime::Unified;
+    bool graph_capture_mode    = false;
+    bool zero_source           = false;
 };
 
 // 100% platform-agnostic Qwen3.5 MTP (1-layer Full GQA + Dense/MoE) executor.
@@ -57,7 +58,8 @@ public:
                                 const ops::RaggedBatchView& batch,
                                 const ops::PagedKvTrackView& mtp_kv, WorkspaceArena& workspace,
                                 const ExecutionView& exec, std::int32_t slot_tokens = 0,
-                                bool zero_source = false) const;
+                                bool zero_source = false,
+                                comm::MoeRegime moe_regime = comm::MoeRegime::Prefill) const;
 
     // Proposes greedy Top-1 token IDs [B] from normalized hidden [H, B] using Indexed Proposal Head
     // in Optimized mode when loaded, otherwise the full CoupledVocabExecutor::propose_top1.
@@ -73,8 +75,8 @@ private:
                       const Tensor& valid_columns, const Tensor& table_rows,
                       const ops::RaggedBatchView* ragged, const ops::PagedKvTrackView& mtp_kv,
                       std::int32_t W, std::int32_t B, std::int32_t slot_tokens, bool graph_capture,
-                      bool zero_source, Tensor& norm_out, Tensor* raw_out, WorkspaceArena& ws,
-                      const ExecutionView& exec) const;
+                      bool zero_source, comm::MoeRegime moe_regime, Tensor& norm_out,
+                      Tensor* raw_out, WorkspaceArena& ws, const ExecutionView& exec) const;
 
     const Qwen35Config& cfg_;
     const Qwen35ContextLayout& ctx_;

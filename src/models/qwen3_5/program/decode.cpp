@@ -190,7 +190,11 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
             : Tensor{};
 
     const bool use_graph = cmd.use_graph && st.config.enable_graph &&
-                           !(si.coupled && (si.max_tokens > T || si.max_samp > B));
+                           !(si.coupled && (si.domain_any_ragged || si.max_tokens > T ||
+                                            si.max_samp > B ||
+                                            st.topo.rank(st.config.rank).adp.size > 1U));
+    const auto moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
+                                                                 : comm::MoeRegime::Decode;
 
     BatchedStepBinding out{};
     out.is_zero_src         = is_zero_src;
@@ -209,6 +213,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     out.W                   = W;
     out.H                   = H;
     out.T                   = T;
+    out.collective_slot_tokens = si.coupled ? std::max(T, si.max_tokens) : T;
+    out.moe_regime          = moe_regime;
     out.spath               = spath;
     out.d_host_tok          = d_host_tok;
     out.d_pos               = d_pos;
@@ -279,6 +285,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         bin.residual_out        = (st.mtp_exec != nullptr || st.offload_moe) ? raw_b : Tensor{};
         bin.microbatch_id       = cmd.microbatch_id;
         bin.slot_tokens         = si.coupled ? std::max(B, si.max_tokens) : B;
+        bin.moe_regime          = b.moe_regime;
         bin.graph_capture_mode  = cap_mode;
         bin.zero_source         = b.is_zero_src;
         return bin;
@@ -300,6 +307,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
             min.table_rows         = b.d_rows;
             min.mtp_kv             = b.mtp_kv;
             min.slot_tokens        = si.coupled ? std::max(B, si.max_mtp_pairs) : B;
+            min.moe_regime         = b.moe_regime;
             min.graph_capture_mode = cap_mode;
             min.zero_source        = b.is_zero_src;
             Tensor dummy_norm{};
@@ -328,6 +336,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
             auto phase_scope = ws.scope();
             BatchedTextStepInput bin{};
             bin.slot_tokens        = si.coupled ? std::max(B, si.max_tokens) : B;
+            bin.moe_regime         = b.moe_regime;
             bin.microbatch_id      = cmd.microbatch_id;
             bin.graph_capture_mode = cap_z;
             bin.zero_source        = true;
@@ -336,6 +345,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
             if (st.weights.owns_lm_head && st.mtp_exec != nullptr) {
                 MtpStepInput min{};
                 min.slot_tokens        = si.coupled ? std::max(B, si.max_mtp_pairs) : B;
+                min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = cap_z;
                 min.zero_source        = true;
                 Tensor dummy_mtp{};
@@ -490,8 +500,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_batched_step(const GpuStepContext& 
     // matches MoeRegime::Decode, captures a dedicated lightweight ZeroSource CUDA Graph, and
     // synchronizes SplitHead x VTP when vtp_replicas > 1. Prefill/Hybrid ZeroSource stays ragged.
     const bool zero_src_pure_decode =
-        is_zero_src && si.coupled && !si.domain_is_spec && cmd.is_decode_step &&
-        si.max_batch > 0 && si.max_tokens == si.max_batch;
+        is_zero_src && si.coupled && !si.domain_is_spec && !si.domain_any_ragged &&
+        cmd.is_decode_step && si.max_batch > 0 && si.max_tokens == si.max_batch;
     if (is_zero_src && si.coupled && !si.domain_is_spec && !zero_src_pure_decode) {
         execute_zero_source_non_spec(ctx, si);
         return StepSubmitStatus::Completed;

@@ -110,6 +110,7 @@ struct AdpSlotPlan {
 struct EnvelopeSyncInfo {
     bool coupled               = false;
     bool domain_is_spec        = false;
+    bool domain_any_ragged     = false;
     bool domain_any_ms         = false;
     bool domain_any_lp         = false;
     bool domain_any_split_head = false;

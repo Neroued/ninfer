@@ -56,74 +56,26 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
     return ops::MoeTokenValidity{local_mask, 1};
 }
 
-struct TokenPacketPlans {
-    ops::MoeTokenPacketPlan preferred;
-    ops::MoeTokenPacketPlan bf16;
-
-    TokenPacketPlans() = default;
-    TokenPacketPlans(const ops::MoeRoutingSpec& routing, ops::RoutedMoeSpec consumer,
-                     std::int32_t min_tokens, std::int32_t max_tokens) {
-        preferred = ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
-        // Keep the original token for quantization after routing, once the expert is known.
-        // This only constrains transport. The actual FFN keeps its projection policies.
+[[nodiscard]] ops::MoeTokenPacketPlan plan_ep_packet(const MoeTopologySpec& spec,
+                                                     const ops::MoeRoutingSpec& routing,
+                                                     ops::RoutedMoeSpec consumer,
+                                                     std::int32_t min_tokens,
+                                                     std::int32_t max_tokens) {
+    if (spec.calibrated_gate_up) {
+        // Keep the original BF16 token for post-routing quantization so every EP peer agrees on
+        // the exact packet encoding regardless of scalar vs device-table representation.
         consumer.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
-        bf16 = ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
     }
+    return ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
+}
 
-    const ops::MoeTokenPacketPlan& select(const ops::ExpertActivationCalibration& cal) const {
-        // Compressed NVFP4 packets always encode with unit divisor (1.0F). Preserve any
-        // non-unit uniform scalar or device calibration table by transporting BF16 tokens.
-        const bool non_unit_scalar = (cal.gate_up_scalar != 0.0F && cal.gate_up_scalar != 1.0F);
-        return (cal.gate_up_scales != nullptr || non_unit_scalar) ? bf16 : preferred;
-    }
-};
-
-// The caller may reuse the chunk's scratch on the main stream as soon as we return
-// or throw, including after a partially submitted shared expert.
-class SharedExpertJoin {
-public:
-    SharedExpertJoin(const ExecutionView& main, CompletionEvent& done) : main_(main), done_(done) {}
-    SharedExpertJoin(const SharedExpertJoin&) = delete;
-    SharedExpertJoin& operator=(const SharedExpertJoin&) = delete;
-
-    void fork(CompletionEvent& ready, const ExecutionView& aux) {
-        ready.record(main_);
-        ready.wait(aux);
-        aux_ = &aux;
-    }
-
-    void record() {
-        done_.record(*aux_);
-        recorded_ = true;
-    }
-
-    void join() {
-        if (!aux_) { return; }
-        if (!recorded_) { record(); }
-        done_.wait(main_);
-        aux_ = nullptr;
-    }
-
-    ~SharedExpertJoin() {
-        try {
-            join();
-        } catch (...) {
-            // Preserve the original failure. A captured stream has no eager work to drain.
-            const auto stream = cuda_stream_of(*aux_);
-            cudaStreamCaptureStatus capture{};
-            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
-                capture == cudaStreamCaptureStatusNone) {
-                (void)cudaStreamSynchronize(stream);
-            }
-        }
-    }
-
-private:
-    const ExecutionView& main_;
-    CompletionEvent& done_;
-    const ExecutionView* aux_ = nullptr;
-    bool recorded_ = false;
-};
+[[nodiscard]] std::uint64_t bf16_packet_tag(const ops::MoeRoutingSpec& routing,
+                                            ops::RoutedMoeSpec consumer, std::int32_t min_tokens,
+                                            std::int32_t max_tokens) {
+    consumer.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
+    return ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens)
+        .opaque_encoding_tag;
+}
 #endif
 
 class EpDenseAgRsMoeBackend final : public MoeBackend {
@@ -141,7 +93,7 @@ public:
             resolve_agrs_chunk_cap(static_cast<std::uint32_t>(max_t), spec.ep_size);
         const std::int32_t max_c = static_cast<std::int32_t>(ccap);
         const std::int32_t max_g = max_c * static_cast<std::int32_t>(spec.ep_size);
-        const TokenPacketPlans plans(rtspec, rspec, min_t, max_g);
+        const auto packet_plan   = plan_ep_packet(spec, rtspec, rspec, min_t, max_g);
 
         const std::size_t h_sz = static_cast<std::size_t>(spec.hidden_size);
         const std::size_t k_sz = static_cast<std::size_t>(spec.top_k);
@@ -156,7 +108,7 @@ public:
         total += align_up(t_c * k_sz * sizeof(std::int32_t), 256U);
         total += align_up(t_c * k_sz * sizeof(float), 256U);
         // Packed and precomputed routes have mutually exclusive AllGather buffers.
-        const auto packet_bytes = std::max(plans.preferred.bytes_per_token, plans.bf16.bytes_per_token);
+        const auto packet_bytes = packet_plan.bytes_per_token;
         const auto packed = align_up(t_c * packet_bytes, 256U) + align_up(t_g * packet_bytes, 256U);
         const auto precomputed = align_up(t_g * h_sz * sizeof(std::uint16_t), 256U) +
                                  align_up(t_g * k_sz * sizeof(std::int32_t), 256U) +
@@ -179,8 +131,7 @@ public:
             ops::MoeEpilogue::Write, min_t, max_g);
         const std::size_t route_ws =
             ops::route_tokens_workspace_capacity_bytes(rtspec, min_t, max_c);
-        const auto packet_ws = std::max(plans.preferred.prepare_scratch_bytes,
-                                        plans.bf16.prepare_scratch_bytes);
+        const auto packet_ws = packet_plan.prepare_scratch_bytes;
         total += align_up(std::max({routed_ws, route_ws, packet_ws}), 256U);
         return align_up(total + 16384U, 256U);
 #else
@@ -212,7 +163,8 @@ public:
         const auto rspec          = make_routed_spec(spec_);
         const std::int32_t max_c  = static_cast<std::int32_t>(chunk_cap_);
         const std::int32_t max_g  = max_c * static_cast<std::int32_t>(spec_.ep_size);
-        packet_plans_             = TokenPacketPlans(rtspec, rspec, min_t, max_g);
+        packet_plan_              = plan_ep_packet(spec_, rtspec, rspec, min_t, max_g);
+        bf16_packet_tag_          = bf16_packet_tag(rtspec, rspec, min_t, max_g);
 
         const std::int32_t dev_id =
             spec_.device_context != nullptr ? spec_.device_context->device_id() : 0;
@@ -287,6 +239,15 @@ public:
         if (!prepared_) {
             throw std::logic_error("EpDenseAgRsMoeBackend::dispatch_and_compute before prepare()");
         }
+        if (!spec_.calibrated_gate_up && input.routing_weights.has_value() &&
+            packet_plan_.opaque_encoding_tag != bf16_packet_tag_ &&
+            (input.calibration.gate_up_scales != nullptr ||
+             (input.calibration.gate_up_scalar != 0.0F &&
+              input.calibration.gate_up_scalar != 1.0F))) {
+            throw std::invalid_argument(
+                "EpDenseAgRsMoeBackend: non-unit or device-table gate_up calibration requires "
+                "MoeTopologySpec::calibrated_gate_up = true");
+        }
         const std::uint32_t raw_local =
             input.hidden.data != nullptr ? static_cast<std::uint32_t>(input.hidden.ne[1]) : 0U;
         const bool is_zero_src = (raw_local == 0U || input.owned_count == 0U ||
@@ -358,7 +319,7 @@ private:
     void run_chunk(const MoeDispatchInput& input, const ExpertBankDeviceView& layer_experts,
                    Tensor& output, MemorySpan workspace, const ExecutionView& exec,
                    std::uint32_t off, std::uint32_t chunk_slot, std::uint32_t take_local) {
-        const auto& packet_plan = packet_plans_.select(input.calibration);
+        const auto& packet_plan = packet_plan_;
         WorkspaceArena arena(workspace);
         const auto rtspec = make_routing_spec(spec_);
         const auto rspec  = make_routed_spec(spec_);
@@ -738,7 +699,8 @@ private:
     std::size_t shared_ws_bytes_       = 0U;
     ops::ExpertSubsetKind subset_kind_ = ops::ExpertSubsetKind::MaskOnes;
 #if NINFER_HAS_GPU
-    TokenPacketPlans packet_plans_;
+    ops::MoeTokenPacketPlan packet_plan_{};
+    std::uint64_t bf16_packet_tag_ = 0;
     DeviceBuffer d_subset_mask_;
     PinnedHostBuffer h_mask_stage_;
     DeviceBuffer d_zero_x_;

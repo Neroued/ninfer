@@ -1210,7 +1210,7 @@ void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_mo
     const std::string pre_req = resolve_req(config.moe_prefill_backend);
 
     struct CacheKey {
-        std::array<int, 14> fmt{};
+        std::array<int, 15> fmt{};
         std::string plugin_name;
         bool operator==(const CacheKey&) const = default;
     };
@@ -1240,6 +1240,7 @@ void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_mo
                 static_cast<int>(mw.shared_down.policy),
                 static_cast<int>(regime),
                 static_cast<int>(layer_offload),
+                static_cast<int>(mspec.calibrated_gate_up),
             },
             std::string(plugin->name()),
         };

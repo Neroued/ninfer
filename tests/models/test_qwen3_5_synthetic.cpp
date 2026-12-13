@@ -3172,6 +3172,7 @@ TEST_CASE("Qwen3.5 restores independent histories with two unretired decode subm
 TEST_CASE("Qwen3.5 SP with ETP=1 slices valid_columns for whole-row and mid-row batches") {
     const SyntheticArtifact file{build_synthetic_qwen35(true, false, {.edit = signed_experts})};
     auto opt               = parallel_options(file);
+    opt.max_batch_size     = 4;
     opt.parallel.tp_size   = 2;
     opt.parallel.sp_size   = 2;
     opt.parallel.ep_size   = 2;
@@ -3181,8 +3182,18 @@ TEST_CASE("Qwen3.5 SP with ETP=1 slices valid_columns for whole-row and mid-row 
     Qwen35InstanceState a(opt);
     opt.rank = 1;
     Qwen35InstanceState b(opt);
-    bind_pages(a);
-    bind_pages(b);
+    for (auto* st : {&a, &b}) {
+        for (std::uint32_t t = 0; t < st->ctx_layout.compiled.paged_tracks.size(); ++t) {
+            for (std::uint32_t row = 0; row < 4; ++row) {
+                const auto offset = static_cast<std::int32_t>(((16U + 4U * t + row) << 20) / 256);
+                copy_bytes(st->aux_pool.device_page_table_span(t).subspan(
+                               row * st->aux_pool.max_logical_pages() * sizeof(offset),
+                               sizeof(offset)),
+                           {reinterpret_cast<const std::byte*>(&offset), sizeof(offset)},
+                           st->dev_ctx.compute_view());
+            }
+        }
+    }
 
     auto run_masked = [&](std::vector<int> valid_cols, int W) {
         const int B = static_cast<int>(valid_cols.size());
@@ -3215,7 +3226,11 @@ TEST_CASE("Qwen3.5 SP with ETP=1 slices valid_columns for whole-row and mid-row 
             bin.main_kv       = st.ctx_layout.bind_paged_track(
                 st.ctx_layout.main_kv_track_id, st.zone3_device_arena.span(), st.aux_pool);
             std::vector<std::int64_t> offs(static_cast<std::size_t>(B));
-            for (int r = 0; r < B; ++r) { offs[static_cast<std::size_t>(r)] = r * (4LL << 20); }
+            const auto st_stride =
+                ((st.ctx_layout.compiled.device_state_bytes + 4095U) / 4096U) * 4096U;
+            for (int r = 0; r < B; ++r) {
+                offs[static_cast<std::size_t>(r)] = static_cast<std::int64_t>(r) * st_stride;
+            }
             Tensor d_offs = ws.alloc_tensor(DType::I64, {B});
             copy_bytes(d_offs.memory_span(),
                        {reinterpret_cast<const std::byte*>(offs.data()), d_offs.bytes()}, exec);
@@ -3397,5 +3412,188 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
             const auto row = static_cast<int>(rid.adp.rank);
             check_experts(state, row, dec0.work[static_cast<std::size_t>(row)].input_tokens.back());
         }
+    }
+
+    // 3. Coupled ADP decode with 9 odd-seq_id rows (eager B_slot=9 vs graph bucket 10) and
+    //    distinct per-row grammar masks -> decode_outputs must return exact per-request tokens.
+    {
+        auto opt                   = parallel_options(file);
+        opt.max_batch_size         = 10;
+        opt.enable_graph           = true;
+        opt.parallel.dp_size       = 2;
+        opt.parallel.tp_size       = 2;
+        opt.parallel.adp_size      = 2;
+        opt.parallel.ep_size       = 4;
+        opt.parallel.etp_size      = 1;
+        opt.parallel.vocab_tp_size = 1;
+        opt.moe_backend            = "ep_dense_agrs";
+        opt.speculative            = model::SpeculativeKind::None;
+        opt.rank                   = ranks.rank;
+        Qwen35InstanceState state(opt);
+        const auto st_stride =
+            ((state.ctx_layout.compiled.device_state_bytes + 4095U) / 4096U) * 4096U;
+        for (std::uint32_t t = 0; t < state.ctx_layout.compiled.paged_tracks.size(); ++t) {
+            for (std::uint32_t row = 0; row < 10; ++row) {
+                const auto offset = static_cast<std::int32_t>(((16U + 10U * t + row) << 20) / 256);
+                copy_bytes(state.aux_pool.device_page_table_span(t).subspan(
+                               row * state.aux_pool.max_logical_pages() * sizeof(offset),
+                               sizeof(offset)),
+                           {reinterpret_cast<const std::byte*>(&offset), sizeof(offset)},
+                           state.dev_ctx.compute_view());
+            }
+        }
+
+        const auto replica     = state.topo.rank(opt.rank).dp.rank;
+        const auto vocab_words = (state.weights.token_domain() + 31U) / 32U;
+        model::StepCommand dec0{};
+        dec0.step_id           = 30U;
+        dec0.replica_id        = 0U;
+        dec0.mode              = model::StepMode::Decode;
+        dec0.is_decode_step    = true;
+        dec0.use_graph         = true;
+        dec0.graph_bucket_rows = 10U;
+        for (int i = 0; i < 9; ++i) {
+            model::SequenceStepWork w{};
+            w.request_id       = static_cast<std::uint64_t>(2 * i + 1);
+            w.seq_id           = static_cast<std::uint64_t>(2 * i + 1); // all on adp_rank = 1
+            w.table_row        = static_cast<std::uint32_t>(i);
+            w.kind             = model::SequenceWorkKind::Decode;
+            w.token_offset     = 0U;
+            w.token_count      = 1U;
+            w.input_tokens     = {10 + i};
+            w.zero_init_state  = true;
+            w.src_state_offset = static_cast<std::uint64_t>(i) * st_stride;
+            w.dst_state_offset = static_cast<std::uint64_t>(i) * st_stride;
+            w.sample           = true;
+            w.has_grammar_mask = true;
+            std::vector<std::uint32_t> mask(vocab_words, 0U);
+            const std::uint32_t target_tok = static_cast<std::uint32_t>(100 + i);
+            mask[target_tok / 32U]         = 1U << (target_tok % 32U);
+            w.grammar_mask                 = std::move(mask);
+            dec0.work.push_back(std::move(w));
+        }
+        model::StepCommand dec1{};
+        dec1.step_id           = 30U;
+        dec1.replica_id        = 1U;
+        dec1.mode              = model::StepMode::ZeroSource;
+        dec1.is_decode_step    = true;
+        dec1.use_graph         = true;
+        dec1.graph_bucket_rows = 10U;
+
+        model::CollectiveEnvelope env{};
+        env.step_id          = 30U;
+        env.flight_slot      = 0U;
+        env.replica_commands = {dec0, dec1};
+        state.gpu_backend->submit_envelope(env);
+        const auto outs = finish_step(state);
+        if (replica == 0U) {
+            REQUIRE(outs.size() == 9U);
+            for (std::size_t i = 0; i < 9U; ++i) {
+                REQUIRE(outs[i].generated_tokens.size() == 1U);
+                CHECK(outs[i].seq_id == static_cast<std::uint64_t>(2 * i + 1));
+                CHECK(outs[i].generated_tokens[0] == static_cast<TokenId>(100 + i));
+            }
+        }
+    }
+
+    // 4. Coupled hybrid Decode (Replica 0) + Prefill (Replica 1) must select ONE uniform
+    //    MoeRegime::Prefill across both replicas, even after pure-Decode graph capture.
+    {
+        struct EpRegimeSpy final : comm::MoeBackendPlugin {
+            std::shared_ptr<comm::MoeBackendPlugin> inner =
+                comm::MoeBackendRegistry::instance().find("ep_dense_agrs");
+            mutable std::vector<comm::MoeRegime> observed;
+
+            struct Backend final : comm::MoeBackend {
+                std::unique_ptr<comm::MoeBackend> impl;
+                std::vector<comm::MoeRegime>* observed;
+                comm::MoeRegime regime;
+                std::string_view name() const noexcept override { return "ep_regime_spy"; }
+                std::size_t workspace_bytes(const comm::MoeTopologySpec& s) const override {
+                    return impl->workspace_bytes(s);
+                }
+                void prepare(const comm::MoeTopologySpec& s) override {
+                    regime = s.regime;
+                    impl->prepare(s);
+                }
+                comm::MoeOverflowResult dispatch_and_compute(const comm::MoeDispatchInput& in,
+                                                             const ExpertBankDeviceView& exp,
+                                                             Tensor out, MemorySpan ws,
+                                                             const ExecutionView& exec) override {
+                    observed->push_back(regime);
+                    return impl->dispatch_and_compute(in, exp, out, ws, exec);
+                }
+                void update_eplb(const comm::MoeEplbTable& t, const ExecutionView& e) override {
+                    impl->update_eplb(t, e);
+                }
+            };
+            std::string_view name() const noexcept override { return "ep_regime_spy"; }
+            int priority(const comm::MoeTopologySpec& s) const noexcept override {
+                return inner && inner->priority(s) >= 0 ? 0 : -1;
+            }
+            std::unique_ptr<comm::MoeBackend> create(const comm::MoeTopologySpec& s) const override {
+                auto b      = std::make_unique<Backend>();
+                b->impl     = inner->create(s);
+                b->observed = &observed;
+                return b;
+            }
+        };
+        const auto spy = std::make_shared<EpRegimeSpy>();
+        comm::MoeBackendRegistry::instance().register_plugin(spy);
+
+        auto opt              = parallel_options(file);
+        opt.enable_graph      = true;
+        opt.parallel.dp_size  = 2;
+        opt.parallel.tp_size  = 2;
+        opt.parallel.ep_size  = 2;
+        opt.parallel.etp_size = 2;
+        opt.moe_backend       = spy->name();
+        opt.speculative       = model::SpeculativeKind::None;
+        opt.rank              = ranks.rank;
+        Qwen35InstanceState state(opt);
+        bind_pages(state);
+
+        // Step A: pure coupled Decode (eager on synthetic_pair): both replicas must use Decode.
+        auto make_dec_cmd = [](std::uint64_t sid, std::uint32_t rep, int row, int tok,
+                               bool use_graph) {
+            model::StepCommand c{};
+            c.step_id           = sid;
+            c.replica_id        = rep;
+            c.mode              = model::StepMode::Decode;
+            c.is_decode_step    = true;
+            c.use_graph         = use_graph;
+            c.graph_bucket_rows = 1U;
+            auto w              = prompt_row(row, 0, 1);
+            w.kind              = model::SequenceWorkKind::Decode;
+            w.input_tokens      = {tok};
+            w.sample            = true;
+            c.work.push_back(std::move(w));
+            return c;
+        };
+        spy->observed.clear();
+        model::CollectiveEnvelope env{};
+        env.step_id          = 40U;
+        env.flight_slot      = 0U;
+        env.replica_commands = {make_dec_cmd(40U, 0U, 0, 10, false),
+                                make_dec_cmd(40U, 1U, 1, 11, false)};
+        state.gpu_backend->submit_envelope(env);
+        (void)finish_step(state);
+        CHECK(spy->observed == std::vector<comm::MoeRegime>{comm::MoeRegime::Decode,
+                                                            comm::MoeRegime::Decode});
+
+        // Step B: hybrid Decode (Replica 0, B=1, use_graph=true) + Prefill (Replica 1, N=1).
+        // Both replicas MUST stay eager (no capture on synthetic_pair!) with MoeRegime::Prefill.
+        model::StepCommand pre1{};
+        pre1.step_id    = 41U;
+        pre1.replica_id = 1U;
+        pre1.mode       = model::StepMode::Prefill;
+        pre1.work.push_back(prompt_row(1, 0, 1));
+        spy->observed.clear();
+        env.step_id          = 41U;
+        env.replica_commands = {make_dec_cmd(41U, 0U, 0, 12, true), pre1};
+        state.gpu_backend->submit_envelope(env);
+        (void)finish_step(state);
+        CHECK(spy->observed == std::vector<comm::MoeRegime>{comm::MoeRegime::Prefill,
+                                                            comm::MoeRegime::Prefill});
     }
 }

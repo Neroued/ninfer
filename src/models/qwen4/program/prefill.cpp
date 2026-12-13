@@ -30,6 +30,7 @@ void Qwen4StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
 
     RaggedTextStepInput rin{};
     rin.slot_tokens        = std::max<std::int32_t>(1, si.max_tokens);
+    rin.moe_regime         = si.domain_any_ragged ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode;
     rin.microbatch_id      = cmd.microbatch_id;
     rin.graph_capture_mode = false;
     rin.zero_source        = true;

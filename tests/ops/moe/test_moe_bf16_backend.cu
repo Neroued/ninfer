@@ -1,13 +1,23 @@
 #include "cuda_bridge.h"
 #include "moe_test_helpers.cuh"
+#include "ninfer/comm/collective.h"
 #include "ninfer/comm/moe.h"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 
 #include <doctest.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 using namespace ninfer;
@@ -388,4 +398,289 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
         CHECK(mn.rel_l2 < 1.5e-2);
         CHECK(mn.cosine > 0.9998);
     }
+}
+
+namespace {
+
+// Minimal single-GPU 2-rank in-process CollectiveGroup for verifying EP backends end-to-end.
+struct TwoRankEpExchange {
+    struct Payload {
+        comm::CollectiveCall call;
+        std::vector<std::byte> bytes;
+    };
+    std::promise<Payload> slots[2];
+};
+
+struct TwoRankEpGroup final : comm::CollectiveGroup {
+    model::GroupId id_;
+    std::uint32_t rank_;
+    std::shared_ptr<std::mutex> mu_;
+    std::shared_ptr<std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>> rounds_;
+    std::uint64_t seq_ = 0;
+
+    TwoRankEpGroup(
+        model::GroupId id, std::uint32_t rank, std::shared_ptr<std::mutex> mu,
+        std::shared_ptr<std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>>
+            rounds)
+        : id_(id), rank_(rank), mu_(std::move(mu)), rounds_(std::move(rounds)) {}
+
+    std::string_view backend_name() const noexcept override { return "test_two_rank_ep"; }
+    model::GroupId group_id() const noexcept override { return id_; }
+    std::uint32_t rank() const noexcept override { return rank_; }
+    std::uint32_t size() const noexcept override { return 2U; }
+    StreamDomain stream_domain() const noexcept override { return StreamDomain::Compute; }
+    Locality locality() const noexcept override { return Locality{}; }
+    model::GroupFabricProfile fabric_profile() const noexcept override { return {}; }
+    comm::SymmetricWindowHandle register_window(MemorySpan s) override { return {1, s}; }
+    void unregister_window(comm::SymmetricWindowHandle) noexcept override {}
+    void exchange(std::span<const comm::PeerTransfer>, const ExecutionView*,
+                  comm::CommExecutionHint) override {
+        throw std::logic_error("unexpected exchange");
+    }
+    void variable_all_to_all(const comm::DeviceVarlenAllToAll&, const ExecutionView*,
+                             comm::CommExecutionHint) override {
+        throw std::logic_error("unexpected variable_all_to_all");
+    }
+
+    void enqueue(const comm::CollectiveCall& c, ConstMemorySpan src, MemorySpan dst,
+                 const ExecutionView* exec, comm::CommExecutionHint) override {
+        const auto stream = cuda_stream_of(*exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<std::byte> local(src.bytes);
+        if (src.bytes > 0U) {
+            CUDA_CHECK(cudaMemcpy(local.data(), src.data, src.bytes, cudaMemcpyDeviceToHost));
+        }
+        std::shared_ptr<TwoRankEpExchange> ex;
+        const std::uint64_t round_id = seq_++;
+        {
+            std::lock_guard lock(*mu_);
+            auto& slot = (*rounds_)[round_id];
+            if (!slot) { slot = std::make_shared<TwoRankEpExchange>(); }
+            ex = slot;
+        }
+        auto peer_fut = ex->slots[1U - rank_].get_future();
+        ex->slots[rank_].set_value({c, local});
+        REQUIRE(peer_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        const auto peer = peer_fut.get();
+        REQUIRE(peer.call == c);
+        REQUIRE(peer.bytes.size() == local.size());
+
+        const std::array<const std::vector<std::byte>*, 2> pkts = {
+            rank_ == 0U ? &local : &peer.bytes,
+            rank_ == 1U ? &local : &peer.bytes,
+        };
+        std::vector<std::byte> out(dst.bytes);
+        if (c.operation == comm::Collective::AllGather) {
+            REQUIRE(dst.bytes == local.size() * 2U);
+            std::memcpy(out.data(), pkts[0]->data(), local.size());
+            std::memcpy(out.data() + local.size(), pkts[1]->data(), local.size());
+        } else if (c.operation == comm::Collective::AllReduce ||
+                   c.operation == comm::Collective::ReduceScatter) {
+            REQUIRE(c.dtype == DType::BF16);
+            const std::size_t off =
+                (c.operation == comm::Collective::AllReduce) ? 0U : rank_ * dst.bytes;
+            REQUIRE(off + dst.bytes <= local.size());
+            for (std::size_t j = 0; j < dst.bytes; j += 2U) {
+                std::uint16_t a{}, b{};
+                std::memcpy(&a, pkts[0]->data() + off + j, 2U);
+                std::memcpy(&b, pkts[1]->data() + off + j, 2U);
+                const std::uint16_t s =
+                    float_to_bf16_bits_rn(bf16_bits_to_float(a) + bf16_bits_to_float(b));
+                std::memcpy(out.data() + j, &s, 2U);
+            }
+        } else {
+            throw std::logic_error("unsupported collective in TwoRankEpGroup");
+        }
+        if (dst.bytes > 0U) {
+            CUDA_CHECK(cudaMemcpy(dst.data, out.data(), dst.bytes, cudaMemcpyHostToDevice));
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibration") {
+    DeviceContext ctx(0);
+    constexpr std::int32_t H = 256, I = 256, E = 2, K = 1, T = 2;
+    constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
+
+    // Construct +1.0 NVFP4 weights (code 0x22 -> +1.0, E4M3 scale 0x38 -> +1.0, matrix_scale = 1.0)
+    // and a router control matrix that strictly routes every positive token to expert 0.
+    auto d_gu = DeviceSyntheticBank::create(ctx, QType::NVFP4, layout, E, 2 * I, H, 9201);
+    auto d_dn = DeviceSyntheticBank::create(ctx, QType::NVFP4, layout, E, H, I, 9202);
+    for (auto* bank : {&d_gu, &d_dn}) {
+        const auto& view = bank->dev_matrix_view;
+        CUDA_CHECK(cudaMemset(bank->dev_buf.data(), 0x22, E * view.code_stride));
+        CUDA_CHECK(cudaMemset(bank->dev_buf.data() + bank->host.parent.geometry.scale_offset,
+                              0x38, E * view.scale_stride));
+        const std::array<float, 2> ones{1.0F, 1.0F};
+        CUDA_CHECK(cudaMemcpy(bank->dev_matrix_scales.data(), ones.data(), sizeof(ones),
+                              cudaMemcpyHostToDevice));
+    }
+
+    // Router control: row 0 = +1, row 1 = -1 -> softmax strictly selects expert 0 with weight 1.0.
+    auto d_ctrl = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H,
+                                              9203, 0.1F);
+    {
+        std::vector<std::uint16_t> ctrl_h(static_cast<std::size_t>(E) * H);
+        for (int h = 0; h < H; ++h) {
+            ctrl_h[h]     = float_to_bf16_bits_rn(1.0F);
+            ctrl_h[H + h] = float_to_bf16_bits_rn(-1.0F);
+        }
+        CUDA_CHECK(cudaMemcpy(d_ctrl.dev_buf.data(), ctrl_h.data(), ctrl_h.size() * 2U,
+                              cudaMemcpyHostToDevice));
+    }
+
+    // Input x = 3/1024 everywhere:
+    // - Under unit divisor d=1: E4M3(3/1024 / 6) = 2^-11 < 2^-10 (half of min subnormal 2^-9) -> 0!
+    // - Under d=512: E4M3(512 * 3/1024 / 6) = E4M3(0.25) = 0.25 exact, E2M1 = 6 exact -> x = 3/1024!
+    //   gate = up = 256 * (3/1024) = 0.75, SwiGLU(0.75, 0.75) = 0.75 * 0.75 / (1 + exp(-0.75)),
+    //   out = 256 * SwiGLU(0.75, 0.75) ~= 97.798.
+    constexpr float kX      = 3.0F / 1024.0F;
+    const double gate_ref   = static_cast<double>(H) * static_cast<double>(kX);
+    const double mid_ref    = gate_ref * gate_ref / (1.0 + std::exp(-gate_ref));
+    const double expected_y = static_cast<double>(I) * mid_ref;
+
+    std::vector<std::uint16_t> h_x(static_cast<std::size_t>(H) * T, float_to_bf16_bits_rn(kX));
+    DeviceBuffer d_x(ctx.device_id(), h_x.size() * 2U);
+    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+
+    DeviceBuffer d_cal_het(ctx.device_id(), 2U * sizeof(float));
+    DeviceBuffer d_cal_one(ctx.device_id(), 1U * sizeof(float));
+    const std::array<float, 2> h_het{512.0F, 256.0F};
+    const std::array<float, 1> h_one{512.0F};
+    CUDA_CHECK(cudaMemcpy(d_cal_het.data(), h_het.data(), sizeof(h_het), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cal_one.data(), h_one.data(), sizeof(h_one), cudaMemcpyHostToDevice));
+
+    ExpertBankDeviceView bank{d_gu.dev_matrix_view, d_dn.dev_matrix_view, E, MemoryKind::Device,
+                              ctx.device_id()};
+    auto plugin = comm::MoeBackendRegistry::instance().find("ep_dense_agrs");
+    REQUIRE(plugin != nullptr);
+
+    enum class CalMode { PerExpert512_256, UniformScalar512, SingleElemTable512, UnitScalar1 };
+    for (bool replicated : {false, true}) {
+        CAPTURE(replicated);
+        for (auto mode : {CalMode::PerExpert512_256, CalMode::UniformScalar512,
+                          CalMode::SingleElemTable512, CalMode::UnitScalar1}) {
+            CAPTURE(static_cast<int>(mode));
+            auto mu     = std::make_shared<std::mutex>();
+            auto rounds = std::make_shared<
+                std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>>();
+            TwoRankEpGroup g0(model::GroupId{7}, 0U, mu, rounds);
+            TwoRankEpGroup g1(model::GroupId{7}, 1U, mu, rounds);
+
+            auto make_topo = [&](std::uint32_t ep_rank, comm::CollectiveGroup* g) {
+                comm::MoeTopologySpec s{};
+                s.num_global_experts   = E;
+                s.top_k                = K;
+                s.hidden_size          = H;
+                s.intermediate_size    = I;
+                s.ep_rank              = ep_rank;
+                s.ep_size              = 2U;
+                s.etp_size             = 1U;
+                s.max_tokens_per_step  = T;
+                s.weight_qtype         = QType::NVFP4;
+                s.down_weight_qtype    = QType::NVFP4;
+                s.weight_layout        = layout;
+                s.down_weight_layout   = layout;
+                s.gate_up_policy       = ActivationPolicy::AllowA4;
+                s.down_policy          = ActivationPolicy::AllowA4;
+                s.routing              = {H, E, K, MoeRoutingKind::TopKSoftmax, false, true, 1.0F,
+                                          1e-20F, 1, 1};
+                s.shared.kind          = SharedExpertKind::None;
+                s.epilogue             = MoeEpilogue::Write;
+                s.ep_group             = g;
+                s.device_context       = &ctx;
+                s.ep_input_replicated  = replicated;
+                return s;
+            };
+            const auto t0 = make_topo(0U, &g0);
+            const auto t1 = make_topo(1U, &g1);
+            auto b0       = plugin->create(t0);
+            auto b1       = plugin->create(t1);
+            b0->prepare(t0);
+            b1->prepare(t1);
+
+            DeviceBuffer ws0(ctx.device_id(), b0->workspace_bytes(t0));
+            DeviceBuffer ws1(ctx.device_id(), b1->workspace_bytes(t1));
+            DeviceBuffer out0(ctx.device_id(), H * T * 2U);
+            DeviceBuffer out1(ctx.device_id(), H * T * 2U);
+
+            comm::MoeDispatchInput din{};
+            din.hidden              = make_dev_tensor(d_x, DType::BF16, {H, T});
+            din.routing_weights     = MoeRoutingInputs{d_ctrl.dev_single_weight, Tensor{}};
+            din.epilogue            = MoeEpilogue::Write;
+            din.active_tokens       = T;
+            din.slot_tokens         = T;
+            din.ep_input_replicated = replicated;
+            if (mode == CalMode::PerExpert512_256) {
+                din.calibration.gate_up_scales = reinterpret_cast<const float*>(d_cal_het.data());
+                din.calibration.gate_up_count  = E;
+            } else if (mode == CalMode::UniformScalar512) {
+                din.calibration.gate_up_scalar = 512.0F;
+            } else if (mode == CalMode::SingleElemTable512) {
+                din.calibration.gate_up_scales = reinterpret_cast<const float*>(d_cal_one.data());
+                din.calibration.gate_up_count  = 1U;
+            } else {
+                din.calibration.gate_up_scalar = 1.0F;
+            }
+            din.calibration.down_scalar = 1.0F;
+
+            auto run_rank = [&](comm::MoeBackend& backend, DeviceBuffer& ws_buf,
+                                DeviceBuffer& out_buf) {
+                auto exec = ctx.compute_view();
+                Tensor to = make_dev_tensor(out_buf, DType::BF16, {H, T});
+                const auto r = backend.dispatch_and_compute(din, bank, to, ws_buf.span(), exec);
+                REQUIRE(!r.overflowed);
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            };
+            auto f1 = std::async(std::launch::async, [&] { run_rank(*b1, ws1, out1); });
+            run_rank(*b0, ws0, out0);
+            f1.get();
+
+            for (auto* ob : {&out0, &out1}) {
+                std::vector<std::uint16_t> got(static_cast<std::size_t>(H) * T);
+                CUDA_CHECK(cudaMemcpy(got.data(), ob->data(), ob->size(), cudaMemcpyDeviceToHost));
+                for (std::uint16_t bits : got) {
+                    const float val = bf16_bits_to_float(bits);
+                    if (mode == CalMode::UnitScalar1) {
+                        CHECK(val == 0.0F);
+                    } else {
+                        CHECK(val == doctest::Approx(expected_y).epsilon(0.05));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("slice_token_validity maps mid-row slices accurately and rejects invalid inputs") {
+    DeviceContext ctx(0);
+    auto exec = ctx.compute_view();
+    // 3 rows x W=2, valid_columns = [1, 2, 1] -> global bits [1, 0, 1, 1, 1, 0]
+    const std::array<std::int32_t, 3> h_vcol{1, 2, 1};
+    DeviceBuffer d_vcol(ctx.device_id(), sizeof(h_vcol));
+    CUDA_CHECK(cudaMemcpy(d_vcol.data(), h_vcol.data(), sizeof(h_vcol), cudaMemcpyHostToDevice));
+    Tensor t_vcol = make_dev_tensor(d_vcol, DType::I32, {3});
+
+    DeviceBuffer d_out(ctx.device_id(), 3U * sizeof(std::int32_t));
+    Tensor t_out = make_dev_tensor(d_out, DType::I32, {3});
+
+    // Slice 0: [0..3) -> [1, 0, 1]
+    slice_token_validity(t_vcol, 2, 0, t_out, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    std::array<std::int32_t, 3> got{};
+    CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), sizeof(got), cudaMemcpyDeviceToHost));
+    CHECK(got == std::array<std::int32_t, 3>{1, 0, 1});
+
+    // Slice 1: [3..6) -> [1, 1, 0]
+    slice_token_validity(t_vcol, 2, 3, t_out, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), sizeof(got), cudaMemcpyDeviceToHost));
+    CHECK(got == std::array<std::int32_t, 3>{1, 1, 0});
+
+    // Reject out-of-range slice and aliased output
+    CHECK_THROWS_AS(slice_token_validity(t_vcol, 2, 4, t_out, exec), std::invalid_argument);
+    CHECK_THROWS_AS(slice_token_validity(t_vcol, 0, 0, t_out, exec), std::invalid_argument);
+    CHECK_THROWS_AS(slice_token_validity(t_vcol, 2, 0, t_vcol, exec), std::invalid_argument);
 }

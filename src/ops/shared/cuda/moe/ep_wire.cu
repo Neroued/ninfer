@@ -821,4 +821,58 @@ void ep_add_shared_and_epilogue(const void* routed_bf16, const void* shared_out_
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+__global__ void slice_token_validity_kernel(const std::int32_t* valid_columns,
+                                            std::int32_t tokens_per_row, std::int32_t col_begin,
+                                            std::int32_t local_tokens, std::int32_t* local_valid) {
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (t >= local_tokens) { return; }
+    const std::int32_t g   = col_begin + t;
+    const std::int32_t row = g / tokens_per_row;
+    const std::int32_t col = g % tokens_per_row;
+    local_valid[t]         = (col < valid_columns[row]) ? 1 : 0;
+}
+} // namespace
+
+void slice_token_validity(const Tensor& valid_columns, std::int32_t tokens_per_row,
+                          std::int32_t col_begin, Tensor& local_valid,
+                          const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("slice_token_validity: invalid ExecutionView"); }
+    if (tokens_per_row <= 0 || col_begin < 0) {
+        throw std::invalid_argument("slice_token_validity: invalid tokens_per_row or col_begin");
+    }
+    if (valid_columns.data == nullptr || valid_columns.dtype != DType::I32 ||
+        valid_columns.ne[1] != 1 || valid_columns.ne[2] != 1 || valid_columns.ne[3] != 1 ||
+        !valid_columns.is_contiguous() || !is_device_memory(valid_columns.memory_kind) ||
+        valid_columns.device_id != exec.device_id() || valid_columns.ne[0] <= 0) {
+        throw std::invalid_argument("slice_token_validity: invalid valid_columns tensor");
+    }
+    if (local_valid.data == nullptr || local_valid.dtype != DType::I32 ||
+        local_valid.ne[1] != 1 || local_valid.ne[2] != 1 || local_valid.ne[3] != 1 ||
+        !local_valid.is_contiguous() || !is_device_memory(local_valid.memory_kind) ||
+        local_valid.device_id != exec.device_id()) {
+        throw std::invalid_argument("slice_token_validity: invalid local_valid tensor");
+    }
+    const std::int32_t local_tokens = local_valid.ne[0];
+    if (local_tokens <= 0) { return; }
+    const std::int64_t total_cols =
+        static_cast<std::int64_t>(valid_columns.ne[0]) * static_cast<std::int64_t>(tokens_per_row);
+    if (static_cast<std::int64_t>(col_begin) + static_cast<std::int64_t>(local_tokens) >
+        total_cols) {
+        throw std::invalid_argument("slice_token_validity: slice exceeds valid_columns domain");
+    }
+    const auto src_lo = reinterpret_cast<std::uintptr_t>(valid_columns.data);
+    const auto src_hi = src_lo + valid_columns.bytes();
+    const auto dst_lo = reinterpret_cast<std::uintptr_t>(local_valid.data);
+    const auto dst_hi = dst_lo + local_valid.bytes();
+    if (src_lo < dst_hi && dst_lo < src_hi) {
+        throw std::invalid_argument("slice_token_validity: output must not alias valid_columns");
+    }
+    const std::uint32_t grid = (static_cast<std::uint32_t>(local_tokens) + 127U) / 128U;
+    slice_token_validity_kernel<<<grid, 128U, 0, cuda_stream_of(exec)>>>(
+        static_cast<const std::int32_t*>(valid_columns.data), tokens_per_row, col_begin,
+        local_tokens, static_cast<std::int32_t*>(local_valid.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops

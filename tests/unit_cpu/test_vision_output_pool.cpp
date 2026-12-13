@@ -315,4 +315,49 @@ TEST_CASE("Vision cache identity follows file bytes and preprocessing options") 
     CHECK(cache.stats().misses == 3);
 }
 
+TEST_CASE("VisionOutputPool rejects overlapping uncommitted batches on same pool") {
+    constexpr std::size_t kBpf        = 256U;
+    constexpr std::uint32_t kBlkFeats = 64U;
+    constexpr std::uint32_t kTotalBlk = 1U;
+    const std::size_t blk_bytes       = kBpf * kBlkFeats;
+    std::vector<std::byte> storage(kTotalBlk * blk_bytes, std::byte{0});
+    MemorySpan backing{storage.data(), storage.size(), MemoryKind::Cpu, -1};
+    VisionOutputPool pool(VisionOutputPoolConfig{kBpf, kBlkFeats, kTotalBlk}, backing);
+
+    const Hash128 kX{11, 22};
+    const Hash128 kY{33, 44};
+    {
+        VisionOutputPool::Batch seed(pool);
+        REQUIRE(seed.acquire_or_lookup(kX, 64U).needs_encode);
+        seed.commit();
+    }
+    pool.release_pin(kX);
+    REQUIRE(pool.stats().cold_entries == 1U);
+    REQUIRE(pool.stats().pinned_entries == 0U);
+
+    // Uncommitted Batch A re-pins cold key X; overlapping Batch B must be rejected
+    // so A's rollback cannot later undo B's committed pin.
+    {
+        VisionOutputPool::Batch batch_a(pool);
+        REQUIRE(batch_a.acquire_or_lookup(kX, 64U).cache_hit);
+        VisionOutputPool::Batch batch_b(pool);
+        CHECK_THROWS_AS((void)batch_b.acquire_or_lookup(kX, 64U), std::logic_error);
+        CHECK_THROWS_AS((void)batch_b.acquire_or_lookup(kY, 64U), std::logic_error);
+    }
+    // Batch A rolled back cleanly -> X returned to cold LRU and sequential Batch C succeeds.
+    CHECK(pool.stats().cold_entries == 1U);
+    CHECK(pool.stats().pinned_entries == 0U);
+    {
+        VisionOutputPool::Batch batch_c(pool);
+        REQUIRE(batch_c.acquire_or_lookup(kX, 64U).cache_hit);
+        batch_c.commit();
+    }
+    CHECK(pool.stats().cold_entries == 0U);
+    CHECK(pool.stats().pinned_entries == 1U);
+    {
+        VisionOutputPool::Batch batch_d(pool);
+        CHECK_THROWS_AS((void)batch_d.acquire_or_lookup(kY, 64U), std::runtime_error);
+    }
+}
+
 } // namespace

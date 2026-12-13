@@ -385,18 +385,28 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     ops::StateImageBatchView state_view_act{};
     ops::RaggedBatchView batch_act{};
 
+    // Unified communication slot widths: under coupled DP (cross-replica EP/VTP),
+    // every replica and ADP lane uses the domain maximum so ZeroSource and active
+    // ADP lanes submit identical collective counts.
+    const std::int32_t text_slot =
+        si.coupled ? std::max(use_adp ? adp_n_slot : N, si.max_tokens)
+                   : (use_adp ? adp_n_slot : N);
+    const std::int32_t mtp_slot =
+        si.coupled ? std::max(use_adp ? adp_max_mtp_pairs : n_pairs, si.max_mtp_pairs)
+                   : (use_adp ? adp_max_mtp_pairs : n_pairs);
+
     if (adp_zero_local) {
         RaggedTextStepInput rin{};
-        rin.slot_tokens   = adp_n_slot;
+        rin.slot_tokens   = text_slot;
         rin.zero_source   = true;
         rin.microbatch_id = cmd.microbatch_id;
         st.text_exec->forward_ragged(rin, norm_h, nullptr, ws, exec);
         if (st.weights.owns_lm_head && st.mtp_exec != nullptr &&
-            st.ctx_layout.mtp_kv_track_id != UINT32_MAX && adp_max_mtp_pairs > 0) {
+            st.ctx_layout.mtp_kv_track_id != UINT32_MAX && mtp_slot > 0) {
             ops::RaggedBatchView empty_rb{};
             ops::PagedKvTrackView empty_kv{};
             st.mtp_exec->forward_ragged_history(Tensor{}, Tensor{}, Tensor{}, Tensor{}, empty_rb,
-                                                empty_kv, ws, exec, adp_max_mtp_pairs, true);
+                                                empty_kv, ws, exec, mtp_slot, true);
         }
     } else {
         state_view_act.arena_base  = arena_span(ctx.device_arena);
@@ -567,7 +577,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             rin.vision_features = vis_feats_t;
             rin.vision_dst_cols = vis_cols_t;
             rin.microbatch_id   = cmd.microbatch_id;
-            rin.slot_tokens     = use_adp ? adp_n_slot : (si.coupled ? si.max_tokens : N);
+            rin.slot_tokens     = text_slot;
 
             const auto outputs = PrefillOutputs::allocate(
                 ws, H, N, st.weights.owns_lm_head && B_samp > 0, st.mtp_exec != nullptr,
@@ -629,13 +639,9 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                 auto mtp_kv = st.ctx_layout.bind_paged_track(
                     st.ctx_layout.mtp_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
                     local_cp_rank, local_cp_size);
-                const std::int32_t mtp_slot =
-                    use_adp ? adp_max_mtp_pairs : (si.coupled ? si.max_mtp_pairs : n_pairs);
                 st.mtp_exec->forward_ragged_history(pids_t, phid_t, pen_t, cpout.rope, cpout.ragged,
                                                     mtp_kv, ws, exec, mtp_slot, false);
-            } else if ((use_adp && adp_max_mtp_pairs > 0) ||
-                       (si.coupled && si.max_mtp_pairs > 0)) {
-                const std::int32_t mtp_slot = use_adp ? adp_max_mtp_pairs : si.max_mtp_pairs;
+            } else if (mtp_slot > 0 && (use_adp || si.coupled)) {
                 ops::RaggedBatchView empty_rb{};
                 ops::PagedKvTrackView empty_kv{};
                 st.mtp_exec->forward_ragged_history(Tensor{}, Tensor{}, Tensor{}, Tensor{},

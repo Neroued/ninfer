@@ -99,14 +99,20 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
         for (std::int32_t cnt : per_lane) { adp_n_slot = std::max(adp_n_slot, cnt); }
         if (active_work.empty()) {
-            // Zero-local ADP lane still participates in collective FFN / VTP / sampling.
+            // Zero-local ADP lane still participates in collective FFN / VTP / MTP.
+            const std::int32_t empty_slot =
+                si.coupled ? std::max(adp_n_slot, si.max_tokens) : adp_n_slot;
             RaggedTextStepInput rin{};
-            rin.slot_tokens        = std::max<std::int32_t>(1, adp_n_slot);
+            rin.slot_tokens        = std::max<std::int32_t>(1, empty_slot);
             rin.microbatch_id      = cmd.microbatch_id;
             rin.graph_capture_mode = false;
             rin.zero_source        = true;
             Tensor dummy_h{};
             st.text_exec->forward_ragged(rin, dummy_h, ws, exec);
+            if (st.weights.owns_lm_head && st.mtp_exec != nullptr && si.coupled &&
+                si.max_mtp_pairs > 0) {
+                st.mtp_exec->materialize_history_zero_source(si.max_mtp_pairs, ws, exec);
+            }
             slot_had_output[cmd.flight_slot]    = false;
             slot_output_layout[cmd.flight_slot] = OutputStagingLayout{};
             return StepSubmitStatus::Completed;
@@ -157,7 +163,8 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         bind_qwen4_context(st.ctx_layout, arena_span(ctx.device_arena), ctx.aux_pool, local_cp_rank);
     const std::int32_t N = view.tokens;
     const std::int32_t slot_tokens =
-        use_adp ? std::max(N, adp_n_slot) : (si.coupled ? std::max(N, si.max_tokens) : N);
+        si.coupled ? std::max(use_adp ? std::max(N, adp_n_slot) : N, si.max_tokens)
+                   : (use_adp ? std::max(N, adp_n_slot) : N);
 
     const bool use_async_ple = (st.ple_driver != nullptr && st.ple_driver->requires_handoff());
     if (use_async_ple) {

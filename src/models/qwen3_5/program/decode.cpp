@@ -500,7 +500,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_batched_step(const GpuStepContext& 
     const bool is_spec =
         (cmd.mode == model::StepMode::SpeculativeVerify) || (is_zero_src && si.domain_is_spec);
     if (!is_zero_src && rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr) {
-        return execute_adp_batched_step(ctx, is_spec);
+        return execute_adp_batched_step(ctx, si, is_spec);
     }
 
     const auto b = pack_batched_step(ctx, si, is_spec);
@@ -535,7 +535,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
 
     if (!b.is_spec) {
         if (b.is_adp) {
-            run_adp_decode_body(cmd, b, ws, exec);
+            run_adp_decode_body(cmd, si, b, ws, exec);
         } else {
             run_decode_split_body(cmd, si, b, ws, exec);
         }
@@ -565,7 +565,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
 
     // 4-Stage Speculative Verify (shared heavy SpecTarget graph across unconstrained & grammar!)
     if (b.is_adp) {
-        run_adp_spec_proposal(cmd, b, ws, exec);
+        run_adp_spec_proposal(cmd, si, b, ws, exec);
     } else {
         run_spec_proposal_stage(cmd, b, ws, exec);
     }
@@ -603,7 +603,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     }
 
     if (b.is_adp) {
-        run_adp_spec_target(cmd, b, ws, exec);
+        run_adp_spec_target(cmd, si, b, ws, exec);
     } else {
         run_spec_target_stage(cmd, b, ws, exec);
     }
@@ -621,7 +621,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
 
     auto run_decision = [&](const BatchedStepBinding& db, bool verify_head_only) {
         if (db.is_adp) {
-            run_adp_spec_decision(db, ws, exec, verify_head_only);
+            run_adp_spec_decision(si, db, ws, exec, verify_head_only);
         } else {
             run_spec_decision_stage(db, ws, exec, verify_head_only);
         }

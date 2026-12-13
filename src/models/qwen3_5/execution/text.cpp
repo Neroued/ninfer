@@ -12,6 +12,7 @@
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "ninfer/ops/linear_attention/gdn.h"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/normalization.h"
 #include "ninfer/ops/rope.h"
 
@@ -101,6 +102,28 @@ bool full_sp(const model::RankIdentity& rank) {
     // A lone ReduceScatter has to include every attention and FFN projection shard.
     return rank.sp.size > 1 && rank.sp.size == rank.tp.size && rank.sp.size == rank.attn_tp.size;
 }
+
+ops::MoeTokenValidity slice_local_validity(ops::MoeTokenValidity validity, int col_begin,
+                                           int local_tokens, WorkspaceArena& ws,
+                                           const ExecutionView& exec) {
+    if (validity.valid_columns.data == nullptr || local_tokens <= 0) { return {}; }
+    const int tpr = validity.tokens_per_row;
+    if (tpr <= 0) {
+        throw std::invalid_argument("Qwen35: invalid MoeTokenValidity tokens_per_row");
+    }
+    if (col_begin % tpr == 0 && local_tokens % tpr == 0) {
+        const int row_begin = col_begin / tpr;
+        const int row_count = local_tokens / tpr;
+        Tensor sub(validity.valid_columns.memory_span().subspan(
+                       static_cast<std::size_t>(row_begin) * sizeof(std::int32_t),
+                       static_cast<std::size_t>(row_count) * sizeof(std::int32_t)),
+                   DType::I32, {row_count});
+        return ops::MoeTokenValidity{sub, tpr};
+    }
+    Tensor local_mask = ws.alloc_tensor(DType::I32, {local_tokens});
+    ops::slice_token_validity(validity.valid_columns, tpr, col_begin, local_mask, exec);
+    return ops::MoeTokenValidity{local_mask, 1};
+}
 } // namespace
 
 MoeTokenLayout::MoeTokenLayout(const model::RankIdentity& rank, const ParallelCommBindings& comm)
@@ -136,6 +159,9 @@ std::size_t MoeTokenLayout::workspace_bytes(int hidden, int max_tokens,
         (void)plan.alloc_tensor(DType::BF16, {hidden, max_tokens}); // padded lane
         (void)plan.alloc_tensor(DType::I32, {max_tokens});          // masked row indices
     }
+    if (!gather_adp_ && !gather_sp_ && full_sp(rank_)) {
+        (void)plan.alloc_tensor(DType::I32, {max_tokens}); // sliced per-token SP validity mask
+    }
     if (gather_adp_ || gather_sp_ || rank_.ep.size > 1) {
         (void)plan.alloc_tensor(DType::BF16, {hidden, cols}); // gathered or empty residual
     }
@@ -156,6 +182,11 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     int slots        = std::max({1, tokens, slot_tokens});
     int active       = tokens;
     int offset       = 0;
+    if (gather_sp_ && rank_.ep.size > 1U) {
+        // Every EP peer (active SP, short non-SP, or ZeroSource) must derive the same
+        // aligned communication width from the domain slot count.
+        slots = align_up_i32(slots, rank_.sp.size);
+    }
     Tensor output    = residual;
     Tensor rows{};
     // For a masked batch, copy only valid tokens in both directions. Empty and padded
@@ -185,8 +216,8 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
         group_all_gather(comm_.adp_group, lane, output, exec);
     } else if (gather_sp_ && sp_active) {
         offset = tokens * static_cast<int>(rank_.sp.rank);
-        slots  = tokens * static_cast<int>(rank_.sp.size);
-        active = slots;
+        active = tokens * static_cast<int>(rank_.sp.size);
+        slots  = std::max(slots, active);
         output = ws.alloc_tensor(DType::BF16, {hidden, active});
         common::TokenPartition::all_gather_uniform(residual, output, *comm_.sp_group, exec);
     } else if (!tokens) {
@@ -207,7 +238,14 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
         ops::SharedExpertWeights{weights.shared_gate_up.weight, weights.shared_down.weight};
     din.calibration = weights.calibration;
     din.epilogue    = ops::MoeEpilogue::AddResidual;
-    if (active && !gather_adp_) din.exec_options.validity = validity;
+    if (active && !gather_adp_) {
+        if (!gather_sp_ && sp_active && validity.valid_columns.data != nullptr) {
+            din.exec_options.validity = slice_local_validity(
+                validity, tokens * static_cast<int>(rank_.sp.rank), tokens, ws, exec);
+        } else {
+            din.exec_options.validity = validity;
+        }
+    }
     din.active_tokens       = static_cast<std::uint32_t>(active);
     din.host_experts        = weights.host_experts;
     din.offload_bank        = bank;
@@ -254,6 +292,10 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
 
     const std::uint32_t rep_stage = std::max(1U, tp_size_ * pcp_size_);
     vtp_replicas_                 = (vtp_size_ > rep_stage) ? (vtp_size_ / rep_stage) : 1U;
+    if (adp_size_ > 1U && vtp_replicas_ > 1U) {
+        throw std::invalid_argument(
+            "Qwen35TextExecutor: cross-replica VTP with ADP lacks slot alignment");
+    }
     if (attn_tp_ > 1U) {
         gdn_shard_sz_ = attn_tp_;
         gdn_group_    = comm_.attn_tp_group;
@@ -466,6 +508,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
                 const auto cols  = local_cols(lanes);
                 (void)s.alloc_tensor(DType::BF16, {H, cols}); // slice_out
                 (void)s.alloc_tensor(DType::BF16, {H, cols}); // hnorm
+                (void)s.alloc_tensor(DType::I32, {cols});     // sliced validity mask
                 (void)s.alloc_tensor(DType::BF16, {H, cols * static_cast<int>(lanes)});
             } else {
                 const MoeTokenLayout layout(topo_.rank(rank_), comm_);
@@ -1210,6 +1253,10 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                                                                    lw.moe.shared_down.weight};
                 din.calibration         = lw.moe.calibration;
                 din.epilogue            = ops::MoeEpilogue::Write;
+                if (valid_columns.data != nullptr) {
+                    din.exec_options.validity = slice_local_validity(
+                        {valid_columns, tokens_per_row}, slice_begin, slice_len, ws, exec);
+                }
                 din.active_tokens       = static_cast<std::uint32_t>(slice_len);
                 din.host_experts        = lw.moe.host_experts;
                 din.offload_bank        = lw.moe.offload_bank;

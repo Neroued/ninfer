@@ -366,18 +366,25 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     StepSubmitStatus execute_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
 
     // Slot-aligned zero-alloc ADP > 1 execution (Decode, SplitHead, MTP, DFlash, 4-stage Grammar, Graph).
-    [[nodiscard]] BatchedStepBinding pack_adp_batched_step(const GpuStepContext& ctx, bool is_spec);
-    void run_adp_decode_body(const model::StepCommand& cmd, const BatchedStepBinding& b,
-                             WorkspaceArena& ws, const ExecutionView& exec);
+    [[nodiscard]] BatchedStepBinding pack_adp_batched_step(const GpuStepContext& ctx,
+                                                           const EnvelopeSyncInfo& si,
+                                                           bool is_spec);
+    void run_adp_decode_body(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,
+                             const BatchedStepBinding& b, WorkspaceArena& ws,
+                             const ExecutionView& exec);
     void run_adp_decode_head(const BatchedStepBinding& b, WorkspaceArena& ws,
                              const ExecutionView& exec);
-    void run_adp_spec_proposal(const model::StepCommand& cmd, const BatchedStepBinding& b,
-                               WorkspaceArena& ws, const ExecutionView& exec);
-    void run_adp_spec_target(const model::StepCommand& cmd, const BatchedStepBinding& b,
-                             WorkspaceArena& ws, const ExecutionView& exec);
-    void run_adp_spec_decision(const BatchedStepBinding& b, WorkspaceArena& ws,
-                               const ExecutionView& exec, bool capture_verify_head_only = false);
-    StepSubmitStatus execute_adp_batched_step(const GpuStepContext& ctx, bool is_spec);
+    void run_adp_spec_proposal(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,
+                               const BatchedStepBinding& b, WorkspaceArena& ws,
+                               const ExecutionView& exec);
+    void run_adp_spec_target(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,
+                             const BatchedStepBinding& b, WorkspaceArena& ws,
+                             const ExecutionView& exec);
+    void run_adp_spec_decision(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
+                               WorkspaceArena& ws, const ExecutionView& exec,
+                               bool capture_verify_head_only = false);
+    StepSubmitStatus execute_adp_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
+                                              bool is_spec);
 
     StepSubmitStatus execute_step(const GpuStepContext& ctx) override;
     [[nodiscard]] std::optional<model::DecisionNeeded>

@@ -159,6 +159,7 @@ VisionOutputPool::Batch::~Batch() {
         for (auto block : it->second.blocks) pool_.free_blocks_.push_back(block);
         pool_.entries_.erase(it);
     }
+    if (pool_.active_batch_ == this) { pool_.active_batch_ = nullptr; }
 }
 
 void VisionOutputPool::Batch::commit() noexcept {
@@ -169,12 +170,16 @@ void VisionOutputPool::Batch::commit() noexcept {
     }
     pending_.clear();
     repinned_.clear();
+    if (pool_.active_batch_ == this) { pool_.active_batch_ = nullptr; }
 }
 
 VisionAcquireResult VisionOutputPool::Batch::acquire_or_lookup(Hash128 key,
                                                                std::uint32_t feature_count) {
     if (feature_count == 0U) {
         throw std::invalid_argument("VisionOutputPool::acquire_or_lookup: zero feature_count");
+    }
+    if (pool_.active_batch_ != nullptr && pool_.active_batch_ != this) {
+        throw std::logic_error("VisionOutputPool: overlapping uncommitted batch on same pool");
     }
     if (auto it = pool_.entries_.find(key); it != pool_.entries_.end()) {
         Entry& ent = it->second;
@@ -186,7 +191,8 @@ VisionAcquireResult VisionOutputPool::Batch::acquire_or_lookup(Hash128 key,
             }
             if (!ent.pinned) {
                 repinned_.splice(repinned_.end(), pool_.cold_lru_, ent.lru_it);
-                ent.pinned = true;
+                ent.pinned         = true;
+                pool_.active_batch_ = this;
             }
             ++pool_.hits_;
             return VisionAcquireResult{.cache_hit = true, .blocks = ent.blocks};
@@ -230,6 +236,7 @@ VisionAcquireResult VisionOutputPool::Batch::acquire_or_lookup(Hash128 key,
     pending_.push_back(key);
     pool_.entries_.emplace(key, std::move(ent));
     free.resize(free.size() - need_blocks);
+    pool_.active_batch_ = this;
     ++pool_.misses_;
     return VisionAcquireResult{.needs_encode = true, .blocks = std::move(blocks)};
 }
@@ -245,6 +252,7 @@ void VisionOutputPool::release_pin(Hash128 key) noexcept {
 void VisionOutputPool::reset_all() noexcept {
     entries_.clear();
     cold_lru_.clear();
+    active_batch_ = nullptr;
     free_blocks_.clear();
     free_blocks_.reserve(cfg_.total_blocks);
     for (std::uint32_t b = cfg_.total_blocks; b-- > 0U;) {

@@ -40,14 +40,19 @@ __device__ __forceinline__ __nv_bfloat16 hc_bf16_upd_scalar(__nv_bfloat16 res, _
 
 inline int choose_bf16_down_split_k(const common::ChipHardwareProfile& hw, int sm, int H, int R,
                                     int BT, int BR, int BK) noexcept {
+    // On compact-SM LPDDR5X (Spark), M >= 321 saturates SMs at sk=1 (zero partial traffic & k2b).
+    if (hw.sm_count <= 64 && sm >= 321) { return 1; }
     const int k_tiles    = (H * kStreams) / BK;
-    const int base_tiles = (R / BR) * ((sm + BT - 1) / BT);
+    const int base_tiles = ((R + BR - 1) / BR) * ((sm + BT - 1) / BT);
     const int target_sk  = std::max(1, (hw.sm_count * 2 + base_tiles - 1) / std::max(base_tiles, 1));
     const int max_sk_k   = std::max(1, k_tiles / 2);
     const std::size_t bytes_per_sk = static_cast<std::size_t>(sm) * static_cast<std::size_t>(R) * 4U;
     const int max_sk_l2 =
         std::max(1, static_cast<int>((hw.l2_bytes / 4U) / std::max<std::size_t>(bytes_per_sk, 1U)));
-    return std::min({target_sk, max_sk_k, max_sk_l2, 32});
+    int sk = std::min({target_sk, max_sk_k, max_sk_l2, 32});
+    // Snap down to exact divisor of k_tiles so every split executes balanced K-steps (zero stragglers).
+    while (sk > 1 && (k_tiles % sk) != 0) { --sk; }
+    return sk;
 }
 
 // ============================================================================
@@ -431,6 +436,7 @@ __global__ __launch_bounds__(256) void hc_bf16_k1_norm_inject_kernel(
 struct alignas(128) Bf16TmaDescs {
     CUtensorMap w_map;
     CUtensorMap x_map;
+    CUtensorMap inj_map;
 };
 
 inline CUtensorMap make_bf16_tma_2d(const __nv_bfloat16* ptr, int rows, int k, int box_rows,
@@ -480,30 +486,38 @@ __device__ __forceinline__ int bf16_tma_swizzle_col(int row, int col) {
     return col ^ ((row & 7) << 3);
 }
 
-// Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (saturates 100% of SMs from M=5 to M=2048!).
-template <int R, int BR, int BT, int WarpsR, int WarpsT, int Stages, int MinBlocks = 2>
+// Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (predicated BR + optional fused inject_w tile!).
+template <int R, int BR, int BT, int WarpsR, int WarpsT, int Stages, int MinBlocks = 2,
+          bool FusedInject = false>
 __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, MinBlocks) void hc_bf16_k2_down_tma_splitk_kernel(
     const __grid_constant__ Bf16TmaDescs maps, float* __restrict__ partials,
-    __nv_bfloat16* __restrict__ direct_latent, int K, int M, int sk) {
+    __nv_bfloat16* __restrict__ direct_latent, float* __restrict__ inj_partials,
+    float* __restrict__ direct_injection, int K, int M, int sk) {
     constexpr int kBK            = 64;
     constexpr int kConsumerWarps = WarpsR * WarpsT;
     constexpr int kWarpR         = BR / WarpsR;
     constexpr int kWarpT         = BT / WarpsT;
     constexpr int kMmaR          = kWarpR / 16;
     constexpr int kMmaT          = kWarpT / 8;
-    constexpr int kOpBytes       = Stages * (BR + BT) * kBK * 2;
-    constexpr int kOpAligned     = (kOpBytes + 127) / 128 * 128;
-    static_assert(R % BR == 0 && kWarpR % 16 == 0 && kWarpT % 8 == 0);
+    constexpr int kOpBytes          = Stages * (BR + BT) * kBK * 2;
+    constexpr int kOpAligned        = (kOpBytes + 127) / 128 * 128;
+    constexpr int kDownRTiles       = (R + BR - 1) / BR;
+    constexpr int kHalfR            = BR / 2;
+    constexpr bool kTailHalf        = ((R % BR) == kHalfR) && (kHalfR >= 16);
+    constexpr bool kPackInjectInTail = FusedInject && kTailHalf;
+    constexpr int kTotalRTiles      = kDownRTiles + ((FusedInject && !kPackInjectInTail) ? 1 : 0);
+    static_assert(kWarpR % 16 == 0 && kWarpT % 8 == 0);
 
     const int tid      = static_cast<int>(threadIdx.x);
-    const int r_tiles  = R / BR;
     const int t_tiles  = (M + BT - 1) / BT;
-    const int base     = r_tiles * t_tiles;
-    const int part        = static_cast<int>(blockIdx.x) / base;
-    const int tile_id     = static_cast<int>(blockIdx.x) % base;
-    const int r_tile      = tile_id % r_tiles;
-    const int t_tile      = tile_id / r_tiles;
-    const int row0     = r_tile * BR;
+    const int base     = kTotalRTiles * t_tiles;
+    const int part     = static_cast<int>(blockIdx.x) / base;
+    const int tile_id  = static_cast<int>(blockIdx.x) % base;
+    const int r_tile   = tile_id % kTotalRTiles;
+    const int t_tile   = tile_id / kTotalRTiles;
+    const bool is_inj  = FusedInject && !kPackInjectInTail && (r_tile == kDownRTiles);
+    const bool is_tail = kTailHalf && (r_tile == kDownRTiles - 1);
+    const int row0     = is_inj ? 0 : (r_tile * BR);
     const int tok0     = t_tile * BT;
     const int total_kt = K / kBK;
     const int kt_begin = (part * total_kt) / sk;
@@ -529,19 +543,52 @@ __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, MinBlocks) void hc_bf16
 
     if (tid < 32) {
         if (tid == 0) {
-            // Prefetch Stage-0 weight tile BEFORE PDL wait on Kernel 1!
-            common::cta_mbarrier_arrive_expect_tx(full + 0, (BR + BT) * kBK * 2);
-            common::tma_load_2d(a_buf, &maps.w_map, kt_begin * kBK, row0, full + 0);
-            pdl::wait_for_dependencies();
-            common::tma_load_2d(b_buf, &maps.x_map, kt_begin * kBK, tok0, full + 0);
-            for (int kt = 1; kt < k_steps; ++kt) {
-                const int st = kt % Stages;
-                common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
-                common::cta_mbarrier_arrive_expect_tx(full + st, (BR + BT) * kBK * 2);
-                common::tma_load_2d(a_buf + st * BR * kBK, &maps.w_map, (kt_begin + kt) * kBK,
-                                    row0, full + st);
-                common::tma_load_2d(b_buf + st * BT * kBK, &maps.x_map, (kt_begin + kt) * kBK,
-                                    tok0, full + st);
+            if constexpr (kTailHalf) {
+                const int w_rows = is_tail ? (kHalfR + (kPackInjectInTail ? 16 : 0)) : BR;
+                const int tx     = (w_rows + BT) * kBK * 2;
+                common::cta_mbarrier_arrive_expect_tx(full + 0, tx);
+                common::tma_load_2d(a_buf, &maps.w_map, kt_begin * kBK, row0, full + 0);
+                if (!is_tail) {
+                    common::tma_load_2d(a_buf + kHalfR * kBK, &maps.w_map, kt_begin * kBK,
+                                        row0 + kHalfR, full + 0);
+                } else if constexpr (kPackInjectInTail) {
+                    common::tma_load_2d(a_buf + kHalfR * kBK, &maps.inj_map, kt_begin * kBK, 0,
+                                        full + 0);
+                }
+                pdl::wait_for_dependencies();
+                common::tma_load_2d(b_buf, &maps.x_map, kt_begin * kBK, tok0, full + 0);
+                for (int kt = 1; kt < k_steps; ++kt) {
+                    const int st = kt % Stages;
+                    common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
+                    common::cta_mbarrier_arrive_expect_tx(full + st, tx);
+                    common::tma_load_2d(a_buf + st * BR * kBK, &maps.w_map, (kt_begin + kt) * kBK,
+                                        row0, full + st);
+                    if (!is_tail) {
+                        common::tma_load_2d(a_buf + (st * BR + kHalfR) * kBK, &maps.w_map,
+                                            (kt_begin + kt) * kBK, row0 + kHalfR, full + st);
+                    } else if constexpr (kPackInjectInTail) {
+                        common::tma_load_2d(a_buf + (st * BR + kHalfR) * kBK, &maps.inj_map,
+                                            (kt_begin + kt) * kBK, 0, full + st);
+                    }
+                    common::tma_load_2d(b_buf + st * BT * kBK, &maps.x_map, (kt_begin + kt) * kBK,
+                                        tok0, full + st);
+                }
+            } else {
+                const CUtensorMap* amap = is_inj ? &maps.inj_map : &maps.w_map;
+                // Prefetch Stage-0 weight tile BEFORE PDL wait on Kernel 1!
+                common::cta_mbarrier_arrive_expect_tx(full + 0, (BR + BT) * kBK * 2);
+                common::tma_load_2d(a_buf, amap, kt_begin * kBK, row0, full + 0);
+                pdl::wait_for_dependencies();
+                common::tma_load_2d(b_buf, &maps.x_map, kt_begin * kBK, tok0, full + 0);
+                for (int kt = 1; kt < k_steps; ++kt) {
+                    const int st = kt % Stages;
+                    common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
+                    common::cta_mbarrier_arrive_expect_tx(full + st, (BR + BT) * kBK * 2);
+                    common::tma_load_2d(a_buf + st * BR * kBK, amap, (kt_begin + kt) * kBK, row0,
+                                        full + st);
+                    common::tma_load_2d(b_buf + st * BT * kBK, &maps.x_map, (kt_begin + kt) * kBK,
+                                        tok0, full + st);
+                }
             }
         }
         return;
@@ -593,6 +640,43 @@ __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, MinBlocks) void hc_bf16
 
     if (c_warp == 0 && lane == 0) { pdl::trigger_dependents(); }
 
+    if constexpr (FusedInject) {
+        if (is_inj) {
+            if (wr == 0) {
+                const int r0 = lane >> 2;
+                if (r0 < kStreams) {
+                    const std::int64_t p_base = static_cast<std::int64_t>(part) * M * kStreams;
+#pragma unroll
+                    for (int mt = 0; mt < kMmaT; ++mt) {
+                        const int t0  = tok0 + wt * kWarpT + mt * 8 + 2 * (lane & 3);
+                        const auto& c = acc[0][mt];
+                        if (direct_injection != nullptr) {
+                            if (t0 < M) {
+                                direct_injection[static_cast<std::int64_t>(t0) * kStreams + r0] =
+                                    2.0F * common::sigmoid(c[0] * 0.25F);
+                            }
+                            if (t0 + 1 < M) {
+                                direct_injection[static_cast<std::int64_t>(t0 + 1) * kStreams + r0] =
+                                    2.0F * common::sigmoid(c[1] * 0.25F);
+                            }
+                        } else {
+                            if (t0 < M) {
+                                inj_partials[p_base + static_cast<std::int64_t>(t0) * kStreams + r0] =
+                                    c[0];
+                            }
+                            if (t0 + 1 < M) {
+                                inj_partials[p_base +
+                                             static_cast<std::int64_t>(t0 + 1) * kStreams + r0] =
+                                    c[1];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     if (direct_latent != nullptr) {
 #pragma unroll
         for (int mr = 0; mr < kMmaR; ++mr) {
@@ -603,21 +687,40 @@ __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, MinBlocks) void hc_bf16
                 const int t0  = tok0 + wt * kWarpT + mt * 8 + 2 * (lane & 3);
                 const auto& c = acc[mr][mt];
                 if (t0 < M) {
-                    direct_latent[static_cast<std::int64_t>(t0) * R + r0] =
-                        __float2bfloat16_rn(common::silu(c[0] * 0.25F));
-                    direct_latent[static_cast<std::int64_t>(t0) * R + r1] =
-                        __float2bfloat16_rn(common::silu(c[2] * 0.25F));
+                    if (r0 < R) {
+                        direct_latent[static_cast<std::int64_t>(t0) * R + r0] =
+                            __float2bfloat16_rn(common::silu(c[0] * 0.25F));
+                    } else if constexpr (kPackInjectInTail) {
+                        if (r0 < R + kStreams) {
+                            direct_injection[static_cast<std::int64_t>(t0) * kStreams + (r0 - R)] =
+                                2.0F * common::sigmoid(c[0] * 0.25F);
+                        }
+                    }
+                    if (r1 < R) {
+                        direct_latent[static_cast<std::int64_t>(t0) * R + r1] =
+                            __float2bfloat16_rn(common::silu(c[2] * 0.25F));
+                    }
                 }
                 if (t0 + 1 < M) {
-                    direct_latent[static_cast<std::int64_t>(t0 + 1) * R + r0] =
-                        __float2bfloat16_rn(common::silu(c[1] * 0.25F));
-                    direct_latent[static_cast<std::int64_t>(t0 + 1) * R + r1] =
-                        __float2bfloat16_rn(common::silu(c[3] * 0.25F));
+                    if (r0 < R) {
+                        direct_latent[static_cast<std::int64_t>(t0 + 1) * R + r0] =
+                            __float2bfloat16_rn(common::silu(c[1] * 0.25F));
+                    } else if constexpr (kPackInjectInTail) {
+                        if (r0 < R + kStreams) {
+                            direct_injection[static_cast<std::int64_t>(t0 + 1) * kStreams +
+                                             (r0 - R)] = 2.0F * common::sigmoid(c[1] * 0.25F);
+                        }
+                    }
+                    if (r1 < R) {
+                        direct_latent[static_cast<std::int64_t>(t0 + 1) * R + r1] =
+                            __float2bfloat16_rn(common::silu(c[3] * 0.25F));
+                    }
                 }
             }
         }
     } else {
-        const std::int64_t p_base = static_cast<std::int64_t>(part) * M * R;
+        const std::int64_t p_base    = static_cast<std::int64_t>(part) * M * R;
+        const std::int64_t inj_pbase = static_cast<std::int64_t>(part) * M * kStreams;
 #pragma unroll
         for (int mr = 0; mr < kMmaR; ++mr) {
             const int r0 = row0 + wr * kWarpR + mr * 16 + (lane >> 2);
@@ -627,22 +730,39 @@ __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, MinBlocks) void hc_bf16
                 const int t0  = tok0 + wt * kWarpT + mt * 8 + 2 * (lane & 3);
                 const auto& c = acc[mr][mt];
                 if (t0 < M) {
-                    partials[p_base + static_cast<std::int64_t>(t0) * R + r0] = c[0];
-                    partials[p_base + static_cast<std::int64_t>(t0) * R + r1] = c[2];
+                    if (r0 < R) { partials[p_base + static_cast<std::int64_t>(t0) * R + r0] = c[0]; }
+                    else if constexpr (kPackInjectInTail) {
+                        if (r0 < R + kStreams) {
+                            inj_partials[inj_pbase + static_cast<std::int64_t>(t0) * kStreams +
+                                         (r0 - R)] = c[0];
+                        }
+                    }
+                    if (r1 < R) { partials[p_base + static_cast<std::int64_t>(t0) * R + r1] = c[2]; }
                 }
                 if (t0 + 1 < M) {
-                    partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r0] = c[1];
-                    partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r1] = c[3];
+                    if (r0 < R) {
+                        partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r0] = c[1];
+                    } else if constexpr (kPackInjectInTail) {
+                        if (r0 < R + kStreams) {
+                            inj_partials[inj_pbase +
+                                         static_cast<std::int64_t>(t0 + 1) * kStreams + (r0 - R)] =
+                                c[1];
+                        }
+                    }
+                    if (r1 < R) {
+                        partials[p_base + static_cast<std::int64_t>(t0 + 1) * R + r1] = c[3];
+                    }
                 }
             }
         }
     }
 }
 
-// Kernel 2b: L2 Split-K Reduce + SiLU(0.25*u) -> L2-hot BF16 latent [R, M].
-template <int R>
+// Kernel 2b: L2 Split-K Reduce + SiLU(0.25*u) -> L2-hot BF16 latent [R, M] (+ optional fused inject reduce).
+template <int R, bool FusedInject = false>
 __global__ __launch_bounds__(256) void hc_bf16_k2b_reduce_silu_kernel(
-    const float* __restrict__ partials, __nv_bfloat16* __restrict__ latent, int M, int sk) {
+    const float* __restrict__ partials, __nv_bfloat16* __restrict__ latent,
+    const float* __restrict__ inj_partials, float* __restrict__ next_injection, int M, int sk) {
     constexpr int kPairs     = R / 2;
     const int tid            = static_cast<int>(threadIdx.x);
     const int t              = static_cast<int>(blockIdx.x);
@@ -664,6 +784,15 @@ __global__ __launch_bounds__(256) void hc_bf16_k2b_reduce_silu_kernel(
         common::store_vec(
             latent + t_off + r,
             __floats2bfloat162_rn(common::silu(acc.x * 0.25F), common::silu(acc.y * 0.25F)));
+    }
+    if constexpr (FusedInject) {
+        if (tid < kStreams) {
+            const std::int64_t istep = static_cast<std::int64_t>(M) * kStreams;
+            const std::int64_t ioff  = static_cast<std::int64_t>(t) * kStreams + tid;
+            float s                  = 0.0F;
+            for (int p = 0; p < sk; ++p) { s += inj_partials[static_cast<std::int64_t>(p) * istep + ioff]; }
+            next_injection[ioff] = 2.0F * common::sigmoid(s * 0.25F);
+        }
     }
 }
 
@@ -944,14 +1073,19 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
         return;
     }
 
-    // Regime C: M >= 5 -> L2-Slabbed Split-K BF16 TMA Pipeline (PDL-chained)!
-    const int slab_max = compute_hc_l2_slab(hw, H, R, /*fp8_a8=*/false);
-    for (int off = 0; off < M; off += slab_max) {
-        const int sm   = std::min(slab_max, M - off);
-        auto scope     = workspace.scope();
-        const bool use_128 = (sm >= 512 && R >= 512 && (R % 128 == 0) && hw.sm_count > 64);
-        const int d_bt     = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : (use_128 ? 128 : 64));
-        const int d_br     = (sm <= 32) ? 32 : (use_128 ? 128 : 64);
+    // Regime C: M >= 3 -> L2-Slabbed Split-K BF16 TMA Pipeline (PDL-chained)!
+    // For standalone hc_mix (!combine && HasInject), fuse inject_w as an extra TMA r-tile in k2
+    // so we completely skip the redundant k1 DRAM sweep of input [4*H, M]!
+    const bool fuse_inject_in_k2 = !combine && HasInject;
+    const int slab_max           = compute_hc_l2_slab(hw, H, R, /*fp8_a8=*/false);
+    for (int off = 0; off < M;) {
+        const int sm            = std::min(slab_max, M - off);
+        auto scope              = workspace.scope();
+        const bool spark_dir128 = (hw.sm_count <= 64 && sm >= 513 && R >= 256);
+        const bool use_128      = (sm >= 512 && R >= 512 && (R % 128 == 0) && hw.sm_count > 64);
+        const int d_bt =
+            (sm <= 32) ? 16 : ((sm <= 128) ? 32 : (use_128 ? 128 : 64));
+        const int d_br = (sm <= 32) ? 32 : ((use_128 || spark_dir128) ? 128 : 64);
         const int sk   = choose_bf16_down_split_k(hw, sm, H, R, d_bt, d_br, 64);
 
         auto* norm_buf = combine ? reinterpret_cast<__nv_bfloat16*>(
@@ -961,10 +1095,22 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                                                         256)
                                            .data)
                                  : nullptr;
-        auto* partials = reinterpret_cast<float*>(
-            workspace
-                .alloc_bytes(static_cast<std::size_t>(sk) * sm * R * sizeof(float), 256)
-                .data);
+        auto* partials = (sk > 1)
+                             ? reinterpret_cast<float*>(
+                                   workspace
+                                       .alloc_bytes(static_cast<std::size_t>(sk) * sm * R *
+                                                        sizeof(float),
+                                                    256)
+                                       .data)
+                             : nullptr;
+        auto* inj_partials = (fuse_inject_in_k2 && sk > 1)
+                                 ? reinterpret_cast<float*>(
+                                       workspace
+                                           .alloc_bytes(static_cast<std::size_t>(sk) * sm *
+                                                            kStreams * sizeof(float),
+                                                        256)
+                                           .data)
+                                 : nullptr;
         auto* latent_buf = reinterpret_cast<__nv_bfloat16*>(
             workspace.alloc_bytes(static_cast<std::size_t>(sm) * R * 2U, 256).data);
 
@@ -989,42 +1135,59 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                                 ? static_cast<const __nv_bfloat16*>(next_norm_weight->data)
                                 : nullptr;
 
-        // Kernel 1: Combine + Norm + Inject (or Inject only for hc_mix)
-        const auto run_k1 = [&]<bool Comb, bool Un, bool InP>() {
-            hc_bf16_k1_norm_inject_kernel<H, Comb, Un, InP, HasInject><<<sm, 256, 0, stream>>>(
-                in_s, blk_s, inj_s, gn_p, inject_w, upd_s, norm_buf, next_s, epsilon);
-            CUDA_CHECK(cudaGetLastError());
-        };
-        if (!combine) {
-            if constexpr (HasInject) { run_k1.template operator()<false, true, false>(); }
-        }
-        else if (unit) {
-            if (in_place) { run_k1.template operator()<true, true, true>(); }
-            else { run_k1.template operator()<true, true, false>(); }
-        } else {
-            if (in_place) { run_k1.template operator()<true, false, true>(); }
-            else { run_k1.template operator()<true, false, false>(); }
+        // Kernel 1: Combine + Norm + Inject (skipped completely for standalone hc_mix/hc_final!)
+        if (combine) {
+            const auto run_k1 = [&]<bool Un, bool InP>() {
+                hc_bf16_k1_norm_inject_kernel<H, true, Un, InP, HasInject><<<sm, 256, 0, stream>>>(
+                    in_s, blk_s, inj_s, gn_p, inject_w, upd_s, norm_buf, next_s, epsilon);
+                CUDA_CHECK(cudaGetLastError());
+            };
+            if (unit) {
+                if (in_place) { run_k1.template operator()<true, true>(); }
+                else { run_k1.template operator()<true, false>(); }
+            } else {
+                if (in_place) { run_k1.template operator()<false, true>(); }
+                else { run_k1.template operator()<false, false>(); }
+            }
         }
 
         const auto* z_ptr = combine ? norm_buf : in_s;
 
-        // Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (PDL-dependent on Kernel 1)
+        // Kernel 2: L2-Resident Split-K 2D TMA BF16 Down (+ fused inject_w tile when !combine && HasInject)
         {
-            const auto launch_k2 = [&]<int BR, int BT, int WarpsR, int WarpsT, int Stages, int MinBlocks>() {
-                constexpr int kOpA    = ((Stages * (BR + BT) * 64 * 2) + 127) / 128 * 128;
-                constexpr int kSmem   = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
-                constexpr auto kernel =
-                    hc_bf16_k2_down_tma_splitk_kernel<R, BR, BT, WarpsR, WarpsT, Stages, MinBlocks>;
-                const Bf16TmaDescs maps{
-                    make_bf16_tma_2d(down_w, R, H * kStreams, BR, 64),
+            const auto launch_k2_impl = [&]<int BR, int BT, int WarpsR, int WarpsT, int Stages,
+                                            int MinBlocks, bool FuseInj>() {
+                constexpr int kOpA       = ((Stages * (BR + BT) * 64 * 2) + 127) / 128 * 128;
+                constexpr int kSmem      = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
+                constexpr bool kTailHalf = ((R % BR) == (BR / 2)) && ((BR / 2) >= 16);
+                constexpr bool kPackInj  = FuseInj && kTailHalf;
+                constexpr auto kernel    = hc_bf16_k2_down_tma_splitk_kernel<
+                    R, BR, BT, WarpsR, WarpsT, Stages, MinBlocks, FuseInj>;
+                Bf16TmaDescs maps{
+                    make_bf16_tma_2d(down_w, R, H * kStreams, kTailHalf ? (BR / 2) : BR, 64),
                     make_bf16_tma_2d(z_ptr, sm, H * kStreams, BT, 64),
+                    {},
                 };
+                if constexpr (FuseInj) {
+                    maps.inj_map =
+                        make_bf16_tma_2d(inject_w, kStreams, H * kStreams, kPackInj ? 16 : BR, 64);
+                }
                 const int dyn_smem = common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
-                const int blocks   = sk * (R / BR) * ((sm + BT - 1) / BT);
+                const int r_tiles  = (R + BR - 1) / BR + ((FuseInj && !kPackInj) ? 1 : 0);
+                const int blocks   = sk * r_tiles * ((sm + BT - 1) / BT);
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(blocks), dim3((WarpsR * WarpsT + 1) * 32),
                      static_cast<std::size_t>(dyn_smem), stream},
-                    kernel, maps, partials, (sk == 1 ? latent_buf : nullptr), H * kStreams, sm, sk));
+                    kernel, maps, partials, (sk == 1 ? latent_buf : nullptr), inj_partials,
+                    (FuseInj && sk == 1 ? next_s : nullptr), H * kStreams, sm, sk));
+            };
+            const auto launch_k2 = [&]<int BR, int BT, int WarpsR, int WarpsT, int Stages,
+                                       int MinBlocks>() {
+                if (fuse_inject_in_k2) {
+                    launch_k2_impl.template operator()<BR, BT, WarpsR, WarpsT, Stages, MinBlocks, true>();
+                } else {
+                    launch_k2_impl.template operator()<BR, BT, WarpsR, WarpsT, Stages, MinBlocks, false>();
+                }
             };
             if (sm <= 32) {
                 launch_k2.template operator()<32, 16, 2, 1, 3, 2>();
@@ -1034,8 +1197,11 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                 if constexpr (R % 128 == 0) {
                     launch_k2.template operator()<128, 128, 4, 2, 3, 1>();
                 }
-            } else if (hw.sm_count <= 64 && sm >= 384) {
-                // Deep 5-stage TMA pipeline hides LPDDR5X DRAM latency on 48-SM Spark!
+            } else if (spark_dir128) {
+                // Predicated BR=128 BT=64 4-stage direct TMA on 48-SM Spark (matches v1 Direct128S4).
+                launch_k2.template operator()<128, 64, 4, 2, 4, 1>();
+            } else if (hw.sm_count <= 64 && sm >= 321) {
+                // Deep 5-stage direct TMA pipeline hides LPDDR5X DRAM latency on 48-SM Spark.
                 launch_k2.template operator()<64, 64, 2, 4, 5, 1>();
             } else {
                 launch_k2.template operator()<64, 64, 2, 4, 3, 2>();
@@ -1043,9 +1209,16 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
         }
 
         if (sk > 1) {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(sm), dim3(256), 0, stream}, hc_bf16_k2b_reduce_silu_kernel<R>, partials,
-                latent_buf, sm, sk));
+            if (fuse_inject_in_k2) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(sm), dim3(256), 0, stream}, hc_bf16_k2b_reduce_silu_kernel<R, true>,
+                    partials, latent_buf, inj_partials, next_s, sm, sk));
+            } else {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(sm), dim3(256), 0, stream}, hc_bf16_k2b_reduce_silu_kernel<R, false>,
+                    partials, latent_buf, static_cast<const float*>(nullptr),
+                    static_cast<float*>(nullptr), sm, sk));
+            }
         }
 
         // Kernel 3: 4D Striped TMA BF16 Up + FoldStreams Mix -> x_s [H, sm]
@@ -1059,6 +1232,7 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                 const Bf16TmaDescs maps{
                     make_bf16_striped_up_tma_4d(up_w, H, R, kF, 64),
                     make_bf16_tma_2d(latent_buf, sm, R, kBT, 64),
+                    {},
                 };
                 const int dyn_smem = common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
                 const int blocks   = (H / kF) * ((sm + kBT - 1) / kBT);
@@ -1075,6 +1249,7 @@ void launch_bf16_shape(bool combine, const Tensor& input_or_res, const Tensor* b
                 launch_k3.template operator()<32, 64, 2, 2>();
             }
         }
+        off += sm;
     }
 }
 
@@ -1107,13 +1282,18 @@ std::size_t hc_bf16_workspace_bytes(bool combine, bool has_inject, std::int32_t 
         const int slab_max  = compute_hc_l2_slab(hw, H, R, false);
         const auto check_sm = [&](int sm) {
             if (sm < kTmaCrossover) { return; }
-            const bool use_128 = (sm >= 512 && R >= 512 && (R % 128 == 0) && hw.sm_count > 64);
-            const int d_bt     = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : (use_128 ? 128 : 64));
-            const int d_br     = (sm <= 32) ? 32 : (use_128 ? 128 : 64);
-            const int sk   = choose_bf16_down_split_k(hw, sm, H, R, d_bt, d_br, 64);
-            std::size_t b =
-                common::align_up<256U>(static_cast<std::size_t>(sk) * sm * R * 4U) +
-                common::align_up<256U>(static_cast<std::size_t>(sm) * R * 2U);
+            const bool spark_dir128 = (hw.sm_count <= 64 && sm >= 513 && R >= 256);
+            const bool use_128      = (sm >= 512 && R >= 512 && (R % 128 == 0) && hw.sm_count > 64);
+            const int d_bt          = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : (use_128 ? 128 : 64));
+            const int d_br          = (sm <= 32) ? 32 : ((use_128 || spark_dir128) ? 128 : 64);
+            const int sk            = choose_bf16_down_split_k(hw, sm, H, R, d_bt, d_br, 64);
+            std::size_t b           = common::align_up<256U>(static_cast<std::size_t>(sm) * R * 2U);
+            if (sk > 1) {
+                b += common::align_up<256U>(static_cast<std::size_t>(sk) * sm * R * 4U);
+                if (!combine && has_inject) {
+                    b += common::align_up<256U>(static_cast<std::size_t>(sk) * sm * kStreams * 4U);
+                }
+            }
             if (combine) {
                 b += common::align_up<256U>(static_cast<std::size_t>(sm) * kStreams * H * 2U);
             }
@@ -1121,7 +1301,7 @@ std::size_t hc_bf16_workspace_bytes(bool combine, bool has_inject, std::int32_t 
         };
         const int hi = std::min(max_m, slab_max);
         check_sm(hi);
-        for (int bnd : {32, 64, 128, 256, 384, 512, 1024, 2048}) {
+        for (int bnd : {32, 64, 128, 256, 320, 384, 512, 1024, 2048, 4096}) {
             if (bnd <= hi) { check_sm(bnd); }
         }
     }

@@ -13,6 +13,7 @@
 #include "shared/sm12x/primitives/mma.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
@@ -48,7 +49,9 @@ inline int choose_down_split_k(const common::ChipHardwareProfile& hw, int sm, in
     const std::size_t bytes_per_sk = static_cast<std::size_t>(sm) * static_cast<std::size_t>(R) * 4U;
     const int max_sk_l2 =
         std::max(1, static_cast<int>((hw.l2_bytes / 4U) / std::max<std::size_t>(bytes_per_sk, 1U)));
-    return std::min({target_sk, max_sk_k, max_sk_l2, 32});
+    int sk = std::min({target_sk, max_sk_k, max_sk_l2, 32});
+    while (sk > 1 && (k_tiles % sk) != 0) { --sk; }
+    return sk;
 }
 
 // ============================================================================
@@ -95,6 +98,27 @@ __global__ __launch_bounds__(256) void hc_fp8_k1_down_vec(const __grid_constant_
 #pragma unroll
         for (int it = 0; it < kPreload; ++it) {
             w_pre[it] = common::load_ldg<uint4>(w_row + (it * 32 + lane) * 16);
+        }
+    } else if constexpr (HasInject) {
+        if (row < kTotalRows) {
+            const int inj_row = row - R;
+            if constexpr (InjectFp8) {
+                const auto* w_row = static_cast<const std::uint8_t*>(a.inject_weight) +
+                                    static_cast<std::int64_t>(inj_row) * kK +
+                                    static_cast<std::int64_t>(s) * H;
+#pragma unroll
+                for (int it = 0; it < kPreload; ++it) {
+                    w_pre[it] = common::load_ldg<uint4>(w_row + (it * 32 + lane) * 16);
+                }
+            } else {
+                const auto* w_row = static_cast<const __nv_bfloat16*>(a.inject_weight) +
+                                    static_cast<std::int64_t>(inj_row) * kK +
+                                    static_cast<std::int64_t>(s) * H;
+#pragma unroll
+                for (int it = 0; it < kPreload; ++it) {
+                    w_pre[it] = common::load_ldg<uint4>(w_row + (it * 32 + lane) * 8);
+                }
+            }
         }
     }
 
@@ -203,8 +227,11 @@ __global__ __launch_bounds__(256) void hc_fp8_k1_down_vec(const __grid_constant_
             const auto* w_row = static_cast<const std::uint8_t*>(a.inject_weight) +
                                 static_cast<std::int64_t>(inj_row) * kK +
                                 static_cast<std::int64_t>(s) * H;
+#pragma unroll
             for (int it = 0; it < kItersW; ++it) {
-                const uint4 bytes = common::load_ldg<uint4>(w_row + (it * 32 + lane) * 16);
+                const uint4 bytes = (it < kPreload)
+                                        ? w_pre[it]
+                                        : common::load_ldg<uint4>(w_row + (it * 32 + lane) * 16);
                 const unsigned words[4]{bytes.x, bytes.y, bytes.z, bytes.w};
                 float2 wf[8];
 #pragma unroll
@@ -234,8 +261,10 @@ __global__ __launch_bounds__(256) void hc_fp8_k1_down_vec(const __grid_constant_
             const auto* w_row = static_cast<const __nv_bfloat16*>(a.inject_weight) +
                                 static_cast<std::int64_t>(inj_row) * kK +
                                 static_cast<std::int64_t>(s) * H;
-            for (int k0 = lane * 8; k0 < H; k0 += 256) {
-                const uint4 wb = common::load_ldg<uint4>(w_row + k0);
+            constexpr int kBf16Iters = H / 256;
+            for (int it = 0; it < kBf16Iters; ++it) {
+                const int k0   = (it * 32 + lane) * 8;
+                const uint4 wb = (it < kPreload) ? w_pre[it] : common::load_ldg<uint4>(w_row + k0);
                 const auto wp  = common::load_vec<common::Bf16x8Pack>(&wb);
                 float2 wf[4];
 #pragma unroll
@@ -268,65 +297,63 @@ __global__ __launch_bounds__(256) void hc_fp8_k1_down_vec(const __grid_constant_
 }
 
 
-// Tiny 4*M-CTA combine+RMSNorm writing 40..160 KiB L2-hot norm_buf for H>=4096 M<=4!
+// Zero-SMEM 4*M-CTA combine+RMSNorm writing 40..160 KiB L2-hot norm_buf for H>=4096 M<=4!
+// Each thread holds 1 uint4 (8 BF16) in registers across reduction (H/8 = 640 threads for H=5120).
 template <int H, bool Unit, bool InPlace>
-__global__ __launch_bounds__(256) void hc_fp8_small_norm_kernel(
+__global__ __launch_bounds__(H / 8) void hc_fp8_small_norm_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ block_output,
     const float* __restrict__ prev_injection, const __nv_bfloat16* __restrict__ norm_weight,
     __nv_bfloat16* __restrict__ updated, __nv_bfloat16* __restrict__ norm_buf, float epsilon,
     bool pdl_wait) {
+    constexpr int kThreads = H / 8;
+    constexpr int kWarps   = kThreads / 32;
+    static_assert(H % 256 == 0 && kThreads <= 1024);
+
     const int tid     = static_cast<int>(threadIdx.x);
     const int row_idx = static_cast<int>(blockIdx.x);
     const int m       = row_idx >> 2;
     const int s       = row_idx & 3;
-    const int vecs    = H / 8;
+
+    const auto* w_ptr = reinterpret_cast<const uint4*>(norm_weight) + static_cast<std::int64_t>(s) * kThreads;
+    const uint4 wbits = common::load_ldg<uint4>(w_ptr + tid);
 
     if (pdl_wait) { pdl::wait_for_dependencies(); }
 
-    const auto* in_ptr  = reinterpret_cast<const uint4*>(input) + static_cast<std::int64_t>(row_idx) * vecs;
-    const auto* blk_ptr = reinterpret_cast<const uint4*>(block_output) + static_cast<std::int64_t>(m) * vecs;
-    auto* upd_ptr       = reinterpret_cast<uint4*>(updated) + static_cast<std::int64_t>(row_idx) * vecs;
-    auto* nrm_ptr       = reinterpret_cast<uint4*>(norm_buf) + static_cast<std::int64_t>(row_idx) * vecs;
-    const auto* w_ptr   = reinterpret_cast<const uint4*>(norm_weight) + static_cast<std::int64_t>(s) * vecs;
+    const auto* in_ptr  = reinterpret_cast<const uint4*>(input) + static_cast<std::int64_t>(row_idx) * kThreads;
+    const auto* blk_ptr = reinterpret_cast<const uint4*>(block_output) + static_cast<std::int64_t>(m) * kThreads;
+    auto* upd_ptr       = reinterpret_cast<uint4*>(updated) + static_cast<std::int64_t>(row_idx) * kThreads;
+    auto* nrm_ptr       = reinterpret_cast<uint4*>(norm_buf) + static_cast<std::int64_t>(row_idx) * kThreads;
     const float coeff   = Unit ? 1.0F : prev_injection[row_idx];
 
-    __shared__ __align__(16) __nv_bfloat16 sm_row[H];
-    __shared__ float sums[8];
+    __shared__ float sums[kWarps];
     __shared__ float inv_s;
 
-    float ss = 0.0F;
-    for (int v = tid; v < vecs; v += 256) {
-        const uint4 rbits = in_ptr[v];
-        auto pack         = common::load_vec<common::Bf16x8Pack>(&rbits);
-        const uint4 bbits = blk_ptr[v];
-        const auto bpack  = common::load_vec<common::Bf16x8Pack>(&bbits);
+    const uint4 rbits = in_ptr[tid];
+    auto pack         = common::load_vec<common::Bf16x8Pack>(&rbits);
+    const uint4 bbits = blk_ptr[tid];
+    const auto bpack  = common::load_vec<common::Bf16x8Pack>(&bbits);
+    float ss          = 0.0F;
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            pack.pair[p]   = hc_update_pair<Unit>(pack.pair[p], bpack.pair[p], coeff);
-            const float2 x = __bfloat1622float2(pack.pair[p]);
-            ss             = fmaf(x.x, x.x, fmaf(x.y, x.y, ss));
-        }
-        const uint4 packed = common::load_vec<uint4>(&pack);
-        reinterpret_cast<uint4*>(sm_row)[v] = packed;
-        upd_ptr[v]                          = packed;
+    for (int p = 0; p < 4; ++p) {
+        pack.pair[p]   = hc_update_pair<Unit>(pack.pair[p], bpack.pair[p], coeff);
+        const float2 x = __bfloat1622float2(pack.pair[p]);
+        ss             = fmaf(x.x, x.x, fmaf(x.y, x.y, ss));
     }
-    ss = common::block_reduce_sum<256>(ss, sums);
+    upd_ptr[tid] = common::load_vec<uint4>(&pack);
+
+    ss = common::block_reduce_sum<kThreads>(ss, sums);
     if (tid == 0) {
         inv_s = rsqrtf(ss * (1.0F / H) + epsilon);
         pdl::trigger_dependents();
     }
     __syncthreads();
-    const float inv = inv_s;
-    for (int v = tid; v < vecs; v += 256) {
-        const uint4 rbits = reinterpret_cast<const uint4*>(sm_row)[v];
-        const auto rpack  = common::load_vec<common::Bf16x8Pack>(&rbits);
-        const uint4 wbits = w_ptr[v];
-        const auto wpack  = common::load_vec<common::Bf16x8Pack>(&wbits);
-        common::Bf16x8Pack out;
+
+    const float inv  = inv_s;
+    const auto wpack = common::load_vec<common::Bf16x8Pack>(&wbits);
+    common::Bf16x8Pack out;
 #pragma unroll
-        for (int p = 0; p < 4; ++p) { out.pair[p] = hc_normalize_pair(rpack.pair[p], wpack.pair[p], inv); }
-        store_uint4_retained(nrm_ptr + v, common::load_vec<uint4>(&out));
-    }
+    for (int p = 0; p < 4; ++p) { out.pair[p] = hc_normalize_pair(pack.pair[p], wpack.pair[p], inv); }
+    store_uint4_retained(nrm_ptr + tid, common::load_vec<uint4>(&out));
 }
 
 // Zero-SMEM, 128-thread (4 rows/CTA), 644-CTA FP8 down_vec for H>=4096 M<=4!
@@ -354,6 +381,19 @@ __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
         const std::uint8_t* w_row =
             down_codes + static_cast<std::int64_t>(row) * kK + static_cast<std::int64_t>(s) * H;
         cur_w = common::load_ldg<uint4>(w_row + lane * 16);
+    } else if constexpr (HasInject) {
+        const int inj_row = row - R;
+        if constexpr (InjectFp8) {
+            const auto* w_row = static_cast<const std::uint8_t*>(inject_weight) +
+                                static_cast<std::int64_t>(inj_row) * kK +
+                                static_cast<std::int64_t>(s) * H;
+            cur_w = common::load_ldg<uint4>(w_row + lane * 16);
+        } else {
+            const auto* w_row = static_cast<const __nv_bfloat16*>(inject_weight) +
+                                static_cast<std::int64_t>(inj_row) * kK +
+                                static_cast<std::int64_t>(s) * H;
+            cur_w = common::load_ldg<uint4>(w_row + lane * 8);
+        }
     }
 
     if (pdl_wait) { pdl::wait_for_dependencies(); }
@@ -401,8 +441,12 @@ __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
             const auto* w_row = static_cast<const std::uint8_t*>(inject_weight) +
                                 static_cast<std::int64_t>(inj_row) * kK +
                                 static_cast<std::int64_t>(s) * H;
+#pragma unroll 1
             for (int it = 0; it < kItersW; ++it) {
-                const uint4 bytes = common::load_ldg<uint4>(w_row + (it * 32 + lane) * 16);
+                const uint4 bytes = cur_w;
+                if (it + 1 < kItersW) {
+                    cur_w = common::load_ldg<uint4>(w_row + ((it + 1) * 32 + lane) * 16);
+                }
                 const unsigned words[4]{bytes.x, bytes.y, bytes.z, bytes.w};
                 float2 wf[8];
 #pragma unroll
@@ -434,9 +478,15 @@ __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
             const auto* w_row = static_cast<const __nv_bfloat16*>(inject_weight) +
                                 static_cast<std::int64_t>(inj_row) * kK +
                                 static_cast<std::int64_t>(s) * H;
-            for (int k0 = lane * 8; k0 < H; k0 += 256) {
-                const uint4 wb = common::load_ldg<uint4>(w_row + k0);
-                const auto wp  = common::load_vec<common::Bf16x8Pack>(&wb);
+            constexpr int kBf16Iters = H / 256;
+#pragma unroll 1
+            for (int it = 0; it < kBf16Iters; ++it) {
+                const uint4 wb = cur_w;
+                if (it + 1 < kBf16Iters) {
+                    cur_w = common::load_ldg<uint4>(w_row + ((it + 1) * 32 + lane) * 8);
+                }
+                const int k0  = (it * 32 + lane) * 8;
+                const auto wp = common::load_vec<common::Bf16x8Pack>(&wb);
                 float2 wf[4];
 #pragma unroll
                 for (int p = 0; p < 4; ++p) { wf[p] = __bfloat1622float2(wp.pair[p]); }
@@ -1244,6 +1294,206 @@ __global__ __launch_bounds__(256) void hc_fp8_k2b_reduce_silu_quant_kernel(
     }
 }
 
+// Kernel 2-Cluster (R=256, large M): Full-K TMA Down + DSMEM Cluster Row-Max + SiLU + FP8 Quant!
+// Eliminates global partials and Kernel 2b completely (3-kernel Regime C pipeline).
+template <int R, int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks = 2>
+__global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void
+hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8TmaDescriptors maps,
+                                         const float* __restrict__ x_scales,
+                                         const __nv_bfloat16* __restrict__ down_scales,
+                                         std::uint8_t* __restrict__ out_codes,
+                                         float* __restrict__ out_scales, int K, int M) {
+    constexpr int kBK            = 128;
+    constexpr int kConsumerWarps = WarpsT * WarpsR;
+    constexpr int kTotalWarps    = kConsumerWarps + 1;
+    constexpr int kTotalThreads  = kTotalWarps * 32;
+    constexpr int kProdThreads   = 32;
+    constexpr int kWarpT         = BT / WarpsT;
+    constexpr int kWarpR         = BR / WarpsR;
+    constexpr int kMmaT          = kWarpT / 16;
+    constexpr int kMmaR          = kWarpR / 8;
+    constexpr int kClusterSize   = R / BR;
+    constexpr int kOpBytes       = Stages * (BT + BR) * kBK;
+    constexpr int kOpAligned     = (kOpBytes + 127) / 128 * 128;
+    static_assert(R % BR == 0 && kClusterSize == 4 && kWarpT % 16 == 0 && kWarpR % 8 == 0);
+    static_assert(BR == 64 && BT == 64);
+    static_assert((BT * BR + 2 * BT) * static_cast<int>(sizeof(float)) <= kOpAligned);
+
+    const auto cluster = cooperative_groups::this_cluster();
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int r_tile   = static_cast<int>(cluster.block_rank());
+    const int t_tile   = static_cast<int>(blockIdx.x) / kClusterSize;
+    const int row0     = r_tile * BR;
+    const int tok0     = t_tile * BT;
+    const int k_steps  = K / kBK;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    auto* x_buf = smem;
+    auto* w_buf = smem + Stages * BT * kBK;
+    auto* full  = reinterpret_cast<std::uint64_t*>(smem + kOpAligned);
+    auto* empty = full + Stages;
+
+    if (tid == 0) {
+#pragma unroll
+        for (int st = 0; st < Stages; ++st) {
+            common::cta_mbarrier_init(full + st, 1);
+            common::cta_mbarrier_init(empty + st, kConsumerWarps);
+        }
+        common::cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+
+    float acc[kMmaT][kMmaR][4]{};
+    if (tid < kProdThreads) {
+        if (tid == 0) {
+            common::cta_mbarrier_arrive_expect_tx(full + 0, (BT + BR) * kBK);
+            common::tma_load_2d(w_buf, &maps.weight, 0, row0, full + 0);
+            pdl::wait_for_dependencies();
+            common::tma_load_2d(x_buf, &maps.activation, 0, tok0, full + 0);
+            for (int kt = 1; kt < k_steps; ++kt) {
+                const int st = kt % Stages;
+                common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
+                common::cta_mbarrier_arrive_expect_tx(full + st, (BT + BR) * kBK);
+                common::tma_load_2d(x_buf + st * BT * kBK, &maps.activation, kt * kBK, tok0,
+                                    full + st);
+                common::tma_load_2d(w_buf + st * BR * kBK, &maps.weight, kt * kBK, row0, full + st);
+            }
+        }
+    } else {
+        const int c_warp = (tid - kProdThreads) >> 5;
+        const int lane   = tid & 31;
+        const int wt     = c_warp / WarpsR;
+        const int wr     = c_warp % WarpsR;
+
+        for (int kt = 0; kt < k_steps; ++kt) {
+            const int st   = kt % Stages;
+            const auto* xs = x_buf + st * BT * kBK;
+            const auto* ws = w_buf + st * BR * kBK;
+            common::cta_mbarrier_wait(full + st, (kt / Stages) & 1U);
+
+#pragma unroll
+            for (int step = 0; step < kBK / 32; ++step) {
+                unsigned a_frag[kMmaT][4];
+#pragma unroll
+                for (int mt = 0; mt < kMmaT; ++mt) {
+                    const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    const int k = step * 32 + (lane >> 4) * 16;
+                    common::ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3],
+                                        common::smem_addr(xs + r * kBK + tma_fp8_swizzle_byte<kBK>(r, k)));
+                }
+#pragma unroll
+                for (int mr = 0; mr < kMmaR; ++mr) {
+                    const int r = wr * kWarpR + mr * 8 + (lane & 7);
+                    const int k = step * 32 + ((lane >> 3) & 1) * 16;
+                    unsigned b0, b1;
+                    common::ldmatrix_x2(
+                        b0, b1, common::smem_addr(ws + r * kBK + tma_fp8_swizzle_byte<kBK>(r, k)));
+#pragma unroll
+                    for (int mt = 0; mt < kMmaT; ++mt) {
+                        auto& v = acc[mt][mr];
+                        common::mma_fp8_e4m3(v[0], v[1], v[2], v[3], a_frag[mt][0], a_frag[mt][1],
+                                             a_frag[mt][2], a_frag[mt][3], b0, b1);
+                    }
+                }
+            }
+            __syncwarp();
+            if (lane == 0) { common::cta_mbarrier_arrive(empty + st); }
+        }
+    }
+
+    // All warps (including producer) converge before reusing SMEM for epilogue.
+    __syncthreads();
+
+    auto* values     = reinterpret_cast<float*>(smem);
+    auto* maxima     = values + BT * BR;
+    auto* row_scales = maxima + BT;
+
+    if (tid >= kProdThreads) {
+        const int c_warp = (tid - kProdThreads) >> 5;
+        const int lane   = tid & 31;
+        const int wt     = c_warp / WarpsR;
+        const int wr     = c_warp % WarpsR;
+        float2 wsc[kMmaR];
+#pragma unroll
+        for (int mr = 0; mr < kMmaR; ++mr) {
+            const int lr = wr * kWarpR + mr * 8 + 2 * (lane & 3);
+            wsc[mr]      = __bfloat1622float2(common::load_vec<__nv_bfloat162>(down_scales + row0 + lr));
+        }
+#pragma unroll
+        for (int mt = 0; mt < kMmaT; ++mt) {
+            const int lt0    = wt * kWarpT + mt * 16 + (lane >> 2);
+            const int lt1    = lt0 + 8;
+            const int t0     = tok0 + lt0;
+            const int t1     = tok0 + lt1;
+            const float xsc0 = (t0 < M) ? x_scales[t0] : 0.0F;
+            const float xsc1 = (t1 < M) ? x_scales[t1] : 0.0F;
+#pragma unroll
+            for (int mr = 0; mr < kMmaR; ++mr) {
+                const int lr  = wr * kWarpR + mr * 8 + 2 * (lane & 3);
+                const auto& v = acc[mt][mr];
+                const float u0 = common::silu(v[0] * xsc0 * wsc[mr].x * 0.25F);
+                const float u1 = common::silu(v[1] * xsc0 * wsc[mr].y * 0.25F);
+                const float u2 = common::silu(v[2] * xsc1 * wsc[mr].x * 0.25F);
+                const float u3 = common::silu(v[3] * xsc1 * wsc[mr].y * 0.25F);
+                common::store_vec(values + lt0 * BR + lr, make_float2(u0, u1));
+                common::store_vec(values + lt1 * BR + lr, make_float2(u2, u3));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int lt = warp; lt < BT; lt += kTotalWarps) {
+        const float2 u = common::load_vec<float2>(values + lt * BR + lane * 2);
+        const float m  = common::warp_max(fmaxf(fabsf(u.x), fabsf(u.y)));
+        if (lane == 0) { maxima[lt] = m; }
+    }
+    cluster.sync();
+
+    if (tid < BT) {
+        float top = maxima[tid];
+#pragma unroll
+        for (int peer = 0; peer < kClusterSize; ++peer) {
+            if (peer != r_tile) {
+                top = fmaxf(top, cluster.map_shared_rank(maxima, peer)[tid]);
+            }
+        }
+        const float sc  = top / 448.0F;
+        row_scales[tid] = sc;
+        if (r_tile == 0 && tok0 + tid < M) { out_scales[tok0 + tid] = sc; }
+    }
+    cluster.sync();
+
+    if (tid == 0) { pdl::trigger_dependents(); }
+
+    constexpr int kVecsPerRow = BR / 8;
+    for (int idx = tid; idx < BT * kVecsPerRow; idx += kTotalThreads) {
+        const int lt = idx / kVecsPerRow;
+        const int t  = tok0 + lt;
+        if (t >= M) { continue; }
+        const int col   = (idx % kVecsPerRow) * 8;
+        const float sc  = row_scales[lt];
+        const float inv = sc > 0.0F ? (1.0F / sc) : 0.0F;
+        const float* vp = values + lt * BR + col;
+        const float2 u0 = common::load_vec<float2>(vp);
+        const float2 u1 = common::load_vec<float2>(vp + 2);
+        const float2 u2 = common::load_vec<float2>(vp + 4);
+        const float2 u3 = common::load_vec<float2>(vp + 6);
+        alignas(8) std::uint16_t packed[4];
+        packed[0] = __nv_cvt_float2_to_fp8x2(make_float2(u0.x * inv, u0.y * inv), __NV_SATFINITE,
+                                             __NV_E4M3);
+        packed[1] = __nv_cvt_float2_to_fp8x2(make_float2(u1.x * inv, u1.y * inv), __NV_SATFINITE,
+                                             __NV_E4M3);
+        packed[2] = __nv_cvt_float2_to_fp8x2(make_float2(u2.x * inv, u2.y * inv), __NV_SATFINITE,
+                                             __NV_E4M3);
+        packed[3] = __nv_cvt_float2_to_fp8x2(make_float2(u3.x * inv, u3.y * inv), __NV_SATFINITE,
+                                             __NV_E4M3);
+        common::store_vec(out_codes + static_cast<std::int64_t>(t) * R + row0 + col,
+                          common::load_vec<uint2>(packed));
+    }
+}
+
 // Kernel 3: Generalized 2-Stage Ring TMA Up + Warp FoldStreams Mix (BT in {16,32,64}, BR in {64,128}).
 template <int H, int R, int BT, int BR, int BK, int WarpsT, int WarpsR, bool Combine, int MinBlocks = 2>
 __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_tma_folded_kernel(
@@ -1477,7 +1727,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                                       : static_cast<const void*>(bf16_weight_ptr(*weights.inject));
     const auto* inj_sc = inject_fp8 ? fp8_scales_ptr(*weights.inject) : nullptr;
 
-    // Regime A: M = 1..4 -> PDL Bandwidth-Limit Pipeline!
+    // Regime A: M <= kRegimeAMaxM -> PDL Bandwidth-Limit Pipeline!
     if (M <= kRegimeAMaxM) {
         auto scope = workspace.scope();
         if constexpr (H >= 4096) {
@@ -1508,10 +1758,10 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                 const auto run_n = [&]<bool Un, bool InP>() {
                     if (opts.pdl_dependent) {
                         CUDA_CHECK(pdl::launch_dependent(
-                            {g0, dim3(256), 0, stream}, hc_fp8_small_norm_kernel<H, Un, InP>, in_p,
+                            {g0, dim3(H / 8), 0, stream}, hc_fp8_small_norm_kernel<H, Un, InP>, in_p,
                             bk_p, ij_p, nw_p, upd_p, norm_buf, epsilon, true));
                     } else {
-                        hc_fp8_small_norm_kernel<H, Un, InP><<<g0, 256, 0, stream>>>(
+                        hc_fp8_small_norm_kernel<H, Un, InP><<<g0, H / 8, 0, stream>>>(
                             in_p, bk_p, ij_p, nw_p, upd_p, norm_buf, epsilon, false);
                         CUDA_CHECK(cudaGetLastError());
                     }
@@ -1655,10 +1905,10 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
         return;
     }
 
-    // Regime B: A16Only for M >= 5 -> 3-Kernel A16 On-Demand Norm!
+    // Regime B: A16Only -> 3-Kernel A16 On-Demand Norm!
     if (opts.policy != ActivationPolicy::AllowA8) {
         const int slab_max = compute_hc_l2_slab(hw, H, R, false);
-        for (int off = 0; off < M; off += slab_max) {
+        for (int off = 0; off < M;) {
             const int sm    = std::min(slab_max, M - off);
             auto scope      = workspace.scope();
             const int parts = (sm <= 32) ? 8 : 4;
@@ -1743,28 +1993,33 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             };
             if (parts == 8) { dispatch_b.template operator()<8>(); }
             else { dispatch_b.template operator()<4>(); }
+            off += sm;
         }
         return;
     }
 
-    // Regime C: M >= 5 & AllowA8 -> L2-Slabbed Split-K FP8 A8 TMA Pipeline (PDL-chained)!
+    // Regime C: AllowA8 -> L2-Slabbed FP8 A8 TMA Pipeline (PDL-chained)!
     const int slab_max = compute_hc_l2_slab(hw, H, R, /*fp8_a8=*/true);
-    for (int off = 0; off < M; off += slab_max) {
+    for (int off = 0; off < M;) {
         const int sm = std::min(slab_max, M - off);
         auto scope   = workspace.scope();
 
+        const bool use_cluster_fused = (R == 256) && (hw.sm_count > 64) && (sm >= 2048);
         const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64));
         const int d_br = (sm <= 32) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64);
-        const int sk   = choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);
+        const int sk   = use_cluster_fused ? 1 : choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);
 
         auto* fp8_z = reinterpret_cast<std::uint8_t*>(
             workspace.alloc_bytes(static_cast<std::size_t>(sm) * kStreams * H, 256).data);
         auto* fp8_z_sc = reinterpret_cast<float*>(
             workspace.alloc_bytes(static_cast<std::size_t>(sm) * sizeof(float), 256).data);
-        auto* partials = reinterpret_cast<float*>(
-            workspace
-                .alloc_bytes(static_cast<std::size_t>(sk) * sm * R * sizeof(float), 256)
-                .data);
+        float* partials = use_cluster_fused
+                              ? nullptr
+                              : reinterpret_cast<float*>(
+                                    workspace
+                                        .alloc_bytes(static_cast<std::size_t>(sk) * sm * R * sizeof(float),
+                                                     256)
+                                        .data);
         auto* fp8_u = reinterpret_cast<std::uint8_t*>(
             workspace.alloc_bytes(static_cast<std::size_t>(sm) * R, 256).data);
         auto* fp8_u_sc = reinterpret_cast<float*>(
@@ -1798,7 +2053,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                                 ? static_cast<const __nv_bfloat16*>(next_norm_weight->data)
                                 : nullptr;
 
-        // Kernel 1: Combine + Norm + Inject + FP8 A8 Encode (512 threads for small M, 256 for large)
+        // Kernel 1: Combine + Norm + Inject + FP8 A8 Encode
         const auto run_k1 = [&]<int Threads, bool Comb, bool Un, bool InP, bool InjF8>() {
             hc_fp8_k1_encode_inject_kernel<H, Threads, Comb, Un, InP, HasInject && InjF8, HasInject>
                 <<<sm, Threads, 0, stream>>>(in_s, blk_s, inj_s, gn_p, inj_w, inj_sc, upd_s, fp8_z,
@@ -1827,9 +2082,23 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                 }
             }
         };
-        if constexpr (H % 1024 == 0) {
-            if (H >= 4096 || sm <= 128) {
+        if constexpr (H == 2048) {
+            if (sm <= 64) {
+                dispatch_k1_th.template operator()<1024>();
+            } else if (sm <= 128) {
                 dispatch_k1_th.template operator()<512>();
+            } else {
+                dispatch_k1_th.template operator()<256>();
+            }
+        } else if constexpr (H == 5120) {
+            if (sm <= 128) {
+                dispatch_k1_th.template operator()<640>();
+            } else {
+                dispatch_k1_th.template operator()<512>();
+            }
+        } else if constexpr (H % 1280 == 0) {
+            if (sm <= 128) {
+                dispatch_k1_th.template operator()<640>();
             } else {
                 dispatch_k1_th.template operator()<256>();
             }
@@ -1837,8 +2106,43 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             dispatch_k1_th.template operator()<256>();
         }
 
-        // Kernel 2: L2-Resident Split-K FP8 A8 TMA Down (PDL-dependent on Kernel 1)
-        {
+        // Kernel 2 (+ Kernel 2b unless Cluster-Fused): FP8 A8 TMA Down (PDL-dependent on Kernel 1)
+        if (use_cluster_fused) {
+            if constexpr (R == 256) {
+                constexpr int kBT     = 64;
+                constexpr int kBR     = 64;
+                constexpr int kStages = 3;
+                constexpr int kOpA    = ((kStages * (kBT + kBR) * 128) + 127) / 128 * 128;
+                constexpr int kSmem   = kOpA + 2 * kStages * static_cast<int>(sizeof(std::uint64_t));
+                constexpr auto kernel =
+                    hc_fp8_k2_down_tma_cluster_encode_kernel<R, kBT, kBR, 2, 2, kStages, 2>;
+                const fp8_row::Fp8TmaDescriptors maps{
+                    fp8_row::fp8_tma_map(fp8_z, sm, H * kStreams, kBT, 128),
+                    fp8_row::fp8_tma_map(down_codes, R, H * kStreams, kBR, 128),
+                };
+                const int dyn_smem =
+                    common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
+                const int blocks = 4 * ((sm + kBT - 1) / kBT);
+                cudaLaunchAttribute attrs[2]{};
+                attrs[0].id             = cudaLaunchAttributeClusterDimension;
+                attrs[0].val.clusterDim = {4U, 1U, 1U};
+                int num_attrs           = 1;
+#if defined(NINFER_HAS_PDL) && NINFER_HAS_PDL && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+                attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attrs[1].val.programmaticStreamSerializationAllowed = 1;
+                num_attrs                                           = 2;
+#endif
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim          = dim3(blocks);
+                cfg.blockDim         = dim3(160);
+                cfg.dynamicSmemBytes = static_cast<std::size_t>(dyn_smem);
+                cfg.stream           = stream;
+                cfg.attrs            = attrs;
+                cfg.numAttrs         = num_attrs;
+                CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, maps, fp8_z_sc, down_sc, fp8_u,
+                                              fp8_u_sc, H * kStreams, sm));
+            }
+        } else {
             const auto launch_k2 = [&]<int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks>() {
                 constexpr int kOpA    = ((Stages * (BT + BR) * 128) + 127) / 128 * 128;
                 constexpr int kSmem   = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
@@ -1856,7 +2160,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                     kernel, maps, partials, H * kStreams, sm, sk));
             };
             if (sm <= 32) {
-                launch_k2.template operator()<16, 32, 1, 2, 3, 2>();
+                launch_k2.template operator()<16, 32, 1, 2, 3, 4>();
             } else if (sm <= 128) {
                 launch_k2.template operator()<32, 64, 1, 4, 3, 2>();
             } else if (sm >= 512 && R >= 512 && (R % 128 == 0)) {
@@ -1866,14 +2170,14 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             } else {
                 launch_k2.template operator()<64, 64, 2, 4, 3, 2>();
             }
+
+            // Kernel 2b: L2 Split-K Reduce + SiLU(0.25*u) + FP8 A8 Quant (PDL-dependent on Kernel 2)
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(sm), dim3(256), 0, stream}, hc_fp8_k2b_reduce_silu_quant_kernel<R>, partials,
+                fp8_z_sc, down_sc, fp8_u, fp8_u_sc, sm, sk));
         }
 
-        // Kernel 2b: L2 Split-K Reduce + SiLU(0.25*u) + FP8 A8 Quant (PDL-dependent on Kernel 2)
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(sm), dim3(256), 0, stream}, hc_fp8_k2b_reduce_silu_quant_kernel<R>, partials,
-            fp8_z_sc, down_sc, fp8_u, fp8_u_sc, sm, sk));
-
-        // Kernel 3: Generalized 2-Stage Ring TMA Up + Warp FoldStreams Mix (PDL-dependent on 2b)
+        // Kernel 3: Generalized 2-Stage Ring TMA Up + Warp FoldStreams Mix (PDL-dependent on 2/2b)
         {
             constexpr int kBK    = (R % 128 == 0) ? 128 : 64;
             const auto* src_res  = combine ? upd_s : in_s;
@@ -1896,8 +2200,8 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             };
             const auto dispatch_k3 = [&]<bool Comb>() {
                 if (sm <= 32) {
-                    launch_k3.template operator()<16, 64, 1, 2, Comb, 2>();
-                } else if (sm <= 128) {
+                    launch_k3.template operator()<16, 64, 1, 2, Comb, 4>();
+                } else if (sm <= 128 && !(R >= 512 && sm > 64)) {
                     launch_k3.template operator()<32, 128, 1, 4, Comb, 2>();
                 } else {
                     launch_k3.template operator()<64, 128, 2, 4, Comb, 2>();
@@ -1906,6 +2210,7 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             if (combine) { dispatch_k3.template operator()<true>(); }
             else { dispatch_k3.template operator()<false>(); }
         }
+        off += sm;
     }
 }
 
@@ -1927,9 +2232,12 @@ std::size_t hc_fp8_workspace_bytes(bool combine, bool has_inject, std::int32_t H
     if (max_m <= 0) { return 0; }
     std::size_t peak = 0;
 
-    // Regime A peak (M <= 4)
+    const int regime_a_max = kRegimeAMaxM;
+    const int a8_crossover = kA8CrossoverM;
+
+    // Regime A peak
     {
-        const std::size_t m = static_cast<std::size_t>(std::min(max_m, kRegimeAMaxM));
+        const std::size_t m = static_cast<std::size_t>(std::min(max_m, regime_a_max));
         std::size_t bytes =
             common::align_up<256U>(m * kStreams * (static_cast<std::size_t>(R) + (has_inject ? kStreams : 0)) * 4U);
         if (combine) {
@@ -1940,7 +2248,7 @@ std::size_t hc_fp8_workspace_bytes(bool combine, bool has_inject, std::int32_t H
         peak = std::max(peak, bytes);
     }
     // Regime B peak (A16Only)
-    if (opts.policy != ActivationPolicy::AllowA8 && max_m > kRegimeAMaxM) {
+    if (opts.policy != ActivationPolicy::AllowA8 && max_m > regime_a_max) {
         const int cap_b   = std::min(max_m, compute_hc_l2_slab(hw, H, R, false));
         const int parts   = (cap_b <= 32) ? 8 : 4;
         std::size_t bytes = common::align_up<256U>(
@@ -1956,25 +2264,28 @@ std::size_t hc_fp8_workspace_bytes(bool combine, bool has_inject, std::int32_t H
         }
         peak = std::max(peak, bytes);
     }
-    // Regime C peak (AllowA8, M >= 5) — check slab_max and tile boundaries {32, 128}
-    if (opts.policy == ActivationPolicy::AllowA8 && max_m >= kA8CrossoverM) {
-        const int slab_max = compute_hc_l2_slab(hw, H, R, true);
+    // Regime C peak (AllowA8) — check slab_max and tile boundaries
+    if (opts.policy == ActivationPolicy::AllowA8 && max_m >= a8_crossover) {
+        const int slab_max  = compute_hc_l2_slab(hw, H, R, true);
         const auto check_sm = [&](int sm) {
-            if (sm < kA8CrossoverM) { return; }
+            if (sm < a8_crossover) { return; }
+            const bool use_cluster_fused = (R == 256) && (hw.sm_count > 64) && (sm >= 2048);
             const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64));
             const int d_br = (sm <= 32) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64);
-            const int sk   = choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);
+            const int sk   = use_cluster_fused ? 1 : choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);
             std::size_t b  = common::align_up<256U>(static_cast<std::size_t>(sm) * kStreams * H) +
                             common::align_up<256U>(static_cast<std::size_t>(sm) * 4U) +
-                            common::align_up<256U>(static_cast<std::size_t>(sk) * sm * R * 4U) +
                             common::align_up<256U>(static_cast<std::size_t>(sm) * R) +
                             common::align_up<256U>(static_cast<std::size_t>(sm) * 4U);
+            if (!use_cluster_fused) {
+                b += common::align_up<256U>(static_cast<std::size_t>(sk) * sm * R * 4U);
+            }
             if (combine) { b += common::align_up<256U>(static_cast<std::size_t>(sm) * kStreams * 4U); }
             peak = std::max(peak, b);
         };
         const int hi = std::min(max_m, slab_max);
         check_sm(hi);
-        for (int bnd : {32, 64, 128, 256, 384, 512, 1024, 2048}) {
+        for (int bnd : {32, 64, 128, 256, 384, 512, 1024, 2048, 4096}) {
             if (bnd <= hi) { check_sm(bnd); }
         }
     }

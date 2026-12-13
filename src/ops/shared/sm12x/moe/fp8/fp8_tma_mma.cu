@@ -31,6 +31,20 @@ struct alignas(128) Fp8TmaMaps {
     CUtensorMap mid_codes;
 };
 
+// Down loads a full box from each job start. Clear only the in-bounds tail past
+// the current packed prefix during GateUp, before any CTA can exit early.
+__device__ __forceinline__ void zero_fp8_mid_tail(std::uint8_t* codes, int stride, int live,
+                                                  int capacity) {
+    if (live == 0 || live == capacity) { return; }
+    const int tail = min(capacity - live, kTmaCols - 1);
+    const auto vectors = static_cast<std::int64_t>(tail) * (stride / 16);
+    auto* dst = reinterpret_cast<uint4*>(codes + static_cast<std::int64_t>(live) * stride);
+    for (auto i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < vectors; i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        dst[i] = make_uint4(0, 0, 0, 0);
+    }
+}
+
 __device__ __forceinline__ int tma_swizzle_128b(int row, int col_bytes) noexcept {
     return row * kTmaKStep + (col_bytes ^ ((row & 7) << 4));
 }
@@ -197,7 +211,7 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
                               Act act, std::uint8_t* __restrict__ mid_codes,
                               std::uint8_t* __restrict__ mid_scales, float* __restrict__ routed_sum,
                               std::int32_t hidden, std::int32_t intermediate,
-                              std::int32_t down_row_window) {
+                              std::int32_t down_row_window, std::int32_t capacity) {
     using S                    = Fp8TmaSmem<Gate, true, Features, RowWarps, TokWarps, 2, BulkWScales>;
     constexpr int kStages      = S::kStages;
     constexpr int kProdThreads = S::kProdThreads;
@@ -222,6 +236,9 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
     const std::int32_t s_stride   = k_dim >> 5;
     const std::int32_t mid_grps   = intermediate >> 5;
 
+    if constexpr (Gate) {
+        zero_fp8_mid_tail(mid_codes, intermediate, grp.meta[1], capacity);
+    }
     const std::int32_t task = static_cast<std::int32_t>(blockIdx.x);
     if (task >= total_jobs * r_tiles) { return; }
 
@@ -642,7 +659,7 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                             GroupedRoutingBuffers grp, Act act, std::uint8_t* __restrict__ mid_codes,
                             float* __restrict__ mid_scales, float* __restrict__ routed_sum,
                             std::int32_t hidden, std::int32_t intermediate,
-                            std::int32_t down_row_window) {
+                            std::int32_t down_row_window, std::int32_t capacity) {
     using S                    = Fp8TmaSmem<Gate, false, Features, RowWarps, TokWarps, Stages, false>;
     constexpr int kStages      = S::kStages;
     constexpr int kProdThreads = S::kProdThreads;
@@ -663,6 +680,9 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
     const std::int32_t in_grps    = (x_group_k > 0) ? (k_dim / x_group_k) : 1;
     const std::int32_t mid_grps   = intermediate >> 6;
 
+    if constexpr (Gate) {
+        zero_fp8_mid_tail(mid_codes, intermediate, grp.meta[1], capacity);
+    }
     const std::int32_t task = static_cast<std::int32_t>(blockIdx.x);
     if (task >= total_jobs * r_tiles) { return; }
 
@@ -1207,7 +1227,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                         gu_maps, bank.gate_up, in_codes,
                         static_cast<const std::uint8_t*>(in_scales), scratch.grp, act,
                         scratch.mid_codes, static_cast<std::uint8_t*>(scratch.mid_scales), nullptr,
-                        H, I, 0);
+                        H, I, 0, total_assign);
                 } else {
                     constexpr auto kGu =
                         mxfp8_tma_grouped_kernel<true, F, RW, 4, false, false, ActT>;
@@ -1216,7 +1236,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                         gu_maps, bank.gate_up, in_codes,
                         static_cast<const std::uint8_t*>(in_scales), scratch.grp, act,
                         scratch.mid_codes, static_cast<std::uint8_t*>(scratch.mid_scales), nullptr,
-                        H, I, 0);
+                        H, I, 0, total_assign);
                 }
             });
         };
@@ -1230,7 +1250,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         dn_maps.weights = make_fp8_tma_map_2d(bank.down.codes, I, dn_total_rows, kTmaKStep,
                                               static_cast<std::uint32_t>(dn_feat));
         dn_maps.mid_codes = make_fp8_tma_map_2d(
-            scratch.mid_codes, I, std::max<std::uint64_t>(total_assign, 128U), kTmaKStep, 128U);
+            scratch.mid_codes, I, static_cast<std::uint64_t>(total_assign), kTmaKStep, 128U);
         const int dn_grid = std::max(1, max_jobs * (H / dn_feat));
         const int dn_win  = compute_down_row_window(tokens, H, dn_feat);
 
@@ -1252,7 +1272,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                 kDn<<<dn_grid, SBulk::kTotalThr, smem_sz, stream>>>(
                     dn_maps, bank.down, scratch.mid_codes,
                     static_cast<const std::uint8_t*>(scratch.mid_scales), scratch.grp, SwiGluAct{},
-                    nullptr, nullptr, scratch.routed_sum, H, I, dn_win);
+                    nullptr, nullptr, scratch.routed_sum, H, I, dn_win, total_assign);
             } else {
                 constexpr auto kDn =
                     mxfp8_tma_grouped_kernel<false, F, RW, 4, false, Swapped, SwiGluAct>;
@@ -1260,7 +1280,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                 kDn<<<dn_grid, SStaged::kTotalThr, smem, stream>>>(
                     dn_maps, bank.down, scratch.mid_codes,
                     static_cast<const std::uint8_t*>(scratch.mid_scales), scratch.grp, SwiGluAct{},
-                    nullptr, nullptr, scratch.routed_sum, H, I, dn_win);
+                    nullptr, nullptr, scratch.routed_sum, H, I, dn_win, total_assign);
             }
         };
         if (wide_dn) { launch_dn_mx.template operator()<192, 3, true>(); }
@@ -1282,7 +1302,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                 kGu<<<gu_grid, S::kTotalThr, smem, stream>>>(
                     gu_maps, bank.gate_up, in_codes, static_cast<const float*>(in_scales),
                     in_group_k, scratch.grp, act, scratch.mid_codes,
-                    static_cast<float*>(scratch.mid_scales), nullptr, H, I, 0);
+                    static_cast<float*>(scratch.mid_scales), nullptr, H, I, 0, total_assign);
             });
         });
         CUDA_CHECK(cudaGetLastError());
@@ -1290,7 +1310,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         Fp8TmaMaps dn_maps{};
         dn_maps.weights = make_fp8_tma_map_2d(bank.down.codes, I, dn_total_rows, kTmaKStep, 128U);
         dn_maps.mid_codes = make_fp8_tma_map_2d(
-            scratch.mid_codes, I, std::max<std::uint64_t>(total_assign, 128U), kTmaKStep, 128U);
+            scratch.mid_codes, I, static_cast<std::uint64_t>(total_assign), kTmaKStep, 128U);
         const int dn_grid = std::max(1, max_jobs * (H / 128));
         const int dn_win  = compute_down_row_window(tokens, H, 128);
 
@@ -1300,7 +1320,8 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
             const int smem     = common::prepare_shared<sizeof(S), kDn, true>();
             kDn<<<dn_grid, S::kTotalThr, smem, stream>>>(
                 dn_maps, bank.down, scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
-                64, scratch.grp, SwiGluAct{}, nullptr, nullptr, scratch.routed_sum, H, I, dn_win);
+                64, scratch.grp, SwiGluAct{}, nullptr, nullptr, scratch.routed_sum, H, I, dn_win,
+                total_assign);
         });
         CUDA_CHECK(cudaGetLastError());
     }

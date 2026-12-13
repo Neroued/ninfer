@@ -8,6 +8,10 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 
+#if NINFER_HAS_GPU
+#include "cuda_bridge.h"
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -45,6 +49,74 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
     return ops::MoeTokenValidity{sub, val.tokens_per_row};
 }
 
+#if NINFER_HAS_GPU
+struct TokenPacketPlans {
+    ops::MoeTokenPacketPlan preferred;
+    ops::MoeTokenPacketPlan bf16;
+
+    TokenPacketPlans() = default;
+    TokenPacketPlans(const ops::MoeRoutingSpec& routing, ops::RoutedMoeSpec consumer,
+                     std::int32_t min_tokens, std::int32_t max_tokens) {
+        preferred = ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
+        // Keep the original token for quantization after routing, once the expert is known.
+        // This only constrains transport. The actual FFN keeps its projection policies.
+        consumer.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
+        bf16 = ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
+    }
+
+    const ops::MoeTokenPacketPlan& select(const ops::ExpertActivationCalibration& cal) const {
+        return cal.gate_up_scales && cal.gate_up_count > 1 ? bf16 : preferred;
+    }
+};
+
+// The caller may reuse the chunk's scratch on the main stream as soon as we return
+// or throw, including after a partially submitted shared expert.
+class SharedExpertJoin {
+public:
+    SharedExpertJoin(const ExecutionView& main, CompletionEvent& done) : main_(main), done_(done) {}
+    SharedExpertJoin(const SharedExpertJoin&) = delete;
+    SharedExpertJoin& operator=(const SharedExpertJoin&) = delete;
+
+    void fork(CompletionEvent& ready, const ExecutionView& aux) {
+        ready.record(main_);
+        ready.wait(aux);
+        aux_ = &aux;
+    }
+
+    void record() {
+        done_.record(*aux_);
+        recorded_ = true;
+    }
+
+    void join() {
+        if (!aux_) { return; }
+        if (!recorded_) { record(); }
+        done_.wait(main_);
+        aux_ = nullptr;
+    }
+
+    ~SharedExpertJoin() {
+        try {
+            join();
+        } catch (...) {
+            // Preserve the original failure. A captured stream has no eager work to drain.
+            const auto stream = cuda_stream_of(*aux_);
+            cudaStreamCaptureStatus capture{};
+            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+                capture == cudaStreamCaptureStatusNone) {
+                (void)cudaStreamSynchronize(stream);
+            }
+        }
+    }
+
+private:
+    const ExecutionView& main_;
+    CompletionEvent& done_;
+    const ExecutionView* aux_ = nullptr;
+    bool recorded_ = false;
+};
+#endif
+
 class EpDenseAgRsMoeBackend final : public MoeBackend {
 public:
     explicit EpDenseAgRsMoeBackend(const MoeTopologySpec& spec) : spec_(spec) {}
@@ -60,7 +132,7 @@ public:
             resolve_agrs_chunk_cap(static_cast<std::uint32_t>(max_t), spec.ep_size);
         const std::int32_t max_c = static_cast<std::int32_t>(ccap);
         const std::int32_t max_g = max_c * static_cast<std::int32_t>(spec.ep_size);
-        const auto pkt_plan      = ops::plan_moe_token_packet(rtspec, rspec, min_t, max_g);
+        const TokenPacketPlans plans(rtspec, rspec, min_t, max_g);
 
         const std::size_t h_sz = static_cast<std::size_t>(spec.hidden_size);
         const std::size_t k_sz = static_cast<std::size_t>(spec.top_k);
@@ -73,12 +145,13 @@ public:
         total += align_up(t_c * sizeof(std::int32_t), 256U);
         total += align_up(t_c * k_sz * sizeof(std::int32_t), 256U);
         total += align_up(t_c * k_sz * sizeof(float), 256U);
-        // Local & global MoeTokenPacket storage + precomputed fallback AG buffers.
-        total += align_up(t_c * pkt_plan.bytes_per_token, 256U);
-        total += align_up(t_g * pkt_plan.bytes_per_token, 256U);
-        total += align_up(t_g * h_sz * sizeof(std::uint16_t), 256U);
-        total += align_up(t_g * k_sz * sizeof(std::int32_t), 256U);
-        total += align_up(t_g * k_sz * sizeof(float), 256U);
+        // Packed and precomputed routes have mutually exclusive AllGather buffers.
+        const auto packet_bytes = std::max(plans.preferred.bytes_per_token, plans.bf16.bytes_per_token);
+        const auto packed = align_up(t_c * packet_bytes, 256U) + align_up(t_g * packet_bytes, 256U);
+        const auto precomputed = align_up(t_g * h_sz * sizeof(std::uint16_t), 256U) +
+                                 align_up(t_g * k_sz * sizeof(std::int32_t), 256U) +
+                                 align_up(t_g * k_sz * sizeof(float), 256U);
+        total += std::max(packed, precomputed);
         // Global partial + local routed + optional shared_out + shared_coeff + disjoint shared ws.
         total += align_up(t_g * h_sz * sizeof(std::uint16_t), 256U);
         total += align_up(t_c * h_sz * sizeof(std::uint16_t), 256U);
@@ -96,7 +169,9 @@ public:
             ops::MoeEpilogue::Write, min_t, max_g);
         const std::size_t route_ws =
             ops::route_tokens_workspace_capacity_bytes(rtspec, min_t, max_c);
-        total += align_up(std::max({routed_ws, route_ws, pkt_plan.prepare_scratch_bytes}), 256U);
+        const auto packet_ws = std::max(plans.preferred.prepare_scratch_bytes,
+                                        plans.bf16.prepare_scratch_bytes);
+        total += align_up(std::max({routed_ws, route_ws, packet_ws}), 256U);
         return align_up(total + 16384U, 256U);
 #else
         (void)spec;
@@ -127,7 +202,7 @@ public:
         const auto rspec          = make_routed_spec(spec_);
         const std::int32_t max_c  = static_cast<std::int32_t>(chunk_cap_);
         const std::int32_t max_g  = max_c * static_cast<std::int32_t>(spec_.ep_size);
-        packet_plan_              = ops::plan_moe_token_packet(rtspec, rspec, min_t, max_g);
+        packet_plans_             = TokenPacketPlans(rtspec, rspec, min_t, max_g);
 
         const std::int32_t dev_id =
             spec_.device_context != nullptr ? spec_.device_context->device_id() : 0;
@@ -273,6 +348,7 @@ private:
     void run_chunk(const MoeDispatchInput& input, const ExpertBankDeviceView& layer_experts,
                    Tensor& output, MemorySpan workspace, const ExecutionView& exec,
                    std::uint32_t off, std::uint32_t chunk_slot, std::uint32_t take_local) {
+        const auto& packet_plan = packet_plans_.select(input.calibration);
         WorkspaceArena arena(workspace);
         const auto rtspec = make_routing_spec(spec_);
         const auto rspec  = make_routed_spec(spec_);
@@ -392,7 +468,7 @@ private:
             sh_ws_span = arena.alloc_bytes(shared_ws_bytes_);
         }
 
-        bool shared_overlapped = false;
+        SharedExpertJoin shared_join(exec, shared_join_ev_);
         auto launch_shared_expert = [&]() {
             if (!need_shared) { return; }
             ops::SharedExpertTerm sh{};
@@ -404,13 +480,11 @@ private:
             WorkspaceArena sh_arena(sh_ws_span);
             if (shared_view_.has_value()) {
                 const ExecutionView& sh_view = *shared_view_;
-                shared_fork_ev_.record(exec);
-                shared_fork_ev_.wait(sh_view);
+                shared_join.fork(shared_fork_ev_, sh_view);
                 ops::routed_moe(x_live, rspec, exp_view, ops::ExpertRoutes{},
                                 ops::ExpertSubset{ops::ExpertSubsetKind::None, {}}, sh,
                                 ops::MoeEpilogue::Write, shared_out, sh_arena, sh_view, sh_opts);
-                shared_join_ev_.record(sh_view);
-                shared_overlapped = true;
+                shared_join.record();
             } else {
                 ops::routed_moe(x_live, rspec, exp_view, ops::ExpertRoutes{},
                                 ops::ExpertSubset{ops::ExpertSubsetKind::None, {}}, sh,
@@ -469,16 +543,16 @@ private:
             // Replicated input (single-replica TP x EP without SP/ADP): 0 AllGather, 1 AllReduce!
             if (input.routing_weights.has_value()) {
                 const std::size_t pkt_bytes =
-                    static_cast<std::size_t>(chunk_slot) * packet_plan_.bytes_per_token;
+                    static_cast<std::size_t>(chunk_slot) * packet_plan.bytes_per_token;
                 ops::MoeTokenPacket local_pkt{};
                 local_pkt.opaque_storage      = arena.alloc_bytes(pkt_bytes);
-                local_pkt.bytes_per_token     = packet_plan_.bytes_per_token;
-                local_pkt.opaque_encoding_tag = packet_plan_.opaque_encoding_tag;
+                local_pkt.bytes_per_token     = packet_plan.bytes_per_token;
+                local_pkt.opaque_encoding_tag = packet_plan.opaque_encoding_tag;
                 local_pkt.hidden              = static_cast<std::int32_t>(spec_.hidden_size);
                 local_pkt.top_k               = static_cast<std::int32_t>(spec_.top_k);
                 local_pkt.tokens              = static_cast<std::int32_t>(chunk_slot);
                 Tensor* sh_ptr                = need_router_sh_coeff ? &shared_coeff_slot : nullptr;
-                ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan_,
+                ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan,
                                            local_pkt, sh_ptr, arena, exec, route_opts);
                 launch_shared_expert();
                 ops::routed_moe(local_pkt, rspec, exp_view, local_subset, ops::SharedExpertTerm{},
@@ -509,28 +583,28 @@ private:
 
             if (input.routing_weights.has_value()) {
                 const std::size_t local_pkt_bytes =
-                    static_cast<std::size_t>(chunk_slot) * packet_plan_.bytes_per_token;
+                    static_cast<std::size_t>(chunk_slot) * packet_plan.bytes_per_token;
                 const std::size_t global_pkt_bytes =
-                    static_cast<std::size_t>(global_tokens) * packet_plan_.bytes_per_token;
+                    static_cast<std::size_t>(global_tokens) * packet_plan.bytes_per_token;
 
                 ops::MoeTokenPacket local_pkt{};
                 local_pkt.opaque_storage      = arena.alloc_bytes(local_pkt_bytes);
-                local_pkt.bytes_per_token     = packet_plan_.bytes_per_token;
-                local_pkt.opaque_encoding_tag = packet_plan_.opaque_encoding_tag;
+                local_pkt.bytes_per_token     = packet_plan.bytes_per_token;
+                local_pkt.opaque_encoding_tag = packet_plan.opaque_encoding_tag;
                 local_pkt.hidden              = static_cast<std::int32_t>(spec_.hidden_size);
                 local_pkt.top_k               = static_cast<std::int32_t>(spec_.top_k);
                 local_pkt.tokens              = static_cast<std::int32_t>(chunk_slot);
 
                 Tensor* sh_ptr = need_router_sh_coeff ? &shared_coeff_slot : nullptr;
-                ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan_,
+                ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan,
                                            local_pkt, sh_ptr, arena, exec, route_opts);
                 // Fork SharedExpert on aux stream right after routing produces shared_coeff!
                 launch_shared_expert();
 
                 ops::MoeTokenPacket global_pkt{};
                 global_pkt.opaque_storage      = arena.alloc_bytes(global_pkt_bytes);
-                global_pkt.bytes_per_token     = packet_plan_.bytes_per_token;
-                global_pkt.opaque_encoding_tag = packet_plan_.opaque_encoding_tag;
+                global_pkt.bytes_per_token     = packet_plan.bytes_per_token;
+                global_pkt.opaque_encoding_tag = packet_plan.opaque_encoding_tag;
                 global_pkt.hidden              = static_cast<std::int32_t>(spec_.hidden_size);
                 global_pkt.top_k               = static_cast<std::int32_t>(spec_.top_k);
                 global_pkt.tokens              = static_cast<std::int32_t>(global_tokens);
@@ -576,7 +650,7 @@ private:
                 global_partial.const_memory_span(), local_routed.memory_span(), &exec);
         }
 
-        if (shared_overlapped) { shared_join_ev_.wait(exec); }
+        shared_join.join();
 
         // ZeroSource chunk has no local outputs to reduce or write.
         if (take_local == 0U) { return; }
@@ -632,9 +706,9 @@ private:
     std::uint32_t max_tokens_          = 1U;
     std::uint32_t chunk_cap_           = 1U;
     std::size_t shared_ws_bytes_       = 0U;
-    ops::MoeTokenPacketPlan packet_plan_{};
     ops::ExpertSubsetKind subset_kind_ = ops::ExpertSubsetKind::MaskOnes;
 #if NINFER_HAS_GPU
+    TokenPacketPlans packet_plans_;
     DeviceBuffer d_subset_mask_;
     PinnedHostBuffer h_mask_stage_;
     DeviceBuffer d_zero_x_;

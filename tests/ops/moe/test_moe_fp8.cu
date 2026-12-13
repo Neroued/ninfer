@@ -24,7 +24,7 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
                   std::int32_t K, std::int32_t T, QType qtype, QuantLayout layout,
                   MoeActivationSpec act, ExpertSubsetKind subset_kind, MoeEpilogue epilogue,
                   DType out_dtype, bool with_shared, bool with_indexed_absent, bool test_graph,
-                  std::uint64_t seed) {
+                  std::uint64_t seed, bool single_expert_replay = false) {
     const std::int32_t phys_e = with_indexed_absent ? (E - 2) : E;
     auto gu_bank = DeviceSyntheticBank::create(ctx, qtype, layout, phys_e, 2 * I, H, seed + 1, 0.25F);
     auto dn_bank = DeviceSyntheticBank::create(ctx, qtype, layout, phys_e, H, I, seed + 2, 0.25F);
@@ -67,6 +67,11 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
             sum += h_wts[t * K + j];
         }
         for (std::int32_t j = 0; j < K; ++j) { h_wts[t * K + j] /= sum; }
+    }
+
+    if (single_expert_replay) {
+        REQUIRE(K == 1);
+        std::fill(h_ids.begin(), h_ids.end(), 0);
     }
 
     std::vector<std::uint32_t> h_mask(E, 0U);
@@ -165,22 +170,6 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
     WorkspaceArena ws(d_ws.span());
     auto exec = ctx.compute_view();
 
-    if (test_graph) {
-        cudaGraph_t graph     = nullptr;
-        cudaGraphExec_t gexec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeRelaxed));
-        routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
-        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
-        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
-        CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-        CUDA_CHECK(cudaGraphExecDestroy(gexec));
-        CUDA_CHECK(cudaGraphDestroy(graph));
-    } else {
-        routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-    }
-
     HostMoeBankRef hbank{};
     hbank.gate_up_parent = &gu_bank.host.parent;
     hbank.down_parent    = &dn_bank.host.parent;
@@ -192,41 +181,92 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
                             with_shared ? &sh_dn.host.parent : nullptr,
                             with_shared ? h_sh_coeff.data() : nullptr, act};
 
-    std::vector<double> ref_out;
-    std::vector<std::uint32_t> ref_hits;
-    reference_routed_moe_f64(h_x.data(), T, spec, hbank, h_ids.data(), h_wts.data(), subset_kind,
-                             h_mask.data(), hsh, epilogue,
-                             epilogue == MoeEpilogue::AddResidual ? h_res_f64.data() : nullptr,
-                             nullptr, 1, static_cast<std::uint32_t>(T), 0U, ref_out, &ref_hits);
+    auto check_result = [&](std::uint32_t live) {
+        INFO("T=" << T << " active=" << live << " qtype=" << static_cast<int>(qtype));
+        std::vector<double> ref_out;
+        std::vector<std::uint32_t> ref_hits;
+        reference_routed_moe_f64(h_x.data(), T, spec, hbank, h_ids.data(), h_wts.data(), subset_kind,
+                                 h_mask.data(), hsh, epilogue,
+                                 epilogue == MoeEpilogue::AddResidual ? h_res_f64.data() : nullptr,
+                                 nullptr, 1, live, 0U, ref_out, &ref_hits);
 
-    CompareMetrics m{};
-    if (out_dtype == DType::BF16) {
-        std::vector<std::uint16_t> got(ref_out.size());
-        CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
-        m = compare_f64_vs_bf16(ref_out, got);
-    } else {
-        std::vector<float> got(ref_out.size());
-        CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
-        m = compare_f64_vs_fp32(ref_out, got);
-    }
-
-    const bool is_a8 = (T > 2);
-    CHECK(m.nonfinite == 0);
-    CHECK(m.cosine > (is_a8 ? 0.996 : 0.9995));
-    CHECK(m.rel_l2 < (is_a8 ? 0.08 : 0.015));
-
-    if (subset_kind != ExpertSubsetKind::None) {
-        std::vector<std::uint32_t> got_hits(E);
-        CUDA_CHECK(cudaMemcpy(got_hits.data(), d_hits.data(), d_hits.size(), cudaMemcpyDeviceToHost));
-        int hit_mismatches = 0;
-        for (std::int32_t e = 0; e < E; ++e) {
-            if (got_hits[e] != ref_hits[e]) { ++hit_mismatches; }
+        CompareMetrics m{};
+        if (out_dtype == DType::BF16) {
+            std::vector<std::uint16_t> got(ref_out.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
+            m = compare_f64_vs_bf16(ref_out, got);
+            if (live < static_cast<std::uint32_t>(T)) {
+                CHECK(std::all_of(got.begin() + live * H, got.end(),
+                                  [](std::uint16_t v) { return v == 0; }));
+            }
+        } else {
+            std::vector<float> got(ref_out.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
+            m = compare_f64_vs_fp32(ref_out, got);
         }
-        CHECK(hit_mismatches == 0);
+
+        const bool is_a8 = (T > 2);
+        CHECK(m.nonfinite == 0);
+        CHECK(m.cosine > (is_a8 ? 0.996 : 0.9995));
+        CHECK(m.rel_l2 < (is_a8 ? 0.08 : 0.015));
+
+        if (subset_kind != ExpertSubsetKind::None) {
+            std::vector<std::uint32_t> got_hits(E);
+            CUDA_CHECK(cudaMemcpy(got_hits.data(), d_hits.data(), d_hits.size(), cudaMemcpyDeviceToHost));
+            int hit_mismatches = 0;
+            for (std::int32_t e = 0; e < E; ++e) {
+                if (got_hits[e] != ref_hits[e]) { ++hit_mismatches; }
+            }
+            CHECK(hit_mismatches == 0);
+        }
+    };
+
+    if (test_graph) {
+        DeviceBuffer active;
+        if (single_expert_replay) {
+            active = DeviceBuffer(ctx.device_id(), sizeof(std::uint32_t));
+            opts.active_tokens_dev = reinterpret_cast<const std::uint32_t*>(active.data());
+        }
+        cudaGraph_t graph     = nullptr;
+        cudaGraphExec_t gexec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeRelaxed));
+        routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        auto replay = [&](std::uint32_t live) {
+            if (single_expert_replay) {
+                active.copy_from_host(&live, sizeof(live));
+                CUDA_CHECK(cudaMemsetAsync(d_hits.data(), 0, d_hits.size(), cuda_stream_of(exec)));
+            }
+            CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            check_result(live);
+        };
+        // Start with a fresh, partially used workspace, then shrink after a full replay.
+        if (single_expert_replay) { replay(7); }
+        replay(T);
+        if (single_expert_replay) { replay(13); }
+        CUDA_CHECK(cudaGraphExecDestroy(gexec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    } else {
+        routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        check_result(T);
     }
 }
 
 } // namespace
+
+TEST_CASE("FP8 MoE single-expert graph replay with changing active tokens") {
+    DeviceContext ctx(0);
+    for (auto [qtype, layout] : {std::pair{QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                                          QuantLayout::BlockScaleM128K128},
+                                 std::pair{QType::MXFP8, QuantLayout::RowGroupScale}}) {
+        run_fp8_case(ctx, 256, 1024, 2, 1, 64, qtype, layout, {MoeActivationKind::SwiGlu},
+                     ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false,
+                     true, 901, true);
+    }
+}
 
 TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
     DeviceContext ctx(0);

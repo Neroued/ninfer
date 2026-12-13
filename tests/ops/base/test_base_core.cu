@@ -45,6 +45,12 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         Tensor ty(d_y.span(), DType::BF16, {d, t});
         Tensor tb(d_b.span(), DType::BF16, {d});
 
+        CHECK_THROWS_AS(residual_add(tx, tx, exec), std::invalid_argument);
+        CHECK_THROWS_AS(residual_add(ty, tx, exec, NAN), std::invalid_argument);
+        for (float cap : {0.0F, -1.0F}) {
+            CHECK_THROWS_AS(logit_softcap(tx, cap, ty, exec), std::invalid_argument);
+        }
+
         // 1. residual_add with scale = 0.75
         residual_add(ty, tx, exec, 0.75F);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
@@ -378,6 +384,64 @@ TEST_CASE("indexing: dtype-generic scatter/gather/concat/split/extract/remap & L
     }
 }
 
+TEST_CASE("normalization: packet outputs are disjoint from inputs and each other") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr int k = 256, t = 2;
+    const ActivationConsumerDesc consumers[] = {
+        {QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, k, 1.0F, 1024}};
+    const auto plan = plan_activation_packet(consumers, t, t, {.allow_alias_bf16 = false,
+                                                             .require_bf16 = true});
+    const auto stride = std::max<std::size_t>(plan.packet_bytes, k * t * sizeof(std::uint16_t));
+    DeviceBuffer storage(dev.device_id(), 8 * stride);
+    storage.fill(0);
+    auto span = [&](int i) { return storage.span().subspan(i * stride, stride); };
+    Tensor x(span(0), DType::BF16, {k, t}), res(span(1), DType::BF16, {k, t}),
+        gate(span(2), DType::BF16, {k, t}), weight(span(3), DType::FP32, {k}),
+        sum(span(4), DType::BF16, {k, t}), bf16(span(5), DType::BF16, {k, t}),
+        inv(span(6), DType::FP32, {t});
+    for (bool gated : {false, true}) {
+        INFO("gated=" << gated);
+        RmsNormOptions opts{.write_bf16 = true, .residual = &res, .residual_out = &sum,
+                            .inv_rms_out = &inv};
+        auto emit = [&](MemorySpan opaque, Tensor view) {
+            ActivationPacket packet{view, opaque};
+            if (gated) {
+                gated_rmsnorm_to_packet(x, weight, gate, NormGateKind::SiLU, plan, packet, exec, opts);
+            } else {
+                rmsnorm_to_packet(x, weight, plan, packet, exec, opts);
+            }
+            return packet;
+        };
+        const auto payload = span(7);
+        for (int i : {0, 1, 3, 4, 5, 6}) {
+            CHECK_THROWS_AS(emit(span(i), bf16), std::invalid_argument);
+        }
+        for (int i : {0, 1, 3, 4, 6, 7}) {
+            Tensor alias(span(i), DType::BF16, {k, t});
+            CHECK_THROWS_AS(emit(payload, alias), std::invalid_argument);
+        }
+        if (gated) {
+            CHECK_THROWS_AS(emit(span(2), bf16), std::invalid_argument);
+            CHECK_THROWS_AS(emit(payload, gate), std::invalid_argument);
+            opts.residual_out = &gate;
+            CHECK_THROWS_AS(emit(payload, bf16), std::invalid_argument);
+        }
+
+        // Both permitted in-place sums and the automatically bound BF16 tail remain valid.
+        opts.residual_out = &x;
+        CHECK_NOTHROW(emit(payload, bf16));
+        opts.residual_out = &res;
+        auto packed = emit(payload, {});
+        dev.synchronize();
+        Tensor overlap(packed.bf16_view.memory_span().subspan(4, t * sizeof(float)),
+                       DType::FP32, {t});
+        opts.inv_rms_out = &overlap;
+        CHECK_THROWS_AS(emit(payload, {}), std::invalid_argument);
+        CHECK_THROWS_AS(emit(payload, packed.bf16_view), std::invalid_argument);
+    }
+}
+
 TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, residual, inv_rms, gated), layer_norm, l2norm, and structural fusions") {
     DeviceContext dev(0);
     auto exec      = dev.compute_view();
@@ -409,6 +473,8 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         std::vector<std::uint16_t> got(n), got_res(n);
         std::vector<float> got_inv(rows);
         std::vector<double> ref, ref_res, ref_inv;
+        CHECK_THROWS_AS(rmsnorm(tx, tw, tout, exec, {.epsilon = 0.0F}), std::invalid_argument);
+        CHECK_THROWS_AS(l2norm(tx, -1e-5F, tout, exec), std::invalid_argument);
         CHECK_THROWS_AS(rmsnorm(tx, tw, tx, exec), std::invalid_argument);
         CHECK_THROWS_AS(gated_rmsnorm(tx, tw, tx, tout, NormGateKind::SiLU, exec,
                                       {.residual = &tr, .residual_out = &tx}),

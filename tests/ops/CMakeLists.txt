@@ -17,7 +17,7 @@ endif()
 
 if(TARGET ninfer_ops_base)
   ninfer_add_ops_test(test_ops_base base/test_base_core.cu
-    LIBS ninfer_ops_base ninfer_ops_weight_preparer)
+    LIBS ninfer_ops_base ninfer_ops_linear ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_rope_kv.cu
     LIBS ninfer_ops_base ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_base_decode base/test_base_decode.cu

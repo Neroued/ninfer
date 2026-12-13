@@ -448,6 +448,10 @@ void validate_moe_experts_device(const MoeExpertsView& experts, const RoutedMoeS
     if (!b.gate_up.codes || !b.down.codes) {
         throw std::invalid_argument("routed_moe: expert bank codes pointer is null");
     }
+    if ((is_moe_nvfp4_qtype(b.gate_up.format) && !b.gate_up.matrix_scales) ||
+        (is_moe_nvfp4_qtype(b.down.format) && !b.down.matrix_scales)) {
+        throw std::invalid_argument("routed_moe: NVFP4 expert bank requires matrix_scales");
+    }
 }
 
 void validate_moe_experts_cpu(const CpuMoeExpertsView& experts, const RoutedMoeSpec& spec,
@@ -456,9 +460,9 @@ void validate_moe_experts_cpu(const CpuMoeExpertsView& experts, const RoutedMoeS
     if (!experts.gate_up.parent || !experts.down.parent) {
         throw std::invalid_argument("cpu_routed_moe: weight bank parent is null");
     }
-    if (!is_host_accessible(experts.gate_up.parent->memory_kind) ||
-        !is_host_accessible(experts.down.parent->memory_kind)) {
-        throw std::invalid_argument("cpu_routed_moe: weight banks must be host-accessible");
+    if (experts.gate_up.parent->memory_kind != MemoryKind::Cpu ||
+        experts.down.parent->memory_kind != MemoryKind::Cpu) {
+        throw std::invalid_argument("cpu_routed_moe: experts must reside in CPU memory");
     }
     const auto& gu = experts.gate_up.layout;
     const auto& dn = experts.down.layout;
@@ -475,6 +479,17 @@ void validate_moe_experts_cpu(const CpuMoeExpertsView& experts, const RoutedMoeS
         dn.region.rows != static_cast<std::uint64_t>(spec.ffn.hidden) ||
         dn.columns != static_cast<std::uint64_t>(spec.ffn.intermediate)) {
         throw std::invalid_argument("cpu_routed_moe: weight bank geometry disagrees with spec");
+    }
+    for (const auto* bank : {&experts.gate_up, &experts.down}) {
+        const auto& layout = bank->layout;
+        if (!is_moe_nvfp4_qtype(layout.format)) { continue; }
+        const auto count = bank->parent->matrix_scales.size();
+        const auto begin = layout.matrix_scale_begin;
+        const auto stride = layout.matrix_scale_stride;
+        if (!layout.has_matrix_scales || begin >= count ||
+            (stride && (count - 1 - begin) / stride < static_cast<std::uint64_t>(spec.experts - 1))) {
+            throw std::invalid_argument("cpu_routed_moe: NVFP4 matrix_scales must cover all experts");
+        }
     }
 }
 

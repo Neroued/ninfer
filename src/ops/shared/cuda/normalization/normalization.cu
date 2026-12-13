@@ -929,31 +929,50 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
                             const ExecutionView& exec, const RmsNormOptions& opts,
                             const char* op_name) {
     if (!exec.valid()) { throw std::invalid_argument(std::string(op_name) + ": invalid ExecutionView"); }
-    common::validate_rmsnorm(x, weight, nullptr, gate, opts, exec.device_id(), op_name);
     if (x.ne[3] != 1) {
         throw std::invalid_argument(std::string(op_name) + ": x must be [K, T] or [D_head, H, T]");
     }
-    const bool is_head_norm = (x.ne[0] != out_packet.k && x.ne[0] * x.ne[1] == out_packet.k) ||
-                              (x.ne[2] > 1 && x.ne[0] * x.ne[1] == out_packet.k);
+    const auto head_width = static_cast<std::int64_t>(x.ne[0]) * x.ne[1];
+    const bool is_head_norm = (x.ne[0] != out_packet.k || x.ne[2] > 1) && head_width == out_packet.k;
     if (!is_head_norm && x.ne[2] != 1) {
         throw std::invalid_argument(std::string(op_name) + ": x must be 2D [K, T] or 3D [D_head, H, T]");
     }
     const int head_dim = is_head_norm ? x.ne[0] : 0;
-    const int k        = is_head_norm ? (x.ne[0] * x.ne[1]) : x.ne[0];
+    const int k        = is_head_norm ? out_packet.k : x.ne[0];
     const int tokens   = is_head_norm ? x.ne[2] : x.ne[1];
-    const auto tgt     = cuda_detail::bind_fused_packet_target(
-        plan, out_packet, k, tokens, opts.write_bf16, exec.device_id(), op_name);
+    auto bound         = out_packet;
+    const auto tgt = cuda_detail::bind_fused_packet_target(plan, bound, k, tokens, opts.write_bf16,
+                                                           exec.device_id(), op_name);
+    Tensor bf16_target = is_head_norm && tgt.bf16_out
+                             ? bound.bf16_view.view({x.ne[0], x.ne[1], tokens})
+                             : bound.bf16_view;
 
-    if (tgt.runtime_kind == common::kPktTagBf16Alias || tgt.runtime_kind == common::kPktTagBf16Copy) {
-        Tensor bf16_target =
-            is_head_norm ? out_packet.bf16_view.view({x.ne[0], x.ne[1], tokens}) : out_packet.bf16_view;
+    if (tgt.runtime_kind == common::kPktTagBf16Alias ||
+        tgt.runtime_kind == common::kPktTagBf16Copy) {
         if constexpr (GateMode == 0) {
             rmsnorm(x, weight, bf16_target, exec, opts);
         } else {
             gated_rmsnorm(x, weight, *gate, bf16_target,
                           GateMode == 1 ? NormGateKind::SiLU : NormGateKind::Sigmoid, exec, opts);
         }
+        out_packet = bound;
         return;
+    }
+
+    common::validate_rmsnorm(x, weight, tgt.bf16_out ? &bf16_target : nullptr, gate, opts,
+                             exec.device_id(), op_name);
+    // The same backing can also hold the BF16 view after the quantized payload.
+    const auto sub = cuda_detail::compute_cuda_packet_subbuffers(tgt.runtime_kind, tokens, k);
+    const Tensor* operands[] = {
+        &x, &weight, gate, opts.residual, opts.residual_out, opts.inv_rms_out, &bf16_target};
+    for (const Tensor* tensor : operands) {
+        if (!tensor) { continue; }
+        const auto bytes = common::tensor_span_bytes(*tensor);
+        if (common::ranges_overlap(tgt.codes, sub.code_bytes, tensor->data, bytes) ||
+            common::ranges_overlap(tgt.scales, sub.scale_bytes, tensor->data, bytes)) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": packet codes or scales overlap a tensor operand");
+        }
     }
 
     int pkt_mode = -1;
@@ -1008,6 +1027,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
                                                tgt.padded_tokens, k, cuda_stream_of(exec));
         }
         CUDA_CHECK(cudaGetLastError());
+        out_packet = bound;
         return;
     }
 
@@ -1061,6 +1081,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
                                            tokens, tgt.padded_tokens, k, cuda_stream_of(exec));
     }
     CUDA_CHECK(cudaGetLastError());
+    out_packet = bound;
 }
 
 // -----------------------------------------------------------------------------

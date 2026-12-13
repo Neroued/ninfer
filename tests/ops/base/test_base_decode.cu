@@ -259,6 +259,76 @@ TEST_CASE("reduction: target_logprobs + distributed vocabulary_logprob_stats/red
     }
 }
 
+TEST_CASE("sampling: streaming BF16 Top-20 ties, overflow, masks and bans") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr int B = 64, V = 248320, K = 20, words = V / 32;
+    // A partial final vector also exercises the append after a possible retry.
+    constexpr int domain = V - 3;
+    std::vector<std::uint16_t> scores(B * V);
+    std::vector<SamplingConfig> configs(B);
+    std::vector<std::uint32_t> masks(2 * words, 0);
+    std::fill_n(masks.begin(), words, 0xaaaaaaaaU);
+    DeviceBuffer dm(0, masks.size() * 4);
+    h2d_sync(dm.data(), masks.data(), dm.size());
+    std::vector<std::uint64_t> expected(B * K);
+    for (int b = 0; b < B; ++b) {
+        const int pattern = b % 6;
+        auto& cfg = configs[b];
+        cfg.temperature = 1.0F;
+        cfg.top_k = K;
+        if (pattern == 3 || pattern == 4) {
+            cfg.mask = {reinterpret_cast<const std::uint32_t*>(dm.data()) +
+                            (pattern == 4 ? words : 0), words, 0};
+            cfg.min_tokens_remaining = 1;
+            cfg.num_banned_tokens = 2;
+            cfg.banned_tokens[0] = 1;
+            cfg.banned_tokens[1] = 7;
+        }
+        std::vector<std::pair<float, int>> order;
+        order.reserve(domain);
+        for (int id = 0; id < V; ++id) {
+            float value = -2.0F;
+            switch (pattern) {
+                case 0: break; // all equal
+                case 1: value = id % 97 == 0 ? 1.0e30F : -1.0e30F; break;
+                case 2: // Thousands of late winners displace the entire initial selection.
+                    if (id >= domain - 4096) { value = 1000.0F + (id % 113); }
+                    break;
+                case 3:
+                case 4: value = id < 10 ? 100.0F : 0.0F; break;
+                case 5: value = static_cast<float>(id / 32); break;
+            }
+            auto& bits = scores[b * V + id];
+            bits = float_to_bf16_bits_rn(value);
+            if (id >= domain || pattern == 4) { continue; }
+            if (pattern == 3 && (id % 2 == 0 || id == 1 || id == 7)) { continue; }
+            order.emplace_back(-bf16_bits_to_float(bits), id);
+        }
+        const auto n = std::min<std::size_t>(K, order.size());
+        std::partial_sort(order.begin(), order.begin() + n, order.end());
+        for (std::size_t k = 0; k < n; ++k) {
+            expected[b * K + k] = pack_candidate_order_key(-order[k].first, order[k].second);
+        }
+    }
+
+    DeviceBuffer dx(0, scores.size() * 2), dc(0, B * sizeof(SamplingConfig)), dy(0, B * K * 8);
+    h2d_sync(dx.data(), scores.data(), dx.size());
+    h2d_sync(dc.data(), configs.data(), dc.size());
+    Tensor x(dx.span(), DType::BF16, {V, 1, B}), y(dy.span(), DType::I64, {K, 1, B});
+    DeviceBuffer dw(0, vocabulary_candidates_workspace_capacity_bytes(V, B, K, CandidateFormat::Keys));
+    WorkspaceArena ws(dw.span());
+    vocabulary_candidates(x, 0, domain, reinterpret_cast<const SamplingConfig*>(dc.data()), {}, {},
+                          CandidateFormat::Keys, y, ws, exec);
+    dev.synchronize();
+    std::vector<std::uint64_t> got(B * K);
+    CUDA_CHECK(cudaMemcpy(got.data(), dy.data(), dy.size(), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < B; ++b) {
+        INFO("batch row=" << b);
+        CHECK(std::equal(got.begin() + b * K, got.begin() + (b + 1) * K, expected.begin() + b * K));
+    }
+}
+
 TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalties, drafts, LSE) + sample + accept + path + counts") {
     DeviceContext dev(0);
     auto exec      = dev.compute_view();

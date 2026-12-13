@@ -78,18 +78,21 @@ MoeTokenPacketLayout compute_moe_token_packet_layout(std::int32_t hidden, std::i
     return l;
 }
 
+bool moe_requires_a16(const MoeFfnSpec& ffn) noexcept {
+    if (is_moe_nvfp4_qtype(ffn.gate_up_qtype)) {
+        return ffn.gate_up_policy != ActivationPolicy::AllowA4 ||
+               ffn.down_policy != ActivationPolicy::AllowA4;
+    }
+    return ffn.gate_up_policy == ActivationPolicy::A16Only ||
+           ffn.down_policy == ActivationPolicy::A16Only;
+}
+
 std::uint64_t select_moe_token_packet_tag(const RoutedMoeSpec& consumer) noexcept {
-    const auto qt  = consumer.ffn.gate_up_qtype;
-    const auto pol = consumer.ffn.gate_up_policy;
-    if (is_moe_fp8_non_mx_qtype(qt) && pol != ActivationPolicy::A16Only) {
-        return kMoePacketTagFp8Group128;
-    }
-    if (qt == QType::MXFP8 && pol != ActivationPolicy::A16Only) {
-        return kMoePacketTagMxfp8;
-    }
-    if (is_moe_nvfp4_qtype(qt) && pol == ActivationPolicy::AllowA4) {
-        return kMoePacketTagNvfp4;
-    }
+    if (moe_requires_a16(consumer.ffn)) { return kMoePacketTagBf16; }
+    const auto qt = consumer.ffn.gate_up_qtype;
+    if (is_moe_fp8_non_mx_qtype(qt)) { return kMoePacketTagFp8Group128; }
+    if (qt == QType::MXFP8) { return kMoePacketTagMxfp8; }
+    if (is_moe_nvfp4_qtype(qt)) { return kMoePacketTagNvfp4; }
     return kMoePacketTagBf16;
 }
 
@@ -191,7 +194,7 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
     // 3. Intermediate gate_up -> activation output [I, A].
     //    When A16Only is forced on NVFP4/FP8, direct-decode writes FP32 [I, A] for all T.
     const bool forced_a16_fp32 =
-        (spec.ffn.gate_up_policy == ActivationPolicy::A16Only) &&
+        moe_requires_a16(spec.ffn) &&
         (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype));
     const std::size_t mid_bf16       = A * I * sizeof(std::uint16_t);
     const std::size_t mid_fp32       = forced_a16_fp32 ? (A * I * sizeof(float))
@@ -256,7 +259,17 @@ std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubse
         plan_route_tokens_workspace_bytes(spec.routing, min_tokens, max_tokens);
     const std::size_t routed_scratch = plan_routed_moe_workspace_bytes(
         spec.routed, spec.shared, subset, output_dtype, epilogue, min_tokens, max_tokens, hw);
-    acc.add(std::max(route_scratch, routed_scratch));
+    // Integer decode can run the shared FFN concurrently with routing.
+    // Its FP32 intermediate is reclaimed at the join, before routed work.
+    std::size_t overlap_scratch = 0;
+    if (min_tokens <= kIntSharedOverlapMaxTokens && spec.shared.kind != SharedExpertKind::None &&
+        is_moe_int_qtype(spec.shared.ffn.gate_up_qtype) && is_moe_int_qtype(spec.shared.ffn.down_qtype)) {
+        const auto n = std::min(max_tokens, kIntSharedOverlapMaxTokens);
+        const auto sh = shared_ffn_scratch_budget(spec.shared, n);
+        overlap_scratch = sh.output_bytes + sh.temp_bytes +
+                          plan_route_tokens_workspace_bytes(spec.routing, min_tokens, n);
+    }
+    acc.add(std::max({route_scratch, routed_scratch, overlap_scratch}));
     return acc.bytes;
 }
 

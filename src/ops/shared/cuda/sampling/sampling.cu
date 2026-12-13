@@ -621,7 +621,6 @@ __launch_bounds__(kBlockThreads, 4) __global__
     __shared__ int sh_count;
     __shared__ unsigned int sh_cutoff_ord;
     __shared__ unsigned long long sh_cutoff_key;
-    __shared__ int sh_overflow;
 
     SoftmaxMass mass;
     constexpr int kChunkElems = kBlockThreads * 8; // 2048 elements per streaming iteration
@@ -726,6 +725,13 @@ __launch_bounds__(kBlockThreads, 4) __global__
     // -------------------------------------------------------------------------
     // Case 2: Streaming Top-K (2 <= cap <= kSamplerCandidateCap)
     // -------------------------------------------------------------------------
+    // Read only after all pushes have finished. Every warp must consume the
+    // same snapshot before any warp can reserve or reset the next positions.
+    auto snapshot_count = [&]() {
+        const int n = sh_count;
+        __syncthreads();
+        return n;
+    };
     auto compact_cand_buf = [&]() {
         const int n = min(sh_count, 512);
         unsigned long long items[2];
@@ -736,10 +742,11 @@ __launch_bounds__(kBlockThreads, 4) __global__
         __syncthreads();
         if (tid * 2 < cap) { cand_buf[tid * 2] = items[0]; }
         if (tid * 2 + 1 < cap) { cand_buf[tid * 2 + 1] = items[1]; }
-        if (tid == 0) {
-            sh_count      = min(n, cap);
-            sh_cutoff_key = (n >= cap) ? cand_buf[cap - 1] : 0ULL;
-            sh_cutoff_ord = static_cast<unsigned int>(sh_cutoff_key >> 48);
+        if (tid == 0) { sh_count = min(n, cap); }
+        if (tid == (cap - 1) / 2) {
+            const auto cutoff = (n >= cap) ? items[(cap - 1) % 2] : 0ULL;
+            sh_cutoff_key     = cutoff;
+            sh_cutoff_ord     = static_cast<unsigned int>(cutoff >> 48);
         }
         __syncthreads();
     };
@@ -753,11 +760,9 @@ __launch_bounds__(kBlockThreads, 4) __global__
             first = __shfl_sync(0xffffffffU, first, leader);
             if (keep) {
                 const int pos = first + __popc(mask & ((1U << lane) - 1U));
-                if (pos < 512) {
-                    cand_buf[pos] = key;
-                } else {
-                    sh_overflow = 1;
-                }
+                // The reservation count includes dropped keys, so it also
+                // reports overflow without a separate multi-writer flag.
+                if (pos < 512) { cand_buf[pos] = key; }
             }
         }
     };
@@ -766,7 +771,6 @@ __launch_bounds__(kBlockThreads, 4) __global__
         sh_count      = 0;
         sh_cutoff_key = 0ULL;
         sh_cutoff_ord = 0U;
-        sh_overflow   = 0;
     }
     __syncthreads();
 
@@ -811,7 +815,7 @@ __launch_bounds__(kBlockThreads, 4) __global__
         constexpr int kSuperChunks  = 4;
         constexpr int kSuperElems   = kChunkElems * kSuperChunks; // 8192 elems per sync!
         for (int super_start = 0; super_start < full_end; super_start += kSuperElems) {
-            const int prev_count           = sh_count;
+            const int prev_count           = snapshot_count();
             const unsigned int cut_o       = sh_cutoff_ord;
             const unsigned long long cut_k = sh_cutoff_key;
             for (int c = 0; c < kSuperChunks; ++c) {
@@ -855,13 +859,11 @@ __launch_bounds__(kBlockThreads, 4) __global__
                 }
             }
             __syncthreads();
-            if (sh_overflow) {
-                if (tid == 0) {
-                    sh_count    = prev_count;
-                    sh_overflow = 0;
-                }
+            const int pushed = snapshot_count();
+            if (pushed > 512) {
+                if (tid == 0) { sh_count = prev_count; }
                 __syncthreads();
-                if (sh_count > cap) { compact_cand_buf(); }
+                if (prev_count > cap) { compact_cand_buf(); }
                 for (int c = 0; c < kSuperChunks; ++c) {
                     const int base_idx = super_start + c * kChunkElems + tid * 8;
                     unsigned int os[8]{};
@@ -887,10 +889,10 @@ __launch_bounds__(kBlockThreads, 4) __global__
                         }
                         warp_push_key(keep, key);
                         __syncthreads();
-                        if (sh_count >= 256) { compact_cand_buf(); }
+                        if (snapshot_count() >= 256) { compact_cand_buf(); }
                     }
                 }
-            } else if (sh_count >= 256) {
+            } else if (pushed >= 256) {
                 compact_cand_buf();
             }
         }
@@ -915,7 +917,7 @@ __launch_bounds__(kBlockThreads, 4) __global__
         const bool counts_aligned =
             counts_ptr != nullptr && (reinterpret_cast<std::uintptr_t>(counts_ptr) & 15U) == 0U;
         for (int chunk_start = 0; chunk_start < available; chunk_start += kChunkElems) {
-            const int prev_count = sh_count;
+            const int prev_count = snapshot_count();
             const int base_idx   = chunk_start + tid * 8;
             const int avail      = available - base_idx;
             unsigned long long local_keys[8]{};
@@ -954,20 +956,18 @@ __launch_bounds__(kBlockThreads, 4) __global__
                 }
             }
             __syncthreads();
-            if (sh_overflow) {
-                if (tid == 0) {
-                    sh_count    = prev_count;
-                    sh_overflow = 0;
-                }
+            const int pushed = snapshot_count();
+            if (pushed > 512) {
+                if (tid == 0) { sh_count = prev_count; }
                 __syncthreads();
-                if (sh_count > cap) { compact_cand_buf(); }
+                if (prev_count > cap) { compact_cand_buf(); }
                 for (int j = 0; j < 8; ++j) {
                     const bool keep = (local_keys[j] >= sh_cutoff_key && local_keys[j] != 0ULL);
                     warp_push_key(keep, local_keys[j]);
                     __syncthreads();
-                    if (sh_count >= 256) { compact_cand_buf(); }
+                    if (snapshot_count() >= 256) { compact_cand_buf(); }
                 }
-            } else if (sh_count >= 256) {
+            } else if (pushed >= 256) {
                 compact_cand_buf();
             }
         }

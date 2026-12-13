@@ -440,13 +440,28 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
             }
         }
         asm volatile("bar.sync 1, %0;" ::"r"(Schedule::kConsumerThreads) : "memory");
-        for (int item = consumer_thread; item < Schedule::kBlockTokens * (Schedule::kBlockRows / 8);
-             item += Schedule::kConsumerThreads) {
-            const int t = item / (Schedule::kBlockRows / 8),
-                      r = (item % (Schedule::kBlockRows / 8)) * 8;
-            if (token_begin + t < token_count)
-                linear_store_bf16_vector(output, row_begin + r, token_begin + t,
-                                         common::load_vec<uint4>(tile + t * stride + r));
+        if constexpr (std::is_same_v<std::decay_t<decltype(output)>, SplitBf16Output>) {
+            const SplitTileBinding tile_bind = output.bind_tile(row_begin, Schedule::kBlockRows);
+            for (int item = consumer_thread;
+                 item < Schedule::kBlockTokens * (Schedule::kBlockRows / 8);
+                 item += Schedule::kConsumerThreads) {
+                const int t = item / (Schedule::kBlockRows / 8),
+                          r = (item % (Schedule::kBlockRows / 8)) * 8;
+                if (token_begin + t < token_count)
+                    linear_store_bf16_vector_split_bound(
+                        output, tile_bind, row_begin + r, token_begin + t,
+                        common::load_vec<uint4>(tile + t * stride + r));
+            }
+        } else {
+            for (int item = consumer_thread;
+                 item < Schedule::kBlockTokens * (Schedule::kBlockRows / 8);
+                 item += Schedule::kConsumerThreads) {
+                const int t = item / (Schedule::kBlockRows / 8),
+                          r = (item % (Schedule::kBlockRows / 8)) * 8;
+                if (token_begin + t < token_count)
+                    linear_store_bf16_vector(output, row_begin + r, token_begin + t,
+                                             common::load_vec<uint4>(tile + t * stride + r));
+            }
         }
     }
     if (consumer_thread == 0) { pdl::trigger_dependents(); }

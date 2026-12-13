@@ -47,11 +47,11 @@ constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>
     // A16 SIMT (T=2..4)
     mk(kFp8RowA16Simt_T2_W4, "fp8_row_a16_simt_t2_w4", KernelArchetype::Simt, ActivationPath::A16, 8, 2, 512, 4, 1, 4096, 8, 512, 2, 2, 0.90, 0.04, 0.6),
     mk(kFp8RowA16Simt_T4_W4, "fp8_row_a16_simt_t4_w4", KernelArchetype::Simt, ActivationPath::A16, 8, 4, 512, 4, 1, 8192, 8, 512, 2, 4, 0.90, 0.05, 0.6),
-    // A16 Sliced-K MMA (T=2..64)
+    // A16 Sliced-K MMA (T=2..64; T8 stays 1-stage for residency, T16..T64 use 2-stage pipeline)
     mk(kFp8RowA16Sliced_T8_KW4,  "fp8_row_a16_sliced_t8_kw4",  KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  256,  4,  1, 16384, 16, 256,  1, kMaxT, 0.91, 0.55, 0.7),
     mk(kFp8RowA16Sliced_T8_KW8,  "fp8_row_a16_sliced_t8_kw8",  KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  512,  8,  2, 32768, 16, 512,  1, kMaxT, 0.92, 0.58, 0.7),
     mk(kFp8RowA16Sliced_T8_KW16, "fp8_row_a16_sliced_t8_kw16", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  1024, 16, 1, 65536, 16, 1024, 1, kMaxT, 0.92, 0.58, 0.7),
-    mk(kFp8RowA16Sliced_T16_KW2, "fp8_row_a16_sliced_t16_kw2", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 128,  2,  2, 16384, 16, 128,  1, kMaxT, 0.91, 0.62, 0.8),
+    mk(kFp8RowA16Sliced_T16_KW2, "fp8_row_a16_sliced_t16_kw2", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 128,  2,  2, 12288, 16, 128,  1, kMaxT, 0.91, 0.62, 0.8),
     mk(kFp8RowA16Sliced_T16_KW4, "fp8_row_a16_sliced_t16_kw4", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 256,  4,  2, 24576, 16, 256,  1, kMaxT, 0.92, 0.65, 0.8),
     mk(kFp8RowA16Sliced_T16_KW8, "fp8_row_a16_sliced_t16_kw8", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 512,  8,  2, 49152, 16, 512,  1, kMaxT, 0.93, 0.66, 0.8),
     mk(kFp8RowA16Sliced_T32_KW4, "fp8_row_a16_sliced_t32_kw4", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 32, 256,  4,  2, 40960, 16, 256,  1, kMaxT, 0.92, 0.72, 0.9),

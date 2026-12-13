@@ -153,7 +153,7 @@ fp8_mma_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t* 
 
 template <class Schedule, bool FullTokens, class Epilogue, class Output, class RowPolicy>
 __device__ __forceinline__ void
-fp8_finish_mma_tile(Output output, Epilogue epilogue, RowPolicy row_policy,
+fp8_finish_mma_tile(const Output& output, Epilogue epilogue, RowPolicy row_policy,
                     unsigned char* shared_raw,
                     float (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4],
                     const float* activation_scales, const __nv_bfloat16* weight_scales,
@@ -250,18 +250,33 @@ fp8_finish_mma_tile(Output output, Epilogue epilogue, RowPolicy row_policy,
         constexpr int stored_rows       = PairRows ? BN / 2 : BN;
         constexpr int vectors_per_token = stored_rows / 8;
         constexpr int output_vectors    = BM * vectors_per_token;
-        for (int task = tid; task < output_vectors; task += THREADS) {
-            const int token_local = task / vectors_per_token;
-            const int row_vector  = task - token_local * vectors_per_token;
-            const int token       = token_begin + token_local;
-            if constexpr (FullTokens) {
-                const uint4 values = common::load_vec<uint4>(
-                    shared_output + token_local * output_stride + row_vector * 8);
-                linear_store_bf16_vector(output, row_begin + row_vector * 8, token, values);
-            } else if (token < tokens) {
-                const uint4 values = common::load_vec<uint4>(
-                    shared_output + token_local * output_stride + row_vector * 8);
-                linear_store_bf16_vector(output, row_begin + row_vector * 8, token, values);
+        if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+            const SplitTileBinding tile_bind = output.bind_tile(row_begin, stored_rows);
+            for (int task = tid; task < output_vectors; task += THREADS) {
+                const int token_local = task / vectors_per_token;
+                const int row_vector  = task - token_local * vectors_per_token;
+                const int token       = token_begin + token_local;
+                if (FullTokens || token < tokens) {
+                    const uint4 values = common::load_vec<uint4>(
+                        shared_output + token_local * output_stride + row_vector * 8);
+                    linear_store_bf16_vector_split_bound(output, tile_bind,
+                                                         row_begin + row_vector * 8, token, values);
+                }
+            }
+        } else {
+            for (int task = tid; task < output_vectors; task += THREADS) {
+                const int token_local = task / vectors_per_token;
+                const int row_vector  = task - token_local * vectors_per_token;
+                const int token       = token_begin + token_local;
+                if constexpr (FullTokens) {
+                    const uint4 values = common::load_vec<uint4>(
+                        shared_output + token_local * output_stride + row_vector * 8);
+                    linear_store_bf16_vector(output, row_begin + row_vector * 8, token, values);
+                } else if (token < tokens) {
+                    const uint4 values = common::load_vec<uint4>(
+                        shared_output + token_local * output_stride + row_vector * 8);
+                    linear_store_bf16_vector(output, row_begin + row_vector * 8, token, values);
+                }
             }
         }
     }

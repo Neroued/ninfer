@@ -462,7 +462,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         compute.template operator()<1>(kt + 1);
     }
 
-    const auto output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
+    const auto& output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
     if constexpr (Cfg::kSlideTokenTail && requires {
                       epilogue.template finish_token_window<Cfg, Full>(output_tile, scratch, acc,
                                                                        m0, n0, m, n, owned_n0);

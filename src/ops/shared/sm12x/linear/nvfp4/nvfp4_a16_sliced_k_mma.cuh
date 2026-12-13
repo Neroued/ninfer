@@ -227,7 +227,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
 
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (warp == 0) {
-        const auto destination =
+        const auto& destination =
             linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
         const float top_scale = operands.alpha, bottom_scale = operands.alpha;
 

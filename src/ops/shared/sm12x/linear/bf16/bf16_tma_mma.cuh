@@ -567,8 +567,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
                 const int lid = lane & 3;
                 if constexpr (IsSplitK) {
                     if (tid == 0) { pdl::trigger_dependents(); }
-                if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-        if (tw.is_split_partial) {
+                    if (tw.is_split_partial) {
                         if (sched.split_k_mode == common::SplitKMode::Uniform) {
                             UniformSplitKPartialOutput po{split_partials, rows, tokens,
                                                           tw.partial_slot};

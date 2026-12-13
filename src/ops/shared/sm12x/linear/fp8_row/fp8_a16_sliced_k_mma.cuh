@@ -207,7 +207,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
     __syncthreads();
 
     if (warp == 0) {
-        const auto destination =
+        const auto& destination =
             linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
         unsigned lane_scale = 0;
         if (lid < 2) {

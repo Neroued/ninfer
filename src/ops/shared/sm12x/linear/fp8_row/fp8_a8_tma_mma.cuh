@@ -519,7 +519,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
                                            common::div_up(count, BT), row_tile, token_tile);
     const int first = plan.first_part(tail), parts = plan.parts(tail);
     const int row_begin    = row_tile * stored_rows;
-    const auto tile_output = linear_output_tile<stored_rows>(output, row_begin);
+    const auto& tile_output = linear_output_tile<stored_rows>(output, row_begin);
     for (int index = chunk * chunk_elements + threadIdx.x * 2; index < (chunk + 1) * chunk_elements;
          index += blockDim.x * 2) {
         const int token_local = index / stored_rows;

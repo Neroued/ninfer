@@ -1639,7 +1639,7 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                         ((sizeof(Smem) + 15U) & ~15U) + (Preload ? gu_sr : 0U);
                     constexpr auto k = int_grouped_gate_up_mma_kernel<Q, TN, Stages, Preload, BK, Warps,
                                                             decltype(act)>;
-                    if (smem_bytes > 48U * 1024U) {
+                    if (smem_bytes > 32U * 1024U) {
                         common::prepare_shared<99 * 1024, k>(dev);
                     }
                     k<<<gate_blocks, Warps * 32, smem_bytes, stream>>>(x, bank.gate_up, scratch.grp,
@@ -1699,7 +1699,7 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                 const std::size_t smem_bytes =
                     ((sizeof(Smem) + 15U) & ~15U) + (Preload ? dn_sr : 0U);
                 constexpr auto k = int_grouped_down_mma_kernel<Q, TN, Stages, Preload, Mode, BK, Warps>;
-                if (smem_bytes > 48U * 1024U) {
+                if (smem_bytes > 32U * 1024U) {
                     common::prepare_shared<99 * 1024, k>(dev);
                 }
                 k<<<down_blocks, Warps * 32, smem_bytes, stream>>>(

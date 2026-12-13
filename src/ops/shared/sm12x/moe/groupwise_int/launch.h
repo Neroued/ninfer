@@ -28,7 +28,8 @@ void launch_int_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                               MoeHitCounter hit_counter, const __nv_bfloat16* shared_out,
                               const float* shared_coeff, const void* residual, void* out,
                               DType out_dtype, MoeEpilogue epilogue, float* mid_fp32,
-                              cudaStream_t stream);
+                              cudaStream_t stream, const SharedExpertWeights* fused_q8_shared = nullptr,
+                              bool wait_route_pdl = false);
 
 void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const RoutedMoeSpec& spec,
                             const ExpertBankDeviceView& bank, const std::int32_t* route_ids,

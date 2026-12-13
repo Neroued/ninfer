@@ -43,10 +43,11 @@ struct PreQuantizedInput {
 };
 
 [[nodiscard]] inline int choose_grouped_tile_n(std::int32_t tokens, std::int32_t top_k,
-                                             std::int32_t experts) noexcept {
+                                               std::int32_t experts,
+                                               bool compact_sm = false) noexcept {
     const std::int64_t avg =
         (static_cast<std::int64_t>(tokens) * top_k) / std::max<std::int64_t>(experts, 1);
-    if (avg >= 48) { return 128; }
+    if (avg >= (compact_sm ? 32 : 48)) { return 128; }
     if (avg >= 16) { return 64; }
     if (avg >= 4) { return 32; }
     if (avg >= 1) { return 16; }
@@ -126,11 +127,15 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
         const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
         const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
         const bool is_mx    = (spec.ffn.gate_up_qtype == QType::MXFP8);
-        if (common::moe_requires_a16(spec.ffn) || tokens <= pol.fp8_small_t_limit) {
+        const bool is_row   = (spec.ffn.gate_up_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                               spec.ffn.down_qtype == QType::FP8_E4M3FN_ROW_BF16);
+        const int sh_fp8_lim =
+            is_row ? (pol.compact_sm_schedule ? 16 : 32) : pol.fp8_small_t_limit;
+        if (common::moe_requires_a16(spec.ffn) || tokens <= sh_fp8_lim) {
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  mid_fp32, nullptr, nullptr, nullptr, nullptr,
-                                                 shared_out, pol.fp8_small_t_limit, exec.device_id(), cuda_stream_of(exec));
+                                                 shared_out, sh_fp8_lim, exec.device_id(), cuda_stream_of(exec));
         } else {
             auto* in_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * H).data);
             void* in_scales = ws.alloc_bytes(
@@ -140,7 +145,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
                 is_mx ? (T * (I >> 5)) : (T * (I >> 6) * sizeof(float))).data;
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  nullptr, in_codes, in_scales, mid_codes,
-                                                 mid_scales, shared_out, pol.fp8_small_t_limit,
+                                                 mid_scales, shared_out, sh_fp8_lim,
                                                  exec.device_id(), cuda_stream_of(exec));
         }
         return shared_out;
@@ -167,59 +172,6 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
     throw std::runtime_error("routed_moe: unsupported shared expert weight format");
 }
 
-// Each submitting thread owns its fork/join resources per device, so concurrent
-// graph captures on different threads cannot connect through an event. A wait
-// binds to the record at submission, and captured edges survive event reuse.
-struct SharedAuxStream {
-    cudaStream_t stream = nullptr;
-    cudaEvent_t fork_ev = nullptr;
-    cudaEvent_t join_ev = nullptr;
-
-    SharedAuxStream() {
-        try {
-            CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&join_ev, cudaEventDisableTiming));
-        } catch (...) {
-            release();
-            throw;
-        }
-    }
-    SharedAuxStream(const SharedAuxStream&) = delete;
-    SharedAuxStream& operator=(const SharedAuxStream&) = delete;
-    ~SharedAuxStream() { release(); }
-
-    void release() noexcept {
-        if (join_ev) { (void)cudaEventDestroy(join_ev); }
-        if (fork_ev) { (void)cudaEventDestroy(fork_ev); }
-        if (stream) { (void)cudaStreamDestroy(stream); }
-    }
-
-    template <class Shared, class Route>
-    void run(cudaStream_t main, Shared shared, Route route) const {
-        CUDA_CHECK(cudaEventRecord(fork_ev, main));
-        CUDA_CHECK(cudaStreamWaitEvent(stream, fork_ev, 0));
-        try {
-            shared(stream);
-            CUDA_CHECK(cudaEventRecord(join_ev, stream));
-            route();
-            CUDA_CHECK(cudaStreamWaitEvent(main, join_ev, 0));
-        } catch (...) {
-            // The caller will rewind scratch on unwind. Rejoin even if the
-            // shared launch was only partially submitted or routing failed.
-            if (cudaEventRecord(join_ev, stream) != cudaSuccess ||
-                cudaStreamWaitEvent(main, join_ev, 0) != cudaSuccess) {
-                cudaStreamCaptureStatus status;
-                if (cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
-                    status == cudaStreamCaptureStatusNone) {
-                    (void)cudaStreamSynchronize(stream);
-                }
-            }
-            throw;
-        }
-    }
-};
-
 void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                               const RoutedMoeSpec& spec, const MoeExpertsView& experts,
                               const std::int32_t* route_ids, const float* route_weights,
@@ -227,7 +179,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                               const SharedExpertTerm& shared, MoeEpilogue epilogue, Tensor& out,
                               WorkspaceArena& ws, const ExecutionView& exec,
                               const MoeExecOptions& opts, PreQuantizedInput preq = {},
-                              const __nv_bfloat16* precomputed_shared_out = nullptr) {
+                              bool wait_route_pdl = false) {
     const bool force_a16 = common::moe_requires_a16(spec.ffn);
     if (force_a16 && subset.kind != ExpertSubsetKind::None &&
         (common::is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype) ||
@@ -239,9 +191,18 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     const auto& pol     = sm12x::moe::target_moe_policy();
     const auto validity = sm12x::moe::make_device_validity(opts);
     const auto dsubset  = sm12x::moe::make_device_subset(subset, opts.global_token_offset);
+    const bool fuse_int_q8_shared =
+        (subset.kind != ExpertSubsetKind::None) && (shared.kind != SharedExpertKind::None) &&
+        (x_bf16 != nullptr) && (tokens <= pol.int_small_t_limit) &&
+        common::is_moe_int_qtype(spec.ffn.gate_up_qtype) &&
+        common::is_moe_int_qtype(spec.ffn.down_qtype) &&
+        (shared_spec.ffn.gate_up_qtype == QType::Q8_G32_FP16) &&
+        (shared_spec.ffn.down_qtype == QType::Q8_G32_FP16) &&
+        (shared_spec.ffn.intermediate == spec.ffn.intermediate) &&
+        (shared_spec.ffn.activation == spec.ffn.activation);
     const auto* shared_out =
-        precomputed_shared_out != nullptr
-            ? precomputed_shared_out
+        fuse_int_q8_shared
+            ? nullptr
             : eval_shared_expert_if_present(x_bf16, tokens, shared_spec, shared, validity, ws, exec);
     const float* shared_coeff =
         (shared.kind == SharedExpertKind::Scaled)
@@ -337,7 +298,8 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         } else {
             sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
         }
-        const int tile_n = choose_grouped_tile_n(tokens, spec.top_k, spec.experts);
+        const int tile_n =
+            choose_grouped_tile_n(tokens, spec.top_k, spec.experts, pol.compact_sm_schedule);
         sm12x::moe::launch_nvfp4_grouped_mma(
             x_bf16, has_preq_a4 ? preq.codes : nullptr,
             has_preq_a4 ? static_cast<const std::uint8_t*>(preq.scales) : nullptr,
@@ -396,7 +358,8 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         } else {
             sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
         }
-        const int tile_n = choose_grouped_tile_n(tokens, spec.top_k, spec.experts);
+        const int tile_n =
+            choose_grouped_tile_n(tokens, spec.top_k, spec.experts, pol.compact_sm_schedule);
         sm12x::moe::launch_fp8_grouped_mma(
             x_bf16, has_preq_a8 ? preq.codes : nullptr, has_preq_a8 ? preq.scales : nullptr,
             has_preq_a8 ? preq.fp8_group_k : 0, tokens, spec, experts, route_ids, route_weights,
@@ -410,13 +373,17 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         common::is_moe_int_qtype(spec.ffn.down_qtype)) {
         const auto A = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
         if (tokens <= pol.int_small_t_limit) {
+            const std::size_t mid_paths =
+                static_cast<std::size_t>(spec.top_k) + (fuse_int_q8_shared ? 1U : 0U);
             auto* mid_fp32 = reinterpret_cast<float*>(
-                ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
+                ws.alloc_bytes(static_cast<std::size_t>(tokens) * mid_paths *
+                               static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
                     .data);
             sm12x::moe::launch_int_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
-                mid_fp32, cuda_stream_of(exec));
+                mid_fp32, cuda_stream_of(exec), fuse_int_q8_shared ? &shared.weights : nullptr,
+                wait_route_pdl && pol.enable_decode_pdl);
             return;
         }
         IntMoeScratch sc{};
@@ -833,52 +800,14 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
     SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t};
     common::validate_shared_expert_term(sh_term, spec.shared, T, exec.device_id());
 
-    // Overlap shared expert with router + topk_select ONLY for T <= 4 where router/topk underfill SMs!
-    // At T >= 5, router_token_tile<8> fills all SMs and serial execution avoids SM/L2 contention.
-    const __nv_bfloat16* pre_shared_out = nullptr;
-    const auto& pol                     = sm12x::moe::target_moe_policy();
-    const bool overlap_shared =
-        (spec.shared.kind != SharedExpertKind::None) && (T <= common::kIntSharedOverlapMaxTokens) &&
-        (T <= pol.int_small_t_limit) &&
-        common::is_moe_int_qtype(spec.shared.ffn.gate_up_qtype) &&
-        common::is_moe_int_qtype(spec.shared.ffn.down_qtype);
-    if (overlap_shared) {
-        const auto validity  = sm12x::moe::make_device_validity(opts);
-        const std::size_t Tu = static_cast<std::size_t>(T);
-        const std::size_t Hu = static_cast<std::size_t>(spec.shared.ffn.hidden);
-        const std::size_t Iu = static_cast<std::size_t>(spec.shared.ffn.intermediate);
-        auto* sh_out         = reinterpret_cast<__nv_bfloat16*>(
-            workspace.alloc_bytes(Tu * Hu * sizeof(std::uint16_t)).data);
-        auto tmp_scope = workspace.scope();
-        auto* sh_mid = reinterpret_cast<float*>(workspace.alloc_bytes(Tu * Iu * sizeof(float)).data);
-        auto launch_shared = [&](cudaStream_t stream) {
-            sm12x::moe::launch_int_shared_expert(static_cast<const __nv_bfloat16*>(x.data), T,
-                                                 spec.shared.ffn, sh_term.weights, validity, sh_mid,
-                                                 nullptr, sh_out, pol.int_small_t_limit, stream);
-        };
-        auto launch_route = [&] {
-            run_route_tokens_impl(x, spec.routing, weights.routing, routes,
-                                  spec.routing.has_shared_gate ? &shared_coeff_t : nullptr,
-                                  workspace, exec, opts, true);
-        };
-        static thread_local std::vector<std::unique_ptr<SharedAuxStream>> by_device;
-        const auto dev = static_cast<std::size_t>(exec.device_id());
-        if (dev >= by_device.size()) { by_device.resize(dev + 1); }
-        auto& aux = by_device[dev];
-        if (!aux) { aux = std::make_unique<SharedAuxStream>(); }
-        aux->run(cuda_stream_of(exec), launch_shared, launch_route);
-        pre_shared_out = sh_out;
-    } else {
-        run_route_tokens_impl(x, spec.routing, weights.routing, routes,
-                              spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
-                              exec, opts, true);
-    }
+    run_route_tokens_impl(x, spec.routing, weights.routing, routes,
+                          spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
+                          exec, opts, true);
 
     dispatch_routed_moe_core(static_cast<const __nv_bfloat16*>(x.data), T, spec.routed,
                              weights.routed, static_cast<const std::int32_t*>(routes.ids.data),
                              static_cast<const float*>(routes.coefficients.data), subset,
-                             spec.shared, sh_term, epilogue, out, workspace, exec, opts, {},
-                             pre_shared_out);
+                             spec.shared, sh_term, epilogue, out, workspace, exec, opts, {}, true);
 }
 
 } // namespace ninfer::ops

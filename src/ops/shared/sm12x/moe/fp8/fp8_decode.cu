@@ -30,14 +30,6 @@ __device__ __forceinline__ float dot4_fp8_f32_f4(std::uint32_t packed, float4 xv
     return dot4_fp8_f32(packed, xv.x, xv.y, xv.z, xv.w);
 }
 
-__device__ __forceinline__ float dot16_fp8_f32_arr(uint4 c, const float (&xv)[16]) {
-    float s = dot4_fp8_f32(c.x, xv[0], xv[1], xv[2], xv[3]);
-    s += dot4_fp8_f32(c.y, xv[4], xv[5], xv[6], xv[7]);
-    s += dot4_fp8_f32(c.z, xv[8], xv[9], xv[10], xv[11]);
-    s += dot4_fp8_f32(c.w, xv[12], xv[13], xv[14], xv[15]);
-    return s;
-}
-
 template <Fp8ScaleMode Mode>
 __device__ __forceinline__ float load_fp8_scale_g16(const std::byte* scales, std::int32_t row,
                                                     std::int32_t g16, std::int32_t k_dim) {
@@ -198,7 +190,7 @@ __global__ __launch_bounds__(128, 10) void fp8_direct_gate_up_direct_kernel(
 // Direct-Route Fused FP8/MXFP8 Down + Combine + Shared + Residual + Output:
 // 128B warp coalesced loads (4 elems/lane), PDL weight prefetch, burst-loaded Rows=4, hoisted block scale!
 template <Fp8ScaleMode Mode, int Rows, int kWarps, bool UsePdl>
-__global__ __launch_bounds__(kWarps * 32, 4) void fp8_direct_down_fused_kernel(
+__global__ __launch_bounds__(kWarps * 32, (kWarps > 8) ? 2 : 4) void fp8_direct_down_fused_kernel(
     const float* __restrict__ mid_fp32, ExpertMatrixDeviceView down_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
@@ -409,62 +401,210 @@ __global__ __launch_bounds__(kWarps * 32, 4) void fp8_direct_down_fused_kernel(
     }
 }
 
-template <Fp8ScaleMode Mode, class Act>
-__global__ __launch_bounds__(128, 8) void fp8_shared_decode_gate_up_kernel(
+template <Fp8ScaleMode Mode, int MaxT, class Act>
+__global__ __launch_bounds__(128, (MaxT >= 8) ? 4 : 8) void fp8_shared_decode_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gu_single, DeviceValidity validity,
     Act act, float* __restrict__ mid_fp32, std::int32_t hidden, std::int32_t intermediate,
     std::int32_t tokens) {
-    const std::int32_t t = blockIdx.y;
-    if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
+    const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;
+    const std::int32_t count = min(MaxT, tokens - t0);
+    if (count <= 0) { return; }
     const int warp          = threadIdx.x >> 5;
     const int lane          = threadIdx.x & 31;
     const std::int32_t row0 = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
     if (row0 >= intermediate) { return; }
 
     const auto mat = resolve_expert_matrix(gu_single, 0);
-    const auto* xt = x + static_cast<std::int64_t>(t) * hidden;
-    float ga = 0.0F, ua = 0.0F;
-    dot_two_rows_bf16_smem<Mode>(mat.codes, mat.scales, row0, intermediate + row0, xt, hidden, ga,
-                                 ua);
-    if (lane == 0) { mid_fp32[static_cast<std::int64_t>(t) * intermediate + row0] = act(ga, ua); }
+    if constexpr (MaxT == 1) {
+        if (!validity.is_valid(t0, tokens)) { return; }
+        const auto* xt = x + static_cast<std::int64_t>(t0) * hidden;
+        float ga = 0.0F, ua = 0.0F;
+        dot_two_rows_bf16_smem<Mode>(mat.codes, mat.scales, row0, intermediate + row0, xt, hidden,
+                                     ga, ua);
+        if (lane == 0) { mid_fp32[static_cast<std::int64_t>(t0) * intermediate + row0] = act(ga, ua); }
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    } else {
+        bool tok_ok[MaxT];
+#pragma unroll
+        for (int c = 0; c < MaxT; ++c) { tok_ok[c] = (c < count) && validity.is_valid(t0 + c, tokens); }
+
+        const std::int32_t b128 = hidden >> 7;
+        const auto* c0          = mat.codes + static_cast<std::int64_t>(row0) * hidden;
+        const auto* c1          = mat.codes + static_cast<std::int64_t>(row0 + intermediate) * hidden;
+        float ga[MaxT]{}, ua[MaxT]{};
+
+        for (std::int32_t blk = 0; blk < b128; ++blk) {
+            const std::int32_t k = (blk << 7) + (lane << 2);
+            const unsigned w0    = ld_cg_u32(c0 + k);
+            const unsigned w1    = ld_cg_u32(c1 + k);
+            const float2 g0      = common::fp8_code2_to_float2(static_cast<std::uint16_t>(w0 & 0xFFFFU));
+            const float2 g1      = common::fp8_code2_to_float2(static_cast<std::uint16_t>(w0 >> 16));
+            const float2 u0      = common::fp8_code2_to_float2(static_cast<std::uint16_t>(w1 & 0xFFFFU));
+            const float2 u1      = common::fp8_code2_to_float2(static_cast<std::uint16_t>(w1 >> 16));
+            float s0 = 1.0F, s1 = 1.0F;
+            if constexpr (Mode == Fp8ScaleMode::Block128Bf16) {
+                s0 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(
+                    mat.scales)[static_cast<std::int64_t>(row0 >> 7) * b128 + blk]);
+                s1 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(
+                    mat.scales)[static_cast<std::int64_t>((row0 + intermediate) >> 7) * b128 + blk]);
+            } else if constexpr (Mode == Fp8ScaleMode::Block128Fp32) {
+                s0 = reinterpret_cast<const float*>(
+                    mat.scales)[static_cast<std::int64_t>(row0 >> 7) * b128 + blk];
+                s1 = reinterpret_cast<const float*>(
+                    mat.scales)[static_cast<std::int64_t>((row0 + intermediate) >> 7) * b128 + blk];
+            } else if constexpr (Mode == Fp8ScaleMode::Block64Bf16) {
+                const std::int32_t k64 = (hidden + 63) >> 6;
+                const std::int32_t g64 = (blk << 1) + (lane >> 4);
+                s0 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(
+                    mat.scales)[static_cast<std::int64_t>(row0 >> 6) * k64 + g64]);
+                s1 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(
+                    mat.scales)[static_cast<std::int64_t>((row0 + intermediate) >> 6) * k64 + g64]);
+            } else if constexpr (Mode == Fp8ScaleMode::Mxfp8) {
+                const std::int32_t grps = hidden >> 5;
+                const std::int32_t g32  = (blk << 2) + (lane >> 3);
+                s0 = common::ue8m0_to_float(
+                    static_cast<std::uint8_t>(mat.scales[static_cast<std::int64_t>(row0) * grps + g32]));
+                s1 = common::ue8m0_to_float(static_cast<std::uint8_t>(
+                    mat.scales[static_cast<std::int64_t>(row0 + intermediate) * grps + g32]));
+            }
+#pragma unroll
+            for (int c = 0; c < MaxT; ++c) {
+                if (tok_ok[c]) {
+                    const uint2 xb  = common::load_vec<uint2>(x + static_cast<std::int64_t>(t0 + c) * hidden + k);
+                    const float2 f0 = common::bf16x2_bits_to_float2(xb.x);
+                    const float2 f1 = common::bf16x2_bits_to_float2(xb.y);
+                    const float dg  = fmaf(g1.y, f1.y, fmaf(g1.x, f1.x, fmaf(g0.y, f0.y, g0.x * f0.x)));
+                    const float du  = fmaf(u1.y, f1.y, fmaf(u1.x, f1.x, fmaf(u0.y, f0.y, u0.x * f0.x)));
+                    if constexpr (Mode == Fp8ScaleMode::RowBf16) {
+                        ga[c] += dg;
+                        ua[c] += du;
+                    } else {
+                        ga[c] = fmaf(dg, s0, ga[c]);
+                        ua[c] = fmaf(du, s1, ua[c]);
+                    }
+                }
+            }
+        }
+        const std::int32_t tail_k0 = b128 << 7;
+        if (tail_k0 < hidden) {
+            const std::int32_t k = tail_k0 + (lane << 2);
+            if (k < hidden) {
+                const unsigned w0 = common::load_vec<unsigned>(c0 + k);
+                const unsigned w1 = common::load_vec<unsigned>(c1 + k);
+                const float s0    = (Mode == Fp8ScaleMode::RowBf16)
+                                        ? 1.0F
+                                        : load_fp8_scale_g16<Mode>(mat.scales, row0, k >> 4, hidden);
+                const float s1    = (Mode == Fp8ScaleMode::RowBf16)
+                                        ? 1.0F
+                                        : load_fp8_scale_g16<Mode>(mat.scales, row0 + intermediate, k >> 4, hidden);
+#pragma unroll
+                for (int c = 0; c < MaxT; ++c) {
+                    if (tok_ok[c]) {
+                        const uint2 xb  = common::load_vec<uint2>(x + static_cast<std::int64_t>(t0 + c) * hidden + k);
+                        const float2 f0 = common::bf16x2_bits_to_float2(xb.x);
+                        const float2 f1 = common::bf16x2_bits_to_float2(xb.y);
+                        const float4 xv = make_float4(f0.x, f0.y, f1.x, f1.y);
+                        ga[c]           = fmaf(dot4_fp8_f32_f4(w0, xv), s0, ga[c]);
+                        ua[c]           = fmaf(dot4_fp8_f32_f4(w1, xv), s1, ua[c]);
+                    }
+                }
+            }
+        }
+        float rs0 = 1.0F, rs1 = 1.0F;
+        if constexpr (Mode == Fp8ScaleMode::RowBf16) {
+            rs0 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(mat.scales)[row0]);
+            rs1 = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(mat.scales)[row0 + intermediate]);
+        }
+#pragma unroll
+        for (int c = 0; c < MaxT; ++c) {
+            if (tok_ok[c]) {
+                const float gs = common::warp_reduce_sum(ga[c]) * rs0;
+                const float us = common::warp_reduce_sum(ua[c]) * rs1;
+                if (lane == 0) {
+                    mid_fp32[static_cast<std::int64_t>(t0 + c) * intermediate + row0] = act(gs, us);
+                }
+            }
+        }
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
 }
 
-template <Fp8ScaleMode Mode>
-__global__ __launch_bounds__(128, 8) void fp8_shared_decode_down_kernel(
+template <Fp8ScaleMode Mode, int MaxT>
+__global__ __launch_bounds__(128, (MaxT >= 8) ? 4 : 8) void fp8_shared_decode_down_kernel(
     const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_single, DeviceValidity validity,
     __nv_bfloat16* __restrict__ out_bf16, std::int32_t hidden, std::int32_t intermediate,
     std::int32_t tokens) {
-    const std::int32_t t  = blockIdx.y;
+    const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;
+    const std::int32_t count = min(MaxT, tokens - t0);
+    if (count <= 0) { return; }
     const int warp        = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
     const std::int32_t hr = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
-    if (t >= tokens || hr >= hidden) { return; }
-    if (!validity.is_valid(t, tokens)) {
-        if (lane == 0) {
-            out_bf16[static_cast<std::int64_t>(t) * hidden + hr] = __float2bfloat16_rn(0.0F);
-        }
-        return;
-    }
+    if (hr >= hidden) { return; }
 
     const auto mat          = resolve_expert_matrix(dn_single, 0);
-    const float* mt         = mid_fp32 + static_cast<std::int64_t>(t) * intermediate;
     const std::int32_t g16s = intermediate >> 4;
-    float acc               = 0.0F;
+    uint4 wc_pref{};
+    if (lane < g16s) {
+        wc_pref = common::load_vec<uint4>(
+            mat.codes + static_cast<std::int64_t>(hr) * intermediate + (lane << 4));
+    }
+    pdl::wait_for_dependencies();
+
+    bool tok_ok[MaxT];
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        tok_ok[c] = (c < count) && validity.is_valid(t0 + c, tokens);
+        if (c < count && !tok_ok[c] && lane == 0) {
+            out_bf16[static_cast<std::int64_t>(t0 + c) * hidden + hr] = __float2bfloat16_rn(0.0F);
+        }
+    }
+
+    float acc[MaxT]{};
     for (std::int32_t g = lane; g < g16s; g += 32) {
-        float xv[16];
-        load_f32x16(mt + (g << 4), xv);
-        const uint4 wc = common::load_vec<uint4>(
-            mat.codes + static_cast<std::int64_t>(hr) * intermediate + (g << 4));
+        const uint4 wc = (g == lane)
+                             ? wc_pref
+                             : common::load_vec<uint4>(
+                                   mat.codes + static_cast<std::int64_t>(hr) * intermediate + (g << 4));
         const float ws = (Mode == Fp8ScaleMode::RowBf16)
                              ? 1.0F
                              : load_fp8_scale_g16<Mode>(mat.scales, hr, g, intermediate);
-        acc            = fmaf(ws, dot16_fp8_f32_arr(wc, xv), acc);
+        const unsigned cw[4] = {wc.x, wc.y, wc.z, wc.w};
+        float wf[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 p0 = common::fp8_code2_to_float2(static_cast<std::uint16_t>(cw[i] & 0xFFFFU));
+            const float2 p1 = common::fp8_code2_to_float2(static_cast<std::uint16_t>(cw[i] >> 16));
+            wf[i * 4 + 0]   = p0.x;
+            wf[i * 4 + 1]   = p0.y;
+            wf[i * 4 + 2]   = p1.x;
+            wf[i * 4 + 3]   = p1.y;
+        }
+#pragma unroll
+        for (int c = 0; c < MaxT; ++c) {
+            if (tok_ok[c]) {
+                float xv[16];
+                load_f32x16(mid_fp32 + static_cast<std::int64_t>(t0 + c) * intermediate + (g << 4), xv);
+                float d = 0.0F;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) { d = fmaf(wf[i], xv[i], d); }
+                if constexpr (Mode == Fp8ScaleMode::RowBf16) { acc[c] += d; }
+                else { acc[c] = fmaf(ws, d, acc[c]); }
+            }
+        }
     }
-    acc = common::warp_reduce_sum(acc);
-    if constexpr (Mode == Fp8ScaleMode::RowBf16) {
-        acc *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(mat.scales)[hr]);
+    const float rscale = (Mode == Fp8ScaleMode::RowBf16)
+                             ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(mat.scales)[hr])
+                             : 1.0F;
+#pragma unroll
+    for (int c = 0; c < MaxT; ++c) {
+        if (tok_ok[c]) {
+            const float s = common::warp_reduce_sum(acc[c]) * rscale;
+            if (lane == 0) {
+                out_bf16[static_cast<std::int64_t>(t0 + c) * hidden + hr] = __float2bfloat16_rn(s);
+            }
+        }
     }
-    if (lane == 0) { out_bf16[static_cast<std::int64_t>(t) * hidden + hr] = __float2bfloat16_rn(acc); }
 }
 
 template <class Fn>
@@ -543,21 +683,27 @@ void launch_fp8_shared_decode_internal(const __nv_bfloat16* x, std::int32_t toke
     const Fp8ScaleMode gu_m = fp8_scale_mode_from_qtype(spec.gate_up_qtype);
     const Fp8ScaleMode dn_m = fp8_scale_mode_from_qtype(spec.down_qtype);
 
-    const dim3 gu_grid((I + 3) / 4, tokens);
-    dispatch_fp8_mode(gu_m, [&]<Fp8ScaleMode M>() {
-        dispatch_moe_activation(spec.activation, [&](auto act) {
-            fp8_shared_decode_gate_up_kernel<M><<<gu_grid, 128, 0, stream>>>(
-                x, gu_view, validity, act, mid_fp32, H, I, tokens);
+    auto run_mt = [&]<int MaxT>() {
+        const dim3 gu_grid((I + 3) / 4, (tokens + MaxT - 1) / MaxT);
+        dispatch_fp8_mode(gu_m, [&]<Fp8ScaleMode M>() {
+            dispatch_moe_activation(spec.activation, [&](auto act) {
+                fp8_shared_decode_gate_up_kernel<M, MaxT><<<gu_grid, 128, 0, stream>>>(
+                    x, gu_view, validity, act, mid_fp32, H, I, tokens);
+            });
         });
-    });
-    CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaGetLastError());
 
-    const dim3 dn_grid((H + 3) / 4, tokens);
-    dispatch_fp8_mode(dn_m, [&]<Fp8ScaleMode M>() {
-        fp8_shared_decode_down_kernel<M><<<dn_grid, 128, 0, stream>>>(
-            mid_fp32, dn_view, validity, out_bf16, H, I, tokens);
-    });
-    CUDA_CHECK(cudaGetLastError());
+        const dim3 dn_grid((H + 3) / 4, (tokens + MaxT - 1) / MaxT);
+        dispatch_fp8_mode(dn_m, [&]<Fp8ScaleMode M>() {
+            CUDA_CHECK(pdl::launch_dependent(
+                pdl::LaunchConfig{dn_grid, dim3(128), 0, stream},
+                fp8_shared_decode_down_kernel<M, MaxT>, mid_fp32, dn_view, validity, out_bf16, H, I,
+                tokens));
+        });
+    };
+    if (tokens <= 1) { run_mt.template operator()<1>(); }
+    else if (tokens <= 4) { run_mt.template operator()<4>(); }
+    else { run_mt.template operator()<8>(); }
 }
 
 } // namespace ninfer::ops::sm12x::moe

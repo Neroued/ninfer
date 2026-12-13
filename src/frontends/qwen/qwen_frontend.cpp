@@ -816,9 +816,9 @@ public:
             const auto decls = build_tool_call_output_contract(request.tools);
             contract =
                 select_tool_call_contract(decls, request.tool_choice, cfg_.tool_strict_level);
+            validate_output_stops(request, contract && contract->constrained);
         }
 
-        validate_output_stops(request, contract && contract->constrained);
         const bool combined =
             combined_json_tools(prepared ? prepared->constraint : request.constraint, contract);
         return make_qwen_output_decoder(cfg_.tokenizer, cfg_.eos_token_ids, std::move(stops),

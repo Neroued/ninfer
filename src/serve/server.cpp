@@ -1518,7 +1518,6 @@ struct ServingRuntime::Impl {
     void expand_media(const protocol::CanonicalRequest& request, frontend::PreparedPrompt& prompt,
                       engine::RequestSpec& spec) {
         config.multimodal_hook(request, prompt, spec);
-        protocol::validate_prompt_tokens(prompt.token_ids, config.engine.model_spec.vocab_size);
         // The template identifies the last intact turn by ordinal. Its token offset
         // is meaningful only after the preprocessor has inserted all visual units.
         prompt.rewrite_recovery_frontier.reset();
@@ -1872,7 +1871,6 @@ struct ServingRuntime::Impl {
                 if (!preq.media_refs.empty() && !config.multimodal_hook) {
                     throw std::invalid_argument("model cannot process media inputs");
                 }
-                protocol::validate_prompt_tokens(preq.tokens, config.engine.model_spec.vocab_size);
             } catch (const std::exception& e) {
                 (void)sess->send_frame(
                     sid, net::MuxTag::Error,
@@ -2070,8 +2068,6 @@ struct ServingRuntime::Impl {
                     (!config.multimodal_hook || !dreq.is_unified_direct)) {
                     throw std::invalid_argument("model cannot process media inputs");
                 }
-                protocol::validate_prompt_tokens(
-                    dreq.prompt_tokens, config.engine.model_spec.vocab_size, dreq.first_token);
             } catch (const std::exception& e) {
                 (void)sess->send_frame(
                     sid, net::MuxTag::Error,

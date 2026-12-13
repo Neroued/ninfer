@@ -1437,8 +1437,7 @@ struct RouterRuntime::Impl {
                 return;
             }
             try {
-                protocol::validate_prompt_tokens(s->manifest.expanded_prompt_tokens, s->vocab_size,
-                                                 s->manifest.first_token);
+                protocol::validate_prompt_tokens({}, s->vocab_size, s->manifest.first_token);
                 if (s->manifest.cached_prompt_tokens > 0U) {
                     s->cached_prompt_tokens = s->manifest.cached_prompt_tokens;
                 }

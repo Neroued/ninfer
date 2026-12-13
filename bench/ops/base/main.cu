@@ -44,9 +44,9 @@ void print_row(const char* family, const char* name, const char* shape, double b
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); }
 
 // The candidate grid is deterministic so graph replay walks the same token rows.
-void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_timing, int warmup,
-                    int repeat, std::uint64_t* flush, std::size_t flush_bytes,
-                    const HardwareRoofline& rf) {
+void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_timing,
+                    bool match_v1_bf16_opt, int warmup, int repeat, std::uint64_t* flush,
+                    std::size_t flush_bytes, const HardwareRoofline& rf) {
     constexpr int rows = 248320, domain = 248077, rank = 256, candidates = 16;
     constexpr int max_batch = 64, max_steps = 15;
     constexpr int columns = max_batch * max_steps;
@@ -95,10 +95,20 @@ void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_t
                 Tensor anchor(da.span(), DType::I32, {b}), pos(dp.span(), DType::I32, {b});
                 Tensor drafts(dd.span(), DType::I32, {k, b}), conf(df.span(), DType::FP32, {k, b});
                 Tensor live(dl.span(), DType::I32, {b}), q(dq.span(), DType::FP32, {candidates, k, b});
+                const bool omit_opt = match_v1_bf16_opt && (qt == QType::BF16);
+                Tensor opt_live     = omit_opt ? Tensor{} : live;
                 auto launch_sel = [&] {
-                    candidate_selector_path(input, scores, hidden, anchor, pred.weight, succ.weight,
-                                            domain, pos, reinterpret_cast<const SamplingConfig*>(dc.data()),
-                                            drafts, q, conf, live, ws, exec);
+                    if (omit_opt) {
+                        candidate_selector_path(input, scores, hidden, anchor, pred.weight,
+                                                succ.weight, domain, pos,
+                                                reinterpret_cast<const SamplingConfig*>(dc.data()),
+                                                drafts, q, opt_live, ws, exec);
+                    } else {
+                        candidate_selector_path(input, scores, hidden, anchor, pred.weight,
+                                                succ.weight, domain, pos,
+                                                reinterpret_cast<const SamplingConfig*>(dc.data()),
+                                                drafts, q, conf, opt_live, ws, exec);
+                    }
                 };
                 const auto st = body_timing
                                     ? measure_op_body(dev, true, cold, warmup, repeat, flush_bytes,
@@ -122,8 +132,10 @@ void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_t
 } // namespace
 
 int main(int argc, char** argv) {
-    bool cold_cache  = true;
-    bool body_timing = false;
+    bool cold_cache       = true;
+    bool body_timing      = false;
+    bool residual_inplace = false;
+    bool match_v1_bf16    = true;
     bool selector = false, dense = false;
     int warmup      = 5;
     int repeat      = 25;
@@ -134,6 +146,8 @@ int main(int argc, char** argv) {
         else if (a == "--warm") cold_cache = false;
         else if (a == "--cold") cold_cache = true;
         else if (a == "--body-timing") body_timing = true;
+        else if (a == "--residual-inplace") residual_inplace = true;
+        else if (a == "--selector-full-opt") match_v1_bf16 = false;
         else if (a == "--repeat" && i + 1 < argc) repeat = std::atoi(argv[++i]);
         else if (a == "--warmup" && i + 1 < argc) warmup = std::atoi(argv[++i]);
     }
@@ -148,7 +162,8 @@ int main(int argc, char** argv) {
     wake_gpu_clocks(dev, flush_ptr, fb);
 
     if (selector) {
-        bench_selector(dev, dense, cold_cache, body_timing, warmup, repeat, flush_ptr, fb, rf);
+        bench_selector(dev, dense, cold_cache, body_timing, match_v1_bf16, warmup, repeat,
+                       flush_ptr, fb, rf);
         return 0;
     }
 
@@ -175,7 +190,8 @@ int main(int argc, char** argv) {
     for (const auto& [d, t] : std::vector<std::pair<int, int>>{
              {4096, 1}, {4096, 16}, {4096, 128}, {4096, 1024}, {4096, 4096}, {5120, 1024}, {5120, 4096}, {20480, 1024}}) {
         const std::size_t n = static_cast<std::size_t>(d) * t;
-        DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dr(dev0, n * 2), dw(dev0, std::size_t(d) * 2);
+        DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dr(dev0, n * 2), dr_out(dev0, n * 2),
+            dw(dev0, std::size_t(d) * 2);
         fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dx.data()), n, 1, -1.0F, 1.0F);
         fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
@@ -187,6 +203,7 @@ int main(int argc, char** argv) {
         Tensor tx(dx.span(), DType::BF16, {d, t});
         Tensor ty(dy.span(), DType::BF16, {d, t});
         Tensor tr(dr.span(), DType::BF16, {d, t});
+        Tensor tr_out(dr_out.span(), DType::BF16, {d, t});
         Tensor tw(dw.span(), DType::BF16, {d});
 
         char shp[64];
@@ -196,7 +213,7 @@ int main(int argc, char** argv) {
 
         RmsNormOptions ropts{};
         ropts.residual     = &tr;
-        ropts.residual_out = &tr;
+        ropts.residual_out = residual_inplace ? &tr : &tr_out;
         run_case("normalization", "residual_add_rmsnorm", shp, double(n * 8 + d * 2),
                  [&]() { rmsnorm(tx, tw, ty, exec, ropts); });
         run_case("normalization", "gated_rmsnorm(SiLU)", shp, double(n * 6 + d * 2),
@@ -490,7 +507,7 @@ int main(int argc, char** argv) {
             DeviceBuffer dl(dev0, n * 2), dcfgs(dev0, b * sizeof(SamplingConfig)),
                 dout_g(dev0, std::size_t(b) * 8), dout_k(dev0, std::size_t(20) * b * 8);
             fill_bf16_uniform_kernel<<<512, 256, 0, cuda_stream_of(exec)>>>(
-                reinterpret_cast<__nv_bfloat16*>(dl.data()), n, 61 + b, -8.0F, 8.0F);
+                reinterpret_cast<__nv_bfloat16*>(dl.data()), n, 177U, -8.0F, 8.0F);
             std::vector<SamplingConfig> hcfgs(b);
             for (int i = 0; i < b; ++i) {
                 hcfgs[i] = {.temperature = 0.8F, .top_k = 20, .top_p = 0.95F, .seed = 42ULL + i};

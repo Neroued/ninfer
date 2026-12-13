@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -446,6 +447,47 @@ RouteData make_routes(std::int32_t T, std::int32_t E, std::int32_t K, std::strin
     return r;
 }
 
+RouteData load_routes_from_file(const std::string& path, std::int32_t T, std::int32_t E,
+                                  std::int32_t K) {
+    std::ifstream in(path);
+    if (!in) { throw std::runtime_error("cannot open --route-ids file: " + path); }
+    RouteData r{};
+    r.ids.resize(static_cast<std::size_t>(T) * K);
+    r.weights.resize(static_cast<std::size_t>(T) * K);
+    std::set<std::int32_t> uniq;
+    for (std::int32_t t = 0; t < T; ++t) {
+        double wsum = 0.0;
+        for (std::int32_t k = 0; k < K; ++k) {
+            std::int32_t id = -1;
+            if (!(in >> id) || id < 0 || id >= E) {
+                throw std::runtime_error("invalid or missing expert ID in --route-ids at token " +
+                                         std::to_string(t));
+            }
+            for (std::int32_t j = 0; j < k; ++j) {
+                if (r.ids[static_cast<std::size_t>(t) * K + j] == id) {
+                    throw std::runtime_error("duplicate expert ID in --route-ids at token " +
+                                             std::to_string(t));
+                }
+            }
+            r.ids[static_cast<std::size_t>(t) * K + k] = id;
+            const double val = 0.75 - static_cast<double>(k) / 32.0;
+            const double w   = std::exp(2.0 * val);
+            r.weights[static_cast<std::size_t>(t) * K + k] = static_cast<float>(w);
+            wsum += w;
+            uniq.insert(id);
+        }
+        for (std::int32_t k = 0; k < K; ++k) {
+            r.weights[static_cast<std::size_t>(t) * K + k] =
+                static_cast<float>(r.weights[static_cast<std::size_t>(t) * K + k] / wsum);
+        }
+    }
+    if (!(in >> std::ws).eof()) {
+        throw std::runtime_error("extra route IDs after final token in --route-ids: " + path);
+    }
+    r.unique_experts = static_cast<std::int32_t>(uniq.size());
+    return r;
+}
+
 void print_row(const MoeHwRoofline& hw, const char* suite, const char* case_name, const char* fmt,
                const char* shape, const char* dist, int T, int uniq_e, bool cold,
                const TimingStats& st, double semantic_bytes, double semantic_flops, QType qt) {
@@ -461,14 +503,18 @@ void print_row(const MoeHwRoofline& hw, const char* suite, const char* case_name
 }
 
 struct Options {
-    std::string suite  = "all";
-    std::string format = "all";
-    std::string dist   = "independent";
-    std::string op     = "routed"; // routed | fused | both
-    std::string cache  = "cold";   // cold | warm | both
-    bool use_graph     = true;
-    int warmup         = 5;
-    int repeat         = 30;
+    std::string suite        = "all";
+    std::string case_name    = "all";
+    std::string format       = "all";
+    std::string dist         = "independent";
+    std::string route_ids    = "";
+    std::string op           = "routed"; // routed | fused | both
+    std::string epilogue     = "auto";   // auto | write | add
+    std::string routed_dtype = "auto";   // auto | bf16 | fp32
+    std::string cache        = "cold";   // cold | warm | both
+    bool use_graph           = true;
+    int warmup               = 5;
+    int repeat               = 30;
     std::vector<int> tokens{1, 2, 4, 8, 16, 32, 64, 256, 512, 2048, 4096};
     std::vector<int> workers{1, 8, 16};
 };
@@ -492,9 +538,13 @@ Options parse_args(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--suite") { o.suite = next(); }
+        else if (a == "--case") { o.case_name = next(); }
         else if (a == "--format") { o.format = next(); }
         else if (a == "--dist") { o.dist = next(); }
+        else if (a == "--route-ids") { o.route_ids = next(); }
         else if (a == "--op") { o.op = next(); }
+        else if (a == "--epilogue") { o.epilogue = next(); }
+        else if (a == "--routed-dtype") { o.routed_dtype = next(); }
         else if (a == "--cache") { o.cache = next(); }
         else if (a == "--graph") { o.use_graph = std::stoi(next()) != 0; }
         else if (a == "--warmup") { o.warmup = std::stoi(next()); }
@@ -504,7 +554,8 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             std::puts("ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|inkling|ep|cpu\n"
                       "  --format all|nvfp4|nvfp4_csf|fp8_b128|fp8_b64|mxfp8|bf16|q4_q5|q4_q6|q8_q8\n"
-                      "  --op routed|fused|both  --dist independent|same|skew|all\n"
+                      "  --op routed|fused|both  --dist independent|same|skew|all  --route-ids FILE\n"
+                      "  --epilogue auto|write|add  --routed-dtype auto|bf16|fp32\n"
                       "  --tokens 1,2,4,8,...    --cache cold|warm|both  --graph 0|1\n"
                       "  --warmup 5 --repeat 30  --workers 1,8,16");
             std::exit(0);
@@ -517,6 +568,9 @@ Options parse_args(int argc, char** argv) {
 
 bool want_suite(const Options& o, std::string_view name) {
     return o.suite == "all" || o.suite == name;
+}
+bool want_case(const Options& o, std::string_view name) {
+    return o.case_name == "all" || o.case_name == name;
 }
 bool want_format(const Options& o, std::string_view name) {
     return o.format == "all" || o.format == name;
@@ -643,7 +697,13 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
 
     GpuBenchBank gu_bank(dev.device_id(), cfg.gu_q, cfg.gu_l, cfg.E, 2 * cfg.I, cfg.H, 201);
     GpuBenchBank dn_bank(dev.device_id(), cfg.dn_q, cfg.dn_l, cfg.E, cfg.H, cfg.I, 202);
-    const MoeExpertsView experts_view{device_expert_bank(gu_bank.view, dn_bank.view), {}};
+    ExpertActivationCalibration nvfp4_cal{};
+    if ((cfg.gu_q == QType::NVFP4 || cfg.gu_q == QType::NVFP4_MUL) &&
+        cfg.act_policy == ActivationPolicy::AllowA4) {
+        nvfp4_cal.gate_up_scalar = 719.7991333F;
+        nvfp4_cal.down_scalar    = 313.927002F;
+    }
+    const MoeExpertsView experts_view{device_expert_bank(gu_bank.view, dn_bank.view), nvfp4_cal};
 
     std::unique_ptr<GpuBenchBank> sh_gu_bank, sh_dn_bank;
     if (cfg.has_shared) {
@@ -720,26 +780,66 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
     GpuBenchBank rw_bank(dev.device_id(), QType::BF16, QuantLayout::Contiguous, 1, router_rows,
                          cfg.H, 303);
     DeviceBuffer d_rbias(dev.device_id(), static_cast<std::size_t>(cfg.E) * 4);
+    const bool controlled_routing = (router_rows <= cfg.H);
+    if (controlled_routing) {
+        // Match origin/master block_scaled fixture: diagonal router weights so fused_moe routes
+        // the exact requested expert IDs (whether synthetic distribution or --route-ids trace).
+        std::vector<__nv_bfloat16> h_router(static_cast<std::size_t>(router_rows) * cfg.H,
+                                            __float2bfloat16(0.0F));
+        for (int r = 0; r < router_rows; ++r) {
+            h_router[static_cast<std::size_t>(r) * cfg.H + r] = __float2bfloat16(2.0F);
+        }
+        CUDA_CHECK(cudaMemcpy(rw_bank.storage.data(), h_router.data(),
+                              h_router.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_rbias.data(), 0, d_rbias.size()));
+    } else {
+        fill_f32_scales_kernel<<<256, 256>>>(reinterpret_cast<float*>(d_rbias.data()), cfg.E, 304,
+                                             -0.1F, 0.1F);
+    }
 
     fill_bf16_kernel<<<1024, 256>>>(reinterpret_cast<__nv_bfloat16*>(d_x.data()),
                                     static_cast<std::size_t>(max_T) * cfg.H, 301, 0.5F);
     fill_bf16_kernel<<<1024, 256>>>(reinterpret_cast<__nv_bfloat16*>(d_res_bf16.data()),
                                     static_cast<std::size_t>(max_T) * cfg.H, 302, 0.2F);
-    fill_f32_scales_kernel<<<256, 256>>>(reinterpret_cast<float*>(d_rbias.data()), cfg.E, 304,
-                                         -0.1F, 0.1F);
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    const bool is_qwen4_suite = (std::string_view(cfg.suite) == "qwen4");
+    const DType routed_out_dtype =
+        (opt.routed_dtype == "bf16")
+            ? DType::BF16
+            : ((opt.routed_dtype == "fp32")
+                   ? DType::FP32
+                   : (is_qwen4_suite ? DType::BF16 : DType::FP32));
+    const MoeEpilogue fused_epilogue =
+        (opt.epilogue == "write")
+            ? MoeEpilogue::Write
+            : ((opt.epilogue == "add")
+                   ? MoeEpilogue::AddResidual
+                   : (is_qwen4_suite ? MoeEpilogue::Write : MoeEpilogue::AddResidual));
 
     const SharedExpertSpec no_sh{};
     const std::size_t ws_r = routed_moe_workspace_capacity_bytes(
-        rspec, no_sh, sk, DType::FP32, MoeEpilogue::Write, 1, max_T);
+        rspec, no_sh, sk, routed_out_dtype, MoeEpilogue::Write, 1, max_T);
     const std::size_t ws_f = fused_moe_workspace_capacity_bytes(
-        fspec, sk, DType::BF16, MoeEpilogue::AddResidual, 1, max_T);
-    DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>({ws_r, ws_f, 4096}));
+        fspec, sk, DType::BF16, fused_epilogue, 1, max_T);
+    const std::size_t ws_rt = route_tokens_workspace_capacity_bytes(fspec.routing, 1, max_T);
+    DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>({ws_r, ws_f, ws_rt, 4096}));
     WorkspaceArena ws(MemorySpan{d_ws.data(), d_ws.size(), MemoryKind::Device, dev.device_id()});
+    DeviceBuffer d_probe_ids(dev.device_id(), static_cast<std::size_t>(max_T) * cfg.K * 4);
+    DeviceBuffer d_probe_wts(dev.device_id(), static_cast<std::size_t>(max_T) * cfg.K * 4);
+    DeviceBuffer d_probe_sh(dev.device_id(), static_cast<std::size_t>(max_T) * 4);
 
     std::vector<std::string> dists;
-    if (opt.dist == "all") { dists = {"independent", "same", "skew"}; }
-    else { dists = {opt.dist}; }
+    if (!opt.route_ids.empty()) {
+        if (opt.tokens.size() != 1) {
+            throw std::invalid_argument("--route-ids requires a single --tokens count");
+        }
+        dists = {"trace"};
+    } else if (opt.dist == "all") {
+        dists = {"independent", "same", "skew"};
+    } else {
+        dists = {opt.dist};
+    }
     std::vector<bool> caches;
     if (opt.cache == "cold" || opt.cache == "both") caches.push_back(true);
     if (opt.cache == "warm" || opt.cache == "both") caches.push_back(false);
@@ -752,11 +852,39 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
 
     for (const auto& dist : dists) {
         for (int T : opt.tokens) {
-            const auto rd = make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts);
+            const auto rd = !opt.route_ids.empty()
+                                ? load_routes_from_file(opt.route_ids, T, cfg.E, cfg.K)
+                                : make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts);
             CUDA_CHECK(cudaMemcpy(d_ids.data(), rd.ids.data(), rd.ids.size() * 4,
                                   cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_wts.data(), rd.weights.data(), rd.weights.size() * 4,
                                   cudaMemcpyHostToDevice));
+            if (controlled_routing) {
+                std::vector<__nv_bfloat16> h_x(static_cast<std::size_t>(T) * cfg.H);
+                std::uint64_t rng = 0x9E3779B97F4A7C15ULL ^ (static_cast<std::uint64_t>(T) * 151ULL);
+                auto next_f = [&]() -> float {
+                    rng ^= rng >> 12;
+                    rng ^= rng << 25;
+                    rng ^= rng >> 27;
+                    const std::uint64_t v = rng * 0x2545F4914F6CDD1DULL;
+                    return -0.7F + 1.4F * (static_cast<float>(v & 0xFFFFU) / 65535.0F);
+                };
+                for (int t = 0; t < T; ++t) {
+                    const std::size_t base = static_cast<std::size_t>(t) * cfg.H;
+                    for (int h = 0; h < cfg.H; ++h) {
+                        h_x[base + h] = __float2bfloat16(h < cfg.E ? -0.75F : next_f());
+                    }
+                    for (int k = 0; k < cfg.K; ++k) {
+                        const int eid = rd.ids[static_cast<std::size_t>(t) * cfg.K + k];
+                        h_x[base + eid] = __float2bfloat16(0.75F - static_cast<float>(k) / 32.0F);
+                    }
+                    if (fspec.routing.has_shared_gate) {
+                        h_x[base + cfg.E] = __float2bfloat16(0.0F);
+                    }
+                }
+                CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * sizeof(__nv_bfloat16),
+                                      cudaMemcpyHostToDevice));
+            }
 
             Tensor tx(MemorySpan{d_x.data(), static_cast<std::size_t>(T) * cfg.H * 2,
                                  MemoryKind::Device, dev.device_id()},
@@ -782,20 +910,22 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
             const double per_expert_bytes =
                 static_cast<double>(gu_bank.bytes_per_expert + dn_bank.bytes_per_expert);
             const double routed_w_bytes = static_cast<double>(rd.unique_experts) * per_expert_bytes;
+            const double out_elem_b = (routed_out_dtype == DType::BF16) ? 2.0 : 4.0;
             const double routed_io =
-                static_cast<double>(T) * (cfg.H * 2.0 + cfg.H * 4.0 + cfg.K * 8.0);
+                static_cast<double>(T) * (cfg.H * (2.0 + out_elem_b) + cfg.K * 8.0);
             const double routed_flops =
                 2.0 * static_cast<double>(T) * cfg.K * (3.0 * cfg.H * cfg.I);
 
             if (do_routed) {
                 SharedExpertTerm no_shared_term{};
+                Tensor& tout_routed = (routed_out_dtype == DType::BF16) ? tout_bf16 : tout_f32;
                 for (bool cold : caches) {
                     const auto st = measure_op_body(
                         dev, opt.use_graph, cold, opt.warmup, opt.repeat, flush_bytes, flush_buf,
                         [&]() {
                             ws.reset();
                             routed_moe(tx, rspec, experts_view, routes, subset, no_shared_term,
-                                       MoeEpilogue::Write, tout_f32, ws, dev.compute_view());
+                                       MoeEpilogue::Write, tout_routed, ws, dev.compute_view());
                         });
                     std::string cname = std::string(cfg.case_name) + "_routed";
                     print_row(hw, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf, dist.c_str(),
@@ -819,7 +949,35 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                     fw.shared.down    = sh_dn_bank->as_single_weight(0);
                 }
                 MoeExecOptions fopts{};
-                fopts.aux_residual = &tres_bf16;
+                if (fused_epilogue == MoeEpilogue::AddResidual) {
+                    fopts.aux_residual = &tres_bf16;
+                }
+
+                // Measure true unique experts routed by fused_moe (never rely on analytical formula).
+                ExpertRoutes probe_routes{
+                    Tensor(MemorySpan{d_probe_ids.data(), static_cast<std::size_t>(T) * cfg.K * 4,
+                                      MemoryKind::Device, dev.device_id()},
+                           DType::I32, {cfg.K, T}),
+                    Tensor(MemorySpan{d_probe_wts.data(), static_cast<std::size_t>(T) * cfg.K * 4,
+                                      MemoryKind::Device, dev.device_id()},
+                           DType::FP32, {cfg.K, T}),
+                };
+                Tensor probe_sh(MemorySpan{d_probe_sh.data(), static_cast<std::size_t>(T) * 4,
+                                           MemoryKind::Device, dev.device_id()},
+                                DType::FP32, {T});
+                ws.reset();
+                route_tokens(tx, fspec.routing, fw.routing, probe_routes,
+                             fspec.routing.has_shared_gate ? &probe_sh : nullptr, ws,
+                             dev.compute_view());
+                std::vector<std::int32_t> h_probe_ids(static_cast<std::size_t>(T) * cfg.K);
+                CUDA_CHECK(cudaMemcpy(h_probe_ids.data(), d_probe_ids.data(),
+                                      h_probe_ids.size() * sizeof(std::int32_t),
+                                      cudaMemcpyDeviceToHost));
+                std::set<std::int32_t> actual_uniq;
+                for (std::int32_t id : h_probe_ids) {
+                    if (id >= 0 && id < cfg.local_experts) { actual_uniq.insert(id); }
+                }
+                const int true_uniq = static_cast<int>(actual_uniq.size());
 
                 const double sh_bytes =
                     cfg.has_shared
@@ -829,12 +987,10 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                     cfg.has_shared ? (2.0 * static_cast<double>(T) * 3.0 * cfg.H * cfg.shared_I) : 0.0;
                 const double router_bytes = static_cast<double>(router_rows) * cfg.H * 2.0;
                 const double router_flops = 2.0 * static_cast<double>(T) * router_rows * cfg.H;
-                const double est_uniq     = std::min<double>(
-                    static_cast<double>(cfg.local_experts),
-                    static_cast<double>(cfg.local_experts) *
-                        (1.0 - std::pow(1.0 - static_cast<double>(cfg.K) / cfg.E, T)));
-                const double fused_bytes = est_uniq * per_expert_bytes + sh_bytes + router_bytes +
-                                           static_cast<double>(T) * (cfg.H * 6.0);
+                const double fused_bytes = static_cast<double>(true_uniq) * per_expert_bytes +
+                                           sh_bytes + router_bytes +
+                                           static_cast<double>(T) *
+                                               (cfg.H * (fused_epilogue == MoeEpilogue::AddResidual ? 6.0 : 4.0));
                 const double fused_flops = routed_flops + sh_flops + router_flops;
 
                 for (bool cold : caches) {
@@ -842,13 +998,12 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                         dev, opt.use_graph, cold, opt.warmup, opt.repeat, flush_bytes, flush_buf,
                         [&]() {
                             ws.reset();
-                            fused_moe(tx, fspec, fw, subset, MoeEpilogue::AddResidual, tout_bf16,
+                            fused_moe(tx, fspec, fw, subset, fused_epilogue, tout_bf16,
                                       ws, dev.compute_view(), fopts);
                         });
                     std::string cname = std::string(cfg.case_name) + "_fused";
                     print_row(hw, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf, dist.c_str(),
-                              T, static_cast<int>(std::round(est_uniq)), cold, st, fused_bytes,
-                              fused_flops, cfg.gu_q);
+                              T, true_uniq, cold, st, fused_bytes, fused_flops, cfg.gu_q);
                 }
             }
         }
@@ -1235,7 +1390,7 @@ int main(int argc, char** argv) {
              SharedExpertKind::Scaled, 640, QType::BF16, QuantLayout::Contiguous, 512},
         };
         for (const auto& c : cfgs) {
-            if (want_format(opt, c.fmt_name)) {
+            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }
@@ -1261,7 +1416,7 @@ int main(int argc, char** argv) {
              SharedExpertKind::Scaled, 512, QType::BF16, QuantLayout::Contiguous, 256},
         };
         for (const auto& c : cfgs) {
-            if (want_format(opt, c.fmt_name)) {
+            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }
@@ -1286,7 +1441,7 @@ int main(int argc, char** argv) {
              QuantLayout::Contiguous, 144},
         };
         for (const auto& c : cfgs) {
-            if (want_format(opt, c.fmt_name)) {
+            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }
@@ -1305,7 +1460,7 @@ int main(int argc, char** argv) {
              false, SharedExpertKind::None, 0, QType::BF16, QuantLayout::Contiguous, 128},
         };
         for (const auto& c : cfgs) {
-            if (want_format(opt, c.fmt_name)) {
+            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }

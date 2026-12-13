@@ -49,14 +49,16 @@ namespace detail {
     if (av < 0.015625F) {
         const float scaled = av * 512.0F;
         raw                = static_cast<std::uint32_t>(scaled);
-        if (scaled - static_cast<float>(raw) > 0.5F) { ++raw; }
+        const float frac   = scaled - static_cast<float>(raw);
+        if (frac > 0.5F || (frac == 0.5F && (raw & 1U) != 0U)) { ++raw; }
     } else {
         std::uint32_t u = 0;
         std::memcpy(&u, &av, 4);
         const std::uint32_t exp_fp8 = ((u >> 23) & 0xFFU) - 120U;
         const std::uint32_t mant    = (u >> 20) & 7U;
         raw                         = (exp_fp8 << 3) | mant;
-        if ((u & 0xFFFFFU) > 0x80000U) { ++raw; }
+        const std::uint32_t rem     = u & 0xFFFFFU;
+        if (rem > 0x80000U || (rem == 0x80000U && (raw & 1U) != 0U)) { ++raw; }
         if (raw > 0x7EU) { raw = 0x7EU; }
     }
     return static_cast<std::uint8_t>(raw | (neg ? 0x80U : 0x00U));

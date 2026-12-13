@@ -21,16 +21,17 @@ common::dflash::DFlashBindings bind_dflash(const Qwen35Config& config,
         geometry.has_swa_fields = true;
     }
     return {
-        .config          = config.dflash,
-        .weights         = weights.dflash,
-        .proposal        = weights.proposal,
-        .token_embedding = weights.mtp_token_embedding,
-        .output_head     = weights.output_head,
-        .geometry        = geometry,
-        .tp_size         = rank.tp.size,
-        .vtp_size        = rank.vocab_tp.size,
-        .tp_group        = comm.tp_group,
-        .vtp_group       = comm.vtp_group,
+        .config           = config.dflash,
+        .weights          = weights.dflash,
+        .proposal         = weights.dflash_proposal,
+        .token_embedding  = weights.mtp_token_embedding,
+        .output_head      = weights.dflash_output_head,
+        .geometry         = geometry,
+        .tp_size          = rank.tp.size,
+        .vtp_size         = rank.vocab_tp.size,
+        .tp_group         = comm.tp_group,
+        .vtp_group        = comm.vtp_group,
+        .context_policies = weights.dflash_context_policies,
     };
 }
 

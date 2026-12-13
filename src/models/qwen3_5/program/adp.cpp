@@ -853,7 +853,8 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
     const common::DecodeGraphKey fc_key{
         static_cast<std::uint32_t>(Bs),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
+        b.tcnt_t.data ? common::SamplingPathKind::CandidateMasked
+                      : common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecDecision,
         true,
         1,

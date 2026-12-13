@@ -216,8 +216,7 @@ DFlashExecutor::DFlashExecutor(const DFlashBindings& b)
 
 std::array<ops::ActivationPolicy, 2> DFlashExecutor::context_policies(std::size_t i) const {
     if (!context_policies_.empty()) return context_policies_[i];
-    const auto policy = w_.layers[i].qkv.policy;
-    return {policy, policy};
+    return {ops::ActivationPolicy::A16Only, ops::ActivationPolicy::A16Only};
 }
 
 std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_t max_batch,
@@ -374,8 +373,9 @@ void DFlashExecutor::materialize_ragged(const Tensor& captured_features,
                                         const ops::PagedKvTrackView* full_kv,
                                         WorkspaceArena& workspace, const ExecutionView& exec,
                                         std::span<const std::int32_t> host_cu) const {
-    if (!w_.loaded || batch.total_tokens <= 0) { return; }
-    if (batch.num_seqs <= 0 || batch.num_seqs == INT32_MAX ||
+    if (batch.total_tokens == 0) { return; }
+    if (!w_.loaded) { throw std::runtime_error("DFlash weights not loaded"); }
+    if (batch.total_tokens < 0 || batch.num_seqs <= 0 || batch.num_seqs == INT32_MAX ||
         batch.cu_seqlens.ne[0] != batch.num_seqs + 1 ||
         batch.positions.numel() != batch.total_tokens) {
         throw std::invalid_argument("DFlash: invalid ragged materialization shape");
@@ -391,12 +391,13 @@ void DFlashExecutor::materialize_prefix(const Tensor& captured_features, const T
                                         const ops::PagedKvTrackView* full_kv,
                                         WorkspaceArena& workspace,
                                         const ExecutionView& exec) const {
-    if (!w_.loaded || max_count == 0U) { return; }
-    if (min_count > max_count || max_count > std::uint32_t(positions.ne[0]) ||
-        positions.ne[0] == INT32_MAX || positions.ne[0] > INT32_MAX / positions.ne[1] ||
-        counts.numel() != positions.ne[1]) {
+    if (positions.ne[1] <= 0 || positions.ne[0] <= 0 || min_count > max_count ||
+        max_count > static_cast<std::uint32_t>(positions.ne[0]) || positions.ne[0] == INT32_MAX ||
+        positions.ne[0] > INT32_MAX / positions.ne[1] || counts.numel() != positions.ne[1]) {
         throw std::invalid_argument("DFlash: invalid prefix materialization shape");
     }
+    if (max_count == 0U) { return; }
+    if (!w_.loaded) { throw std::runtime_error("DFlash weights not loaded"); }
     materialize(captured_features, positions, nullptr, counts, table_rows, {min_count, max_count},
                 state, full_kv, workspace, exec);
 }
@@ -496,7 +497,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                    const common::CoupledVocabExecutor& vocab,
                                    DFlashProposeOutputs& out, WorkspaceArena& workspace,
                                    const ExecutionView& exec) const {
-    if (!w_.loaded) { throw std::logic_error("DFlash weights not loaded"); }
+    if (!w_.loaded) { throw std::runtime_error("DFlash weights not loaded"); }
     const bool use_prop = in.proposal_head == model::ProposalHeadMode::Optimized;
     if ((proposal_mode_ && *proposal_mode_ != in.proposal_head) ||
         (use_prop && !proposal_.loaded)) {
@@ -640,8 +641,10 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
 
     if (!df.is_v2 && !use_prop) {
         Tensor out_flat = out.drafts.view({g_tok * B});
-        vocab.propose_top1(tail_h, output_head_.weight, Tensor{}, Tensor{}, out_flat, workspace,
-                           exec);
+        auto cfg        = vocab.config();
+        cfg.policy      = output_head_.policy;
+        common::CoupledVocabExecutor(cfg).propose_top1(tail_h, output_head_.weight, Tensor{},
+                                                       Tensor{}, out_flat, workspace, exec);
         return;
     }
 

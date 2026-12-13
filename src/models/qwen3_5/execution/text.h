@@ -116,7 +116,14 @@ struct ParallelCommBindings {
     std::vector<comm::MoeBackend*> layer_moe_backends;
     std::vector<comm::MoeBackend*> layer_moe_decode_backends;
     std::vector<comm::MoeBackend*> layer_moe_prefill_backends;
-    comm::MoeBackend* mtp_moe_backend    = nullptr;
+    comm::MoeBackend* mtp_moe_decode_backend  = nullptr;
+    comm::MoeBackend* mtp_moe_prefill_backend = nullptr;
+
+    [[nodiscard]] comm::MoeBackend* mtp_backend(comm::MoeRegime regime) const noexcept {
+        auto* backend =
+            regime == comm::MoeRegime::Prefill ? mtp_moe_prefill_backend : mtp_moe_decode_backend;
+        return backend ? backend : moe_backend;
+    }
 
     [[nodiscard]] comm::MoeBackend*
     moe_backend_for_layer(std::size_t local_idx,
@@ -166,6 +173,8 @@ inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
     mspec.down_weight_qtype    = moe.device_experts.down.format;
     mspec.weight_layout        = moe.device_experts.gate_up.layout;
     mspec.down_weight_layout   = moe.device_experts.down.layout;
+    mspec.gate_up_policy       = moe.gate_up_policy;
+    mspec.down_policy          = moe.down_policy;
     mspec.epilogue             = ops::MoeEpilogue::AddResidual;
     mspec.ep_wire_format       = wire_fmt;
     mspec.ep_group             = comm.ep_group;
@@ -199,9 +208,14 @@ inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
     return mspec;
 }
 
+// Scratch for the input projection(s) and the output projection used by both main and MTP.
+std::size_t attention_projection_workspace_bytes(const FullAttnLayerWeights& attn, int query_width,
+                                                 int kv_width, int max_tokens, bool add_residual);
+
 struct RaggedTextStepInput {
     Tensor token_ids;       // Device I32 [N] (or [embed_pad_tokens] when padded for DP2/ADP2 VTP)
     Tensor positions;       // Device I32 [N] or 3D M-RoPE [N, 3]
+    Tensor previous_rope;   // Device I32 [3, S] for the continuation at the final PP stage
     ops::RaggedBatchView batch{};
     ops::PagedKvTrackView main_kv{};
     ops::StateImageBatchView state{};
@@ -315,6 +329,10 @@ private:
                        std::int32_t tokens_per_row, bool sp_active, bool graph_capture,
                        bool zero_source, comm::MoeRegime regime, WorkspaceArena& ws,
                        const ExecutionView& exec) const;
+    void finish_layer(std::size_t local_idx, const Tensor& active, Tensor& residual,
+                      const Tensor& captures, std::int32_t padded_tokens,
+                      comm::CollectiveGroup* partition, WorkspaceArena& workspace,
+                      const ExecutionView& exec) const;
     void maybe_capture_dflash(std::uint32_t global_layer, const Tensor& residual,
                               const Tensor& captures, std::int32_t tokens,
                               const ExecutionView& exec) const;

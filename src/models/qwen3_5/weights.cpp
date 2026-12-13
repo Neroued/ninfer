@@ -1,6 +1,7 @@
 #include "qwen3_5/weights.h"
 
 #include "ninfer/artifact/binder.h"
+#include "ninfer/core/transfer.h"
 
 #include <algorithm>
 #include <bit>
@@ -27,114 +28,162 @@ inline model::StageLayerRange resolve_stage_range(const model::ExecutionTopology
 struct UseMeta {
     ops::ActivationPolicy policy = ops::ActivationPolicy::A16Only;
     float input_scale            = 0.0F;
+    bool multiplier              = false;
+
+    bool operator==(const UseMeta&) const = default;
 };
 
-UseMeta resolve_use_meta(const artifact::Reader& reader, artifact::Binder& binder,
-                         std::string_view param_name) {
-    UseMeta out{};
-    const auto& uses = reader.directory().uses;
-    for (const auto& [key, use] : uses) {
-        if (key.first != param_name) { continue; }
-        if (use.activation_policy.has_value()) {
-            switch (*use.activation_policy) {
-            case artifact::ActivationPolicy::A16Only:
-                out.policy = ops::ActivationPolicy::A16Only;
-                break;
-            case artifact::ActivationPolicy::AllowA8:
-                out.policy = ops::ActivationPolicy::AllowA8;
-                break;
-            case artifact::ActivationPolicy::AllowA4:
-                out.policy = ops::ActivationPolicy::AllowA4;
-                break;
-            }
-        }
-        for (const auto& [role, binding] : use.auxiliaries) {
-            if (role == "activation_input_divisor" || role == "activation_input_multiplier") {
-                const auto vals = binder.values(binding, QType::FP32);
-                if (vals.elements >= 1U) {
-                    const float raw = vals.scalar_f32();
-                    if (!std::isfinite(raw) || raw <= 0.0F) {
-                        throw std::invalid_argument(std::string(param_name) +
-                                                    ": activation scale must be finite and positive");
-                    }
-                    const float div = (role == "activation_input_multiplier") ? (1.0F / raw) : raw;
-                    if (!std::isfinite(div) || div <= 0.0F) {
-                        throw std::invalid_argument(
-                            std::string(param_name) +
-                            ": inverted activation scale must be finite and positive");
-                    }
-                    out.input_scale = div;
-                }
-            }
-        }
+UseMeta resolve_use(artifact::Binder& binder, const std::string& parameter,
+                    const std::string& input) {
+    const auto& use  = binder.use(parameter, input);
+    const auto label = parameter + "@" + input;
+    if (!use.activation_policy) {
+        throw std::invalid_argument(label + ": missing activation policy");
+    }
+    UseMeta meta{};
+    switch (*use.activation_policy) {
+    case artifact::ActivationPolicy::A16Only:
+        break;
+    case artifact::ActivationPolicy::AllowA8:
+        meta.policy = ops::ActivationPolicy::AllowA8;
+        break;
+    case artifact::ActivationPolicy::AllowA4:
+        meta.policy = ops::ActivationPolicy::AllowA4;
         break;
     }
-    return out;
-}
-
-ProjWeight bind_proj(const artifact::Reader& reader, artifact::Binder& binder,
-                     const common::ParallelWeightLoader& loader, std::string_view weight_name,
-                     std::string_view use_param_name) {
-    const auto meta = resolve_use_meta(reader, binder, use_param_name);
-    const auto& p   = loader.parent(weight_name);
-    float scale     = meta.input_scale;
-    if ((p.geometry.format == QType::NVFP4 || p.geometry.format == QType::NVFP4_MUL) &&
-        scale == 0.0F) {
-        scale = 1.0F;
+    const auto& reader = binder.reader();
+    const auto format =
+        reader.geometry(reader.directory().bindings.at(parameter).parts.front().object).format;
+    for (const auto& [role, binding] : use.auxiliaries) {
+        meta.multiplier = role == "activation_input_multiplier";
+        if ((!meta.multiplier && role != "activation_input_divisor") ||
+            (format == QType::NVFP4 && meta.multiplier) ||
+            (format == QType::NVFP4_MUL && !meta.multiplier) || binding.elements != 1 ||
+            meta.input_scale != 0.F) {
+            throw std::invalid_argument(label + ": invalid activation calibration");
+        }
+        const float raw = binder.values(binding, QType::FP32).scalar_f32();
+        if (!std::isfinite(raw) || raw <= 0.F) {
+            throw std::invalid_argument(label + ": activation scale must be finite and positive");
+        }
+        meta.input_scale = meta.multiplier ? 1.F / raw : raw;
+        if (!std::isfinite(meta.input_scale) || meta.input_scale <= 0.F) {
+            throw std::invalid_argument(label + ": invalid inverted activation scale");
+        }
     }
-    ProjWeight out{};
-    out.weight = loader.bind_weight(weight_name, scale);
-    out.policy = meta.policy;
-    return out;
+    if (meta.policy == ops::ActivationPolicy::AllowA4 && meta.input_scale == 0.F &&
+        (format == QType::NVFP4 || format == QType::NVFP4_MUL)) {
+        throw std::invalid_argument(label + ": missing A4 calibration");
+    }
+    return meta;
 }
 
-FullAttnLayerWeights bind_full_attn(const artifact::Reader& reader, artifact::Binder& binder,
+UseMeta fused_use(artifact::Binder& binder, std::initializer_list<std::string> members,
+                  const std::string& input) {
+    auto it         = members.begin();
+    const auto meta = resolve_use(binder, *it++, input);
+    for (; it != members.end(); ++it) {
+        if (resolve_use(binder, *it, input) != meta) {
+            throw std::invalid_argument(*it + "@" + input +
+                                        ": inconsistent fused policy or calibration");
+        }
+    }
+    return meta;
+}
+
+ProjWeight projection(const common::ParallelWeightLoader& loader, const std::string& name,
+                      UseMeta meta) {
+    return {loader.bind_weight(name, meta.input_scale), meta.policy};
+}
+
+ProjWeight bind_proj(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                     const std::string& parameter, const std::string& input) {
+    return projection(loader, parameter, resolve_use(binder, parameter, input));
+}
+
+FullAttnLayerWeights bind_full_attn(artifact::Binder& binder,
                                     const common::ParallelWeightLoader& loader,
                                     const std::string& p, const LayerProjectionLayout& lay,
                                     bool split_4) {
     FullAttnLayerWeights a{};
     a.single_parent = lay.attn_single_parent;
     a.split_4_proj  = split_4;
+    const auto attn = p + "attention/", input = p + "mixer_input";
+    const auto q = attn + "query", k = attn + "key", g = attn + "gate", v = attn + "value";
     if (split_4) {
-        a.q_proj = bind_proj(reader, binder, loader, p + "attention/query", p + "attention/query");
-        a.k_proj = bind_proj(reader, binder, loader, p + "attention/key", p + "attention/key");
-        a.g_proj = bind_proj(reader, binder, loader, p + "attention/gate", p + "attention/gate");
-        a.v_proj = bind_proj(reader, binder, loader, p + "attention/value", p + "attention/value");
+        a.q_proj = bind_proj(binder, loader, q, input);
+        a.k_proj = bind_proj(binder, loader, k, input);
+        a.g_proj = bind_proj(binder, loader, g, input);
+        a.v_proj = bind_proj(binder, loader, v, input);
     } else if (lay.attn_single_parent) {
-        a.proj0 = bind_proj(reader, binder, loader, p + "attention/qkgv", p + "attention/query");
+        a.proj0 = projection(loader, attn + "qkgv", fused_use(binder, {q, k, g, v}, input));
     } else {
-        a.proj0 = bind_proj(reader, binder, loader, p + "attention/qk", p + "attention/query");
-        a.proj1 = bind_proj(reader, binder, loader, p + "attention/gv", p + "attention/gate");
+        a.proj0 = projection(loader, attn + "qk", fused_use(binder, {q, k}, input));
+        a.proj1 = projection(loader, attn + "gv", fused_use(binder, {g, v}, input));
     }
-    a.query_norm = loader.bind_tensor(p + "attention/query_norm");
-    a.key_norm   = loader.bind_tensor(p + "attention/key_norm");
-    a.output     = bind_proj(reader, binder, loader, p + "attention/output", p + "attention/output");
+    a.query_norm = loader.bind_tensor(attn + "query_norm");
+    a.key_norm   = loader.bind_tensor(attn + "key_norm");
+    a.output     = bind_proj(binder, loader, attn + "output", attn + "gated_output");
     return a;
 }
 
-DenseMlpWeights bind_dense_mlp(const artifact::Reader& reader, artifact::Binder& binder,
-                               const common::ParallelWeightLoader& loader, const std::string& p) {
-    DenseMlpWeights m{};
-    m.gate_up = bind_proj(reader, binder, loader, p + "mlp/gate_up", p + "mlp/gate");
-    m.down    = bind_proj(reader, binder, loader, p + "mlp/down", p + "mlp/down");
-    return m;
+DenseMlpWeights bind_dense_mlp(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
+                               const std::string& p, bool draft = false) {
+    const auto input   = p + (draft ? "mlp_input" : "ffn_input");
+    const auto product = p + (draft ? "mlp_product" : "mlp/product");
+    return {projection(loader, p + "mlp/gate_up",
+                       fused_use(binder, {p + "mlp/gate", p + "mlp/up"}, input)),
+            bind_proj(binder, loader, p + "mlp/down", product)};
 }
 
-MoeFfnWeights bind_moe_ffn(const artifact::Reader& reader, artifact::Binder& binder,
-                           common::ParallelWeightLoader& dev_loader,
-                           common::ParallelWeightLoader& host_loader, const std::string& p,
-                           bool offload_experts) {
+MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen35Weights& weights, const std::string& p,
+                           std::uint32_t experts, const ExecutionView& exec, bool offload_experts) {
+    auto& dev_loader  = weights.device_loader;
+    auto& host_loader = weights.host_expert_loader;
+    const auto input = p + "ffn_input", shared = p + "moe/shared/";
     MoeFfnWeights m{};
-    m.control        = dev_loader.bind_weight(p + "moe/control");
-    m.shared_gate_up = bind_proj(reader, binder, dev_loader, p + "moe/shared/gate_up",
-                                 p + "moe/shared/gate");
-    m.shared_down =
-        bind_proj(reader, binder, dev_loader, p + "moe/shared/down", p + "moe/shared/down");
+    const auto control = fused_use(binder, {p + "moe/router", p + "moe/shared_score"}, input);
+    m.control          = dev_loader.bind_weight(p + "moe/control", control.input_scale);
+    m.shared_gate_up   = projection(dev_loader, shared + "gate_up",
+                                    fused_use(binder, {shared + "gate", shared + "up"}, input));
+    m.shared_down      = bind_proj(binder, dev_loader, shared + "down", shared + "product");
 
-    const auto gu_meta = resolve_use_meta(reader, binder, p + "moe/experts/0/gate");
-    const auto dn_meta = resolve_use_meta(reader, binder, p + "moe/experts/0/down");
-    m.calibration.gate_up_scalar = gu_meta.input_scale > 0.0F ? gu_meta.input_scale : 1.0F;
-    m.calibration.down_scalar    = dn_meta.input_scale > 0.0F ? dn_meta.input_scale : 1.0F;
+    // Calibration is addressed by logical expert ID, independent of EP placement and cache slots.
+    std::vector<float> gate, down;
+    gate.reserve(experts);
+    down.reserve(experts);
+    for (std::uint32_t i = 0; i < experts; ++i) {
+        const auto ep = p + "moe/experts/" + std::to_string(i) + "/";
+        const auto gu = fused_use(binder, {ep + "gate", ep + "up"}, input);
+        const auto dn = resolve_use(binder, ep + "down", ep + "product");
+        if (i && (m.gate_up_policy != gu.policy || m.down_policy != dn.policy)) {
+            throw std::invalid_argument(ep + ": inconsistent expert activation policy");
+        }
+        m.gate_up_policy = gu.policy;
+        m.down_policy    = dn.policy;
+        gate.push_back(gu.input_scale);
+        down.push_back(dn.input_scale);
+    }
+    const auto upload = [&](const std::vector<float>& scales, float& scalar, const float*& values,
+                            std::uint32_t& count) {
+        // Required A4 entries were checked per Use. An optional, incomplete set
+        // cannot form a logical-expert table and is not consumed on higher precision paths.
+        if (std::ranges::find(scales, 0.F) != scales.end()) { return; }
+        if (std::ranges::all_of(scales, [&](float v) { return v == scales.front(); })) {
+            scalar = scales.front();
+        }
+        auto& storage =
+            weights.expert_scales.emplace_back(exec.device_id(), scales.size() * sizeof(float));
+        copy_bytes(
+            storage.span(),
+            {reinterpret_cast<const std::byte*>(scales.data()), storage.size(), MemoryKind::Cpu},
+            exec);
+        values = reinterpret_cast<const float*>(storage.data());
+        count  = experts;
+    };
+    auto& cal = m.calibration;
+    upload(gate, cal.gate_up_scalar, cal.gate_up_scales, cal.gate_up_count);
+    upload(down, cal.down_scalar, cal.down_scales, cal.down_count);
 
     if (!offload_experts) {
         m.device_experts = dev_loader.bind_expert_bank(p + "moe/experts/gate_up",
@@ -252,8 +301,8 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
             out.output_head.weight = out.token_embedding;
             out.output_head.policy = ops::ActivationPolicy::A16Only;
         } else {
-            out.output_head = bind_proj(reader, binder, out.device_loader, "text/output_head",
-                                        "text/output_head");
+            out.output_head =
+                bind_proj(binder, out.device_loader, "text/output_head", "text/final_hidden");
             const auto& a   = out.device_loader.assignment("text/output_head");
             if (!a.axis_slices.empty()) {
                 out.vocab_shard_begin = static_cast<std::int32_t>(a.axis_slices[0].begin);
@@ -285,16 +334,19 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
         if (lw.kind == LayerKind::Gdn) {
             lw.gdn.single_parent = lay.gdn_single_parent;
             lw.gdn.ab_combined   = lay.gdn_ab_combined;
+            const auto input = p + "mixer_input", g = p + "gdn/";
+            const auto q = g + "query", k = g + "key", v = g + "value", z = g + "z";
             if (lay.gdn_single_parent) {
-                lw.gdn.proj0 = bind_proj(reader, binder, out.device_loader, p + "gdn/qkvz",
-                                         p + "gdn/query");
+                lw.gdn.proj0 = projection(out.device_loader, g + "qkvz",
+                                          fused_use(binder, {q, k, v, z}, input));
             } else {
                 lw.gdn.proj0 =
-                    bind_proj(reader, binder, out.device_loader, p + "gdn/qk", p + "gdn/query");
+                    projection(out.device_loader, g + "qk", fused_use(binder, {q, k}, input));
                 lw.gdn.proj1 =
-                    bind_proj(reader, binder, out.device_loader, p + "gdn/vz", p + "gdn/value");
+                    projection(out.device_loader, g + "vz", fused_use(binder, {v, z}, input));
             }
             if (lay.gdn_ab_combined) {
+                (void)fused_use(binder, {g + "a_projection", g + "b_projection"}, input);
                 lw.gdn.a_proj = out.device_loader.bind_tensor(p + "gdn/ab");
             } else {
                 lw.gdn.a_proj = out.device_loader.bind_tensor(p + "gdn/a_projection");
@@ -305,16 +357,16 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
             lw.gdn.convolution = out.device_loader.bind_tensor(p + "gdn/convolution");
             lw.gdn.norm        = out.device_loader.bind_tensor(p + "gdn/norm");
             lw.gdn.output =
-                bind_proj(reader, binder, out.device_loader, p + "gdn/output", p + "gdn/output");
+                bind_proj(binder, out.device_loader, p + "gdn/output", p + "gdn/gated_output");
         } else {
-            lw.attn = bind_full_attn(reader, binder, out.device_loader, p, lay, kv_needs_rep);
+            lw.attn = bind_full_attn(binder, out.device_loader, p, lay, kv_needs_rep);
         }
 
         if (!tc.is_moe) {
-            lw.dense = bind_dense_mlp(reader, binder, out.device_loader, p);
+            lw.dense = bind_dense_mlp(binder, out.device_loader, p);
         } else {
-            lw.moe = bind_moe_ffn(reader, binder, out.device_loader, out.host_expert_loader, p,
-                                  opts.offload_moe_experts);
+            lw.moe =
+                bind_moe_ffn(binder, out, p, tc.num_experts, upload_exec, opts.offload_moe_experts);
         }
     }
 
@@ -324,36 +376,45 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
         out.vision = qwen::vision::bind_vision_weights(reader, out.device_loader, *cfg.vision);
     }
 
-    // 4. Optional Indexed Proposal Head
-    if (opts.load_proposal && out.device_loader.owns("proposal/head")) {
-        out.proposal.loaded = true;
-        out.proposal.head =
-            bind_proj(reader, binder, out.device_loader, "proposal/head", "proposal/head");
-        if (tc.has_indexed_proposal) {
-            out.proposal.token_ids = out.device_loader.bind_tensor("proposal/token_ids");
-            out.proposal.indexed   = true;
+    const auto draft_head = [&](const std::string& prefix) {
+        return tc.tie_word_embeddings ? out.output_head
+                                      : bind_proj(binder, out.device_loader, "text/output_head",
+                                                  prefix + "/final_hidden");
+    };
+    // A shared physical head has independent Uses for each input domain.
+    const auto proposal = [&](const std::string& prefix) {
+        ProposalHeadView result{};
+        if (opts.load_proposal && out.device_loader.owns("proposal/head")) {
+            result.head =
+                bind_proj(binder, out.device_loader, "proposal/head", prefix + "/final_hidden");
+            result.loaded  = true;
+            result.indexed = tc.has_indexed_proposal;
+            if (result.indexed) {
+                result.token_ids = out.device_loader.bind_tensor("proposal/token_ids");
+            }
         }
-    }
+        return result;
+    };
 
     // 5. Optional MTP
     if (opts.load_mtp && cfg.mtp.present && out.device_loader.owns("mtp/embedding_norm")) {
+        out.mtp_output_head = draft_head("mtp");
+        out.mtp_proposal    = proposal("mtp");
         auto& m          = out.mtp;
         m.loaded         = true;
         m.embedding_norm = out.device_loader.bind_tensor("mtp/embedding_norm");
         m.hidden_norm    = out.device_loader.bind_tensor("mtp/hidden_norm");
         m.input_projection =
-            bind_proj(reader, binder, out.device_loader, "mtp/input_projection",
-                      "mtp/input_projection");
+            bind_proj(binder, out.device_loader, "mtp/input_projection", "mtp/stem_input");
         m.final_norm          = out.device_loader.bind_tensor("mtp/final_norm");
         m.input_norm          = out.device_loader.bind_tensor("mtp/layers/0/input_norm");
         m.post_attention_norm = out.device_loader.bind_tensor("mtp/layers/0/post_attention_norm");
-        m.attn = bind_full_attn(reader, binder, out.device_loader, "mtp/layers/0/", plan.mtp_layout,
+        m.attn = bind_full_attn(binder, out.device_loader, "mtp/layers/0/", plan.mtp_layout,
                                 kv_needs_rep);
         if (!tc.is_moe) {
-            m.dense = bind_dense_mlp(reader, binder, out.device_loader, "mtp/layers/0/");
+            m.dense = bind_dense_mlp(binder, out.device_loader, "mtp/layers/0/");
         } else {
-            m.moe = bind_moe_ffn(reader, binder, out.device_loader, out.host_expert_loader,
-                                 "mtp/layers/0/", /*offload_experts=*/false);
+            m.moe = bind_moe_ffn(binder, out, "mtp/layers/0/", tc.num_experts, upload_exec, false);
         }
     }
 
@@ -363,11 +424,12 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
         const auto& df          = cfg.dflash;
         const std::string& pref = df.binding_prefix;
         auto& dw                = out.dflash;
+        out.dflash_output_head  = draft_head(pref);
+        out.dflash_proposal     = proposal(pref);
         dw.loaded               = true;
         dw.is_v2                = df.is_v2;
-        dw.feature_projection =
-            bind_proj(reader, binder, out.device_loader, pref + "/feature_projection",
-                      pref + "/feature_projection");
+        dw.feature_projection   = bind_proj(binder, out.device_loader, pref + "/feature_projection",
+                                            pref + "/target_features");
         dw.context_norm = out.device_loader.bind_tensor(pref + "/context_norm");
         dw.final_norm   = out.device_loader.bind_tensor(pref + "/final_norm");
 
@@ -381,35 +443,50 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
             dl.kind              = df.layer_types[l];
             dl.input_norm        = out.device_loader.bind_tensor(lp + "input_norm");
             dl.post_attention_norm = out.device_loader.bind_tensor(lp + "post_attention_norm");
-            dl.qkv =
-                bind_proj(reader, binder, out.device_loader, lp + "attention/qkv",
-                          lp + "attention/query");
+            const auto a           = lp + "attention/";
+            dl.qkv                 = projection(out.device_loader, a + "qkv",
+                                                fused_use(binder, {a + "query", a + "key", a + "value"},
+                                                          lp + "query_projection_input"));
+            const auto context     = [&](const std::string& role) {
+                const auto& bindings = reader.directory().bindings;
+                const auto alias     = a + "context_" + role;
+                const auto& parts    = bindings.at(alias).parts;
+                if (!std::ranges::equal(
+                        parts, bindings.at(a + role).parts, [](const auto& x, const auto& y) {
+                            return x.object == y.object && x.begin == y.begin && x.end == y.end;
+                        })) {
+                    throw std::invalid_argument(alias +
+                                                    ": context and query weights must share storage");
+                }
+                return resolve_use(binder, alias, pref + "/context_input");
+            };
+            const auto key = context("key"), value = context("value");
             dl.context_k =
-                out.device_loader.bind_weight_row_slice(lp + "attention/qkv", l_hq, l_hk);
-            dl.context_v =
-                out.device_loader.bind_weight_row_slice(lp + "attention/qkv", l_hq + l_hk, l_hk);
+                out.device_loader.bind_weight_row_slice(a + "qkv", l_hq, l_hk, key.input_scale);
+            dl.context_v = out.device_loader.bind_weight_row_slice(a + "qkv", l_hq + l_hk, l_hk,
+                                                                   value.input_scale);
+            out.dflash_context_policies.push_back({key.policy, value.policy});
             dl.query_norm = out.device_loader.bind_tensor(lp + "attention/query_norm");
             dl.key_norm   = out.device_loader.bind_tensor(lp + "attention/key_norm");
-            dl.output     = bind_proj(reader, binder, out.device_loader, lp + "attention/output",
-                                      lp + "attention/output");
-            dl.mlp        = bind_dense_mlp(reader, binder, out.device_loader, lp);
+            dl.output     = bind_proj(binder, out.device_loader, lp + "attention/output",
+                                      lp + "attention_output");
+            dl.mlp        = bind_dense_mlp(binder, out.device_loader, lp, true);
 
             if (df.is_v2) {
                 dl.attn_conv_base = out.device_loader.bind_tensor(lp + "attention_conv/base_kernel");
-                dl.attn_conv_proj = bind_proj(reader, binder, out.device_loader,
-                                              lp + "attention_conv/kernel_projection",
-                                              lp + "attention_conv/kernel_projection");
+                dl.attn_conv_proj =
+                    bind_proj(binder, out.device_loader, lp + "attention_conv/kernel_projection",
+                              lp + "attention_conv_input");
                 dl.mlp_conv_base  = out.device_loader.bind_tensor(lp + "mlp_conv/base_kernel");
-                dl.mlp_conv_proj  = bind_proj(reader, binder, out.device_loader,
-                                              lp + "mlp_conv/kernel_projection",
-                                              lp + "mlp_conv/kernel_projection");
+                dl.mlp_conv_proj =
+                    bind_proj(binder, out.device_loader, lp + "mlp_conv/kernel_projection",
+                              lp + "mlp_conv_input");
             }
         }
         if (df.is_v2) {
             dw.selector_hidden_proj =
-                bind_proj(reader, binder, out.device_loader,
-                          pref + "/candidate_selector/hidden_projection",
-                          pref + "/candidate_selector/hidden_projection");
+                bind_proj(binder, out.device_loader, pref + "/candidate_selector/hidden_projection",
+                          pref + "/final_hidden");
             dw.selector_pred_codebook =
                 out.device_loader.bind_weight(pref + "/candidate_selector/predecessor_codebook");
             dw.selector_succ_codebook =

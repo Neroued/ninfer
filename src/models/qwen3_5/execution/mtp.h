@@ -51,9 +51,9 @@ public:
     void forward_batched(const MtpStepInput& in, Tensor& norm_out, Tensor* raw_out,
                          WorkspaceArena& workspace, const ExecutionView& exec) const;
 
-    // Appends ragged prompt conditioning history into mtp_kv (positions 0..N-1).
+    // batch.positions addresses KV. Optional [N,3] rope_positions rotates paired Q/K.
     void forward_ragged_history(const Tensor& token_ids, const Tensor& conditioning,
-                                const Tensor& embedding_enabled, const Tensor& positions,
+                                const Tensor& embedding_enabled, const Tensor& rope_positions,
                                 const ops::RaggedBatchView& batch,
                                 const ops::PagedKvTrackView& mtp_kv, WorkspaceArena& workspace,
                                 const ExecutionView& exec, std::int32_t slot_tokens = 0,

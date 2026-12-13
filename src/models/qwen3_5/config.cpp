@@ -115,6 +115,9 @@ Qwen35Config parse_config(const artifact::Reader& reader) {
         if (!rp.is_object()) { throw std::invalid_argument("qwen3_5: invalid rope_parameters"); }
         t.rope_theta            = opt_f32(rp, "rope_theta", 10'000'000.0F);
         t.partial_rotary_factor = opt_f32(rp, "partial_rotary_factor", 0.25F);
+        if (auto interleave = rp.find("mrope_interleaved"); interleave.valid()) {
+            t.mrope_interleaved = interleave.as_bool();
+        }
         if (auto ms = rp.find("mrope_section"); ms.valid()) {
             if (!ms.is_array() || ms.size() != 3U) {
                 throw std::invalid_argument("qwen3_5: mrope_section must have three axes");
@@ -130,8 +133,8 @@ Qwen35Config parse_config(const artifact::Reader& reader) {
     if (!(t.partial_rotary_factor > 0 && t.partial_rotary_factor <= 1)) {
         throw std::invalid_argument("qwen3_5: invalid partial_rotary_factor");
     }
-    t.rotary_dim = static_cast<std::uint32_t>(
-        std::llround(static_cast<double>(t.head_dim) * static_cast<double>(t.partial_rotary_factor)));
+    t.rotary_dim = static_cast<std::uint32_t>(static_cast<double>(t.head_dim) *
+                                              static_cast<double>(t.partial_rotary_factor));
     if (t.rotary_dim == 0 || (t.rotary_dim & 1U) != 0U || t.rotary_dim > t.head_dim) {
         throw std::invalid_argument("qwen3_5: invalid rotary_dim");
     }
@@ -139,6 +142,18 @@ Qwen35Config parse_config(const artifact::Reader& reader) {
     const auto& axes = t.mrope_section;
     if (static_cast<std::int64_t>(axes[0]) + axes[1] + axes[2] != t.rotary_dim / 2U) {
         throw std::invalid_argument("qwen3_5: mrope_section must sum to rotary_dim / 2");
+    }
+
+    if (t.mrope_interleaved) {
+        std::array<std::int32_t, 3> counts{};
+        for (std::uint32_t pair = 0; pair < t.rotary_dim / 2U; ++pair) {
+            const auto lane = pair % 3U;
+            const auto axis = pair / 3U < static_cast<std::uint32_t>(axes[lane]) ? lane : 0U;
+            ++counts[axis];
+        }
+        if (counts != axes) {
+            throw std::invalid_argument("qwen3_5: mrope_section exceeds interleaved axis ranges");
+        }
     }
 
     t.linear_num_key_heads   = req_u32(tc, "linear_num_key_heads", "text");

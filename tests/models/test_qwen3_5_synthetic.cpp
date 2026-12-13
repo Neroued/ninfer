@@ -12,6 +12,7 @@
 #include "qwen3_5/execution/dflash.h"
 #include "qwen3_5/execution/mtp.h"
 #include "qwen3_5/execution/text.h"
+#include "qwen3_5/program/internal.h"
 #include "qwen3_5/program/register.h"
 #include "qwen3_5/weights.h"
 #include "ninfer/artifact/reader.h"
@@ -36,7 +37,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <bit>
+#include <future>
 #include <memory>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -68,9 +73,68 @@ struct SynthBuilder {
         std::uint64_t offset = 0;
         std::uint64_t bytes  = 0;
     };
+
+    struct Use {
+        std::string parameter, input;
+        std::string policy = "A16Only";
+        std::string auxiliary{};
+        std::string role = "activation_input_divisor";
+    };
+
+    std::vector<Use> uses;
+
+    Use& use(const std::string& parameter) {
+        auto it = std::ranges::find(uses, parameter, &Use::parameter);
+        if (it == uses.end()) { throw std::logic_error("missing fixture use " + parameter); }
+        return *it;
+    }
+
+    void projections(const std::string& p, const std::string& input,
+                     std::initializer_list<const char*> names) {
+        for (const auto* name : names) { uses.push_back({p + name, p + input}); }
+    }
     std::vector<Obj> objs;
     std::vector<std::pair<std::string, std::string>> bindings;
     std::vector<std::byte> payload;
+
+    std::span<std::uint16_t> fill_bf16(const std::string& name, float value = 0.F) {
+        auto it = std::ranges::find(objs, "obj/" + name, &Obj::id);
+        if (it == objs.end() || it->format != "bf16") { throw std::logic_error(name); }
+        std::span<std::uint16_t> vals(reinterpret_cast<std::uint16_t*>(payload.data() + it->offset),
+                                      it->bytes / 2);
+        std::ranges::fill(vals, f32_to_bf16(value));
+        return vals;
+    }
+
+    struct Slice {
+        std::string object;
+        std::uint64_t begin, end;
+    };
+
+    std::unordered_map<std::string, Slice> slices;
+
+    void encode_zero_nvfp4(std::initializer_list<std::string> names, bool multiplier = false) {
+        // Each fused matrix must share one weight scale domain even when its
+        // individual logical projections have distinct context Uses.
+        const auto id   = "quant/" + *names.begin();
+        std::uint64_t n = 0, k = 0;
+        for (const auto& name : names) {
+            const auto it = std::ranges::find(objs, "obj/" + name, &Obj::id);
+            if (it == objs.end() || it->shape.size() != 2 || (k && k != it->shape[1])) {
+                throw std::logic_error("invalid synthetic NVFP4 matrix");
+            }
+            k = it->shape[1];
+            slices.emplace(it->id, Slice{id, n * k, (n + it->shape[0]) * k});
+            n += it->shape[0];
+        }
+        const auto g = weight_geometry(multiplier ? QType::NVFP4_MUL : QType::NVFP4,
+                                       QuantLayout::BlockScaleK16M128x4, std::array{n, k});
+        const auto offset = artifact::align_up(payload.size(), 256, "quantized matrix");
+        payload.resize(offset + g.bytes, std::byte{0});
+        const float one = 1.F;
+        std::memcpy(payload.data() + offset + g.matrix_scale_offset, &one, sizeof(one));
+        objs.push_back({id, {n, k}, multiplier ? "nvfp4_mul" : "nvfp4", offset, g.bytes});
+    }
 
     void add_bf16(const std::string& bind_name, std::vector<std::uint64_t> shape, float val = 0.02F) {
         std::uint64_t elems = 1;
@@ -115,6 +179,9 @@ struct SynthBuilder {
 
     void add_full_attn(const std::string& pref, std::uint64_t H, std::uint64_t HqD,
                        std::uint64_t HkD, std::uint64_t D) {
+        projections(pref, "mixer_input",
+                    {"attention/query", "attention/key", "attention/gate", "attention/value"});
+        projections(pref, "attention/gated_output", {"attention/output"});
         add_bf16(pref + "attention/query", {HqD, H});
         add_bf16(pref + "attention/key", {HkD, H});
         add_bf16(pref + "attention/gate", {HqD, H});
@@ -125,6 +192,9 @@ struct SynthBuilder {
     }
 
     void add_dense_mlp(const std::string& pref, std::uint64_t H, std::uint64_t I) {
+        const bool draft = pref.starts_with("dflash");
+        projections(pref, draft ? "mlp_input" : "ffn_input", {"mlp/gate", "mlp/up"});
+        projections(pref, draft ? "mlp_product" : "mlp/product", {"mlp/down"});
         add_bf16(pref + "mlp/gate", {I, H});
         add_bf16(pref + "mlp/up", {I, H});
         add_bf16(pref + "mlp/down", {H, I});
@@ -132,6 +202,9 @@ struct SynthBuilder {
 
     void add_moe_ffn(const std::string& pref, std::uint64_t H, std::uint64_t E, std::uint64_t Ir,
                      std::uint64_t Is) {
+        projections(pref, "ffn_input",
+                    {"moe/router", "moe/shared_score", "moe/shared/gate", "moe/shared/up"});
+        projections(pref, "moe/shared/product", {"moe/shared/down"});
         add_bf16(pref + "moe/router", {E, H});
         add_bf16(pref + "moe/shared_score", {1, H});
         add_bf16(pref + "moe/shared/gate", {Is, H});
@@ -139,6 +212,8 @@ struct SynthBuilder {
         add_bf16(pref + "moe/shared/down", {H, Is});
         for (std::uint64_t e = 0; e < E; ++e) {
             const std::string ep = pref + "moe/experts/" + std::to_string(e) + "/";
+            for (auto role : {"gate", "up"}) { uses.push_back({ep + role, pref + "ffn_input"}); }
+            projections(ep, "product", {"down"});
             add_bf16(ep + "gate", {Ir, H});
             add_bf16(ep + "up", {Ir, H});
             add_bf16(ep + "down", {H, Ir});
@@ -173,7 +248,9 @@ struct SynthBuilder {
                 if (j > 0) { json += ","; }
                 json += std::to_string(o.shape[j]);
             }
-            json += R"(],"format":")" + o.format + R"(","layout":"contiguous_le_v1","offset":)" +
+            const auto layout =
+                o.format.starts_with("nvfp4") ? "block_scale_k16_m128x4_v1" : "contiguous_le_v1";
+            json += R"(],"format":")" + o.format + R"(","layout":")" + layout + R"(","offset":)" +
                     std::to_string(o.offset) + R"(,"bytes":)" + std::to_string(o.bytes) + "}";
         }
         json += "],";
@@ -181,9 +258,29 @@ struct SynthBuilder {
         json += R"("bindings":{)";
         for (std::size_t i = 0; i < bindings.size(); ++i) {
             if (i > 0) { json += ","; }
-            json += R"(")" + bindings[i].first + R"(":{"object":")" + bindings[i].second + R"("})";
+            const auto& [name, obj] = bindings[i];
+            json += R"(")" + name + R"(":)";
+            if (auto it = slices.find(obj); it != slices.end()) {
+                const auto& s = it->second;
+                json += R"({"parts":[{"object":")" + s.object + R"(","range":[)" +
+                        std::to_string(s.begin) + "," + std::to_string(s.end) + "]}]}";
+            } else {
+                json += R"({"object":")" + obj + R"("})";
+            }
         }
-        json += R"(},"uses":[],"metadata":{"name":"synthetic-qwen3_5"}})";
+        json += R"(},"uses":[)";
+        for (std::size_t i = 0; i < uses.size(); ++i) {
+            const auto& u = uses[i];
+            if (i) { json += ","; }
+            json += R"({"parameter":")" + u.parameter + R"(","input":")" + u.input +
+                    R"(","activation_policy":")" + u.policy + "\"";
+            if (!u.auxiliary.empty()) {
+                json += R"(,"auxiliaries":{")" + u.role + R"(":{"object":"obj/)" + u.auxiliary +
+                        R"("}})";
+            }
+            json += "}";
+        }
+        json += R"(],"metadata":{"name":"synthetic-qwen3_5"}})";
 
         std::array<std::byte, 32> header{};
         std::copy(artifact::kEntryMagic.begin(), artifact::kEntryMagic.end(), header.begin());
@@ -230,6 +327,10 @@ struct SynthOptions {
     std::string generation = R"({"eos_token_id":255})";
     std::string mtp_config = "{}";
     std::string axes       = "[11,11,10]";
+    std::string factor     = "0.25";
+    unsigned first_capture = 0;
+    std::string theta      = "10000000.0";
+    std::function<void(SynthBuilder&)> edit{};
 };
 
 std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
@@ -290,6 +391,10 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
         b.add_bf16(lp + "input_norm", {H}, 0.0F);
         b.add_bf16(lp + "post_attention_norm", {H}, 0.0F);
         if (l == 0) {
+            b.projections(lp, "mixer_input",
+                          {"gdn/query", "gdn/key", "gdn/value", "gdn/z", "gdn/a_projection",
+                           "gdn/b_projection"});
+            b.projections(lp, "gdn/gated_output", {"gdn/output"});
             b.add_bf16(lp + "gdn/query", {Kq, H});
             b.add_bf16(lp + "gdn/key", {Kq, H});
             b.add_bf16(lp + "gdn/value", {Kv, H});
@@ -313,7 +418,14 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
 
     // Reuse the full-attention layer objects when adding synthetic pipeline stages.
     const auto base = b.bindings;
+    const auto base_uses = b.uses;
     for (std::uint32_t layer = 2; layer < opt.layers; ++layer) {
+        for (const auto& u : base_uses) {
+            if (u.parameter.starts_with("text/layers/1/")) {
+                const auto prefix = "text/layers/" + std::to_string(layer);
+                b.uses.push_back({prefix + u.parameter.substr(13), prefix + u.input.substr(13)});
+            }
+        }
         for (const auto& [name, object] : base) {
             if (name.starts_with("text/layers/1/")) {
                 b.bindings.emplace_back("text/layers/" + std::to_string(layer) + name.substr(13),
@@ -325,6 +437,7 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
     // MTP 1-layer
     b.add_bf16("mtp/embedding_norm", {H}, 0.0F);
     b.add_bf16("mtp/hidden_norm", {H}, 0.0F);
+    b.uses.push_back({"mtp/input_projection", "mtp/stem_input"});
     b.add_bf16("mtp/input_projection", {H, 2 * H});
     b.add_bf16("mtp/final_norm", {H}, 0.0F);
     b.add_bf16("mtp/layers/0/input_norm", {H}, 0.0F);
@@ -340,6 +453,17 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
     const std::string dfp = dflash_v2 ? "dflash2" : "dflash";
     const std::uint32_t df_layers = dflash_v2 ? 1U : 2U;
     const auto captured           = opt.capture_all ? opt.layers : 2U;
+    if (!opt.tied) {
+        for (auto input : {std::string("text/final_hidden"), std::string("mtp/final_hidden"),
+                           dfp + "/final_hidden"}) {
+            b.uses.push_back({"text/output_head", input});
+        }
+    }
+    if (opt.proposal) {
+        b.uses.push_back({"proposal/head", "mtp/final_hidden"});
+        b.uses.push_back({"proposal/head", dfp + "/final_hidden"});
+    }
+    b.uses.push_back({dfp + "/feature_projection", dfp + "/target_features"});
     b.add_bf16(dfp + "/feature_projection", {H, captured * H}, opt.zero_context ? 0.F : 0.02F);
     b.add_bf16(dfp + "/context_norm", {H}, 1.0F);
     b.add_bf16(dfp + "/final_norm", {H}, 1.0F);
@@ -347,6 +471,14 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
         const std::string lp = dfp + "/layers/" + std::to_string(l) + "/";
         b.add_bf16(lp + "input_norm", {H}, 1.0F);
         b.add_bf16(lp + "post_attention_norm", {H}, 1.0F);
+        b.projections(lp, "query_projection_input",
+                      {"attention/query", "attention/key", "attention/value"});
+        b.projections(lp, "attention_output", {"attention/output"});
+        for (auto role : {"key", "value"}) {
+            const auto alias = lp + "attention/context_" + role;
+            b.uses.push_back({alias, dfp + "/context_input"});
+            b.bindings.emplace_back(alias, "obj/" + lp + "attention/" + role);
+        }
         b.add_bf16(lp + "attention/query", {HqD, H});
         b.add_bf16(lp + "attention/key", {HkD, H});
         b.add_bf16(lp + "attention/value", {HkD, H});
@@ -355,6 +487,8 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
         b.add_bf16(lp + "attention/output", {H, HqD});
         b.add_dense_mlp(lp, H, I);
         if (dflash_v2) {
+            b.projections(lp, "attention_conv_input", {"attention_conv/kernel_projection"});
+            b.projections(lp, "mlp_conv_input", {"mlp_conv/kernel_projection"});
             const std::uint64_t G = H / 16;
             b.add_bf16(lp + "attention_conv/base_kernel", {2, 2, H});
             b.add_bf16(lp + "attention_conv/kernel_projection", {4 * G, H});
@@ -363,6 +497,7 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
         }
     }
     if (dflash_v2) {
+        b.uses.push_back({dfp + "/candidate_selector/hidden_projection", dfp + "/final_hidden"});
         b.add_bf16(dfp + "/candidate_selector/hidden_projection", {256, H});
         b.add_bf16(dfp + "/candidate_selector/predecessor_codebook", {V, 256});
         b.add_bf16(dfp + "/candidate_selector/successor_codebook", {V, 256});
@@ -379,6 +514,8 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
     };
     if (opt.tied) { replace(text_cfg, "false", "true"); }
     replace(text_cfg, "[11,11,10]", opt.axes);
+    replace(text_cfg, "0.25", opt.factor);
+    replace(text_cfg, "10000000.0", opt.theta);
     replace(text_cfg, R"("num_hidden_layers":2)",
             R"("num_hidden_layers":)" + std::to_string(opt.layers));
     std::string layers = R"(["linear_attention")";
@@ -391,8 +528,10 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
             : R"("dflash":{"target":"text","config":{"architectures":["DFlashDraftModel"],"model_type":"qwen3","max_position_embeddings":4096,"num_hidden_layers":2,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention","full_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500}}})";
 
     replace(df_cfg, "500", std::to_string(opt.mask_id));
-    std::string targets = "[0";
-    for (std::uint32_t i = 1; i < captured; ++i) { targets += "," + std::to_string(i); }
+    std::string targets = "[" + std::to_string(opt.first_capture);
+    for (std::uint32_t i = 1; i < captured; ++i) {
+        targets += "," + std::to_string(i + opt.first_capture);
+    }
     replace(df_cfg, "[0,1]", targets + "]");
     b.add_resource("generation", opt.generation);
     b.add_resource("tokenizer", byte_tokenizer(opt.merge_id));
@@ -403,6 +542,7 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
     if (opt.full_proposal) { comps += R"(,"proposal":{"domain":"full"})"; }
     comps += "}";
     if (opt.drafts) { comps += R"(,"mtp":{"config":)" + opt.mtp_config + "}," + df_cfg; }
+    if (opt.edit) { opt.edit(b); }
     b.write_to(p, comps);
     return p;
 }
@@ -536,7 +676,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
     lopts.load_proposal = true;
     auto weights        = load_weights(reader, cfg, topo, 0, 0, exec, lopts);
     dev.synchronize(StreamDomain::Compute);
-    REQUIRE(weights.proposal.indexed);
+    REQUIRE(weights.mtp_proposal.indexed);
 
     ContextBuildOptions copts{};
     copts.kv_quant      = kv_mode;
@@ -1568,4 +1708,764 @@ TEST_CASE("Qwen3.5 penalty rows rebuild from explicit generated_tokens without c
     const auto rec_b = run_step(*instance, make_decode(5U, winner, {runner, runner, winner}));
     REQUIRE(rec_b.generated_tokens.size() == 1U);
     CHECK(rec_b.generated_tokens.front() == winner);
+}
+
+TEST_CASE("Qwen3.5 truncates partial rotary width and respects bounded interleaving") {
+    for (const auto& axes : {"[16,8,8]", "[11,11,10]"}) {
+        const SyntheticArtifact file{build_synthetic_qwen35(
+            false, false, {.axes = axes, .factor = "0.2529296875"})}; // 64.75
+        const auto cfg = parse_config(artifact::Reader(file.path));
+        CHECK(cfg.text.rotary_dim == 64U);
+        CHECK(cfg.text.mrope_interleaved);
+        CHECK(cfg.text.mrope_section[0] == (std::string_view(axes) == "[16,8,8]" ? 16 : 11));
+    }
+    for (const auto& opt :
+         {SynthOptions{.axes = "[10,12,10]"}, SynthOptions{.factor = "0.2490234375"}}) { // 63.75
+        const SyntheticArtifact file{build_synthetic_qwen35(false, false, opt)};
+        CHECK_THROWS_AS(parse_config(artifact::Reader(file.path)), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Qwen3.5 validates all template pads before reading media") {
+    Qwen35Config cfg{};
+    cfg.vision.emplace();
+    Qwen35ContextLayout layout{};
+    VisionItemStore store;
+    const auto mm = make_qwen35_multimodal_preprocessor(cfg, layout, {}, store);
+
+    struct Case {
+        std::string prompt, kind;
+        std::vector<model::MediaPlaceholder> pads{};
+        std::vector<text::ByteSpan> literals{};
+    };
+
+    for (const auto& c : {Case{"<|image_pad|>", "audio"}, Case{"<|video_pad|>", "image"},
+                          Case{"<|image_pad|>", "video", {{0, 13, 0, true}}},
+                          Case{"<|image_pad|>", "image", {{0, 13, 0, false}}, {{1, 2}}},
+                          Case{"<|image_pad|>", "image", {}, {{0, 13}}},
+                          Case{"<|image_pad|><|video_pad|>", "image", {{0, 13, 0, false}}},
+                          Case{"<|image_pad|><|image_pad|>", "image"},
+                          Case{"x", "image", {{0, 1, 0, false}}}, Case{"", "video"}}) {
+        CAPTURE(c.prompt);
+        const std::array media{model::MediaInput{c.kind, "missing-media-for-invalid-prompt"}};
+        CHECK_THROWS_WITH_AS(mm->expand({c.prompt, media, c.literals, c.pads}),
+                             doctest::Contains("placeholder"), std::invalid_argument);
+    }
+    CHECK_THROWS_AS(mm->expand({"<|video_pad|>"}), std::invalid_argument);
+}
+
+TEST_CASE("DFlash validates prefix dimensions and rejects absent weights on nonempty work") {
+    using namespace common::dflash;
+    DFlashConfig cfg{};
+    DFlashWeights weights{};
+    ProposalHeadView proposal{};
+    Weight embedding{};
+    ProjWeight head{};
+    DFlashExecutor df({cfg, weights, proposal, embedding, head, {}});
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    WorkspaceArena ws;
+    auto pos    = Tensor::metadata(DType::I32, {4, 1});
+    auto counts = Tensor::metadata(DType::I32, {1});
+    auto prefix = [&](unsigned lo, unsigned hi) {
+        df.materialize_prefix({}, pos, counts, {}, lo, hi, {}, nullptr, ws, exec);
+    };
+    CHECK_NOTHROW(prefix(0, 0));
+    CHECK_THROWS_AS(prefix(2, 0), std::invalid_argument);
+    CHECK_THROWS_AS(prefix(0, 5), std::invalid_argument);
+    CHECK_THROWS_AS(prefix(0, 1), std::runtime_error);
+    pos.ne[1] = counts.ne[0] = 0;
+    CHECK_THROWS_AS(prefix(0, 1), std::invalid_argument);
+    ops::RaggedBatchView batch{};
+    batch.total_tokens = 1;
+    CHECK_THROWS_AS(df.materialize_ragged({}, batch, {}, nullptr, ws, exec), std::runtime_error);
+    common::CoupledVocabConfig vc{};
+    vc.vocab_size = vc.shard_rows = vc.hidden_size = 512;
+    vc.max_batch                                   = 1;
+    vc.max_width                                   = 4;
+    common::CoupledVocabExecutor vocab(vc);
+    DFlashProposeOutputs out{};
+    CHECK_THROWS_AS(df.propose_block({}, vocab, out, ws, exec), std::runtime_error);
+}
+
+TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {
+    const SyntheticArtifact file{build_synthetic_qwen35(
+        true, true, {.edit = [](SynthBuilder& b) {
+            const std::string p = "text/layers/0/";
+            b.uses.push_back({p + "gdn/output", "aaa", "AllowA4"});
+            b.use(p + "gdn/output").policy = "AllowA8";
+            for (auto& u : b.uses) {
+                if (u.parameter == "proposal/head" && u.input == "mtp/final_hidden") {
+                    u.policy = "AllowA8";
+                }
+            }
+            for (int e = 0; e < 8; ++e) {
+                const auto ep = p + "moe/experts/" + std::to_string(e) + "/";
+                b.encode_zero_nvfp4({ep + "gate", ep + "up"});
+                b.encode_zero_nvfp4({ep + "down"});
+                b.add_fp32(ep + "gu_scale", {1}, float(e + 1));
+                b.add_fp32(ep + "dn_scale", {1}, float(16 - e));
+                for (auto role : {"gate", "up"}) {
+                    auto& u     = b.use(ep + role);
+                    u.policy    = "AllowA4";
+                    u.auxiliary = ep + "gu_scale";
+                }
+                b.use(ep + "down").auxiliary = ep + "dn_scale";
+            }
+            const std::string a = "dflash2/layers/0/attention/";
+            b.encode_zero_nvfp4({a + "query", a + "key", a + "value"}, true);
+            b.add_fp32("ks", {1}, 0.125F);
+            b.use(a + "context_key").role = "activation_input_multiplier";
+            b.add_fp32("vs", {1}, 0.25F);
+            b.use(a + "context_key").policy      = "AllowA8";
+            b.use(a + "context_key").auxiliary   = "ks";
+            b.use(a + "context_value").auxiliary = "vs";
+            b.use(a + "context_value").role      = "activation_input_multiplier";
+        }})};
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    artifact::Reader reader(file.path);
+    const auto cfg  = parse_config(reader);
+    const auto topo = model::build_topology({});
+    const auto w    = load_weights(reader, cfg, topo, 0, 0, exec);
+    using Policy    = ops::ActivationPolicy;
+    CHECK(w.layers.front().gdn.output.policy == Policy::AllowA8);
+    CHECK(w.mtp_proposal.head.policy == Policy::AllowA8);
+    const auto& m    = w.layers.front().moe;
+    const auto mspec = make_qwen35_moe_topology_spec(cfg, m, topo.rank(0), {}, 8);
+    CHECK(mspec.gate_up_policy == Policy::AllowA4);
+    CHECK(mspec.down_policy == Policy::A16Only);
+    const auto& cal = m.calibration;
+    CHECK(cal.gate_up_scalar == 0.F);
+    CHECK(cal.down_scalar == 0.F);
+    REQUIRE(cal.gate_up_count == 8);
+    REQUIRE(cal.down_count == 8);
+    std::array<float, 8> gu{}, dn{};
+    copy_bytes(
+        {reinterpret_cast<std::byte*>(gu.data()), sizeof(gu)},
+        {reinterpret_cast<const std::byte*>(cal.gate_up_scales), sizeof(gu), MemoryKind::Device, 0},
+        exec);
+    copy_bytes(
+        {reinterpret_cast<std::byte*>(dn.data()), sizeof(dn)},
+        {reinterpret_cast<const std::byte*>(cal.down_scales), sizeof(dn), MemoryKind::Device, 0},
+        exec);
+    for (int i = 0; i < 8; ++i) {
+        CHECK(gu[i] == float(i + 1));
+        CHECK(dn[i] == float(16 - i));
+    }
+    const auto layout = build_context_layout(cfg, topo, 0, {.enable_dflash = true});
+    const auto df     = bind_dflash(cfg, layout, w, topo.rank(0), {});
+    REQUIRE(df.context_policies.size() == 1);
+    CHECK(df.proposal.head.policy == Policy::A16Only);
+    CHECK(df.context_policies.front()[0] == Policy::AllowA8);
+    CHECK(df.context_policies.front()[1] == Policy::A16Only);
+    CHECK(df.weights.layers[0].context_k.input_scale == 8.F);
+    CHECK(df.weights.layers[0].context_v.input_scale == 4.F);
+}
+
+TEST_CASE("Qwen3.5 rejects conflicting fused uses and missing required calibration") {
+    DeviceContext dev(0);
+    const auto topo = model::build_topology({});
+    for (int i : {0, 1, 2, 3}) {
+        CAPTURE(i);
+        const SyntheticArtifact file{build_synthetic_qwen35(
+            false, true, {.edit = [i](SynthBuilder& b) {
+                if (i == 0) { b.use("text/layers/1/attention/key").policy = "AllowA8"; }
+                if (i == 1) {
+                    b.add_fp32("unused_scale", {1}, 3.F);
+                    b.use("text/layers/0/mlp/up").auxiliary = "unused_scale";
+                }
+                if (i == 2) { b.use("dflash2/layers/0/attention/value").policy = "AllowA8"; }
+                if (i == 3) {
+                    const std::string p = "text/layers/0/mlp/down";
+                    b.encode_zero_nvfp4({p});
+                    b.use(p).policy = "AllowA4";
+                }
+            }})};
+        artifact::Reader reader(file.path);
+        CHECK_THROWS_WITH_AS(
+            load_weights(reader, parse_config(reader), topo, 0, 0, dev.compute_view()),
+            doctest::Contains(i == 3 ? "missing A4 calibration" : "inconsistent fused"),
+            std::invalid_argument);
+    }
+}
+
+TEST_CASE("Qwen3.5 isolates same-format MoE layer and regime policies in either order") {
+    for (bool reverse : {false, true}) {
+        const SyntheticArtifact file{build_synthetic_qwen35(
+            true, false, {.edit = [reverse](SynthBuilder& b) {
+                const auto p = std::string("text/layers/") + (reverse ? "1/" : "0/");
+                b.use(p + "moe/shared/down").policy = "AllowA8";
+            }})};
+        Qwen35InstanceState state(load_options(file));
+        const auto& comm = state.comm_bindings;
+        auto* p0         = comm.moe_backend_for_layer(0, comm::MoeRegime::Prefill);
+        auto* p1         = comm.moe_backend_for_layer(1, comm::MoeRegime::Prefill);
+        auto* d0         = comm.moe_backend_for_layer(0, comm::MoeRegime::Decode);
+        auto* d1         = comm.moe_backend_for_layer(1, comm::MoeRegime::Decode);
+        CHECK(p0 != p1);
+        CHECK(d0 != d1);
+        CHECK(p0 != d0);
+        CHECK(p1 != d1);
+        for (int i : {0, 1}) {
+            const auto spec = make_qwen35_moe_topology_spec(
+                state.model_cfg, state.weights.layers[i].moe, state.topo.rank(0), comm, 128);
+            CHECK(spec.shared.ffn.down_policy == (i == int(reverse)
+                                                      ? ops::ActivationPolicy::AllowA8
+                                                      : ops::ActivationPolicy::A16Only));
+        }
+    }
+}
+
+namespace {
+float as_float(std::uint16_t x) { return std::bit_cast<float>(std::uint32_t{x} << 16); }
+
+template <typename T>
+std::vector<T> download(ConstMemorySpan src, const ExecutionView& exec) {
+    std::vector<T> out(src.bytes / sizeof(T));
+    copy_bytes({reinterpret_cast<std::byte*>(out.data()), src.bytes}, src, exec);
+    return out;
+}
+
+// Two ranks on one GPU. The transport exchanges actual inputs, and checks the
+// operation, type and extent at every rendezvous, including empty-source steps.
+struct PairExchange {
+    struct Packet {
+        comm::CollectiveCall call;
+        std::vector<std::byte> data;
+    };
+
+    std::promise<Packet> packets[2];
+};
+
+struct PairGroup final : comm::CollectiveGroup {
+    comm::CommGroupCreateParams params;
+
+    explicit PairGroup(const comm::CommGroupCreateParams& p) : params(p) {}
+
+    std::string_view backend_name() const noexcept override { return "synthetic_pair"; }
+
+    model::GroupId group_id() const noexcept override { return params.description.id; }
+
+    std::uint32_t rank() const noexcept override { return params.local_group_rank; }
+
+    std::uint32_t size() const noexcept override { return 2; }
+
+    StreamDomain stream_domain() const noexcept override {
+        return params.description.stream_domain;
+    }
+
+    Locality locality() const noexcept override { return params.locality; }
+
+    model::GroupFabricProfile fabric_profile() const noexcept override {
+        return params.description.fabric;
+    }
+
+    comm::SymmetricWindowHandle register_window(MemorySpan s) override { return {1, s}; }
+
+    void unregister_window(comm::SymmetricWindowHandle) noexcept override {}
+
+    void exchange(std::span<const comm::PeerTransfer>, const ExecutionView*,
+                  comm::CommExecutionHint) override {
+        throw std::logic_error("unexpected point-to-point call");
+    }
+
+    void variable_all_to_all(const comm::DeviceVarlenAllToAll&, const ExecutionView*,
+                             comm::CommExecutionHint) override {
+        throw std::logic_error("unexpected variable all-to-all");
+    }
+
+    void enqueue(const comm::CollectiveCall& c, ConstMemorySpan src, MemorySpan dst,
+                 const ExecutionView* exec, comm::CommExecutionHint) override {
+        using Op = comm::Collective;
+        // The PP test drives only the last stage, the sender of the acceptance counts.
+        if (c.operation == Op::Broadcast && c.root == 1 && rank() == 1) { return; }
+        static std::mutex mu;
+        static std::unordered_map<model::GroupId, std::weak_ptr<PairExchange>> waiting;
+        std::shared_ptr<PairExchange> round;
+        {
+            std::lock_guard lock(mu);
+            round = waiting[group_id()].lock();
+            if (round) {
+                waiting.erase(group_id());
+            } else {
+                round               = std::make_shared<PairExchange>();
+                waiting[group_id()] = round;
+            }
+        }
+        auto peer        = round->packets[1 - rank()].get_future();
+        const auto local = download<std::byte>(src, *exec);
+        round->packets[rank()].set_value({c, local});
+        if (peer.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+            throw std::runtime_error("missing collective participant");
+        }
+        const auto other = peer.get();
+        if (other.call != c || local.size() != other.data.size()) {
+            throw std::runtime_error("mismatched collective");
+        }
+        const auto& left  = rank() == 0 ? local : other.data;
+        const auto& right = rank() == 1 ? local : other.data;
+        std::vector<std::byte> out(dst.bytes);
+        if (c.operation == Op::Broadcast) {
+            out = left;
+        } else if (c.operation == Op::AllGather || c.operation == Op::AllToAll) {
+            const auto n     = out.size() / 2;
+            const auto start = c.operation == Op::AllGather ? 0 : rank() * n;
+            if (start + n > left.size()) { throw std::logic_error("invalid peer size"); }
+            std::memcpy(out.data(), left.data() + start, n);
+            std::memcpy(out.data() + n, right.data() + start, n);
+        } else {
+            const auto start = c.operation == Op::AllReduce ? 0 : rank() * out.size();
+            if (c.dtype != DType::BF16 || start + out.size() > left.size()) {
+                throw std::logic_error("invalid BF16 reduction");
+            }
+            for (std::size_t j = 0; j < out.size(); j += 2) {
+                std::uint16_t a, b;
+                std::memcpy(&a, left.data() + start + j, 2);
+                std::memcpy(&b, right.data() + start + j, 2);
+                auto v = f32_to_bf16(as_float(a) + as_float(b));
+                std::memcpy(out.data() + j, &v, 2);
+            }
+        }
+        copy_bytes(dst, {out.data(), out.size()}, *exec);
+    }
+};
+
+struct PairPlugin final : comm::CommBackendPlugin {
+    std::string_view name() const noexcept override { return "synthetic_pair"; }
+
+    int priority(const comm::CommGroupCreateParams& p) const noexcept override {
+        return p.policy.backend_name == name() && p.description.members.size() == 2 ? 1 : -1;
+    }
+
+    std::unique_ptr<comm::CollectiveGroup>
+    create_group(const comm::CommGroupCreateParams& p) const override {
+        return std::make_unique<PairGroup>(p);
+    }
+};
+
+model::ModelLoadOptions parallel_options(const SyntheticArtifact& file) {
+    auto& registry = comm::CommBackendRegistry::instance();
+    if (!registry.find("synthetic_pair")) {
+        registry.register_plugin(std::make_shared<PairPlugin>());
+    }
+    auto opt              = load_options(file);
+    opt.kv_quant          = model::KvQuantKind::Bf16;
+    opt.comm_backend      = "synthetic_pair";
+    opt.endpoint_exchange = [](auto, auto n, auto, auto ep, int) {
+        return std::vector<std::vector<std::byte>>(n, std::vector<std::byte>(ep.begin(), ep.end()));
+    };
+    return opt;
+}
+
+GpuStepContext step_context(Qwen35InstanceState& st, const model::StepCommand& cmd) {
+    return {
+        cmd, 0, st.dev_ctx.compute_view(), st.zone3_device_arena, nullptr, st.aux_pool, st.ws_arena,
+        {},  {}};
+}
+
+std::size_t page_address(std::uint32_t track, std::uint32_t row) {
+    return (8U + 2U * track + row) << 20;
+}
+
+void bind_pages(Qwen35InstanceState& st) {
+    for (std::uint32_t t = 0; t < st.ctx_layout.compiled.paged_tracks.size(); ++t) {
+        for (std::uint32_t row = 0; row < 2; ++row) {
+            const auto offset = static_cast<std::int32_t>(page_address(t, row) / 256);
+            copy_bytes(st.aux_pool.device_page_table_span(t).subspan(
+                           row * st.aux_pool.max_logical_pages() * sizeof(offset), sizeof(offset)),
+                       {reinterpret_cast<const std::byte*>(&offset), sizeof(offset)},
+                       st.dev_ctx.compute_view());
+        }
+    }
+}
+
+model::SequenceStepWork prompt_row(int row, int start, int n) {
+    model::SequenceStepWork w{};
+    w.request_id = w.seq_id = row;
+    w.table_row             = row;
+    w.token_count           = n;
+    w.token_offset          = start;
+    w.sample                = false;
+    w.zero_init_state       = start == 0;
+    w.src_state_offset = w.dst_state_offset = row * (4U << 20);
+    for (int t = 0; t < n; ++t) { w.input_tokens.push_back(10 + start + t); }
+    return w;
+}
+
+void run_ragged(Qwen35InstanceState& st, const model::StepCommand& cmd) {
+    auto scope = st.ws_arena.scope();
+    st.step_executor->execute_ragged(step_context(st, cmd), {});
+    st.dev_ctx.synchronize(StreamDomain::Compute);
+}
+
+void run_pair(Qwen35InstanceState& a, Qwen35InstanceState& b, const model::StepCommand& cmd) {
+    auto first  = std::async(std::launch::async, [&] { run_ragged(a, cmd); });
+    auto second = std::async(std::launch::async, [&] { run_ragged(b, cmd); });
+    first.get();
+    second.get();
+}
+} // namespace
+
+TEST_CASE("Qwen3.5 PP and ADP replay commits count every licensed token across restores") {
+    const SyntheticArtifact file{build_synthetic_qwen35(
+        false, false, {.padded_logits = true, .layers = 3, .first_capture = 1})};
+    for (bool adp : {false, true}) {
+        auto opt                  = parallel_options(file);
+        opt.parallel.pp_size      = 2;
+        opt.parallel.stage_layers = {{0, 1}, {1, 3}};
+        opt.parallel.tp_size = opt.parallel.adp_size = adp ? 2 : 1;
+        opt.rank                                     = opt.parallel.tp_size;
+        opt.enable_graph                             = true;
+        opt.draft_tokens                             = 2;
+        opt.speculative                              = model::SpeculativeKind::DFlash;
+        Qwen35InstanceState st(opt);
+        bind_pages(st);
+        auto& steps     = *st.step_executor;
+        const auto exec = st.dev_ctx.compute_view();
+        for (bool penalties_first : {false, true}) {
+            CAPTURE(adp);
+            CAPTURE(penalties_first);
+            st.graph_suite.invalidate_all();
+            zero_device_bytes_kernel_async(st.token_counts_dev.span(), exec);
+            std::vector<int> expected(st.weights.token_domain());
+            std::vector<TokenId> history{13, 13, 17};
+            bool multiple = false;
+            int counted   = 0;
+            for (int i = 0; i < 7; ++i) {
+                const bool penalty =
+                    i == 0 ? penalties_first : (i == 1 ? !penalties_first : i != 4);
+                model::StepCommand cmd{};
+                cmd.mode                     = model::StepMode::SpeculativeVerify;
+                cmd.verify_width             = 3;
+                cmd.use_graph                = true;
+                auto& w                      = cmd.work.emplace_back(prompt_row(0, 3 * i, 1));
+                w.kind                       = model::SequenceWorkKind::SpecVerify;
+                w.draft_budget               = i == 3 ? 0 : 2;
+                w.sampling.frequency_penalty = penalty ? 1.F : 0.F;
+                w.reset_penalties            = penalty && (counted == 0 || i == 5);
+                if (w.reset_penalties) {
+                    if (i == 5) { history = {9, 9, 9, 25}; }
+                    w.own_generated_tokens(std::vector<TokenId>(history));
+                    std::ranges::fill(expected, 0);
+                    for (auto tok : history) { ++expected.at(tok); }
+                }
+                auto scope   = st.ws_arena.scope();
+                auto ctx     = step_context(st, cmd);
+                const auto b = adp ? steps.pack_adp_batched_step(ctx, true)
+                                   : steps.pack_batched_step(ctx, {}, true);
+                REQUIRE(b.use_graph);
+                const std::array<int, 3> positions{3 * i, 3 * i + 1, 3 * i + 2};
+                copy_bytes(
+                    steps.g_verify_pos.memory_span().subspan(0, sizeof(positions)),
+                    {reinterpret_cast<const std::byte*>(positions.data()), sizeof(positions)},
+                    exec);
+                if (adp) {
+                    steps.run_adp_spec_decision(b, st.ws_arena, exec);
+                } else {
+                    steps.run_spec_decision_stage(b, st.ws_arena, exec);
+                }
+                const int n = download<int>(steps.g_licensed_counts.const_memory_span(), exec)[0];
+                REQUIRE(n >= 1);
+                REQUIRE(n <= 3);
+                const auto tokens =
+                    download<int>(steps.g_licensed_tokens.const_memory_span(), exec);
+                if (penalty) {
+                    for (int j = 0; j < n; ++j) { ++expected.at(tokens[j]); }
+                    multiple |= n > 1;
+                    ++counted;
+                }
+                const auto actual =
+                    download<int>(st.token_counts_dev.span().subspan(0, expected.size() * 4), exec);
+                CHECK(actual == expected);
+            }
+            CHECK(multiple);
+        }
+    }
+}
+
+TEST_CASE("Qwen3.5 PCP and SP materialize both target taps into cyclic KV for each chunk") {
+    const SyntheticArtifact file{build_synthetic_qwen35(
+        false, true, {.edit = [](SynthBuilder& b) {
+            const auto one = f32_to_bf16(1.F);
+            // First residual is all ones except a token-dependent sign. Layer 1
+            // increments channel 2 by silu(1) times that sign.
+            auto emb = b.fill_bf16("text/token_embedding", 1);
+            for (int i = 1; i < 512; i += 2) { emb[i * 512] = f32_to_bf16(-1); }
+            b.fill_bf16("text/layers/0/gdn/output");
+            b.fill_bf16("text/layers/0/mlp/down");
+            b.fill_bf16("text/layers/1/attention/output");
+            b.fill_bf16("text/layers/1/mlp/gate")[1]        = one;
+            b.fill_bf16("text/layers/1/mlp/up")[0]          = one;
+            b.fill_bf16("text/layers/1/mlp/down")[2 * 1024] = one;
+            auto feature = b.fill_bf16("dflash2/feature_projection");
+            feature[0] = feature[1024 + 512 + 2] = feature[2048 + 2] = one;
+            b.fill_bf16("dflash2/context_norm", 1);
+            b.fill_bf16("dflash2/layers/0/attention/key_norm", 1);
+            for (auto role : {"key", "value"}) {
+                auto proj = b.fill_bf16(std::string("dflash2/layers/0/attention/") + role);
+                for (int i = 0; i < 3; ++i) { proj[i * 512 + i] = proj[(256 + i) * 512 + i] = one; }
+            }
+        }})};
+    for (bool pcp : {true, false}) {
+        CAPTURE(pcp);
+        auto opt = parallel_options(file);
+        if (pcp) {
+            opt.parallel.pcp_size = 2;
+        } else {
+            opt.parallel.sp_size = opt.parallel.tp_size = 2;
+        }
+        opt.speculative = model::SpeculativeKind::DFlash;
+        Qwen35InstanceState a(opt);
+        opt.rank = 1;
+        Qwen35InstanceState b(opt);
+        bind_pages(a);
+        bind_pages(b);
+        for (auto [start, n] : {std::pair{0, 5}, std::pair{5, 4}}) {
+            model::StepCommand cmd{};
+            cmd.mode = model::StepMode::Prefill;
+            cmd.work.push_back(prompt_row(0, start, n));
+            run_pair(a, b, cmd);
+            for (auto* st : {&a, &b}) {
+                const auto& layout = st->ctx_layout;
+                const auto arena   = st->zone3_device_arena.span();
+                const auto get     = [&](auto id) {
+                    const auto f = layout.state_field(id);
+                    return download<std::uint16_t>(arena.subspan(f.offset_bytes, f.per_layer_bytes),
+                                                       st->dev_ctx.compute_view());
+                };
+                const auto key   = get(layout.dflash_swa_k_field_idx);
+                const auto value = get(layout.dflash_swa_v_field_idx);
+                for (int t = 0; t < start + n; ++t) {
+                    CAPTURE(t);
+                    const float sign = t % 2 ? -1.F : 1.F;
+                    const float y    = 1 + sign / (1 + std::exp(-1.F));
+                    const std::array x{sign, y, 1.F};
+                    for (int i = 0; i < 3; ++i) {
+                        const auto expected_v = x[i] * std::sqrt(512.F / (2 + y * y));
+                        const auto angle      = t * std::pow(10000000., -i / 128.);
+                        const auto scale      = x[i] * std::sqrt(256.F / (2 + y * y));
+                        const auto slot       = t * 256 + i;
+                        CHECK(static_cast<float>(std::bit_cast<_Float16>(value[slot])) ==
+                              doctest::Approx(expected_v).epsilon(0.015));
+                        CHECK(as_float(key[slot]) ==
+                              doctest::Approx(scale * std::cos(angle)).epsilon(0.015));
+                        CHECK(as_float(key[slot + 128]) ==
+                              doctest::Approx(scale * std::sin(angle)).epsilon(0.015));
+                    }
+                }
+            }
+        }
+    }
+}
+
+namespace {
+// These pairs exercise t/h/w respectively under the standard [11,11,10] axes.
+constexpr std::array axis_pairs{0, 13, 23};
+
+void coordinate_keys(SynthBuilder& b) {
+    b.fill_bf16("text/token_embedding", 1);
+    b.fill_bf16("text/layers/0/gdn/output");
+    b.fill_bf16("text/layers/0/mlp/down");
+    b.fill_bf16("text/layers/1/attention/output");
+    b.fill_bf16("text/layers/1/mlp/down");
+    b.fill_bf16("mtp/input_projection")[0] = f32_to_bf16(1);
+    for (auto name : {"text/layers/1/attention/key", "mtp/layers/0/attention/key"}) {
+        auto k = b.fill_bf16(name);
+        for (auto i : axis_pairs) { k[i * 512] = f32_to_bf16(1); }
+    }
+}
+
+using Coordinates = std::array<int, 3>;
+
+VisionHostEntry positions_entry(std::span<const Coordinates> positions) {
+    VisionHostEntry e{};
+    e.seq_len = positions.size();
+    for (int a = 0; a < 3; ++a) {
+        for (const auto& p : positions) { e.mrope_positions.push_back(p[a]); }
+    }
+    return e;
+}
+
+void check_key(Qwen35InstanceState& st, unsigned track, int row, int t, Coordinates coords,
+               int sign) {
+    CAPTURE(row);
+    CAPTURE(t);
+    const auto& plane = st.ctx_layout.compiled.paged_tracks.at(track).planes.at(0);
+    const auto offset = page_address(track, row) + plane.offset_bytes + t * 256 * 2;
+    const auto key    = download<std::uint16_t>(st.zone3_device_arena.span().subspan(offset, 512),
+                                                st.dev_ctx.compute_view());
+    for (int a = 0; a < 3; ++a) {
+        CAPTURE(a);
+        const auto pair      = axis_pairs[a];
+        const auto magnitude = sign * std::sqrt(256. / 3);
+        CHECK(as_float(key[pair]) ==
+              doctest::Approx(magnitude * std::cos(coords[a])).epsilon(0.01));
+        CHECK(as_float(key[pair + 32]) ==
+              doctest::Approx(magnitude * std::sin(coords[a])).epsilon(0.01));
+    }
+}
+} // namespace
+
+TEST_CASE("Qwen3.5 MTP history rotates at preceding visual coordinates across chunk boundaries") {
+    const SyntheticArtifact file{
+        build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
+    const std::array<Coordinates, 8> coords{
+        {{0, 0, 0}, {1, 1, 1}, {1, 1, 2}, {1, 2, 1}, {1, 2, 2}, {3, 3, 3}, {4, 4, 4}, {5, 5, 5}}};
+    for (bool graph : {false, true}) {
+        CAPTURE(graph);
+        auto opt         = load_options(file);
+        opt.kv_quant     = model::KvQuantKind::Bf16;
+        opt.speculative  = model::SpeculativeKind::Mtp;
+        opt.enable_graph = graph;
+        Qwen35InstanceState st(opt);
+        bind_pages(st);
+        std::vector<std::uint64_t> handles;
+        auto guard = st.vision_store.insert_batch({positions_entry(coords)}, handles);
+        for (int cut : {3, 5}) {
+            CAPTURE(cut);
+            const auto track = st.ctx_layout.mtp_kv_track_id;
+            zero_device_bytes_kernel_async(
+                st.zone3_device_arena.span().subspan(page_address(track, 0), 1U << 16),
+                st.dev_ctx.compute_view());
+            for (auto [start, n] : {std::pair{0, cut}, std::pair{cut, 8 - cut}}) {
+                model::StepCommand cmd{};
+                cmd.mode  = model::StepMode::Prefill;
+                auto& row = cmd.work.emplace_back(prompt_row(0, start, n));
+                row.mrope = {-2, -2, -2, true, handles.front()};
+                run_ragged(st, cmd);
+                for (int t = 0; t < start + n - 1; ++t) {
+                    check_key(st, track, 0, t, coords[t], 1);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(
+    "Qwen3.5 ADP routes unequal cached and uncached media and coordinates to their own rows") {
+    using namespace qwen::vision;
+    const SyntheticArtifact file{
+        build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
+    std::vector<DeviceBuffer> buffers;
+    auto opt             = parallel_options(file);
+    opt.parallel.tp_size = opt.parallel.adp_size = 2;
+    Qwen35InstanceState a(opt);
+    opt.rank = 1;
+    Qwen35InstanceState b(opt);
+    bind_pages(a);
+    bind_pages(b);
+
+    // Drive one full slot with the other lane empty before attaching vision.
+    // No sampled, draft or visual outputs share this trunk-only bound.
+    {
+        model::StepCommand full{};
+        full.mode = model::StepMode::Prefill;
+        full.work.push_back(prompt_row(1, 0, 63));
+        const auto run = [&](Qwen35InstanceState& st) {
+            auto step        = step_context(st, full);
+            const auto bytes = st.text_exec->workspace_bytes(63, 1);
+            WorkspaceArena exact(st.ws_dev.span().subspan(0, bytes));
+            auto ctx = GpuStepContext{
+                full, 0, step.compute_stream, step.device_arena, nullptr, step.aux_pool, exact,
+                {},   {}};
+            st.step_executor->execute_ragged(ctx, {});
+            st.dev_ctx.synchronize(StreamDomain::Compute);
+        };
+        auto first  = std::async(std::launch::async, [&] { run(a); });
+        auto second = std::async(std::launch::async, [&] { run(b); });
+        first.get();
+        second.get();
+    }
+
+    // A patch's first component becomes a signed feature via two opposite
+    // channels and GELU(x)-GELU(-x). Only rank 0 owns the encoder and host entries.
+    VisionConfig cfg{};
+    cfg.depth             = 0;
+    cfg.hidden_size       = 128;
+    cfg.num_heads         = 2;
+    cfg.intermediate_size = cfg.output_hidden_size = 512;
+    cfg.patch_size                                 = 8;
+    cfg.position_grid_side                         = 2;
+    cfg.num_position_embeddings                    = 4;
+    a.model_cfg.vision = b.model_cfg.vision = cfg;
+    const auto upload                       = [&](const std::vector<std::uint16_t>& host) {
+        auto dst = buffers.emplace_back(0, host.size() * 2).span();
+        copy_bytes(dst, {reinterpret_cast<const std::byte*>(host.data()), dst.bytes},
+                                         a.dev_ctx.compute_view());
+        return dst;
+    };
+    const auto matrix = [&](unsigned rows, unsigned cols, bool subtract) {
+        const auto g = weight_geometry(QType::BF16, QuantLayout::Contiguous,
+                                       std::array<std::uint64_t, 2>{rows, cols});
+        std::vector<std::uint16_t> host(rows * cols);
+        host[0]                   = f32_to_bf16(1);
+        host[subtract ? 1 : cols] = f32_to_bf16(-1);
+        const WeightParent parent{g, MemoryKind::Device, 0, upload(host).data, {}};
+        return native_weight({g.shape, {{&parent, 0, g.elements}}});
+    };
+    const auto constant = [&](int n, float v = 0.F) {
+        return Tensor(upload(std::vector<std::uint16_t>(n, f32_to_bf16(v))), DType::BF16, {n});
+    };
+    VisionWeights weights{};
+    weights.patch_embedding      = matrix(128, cfg.patch_width(), false);
+    weights.patch_embedding_bias = constant(128);
+    weights.position_embedding   = constant(512).view({128, 4});
+    weights.merger_norm_weight   = constant(128, 1);
+    weights.merger_norm_bias     = constant(128);
+    weights.merger_fc1           = matrix(512, 512, false);
+    weights.merger_fc1_bias      = constant(512);
+    weights.merger_fc2           = matrix(512, 512, true);
+    weights.merger_fc2_bias      = constant(512);
+    a.vision_encoder             = std::make_unique<QwenVisionEncoder>(cfg, std::move(weights));
+    a.vision_output_dev          = DeviceBuffer(0, 4096);
+    a.vision_output_pool.emplace(vision::VisionOutputPoolConfig{1024, 1, 4},
+                                 a.vision_output_dev.span());
+    a.slot_vision_staging_pinned.emplace_back(65536);
+
+    std::array<std::vector<Coordinates>, 2> coords{
+        {{{0, 0, 0}, {1, 3, 4}, {2, 2, 2}}, {{0, 0, 0}, {2, 5, 1}, {2, 5, 2}, {3, 3, 3}}}};
+    std::vector<VisionHostEntry> entries;
+    for (int row = 0; row < 2; ++row) {
+        auto item                = std::make_shared<PreparedVisionItem>();
+        item->grid               = {1, 2, 2 * (row + 1)};
+        item->features_per_patch = cfg.patch_width();
+        item->feature_count      = row + 1;
+        item->patch_count        = item->grid.total_patches();
+        item->patches_bf16.resize(item->features_per_patch * item->patch_count);
+        for (int j = 0; j <= row; ++j) {
+            item->patches_bf16[4 * j * item->features_per_patch] = f32_to_bf16(row == j ? 1 : -1);
+        }
+        auto& entry = entries.emplace_back(positions_entry(coords[row]));
+        entry.item  = std::move(item);
+    }
+    std::vector<std::uint64_t> handles;
+    auto guard = a.vision_store.insert_batch(std::move(entries), handles);
+    for (bool both : {false, true}) {
+        model::StepCommand cmd{};
+        cmd.mode = model::StepMode::Prefill;
+        for (int row = 1; row >= (both ? 0 : 1); --row) {
+            auto& w              = cmd.work.emplace_back(prompt_row(row, 0, coords[row].size()));
+            w.mrope              = {-1, -1, -1, true, handles[row]};
+            auto& slice          = w.multimodal_slices.emplace_back();
+            slice.media_handle   = handles[row];
+            slice.token_position = 1;
+            slice.token_count    = row + 1;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            CAPTURE(both);
+            CAPTURE(pass);
+            run_pair(a, b, cmd);
+            for (int row = 1; row >= (both ? 0 : 1); --row) {
+                auto& st = row ? b : a;
+                for (int t = 0; t < static_cast<int>(coords[row].size()); ++t) {
+                    check_key(st, st.ctx_layout.main_kv_track_id, row, t, coords[row][t],
+                              row == 1 && t == 1 ? -1 : 1);
+                }
+            }
+        }
+    }
+    const auto stats = a.vision_output_pool->stats();
+    CHECK(stats.misses == 2);
+    CHECK(stats.hits == 4);
 }

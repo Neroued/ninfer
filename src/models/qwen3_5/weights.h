@@ -15,6 +15,7 @@
 #include "ninfer/ops/moe/types.h"
 #include "ninfer/text/tokenizer.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -64,6 +65,8 @@ struct MoeFfnWeights {
     // Populated only when offload_moe_experts == true
     std::optional<ops::CpuMoeExpertsView> host_experts;
     ExpertBankId offload_bank{};
+    ops::ActivationPolicy gate_up_policy = ops::ActivationPolicy::A16Only;
+    ops::ActivationPolicy down_policy    = ops::ActivationPolicy::A16Only;
     ops::ExpertActivationCalibration calibration{};
 };
 
@@ -119,7 +122,12 @@ struct Qwen35Weights {
     std::optional<qwen::vision::VisionWeights> vision;
     MtpWeights mtp;
     DFlashWeights dflash;
-    ProposalHeadView proposal;
+    ProposalHeadView mtp_proposal;
+    ProposalHeadView dflash_proposal;
+    ProjWeight mtp_output_head;
+    ProjWeight dflash_output_head;
+    std::vector<std::array<ops::ActivationPolicy, 2>> dflash_context_policies;
+    std::vector<DeviceBuffer> expert_scales;
     EmbeddedResources resources;
     std::shared_ptr<const text::Tokenizer> tokenizer;
 
@@ -128,7 +136,9 @@ struct Qwen35Weights {
     }
 
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept {
-        return static_cast<std::size_t>(device_loader.stats().device_capacity_bytes);
+        auto bytes = static_cast<std::size_t>(device_loader.stats().device_capacity_bytes);
+        for (const auto& buffer : expert_scales) { bytes += buffer.size(); }
+        return bytes;
     }
     [[nodiscard]] std::size_t host_weight_bytes() const noexcept {
         return static_cast<std::size_t>(host_expert_loader.stats().host_capacity_bytes);

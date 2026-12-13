@@ -509,3 +509,404 @@ TEST_CASE("Flash Next calibrated expert priority table is available for 512E H=2
     tc.num_experts = 256;
     CHECK(default_expert_priority(tc, 0).empty());
 }
+
+#include "ninfer/artifact/formats.h"
+#include "ninfer/core/graph.h"
+#include "ninfer/core/transfer.h"
+#include "qwen4/ple/disk_table.h"
+#include "qwen4/ple/host_table.h"
+#include "qwen4/ple/pipeline.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <future>
+#include <thread>
+
+namespace {
+
+struct PleEncoding {
+    QType type;
+    QuantLayout layout;
+    std::uint32_t width;
+};
+
+constexpr PleEncoding kPleEncodings[]{
+    {QType::BF16, QuantLayout::Contiguous, 160},
+    {QType::NF4_G16_E4M3FN, QuantLayout::RowPagedG16_4K, 128},
+    {QType::Q8_G32_FP16, QuantLayout::RowPagedG32_4K, 96},
+    {QType::Q8_G32_FP16, QuantLayout::RowSplit, 160},
+};
+constexpr TokenId kPleEos = 17;
+constexpr std::array<ple::TokenTail, 4> kPleTails{{{-1, -1}, {-1, 83}, {74, kPleEos}, {3, 19}}};
+
+void write_ple_table(const std::filesystem::path& path, PleEncoding encoding) {
+    Qwen4SynthBuilder builder;
+    Qwen4SynthBuilder::Bind binding{"text/layers/1/ple/table", "", {}};
+    const auto [type, layout, width] = encoding;
+    std::uint32_t total              = 0;
+    for (const auto count : {151U, 173U, 268U}) {
+        const artifact::Shape shape{count, width};
+        const auto g    = weight_geometry(type, layout, shape);
+        const auto name = "weight/table/" + std::to_string(total);
+        const auto off  = artifact::align_up(builder.payload.size(), g.alignment, "PLE shard");
+        builder.objs.push_back({name, "tensor", shape, std::string(artifact::format_name(type)),
+                                std::string(artifact::layout_name(layout)), off, g.bytes});
+        binding.parts.push_back({name, 0, g.elements});
+        builder.payload.resize(off + g.bytes);
+        auto* base = builder.payload.data() + off;
+        if (type == QType::NF4_G16_E4M3FN) {
+            const float divisor = 1.125F + total / 256.0F;
+            std::memcpy(base + g.matrix_scale_offset, &divisor, sizeof(divisor));
+        }
+        for (std::uint32_t r = 0; r < count; ++r) {
+            const auto row = total + r;
+            auto* p =
+                base + (g.rows_per_page ? weight_paged_row_offset(g, r) : r * g.code_bytes_per_row);
+            if (type == QType::BF16) {
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    const auto word = static_cast<std::uint16_t>(0x3200U + (row * 53 + i) % 4093);
+                    std::memcpy(p + 2 * i, &word, 2);
+                }
+            } else if (type == QType::NF4_G16_E4M3FN) {
+                for (std::uint32_t i = 0; i < width / 2; ++i)
+                    p[i] = static_cast<std::byte>((row * 19 + i * 37) & 255U);
+                for (std::uint32_t i = 0; i < width / 16; ++i)
+                    p[width / 2 + i] = static_cast<std::byte>((row * 7 + i * 11) % 127U);
+            } else {
+                for (std::uint32_t i = 0; i < width; ++i)
+                    p[i] = static_cast<std::byte>((row * 11 + i * 13) & 255U);
+                for (std::uint32_t i = 0; i < width / 32; ++i) {
+                    const auto scale =
+                        static_cast<std::uint16_t>(i == 0 ? 1 : 0x3800U + (row + i) % 997);
+                    std::memcpy(base + weight_scale_offset(g, r, i), &scale, 2);
+                }
+            }
+        }
+        total += count;
+    }
+    builder.bindings.push_back(std::move(binding));
+    auto controls = make_ple_controls(total);
+    write_u64_le(controls.data(), 0x9e3779b97f4a7c15ULL);
+    write_u64_le(controls.data() + 8, 0xbf58476d1ce4e5b9ULL);
+    write_u64_le(controls.data() + 16, 0x94d049bb133111ebULL);
+    builder.add_resource("ple_hash_controls", controls);
+    builder.write_to(path, "{}");
+}
+
+struct PleFixture {
+    TempArtifact file{std::filesystem::temp_directory_path() /
+                      ("synth_ple_" + std::to_string(::getpid()) + ".ninfer")};
+    artifact::Reader reader;
+    ple::LookupParameters params;
+
+    explicit PleFixture(PleEncoding encoding)
+        : reader((write_ple_table(file.path, encoding), file.path)) {
+        TextConfig text;
+        text.ple.emplace();
+        text.ple->layer     = 1;
+        text.ple->row_width = encoding.width;
+        const auto controls = reader.read_object(reader.find("resource/text/ple_hash_controls"));
+        params              = ple::load_lookup_parameters(reader, text, controls);
+    }
+};
+
+struct DevicePleTable {
+    std::vector<DeviceBuffer> storage;
+    PleLayerWeights weights;
+    ple::PleDeviceShardAssignment assignment;
+
+    DevicePleTable(const DeviceContext& dev, const PleFixture& f) {
+        const auto& params        = f.params;
+        assignment.owns_ple_layer = true;
+        assignment.shard_end      = static_cast<std::uint32_t>(params.shards.size());
+        if (params.format == QType::NF4_G16_E4M3FN)
+            weights.nf4_luts_dev =
+                DeviceBuffer(dev.device_id(), params.shards.size() * sizeof(Nf4Bf16Lut));
+        for (const auto& shard : params.shards) {
+            const auto raw = f.reader.read_object(shard.object);
+            auto& data     = storage.emplace_back(dev.device_id(), raw.size());
+            data.copy_from_host(raw.data(), raw.size());
+            Tensor lut;
+            if (weights.nf4_luts_dev.size()) {
+                const auto words  = make_nf4_bf16_lut(shard.divisor);
+                const auto offset = weights.device_shards.size() * sizeof(words);
+                weights.nf4_luts_dev.copy_from_host(&words, sizeof(words), offset);
+                lut = Tensor(weights.nf4_luts_dev.span().subspan(offset, sizeof(words)),
+                             DType::BF16, {16, 128});
+            }
+            weights.device_shards.push_back({params.format, params.layout, data.span(), lut,
+                                             shard.row_begin, shard.rows, params.row_width});
+        }
+    }
+};
+
+template <class Predicate>
+void wait_for_ple(ple::PleDriver& driver, Predicate complete) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    do {
+        driver.progress();
+        if (complete()) return;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < until);
+    FAIL("PLE flight did not complete");
+}
+
+ple::DeviceEmbeddingView acquire_ple(ple::PleDriver& driver, std::uint32_t key) {
+    std::optional<ple::DeviceEmbeddingView> view;
+    wait_for_ple(driver, [&] {
+        view = driver.try_consume(key);
+        return view.has_value();
+    });
+    REQUIRE(view.has_value());
+    REQUIRE(view->ready_event);
+    REQUIRE(view->consumed_event);
+    CHECK_FALSE(driver.is_retired(key));
+    CHECK_FALSE(driver.try_consume(key).has_value());
+    return *view;
+}
+
+void check_ple_embedding(DeviceContext& dev, ple::PleDriver& driver, const Tensor& reference,
+                         std::uint32_t key, bool replay = false) {
+    const auto view = acquire_ple(driver, key);
+    REQUIRE(view.embedding.dtype == DType::BF16);
+    for (int i = 0; i < 4; ++i) REQUIRE(view.embedding.ne[i] == reference.ne[i]);
+    PinnedHostBuffer actual(reference.bytes()), expected(reference.bytes());
+    const auto compute = dev.compute_view();
+    ExecutionGraph graph;
+    const auto read = [&] {
+        copy_bytes_async(actual.span(), view.embedding.const_memory_span(), compute);
+    };
+    if (replay) {
+        graph.capture(compute, [&] {
+            view.ready_event->wait_external(compute);
+            read();
+        });
+        graph.launch(compute);
+    } else {
+        view.ready_event->wait(compute);
+        read();
+    }
+    driver.mark_consumed(key, compute);
+    wait_for_ple(driver, [&] { return driver.is_retired(key); });
+    REQUIRE(view.consumed_event->ready());
+    copy_bytes(expected.span(), reference.const_memory_span(), compute);
+    const auto* gpu = reinterpret_cast<const std::uint16_t*>(expected.data());
+    const auto* cpu = reinterpret_cast<const std::uint16_t*>(actual.data());
+    float max_abs   = 0;
+    const auto fp   = [](std::uint16_t word) {
+        return std::bit_cast<float>(std::uint32_t{word} << 16);
+    };
+    for (std::int64_t i = 0; i < reference.numel(); ++i)
+        max_abs = std::max(max_abs, std::abs(fp(gpu[i]) - fp(cpu[i])));
+    CHECK(max_abs == 0.0F);
+    CHECK(std::memcmp(actual.data(), expected.data(), reference.bytes()) == 0);
+}
+
+} // namespace
+
+TEST_CASE(
+    "Qwen4 PLE matches Device bits for cold and warm decode, device appends and packed prefill") {
+    DeviceContext dev;
+    const auto compute = dev.compute_view();
+    const std::array<TokenId, 16> ids{91, 17, 29,    11, 87, 3,  19, 12,
+                                      73, 17, 70003, 95, 6,  14, 0,  22};
+    const std::array<std::uint32_t, 4> valid{4, 3, 4, 0};
+    const std::array<std::uint32_t, 5> offsets{0, 1, 7, 11, 16};
+    const std::array<std::int64_t, 4> src{static_cast<std::int64_t>(context::kInvalidByteOffset), 8,
+                                          16, 24};
+    auto gpu_tails  = kPleTails;
+    gpu_tails[1][0] = kPleEos;
+    DeviceBuffer d_ids(dev.device_id(), sizeof(ids)), d_counts(dev.device_id(), sizeof(offsets)),
+        d_tails(dev.device_id(), sizeof(gpu_tails)), d_src(dev.device_id(), sizeof(src));
+    d_ids.copy_from_host(ids.data(), sizeof(ids));
+    d_tails.copy_from_host(gpu_tails.data(), sizeof(gpu_tails));
+    d_src.copy_from_host(src.data(), sizeof(src));
+    const ops::PleTokenTailView before{
+        {d_tails.span(), Tensor(d_src.span(), DType::I64, {4}), {}, 8, 4},
+        {0, 8, 8, DType::I32, 1},
+        0};
+    ple::PleDriver disabled;
+    CHECK_FALSE(disabled.requires_handoff());
+    for (const auto encoding : kPleEncodings) {
+        CAPTURE(artifact::layout_name(encoding.layout));
+        const PleFixture f(encoding);
+        const DevicePleTable table(dev, f);
+        ple::PleDriver gpu(table.weights, f.params, kPleEos, table.assignment);
+        CHECK_FALSE(gpu.requires_handoff());
+        const ple::HostTable host_table(f.reader, f.params);
+        ple::DiskTable disk_table(f.reader, f.params, {.cache_bytes = 8 * 4096, .io_depth = 3});
+        ple::PleDriver host(dev, host_table, kPleEos, ids.size(), 3);
+        ple::PleDriver disk(dev, disk_table, kPleEos, ids.size());
+        const auto h = static_cast<int>(f.params.embedding_elements());
+        DeviceBuffer result(dev.device_id(), ids.size() * f.params.embedding_bytes());
+        for (const int t : {1, 4}) {
+            CAPTURE(t);
+            const std::array<std::uint32_t, 4> decode_lengths{1, 1, 1, 1};
+            const auto& counts = t == 1 ? decode_lengths : valid;
+            d_counts.copy_from_host(counts.data(), sizeof(counts));
+            Tensor tokens(d_ids.span(), DType::I32, {t, 4});
+            Tensor ref(result.span(), DType::BF16, {h, t, 4});
+            gpu.run_device_lookup_batched(tokens, Tensor(d_counts.span(), DType::I32, {4}), before,
+                                          ref, compute);
+            for (auto* driver : {&host, &disk}) {
+                REQUIRE(driver->requires_handoff());
+                REQUIRE(driver->begin_batched(9, 4, t, kPleTails, std::span(ids).first(4 * t),
+                                              false, counts));
+                const std::array<TokenId, 4> first{ids[0], ids[4], ids[8], ids[12]};
+                const std::span<const TokenId> prefix =
+                    t == 1 ? std::span<const TokenId>{} : std::span<const TokenId>(first);
+                REQUIRE(driver->begin_batched(23, 4, t, kPleTails, prefix, true, counts));
+                CHECK_FALSE(driver->begin_batched(24, 4, t, kPleTails, prefix, true, counts));
+                if (t == 1) {
+                    driver->append_device_tokens(23, tokens.view({4}), 1, compute);
+                } else {
+                    driver->append_device_tokens(23, tokens.slice(0, 1, 1), 1, compute);
+                    driver->progress();
+                    CHECK_FALSE(driver->try_consume(23).has_value());
+                    driver->append_device_tokens(23, tokens.slice(0, 2, 2), 2, compute);
+                }
+                check_ple_embedding(dev, *driver, ref, 23);
+                check_ple_embedding(dev, *driver, ref, 9);
+            }
+        }
+        d_counts.copy_from_host(offsets.data(), sizeof(offsets));
+        const ops::RaggedBatchView packed{
+            Tensor(d_counts.span(), DType::I32, {5}), {}, {}, 4, 16, 6};
+        Tensor ref(result.span(), DType::BF16, {h, 16});
+        gpu.run_device_lookup_ragged(Tensor(d_ids.span(), DType::I32, {16}), packed, before, ref,
+                                     compute);
+        for (auto* driver : {&host, &disk}) {
+            REQUIRE(driver->begin_ragged(23, 16, offsets, kPleTails, ids));
+            check_ple_embedding(dev, *driver, ref, 23, true);
+        }
+    }
+}
+
+TEST_CASE("Qwen4 Host PLE shares one immutable node table and LUTs across rank lifetimes") {
+    const PleFixture f(kPleEncodings[1]);
+    model::ParallelConfig config{};
+    config.tp_size = config.ranks_per_node = 2;
+    const auto topology                    = model::build_topology(config);
+    TextConfig text;
+    text.num_hidden_layers = 2;
+    text.ple.emplace();
+    text.ple->layer   = 1;
+    const auto loader = ple::compute_node_sharing_info(text, topology, 0);
+    const auto peer   = ple::compute_node_sharing_info(text, topology, 1);
+    REQUIRE(loader.is_node_ple_loader);
+    REQUIRE(peer.node_ple_ranks == 2);
+    const auto key     = "ple-sharing-" + std::to_string(::getpid());
+    const auto timeout = std::chrono::seconds(5);
+    for (int round = 0; round < 2; ++round) {
+        artifact::Reader peer_reader(f.file.path);
+        const auto before = f.reader.payload_read_bytes();
+        auto remote       = std::async(std::launch::async, [&] {
+            return std::make_unique<ple::HostTable>(peer_reader, f.params, peer, key, timeout);
+        });
+        auto owner  = std::make_unique<ple::HostTable>(f.reader, f.params, loader, key, timeout);
+        auto shared = remote.get();
+        CHECK(f.reader.payload_read_bytes() - before == f.params.total_table_bytes());
+        CHECK(peer_reader.payload_read_bytes() == 0);
+        std::vector<std::uint16_t> expected, actual(f.params.row_width);
+        for (std::uint32_t row = 0; row < f.params.total_rows; ++row) {
+            owner->decode_row(row, actual);
+            expected.insert(expected.end(), actual.begin(), actual.end());
+        }
+        owner.reset();
+        for (std::uint32_t row = 0; row < f.params.total_rows; ++row) {
+            shared->decode_row(row, actual);
+            REQUIRE(
+                std::equal(actual.begin(), actual.end(), expected.begin() + row * actual.size()));
+        }
+        CHECK_THROWS_AS(shared->decode_row(f.params.total_rows, actual), std::out_of_range);
+    }
+    CHECK_THROWS_AS(
+        (void)ple::HostTable(f.reader, f.params, loader, key, std::chrono::milliseconds(5)),
+        std::runtime_error);
+}
+
+TEST_CASE("Qwen4 Disk PLE coalesces duplicate pages and reuses the persistent raw cache") {
+    const PleFixture f(kPleEncodings[0]);
+    const std::array<TokenId, 64> ids{};
+    std::array<ple::TokenTail, 64> tails{};
+    const ple::TokenBatch batch{ids, tails};
+    std::atomic<bool> cancelled{false}, busy{false};
+    std::vector<std::uint16_t> output(ids.size() * f.params.embedding_elements());
+    ple::DiskTable uncached(f.reader, f.params,
+                            {.cache_bytes = 0, .io_depth = 1, .host_offload_busy = &busy});
+    uncached.decode(batch, kPleEos, output, cancelled);
+    const auto cold_reads = uncached.page_reads();
+    REQUIRE(cold_reads > 0);
+    // Every sequence requests the same 16 rows. Even rows straddling 4 KiB
+    // can account for at most two distinct pages per head.
+    CHECK(cold_reads <= 2U * ple::kHeads);
+    CHECK_FALSE(busy.load());
+    ple::DiskTable cached(f.reader, f.params);
+    cached.decode(batch, kPleEos, output, cancelled);
+    CHECK(cached.page_reads() == cold_reads);
+    const auto expected = output;
+    std::ranges::fill(output, 0);
+    cached.decode(batch, kPleEos, output, cancelled);
+    CHECK(cached.page_reads() == cold_reads);
+    CHECK(std::ranges::equal(expected, output));
+    ple::DiskTable evicting(f.reader, f.params, {.cache_bytes = 4096, .io_depth = 2});
+    evicting.decode(batch, kPleEos, output, cancelled);
+    evicting.decode(batch, kPleEos, output, cancelled);
+    CHECK(evicting.page_reads() > cold_reads);
+    CHECK(std::ranges::equal(expected, output));
+}
+
+TEST_CASE(
+    "Qwen4 PLE cancels and retires Host and Disk flights through worker, DMA and compute use") {
+    DeviceContext dev;
+    constexpr std::uint32_t tokens = 256;
+    const PleFixture f(kPleEncodings[1]);
+    const ple::HostTable host_table(f.reader, f.params);
+    std::atomic<bool> busy{false};
+    ple::DiskTable disk_table(f.reader, f.params,
+                              {.cache_bytes = 0, .io_depth = 1, .host_offload_busy = &busy});
+    const std::array<ple::TokenTail, 1> tail{{{-1, -1}}};
+    std::array<TokenId, tokens> ids{};
+    for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int>(i + 3);
+    DeviceBuffer source(dev.device_id(), sizeof(ids));
+    source.copy_from_host(ids.data(), sizeof(ids));
+    const Tensor device_ids(source.span(), DType::I32, {tokens, 1});
+    DeviceBuffer sink(dev.device_id(), tokens * f.params.embedding_bytes());
+    ple::PleDriver host(dev, host_table, kPleEos, tokens, 4);
+    ple::PleDriver disk(dev, disk_table, kPleEos, tokens);
+    for (auto* driver : {&host, &disk}) {
+        const std::array<std::uint32_t, 2> bad_offsets{1, tokens};
+        CHECK_THROWS_AS((void)driver->begin_ragged(5, tokens, bad_offsets, tail, ids),
+                        std::invalid_argument);
+        CHECK(driver->is_retired(5));
+        for (std::uint32_t round = 0; round < 24; ++round) {
+            const auto previous = disk_table.page_reads();
+            REQUIRE(driver->begin_batched(5, 1, tokens, tail, ids, false));
+            REQUIRE(driver->begin_batched(7, 1, tokens, tail, {}, true));
+            driver->append_device_tokens(7, device_ids, tokens, dev.compute_view());
+            driver->cancel(7);
+            if (driver == &disk && round % 2 == 0)
+                wait_for_ple(*driver, [&] { return disk_table.page_reads() > previous; });
+            driver->cancel(5);
+            CHECK_FALSE(driver->try_consume(5).has_value());
+            wait_for_ple(*driver, [&] { return driver->is_retired(5) && driver->is_retired(7); });
+            CHECK_FALSE(busy.load());
+        }
+        REQUIRE(driver->begin_batched(7, 1, tokens, tail, ids, false));
+        const auto view = acquire_ple(*driver, 7);
+        view.ready_event->wait(dev.compute_view());
+        copy_bytes_async(sink.span(), view.embedding.const_memory_span(), dev.compute_view());
+        driver->cancel(7);
+        wait_for_ple(*driver, [&] { return driver->is_retired(7); });
+        CHECK(view.consumed_event->ready());
+        REQUIRE(driver->begin_batched(5, 1, tokens, tail, ids, false));
+        REQUIRE(driver->begin_batched(7, 1, tokens, tail, {}, true));
+        driver->append_device_tokens(7, device_ids, tokens, dev.compute_view());
+        driver->drain();
+        CHECK(driver->is_retired(5));
+        CHECK(driver->is_retired(7));
+        CHECK_FALSE(busy.load());
+    }
+}

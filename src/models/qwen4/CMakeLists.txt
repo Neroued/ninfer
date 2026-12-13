@@ -5,6 +5,11 @@ add_library(ninfer_qwen4 STATIC
   context_schema.cpp
   weights.cpp
   ple/parameters.cpp
+  ple/hash.cpp
+  ple/host_table.cpp
+  ple/disk_table.cpp
+  ple/upload.cpp
+  ple/pipeline.cpp
 )
 target_include_directories(ninfer_qwen4
   PUBLIC "${PROJECT_SOURCE_DIR}/src/models"

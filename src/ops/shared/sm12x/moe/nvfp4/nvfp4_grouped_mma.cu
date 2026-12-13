@@ -381,39 +381,24 @@ nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
 
         const float in_div   = resolve_gate_up_input_divisor(in_quant_div, cal, expert);
         const float prod_div = resolve_activation_divisor(cal, true, expert);
-        const Nvfp4Rescale rescale(in_div, mat.matrix_scale, is_mul);
-        const float alpha = rescale.alpha;
+        const float alpha = nvfp4_alpha(in_div, mat.matrix_scale, is_mul);
         const int feat_base = row0 + warp_m * 16;
 
-        auto emit_gu = [&]<bool Wide>() {
 #pragma unroll
-            for (int n = 0; n < kMmaCols; ++n) {
-                const int col_pair = warp_n * kWarpCols + n * 8 + (lane & 3) * 2;
+        for (int n = 0; n < kMmaCols; ++n) {
+            const int col_pair = warp_n * kWarpCols + n * 8 + (lane & 3) * 2;
 #pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    const int c      = col_pair + t;
-                    const int packed = (c < count) ? (start + c) : -1;
-                    float lo = 0.0F, hi = 0.0F;
-                    if (packed >= 0) {
-                        if constexpr (Wide) {
-                            lo = act(rescale.wide(acc[0][n][t]),
-                                     rescale.wide(acc[1][n][t]));
-                            hi = act(rescale.wide(acc[0][n][t + 2]),
-                                     rescale.wide(acc[1][n][t + 2]));
-                        } else {
-                            lo = act(acc[0][n][t] * alpha, acc[1][n][t] * alpha);
-                            hi = act(acc[0][n][t + 2] * alpha, acc[1][n][t + 2] * alpha);
-                        }
-                    }
-                    store_product_nvfp4(lo, hi, prod_div, mid_codes, mid_scales, mid_scale_stride,
-                                        intermediate, packed, feat_base);
+            for (int t = 0; t < 2; ++t) {
+                const int c      = col_pair + t;
+                const int packed = (c < count) ? (start + c) : -1;
+                float lo = 0.0F, hi = 0.0F;
+                if (packed >= 0) {
+                    lo = act(acc[0][n][t] * alpha, acc[1][n][t] * alpha);
+                    hi = act(acc[0][n][t + 2] * alpha, acc[1][n][t + 2] * alpha);
                 }
+                store_product_nvfp4(lo, hi, prod_div, mid_codes, mid_scales, mid_scale_stride,
+                                    intermediate, packed, feat_base);
             }
-        };
-        if (__builtin_expect(__all_sync(0xFFFFFFFFU, rescale.fast), true)) {
-            emit_gu.template operator()<false>();
-        } else {
-            emit_gu.template operator()<true>();
         }
         __syncthreads();
     }
@@ -509,8 +494,7 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
             intermediate, count, stream_pol, retained_pol, acc);
 
         const float in_div = resolve_activation_divisor(cal, true, expert);
-        const Nvfp4Rescale rescale(in_div, mat.matrix_scale, is_mul);
-        const float alpha = rescale.alpha;
+        const Nvfp4RouteScale route_scale(in_div, mat.matrix_scale, is_mul);
 
         if constexpr (Atomic) {
             if ((hidden & 3) == 0) {
@@ -522,25 +506,12 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
                             acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3]));
                         const int c      = warp_n * kWarpCols + n * 8 + quad.column;
                         const int hr     = row0 + warp_m * 32 + m * 16 + quad.row;
-                        const bool live  = (c < count) && (hr < hidden);
-                        const float wt   = live ? tile.weights[c] : 0.0F;
-                        const float sc   = live ? (alpha * wt) : 0.0F;
-                        const bool f_ok  = !live || rescale.can_weight(sc, wt);
-                        if (__builtin_expect(__all_sync(0xFFFFFFFFU, f_ok), true)) {
-                            if (live) {
-                                red_global_add_v4(
-                                    dst_buf + static_cast<std::int64_t>(tile.dst_idx[c]) * hidden +
-                                        hr,
-                                    quad.values.x * sc, quad.values.y * sc, quad.values.z * sc,
-                                    quad.values.w * sc);
-                            }
-                        } else if (live) {
+                        if (c < count && hr < hidden) {
+                            const float sc = route_scale(tile.weights[c]);
                             red_global_add_v4(
                                 dst_buf + static_cast<std::int64_t>(tile.dst_idx[c]) * hidden + hr,
-                                rescale.wide(quad.values.x, wt),
-                                rescale.wide(quad.values.y, wt),
-                                rescale.wide(quad.values.z, wt),
-                                rescale.wide(quad.values.w, wt));
+                                quad.values.x * sc, quad.values.y * sc, quad.values.z * sc,
+                                quad.values.w * sc);
                         }
                     }
                 }
@@ -555,43 +526,24 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int c        = col_pair + t;
-                const bool live    = (c < count);
-                const float coeff  = live ? tile.weights[c] : 0.0F;
-                // Weight before storing even deterministic contributions so
-                // the wide path need not round an unweighted result to FP32.
-                const float scale  = live ? alpha * coeff : 0.0F;
-                const bool fast_ok = !live || rescale.can_weight(scale, coeff);
-                float* dst_row =
-                    live ? (dst_buf + static_cast<std::int64_t>(tile.dst_idx[c]) * hidden)
-                         : nullptr;
-                auto emit_dn = [&]<bool Wide>() {
-                    if (!live) { return; }
+                if (c >= count) { continue; }
+                const float scale = route_scale(tile.weights[c]);
+                float* dst_row = dst_buf + static_cast<std::int64_t>(tile.dst_idx[c]) * hidden;
 #pragma unroll
-                    for (int m = 0; m < 2; ++m) {
+                for (int m = 0; m < 2; ++m) {
 #pragma unroll
-                        for (int half = 0; half < 2; ++half) {
-                            const int hr = row0 + warp_m * 32 + m * 16 + (lane >> 2) + half * 8;
-                            if (hr < hidden) {
-                                const float raw = acc[m][n][t + 2 * half];
-                                float v;
-                                if constexpr (Wide) {
-                                    v = rescale.wide(raw, coeff);
-                                } else {
-                                    v = raw * scale;
-                                }
-                                if constexpr (Atomic) {
-                                    red_global_add_f32(dst_row + hr, v);
-                                } else {
-                                    dst_row[hr] = v;
-                                }
+                    for (int half = 0; half < 2; ++half) {
+                        const int hr = row0 + warp_m * 32 + m * 16 + (lane >> 2) + half * 8;
+                        if (hr < hidden) {
+                            const float raw = acc[m][n][t + 2 * half];
+                            const float v = raw * scale;
+                            if constexpr (Atomic) {
+                                red_global_add_f32(dst_row + hr, v);
+                            } else {
+                                dst_row[hr] = v;
                             }
                         }
                     }
-                };
-                if (__builtin_expect(__all_sync(0xFFFFFFFFU, fast_ok), true)) {
-                    emit_dn.template operator()<false>();
-                } else {
-                    emit_dn.template operator()<true>();
                 }
             }
         }
@@ -635,7 +587,7 @@ nvfp4_shared_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
         tile, row0, mat, x_codes, x_scales, x_scale_stride, 0, hidden, 2 * intermediate,
         intermediate, count, common::l2_streaming_policy(), common::l2_retained_policy(), acc);
 
-    const Nvfp4Rescale rescale(gu_in_div, weight_scale, is_mul);
+    const float alpha = nvfp4_alpha(gu_in_div, weight_scale, is_mul);
     const int feat_base = row0 + warp_m * 16;
 
 #pragma unroll
@@ -647,12 +599,12 @@ nvfp4_shared_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
             const int tok = (c < count) ? (t0 + c) : -1;
             const bool ok = (tok >= 0) && (tile.sources[c] >= 0);
             const float lo =
-                ok ? act(rescale(acc[0][n][t]),
-                         rescale(acc[1][n][t]))
+                ok ? act(acc[0][n][t] * alpha,
+                         acc[1][n][t] * alpha)
                    : 0.0F;
             const float hi =
-                ok ? act(rescale(acc[0][n][t + 2]),
-                         rescale(acc[1][n][t + 2]))
+                ok ? act(acc[0][n][t + 2] * alpha,
+                         acc[1][n][t + 2] * alpha)
                    : 0.0F;
             store_product_nvfp4(lo, hi, dn_in_div, mid_codes, mid_scales, mid_scale_stride,
                                 intermediate, tok, feat_base);
@@ -694,7 +646,7 @@ nvfp4_shared_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
         tile, row0, mat, mid_codes, mid_scales, mid_scale_stride, 0, intermediate, hidden,
         intermediate, count, common::l2_streaming_policy(), common::l2_retained_policy(), acc);
 
-    const Nvfp4Rescale rescale(dn_in_div, weight_scale, is_mul);
+    const float alpha = nvfp4_alpha(dn_in_div, weight_scale, is_mul);
 
 #pragma unroll
     for (int n = 0; n < kMmaCols; ++n) {
@@ -712,7 +664,7 @@ nvfp4_shared_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
                     if (hr < hidden) {
                         out_bf16[static_cast<std::int64_t>(tok) * hidden + hr] =
                             __float2bfloat16_rn(
-                                rescale(acc[m][n][t + 2 * half]));
+                                acc[m][n][t + 2 * half] * alpha);
                     }
                 }
             }

@@ -143,64 +143,36 @@ resolve_activation_divisor(const ExpertActivationCalibration& cal, bool is_down,
     const auto count = is_down ? cal.down_count : cal.gate_up_count;
     const float value = arr ? arr[count > 1 ? logical_expert : 0]
                             : (is_down ? cal.down_scalar : cal.gate_up_scalar);
-    return value > 0.0F && isfinite(value) ? value : 1.0F;
+    return value == 0.0F ? 1.0F : value;
 }
 
 // An explicit packet divisor applies only to a shared token encoding.
 __device__ __forceinline__ float
 resolve_gate_up_input_divisor(float explicit_div, const ExpertActivationCalibration& cal,
                               std::int32_t logical_expert) noexcept {
-    if (cal.gate_up_count <= 1 && explicit_div > 0.0F && isfinite(explicit_div)) {
+    if (cal.gate_up_count <= 1 && explicit_div > 0.0F) {
         return explicit_div;
     }
     return resolve_activation_divisor(cal, false, logical_expert);
 }
 
-// Keep the original factors for the exceptional path. A subnormal product
-// can lose significant bits even when its reciprocal is a normal float.
-struct Nvfp4Rescale {
-    float act, weight;
-    bool mul;
-    float alpha;
-    bool fast;
+__device__ __forceinline__ float nvfp4_alpha(float act, float weight, bool mul) noexcept {
+    return mul ? weight / act : 1.0F / (act * weight);
+}
 
-    __device__ __forceinline__ static bool normal(float v) {
-        return isfinite(v) && fabsf(v) >= 0x1p-126F;
-    }
+// Apply the routing coefficient before combining the two global factors.
+// The unweighted ratio can overflow even when the routed result fits in FP32.
+struct Nvfp4RouteScale {
+    float weight_factor;
+    float inv_act;
 
-    __device__ __forceinline__ Nvfp4Rescale(float a, float w, bool is_mul)
-        : act(a), weight(w), mul(is_mul) {
-        const float product = a * w;
-        alpha = mul ? w / a : 1.0F / product;
-        fast = (mul || normal(product)) && normal(alpha);
-    }
+    __device__ __forceinline__ Nvfp4RouteScale(float act, float weight, bool mul)
+        : weight_factor(mul ? weight : 1.0F / weight), inv_act(1.0F / act) {}
 
-    __device__ __forceinline__ bool can_weight(float weighted, float coeff) const {
-        return fast && (normal(weighted) || coeff == 0.0F);
-    }
-
-    __device__ __forceinline__ float wide(float v, float coeff = 1.0F) const {
-        // The FP64 factor is shared by all lanes' accumulator fragments.
-        const double a = act, w = weight;
-        const double factor = mul ? w / a : 1.0 / (a * w);
-        return static_cast<float>(static_cast<double>(v) * factor * static_cast<double>(coeff));
-    }
-
-    __device__ __forceinline__ float operator()(float v) const {
-        return __builtin_expect(fast, true) ? v * alpha : wide(v);
+    __device__ __forceinline__ float operator()(float coeff) const {
+        return (weight_factor * coeff) * inv_act;
     }
 };
-
-// High-precision FP64 widened rescaling when combining extreme finite NVFP4 factors.
-__device__ __forceinline__ float scale_wide_f32(float v, float a, float b, float c = 1.0F) noexcept {
-    const float prod = (a * b) * c;
-    if (__builtin_expect(isfinite(prod) && (prod != 0.0F || a == 0.0F || b == 0.0F || c == 0.0F),
-                         true)) {
-        return v * prod;
-    }
-    return static_cast<float>(static_cast<double>(v) * static_cast<double>(a) *
-                              static_cast<double>(b) * static_cast<double>(c));
-}
 
 // Wraps a single Weight (e.g. Shared Expert) as a 1-expert ExpertMatrixDeviceView so every
 // quantized kernel family serves shared experts without duplicating format decoders.

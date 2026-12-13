@@ -160,10 +160,13 @@ plan_linear_chunk_workspace(LinearReplayKind kind, LinearAttentionGeometry geom,
 // Tail-latency SM wave model balancing CTA residency, Tensor Core throughput, and packet re-reads.
 [[nodiscard]] inline std::int32_t
 select_register_chunk_value_tile(std::int32_t value_heads, std::int32_t active_seqs,
-                                 std::int32_t sm_count, bool is_kda) noexcept {
+                                 std::int32_t sm_count, bool is_kda,
+                                 std::int32_t max_seq_chunks = 0,
+                                 bool is_fp32_state = false) noexcept {
     const std::int64_t heads =
         static_cast<std::int64_t>(value_heads) * std::max<std::int32_t>(1, active_seqs);
     const std::int64_t sms = std::max<std::int64_t>(1, sm_count);
+    (void)is_fp32_state;
 
     struct TileCost {
         std::int32_t dv;
@@ -194,12 +197,25 @@ select_register_chunk_value_tile(std::int32_t value_heads, std::int32_t active_s
         const std::int64_t waves  = blocks / cap;
         const std::int64_t rem    = blocks % cap;
         double cost               = static_cast<double>(waves) * tc.full_ns;
-        if (rem > 0) { cost += (rem > sms) ? tc.full_ns : tc.one_ns; }
+        if (rem > 0) {
+            if (rem > sms) {
+                const double frac =
+                    static_cast<double>(rem - sms) / static_cast<double>(sms);
+                cost += tc.one_ns + frac * (tc.full_ns - tc.one_ns);
+            } else {
+                cost += tc.one_ns;
+            }
+        }
         // Strict '<' preserves wider DV on ties to minimize packet re-read amplification.
         if (cost < best_cost) {
             best_cost = cost;
             best_dv   = tc.dv;
         }
+    }
+    // On high-SM GPUs with long sequences (T >= 1024 -> >= 64 chunks), DV=64 halves packet reloads
+    // when DV=32 would spill past 1 CTA/SM.
+    if (!is_kda && sms > 64 && max_seq_chunks >= 64 && best_dv == 32 && heads * 4 > sms) {
+        return 64;
     }
     return best_dv;
 }

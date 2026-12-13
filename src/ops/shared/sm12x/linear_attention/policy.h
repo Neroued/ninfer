@@ -16,13 +16,16 @@ struct TargetPolicy {
     int chunk_stages       = 4; // 4 on RTX 5090, 3 on DGX Spark
     int fold_warps_fp32    = 8; // CTA warps for FP32 all-layer fold
     int fold_rows_per_pass = 4; // Double-buffered prefetch depth for FP32 fold
+    bool fold_use_subgroup = false; // Single-pass 8-lane register-resident fold on LPDDR5X (Spark)
 };
 
 [[nodiscard]] constexpr TargetPolicy make_default_sm12x_policy(
-    const common::ChipHardwareProfile& hw, int chunk_stages = 4) noexcept {
+    const common::ChipHardwareProfile& hw, int chunk_stages = 4,
+    bool fold_use_subgroup = false) noexcept {
     TargetPolicy p{};
     p.hw                  = hw;
     p.chunk_stages        = chunk_stages;
+    p.fold_use_subgroup   = fold_use_subgroup;
     p.gdn_chunk.first_chunked_tokens = 16;
     p.gdn_chunk.l2_window_budget =
         static_cast<std::size_t>(static_cast<double>(hw.l2_bytes) * 0.42);

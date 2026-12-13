@@ -318,8 +318,9 @@ void launch_gdn_chunked_single(const GdnKernelArgs& args,
                        : nullptr;
 
     const int total_chunks = (args.width + kChunkSize - 1) / kChunkSize;
-    const int value_tile =
-        common::select_register_chunk_value_tile(args.value_heads, 1, policy.hw.sm_count, false);
+    const int value_tile = common::select_register_chunk_value_tile(
+        args.value_heads, 1, policy.hw.sm_count, false, total_chunks,
+        args.state_dtype == DType::FP32);
     const dim3 rec_grid(static_cast<unsigned>(args.value_heads * (kHeadDim / value_tile)));
 
     int win_idx = 0;
@@ -359,7 +360,8 @@ void launch_gdn_chunked_ragged(const GdnKernelArgs& args, const std::int32_t* cu
     // 3. Run L2-resident windowed Register-Direct Chunked Prefill (pure Device bounds!)
     const int max_chunks = ws_plan.max_chunks;
     const int value_tile = common::select_register_chunk_value_tile(
-        args.value_heads, std::min(args.batch, max_chunks), policy.hw.sm_count, false);
+        args.value_heads, std::min(args.batch, max_chunks), policy.hw.sm_count, false, max_chunks,
+        args.state_dtype == DType::FP32);
     const unsigned seg_grid = static_cast<unsigned>(std::min(args.batch, 65535));
     const dim3 rec_grid(static_cast<unsigned>(args.value_heads * (kHeadDim / value_tile)), seg_grid);
 

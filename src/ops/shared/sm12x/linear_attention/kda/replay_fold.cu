@@ -36,16 +36,30 @@ void launch_kda_fold_typed(const LinearReplayRecordView& records,
         batch_begin,
         v.normalize_qk,
     };
-    constexpr int kWarps = 8;
-    for (int l0 = 0; l0 < v.layers; l0 += 65535) {
-        a.layer_begin = l0;
-        const int nl  = std::min(65535, v.layers - l0);
-        const dim3 grid(static_cast<unsigned>(v.geometry.value_heads), static_cast<unsigned>(nl),
-                        static_cast<unsigned>(batch));
-        linear_replay_fold_kernel<true, kWarps, 4, StateT, Rows>
-            <<<grid, kWarps * 32, 0, stream>>>(a, rows);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    constexpr int kWarps   = 8;
+    const bool conv_vec8   = (v.conv_channels <= 0 || ((v.conv_channels & 7) == 0));
+    const bool multi_tile  = (v.width > kFoldTileWidth);
+    auto run_kda = [&]<bool MultiTile, bool ConvVec8, bool Norm>() {
+        for (int l0 = 0; l0 < v.layers; l0 += 65535) {
+            a.layer_begin = l0;
+            const int nl  = std::min(65535, v.layers - l0);
+            const dim3 grid(static_cast<unsigned>(v.geometry.value_heads), static_cast<unsigned>(nl),
+                            static_cast<unsigned>(batch));
+            linear_replay_fold_kernel<true, kWarps, 4, MultiTile, ConvVec8, Norm, true, StateT,
+                                      Rows><<<grid, kWarps * 32, 0, stream>>>(a, rows);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    auto d_norm = [&]<bool MT, bool CV>() {
+        if (v.normalize_qk) run_kda.template operator()<MT, CV, true>();
+        else run_kda.template operator()<MT, CV, false>();
+    };
+    auto d_vec = [&]<bool MT>() {
+        if (conv_vec8) d_norm.template operator()<MT, true>();
+        else d_norm.template operator()<MT, false>();
+    };
+    if (multi_tile) d_vec.template operator()<true>();
+    else d_vec.template operator()<false>();
 }
 
 } // namespace

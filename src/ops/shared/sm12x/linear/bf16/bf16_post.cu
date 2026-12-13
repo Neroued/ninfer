@@ -176,16 +176,18 @@ __global__ void candidates_topk_stage1_bf16_kernel(
     const int r_end          = min(rows, r_begin + 2048);
 
     unsigned long long my_keys[8];
-    int cnt = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int r = r_begin + i * 256 + static_cast<int>(threadIdx.x);
+        const int r            = r_begin + i * 256 + static_cast<int>(threadIdx.x);
+        unsigned long long key = 0ULL;
         if (r < r_end) {
             const std::int32_t gid = row_to_global_ids ? row_to_global_ids[r] : (token_begin + r);
-            if ((!row_to_global_ids && gid >= token_domain) || gid == INT_MAX) { continue; }
-            my_keys[cnt++] = static_cast<unsigned long long>(
-                common::score_id_order_key(__bfloat162float(col[r]), gid));
+            if (!((!row_to_global_ids && gid >= token_domain) || gid == INT_MAX)) {
+                key = static_cast<unsigned long long>(
+                    common::score_id_order_key(__bfloat162float(col[r]), gid));
+            }
         }
+        my_keys[i] = key;
     }
 
     __shared__ unsigned long long s_keys[32];
@@ -198,10 +200,8 @@ __global__ void candidates_topk_stage1_bf16_kernel(
         unsigned long long best        = 0ULL;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            if (i < cnt) {
-                const unsigned long long key = my_keys[i];
-                if ((rank == 0 || key < bound) && key > best) { best = key; }
-            }
+            const unsigned long long key = my_keys[i];
+            if (key != 0ULL && (rank == 0 || key < bound) && key > best) { best = key; }
         }
         const unsigned long long win = common::block_reduce_max_key(best, s_keys);
         if (threadIdx.x == 0) {

@@ -144,7 +144,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
         accumulate_rows(row_codes, activation_pairs + value_begin / 2, accumulators);
     }
 
-    const auto destination = linear_output_tile<kStoredRowsPerCta>(
+    const auto& destination = linear_output_tile<kStoredRowsPerCta>(
         output, static_cast<int>(blockIdx.x) * kStoredRowsPerCta);
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if constexpr (PairRows) {

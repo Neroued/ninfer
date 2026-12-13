@@ -21,7 +21,7 @@ __device__ __forceinline__ unsigned q4_pair_to_bf16x2(std::uint8_t code) {
 // Generalized runtime-K, arbitrary-T single-pass Q4_G64_FP16 128-row grouped MMA + CTA-end Top-K.
 // 8 warps each own 16 complete rows (128 rows/CTA), loading full 128B cache lines (kBlockK=256)
 // with 2-stage cp.async, zero cross-warp K-reduction, and zero [N, T] HBM logits write.
-template <int Capacity>
+template <int Capacity, Cache WeightCache>
 __global__ __launch_bounds__(256, Capacity <= 16 ? 2 : 1) void q4_fused_candidates_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, std::int64_t* __restrict__ out_or_partials,
@@ -69,10 +69,11 @@ __global__ __launch_bounds__(256, Capacity <= 16 ? 2 : 1) void q4_fused_candidat
             const int item   = tid + pass * kThreads;
             const int row    = item >> 3;
             const int chunk  = item & 7;
-            const int g_row  = cta_row0 + row;
-            const bool valid = g_row < cp.rows;
-            common::cp_async_zfill<16, Cache::ca>(
-                &reusable.staging.codes[slot][row][chunk * 16],
+            const int g_row      = cta_row0 + row;
+            const bool valid     = g_row < cp.rows;
+            const int swiz_chunk = chunk ^ (row & 7);
+            common::cp_async_zfill<16, WeightCache>(
+                &reusable.staging.codes[slot][row][swiz_chunk * 16],
                 codes + (valid ? static_cast<std::int64_t>(g_row) * code_ld + code_col0 + chunk * 16
                                : 0),
                 valid ? 16 : 0);
@@ -127,15 +128,16 @@ __global__ __launch_bounds__(256, Capacity <= 16 ? 2 : 1) void q4_fused_candidat
             float group_acc[kTokenMmas][4] = {};
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
-                const int byte0 = g * 32 + ks * 8 + lid;
-                const unsigned a0 =
-                    q4_pair_to_bf16x2(reusable.staging.codes[slot][row0 + gid][byte0]);
-                const unsigned a1 =
-                    q4_pair_to_bf16x2(reusable.staging.codes[slot][row0 + gid + 8][byte0]);
-                const unsigned a2 =
-                    q4_pair_to_bf16x2(reusable.staging.codes[slot][row0 + gid][byte0 + 4]);
-                const unsigned a3 =
-                    q4_pair_to_bf16x2(reusable.staging.codes[slot][row0 + gid + 8][byte0 + 4]);
+                const int byte0     = g * 32 + ks * 8 + lid;
+                const int chunk     = byte0 >> 4;
+                const int in_chunk  = byte0 & 15;
+                const auto load_c   = [&](int r, int add4) -> std::uint8_t {
+                    return reusable.staging.codes[slot][r][((chunk ^ (r & 7)) << 4) + in_chunk + add4];
+                };
+                const unsigned a0 = q4_pair_to_bf16x2(load_c(row0 + gid, 0));
+                const unsigned a1 = q4_pair_to_bf16x2(load_c(row0 + gid + 8, 0));
+                const unsigned a2 = q4_pair_to_bf16x2(load_c(row0 + gid, 4));
+                const unsigned a3 = q4_pair_to_bf16x2(load_c(row0 + gid + 8, 4));
 #pragma unroll
                 for (int ni = 0; ni < kTokenMmas; ++ni) {
                     const int br = ni * 8 + (lane & 7);
@@ -185,7 +187,7 @@ __global__ __launch_bounds__(256, Capacity <= 16 ? 2 : 1) void q4_fused_candidat
                                      token_base, col_count, warp, lane);
 }
 
-template <int Capacity>
+template <int Capacity, Cache WeightCache>
 void launch_q4_impl(const __nv_bfloat16* x, const std::uint8_t* codes, const std::uint8_t* scales,
                     std::int64_t* out_keys, std::int64_t* partials, const CandidateStageParams& cp,
                     std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
@@ -200,7 +202,7 @@ void launch_q4_impl(const __nv_bfloat16* x, const std::uint8_t* codes, const std
         const std::size_t b = sizeof(CandidatesEpilogueStorage<Capacity>);
         return static_cast<int>(a > b ? a : b);
     }();
-    constexpr auto kernel = q4_fused_candidates_kernel<Capacity>;
+    constexpr auto kernel = q4_fused_candidates_kernel<Capacity, WeightCache>;
     (void)common::prepare_shared<kSmem, kernel>(dev);
     const dim3 grid(static_cast<unsigned>(cp.groups),
                     static_cast<unsigned>(common::div_up(tokens, Capacity)));
@@ -217,14 +219,23 @@ void launch_fused_q4_candidates(const __nv_bfloat16* x, const std::uint8_t* code
                                 std::int64_t* out_keys, void* workspace, std::int32_t rows,
                                 std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
                                 const CandidateSpec& spec, int dev, cudaStream_t stream) {
-    const auto cp       = make_candidate_stage_params(rows, bias, spec);
-    auto* partials      = reinterpret_cast<std::int64_t*>(workspace);
+    const auto cp     = make_candidate_stage_params(rows, bias, spec);
+    auto* partials    = reinterpret_cast<std::int64_t*>(workspace);
+    const bool use_cg = common::cached_sm_count(dev) > 64;
+    auto run = [&]<int Cap>() {
+        if (use_cg)
+            launch_q4_impl<Cap, Cache::cg>(x, codes, scales, out_keys, partials, cp, k, padded_k,
+                                           tokens, dev, stream);
+        else
+            launch_q4_impl<Cap, Cache::ca>(x, codes, scales, out_keys, partials, cp, k, padded_k,
+                                           tokens, dev, stream);
+    };
     if (tokens <= 8) {
-        launch_q4_impl<8>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, dev, stream);
+        run.template operator()<8>();
     } else if (tokens <= 16) {
-        launch_q4_impl<16>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, dev, stream);
+        run.template operator()<16>();
     } else {
-        launch_q4_impl<32>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, dev, stream);
+        run.template operator()<32>();
     }
 }
 

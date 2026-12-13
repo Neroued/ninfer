@@ -12,7 +12,7 @@ __device__ __forceinline__ int cand_swizzle_k64(int row, int col) {
 // Single-Pass Fused FP8_E4M3FN_ROW_BF16 128-Row Grouped MMA + CTA-End Top-K
 // kBlockK = 128 (full 128B cache line/row), 2-stage cp.async, zero logits HBM write!
 // ============================================================================
-template <int Capacity>
+template <int Capacity, Cache WeightCache>
 __global__ __launch_bounds__(256, 2) void fp8_row_fused_candidates_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ codes,
     const __nv_bfloat16* __restrict__ row_scales, std::int64_t* __restrict__ out_or_partials,
@@ -57,10 +57,11 @@ __global__ __launch_bounds__(256, 2) void fp8_row_fused_candidates_kernel(
             const int item   = tid + pass * kThreads;
             const int row    = item >> 3;
             const int chunk  = item & 7;
-            const int g_row  = cta_row0 + row;
-            const bool valid = g_row < cp.rows;
-            common::cp_async_zfill<16, Cache::ca>(
-                &reusable.staging.codes[slot][row][chunk * 16],
+            const int g_row      = cta_row0 + row;
+            const bool valid     = g_row < cp.rows;
+            const int swiz_chunk = chunk ^ (row & 7);
+            common::cp_async_zfill<16, WeightCache>(
+                &reusable.staging.codes[slot][row][swiz_chunk * 16],
                 codes + (valid ? static_cast<std::int64_t>(g_row) * k + k0 + chunk * 16 : 0),
                 valid ? 16 : 0);
         }
@@ -102,19 +103,21 @@ __global__ __launch_bounds__(256, 2) void fp8_row_fused_candidates_kernel(
         for (int half = 0; half < 2; ++half) {
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
-                const int col_byte = half * 64 + ks * 16 + lid * 2;
-                const auto load_p  = [&](int r, int c) -> std::uint16_t {
+                const int chunk  = (half << 2) | ks;
+                const int offset = lid * 2;
+                const auto load_p = [&](int r, int add8) -> std::uint16_t {
+                    const int swiz_col = ((chunk ^ (r & 7)) << 4) + offset + add8;
                     return *reinterpret_cast<const std::uint16_t*>(
-                        &reusable.staging.codes[slot][r][c]);
+                        &reusable.staging.codes[slot][r][swiz_col]);
                 };
                 const unsigned a0 =
-                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid, col_byte));
+                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid, 0));
                 const unsigned a1 =
-                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid + 8, col_byte));
+                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid + 8, 0));
                 const unsigned a2 =
-                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid, col_byte + 8));
+                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid, 8));
                 const unsigned a3 =
-                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid + 8, col_byte + 8));
+                    common::fp8_e4m3x2_to_bf16x2_bits(load_p(row0 + gid + 8, 8));
 #pragma unroll
                 for (int ni = 0; ni < kTokenMmas; ++ni) {
                     const int br = ni * 8 + (lane & 7);
@@ -161,7 +164,7 @@ __global__ __launch_bounds__(256, 2) void fp8_row_fused_candidates_kernel(
 // Single-Pass Fused BF16 128-Row Grouped MMA + CTA-End Top-K
 // kBlockK = 64 (128B full cache line/row), 2-stage cp.async + ldmatrix_x4/x2
 // ============================================================================
-template <int Capacity>
+template <int Capacity, Cache WeightCache>
 __global__ __launch_bounds__(256, 2) void bf16_fused_candidates_kernel(
     const __nv_bfloat16* __restrict__ hidden, const __nv_bfloat16* __restrict__ weights,
     std::int64_t* __restrict__ out_or_partials, CandidateStageParams cp, std::int32_t k,
@@ -208,7 +211,7 @@ __global__ __launch_bounds__(256, 2) void bf16_fused_candidates_kernel(
             const int k8     = (item & 7) << 3;
             const int g_row  = cta_row0 + row;
             const bool valid = g_row < cp.rows;
-            common::cp_async_zfill<16, Cache::ca>(
+            common::cp_async_zfill<16, WeightCache>(
                 &reusable.staging.w[slot][row][cand_swizzle_k64(row, k8)],
                 weights + (valid ? static_cast<std::int64_t>(g_row) * k + k0 + k8 : 0),
                 valid ? 16 : 0);
@@ -288,7 +291,7 @@ __global__ __launch_bounds__(256, 2) void bf16_fused_candidates_kernel(
                                      token_base, col_count, warp, lane);
 }
 
-template <int Capacity>
+template <int Capacity, Cache WeightCache>
 void launch_fp8_row_impl(const __nv_bfloat16* x, const std::uint8_t* codes,
                          const __nv_bfloat16* scales, std::int64_t* out_keys,
                          std::int64_t* partials, const CandidateStageParams& cp, std::int32_t k,
@@ -302,7 +305,7 @@ void launch_fp8_row_impl(const __nv_bfloat16* x, const std::uint8_t* codes,
         const std::size_t b = sizeof(CandidatesEpilogueStorage<Capacity>);
         return static_cast<int>(a > b ? a : b);
     }();
-    constexpr auto kernel = fp8_row_fused_candidates_kernel<Capacity>;
+    constexpr auto kernel = fp8_row_fused_candidates_kernel<Capacity, WeightCache>;
     (void)common::prepare_shared<kSmem, kernel>(dev);
     const dim3 grid(static_cast<unsigned>(cp.groups),
                     static_cast<unsigned>(common::div_up(tokens, Capacity)));
@@ -312,7 +315,7 @@ void launch_fp8_row_impl(const __nv_bfloat16* x, const std::uint8_t* codes,
     launch_candidates_stage2(cp, partials, out_keys, tokens, stream);
 }
 
-template <int Capacity>
+template <int Capacity, Cache WeightCache>
 void launch_bf16_impl(const __nv_bfloat16* x, const __nv_bfloat16* w, std::int64_t* out_keys,
                       std::int64_t* partials, const CandidateStageParams& cp, std::int32_t k,
                       std::int32_t tokens, int dev, cudaStream_t stream) {
@@ -325,7 +328,7 @@ void launch_bf16_impl(const __nv_bfloat16* x, const __nv_bfloat16* w, std::int64
         const std::size_t b = sizeof(CandidatesEpilogueStorage<Capacity>);
         return static_cast<int>(a > b ? a : b);
     }();
-    constexpr auto kernel = bf16_fused_candidates_kernel<Capacity>;
+    constexpr auto kernel = bf16_fused_candidates_kernel<Capacity, WeightCache>;
     (void)common::prepare_shared<kSmem, kernel>(dev);
     const dim3 grid(static_cast<unsigned>(cp.groups),
                     static_cast<unsigned>(common::div_up(tokens, Capacity)));
@@ -342,14 +345,23 @@ void launch_fused_fp8_row_candidates(const __nv_bfloat16* x, const std::uint8_t*
                                      std::int64_t* out_keys, void* workspace, std::int32_t rows,
                                      std::int32_t k, std::int32_t tokens, const CandidateSpec& spec,
                                      int dev, cudaStream_t stream) {
-    const auto cp  = make_candidate_stage_params(rows, bias, spec);
-    auto* partials = reinterpret_cast<std::int64_t*>(workspace);
+    const auto cp     = make_candidate_stage_params(rows, bias, spec);
+    auto* partials    = reinterpret_cast<std::int64_t*>(workspace);
+    const bool use_cg = common::cached_sm_count(dev) > 64;
+    auto run = [&]<int Cap>() {
+        if (use_cg)
+            launch_fp8_row_impl<Cap, Cache::cg>(x, codes, scales, out_keys, partials, cp, k,
+                                                tokens, dev, stream);
+        else
+            launch_fp8_row_impl<Cap, Cache::ca>(x, codes, scales, out_keys, partials, cp, k,
+                                                tokens, dev, stream);
+    };
     if (tokens <= 8) {
-        launch_fp8_row_impl<8>(x, codes, scales, out_keys, partials, cp, k, tokens, dev, stream);
+        run.template operator()<8>();
     } else if (tokens <= 16) {
-        launch_fp8_row_impl<16>(x, codes, scales, out_keys, partials, cp, k, tokens, dev, stream);
+        run.template operator()<16>();
     } else {
-        launch_fp8_row_impl<32>(x, codes, scales, out_keys, partials, cp, k, tokens, dev, stream);
+        run.template operator()<32>();
     }
 }
 
@@ -358,14 +370,21 @@ void launch_fused_bf16_candidates(const __nv_bfloat16* x, const __nv_bfloat16* w
                                   void* workspace, std::int32_t rows, std::int32_t k,
                                   std::int32_t tokens, const CandidateSpec& spec,
                                   int dev, cudaStream_t stream) {
-    const auto cp  = make_candidate_stage_params(rows, bias, spec);
-    auto* partials = reinterpret_cast<std::int64_t*>(workspace);
+    const auto cp     = make_candidate_stage_params(rows, bias, spec);
+    auto* partials    = reinterpret_cast<std::int64_t*>(workspace);
+    const bool use_cg = common::cached_sm_count(dev) > 64;
+    auto run = [&]<int Cap>() {
+        if (use_cg)
+            launch_bf16_impl<Cap, Cache::cg>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
+        else
+            launch_bf16_impl<Cap, Cache::ca>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
+    };
     if (tokens <= 8) {
-        launch_bf16_impl<8>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
+        run.template operator()<8>();
     } else if (tokens <= 16) {
-        launch_bf16_impl<16>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
+        run.template operator()<16>();
     } else {
-        launch_bf16_impl<32>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
+        run.template operator()<32>();
     }
 }
 

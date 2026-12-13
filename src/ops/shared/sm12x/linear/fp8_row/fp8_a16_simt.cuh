@@ -178,7 +178,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_si
     }
 
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-    const auto destination =
+    const auto& destination =
         linear_output_tile<kStoredRowsPerCta>(output, row_block * kStoredRowsPerCta);
     if constexpr (requires { Epilogue::kRowTokens; }) {
         static_assert(!PairRows, "row-vector finalization does not pair output rows");

@@ -285,7 +285,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
         }
     }
 
-    const auto output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
+    const auto& output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
     if constexpr (requires {
                       epilogue.template finish_tile<Cfg, Full>(output_tile, scratch, acc, m0, n0, m,
                                                                n);

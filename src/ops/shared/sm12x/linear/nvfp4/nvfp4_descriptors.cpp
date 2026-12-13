@@ -44,12 +44,12 @@ constexpr std::int32_t kMaxT = 1000000000;
 
 constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>({
     // A16 GEMV (T=1)
-    mk(kNvfp4A16Gemv_W4_R2_V16_Staged, "nvfp4_a16_gemv_w4r2_v16",        KernelArchetype::Gemv, ActivationPath::A16, 2, 1, 512, 4, 2, 2048, 128, 512, 1, 1, 0.90, 0.01, 0.5),
-    mk(kNvfp4A16Gemv_W8_R2_V16_Staged, "nvfp4_a16_gemv_w8r2_v16",        KernelArchetype::Gemv, ActivationPath::A16, 2, 1, 1024, 8, 2, 4096, 128, 1024, 1, 1, 0.91, 0.01, 0.5),
-    mk(kNvfp4A16Gemv_W4_R2_V8_Direct,  "nvfp4_a16_gemv_w4r2_v8_direct",  KernelArchetype::Gemv, ActivationPath::A16, 2, 1, 256, 4, 2, 0,    128, 256, 1, 1, 0.88, 0.01, 0.5),
-    mk(kNvfp4A16Gemv_W8_R2_V16_Stream, "nvfp4_a16_gemv_w8r2_v16_stream", KernelArchetype::Gemv, ActivationPath::A16, 2, 1, 1024, 8, 2, 4096, 128, 1024, 1, 1, 0.91, 0.01, 0.5),
+    mk(kNvfp4A16Gemv_W4_R2_V16_Staged, "nvfp4_a16_gemv_w4r2_v16",        KernelArchetype::Gemv, ActivationPath::A16, 8,  1, 512, 4, 2, 2048, 128, 512, 1, 1, 0.90, 0.01, 0.5),
+    mk(kNvfp4A16Gemv_W8_R2_V16_Staged, "nvfp4_a16_gemv_w8r2_v16",        KernelArchetype::Gemv, ActivationPath::A16, 16, 1, 1024, 8, 2, 4096, 128, 1024, 1, 1, 0.91, 0.01, 0.5),
+    mk(kNvfp4A16Gemv_W4_R2_V8_Direct,  "nvfp4_a16_gemv_w4r2_v8_direct",  KernelArchetype::Gemv, ActivationPath::A16, 8,  1, 256, 4, 2, 0,    128, 256, 1, 1, 0.88, 0.01, 0.5),
+    mk(kNvfp4A16Gemv_W8_R2_V16_Stream, "nvfp4_a16_gemv_w8r2_v16_stream", KernelArchetype::Gemv, ActivationPath::A16, 16, 1, 1024, 8, 2, 4096, 128, 1024, 1, 1, 0.91, 0.01, 0.5),
     // A16 SIMT (T=2..4)
-    mk(kNvfp4A16Simt_T2_W8_R2_Shared,  "nvfp4_a16_simt_t2_w8r2",         KernelArchetype::Simt, ActivationPath::A16, 2, 2, 1024, 8, 1, 4096, 128, 1024, 2, 2, 0.90, 0.04, 0.6),
+    mk(kNvfp4A16Simt_T2_W8_R2_Shared,  "nvfp4_a16_simt_t2_w8r2",         KernelArchetype::Simt, ActivationPath::A16, 16, 2, 1024, 8, 1, 4096, 128, 1024, 2, 2, 0.90, 0.04, 0.6),
     mk(kNvfp4A16Simt_T2_R4_W2_Staged,  "nvfp4_a16_simt_t2_r4w2_staged",  KernelArchetype::Simt, ActivationPath::A16, 4, 2, 512,  2, 1, 4096, 128, 512,  2, 2, 0.91, 0.04, 0.6),
     // A16 Sliced-K MMA (T=2..64)
     mk(kNvfp4A16Sliced_T8_KW16,   "nvfp4_a16_sliced_t8_kw16",   KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  1024, 16, 1, 49152, 128, 1024, 1, kMaxT, 0.91, 0.55, 0.7),

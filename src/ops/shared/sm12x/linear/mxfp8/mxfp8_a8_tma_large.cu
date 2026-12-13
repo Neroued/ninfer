@@ -19,7 +19,7 @@ bool dispatch_mxfp8_a8_tma_large(std::uint32_t id, const Mxfp8LaunchArgs& a) {
     case kMxfp8A8Tma_128x128_K128_S2:
         return go.template operator()<Mxfp8A8TmaSchedule<128, 128, 128, 64, 32, 2, 1, 2, true, 2>>();
     case kMxfp8A8Tma_128x128_K128_RG8:
-        return go.template operator()<Mxfp8A8TmaSchedule<128, 128, 128, 64, 32, 2, 1, 8, false>>();
+        return go.template operator()<Mxfp8A8TmaSchedule<128, 128, 128, 64, 32, 2, 1, 8, true>>();
     case kMxfp8A8Tma_128x192_K128:
         return go.template operator()<Mxfp8A8TmaSchedule<128, 192, 128, 64, 48, 2, 1, 8, true, 1>>();
     case kMxfp8A8Tma_192x128_K128:

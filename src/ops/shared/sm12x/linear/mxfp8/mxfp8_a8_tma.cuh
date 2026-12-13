@@ -183,7 +183,6 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
     int partial_slot        = -1;
     int kt_begin            = 0;
     int k_tiles             = total_k_tiles;
-    if (tid == 0) { pdl::trigger_dependents(); }
     if constexpr (SplitMode == 1) {
         split_idx        = static_cast<int>(blockIdx.y);
         const int splits = static_cast<int>(gridDim.y);
@@ -488,6 +487,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
     }
     __syncthreads();
     if (producer) return;
+    if (tid == 0) { pdl::trigger_dependents(); }
 
     if constexpr (SplitMode == 1) {
         const int warp = tid >> 5;

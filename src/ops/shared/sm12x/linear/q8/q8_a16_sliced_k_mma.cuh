@@ -401,7 +401,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                     projected[(gid + 8) * kTileCols + col0 + 1] = sum.w;
                 }
             } else {
-                const auto tile =
+                const auto& tile =
                     linear_output_tile<RowPolicy::kOutputRowsPerCta>(output, cta_row0);
                 const auto store = [&](int row, int col, float value) {
                     if ((FullWeights || row < operands.rows) && col < live_columns)

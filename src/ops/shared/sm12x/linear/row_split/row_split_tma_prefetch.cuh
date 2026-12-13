@@ -377,7 +377,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
     } else if constexpr (Paired) {
         epilogue.template finish_tile<Cfg, Full>(output, scratch, acc, m0, n0, m, n);
     } else {
-        const auto output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
+        const auto& output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
         if constexpr (requires {
                           epilogue.template finish_tile<Cfg, Full>(output_tile, scratch, acc, m0, n0,
                                                                    m, n);

@@ -84,9 +84,9 @@ __device__ __forceinline__ void finish_scalar_row(const Output& output, const Ep
 // Fast warp-shuffle 32-bit BF16 pair store for m16n8 MMA fragments (zero extra SMEM).
 // Works for IdentityEpilogue & BiasEpilogue on ContiguousBf16Output when rows are full.
 template <bool Streaming = false, bool TokenWindow = false, bool CheckRowBounds = false,
-          class Epilogue>
+          class OutputT, class Epilogue>
 __device__ __forceinline__ void
-store_mma_fragment_warp_bf16(const ContiguousBf16Output& output, const Epilogue& epilogue,
+store_mma_fragment_warp_bf16(const OutputT& output, const Epilogue& epilogue,
                              int row, int token, float4 v, int rows, int tokens,
                              int first_token = 0) {
     if constexpr (!Epilogue::kHasResidual) {
@@ -245,6 +245,26 @@ struct CtaWarpStoreAdapter : BaseEpilogue {
         }();
         const int wm = warp / kWt;
         const int wn = warp % kWt;
+        if constexpr (std::is_same_v<Output, SplitBf16Output> && !BaseEpilogue::kHasResidual) {
+            const SplitTileBinding binding = output.bind_tile(row_begin, Schedule::kBlockRows);
+            if (binding.pair2_ok) {
+                const ShiftedContiguousBf16Output fast_out = binding.as_shifted();
+#pragma unroll
+                for (int mi = 0; mi < Schedule::kMmaRows; ++mi) {
+                    const int row = row_begin + wm * Schedule::kWarpRows + mi * 16 + (lane >> 2);
+#pragma unroll
+                    for (int ni = 0; ni < Schedule::kMmaTokens; ++ni) {
+                        const int token =
+                            token_begin + wn * Schedule::kWarpTokens + ni * 8 + 2 * (lane & 3);
+                        const float* a = accum[mi][ni];
+                        store_mma_fragment_warp_bf16<Streaming, TokenWindow>(
+                            fast_out, static_cast<const BaseEpilogue&>(*this), row, token,
+                            make_float4(a[0], a[1], a[2], a[3]), rows, tokens, first_token);
+                    }
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int mi = 0; mi < Schedule::kMmaRows; ++mi) {
             const int row = row_begin + wm * Schedule::kWarpRows + mi * 16 + (lane >> 2);

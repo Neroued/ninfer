@@ -46,14 +46,17 @@ bool dispatch_fp8_row_a16_small(std::uint32_t id, const Fp8RowLaunchArgs& a) {
     case kFp8RowA16Sliced_T8_KW16:
         return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<16, 8, 1>>();
     case kFp8RowA16Sliced_T16_KW2:
-        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<2, 16, 2>>();
+        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
+            2, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T16_KW4:
         return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
-            4, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 1>>();
+            4, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T16_KW8:
-        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<8, 16, 2>>();
+        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
+            8, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T32_KW4:
-        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<4, 32, 2>>();
+        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
+            4, 32, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T32_KW8:
         return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<8, 32, 2>>();
     case kFp8RowA16Sliced_T64_KW2:

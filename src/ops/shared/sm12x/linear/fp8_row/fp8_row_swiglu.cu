@@ -58,7 +58,7 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
             launch_fp8_a8_tma_mma<S>(ops8, bf16_out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod},
                                      a.device_id, a.stream, a.a8_ws.partials, a.sm_count,
                                      SwiGluTokenMajorMmaRows<S>{}, static_cast<int>(a.raster.order),
-                                     std::max<int>(1, a.raster.group_size));
+                                     std::max<int>(1, a.raster.group_size), !a.a8_prequantized);
         });
         return true;
     };
@@ -93,14 +93,17 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
     case kFp8RowA16Sliced_T8_KW16:
         return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<16, 8, 1>>();
     case kFp8RowA16Sliced_T16_KW2:
-        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<2, 16, 2>>();
+        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
+            2, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T16_KW4:
         return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
-            4, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 1>>();
+            4, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T16_KW8:
-        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<8, 16, 2>>();
+        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
+            8, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T32_KW4:
-        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<4, 32, 2>>();
+        return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<
+            4, 32, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>>();
     case kFp8RowA16Sliced_T32_KW8:
         return go_sliced.template operator()<Fp8A16SlicedKMmaSchedule<8, 32, 2>>();
     case kFp8RowA16Sliced_T64_KW2:

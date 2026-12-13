@@ -647,7 +647,7 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
         }
     } else {
         if (b.is_adp) {
-            run_adp_spec_decision(b, ws, exec);
+            run_adp_spec_decision(si, b, ws, exec);
         } else {
             run_spec_decision_stage(b, ws, exec);
         }

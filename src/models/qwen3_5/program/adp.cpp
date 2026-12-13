@@ -11,13 +11,14 @@
 namespace ninfer::models::qwen3_5 {
 
 BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContext& ctx,
+                                                             const EnvelopeSyncInfo& si,
                                                              bool is_spec) {
     const auto& cmd        = ctx.command;
     const auto& exec       = ctx.compute_stream;
     const auto& rid        = st.topo.rank(st.config.rank);
     const std::int32_t H   = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t W   = is_spec ? std::max<std::int32_t>(1, static_cast<std::int32_t>(cmd.verify_width)) : 1;
-    const bool use_graph = cmd.use_graph && st.config.enable_graph && !st.offload_moe;
+    const bool use_graph   = cmd.use_graph && st.config.enable_graph && !st.offload_moe && !si.coupled;
 
     const auto plan = compute_adp_slot_plan(
         cmd, rid.adp.size, rid.adp.rank, use_graph,
@@ -227,6 +228,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
 }
 
 void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
+                                             const EnvelopeSyncInfo& si,
                                              const BatchedStepBinding& b, WorkspaceArena& ws,
                                              const ExecutionView& exec) {
     const auto& rid          = st.topo.rank(st.config.rank);
@@ -291,7 +293,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
         bin.external_hidden_out = pp_out_loc;
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr) ? raw_loc : Tensor{};
-        bin.slot_tokens         = Bs;
+        bin.slot_tokens         = si.coupled ? std::max(Bs, si.max_tokens) : Bs;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.graph_capture_mode  = b.use_graph;
         bin.zero_source         = false;
@@ -313,7 +315,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
                 min.valid_columns      = b.d_llive;
                 min.table_rows         = b.d_lrows;
                 min.mtp_kv             = b.mtp_kv;
-                min.slot_tokens        = Bs;
+                min.slot_tokens        = si.coupled ? std::max(Bs, si.max_mtp_pairs) : Bs;
                 min.graph_capture_mode = b.use_graph;
                 min.zero_source        = false;
                 Tensor dummy_n{};
@@ -386,6 +388,7 @@ void Qwen35StepExecutor::run_adp_decode_head(const BatchedStepBinding& b, Worksp
 }
 
 void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/,
+                                               const EnvelopeSyncInfo& si,
                                                const BatchedStepBinding& b, WorkspaceArena& ws,
                                                const ExecutionView& exec) {
     const std::int32_t H    = b.H;
@@ -452,7 +455,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
                 min.valid_columns      = b.d_llive;
                 min.table_rows         = b.d_lrows;
                 min.mtp_kv             = b.mtp_kv;
-                min.slot_tokens        = Bs;
+                min.slot_tokens        = si.coupled ? std::max(Bs, si.max_batch) : Bs;
                 min.graph_capture_mode = b.use_graph;
                 min.zero_source        = false;
 
@@ -552,6 +555,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const model::StepCommand& /*cmd*/
 }
 
 void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
+                                             const EnvelopeSyncInfo& si,
                                              const BatchedStepBinding& b, WorkspaceArena& ws,
                                              const ExecutionView& exec) {
     const auto& rid          = st.topo.rank(st.config.rank);
@@ -638,7 +642,7 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
         bin.external_hidden_out = pp_out_loc;
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr) ? raw_loc : Tensor{};
-        bin.slot_tokens         = T_loc;
+        bin.slot_tokens         = si.coupled ? std::max(T_loc, si.max_tokens) : T_loc;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.graph_capture_mode  = b.use_graph;
         bin.zero_source         = false;
@@ -667,7 +671,8 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
     }
 }
 
-void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, WorkspaceArena& ws,
+void Qwen35StepExecutor::run_adp_spec_decision(const EnvelopeSyncInfo& si,
+                                               const BatchedStepBinding& b, WorkspaceArena& ws,
                                                const ExecutionView& exec,
                                                bool capture_verify_head_only) {
     const auto& rid          = st.topo.rank(st.config.rank);
@@ -791,7 +796,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
             ain.valid_columns      = accept_cnt_loc;
             ain.table_rows         = b.d_lrows;
             ain.mtp_kv             = b.mtp_kv;
-            ain.slot_tokens        = K * Bs;
+            ain.slot_tokens        = si.coupled ? std::max(K * Bs, K * si.max_batch) : (K * Bs);
             ain.graph_capture_mode = b.use_graph;
             ain.zero_source        = false;
             Tensor dummy_norm{};
@@ -867,10 +872,11 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
 }
 
 StepSubmitStatus Qwen35StepExecutor::execute_adp_batched_step(const GpuStepContext& ctx,
+                                                              const EnvelopeSyncInfo& si,
                                                               bool is_spec) {
     if (ctx.command.work.empty()) { return StepSubmitStatus::Completed; }
-    const auto b = pack_adp_batched_step(ctx, is_spec);
-    return run_batched_step_pipeline(ctx, EnvelopeSyncInfo{}, b);
+    const auto b = pack_adp_batched_step(ctx, si, is_spec);
+    return run_batched_step_pipeline(ctx, si, b);
 }
 
 } // namespace ninfer::models::qwen3_5

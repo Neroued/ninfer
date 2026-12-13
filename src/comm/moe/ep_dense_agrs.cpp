@@ -34,22 +34,28 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
     return std::max<std::uint32_t>(1U, std::min<std::uint32_t>(max_t, kDefaultAgRsChunkCap));
 }
 
+#if NINFER_HAS_GPU
 [[nodiscard]] ops::MoeTokenValidity slice_chunk_validity(const ops::MoeTokenValidity& val,
-                                                         std::uint32_t offset,
-                                                         std::uint32_t take) {
-    if (val.valid_columns.data == nullptr || val.tokens_per_row <= 0) { return {}; }
+                                                         std::uint32_t offset, std::uint32_t take,
+                                                         WorkspaceArena& arena,
+                                                         const ExecutionView& exec) {
+    if (val.valid_columns.data == nullptr || val.tokens_per_row <= 0 || take == 0U) { return {}; }
     const auto tpr = static_cast<std::uint32_t>(val.tokens_per_row);
-    if (offset % tpr != 0U || take % tpr != 0U) { return {}; }
-    const std::uint32_t row_off = offset / tpr;
-    const std::uint32_t row_cnt = take / tpr;
-    const std::size_t off_bytes = static_cast<std::size_t>(row_off) * sizeof(std::int32_t);
-    const std::size_t cnt_bytes = static_cast<std::size_t>(row_cnt) * sizeof(std::int32_t);
-    Tensor sub(val.valid_columns.memory_span().subspan(off_bytes, cnt_bytes), DType::I32,
-               {static_cast<std::int32_t>(row_cnt)});
-    return ops::MoeTokenValidity{sub, val.tokens_per_row};
+    if (offset % tpr == 0U && take % tpr == 0U) {
+        const std::uint32_t row_off = offset / tpr;
+        const std::uint32_t row_cnt = take / tpr;
+        const std::size_t off_bytes = static_cast<std::size_t>(row_off) * sizeof(std::int32_t);
+        const std::size_t cnt_bytes = static_cast<std::size_t>(row_cnt) * sizeof(std::int32_t);
+        Tensor sub(val.valid_columns.memory_span().subspan(off_bytes, cnt_bytes), DType::I32,
+                   {static_cast<std::int32_t>(row_cnt)});
+        return ops::MoeTokenValidity{sub, val.tokens_per_row};
+    }
+    Tensor local_mask = arena.alloc_tensor(DType::I32, {static_cast<std::int32_t>(take)});
+    ops::slice_token_validity(val.valid_columns, val.tokens_per_row,
+                              static_cast<std::int32_t>(offset), local_mask, exec);
+    return ops::MoeTokenValidity{local_mask, 1};
 }
 
-#if NINFER_HAS_GPU
 struct TokenPacketPlans {
     ops::MoeTokenPacketPlan preferred;
     ops::MoeTokenPacketPlan bf16;
@@ -65,7 +71,10 @@ struct TokenPacketPlans {
     }
 
     const ops::MoeTokenPacketPlan& select(const ops::ExpertActivationCalibration& cal) const {
-        return cal.gate_up_scales && cal.gate_up_count > 1 ? bf16 : preferred;
+        // Compressed NVFP4 packets always encode with unit divisor (1.0F). Preserve any
+        // non-unit uniform scalar or device calibration table by transporting BF16 tokens.
+        const bool non_unit_scalar = (cal.gate_up_scalar != 0.0F && cal.gate_up_scalar != 1.0F);
+        return (cal.gate_up_scales != nullptr || non_unit_scalar) ? bf16 : preferred;
     }
 };
 
@@ -140,8 +149,9 @@ public:
         const std::size_t t_g  = static_cast<std::size_t>(max_g);
 
         std::size_t total = 0;
-        // Padding scratch (pad_x, pad_vcol, pad_ids, pad_wts).
+        // Padding scratch (pad_x, live_vcol, pad_vcol, pad_ids, pad_wts).
         total += align_up(t_c * h_sz * sizeof(std::uint16_t), 256U);
+        total += align_up(t_c * sizeof(std::int32_t), 256U);
         total += align_up(t_c * sizeof(std::int32_t), 256U);
         total += align_up(t_c * k_sz * sizeof(std::int32_t), 256U);
         total += align_up(t_c * k_sz * sizeof(float), 256U);
@@ -386,8 +396,9 @@ private:
         }
 
         const ops::MoeTokenValidity live_val =
-            (take_local > 0U) ? slice_chunk_validity(input.exec_options.validity, off, take_local)
-                              : ops::MoeTokenValidity{};
+            (take_local > 0U)
+                ? slice_chunk_validity(input.exec_options.validity, off, take_local, arena, exec)
+                : ops::MoeTokenValidity{};
 
         // Build slot-sized input x_slot [H, chunk_slot] & routing options with exact inactive masking.
         Tensor x_slot{};
@@ -413,22 +424,41 @@ private:
                                              MemoryKind::Device, exec.device_id()},
                              exec);
             route_opts.active_tokens_dev = &count_table_dev[take_local];
-            if (live_val.valid_columns.data != nullptr && live_val.tokens_per_row > 0 &&
-                (chunk_slot % static_cast<std::uint32_t>(live_val.tokens_per_row)) == 0U) {
-                const std::uint32_t pad_rows =
-                    chunk_slot / static_cast<std::uint32_t>(live_val.tokens_per_row);
-                Tensor pad_vcol = alloc_1d(arena, DType::I32, pad_rows);
-                copy_bytes_async(pad_vcol.memory_span().subspan(0U, live_val.valid_columns.bytes()),
-                                 live_val.valid_columns.const_memory_span(), exec);
-                const std::size_t tail_b = pad_vcol.bytes() - live_val.valid_columns.bytes();
-                if (tail_b > 0U) {
+            if (live_val.valid_columns.data != nullptr && live_val.tokens_per_row > 0) {
+                const auto tpr = static_cast<std::uint32_t>(live_val.tokens_per_row);
+                if (chunk_slot % tpr == 0U) {
+                    const std::uint32_t pad_rows = chunk_slot / tpr;
+                    Tensor pad_vcol              = alloc_1d(arena, DType::I32, pad_rows);
                     copy_bytes_async(
-                        pad_vcol.memory_span().subspan(live_val.valid_columns.bytes(), tail_b),
-                        ConstMemorySpan{d_zero_vcol_.data(), tail_b, MemoryKind::Device,
-                                        exec.device_id()},
-                        exec);
+                        pad_vcol.memory_span().subspan(0U, live_val.valid_columns.bytes()),
+                        live_val.valid_columns.const_memory_span(), exec);
+                    const std::size_t tail_b = pad_vcol.bytes() - live_val.valid_columns.bytes();
+                    if (tail_b > 0U) {
+                        copy_bytes_async(
+                            pad_vcol.memory_span().subspan(live_val.valid_columns.bytes(), tail_b),
+                            ConstMemorySpan{d_zero_vcol_.data(), tail_b, MemoryKind::Device,
+                                            exec.device_id()},
+                            exec);
+                    }
+                    route_opts.validity = ops::MoeTokenValidity{pad_vcol, live_val.tokens_per_row};
+                } else {
+                    Tensor pad_vcol = alloc_1d(arena, DType::I32, chunk_slot);
+                    const std::size_t live_b =
+                        static_cast<std::size_t>(take_local) * sizeof(std::int32_t);
+                    Tensor pad_live(pad_vcol.memory_span().subspan(0U, live_b), DType::I32,
+                                    {static_cast<std::int32_t>(take_local)});
+                    ops::slice_token_validity(live_val.valid_columns, live_val.tokens_per_row, 0,
+                                              pad_live, exec);
+                    const std::size_t tail_b = pad_vcol.bytes() - live_b;
+                    if (tail_b > 0U) {
+                        copy_bytes_async(
+                            pad_vcol.memory_span().subspan(live_b, tail_b),
+                            ConstMemorySpan{d_zero_vcol_.data(), tail_b, MemoryKind::Device,
+                                            exec.device_id()},
+                            exec);
+                    }
+                    route_opts.validity = ops::MoeTokenValidity{pad_vcol, 1};
                 }
-                route_opts.validity = ops::MoeTokenValidity{pad_vcol, live_val.tokens_per_row};
             }
         }
 

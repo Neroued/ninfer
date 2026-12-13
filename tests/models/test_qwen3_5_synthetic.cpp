@@ -2271,7 +2271,7 @@ TEST_CASE("Qwen3.5 PP and ADP replay commits count every licensed token across r
                 }
                 auto scope   = st.ws_arena.scope();
                 auto ctx     = step_context(st, cmd);
-                const auto b = adp ? steps.pack_adp_batched_step(ctx, true)
+                const auto b = adp ? steps.pack_adp_batched_step(ctx, {}, true)
                                    : steps.pack_batched_step(ctx, {}, true);
                 REQUIRE(b.use_graph);
                 const std::array<int, 3> positions{3 * i, 3 * i + 1, 3 * i + 2};
@@ -2280,7 +2280,7 @@ TEST_CASE("Qwen3.5 PP and ADP replay commits count every licensed token across r
                     {reinterpret_cast<const std::byte*>(positions.data()), sizeof(positions)},
                     exec);
                 if (adp) {
-                    steps.run_adp_spec_decision(b, st.ws_arena, exec);
+                    steps.run_adp_spec_decision({}, b, st.ws_arena, exec);
                 } else {
                     steps.run_spec_decision_stage(b, st.ws_arena, exec);
                 }
@@ -3166,5 +3166,236 @@ TEST_CASE("Qwen3.5 restores independent histories with two unretired decode subm
         CHECK(ready[row]);
         CHECK(retired[row]);
         check_token_counts(state, row, history[row]);
+    }
+}
+
+TEST_CASE("Qwen3.5 SP with ETP=1 slices valid_columns for whole-row and mid-row batches") {
+    const SyntheticArtifact file{build_synthetic_qwen35(true, false, {.edit = signed_experts})};
+    auto opt               = parallel_options(file);
+    opt.parallel.tp_size   = 2;
+    opt.parallel.sp_size   = 2;
+    opt.parallel.ep_size   = 2;
+    opt.parallel.etp_size  = 1;
+    opt.moe_backend        = "ep_dense_agrs";
+    opt.speculative        = model::SpeculativeKind::None;
+    Qwen35InstanceState a(opt);
+    opt.rank = 1;
+    Qwen35InstanceState b(opt);
+    bind_pages(a);
+    bind_pages(b);
+
+    auto run_masked = [&](std::vector<int> valid_cols, int W) {
+        const int B = static_cast<int>(valid_cols.size());
+        const int T = B * W;
+        std::vector<int> ids(static_cast<std::size_t>(T));
+        std::vector<int> pos(static_cast<std::size_t>(T));
+        std::vector<int> rows(static_cast<std::size_t>(B));
+        for (int r = 0; r < B; ++r) {
+            rows[static_cast<std::size_t>(r)] = r;
+            for (int c = 0; c < W; ++c) {
+                ids[static_cast<std::size_t>(r * W + c)] = 10 + 2 * r + c;
+                pos[static_cast<std::size_t>(r * W + c)] = c;
+            }
+        }
+        auto run_one = [&](Qwen35InstanceState& st) {
+            auto& ws        = st.ws_arena;
+            auto scope      = ws.scope();
+            const auto exec = st.dev_ctx.compute_view();
+            auto upload_i32 = [&](const std::vector<int>& v, std::initializer_list<int> shape) {
+                Tensor t = ws.alloc_tensor(DType::I32, shape);
+                copy_bytes(t.memory_span(),
+                           {reinterpret_cast<const std::byte*>(v.data()), t.bytes()}, exec);
+                return t;
+            };
+            BatchedTextStepInput bin{};
+            bin.token_ids     = upload_i32(ids, {W, B});
+            bin.positions     = upload_i32(pos, {W, B});
+            bin.valid_columns = upload_i32(valid_cols, {B});
+            bin.table_rows    = upload_i32(rows, {B});
+            bin.main_kv       = st.ctx_layout.bind_paged_track(
+                st.ctx_layout.main_kv_track_id, st.zone3_device_arena.span(), st.aux_pool);
+            std::vector<std::int64_t> offs(static_cast<std::size_t>(B));
+            for (int r = 0; r < B; ++r) { offs[static_cast<std::size_t>(r)] = r * (4LL << 20); }
+            Tensor d_offs = ws.alloc_tensor(DType::I64, {B});
+            copy_bytes(d_offs.memory_span(),
+                       {reinterpret_cast<const std::byte*>(offs.data()), d_offs.bytes()}, exec);
+            bin.state.arena_base  = st.zone3_device_arena.span();
+            bin.state.src_offsets = d_offs;
+            bin.state.dst_offsets = d_offs;
+            bin.state.image_bytes = st.ctx_layout.compiled.device_state_bytes;
+            bin.state.num_seqs    = B;
+            bin.residual_out      = ws.alloc_tensor(DType::BF16, {512, T});
+            Tensor norm_out       = ws.alloc_tensor(DType::BF16, {512, T});
+            auto scratch          = ws.sub_arena(st.text_exec->workspace_bytes(T, B));
+            st.text_exec->forward_batched(bin, norm_out, scratch, exec);
+            const auto out = download<std::uint16_t>(bin.residual_out.const_memory_span(), exec);
+            for (int r = 0; r < B; ++r) {
+                for (int c = 0; c < W; ++c) {
+                    const int col = r * W + c;
+                    const int tok = ids[static_cast<std::size_t>(col)];
+                    CAPTURE(r);
+                    CAPTURE(c);
+                    CAPTURE(valid_cols[static_cast<std::size_t>(r)]);
+                    if (c < valid_cols[static_cast<std::size_t>(r)]) {
+                        const double sign = tok % 2 ? -1. : 1.;
+                        double sum_sq     = 512.;
+                        for (int layer : {0, 1}) {
+                            const double x     = 1. / std::sqrt(sum_sq / 512. + 1.e-6);
+                            const double delta = 1.5 * sign * x * x / (1. + std::exp(-x));
+                            for (int shared : {0, 1}) {
+                                const double expected = 1. + (shared ? delta / 2. : delta);
+                                const int ch          = 2 + 2 * layer + shared;
+                                CHECK(as_float(out[static_cast<std::size_t>(col) * 512 + ch]) ==
+                                      doctest::Approx(expected).epsilon(.02));
+                                sum_sq += expected * expected - 1.;
+                            }
+                        }
+                    } else {
+                        // Masked-out column must keep pure unmodified embedding residual (1.0).
+                        for (int ch : {2, 3, 4, 5}) {
+                            CHECK(as_float(out[static_cast<std::size_t>(col) * 512 + ch]) ==
+                                  doctest::Approx(1.0).epsilon(.005));
+                        }
+                    }
+                }
+            }
+        };
+        on_pair(a, b, run_one);
+    };
+
+    // Whole-row SP splits (including R3 P0-2 exact counterexamples [1, 2] and [2, 1])
+    run_masked({1, 2}, 2);
+    run_masked({2, 1}, 2);
+    // Mid-row SP split (B=3, W=2 -> T=6, t_loc=3 splits row 1 across SP ranks 0 and 1)
+    run_masked({1, 2, 1}, 2);
+}
+
+TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") {
+    ProcessRanks ranks("Qwen3.5 cross-replica EP aligns*");
+    CAPTURE(ranks.rank);
+    const SyntheticArtifact file{build_synthetic_qwen35(true, false, {.edit = signed_experts})};
+
+    // 1. SP + ETP + cross-replica EP (DP=TP=SP=EP=ETP=2):
+    //    active N=3 vs ZeroSource, active N=3 vs active N=2, and active N=3 vs short non-SP N=1.
+    {
+        auto opt              = parallel_options(file);
+        opt.parallel.dp_size  = 2;
+        opt.parallel.tp_size  = 2;
+        opt.parallel.sp_size  = 2;
+        opt.parallel.ep_size  = 2;
+        opt.parallel.etp_size = 2;
+        opt.moe_backend       = "ep_dense_agrs";
+        opt.speculative       = model::SpeculativeKind::Mtp;
+        opt.rank              = ranks.rank;
+        Qwen35InstanceState state(opt);
+        bind_pages(state);
+
+        const auto submit_coupled = [&](std::uint64_t step_id, const model::StepCommand& rep0,
+                                        const model::StepCommand& rep1) {
+            model::CollectiveEnvelope env{};
+            env.step_id     = step_id;
+            env.flight_slot = 0U;
+            env.replica_commands.push_back(rep0);
+            env.replica_commands.push_back(rep1);
+            state.gpu_backend->submit_envelope(env);
+            (void)finish_step(state);
+        };
+
+        const auto replica = state.topo.rank(opt.rank).dp.rank;
+        for (int peer_n : {0, 2, 1}) {
+            CAPTURE(peer_n);
+            model::StepCommand r0{};
+            r0.step_id    = static_cast<std::uint64_t>(10 + peer_n);
+            r0.replica_id = 0U;
+            r0.mode       = model::StepMode::Prefill;
+            r0.work.push_back(prompt_row(0, 0, 3));
+
+            model::StepCommand r1{};
+            r1.step_id    = r0.step_id;
+            r1.replica_id = 1U;
+            if (peer_n == 0) {
+                r1.mode = model::StepMode::ZeroSource;
+            } else {
+                r1.mode = model::StepMode::Prefill;
+                r1.work.push_back(prompt_row(1, 0, peer_n));
+            }
+            submit_coupled(r0.step_id, r0, r1);
+            if (replica == 0U) {
+                check_experts(state, 0, r0.work[0].input_tokens.back());
+            } else if (peer_n > 0) {
+                check_experts(state, 1, r1.work[0].input_tokens.back());
+            }
+        }
+    }
+
+    // 2. ADP + cross-replica EP (DP=TP=ADP=2, EP=4, ETP=1):
+    //    active replica with 1+1 balanced ADP lanes vs ZeroSource in both Prefill (+MTP) and Decode.
+    {
+        auto opt                   = parallel_options(file);
+        opt.parallel.dp_size       = 2;
+        opt.parallel.tp_size       = 2;
+        opt.parallel.adp_size      = 2;
+        opt.parallel.ep_size       = 4;
+        opt.parallel.etp_size      = 1;
+        opt.parallel.vocab_tp_size = 1;
+        opt.moe_backend            = "ep_dense_agrs";
+        opt.speculative            = model::SpeculativeKind::Mtp;
+        opt.rank                   = ranks.rank;
+        Qwen35InstanceState state(opt);
+        bind_pages(state);
+
+        const auto rid     = state.topo.rank(opt.rank);
+        const auto replica = rid.dp.rank;
+
+        model::StepCommand pre0{};
+        pre0.step_id    = 20U;
+        pre0.replica_id = 0U;
+        pre0.mode       = model::StepMode::Prefill;
+        pre0.work       = {prompt_row(0, 0, 2), prompt_row(1, 0, 2)};
+        model::StepCommand pre1{};
+        pre1.step_id    = 20U;
+        pre1.replica_id = 1U;
+        pre1.mode       = model::StepMode::ZeroSource;
+
+        model::CollectiveEnvelope env{};
+        env.step_id          = 20U;
+        env.flight_slot      = 0U;
+        env.replica_commands = {pre0, pre1};
+        state.gpu_backend->submit_envelope(env);
+        (void)finish_step(state);
+        if (replica == 0U) {
+            const auto row = static_cast<int>(rid.adp.rank);
+            check_experts(state, row, pre0.work[static_cast<std::size_t>(row)].input_tokens.back());
+        }
+
+        // Follow with coupled Decode (active replica has Bs=1, si.max_tokens=2 vs ZeroSource)
+        model::StepCommand dec0{};
+        dec0.step_id        = 21U;
+        dec0.replica_id     = 0U;
+        dec0.mode           = model::StepMode::Decode;
+        dec0.is_decode_step = true;
+        for (int row : {0, 1}) {
+            auto w            = prompt_row(row, 2, 1);
+            w.kind            = model::SequenceWorkKind::Decode;
+            w.input_tokens    = {20 + row};
+            w.token_count     = 1;
+            w.zero_init_state = false;
+            w.sample          = true;
+            dec0.work.push_back(std::move(w));
+        }
+        model::StepCommand dec1{};
+        dec1.step_id        = 21U;
+        dec1.replica_id     = 1U;
+        dec1.mode           = model::StepMode::ZeroSource;
+        dec1.is_decode_step = true;
+
+        env.step_id          = 21U;
+        env.replica_commands = {dec0, dec1};
+        state.gpu_backend->submit_envelope(env);
+        (void)finish_step(state);
+        if (replica == 0U) {
+            const auto row = static_cast<int>(rid.adp.rank);
+            check_experts(state, row, dec0.work[static_cast<std::size_t>(row)].input_tokens.back());
+        }
     }
 }

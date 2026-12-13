@@ -1,7 +1,9 @@
 #include "common/moe/operands.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -448,10 +450,46 @@ void validate_moe_experts_device(const MoeExpertsView& experts, const RoutedMoeS
     if (!b.gate_up.codes || !b.down.codes) {
         throw std::invalid_argument("routed_moe: expert bank codes pointer is null");
     }
-    if ((is_moe_nvfp4_qtype(b.gate_up.format) && !b.gate_up.matrix_scales) ||
-        (is_moe_nvfp4_qtype(b.down.format) && !b.down.matrix_scales)) {
-        throw std::invalid_argument("routed_moe: NVFP4 expert bank requires matrix_scales");
-    }
+    const auto validate_matrix_scales = [&](const ExpertMatrixDeviceView& m) {
+        if (!is_moe_nvfp4_qtype(m.format)) { return; }
+        if (!m.matrix_scales || !is_aligned_ptr(m.matrix_scales, alignof(float))) {
+            throw std::invalid_argument(
+                "routed_moe: NVFP4 expert bank requires float-aligned matrix_scales");
+        }
+        const std::uint64_t slots =
+            m.offsets ? static_cast<std::uint64_t>(spec.experts)
+                      : (m.expert_indices ? static_cast<std::uint64_t>(m.physical_count)
+                                          : std::max<std::uint64_t>(
+                                                static_cast<std::uint64_t>(m.physical_count),
+                                                static_cast<std::uint64_t>(spec.experts)));
+        if (slots == 0U || (!m.offsets && !m.expert_indices && m.physical_count > 0U &&
+                            m.physical_count < static_cast<std::uint32_t>(spec.experts))) {
+            throw std::invalid_argument(
+                "routed_moe: NVFP4 expert bank physical_count out of range");
+        }
+        const std::uint64_t max_slot = slots - 1U;
+        std::uint64_t elem_span      = 1U;
+        if (m.matrix_scale_stride > 0U && max_slot > 0U) {
+            if (max_slot >
+                (std::numeric_limits<std::uint64_t>::max() - 1U) / m.matrix_scale_stride) {
+                throw std::invalid_argument(
+                    "routed_moe: NVFP4 matrix_scales span overflows 64-bit addressing");
+            }
+            elem_span = max_slot * m.matrix_scale_stride + 1U;
+        }
+        if (elem_span > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+            throw std::invalid_argument(
+                "routed_moe: NVFP4 matrix_scales byte span overflows address space");
+        }
+        const std::size_t byte_span = static_cast<std::size_t>(elem_span) * sizeof(float);
+        const auto base_addr        = reinterpret_cast<std::uintptr_t>(m.matrix_scales);
+        if (base_addr > std::numeric_limits<std::uintptr_t>::max() - byte_span) {
+            throw std::invalid_argument(
+                "routed_moe: NVFP4 matrix_scales address range wraps 64-bit address space");
+        }
+    };
+    validate_matrix_scales(b.gate_up);
+    validate_matrix_scales(b.down);
 }
 
 void validate_moe_experts_cpu(const CpuMoeExpertsView& experts, const RoutedMoeSpec& spec,

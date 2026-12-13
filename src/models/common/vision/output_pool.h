@@ -72,6 +72,7 @@ public:
 
     // All block writes, reads and reuse must be ordered on the producer stream.
     // Publish after enqueueing every write. Destruction aborts outstanding reservations.
+    // Uncommitted batches on the same pool must not overlap.
     class Batch {
     public:
         explicit Batch(VisionOutputPool& pool) : pool_(pool) {}
@@ -122,9 +123,10 @@ private:
     std::vector<std::uint32_t> free_blocks_;
     std::unordered_map<Hash128, Entry> entries_;
     std::list<Hash128> cold_lru_;
-    std::uint64_t hits_      = 0;
-    std::uint64_t misses_    = 0;
-    std::uint64_t evictions_ = 0;
+    const Batch* active_batch_ = nullptr;
+    std::uint64_t hits_        = 0;
+    std::uint64_t misses_      = 0;
+    std::uint64_t evictions_   = 0;
 };
 
 } // namespace ninfer::models::vision

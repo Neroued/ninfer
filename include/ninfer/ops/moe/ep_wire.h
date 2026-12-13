@@ -207,4 +207,11 @@ void ep_add_shared_and_epilogue(const void* routed_bf16, const void* shared_out_
                                 const ExecutionView& exec, MoeTokenValidity validity = {},
                                 const void* aux_residual_bf16 = nullptr);
 
+// 5. Materializes a per-token [0/1] validity mask for a contiguous slice
+//    [col_begin, col_begin + local_valid.ne[0]) of a row-major [tokens_per_row, rows] batch
+//    whose per-row valid column counts live in `valid_columns`.
+void slice_token_validity(const Tensor& valid_columns, std::int32_t tokens_per_row,
+                          std::int32_t col_begin, Tensor& local_valid,
+                          const ExecutionView& exec);
+
 } // namespace ninfer::ops

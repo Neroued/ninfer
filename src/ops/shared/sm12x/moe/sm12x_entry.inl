@@ -501,13 +501,39 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
 void validate_experts(const MoeExpertsView& experts, const RoutedMoeSpec& spec,
                       ExpertSubsetKind subset, int device) {
     common::validate_moe_experts_device(experts, spec, subset, device);
-    for (const auto* table : {experts.calibration.gate_up_scales, experts.calibration.down_scales}) {
-        if (!table) { continue; }
+    const auto check_device_ptr = [&](const void* ptr, const char* msg) {
+        if (!ptr) { return; }
         cudaPointerAttributes attr{};
-        CUDA_CHECK(cudaPointerGetAttributes(&attr, table));
+        const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            throw std::invalid_argument(msg);
+        }
         if (!attr.devicePointer || (attr.type != cudaMemoryTypeManaged &&
                                     (attr.type != cudaMemoryTypeDevice || attr.device != device))) {
-            throw std::invalid_argument("routed_moe: calibration must be accessible on execution device");
+            throw std::invalid_argument(msg);
+        }
+    };
+    for (const auto* table : {experts.calibration.gate_up_scales, experts.calibration.down_scales}) {
+        check_device_ptr(table, "routed_moe: calibration must be accessible on execution device");
+    }
+    if (subset != ExpertSubsetKind::None) {
+        for (const auto* m : {&experts.bank.gate_up, &experts.bank.down}) {
+            if (!common::is_moe_nvfp4_qtype(m->format)) { continue; }
+            const std::uint64_t slots =
+                m->offsets ? static_cast<std::uint64_t>(spec.experts)
+                           : (m->expert_indices ? static_cast<std::uint64_t>(m->physical_count)
+                                                : std::max<std::uint64_t>(
+                                                      static_cast<std::uint64_t>(m->physical_count),
+                                                      static_cast<std::uint64_t>(spec.experts)));
+            const std::uint64_t max_slot = slots > 0U ? (slots - 1U) : 0U;
+            check_device_ptr(m->matrix_scales,
+                             "routed_moe: NVFP4 matrix_scales must reside on execution device");
+            if (m->matrix_scale_stride > 0U && max_slot > 0U) {
+                check_device_ptr(
+                    m->matrix_scales + max_slot * m->matrix_scale_stride,
+                    "routed_moe: NVFP4 matrix_scales end exceeds device allocation");
+            }
         }
     }
 }

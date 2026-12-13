@@ -9,13 +9,12 @@
 
 #include <algorithm>
 #include <atomic>
-#include <limits>
 #include <stdexcept>
 
 namespace ninfer::models::qwen4::ple {
 namespace {
 
-enum class State { Idle, Appending, Preparing, Uploaded, Borrowed, Retiring, Failed, Quarantined };
+enum class State { Idle, Appending, Preparing, Uploaded, Borrowed, Retiring, Failed };
 
 struct Flight {
     std::uint32_t slot = 0, key = 0;
@@ -23,7 +22,7 @@ struct Flight {
     std::uint32_t rows = 0, tokens = 0, filled = 0;
     PinnedHostBuffer inputs;
     CompletionEvent produced, copied;
-    bool copying = false, unfenced = false;
+    bool copying = false;
     std::vector<TokenTail> tails;
     std::vector<std::uint32_t> offsets, valid;
     DeviceEmbeddingView view{};
@@ -143,10 +142,6 @@ struct PleDriver::Handoff {
     bool drained                   = false;
     GpuStepFailure failure{};
 
-    void check_failure() const {
-        if (failure) std::rethrow_exception(failure.cause);
-    }
-
     template <class Table, class... Args>
     Handoff(const DeviceContext& context, Table& table, TokenId eos, std::uint32_t max_tokens,
             Args... args)
@@ -169,7 +164,6 @@ struct PleDriver::Handoff {
     Flight* begin(std::uint32_t key, std::uint32_t rows, std::uint32_t tokens,
                   std::span<const TokenTail> tails, std::span<const std::uint32_t> offsets,
                   std::span<const std::uint32_t> valid) {
-        check_failure();
         if (drained) throw std::logic_error("PLE driver already drained");
         if (find(key)) return nullptr;
         for (std::size_t off = 0; off < flights.size(); ++off) {
@@ -200,51 +194,24 @@ struct PleDriver::Handoff {
     // reader. Only this transition returns both halves of a flight to the pool.
     void retire(Flight& f, bool blocking) noexcept {
         if (!f.done.load(std::memory_order_acquire)) return;
-        if (!blocking && !f.unfenced && !f.error) {
-            try {
-                if (f.copying && !f.copied.ready()) return;
-                if (!uploads.try_release(f.slot)) return;
-            } catch (...) {
-                f.error  = std::current_exception();
-                blocking = true;
-            }
-        } else {
-            blocking = true;
-        }
-        if (blocking) {
-            try {
-                if (f.unfenced || f.copying) {
-                    if (!ctx.has_stream(StreamDomain::Transfer))
-                        throw std::runtime_error("PLE append stream unavailable during retirement");
-                    ctx.synchronize(StreamDomain::Transfer);
-                }
-                uploads.release_after_sync(f.slot);
-            } catch (...) {
-                if (!failure) failure = {f.key, f.error ? f.error : std::current_exception()};
-                f.state = State::Quarantined;
-                return;
-            }
-        }
-        f.unfenced = f.copying = false;
-        f.error                = nullptr;
-        f.view                 = {};
-        f.state                = State::Idle;
-    }
-
-    void finish_reader(Flight& f, ExecutionView compute) {
-        f.state = State::Retiring;
         try {
-            uploads.mark_consumed(f.slot, compute);
+            if (f.copying) {
+                if (blocking) f.copied.synchronize();
+                else if (!f.copied.ready()) return;
+            }
+            if (!uploads.release(f.slot, blocking)) return;
         } catch (...) {
-            f.error = std::current_exception();
-            retire(f, true);
-            throw;
+            if (!failure) failure = {f.key, std::current_exception()};
+            return;
         }
+        f.copying = false;
+        f.error   = nullptr;
+        f.view    = {};
+        f.state   = State::Idle;
     }
 
     void advance_noexcept(Flight& f) noexcept {
         if (f.state == State::Retiring) return retire(f, false);
-        if (failure) return;
         if (f.state != State::Appending && f.state != State::Preparing) return;
         try {
             if (f.copying) {
@@ -262,18 +229,32 @@ struct PleDriver::Handoff {
                 f.state = State::Uploaded;
             }
         } catch (...) {
-            f.error = std::current_exception();
-            f.state = State::Failed;
+            fail_transfer(f);
+        }
+    }
+
+    // A copy may have been submitted before its event failed to record.
+    void fail_transfer(Flight& f) noexcept {
+        f.error = std::current_exception();
+        f.state = State::Failed;
+        try {
+            ctx.synchronize(StreamDomain::Transfer);
+            f.copying = false;
+        } catch (...) {
+            if (!failure) failure = {f.key, f.error};
         }
     }
 
     void cancel(Flight& f) noexcept {
-        if (f.state == State::Idle || f.state == State::Quarantined) return;
+        if (f.state == State::Idle) return;
         f.cancelled.store(true, std::memory_order_relaxed);
         if (f.state == State::Borrowed) {
             try {
-                finish_reader(f, ctx.compute_view());
-            } catch (...) { return; } // finish_reader has already fenced or quarantined the slot.
+                uploads.mark_consumed(f.slot, ctx.compute_view());
+            } catch (...) {
+                if (!failure) failure = {f.key, std::current_exception()};
+                return;
+            }
         }
         f.state = State::Retiring;
         retire(f, false);
@@ -284,7 +265,7 @@ struct PleDriver::Handoff {
         for (auto& f : flights) cancel(f);
         prepare.drain();
         for (auto& f : flights) {
-            if (f.state == State::Retiring || f.state == State::Quarantined) retire(f, true);
+            if (f.state == State::Retiring) retire(f, true);
         }
         drained = true;
     }
@@ -314,16 +295,7 @@ PleDriver::PleDriver(const DeviceContext& ctx, DiskTable& table, TokenId eos,
                      std::uint32_t max_tokens)
     : handoff_(std::make_unique<Handoff>(ctx, table, eos, max_tokens)) {}
 
-PleDriver::~PleDriver() {
-    drain();
-    // A device that never confirms retirement may still access upload buffers
-    // or pinned D2H destinations. Keep them alive until process exit.
-    if (handoff_ && std::ranges::any_of(handoff_->flights, [](const Flight& f) {
-            return f.state == State::Quarantined;
-        })) {
-        (void)handoff_.release();
-    }
-}
+PleDriver::~PleDriver() { drain(); }
 
 const GpuStepFailure& PleDriver::unrecoverable_error() const noexcept {
     static const GpuStepFailure none{};
@@ -385,41 +357,27 @@ bool PleDriver::begin_ragged(std::uint32_t key, std::uint32_t total,
 void PleDriver::append_device_tokens(std::uint32_t key, const Tensor& ids, std::uint32_t count,
                                      ExecutionView compute) {
     auto* f = handoff_ ? handoff_->find(key) : nullptr;
-    if (handoff_) handoff_->check_failure();
-    if (!f || f->state != State::Appending || f->unfenced)
-        throw std::logic_error("no open PLE append");
+    if (!f || f->state != State::Appending) throw std::logic_error("no open PLE append");
+    if (!count || count > f->tokens - f->filled)
+        throw std::invalid_argument("invalid PLE append length");
     const auto transfer = handoff_->ctx.transfer_view();
-    if (!count || count > f->tokens - f->filled || !compute.valid() ||
-        compute.device_id() != transfer.device_id() || !ids.data ||
-        ids.device_id != transfer.device_id() || ids.memory_kind != MemoryKind::Device ||
-        ids.dtype != DType::I32 || ids.ne[2] != 1 || ids.ne[3] != 1 || ids.nb[0] != sizeof(TokenId))
-        throw std::invalid_argument("invalid PLE device append");
-    const bool vector = count == 1 && ids.ne[0] == static_cast<int>(f->rows) && ids.ne[1] == 1;
-    const auto width  = count * sizeof(TokenId);
-    if (!vector &&
-        (ids.ne[0] != static_cast<int>(count) || ids.ne[1] != static_cast<int>(f->rows) ||
-         ids.nb[1] < static_cast<std::int64_t>(width)))
-        throw std::invalid_argument("invalid PLE append shape");
-    const auto pitch = vector ? width : static_cast<std::size_t>(ids.nb[1]);
-    if (f->rows > 1 && pitch > (std::numeric_limits<std::size_t>::max() - width) / (f->rows - 1))
-        throw std::invalid_argument("PLE append stride overflow");
+    const auto width    = count * sizeof(TokenId);
+    // Single-column vectors are dense. Slices of [tokens, rows] retain the parent pitch.
+    const auto pitch = ids.ne[1] == 1 ? width : static_cast<std::size_t>(ids.nb[1]);
     const ConstMemorySpan source{static_cast<const std::byte*>(ids.data),
                                  pitch * (f->rows - 1) + width, ids.memory_kind, ids.device_id};
     const auto offset = f->filled * sizeof(TokenId);
     const auto dst    = f->inputs.span().subspan(offset, f->inputs.size() - offset);
     f->produced.record(compute);
     f->produced.wait(transfer);
-    f->unfenced = true;
     try {
         copy_rows_async(dst, f->tokens * sizeof(TokenId), source, pitch, width, f->rows, transfer);
         f->copied.record(transfer); // The last record covers all appends on the same transfer stream.
     } catch (...) {
-        f->error = std::current_exception();
-        f->state = State::Failed;
+        handoff_->fail_transfer(*f);
         throw;
     }
-    f->unfenced = false;
-    f->copying  = true;
+    f->copying = true;
     f->filled += count;
 }
 
@@ -430,10 +388,8 @@ void PleDriver::progress() noexcept {
 
 std::optional<DeviceEmbeddingView> PleDriver::try_consume(std::uint32_t key) {
     auto* f = handoff_ ? handoff_->find(key) : nullptr;
-    if (handoff_) handoff_->check_failure();
     if (!f) return std::nullopt;
     handoff_->advance_noexcept(*f);
-    handoff_->check_failure();
     if (f->state == State::Failed) {
         const auto err = f->error;
         handoff_->cancel(*f);
@@ -447,7 +403,8 @@ std::optional<DeviceEmbeddingView> PleDriver::try_consume(std::uint32_t key) {
 void PleDriver::mark_consumed(std::uint32_t key, ExecutionView compute) {
     auto* f = handoff_ ? handoff_->find(key) : nullptr;
     if (!f || f->state != State::Borrowed) throw std::logic_error("no borrowed PLE embedding");
-    handoff_->finish_reader(*f, compute);
+    handoff_->uploads.mark_consumed(f->slot, compute);
+    f->state = State::Retiring;
 }
 
 void PleDriver::cancel(std::uint32_t key) noexcept {

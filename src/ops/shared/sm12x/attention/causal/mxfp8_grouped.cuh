@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/cuda/primitives/launch.h"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "common/attention/partition.h"
@@ -960,11 +961,10 @@ void invoke_mxfp8_grouped_sched(const CausalBatchedLaunchArgs& args, cudaStream_
     const dim3 block(static_cast<unsigned>(Warps * 32), 1U, 1U);
 
     auto launch_one = [&]<bool FusedAppend, bool PagedSwa>() {
-        auto* fn = &mxfp8_grouped_mma_kernel<GroupSize, VIsNvfp4, TokenTile, Warps, Bc, MinBlocks,
+        constexpr auto fn = &mxfp8_grouped_mma_kernel<GroupSize, VIsNvfp4, TokenTile, Warps, Bc, MinBlocks,
                                              FusedAppend, PagedSwa>;
         if constexpr (kDynSmem > 16 * 1024) {
-            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            kDynSmem));
+            common::prepare_shared<kDynSmem, fn, true>(args.device_id);
         }
         if (need_sep) {
             const ninfer::pdl::LaunchConfig cfg{

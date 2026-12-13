@@ -20,7 +20,7 @@ bool dispatch_mxfp8_tma_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float
             with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
                 launch_mxfp8_a8_tma<S>(ops, bf16_out,
                                        SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, nullptr,
-                                       no_split, a.stream, SwiGluRowMajorMmaRows<S>{});
+                                       no_split, a.device_id, a.stream, SwiGluRowMajorMmaRows<S>{});
             });
             return true;
         }
@@ -31,7 +31,7 @@ bool dispatch_mxfp8_tma_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float
                 with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
                     launch_mxfp8_a8_tma<S>(ops, out,
                                            SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, nullptr,
-                                           no_split, a.stream, SwiGluRowMajorMmaRows<S>{});
+                                           no_split, a.device_id, a.stream, SwiGluRowMajorMmaRows<S>{});
                 });
                 return true;
             }
@@ -44,7 +44,7 @@ bool dispatch_mxfp8_tma_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float
                 with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
                     launch_mxfp8_a8_tma<S>(ops, out,
                                            SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, nullptr,
-                                           no_split, a.stream, SwiGluRowMajorMmaRows<S>{});
+                                           no_split, a.device_id, a.stream, SwiGluRowMajorMmaRows<S>{});
                 });
                 return true;
             }

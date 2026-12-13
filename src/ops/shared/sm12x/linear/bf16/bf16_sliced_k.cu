@@ -8,7 +8,7 @@ bool dispatch_bf16_sliced_k(std::uint32_t id, const Bf16LaunchArgs& a) {
         with_bf16_output_epilogue(a, [&](auto out, auto ep) {
             auto sched = a.sched;
             if (sched.k_phase_stride == 0) { sched.k_phase_stride = 3; }
-            launch_bf16_sliced_k_mma<Spec>(a.x, a.w, out, ep, sched, a.m, a.k, a.n, a.stream);
+            launch_bf16_sliced_k_mma<Spec>(a.x, a.w, out, ep, sched, a.m, a.k, a.n, a.device_id, a.stream);
         });
         return true;
     };

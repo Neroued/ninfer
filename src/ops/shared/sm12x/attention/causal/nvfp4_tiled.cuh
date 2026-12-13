@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/cuda/primitives/launch.h"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "common/attention/partition.h"
@@ -569,8 +570,8 @@ inline void launch_causal_nvfp4_tiled_impl(const CausalBatchedLaunchArgs& args,
     const dim3 block(512U, 1U, 1U);
 
     auto invoke = [&]<bool DirectOut, bool PagedSwa>() {
-        auto* fn = &causal_nvfp4_tiled_mma_kernel<DirectOut, PagedSwa>;
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        constexpr auto fn = &causal_nvfp4_tiled_mma_kernel<DirectOut, PagedSwa>;
+        common::prepare_shared<kSmemBytes, fn, true>(args.device_id);
         if (args.k_in != nullptr) {
             const ninfer::pdl::LaunchConfig cfg{grid, block, static_cast<std::size_t>(kSmemBytes),
                                                 stream};

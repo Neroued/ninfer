@@ -8,7 +8,6 @@
 #include "shared/sm12x/linear_attention/core/state_io.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
-#include <atomic>
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -232,31 +231,16 @@ void kda_chunk_recurrence_kernel(
     }
 }
 
-template <int SharedBytes>
-void opt_in_kda_smem_once(const void* kernel, std::atomic<std::uint64_t>& mask_atom) {
-    if constexpr (SharedBytes > 48 * 1024) {
-        int device = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        const std::uint64_t bit = (device >= 0 && device < 64) ? (std::uint64_t{1} << device) : 0;
-        if ((mask_atom.load(std::memory_order_acquire) & bit) == 0) {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            SharedBytes));
-            if (bit) { mask_atom.fetch_or(bit, std::memory_order_release); }
-        }
-    }
-}
-
 template <int DV, int Stages, bool Ragged, class StateT>
 void launch_kda_rec_kernel(dim3 grid, const KdaKernelArgs& args, const KdaChunk* kda_ws,
                            std::int32_t win_begin, std::int32_t win_count, std::int32_t win_idx,
                            float* carry_base, const std::int32_t* cu_seqlens,
                            const common::RaggedChunkHeader* ragged_header,
-                           const common::RaggedChunkEntry* ragged_entries, cudaStream_t stream) {
+                           const common::RaggedChunkEntry* ragged_entries, int dev, cudaStream_t stream) {
     constexpr int kSmem = static_cast<int>(sizeof(KdaRecurrenceShared<DV, Stages>));
     constexpr int kThr  = (DV / 8 + 1) * 32;
-    static std::atomic<std::uint64_t> opted{0};
-    auto fn = &kda_chunk_recurrence_kernel<DV, Stages, Ragged, StateT>;
-    opt_in_kda_smem_once<kSmem>(reinterpret_cast<const void*>(fn), opted);
+    constexpr auto fn = &kda_chunk_recurrence_kernel<DV, Stages, Ragged, StateT>;
+    common::prepare_shared<kSmem, fn>(dev);
     CUDA_CHECK(pdl::launch_dependent(
         {grid, dim3(kThr), static_cast<std::size_t>(kSmem), stream}, fn, args, kda_ws, win_begin,
         win_count, win_idx, carry_base, cu_seqlens, ragged_header, ragged_entries));
@@ -268,16 +252,16 @@ void dispatch_kda_recurrence(int value_tile, int stages, dim3 grid, const KdaKer
                              std::int32_t win_idx, float* carry_base,
                              const std::int32_t* cu_seqlens,
                              const common::RaggedChunkHeader* ragged_header,
-                             const common::RaggedChunkEntry* ragged_entries, cudaStream_t stream) {
+                             const common::RaggedChunkEntry* ragged_entries, int dev, cudaStream_t stream) {
     const auto d_state = [&]<int DV, int St>() {
         if (args.state_dtype == DType::BF16) {
             launch_kda_rec_kernel<DV, St, Ragged, __nv_bfloat16>(
                 grid, args, kda_ws, win_begin, win_count, win_idx, carry_base, cu_seqlens,
-                ragged_header, ragged_entries, stream);
+                ragged_header, ragged_entries, dev, stream);
         } else {
             launch_kda_rec_kernel<DV, St, Ragged, float>(
                 grid, args, kda_ws, win_begin, win_count, win_idx, carry_base, cu_seqlens,
-                ragged_header, ragged_entries, stream);
+                ragged_header, ragged_entries, dev, stream);
         }
     };
     const auto d_tile = [&]<int St>() {
@@ -315,7 +299,7 @@ void launch_kda_chunked_single(const KdaKernelArgs& args,
         const int eff_stages = (value_tile <= 32) ? 3 : policy.kda_chunk_stages;
         dispatch_kda_recurrence<false>(value_tile, eff_stages, rec_grid, args, kda_ws,
                                        win_begin, win_count, win_idx, carry, nullptr, nullptr,
-                                       nullptr, stream);
+                                       nullptr, scratch.device_id, stream);
     }
 }
 
@@ -353,7 +337,7 @@ void launch_kda_chunked_ragged(const KdaKernelArgs& args, const std::int32_t* cu
         const int eff_stages = (value_tile <= 32) ? 3 : policy.kda_chunk_stages;
         dispatch_kda_recurrence<true>(value_tile, eff_stages, rec_grid, args, kda_ws,
                                       win_begin, win_count, win_idx, carry, cu_seqlens, header,
-                                      entries, stream);
+                                      entries, scratch.device_id, stream);
     }
 }
 

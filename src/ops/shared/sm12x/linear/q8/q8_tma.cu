@@ -6,7 +6,7 @@ bool dispatch_q8_tma(std::uint32_t id, const Q8LaunchArgs& a) {
     const Q8LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q8_a16_tma_mma<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream, 0,
+            launch_q8_a16_tma_mma<S>(ops, out, CtaWarpStoreAdapter{ep}, a.device_id, a.stream, 0,
                                      static_cast<int>(a.raster.order),
                                      std::max<int>(1, a.raster.group_size));
         });

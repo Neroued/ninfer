@@ -101,7 +101,7 @@ void launch_a4_mma_swiglu(const Nvfp4LaunchArgs& a, Output output, Epilogue epil
             constexpr auto kernel =
                 nvfp4_a4_mma_kernel<Schedule, Full, Epilogue, Output, Rows, Prog>;
             const int bytes =
-                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>();
+                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>(a.device_id);
             if constexpr (Prog) {
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(bytes), a.stream},
@@ -133,7 +133,7 @@ void launch_a4_tma_swiglu_direct(const Nvfp4LaunchArgs& a, Output output, Epilog
                             a.m,           a.k,            a.n,     a.alpha,
                             Schedule::kScaleLayout};
     using Rows = SwiGluTokenMajorMmaRows<Schedule>;
-    launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.stream,
+    launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.device_id, a.stream,
                                       static_cast<int>(a.raster.order),
                                       std::max<int>(1, a.raster.group_size), Rows{});
     maybe_zero_nvfp4_swiglu_pad_scales(output, a.stream);
@@ -168,7 +168,7 @@ void launch_a4_tma_swiglu_split(const Nvfp4LaunchArgs& a, Product product) {
                             Nvfp4IdentityRows, Descriptors>;
     constexpr int smem =
         sizeof(Nvfp4A4TmaSharedStorage<Schedule, Nvfp4IdentityRows, Nvfp4SwiGluPartialStore>);
-    (void)common::prepare_shared<smem, kernel, true>();
+    (void)common::prepare_shared<smem, kernel, true>(a.device_id);
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                         static_cast<unsigned>(common::div_up(count, Schedule::kBlockTokens)),

@@ -63,14 +63,14 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
                             const Fp8MoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
-                            int tile_n, bool use_atomic, cudaStream_t stream);
+                            int tile_n, bool use_atomic, int dev, cudaStream_t stream);
 
 // Dense FP8 / MXFP8 Shared Expert (all 5 scale modes).
 void launch_fp8_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,
                               const SharedExpertWeights& weights, DeviceValidity validity,
                               float* mid_fp32, std::uint8_t* in_codes, void* in_scales,
                               std::uint8_t* mid_codes, void* mid_scales, __nv_bfloat16* out_bf16,
-                              int small_t_limit, cudaStream_t stream);
+                              int small_t_limit, int dev, cudaStream_t stream);
 
 void launch_fp8_shared_decode_internal(const __nv_bfloat16* x, std::int32_t tokens,
                                        const MoeFfnSpec& spec, const SharedExpertWeights& weights,
@@ -84,6 +84,6 @@ bool can_use_fp8_tma_grouped(const RoutedMoeSpec& spec, const ExpertBankDeviceVi
 void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_scales,
                                  std::int32_t in_group_k, std::int32_t tokens,
                                  const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
-                                 const Fp8MoeScratch& scratch, cudaStream_t stream);
+                                 const Fp8MoeScratch& scratch, int dev, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x::moe

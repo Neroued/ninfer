@@ -10,7 +10,7 @@ namespace {
 
 template <class Schedule, class Output, class Epilogue>
 void launch_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                     cudaStream_t stream) {
+                     int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             q8_a16_sliced_k_mma_kernel<Schedule, true, Output, Epilogue, Q8SlicedKIdentityRows>,
             Schedule::kThreads, Schedule::kSharedBytes)) {
@@ -28,7 +28,7 @@ void launch_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue e
                 constexpr auto kernel =
                     q8_a16_sliced_k_mma_kernel<Schedule, Full, Output, Epilogue,
                                                Q8SlicedKIdentityRows>;
-                const int shared = common::prepare_shared<Schedule::kSharedBytes, kernel>();
+                const int shared = common::prepare_shared<Schedule::kSharedBytes, kernel>(dev);
                 kernel<<<grid, Schedule::kThreads, shared, stream>>>(
                     operands, output, epilogue, Q8SlicedKIdentityRows{}, offset);
                 CUDA_CHECK(cudaGetLastError());
@@ -44,7 +44,7 @@ void launch_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue e
 
 template <class Schedule, class Output, class Epilogue>
 void launch_grouped_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                             cudaStream_t stream) {
+                             int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             q8_a16_grouped_sliced_k_mma_kernel<Schedule, true, Output, Epilogue>,
             Schedule::kThreads, 0)) {
@@ -61,7 +61,7 @@ void launch_grouped_sliced_k(const Q8LinearOperands& operands, Output output, Ep
             const auto launch = [&]<bool Full>() {
                 constexpr auto kernel =
                     q8_a16_grouped_sliced_k_mma_kernel<Schedule, Full, Output, Epilogue>;
-                const int shared = common::prepare_shared<Schedule::kSharedBytes, kernel>();
+                const int shared = common::prepare_shared<Schedule::kSharedBytes, kernel>(dev);
                 kernel<<<grid, Schedule::kThreads, shared, stream>>>(operands, output, epilogue,
                                                                      offset, count);
                 CUDA_CHECK(cudaGetLastError());
@@ -81,13 +81,13 @@ bool dispatch_q8_sliced(std::uint32_t id, const Q8LaunchArgs& a) {
     const Q8LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go_sk = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_sliced_k<S>(ops, out, ep, a.stream);
+            launch_sliced_k<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };
     auto go_gsk = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_grouped_sliced_k<S>(ops, out, ep, a.stream);
+            launch_grouped_sliced_k<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

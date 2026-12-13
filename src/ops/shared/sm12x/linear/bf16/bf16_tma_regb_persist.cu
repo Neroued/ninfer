@@ -7,7 +7,7 @@ bool dispatch_bf16_tma_regb_persist(std::uint32_t id, const Bf16LaunchArgs& a) {
     auto go = [&]<GemmKernelSpec Spec>() {
         with_bf16_output_epilogue(a, [&](auto out, auto ep) {
             launch_bf16_tma_mma<Spec>(a.x, a.w, out, ep, a.split_partials, a.sched, a.m, a.k, a.n,
-                                      a.sm_count, a.stream);
+                                      a.sm_count, a.device_id, a.stream);
         });
         return true;
     };

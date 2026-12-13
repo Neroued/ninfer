@@ -27,14 +27,14 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
     auto go_sliced = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_a16_sliced_k_mma<S>(ops16, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod},
-                                           a.stream, SwiGluBranchRows<S::kBlockRows / 2>{});
+                                           a.device_id, a.stream, SwiGluBranchRows<S::kBlockRows / 2>{});
         });
         return true;
     };
     auto go_a16_mma = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_a16_mma<S>(ops16, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod},
-                                  a.stream, SwiGluRowMajorMmaRows<S>{});
+                                  a.device_id, a.stream, SwiGluRowMajorMmaRows<S>{});
         });
         return true;
     };
@@ -45,7 +45,7 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
         const Fp8A8Operands ops8{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_a8_mma<S>(ops8, bf16_out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod},
-                                 a.stream, SwiGluTokenMajorMmaRows<S>{});
+                                 a.device_id, a.stream, SwiGluTokenMajorMmaRows<S>{});
         });
         return true;
     };
@@ -56,7 +56,7 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
         const Fp8A8Operands ops8{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_a8_tma_mma<S>(ops8, bf16_out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod},
-                                     a.stream, a.a8_ws.partials, a.sm_count,
+                                     a.device_id, a.stream, a.a8_ws.partials, a.sm_count,
                                      SwiGluTokenMajorMmaRows<S>{}, static_cast<int>(a.raster.order),
                                      std::max<int>(1, a.raster.group_size));
         });

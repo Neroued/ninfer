@@ -141,6 +141,7 @@ struct Mxfp8LaunchArgs {
     std::int32_t m                = 0;
     std::int32_t n                = 0;
     std::int32_t k                = 0;
+    int device_id                 = 0;
     cudaStream_t stream           = nullptr;
     float* split_partials         = nullptr;
     RuntimeTileSchedule sched{};

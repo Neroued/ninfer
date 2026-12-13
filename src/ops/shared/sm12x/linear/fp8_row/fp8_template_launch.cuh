@@ -56,7 +56,7 @@ void launch_fp8_a16_simt(const Fp8A16Operands& p, Output output, Epilogue epilog
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_mma(const Fp8A16Operands& p, Output output, Epilogue epilogue,
-                        cudaStream_t stream, Rows rows = {}) {
+                        int dev, cudaStream_t stream, Rows rows = {}) {
     if (sm12x::maybe_capture_occ(
             fp8_a16_mma_kernel<Schedule, true, Output, Epilogue, Rows>,
             Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
@@ -71,7 +71,7 @@ void launch_fp8_a16_mma(const Fp8A16Operands& p, Output output, Epilogue epilogu
         const auto launch = [&]<bool Full>() {
             constexpr auto kernel = fp8_a16_mma_kernel<Schedule, Full, Output, Epilogue, Rows>;
             const int bytes =
-                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>();
+                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>(dev);
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
                 p.x, p.codes, p.scales, output, epilogue, rows, p.rows, p.k, offset, count);
             CUDA_CHECK(cudaGetLastError());
@@ -85,7 +85,7 @@ void launch_fp8_a16_mma(const Fp8A16Operands& p, Output output, Epilogue epilogu
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogue epilogue,
-                                 cudaStream_t stream, Rows rows = {}) {
+                                 int dev, cudaStream_t stream, Rows rows = {}) {
     if (sm12x::maybe_capture_occ(
             fp8_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Rows>,
             Schedule::kThreads, Schedule::kSharedBytes)) {
@@ -100,7 +100,7 @@ void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogu
         throw std::invalid_argument(
             "FP8 sliced-K requires complete row/K tiles and matching tokens");
     constexpr auto kernel = fp8_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Rows>;
-    const int bytes       = common::prepare_shared<Schedule::kSharedBytes, kernel>();
+    const int bytes       = common::prepare_shared<Schedule::kSharedBytes, kernel>(dev);
     common::for_each_token_slice(p.tokens, capacity, [&](int offset, int count) {
         const dim3 grid(p.rows / Schedule::kBlockRows, common::div_up(count, capacity));
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(p, output, epilogue, rows, offset);
@@ -110,7 +110,7 @@ void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogu
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
-                       cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
+                       int dev, cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
     if (sm12x::maybe_capture_occ(
             fp8_a8_mma_kernel<Schedule, true, Epilogue, Output, Rows>,
             Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
@@ -126,7 +126,7 @@ void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
         const auto launch = [&]<bool Full>() {
             constexpr auto kernel = fp8_a8_mma_kernel<Schedule, Full, Epilogue, Output, Rows>;
             const int bytes =
-                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>();
+                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>(dev);
             if (join_pdl) {
                 const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(blocks)),
                                              dim3(Schedule::kThreads),

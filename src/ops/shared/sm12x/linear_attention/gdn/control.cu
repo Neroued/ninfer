@@ -1050,7 +1050,7 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
                              const void* b_weight, const float* a_log, const float* dt_bias,
                              void* normalized_out, float* g_out, float* beta_out,
                              const common::ValidatedGdnControlProj& v_in, const TargetPolicy& policy,
-                             cudaStream_t stream, const void* residual, void* residual_out,
+                             int dev, cudaStream_t stream, const void* residual, void* residual_out,
                              bool pdl_dependent) {
     auto v           = v_in;
     const auto* x_p  = static_cast<const __nv_bfloat16*>(x);
@@ -1174,27 +1174,13 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
             const dim3 grid(static_cast<unsigned>(h_tiles),
                             static_cast<unsigned>(common::div_up(v.tokens, BT)));
             if (pwsk_pdl) {
-                static const bool init_pdl = []() {
-                    CUDA_CHECK(cudaFuncSetAttribute(
-                        gdn_control_proj_paired_wsk_mma_kernel<BT, KW, true>,
-                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(kDynSmem)));
-                    return true;
-                }();
-                (void)init_pdl;
+                common::prepare_shared<kDynSmem, gdn_control_proj_paired_wsk_mma_kernel<BT, KW, true>, true>(dev);
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid, dim3(256), kDynSmem, stream},
                     gdn_control_proj_paired_wsk_mma_kernel<BT, KW, true>, proj_in, aw_p, bw_p,
                     a_log, dt_bias, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens));
             } else {
-                static const bool init_no_pdl = []() {
-                    CUDA_CHECK(cudaFuncSetAttribute(
-                        gdn_control_proj_paired_wsk_mma_kernel<BT, KW, false>,
-                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(kDynSmem)));
-                    return true;
-                }();
-                (void)init_no_pdl;
+                common::prepare_shared<kDynSmem, gdn_control_proj_paired_wsk_mma_kernel<BT, KW, false>, true>(dev);
                 gdn_control_proj_paired_wsk_mma_kernel<BT, KW, false>
                     <<<grid, 256, kDynSmem, stream>>>(proj_in, aw_p, bw_p, a_log, dt_bias, g_out,
                                                       beta_out, v.value_heads, v.hidden_dim,

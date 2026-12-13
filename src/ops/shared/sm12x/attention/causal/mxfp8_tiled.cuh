@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/cuda/primitives/launch.h"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "common/attention/partition.h"
@@ -736,8 +737,8 @@ void launch_causal_mxfp8_tiled_impl(const CausalBatchedLaunchArgs& args, cudaStr
     const dim3 block(256U, 1U, 1U);
 
     auto invoke = [&]<bool DirectOut>() {
-        auto* fn = &causal_mxfp8_tiled_mma_kernel<VIsNvfp4, DirectOut>;
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        constexpr auto fn = &causal_mxfp8_tiled_mma_kernel<VIsNvfp4, DirectOut>;
+        common::prepare_shared<kSmemBytes, fn, true>(args.device_id);
         if (args.k_in != nullptr) {
             const ninfer::pdl::LaunchConfig cfg{
                 .grid               = grid,

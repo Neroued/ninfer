@@ -288,6 +288,7 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                               : CausalPartialView{};
         const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
         CausalBatchedLaunchArgs args{
+            .device_id = q.device_id,
             .q        = q_ptr,
             .k_in     = k_ptr,
             .v_in     = v_ptr,
@@ -324,6 +325,7 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                                 : CausalPartialView{};
             const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
             CausalBatchedLaunchArgs args{
+                .device_id = q.device_id,
                 .q        = q_ptr,
                 .k_in     = k_ptr,
                 .v_in     = v_ptr,
@@ -350,6 +352,7 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                                        geom.query_heads, w, plan.split.pool_splits);
         const bool use_p = partials.acc != nullptr && plan.split.uses_partials;
         CausalBatchedLaunchArgs args{
+            .device_id = q.device_id,
             .q        = q_ptr,
             .k_in     = k_ptr,
             .v_in     = v_ptr,
@@ -451,6 +454,7 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                             : CausalPartialView{};
         const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
         CausalBatchedLaunchArgs sargs{
+            .device_id = q.device_id,
             .q            = q_ptr,
             .k_in         = nullptr,
             .v_in         = nullptr,
@@ -485,6 +489,7 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                                        batch.total_tokens, plan.split.pool_splits);
         const bool use_p = partials.acc != nullptr && plan.split.uses_partials;
         CausalBatchedLaunchArgs largs{
+            .device_id = q.device_id,
             .q                = q_ptr,
             .k_in             = nullptr,
             .v_in             = nullptr,

@@ -230,7 +230,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_mma_
 
 template <class S, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_mxfp8_a8_mma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
-                         cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
+                         int dev, cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
     if (sm12x::maybe_capture_occ(
             mxfp8_a8_mma_kernel<S, true, Output, Epilogue, Rows>,
             S::kThreads, Mxfp8A8Storage<S, Epilogue>::kBytes)) {
@@ -244,7 +244,7 @@ void launch_mxfp8_a8_mma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
     const auto launch = [&]<bool Full>() {
         constexpr int bytes   = Mxfp8A8Storage<S, Epilogue>::kBytes;
         constexpr auto kernel = mxfp8_a8_mma_kernel<S, Full, Output, Epilogue, Rows>;
-        const auto shared     = common::prepare_shared<bytes, kernel>();
+        const auto shared     = common::prepare_shared<bytes, kernel>(dev);
         if (join_pdl) {
             const pdl::LaunchConfig lcfg{dim3(static_cast<unsigned>(grid)), dim3(S::kThreads),
                                          static_cast<std::size_t>(shared), stream};

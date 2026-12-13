@@ -390,7 +390,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void native_fp8_a1
 
 template <class S, class Operands, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue epilogue,
-                                    cudaStream_t stream, Rows rows = {}) {
+                                    int dev, cudaStream_t stream, Rows rows = {}) {
     static_assert(
         !requires(Operands p) { p.x_low; },
         "native FP8 sliced-K requires BF16 or FP32 input storage");
@@ -419,7 +419,7 @@ void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue e
         throw std::invalid_argument("native FP8 sliced-K grid exceeds CUDA grid.x");
     constexpr auto kernel = native_fp8_a16_sliced_k_kernel<S, Input, Scale, Output, Epilogue, Rows>;
     constexpr int bytes   = NativeFp8SlicedKStorage<S, Input, Scale>::kBytes;
-    const auto shared     = common::prepare_shared<bytes, kernel>();
+    const auto shared     = common::prepare_shared<bytes, kernel>(dev);
     kernel<<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(
         p.x, p.codes, static_cast<const Scale*>(p.scales), p.rows, p.k, p.tokens, output, epilogue,
         rows, scale_is_bf16);

@@ -321,7 +321,7 @@ template <GemmKernelSpec Spec, bool Paired = false, class Output, class Epilogue
 inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, Output output,
                                     Epilogue epilogue, float* split_partials,
                                     const RuntimeTileSchedule& sched, std::int32_t m,
-                                    std::int32_t k, std::int32_t n, cudaStream_t stream) {
+                                    std::int32_t k, std::int32_t n, int dev, cudaStream_t stream) {
     constexpr int kSmem = bf16_cpasync_smem_bytes_paired<Spec, Epilogue, Paired>();
     if (sm12x::maybe_capture_occ(
             bf16_cpasync_mma_kernel<Spec, true, true, true, Output, Epilogue, Paired>,
@@ -337,7 +337,7 @@ inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16*
     auto run = [&]<bool FM, bool FN, bool FK>() {
         constexpr auto kernel =
             bf16_cpasync_mma_kernel<Spec, FM, FN, FK, Output, Epilogue, Paired>;
-        common::prepare_shared<kSmem, kernel>();
+        common::prepare_shared<kSmem, kernel>(dev);
         kernel<<<grid, block, kSmem, stream>>>(x, w, output, epilogue, split_partials, sched, m, k, n);
         CUDA_CHECK(cudaGetLastError());
     };

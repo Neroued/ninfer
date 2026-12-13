@@ -292,7 +292,7 @@ template <int Capacity>
 void launch_fp8_row_impl(const __nv_bfloat16* x, const std::uint8_t* codes,
                          const __nv_bfloat16* scales, std::int64_t* out_keys,
                          std::int64_t* partials, const CandidateStageParams& cp, std::int32_t k,
-                         std::int32_t tokens, cudaStream_t stream) {
+                         std::int32_t tokens, int dev, cudaStream_t stream) {
     constexpr int kSmem = []() constexpr {
         struct St {
             alignas(16) std::uint8_t c[2][128][128];
@@ -303,7 +303,7 @@ void launch_fp8_row_impl(const __nv_bfloat16* x, const std::uint8_t* codes,
         return static_cast<int>(a > b ? a : b);
     }();
     constexpr auto kernel = fp8_row_fused_candidates_kernel<Capacity>;
-    (void)common::prepare_shared<kSmem, kernel>();
+    (void)common::prepare_shared<kSmem, kernel>(dev);
     const dim3 grid(static_cast<unsigned>(cp.groups),
                     static_cast<unsigned>(common::div_up(tokens, Capacity)));
     std::int64_t* stage1_dst = (cp.groups == 1) ? out_keys : partials;
@@ -315,7 +315,7 @@ void launch_fp8_row_impl(const __nv_bfloat16* x, const std::uint8_t* codes,
 template <int Capacity>
 void launch_bf16_impl(const __nv_bfloat16* x, const __nv_bfloat16* w, std::int64_t* out_keys,
                       std::int64_t* partials, const CandidateStageParams& cp, std::int32_t k,
-                      std::int32_t tokens, cudaStream_t stream) {
+                      std::int32_t tokens, int dev, cudaStream_t stream) {
     constexpr int kSmem = []() constexpr {
         struct St {
             alignas(16) __nv_bfloat16 w[2][128][64];
@@ -326,7 +326,7 @@ void launch_bf16_impl(const __nv_bfloat16* x, const __nv_bfloat16* w, std::int64
         return static_cast<int>(a > b ? a : b);
     }();
     constexpr auto kernel = bf16_fused_candidates_kernel<Capacity>;
-    (void)common::prepare_shared<kSmem, kernel>();
+    (void)common::prepare_shared<kSmem, kernel>(dev);
     const dim3 grid(static_cast<unsigned>(cp.groups),
                     static_cast<unsigned>(common::div_up(tokens, Capacity)));
     std::int64_t* stage1_dst = (cp.groups == 1) ? out_keys : partials;
@@ -341,15 +341,15 @@ void launch_fused_fp8_row_candidates(const __nv_bfloat16* x, const std::uint8_t*
                                      const __nv_bfloat16* scales, const __nv_bfloat16* bias,
                                      std::int64_t* out_keys, void* workspace, std::int32_t rows,
                                      std::int32_t k, std::int32_t tokens, const CandidateSpec& spec,
-                                     cudaStream_t stream) {
+                                     int dev, cudaStream_t stream) {
     const auto cp  = make_candidate_stage_params(rows, bias, spec);
     auto* partials = reinterpret_cast<std::int64_t*>(workspace);
     if (tokens <= 8) {
-        launch_fp8_row_impl<8>(x, codes, scales, out_keys, partials, cp, k, tokens, stream);
+        launch_fp8_row_impl<8>(x, codes, scales, out_keys, partials, cp, k, tokens, dev, stream);
     } else if (tokens <= 16) {
-        launch_fp8_row_impl<16>(x, codes, scales, out_keys, partials, cp, k, tokens, stream);
+        launch_fp8_row_impl<16>(x, codes, scales, out_keys, partials, cp, k, tokens, dev, stream);
     } else {
-        launch_fp8_row_impl<32>(x, codes, scales, out_keys, partials, cp, k, tokens, stream);
+        launch_fp8_row_impl<32>(x, codes, scales, out_keys, partials, cp, k, tokens, dev, stream);
     }
 }
 
@@ -357,15 +357,15 @@ void launch_fused_bf16_candidates(const __nv_bfloat16* x, const __nv_bfloat16* w
                                   const __nv_bfloat16* bias, std::int64_t* out_keys,
                                   void* workspace, std::int32_t rows, std::int32_t k,
                                   std::int32_t tokens, const CandidateSpec& spec,
-                                  cudaStream_t stream) {
+                                  int dev, cudaStream_t stream) {
     const auto cp  = make_candidate_stage_params(rows, bias, spec);
     auto* partials = reinterpret_cast<std::int64_t*>(workspace);
     if (tokens <= 8) {
-        launch_bf16_impl<8>(x, w, out_keys, partials, cp, k, tokens, stream);
+        launch_bf16_impl<8>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
     } else if (tokens <= 16) {
-        launch_bf16_impl<16>(x, w, out_keys, partials, cp, k, tokens, stream);
+        launch_bf16_impl<16>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
     } else {
-        launch_bf16_impl<32>(x, w, out_keys, partials, cp, k, tokens, stream);
+        launch_bf16_impl<32>(x, w, out_keys, partials, cp, k, tokens, dev, stream);
     }
 }
 

@@ -6,7 +6,7 @@ bool dispatch_q6_tma(std::uint32_t id, const Q6LaunchArgs& a) {
     const Q6LinearOperands ops{a.x, a.codes, a.high, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go = [&]<class S>() {
         with_q6_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q6_a16_tma_prefetch<S>(ops, out, ep, a.split_partials, a.sched, a.stream);
+            launch_q6_a16_tma_prefetch<S>(ops, out, ep, a.split_partials, a.sched, a.device_id, a.stream);
         });
         return true;
     };

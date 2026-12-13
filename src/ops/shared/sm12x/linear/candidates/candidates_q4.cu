@@ -189,7 +189,7 @@ template <int Capacity>
 void launch_q4_impl(const __nv_bfloat16* x, const std::uint8_t* codes, const std::uint8_t* scales,
                     std::int64_t* out_keys, std::int64_t* partials, const CandidateStageParams& cp,
                     std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
-                    cudaStream_t stream) {
+                    int dev, cudaStream_t stream) {
     constexpr int kSmem = []() constexpr {
         struct St {
             alignas(16) std::uint8_t c[2][128][128];
@@ -201,7 +201,7 @@ void launch_q4_impl(const __nv_bfloat16* x, const std::uint8_t* codes, const std
         return static_cast<int>(a > b ? a : b);
     }();
     constexpr auto kernel = q4_fused_candidates_kernel<Capacity>;
-    (void)common::prepare_shared<kSmem, kernel>();
+    (void)common::prepare_shared<kSmem, kernel>(dev);
     const dim3 grid(static_cast<unsigned>(cp.groups),
                     static_cast<unsigned>(common::div_up(tokens, Capacity)));
     std::int64_t* stage1_dst = (cp.groups == 1) ? out_keys : partials;
@@ -216,15 +216,15 @@ void launch_fused_q4_candidates(const __nv_bfloat16* x, const std::uint8_t* code
                                 const std::uint8_t* scales, const __nv_bfloat16* bias,
                                 std::int64_t* out_keys, void* workspace, std::int32_t rows,
                                 std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
-                                const CandidateSpec& spec, cudaStream_t stream) {
+                                const CandidateSpec& spec, int dev, cudaStream_t stream) {
     const auto cp       = make_candidate_stage_params(rows, bias, spec);
     auto* partials      = reinterpret_cast<std::int64_t*>(workspace);
     if (tokens <= 8) {
-        launch_q4_impl<8>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, stream);
+        launch_q4_impl<8>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, dev, stream);
     } else if (tokens <= 16) {
-        launch_q4_impl<16>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, stream);
+        launch_q4_impl<16>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, dev, stream);
     } else {
-        launch_q4_impl<32>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, stream);
+        launch_q4_impl<32>(x, codes, scales, out_keys, partials, cp, k, padded_k, tokens, dev, stream);
     }
 }
 

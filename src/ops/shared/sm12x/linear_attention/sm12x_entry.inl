@@ -415,7 +415,7 @@ void gdn_control_proj(const Tensor& x, const Tensor& a_weight, const Tensor& b_w
                                       static_cast<const float*>(dt_bias.data), nullptr,
                                       static_cast<float*>(out.g.data),
                                       static_cast<float*>(out.beta.data), v,
-                                      target_linear_attention::kPolicy, cuda_stream_of(exec),
+                                      target_linear_attention::kPolicy, exec.device_id(), cuda_stream_of(exec),
                                       nullptr, nullptr, opts.pdl_dependent);
 }
 
@@ -445,7 +445,7 @@ void gdn_norm_control_proj(const Tensor& x, const Tensor& norm_weight, float eps
                                       static_cast<const float*>(dt_bias.data), normalized_out.data,
                                       static_cast<float*>(control_out.g.data),
                                       static_cast<float*>(control_out.beta.data), v,
-                                      target_linear_attention::kPolicy, cuda_stream_of(exec),
+                                      target_linear_attention::kPolicy, exec.device_id(), cuda_stream_of(exec),
                                       residual ? residual->data : nullptr,
                                       residual_out ? residual_out->data : nullptr);
 }

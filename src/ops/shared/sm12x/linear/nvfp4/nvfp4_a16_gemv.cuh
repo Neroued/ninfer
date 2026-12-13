@@ -442,7 +442,7 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
 
 template <class Schedule, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
-                                     cudaStream_t stream) {
+                                     int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>,
             Schedule::kThreads, 0)) {
@@ -463,8 +463,7 @@ inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, E
                          : 0;
     const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows), 1, 1);
     if (smem > 48 * 1024) {
-        CUDA_CHECK(cudaFuncSetAttribute(nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        common::prepare_shared<99 * 1024, nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>>(dev);
     }
     nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>
         <<<grid, Schedule::kThreads, static_cast<std::size_t>(smem), stream>>>(
@@ -474,7 +473,7 @@ inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, E
 
 template <class Schedule, int ActiveTokens, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_simt_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
-                                     cudaStream_t stream) {
+                                     int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>,
             Schedule::kThreads, 0)) {
@@ -496,9 +495,7 @@ inline void launch_nvfp4_a16_simt_rt(const Nvfp4A16Operands& p, Output output, E
     const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                     static_cast<unsigned>(common::div_up(p.tokens, ActiveTokens)), 1);
     if (smem > 48 * 1024) {
-        CUDA_CHECK(cudaFuncSetAttribute(
-            nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        common::prepare_shared<99 * 1024, nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>>(dev);
     }
     nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>
         <<<grid, Schedule::kThreads, static_cast<std::size_t>(smem), stream>>>(

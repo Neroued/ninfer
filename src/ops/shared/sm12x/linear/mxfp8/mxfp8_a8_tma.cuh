@@ -545,7 +545,7 @@ template <class S, bool PaddedCodes = false, class Output, class Epilogue,
           class Rows = Fp8IdentityRows>
 void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
                          float* split_partials, const RuntimeTileSchedule& sched,
-                         cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
+                         int dev, cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
     if (sm12x::occ_probe_active()) [[unlikely]] {
         if constexpr (!Rows::kPaired) {
             constexpr int bytes = Mxfp8TmaStorage<S, false>::kSharedBytes;
@@ -585,7 +585,7 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
             };
             constexpr auto kernel = mxfp8_a8_tma_kernel<S, Full, false, 1, NullSplitKTag, NullSplitKTag, Rows>;
             constexpr int bytes   = Mxfp8TmaStorage<S, false>::kSharedBytes;
-            const auto shared     = common::prepare_shared<bytes, kernel, true>();
+            const auto shared     = common::prepare_shared<bytes, kernel, true>(dev);
             const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(effective_splits));
             const int r_ord = static_cast<int>(sched.raster_order);
             const int r_grp = std::max<int>(1, sched.group_size);
@@ -629,7 +629,7 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
             mxfp8_a8_tma_kernel<S, false, false, 2, Output, Epilogue, Rows>;
         constexpr int bytes = mxfp8_tma_scratch_bytes<S, Epilogue, false> +
                               Mxfp8TmaStorage<S, false>::kBarrierBytes;
-        const auto shared = common::prepare_shared<bytes, kernel, true>();
+        const auto shared = common::prepare_shared<bytes, kernel, true>(dev);
         const int r_ord   = static_cast<int>(sched.raster_order);
         const int r_grp   = std::max<int>(1, sched.group_size);
         if (join_pdl) {
@@ -671,7 +671,7 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
                 mxfp8_a8_tma_kernel<S, Full, TmaScales, 0, Output, ActiveEp, Rows>;
             constexpr int bytes = mxfp8_tma_scratch_bytes<S, ActiveEp, TmaScales> +
                                   Mxfp8TmaStorage<S, TmaScales>::kBarrierBytes;
-            const auto shared = common::prepare_shared<bytes, kernel, true>();
+            const auto shared = common::prepare_shared<bytes, kernel, true>(dev);
             const int r_ord = static_cast<int>(sched.raster_order);
             const int r_grp = std::max<int>(1, sched.group_size);
             if (join_pdl) {

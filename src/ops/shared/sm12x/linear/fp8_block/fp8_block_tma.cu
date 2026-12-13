@@ -6,7 +6,7 @@ bool dispatch_fp8_block_tma(std::uint32_t id, const Fp8BlockLaunchArgs& a) {
     const Fp8BlockA16Operands<> ops{a.x, a.codes, a.scales, a.m, a.k, a.n, a.scale_is_bf16};
     auto go = [&]<class S>() {
         with_fp8_block_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_block_a16_tma<S>(ops, out, make_cta_warp_store<true>(ep), a.stream);
+            launch_fp8_block_a16_tma<S>(ops, out, make_cta_warp_store<true>(ep), a.device_id, a.stream);
         });
         return true;
     };

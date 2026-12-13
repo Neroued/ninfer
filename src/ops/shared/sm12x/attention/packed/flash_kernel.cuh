@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/cuda/primitives/launch.h"
 #include "cuda_bridge.h"
 #include "common/attention/operands.h"
 #include "shared/cuda/primitives/convert.cuh"
@@ -470,10 +471,10 @@ inline void launch_packed_flash_mma(const Tensor& q, const Tensor& k, const Tens
                                     float* lse_out, Tensor& out, cudaStream_t stream) {
     if (query_tiles <= 0) { return; }
     constexpr bool kRegQ = (D <= 72 && Br <= 64);
-    const std::size_t smem_elems =
+    constexpr std::size_t smem_elems =
         kRegQ ? static_cast<std::size_t>(std::max(Br, 2 * Bc)) * PaddedD
               : static_cast<std::size_t>(Br + 2 * Bc) * PaddedD;
-    const std::size_t smem = smem_elems * sizeof(__nv_bfloat16);
+    constexpr std::size_t smem = smem_elems * sizeof(__nv_bfloat16);
     const auto* qp         = static_cast<const __nv_bfloat16*>(q.data);
     const auto* kp         = static_cast<const __nv_bfloat16*>(k.data);
     const auto* vp         = static_cast<const __nv_bfloat16*>(v.data);
@@ -492,20 +493,14 @@ inline void launch_packed_flash_mma(const Tensor& q, const Tensor& k, const Tens
     const dim3 grid(static_cast<unsigned>(query_tiles), static_cast<unsigned>(g.query_heads), 1U);
     const dim3 block(static_cast<unsigned>(Br * 2), 1U, 1U);
     if (aligned) {
-        auto* fn = packed_flash_mma_kernel<Br, Bc, PaddedD, MinBlocks, D, Causal, true>;
-        if (smem > 48U * 1024U) {
-            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(smem)));
-        }
+        constexpr auto fn = packed_flash_mma_kernel<Br, Bc, PaddedD, MinBlocks, D, Causal, true>;
+        common::prepare_shared<smem, fn>(q.device_id);
         fn<<<grid, block, smem, stream>>>(qp, kp, vp, tiles, desc.tokens, uniform_seg,
                                           g.query_heads, g.group_size(), desc.scale, qs, ks, vs,
                                           lse_out, op);
     } else {
-        auto* fn = packed_flash_mma_kernel<Br, Bc, PaddedD, MinBlocks, D, Causal, false>;
-        if (smem > 48U * 1024U) {
-            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(smem)));
-        }
+        constexpr auto fn = packed_flash_mma_kernel<Br, Bc, PaddedD, MinBlocks, D, Causal, false>;
+        common::prepare_shared<smem, fn>(q.device_id);
         fn<<<grid, block, smem, stream>>>(qp, kp, vp, tiles, desc.tokens, uniform_seg,
                                           g.query_heads, g.group_size(), desc.scale, qs, ks, vs,
                                           lse_out, op);

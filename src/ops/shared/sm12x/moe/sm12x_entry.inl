@@ -19,7 +19,8 @@
 #include "shared/sm12x/moe/sm12x_dispatch.h"
 
 #include <cuda_bf16.h>
-#include <optional>
+#include <memory>
+#include <vector>
 #include <stdexcept>
 
 namespace ninfer::ops {
@@ -129,7 +130,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  mid_fp32, nullptr, nullptr, nullptr, nullptr,
-                                                 shared_out, pol.fp8_small_t_limit, cuda_stream_of(exec));
+                                                 shared_out, pol.fp8_small_t_limit, exec.device_id(), cuda_stream_of(exec));
         } else {
             auto* in_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * H).data);
             void* in_scales = ws.alloc_bytes(
@@ -140,7 +141,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  nullptr, in_codes, in_scales, mid_codes,
                                                  mid_scales, shared_out, pol.fp8_small_t_limit,
-                                                 cuda_stream_of(exec));
+                                                 exec.device_id(), cuda_stream_of(exec));
         }
         return shared_out;
     }
@@ -166,19 +167,15 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
     throw std::runtime_error("routed_moe: unsupported shared expert weight format");
 }
 
-// One host submitter owns a complete fork/join sequence. In eager mode
-// retain only its most recent (device, stream) pair. A wait captures the
-// event state at submission, so later records cannot change earlier waits.
+// Each submitting thread owns its fork/join resources per device, so concurrent
+// graph captures on different threads cannot connect through an event. A wait
+// binds to the record at submission, and captured edges survive event reuse.
 struct SharedAuxStream {
-    int device;
-    cudaStream_t main;
     cudaStream_t stream = nullptr;
     cudaEvent_t fork_ev = nullptr;
     cudaEvent_t join_ev = nullptr;
 
-    explicit SharedAuxStream(const ExecutionView& exec)
-        : device(exec.device_id()), main(cuda_stream_of(exec)) {
-        DeviceScope scope(device);
+    SharedAuxStream() {
         try {
             CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
             CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming));
@@ -199,7 +196,7 @@ struct SharedAuxStream {
     }
 
     template <class Shared, class Route>
-    void run(Shared shared, Route route, bool capturing) const {
+    void run(cudaStream_t main, Shared shared, Route route) const {
         CUDA_CHECK(cudaEventRecord(fork_ev, main));
         CUDA_CHECK(cudaStreamWaitEvent(stream, fork_ev, 0));
         try {
@@ -212,7 +209,11 @@ struct SharedAuxStream {
             // shared launch was only partially submitted or routing failed.
             if (cudaEventRecord(join_ev, stream) != cudaSuccess ||
                 cudaStreamWaitEvent(main, join_ev, 0) != cudaSuccess) {
-                if (!capturing) { (void)cudaStreamSynchronize(stream); }
+                cudaStreamCaptureStatus status;
+                if (cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
+                    status == cudaStreamCaptureStatusNone) {
+                    (void)cudaStreamSynchronize(stream);
+                }
             }
             throw;
         }
@@ -345,7 +346,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
             exec.multiprocessor_count(), pol.hw.l2_bytes, pol.grouped_waves_per_sm,
             pol.nvfp4_tma_min_avg_load, pol.compact_sm_schedule, tile_n, use_atomic,
-            cuda_stream_of(exec));
+            exec.device_id(), cuda_stream_of(exec));
         return;
     }
 
@@ -401,7 +402,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             has_preq_a8 ? preq.fp8_group_k : 0, tokens, spec, experts, route_ids, route_weights,
             dsubset, validity, opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data,
             out.dtype, epilogue, sc, exec.multiprocessor_count(), pol.grouped_waves_per_sm, tile_n,
-            use_atomic, cuda_stream_of(exec));
+            use_atomic, exec.device_id(), cuda_stream_of(exec));
         return;
     }
 
@@ -444,7 +445,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
             opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
             exec.multiprocessor_count(), pol.grouped_waves_per_sm, pol.compact_sm_schedule,
-            tile_n, use_atomic, cuda_stream_of(exec));
+            tile_n, use_atomic, exec.device_id(), cuda_stream_of(exec));
         return;
     }
 
@@ -860,19 +861,12 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
                                   spec.routing.has_shared_gate ? &shared_coeff_t : nullptr,
                                   workspace, exec, opts, true);
         };
-        cudaStreamCaptureStatus status;
-        CUDA_CHECK(cudaStreamIsCapturing(cuda_stream_of(exec), &status));
-        if (status == cudaStreamCaptureStatusNone) {
-            static thread_local std::optional<SharedAuxStream> aux;
-            if (!aux || aux->device != exec.device_id() || aux->main != cuda_stream_of(exec)) {
-                aux.emplace(exec);
-            }
-            aux->run(launch_shared, launch_route, false);
-        } else {
-            // Default event waits capture graph edges. Neither the events nor
-            // the joined stream are referenced by graph replay.
-            SharedAuxStream(exec).run(launch_shared, launch_route, true);
-        }
+        static thread_local std::vector<std::unique_ptr<SharedAuxStream>> by_device;
+        const auto dev = static_cast<std::size_t>(exec.device_id());
+        if (dev >= by_device.size()) { by_device.resize(dev + 1); }
+        auto& aux = by_device[dev];
+        if (!aux) { aux = std::make_unique<SharedAuxStream>(); }
+        aux->run(cuda_stream_of(exec), launch_shared, launch_route);
         pre_shared_out = sh_out;
     } else {
         run_route_tokens_impl(x, spec.routing, weights.routing, routes,

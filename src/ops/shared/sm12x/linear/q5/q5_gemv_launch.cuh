@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/cuda/primitives/launch.h"
 #include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "common/numeric/math.h"
 #include "cuda_bridge.h"
@@ -10,7 +11,7 @@ namespace ninfer::ops::sm12x::q5 {
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
           bool Paired = false, class Output, class Epilogue>
 void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
-                        cudaStream_t stream) {
+                        int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             q5_a16_gemv_kernel<Schedule, true, Output, Epilogue, TriggerPdl, JoinPdl, Paired>,
             Schedule::kThreads, 0)) {
@@ -34,22 +35,18 @@ void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogu
                              (operands.padded_k / 64) % 8 == 0 &&
                              reinterpret_cast<std::uintptr_t>(operands.scales) % 16 == 0;
     const auto launch = [&]<bool WideScales>() {
+        constexpr auto fn =
+            q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl, Paired>;
+        if (shared_bytes + Schedule::kSharedBytes > 48 * 1024) {
+            common::prepare_shared<99 * 1024 - Schedule::kSharedBytes, fn, true>(dev);
+        }
         if constexpr (Dependent) {
             CUDA_CHECK(pdl::launch_dependent(
                 {grid, block, shared_bytes, stream},
-                q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl,
-                                   Paired>,
+                fn,
                 operands.x, operands.codes, operands.high, operands.scales, output, epilogue,
                 operands.rows, operands.k, operands.padded_k));
         } else {
-            constexpr auto fn =
-                q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl,
-                                   Paired>;
-            if (shared_bytes + Schedule::kSharedBytes > 48 * 1024) {
-                CUDA_CHECK(cudaFuncSetAttribute(
-                    fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(shared_bytes)));
-            }
             fn<<<grid, block, shared_bytes, stream>>>(
                     operands.x, operands.codes, operands.high, operands.scales, output, epilogue,
                     operands.rows, operands.k, operands.padded_k);

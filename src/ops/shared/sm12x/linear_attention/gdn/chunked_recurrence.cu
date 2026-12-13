@@ -8,7 +8,6 @@
 #include "shared/sm12x/linear_attention/core/state_io.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
-#include <atomic>
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -261,32 +260,17 @@ void gdn_chunk_recurrence_kernel(
     }
 }
 
-template <int SharedBytes>
-void opt_in_smem_once(const void* kernel, std::atomic<std::uint64_t>& mask_atom) {
-    if constexpr (SharedBytes > 48 * 1024) {
-        int device = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        const std::uint64_t bit = (device >= 0 && device < 64) ? (std::uint64_t{1} << device) : 0;
-        if ((mask_atom.load(std::memory_order_acquire) & bit) == 0) {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            SharedBytes));
-            if (bit) { mask_atom.fetch_or(bit, std::memory_order_release); }
-        }
-    }
-}
-
 template <int DV, int Stages, bool Ragged, class StateT>
 void launch_gdn_rec_kernel(dim3 grid, const GdnKernelArgs& args, const GdnQkChunk* qk_ws,
                            const GdnControlChunk* ctrl_ws, std::int32_t win_begin,
                            std::int32_t win_count, std::int32_t win_idx, float* carry_base,
                            const std::int32_t* cu_seqlens,
                            const common::RaggedChunkHeader* ragged_header,
-                           const common::RaggedChunkEntry* ragged_entries, cudaStream_t stream) {
+                           const common::RaggedChunkEntry* ragged_entries, int dev, cudaStream_t stream) {
     constexpr int kSmem    = static_cast<int>(sizeof(GdnRecurrenceShared<DV, Stages>));
     constexpr int kThreads = (DV / 8 + 1) * 32;
-    static std::atomic<std::uint64_t> configured{0};
-    auto* fn = &gdn_chunk_recurrence_kernel<DV, Stages, Ragged, StateT>;
-    opt_in_smem_once<kSmem>(reinterpret_cast<const void*>(fn), configured);
+    constexpr auto fn = &gdn_chunk_recurrence_kernel<DV, Stages, Ragged, StateT>;
+    common::prepare_shared<kSmem, fn>(dev);
     CUDA_CHECK(pdl::launch_dependent({grid, dim3(kThreads), kSmem, stream}, fn, args, qk_ws,
                                      ctrl_ws, win_begin, win_count, win_idx, carry_base, cu_seqlens,
                                      ragged_header, ragged_entries));
@@ -298,16 +282,16 @@ void dispatch_gdn_recurrence(int value_tile, int stages, dim3 grid, const GdnKer
                              std::int32_t win_begin, std::int32_t win_count, std::int32_t win_idx,
                              float* carry_base, const std::int32_t* cu_seqlens,
                              const common::RaggedChunkHeader* ragged_header,
-                             const common::RaggedChunkEntry* ragged_entries, cudaStream_t stream) {
+                             const common::RaggedChunkEntry* ragged_entries, int dev, cudaStream_t stream) {
     const auto d_state = [&]<int DV, int St>() {
         if (args.state_dtype == DType::BF16) {
             launch_gdn_rec_kernel<DV, St, Ragged, __nv_bfloat16>(
                 grid, args, qk_ws, ctrl_ws, win_begin, win_count, win_idx, carry_base, cu_seqlens,
-                ragged_header, ragged_entries, stream);
+                ragged_header, ragged_entries, dev, stream);
         } else {
             launch_gdn_rec_kernel<DV, St, Ragged, float>(
                 grid, args, qk_ws, ctrl_ws, win_begin, win_count, win_idx, carry_base, cu_seqlens,
-                ragged_header, ragged_entries, stream);
+                ragged_header, ragged_entries, dev, stream);
         }
     };
     const auto d_tile = [&]<int St>() {
@@ -345,7 +329,7 @@ void launch_gdn_chunked_single(const GdnKernelArgs& args,
                                           nullptr, nullptr, nullptr, stream);
         dispatch_gdn_recurrence<false>(value_tile, policy.chunk_stages, rec_grid, args, qk_ws,
                                        ctrl_ws, win_begin, win_count, win_idx, carry, nullptr,
-                                       nullptr, nullptr, stream);
+                                       nullptr, nullptr, scratch.device_id, stream);
     }
 }
 
@@ -386,7 +370,7 @@ void launch_gdn_chunked_ragged(const GdnKernelArgs& args, const std::int32_t* cu
                                           cu_seqlens, header, entries, stream);
         dispatch_gdn_recurrence<true>(value_tile, policy.chunk_stages, rec_grid, args, qk_ws,
                                       ctrl_ws, win_begin, win_count, win_idx, carry, cu_seqlens,
-                                      header, entries, stream);
+                                      header, entries, scratch.device_id, stream);
     }
 }
 

@@ -59,7 +59,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               MoeEpilogue epilogue, const Nvfp4MoeScratch& scratch, int sm_count,
                               std::size_t l2_bytes, int grouped_waves_per_sm,
                               int tma_min_avg_load, bool compact_sm_schedule, int tile_n,
-                              bool use_atomic, cudaStream_t stream);
+                              bool use_atomic, int dev, cudaStream_t stream);
 
 // Warp-specialized SM120 TMA NVFP4 / NVFP4_MUL Grouped MMA (GateUp + Down, Swizzled & Csf32).
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
@@ -71,7 +71,7 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                                    std::int32_t mid_scale_stride, std::int32_t tokens,
                                    const RoutedMoeSpec& spec, const MoeExpertsView& experts,
                                    const Nvfp4MoeScratch& scratch, int tma_cols, int sm_count,
-                                   std::size_t l2_bytes, cudaStream_t stream);
+                                   std::size_t l2_bytes, int dev, cudaStream_t stream);
 
 // Dense NVFP4 / NVFP4_MUL Shared Expert (Swizzled & Csf32, all 5 activations).
 void launch_nvfp4_shared_expert(const __nv_bfloat16* x, std::int32_t tokens,

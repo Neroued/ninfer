@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/cuda/primitives/launch.h"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
@@ -478,9 +479,8 @@ inline void launch_bf16_tiled_for_d(const CausalBatchedLaunchArgs& args, cudaStr
     static_assert(kSmem <= 99 * 1024);
 
     auto run_tiled = [&]<bool Swa>() {
-        auto* fn = bf16_tiled_mma_kernel<D, Br, Bc, VIsF16, Swa>;
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(kSmem)));
+        constexpr auto fn = bf16_tiled_mma_kernel<D, Br, Bc, VIsF16, Swa>;
+        common::prepare_shared<kSmem, fn, true>(args.device_id);
         if (args.k_in != nullptr) {
             const ninfer::pdl::LaunchConfig cfg{grid, dim3((Br / 16) * 32), kSmem, stream};
             CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, fn, args));

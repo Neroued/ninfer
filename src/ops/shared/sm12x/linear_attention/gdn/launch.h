@@ -84,7 +84,7 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
                              const void* b_weight, const float* a_log, const float* dt_bias,
                              void* normalized_out, float* g_out, float* beta_out,
                              const common::ValidatedGdnControlProj& v, const TargetPolicy& policy,
-                             cudaStream_t stream, const void* residual = nullptr,
+                             int dev, cudaStream_t stream, const void* residual = nullptr,
                              void* residual_out = nullptr, bool pdl_dependent = false);
 
 } // namespace ninfer::ops::sm12x::linear_attn

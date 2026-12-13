@@ -18,7 +18,6 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1424,7 +1423,7 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
                        int num_seqs, int width, int max_count, int total_tasks, bool is_ragged,
                        int h_dim, int head_dim, int hkv, int rotary_dim, float eps, float log_theta,
                        float attn_scale, const float* inv_freq_ptr, bool interleaved,
-                       bool unit_offset, bool store_v_as_f16, int sm_count, cudaStream_t stream) {
+                       bool unit_offset, bool store_v_as_f16, int sm_count, int dev, cudaStream_t stream) {
     const int kv_rows        = hkv * head_dim;
     const int num_layers     = batch.num_layers;
     const int total_rows     = 2 * num_layers * kv_rows;
@@ -1503,36 +1502,17 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
                     constexpr int kSmem    = kvmat_tma_shared_bytes<BM, BN, 64, Stages>();
                     const int mt           = common::div_up(kv_rows, BM);
                     const int nt           = common::div_up(total_tasks, BN);
-                    static std::atomic<int> s_cached_l2[16]{};
-                    int dev_id = 0;
-                    (void)cudaGetDevice(&dev_id);
-                    int l2_bytes = 24 * 1024 * 1024;
-                    if (dev_id >= 0 && dev_id < 16) {
-                        int cached = s_cached_l2[dev_id].load(std::memory_order_relaxed);
-                        if (cached <= 0) {
-                            int attr = 0;
-                            if (cudaDeviceGetAttribute(&attr, cudaDevAttrL2CacheSize, dev_id) ==
-                                    cudaSuccess &&
-                                attr > 0) {
-                                cached = attr;
-                            } else {
-                                cached = 24 * 1024 * 1024;
-                            }
-                            s_cached_l2[dev_id].store(cached, std::memory_order_relaxed);
-                        }
-                        l2_bytes = cached;
-                    }
                     const std::size_t x_tile_bytes =
                         static_cast<std::size_t>(BN) * static_cast<std::size_t>(h_dim) * 2U;
                     const std::size_t l2_budget =
-                        (static_cast<std::size_t>(l2_bytes) * 55U) / 100U;
+                        (common::target_chip_profile(dev).l2_bytes * 55U) / 100U;
                     const int target_gn = std::max(
                         4, static_cast<int>(l2_budget / std::max<std::size_t>(x_tile_bytes, 1U)));
                     const int group_n = std::min(nt, target_gn);
                     const dim3 g(static_cast<unsigned>(mt * nt * 2 * num_layers));
                     constexpr auto kfn =
                         context_kv_bf16_tma_kernel<BM, BN, 64, WM, WN, Stages, MinBlk>;
-                    const int sm = common::prepare_shared<kSmem, kfn, true>();
+                    const int sm = common::prepare_shared<kSmem, kfn, true>(dev);
                     kfn<<<g, kThreads, sm, stream>>>(descs, batch, positions_ptr, cu_seqlens_ptr,
                                                      counts_ptr, scratch, num_seqs, width,
                                                      max_count, total_tasks, is_ragged, h_dim,
@@ -1567,7 +1547,7 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
             const dim3 g(gx, gy, static_cast<unsigned>(2 * num_layers * (Split ? sk : 1)));
             constexpr auto kfn =
                 context_kv_proj_mma_kernel<QT, BM, BN, BK, WM, WN, Stages, Split, Contig, MinBlk>;
-            const int sm = common::prepare_shared<kSmem, kfn, true>();
+            const int sm = common::prepare_shared<kSmem, kfn, true>(dev);
             kfn<<<g, kThreads, sm, stream>>>(ctx_ptr, positions_ptr, cu_seqlens_ptr, counts_ptr,
                                              batch, scratch, num_seqs, width, max_count,
                                              total_tasks, is_ragged, h_dim, head_dim, kv_rows,

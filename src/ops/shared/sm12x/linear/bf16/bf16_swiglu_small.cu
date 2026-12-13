@@ -22,7 +22,7 @@ bool dispatch_bf16_swiglu_small(std::uint32_t id, const Bf16LaunchArgs& a, float
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_bf16_sliced_k_mma<Spec, true>(
                 a.x, a.w, out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.sched, a.m, a.k, a.n,
-                a.stream);
+                a.device_id, a.stream);
         });
         return true;
     };
@@ -30,7 +30,7 @@ bool dispatch_bf16_swiglu_small(std::uint32_t id, const Bf16LaunchArgs& a, float
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_bf16_cpasync_mma<Spec, true>(
                 a.x, a.w, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.split_partials, a.sched,
-                a.m, a.k, a.n, a.stream);
+                a.m, a.k, a.n, a.device_id, a.stream);
         });
         return true;
     };

@@ -9,7 +9,7 @@ namespace {
 
 template <class Schedule, class Output, class Epilogue>
 void launch_sliced_k(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
-                     cudaStream_t stream) {
+                     int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             nvfp4_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Nvfp4IdentityRows>,
             Schedule::kThreads, Schedule::kSharedBytes)) {
@@ -22,7 +22,7 @@ void launch_sliced_k(const Nvfp4A16Operands& p, Output output, Epilogue epilogue
     }
     constexpr auto kernel =
         nvfp4_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Nvfp4IdentityRows>;
-    const int bytes = common::prepare_shared<Schedule::kSharedBytes, kernel>();
+    const int bytes = common::prepare_shared<Schedule::kSharedBytes, kernel>(dev);
     common::for_each_token_slice(p.tokens, capacity, [&](int offset, int count) {
         const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                         static_cast<unsigned>(common::div_up(count, capacity)));
@@ -39,19 +39,19 @@ bool dispatch_nvfp4_a16_small(std::uint32_t id, const Nvfp4LaunchArgs& a) {
 
     auto go_gemv = [&]<class S>() {
         with_nvfp4_output_epilogue(a, [&](auto out, auto ep) {
-            launch_nvfp4_a16_gemv_rt<S>(ops, out, ep, a.stream);
+            launch_nvfp4_a16_gemv_rt<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };
     auto go_simt = [&]<class S, int ActiveTokens>() {
         with_nvfp4_output_epilogue(a, [&](auto out, auto ep) {
-            launch_nvfp4_a16_simt_rt<S, ActiveTokens>(ops, out, ep, a.stream);
+            launch_nvfp4_a16_simt_rt<S, ActiveTokens>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };
     auto go_sliced = [&]<class S>() {
         with_nvfp4_output_epilogue(a, [&](auto out, auto ep) {
-            launch_sliced_k<S>(ops, out, ep, a.stream);
+            launch_sliced_k<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

@@ -539,7 +539,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
 template <class Schedule, bool PairedRows = false, class Output, class Epilogue>
 void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogue epilogue,
                              float* split_partials, const RuntimeTileSchedule& sched,
-                             cudaStream_t stream, bool join_pdl = false) {
+                             int dev, cudaStream_t stream, bool join_pdl = false) {
     if (sm12x::occ_probe_active()) [[unlikely]] {
         if constexpr (!PairedRows) {
             constexpr int bytes = Schedule::kSharedBytes;
@@ -602,7 +602,7 @@ void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogu
                 constexpr auto kernel =
                     fp8_block_a8_tma_kernel<Schedule, Full, 1, NullSplitKTag, NullSplitKTag>;
                 constexpr int bytes = Schedule::kSharedBytes;
-                (void)common::prepare_shared<bytes, kernel>();
+                (void)common::prepare_shared<bytes, kernel>(dev);
                 if (join_pdl) {
                     const pdl::LaunchConfig lcfg{grid, dim3(Schedule::kThreads),
                                                  static_cast<std::size_t>(bytes), stream};
@@ -628,7 +628,7 @@ void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogu
             const auto go       = [&]<bool Full>(std::bool_constant<Full>) {
                 constexpr auto kernel = fp8_block_a8_tma_kernel<Schedule, Full, 2, Output, Epilogue>;
                 constexpr int bytes   = Schedule::kSharedBytes;
-                (void)common::prepare_shared<bytes, kernel>();
+                (void)common::prepare_shared<bytes, kernel>(dev);
                 if (join_pdl) {
                     const pdl::LaunchConfig lcfg{dim3(grid), dim3(Schedule::kThreads),
                                                  static_cast<std::size_t>(bytes), stream};
@@ -653,7 +653,7 @@ void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogu
             const auto go       = [&]<bool Full>(std::bool_constant<Full>) {
                 constexpr auto kernel = fp8_block_a8_tma_kernel<Schedule, Full, 0, Output, Epilogue>;
                 constexpr int bytes   = Schedule::kSharedBytes;
-                (void)common::prepare_shared<bytes, kernel>();
+                (void)common::prepare_shared<bytes, kernel>(dev);
                 if (join_pdl) {
                     const pdl::LaunchConfig lcfg{dim3(grid), dim3(Schedule::kThreads),
                                                  static_cast<std::size_t>(bytes), stream};
@@ -674,7 +674,7 @@ void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogu
             constexpr auto kernel =
                 fp8_block_a8_tma_kernel<Schedule, Full, 0, Output, Epilogue, true>;
             constexpr int bytes = fp8_block_a8_shared_bytes<Schedule, Epilogue>;
-            (void)common::prepare_shared<bytes, kernel>();
+            (void)common::prepare_shared<bytes, kernel>(dev);
             if (join_pdl) {
                 const pdl::LaunchConfig lcfg{dim3(grid), dim3(Schedule::kThreads),
                                              static_cast<std::size_t>(bytes), stream};

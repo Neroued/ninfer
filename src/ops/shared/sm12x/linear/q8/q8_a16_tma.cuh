@@ -501,7 +501,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
 template <class Schedule, class RowPolicy = Q8MmaIdentityRows<Schedule>, class Output,
           class Epilogue>
 void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                           cudaStream_t stream, int output_tokens = 0,
+                           int dev, cudaStream_t stream, int output_tokens = 0,
                            int raster_order = -1, int group_size = 1) {
     if (sm12x::maybe_capture_occ(
             q8_a16_tma_mma_kernel<Schedule, true, Output, Epilogue, RowPolicy>,
@@ -541,7 +541,7 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
                 q8_a16_tma_mma_kernel<Schedule, Full, Output, Epilogue, RowPolicy>;
             constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
             static_assert(bytes >= sizeof(Q8A16TmaStorage<Schedule>) && bytes <= 99 * 1024);
-            (void)common::prepare_shared<bytes, kernel>();
+            (void)common::prepare_shared<bytes, kernel>(dev);
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands, maps, output, epilogue,
                                                                 offset, count, raster_order,
                                                                 group_size);

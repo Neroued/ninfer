@@ -251,7 +251,7 @@ template <GemmKernelSpec Spec, bool Paired = false, class Output, class Epilogue
 inline void launch_bf16_sliced_k_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, Output output,
                                      Epilogue epilogue, const RuntimeTileSchedule& sched,
                                      std::int32_t m, std::int32_t k, std::int32_t n,
-                                     cudaStream_t stream) {
+                                     int dev, cudaStream_t stream) {
     constexpr int kBlockK  = Spec.tile.k * Spec.warp.k_warps;
     constexpr int kSmem    = bf16_sliced_k_smem_bytes<Spec>();
     if (sm12x::maybe_capture_occ(
@@ -268,7 +268,7 @@ inline void launch_bf16_sliced_k_mma(const __nv_bfloat16* x, const __nv_bfloat16
     auto run = [&]<bool FM, bool FN, bool FK>() {
         constexpr auto kernel =
             bf16_sliced_k_mma_kernel<Spec, FM, FN, FK, Output, Epilogue, Paired>;
-        common::prepare_shared<kSmem, kernel>();
+        common::prepare_shared<kSmem, kernel>(dev);
         kernel<<<grid, block, kSmem, stream>>>(x, w, output, epilogue, sched, m, k, n);
         CUDA_CHECK(cudaGetLastError());
     };

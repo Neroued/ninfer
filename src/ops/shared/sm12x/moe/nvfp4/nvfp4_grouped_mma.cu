@@ -1,3 +1,4 @@
+#include "shared/cuda/primitives/launch.h"
 #include "shared/sm12x/moe/nvfp4/launch.h"
 
 #include "cuda_bridge.h"
@@ -762,7 +763,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               MoeEpilogue epilogue, const Nvfp4MoeScratch& scratch, int sm_count,
                               std::size_t l2_bytes, int grouped_waves_per_sm,
                               int tma_min_avg_load, bool compact_sm_schedule, int tile_n,
-                              bool use_atomic, cudaStream_t stream) {
+                              bool use_atomic, int dev, cudaStream_t stream) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     const std::int32_t K = spec.top_k;
@@ -814,7 +815,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     if (use_tma) {
         launch_nvfp4_tma_grouped_pair(in_codes, in_scales, in_scale_stride, in_quant_div,
                                       mid_scale_stride, tokens, spec, experts, scratch,
-                                      tma_cols, sm_count, l2_bytes, stream);
+                                      tma_cols, sm_count, l2_bytes, dev, stream);
     } else {
         const bool small_sm   = compact_sm_schedule;
         const std::int64_t avg_load =
@@ -856,11 +857,10 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                     auto run_gu = [&]<int KStep, int Stages>() {
                         using Tile = Nvfp4MmaTile<TN, KStep, Stages>;
                         constexpr int kSmem = static_cast<int>(sizeof(Tile));
-                        auto k = nvfp4_grouped_gate_up_mma_kernel<TN, KStep, Stages, IsCsf,
+                        constexpr auto k = nvfp4_grouped_gate_up_mma_kernel<TN, KStep, Stages, IsCsf,
                                                                   decltype(act)>;
                         if constexpr (kSmem > 48 * 1024) {
-                            CUDA_CHECK(cudaFuncSetAttribute(
-                                k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+                            common::prepare_shared<kSmem, k>(dev);
                         }
                         k<<<gu_blocks, Tile::kThreads, kSmem, stream>>>(
                             in_codes, in_scales, in_scale_stride, in_scale_tile_t, per_assignment,
@@ -894,10 +894,9 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                     auto run_dn = [&]<int KStep, int Stages>() {
                         using Tile = Nvfp4MmaTile<TN, KStep, Stages>;
                         constexpr int kSmem = static_cast<int>(sizeof(Tile));
-                        auto k = nvfp4_grouped_down_mma_kernel<TN, KStep, Stages, Atomic, IsCsf>;
+                        constexpr auto k = nvfp4_grouped_down_mma_kernel<TN, KStep, Stages, Atomic, IsCsf>;
                         if constexpr (kSmem > 48 * 1024) {
-                            CUDA_CHECK(cudaFuncSetAttribute(
-                                k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+                            common::prepare_shared<kSmem, k>(dev);
                         }
                         k<<<dn_blocks, Tile::kThreads, kSmem, stream>>>(
                             scratch.mid_codes, scratch.mid_scales, mid_scale_stride,

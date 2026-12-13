@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/cuda/primitives/launch.h"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
@@ -755,10 +756,9 @@ inline void launch_bf16_grouped_for_dg(const CausalBatchedLaunchArgs& args, cuda
         constexpr std::size_t dyn_smem = sizeof(Storage) > 48 * 1024 ? sizeof(Storage) : 0;
 
         auto run = [&]<bool App, bool Swa>() {
-            auto* fn = bf16_grouped_mma_kernel<D, GroupSize, VIsF16, S, App, Swa>;
+            constexpr auto fn = bf16_grouped_mma_kernel<D, GroupSize, VIsF16, S, App, Swa>;
             if constexpr (dyn_smem > 0) {
-                CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                static_cast<int>(dyn_smem)));
+                common::prepare_shared<dyn_smem, fn, true>(args.device_id);
             }
             fn<<<grid, S::kThreads, dyn_smem, stream>>>(args);
         };

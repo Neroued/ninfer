@@ -69,7 +69,7 @@ void launch_a4_tma_runtime_split(const Nvfp4LaunchArgs& a, int splits, Output ou
     const int total_k256 = p.k / 256;
     const int eff_splits = std::min(splits, total_k256);
     if (eff_splits <= 1) {
-        launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.stream,
+        launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.device_id, a.stream,
                                           static_cast<int>(a.raster.order),
                                           std::max<int>(1, a.raster.group_size),
                                           Nvfp4IdentityRows{}, use_pdl);
@@ -86,7 +86,7 @@ void launch_a4_tma_runtime_split(const Nvfp4LaunchArgs& a, int splits, Output ou
         constexpr auto kernel =
             nvfp4_a4_tma_kernel<Schedule, Nvfp4A4PartialStore, Nvfp4A4PartialOutput,
                                 Nvfp4IdentityRows, Nvfp4A4TmaDescriptors, Pdl, true>;
-        (void)common::prepare_shared<smem, kernel, true>();
+        (void)common::prepare_shared<smem, kernel, true>(a.device_id);
         common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
             const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                             static_cast<unsigned>(common::div_up(count, Schedule::kBlockTokens)),
@@ -136,7 +136,7 @@ void launch_a4_tma_direct(const Nvfp4LaunchArgs& a, Output output, Epilogue epil
     const Nvfp4A4Operands p{a.a4_ws.codes, a.a4_ws.scales, a.codes, a.scales,
                             a.m,           a.k,            a.n,     a.alpha,
                             Schedule::kScaleLayout};
-    launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.stream,
+    launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.device_id, a.stream,
                                       static_cast<int>(a.raster.order),
                                       std::max<int>(1, a.raster.group_size),
                                       Nvfp4IdentityRows{}, use_pdl);

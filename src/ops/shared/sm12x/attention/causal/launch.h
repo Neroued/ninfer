@@ -47,6 +47,7 @@ struct alignas(16) RaggedLongTileDesc {
 };
 
 struct CausalBatchedLaunchArgs {
+    int device_id = 0;
     const __nv_bfloat16* q                = nullptr;
     const __nv_bfloat16* k_in             = nullptr; // non-null iff appends_kv
     const __nv_bfloat16* v_in             = nullptr;

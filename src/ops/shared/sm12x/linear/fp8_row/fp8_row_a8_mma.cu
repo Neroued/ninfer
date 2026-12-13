@@ -10,7 +10,7 @@ bool dispatch_fp8_row_a8_mma(std::uint32_t id, const Fp8RowLaunchArgs& a) {
         }
         const Fp8A8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
-            launch_fp8_a8_mma<S>(ops, out, ep, a.stream, Fp8IdentityRows{}, join_pdl);
+            launch_fp8_a8_mma<S>(ops, out, ep, a.device_id, a.stream, Fp8IdentityRows{}, join_pdl);
         });
         return true;
     };

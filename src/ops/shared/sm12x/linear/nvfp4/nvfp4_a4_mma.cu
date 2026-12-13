@@ -34,7 +34,7 @@ void launch_a4_mma(const Nvfp4LaunchArgs& a, Output output, Epilogue epilogue) {
             constexpr auto kernel =
                 nvfp4_a4_mma_kernel<Schedule, Full, Epilogue, Output, Nvfp4IdentityRows, Prog>;
             const int bytes =
-                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>();
+                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>(a.device_id);
             if constexpr (Prog) {
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(bytes), a.stream},

@@ -8,7 +8,7 @@ namespace {
 
 template <class Schedule, class Output, class Epilogue>
 void launch_a16_mma(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
-                    cudaStream_t stream) {
+                    int dev, cudaStream_t stream) {
     if (sm12x::maybe_capture_occ(
             nvfp4_a16_mma_kernel<Schedule, true, Output, Epilogue, Nvfp4IdentityRows>,
             Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
@@ -25,7 +25,7 @@ void launch_a16_mma(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
             constexpr auto kernel =
                 nvfp4_a16_mma_kernel<Schedule, Full, Output, Epilogue, Nvfp4IdentityRows>;
             const int bytes =
-                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>();
+                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>(dev);
             kernel<<<grid, Schedule::kThreads, static_cast<std::size_t>(bytes), stream>>>(
                 p.x, p.codes, p.scales, p.alpha, output, epilogue, Nvfp4IdentityRows{}, p.rows, p.k,
                 offset, count);
@@ -45,7 +45,7 @@ bool dispatch_nvfp4_a16_mma(std::uint32_t id, const Nvfp4LaunchArgs& a) {
     const Nvfp4A16Operands ops{a.x, a.codes, a.scales, a.m, a.k, a.n, a.alpha};
     auto go = [&]<class S>() {
         with_nvfp4_output_epilogue(a, [&](auto out, auto ep) {
-            launch_a16_mma<S>(ops, out, ep, a.stream);
+            launch_a16_mma<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

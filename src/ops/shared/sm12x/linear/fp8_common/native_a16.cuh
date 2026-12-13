@@ -499,7 +499,7 @@ void launch_native_fp8_a16_simt(const Operands& p, Output output, Epilogue epilo
 
 template <class S, class Operands, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_native_fp8_a16_mma(const Operands& p, Output output, Epilogue epilogue,
-                               cudaStream_t stream, Rows rows = {}) {
+                               int dev, cudaStream_t stream, Rows rows = {}) {
     if (sm12x::maybe_capture_occ(
             native_fp8_a16_mma_kernel<S, true, Operands, Output, Epilogue, Rows>,
             S::kThreads, NativeFp8A16Storage<S, Operands, Epilogue>::kBytes)) {
@@ -514,7 +514,7 @@ void launch_native_fp8_a16_mma(const Operands& p, Output output, Epilogue epilog
         constexpr int bytes = NativeFp8A16Storage<S, Operands, Epilogue>::kBytes;
         constexpr auto kernel =
             native_fp8_a16_mma_kernel<S, Full, Operands, Output, Epilogue, Rows>;
-        const auto shared = common::prepare_shared<bytes, kernel>();
+        const auto shared = common::prepare_shared<bytes, kernel>(dev);
         kernel<<<grid, S::kThreads, shared, stream>>>(p, output, epilogue, rows);
         CUDA_CHECK(cudaGetLastError());
     };

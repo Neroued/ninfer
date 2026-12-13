@@ -16,13 +16,13 @@ bool dispatch_mxfp8_a16(std::uint32_t id, const Mxfp8LaunchArgs& a) {
     };
     auto go_sk = [&]<class S>() {
         with_mxfp8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_native_fp8_a16_sliced_k<S>(ops, out, ep, a.stream);
+            launch_native_fp8_a16_sliced_k<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };
     auto go_mma = [&]<class S>() {
         with_mxfp8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_native_fp8_a16_mma<S>(ops, out, ep, a.stream);
+            launch_native_fp8_a16_mma<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;
     };

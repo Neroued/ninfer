@@ -2210,7 +2210,7 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_generic_kernel(
 // Dispatch helpers over Codec x G in {4, 6, 8, 12}
 template <common::KvCodecKind Codec, int G>
 void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
-                          const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+                          const common::ChipHardwareProfile& hw, int dev, cudaStream_t stream) {
     const int Q              = args.is_ragged ? args.tokens : (args.tokens * args.batch);
     constexpr int kCompactSm = qsa_compact_smem_bytes<Codec>();
     constexpr int kCompactCt = 4;
@@ -2241,7 +2241,7 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
         CUDA_CHECK(cudaGetLastError());
 
         constexpr auto kUnion = qsa_prefill_union_mma_kernel<Codec, G>;
-        const int u_smem      = common::prepare_shared<kUnionSmem, kUnion, true>();
+        const int u_smem      = common::prepare_shared<kUnionSmem, kUnion, true>(dev);
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(static_cast<unsigned>(num_tiles), static_cast<unsigned>(la.geom.kv_heads),
                   static_cast<unsigned>(split_u)),
@@ -2251,11 +2251,11 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
         const int fb_grid = Q * la.geom.kv_heads * split_u;
         if (la.is_ragged) {
             constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, true, true>;
-            const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>();
+            const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
             kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
         } else {
             constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, false, true>;
-            const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>();
+            const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
             kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -2278,11 +2278,11 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
     const int grid = Q * la.geom.kv_heads * la.max_splits_q;
     if (la.is_ragged) {
         constexpr auto k = qsa_sparse_gqa_compact_kernel<Codec, G, true, false>;
-        const int smem_b = common::prepare_shared<kCompactSm, k, true>();
+        const int smem_b = common::prepare_shared<kCompactSm, k, true>(dev);
         k<<<grid, 64, static_cast<std::size_t>(smem_b), stream>>>(la);
     } else {
         constexpr auto k = qsa_sparse_gqa_compact_kernel<Codec, G, false, false>;
-        const int smem_b = common::prepare_shared<kCompactSm, k, true>();
+        const int smem_b = common::prepare_shared<kCompactSm, k, true>(dev);
         k<<<grid, 64, static_cast<std::size_t>(smem_b), stream>>>(la);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -2296,13 +2296,13 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
 
 template <common::KvCodecKind Codec>
 void dispatch_qsa_ratio(const QsaSparseGqaLaunchArgs& args,
-                        const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+                        const common::ChipHardwareProfile& hw, int dev, cudaStream_t stream) {
     const int G = args.geom.query_heads / args.geom.kv_heads;
     switch (G) {
-    case 4:  launch_qsa_fast_impl<Codec, 4>(args, hw, stream); return;
-    case 6:  launch_qsa_fast_impl<Codec, 6>(args, hw, stream); return;
-    case 8:  launch_qsa_fast_impl<Codec, 8>(args, hw, stream); return;
-    case 12: launch_qsa_fast_impl<Codec, 12>(args, hw, stream); return;
+    case 4:  launch_qsa_fast_impl<Codec, 4>(args, hw, dev, stream); return;
+    case 6:  launch_qsa_fast_impl<Codec, 6>(args, hw, dev, stream); return;
+    case 8:  launch_qsa_fast_impl<Codec, 8>(args, hw, dev, stream); return;
+    case 12: launch_qsa_fast_impl<Codec, 12>(args, hw, dev, stream); return;
     default: break;
     }
     const int Q = args.is_ragged ? args.tokens : (args.tokens * args.batch);
@@ -2317,16 +2317,16 @@ void dispatch_qsa_ratio(const QsaSparseGqaLaunchArgs& args,
 } // namespace
 
 void launch_qsa_sparse_gqa(const QsaSparseGqaLaunchArgs& args,
-                           const common::ChipHardwareProfile& hw, cudaStream_t stream) {
+                           const common::ChipHardwareProfile& hw, int dev, cudaStream_t stream) {
     const int Q = args.is_ragged ? args.tokens : (args.tokens * args.batch);
     if (Q <= 0) { return; }
     switch (args.codec) {
-    case common::KvCodecKind::Bf16F16:  dispatch_qsa_ratio<common::KvCodecKind::Bf16F16>(args, hw, stream); return;
-    case common::KvCodecKind::Bf16Bf16: dispatch_qsa_ratio<common::KvCodecKind::Bf16Bf16>(args, hw, stream); return;
-    case common::KvCodecKind::Int8G64:  dispatch_qsa_ratio<common::KvCodecKind::Int8G64>(args, hw, stream); return;
-    case common::KvCodecKind::Fp8G128:  dispatch_qsa_ratio<common::KvCodecKind::Fp8G128>(args, hw, stream); return;
-    case common::KvCodecKind::Nvfp4G16: dispatch_qsa_ratio<common::KvCodecKind::Nvfp4G16>(args, hw, stream); return;
-    case common::KvCodecKind::K8V4:     dispatch_qsa_ratio<common::KvCodecKind::K8V4>(args, hw, stream); return;
+    case common::KvCodecKind::Bf16F16:  dispatch_qsa_ratio<common::KvCodecKind::Bf16F16>(args, hw, dev, stream); return;
+    case common::KvCodecKind::Bf16Bf16: dispatch_qsa_ratio<common::KvCodecKind::Bf16Bf16>(args, hw, dev, stream); return;
+    case common::KvCodecKind::Int8G64:  dispatch_qsa_ratio<common::KvCodecKind::Int8G64>(args, hw, dev, stream); return;
+    case common::KvCodecKind::Fp8G128:  dispatch_qsa_ratio<common::KvCodecKind::Fp8G128>(args, hw, dev, stream); return;
+    case common::KvCodecKind::Nvfp4G16: dispatch_qsa_ratio<common::KvCodecKind::Nvfp4G16>(args, hw, dev, stream); return;
+    case common::KvCodecKind::K8V4:     dispatch_qsa_ratio<common::KvCodecKind::K8V4>(args, hw, dev, stream); return;
     }
     throw std::invalid_argument("qsa_sparse_gqa: unknown KV codec");
 }

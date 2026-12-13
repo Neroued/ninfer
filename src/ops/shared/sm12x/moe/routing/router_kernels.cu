@@ -295,7 +295,7 @@ __device__ __forceinline__ void warp_argmax_tiebreak(float& val, int& id) {
 // Stage 2: Warp-Per-Token Zero-Barrier TopK Selection (4 tokens/CTA = 128 threads).
 // Handles arbitrary E (register-cached fast path up to E <= 512, streaming fallback for E > 512),
 // arbitrary top_k <= 32, and all 3 policies: TopKSoftmax, TopKSigmoid, GroupLimitedTopK.
-template <MoeRoutingKind Kind>
+template <MoeRoutingKind Kind, bool UseReg>
 __global__ void topk_select_warp_kernel(
     const float* __restrict__ scores, const float* __restrict__ correction_bias,
     std::int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
@@ -331,9 +331,8 @@ __global__ void topk_select_warp_kernel(
 
     // Register-resident cache for E <= 512 (16 entries/lane); avoids re-reading HBM across K rounds!
     constexpr int kRegCap = 16;
-    const bool use_reg    = (experts <= 32 * kRegCap);
-    float r_score[kRegCap];
-    float r_raw[kRegCap];
+    float r_score[UseReg ? kRegCap : 1];
+    float r_raw[UseReg ? kRegCap : 1];
 
     // For GroupLimitedTopK: find active group bitmask (supports up to 32 groups cleanly, or general fallback)
     std::uint32_t active_grp_mask = 0xFFFFFFFFU;
@@ -368,7 +367,7 @@ __global__ void topk_select_warp_kernel(
         }
     }
 
-    if (use_reg) {
+    if constexpr (UseReg) {
         const int gsize = (Kind == MoeRoutingKind::GroupLimitedTopK) ? (experts / num_groups) : 1;
 #pragma unroll
         for (int i = 0; i < kRegCap; ++i) {
@@ -401,24 +400,22 @@ __global__ void topk_select_warp_kernel(
     int my_sel_id    = -1;
     float my_sel_raw = 0.0F;
 
-    // Track selected IDs in a small array only for the streaming (E > 512) fallback
-    int fallback_ids[32];
+    // Track selected IDs in a small array ONLY for the streaming (E > 512) fallback (0 stack when UseReg=true!)
+    int fallback_ids[UseReg ? 1 : 32];
 
     for (int k = 0; k < top_k; ++k) {
         float best_v = -FLT_MAX;
         int best_id  = INT_MAX;
-        int best_slot = -1;
 
-        if (use_reg) {
+        if constexpr (UseReg) {
 #pragma unroll
             for (int i = 0; i < kRegCap; ++i) {
                 const int e = i * 32 + lane;
                 if (e < experts) {
                     const float sc = r_score[i];
                     if (sc > best_v || (sc == best_v && e < best_id)) {
-                        best_v    = sc;
-                        best_id   = e;
-                        best_slot = i;
+                        best_v  = sc;
+                        best_id = e;
                     }
                 }
             }
@@ -455,14 +452,17 @@ __global__ void topk_select_warp_kernel(
         int win_id  = best_id;
         warp_argmax_tiebreak(win_v, win_id);
 
-        if (!use_reg) { fallback_ids[k] = win_id; }
+        if constexpr (!UseReg) { fallback_ids[k] = win_id; }
 
         // Broadcast winner's raw value (logit for Softmax, sigmoid for Sigmoid/Group)
         float win_raw = 0.0F;
-        if (use_reg) {
-            if (best_id == win_id && best_slot >= 0) {
-                win_raw            = r_raw[best_slot];
-                r_score[best_slot] = -FLT_MAX; // mask out for subsequent iterations
+        if constexpr (UseReg) {
+#pragma unroll
+            for (int i = 0; i < kRegCap; ++i) {
+                if (i * 32 + lane == win_id) {
+                    win_raw    = r_raw[i];
+                    r_score[i] = -FLT_MAX;
+                }
             }
             win_raw = __shfl_sync(0xFFFFFFFFU, win_raw, win_id & 31);
         } else {
@@ -489,7 +489,7 @@ __global__ void topk_select_warp_kernel(
         } else {
             // Full-E softmax denominator
             float lmax = -FLT_MAX;
-            if (use_reg) {
+            if constexpr (UseReg) {
 #pragma unroll
                 for (int i = 0; i < kRegCap; ++i) {
                     if (i * 32 + lane < experts) { lmax = fmaxf(lmax, r_raw[i]); }
@@ -499,7 +499,7 @@ __global__ void topk_select_warp_kernel(
             }
             const float m = __shfl_sync(0xFFFFFFFFU, common::warp_max(lmax), 0);
             float lsum    = 0.0F;
-            if (use_reg) {
+            if constexpr (UseReg) {
 #pragma unroll
                 for (int i = 0; i < kRegCap; ++i) {
                     if (i * 32 + lane < experts) { lsum += __expf(r_raw[i] - m); }
@@ -543,7 +543,7 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     } else if (tokens <= 4) {
         router_token_tile_kernel<4><<<ctrl_rows, 256, 0, stream>>>(
             x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
-    } else if (tokens <= 15) {
+    } else if (tokens <= 16) {
         const dim3 grid(ctrl_rows, (tokens + 7) / 8);
         router_token_tile_kernel<8><<<grid, 256, 0, stream>>>(
             x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
@@ -600,22 +600,28 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
 
     // Stage 2: PDL-chained Warp-Per-Token TopK Selection (4 tokens/CTA, zero barriers)
     const dim3 sel_grid((tokens + 3) / 4);
+    const bool use_reg = (spec.experts <= 512);
     auto launch_topk = [&]<MoeRoutingKind K>() {
-        if (tokens <= 15) {
-            CUDA_CHECK(pdl::launch_dependent(
-                pdl::LaunchConfig{sel_grid, dim3(128), 0, stream}, topk_select_warp_kernel<K>,
-                scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate, spec.experts,
-                padded_rows, spec.top_k, tokens, spec.has_shared_gate, spec.renormalize,
-                spec.scaling_factor, spec.normalization_epsilon, spec.num_groups, spec.top_k_groups,
-                validity, trigger_pdl));
-        } else {
-            topk_select_warp_kernel<K><<<sel_grid, 128, 0, stream>>>(
-                scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate, spec.experts,
-                padded_rows, spec.top_k, tokens, spec.has_shared_gate, spec.renormalize,
-                spec.scaling_factor, spec.normalization_epsilon, spec.num_groups, spec.top_k_groups,
-                validity, trigger_pdl);
-            CUDA_CHECK(cudaGetLastError());
-        }
+        auto go = [&]<bool Reg>() {
+            if (tokens <= 16) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    pdl::LaunchConfig{sel_grid, dim3(128), 0, stream},
+                    topk_select_warp_kernel<K, Reg>, scratch_scores, correction_bias, out_ids,
+                    out_weights, out_shared_gate, spec.experts, padded_rows, spec.top_k, tokens,
+                    spec.has_shared_gate, spec.renormalize, spec.scaling_factor,
+                    spec.normalization_epsilon, spec.num_groups, spec.top_k_groups, validity,
+                    trigger_pdl));
+            } else {
+                topk_select_warp_kernel<K, Reg><<<sel_grid, 128, 0, stream>>>(
+                    scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate,
+                    spec.experts, padded_rows, spec.top_k, tokens, spec.has_shared_gate,
+                    spec.renormalize, spec.scaling_factor, spec.normalization_epsilon,
+                    spec.num_groups, spec.top_k_groups, validity, trigger_pdl);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        };
+        if (use_reg) { go.template operator()<true>(); }
+        else { go.template operator()<false>(); }
     };
     if (spec.kind == MoeRoutingKind::TopKSoftmax) {
         launch_topk.template operator()<MoeRoutingKind::TopKSoftmax>();

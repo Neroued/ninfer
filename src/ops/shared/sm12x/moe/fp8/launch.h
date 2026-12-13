@@ -86,4 +86,10 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                                  const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                                  const Fp8MoeScratch& scratch, int dev, cudaStream_t stream);
 
+bool launch_fp8_row_shared_tma(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,
+                               const SharedExpertWeights& weights, DeviceValidity validity,
+                               std::uint8_t* in_codes, float* in_scales, std::uint8_t* mid_codes,
+                               float* mid_scales, __nv_bfloat16* out_bf16, int dev,
+                               cudaStream_t stream);
+
 } // namespace ninfer::ops::sm12x::moe

@@ -740,8 +740,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const float in_quant_div =
         (in_codes && in_scales && preq_divisor > 0.0F) ? preq_divisor : 0.0F;
 
-    const bool fuse_zero_in_quant =
-        (!use_tma) && use_atomic && compact_sm_schedule && (!in_codes || !in_scales);
+    const bool fuse_zero_in_quant = use_atomic && (!in_codes || !in_scales);
     const bool per_assignment = per_assignment_input(experts.calibration);
     if (per_assignment) {
         in_scale_stride = static_cast<int>(common::nvfp4_sorted_scale_stride(H));
@@ -767,7 +766,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     if (use_tma) {
         launch_nvfp4_tma_grouped_pair(in_codes, in_scales, in_scale_stride, in_quant_div,
                                       mid_scale_stride, tokens, spec, experts, scratch,
-                                      tma_cols, sm_count, l2_bytes, dev, stream);
+                                      tma_cols, sm_count, l2_bytes, dev, stream,
+                                      fuse_zero_in_quant);
     } else {
         const bool small_sm   = compact_sm_schedule;
         const std::int64_t avg_load =
@@ -778,13 +778,17 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         if (use_atomic && l2_bytes > 0) {
             const std::size_t sum_b = static_cast<std::size_t>(tokens) * H * sizeof(float);
             if (sum_b > (l2_bytes / 2U)) {
-                const int dn_r_tiles     = (H + 127) / 128;
-                const std::size_t tile_b = static_cast<std::size_t>(tokens) * 128U * sizeof(float);
-                const std::size_t budget =
-                    (sum_b > l2_bytes) ? (l2_bytes / 8U) : (l2_bytes / 6U);
-                const std::size_t target = std::max<std::size_t>(budget, tile_b);
-                dn_row_win = std::clamp(
-                    static_cast<int>(target / std::max<std::size_t>(tile_b, 1U)), 1, dn_r_tiles);
+                if (small_sm) {
+                    dn_row_win = 1;
+                } else {
+                    const int dn_r_tiles     = (H + 127) / 128;
+                    const std::size_t tile_b = static_cast<std::size_t>(tokens) * 128U * sizeof(float);
+                    const std::size_t budget =
+                        (sum_b > l2_bytes) ? (l2_bytes / 8U) : (l2_bytes / 6U);
+                    const std::size_t target = std::max<std::size_t>(budget, tile_b);
+                    dn_row_win = std::clamp(
+                        static_cast<int>(target / std::max<std::size_t>(tile_b, 1U)), 1, dn_r_tiles);
+                }
             }
         }
 

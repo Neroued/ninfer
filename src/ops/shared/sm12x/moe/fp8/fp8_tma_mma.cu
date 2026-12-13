@@ -6,6 +6,7 @@
 #include "shared/cuda/primitives/launch.h"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 #include "shared/sm12x/moe/core/activation.cuh"
 #include "shared/sm12x/moe/core/epilogue.cuh"
 #include "shared/sm12x/moe/core/expert_access.cuh"
@@ -13,6 +14,7 @@
 #include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <cuda.h>
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <climits>
@@ -1305,6 +1307,445 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         });
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+namespace {
+
+__global__ __launch_bounds__(256) void fp8_row_shared_quantize_input_kernel(
+    const __nv_bfloat16* __restrict__ x, std::int32_t hidden, std::int32_t tokens,
+    DeviceValidity validity, std::uint8_t* __restrict__ out_codes,
+    float* __restrict__ out_scales) {
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.x);
+    if (t >= tokens) { return; }
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    auto* dst      = out_codes + static_cast<std::int64_t>(t) * hidden;
+    if (!validity.is_valid(t, tokens)) {
+        for (int i = tid * 16; i < hidden; i += 256 * 16) {
+            common::store_vec(dst + i, make_uint4(0U, 0U, 0U, 0U));
+        }
+        if (tid == 0) { out_scales[t] = 0.0F; }
+        return;
+    }
+
+    const auto* src = x + static_cast<std::int64_t>(t) * hidden;
+    float amax      = 0.0F;
+    for (int i = tid * 8; i < hidden; i += 256 * 8) {
+        const uint4 raw = common::load_vec<uint4>(src + i);
+        const auto p    = common::load_vec<common::Bf16x8Pack>(&raw);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 v = __bfloat1622float2(p.pair[k]);
+            amax           = fmaxf(amax, fmaxf(fabsf(v.x), fabsf(v.y)));
+        }
+    }
+    __shared__ float smax[8];
+    __shared__ float sc_s;
+    amax = common::warp_max(amax);
+    if (lane == 0) { smax[warp] = amax; }
+    __syncthreads();
+    if (warp == 0) {
+        const float top = common::warp_max(lane < 8 ? smax[lane] : 0.0F);
+        if (lane == 0) { out_scales[t] = sc_s = top / 448.0F; }
+    }
+    __syncthreads();
+
+    const float inv = sc_s > 0.0F ? (1.0F / sc_s) : 0.0F;
+    for (int i = tid * 8; i < hidden; i += 256 * 8) {
+        const uint4 raw = common::load_vec<uint4>(src + i);
+        const auto p    = common::load_vec<common::Bf16x8Pack>(&raw);
+        alignas(8) std::uint16_t packed[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 v = __bfloat1622float2(p.pair[k]);
+            packed[k]      = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv),
+                                                      __NV_SATFINITE, __NV_E4M3);
+        }
+        common::store_vec(dst + i, common::load_vec<uint2>(packed));
+    }
+}
+
+struct alignas(128) Fp8RowSharedMaps {
+    CUtensorMap x_map;
+    CUtensorMap w_map;
+};
+
+template <int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks, class Act>
+__global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void
+fp8_row_shared_tma_gate_up_kernel(const __grid_constant__ Fp8RowSharedMaps maps,
+                                  const float* __restrict__ x_scales,
+                                  const __nv_bfloat16* __restrict__ w_scales, Act act,
+                                  std::uint8_t* __restrict__ mid_codes,
+                                  float* __restrict__ mid_scales, int hidden, int intermediate,
+                                  int tokens) {
+    constexpr int kBK            = 128;
+    constexpr int kConsumerWarps = WarpsT * WarpsR;
+    constexpr int kTotalWarps    = kConsumerWarps + 1;
+    constexpr int kWarpT         = BT / WarpsT;
+    constexpr int kWarpR         = BR / WarpsR;
+    constexpr int kMmaT          = kWarpT / 16;
+    constexpr int kMmaR          = kWarpR / 8;
+    constexpr int kOpBytes       = Stages * (BT + 2 * BR) * kBK;
+    constexpr int kOpAligned     = (kOpBytes + 127) / 128 * 128;
+    static_assert(BR == 64 && kWarpT % 16 == 0 && kWarpR % 8 == 0);
+    static_assert(BT * BR * static_cast<int>(sizeof(float)) <= kOpAligned);
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int row0    = static_cast<int>(blockIdx.x) * BR;
+    const int tok0    = static_cast<int>(blockIdx.y) * BT;
+    const int k_steps = hidden / kBK;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    auto* x_buf  = smem;
+    auto* wg_buf = x_buf + Stages * BT * kBK;
+    auto* wu_buf = wg_buf + Stages * BR * kBK;
+    auto* full   = reinterpret_cast<std::uint64_t*>(smem + kOpAligned);
+    auto* empty  = full + Stages;
+
+    if (tid == 0) {
+#pragma unroll
+        for (int st = 0; st < Stages; ++st) {
+            common::cta_mbarrier_init(full + st, 1);
+            common::cta_mbarrier_init(empty + st, kConsumerWarps);
+        }
+        common::cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+
+    float g_acc[kMmaT][kMmaR][4]{};
+    float u_acc[kMmaT][kMmaR][4]{};
+    if (tid < 32) {
+        if (tid == 0) {
+            for (int kt = 0; kt < k_steps; ++kt) {
+                const int st = kt % Stages;
+                if (kt >= Stages) {
+                    common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
+                }
+                common::cta_mbarrier_arrive_expect_tx(full + st, (BT + 2 * BR) * kBK);
+                common::tma_load_2d(x_buf + st * BT * kBK, &maps.x_map, kt * kBK, tok0, full + st);
+                common::tma_load_2d(wg_buf + st * BR * kBK, &maps.w_map, kt * kBK, row0, full + st);
+                common::tma_load_2d(wu_buf + st * BR * kBK, &maps.w_map, kt * kBK,
+                                    intermediate + row0, full + st);
+            }
+        }
+    } else {
+        const int c_warp = (tid - 32) >> 5;
+        const int lane   = tid & 31;
+        const int wt     = c_warp / WarpsR;
+        const int wr     = c_warp % WarpsR;
+        for (int kt = 0; kt < k_steps; ++kt) {
+            const int st   = kt % Stages;
+            const auto* xs = x_buf + st * BT * kBK;
+            const auto* wg = wg_buf + st * BR * kBK;
+            const auto* wu = wu_buf + st * BR * kBK;
+            common::cta_mbarrier_wait(full + st, (kt / Stages) & 1U);
+#pragma unroll
+            for (int step = 0; step < kBK / 32; ++step) {
+                unsigned a_frag[kMmaT][4];
+#pragma unroll
+                for (int mt = 0; mt < kMmaT; ++mt) {
+                    const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    const int k = step * 32 + (lane >> 4) * 16;
+                    common::ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3],
+                                        common::smem_addr(xs + tma_swizzle_128b(r, k)));
+                }
+#pragma unroll
+                for (int mr = 0; mr < kMmaR; ++mr) {
+                    const int r = wr * kWarpR + mr * 8 + (lane & 7);
+                    const int k = step * 32 + ((lane >> 3) & 1) * 16;
+                    unsigned bg0, bg1, bu0, bu1;
+                    common::ldmatrix_x2(bg0, bg1, common::smem_addr(wg + tma_swizzle_128b(r, k)));
+                    common::ldmatrix_x2(bu0, bu1, common::smem_addr(wu + tma_swizzle_128b(r, k)));
+#pragma unroll
+                    for (int mt = 0; mt < kMmaT; ++mt) {
+                        auto& g = g_acc[mt][mr];
+                        auto& u = u_acc[mt][mr];
+                        common::mma_fp8_e4m3(g[0], g[1], g[2], g[3], a_frag[mt][0], a_frag[mt][1],
+                                             a_frag[mt][2], a_frag[mt][3], bg0, bg1);
+                        common::mma_fp8_e4m3(u[0], u[1], u[2], u[3], a_frag[mt][0], a_frag[mt][1],
+                                             a_frag[mt][2], a_frag[mt][3], bu0, bu1);
+                    }
+                }
+            }
+            __syncwarp();
+            if (lane == 0) { common::cta_mbarrier_arrive(empty + st); }
+        }
+    }
+
+    __syncthreads();
+    auto* mid_s = reinterpret_cast<float*>(smem);
+
+    if (tid >= 32) {
+        const int c_warp = (tid - 32) >> 5;
+        const int lane   = tid & 31;
+        const int wt     = c_warp / WarpsR;
+        const int wr     = c_warp % WarpsR;
+        float2 gsc[kMmaR], usc[kMmaR];
+#pragma unroll
+        for (int mr = 0; mr < kMmaR; ++mr) {
+            const int lr = wr * kWarpR + mr * 8 + 2 * (lane & 3);
+            gsc[mr] = __bfloat1622float2(common::load_vec<__nv_bfloat162>(w_scales + row0 + lr));
+            usc[mr] = __bfloat1622float2(
+                common::load_vec<__nv_bfloat162>(w_scales + intermediate + row0 + lr));
+        }
+#pragma unroll
+        for (int mt = 0; mt < kMmaT; ++mt) {
+            const int lt0    = wt * kWarpT + mt * 16 + (lane >> 2);
+            const int lt1    = lt0 + 8;
+            const int t0     = tok0 + lt0;
+            const int t1     = tok0 + lt1;
+            const float xsc0 = (t0 < tokens) ? x_scales[t0] : 0.0F;
+            const float xsc1 = (t1 < tokens) ? x_scales[t1] : 0.0F;
+#pragma unroll
+            for (int mr = 0; mr < kMmaR; ++mr) {
+                const int lr  = wr * kWarpR + mr * 8 + 2 * (lane & 3);
+                const auto& g = g_acc[mt][mr];
+                const auto& u = u_acc[mt][mr];
+                const float v0 = act(g[0] * xsc0 * gsc[mr].x, u[0] * xsc0 * usc[mr].x);
+                const float v1 = act(g[1] * xsc0 * gsc[mr].y, u[1] * xsc0 * usc[mr].y);
+                const float v2 = act(g[2] * xsc1 * gsc[mr].x, u[2] * xsc1 * usc[mr].x);
+                const float v3 = act(g[3] * xsc1 * gsc[mr].y, u[3] * xsc1 * usc[mr].y);
+                common::store_vec(mid_s + lt0 * BR + lr, make_float2(v0, v1));
+                common::store_vec(mid_s + lt1 * BR + lr, make_float2(v2, v3));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int warp      = tid >> 5;
+    const int lane      = tid & 31;
+    const int grp_idx   = row0 >> 6;
+    const int num_grps  = intermediate >> 6;
+    for (int lt = warp; lt < BT; lt += kTotalWarps) {
+        const int t = tok0 + lt;
+        if (t >= tokens) { continue; }
+        const float2 u  = common::load_vec<float2>(mid_s + lt * BR + lane * 2);
+        const float top = common::warp_max(fmaxf(fabsf(u.x), fabsf(u.y)));
+        const float sc  = top / 448.0F;
+        if (lane == 0) { mid_scales[static_cast<std::int64_t>(t) * num_grps + grp_idx] = sc; }
+        const float inv = sc > 0.0F ? (1.0F / sc) : 0.0F;
+        const std::uint16_t q2 =
+            __nv_cvt_float2_to_fp8x2(make_float2(u.x * inv, u.y * inv), __NV_SATFINITE, __NV_E4M3);
+        common::store_vec(mid_codes + static_cast<std::int64_t>(t) * intermediate + row0 + lane * 2,
+                          q2);
+    }
+}
+
+template <int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks>
+__global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void
+fp8_row_shared_tma_down_kernel(const __grid_constant__ Fp8RowSharedMaps maps,
+                               const float* __restrict__ mid_scales,
+                               const __nv_bfloat16* __restrict__ down_scales,
+                               DeviceValidity validity, __nv_bfloat16* __restrict__ out_bf16,
+                               int hidden, int intermediate, int tokens) {
+    constexpr int kBK            = 128;
+    constexpr int kConsumerWarps = WarpsT * WarpsR;
+    constexpr int kWarpT         = BT / WarpsT;
+    constexpr int kWarpR         = BR / WarpsR;
+    constexpr int kMmaT          = kWarpT / 16;
+    constexpr int kMmaR          = kWarpR / 8;
+    constexpr int kOpBytes       = Stages * (BT + BR) * kBK;
+    constexpr int kOpAligned     = (kOpBytes + 127) / 128 * 128;
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int row0     = static_cast<int>(blockIdx.x) * BR;
+    const int tok0     = static_cast<int>(blockIdx.y) * BT;
+    const int k_steps  = intermediate / kBK;
+    const int num_grps = intermediate >> 6;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    auto* x_buf = smem;
+    auto* w_buf = x_buf + Stages * BT * kBK;
+    auto* full  = reinterpret_cast<std::uint64_t*>(smem + kOpAligned);
+    auto* empty = full + Stages;
+
+    if (tid == 0) {
+#pragma unroll
+        for (int st = 0; st < Stages; ++st) {
+            common::cta_mbarrier_init(full + st, 1);
+            common::cta_mbarrier_init(empty + st, kConsumerWarps);
+        }
+        common::cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        if (tid == 0) {
+            for (int kt = 0; kt < k_steps; ++kt) {
+                const int st = kt % Stages;
+                if (kt >= Stages) {
+                    common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
+                }
+                common::cta_mbarrier_arrive_expect_tx(full + st, (BT + BR) * kBK);
+                common::tma_load_2d(x_buf + st * BT * kBK, &maps.x_map, kt * kBK, tok0, full + st);
+                common::tma_load_2d(w_buf + st * BR * kBK, &maps.w_map, kt * kBK, row0, full + st);
+            }
+        }
+        return;
+    }
+
+    const int c_warp = (tid - 32) >> 5;
+    const int lane   = tid & 31;
+    const int wt     = c_warp / WarpsR;
+    const int wr     = c_warp % WarpsR;
+
+    float acc[kMmaT][kMmaR][4]{};
+    for (int kt = 0; kt < k_steps; ++kt) {
+        const int st   = kt % Stages;
+        const auto* xs = x_buf + st * BT * kBK;
+        const auto* ws = w_buf + st * BR * kBK;
+        common::cta_mbarrier_wait(full + st, (kt / Stages) & 1U);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float p[kMmaT][kMmaR][4]{};
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int step = half * 2 + sub;
+                unsigned a_frag[kMmaT][4];
+#pragma unroll
+                for (int mt = 0; mt < kMmaT; ++mt) {
+                    const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    const int k = step * 32 + (lane >> 4) * 16;
+                    common::ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3],
+                                        common::smem_addr(xs + tma_swizzle_128b(r, k)));
+                }
+#pragma unroll
+                for (int mr = 0; mr < kMmaR; ++mr) {
+                    const int r = wr * kWarpR + mr * 8 + (lane & 7);
+                    const int k = step * 32 + ((lane >> 3) & 1) * 16;
+                    unsigned b0, b1;
+                    common::ldmatrix_x2(b0, b1, common::smem_addr(ws + tma_swizzle_128b(r, k)));
+#pragma unroll
+                    for (int mt = 0; mt < kMmaT; ++mt) {
+                        auto& d = p[mt][mr];
+                        common::mma_fp8_e4m3(d[0], d[1], d[2], d[3], a_frag[mt][0], a_frag[mt][1],
+                                             a_frag[mt][2], a_frag[mt][3], b0, b1);
+                    }
+                }
+            }
+            const int g_idx = kt * 2 + half;
+#pragma unroll
+            for (int mt = 0; mt < kMmaT; ++mt) {
+                const int t0    = tok0 + wt * kWarpT + mt * 16 + (lane >> 2);
+                const int t1    = t0 + 8;
+                const float ms0 = (t0 < tokens)
+                                      ? mid_scales[static_cast<std::int64_t>(t0) * num_grps + g_idx]
+                                      : 0.0F;
+                const float ms1 = (t1 < tokens)
+                                      ? mid_scales[static_cast<std::int64_t>(t1) * num_grps + g_idx]
+                                      : 0.0F;
+#pragma unroll
+                for (int mr = 0; mr < kMmaR; ++mr) {
+                    acc[mt][mr][0] = fmaf(p[mt][mr][0], ms0, acc[mt][mr][0]);
+                    acc[mt][mr][1] = fmaf(p[mt][mr][1], ms0, acc[mt][mr][1]);
+                    acc[mt][mr][2] = fmaf(p[mt][mr][2], ms1, acc[mt][mr][2]);
+                    acc[mt][mr][3] = fmaf(p[mt][mr][3], ms1, acc[mt][mr][3]);
+                }
+            }
+        }
+        __syncwarp();
+        if (lane == 0) { common::cta_mbarrier_arrive(empty + st); }
+    }
+
+    float2 wsc[kMmaR];
+#pragma unroll
+    for (int mr = 0; mr < kMmaR; ++mr) {
+        const int r = row0 + wr * kWarpR + mr * 8 + 2 * (lane & 3);
+        wsc[mr]     = __bfloat1622float2(common::load_vec<__nv_bfloat162>(down_scales + r));
+    }
+#pragma unroll
+    for (int mt = 0; mt < kMmaT; ++mt) {
+        const int t0   = tok0 + wt * kWarpT + mt * 16 + (lane >> 2);
+        const int t1   = t0 + 8;
+        const bool ok0 = (t0 < tokens) && validity.is_valid(t0, tokens);
+        const bool ok1 = (t1 < tokens) && validity.is_valid(t1, tokens);
+#pragma unroll
+        for (int mr = 0; mr < kMmaR; ++mr) {
+            const int r   = row0 + wr * kWarpR + mr * 8 + 2 * (lane & 3);
+            const auto& v = acc[mt][mr];
+            if (t0 < tokens) {
+                const __nv_bfloat162 out2 =
+                    ok0 ? __floats2bfloat162_rn(v[0] * wsc[mr].x, v[1] * wsc[mr].y)
+                        : __floats2bfloat162_rn(0.0F, 0.0F);
+                common::store_vec(out_bf16 + static_cast<std::int64_t>(t0) * hidden + r, out2);
+            }
+            if (t1 < tokens) {
+                const __nv_bfloat162 out2 =
+                    ok1 ? __floats2bfloat162_rn(v[2] * wsc[mr].x, v[3] * wsc[mr].y)
+                        : __floats2bfloat162_rn(0.0F, 0.0F);
+                common::store_vec(out_bf16 + static_cast<std::int64_t>(t1) * hidden + r, out2);
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool launch_fp8_row_shared_tma(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,
+                               const SharedExpertWeights& weights, DeviceValidity validity,
+                               std::uint8_t* in_codes, float* in_scales, std::uint8_t* mid_codes,
+                               float* mid_scales, __nv_bfloat16* out_bf16, int dev,
+                               cudaStream_t stream) {
+    const std::int32_t H = spec.hidden;
+    const std::int32_t I = spec.intermediate;
+    if (H < 128 || I < 128 || (H % 128) != 0 || (I % 128) != 0) { return false; }
+    if ((reinterpret_cast<std::uintptr_t>(weights.gate_up.qdata) & 15U) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(weights.down.qdata) & 15U) != 0U) {
+        return false;
+    }
+
+    fp8_row_shared_quantize_input_kernel<<<tokens, 256, 0, stream>>>(x, H, tokens, validity,
+                                                                     in_codes, in_scales);
+    CUDA_CHECK(cudaGetLastError());
+
+    const auto* gu_scales = static_cast<const __nv_bfloat16*>(weights.gate_up.scales);
+    const auto* dn_scales = static_cast<const __nv_bfloat16*>(weights.down.scales);
+
+    auto launch_gu = [&]<int BT, int WarpsT, int Stages, int MinB>() {
+        constexpr int kBR        = 64;
+        constexpr int kOpA       = ((Stages * (BT + 2 * kBR) * 128) + 127) / 128 * 128;
+        constexpr int kSmem      = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
+        const Fp8RowSharedMaps m{
+            make_fp8_tma_map_2d(in_codes, H, tokens, 128U, static_cast<std::uint32_t>(BT)),
+            make_fp8_tma_map_2d(weights.gate_up.qdata, H, 2 * I, 128U, kBR),
+        };
+        const dim3 grid(I / kBR, (tokens + BT - 1) / BT);
+        dispatch_moe_activation(spec.activation, [&](auto act) {
+            using ActT = decltype(act);
+            constexpr auto kGu =
+                fp8_row_shared_tma_gate_up_kernel<BT, kBR, WarpsT, 2, Stages, MinB, ActT>;
+            const int smem = common::prepare_shared<kSmem, kGu, true>(dev);
+            kGu<<<grid, (WarpsT * 2 + 1) * 32, smem, stream>>>(
+                m, in_scales, gu_scales, act, mid_codes, mid_scales, H, I, tokens);
+        });
+        CUDA_CHECK(cudaGetLastError());
+    };
+
+    auto launch_dn = [&]<int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinB>() {
+        constexpr int kOpA  = ((Stages * (BT + BR) * 128) + 127) / 128 * 128;
+        constexpr int kSmem = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
+        const Fp8RowSharedMaps m{
+            make_fp8_tma_map_2d(mid_codes, I, tokens, 128U, static_cast<std::uint32_t>(BT)),
+            make_fp8_tma_map_2d(weights.down.qdata, I, H, 128U, static_cast<std::uint32_t>(BR)),
+        };
+        const dim3 grid(H / BR, (tokens + BT - 1) / BT);
+        constexpr auto kDn =
+            fp8_row_shared_tma_down_kernel<BT, BR, WarpsT, WarpsR, Stages, MinB>;
+        const int smem = common::prepare_shared<kSmem, kDn, true>(dev);
+        kDn<<<grid, (WarpsT * WarpsR + 1) * 32, smem, stream>>>(
+            m, mid_scales, dn_scales, validity, out_bf16, H, I, tokens);
+        CUDA_CHECK(cudaGetLastError());
+    };
+
+    if (tokens <= 256) {
+        launch_gu.template operator()<32, 1, 2, 2>();
+        launch_dn.template operator()<32, 64, 1, 2, 3, 2>();
+    } else {
+        launch_gu.template operator()<64, 2, 2, 2>();
+        launch_dn.template operator()<64, 128, 2, 4, 2, 2>();
+    }
+    return true;
 }
 
 } // namespace ninfer::ops::sm12x::moe

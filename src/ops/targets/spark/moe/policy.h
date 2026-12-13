@@ -8,7 +8,7 @@ namespace ninfer::ops::sm12x::moe {
 inline constexpr MoeTargetPolicy kTargetMoePolicy{
     .hw                        = target_hw::kChipProfile,
     .bf16_small_t_limit        = 8,
-    .nvfp4_small_t_limit       = 1,
+    .nvfp4_small_t_limit       = 2,
     .fp8_small_t_limit         = 2,
     .int_small_t_limit         = 8,
     .atomic_t_thresh           = 64,
@@ -17,7 +17,7 @@ inline constexpr MoeTargetPolicy kTargetMoePolicy{
     .large_t_thresh            = 256,
     .grouped_waves_per_sm      = 32,
     .enable_decode_pdl         = false,
-    .nvfp4_tma_min_avg_load    = 24,
+    .nvfp4_tma_min_avg_load    = 0,
     .compact_sm_schedule       = true,
 };
 

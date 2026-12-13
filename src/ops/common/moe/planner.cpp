@@ -197,9 +197,12 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
     const bool forced_a16_fp32 =
         moe_requires_a16(spec.ffn) &&
         (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype));
-    const std::size_t mid_bf16       = A * I * sizeof(std::uint16_t);
-    const std::size_t mid_fp32       = forced_a16_fp32 ? (A * I * sizeof(float))
-                                                       : (std::min<std::size_t>(T, 32) * K * I * sizeof(float));
+    const std::size_t mid_paths =
+        K + ((shared.kind != SharedExpertKind::None && is_moe_int_qtype(spec.ffn.gate_up_qtype)) ? 1U : 0U);
+    const std::size_t mid_bf16 = A * I * sizeof(std::uint16_t);
+    const std::size_t mid_fp32 =
+        forced_a16_fp32 ? (A * I * sizeof(float))
+                        : (std::min<std::size_t>(T, 32) * mid_paths * I * sizeof(float));
     routed_acc.add(std::max(mid_bf16, mid_fp32));
     if (is_moe_nvfp4_qtype(spec.ffn.down_qtype) || is_moe_fp8_family_qtype(spec.ffn.down_qtype)) {
         routed_acc.add(A * ((I + 15) / 16) * sizeof(float)); // worst-case mid scales
@@ -260,17 +263,7 @@ std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubse
         plan_route_tokens_workspace_bytes(spec.routing, min_tokens, max_tokens);
     const std::size_t routed_scratch = plan_routed_moe_workspace_bytes(
         spec.routed, spec.shared, subset, output_dtype, epilogue, min_tokens, max_tokens, hw);
-    // Integer decode can run the shared FFN concurrently with routing.
-    // Its FP32 intermediate is reclaimed at the join, before routed work.
-    std::size_t overlap_scratch = 0;
-    if (min_tokens <= kIntSharedOverlapMaxTokens && spec.shared.kind != SharedExpertKind::None &&
-        is_moe_int_qtype(spec.shared.ffn.gate_up_qtype) && is_moe_int_qtype(spec.shared.ffn.down_qtype)) {
-        const auto n = std::min(max_tokens, kIntSharedOverlapMaxTokens);
-        const auto sh = shared_ffn_scratch_budget(spec.shared, n);
-        overlap_scratch = sh.output_bytes + sh.temp_bytes +
-                          plan_route_tokens_workspace_bytes(spec.routing, min_tokens, n);
-    }
-    acc.add(std::max({route_scratch, routed_scratch, overlap_scratch}));
+    acc.add(std::max(route_scratch, routed_scratch));
     return acc.bytes;
 }
 

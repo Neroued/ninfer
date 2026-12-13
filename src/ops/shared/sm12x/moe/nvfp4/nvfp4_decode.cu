@@ -387,7 +387,7 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
 // Rows = 4 with 16 elements/lane (uint2 = 8B -> full 32-lane warp on I=640 + 4x mid reuse!).
 // ============================================================================
 template <int kWarps, int Rows, bool UsePdl>
-__global__ __launch_bounds__(kWarps * 32, (kWarps >= 8) ? 2 : ((kWarps <= 2) ? 8 : 4)) void
+__global__ __launch_bounds__(kWarps * 32, (kWarps >= 8) ? 2 : 4) void
 nvfp4_swizzled_direct_down_fused_kernel(
     const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
@@ -413,29 +413,32 @@ nvfp4_swizzled_direct_down_fused_kernel(
     const int valid_rows = min(Rows, hidden - row0);
     static_assert((32 % Rows) == 0);
 
-    // Prefetch first expert's initial down-weight burst BEFORE waiting on GateUp PDL!
-    int2 wc_pref[Rows]{};
-    std::uint8_t ws_pref[Rows]{};
+    // Prefetch first expert's initial down-weight burst BEFORE waiting on GateUp PDL (Rows < 8 only to avoid spills)!
+    constexpr bool kDoPrefetch = UsePdl && (Rows < 8);
+    int2 wc_pref[kDoPrefetch ? Rows : 1]{};
+    std::uint8_t ws_pref[kDoPrefetch ? Rows : 1]{};
     bool has_pref = false;
     if constexpr (UsePdl) {
-        if (warp < top_k && lane < grps) {
-            const std::int32_t a0 = t * top_k + warp;
-            const std::int32_t e0 = route_ids[a0];
-            if (subset.selects(e0, t)) {
-                const auto m0 = resolve_expert_matrix(dn_bank, e0);
-                if (m0.valid) {
-                    const std::byte* c0 = m0.codes + static_cast<std::int64_t>(row0) * rstr + (lane << 3);
-                    const std::byte* s0 = m0.scales +
-                                          common::nvfp4_scale_byte_offset(row0, 0, intermediate) +
-                                          (static_cast<std::int64_t>(lane >> 2) << 9) + (lane & 3);
+        if constexpr (kDoPrefetch) {
+            if (warp < top_k && lane < grps) {
+                const std::int32_t a0 = t * top_k + warp;
+                const std::int32_t e0 = route_ids[a0];
+                if (subset.selects(e0, t)) {
+                    const auto m0 = resolve_expert_matrix(dn_bank, e0);
+                    if (m0.valid) {
+                        const std::byte* c0 = m0.codes + static_cast<std::int64_t>(row0) * rstr + (lane << 3);
+                        const std::byte* s0 = m0.scales +
+                                              common::nvfp4_scale_byte_offset(row0, 0, intermediate) +
+                                              (static_cast<std::int64_t>(lane >> 2) << 9) + (lane & 3);
 #pragma unroll
-                    for (int r = 0; r < Rows; ++r) {
-                        if (r < valid_rows) {
-                            wc_pref[r] = ld_cg_int2(c0 + static_cast<std::int64_t>(r) * rstr);
-                            ws_pref[r] = static_cast<std::uint8_t>(s0[r * 16]);
+                        for (int r = 0; r < Rows; ++r) {
+                            if (r < valid_rows) {
+                                wc_pref[r] = ld_cg_int2(c0 + static_cast<std::int64_t>(r) * rstr);
+                                ws_pref[r] = static_cast<std::uint8_t>(s0[r * 16]);
+                            }
                         }
+                        has_pref = true;
                     }
-                    has_pref = true;
                 }
             }
         }
@@ -462,7 +465,7 @@ nvfp4_swizzled_direct_down_fused_kernel(
         for (std::int32_t g = lane; g < grps; g += 32) {
             float xv[16];
             load_f32x16(mt + (g << 4), xv);
-            if constexpr (UsePdl) {
+            if constexpr (kDoPrefetch) {
                 if (has_pref && j == warp && g == lane) {
 #pragma unroll
                     for (int r = 0; r < Rows; ++r) {
@@ -520,7 +523,7 @@ nvfp4_swizzled_direct_down_fused_kernel(
 // AND 4 rows at a time in registers (ZERO register spilling!)!
 // ============================================================================
 template <int kWarps, bool UsePdl>
-__global__ __launch_bounds__(kWarps * 32, 3) void nvfp4_csf32_direct_down_fused_kernel(
+__global__ __launch_bounds__(kWarps * 32, 2) void nvfp4_csf32_direct_down_fused_kernel(
     const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
@@ -615,7 +618,7 @@ __global__ __launch_bounds__(kWarps * 32, 3) void nvfp4_csf32_direct_down_fused_
 // Reads shared weights ONCE across up to 8 tokens!
 // ============================================================================
 template <int MaxT, class Act>
-__global__ __launch_bounds__(128, 8) void nvfp4_shared_gate_up_decode_kernel(
+__global__ __launch_bounds__(128, (MaxT >= 8) ? 4 : 8) void nvfp4_shared_gate_up_decode_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gu_view, Act act,
     DeviceValidity validity, float* __restrict__ mid_fp32, std::int32_t hidden,
     std::int32_t intermediate, float w_scale, bool is_mul, std::int32_t tokens) {

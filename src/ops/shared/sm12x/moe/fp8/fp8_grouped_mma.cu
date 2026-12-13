@@ -1363,6 +1363,13 @@ void launch_fp8_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const
     const Fp8ScaleMode dn_m = fp8_scale_mode_from_qtype(spec.down_qtype);
     const bool is_mxfp8     = (gu_m == Fp8ScaleMode::Mxfp8);
 
+    if (gu_m == Fp8ScaleMode::RowBf16 && dn_m == Fp8ScaleMode::RowBf16 &&
+        launch_fp8_row_shared_tma(x, tokens, spec, weights, validity, in_codes,
+                                  static_cast<float*>(in_scales), mid_codes,
+                                  static_cast<float*>(mid_scales), out_bf16, dev, stream)) {
+        return;
+    }
+
     launch_fp8_quantize_input(x, tokens, H, is_mxfp8, validity, in_codes, in_scales, nullptr,
                               stream);
 

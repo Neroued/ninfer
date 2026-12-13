@@ -65,7 +65,7 @@ struct TextConfig {
     std::uint32_t moe_intermediate_size           = 0;
     std::uint32_t shared_expert_intermediate_size = 0;
 
-    // Indexed proposal head (optional)
+    // Optional proposal head (full or indexed)
     bool has_indexed_proposal       = false;
     std::uint32_t proposal_rows     = 0;
 

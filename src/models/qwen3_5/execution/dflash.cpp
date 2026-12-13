@@ -9,7 +9,7 @@ common::dflash::DFlashBindings bind_dflash(const Qwen35Config& config,
                                            const ParallelCommBindings& comm) {
     common::dflash::DFlashGeometry geometry{
         .hidden_size       = config.text.hidden_size,
-        .vocab_size        = config.text.vocab_size,
+        .vocab_size        = weights.token_domain(),
         .vocab_shard_begin = weights.vocab_shard_begin,
         .swa_capacity      = layout.dflash_swa_capacity,
         .swa_padded_cap    = layout.dflash_swa_padded_cap,

@@ -6,13 +6,17 @@
 #include "qwen3_5/config.h"
 #include "qwen3_5/sharding.h"
 #include "ninfer/artifact/reader.h"
+#include "ninfer/core/expert_cache.h"
+#include "ninfer/core/memory_planner.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/moe/types.h"
+#include "ninfer/text/tokenizer.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -59,6 +63,7 @@ struct MoeFfnWeights {
     ExpertBankDeviceView device_experts{};
     // Populated only when offload_moe_experts == true
     std::optional<ops::CpuMoeExpertsView> host_experts;
+    ExpertBankId offload_bank{};
     ops::ExpertActivationCalibration calibration{};
 };
 
@@ -116,6 +121,11 @@ struct Qwen35Weights {
     DFlashWeights dflash;
     ProposalHeadView proposal;
     EmbeddedResources resources;
+    std::shared_ptr<const text::Tokenizer> tokenizer;
+
+    [[nodiscard]] std::uint32_t token_domain() const noexcept {
+        return static_cast<std::uint32_t>(tokenizer->vocab_size());
+    }
 
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept {
         return static_cast<std::size_t>(device_loader.stats().device_capacity_bytes);
@@ -123,6 +133,19 @@ struct Qwen35Weights {
     [[nodiscard]] std::size_t host_weight_bytes() const noexcept {
         return static_cast<std::size_t>(host_expert_loader.stats().host_capacity_bytes);
     }
+};
+
+// Bank IDs, transfer views and placements belong to one local stage.
+class StageExpertCache {
+public:
+    StageExpertCache(Qwen35Weights& weights, const DeviceContext& device,
+                     StartupMemoryPlanner& planner, std::size_t capacity_bytes);
+
+    [[nodiscard]] ExpertCache& cache() const noexcept { return *cache_; }
+
+private:
+    std::vector<ExpertBankSource> sources_;
+    std::unique_ptr<ExpertCache> cache_;
 };
 
 [[nodiscard]] EmbeddedResources load_embedded_resources(const artifact::Reader& reader);

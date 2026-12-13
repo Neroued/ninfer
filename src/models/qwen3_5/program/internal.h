@@ -93,6 +93,23 @@ struct VisionPrefillArtifacts {
     std::vector<std::int32_t> h_vis_cols;
 };
 
+// These outputs outlive the trunk and share the arena with each later prefill phase.
+struct PrefillOutputs {
+    Tensor norm, raw, captures;
+
+    template <class Arena>
+    static PrefillOutputs allocate(Arena& arena, std::int32_t hidden, std::int32_t tokens,
+                                   bool sample, bool mtp, std::int32_t capture_layers) {
+        PrefillOutputs out{};
+        if (sample) { out.norm = arena.alloc_tensor(DType::BF16, {hidden, tokens}); }
+        if (mtp) { out.raw = arena.alloc_tensor(DType::BF16, {hidden, tokens}); }
+        if (capture_layers) {
+            out.captures = arena.alloc_tensor(DType::BF16, {capture_layers * hidden, tokens});
+        }
+        return out;
+    }
+};
+
 struct BatchedStepBinding {
     bool is_zero_src            = false;
     bool is_spec                = false;
@@ -130,8 +147,7 @@ struct BatchedStepBinding {
     ops::StateImageBatchView state_view{};
     ops::PagedKvTrackView main_kv{};
     ops::PagedKvTrackView mtp_kv{};
-    ops::PagedKvTrackView df_full_kv{};
-    const ops::PagedKvTrackView* df_full_ptr = nullptr;
+    std::optional<ops::PagedKvTrackView> df_full_kv;
     Tensor ltok_t;
     Tensor tcnt_t;
 
@@ -150,7 +166,7 @@ struct BatchedStepBinding {
     Tensor d_ldst;
     Tensor d_lemben;
     ops::StateImageBatchView state_view_loc{};
-    std::vector<model::SpecCaptureTarget> spec_capture_targets{};
+    std::span<const model::SpecCaptureTarget> spec_capture_targets{};
 };
 
 struct PendingDecisionState {
@@ -312,6 +328,13 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
                                  WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_target_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
                                WorkspaceArena& ws, const ExecutionView& exec);
+    [[nodiscard]] std::span<const model::SpecCaptureTarget>
+    bind_capture_targets(const model::StepCommand& cmd);
+    void capture_speculative_checkpoints(const BatchedStepBinding& b,
+                                         const ops::LinearReplayRecordView* replay,
+                                         const Tensor& raw, const Tensor& features,
+                                         const Tensor& positions, WorkspaceArena& ws,
+                                         const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
                                  const ExecutionView& exec, bool capture_verify_head_only = false);
 
@@ -367,8 +390,7 @@ struct Qwen35InstanceState {
     std::unique_ptr<common::StageProgramRuntime> stage_rt;
     std::optional<ExecutionView> pipeline_exec_storage;
 
-    std::vector<ExpertBankSource> offload_sources;
-    std::unique_ptr<ExpertCache> expert_cache;
+    std::optional<StageExpertCache> expert_cache;
     std::vector<std::unique_ptr<comm::MoeBackend>> moe_pool;
     ParallelCommBindings comm_bindings{};
 
@@ -422,7 +444,6 @@ struct Qwen35InstanceState {
     ~Qwen35InstanceState();
 
     void init_comm_groups();
-    void init_expert_cache(std::size_t capacity_bytes);
     void init_moe_backends(std::int32_t max_tok, bool offload_moe_flag);
     void build_runtime_descriptor(std::uint32_t max_seqs);
     [[nodiscard]] model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts);

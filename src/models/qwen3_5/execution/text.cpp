@@ -22,83 +22,6 @@
 namespace ninfer::models::qwen3_5 {
 namespace {
 
-ops::ActivationConsumerDesc consumer_of(const ProjWeight& p) {
-    return ops::ActivationConsumerDesc{
-        .weight_qtype     = p.weight.qtype,
-        .weight_layout    = p.weight.layout,
-        .policy           = p.policy,
-        .k                = p.weight.k,
-        .activation_scale = p.weight.input_scale > 0.0F ? p.weight.input_scale : 1.0F,
-        .n                = p.weight.n,
-    };
-}
-
-bool wants_packet(const ProjWeight& p) noexcept {
-    return p.weight.qdata != nullptr && p.policy != ops::ActivationPolicy::A16Only;
-}
-
-template <class RegimePlanT>
-RegimePlanT build_regime_packet_plan(std::span<const ops::ActivationConsumerDesc> consumers,
-                                     std::int32_t min_t, std::int32_t max_t,
-                                     bool require_direct_epilogue = false) {
-    RegimePlanT out{};
-    if (consumers.empty() || min_t > max_t || max_t <= 0) { return out; }
-
-    auto is_ready = [require_direct_epilogue](const ops::ActivationPacketPlan& p) noexcept {
-        return !p.requires_bf16 && p.packet_bytes > 0U &&
-               (!require_direct_epilogue || p.supports_direct_epilogue);
-    };
-    auto single_ready = [&](std::int32_t t) {
-        return is_ready(ops::plan_activation_packet(consumers, t, t));
-    };
-    auto range_has_any_ready = [&](std::int32_t lo, std::int32_t hi) {
-        if (single_ready(lo) || single_ready(hi)) { return true; }
-        const std::int32_t probes[] = {8, 16, 32, 64, 128, 256, 512, 1024, 2048};
-        for (const std::int32_t p : probes) {
-            if (p > lo && p < hi && single_ready(p)) { return true; }
-        }
-        return false;
-    };
-
-    auto collect = [&](auto&& self, std::int32_t lo, std::int32_t hi) -> void {
-        if (lo > hi) { return; }
-        const auto plan = ops::plan_activation_packet(consumers, lo, hi);
-        if (is_ready(plan)) {
-            out.segments.push_back({lo, hi, plan});
-            return;
-        }
-        if (lo == hi || !range_has_any_ready(lo, hi)) { return; }
-        const std::int32_t mid = lo + (hi - lo) / 2;
-        self(self, lo, mid);
-        self(self, mid + 1, hi);
-    };
-    collect(collect, min_t, max_t);
-
-    if (out.segments.size() > 1U) {
-        std::vector<typename RegimePlanT::Segment> merged;
-        merged.reserve(out.segments.size());
-        for (const auto& seg : out.segments) {
-            if (!merged.empty() && merged.back().hi + 1 == seg.lo &&
-                merged.back().plan.opaque_encoding_tag == seg.plan.opaque_encoding_tag) {
-                const auto comb = ops::plan_activation_packet(consumers, merged.back().lo, seg.hi);
-                if (is_ready(comb) &&
-                    comb.opaque_encoding_tag == merged.back().plan.opaque_encoding_tag) {
-                    merged.back().hi   = seg.hi;
-                    merged.back().plan = comb;
-                    continue;
-                }
-            }
-            merged.push_back(seg);
-        }
-        out.segments = std::move(merged);
-    }
-
-    for (const auto& seg : out.segments) {
-        out.max_packet_bytes = std::max(out.max_packet_bytes, seg.plan.packet_bytes);
-    }
-    return out;
-}
-
 constexpr std::int32_t align_up_i32(std::int32_t n, std::uint32_t a) noexcept {
     const std::int32_t m = static_cast<std::int32_t>(a);
     return (m <= 1) ? n : (((n + m - 1) / m) * m);
@@ -201,40 +124,12 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
     const std::size_t L = w_.layers.size();
     local_gdn_ordinals_.assign(L, UINT32_MAX);
     local_full_ordinals_.assign(L, UINT32_MAX);
-    pkt_plans_.resize(L);
-
-    const std::int32_t max_t_pad =
-        align_up_i32(max_tokens, std::max({pcp_size_, sp_size_, adp_size_, 1U}));
-    const std::int32_t max_t_ag =
-        max_t_pad * static_cast<std::int32_t>(std::max({adp_size_, vtp_replicas_, 1U}));
     std::uint32_t g_ord = 0, f_ord = 0;
     for (std::size_t i = 0; i < L; ++i) {
-        const auto& lw = w_.layers[i];
-        auto& pp       = pkt_plans_[i];
-        if (lw.kind == LayerKind::Gdn) {
+        if (w_.layers[i].kind == LayerKind::Gdn) {
             local_gdn_ordinals_[i] = g_ord++;
-            if (wants_packet(lw.gdn.output) && max_t_pad >= 1) {
-                const std::array<ops::ActivationConsumerDesc, 1> c{consumer_of(lw.gdn.output)};
-                pp.gdn_out_pkt = build_regime_packet_plan<RegimePacketPlan>(c, 1, max_t_pad);
-            }
         } else {
             local_full_ordinals_[i] = f_ord++;
-            if (!lw.attn.split_4_proj && lw.attn.single_parent && wants_packet(lw.attn.proj0) &&
-                max_t_pad >= 1) {
-                const std::array<ops::ActivationConsumerDesc, 1> c{consumer_of(lw.attn.proj0)};
-                pp.attn_in_pkt = build_regime_packet_plan<RegimePacketPlan>(c, 1, max_t_pad);
-            }
-        }
-        if (!cfg_.text.is_moe) {
-            if (wants_packet(lw.dense.gate_up) && max_t_ag >= 1) {
-                const std::array<ops::ActivationConsumerDesc, 1> c{consumer_of(lw.dense.gate_up)};
-                pp.dense_in_pkt = build_regime_packet_plan<RegimePacketPlan>(c, 1, max_t_ag);
-            }
-            if (wants_packet(lw.dense.down) && max_t_ag >= 1) {
-                const std::array<ops::ActivationConsumerDesc, 1> c{consumer_of(lw.dense.down)};
-                pp.dense_mid_pkt = build_regime_packet_plan<RegimePacketPlan>(
-                    c, 1, max_t_ag, /*require_direct_epilogue=*/true);
-            }
         }
     }
 
@@ -287,14 +182,9 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
         (void)s.alloc_tensor(DType::I32, {max_t_pad * static_cast<std::int32_t>(vtp_size_)});
     }
 
-    std::size_t max_lin             = 0;
-    std::size_t max_gdn_out_pkt_b   = 0;
-    std::size_t max_attn_in_pkt_b   = 0;
-    std::size_t max_dense_in_pkt_b  = 0;
-    std::size_t max_dense_mid_pkt_b = 0;
+    std::size_t max_lin = 0;
     for (std::size_t i = 0; i < w_.layers.size(); ++i) {
         const auto& lw = w_.layers[i];
-        const auto& pp = pkt_plans_[i];
         auto add_lin = [&](const ProjWeight& pw) {
             if (pw.weight.qdata == nullptr) { return; }
             max_lin = std::max(max_lin, ops::linear_workspace_capacity_bytes(
@@ -305,34 +195,20 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
             add_lin(lw.gdn.proj0);
             add_lin(lw.gdn.proj1);
             add_lin(lw.gdn.output);
-            max_gdn_out_pkt_b = std::max(max_gdn_out_pkt_b, pp.gdn_out_pkt.max_bytes_up_to(max_t_pad));
         } else {
             add_lin(lw.attn.proj0);
             add_lin(lw.attn.proj1);
             add_lin(lw.attn.q_proj);
             add_lin(lw.attn.output);
-            max_attn_in_pkt_b = std::max(max_attn_in_pkt_b, pp.attn_in_pkt.max_bytes_up_to(max_t_pad));
         }
         if (!tc.is_moe) {
             if (lw.dense.gate_up.weight.qdata != nullptr) {
                 const auto& gu = lw.dense.gate_up;
-                max_lin = std::max(max_lin, ops::linear_swiglu_workspace_capacity_bytes(
+                max_lin        = std::max(max_lin, ops::linear_swiglu_workspace_capacity_bytes(
                                                 gu.weight.qtype, gu.weight.layout, gu.weight.n,
                                                 gu.weight.k, gu.policy, 1, max_t_ag));
-                for (const auto& seg : pp.dense_mid_pkt.segments) {
-                    if (seg.lo > max_t_ag) { continue; }
-                    const std::int32_t seg_hi = std::min(seg.hi, max_t_ag);
-                    max_lin = std::max(
-                        max_lin, ops::linear_swiglu_to_packet_workspace_capacity_bytes(
-                                     gu.weight.qtype, gu.weight.layout, gu.weight.n, gu.weight.k,
-                                     seg.plan, gu.policy, seg.lo, seg_hi));
-                }
             }
             add_lin(lw.dense.down);
-            max_dense_in_pkt_b =
-                std::max(max_dense_in_pkt_b, pp.dense_in_pkt.max_bytes_up_to(max_t_ag));
-            max_dense_mid_pkt_b =
-                std::max(max_dense_mid_pkt_b, pp.dense_mid_pkt.max_bytes_up_to(max_t_ag));
         }
     }
 
@@ -348,8 +224,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
         (void)s.alloc_tensor(DType::BF16, {Kq, max_t_pad});
         (void)s.alloc_tensor(DType::BF16, {Kv, max_t_pad});
         (void)s.alloc_tensor(DType::BF16, {Dv, Hv, max_t_pad});
-        (void)s.alloc_bytes(
-            std::max<std::size_t>(static_cast<std::size_t>(Kv) * max_t_pad * 2U, max_gdn_out_pkt_b));
+        (void)s.alloc_tensor(DType::BF16, {Kv, max_t_pad});
         (void)s.alloc_tensor(DType::BF16, {H, max_t_pad});
         const ops::LinearAttentionGeometry ggeom{Dk, Dv, HkG, Hv};
         const std::size_t gdn_ws = std::max(
@@ -361,8 +236,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
     // Full Attention peak scope
     {
         auto asc = s.scope();
-        (void)s.alloc_bytes(
-            std::max<std::size_t>(static_cast<std::size_t>(H) * max_t_pad * 2U, max_attn_in_pkt_b));
+        (void)s.alloc_tensor(DType::BF16, {H, max_t_pad});
         (void)s.alloc_tensor(DType::BF16, {HqD * D, max_t_pad});
         (void)s.alloc_tensor(DType::BF16, {Hk * D, max_t_pad});
         (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad});
@@ -394,10 +268,8 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
         (void)s.alloc_tensor(DType::BF16, {H, max_t_ag});
         if (!tc.is_moe) {
             const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
-            (void)s.alloc_bytes(std::max<std::size_t>(
-                static_cast<std::size_t>(local_I) * max_t_ag * 2U, max_dense_mid_pkt_b));
-            (void)s.alloc_bytes(
-                std::max<std::size_t>(static_cast<std::size_t>(H) * max_t_ag * 2U, max_dense_in_pkt_b));
+            (void)s.alloc_tensor(DType::BF16, {local_I, max_t_ag});
+            (void)s.alloc_tensor(DType::BF16, {H, max_t_ag});
             (void)s.alloc_tensor(DType::BF16, {H, max_t_ag});
             (void)s.alloc_bytes(max_lin);
         } else {
@@ -435,7 +307,6 @@ void Qwen35TextExecutor::run_layer_gdn_ragged(std::size_t local_idx, std::uint32
                                               const ExecutionView& exec) const {
     const auto& tc        = cfg_.text;
     const auto& lw        = w_.layers[local_idx];
-    const auto& pp        = pkt_plans_[local_idx];
     const std::int32_t N  = in.batch.total_tokens;
     const std::int32_t H  = static_cast<std::int32_t>(tc.hidden_size);
     const std::int32_t Kq = local_gdn_key_width();
@@ -493,7 +364,7 @@ void Qwen35TextExecutor::run_layer_gdn_ragged(std::size_t local_idx, std::uint32
     const ops::LinearStateView conv_st{in.state, ctx_.state_field(ctx_.gdn_conv_field_idx), gdn_ord};
     ops::causal_conv1d_silu(qkv_raw, lw.gdn.convolution, in.batch, conv_st,
                             ops::CausalConvSplitOutputs{q, k, v}, exec,
-                            ops::CausalConvOptions{.width = 4, .apply_silu = true, .pdl_dependent = true});
+                            ops::CausalConvOptions{.width = 4, .apply_silu = true});
 
     Tensor gdn_out = ws.alloc_tensor(DType::BF16, {Dv, Hv, N});
     const ops::LinearAttentionGeometry ggeom{Dk, Dv, Hk, Hv};
@@ -510,24 +381,11 @@ void Qwen35TextExecutor::run_layer_gdn_ragged(std::size_t local_idx, std::uint32
     auto run_gdn_out_proj = [&](Tensor& dst, const Tensor* inline_res) {
         ops::LinearEpilogue epi{};
         epi.residual = inline_res;
-        if (const auto* gdn_plan = pp.gdn_out_pkt.find(N); gdn_plan != nullptr) {
-            auto psc = ws.scope();
-            ops::ActivationPacket pkt{};
-            pkt.opaque_storage      = ws.alloc_bytes(gdn_plan->packet_bytes);
-            pkt.opaque_encoding_tag = gdn_plan->opaque_encoding_tag;
-            pkt.k                   = Kv;
-            pkt.tokens              = N;
-            ops::gated_rmsnorm_to_packet(gdn_out.view({Dv, Hv, N}), lw.gdn.norm, z.view({Dv, Hv, N}),
-                                         ops::NormGateKind::SiLU, *gdn_plan, pkt, exec,
-                                         ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = false});
-            ops::linear(pkt, lw.gdn.output.weight, dst, lw.gdn.output.policy, ws, exec, epi);
-        } else {
-            Tensor gated = ws.alloc_tensor(DType::BF16, {Dv, Hv * N});
-            ops::gated_rmsnorm(gdn_flat, lw.gdn.norm, z_flat, gated, ops::NormGateKind::SiLU, exec,
-                               ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = false});
-            ops::linear(gated.view({Kv, N}), lw.gdn.output.weight, dst, lw.gdn.output.policy, ws,
-                        exec, epi);
-        }
+        Tensor gated = ws.alloc_tensor(DType::BF16, {Dv, Hv * N});
+        ops::gated_rmsnorm(gdn_flat, lw.gdn.norm, z_flat, gated, ops::NormGateKind::SiLU, exec,
+                           ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = false});
+        ops::linear(gated.view({Kv, N}), lw.gdn.output.weight, dst, lw.gdn.output.policy, ws, exec,
+                    epi);
     };
 
     if (tok_part) {
@@ -556,7 +414,6 @@ void Qwen35TextExecutor::run_layer_gdn_batched(std::size_t local_idx, std::uint3
                                                const ExecutionView& exec) const {
     const auto& tc        = cfg_.text;
     const auto& lw        = w_.layers[local_idx];
-    const auto& pp        = pkt_plans_[local_idx];
     const std::int32_t T  = W * B;
     const std::int32_t H  = static_cast<std::int32_t>(tc.hidden_size);
     const std::int32_t Kq = local_gdn_key_width();
@@ -606,7 +463,7 @@ void Qwen35TextExecutor::run_layer_gdn_batched(std::size_t local_idx, std::uint3
     Tensor k = ws.alloc_tensor(DType::BF16, {Kq, W, B});
     Tensor v = ws.alloc_tensor(DType::BF16, {Kv, W, B});
     const ops::LinearStateView conv_st{in.state, ctx_.state_field(ctx_.gdn_conv_field_idx), gdn_ord};
-    ops::CausalConvOptions copts{.width = 4, .apply_silu = true, .pdl_dependent = true};
+    ops::CausalConvOptions copts{.width = 4, .apply_silu = true};
     if (in.replay_records != nullptr) {
         auto lv = in.replay_records->layer(static_cast<std::int32_t>(gdn_ord), B);
         ops::causal_conv1d_silu_record(qkv_raw.view({Cc, W, B}), lw.gdn.convolution, conv_st,
@@ -641,24 +498,11 @@ void Qwen35TextExecutor::run_layer_gdn_batched(std::size_t local_idx, std::uint3
     auto run_gdn_out_proj = [&](Tensor& dst, const Tensor* inline_res) {
         ops::LinearEpilogue epi{};
         epi.residual = inline_res;
-        if (const auto* gdn_plan = pp.gdn_out_pkt.find(T); gdn_plan != nullptr) {
-            auto psc = ws.scope();
-            ops::ActivationPacket pkt{};
-            pkt.opaque_storage      = ws.alloc_bytes(gdn_plan->packet_bytes);
-            pkt.opaque_encoding_tag = gdn_plan->opaque_encoding_tag;
-            pkt.k                   = Kv;
-            pkt.tokens              = T;
-            ops::gated_rmsnorm_to_packet(gdn_out.view({Dv, Hv, T}), lw.gdn.norm, z.view({Dv, Hv, T}),
-                                         ops::NormGateKind::SiLU, *gdn_plan, pkt, exec,
-                                         ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = false});
-            ops::linear(pkt, lw.gdn.output.weight, dst, lw.gdn.output.policy, ws, exec, epi);
-        } else {
-            Tensor gated = ws.alloc_tensor(DType::BF16, {Dv, Hv * T});
-            ops::gated_rmsnorm(gdn_flat, lw.gdn.norm, z_flat, gated, ops::NormGateKind::SiLU, exec,
-                               ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = false});
-            ops::linear(gated.view({Kv, T}), lw.gdn.output.weight, dst, lw.gdn.output.policy, ws,
-                        exec, epi);
-        }
+        Tensor gated = ws.alloc_tensor(DType::BF16, {Dv, Hv * T});
+        ops::gated_rmsnorm(gdn_flat, lw.gdn.norm, z_flat, gated, ops::NormGateKind::SiLU, exec,
+                           ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = false});
+        ops::linear(gated.view({Kv, T}), lw.gdn.output.weight, dst, lw.gdn.output.policy, ws, exec,
+                    epi);
     };
 
     if (sp_active) {
@@ -684,7 +528,6 @@ void Qwen35TextExecutor::run_layer_attn_ragged(std::size_t local_idx, std::uint3
                                                const ExecutionView& exec) const {
     const auto& tc        = cfg_.text;
     const auto& lw        = w_.layers[local_idx];
-    const auto& pp        = pkt_plans_[local_idx];
     const std::int32_t N  = in.batch.total_tokens;
     const std::int32_t H  = static_cast<std::int32_t>(tc.hidden_size);
     const std::int32_t D  = static_cast<std::int32_t>(tc.head_dim);
@@ -703,38 +546,23 @@ void Qwen35TextExecutor::run_layer_attn_ragged(std::size_t local_idx, std::uint3
     auto project_qkgv = [&](const Tensor& x_in, std::int32_t cols, Tensor& q, Tensor& k, Tensor& g,
                             Tensor& v) {
         auto psc = ws.scope();
-        if (const auto* attn_plan =
-                (!lw.attn.split_4_proj && lw.attn.single_parent) ? pp.attn_in_pkt.find(cols) : nullptr;
-            attn_plan != nullptr) {
-            ops::ActivationPacket pkt{};
-            pkt.opaque_storage      = ws.alloc_bytes(attn_plan->packet_bytes);
-            pkt.opaque_encoding_tag = attn_plan->opaque_encoding_tag;
-            pkt.k                   = H;
-            pkt.tokens              = cols;
-            ops::rmsnorm_to_packet(x_in, lw.input_norm, *attn_plan, pkt, exec,
-                                   ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+        Tensor hnorm = ws.alloc_tensor(DType::BF16, {H, cols});
+        ops::rmsnorm(x_in, lw.input_norm, hnorm, exec,
+                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+        if (lw.attn.split_4_proj) {
+            ops::linear(hnorm, lw.attn.q_proj.weight, q, lw.attn.q_proj.policy, ws, exec);
+            ops::linear(hnorm, lw.attn.k_proj.weight, k, lw.attn.k_proj.policy, ws, exec);
+            ops::linear(hnorm, lw.attn.g_proj.weight, g, lw.attn.g_proj.policy, ws, exec);
+            ops::linear(hnorm, lw.attn.v_proj.weight, v, lw.attn.v_proj.policy, ws, exec);
+        } else if (lw.attn.single_parent) {
             const std::array<ops::SplitOutputSlice, 4> outs{
                 {{q, 0, Hq * D}, {k, 0, Hk * D}, {g, 0, Hq * D}, {v, 0, Hk * D}}};
-            ops::linear_split(pkt, lw.attn.proj0.weight, outs, lw.attn.proj0.policy, ws, exec);
+            ops::linear_split(hnorm, lw.attn.proj0.weight, outs, lw.attn.proj0.policy, ws, exec);
         } else {
-            Tensor hnorm = ws.alloc_tensor(DType::BF16, {H, cols});
-            ops::rmsnorm(x_in, lw.input_norm, hnorm, exec,
-                         ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
-            if (lw.attn.split_4_proj) {
-                ops::linear(hnorm, lw.attn.q_proj.weight, q, lw.attn.q_proj.policy, ws, exec);
-                ops::linear(hnorm, lw.attn.k_proj.weight, k, lw.attn.k_proj.policy, ws, exec);
-                ops::linear(hnorm, lw.attn.g_proj.weight, g, lw.attn.g_proj.policy, ws, exec);
-                ops::linear(hnorm, lw.attn.v_proj.weight, v, lw.attn.v_proj.policy, ws, exec);
-            } else if (lw.attn.single_parent) {
-                const std::array<ops::SplitOutputSlice, 4> outs{
-                    {{q, 0, Hq * D}, {k, 0, Hk * D}, {g, 0, Hq * D}, {v, 0, Hk * D}}};
-                ops::linear_split(hnorm, lw.attn.proj0.weight, outs, lw.attn.proj0.policy, ws, exec);
-            } else {
-                const std::array<ops::SplitOutputSlice, 2> o0{{{q, 0, Hq * D}, {k, 0, Hk * D}}};
-                ops::linear_split(hnorm, lw.attn.proj0.weight, o0, lw.attn.proj0.policy, ws, exec);
-                const std::array<ops::SplitOutputSlice, 2> o1{{{g, 0, Hq * D}, {v, 0, Hk * D}}};
-                ops::linear_split(hnorm, lw.attn.proj1.weight, o1, lw.attn.proj1.policy, ws, exec);
-            }
+            const std::array<ops::SplitOutputSlice, 2> o0{{{q, 0, Hq * D}, {k, 0, Hk * D}}};
+            ops::linear_split(hnorm, lw.attn.proj0.weight, o0, lw.attn.proj0.policy, ws, exec);
+            const std::array<ops::SplitOutputSlice, 2> o1{{{g, 0, Hq * D}, {v, 0, Hk * D}}};
+            ops::linear_split(hnorm, lw.attn.proj1.weight, o1, lw.attn.proj1.policy, ws, exec);
         }
     };
 
@@ -901,7 +729,6 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
                                                 const ExecutionView& exec) const {
     const auto& tc        = cfg_.text;
     const auto& lw        = w_.layers[local_idx];
-    const auto& pp        = pkt_plans_[local_idx];
     const std::int32_t T  = W * B;
     const std::int32_t H  = static_cast<std::int32_t>(tc.hidden_size);
     const std::int32_t D  = static_cast<std::int32_t>(tc.head_dim);
@@ -922,38 +749,23 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
 
     {
         auto psc = ws.scope();
-        if (const auto* attn_plan =
-                (!lw.attn.split_4_proj && lw.attn.single_parent) ? pp.attn_in_pkt.find(T) : nullptr;
-            attn_plan != nullptr) {
-            ops::ActivationPacket pkt{};
-            pkt.opaque_storage      = ws.alloc_bytes(attn_plan->packet_bytes);
-            pkt.opaque_encoding_tag = attn_plan->opaque_encoding_tag;
-            pkt.k                   = H;
-            pkt.tokens              = T;
-            ops::rmsnorm_to_packet(x_in, lw.input_norm, *attn_plan, pkt, exec,
-                                   ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+        Tensor hnorm = ws.alloc_tensor(DType::BF16, {H, T});
+        ops::rmsnorm(x_in, lw.input_norm, hnorm, exec,
+                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+        if (lw.attn.split_4_proj) {
+            ops::linear(hnorm, lw.attn.q_proj.weight, q, lw.attn.q_proj.policy, ws, exec);
+            ops::linear(hnorm, lw.attn.k_proj.weight, k, lw.attn.k_proj.policy, ws, exec);
+            ops::linear(hnorm, lw.attn.g_proj.weight, g, lw.attn.g_proj.policy, ws, exec);
+            ops::linear(hnorm, lw.attn.v_proj.weight, v, lw.attn.v_proj.policy, ws, exec);
+        } else if (lw.attn.single_parent) {
             const std::array<ops::SplitOutputSlice, 4> outs{
                 {{q, 0, Hq * D}, {k, 0, Hk * D}, {g, 0, Hq * D}, {v, 0, Hk * D}}};
-            ops::linear_split(pkt, lw.attn.proj0.weight, outs, lw.attn.proj0.policy, ws, exec);
+            ops::linear_split(hnorm, lw.attn.proj0.weight, outs, lw.attn.proj0.policy, ws, exec);
         } else {
-            Tensor hnorm = ws.alloc_tensor(DType::BF16, {H, T});
-            ops::rmsnorm(x_in, lw.input_norm, hnorm, exec,
-                         ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
-            if (lw.attn.split_4_proj) {
-                ops::linear(hnorm, lw.attn.q_proj.weight, q, lw.attn.q_proj.policy, ws, exec);
-                ops::linear(hnorm, lw.attn.k_proj.weight, k, lw.attn.k_proj.policy, ws, exec);
-                ops::linear(hnorm, lw.attn.g_proj.weight, g, lw.attn.g_proj.policy, ws, exec);
-                ops::linear(hnorm, lw.attn.v_proj.weight, v, lw.attn.v_proj.policy, ws, exec);
-            } else if (lw.attn.single_parent) {
-                const std::array<ops::SplitOutputSlice, 4> outs{
-                    {{q, 0, Hq * D}, {k, 0, Hk * D}, {g, 0, Hq * D}, {v, 0, Hk * D}}};
-                ops::linear_split(hnorm, lw.attn.proj0.weight, outs, lw.attn.proj0.policy, ws, exec);
-            } else {
-                const std::array<ops::SplitOutputSlice, 2> o0{{{q, 0, Hq * D}, {k, 0, Hk * D}}};
-                ops::linear_split(hnorm, lw.attn.proj0.weight, o0, lw.attn.proj0.policy, ws, exec);
-                const std::array<ops::SplitOutputSlice, 2> o1{{{g, 0, Hq * D}, {v, 0, Hk * D}}};
-                ops::linear_split(hnorm, lw.attn.proj1.weight, o1, lw.attn.proj1.policy, ws, exec);
-            }
+            const std::array<ops::SplitOutputSlice, 2> o0{{{q, 0, Hq * D}, {k, 0, Hk * D}}};
+            ops::linear_split(hnorm, lw.attn.proj0.weight, o0, lw.attn.proj0.policy, ws, exec);
+            const std::array<ops::SplitOutputSlice, 2> o1{{{g, 0, Hq * D}, {v, 0, Hk * D}}};
+            ops::linear_split(hnorm, lw.attn.proj1.weight, o1, lw.attn.proj1.policy, ws, exec);
         }
     }
 
@@ -1053,68 +865,25 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                                        WorkspaceArena& ws, const ExecutionView& exec) const {
     const auto& tc       = cfg_.text;
     const auto& lw       = w_.layers[local_idx];
-    const auto& pp       = pkt_plans_[local_idx];
     const std::int32_t H = static_cast<std::int32_t>(tc.hidden_size);
 
     auto scope = ws.scope();
     if (!tc.is_moe) {
         const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
-        auto run_dense_mlp = [&](const Tensor& mlp_in, std::int32_t T_in, Tensor& down_dst,
+        auto run_dense_mlp         = [&](const Tensor& mlp_in, std::int32_t T_in, Tensor& down_dst,
                                  const Tensor* inline_res) {
-            auto msc             = ws.scope();
-            const auto* in_plan  = pp.dense_in_pkt.find(T_in);
-            const auto* mid_plan = pp.dense_mid_pkt.find(T_in);
-            const ops::RmsNormOptions norm_opts{.epsilon = tc.rms_norm_eps, .unit_offset = true};
-            const ops::LinearEpilogue down_epi{.residual = inline_res};
-            if (mid_plan != nullptr) {
-                ops::ActivationPacket mid_pkt{};
-                mid_pkt.opaque_storage      = ws.alloc_bytes(mid_plan->packet_bytes);
-                mid_pkt.opaque_encoding_tag = mid_plan->opaque_encoding_tag;
-                mid_pkt.k                   = local_I;
-                mid_pkt.tokens              = T_in;
-                if (in_plan != nullptr) {
-                    auto psc = ws.scope();
-                    ops::ActivationPacket in_pkt{};
-                    in_pkt.opaque_storage      = ws.alloc_bytes(in_plan->packet_bytes);
-                    in_pkt.opaque_encoding_tag = in_plan->opaque_encoding_tag;
-                    in_pkt.k                   = H;
-                    in_pkt.tokens              = T_in;
-                    ops::rmsnorm_to_packet(mlp_in, lw.post_attention_norm, *in_plan, in_pkt, exec,
-                                           norm_opts);
-                    ops::linear_swiglu_to_packet(in_pkt, lw.dense.gate_up.weight, *mid_plan, mid_pkt,
-                                                 lw.dense.gate_up.policy, ws, exec);
-                } else {
-                    auto psc     = ws.scope();
-                    Tensor hnorm = ws.alloc_tensor(DType::BF16, {H, T_in});
-                    ops::rmsnorm(mlp_in, lw.post_attention_norm, hnorm, exec, norm_opts);
-                    ops::linear_swiglu_to_packet(hnorm, lw.dense.gate_up.weight, *mid_plan, mid_pkt,
-                                                 lw.dense.gate_up.policy, ws, exec);
-                }
-                ops::linear(mid_pkt, lw.dense.down.weight, down_dst, lw.dense.down.policy, ws, exec,
-                            down_epi);
-            } else {
-                Tensor mid = ws.alloc_tensor(DType::BF16, {local_I, T_in});
-                if (in_plan != nullptr) {
-                    auto psc = ws.scope();
-                    ops::ActivationPacket in_pkt{};
-                    in_pkt.opaque_storage      = ws.alloc_bytes(in_plan->packet_bytes);
-                    in_pkt.opaque_encoding_tag = in_plan->opaque_encoding_tag;
-                    in_pkt.k                   = H;
-                    in_pkt.tokens              = T_in;
-                    ops::rmsnorm_to_packet(mlp_in, lw.post_attention_norm, *in_plan, in_pkt, exec,
-                                           norm_opts);
-                    ops::linear_swiglu(in_pkt, lw.dense.gate_up.weight, mid, lw.dense.gate_up.policy,
-                                       ws, exec);
-                } else {
-                    auto psc     = ws.scope();
-                    Tensor hnorm = ws.alloc_tensor(DType::BF16, {H, T_in});
-                    ops::rmsnorm(mlp_in, lw.post_attention_norm, hnorm, exec, norm_opts);
-                    ops::linear_swiglu(hnorm, lw.dense.gate_up.weight, mid, lw.dense.gate_up.policy,
-                                       ws, exec);
-                }
-                ops::linear(mid, lw.dense.down.weight, down_dst, lw.dense.down.policy, ws, exec,
-                            down_epi);
+            auto msc   = ws.scope();
+            Tensor mid = ws.alloc_tensor(DType::BF16, {local_I, T_in});
+            {
+                auto psc     = ws.scope();
+                Tensor hnorm = ws.alloc_tensor(DType::BF16, {H, T_in});
+                ops::rmsnorm(mlp_in, lw.post_attention_norm, hnorm, exec,
+                                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+                ops::linear_swiglu(hnorm, lw.dense.gate_up.weight, mid, lw.dense.gate_up.policy, ws,
+                                           exec);
             }
+            ops::linear(mid, lw.dense.down.weight, down_dst, lw.dense.down.policy, ws, exec,
+                                ops::LinearEpilogue{.residual = inline_res});
         };
 
         // ADP2 Dense FFN: gather per-ADP tokens -> TP2 Dense FFN -> slice own ADP lane back!
@@ -1216,7 +985,7 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                 din.epilogue            = ops::MoeEpilogue::Write;
                 din.active_tokens       = static_cast<std::uint32_t>(slice_len);
                 din.host_experts        = lw.moe.host_experts;
-                din.offload_bank        = ExpertBankId{lw.global_layer_idx};
+                din.offload_bank        = lw.moe.offload_bank;
                 din.owned_begin         = 0U;
                 din.owned_count         = static_cast<std::uint32_t>(slice_len);
                 din.slot_tokens         = static_cast<std::uint32_t>(slice_slot);
@@ -1234,7 +1003,7 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                 din.epilogue            = ops::MoeEpilogue::Write;
                 din.active_tokens       = 0U;
                 din.host_experts        = lw.moe.host_experts;
-                din.offload_bank        = ExpertBankId{lw.global_layer_idx};
+                din.offload_bank        = lw.moe.offload_bank;
                 din.owned_begin         = 0U;
                 din.owned_count         = 0U;
                 din.slot_tokens         = static_cast<std::uint32_t>(slice_slot);
@@ -1278,7 +1047,7 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
         }
         din.active_tokens       = zero_source ? 0U : static_cast<std::uint32_t>(T_loc);
         din.host_experts        = lw.moe.host_experts;
-        din.offload_bank        = ExpertBankId{lw.global_layer_idx};
+        din.offload_bank        = lw.moe.offload_bank;
         din.owned_begin         = 0U;
         din.owned_count         = zero_source ? 0U : UINT32_MAX;
         din.slot_tokens         = static_cast<std::uint32_t>(T_slot_eff);
@@ -1618,7 +1387,7 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
         }
         din.active_tokens       = static_cast<std::uint32_t>(T);
         din.host_experts        = lw.moe.host_experts;
-        din.offload_bank        = ExpertBankId{lw.global_layer_idx};
+        din.offload_bank        = lw.moe.offload_bank;
         din.owned_begin         = 0U;
         din.owned_count         = UINT32_MAX;
         din.ep_input_replicated = false;

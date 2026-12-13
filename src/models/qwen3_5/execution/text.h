@@ -11,7 +11,6 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/model/topology.h"
-#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear_attention/types.h"
 #include "ninfer/ops/views.h"
@@ -296,39 +295,6 @@ public:
     }
 
 private:
-    struct RegimePacketPlan {
-        struct Segment {
-            std::int32_t lo = 0;
-            std::int32_t hi = 0;
-            ops::ActivationPacketPlan plan{};
-        };
-
-        std::vector<Segment> segments{};
-        std::size_t max_packet_bytes = 0;
-
-        [[nodiscard]] const ops::ActivationPacketPlan* find(std::int32_t tokens) const noexcept {
-            for (const auto& s : segments) {
-                if (tokens >= s.lo && tokens <= s.hi) { return &s.plan; }
-            }
-            return nullptr;
-        }
-
-        [[nodiscard]] std::size_t max_bytes_up_to(std::int32_t max_t) const noexcept {
-            std::size_t peak = 0;
-            for (const auto& s : segments) {
-                if (s.lo <= max_t) { peak = std::max(peak, s.plan.packet_bytes); }
-            }
-            return peak;
-        }
-    };
-
-    struct LayerPacketPlans {
-        RegimePacketPlan gdn_out_pkt{};
-        RegimePacketPlan attn_in_pkt{};
-        RegimePacketPlan dense_in_pkt{};
-        RegimePacketPlan dense_mid_pkt{};
-    };
-
     void run_layer_gdn_ragged(std::size_t local_idx, std::uint32_t gdn_ord, Tensor& residual,
                               const RaggedTextStepInput& in, bool sp_active, bool pcp_split_active,
                               std::int32_t n_pad, WorkspaceArena& ws,
@@ -383,7 +349,6 @@ private:
     std::vector<std::uint32_t> local_gdn_ordinals_;
     std::vector<std::uint32_t> local_full_ordinals_;
     std::vector<std::int32_t> layer_to_dflash_slot_;
-    std::vector<LayerPacketPlans> pkt_plans_;
 };
 
 } // namespace ninfer::models::qwen3_5

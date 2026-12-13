@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -119,16 +120,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
     model_cfg = parse_config(reader);
 
-    // Normalize speculative config against artifact capabilities.
+    // The model contract carries resolved choices. A missing component is a load error.
     if (config.speculative == model::SpeculativeKind::Mtp && !model_cfg.mtp.present) {
-        log::warn("qwen3_5", "MTP requested but absent in artifact; falling back to None");
-        config.speculative  = model::SpeculativeKind::None;
-        config.draft_tokens = 0;
+        throw std::invalid_argument("Qwen35Instance: requested MTP is missing from artifact");
     }
     if (config.speculative == model::SpeculativeKind::DFlash && !model_cfg.dflash.present) {
-        log::warn("qwen3_5", "DFlash requested but absent in artifact; falling back to None");
-        config.speculative  = model::SpeculativeKind::None;
-        config.draft_tokens = 0;
+        throw std::invalid_argument("Qwen35Instance: requested DFlash is missing from artifact");
     }
     if (config.speculative == model::SpeculativeKind::Mtp && config.draft_tokens == 0U) {
         config.draft_tokens = 3U;
@@ -141,6 +138,19 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const auto& rid          = topo.rank(config.rank);
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
+
+    const std::uint32_t rep_stage = rid.tp.size * rid.pcp.size;
+    if (enable_dflash && rid.vocab_tp.size > rep_stage) {
+        throw std::invalid_argument("Qwen35Instance: cross-replica VTP is unsupported with DFlash");
+    }
+    const bool optimized =
+        (enable_mtp || enable_dflash) && config.proposal_head == model::ProposalHeadMode::Optimized;
+    if (optimized &&
+        (!model_cfg.text.proposal_rows || !reader.directory().bindings.contains("proposal/head") ||
+         (model_cfg.text.has_indexed_proposal &&
+          !reader.directory().bindings.contains("proposal/token_ids")))) {
+        throw std::invalid_argument("Qwen35Instance: requested optimized proposal head is missing");
+    }
 
     // Fail-fast if --ple-placement was explicitly requested on Qwen3.5 (no PLE tables).
     if (config.ple_placement != model::PlePlacement::Auto) {
@@ -160,6 +170,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         }
     }
     offload_moe = config.memory.offload_moe_requested();
+    if (offload_moe && rid.adp.size > 1U && config.enable_graph) {
+        throw std::invalid_argument(
+            "Qwen35Instance: ADP with host expert offload requires graph capture disabled");
+    }
 
     // P-06 fail-fast: PP > 1 + DFlash with target_layer_ids spanning earlier stages is unsupported.
     if (enable_dflash && rid.pp.size > 1U && model_cfg.dflash.present &&
@@ -223,9 +237,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     lopts.load_vision         = config.enable_vision && model_cfg.vision.has_value();
     lopts.load_mtp            = enable_mtp;
     lopts.load_dflash         = enable_dflash;
-    lopts.load_proposal       = (enable_mtp || enable_dflash) &&
-                                config.proposal_head == model::ProposalHeadMode::Optimized &&
-                                model_cfg.text.has_indexed_proposal;
+    lopts.load_proposal       = optimized;
     lopts.offload_moe_experts = offload_moe;
 
     auto upload_exec = dev_ctx.compute_view();
@@ -241,9 +253,27 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                                        weights.host_weight_bytes());
     }
 
-    tok = std::make_shared<text::Tokenizer>(
-        text::TokenizerResources{weights.resources.tokenizer_json,
-                                 weights.resources.tokenizer_config_json});
+    tok                     = weights.tokenizer;
+    const auto token_domain = weights.token_domain();
+    if (weights.owns_lm_head &&
+        ((optimized && !weights.proposal.loaded) || (enable_mtp && !weights.mtp.loaded) ||
+         (enable_dflash && !weights.dflash.loaded))) {
+        throw std::invalid_argument("Qwen35Instance: missing requested draft or proposal weights");
+    }
+    if (weights.proposal.indexed) {
+        const auto& ids = weights.proposal.token_ids;
+        if (ids.dtype != DType::I32 || ids.numel() != weights.proposal.head.weight.n) {
+            throw std::invalid_argument("Qwen35Instance: invalid proposal token mapping");
+        }
+        std::vector<TokenId> mapping(static_cast<std::size_t>(ids.numel()));
+        copy_bytes({reinterpret_cast<std::byte*>(mapping.data()), ids.bytes(), MemoryKind::Cpu},
+                   ids.const_memory_span(), upload_exec);
+        for (const auto id : mapping) {
+            if (!tok->is_valid_token(id)) {
+                throw std::invalid_argument("Qwen35Instance: proposal ID outside tokenizer domain");
+            }
+        }
+    }
 
     // 3. Build provisional L3 ContextSchema (re-compiled with actual Zone 3 size after sync).
     ContextBuildOptions copts{};
@@ -315,22 +345,19 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, last_tokens_dev.size());
 
     const std::size_t tc_bytes =
-        static_cast<std::size_t>(model_cfg.text.vocab_size) * max_seqs * sizeof(std::int32_t);
+        static_cast<std::size_t>(token_domain) * max_seqs * sizeof(std::int32_t);
     token_counts_dev = DeviceBuffer(config.device_id, tc_bytes);
     zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
     row_penalties_zeroed.assign(max_seqs, true);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, token_counts_dev.size());
 
     common::CoupledVocabConfig vcfg{};
-    vcfg.vocab_size  = static_cast<std::int32_t>(model_cfg.text.vocab_size);
-    vcfg.shard_begin = weights.vocab_shard_begin;
-    vcfg.shard_rows  = weights.owns_lm_head ? weights.vocab_shard_rows
-                                            : static_cast<std::int32_t>(model_cfg.text.vocab_size);
-    const std::uint32_t rep_stage = std::max(1U, rid.tp.size * rid.pcp.size);
-    vcfg.vtp_rank                 = rid.vocab_tp.rank;
-    vcfg.vtp_size                 = rid.vocab_tp.size;
-    vcfg.vtp_replicas =
-        (rid.vocab_tp.size > rep_stage) ? (rid.vocab_tp.size / rep_stage) : 1U;
+    vcfg.vocab_size   = static_cast<std::int32_t>(token_domain);
+    vcfg.shard_begin  = weights.owns_lm_head ? weights.vocab_shard_begin : 0;
+    vcfg.shard_rows   = weights.owns_lm_head ? weights.vocab_shard_rows : vcfg.vocab_size;
+    vcfg.vtp_rank     = rid.vocab_tp.rank;
+    vcfg.vtp_size     = rid.vocab_tp.size;
+    vcfg.vtp_replicas = std::max(1U, rid.vocab_tp.size / rep_stage);
     vcfg.hidden_size = static_cast<std::int32_t>(model_cfg.text.hidden_size);
     vcfg.max_batch   = max_graph_batch;
     vcfg.max_width   = max_w;
@@ -345,13 +372,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     const bool need_full_vocab_mask =
         !weights.owns_lm_head || (vcfg.vtp_replicas > 1U && vcfg.vtp_size > 1U);
-    const std::int32_t eff_shard_begin = need_full_vocab_mask ? 0 : weights.vocab_shard_begin;
-    const std::int32_t eff_shard_rows =
-        need_full_vocab_mask ? static_cast<std::int32_t>(model_cfg.text.vocab_size)
-                             : weights.vocab_shard_rows;
-    meta_layout = StepMetaLayout::build(max_graph_batch, max_w,
-                                        static_cast<std::int32_t>(model_cfg.text.vocab_size),
-                                        eff_shard_begin, eff_shard_rows);
+    const auto mask_begin = need_full_vocab_mask ? 0 : vcfg.shard_begin;
+    const auto mask_rows  = need_full_vocab_mask
+                                ? vcfg.vocab_size
+                                : std::min(vcfg.shard_rows, vcfg.vocab_size - mask_begin);
+    meta_layout =
+        StepMetaLayout::build(max_graph_batch, max_w, vcfg.vocab_size, mask_begin, mask_rows);
     fixed_meta_dev = DeviceBuffer(config.device_id, meta_layout.total_bytes);
     zero_device_bytes_kernel_async(fixed_meta_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, fixed_meta_dev.size());
@@ -362,18 +388,21 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                      sizeof(std::int32_t) +
                      64U,
                  256U);
+    // Capture rows remain live across the asynchronous grammar decision, one per request.
+    const auto slot_bytes = meta_layout.total_bytes +
+                            static_cast<std::size_t>(max_b) * sizeof(model::SpecCaptureTarget);
     slot_meta_pinned.reserve(max_flight_slots);
     slot_decision_pinned.reserve(max_flight_slots);
     slot_draft_readback_pinned.reserve(max_flight_slots);
     proposal_ready_events.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
-        slot_meta_pinned.emplace_back(meta_layout.total_bytes);
+        slot_meta_pinned.emplace_back(slot_bytes);
         slot_decision_pinned.emplace_back(meta_layout.decision_bytes);
         slot_draft_readback_pinned.emplace_back(draft_readback_bytes);
         proposal_ready_events.emplace_back(dev_ctx);
-        mem_planner->record_host_alloc(
-            MemoryAllocCategory::Zone2AuxAndMeta,
-            meta_layout.total_bytes + meta_layout.decision_bytes + draft_readback_bytes);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                       slot_bytes + meta_layout.decision_bytes +
+                                           draft_readback_bytes);
     }
 
     const bool has_mtp_weights    = (enable_mtp && weights.mtp.loaded);
@@ -402,6 +431,20 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     dev_ctx.synchronize(StreamDomain::Compute);
 
+    const auto hidden = static_cast<std::int32_t>(model_cfg.text.hidden_size);
+    const auto capture_layers =
+        has_dflash_weights ? static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size())
+                           : 0;
+    SizingArena plan;
+    if (has_vis && weights.owns_embedding) {
+        (void)plan.alloc_tensor(DType::BF16, {hidden, max_tok}); // gathered visual features
+    }
+    if (has_mtp_weights) {
+        (void)plan.alloc_tensor(DType::BF16, {hidden, max_b}); // previous chunk continuation
+    }
+    const auto outputs = PrefillOutputs::allocate(plan, hidden, max_tok, weights.owns_lm_head,
+                                                  has_mtp_weights, capture_layers);
+
     // 5. Optional ExpertCache (explicit or auto-sized within unified budget) + deduplicated MoE backends.
     if (model_cfg.text.is_moe) {
         if (offload_moe) {
@@ -409,16 +452,17 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
             if (config.memory.expert_cache_auto) {
                 // Conservative pending estimate for LLM workspace + backend staging before text_exec exists.
                 const std::size_t est_ws = align_up(
-                    std::max<std::size_t>(
-                        common::CoupledVocabExecutor::workspace_bytes(vcfg),
-                        static_cast<std::size_t>(max_tok) * model_cfg.text.hidden_size * 16U +
-                            (std::size_t{64} << 20)),
+                    plan.used_bytes() +
+                        std::max<std::size_t>(common::CoupledVocabExecutor::workspace_bytes(vcfg),
+                                              static_cast<std::size_t>(max_tok) *
+                                                      model_cfg.text.hidden_size * 16U +
+                                                  (std::size_t{64} << 20)),
                     context::kChunkBytes);
                 ec_bytes = mem_planner->plan_auto_expert_cache(
                     device_memory_snapshot(config.device_id), weights.host_weight_bytes(), est_ws,
                     graph_spec, provisional_min_zone3);
             }
-            init_expert_cache(ec_bytes);
+            expert_cache.emplace(weights, dev_ctx, *mem_planner, ec_bytes);
         }
         init_moe_backends(max_tok, offload_moe);
     }
@@ -441,16 +485,43 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
             *model_cfg.vision, std::move(*weights.vision));
     }
 
-    std::size_t llm_ws_bytes = text_exec->workspace_bytes(max_tok, max_graph_batch);
+    // The text trunk, draft history and sampling reuse storage above the live outputs.
+    {
+        auto scope = plan.scope();
+        (void)plan.alloc_bytes(text_exec->workspace_bytes(max_tok, max_graph_batch));
+    }
     if (mtp_exec) {
-        llm_ws_bytes = std::max(llm_ws_bytes, mtp_exec->workspace_bytes(max_tok, max_graph_batch));
+        auto scope = plan.scope();
+        (void)plan.alloc_tensor(DType::BF16, {hidden, max_tok}); // paired hidden states
+        (void)plan.alloc_tensor(DType::I32, {max_tok});          // token IDs
+        (void)plan.alloc_tensor(DType::I32, {max_tok});          // positions
+        (void)plan.alloc_bytes(mtp_exec->workspace_bytes(max_tok, max_graph_batch));
     }
     if (dflash_exec) {
-        llm_ws_bytes =
-            std::max(llm_ws_bytes, dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w));
+        auto scope = plan.scope();
+        if (adp_mult > 1) {
+            const auto features = outputs.captures.ne[0];
+            (void)plan.alloc_tensor(DType::BF16, {features, max_tok});
+            (void)plan.alloc_tensor(DType::BF16, {features, max_tok, adp_mult});
+            (void)plan.alloc_tensor(DType::I32, {max_b + 1});
+            (void)plan.alloc_tensor(DType::I32, {max_b});
+            (void)plan.alloc_tensor(DType::I32, {max_tok});
+            (void)plan.alloc_tensor(DType::I64, {max_b});
+            (void)plan.alloc_tensor(DType::I64, {max_b});
+        }
+        (void)plan.alloc_bytes(dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w));
     }
-    llm_ws_bytes = std::max(llm_ws_bytes, common::CoupledVocabExecutor::workspace_bytes(vcfg));
-    llm_ws_bytes = align_up(llm_ws_bytes + kWorkspaceAlignPadBytes, 256U);
+    if (weights.owns_lm_head) {
+        auto scope = plan.scope();
+        if (adp_mult > 1) {
+            (void)plan.alloc_tensor(DType::BF16, {hidden, max_b});
+            (void)plan.alloc_tensor(DType::BF16, {hidden, max_graph_batch});
+        }
+        (void)plan.alloc_tensor(DType::BF16, {hidden, max_b});
+        (void)plan.alloc_tensor(DType::I32, {max_b});
+        (void)plan.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
+    }
+    const auto llm_ws_bytes = align_up(plan.peak_bytes() + kWorkspaceAlignPadBytes, 256U);
 
     const auto max_staging =
         OutputStagingLayout::compute(max_graph_batch, max_w, true, true, kMaxTopLogprobs);
@@ -609,6 +680,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     // 9. Populate ModelRuntimeDescriptor for L4 EngineCore / ServingRuntime.
     build_runtime_descriptor(max_seqs);
+    runtime_desc.model_spec.vocab_size = token_domain;
 
     log::info("qwen3_5",
               "loaded " + config.artifact_path + " (rank=" + std::to_string(config.rank) + "/" +
@@ -733,36 +805,71 @@ void Qwen35InstanceState::init_comm_groups() {
     }
 }
 
-void Qwen35InstanceState::init_expert_cache(std::size_t capacity_bytes) {
-    offload_sources.clear();
-    auto add_bank = [&](const std::string& prefix, const MoeFfnWeights& mw) {
-        if (!mw.host_experts.has_value()) { return; }
+StageExpertCache::StageExpertCache(Qwen35Weights& weights, const DeviceContext& device,
+                                   StartupMemoryPlanner& planner, std::size_t capacity_bytes) {
+    for (auto& layer : weights.layers) {
+        auto& mw = layer.moe;
+        if (!mw.host_experts) { continue; }
+        const auto prefix =
+            "text/layers/" + std::to_string(layer.global_layer_idx) + "/moe/experts/";
+        mw.offload_bank = ExpertBankId{static_cast<std::uint32_t>(sources_.size())};
         ExpertBankSource src{};
         src.gate_up        = mw.host_experts->gate_up;
         src.down           = mw.host_experts->down;
-        src.gate_up_upload =
-            weights.host_expert_loader.host_transfer_view(prefix + "moe/experts/gate_up");
-        src.down_upload =
-            weights.host_expert_loader.host_transfer_view(prefix + "moe/experts/down");
-        offload_sources.push_back(src);
-    };
-    for (const auto& lw : weights.layers) {
-        add_bank("text/layers/" + std::to_string(lw.global_layer_idx) + "/", lw.moe);
+        src.gate_up_upload = weights.host_expert_loader.host_transfer_view(prefix + "gate_up");
+        src.down_upload    = weights.host_expert_loader.host_transfer_view(prefix + "down");
+        sources_.push_back(src);
     }
-    ExpertCacheConfig ecfg{};
-    ecfg.capacity_bytes = (capacity_bytes / 256U) * 256U;
-    const auto reqs     = describe_expert_cache(offload_sources, ecfg);
-    if (mem_planner.has_value()) {
-        mem_planner->validate_host_alloc("ExpertCache pinned index ring", reqs.pinned_bytes);
+    ExpertCacheConfig config{};
+    config.capacity_bytes = (capacity_bytes / 256U) * 256U;
+    const auto reqs       = describe_expert_cache(sources_, config);
+
+    // Allocate one expert per bank per round in natural priority order. Entry sizes
+    // already include alignment, scales and any auxiliary quantization planes.
+    std::vector<ExpertKey> keys;
+    std::vector<ExpertPlacement> placements;
+    std::size_t cursor = 0;
+    for (std::uint32_t expert = 0;; ++expert) {
+        const auto before = cursor;
+        for (std::uint32_t bank = 0; bank < reqs.banks.size(); ++bank) {
+            const auto& layout = reqs.banks[bank];
+            if (expert >= layout.count || layout.entry_bytes > config.capacity_bytes - cursor) {
+                continue;
+            }
+            keys.push_back({ExpertBankId{bank}, expert});
+            placements.push_back({keys.back(), cursor});
+            cursor += layout.entry_bytes;
+        }
+        if (before == cursor) { break; }
     }
-    expert_cache = std::make_unique<ExpertCache>(offload_sources, reqs, dev_ctx,
-                                                 dev_ctx.transfer_view());
-    if (mem_planner.has_value()) {
-        mem_planner->record_device_alloc(
-            MemoryAllocCategory::Zone1ExpertCache,
-            reqs.config.capacity_bytes + reqs.offset_bytes + reqs.divisor_bytes);
-        mem_planner->record_host_alloc(MemoryAllocCategory::Zone1ExpertCache, reqs.pinned_bytes);
+    if (keys.empty()) {
+        throw std::invalid_argument(
+            "Qwen35: ExpertCache budget cannot accommodate one local expert");
     }
+    planner.validate_host_alloc("ExpertCache pinned index ring", reqs.pinned_bytes);
+    cache_ = std::make_unique<ExpertCache>(sources_, reqs, device, device.transfer_view());
+    cache_->replace({0U, config.capacity_bytes, 256U}, placements);
+    cache_->prepare({keys, {}});
+    // Published means queued on the transfer stream. Finish those writes before
+    // exposing the cache to a backend that partitions routes by ready_keys().
+    for (;;) {
+        const auto progress = cache_->progress();
+        if (progress.required_published) { break; }
+        if (progress.waiting_for_uploads) {
+            cache_->wait_for_progress();
+        } else if (!progress.submitted_batches) {
+            throw std::runtime_error("Qwen35: ExpertCache initial uploads stalled");
+        }
+    }
+    device.synchronize(StreamDomain::Transfer);
+    const auto usage  = cache_->usage();
+    const auto& ready = usage.ready_experts_per_bank;
+    if (std::accumulate(ready.begin(), ready.end(), std::size_t{0}) != keys.size()) {
+        throw std::runtime_error("Qwen35: ExpertCache initial placement did not become ready");
+    }
+    planner.record_device_alloc(MemoryAllocCategory::Zone1ExpertCache,
+                                config.capacity_bytes + reqs.offset_bytes + reqs.divisor_bytes);
+    planner.record_host_alloc(MemoryAllocCategory::Zone1ExpertCache, reqs.pinned_bytes);
 }
 
 void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_moe_flag) {
@@ -805,10 +912,10 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
     auto get_or_make = [&](const MoeFfnWeights& mw, comm::MoeRegime regime,
                            const std::string& requested) -> comm::MoeBackend* {
         const bool layer_offload = offload_moe_flag && mw.host_experts.has_value();
-        const auto mspec = make_qwen35_moe_topology_spec(
+        const auto mspec         = make_qwen35_moe_topology_spec(
             model_cfg, mw, rid, comm_bindings, max_tok, layer_offload, &dev_ctx,
-            layer_offload ? expert_cache.get() : nullptr, ep_wire_format, config.host_offload_busy,
-            ep_sharing.fully_replicated, regime);
+            layer_offload ? &expert_cache->cache() : nullptr, ep_wire_format,
+            config.host_offload_busy, ep_sharing.fully_replicated, regime);
         auto plugin = resolve_plugin(mspec, requested);
         const CacheKey key{
             {

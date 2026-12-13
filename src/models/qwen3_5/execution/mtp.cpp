@@ -138,9 +138,10 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
                                 ffn_t));
     }
     if (w_.proposal.loaded) {
-        const ops::CandidateSpec cspec{ops::CandidateKind::Top1, 1, 0,
-                                       static_cast<std::int32_t>(tc.vocab_size),
-                                       &w_.proposal.token_ids};
+        const ops::CandidateSpec cspec{ops::CandidateKind::Top1, 1,
+                                       w_.proposal.indexed ? 0 : w_.vocab_shard_begin,
+                                       static_cast<std::int32_t>(w_.token_domain()),
+                                       w_.proposal.indexed ? &w_.proposal.token_ids : nullptr};
         aux = std::max(aux, ops::linear_candidates_workspace_capacity_bytes(
                                 w_.proposal.head.weight.qtype, w_.proposal.head.weight.layout,
                                 w_.proposal.head.weight.n, w_.proposal.head.weight.k, cspec,
@@ -501,12 +502,15 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
                                      const Tensor& logical_positions, const Tensor& live_rows,
                                      model::ProposalHeadMode proposal_head, Tensor& out_tokens,
                                      WorkspaceArena& workspace, const ExecutionView& exec) const {
-    if (proposal_head != model::ProposalHeadMode::Optimized || !w_.proposal.loaded) {
+    if (proposal_head == model::ProposalHeadMode::Full) {
         vocab.propose_top1(norm_hidden, w_.output_head.weight, logical_positions, live_rows,
                            out_tokens, workspace, exec);
         return;
     }
 
+    if (!w_.proposal.loaded) {
+        throw std::invalid_argument("Qwen35: optimized MTP proposal head is missing");
+    }
     const std::int32_t B = norm_hidden.ne[1];
     const std::int32_t H = norm_hidden.ne[0];
     const std::int32_t G = static_cast<std::int32_t>(vtp_size_);
@@ -514,9 +518,9 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
     const ops::CandidateSpec cspec{
         .kind              = ops::CandidateKind::Top1,
         .k                 = 1,
-        .token_begin       = 0,
-        .token_domain      = static_cast<std::int32_t>(cfg_.text.vocab_size),
-        .row_to_global_ids = &w_.proposal.token_ids,
+        .token_begin       = w_.proposal.indexed ? 0 : w_.vocab_shard_begin,
+        .token_domain      = static_cast<std::int32_t>(w_.token_domain()),
+        .row_to_global_ids = w_.proposal.indexed ? &w_.proposal.token_ids : nullptr,
     };
     Tensor gathered_4d{};
     if (vtp_size_ > 1U && vtp_replicas_ > 1U && comm_.vtp_group != nullptr) {

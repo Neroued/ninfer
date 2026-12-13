@@ -64,6 +64,12 @@ struct DemoteCandidate {
     std::size_t bytes      = 0;
 };
 
+struct DeviceStepCapacity {
+    bool state_slot_available = false; // Reusable or allocatable without relocation or eviction.
+    std::size_t evictable_bytes = 0;
+    std::size_t retiring_bytes  = 0;
+};
+
 struct DeltaPollResult {
     std::vector<PrefixDelta> deltas;
     std::uint64_t next_seq_no = 0;
@@ -294,7 +300,10 @@ public:
     active_promote_migration(NodeId node_id, MigrationTarget target) const noexcept;
     [[nodiscard]] bool node_has_device_data(NodeId node_id, MigrationTarget target) const noexcept;
 
-    // O(1) exact capacity telemetry, admission check, and incremental PrefixDelta sync.
+    // Allocation-free O(1) device pressure for per-sequence step preparation.
+    [[nodiscard]] DeviceStepCapacity device_step_capacity() const noexcept;
+
+    // Full per-track capacity telemetry, admission check, and incremental PrefixDelta sync.
     [[nodiscard]] TieredCapacity capacity() const;
     [[nodiscard]] bool can_admit(const AdmissionDemand& demand) const noexcept;
     [[nodiscard]] DeltaPollResult poll_prefix_deltas(std::uint64_t after_seq) const;

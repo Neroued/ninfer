@@ -2103,6 +2103,15 @@ NodeId ContextStore::sequence_node_at(SequenceId seq_id,
     return sit->second.pinned_nodes[block_index];
 }
 
+DeviceStepCapacity ContextStore::device_step_capacity() const noexcept {
+    const auto& tp = *impl_->device_tier;
+    const auto& pool = tp.state_pool;
+    const bool available = pool && (pool->free_slots() != 0 ||
+                                    tp.arena.waterline_gap_bytes() >= pool->layout().slab_bytes);
+    return {available, impl_->stats[tier_idx(StorageTier::Device)].evictable_bytes,
+            impl_->retirement.pending_bytes(StorageTier::Device)};
+}
+
 TieredCapacity ContextStore::capacity() const {
     TieredCapacity out;
     out.device                 = impl_->build_tier_capacity(StorageTier::Device);

@@ -396,6 +396,30 @@ TEST_CASE("ChunkArena, PagedSlabPool low-address heap, and StatePool high-end tr
     }
     CHECK(paged.active_slabs() == 0);
     CHECK(arena.free_chunks() == arena.total_chunks());
+    CHECK(arena.waterline_gap_chunks() == arena.total_chunks());
+
+    // Free interior holes before the outermost allocation, across bitmap word boundaries.
+    for (const std::uint32_t n : {63U, 64U, 65U}) {
+        CAPTURE(n);
+        ChunkArena multi(384ULL * kChunkBytes);
+        const auto low = multi.alloc_low(n);
+        const auto high = multi.alloc_high(n);
+        const auto hole_low = multi.alloc_low(66);
+        const auto hole_high = multi.alloc_high(66);
+        const auto tail_low = multi.alloc_low(1);
+        const auto tail_high = multi.alloc_high(1);
+        REQUIRE((low && high && hole_low && hole_high && tail_low && tail_high));
+        multi.free(*hole_low);
+        multi.free(*hole_high);
+        CHECK(multi.waterline_gap_chunks() == 384U - 2U * (n + 67U));
+        multi.free(*tail_low);
+        multi.free(*tail_high);
+        CHECK(multi.low_water_chunk() == n);
+        CHECK(multi.high_water_chunk() == 384U - n);
+        multi.free(*low);
+        multi.free(*high);
+        CHECK(multi.waterline_gap_chunks() == 384U);
+    }
 }
 
 } // namespace

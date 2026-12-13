@@ -18,7 +18,6 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const auto& rid          = st.topo.rank(st.config.rank);
     const std::int32_t H     = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t S_all = static_cast<std::int32_t>(cmd.work.size());
-    slot_adp_plan[cmd.flight_slot] = AdpSlotPlan{};
     if (S_all <= 0) { return StepSubmitStatus::Completed; }
 
     auto work_token_len = [](const model::SequenceStepWork& w) -> std::int32_t {

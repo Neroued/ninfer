@@ -20,8 +20,12 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     const std::int32_t W =
         is_spec ? std::max(static_cast<std::int32_t>(cmd.verify_width), si.verify_w) : 1;
     const std::int32_t B_act = is_zero_src ? 0 : static_cast<std::int32_t>(cmd.work.size());
-    std::int32_t B           = B_act;
-    if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U) {
+    const auto* zero_adp =
+        is_zero_src && !adp_lane_counts.empty() ? &plan_adp_step(cmd, si) : nullptr;
+    std::int32_t B = B_act;
+    if (zero_adp) {
+        B = zero_adp->B_slot;
+    } else if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U) {
         B = std::max(B, static_cast<std::int32_t>(cmd.graph_bucket_rows));
     }
     if (si.coupled && si.max_batch > 0) { B = std::max(B, si.max_batch); }
@@ -189,10 +193,11 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
                      {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs})
             : Tensor{};
 
-    const bool use_graph = cmd.use_graph && st.config.enable_graph &&
-                           !(si.coupled && (si.domain_any_ragged || si.max_tokens > T ||
-                                            si.max_samp > B ||
-                                            st.topo.rank(st.config.rank).adp.size > 1U));
+    const bool use_graph =
+        zero_adp
+            ? zero_adp->use_graph
+            : cmd.use_graph && st.config.enable_graph &&
+                  !(si.coupled && (si.domain_any_ragged || si.max_tokens > T || si.max_samp > B));
     const auto moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
                                                                  : comm::MoeRegime::Decode;
 
@@ -206,7 +211,6 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     out.any_spec_grammar    = any_spec_grammar;
     out.split_head_decision = split_head_decision;
     out.use_graph           = use_graph;
-    out.is_adp              = false;
     out.B_act               = B_act;
     out.B                   = B;
     out.B_slot              = B;
@@ -284,7 +288,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         bin.external_pp_io      = has_pp;
         bin.residual_out        = (st.mtp_exec != nullptr || st.offload_moe) ? raw_b : Tensor{};
         bin.microbatch_id       = cmd.microbatch_id;
-        bin.slot_tokens         = si.coupled ? std::max(B, si.max_tokens) : B;
+        bin.slot_tokens         = b.collective_slot_tokens;
         bin.moe_regime          = b.moe_regime;
         bin.graph_capture_mode  = cap_mode;
         bin.zero_source         = b.is_zero_src;
@@ -335,7 +339,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         auto z_body_fn = [&]() {
             auto phase_scope = ws.scope();
             BatchedTextStepInput bin{};
-            bin.slot_tokens        = si.coupled ? std::max(B, si.max_tokens) : B;
+            bin.slot_tokens        = b.collective_slot_tokens;
             bin.moe_regime         = b.moe_regime;
             bin.microbatch_id      = cmd.microbatch_id;
             bin.graph_capture_mode = cap_z;
@@ -499,9 +503,9 @@ StepSubmitStatus Qwen35StepExecutor::execute_batched_step(const GpuStepContext& 
     // Pure-Decode ZeroSource flows through pack_batched_step -> run_decode_split_body/head so it
     // matches MoeRegime::Decode, captures a dedicated lightweight ZeroSource CUDA Graph, and
     // synchronizes SplitHead x VTP when vtp_replicas > 1. Prefill/Hybrid ZeroSource stays ragged.
-    const bool zero_src_pure_decode =
-        is_zero_src && si.coupled && !si.domain_is_spec && !si.domain_any_ragged &&
-        cmd.is_decode_step && si.max_batch > 0 && si.max_tokens == si.max_batch;
+    const bool zero_src_pure_decode = is_zero_src && si.coupled && !si.domain_is_spec &&
+                                      !si.domain_any_ragged && si.max_batch > 0 &&
+                                      si.max_tokens == si.max_batch;
     if (is_zero_src && si.coupled && !si.domain_is_spec && !zero_src_pure_decode) {
         execute_zero_source_non_spec(ctx, si);
         return StepSubmitStatus::Completed;
@@ -544,7 +548,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     };
 
     if (!b.is_spec) {
-        if (b.is_adp) {
+        if (b.adp_plan) {
             run_adp_decode_body(cmd, si, b, ws, exec);
         } else {
             run_decode_split_body(cmd, si, b, ws, exec);
@@ -560,7 +564,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
             return StepSubmitStatus::AwaitingDecision;
         }
         auto run_head = [&](const BatchedStepBinding& hb) {
-            if (hb.is_adp) {
+            if (hb.adp_plan) {
                 run_adp_decode_head(hb, ws, exec);
             } else {
                 run_decode_split_head(si, hb, ws, exec);
@@ -574,15 +578,15 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     }
 
     // 4-Stage Speculative Verify (shared heavy SpecTarget graph across unconstrained & grammar!)
-    if (b.is_adp) {
-        run_adp_spec_proposal(cmd, si, b, ws, exec);
+    if (b.adp_plan) {
+        run_adp_spec_proposal(b, ws, exec);
     } else {
         run_spec_proposal_stage(cmd, b, ws, exec);
     }
 
     // G-01: When any sequence has grammar, read back proposed drafts asynchronously BEFORE SpecTarget
     // so CPU TaskPool computes all K+1 masks strictly overlapped with the 64-layer SpecTarget GPU pass!
-    const std::int32_t readback_rows = b.is_adp ? b.B : b.B_act;
+    const std::int32_t readback_rows = b.adp_plan ? b.B : b.B_act;
     if (b.any_spec_grammar && is_token_authority() && readback_rows > 0 && b.W > 1) {
         const std::size_t draft_bytes = static_cast<std::size_t>(b.W - 1) *
                                         static_cast<std::size_t>(readback_rows) *
@@ -596,9 +600,9 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     // PP > 1 backward draft broadcast runs outside capture between SpecProposal and SpecTarget!
     if (rid.pp.size > 1U && !b.is_zero_src && b.W > 1) {
         const std::int32_t K = b.W - 1;
-        if (b.is_adp) {
-            const std::size_t lane_slot_off = static_cast<std::size_t>(b.adp_plan.adp_rank) *
-                                              static_cast<std::size_t>(b.B_slot);
+        if (b.adp_plan) {
+            const std::size_t lane_slot_off =
+                static_cast<std::size_t>(b.adp_plan->adp_rank) * static_cast<std::size_t>(b.B_slot);
             Tensor drafts_loc(
                 g_drafts.memory_span().subspan(
                     lane_slot_off * static_cast<std::size_t>(K) * sizeof(std::int32_t),
@@ -612,8 +616,8 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
         }
     }
 
-    if (b.is_adp) {
-        run_adp_spec_target(cmd, si, b, ws, exec);
+    if (b.adp_plan) {
+        run_adp_spec_target(cmd, b, ws, exec);
     } else {
         run_spec_target_stage(cmd, b, ws, exec);
     }
@@ -630,8 +634,8 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     }
 
     auto run_decision = [&](const BatchedStepBinding& db, bool verify_head_only) {
-        if (db.is_adp) {
-            run_adp_spec_decision(si, db, ws, exec, verify_head_only);
+        if (db.adp_plan) {
+            run_adp_spec_decision(db, ws, exec, verify_head_only);
         } else {
             run_spec_decision_stage(db, ws, exec, verify_head_only);
         }

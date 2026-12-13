@@ -104,18 +104,15 @@ struct PenaltyRowRebuild {
 };
 
 struct AdpSlotPlan {
-    std::int32_t adp_size  = 1;
-    std::int32_t adp_rank  = 0;
-    std::int32_t B_all     = 0;
-    std::int32_t B_slot    = 1;
-    std::int32_t B_all_pad = 1;
-    std::int32_t B_loc     = 0;
-    std::vector<std::int32_t> per_lane{};
+    std::int32_t adp_rank = 0;
+    std::int32_t B_slot   = 1;
+    bool use_graph        = false;
     std::vector<std::int32_t> work_to_slot{};
 };
 
 struct EnvelopeSyncInfo {
     bool coupled               = false;
+    bool domain_use_graph      = true;
     bool domain_is_spec        = false;
     bool domain_any_ragged     = false;
     bool domain_any_ms         = false;
@@ -130,14 +127,14 @@ struct EnvelopeSyncInfo {
 
 [[nodiscard]] bool is_ragged_step(const model::StepCommand& cmd) noexcept;
 
-[[nodiscard]] AdpSlotPlan compute_adp_slot_plan(const model::StepCommand& cmd,
-                                                std::uint32_t adp_size, std::uint32_t adp_rank,
-                                                bool use_graph,
-                                                std::span<const std::uint32_t> graph_buckets,
-                                                std::uint32_t forced_b_slot = 0U);
+// Lane counts are executor scratch. The mapping lives through retirement of its flight.
+void compute_adp_slot_plan(const model::StepCommand& cmd, std::span<std::int32_t> lane_counts,
+                           std::int32_t min_slot, std::span<const std::uint32_t> graph_buckets,
+                           AdpSlotPlan& plan);
 
 [[nodiscard]] EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope,
-                                                     bool is_coupled_dp) noexcept;
+                                                     bool is_coupled_dp,
+                                                     std::span<std::int32_t> adp_counts = {}) noexcept;
 
 // G-02: Compact shard-local grammar mask packer.
 // Slices active columns (cols_per_row) of constrained rows to [shard_word_begin, shard_word_end)

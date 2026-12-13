@@ -332,7 +332,7 @@ void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBindin
     using Target = model::SpecCaptureTarget;
     static_assert(std::is_standard_layout_v<Target>);
     const auto arena      = b.state_view.arena_base;
-    const auto lane_begin = b.is_adp ? b.adp_plan.adp_rank * b.B_slot : 0;
+    const auto lane_begin = b.adp_plan ? b.adp_plan->adp_rank * b.B_slot : 0;
     const bool swa        = st.weights.owns_lm_head && st.dflash_exec &&
                      st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX;
     auto scope = ws.scope();
@@ -350,8 +350,8 @@ void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBindin
             sc.cap_cols >= static_cast<std::uint32_t>(b.W)) {
             throw std::invalid_argument("Qwen35: invalid speculative checkpoint");
         }
-        const auto slot = b.is_adp ? b.adp_plan.work_to_slot[sc.work_index]
-                                   : static_cast<std::int32_t>(sc.work_index);
+        const auto slot = b.adp_plan ? b.adp_plan->work_to_slot[sc.work_index]
+                                     : static_cast<std::int32_t>(sc.work_index);
         // DFlash materializes the gathered batch on every ADP rank. Its executor copies
         // just the two SWA fields from the pre-step image before appending cap_cols.
         if (swa) {

@@ -139,7 +139,6 @@ struct BatchedStepBinding {
     bool any_spec_grammar       = false;
     bool split_head_decision    = false;
     bool use_graph              = false;
-    bool is_adp                 = false;
     std::int32_t B_act          = 0;
     std::int32_t B              = 1; // Non-ADP: padded batch; ADP: B_all_pad (= A * B_slot)
     std::int32_t B_slot         = 1; // Non-ADP: B; ADP: per-lane bucket
@@ -149,7 +148,7 @@ struct BatchedStepBinding {
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
-    AdpSlotPlan adp_plan{};
+    const AdpSlotPlan* adp_plan         = nullptr; // borrowed from slot_adp_plan[flight_slot]
 
     Tensor d_host_tok;
     Tensor d_pos;
@@ -251,6 +250,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     std::vector<bool> slot_had_output;
     std::vector<OutputStagingLayout> slot_output_layout;
     std::vector<AdpSlotPlan> slot_adp_plan;
+    std::vector<std::int32_t> adp_lane_counts;
     std::vector<PendingDecisionState> pending_decisions;
     std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
                        common::DecodeGraphKeyHash>
@@ -307,7 +307,9 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] Tensor meta_tensor(std::size_t off, DType dt,
                                      std::initializer_list<std::int32_t> dims) const;
     [[nodiscard]] bool is_token_authority() const noexcept;
-    [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
+    [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) noexcept;
+    [[nodiscard]] const AdpSlotPlan& plan_adp_step(const model::StepCommand& cmd,
+                                                   const EnvelopeSyncInfo& si);
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
 
     void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
@@ -378,15 +380,12 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
                              const ExecutionView& exec);
     void run_adp_decode_head(const BatchedStepBinding& b, WorkspaceArena& ws,
                              const ExecutionView& exec);
-    void run_adp_spec_proposal(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,
-                               const BatchedStepBinding& b, WorkspaceArena& ws,
+    void run_adp_spec_proposal(const BatchedStepBinding& b, WorkspaceArena& ws,
                                const ExecutionView& exec);
-    void run_adp_spec_target(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,
-                             const BatchedStepBinding& b, WorkspaceArena& ws,
-                             const ExecutionView& exec);
-    void run_adp_spec_decision(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
-                               WorkspaceArena& ws, const ExecutionView& exec,
-                               bool capture_verify_head_only = false);
+    void run_adp_spec_target(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                             WorkspaceArena& ws, const ExecutionView& exec);
+    void run_adp_spec_decision(const BatchedStepBinding& b, WorkspaceArena& ws,
+                               const ExecutionView& exec, bool capture_verify_head_only = false);
     StepSubmitStatus execute_adp_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
                                               bool is_spec);
 

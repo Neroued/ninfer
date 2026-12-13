@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 
@@ -138,60 +139,36 @@ bool is_ragged_step(const model::StepCommand& cmd) noexcept {
     return false;
 }
 
-AdpSlotPlan compute_adp_slot_plan(const model::StepCommand& cmd, std::uint32_t adp_size,
-                                  std::uint32_t adp_rank, bool use_graph,
-                                  std::span<const std::uint32_t> graph_buckets,
-                                  std::uint32_t forced_b_slot) {
-    if (adp_size == 0U || adp_rank >= adp_size) {
-        throw std::invalid_argument("compute_adp_slot_plan: invalid adp_size/adp_rank");
+void compute_adp_slot_plan(const model::StepCommand& cmd, std::span<std::int32_t> lane_counts,
+                           std::int32_t min_slot, std::span<const std::uint32_t> graph_buckets,
+                           AdpSlotPlan& plan) {
+    std::ranges::fill(lane_counts, 0);
+    plan.work_to_slot.clear();
+    for (const auto& w : cmd.work) {
+        const auto lane = w.seq_id % lane_counts.size();
+        plan.work_to_slot.push_back(static_cast<std::int32_t>(lane));
+        ++lane_counts[lane];
     }
-    AdpSlotPlan plan{};
-    plan.adp_size = static_cast<std::int32_t>(adp_size);
-    plan.adp_rank = static_cast<std::int32_t>(adp_rank);
-    plan.B_all    = static_cast<std::int32_t>(cmd.work.size());
-    plan.per_lane.assign(static_cast<std::size_t>(adp_size), 0);
-    plan.work_to_slot.assign(cmd.work.size(), 0);
-    std::vector<std::int32_t> owners(cmd.work.size(), 0);
-    std::vector<std::int32_t> ords(cmd.work.size(), 0);
+    plan.B_slot = std::max(min_slot, std::ranges::max(lane_counts));
+    const auto bucket =
+        std::ranges::lower_bound(graph_buckets, static_cast<std::uint32_t>(plan.B_slot));
+    plan.use_graph = bucket != graph_buckets.end();
+    if (plan.use_graph) plan.B_slot = static_cast<std::int32_t>(*bucket);
 
-    for (std::int32_t i = 0; i < plan.B_all; ++i) {
-        const std::int32_t ow =
-            static_cast<std::int32_t>(cmd.work[static_cast<std::size_t>(i)].seq_id % adp_size);
-        owners[static_cast<std::size_t>(i)] = ow;
-        ords[static_cast<std::size_t>(i)]   = plan.per_lane[static_cast<std::size_t>(ow)]++;
+    // Assign ordinals backwards so the histogram doubles as the remaining counts.
+    for (auto& lane : std::views::reverse(plan.work_to_slot)) {
+        lane = lane * plan.B_slot + --lane_counts[lane];
     }
-    plan.B_loc            = plan.per_lane[static_cast<std::size_t>(plan.adp_rank)];
-    std::int32_t max_lane = 1;
-    for (std::int32_t r = 0; r < plan.adp_size; ++r) {
-        max_lane = std::max(max_lane, plan.per_lane[static_cast<std::size_t>(r)]);
-    }
-
-    std::int32_t b_slot = max_lane;
-    if (forced_b_slot > 0U) {
-        b_slot = std::max(b_slot, static_cast<std::int32_t>(forced_b_slot));
-    } else if (use_graph && !graph_buckets.empty()) {
-        for (const std::uint32_t gb : graph_buckets) {
-            if (static_cast<std::int32_t>(gb) >= max_lane) {
-                b_slot = static_cast<std::int32_t>(gb);
-                break;
-            }
-        }
-    }
-    plan.B_slot    = std::max<std::int32_t>(1, b_slot);
-    plan.B_all_pad = plan.adp_size * plan.B_slot;
-    for (std::int32_t i = 0; i < plan.B_all; ++i) {
-        plan.work_to_slot[static_cast<std::size_t>(i)] =
-            owners[static_cast<std::size_t>(i)] * plan.B_slot + ords[static_cast<std::size_t>(i)];
-    }
-    return plan;
 }
 
 EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope,
-                                       bool is_coupled_dp) noexcept {
+                                       bool is_coupled_dp,
+                                       std::span<std::int32_t> adp_counts) noexcept {
     EnvelopeSyncInfo si{};
     if (!is_coupled_dp || envelope == nullptr) { return si; }
     si.coupled = true;
     for (const auto& rc : envelope->replica_commands) {
+        if (rc.mode != model::StepMode::Idle && !rc.use_graph) si.domain_use_graph = false;
         if (rc.split_head_decision) { si.domain_any_split_head = true; }
         if (rc.mode == model::StepMode::ZeroSource || rc.mode == model::StepMode::Idle ||
             rc.work.empty()) {
@@ -208,12 +185,12 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
             (rc.mode == model::StepMode::SpeculativeVerify)
                 ? static_cast<std::int32_t>(rc.verify_width)
                 : 1;
-        const std::int32_t rc_b =
-            (!rc_ragged && rc.use_graph && rc.graph_bucket_rows > 0U)
-                ? static_cast<std::int32_t>(rc.graph_bucket_rows)
-                : static_cast<std::int32_t>(rc.work.size());
-        if (!rc_ragged) { si.max_batch = std::max(si.max_batch, rc_b); }
+        // The scheduler bucket covers the entire replica. ADP collectives instead
+        // need the busiest single lane across all replicas, including skewed IDs.
+        const bool count_lanes = !rc_ragged && !adp_counts.empty();
+        if (count_lanes) std::ranges::fill(adp_counts, 0);
         for (const auto& w : rc.work) {
+            if (count_lanes) ++adp_counts[w.seq_id % adp_counts.size()];
             if (w.sampling.return_logprobs) {
                 si.domain_any_lp = true;
                 si.domain_any_ms = true;
@@ -224,17 +201,21 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
                 si.domain_any_ms = true;
             }
             if (rc_ragged) {
-                const std::int32_t n =
-                    (w.kind == model::SequenceWorkKind::Prefill)
-                        ? static_cast<std::int32_t>(w.input_tokens.size())
-                        : 1;
+                const std::int32_t n = (w.kind == model::SequenceWorkKind::Prefill)
+                                           ? static_cast<std::int32_t>(w.input_tokens.size())
+                                           : 1;
                 rc_toks += n;
                 if (w.sample && n > 0) { ++rc_samp; }
                 rc_pairs += std::max(0, n - (w.token_offset == 0U ? 1 : 0));
             }
         }
         if (!rc_ragged) {
-            rc_toks = rc_b * rc_w;
+            const auto rows =
+                rc.use_graph && rc.graph_bucket_rows ? rc.graph_bucket_rows : rc.work.size();
+            const auto rc_b =
+                count_lanes ? std::ranges::max(adp_counts) : static_cast<std::int32_t>(rows);
+            si.max_batch = std::max(si.max_batch, rc_b);
+            rc_toks      = rc_b * rc_w;
             if (rc.mode == model::StepMode::Decode) {
                 rc_samp  = rc_b;
                 rc_pairs = rc_b;

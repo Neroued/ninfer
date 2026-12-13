@@ -341,6 +341,7 @@ TEST_CASE("3-level waterline retraction relocates active KV tail slabs safely wh
     cfg.device_arena_bytes = 16 * kMiB; // 8 chunks
     ContextStore store(schema, cfg);
 
+    CHECK(store.device_step_capacity().state_slot_available);
     // Fill 6 chunks (0..5) with 24 KV pages across 2 sequences -> waterline_gap = 2 chunks (4 MiB).
     const auto s_low  = store.create_sequence();
     const auto s_high = store.create_sequence();
@@ -349,12 +350,15 @@ TEST_CASE("3-level waterline retraction relocates active KV tail slabs safely wh
     for (int i = 0; i < 16; ++i) REQUIRE(store.allocate_tail_block(s_low, 0, &patch).has_value());
     for (int i = 0; i < 8; ++i) REQUIRE(store.allocate_tail_block(s_high, 0, &patch).has_value());
     CHECK(store.capacity().device.waterline_gap_bytes == 0);
+    CHECK_FALSE(store.device_step_capacity().state_slot_available);
 
     // Free s_low's first 12 pages (chunks 0..2 become free!), while s_high's active pages remain
     // pinned on high-address slabs (chunks 4..5) blocking a second 4 MiB StateImage!
     const auto keys_low = store.compute_prefix_keys(0, make_tokens(16 * 16, 1));
     for (std::uint32_t b = 0; b < 16; ++b) (void)store.publish_full_block(s_low, b, keys_low[b]);
     store.release_sequence(s_low);
+    CHECK(store.device_step_capacity().state_slot_available);
+    CHECK(store.device_step_capacity().evictable_bytes > 0);
     // Evict s_low's cold KV (chunks 0..3 freed) while s_high's active tail stays at chunks 4..5!
     (void)store.evict_to_free(StorageTier::Device, 16 * kMiB);
     CHECK(store.capacity().device.waterline_gap_bytes < 6 * kMiB);
@@ -367,9 +371,12 @@ TEST_CASE("3-level waterline retraction relocates active KV tail slabs safely wh
     CHECK(patch.record_ops[0].kind == RecordOp::Kind::RelocatePage);
     CHECK(patch.device_page_writes.size() == patch.record_ops.size());
 
+    CHECK(store.device_step_capacity().retiring_bytes > 0);
     // Advance compute epoch -> old tail slabs return to ChunkArena, opening huge contiguous gap!
     (void)store.advance_completed_epochs(CompletedEpochs{1, 0, 0});
     CHECK(store.capacity().device.waterline_gap_bytes >= 8 * kMiB);
+    CHECK(store.device_step_capacity().retiring_bytes == 0);
+    CHECK(store.device_step_capacity().state_slot_available);
     (void)reclaimed;
 
     // Now test RDMA remote reader protection: publish s_high block 0 and pin with remote reader.

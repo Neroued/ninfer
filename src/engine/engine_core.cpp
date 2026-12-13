@@ -1694,24 +1694,16 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 }
 
                 if (req_it->second.seq_id != context::kInvalidId) {
-                    // For speculative Overlap=1 steps, avoid triggering costly waterline relocation
-                    // when StatePool has no free chunk: gracefully defer to the non-speculative step.
-                    if (is_overlap_second && spec_state_cow && store_schema.has_state_image()) {
-                        const auto cap = rep.store->capacity().device;
-                        if (cap.state.free_slots == 0 &&
-                            cap.waterline_gap_bytes < store_schema.state_image->slab_bytes) {
+                    if (store_schema.has_state_image()) {
+                        const auto cap = rep.store->device_step_capacity();
+                        // Defer speculative CoW when it would require waterline relocation.
+                        if (is_overlap_second && spec_state_cow && !cap.state_slot_available) {
                             cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
                             any_prep_pruned = true;
                             continue;
                         }
-                    }
-
-                    // Prefer zero-copy cold LRU eviction before triggering waterline D2D relocation.
-                    if (store_schema.has_state_image()) {
-                        const auto cap = rep.store->capacity().device;
-                        if (cap.state.free_slots == 0 &&
-                            cap.waterline_gap_bytes < store_schema.state_image->slab_bytes &&
-                            cap.evictable_bytes > 0) {
+                        // Prefer cold LRU eviction to D2D relocation.
+                        if (!cap.state_slot_available && cap.evictable_bytes > 0) {
                             const std::size_t evict_target = std::max(
                                 store_schema.state_image->slab_bytes * 2, context::kChunkBytes * 2);
                             (void)try_evict_cold(rep, evict_target);
@@ -1767,16 +1759,11 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                                 // defer this lookahead chunk so the prior chunk retires at exact
                                 // frontier instead of dropping the anchor or failing OOM.
                                 if (*tier == context::CheckpointTier::SharedAnchor &&
-                                    store_schema.has_state_image()) {
-                                    const auto cap = rep.store->capacity().device;
-                                    if (cap.state.free_slots == 0 &&
-                                        cap.waterline_gap_bytes <
-                                            store_schema.state_image->slab_bytes) {
-                                        cmd.work.erase(cmd.work.begin() +
-                                                       static_cast<std::ptrdiff_t>(wi));
-                                        any_prep_pruned = true;
-                                        continue;
-                                    }
+                                    store_schema.has_state_image() &&
+                                    !rep.store->device_step_capacity().state_slot_available) {
+                                    cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
+                                    any_prep_pruned = true;
+                                    continue;
                                 }
                                 state_action     = context::StateStepAction::CowFreezeSource;
                                 candidate_freeze = PendingOverlapFreeze{
@@ -1843,7 +1830,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     if (!ok) {
                         if (!is_overlap_second && rep.active_ids.size() <= 1 &&
                             flight_window.empty() && !patch_has_gpu_ops(cmd.context_patch) &&
-                            rep.store->capacity().device.retiring_bytes == 0) {
+                            rep.store->device_step_capacity().retiring_bytes == 0) {
                             prep_oom_fail_ids.push_back(rid);
                         }
                         // E3: Never launch work whose state binding failed!

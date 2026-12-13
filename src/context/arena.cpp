@@ -38,6 +38,7 @@ ChunkArena::ChunkArena(std::size_t total_bytes) : total_bytes_(total_bytes) {
     }
     total_chunks_ = static_cast<std::uint32_t>(chunks);
     free_chunks_  = total_chunks_;
+    high_water_   = total_chunks_;
 
     const std::size_t words = (static_cast<std::size_t>(total_chunks_) + 63) / 64;
     free_bits_.assign(words, 0ULL);
@@ -48,13 +49,20 @@ ChunkArena::ChunkArena(std::size_t total_bytes) : total_bytes_(total_bytes) {
     }
 }
 
-void ChunkArena::clear_range(std::uint32_t start, std::uint32_t count) noexcept {
-    for (std::uint32_t i = 0; i < count; ++i) {
-        clear_bit(free_bits_, start + i);
+ChunkRange ChunkArena::claim(ChunkRange range, bool high) noexcept {
+    auto& zone = high ? high_zone_bits_ : low_zone_bits_;
+    for (std::uint32_t i = 0; i < range.count; ++i) {
+        clear_bit(free_bits_, range.start + i);
+        set_bit(zone, range.start + i);
     }
-    free_chunks_ -= count;
-    const std::uint32_t used = total_chunks_ - free_chunks_;
-    if (used > peak_used_chunks_) peak_used_chunks_ = used;
+    if (high) {
+        high_water_ = std::min(high_water_, range.start);
+    } else {
+        low_water_ = std::max(low_water_, range.start + range.count);
+    }
+    free_chunks_ -= range.count;
+    peak_used_chunks_ = std::max(peak_used_chunks_, used_chunks());
+    return range;
 }
 
 std::optional<ChunkRange> ChunkArena::alloc_low(std::uint32_t count) noexcept {
@@ -66,9 +74,7 @@ std::optional<ChunkRange> ChunkArena::alloc_low(std::uint32_t count) noexcept {
             if (word != 0ULL) {
                 const std::uint32_t idx =
                     static_cast<std::uint32_t>(w * 64 + static_cast<std::size_t>(std::countr_zero(word)));
-                clear_range(idx, 1);
-                set_bit(low_zone_bits_, idx);
-                return ChunkRange{idx, 1};
+                return claim({idx, 1}, false);
             }
         }
         return std::nullopt;
@@ -87,9 +93,7 @@ std::optional<ChunkRange> ChunkArena::alloc_low(std::uint32_t count) noexcept {
             if (run_len == 0) run_start = base;
             run_len += 64;
             if (run_len >= count) {
-                clear_range(run_start, count);
-                for (std::uint32_t i = 0; i < count; ++i) set_bit(low_zone_bits_, run_start + i);
-                return ChunkRange{run_start, count};
+                return claim({run_start, count}, false);
             }
             continue;
         }
@@ -99,9 +103,7 @@ std::optional<ChunkRange> ChunkArena::alloc_low(std::uint32_t count) noexcept {
                 if (run_len == 0) run_start = base + b;
                 ++run_len;
                 if (run_len == count) {
-                    clear_range(run_start, count);
-                    for (std::uint32_t i = 0; i < count; ++i) set_bit(low_zone_bits_, run_start + i);
-                    return ChunkRange{run_start, count};
+                    return claim({run_start, count}, false);
                 }
             } else {
                 run_len = 0;
@@ -120,9 +122,7 @@ std::optional<ChunkRange> ChunkArena::alloc_high(std::uint32_t count) noexcept {
             if (word != 0ULL) {
                 const std::uint32_t bit = 63U - static_cast<std::uint32_t>(std::countl_zero(word));
                 const std::uint32_t idx = static_cast<std::uint32_t>(w * 64 + bit);
-                clear_range(idx, 1);
-                set_bit(high_zone_bits_, idx);
-                return ChunkRange{idx, 1};
+                return claim({idx, 1}, true);
             }
         }
         return std::nullopt;
@@ -142,9 +142,7 @@ std::optional<ChunkRange> ChunkArena::alloc_high(std::uint32_t count) noexcept {
             if (run_len >= count) {
                 const std::uint32_t run_end   = base + run_len;
                 const std::uint32_t run_start = run_end - count;
-                clear_range(run_start, count);
-                for (std::uint32_t i = 0; i < count; ++i) set_bit(high_zone_bits_, run_start + i);
-                return ChunkRange{run_start, count};
+                return claim({run_start, count}, true);
             }
             continue;
         }
@@ -153,9 +151,7 @@ std::optional<ChunkRange> ChunkArena::alloc_high(std::uint32_t count) noexcept {
                 ++run_len;
                 if (run_len == count) {
                     const std::uint32_t run_start = base + b;
-                    clear_range(run_start, count);
-                    for (std::uint32_t i = 0; i < count; ++i) set_bit(high_zone_bits_, run_start + i);
-                    return ChunkRange{run_start, count};
+                    return claim({run_start, count}, true);
                 }
             } else {
                 run_len = 0;
@@ -181,28 +177,30 @@ void ChunkArena::free(ChunkRange range) {
         clear_bit(high_zone_bits_, idx);
     }
     free_chunks_ += range.count;
-}
 
-std::uint32_t ChunkArena::low_water_chunk() const noexcept {
-    for (std::size_t w = low_zone_bits_.size(); w-- > 0;) {
-        const std::uint64_t word = low_zone_bits_[w];
-        if (word != 0ULL) {
-            const std::uint32_t bit = 63U - static_cast<std::uint32_t>(std::countl_zero(word));
-            return static_cast<std::uint32_t>(w * 64 + bit + 1);
+    // Only releasing an extreme chunk can move a waterline. Scan from the new
+    // boundary across any holes, keeping every admission query constant-time.
+    const auto end = range.start + range.count;
+    if (range.start < low_water_ && low_water_ <= end) {
+        low_water_ = 0;
+        for (std::size_t w = (static_cast<std::size_t>(range.start) + 63) / 64; w-- > 0;) {
+            if (const auto word = low_zone_bits_[w]) {
+                low_water_ = static_cast<std::uint32_t>(w * 64) +
+                             static_cast<std::uint32_t>(64 - std::countl_zero(word));
+                break;
+            }
         }
     }
-    return 0;
-}
-
-std::uint32_t ChunkArena::high_water_chunk() const noexcept {
-    for (std::size_t w = 0; w < high_zone_bits_.size(); ++w) {
-        const std::uint64_t word = high_zone_bits_[w];
-        if (word != 0ULL) {
-            return static_cast<std::uint32_t>(w * 64 +
-                                              static_cast<std::size_t>(std::countr_zero(word)));
+    if (range.start <= high_water_ && high_water_ < end) {
+        high_water_ = total_chunks_;
+        for (std::size_t w = end / 64; w < high_zone_bits_.size(); ++w) {
+            if (const auto word = high_zone_bits_[w]) {
+                high_water_ = static_cast<std::uint32_t>(w * 64) +
+                              static_cast<std::uint32_t>(std::countr_zero(word));
+                break;
+            }
         }
     }
-    return total_chunks_;
 }
 
 std::uint32_t ChunkArena::waterline_gap_chunks() const noexcept {

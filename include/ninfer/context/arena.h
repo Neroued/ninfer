@@ -39,8 +39,8 @@ public:
     }
 
     // Dual-zone waterlines: highest low-end chunk + 1, and lowest high-end chunk.
-    [[nodiscard]] std::uint32_t low_water_chunk() const noexcept;
-    [[nodiscard]] std::uint32_t high_water_chunk() const noexcept;
+    [[nodiscard]] std::uint32_t low_water_chunk() const noexcept { return low_water_; }
+    [[nodiscard]] std::uint32_t high_water_chunk() const noexcept { return high_water_; }
     [[nodiscard]] std::uint32_t waterline_gap_chunks() const noexcept;
     [[nodiscard]] std::size_t waterline_gap_bytes() const noexcept {
         return static_cast<std::size_t>(waterline_gap_chunks()) * kChunkBytes;
@@ -49,12 +49,14 @@ public:
     [[nodiscard]] std::uint32_t largest_contiguous_chunks() const noexcept;
 
 private:
-    void clear_range(std::uint32_t start, std::uint32_t count) noexcept;
+    ChunkRange claim(ChunkRange range, bool high) noexcept;
 
     std::size_t total_bytes_        = 0;
     std::uint32_t total_chunks_     = 0;
     std::uint32_t free_chunks_      = 0;
     std::uint32_t peak_used_chunks_ = 0;
+    std::uint32_t low_water_        = 0;
+    std::uint32_t high_water_       = 0;
     std::vector<std::uint64_t> free_bits_;
     std::vector<std::uint64_t> low_zone_bits_;
     std::vector<std::uint64_t> high_zone_bits_;

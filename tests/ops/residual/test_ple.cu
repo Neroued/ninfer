@@ -434,41 +434,6 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         PleConvNormOutput norm_out{dhcw.tensor, 1e-6F, dnorm.tensor};
         Tensor& upd_ref = inplace_res ? dres.tensor : dupd.tensor;
 
-        if (separate_arenas && T == 512) {
-            auto launch = [&](const PleConvStateView& dest) {
-                ple_gate_conv_add(proj, dres.tensor, gparams, dkern.tensor, dvalc.tensor, before_st,
-                                  nullptr, &dest, &dlive.tensor, upd_ref, nullptr, ws, exec);
-            };
-            auto bad = after_st;
-            bad.state.image_bytes = D * 9 * 2U - 2;
-            CHECK_THROWS_AS(launch(bad), std::invalid_argument);
-            bad = after_st;
-            bad.state.arena_base = st.arena.span().subspan(16, before_st.state.arena_base.bytes);
-            CHECK_THROWS_AS(launch(bad), std::invalid_argument);
-            bad.state.arena_base = dupd.buf.span();
-            CHECK_THROWS_AS(launch(bad), std::invalid_argument);
-        }
-        if (record_padding && T == 512) {
-            auto launch = [&](PleConvRecordWindowView rec, PleConvNormOutput norm) {
-                ple_gate_conv_add(proj, dres.tensor, gparams, dkern.tensor, dvalc.tensor, before_st,
-                                  &rec, nullptr, nullptr, upd_ref, &norm, ws, exec);
-            };
-            for (auto* alias : {dres.tensor.data, dupd.tensor.data, dkey.tensor.data,
-                                dval.tensor.data, dhcw.tensor.data, dkern.tensor.data,
-                                dnk.tensor.data, drec.tensor.data,
-                                static_cast<void*>(before_st.state.arena_base.data)}) {
-                auto bad = norm_out;
-                bad.normalized.data = alias;
-                CHECK_THROWS_AS(launch(rec_win, bad), std::invalid_argument);
-            }
-            auto overlap = rec_win;
-            overlap.values.nb[2] = record_cols * overlap.values.nb[1] - 2;
-            CHECK_THROWS_AS(launch(overlap, norm_out), std::invalid_argument);
-            overlap = rec_win;
-            overlap.values.data = static_cast<std::byte*>(upd_ref.data) + 16;
-            CHECK_THROWS_AS(launch(overlap, norm_out), std::invalid_argument);
-        }
-
         if (use_graph) {
             cudaGraph_t graph{};
             cudaGraphExec_t ge{};

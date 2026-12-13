@@ -328,6 +328,7 @@ private:
     GpuExecutionBackendConfig config_;
     ContextPatchApplier patch_applier_;
     std::vector<FlightState> flights_;
+    std::vector<std::size_t> active_indices_;
     std::string fatal_error_;
     struct PendingArenaTransfer {
         std::uint64_t id = 0;

@@ -200,7 +200,7 @@ void PdCoordinator::on_transfer_completed(std::uint64_t done_id, std::uint64_t n
 }
 
 void PdCoordinator::tick_imports(std::uint64_t now_ns, bool poll_submitter) {
-    if (!submitter_) return;
+    if (!submitter_ || imports_.empty()) return;
 
     if (poll_submitter) {
         for (std::uint64_t done_id : submitter_->poll_completed()) {

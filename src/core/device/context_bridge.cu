@@ -327,6 +327,7 @@ GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
         throw std::invalid_argument("GpuExecutionBackend requires positive flight slots and staging");
     }
     flights_.reserve(config_.max_flight_slots);
+    active_indices_.reserve(config_.max_flight_slots);
     for (std::uint32_t i = 0; i < config_.max_flight_slots; ++i) {
         flights_.emplace_back(device_ctx_, config_.output_staging_bytes);
     }
@@ -601,12 +602,11 @@ void GpuExecutionBackend::submit_decisions(const model::DecisionBatch& batch) {
 
 std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t now_ns) {
     // Poll active flights in strict submission order so compute_epoch advances monotonically.
-    std::vector<std::size_t> active_indices;
-    active_indices.reserve(flights_.size());
+    active_indices_.clear();
     for (std::size_t i = 0; i < flights_.size(); ++i) {
-        if (flights_[i].active) { active_indices.push_back(i); }
+        if (flights_[i].active) { active_indices_.push_back(i); }
     }
-    std::sort(active_indices.begin(), active_indices.end(), [&](std::size_t a, std::size_t b) {
+    std::sort(active_indices_.begin(), active_indices_.end(), [&](std::size_t a, std::size_t b) {
         return flights_[a].submit_seq < flights_[b].submit_seq;
     });
 
@@ -633,7 +633,7 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
     // Submission order protects stream dependencies. Retirement order protects resource reuse.
     bool earlier_stream_open = false;
     bool prefix_retired      = true;
-    for (std::size_t idx : active_indices) {
+    for (std::size_t idx : active_indices_) {
         auto& flight = flights_[idx];
         try {
             if (flight.pending_submit && !earlier_stream_open) {

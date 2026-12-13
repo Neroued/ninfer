@@ -29,6 +29,7 @@ void print_usage() {
         "  --format=all|bf16|int8|fp8|nvfp4|k8v4\n"
         "  --profile=quick|full\n"
         "  --cold-cache=1|0\n"
+        "  --body-timing=1|0\n"
         "  --graph=auto|1|0\n"
         "  --warmup=N  --repeat=N\n"
         "  --json=PATH\n");
@@ -51,6 +52,10 @@ int main(int argc, char** argv) {
             cfg.profile = a + 10;
         } else if (starts_with(a, "--cold-cache=")) {
             cfg.cold_cache = std::atoi(a + 13) != 0;
+        } else if (starts_with(a, "--body-timing=")) {
+            cfg.body_timing = std::atoi(a + 14) != 0;
+        } else if (std::strcmp(a, "--body-timing") == 0) {
+            cfg.body_timing = true;
         } else if (starts_with(a, "--graph=")) {
             cfg.graph = a + 8;
         } else if (starts_with(a, "--warmup=")) {

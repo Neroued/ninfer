@@ -26,9 +26,22 @@ struct BenchConfig {
     std::string graph   = "auto";  // auto | 1 | 0
     std::string json    = "";
     bool cold_cache     = true;
+    bool body_timing    = false;
     int warmup          = 5;
     int repeat          = 20;
 };
+
+template <class LaunchFn>
+[[nodiscard]] inline bench::TimingStats
+time_attn_op(const DeviceContext& dev, const BenchConfig& cfg, bool use_graph,
+             std::size_t flush_bytes, std::uint64_t* flush_buf, LaunchFn&& fn) {
+    if (cfg.body_timing && use_graph) {
+        return bench::measure_op_body(dev, true, cfg.cold_cache, cfg.warmup, cfg.repeat,
+                                      flush_bytes, flush_buf, std::forward<LaunchFn>(fn));
+    }
+    return bench::measure_op(dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
+                             flush_buf, std::forward<LaunchFn>(fn));
+}
 
 [[nodiscard]] inline bool want_suite(const BenchConfig& cfg, const char* name) {
     return cfg.suite == "all" || cfg.suite == name;

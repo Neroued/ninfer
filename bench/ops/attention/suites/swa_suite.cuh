@@ -38,8 +38,8 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
         for (std::int32_t L : {4096, 16384, 65536, 131072}) {
             std::vector<std::int32_t> hpos(static_cast<std::size_t>(B), L);
             auto dpos = DeviceI32::from_host(dev, {1, B}, hpos);
-            auto ts   = bench::measure_op(
-                dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+            auto ts   = time_attn_op(
+                dev, cfg, use_graph, flush_bytes, flush_buf,
                 [&]() {
                     ws.reset();
                     causal_paged_attention(dq, empty_t, empty_t, dpos.tensor, empty_t, dtbl.tensor,
@@ -122,8 +122,8 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
             DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
             WorkspaceArena ws(ws_buf.span());
 
-            auto ts = bench::measure_op(
-                dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+            auto ts = time_attn_op(
+                dev, cfg, use_graph, flush_bytes, flush_buf,
                 [&]() {
                     ws.reset();
                     cyclic_sliding_window_attention(dq, dtk, dtv, anchor, dval.tensor, g, win,

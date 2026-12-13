@@ -44,8 +44,9 @@ void print_row(const char* family, const char* name, const char* shape, double b
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); }
 
 // The candidate grid is deterministic so graph replay walks the same token rows.
-void bench_selector(const DeviceContext& dev, bool dense, bool cold, int warmup, int repeat,
-                    std::uint64_t* flush, std::size_t flush_bytes, const HardwareRoofline& rf) {
+void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_timing, int warmup,
+                    int repeat, std::uint64_t* flush, std::size_t flush_bytes,
+                    const HardwareRoofline& rf) {
     constexpr int rows = 248320, domain = 248077, rank = 256, candidates = 16;
     constexpr int max_batch = 64, max_steps = 15;
     constexpr int columns = max_batch * max_steps;
@@ -94,11 +95,16 @@ void bench_selector(const DeviceContext& dev, bool dense, bool cold, int warmup,
                 Tensor anchor(da.span(), DType::I32, {b}), pos(dp.span(), DType::I32, {b});
                 Tensor drafts(dd.span(), DType::I32, {k, b}), conf(df.span(), DType::FP32, {k, b});
                 Tensor live(dl.span(), DType::I32, {b}), q(dq.span(), DType::FP32, {candidates, k, b});
-                const auto st = measure_op(dev, true, cold, warmup, repeat, flush_bytes, flush, [&] {
+                auto launch_sel = [&] {
                     candidate_selector_path(input, scores, hidden, anchor, pred.weight, succ.weight,
                                             domain, pos, reinterpret_cast<const SamplingConfig*>(dc.data()),
                                             drafts, q, conf, live, ws, exec);
-                });
+                };
+                const auto st = body_timing
+                                    ? measure_op_body(dev, true, cold, warmup, repeat, flush_bytes,
+                                                      flush, launch_sel)
+                                    : measure_op(dev, true, cold, warmup, repeat, flush_bytes,
+                                                 flush, launch_sel);
                 // Per step: 17 codebook rows, hidden, IDs/unary/q, draft and confidence.
                 // Per sequence: anchor, position, live flag, temperature and seed.
                 const double row_bytes = qt == QType::BF16 ? 2 * rank : rank + 2 * (rank / 32);
@@ -116,7 +122,8 @@ void bench_selector(const DeviceContext& dev, bool dense, bool cold, int warmup,
 } // namespace
 
 int main(int argc, char** argv) {
-    bool cold_cache = true;
+    bool cold_cache  = true;
+    bool body_timing = false;
     bool selector = false, dense = false;
     int warmup      = 5;
     int repeat      = 25;
@@ -126,6 +133,7 @@ int main(int argc, char** argv) {
         else if (a == "--selector-grid") selector = dense = true;
         else if (a == "--warm") cold_cache = false;
         else if (a == "--cold") cold_cache = true;
+        else if (a == "--body-timing") body_timing = true;
         else if (a == "--repeat" && i + 1 < argc) repeat = std::atoi(argv[++i]);
         else if (a == "--warmup" && i + 1 < argc) warmup = std::atoi(argv[++i]);
     }
@@ -140,21 +148,24 @@ int main(int argc, char** argv) {
     wake_gpu_clocks(dev, flush_ptr, fb);
 
     if (selector) {
-        bench_selector(dev, dense, cold_cache, warmup, repeat, flush_ptr, fb, rf);
+        bench_selector(dev, dense, cold_cache, body_timing, warmup, repeat, flush_ptr, fb, rf);
         return 0;
     }
 
-    std::printf("ninfer_bench_base | GPU=%s (%s, SM=%d.%d, MPs=%d, roof=%.1f GB/s) | %s Graph\n",
+    std::printf("ninfer_bench_base | GPU=%s (%s, SM=%d.%d, MPs=%d, roof=%.1f GB/s) | %s Graph%s\n",
                 dev.properties().name.c_str(), rf.name, dev.properties().compute_capability_major,
                 dev.properties().compute_capability_minor, dev.multiprocessor_count(),
-                rf.sustained_read_gbs, cold_cache ? "Cold-L2" : "Warm-L2");
+                rf.sustained_read_gbs, cold_cache ? "Cold-L2" : "Warm-L2",
+                body_timing ? " Body" : "");
     std::printf("%-14s %-34s %-22s %11s %11s %11s %19s\n", "Family", "Op", "Shape", "Median",
                 "Min", "P95", "EffBW (%Sustained)");
     std::printf("----------------------------------------------------------------------------------------------------------------\n");
 
     auto run_case = [&](const char* fam, const char* name, const char* shape, double bytes,
                         auto&& fn) {
-        const auto s = measure_op(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn);
+        const auto s = body_timing
+                           ? measure_op_body(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn)
+                           : measure_op(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn);
         print_row(fam, name, shape, bytes, s, rf);
     };
 

@@ -45,17 +45,21 @@ namespace detail {
     if (v == 0.0F) { return 0; }
     const bool neg = v < 0.0F;
     const float av = std::min(std::fabs(v), 448.0F);
-    std::uint8_t best = 0;
-    float best_err    = av;
-    for (std::uint32_t code = 1; code < 127; ++code) {
-        const float cand = common::fp8_e4m3fn_to_float(static_cast<std::uint8_t>(code));
-        const float err  = std::fabs(cand - av);
-        if (err < best_err) {
-            best_err = err;
-            best     = static_cast<std::uint8_t>(code);
-        }
+    std::uint32_t raw = 0;
+    if (av < 0.015625F) {
+        const float scaled = av * 512.0F;
+        raw                = static_cast<std::uint32_t>(scaled);
+        if (scaled - static_cast<float>(raw) > 0.5F) { ++raw; }
+    } else {
+        std::uint32_t u = 0;
+        std::memcpy(&u, &av, 4);
+        const std::uint32_t exp_fp8 = ((u >> 23) & 0xFFU) - 120U;
+        const std::uint32_t mant    = (u >> 20) & 7U;
+        raw                         = (exp_fp8 << 3) | mant;
+        if ((u & 0xFFFFFU) > 0x80000U) { ++raw; }
+        if (raw > 0x7EU) { raw = 0x7EU; }
     }
-    return static_cast<std::uint8_t>(best | (neg ? 0x80U : 0x00U));
+    return static_cast<std::uint8_t>(raw | (neg ? 0x80U : 0x00U));
 }
 
 inline void upload_bytes_sync(const DeviceContext& dev, DeviceBuffer& dst, const std::vector<std::uint8_t>& src) {

@@ -274,10 +274,8 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     float g_acc = common::warp_reduce_sum(g_e + g_o);
     float u_acc = common::warp_reduce_sum(u_e + u_o);
     if (lane == 0) {
-        const float gv = isfinite(alpha) && alpha != 0.0F ? (g_acc * alpha)
-                                                          : scale_wide_f32(g_acc, alpha, 1.0F);
-        const float uv = isfinite(alpha) && alpha != 0.0F ? (u_acc * alpha)
-                                                          : scale_wide_f32(u_acc, alpha, 1.0F);
+        const float gv = g_acc * alpha;
+        const float uv = u_acc * alpha;
         mid_fp32[static_cast<std::int64_t>(a) * intermediate + row] = act(gv, uv);
     }
 }
@@ -374,7 +372,7 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
             const std::int32_t row = base + warp * 8 + r;
             if (row < intermediate) {
                 mid_fp32[static_cast<std::int64_t>(a) * intermediate + row] =
-                    act(scale_wide_f32(gs, alpha, 1.0F), scale_wide_f32(us, alpha, 1.0F));
+                    act(gs * alpha, us * alpha);
             }
         }
     }
@@ -455,7 +453,6 @@ nvfp4_swizzled_direct_down_fused_kernel(
         const float coeff = route_weights[a];
         const float alpha = is_mul ? mat.matrix_scale : (1.0F / mat.matrix_scale);
         const float scale = alpha * coeff;
-        const bool fast   = isfinite(scale) && (scale != 0.0F || coeff == 0.0F);
 
         const std::byte* code_row0 = mat.codes + static_cast<std::int64_t>(row0) * rstr;
         const std::byte* scale_row0 =
@@ -498,7 +495,7 @@ nvfp4_swizzled_direct_down_fused_kernel(
         for (int r = 0; r < Rows; ++r) {
             const float dot = common::warp_reduce_sum(acc[r]);
             if (lane == 0) {
-                s_partial[warp][r] += fast ? (dot * scale) : scale_wide_f32(dot, alpha, coeff);
+                s_partial[warp][r] += dot * scale;
             }
         }
     }
@@ -592,7 +589,7 @@ __global__ __launch_bounds__(kWarps * 32, 3) void nvfp4_csf32_direct_down_fused_
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const float dot = common::warp_reduce_sum(acc[r]);
-                    if (lane == 0) { s_partial[warp][r0 + r] += scale_wide_f32(dot, alpha, coeff); }
+                    if (lane == 0) { s_partial[warp][r0 + r] += dot * (alpha * coeff); }
                 }
             }
             __syncwarp(0xFFFFFFFFU);
@@ -679,7 +676,7 @@ __global__ __launch_bounds__(128, 8) void nvfp4_shared_gate_up_decode_kernel(
             const float ua = common::warp_reduce_sum(u_e[c] + u_o[c]);
             if (lane == 0) {
                 mid_fp32[static_cast<std::int64_t>(t0 + c) * intermediate + row] =
-                    act(scale_wide_f32(ga, alpha, 1.0F), scale_wide_f32(ua, alpha, 1.0F));
+                    act(ga * alpha, ua * alpha);
             }
         }
     }
@@ -761,7 +758,7 @@ __global__ __launch_bounds__(128, 8) void nvfp4_shared_down_decode_kernel(
             const float sum = common::warp_reduce_sum(acc[c]);
             if (lane == 0) {
                 out_bf16[static_cast<std::int64_t>(t0 + c) * hidden + row] =
-                    __float2bfloat16_rn(scale_wide_f32(sum, alpha, 1.0F));
+                    __float2bfloat16_rn(sum * alpha);
             }
         }
     }

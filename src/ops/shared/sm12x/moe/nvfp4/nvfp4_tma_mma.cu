@@ -580,66 +580,50 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                 bank.matrix_scales[static_cast<std::uint64_t>(job.phys) * bank.matrix_scale_stride];
             const float in_div = Gate ? resolve_gate_up_input_divisor(in_quant_div, cal, job.expert)
                                       : resolve_activation_divisor(cal, true, job.expert);
-            const Nvfp4Rescale rescale(in_div, w_scale, is_mul);
-            const float alpha = rescale.alpha;
-
             if constexpr (Gate) {
+                const float alpha = nvfp4_alpha(in_div, w_scale, is_mul);
                 const float prod_div = resolve_activation_divisor(cal, true, job.expert);
                 const int warp_row   = job.row_begin + first_row;
-                auto emit_gu = [&]<bool Wide>() {
 #pragma unroll
-                    for (int m = 0; m < kMmaTokens; ++m) {
+                for (int m = 0; m < kMmaTokens; ++m) {
 #pragma unroll
-                        for (int p = 0; p < 2; ++p) {
-                            const int col = first_token + m * 16 + p * 8 + (lane >> 2);
+                    for (int p = 0; p < 2; ++p) {
+                        const int col = first_token + m * 16 + p * 8 + (lane >> 2);
 #pragma unroll
-                            for (int n = 0; n < kMmaRows; n += 4) {
-                                auto eval_pair = [&](int idx) -> float2 {
-                                    float g0, u0, g1, u1;
-                                    if constexpr (Wide) {
-                                        g0 = rescale.wide(acc[m][0][idx][2 * p]);
-                                        u0 = rescale.wide(acc[m][1][idx][2 * p]);
-                                        g1 = rescale.wide(acc[m][0][idx][2 * p + 1]);
-                                        u1 = rescale.wide(acc[m][1][idx][2 * p + 1]);
-                                    } else {
-                                        g0 = acc[m][0][idx][2 * p] * alpha;
-                                        u0 = acc[m][1][idx][2 * p] * alpha;
-                                        g1 = acc[m][0][idx][2 * p + 1] * alpha;
-                                        u1 = acc[m][1][idx][2 * p + 1] * alpha;
-                                    }
-                                    return make_float2(act(g0, u0), act(g1, u1));
-                                };
-                                const auto ga = encode_nvfp4_group16(eval_pair(n), eval_pair(n + 1),
-                                                                     prod_div, lane);
-                                const auto gb = encode_nvfp4_group16(
-                                    eval_pair(n + 2), eval_pair(n + 3), prod_div, lane);
-                                if ((lane & 3) == 0 && col < job.columns) {
-                                    const std::int64_t p_col =
-                                        static_cast<std::int64_t>(job.packed + col);
-                                    const int out_row = warp_row + n * 8;
-                                    common::store_vec(
-                                        mid_codes + p_col * (intermediate >> 1) + (out_row >> 1),
-                                        make_uint4(ga.codes.x, ga.codes.y, gb.codes.x, gb.codes.y));
-                                    common::store_vec(
-                                        mid_scales + p_col * mid_scale_stride + (out_row >> 4),
-                                        static_cast<std::uint16_t>(ga.scale | (gb.scale << 8)));
-                                    if (out_row + 32 == intermediate &&
-                                        mid_scale_stride > (intermediate >> 4)) {
-                                        for (int q = (intermediate >> 4); q < mid_scale_stride; ++q) {
-                                            mid_scales[p_col * mid_scale_stride + q] = 0U;
-                                        }
+                        for (int n = 0; n < kMmaRows; n += 4) {
+                            auto eval_pair = [&](int idx) -> float2 {
+                                const float g0 = acc[m][0][idx][2 * p] * alpha;
+                                const float u0 = acc[m][1][idx][2 * p] * alpha;
+                                const float g1 = acc[m][0][idx][2 * p + 1] * alpha;
+                                const float u1 = acc[m][1][idx][2 * p + 1] * alpha;
+                                return make_float2(act(g0, u0), act(g1, u1));
+                            };
+                            const auto ga = encode_nvfp4_group16(eval_pair(n), eval_pair(n + 1),
+                                                                 prod_div, lane);
+                            const auto gb = encode_nvfp4_group16(
+                                eval_pair(n + 2), eval_pair(n + 3), prod_div, lane);
+                            if ((lane & 3) == 0 && col < job.columns) {
+                                const std::int64_t p_col =
+                                    static_cast<std::int64_t>(job.packed + col);
+                                const int out_row = warp_row + n * 8;
+                                common::store_vec(
+                                    mid_codes + p_col * (intermediate >> 1) + (out_row >> 1),
+                                    make_uint4(ga.codes.x, ga.codes.y, gb.codes.x, gb.codes.y));
+                                common::store_vec(
+                                    mid_scales + p_col * mid_scale_stride + (out_row >> 4),
+                                    static_cast<std::uint16_t>(ga.scale | (gb.scale << 8)));
+                                if (out_row + 32 == intermediate &&
+                                    mid_scale_stride > (intermediate >> 4)) {
+                                    for (int q = (intermediate >> 4); q < mid_scale_stride; ++q) {
+                                        mid_scales[p_col * mid_scale_stride + q] = 0U;
                                     }
                                 }
                             }
                         }
                     }
-                };
-                if (__builtin_expect(rescale.fast, true)) {
-                    emit_gu.template operator()<false>();
-                } else {
-                    emit_gu.template operator()<true>();
                 }
             } else {
+                const Nvfp4RouteScale route_scale(in_div, w_scale, is_mul);
                 const int base_row = job.row_begin + first_row + (lane & 3) * 2;
 #pragma unroll
                 for (int m = 0; m < kMmaTokens; ++m) {
@@ -654,34 +638,19 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                             live ? (Persistent ? grp.sorted_weights[job.packed + col]
                                                : tile.coeffs[col])
                                  : 0.0F;
-                        const float weighted = live ? (alpha * coeff) : 0.0F;
-                        const bool fast_ok =
-                            !live || rescale.can_weight(weighted, coeff);
-                        auto emit_dn = [&]<bool Wide>() {
+                        const float weighted = route_scale(coeff);
 #pragma unroll
-                            for (int n = 0; n < kMmaRows; ++n) {
-                                float x0, x1;
-                                if constexpr (Wide) {
-                                    x0 = rescale.wide(acc[m][0][n][2 * p], coeff);
-                                    x1 = rescale.wide(acc[m][0][n][2 * p + 1], coeff);
-                                } else {
-                                    x0 = acc[m][0][n][2 * p] * weighted;
-                                    x1 = acc[m][0][n][2 * p + 1] * weighted;
-                                }
-                                const float p0 = __shfl_xor_sync(0xFFFFFFFFU, x0, 1);
-                                const float p1 = __shfl_xor_sync(0xFFFFFFFFU, x1, 1);
-                                if (live && ((lane & 1) == 0)) {
-                                    red_global_add_v4(routed_sum +
-                                                          static_cast<std::int64_t>(tok) * hidden +
-                                                          base_row + n * 8,
-                                                      x0, x1, p0, p1);
-                                }
+                        for (int n = 0; n < kMmaRows; ++n) {
+                            const float x0 = acc[m][0][n][2 * p] * weighted;
+                            const float x1 = acc[m][0][n][2 * p + 1] * weighted;
+                            const float p0 = __shfl_xor_sync(0xFFFFFFFFU, x0, 1);
+                            const float p1 = __shfl_xor_sync(0xFFFFFFFFU, x1, 1);
+                            if (live && ((lane & 1) == 0)) {
+                                red_global_add_v4(routed_sum +
+                                                      static_cast<std::int64_t>(tok) * hidden +
+                                                      base_row + n * 8,
+                                                  x0, x1, p0, p1);
                             }
-                        };
-                        if (__builtin_expect(__all_sync(0xFFFFFFFFU, fast_ok), true)) {
-                            emit_dn.template operator()<false>();
-                        } else {
-                            emit_dn.template operator()<true>();
                         }
                     }
                 }

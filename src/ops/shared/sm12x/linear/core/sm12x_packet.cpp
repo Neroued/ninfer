@@ -174,8 +174,7 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                                     static_cast<std::size_t>(max_tokens) * 2ULL);
 
     if (wants_nvfp4_a4) {
-        plan.requires_bf16            = !can_omit_bf16(QuantKind::Nvfp4A4);
-        plan.supports_direct_epilogue = true;
+        plan.requires_bf16 = !can_omit_bf16(QuantKind::Nvfp4A4);
         const auto worst_layout =
             chosen_nvfp4_tag == kPktTagNvfp4RowMajor
                 ? nvfp4::Nvfp4ScaleLayout::RowMajor
@@ -196,8 +195,7 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
         return plan;
     }
     if (wants_mxfp8_a8) {
-        plan.requires_bf16            = !can_omit_bf16(QuantKind::Mxfp8A8);
-        plan.supports_direct_epilogue = true;
+        plan.requires_bf16 = !can_omit_bf16(QuantKind::Mxfp8A8);
         plan.packet_bytes             = mxfp8::mxfp8_a8_packet_bytes(max_tokens, k) +
                                         (plan.requires_bf16 ? raw_bf16_bytes : 0ULL);
         plan.opaque_encoding_tag      = encode_packet_tag(kPktTagMxfp8A8);

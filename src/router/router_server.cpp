@@ -288,7 +288,7 @@ struct RouterRuntime::Impl {
     mutable std::mutex meta_mu;
     Hash128 learned_kv_abi{};
     std::uint32_t learned_block_tokens = 16;
-    float learned_thinking_penalty     = 0.0f;
+    ModelSamplingDefaults learned_sampling_defaults{};
 
     mutable std::mutex peers_mu;
     FlatMap<std::string, std::shared_ptr<WorkerPeer>> peers;
@@ -474,7 +474,9 @@ struct RouterRuntime::Impl {
                         learned_kv_abi           = h.kv_abi_fingerprint;
                     }
                     if (h.block_tokens > 0) learned_block_tokens = h.block_tokens;
-                    learned_thinking_penalty = h.thinking_presence_penalty;
+                    if (h.sampling_defaults.has_presets) {
+                        learned_sampling_defaults = h.sampling_defaults;
+                    }
                     if (!frontend_bootstrapped && !h.tokenizer_json.empty()) {
                         need_tok_boot = true;
                     }
@@ -2086,18 +2088,17 @@ struct RouterRuntime::Impl {
         }
         if (creq.model.empty()) creq.model = config.model_id;
 
-        float thinking_penalty;
+        ModelSamplingDefaults sampling_defaults{};
         std::shared_ptr<frontend::TextFrontend> fe_local;
         {
             std::lock_guard lk(meta_mu);
-            fe_local = frontend;
-            thinking_penalty = learned_thinking_penalty;
+            fe_local          = frontend;
+            sampling_defaults = learned_sampling_defaults;
         }
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         try {
-            prepared =
-                fe_local->prepare_prompt(creq, {.thinking_presence_penalty = thinking_penalty});
+            prepared = fe_local->prepare_prompt(creq, {.sampling_defaults = sampling_defaults});
             if (count_only && !prepared.has_multimodal()) {
                 stream->send_response(net::HttpResponse{
                     200, "application/json", thdrs,

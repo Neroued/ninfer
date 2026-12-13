@@ -713,14 +713,14 @@ MuxReleaseLease decode_mux_release_lease(std::span<const std::byte> data) {
 }
 
 model::SamplingConfig resolve_sampling(const protocol::SamplingParams& p,
-                                       const frontend::SamplingPreset& defaults) {
+                                       const SamplingPreset& defaults) {
     model::SamplingConfig s;
     s.temperature        = p.temperature.value_or(defaults.temperature);
     s.top_k              = p.top_k.value_or(defaults.top_k);
     s.top_p              = p.top_p.value_or(defaults.top_p);
+    s.min_p              = p.min_p.value_or(defaults.min_p);
     s.presence_penalty   = p.presence_penalty.value_or(defaults.presence_penalty);
-    s.min_p              = p.min_p;
-    s.frequency_penalty  = p.frequency_penalty;
+    s.frequency_penalty  = p.frequency_penalty.value_or(defaults.frequency_penalty);
     s.repetition_penalty = p.repetition_penalty;
     s.seed =
         p.seed.has_value() ? static_cast<std::uint64_t>(*p.seed) : protocol::next_sampling_seed();
@@ -753,7 +753,17 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.h128(m.draft_abi_hash);
     w.blob(m.pd_layout_blob);
     w.u32(m.replica_count);
-    w.f32(m.thinking_presence_penalty);
+    auto write_preset = [&](const SamplingPreset& p) {
+        w.f32(p.temperature);
+        w.u32(static_cast<std::uint32_t>(p.top_k));
+        w.f32(p.top_p);
+        w.f32(p.min_p);
+        w.f32(p.presence_penalty);
+        w.f32(p.frequency_penalty);
+    };
+    w.u8(m.sampling_defaults.has_presets ? 1U : 0U);
+    write_preset(m.sampling_defaults.thinking);
+    write_preset(m.sampling_defaults.non_thinking);
     return w.take();
 }
 
@@ -780,7 +790,19 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
     m.draft_abi_hash            = r.h128();
     m.pd_layout_blob            = r.blob();
     m.replica_count             = r.u32();
-    m.thinking_presence_penalty = r.f32();
+    auto read_preset = [&]() -> SamplingPreset {
+        SamplingPreset p;
+        p.temperature       = r.f32();
+        p.top_k             = static_cast<std::int32_t>(r.u32());
+        p.top_p             = r.f32();
+        p.min_p             = r.f32();
+        p.presence_penalty  = r.f32();
+        p.frequency_penalty = r.f32();
+        return p;
+    };
+    m.sampling_defaults.has_presets  = (r.u8() != 0U);
+    m.sampling_defaults.thinking     = read_preset();
+    m.sampling_defaults.non_thinking = read_preset();
     return m;
 }
 

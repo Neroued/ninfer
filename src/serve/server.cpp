@@ -650,7 +650,7 @@ struct ServingRuntime::Impl {
         h.incarnation_epoch    = config.incarnation_epoch;
         h.role                 = engine_rt.snapshot().role;
         h.model_id             = config.model_id;
-        h.thinking_presence_penalty = config.engine.model_spec.thinking_presence_penalty;
+        h.sampling_defaults    = config.engine.model_spec.sampling_defaults;
         h.kv_abi_fingerprint   = engine_rt.context_schema().kv_abi_fingerprint;
         h.locality             = config.locality;
         h.coupled_ep_domain_id  = config.coupled_ep_domain_id;
@@ -1529,7 +1529,7 @@ struct ServingRuntime::Impl {
         try {
             const frontend::PrepareOptions prep_opts{
                 .defer_multimodal_tokenization = static_cast<bool>(config.multimodal_hook),
-                .thinking_presence_penalty     = config.engine.model_spec.thinking_presence_penalty,
+                .sampling_defaults             = config.engine.model_spec.sampling_defaults,
             };
             prepared = frontend->prepare_prompt(creq, prep_opts);
             if (count_only) {

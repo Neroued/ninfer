@@ -342,16 +342,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.draft_tokens + 1U));
     const std::int32_t max_b =
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
-    if (rid.adp.size > 64U) {
-        throw std::invalid_argument("Qwen4Instance: adp_size exceeds supported limit (64)");
-    }
     const std::int32_t adp_mult = std::max<std::int32_t>(1, static_cast<std::int32_t>(rid.adp.size));
     max_graph_batch             = max_b * adp_mult;
-    if (rid.adp.size > 1U && max_graph_batch > kMaxAdpStackBatch) {
-        throw std::invalid_argument(
-            "Qwen4Instance: max_batch_size * adp_size exceeds kMaxAdpStackBatch (" +
-            std::to_string(kMaxAdpStackBatch) + ")");
-    }
     const std::int32_t max_tok =
         std::max<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens),
                                max_graph_batch * max_w);

@@ -40,7 +40,6 @@ struct ActivationPacketPlan {
     std::uint64_t opaque_encoding_tag = 0;
     bool aliases_bf16                 = false;
     bool requires_bf16                = true;
-    bool supports_direct_epilogue     = false;
 };
 
 // Startup-only planning: computes opaque storage budget for 1->N fan-out consumers over

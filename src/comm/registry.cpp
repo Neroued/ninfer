@@ -168,6 +168,37 @@ std::shared_ptr<MoeBackendPlugin> MoeBackendRegistry::select(const MoeTopologySp
     return best;
 }
 
+std::shared_ptr<MoeBackendPlugin>
+MoeBackendRegistry::resolve(const MoeTopologySpec& spec, std::string_view preferred_name) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (!preferred_name.empty()) {
+        for (const auto& p : impl_->plugins) {
+            if (p->name() == preferred_name) {
+                if (p->priority(spec) < 0) {
+                    throw std::invalid_argument("MoE backend '" + std::string(preferred_name) +
+                                                "' is not compatible with the execution topology");
+                }
+                return p;
+            }
+        }
+        throw std::invalid_argument("Unknown MoE backend plugin: '" + std::string(preferred_name) +
+                                    "'");
+    }
+    std::shared_ptr<MoeBackendPlugin> best;
+    int best_prio = -1;
+    for (const auto& p : impl_->plugins) {
+        const int prio = p->priority(spec);
+        if (prio >= 0 && (!best || prio > best_prio)) {
+            best      = p;
+            best_prio = prio;
+        }
+    }
+    if (!best) {
+        throw std::runtime_error("No compatible MoE backend plugin available for execution topology");
+    }
+    return best;
+}
+
 std::vector<std::string> MoeBackendRegistry::list_names() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     std::vector<std::string> out;

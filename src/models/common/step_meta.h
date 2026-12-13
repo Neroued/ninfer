@@ -4,10 +4,10 @@
 #include "ninfer/model/contract.h"
 #include "ninfer/ops/sampling.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace ninfer::models::common {
 
@@ -15,9 +15,8 @@ inline constexpr std::size_t align_up(std::size_t n, std::size_t a) noexcept {
     return (n + a - 1U) & ~(a - 1U);
 }
 
-inline constexpr std::int32_t kMaxGraphWidth    = 8;
-inline constexpr std::int32_t kMaxTopLogprobs   = ops::kSamplerCandidateCap; // 20
-inline constexpr std::int32_t kMaxAdpStackBatch = 512;
+inline constexpr std::int32_t kMaxGraphWidth  = 8;
+inline constexpr std::int32_t kMaxTopLogprobs = ops::kSamplerCandidateCap; // 20
 
 // Fixed per-step Device metadata layout.
 // Body-immutable fields precede `decision_begin_off`; decision-mutable fields
@@ -104,8 +103,8 @@ struct AdpSlotPlan {
     std::int32_t B_slot    = 1;
     std::int32_t B_all_pad = 1;
     std::int32_t B_loc     = 0;
-    std::array<std::int32_t, 64> per_lane{};
-    std::array<std::int32_t, kMaxAdpStackBatch> work_to_slot{};
+    std::vector<std::int32_t> per_lane{};
+    std::vector<std::int32_t> work_to_slot{};
 };
 
 struct EnvelopeSyncInfo {

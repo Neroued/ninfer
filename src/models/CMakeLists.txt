@@ -5,6 +5,7 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
     common/coupled_vocab.cpp
     common/stage_program.cpp
     common/step_meta.cpp
+    common/sampling_defaults.cpp
     common/memory_setup.cpp
     common/vision/output_pool.cpp)
   target_include_directories(ninfer_models_common

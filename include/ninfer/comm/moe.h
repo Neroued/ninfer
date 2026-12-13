@@ -199,6 +199,9 @@ public:
     [[nodiscard]] std::shared_ptr<MoeBackendPlugin> find(std::string_view name) const;
     [[nodiscard]] std::shared_ptr<MoeBackendPlugin>
     select(const MoeTopologySpec& spec) const;
+    // Resolves preferred_name (when non-empty) or highest-priority backend; throws if none/incompatible.
+    [[nodiscard]] std::shared_ptr<MoeBackendPlugin>
+    resolve(const MoeTopologySpec& spec, std::string_view preferred_name = {}) const;
     [[nodiscard]] std::vector<std::string> list_names() const;
 
 private:

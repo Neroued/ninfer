@@ -53,7 +53,6 @@ using common::analyze_envelope_sync;
 using common::compute_adp_slot_plan;
 using common::EnvelopeSyncInfo;
 using common::is_ragged_step;
-using common::kMaxAdpStackBatch;
 using common::kMaxGraphWidth;
 using common::kMaxTopLogprobs;
 using common::OutputStagingLayout;

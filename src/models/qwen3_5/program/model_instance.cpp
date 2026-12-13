@@ -1,4 +1,5 @@
 #include "qwen3_5/program/internal.h"
+#include "common/sampling_defaults.h"
 #include "ninfer/core/log.h"
 #include "qwen3_5/program/register.h"
 
@@ -31,7 +32,8 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.eos_token_ids                 = model_cfg.eos_token_ids;
     runtime_desc.model_spec.max_context_tokens            = effective_max_context_tokens;
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
-    runtime_desc.model_spec.thinking_presence_penalty     = model_cfg.text.is_moe ? 1.5f : 0.0f;
+    runtime_desc.model_spec.sampling_defaults =
+        common::qwen35_sampling_defaults(model_cfg.text.is_moe);
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
     runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
     runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;

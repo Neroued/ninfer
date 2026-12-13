@@ -5,6 +5,7 @@
 #include "ninfer/model/remap.h"
 #include "ninfer/core/small_vector.h"
 #include "ninfer/hash.h"
+#include "ninfer/sampling_defaults.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -95,7 +96,7 @@ struct ModelSpec {
     std::uint32_t vision_window_tokens   = 0;
     std::uint32_t vision_block_tokens    = 64;
     bool needs_ple_tokens                = false;
-    float thinking_presence_penalty      = 0.0f;
+    ModelSamplingDefaults sampling_defaults{};
 };
 
 struct SequenceStepWork {

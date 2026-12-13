@@ -6,8 +6,12 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <barrier>
 #include <cmath>
 #include <cstdint>
+#include <future>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -291,4 +295,116 @@ TEST_CASE("GPU Groupwise-Int (Q4/Q5/Q6/Q8 & Mixed) MoE and GPU-vs-CPU Offload cr
     run_int_gpu_case(ctx, 256, 128, 8, 2, 4, QType::Q8_G32_FP16, QType::Q8_G32_FP16,
                      {MoeActivationKind::Relu2}, ExpertSubsetKind::All, MoeEpilogue::Write,
                      DType::BF16, true, false, false, false, 106);
+}
+
+TEST_CASE("fused integer MoE concurrent stream submission and simultaneous graph replay") {
+    DeviceContext ctx(0);
+    constexpr int H = 128, I = 128, shared_i = 1024, E = 8, K = 2, T = 4;
+    constexpr int replays = 4;
+    constexpr auto qt = QType::Q8_G32_FP16;
+    constexpr auto layout = QuantLayout::RowSplit;
+    FusedMoeSpec spec{};
+    spec.routing = {H, E, K, MoeRoutingKind::TopKSoftmax, true};
+    spec.routed = {{H, I, qt, qt, layout, layout}, E, K};
+    spec.shared = {SharedExpertKind::Scaled, {H, shared_i, qt, qt, layout, layout}};
+    auto ctrl = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E + 1, H, 901);
+    auto gu = DeviceSyntheticBank::create(ctx, qt, layout, E, 2 * I, H, 902);
+    auto dn = DeviceSyntheticBank::create(ctx, qt, layout, E, H, I, 903);
+    auto shared_gu = DeviceSyntheticBank::create(ctx, qt, layout, 1, 2 * shared_i, H, 904);
+    auto shared_dn = DeviceSyntheticBank::create(ctx, qt, layout, 1, H, shared_i, 905);
+    FusedMoeWeights weights{};
+    weights.routing.control = ctrl.dev_single_weight;
+    weights.routed.bank = {gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, 0};
+    weights.shared = {shared_gu.dev_single_weight, shared_dn.dev_single_weight};
+    const auto capacity = fused_moe_workspace_capacity_bytes(
+        spec, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, T, T);
+
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    // Give each stream different inputs and an exact-size workspace. Keep
+    // both captures open across submission to expose cross-capture events.
+    std::barrier rendezvous(2);
+    auto submit = [&](int seed) {
+        try {
+            ctx.bind_to_current_thread();
+            DeviceStream stream(ctx);
+            const auto exec = stream.view();
+            const auto s = cuda_stream_of(exec);
+            constexpr auto bytes = T * H * sizeof(std::uint16_t);
+            DeviceBuffer dx(0, bytes), dy(0, bytes), scratch(0, capacity), results(0, bytes * (1 + replays));
+            WorkspaceArena ws(scratch.span());
+            Tensor x = make_dev_tensor(dx, DType::BF16, {H, T});
+            Tensor y = make_dev_tensor(dy, DType::BF16, {H, T});
+            std::vector<std::uint16_t> input(H * T);
+            for (std::size_t i = 0; i < input.size(); ++i) {
+                input[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, seed, -0.7F, 0.7F));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dx.data(), input.data(), bytes, cudaMemcpyHostToDevice, s));
+            auto launch = [&] {
+                fused_moe(x, spec, weights, {}, MoeEpilogue::Write, y, ws, exec);
+            };
+            rendezvous.arrive_and_wait();
+            auto invalid = weights;
+            invalid.routing.control = {};
+            try {
+                fused_moe(x, spec, invalid, {}, MoeEpilogue::Write, y, ws, exec);
+                throw std::runtime_error("missing routing control was accepted");
+            } catch (const std::invalid_argument&) {
+                // The same scratch must be reusable after a failed submission.
+            }
+            launch();
+            CUDA_CHECK(cudaMemcpyAsync(results.data(), y.data, bytes, cudaMemcpyDeviceToDevice, s));
+            cudaGraph_t graph{};
+            cudaGraphExec_t graph_exec{};
+            CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            rendezvous.arrive_and_wait();
+            launch();
+            rendezvous.arrive_and_wait();
+            CUDA_CHECK(cudaStreamEndCapture(s, &graph));
+            rendezvous.arrive_and_wait();
+            CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            rendezvous.arrive_and_wait();
+            for (int i = 1; i <= replays; ++i) {
+                CUDA_CHECK(cudaMemsetAsync(y.data, 0, bytes, s));
+                CUDA_CHECK(cudaMemsetAsync(scratch.data(), 0, capacity, s));
+                CUDA_CHECK(cudaGraphLaunch(graph_exec, s));
+                CUDA_CHECK(cudaMemcpyAsync(results.data() + i * bytes, y.data, bytes,
+                                           cudaMemcpyDeviceToDevice, s));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
+            std::vector<std::uint16_t> got(H * T * (1 + replays));
+            CUDA_CHECK(cudaMemcpy(got.data(), results.data(), results.size(), cudaMemcpyDeviceToHost));
+            return std::pair{std::move(input), std::move(got)};
+        } catch (...) {
+            rendezvous.arrive_and_drop();
+            throw;
+        }
+    };
+    auto first = std::async(std::launch::async, submit, 910);
+    auto second = std::async(std::launch::async, submit, 911);
+    for (auto* task : {&first, &second}) {
+        auto [input, outputs] = task->get();
+        std::vector<int> ids;
+        std::vector<float> coeff, gate;
+        reference_route_tokens_f64(input.data(), T, spec.routing,
+                                   reinterpret_cast<const std::uint16_t*>(ctrl.host.storage.data()),
+                                   nullptr, nullptr, 1, T, ids, coeff, &gate);
+        const HostMoeBankRef bank{&gu.host.parent, &dn.host.parent, nullptr, E};
+        const HostSharedExpertRef shared{spec.shared.kind, &shared_gu.host.parent,
+                                         &shared_dn.host.parent, gate.data(), spec.shared.ffn.activation};
+        std::vector<double> ref;
+        reference_routed_moe_f64(input.data(), T, spec.routed, bank, ids.data(), coeff.data(),
+                                 ExpertSubsetKind::All, nullptr, shared, MoeEpilogue::Write, nullptr,
+                                 nullptr, 1, T, 0, ref);
+        for (int i = 0; i <= replays; ++i) {
+            INFO("submission=" << i);
+            const auto start = outputs.begin() + i * T * H;
+            const std::vector<std::uint16_t> got(start, start + T * H);
+            const auto m = compare_f64_vs_bf16(ref, got);
+            CHECK(m.nonfinite == 0);
+            CHECK(m.rel_l2 < 0.015);
+            CHECK(m.cosine > 0.9995);
+        }
+    }
 }

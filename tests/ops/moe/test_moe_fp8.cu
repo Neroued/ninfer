@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -320,6 +322,83 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
                  MoeEpilogue::AddResidual, DType::BF16, true, false, false, 705);
 }
 
+TEST_CASE("FP8 activation policies preserve A16 for either projection in shared and routed MoE") {
+    DeviceContext ctx(0);
+    const auto exec = ctx.compute_view();
+    constexpr int H = 128, I = 1024;
+    constexpr auto qt = QType::FP8_E4M3FN_BLOCK128X128_BF16;
+    constexpr auto layout = QuantLayout::BlockScaleM128K128;
+    constexpr auto a16 = ActivationPolicy::A16Only;
+    constexpr auto a8 = ActivationPolicy::AllowA8;
+    auto gu = DeviceSyntheticBank::create(ctx, qt, layout, 1, 2 * I, H, 810);
+    auto dn = DeviceSyntheticBank::create(ctx, qt, layout, 1, H, I, 811);
+    auto ctrl = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, 1, H, 812);
+    FusedMoeWeights weights{};
+    weights.routing.control = ctrl.dev_single_weight;
+    weights.routed.bank = {gu.dev_matrix_view, dn.dev_matrix_view, 1, MemoryKind::Device, 0};
+    weights.shared = {gu.dev_single_weight, dn.dev_single_weight};
+    FusedMoeSpec spec{};
+    spec.routing = {H, 1, 1};
+    spec.routed = {{H, I, qt, qt, layout, layout}, 1, 1};
+    spec.shared = {SharedExpertKind::Unscaled, spec.routed.ffn};
+    for (int T : {1, 64}) {
+        std::vector<std::uint16_t> hx(T * H), got(T * H);
+        for (std::size_t i = 0; i < hx.size(); ++i) {
+            hx[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, 813, -0.7F, 0.7F));
+        }
+        DeviceBuffer dx(0, T * H * 2), dy(0, T * H * 2);
+        CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), dx.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        Tensor x = make_dev_tensor(dx, DType::BF16, {H, T});
+        Tensor y = make_dev_tensor(dy, DType::BF16, {H, T});
+
+        // A single selected expert has unit weight and the same mathematical
+        // result as the unscaled shared expert with no routed contribution.
+        const std::vector<int> ids(T, 0);
+        const std::vector<float> coeff(T, 1.0F);
+        std::vector<double> ref;
+        const HostMoeBankRef bank{&gu.host.parent, &dn.host.parent, nullptr, 1};
+        reference_routed_moe_f64(hx.data(), T, spec.routed, bank, ids.data(), coeff.data(),
+                                 ExpertSubsetKind::All, nullptr, {}, MoeEpilogue::Write, nullptr,
+                                 nullptr, 1, T, 0, ref);
+        auto check_output = [&](bool allow_a8) {
+            ctx.synchronize();
+            CUDA_CHECK(cudaMemcpy(got.data(), dy.data(), dy.size(), cudaMemcpyDeviceToHost));
+            const auto m = compare_f64_vs_bf16(ref, got);
+            CHECK(m.nonfinite == 0);
+            CHECK(m.rel_l2 < (allow_a8 ? 0.08 : 0.015));
+            CHECK(m.cosine > (allow_a8 ? 0.996 : 0.9995));
+        };
+
+        for (auto [gate, down] : {std::pair{a16, a16}, std::pair{a16, a8}, std::pair{a8, a16},
+                                  std::pair{a8, a8}}) {
+            INFO("T=" << T << " gate A16=" << (gate == a16) << " down A16=" << (down == a16));
+            spec.shared.ffn.gate_up_policy = spec.routed.ffn.gate_up_policy = gate;
+            spec.shared.ffn.down_policy = spec.routed.ffn.down_policy = down;
+            const auto bytes = fused_moe_workspace_capacity_bytes(
+                spec, ExpertSubsetKind::None, DType::BF16, MoeEpilogue::Write, 1, T);
+            DeviceBuffer shared_ws(0, bytes);
+            WorkspaceArena arena(shared_ws.span());
+            fused_moe(x, spec, weights, {ExpertSubsetKind::None, {}}, MoeEpilogue::Write,
+                      y, arena, exec);
+            check_output(gate == a8 && down == a8);
+
+            const auto plan = plan_moe_token_packet(spec.routing, spec.routed, 1, T);
+            const auto routed_bytes = routed_moe_workspace_capacity_bytes(
+                spec.routed, {}, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, 1, T);
+            DeviceBuffer routed_ws(0, std::max(plan.prepare_scratch_bytes, routed_bytes));
+            DeviceBuffer storage(0, T * plan.bytes_per_token);
+            WorkspaceArena ws(routed_ws.span());
+            MoeTokenPacket packet{};
+            packet.opaque_storage = storage.span();
+            route_and_pack_tokens(x, spec.routing, weights.routing, plan, packet, nullptr, ws, exec);
+            CUDA_CHECK(cudaMemsetAsync(dy.data(), 0, dy.size(), cuda_stream_of(exec)));
+            routed_moe(packet, spec.routed, weights.routed, {}, {}, MoeEpilogue::Write, y, ws, exec);
+            check_output(gate == a8 && down == a8);
+        }
+    }
+}
+
 TEST_CASE("FP8 and MXFP8 MoE direct ActivationPacket and MoeTokenPacket consumption") {
     DeviceContext ctx(0);
     constexpr std::int32_t H = 256, I = 128, E = 8, K = 2, T = 64;
@@ -417,6 +496,14 @@ TEST_CASE("FP8 and MXFP8 MoE direct ActivationPacket and MoeTokenPacket consumpt
         routed_moe(tpkt, mspec, experts, ExpertSubset{}, SharedExpertTerm{}, MoeEpilogue::Write,
                    t_out_pkt, ws, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        // A packet planned for a different policy cannot supply the original BF16 input.
+        auto strict = mspec;
+        strict.ffn.down_policy = ActivationPolicy::A16Only;
+        CHECK_THROWS_AS(routed_moe(apkt, strict, experts, routes, {}, {}, MoeEpilogue::Write,
+                                   t_out_act, ws, exec), std::invalid_argument);
+        CHECK_THROWS_AS(routed_moe(tpkt, strict, experts, {}, {}, MoeEpilogue::Write,
+                                   t_out_pkt, ws, exec), std::invalid_argument);
 
         std::vector<std::uint16_t> h_ref(h_x.size()), h_act(h_x.size()), h_pkt(h_x.size());
         CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref.data(), d_out_ref.size(), cudaMemcpyDeviceToHost));

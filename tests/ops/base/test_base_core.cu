@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 using namespace ninfer;
@@ -384,7 +385,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
 
     // Cover warp (128), CTA 256x2 (2048, 4096), CTA 512x4 (5120), CTA 512x8 (20480), and generic odd (137)
     for (const auto& [d, rows] : std::vector<std::pair<int, int>>{
-             {128, 13}, {137, 7}, {2048, 5}, {4096, 4}, {5120, 3}, {20480, 2}}) {
+             {128, 13}, {137, 7}, {4097, 5}, {2048, 5}, {4096, 4}, {5120, 3}, {20480, 2}}) {
         const std::size_t n = static_cast<std::size_t>(d) * rows;
         auto h_x            = make_host_bf16(n, 1001ULL ^ d, 1.5F);
         auto h_r            = make_host_bf16(n, 1002ULL ^ d, 1.0F);
@@ -405,30 +406,31 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
             tout(dout.span(), DType::BF16, {d, rows}), trout(drout.span(), DType::BF16, {d, rows}),
             tinv(dinv.span(), DType::FP32, {rows});
 
-        // Fused residual_add + unit_offset + FP32 weight + inv_rms_out
-        const RmsNormOptions opts{.epsilon      = 1e-6F,
-                                  .unit_offset  = true,
-                                  .residual     = &tr,
-                                  .residual_out = &trout,
-                                  .inv_rms_out  = &tinv};
-        rmsnorm(tx, tw, tout, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-        CHECK(dout.verify_guards());
-        CHECK(drout.verify_guards());
-        CHECK(dinv.verify_guards());
-
         std::vector<std::uint16_t> got(n), got_res(n);
         std::vector<float> got_inv(rows);
-        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_res.data(), trout.data, n * 2, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_inv.data(), tinv.data, rows * 4, cudaMemcpyDeviceToHost));
-
         std::vector<double> ref, ref_res, ref_inv;
-        reference_rmsnorm_f64(h_x, w_f64, d, rows, 1e-6F, true, h_r, {}, false, NormGateKind::SiLU,
-                              ref, &ref_res, &ref_inv);
-        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
-        CHECK(compare_bf16_vs_f64(got_res, ref_res).max_abs < 1e-5);
-        CHECK(compare_f32_vs_f64(got_inv, ref_inv).rel_l2 < 1e-5);
+        CHECK_THROWS_AS(rmsnorm(tx, tw, tx, exec), std::invalid_argument);
+        for (auto [res, dest] : {std::pair{&tr, &trout}, std::pair{&tr, &tr},
+                                 std::pair{&tr, &tx}, std::pair{&tx, &tx}}) {
+            INFO("D=" << d << " residual_out aliases x=" << (dest == &tx)
+                      << " residual=" << (dest == res));
+            reference_rmsnorm_f64(h_x, w_f64, d, rows, 1e-6F, true, res == &tx ? h_x : h_r,
+                                  {}, false, NormGateKind::SiLU, ref, &ref_res, &ref_inv);
+            rmsnorm(tx, tw, tout, exec, {.epsilon = 1e-6F, .unit_offset = true,
+                                         .residual = res, .residual_out = dest, .inv_rms_out = &tinv});
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            CHECK(dout.verify_guards());
+            CHECK(drout.verify_guards());
+            CHECK(dinv.verify_guards());
+            CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_res.data(), dest->data, n * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_inv.data(), tinv.data, rows * 4, cudaMemcpyDeviceToHost));
+            CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
+            CHECK(compare_bf16_vs_f64(got_res, ref_res).max_abs < 1e-5);
+            CHECK(compare_f32_vs_f64(got_inv, ref_inv).rel_l2 < 1e-5);
+            if (dest == &tr) { h2d_sync(dr.data(), h_r.data(), n * 2); }
+            if (dest == &tx) { h2d_sync(dx.data(), h_x.data(), n * 2); }
+        }
 
         // SiLU & Sigmoid gated_rmsnorm
         for (const auto gk : {NormGateKind::SiLU, NormGateKind::Sigmoid}) {
@@ -441,8 +443,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
     }
 
     // LayerNorm (+ scaled_residual_add) & L2Norm
-    {
-        constexpr int d = 256, rows = 9;
+    for (auto [d, rows] : {std::pair{256, 9}, std::pair{4097, 5}}) {
         const std::size_t n = d * rows;
         auto h_x = make_host_bf16(n, 2001ULL, 1.5F), h_r = make_host_bf16(n, 2002ULL, 1.0F);
         auto h_w = make_host_f32(d, 2003ULL, 0.8F), h_b = make_host_f32(d, 2004ULL, 0.2F),
@@ -460,19 +461,21 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
             tg(dg.span(), DType::FP32, {d}), tout(dout.span(), DType::BF16, {d, rows}),
             trout(drout.span(), DType::BF16, {d, rows});
 
-        layer_norm(tx, tw, &tb, tout, exec,
-                   {.epsilon = 1e-5F, .residual = &tr, .residual_gamma = &tg, .residual_out = &trout});
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-        CHECK(dout.verify_guards());
-        CHECK(drout.verify_guards());
         std::vector<std::uint16_t> got(n), got_r(n);
-        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_r.data(), trout.data, n * 2, cudaMemcpyDeviceToHost));
         std::vector<double> wd(h_w.begin(), h_w.end()), bd(h_b.begin(), h_b.end()),
             gd(h_g.begin(), h_g.end()), ref, ref_r;
         reference_layer_norm_f64(h_x, wd, bd, d, rows, 1e-5F, h_r, gd, ref, &ref_r);
-        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
-        CHECK(compare_bf16_vs_f64(got_r, ref_r).max_abs < 1e-5);
+        for (auto* dest : {&trout, &tr}) {
+            layer_norm(tx, tw, &tb, tout, exec,
+                       {.epsilon = 1e-5F, .residual = &tr, .residual_gamma = &tg, .residual_out = dest});
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            CHECK(dout.verify_guards());
+            CHECK(drout.verify_guards());
+            CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_r.data(), dest->data, n * 2, cudaMemcpyDeviceToHost));
+            CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
+            CHECK(compare_bf16_vs_f64(got_r, ref_r).max_abs < 1e-5);
+        }
 
         l2norm(tx, 1e-6F, tout, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));

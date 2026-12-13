@@ -16,6 +16,12 @@ inline constexpr std::uint64_t kMoePacketTagFp8Group128 = 0x4D4F455F46503831ULL;
 inline constexpr std::uint64_t kMoePacketTagMxfp8       = 0x4D4F455F4D584638ULL;
 inline constexpr std::uint64_t kMoePacketTagNvfp4       = 0x4D4F455F4E563431ULL;
 
+// Both projections share one activation path. A stricter policy on either
+// one must also govern packet production and intermediate scratch sizing.
+[[nodiscard]] bool moe_requires_a16(const MoeFfnSpec& ffn) noexcept;
+
+inline constexpr int kIntSharedOverlapMaxTokens = 4;
+
 struct MoeTokenPacketLayout {
     std::uint64_t tag       = kMoePacketTagBf16;
     std::size_t act_offset  = 0;

@@ -79,12 +79,14 @@ __device__ __forceinline__ void load_weight_vec8(const void* w, int vec_idx, flo
 // -----------------------------------------------------------------------------
 // 1. RMSNorm fast paths: Warp-per-row (D <= 256) + Vec128 CTA (D <= 32768) + Generic
 // -----------------------------------------------------------------------------
+// residual_out can overwrite x or residual. Each thread reads its own
+// elements before the write and uses the rounded sum for normalization.
 template <bool UnitOffset, bool Fp32Weight, bool HasRes, int GateMode, bool SaveInv>
 __launch_bounds__(128) __global__
-    void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* __restrict__ x,
+    void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* x,
                                     const void* __restrict__ weight,
-                                    const __nv_bfloat162* __restrict__ residual,
-                                    __nv_bfloat162* __restrict__ residual_out,
+                                    const __nv_bfloat162* residual,
+                                    __nv_bfloat162* residual_out,
                                     const __nv_bfloat162* __restrict__ gate,
                                     __nv_bfloat162* __restrict__ out, float* __restrict__ inv_out,
                                     int d, std::int64_t rows, float eps) {
@@ -136,8 +138,8 @@ __launch_bounds__(128) __global__
 template <int Block, int MaxVecs, bool UnitOffset, bool Fp32Weight, bool HasRes, int GateMode,
           bool SaveInv>
 __launch_bounds__(Block) __global__
-    void rmsnorm_vec8_cta_kernel(const uint4* __restrict__ x, const void* __restrict__ weight,
-                                 const uint4* __restrict__ residual, uint4* __restrict__ residual_out,
+    void rmsnorm_vec8_cta_kernel(const uint4* x, const void* __restrict__ weight,
+                                 const uint4* residual, uint4* residual_out,
                                  const uint4* __restrict__ gate, uint4* __restrict__ out,
                                  float* __restrict__ inv_out, int d, std::int64_t rows, float eps) {
     const int vecs_per_row = d >> 3;
@@ -219,7 +221,18 @@ __launch_bounds__(Block) __global__
     }
 }
 
-template <bool UnitOffset, bool Fp32Weight, bool HasRes, int GateMode, bool SaveInv>
+// Each warp finishes the same eight-way reduction. The caller supplies
+// fresh storage per reduction until the next block barrier.
+__device__ __forceinline__ float broadcast_sum_256(float value, float* sums) {
+    const int lane = threadIdx.x & 31;
+    value          = common::warp_reduce_sum(value);
+    if (lane == 0) { sums[threadIdx.x >> 5] = value; }
+    __syncthreads();
+    return common::warp_sum<8>(sums[lane & 7]);
+}
+
+template <bool UnitOffset, bool Fp32Weight, bool HasRes, int GateMode, bool SaveInv,
+          bool ReplaceX, bool ReplaceResidual>
 __global__ void rmsnorm_generic_kernel(const __nv_bfloat16* __restrict__ x,
                                        const void* __restrict__ weight,
                                        const __nv_bfloat16* __restrict__ residual,
@@ -228,31 +241,30 @@ __global__ void rmsnorm_generic_kernel(const __nv_bfloat16* __restrict__ x,
                                        __nv_bfloat16* __restrict__ out,
                                        float* __restrict__ inv_out, int d, std::int64_t rows,
                                        float eps) {
+    // In the strided loop, retain independent loads across iterations.
+    // An overwritten input is read only through the read/write pointer.
+    const auto* input = ReplaceX ? residual_out : x;
+    const auto* skip  = ReplaceResidual ? residual_out : residual;
     __shared__ float warp_sums[8];
-    __shared__ float inv_shared;
     for (std::int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const std::int64_t base = row * d;
         float sum               = 0.0F;
         for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
-            __nv_bfloat16 xv = x[base + i];
+            __nv_bfloat16 xv = input[base + i];
             if constexpr (HasRes) {
                 xv                   = __float2bfloat16_rn(__bfloat162float(xv) +
-                                                           __bfloat162float(residual[base + i]));
+                                                           __bfloat162float(skip[base + i]));
                 residual_out[base + i] = xv;
             }
             const float xf = __bfloat162float(xv);
             sum            = fmaf(xf, xf, sum);
         }
-        const float block_sum = common::block_reduce_sum<256>(sum, warp_sums);
-        if (threadIdx.x == 0) {
-            const float inv = rsqrtf(block_sum / static_cast<float>(d) + eps);
-            inv_shared      = inv;
-            if constexpr (SaveInv) { inv_out[row] = inv; }
+        const float inv = rsqrtf(broadcast_sum_256(sum, warp_sums) / static_cast<float>(d) + eps);
+        if constexpr (SaveInv) {
+            if (threadIdx.x == 0) { inv_out[row] = inv; }
         }
-        __syncthreads();
-        const float inv = inv_shared;
         for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
-            const float xf = __bfloat162float(HasRes ? residual_out[base + i] : x[base + i]);
+            const float xf = __bfloat162float(HasRes ? residual_out[base + i] : input[base + i]);
             const float wf = load_weight_scalar<Fp32Weight>(weight, i);
             const float gf = GateMode != 0 ? __bfloat162float(gate[base + i]) : 0.0F;
             out[base + i]  = __float2bfloat16_rn(
@@ -323,8 +335,18 @@ void dispatch_rmsnorm_impl(const Tensor& x, const Tensor& weight, const Tensor* 
                 reinterpret_cast<const uint4*>(gp), reinterpret_cast<uint4*>(op), ip, d, rows, eps);
         return;
     }
-    rmsnorm_generic_kernel<UnitOffset, Fp32Weight, HasRes, GateMode, SaveInv>
-        <<<grid, 256, 0, stream>>>(xp, weight.data, rp, rop, gp, op, ip, d, rows, eps);
+    auto launch_generic = [&]<bool ReplaceX, bool ReplaceResidual>() {
+        rmsnorm_generic_kernel<UnitOffset, Fp32Weight, HasRes, GateMode, SaveInv, ReplaceX,
+                               ReplaceResidual><<<grid, 256, 0, stream>>>(
+            ReplaceX ? nullptr : xp, weight.data, ReplaceResidual ? nullptr : rp, rop, gp, op,
+            ip, d, rows, eps);
+    };
+    if constexpr (HasRes) {
+        if (xp == rop && rp == rop) { return launch_generic.template operator()<true, true>(); }
+        if (xp == rop) { return launch_generic.template operator()<true, false>(); }
+        if (rp == rop) { return launch_generic.template operator()<false, true>(); }
+    }
+    launch_generic.template operator()<false, false>();
 }
 
 // -----------------------------------------------------------------------------
@@ -335,8 +357,8 @@ void dispatch_rmsnorm_impl(const Tensor& x, const Tensor& weight, const Tensor* 
 template <int PktMode, bool WriteBf16, bool UnitOffset, bool Fp32Weight, bool HasRes, int GateMode,
           bool SaveInv>
 __launch_bounds__(256, 2) __global__ void rmsnorm_to_packet_kernel(
-    const uint4* __restrict__ x, const void* __restrict__ weight,
-    const uint4* __restrict__ residual, uint4* __restrict__ residual_out,
+    const uint4* x, const void* __restrict__ weight,
+    const uint4* residual, uint4* residual_out,
     const uint4* __restrict__ gate, std::uint8_t* __restrict__ codes, void* __restrict__ scales,
     uint4* __restrict__ bf16_out, float* __restrict__ inv_out, int k, int tokens, float eps,
     float nvfp4_input_scale) {
@@ -1044,7 +1066,8 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
 // -----------------------------------------------------------------------------
 // 3. LayerNorm (+ optional scaled_residual_add fusion) & L2Norm
 // -----------------------------------------------------------------------------
-template <bool Fp32W, bool HasBias, bool Fp32B, bool HasRes, bool HasGam, bool Fp32Gam>
+template <bool Fp32W, bool HasBias, bool Fp32B, bool HasRes, bool HasGam, bool Fp32Gam,
+          bool InPlace>
 __global__ void layer_norm_kernel(const __nv_bfloat16* __restrict__ x,
                                   const void* __restrict__ weight, const void* __restrict__ bias,
                                   const __nv_bfloat16* __restrict__ residual,
@@ -1052,8 +1075,8 @@ __global__ void layer_norm_kernel(const __nv_bfloat16* __restrict__ x,
                                   __nv_bfloat16* __restrict__ residual_out,
                                   __nv_bfloat16* __restrict__ out, int d, std::int64_t rows,
                                   float eps) {
-    __shared__ float warp_buf[8];
-    __shared__ float mean_s, inv_s;
+    const auto* skip = InPlace ? residual_out : residual;
+    __shared__ float sum_buf[8], var_buf[8];
     for (std::int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const std::int64_t base = row * d;
         float sum               = 0.0F;
@@ -1065,15 +1088,12 @@ __global__ void layer_norm_kernel(const __nv_bfloat16* __restrict__ x,
                     const float g = load_weight_scalar<Fp32Gam>(res_gamma, i);
                     upd           = __bfloat162float(__float2bfloat16_rn(upd * g));
                 }
-                xv                     = __float2bfloat16_rn(__bfloat162float(residual[base + i]) + upd);
+                xv                     = __float2bfloat16_rn(__bfloat162float(skip[base + i]) + upd);
                 residual_out[base + i] = xv;
             }
             sum += __bfloat162float(xv);
         }
-        const float total_sum = common::block_reduce_sum<256>(sum, warp_buf);
-        if (threadIdx.x == 0) { mean_s = total_sum / static_cast<float>(d); }
-        __syncthreads();
-        const float mean = mean_s;
+        const float mean = broadcast_sum_256(sum, sum_buf) / static_cast<float>(d);
 
         float var_sum = 0.0F;
         for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
@@ -1081,10 +1101,7 @@ __global__ void layer_norm_kernel(const __nv_bfloat16* __restrict__ x,
             const float diff = xv - mean;
             var_sum          = fmaf(diff, diff, var_sum);
         }
-        const float total_var = common::block_reduce_sum<256>(var_sum, warp_buf);
-        if (threadIdx.x == 0) { inv_s = rsqrtf(total_var / static_cast<float>(d) + eps); }
-        __syncthreads();
-        const float inv = inv_s;
+        const float inv = rsqrtf(broadcast_sum_256(var_sum, var_buf) / static_cast<float>(d) + eps);
 
         for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
             const float xv = __bfloat162float(HasRes ? residual_out[base + i] : x[base + i]);
@@ -1417,12 +1434,20 @@ void layer_norm(const Tensor& x, const Tensor& weight, const Tensor* bias, Tenso
     const bool fp32_g   = has_g && opts.residual_gamma->dtype == DType::FP32;
 
     auto launch = [&]<bool FW, bool HB, bool FB, bool HR, bool HG, bool FG>() {
-        layer_norm_kernel<FW, HB, FB, HR, HG, FG><<<grid, 256, 0, cuda_stream_of(exec)>>>(
-            static_cast<const __nv_bfloat16*>(x.data), weight.data, HB ? bias->data : nullptr,
-            HR ? static_cast<const __nv_bfloat16*>(opts.residual->data) : nullptr,
-            HG ? opts.residual_gamma->data : nullptr,
-            HR ? static_cast<__nv_bfloat16*>(opts.residual_out->data) : nullptr,
-            static_cast<__nv_bfloat16*>(out.data), d, rows, opts.epsilon);
+        auto submit = [&]<bool InPlace>() {
+            layer_norm_kernel<FW, HB, FB, HR, HG, FG, InPlace><<<grid, 256, 0, cuda_stream_of(exec)>>>(
+                static_cast<const __nv_bfloat16*>(x.data), weight.data, HB ? bias->data : nullptr,
+                HR && !InPlace ? static_cast<const __nv_bfloat16*>(opts.residual->data) : nullptr,
+                HG ? opts.residual_gamma->data : nullptr,
+                HR ? static_cast<__nv_bfloat16*>(opts.residual_out->data) : nullptr,
+                static_cast<__nv_bfloat16*>(out.data), d, rows, opts.epsilon);
+        };
+        if constexpr (HR) {
+            if (opts.residual->data == opts.residual_out->data) {
+                return submit.template operator()<true>();
+            }
+        }
+        submit.template operator()<false>();
     };
     auto d_res = [&]<bool FW, bool HB, bool FB>() {
         if (!has_r) launch.template operator()<FW, HB, FB, false, false, false>();

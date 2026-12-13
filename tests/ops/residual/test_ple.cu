@@ -331,11 +331,17 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
     const auto exec = dev.compute_view();
 
     auto run_gate_conv = [&](int H, int T, int B, bool with_norm, bool update_state,
-                             bool inplace_state, bool inplace_res, bool use_graph, bool cold = false) {
+                             bool inplace_state, bool inplace_res, bool use_graph, bool cold = false,
+                             std::vector<int> counts = {}, bool separate_arenas = false) {
+        INFO("H=" << H << " T=" << T << " B=" << B << " update=" << update_state
+                  << " state alias=" << inplace_state << " residual alias=" << inplace_res);
         const int D = H * 4;
         const std::uint64_t seed = static_cast<std::uint64_t>(H) * 17 + T * 31 + B * 7;
         const auto hkey  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 1, 0.7F);
-        const auto hval  = make_host_bf16(static_cast<std::size_t>(H) * T * B, seed + 2, 0.7F);
+        // Near epsilon the normalized gate retains sensitivity to the gate
+        // score, including wrong residuals read at internal time boundaries.
+        const auto hval  = make_host_bf16(static_cast<std::size_t>(H) * T * B, seed + 2,
+                                          T >= 256 ? 0.003F : 0.7F);
         const auto hres  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 3, 0.8F);
         const auto hnk   = make_host_bf16(static_cast<std::size_t>(D), seed + 4, 0.3F);
         const auto hnq   = make_host_bf16(static_cast<std::size_t>(D), seed + 5, 0.3F);
@@ -345,6 +351,10 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         const auto hhcw  = make_host_bf16(static_cast<std::size_t>(D), seed + 9, 0.25F);
         std::vector<std::int32_t> hvalid(B), hlive(B, 1), hoffs(B, 0);
         for (int b = 0; b < B; ++b) { hvalid[b] = std::max(1, T - (b % std::max(1, T))); }
+        if (!counts.empty()) {
+            REQUIRE(counts.size() == hvalid.size());
+            hvalid = counts;
+        }
         if (B > 1) { hlive[B - 1] = 0; }
 
         auto st = make_state_arena(dev, B, DType::BF16, static_cast<std::size_t>(D) * 9 * 2U,
@@ -382,6 +392,7 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         auto dupd  = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
         auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
         auto drec  = alloc_tensor(dev, DType::BF16, {D, T, B});
+        if (!update_state) { memset_sync(drec.tensor.data, 0, drec.tensor.bytes()); }
 
         // Pre-copy before into dst slot too so live[b]==0 verification is deterministic
         if (!inplace_state) {
@@ -393,11 +404,21 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         }
         PleConvStateView before_st{st.view, st.field, 0};
         PleConvStateView after_st{st.view, st.field, 0};
-        if (inplace_state) { after_st.state.dst_offsets = st.src_offs.tensor; }
+        if (inplace_state) {
+            // Distinct device arrays can resolve to exactly the same slots.
+            CUDA_CHECK(cudaMemcpyAsync(st.dst_offs.tensor.data, st.src_offs.tensor.data, B * 8U,
+                                       cudaMemcpyDeviceToDevice, cuda_stream_of(exec)));
+            dev.synchronize();
+        } else if (separate_arenas) {
+            const auto bytes = st.view.image_bytes * B;
+            before_st.state.arena_base = st.arena.span().subspan(0, bytes);
+            after_st.state.arena_base  = st.arena.span().subspan(bytes, bytes);
+            after_st.state.dst_offsets = st.src_offs.tensor;
+        }
 
         const std::size_t ws_bytes =
             ple_gate_conv_add_workspace_capacity_bytes(H, T, B, update_state);
-        DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(4096, ws_bytes));
+        DeviceBuffer ws_buf(dev.device_id(), ws_bytes);
         WorkspaceArena ws(ws_buf.span());
 
         PleProjectionView proj{dkey.tensor, dval.tensor};
@@ -430,16 +451,36 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
 
         std::vector<std::uint16_t> got_upd(ref_upd.size());
         CUDA_CHECK(cudaMemcpy(got_upd.data(), upd_ref.data, got_upd.size() * 2U, cudaMemcpyDeviceToHost));
-        std::vector<double> ref_upd_f64(ref_upd.size());
-        for (std::size_t i = 0; i < ref_upd.size(); ++i) {
-            ref_upd_f64[i] = static_cast<double>(bf16_bits_to_float(ref_upd[i]));
-        }
-        CHECK(compare_bf16_vs_f64(got_upd, ref_upd_f64).rel_l2 < 4e-3);
-
+        std::vector<std::uint16_t> got_norm(ref_norm.size()), got_rec(update_state ? 0 : ref_rec.size());
         if (with_norm) {
-            std::vector<std::uint16_t> got_norm(ref_norm.size());
             CUDA_CHECK(cudaMemcpy(got_norm.data(), dnorm.tensor.data, got_norm.size() * 2U, cudaMemcpyDeviceToHost));
-            CHECK(compare_bf16_vs_f64(got_norm, ref_norm).rel_l2 < 4e-3);
+        }
+        if (!update_state) {
+            CUDA_CHECK(cudaMemcpy(got_rec.data(), drec.tensor.data, got_rec.size() * 2U, cudaMemcpyDeviceToHost));
+        }
+        // A corrupt halo can affect just a few columns of a long sequence.
+        std::vector<std::uint16_t> column(D);
+        std::vector<double> expected(D);
+        for (int b = 0; b < B; ++b) {
+            for (int t = 0; t < T; ++t) {
+                INFO("b=" << b << " count=" << hvalid[b] << " t=" << t);
+                const auto start = (b * T + t) * D;
+                std::copy_n(got_upd.begin() + start, D, column.begin());
+                std::transform(ref_upd.begin() + start, ref_upd.begin() + start + D,
+                               expected.begin(), bf16_bits_to_float);
+                CHECK(compare_bf16_vs_f64(column, expected).rel_l2 < 4e-3);
+                if (with_norm) {
+                    std::copy_n(got_norm.begin() + start, D, column.begin());
+                    std::copy_n(ref_norm.begin() + start, D, expected.begin());
+                    CHECK(compare_bf16_vs_f64(column, expected).rel_l2 < 4e-3);
+                }
+                if (!update_state && t < hvalid[b]) {
+                    std::copy_n(got_rec.begin() + start, D, column.begin());
+                    std::transform(ref_rec.begin() + start, ref_rec.begin() + start + D,
+                                   expected.begin(), bf16_bits_to_float);
+                    CHECK(compare_bf16_vs_f64(column, expected).rel_l2 < 4e-3);
+                }
+            }
         }
         if (update_state) {
             for (int b = 0; b < B; ++b) {
@@ -449,14 +490,14 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
                 CUDA_CHECK(cudaMemcpy(got_h.data(),
                                       static_cast<const std::byte*>(st.arena.data()) + off_b,
                                       got_h.size() * 2U, cudaMemcpyDeviceToHost));
-                if (cold && b == 2) {
+                if (!hlive[b] || (cold && b == 2)) {
                     CHECK(std::equal(got_h.begin(), got_h.end(), hhist.begin() + b * D * 9));
                     continue;
                 }
-                if (cold && b == 1 && hvalid[b] < 9) {
-                    CHECK(std::all_of(got_h.begin(), got_h.begin() + D * (9 - hvalid[b]),
-                                      [](auto word) { return word == 0; }));
-                }
+                // Old history is copied verbatim, including cold-start zeros.
+                const int retained = D * std::max(0, 9 - hvalid[b]);
+                CHECK(std::equal(got_h.begin(), got_h.begin() + retained,
+                                 ref_after.begin() + b * D * 9));
                 std::vector<double> ref_h(got_h.size());
                 for (std::size_t i = 0; i < got_h.size(); ++i) {
                     ref_h[i] = static_cast<double>(
@@ -466,6 +507,26 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
             }
         }
     };
+
+    // Keep the final row inactive for state writes. The other rows exercise
+    // the history shift, including a completely empty live sequence.
+    for (int t : {1, 4, 8, 9, 256, 512}) {
+        std::vector<int> counts;
+        for (int n : {0, 1, 2, 8, 9, 255, 256, 257, 512}) {
+            if (n <= t) { counts.push_back(n); }
+        }
+        counts.push_back(t);
+        run_gate_conv(2048, t, static_cast<int>(counts.size()), true, true, true, true, true,
+                      false, counts);
+    }
+    for (int t : {256, 512}) {
+        run_gate_conv(2048, t, 1, false, true, true, false, false, false, {1});
+        run_gate_conv(2048, t, 4, true, true, false, false, true, true, {t, 2, 8, 9});
+        run_gate_conv(2048, t, 3, false, true, false, false, true, false, {t, 1, 0}, true);
+        for (bool inplace : {false, true}) {
+            run_gate_conv(2048, t, 1, true, false, false, inplace, true);
+        }
+    }
 
     // SM12x Thread Block Cluster fused path (T=1, 2, 3, 4, 8; H=2048 & 2560; in-place & out-of-place; Graph)
     run_gate_conv(2048, 1, 2, true, true, true, true, true);

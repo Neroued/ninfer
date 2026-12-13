@@ -484,11 +484,11 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
         CHECK(mcal.rel_l2 < 0.20);
     }
 
-    // P0 regression: ActivationPolicy::A16Only with T=40 (>32) using EXACT workspace.
-    {
+    // A16 down requires the FP32 intermediate even when gate-up permits A4.
+    for (auto gate_policy : {ActivationPolicy::A16Only, ActivationPolicy::AllowA4}) {
         constexpr std::int32_t T40  = 40;
         RoutedMoeSpec a16_spec      = mspec;
-        a16_spec.ffn.gate_up_policy = ActivationPolicy::A16Only;
+        a16_spec.ffn.gate_up_policy = gate_policy;
         a16_spec.ffn.down_policy    = ActivationPolicy::A16Only;
 
         const std::size_t exact_ws = routed_moe_workspace_capacity_bytes(

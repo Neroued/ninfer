@@ -47,6 +47,14 @@ inline bool tensor_aligned(const Tensor& t, std::size_t align) noexcept {
     return true;
 }
 
+// Device offsets can change between graph replays. Only disjoint arenas rule
+// out a tail write racing a different CTA's history read in the ring kernel.
+bool disjoint_arenas(MemorySpan src, MemorySpan dst) noexcept {
+    const auto a = reinterpret_cast<std::uintptr_t>(src.data);
+    const auto b = reinterpret_cast<std::uintptr_t>(dst.data);
+    return a < b ? b - a >= src.bytes : a - b >= dst.bytes;
+}
+
 inline bool state_aligned(const PleConvStateView& v, std::size_t align) noexcept {
     const auto base = reinterpret_cast<std::uintptr_t>(state_src_base(v));
     return (base % align) == 0U && (v.state.image_bytes % align) == 0U &&
@@ -1080,6 +1088,8 @@ __global__ __launch_bounds__(Block) void gate_conv_cluster_static(
             }
         }
     } else {
+        // Every rank has loaded its tail (including shifted old columns)
+        // before any rank overwrites an in-place history slot.
         cluster.sync();
         if (update) {
 #pragma unroll
@@ -1622,8 +1632,14 @@ void launch_ple_gate_conv_add(const PleProjectionView& projected, const Tensor& 
                               const common::ChipHardwareProfile& hw, cudaStream_t stream) {
     const bool is_static_h =
         (v.hidden_size == 2048 || v.hidden_size == 2560 || v.hidden_size == 5120);
-    const bool use_cluster      = is_static_h && v.tokens <= 8 && v.batch <= 65535;
-    const bool use_prefill_ring = is_static_h && v.tokens >= 256 && v.batch <= 65535;
+    const bool use_cluster = is_static_h && v.tokens <= 8 && v.batch <= 65535;
+    // Adjacent ring chunks recompute their halo from the original residual.
+    // For aliasing calls, materialize all gate scales and records before
+    // writing residuals, then extract history after the last convolution read.
+    const bool use_prefill_ring =
+        is_static_h && v.tokens >= 256 && v.batch <= 65535 &&
+        residual.data != updated_residual.data &&
+        (!state_after || disjoint_arenas(before.state.arena_base, state_after->state.arena_base));
 
     if (use_cluster || use_prefill_ring) {
         const GateArgs g{

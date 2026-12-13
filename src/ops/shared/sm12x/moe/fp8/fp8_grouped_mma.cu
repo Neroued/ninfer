@@ -1,5 +1,6 @@
 #include "shared/sm12x/moe/fp8/launch.h"
 
+#include "common/moe/planner.h"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/launch.h"
@@ -13,6 +14,7 @@
 #include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace ninfer::ops::sm12x::moe {
 namespace {
@@ -1344,7 +1346,10 @@ void launch_fp8_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const
                               float* mid_fp32, std::uint8_t* in_codes, void* in_scales,
                               std::uint8_t* mid_codes, void* mid_scales, __nv_bfloat16* out_bf16,
                               int small_t_limit, cudaStream_t stream) {
-    if (tokens <= small_t_limit && mid_fp32 != nullptr) {
+    if (common::moe_requires_a16(spec) || tokens <= small_t_limit) {
+        if (mid_fp32 == nullptr || tokens > 65535) {
+            throw std::invalid_argument("FP8 shared A16 requires FP32 scratch and at most 65535 tokens");
+        }
         launch_fp8_shared_decode_internal(x, tokens, spec, weights, validity, mid_fp32, out_bf16,
                                           stream);
         return;

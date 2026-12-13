@@ -23,7 +23,10 @@ using namespace ninfer::ops::test_util;
 namespace {
 
 void h2d(void* dst, const void* src, std::size_t n) {
-    if (n > 0) { CUDA_CHECK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice)); }
+    if (n > 0) {
+        CUDA_CHECK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
 }
 void d2h(void* dst, const void* src, std::size_t n) {
     if (n > 0) { CUDA_CHECK(cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost)); }
@@ -154,6 +157,7 @@ OwnedPagedKv make_bf16_paged_kv(const DeviceContext& dev, AttentionHeadGeometry 
 
     DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(total_pages) * page_bytes);
     CUDA_CHECK(cudaMemset(arena.data(), 0, arena.size()));
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
 
     std::vector<std::int32_t> pt(total_pages);
     for (std::uint32_t i = 0; i < total_pages; ++i) {

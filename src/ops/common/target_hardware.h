@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/context/types.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -34,13 +35,20 @@ struct LinearFormatSupport {
     QuantLayout layout = QuantLayout::Contiguous;
 };
 
+struct AttentionKvSupport {
+    context::KvQuantFormat k_quant = context::KvQuantFormat::None;
+    context::KvQuantFormat v_quant = context::KvQuantFormat::None;
+};
+
 // Declarative static capabilities exported by each target's hw_profile.cpp so tests and benches
 // probe supported formats cleanly without vendor #ifdefs or warp_size heuristics.
 struct TargetCapabilities {
     std::span<const LinearFormatSupport> linear_formats{};
     std::span<const QType> embedding_qtypes{};
     std::span<const QType> kv_materialize_qtypes{};
+    std::span<const AttentionKvSupport> attention_kv_formats{};
     bool has_fused_bf16_swiglu = false;
+    bool has_sparse_attention  = false;
 
     [[nodiscard]] bool supports_linear(QType qtype, QuantLayout layout) const noexcept {
         for (const auto& f : linear_formats) {
@@ -66,6 +74,14 @@ struct TargetCapabilities {
     [[nodiscard]] bool supports_kv_materialize(QType qtype) const noexcept {
         for (const auto qt : kv_materialize_qtypes) {
             if (qt == qtype) { return true; }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool supports_attention_kv(context::KvQuantFormat k_quant,
+                                             context::KvQuantFormat v_quant) const noexcept {
+        for (const auto& f : attention_kv_formats) {
+            if (f.k_quant == k_quant && f.v_quant == v_quant) { return true; }
         }
         return false;
     }

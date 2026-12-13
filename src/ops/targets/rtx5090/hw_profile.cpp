@@ -32,11 +32,21 @@ inline constexpr std::array<QType, 3> kSm12xKvMaterializeQTypes = {{
     QType::FP8_E4M3FN_ROW_BF16,
 }};
 
+inline constexpr AttentionKvSupport kSm12xAttentionKvFormats[] = {
+    {context::KvQuantFormat::None, context::KvQuantFormat::None},
+    {context::KvQuantFormat::Int8Group64F16, context::KvQuantFormat::Int8Group64F16},
+    {context::KvQuantFormat::Fp8Group128Ue8m0, context::KvQuantFormat::Fp8Group128Ue8m0},
+    {context::KvQuantFormat::Nvfp4Group16Ue4m3, context::KvQuantFormat::Nvfp4Group16Ue4m3},
+    {context::KvQuantFormat::Fp8Group128Ue8m0, context::KvQuantFormat::Nvfp4Group16Ue4m3},
+};
+
 inline constexpr TargetCapabilities kSm12xCapabilities{
     .linear_formats        = kSm12xLinearFormats,
     .embedding_qtypes      = kSm12xEmbeddingQTypes,
     .kv_materialize_qtypes = kSm12xKvMaterializeQTypes,
+    .attention_kv_formats  = kSm12xAttentionKvFormats,
     .has_fused_bf16_swiglu = true,
+    .has_sparse_attention  = true,
 };
 
 } // namespace

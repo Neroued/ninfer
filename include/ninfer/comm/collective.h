@@ -136,9 +136,10 @@ struct SymmetricWindowHandle {
 };
 
 struct CommExecutionHint {
-    std::uint64_t epoch = 0;
-    bool graph_captured = false;
-    bool pdl_dependent  = true; // Allow SM12x PDL overlap with immediately preceding compute kernel
+    std::uint64_t epoch    = 0;
+    bool graph_captured    = false;
+    bool pdl_dependent     = true; // Allow SM12x PDL overlap with immediately preceding compute kernel
+    std::uint32_t max_ctas = 0;    // 0 = transport auto minimal-CU Pareto sizing; >0 = hard CTA/CU cap for overlap
 };
 
 struct GroupRequirements {

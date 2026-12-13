@@ -26,7 +26,7 @@ void check_nccl(ncclResult_t status, const char* context) {
     }
 }
 
-ncclDataType_t to_nccl_dtype(DType dtype) {
+ncclDataType_t to_nccl_dtype(DType dtype, bool allow_byte_fp8 = false) {
     switch (dtype) {
     case DType::I8:   return ncclInt8;
     case DType::U8:   return ncclUint8;
@@ -37,6 +37,9 @@ ncclDataType_t to_nccl_dtype(DType dtype) {
     case DType::FP16: return ncclFloat16;
     case DType::BF16: return ncclBfloat16;
     case DType::FP32: return ncclFloat32;
+    case DType::FP8_E4M3FN:
+        if (allow_byte_fp8) { return ncclUint8; }
+        throw std::invalid_argument("NCCL reduction on FP8_E4M3FN is not supported");
     default: throw std::invalid_argument("NCCL collective dtype is not supported");
     }
 }
@@ -51,9 +54,9 @@ ncclRedOp_t to_nccl_redop(Reduction red) {
 
 class NcclCollectiveGroup final : public CollectiveGroup {
 public:
-    explicit NcclCollectiveGroup(const CommGroupCreateParams& params)
-        : description_(params.description), rank_(params.local_group_rank),
-          device_id_(params.device_id), locality_(params.locality),
+    NcclCollectiveGroup(const CommGroupCreateParams& params, std::string backend_label)
+        : backend_label_(std::move(backend_label)), description_(params.description),
+          rank_(params.local_group_rank), device_id_(params.device_id), locality_(params.locality),
           stop_(params.stop ? params.stop : std::make_shared<std::atomic<bool>>(false)) {
         if (description_.members.size() < 2) {
             throw std::invalid_argument("NcclCollectiveGroup requires at least 2 members");
@@ -72,7 +75,7 @@ public:
 
     ~NcclCollectiveGroup() override { abort(); }
 
-    [[nodiscard]] std::string_view backend_name() const noexcept override { return "nccl"; }
+    [[nodiscard]] std::string_view backend_name() const noexcept override { return backend_label_; }
     [[nodiscard]] model::GroupId group_id() const noexcept override { return description_.id; }
     [[nodiscard]] std::uint32_t rank() const noexcept override { return rank_; }
     [[nodiscard]] std::uint32_t size() const noexcept override {
@@ -135,22 +138,31 @@ public:
         auto stream = cuda_stream_of(*exec);
         // Prime collective and P2P paths so subsequent CUDA Graph capture has zero lazy allocs.
         if (description_.usage == model::GroupUsage::PeerExchange) {
-            const std::uint32_t peer = (rank_ + 1U) % static_cast<std::uint32_t>(world);
+            const std::uint32_t send_peer = (rank_ + 1U) % static_cast<std::uint32_t>(world);
+            const std::uint32_t recv_peer =
+                (rank_ + static_cast<std::uint32_t>(world) - 1U) % static_cast<std::uint32_t>(world);
             check_nccl(ncclGroupStart(), "NCCL warmup group start");
-            check_nccl(ncclSend(src.data(), 256, ncclUint8, static_cast<int>(peer), comm_, stream),
-                       "NCCL warmup send");
-            check_nccl(ncclRecv(dst.data(), 256, ncclUint8, static_cast<int>(peer), comm_, stream),
-                       "NCCL warmup recv");
+            check_nccl(
+                ncclSend(src.data(), 256, ncclUint8, static_cast<int>(send_peer), comm_, stream),
+                "NCCL warmup send");
+            check_nccl(
+                ncclRecv(dst.data(), 256, ncclUint8, static_cast<int>(recv_peer), comm_, stream),
+                "NCCL warmup recv");
             wait_op(ncclGroupEnd(), "NCCL warmup group end");
         } else {
             wait_op(ncclAllReduce(src.data(), dst.data(), 256, ncclBfloat16, ncclSum, comm_, stream),
-                       "NCCL warmup allreduce");
+                    "NCCL warmup allreduce");
             wait_op(ncclAllGather(src.data(), dst.data(), 128, ncclUint8, comm_, stream),
-                       "NCCL warmup allgather");
-            wait_op(ncclReduceScatter(src.data(), dst.data(), 128, ncclBfloat16, ncclSum, comm_, stream),
-                       "NCCL warmup reducescatter");
+                    "NCCL warmup allgather");
+            wait_op(ncclReduceScatter(src.data(), dst.data(), 128, ncclBfloat16, ncclSum, comm_,
+                                      stream),
+                    "NCCL warmup reducescatter");
             wait_op(ncclBroadcast(src.data(), dst.data(), 256, ncclUint8, 0, comm_, stream),
-                       "NCCL warmup broadcast");
+                    "NCCL warmup broadcast");
+#ifdef ncclAlltoAll
+            wait_op(ncclAlltoAll(src.data(), dst.data(), 128, ncclUint8, comm_, stream),
+                    "NCCL warmup alltoall");
+#endif
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         check();
@@ -240,9 +252,11 @@ public:
         if (call.count == 0) { return; }
         const void* src_ptr = resolve_gpu_ptr(source);
         void* dst_ptr       = resolve_gpu_ptr_mut(destination);
-        const auto nccl_dt  = to_nccl_dtype(call.dtype);
+        const bool is_non_reducing =
+            (call.operation == Collective::AllGather || call.operation == Collective::Broadcast ||
+             call.operation == Collective::AllToAll);
+        const auto nccl_dt  = to_nccl_dtype(call.dtype, is_non_reducing);
         auto stream         = cuda_stream_of(*exec);
-        const auto world    = description_.members.size();
 
         switch (call.operation) {
         case Collective::AllReduce:
@@ -265,7 +279,12 @@ public:
                        "ncclReduceScatter");
             return;
         case Collective::AllToAll: {
-            const std::size_t elem_bytes = dtype_size(call.dtype);
+#ifdef ncclAlltoAll
+            wait_op(ncclAlltoAll(src_ptr, dst_ptr, call.count, nccl_dt, comm_, stream),
+                    "ncclAlltoAll");
+#else
+            const std::size_t world       = description_.members.size();
+            const std::size_t elem_bytes  = dtype_size(call.dtype);
             const std::size_t slice_bytes = call.count * elem_bytes;
             check_nccl(ncclGroupStart(), "ncclAllToAll group start");
             for (std::size_t p = 0; p < world; ++p) {
@@ -277,6 +296,7 @@ public:
                            "ncclAllToAll recv");
             }
             wait_op(ncclGroupEnd(), "ncclAllToAll group end");
+#endif
             return;
         }
         }
@@ -379,6 +399,7 @@ private:
         }
     }
 
+    std::string backend_label_;
     model::GroupDescription description_;
     std::uint32_t rank_     = 0;
     std::int32_t device_id_ = 0;
@@ -399,7 +420,9 @@ private:
 
 class NcclCommPlugin final : public CommBackendPlugin {
 public:
-    [[nodiscard]] std::string_view name() const noexcept override { return "nccl"; }
+    explicit NcclCommPlugin(std::string plugin_name) : name_(std::move(plugin_name)) {}
+
+    [[nodiscard]] std::string_view name() const noexcept override { return name_; }
 
     [[nodiscard]] int priority(const CommGroupCreateParams& params) const noexcept override {
         if (params.description.members.size() < 2) { return -1; }
@@ -408,15 +431,18 @@ public:
 
     [[nodiscard]] std::unique_ptr<CollectiveGroup>
     create_group(const CommGroupCreateParams& params) const override {
-        return std::make_unique<NcclCollectiveGroup>(params);
+        return std::make_unique<NcclCollectiveGroup>(params, name_);
     }
+
+private:
+    std::string name_;
 };
 
 } // namespace
 
 namespace detail {
-std::shared_ptr<CommBackendPlugin> make_nccl_comm_plugin() {
-    return std::make_shared<NcclCommPlugin>();
+std::shared_ptr<CommBackendPlugin> make_nccl_comm_plugin(std::string_view label) {
+    return std::make_shared<NcclCommPlugin>(std::string(label));
 }
 } // namespace detail
 

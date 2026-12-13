@@ -132,7 +132,7 @@ struct HcPartition {
             return;
         }
         auto part = ws.alloc_tensor(DType::BF16, {dst.ne[0], segment});
-        if (count < segment) zero_device_bytes_kernel_async(part.memory_span(), exec);
+        // Padding follows the last live column and is cropped after the gather.
         if (count) {
             auto tmp = ws.scope();
             compute(part.slice(1, 0, count));

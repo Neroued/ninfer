@@ -170,6 +170,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     std::int32_t max_active_seqs = 0;
     CompletionEvent pp_ctrl_ev_a;
     CompletionEvent pp_ctrl_ev_b;
+    std::vector<common::PenaltyRowRebuild> rebuilds_;
     std::vector<bool> slot_had_output;
     std::vector<OutputStagingLayout> slot_output_layout;
     std::vector<PendingPleState> pending_ple;

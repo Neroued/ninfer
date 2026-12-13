@@ -233,14 +233,7 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
     const auto in_vocab        = [&](TokenId tok) {
         return tok >= 0 && static_cast<std::uint32_t>(tok) < st.public_vocab_size;
     };
-    struct RowRebuild {
-        std::uint32_t table_row = 0;
-        std::size_t work_index  = 0;
-        std::size_t seed_offset = 0;
-        std::size_t seed_count  = 0;
-    };
-    std::vector<RowRebuild> rebuilds;
-    rebuilds.reserve(rows.size());
+    rebuilds_.clear();
     std::size_t total_seed_tokens = 0U;
 
     for (std::size_t idx = 0; idx < rows.size(); ++idx) {
@@ -253,7 +246,7 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
         if (!has_pen || st.row_penalties_zeroed[w.table_row]) { continue; }
         const auto valid_cnt =
             static_cast<std::size_t>(std::ranges::count_if(w.generated_tokens, in_vocab));
-        rebuilds.push_back(RowRebuild{
+        rebuilds_.push_back(common::PenaltyRowRebuild{
             .table_row   = w.table_row,
             .work_index  = idx,
             .seed_offset = total_seed_tokens,
@@ -262,7 +255,7 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
         total_seed_tokens += valid_cnt;
         st.row_penalties_zeroed[w.table_row] = true;
     }
-    if (rebuilds.empty()) { return; }
+    if (rebuilds_.empty()) { return; }
 
     DeviceBuffer* seed_dev = nullptr;
     if (total_seed_tokens > 0U) {
@@ -276,7 +269,7 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
             dev = DeviceBuffer(st.config.device_id, std::max(need, dev.size() * 2U));
         }
         auto* dst = reinterpret_cast<std::int32_t*>(pin.data());
-        for (const auto& r : rebuilds) {
+        for (const auto& r : rebuilds_) {
             if (r.seed_count == 0U) { continue; }
             std::ranges::copy_if(rows[r.work_index].generated_tokens, dst + r.seed_offset,
                                  in_vocab);
@@ -285,7 +278,7 @@ void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStep
         seed_dev = &dev;
     }
 
-    for (const auto& r : rebuilds) {
+    for (const auto& r : rebuilds_) {
         const std::size_t row_off = static_cast<std::size_t>(r.table_row) * row_bytes;
         zero_device_bytes_kernel_async(st.token_counts_dev.span().subspan(row_off, row_bytes), exec);
         if (r.seed_count > 0U) {

@@ -37,6 +37,31 @@ TEST_CASE("Wave 1A pure-CPU validation rejects invalid shapes, overlap, and non-
     CHECK_THROWS_AS(validate_l2norm(a, -1e-5F, b, 0), std::invalid_argument);
 }
 
+TEST_CASE("normalization rejects overlapping output byte ranges") {
+    alignas(16) std::byte buf[512]{};
+    auto rows = [&](int off) {
+        return Tensor(MemorySpan{buf + off, 64, MemoryKind::Device, 0}, DType::BF16, {8, 4});
+    };
+    auto x = rows(0), res = rows(64), gate = rows(128), out = rows(192), sum = rows(256);
+    Tensor w({buf + 320, 32, MemoryKind::Device, 0}, DType::FP32, {8});
+    Tensor bias({buf + 352, 32, MemoryKind::Device, 0}, DType::FP32, {8});
+    RmsNormOptions opts{.residual = &res, .residual_out = &x};
+    CHECK_NOTHROW(validate_rmsnorm(x, w, &out, &gate, opts, 0, "rmsnorm"));
+    CHECK_THROWS_AS(validate_rmsnorm(x, w, &out, &x, opts, 0, "rmsnorm"), std::invalid_argument);
+    opts.residual_out = &sum;
+    for (int off : {48, 112, 144, 208, 272, 324}) {
+        Tensor inv({buf + off, 16, MemoryKind::Device, 0}, DType::FP32, {4});
+        opts.inv_rms_out = &inv;
+        CHECK_THROWS_AS(validate_rmsnorm(x, w, &out, &gate, opts, 0, "rmsnorm"), std::invalid_argument);
+    }
+    for (int off : {272, 352}) {
+        auto overlap = rows(off);
+        CHECK_THROWS_AS(validate_layer_norm(x, w, &bias, out,
+                                           {.residual = &res, .residual_out = &overlap}, 0),
+                        std::invalid_argument);
+    }
+}
+
 TEST_CASE("Wave 1A FP64 reference math matches analytic values") {
     const std::vector<std::uint16_t> x = {
         float_to_bf16_bits_rn(3.0F),

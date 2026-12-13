@@ -332,7 +332,8 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
 
     auto run_gate_conv = [&](int H, int T, int B, bool with_norm, bool update_state,
                              bool inplace_state, bool inplace_res, bool use_graph, bool cold = false,
-                             std::vector<int> counts = {}, bool separate_arenas = false) {
+                             std::vector<int> counts = {}, bool separate_arenas = false,
+                             int record_padding = 0) {
         INFO("H=" << H << " T=" << T << " B=" << B << " update=" << update_state
                   << " state alias=" << inplace_state << " residual alias=" << inplace_res);
         const int D = H * 4;
@@ -356,6 +357,9 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
             hvalid = counts;
         }
         if (B > 1) { hlive[B - 1] = 0; }
+        if (record_padding) {
+            for (int b = 0; b < B; ++b) { hoffs[b] = b + 1; }
+        }
 
         auto st = make_state_arena(dev, B, DType::BF16, static_cast<std::size_t>(D) * 9 * 2U,
                                    hhist.data());
@@ -391,8 +395,11 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         auto doffs = upload_i32(dev, {B}, hoffs);
         auto dupd  = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
         auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
-        auto drec  = alloc_tensor(dev, DType::BF16, {D, T, B});
+        const int record_cols = T + (record_padding ? B : 0);
+        const int record_stride = record_cols + record_padding;
+        auto drec = alloc_tensor(dev, DType::BF16, {D, record_stride, B});
         if (!update_state) { memset_sync(drec.tensor.data, 0, drec.tensor.bytes()); }
+        drec.tensor.ne[1] = record_cols;
 
         // Pre-copy before into dst slot too so live[b]==0 verification is deterministic
         if (!inplace_state) {
@@ -427,6 +434,41 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         PleConvNormOutput norm_out{dhcw.tensor, 1e-6F, dnorm.tensor};
         Tensor& upd_ref = inplace_res ? dres.tensor : dupd.tensor;
 
+        if (separate_arenas && T == 512) {
+            auto launch = [&](const PleConvStateView& dest) {
+                ple_gate_conv_add(proj, dres.tensor, gparams, dkern.tensor, dvalc.tensor, before_st,
+                                  nullptr, &dest, &dlive.tensor, upd_ref, nullptr, ws, exec);
+            };
+            auto bad = after_st;
+            bad.state.image_bytes = D * 9 * 2U - 2;
+            CHECK_THROWS_AS(launch(bad), std::invalid_argument);
+            bad = after_st;
+            bad.state.arena_base = st.arena.span().subspan(16, before_st.state.arena_base.bytes);
+            CHECK_THROWS_AS(launch(bad), std::invalid_argument);
+            bad.state.arena_base = dupd.buf.span();
+            CHECK_THROWS_AS(launch(bad), std::invalid_argument);
+        }
+        if (record_padding && T == 512) {
+            auto launch = [&](PleConvRecordWindowView rec, PleConvNormOutput norm) {
+                ple_gate_conv_add(proj, dres.tensor, gparams, dkern.tensor, dvalc.tensor, before_st,
+                                  &rec, nullptr, nullptr, upd_ref, &norm, ws, exec);
+            };
+            for (auto* alias : {dres.tensor.data, dupd.tensor.data, dkey.tensor.data,
+                                dval.tensor.data, dhcw.tensor.data, dkern.tensor.data,
+                                dnk.tensor.data, drec.tensor.data,
+                                static_cast<void*>(before_st.state.arena_base.data)}) {
+                auto bad = norm_out;
+                bad.normalized.data = alias;
+                CHECK_THROWS_AS(launch(rec_win, bad), std::invalid_argument);
+            }
+            auto overlap = rec_win;
+            overlap.values.nb[2] = record_cols * overlap.values.nb[1] - 2;
+            CHECK_THROWS_AS(launch(overlap, norm_out), std::invalid_argument);
+            overlap = rec_win;
+            overlap.values.data = static_cast<std::byte*>(upd_ref.data) + 16;
+            CHECK_THROWS_AS(launch(overlap, norm_out), std::invalid_argument);
+        }
+
         if (use_graph) {
             cudaGraph_t graph{};
             cudaGraphExec_t ge{};
@@ -439,6 +481,23 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
             CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphLaunch(ge, cuda_stream_of(exec)));
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            if (record_padding) {
+                // Replay the same graph with the two history rows exchanged.
+                REQUIRE(B == 2);
+                std::vector<std::uint16_t> first(D);
+                CUDA_CHECK(cudaMemcpy(first.data(), upd_ref.data, D * 2U, cudaMemcpyDeviceToHost));
+                std::vector<double> expected(D);
+                std::transform(ref_upd.begin(), ref_upd.begin() + D, expected.begin(), bf16_bits_to_float);
+                CHECK(compare_bf16_vs_f64(first, expected).rel_l2 < 4e-3);
+                const std::int64_t offsets[] = {static_cast<std::int64_t>(st.view.image_bytes), 0};
+                h2d_sync(st.src_offs.tensor.data, offsets, sizeof(offsets));
+                CUDA_CHECK(cudaGraphLaunch(ge, cuda_stream_of(exec)));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+                std::rotate(ref_hist.begin(), ref_hist.begin() + D * 9, ref_hist.end());
+                reference_ple_gate_conv_add_f64(
+                    hkey, hval, hres, hnk, hnq, hnc, hkern, ref_hist, hvalid, H, T, B, 1e-6F,
+                    hhcw, 1e-6F, ref_gated, ref_rec, ref_upd, &ref_norm, &ref_after);
+            }
             CUDA_CHECK(cudaGraphExecDestroy(ge));
             CUDA_CHECK(cudaGraphDestroy(graph));
         } else {
@@ -451,7 +510,7 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
 
         std::vector<std::uint16_t> got_upd(ref_upd.size());
         CUDA_CHECK(cudaMemcpy(got_upd.data(), upd_ref.data, got_upd.size() * 2U, cudaMemcpyDeviceToHost));
-        std::vector<std::uint16_t> got_norm(ref_norm.size()), got_rec(update_state ? 0 : ref_rec.size());
+        std::vector<std::uint16_t> got_norm(ref_norm.size()), got_rec(update_state ? 0 : drec.buf.size() / 2);
         if (with_norm) {
             CUDA_CHECK(cudaMemcpy(got_norm.data(), dnorm.tensor.data, got_norm.size() * 2U, cudaMemcpyDeviceToHost));
         }
@@ -475,11 +534,20 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
                     CHECK(compare_bf16_vs_f64(column, expected).rel_l2 < 4e-3);
                 }
                 if (!update_state && t < hvalid[b]) {
-                    std::copy_n(got_rec.begin() + start, D, column.begin());
+                    const auto rec_start = (b * record_stride + hoffs[b] + t) * D;
+                    std::copy_n(got_rec.begin() + rec_start, D, column.begin());
                     std::transform(ref_rec.begin() + start, ref_rec.begin() + start + D,
                                    expected.begin(), bf16_bits_to_float);
                     CHECK(compare_bf16_vs_f64(column, expected).rel_l2 < 4e-3);
                 }
+            }
+        }
+        if (record_padding) {
+            for (int b = 0; b < B; ++b) {
+                auto row = got_rec.begin() + b * record_stride * D;
+                const auto zero = [](auto v) { return v == 0; };
+                CHECK(std::all_of(row, row + hoffs[b] * D, zero));
+                CHECK(std::all_of(row + (hoffs[b] + T) * D, row + record_stride * D, zero));
             }
         }
         if (update_state) {
@@ -507,6 +575,11 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
             }
         }
     };
+
+    // Physical launch boundaries, nonuniform record starts and padded batch strides.
+    for (auto [t, padding] : {std::pair{1, 1}, {255, 3}, {256, 2}, {257, 5}, {512, 4}}) {
+        run_gate_conv(2048, t, 2, true, false, false, false, true, false, {}, false, padding);
+    }
 
     // Keep the final row inactive for state writes. The other rows exercise
     // the history shift, including a completely empty live sequence.

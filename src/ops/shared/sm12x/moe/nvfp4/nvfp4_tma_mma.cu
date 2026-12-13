@@ -1,6 +1,7 @@
 #include "shared/sm12x/moe/nvfp4/launch.h"
 
 #include "cuda_bridge.h"
+#include "common/moe/planner.h"
 #include "common/quant/nvfp4.h"
 #include "shared/cuda/primitives/launch.h"
 #include "shared/cuda/primitives/memory.cuh"
@@ -556,9 +557,10 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
         if (first_token < job.columns) {
             const float w_scale =
                 bank.matrix_scales[static_cast<std::uint64_t>(job.phys) * bank.matrix_scale_stride];
-            const float in_div = Gate ? resolve_gate_up_input_divisor(in_quant_div, cal)
+            const float in_div = Gate ? resolve_gate_up_input_divisor(in_quant_div, cal, job.expert)
                                       : resolve_activation_divisor(cal, true, job.expert);
-            const float alpha = is_mul ? (w_scale / in_div) : (1.0F / (in_div * w_scale));
+            const Nvfp4Rescale rescale(in_div, w_scale, is_mul);
+            const float alpha = rescale.alpha;
 
             if constexpr (Gate) {
                 const float prod_div = resolve_activation_divisor(cal, true, job.expert);
@@ -574,10 +576,10 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                                 auto eval_pair = [&](int idx) -> float2 {
                                     float g0, u0, g1, u1;
                                     if constexpr (Wide) {
-                                        g0 = scale_wide_f32(acc[m][0][idx][2 * p], alpha, 1.0F);
-                                        u0 = scale_wide_f32(acc[m][1][idx][2 * p], alpha, 1.0F);
-                                        g1 = scale_wide_f32(acc[m][0][idx][2 * p + 1], alpha, 1.0F);
-                                        u1 = scale_wide_f32(acc[m][1][idx][2 * p + 1], alpha, 1.0F);
+                                        g0 = rescale.wide(acc[m][0][idx][2 * p]);
+                                        u0 = rescale.wide(acc[m][1][idx][2 * p]);
+                                        g1 = rescale.wide(acc[m][0][idx][2 * p + 1]);
+                                        u1 = rescale.wide(acc[m][1][idx][2 * p + 1]);
                                     } else {
                                         g0 = acc[m][0][idx][2 * p] * alpha;
                                         u0 = acc[m][1][idx][2 * p] * alpha;
@@ -611,7 +613,7 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                         }
                     }
                 };
-                if (__builtin_expect(isfinite(alpha) && alpha != 0.0F, true)) {
+                if (__builtin_expect(rescale.fast, true)) {
                     emit_gu.template operator()<false>();
                 } else {
                     emit_gu.template operator()<true>();
@@ -633,14 +635,14 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                                  : 0.0F;
                         const float weighted = live ? (alpha * coeff) : 0.0F;
                         const bool fast_ok =
-                            isfinite(weighted) && (weighted != 0.0F || coeff == 0.0F || !live);
+                            !live || rescale.can_weight(weighted, coeff);
                         auto emit_dn = [&]<bool Wide>() {
 #pragma unroll
                             for (int n = 0; n < kMmaRows; ++n) {
                                 float x0, x1;
                                 if constexpr (Wide) {
-                                    x0 = scale_wide_f32(acc[m][0][n][2 * p], alpha, coeff);
-                                    x1 = scale_wide_f32(acc[m][0][n][2 * p + 1], alpha, coeff);
+                                    x0 = rescale.wide(acc[m][0][n][2 * p], coeff);
+                                    x1 = rescale.wide(acc[m][0][n][2 * p + 1], coeff);
                                 } else {
                                     x0 = acc[m][0][n][2 * p] * weighted;
                                     x1 = acc[m][0][n][2 * p + 1] * weighted;
@@ -749,8 +751,8 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
         (l2_bytes > (32ULL << 20)) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B
                                    : CU_TENSOR_MAP_L2_PROMOTION_NONE;
 
-    const std::int32_t g_scale_stride = ((H >> 4) + 15) & ~15;
-    {
+    const auto g_scale_stride = static_cast<int>(common::nvfp4_sorted_scale_stride(H));
+    if (!per_assignment_input(experts.calibration)) {
         const int blocks = std::min(total_assign, std::max(sm_count * 16, 64));
         gather_nvfp4_sorted_kernel<<<std::max(blocks, 1), 256, 0, stream>>>(
             in_codes, in_scales, in_scale_stride, scratch.grp, scratch.gathered_codes,

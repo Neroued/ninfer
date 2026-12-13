@@ -410,6 +410,16 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         std::vector<float> got_inv(rows);
         std::vector<double> ref, ref_res, ref_inv;
         CHECK_THROWS_AS(rmsnorm(tx, tw, tx, exec), std::invalid_argument);
+        CHECK_THROWS_AS(gated_rmsnorm(tx, tw, tx, tout, NormGateKind::SiLU, exec,
+                                      {.residual = &tr, .residual_out = &tx}),
+                        std::invalid_argument);
+        for (auto* overlap : {&tr, &trout, &tw, &tg, &tout, &tx}) {
+            Tensor inv = tinv;
+            inv.data = static_cast<std::byte*>(overlap->data) + 4;
+            CHECK_THROWS_AS(gated_rmsnorm(tx, tw, tg, tout, NormGateKind::SiLU, exec,
+                                          {.residual = &tr, .residual_out = &trout, .inv_rms_out = &inv}),
+                            std::invalid_argument);
+        }
         for (auto [res, dest] : {std::pair{&tr, &trout}, std::pair{&tr, &tr},
                                  std::pair{&tr, &tx}, std::pair{&tx, &tx}}) {
             INFO("D=" << d << " residual_out aliases x=" << (dest == &tx)
@@ -465,6 +475,13 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         std::vector<double> wd(h_w.begin(), h_w.end()), bd(h_b.begin(), h_b.end()),
             gd(h_g.begin(), h_g.end()), ref, ref_r;
         reference_layer_norm_f64(h_x, wd, bd, d, rows, 1e-5F, h_r, gd, ref, &ref_r);
+        for (auto* overlap : {&tw, &tb}) {
+            Tensor param = *overlap;
+            param.data = static_cast<std::byte*>(trout.data) + 16;
+            CHECK_THROWS_AS(layer_norm(tx, overlap == &tw ? param : tw, overlap == &tb ? &param : &tb,
+                                       tout, exec, {.residual = &tr, .residual_out = &trout}),
+                            std::invalid_argument);
+        }
         for (auto* dest : {&trout, &tr}) {
             layer_norm(tx, tw, &tb, tout, exec,
                        {.epsilon = 1e-5F, .residual = &tr, .residual_gamma = &tg, .residual_out = dest});

@@ -12,6 +12,10 @@
 
 namespace ninfer::ops::sm12x::moe {
 
+inline bool per_assignment_input(const ExpertActivationCalibration& cal) noexcept {
+    return cal.gate_up_scales != nullptr && cal.gate_up_count > 1;
+}
+
 struct DeviceValidity {
     const std::int32_t* valid_columns = nullptr;
     std::int32_t tokens_per_row       = 1;
@@ -135,29 +139,57 @@ resolve_expert_matrix(const ExpertMatrixDeviceView& view, std::int32_t logical_e
 __device__ __forceinline__ float
 resolve_activation_divisor(const ExpertActivationCalibration& cal, bool is_down,
                            std::int32_t logical_expert) noexcept {
-    const float* arr    = is_down ? cal.down_scales : cal.gate_up_scales;
-    const std::uint32_t cnt = is_down ? cal.down_count : cal.gate_up_count;
-    const float scalar  = is_down ? cal.down_scalar : cal.gate_up_scalar;
-    if (arr != nullptr && cnt > 0U) {
-        const float v = (cnt == 1U) ? arr[0] : arr[logical_expert];
-        return v > 0.0F ? v : 1.0F;
-    }
-    return scalar > 0.0F ? scalar : 1.0F;
+    const float* arr = is_down ? cal.down_scales : cal.gate_up_scales;
+    const auto count = is_down ? cal.down_count : cal.gate_up_count;
+    const float value = arr ? arr[count > 1 ? logical_expert : 0]
+                            : (is_down ? cal.down_scalar : cal.gate_up_scalar);
+    return value > 0.0F && isfinite(value) ? value : 1.0F;
 }
 
-// Resolves the shared gate/up input quantization divisor consistently across inline
-// BF16->NVFP4 quantization and both grouped/TMA MMA consumers (graph-capture safe).
+// An explicit packet divisor applies only to a shared token encoding.
 __device__ __forceinline__ float
-resolve_gate_up_input_divisor(float explicit_div,
-                              const ExpertActivationCalibration& cal) noexcept {
-    if (explicit_div > 0.0F) { return explicit_div; }
-    if (cal.gate_up_scalar > 0.0F) { return cal.gate_up_scalar; }
-    if (cal.gate_up_scales != nullptr && cal.gate_up_count > 0U) {
-        const float v = cal.gate_up_scales[0];
-        return v > 0.0F ? v : 1.0F;
+resolve_gate_up_input_divisor(float explicit_div, const ExpertActivationCalibration& cal,
+                              std::int32_t logical_expert) noexcept {
+    if (cal.gate_up_count <= 1 && explicit_div > 0.0F && isfinite(explicit_div)) {
+        return explicit_div;
     }
-    return 1.0F;
+    return resolve_activation_divisor(cal, false, logical_expert);
 }
+
+// Keep the original factors for the exceptional path. A subnormal product
+// can lose significant bits even when its reciprocal is a normal float.
+struct Nvfp4Rescale {
+    float act, weight;
+    bool mul;
+    float alpha;
+    bool fast;
+
+    __device__ __forceinline__ static bool normal(float v) {
+        return isfinite(v) && fabsf(v) >= 0x1p-126F;
+    }
+
+    __device__ __forceinline__ Nvfp4Rescale(float a, float w, bool is_mul)
+        : act(a), weight(w), mul(is_mul) {
+        const float product = a * w;
+        alpha = mul ? w / a : 1.0F / product;
+        fast = (mul || normal(product)) && normal(alpha);
+    }
+
+    __device__ __forceinline__ bool can_weight(float weighted, float coeff) const {
+        return fast && (normal(weighted) || coeff == 0.0F);
+    }
+
+    __device__ __forceinline__ float wide(float v, float coeff = 1.0F) const {
+        // The FP64 factor is shared by all lanes' accumulator fragments.
+        const double a = act, w = weight;
+        const double factor = mul ? w / a : 1.0 / (a * w);
+        return static_cast<float>(static_cast<double>(v) * factor * static_cast<double>(coeff));
+    }
+
+    __device__ __forceinline__ float operator()(float v) const {
+        return __builtin_expect(fast, true) ? v * alpha : wide(v);
+    }
+};
 
 // High-precision FP64 widened rescaling when combining extreme finite NVFP4 factors.
 __device__ __forceinline__ float scale_wide_f32(float v, float a, float b, float c = 1.0F) noexcept {

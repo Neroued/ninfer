@@ -5,6 +5,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -81,17 +83,16 @@ void check_state_view(const StateImageBatchView& st, const StateFieldSlice& fiel
     require((field.offset_bytes % elem_align) == 0 &&
                 (field.layer_stride_bytes % elem_align) == 0,
             op, (std::string(name) + " field alignment invalid").c_str());
-    if (st.image_bytes > 0) {
-        require(layer_idx == 0 ||
-                    field.layer_stride_bytes <=
-                        (std::numeric_limits<std::size_t>::max() - field.offset_bytes) / layer_idx,
-                op, (std::string(name) + " field layer offset overflow").c_str());
-        const std::size_t field_begin =
-            field.offset_bytes + static_cast<std::size_t>(layer_idx) * field.layer_stride_bytes;
-        require(field_begin <= st.image_bytes && (st.image_bytes - field_begin) >= min_bytes &&
-                    st.image_bytes <= st.arena_base.bytes,
-                op, (std::string(name) + " field exceeds state image/arena bounds").c_str());
-    }
+    const auto image_bytes = st.image_bytes > 0 ? st.image_bytes : st.arena_base.bytes;
+    require(layer_idx == 0 ||
+                field.layer_stride_bytes <=
+                    (std::numeric_limits<std::size_t>::max() - field.offset_bytes) / layer_idx,
+            op, (std::string(name) + " field layer offset overflow").c_str());
+    const std::size_t field_begin =
+        field.offset_bytes + static_cast<std::size_t>(layer_idx) * field.layer_stride_bytes;
+    require(field_begin <= image_bytes && (image_bytes - field_begin) >= min_bytes &&
+                image_bytes <= st.arena_base.bytes,
+            op, (std::string(name) + " field exceeds state image/arena bounds").c_str());
     require(st.src_offsets.data != nullptr && st.src_offsets.dtype == DType::I64 &&
                 st.src_offsets.is_contiguous() && st.src_offsets.ne[0] == num_seqs &&
                 st.src_offsets.ne[1] == 1 && st.src_offsets.ne[2] == 1 &&
@@ -495,6 +496,78 @@ validate_ple_lookup(const Tensor& token_ids, const Tensor* valid_columns,
     return out;
 }
 
+namespace {
+
+// Tensor::bytes() is the logical size. Strided projection/record views can
+// address bytes beyond it, including in the final batch row.
+struct PleRange {
+    const void* data = nullptr;
+    std::size_t bytes = 0;
+
+    PleRange() = default;
+    PleRange(const Tensor* t) {
+        if (!t || !t->data) { return; }
+        data = t->data;
+        const auto element = static_cast<std::int64_t>(dtype_size(t->dtype));
+        std::int64_t span = element;
+        for (int d = 0; d < 4; ++d) {
+            if (t->ne[d] <= 1) { continue; }
+            const auto stride = t->nb[d];
+            if (stride < 0 || stride % element != 0 ||
+                stride > (std::numeric_limits<std::int64_t>::max() - span) / (t->ne[d] - 1)) {
+                throw std::invalid_argument("PLE: invalid byte stride");
+            }
+            span += stride * (t->ne[d] - 1);
+        }
+        bytes = static_cast<std::size_t>(span);
+    }
+
+    PleRange(const MemorySpan& arena) : data(arena.data), bytes(arena.bytes) {}
+};
+
+void check_ple_outputs(const char* op, std::initializer_list<PleRange> writes,
+                       std::initializer_list<PleRange> reads) {
+    for (auto w = writes.begin(); w != writes.end(); ++w) {
+        if (!w->data) { continue; }
+        for (auto prev = writes.begin(); prev != w; ++prev) {
+            require(!ranges_overlap(w->data, w->bytes, prev->data, prev->bytes), op,
+                    "overlapping outputs");
+        }
+        for (const auto& r : reads) {
+            require(!ranges_overlap(w->data, w->bytes, r.data, r.bytes), op,
+                    "output overlaps a read operand");
+        }
+    }
+}
+
+void check_ple_record_stride(const Tensor& values, const char* op) {
+    if (values.ne[2] <= 1) { return; }
+    const auto row_bytes = 2LL * values.ne[0];
+    require(values.nb[2] >= row_bytes &&
+                values.ne[1] - 1 <= (values.nb[2] - row_bytes) / values.nb[1],
+            op, "record batch stride overlaps the preceding row");
+}
+
+// After verifying identical contiguous residual shapes, a shared start
+// implies exact alias. An in-place input is covered by its writable range,
+// which must still be disjoint from all other inputs and outputs.
+PleRange ple_history_input(const PleConvStateView& before, const PleConvStateView* after) {
+    const auto field_offset = [](const PleConvStateView& v) {
+        return v.history_field.offset_bytes + v.layer_idx * v.history_field.layer_stride_bytes;
+    };
+    const auto& src = before.state.arena_base;
+    if (after && src.data == after->state.arena_base.data &&
+        src.bytes == after->state.arena_base.bytes &&
+        before.state.image_bytes == after->state.image_bytes &&
+        field_offset(before) == field_offset(*after)) {
+        // Offset tables are device inputs and may change between replays.
+        return {};
+    }
+    return src;
+}
+
+} // namespace
+
 ValidatedPleGateOperands
 validate_ple_gate(const PleProjectionView& projected, const Tensor& residual,
                   const PleGateParameters& parameters, const Tensor* valid_columns,
@@ -577,6 +650,11 @@ validate_ple_gate(const PleProjectionView& projected, const Tensor& residual,
                     nw->ne[3] == 1,
                 kOp, "norm weights must be [H, 4]");
     }
+    check_ple_record_stride(record_values, kOp);
+    check_ple_outputs(kOp, {&record_values, &gated_value},
+                      {&projected.key, &projected.value, &residual, &parameters.norm_key,
+                       &parameters.norm_query, &parameters.norm_conv, valid_columns, record_offsets,
+                       ragged ? &ragged->cu_seqlens : nullptr});
     return out;
 }
 
@@ -648,11 +726,6 @@ validate_ple_conv_add(const Tensor& residual, const Tensor& gated_value, const T
         out = {H, D, T, B, B, current_values.ne[1], false, norm != nullptr};
     }
 
-    if (!exact_alias(residual, updated_residual)) {
-        require(!ranges_overlap(residual.data, residual.bytes(), updated_residual.data,
-                                updated_residual.bytes()),
-                kOp, "updated_residual must exact-alias or be disjoint from residual");
-    }
     if (norm != nullptr) {
         require(std::isfinite(norm->epsilon) && norm->epsilon > 0.0F, kOp,
                 "norm.epsilon must be positive finite");
@@ -665,10 +738,12 @@ validate_ple_conv_add(const Tensor& residual, const Tensor& gated_value, const T
             require(norm->normalized.ne[i] == residual.ne[i], kOp,
                     "norm.normalized shape mismatch");
         }
-        require(!ranges_overlap(updated_residual.data, updated_residual.bytes(),
-                                norm->normalized.data, norm->normalized.bytes()),
-                kOp, "norm.normalized must be disjoint from updated_residual");
     }
+    check_ple_outputs(kOp, {&updated_residual, norm ? &norm->normalized : nullptr},
+                      {updated_residual.data == residual.data ? nullptr : &residual,
+                       &gated_value, &kernel, valid_columns, &current_values, current_offsets,
+                       ragged ? &ragged->cu_seqlens : nullptr, norm ? &norm->weight : nullptr,
+                       before.state.arena_base, &before.state.src_offsets});
     return out;
 }
 
@@ -724,6 +799,7 @@ ValidatedPleConvOperands validate_ple_gate_conv_add(
                     record_dest->values.nb[0] == 2 && record_dest->values.nb[1] >= 2 * D,
                 kOp, "record_dest.values must be BF16 [D, R, B]");
         check_i32_contig_1d(record_dest->offsets, B, kOp, "record_dest.offsets");
+        check_ple_record_stride(record_dest->values, kOp);
         rec_cols = record_dest->values.ne[1];
     } else {
         check_state_view(state_after->state, state_after->history_field, state_after->layer_idx, B,
@@ -738,11 +814,6 @@ ValidatedPleConvOperands validate_ple_gate_conv_add(
     require(updated_residual.ne[0] == H && updated_residual.ne[1] == kPleStreams &&
                 updated_residual.ne[2] == T && updated_residual.ne[3] == B,
             kOp, "updated_residual shape mismatch");
-    if (!exact_alias(residual, updated_residual)) {
-        require(!ranges_overlap(residual.data, residual.bytes(), updated_residual.data,
-                                updated_residual.bytes()),
-                kOp, "updated_residual must exact-alias or be disjoint from residual");
-    }
     if (norm != nullptr) {
         require(std::isfinite(norm->epsilon) && norm->epsilon > 0.0F, kOp,
                 "norm.epsilon must be positive finite");
@@ -755,6 +826,15 @@ ValidatedPleConvOperands validate_ple_gate_conv_add(
                     norm->normalized.ne[2] == T && norm->normalized.ne[3] == B,
                 kOp, "norm.normalized shape mismatch");
     }
+    check_ple_outputs(
+        kOp, {&updated_residual, norm ? &norm->normalized : nullptr,
+              record_dest ? &record_dest->values : nullptr,
+              state_after ? state_after->state.arena_base : MemorySpan{}},
+        {updated_residual.data == residual.data ? nullptr : &residual,
+         &projected.key, &projected.value, &parameters.norm_key, &parameters.norm_query,
+         &parameters.norm_conv, &kernel, &valid_columns, live_rows, norm ? &norm->weight : nullptr,
+         record_dest ? &record_dest->offsets : nullptr, ple_history_input(before, state_after),
+         &before.state.src_offsets, state_after ? &state_after->state.dst_offsets : nullptr});
     return {H, D, T, B, B, rec_cols, false, norm != nullptr};
 }
 

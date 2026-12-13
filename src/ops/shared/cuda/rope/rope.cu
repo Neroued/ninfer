@@ -14,6 +14,9 @@
 #include <string>
 
 namespace ninfer::ops {
+namespace common {
+bool validate_mrope_sections(const RopeSpec& spec, int rotary_dim, const char* op_name);
+}
 namespace {
 
 enum class PosMode : int {
@@ -34,6 +37,7 @@ struct RopeDeviceParams {
     int pos_mode                  = 0;
     int mrope_sec[3]              = {0, 0, 0};
     bool mrope_sectioned          = false;
+    bool mrope_interleaved        = false;
     bool vision_2d_swap           = false;
     bool interleaved              = false;
 };
@@ -57,7 +61,10 @@ __device__ __forceinline__ float compute_rope_angle(const RopeDeviceParams& p, i
                                                                    static_cast<float>(half_pairs)));
     } else {
         int axis = 0;
-        if (p.mrope_sectioned) {
+        if (p.mrope_sectioned && p.mrope_interleaved) {
+            const int candidate = pair % 3;
+            axis = pair / 3 < p.mrope_sec[candidate] ? candidate : 0;
+        } else if (p.mrope_sectioned) {
             if (pair < p.mrope_sec[0]) axis = 0;
             else if (pair < p.mrope_sec[0] + p.mrope_sec[1]) axis = 1;
             else axis = 2;
@@ -486,11 +493,7 @@ RopeDeviceParams validate_and_build_rope_params(const Tensor& positions, const R
         inv_freq_ptr = static_cast<const float*>(spec.inv_freq->data);
     }
 
-    const int sec_sum = spec.mrope_sections[0] + spec.mrope_sections[1] + spec.mrope_sections[2];
-    if (sec_sum != 0 && sec_sum != rotary_dim / 2) {
-        throw std::invalid_argument(std::string(op_name) +
-                                    ": mrope_sections sum must be 0 or rotary_dim / 2");
-    }
+    const bool sectioned = common::validate_mrope_sections(spec, rotary_dim, op_name);
 
     out_hq = hq;
     out_hk = hk;
@@ -505,7 +508,8 @@ RopeDeviceParams validate_and_build_rope_params(const Tensor& positions, const R
         .tokens          = tokens,
         .pos_mode        = static_cast<int>(pm),
         .mrope_sec       = {spec.mrope_sections[0], spec.mrope_sections[1], spec.mrope_sections[2]},
-        .mrope_sectioned = (sec_sum != 0),
+        .mrope_sectioned = sectioned,
+        .mrope_interleaved = spec.mrope_interleaved,
         .vision_2d_swap  = spec.vision_2d_swap_axes,
         .interleaved     = (spec.layout == RopeLayout::Interleaved),
     };

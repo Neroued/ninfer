@@ -1,6 +1,7 @@
 #include "shared/sm12x/moe/nvfp4/launch.h"
 
 #include "cuda_bridge.h"
+#include "common/moe/planner.h"
 #include "common/quant/nvfp4.h"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/csf32.cuh"
@@ -311,7 +312,8 @@ __global__ __launch_bounds__(Nvfp4MmaTile<TileN, KStep, Stages>::kThreads,
                              Nvfp4MmaTile<TileN, KStep, Stages>::kMinBlks) void
 nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
                                  const std::uint8_t* __restrict__ x_scales, int x_scale_stride,
-                                 int x_scale_tile_tokens, ExpertMatrixDeviceView gu_bank,
+                                 int x_scale_tile_tokens, bool per_assignment,
+                                 ExpertMatrixDeviceView gu_bank,
                                  float in_quant_div, ExpertActivationCalibration cal,
                                  GroupedRoutingBuffers grp, Act act,
                                  std::uint8_t* __restrict__ mid_codes,
@@ -366,7 +368,8 @@ nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
         }
 
         if (tid < TileN) {
-            tile.sources[tid] = (tid < count) ? grp.sorted_tokens[start + tid] : -1;
+            tile.sources[tid] = tid >= count ? -1
+                                : per_assignment ? start + tid : grp.sorted_tokens[start + tid];
         }
         __syncthreads();
 
@@ -375,13 +378,12 @@ nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
             tile, row0, mat, x_codes, x_scales, x_scale_stride, x_scale_tile_tokens, hidden,
             2 * intermediate, intermediate, count, stream_pol, retained_pol, acc);
 
-        const float in_div   = resolve_gate_up_input_divisor(in_quant_div, cal);
+        const float in_div   = resolve_gate_up_input_divisor(in_quant_div, cal, expert);
         const float prod_div = resolve_activation_divisor(cal, true, expert);
-        const float alpha =
-            is_mul ? (mat.matrix_scale / in_div) : (1.0F / (in_div * mat.matrix_scale));
+        const Nvfp4Rescale rescale(in_div, mat.matrix_scale, is_mul);
+        const float alpha = rescale.alpha;
         const int feat_base = row0 + warp_m * 16;
 
-        const bool gu_fast = isfinite(alpha) && (alpha != 0.0F);
         auto emit_gu = [&]<bool Wide>() {
 #pragma unroll
             for (int n = 0; n < kMmaCols; ++n) {
@@ -393,10 +395,10 @@ nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
                     float lo = 0.0F, hi = 0.0F;
                     if (packed >= 0) {
                         if constexpr (Wide) {
-                            lo = act(scale_wide_f32(acc[0][n][t], alpha, 1.0F),
-                                     scale_wide_f32(acc[1][n][t], alpha, 1.0F));
-                            hi = act(scale_wide_f32(acc[0][n][t + 2], alpha, 1.0F),
-                                     scale_wide_f32(acc[1][n][t + 2], alpha, 1.0F));
+                            lo = act(rescale.wide(acc[0][n][t]),
+                                     rescale.wide(acc[1][n][t]));
+                            hi = act(rescale.wide(acc[0][n][t + 2]),
+                                     rescale.wide(acc[1][n][t + 2]));
                         } else {
                             lo = act(acc[0][n][t] * alpha, acc[1][n][t] * alpha);
                             hi = act(acc[0][n][t + 2] * alpha, acc[1][n][t + 2] * alpha);
@@ -407,7 +409,7 @@ nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
                 }
             }
         };
-        if (__builtin_expect(__all_sync(0xFFFFFFFFU, gu_fast), true)) {
+        if (__builtin_expect(__all_sync(0xFFFFFFFFU, rescale.fast), true)) {
             emit_gu.template operator()<false>();
         } else {
             emit_gu.template operator()<true>();
@@ -506,8 +508,8 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
             intermediate, count, stream_pol, retained_pol, acc);
 
         const float in_div = resolve_activation_divisor(cal, true, expert);
-        const float alpha =
-            is_mul ? (mat.matrix_scale / in_div) : (1.0F / (in_div * mat.matrix_scale));
+        const Nvfp4Rescale rescale(in_div, mat.matrix_scale, is_mul);
+        const float alpha = rescale.alpha;
 
         if constexpr (Atomic) {
             if ((hidden & 3) == 0) {
@@ -522,7 +524,7 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
                         const bool live  = (c < count) && (hr < hidden);
                         const float wt   = live ? tile.weights[c] : 0.0F;
                         const float sc   = live ? (alpha * wt) : 0.0F;
-                        const bool f_ok  = !live || (isfinite(sc) && (sc != 0.0F || wt == 0.0F));
+                        const bool f_ok  = !live || rescale.can_weight(sc, wt);
                         if (__builtin_expect(__all_sync(0xFFFFFFFFU, f_ok), true)) {
                             if (live) {
                                 red_global_add_v4(
@@ -534,10 +536,10 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
                         } else if (live) {
                             red_global_add_v4(
                                 dst_buf + static_cast<std::int64_t>(tile.dst_idx[c]) * hidden + hr,
-                                scale_wide_f32(quad.values.x, alpha, wt),
-                                scale_wide_f32(quad.values.y, alpha, wt),
-                                scale_wide_f32(quad.values.z, alpha, wt),
-                                scale_wide_f32(quad.values.w, alpha, wt));
+                                rescale.wide(quad.values.x, wt),
+                                rescale.wide(quad.values.y, wt),
+                                rescale.wide(quad.values.z, wt),
+                                rescale.wide(quad.values.w, wt));
                         }
                     }
                 }
@@ -554,9 +556,10 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
                 const int c        = col_pair + t;
                 const bool live    = (c < count);
                 const float coeff  = live ? tile.weights[c] : 0.0F;
-                const float scale  = live ? (Atomic ? (alpha * coeff) : alpha) : 0.0F;
-                const bool fast_ok =
-                    !live || (isfinite(scale) && (scale != 0.0F || (Atomic && coeff == 0.0F)));
+                // Weight before storing even deterministic contributions so
+                // the wide path need not round an unweighted result to FP32.
+                const float scale  = live ? alpha * coeff : 0.0F;
+                const bool fast_ok = !live || rescale.can_weight(scale, coeff);
                 float* dst_row =
                     live ? (dst_buf + static_cast<std::int64_t>(tile.dst_idx[c]) * hidden)
                          : nullptr;
@@ -571,7 +574,7 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
                                 const float raw = acc[m][n][t + 2 * half];
                                 float v;
                                 if constexpr (Wide) {
-                                    v = scale_wide_f32(raw, alpha, Atomic ? coeff : 1.0F);
+                                    v = rescale.wide(raw, coeff);
                                 } else {
                                     v = raw * scale;
                                 }
@@ -631,8 +634,7 @@ nvfp4_shared_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
         tile, row0, mat, x_codes, x_scales, x_scale_stride, 0, hidden, 2 * intermediate,
         intermediate, count, common::l2_streaming_policy(), common::l2_retained_policy(), acc);
 
-    const float alpha =
-        is_mul ? (weight_scale / gu_in_div) : (1.0F / (gu_in_div * weight_scale));
+    const Nvfp4Rescale rescale(gu_in_div, weight_scale, is_mul);
     const int feat_base = row0 + warp_m * 16;
 
 #pragma unroll
@@ -644,12 +646,12 @@ nvfp4_shared_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
             const int tok = (c < count) ? (t0 + c) : -1;
             const bool ok = (tok >= 0) && (tile.sources[c] >= 0);
             const float lo =
-                ok ? act(scale_wide_f32(acc[0][n][t], alpha, 1.0F),
-                         scale_wide_f32(acc[1][n][t], alpha, 1.0F))
+                ok ? act(rescale(acc[0][n][t]),
+                         rescale(acc[1][n][t]))
                    : 0.0F;
             const float hi =
-                ok ? act(scale_wide_f32(acc[0][n][t + 2], alpha, 1.0F),
-                         scale_wide_f32(acc[1][n][t + 2], alpha, 1.0F))
+                ok ? act(rescale(acc[0][n][t + 2]),
+                         rescale(acc[1][n][t + 2]))
                    : 0.0F;
             store_product_nvfp4(lo, hi, dn_in_div, mid_codes, mid_scales, mid_scale_stride,
                                 intermediate, tok, feat_base);
@@ -691,8 +693,7 @@ nvfp4_shared_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
         tile, row0, mat, mid_codes, mid_scales, mid_scale_stride, 0, intermediate, hidden,
         intermediate, count, common::l2_streaming_policy(), common::l2_retained_policy(), acc);
 
-    const float alpha =
-        is_mul ? (weight_scale / dn_in_div) : (1.0F / (dn_in_div * weight_scale));
+    const Nvfp4Rescale rescale(dn_in_div, weight_scale, is_mul);
 
 #pragma unroll
     for (int n = 0; n < kMmaCols; ++n) {
@@ -710,7 +711,7 @@ nvfp4_shared_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
                     if (hr < hidden) {
                         out_bf16[static_cast<std::int64_t>(tok) * hidden + hr] =
                             __float2bfloat16_rn(
-                                scale_wide_f32(acc[m][n][t + 2 * half], alpha, 1.0F));
+                                rescale(acc[m][n][t + 2 * half]));
                     }
                 }
             }
@@ -743,6 +744,11 @@ void dispatch_bool(bool v, Fn&& fn) {
 }
 
 } // namespace
+
+void launch_nvfp4_quantize_assignments(const __nv_bfloat16* x, int tokens, int hidden, int top_k,
+                                       const std::int32_t* route_ids, ExpertActivationCalibration cal,
+                                       const Nvfp4MoeScratch& scratch, int scale_stride,
+                                       bool zero_routed_sum, cudaStream_t stream);
 
 void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* preq_codes,
                               const std::uint8_t* preq_scales, std::int32_t preq_scale_stride,
@@ -783,7 +789,14 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
 
     const bool fuse_zero_in_quant =
         (!use_tma) && use_atomic && compact_sm_schedule && (!in_codes || !in_scales);
-    if (!in_codes || !in_scales) {
+    const bool per_assignment = per_assignment_input(experts.calibration);
+    if (per_assignment) {
+        in_scale_stride = static_cast<int>(common::nvfp4_sorted_scale_stride(H));
+        launch_nvfp4_quantize_assignments(x_bf16, tokens, H, K, route_ids, experts.calibration,
+                                          scratch, in_scale_stride, fuse_zero_in_quant, stream);
+        in_codes  = scratch.gathered_codes;
+        in_scales = scratch.gathered_scales;
+    } else if (!in_codes || !in_scales) {
         in_scale_stride = ((H >> 4) + 7) & ~7;
         launch_nvfp4_quantize_input(x_bf16, tokens, H, in_quant_div, experts.calibration, validity,
                                     scratch.in_codes, scratch.in_scales, in_scale_stride,
@@ -850,7 +863,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                                 k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
                         }
                         k<<<gu_blocks, Tile::kThreads, kSmem, stream>>>(
-                            in_codes, in_scales, in_scale_stride, in_scale_tile_t,
+                            in_codes, in_scales, in_scale_stride, in_scale_tile_t, per_assignment,
                             experts.bank.gate_up, in_quant_div, experts.calibration, scratch.grp,
                             act, scratch.mid_codes, scratch.mid_scales, mid_scale_stride, gu_mul, H,
                             I);
@@ -913,7 +926,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         launch_finalize_routed_sum(scratch.routed_sum, shared_out, shared_coeff, residual, out,
                                    out_dtype, epilogue, validity, H, tokens, stream);
     } else {
-        launch_combine_contributions(scratch.contributions, route_ids, route_weights, subset,
+        launch_combine_contributions(scratch.contributions, route_ids, nullptr, subset,
                                      shared_out, shared_coeff, residual, out, out_dtype, epilogue,
                                      validity, H, tokens, K, stream);
     }

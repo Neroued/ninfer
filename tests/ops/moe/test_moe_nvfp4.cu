@@ -782,11 +782,12 @@ void check_calibrated_moe(DeviceContext& ctx, QType qt, int tokens) {
     // matrix factors. This gives a closed form for every output channel.
     auto gu = DeviceSyntheticBank::create(ctx, qt, layout, E, 2 * I, H, 1021);
     auto dn = DeviceSyntheticBank::create(ctx, qt, layout, E, H, I, 1022);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
     for (auto* bank : {&gu, &dn}) {
         const auto& view = bank->dev_matrix_view;
-        CUDA_CHECK(cudaMemset(bank->dev_buf.data(), 0x22, E * view.code_stride));
-        CUDA_CHECK(cudaMemset(bank->dev_buf.data() + bank->host.parent.geometry.scale_offset,
-                              0x38, E * view.scale_stride));
+        CUDA_CHECK(cudaMemsetAsync(bank->dev_buf.data(), 0x22, E * view.code_stride, stream));
+        CUDA_CHECK(cudaMemsetAsync(bank->dev_buf.data() + bank->host.parent.geometry.scale_offset,
+                                   0x38, E * view.scale_stride, stream));
     }
     std::vector<std::uint32_t> slots{7, 6, 5, 4, 3, 2, 1, 0};
     std::vector<float> gate_w{1, 1, 1, 1, 1, 2, 0.5F, 1};
@@ -799,8 +800,8 @@ void check_calibrated_moe(DeviceContext& ctx, QType qt, int tokens) {
     DeviceBuffer dx(device, input.size() * 2), dy(device, result.size() * 4);
     DeviceBuffer did(device, ids.size() * 4), dwt(device, weights.size() * 4);
     DeviceBuffer dslots(device, E * 4), dgu(device, E * 4), ddn(device, E * 4);
-    const auto upload = [](DeviceBuffer& d, const auto& v) {
-        CUDA_CHECK(cudaMemcpy(d.data(), v.data(), d.size(), cudaMemcpyHostToDevice));
+    const auto upload = [stream](DeviceBuffer& d, const auto& v) {
+        CUDA_CHECK(cudaMemcpyAsync(d.data(), v.data(), d.size(), cudaMemcpyHostToDevice, stream));
     };
     gu.dev_matrix_view.expert_indices = reinterpret_cast<const std::uint32_t*>(dslots.data());
     dn.dev_matrix_view.expert_indices = gu.dev_matrix_view.expert_indices;

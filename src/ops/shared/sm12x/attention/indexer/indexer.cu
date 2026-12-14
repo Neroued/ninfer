@@ -146,6 +146,11 @@ using Layout            = common::IndexerWorkspace;
 using Tile              = common::IndexerTile;
 using Key               = std::uint64_t;
 constexpr unsigned full = 0xffffffffU;
+constexpr int pitch_qsa = Layout::row_keys;
+// Keep the one-shot warp selection in registers. Longer splits start
+// pruning once their first packed candidate buffer has filled.
+constexpr int short_columns = 52 * 32;
+static_assert(short_columns <= 2 * pitch_qsa);
 
 __device__ __forceinline__ int visibility(const IndexerLaunchArgs& a, int q) {
     if (a.valid_cols && q % a.tokens >= a.valid_cols[q / a.tokens]) return 0;
@@ -189,8 +194,14 @@ __global__ void indexer_plan_kernel(const __grid_constant__ IndexerLaunchArgs a,
     if (width == 32 && !a.is_ragged && a.batch == 1 && a.queries <= int(blockDim.x)) {
         const int v = visibility(a, 0);
         if (__syncthreads_and(tid >= a.queries || visibility(a, tid) == v)) {
-            const int tiles = v > a.geom.top_k ? idiv_up(a.queries, 32) : 0;
-            const int parts = max(1, min(16, min(a.pool / max(1, tiles), v / 1024)));
+            const int tiles  = v > a.geom.top_k ? idiv_up(a.queries, 32) : 0;
+            const int max_p  = min(16, a.pool / max(1, tiles));
+            const int base_p = max(1, min(max_p, min(a.sm_count / max(1, tiles), v / 1024)));
+            // On compact-SM chips, allow extra waves when doing so lands every split
+            // inside the one-shot short_select window (avoiding iterative global warp_select).
+            const int parts  = (v > base_p * short_columns && v <= max_p * short_columns)
+                                   ? idiv_up(v, short_columns)
+                                   : base_p;
             if (tid < tiles)
                 a.tiles[tid] = {tid * 32,        min(32, a.queries - tid * 32),
                                 a.table_rows[0], v,
@@ -659,7 +670,7 @@ __launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ In
             int v     = visibility(a, 0);
             int parts = min(a.pool, max(1, v / 512));
             if constexpr (Heads == 32) {
-                if (a.pool > Layout::max_parts && v <= 16384) {
+                if (a.use_tree && v <= 16384) {
                     if (v <= k || slot * 256 >= v) break;
                     int g = slot * 256 + (tid >> 5) * 16;
                     if (g >= v) break;
@@ -688,7 +699,7 @@ __launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ In
         DecodeMma<Heads ? Heads : 4, Fp8> mma;
         if constexpr (Heads) {
             mma.init(a, tile.first);
-            if ((assist || a.pool > Layout::max_parts) && end - begin <= k && tile.splits > 1) {
+            if (end - begin <= k && tile.splits > 1) {
                 auto* out = a.ws_cands + std::size_t(slot) * k;
                 for (int g = begin + slice * stride + (tid >> 5) * 16; g < end;
                      g += stride * owners) {
@@ -702,7 +713,10 @@ __launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ In
                 }
                 if (!slice)
                     for (int j = end - begin + tid; j < k; j += Threads) out[j] = 0;
-                break;
+                if constexpr (Threads == 512) break;
+                if (slice || (a.queries <= kMaxDynamicPoolBatch && a.queries <= a.pool)) break;
+                slot = next_slot(a, next);
+                continue;
             }
         }
         if (slice) break;
@@ -786,12 +800,6 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
 
-constexpr int pitch_qsa = Layout::row_keys;
-// Keep the one-shot warp selection in registers. Longer splits start
-// pruning once their first packed candidate buffer has filled.
-constexpr int short_columns = 52 * 32;
-static_assert(short_columns <= 2 * pitch_qsa);
-
 // Refine the kth prefix in one warp, skipping common high bits (particularly
 // useful for dense ties). The packed key is unique at bit zero.
 __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* hist) {
@@ -825,7 +833,7 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
             threshold = largest;
             break;
         }
-        const int shift = max(0, 57 - __clzll(largest ^ smallest));
+        const int shift = max(0, 57 - static_cast<int>(__clzll(largest ^ smallest)));
 #pragma unroll
         for (int j = 0; j < 4; ++j) hist[lane * 4 + j] = 0;
         __syncwarp();
@@ -1251,7 +1259,7 @@ __launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ Ind
     Tile t{};
     // A single query has no descriptor dependency. The wider KPool
     // tree writes its parents after all leaf slots.
-    if (a.queries == 1 && a.pool > Layout::max_parts) {
+    if (a.queries == 1 && a.use_tree) {
         t.splits = idiv_up(v, 512);
         if (v > 16384) {
             t.splits = idiv_up(min(v / 512, a.pool), Layout::fan_in);
@@ -1268,7 +1276,7 @@ __launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ Ind
     if (t.splits <= 1) return;
     // A partial leaf of the direct KPool path has an implicit tail.
     // The other layouts explicitly zero-pad their partition results.
-    t.visible = a.queries == 1 && a.pool > Layout::max_parts ? v : INT_MAX;
+    t.visible = a.queries == 1 && a.use_tree ? v : INT_MAX;
     if constexpr (Threads == 512) {
         if (t.splits <= 10)
             merge_cta<10>(a, q, t, width, pitch, sm);
@@ -1298,15 +1306,25 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
         width = Layout::query_width;
         pitch = pitch_qsa;
     }
-    a.pool    = std::min({a.queries * max_parts(a.geom.top_k), hw.sm_count * (width == 32 ? 1 : 2),
-                          int(a.candidate_bytes / sizeof(Key) / pitch / width)});
+    a.sm_count = hw.sm_count;
+    // On compact-SM chips, keep >= 160 prefill slots so T=512/2048 can hit short_select or
+    // 2-split parallelism, and allow 4*sm_count decode slots when B sits in (sm_count, 2*sm_count)
+    // to avoid 1.33-wave tails (e.g. B=64 on 48 SMs).
+    const int pool_cap =
+        width == 32 ? std::max(hw.sm_count, 160)
+                    : ((hw.sm_count < 96 && a.queries > hw.sm_count && a.queries < hw.sm_count * 2)
+                           ? hw.sm_count * 4
+                           : hw.sm_count * 2);
+    a.pool = std::min({a.queries * max_parts(a.geom.top_k), pool_cap,
+                       int(a.candidate_bytes / sizeof(Key) / pitch / width)});
+    const bool tree = a.queries == 1 && kpool && a.geom.top_k == Layout::tree_top_k;
+    a.use_tree      = tree;
+    if (tree) a.pool = Layout::leaf_count;
     bool plan = width > 1 || a.queries > kMaxDynamicPoolBatch || a.queries > a.pool;
     if (plan) {
         indexer_plan_kernel<<<1, 512, 0, stream>>>(a, width);
         CUDA_CHECK(cudaGetLastError());
     }
-    const bool tree = a.queries == 1 && kpool && a.geom.top_k == Layout::tree_top_k;
-    if (tree) a.pool = Layout::leaf_count;
     const int workers = tree             ? a.pool
                         : a.queries <= 8 ? std::min(hw.sm_count * 2, 4 * a.pool)
                                          : a.pool;
@@ -1335,7 +1353,8 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
     }
     CUDA_CHECK(cudaGetLastError());
     if (tree)
-        CUDA_CHECK(pdl::launch_dependent({dim3(Layout::parent_count), dim3(512), 0, stream},
+        CUDA_CHECK(pdl::launch_dependent({dim3(static_cast<unsigned>(a.pool / Layout::fan_in)),
+                                          dim3(512), 0, stream},
                                          indexer_combine_kernel, a));
     if (width == 32)
         CUDA_CHECK(pdl::launch_dependent({dim3(unsigned(a.queries)), dim3(512), 0, stream},

@@ -849,6 +849,21 @@ struct ServingRuntime::Impl {
             finish_direct_session(sess->req_id);
             return;
         }
+        if (sess->decoder->tool_output_status() == frontend::ToolOutputStatus::Malformed) {
+            requests_failed.fetch_add(1, std::memory_order_relaxed);
+            log::warn("serve", "model emitted malformed tool call output",
+                      log::Context{{}, sess->req_id, -1});
+            if (!sess->headers_written) {
+                sess->stream->send_response(net::HttpResponse{
+                    422, "application/json", sess->thdrs,
+                    protocol::encode_error_json(422, "model_output_error",
+                                                "model emitted malformed tool call arguments")});
+            } else {
+                sess->stream->abort();
+            }
+            finish_direct_session(sess->req_id);
+            return;
+        }
         if (sess->creq.stream && !sess->stream->is_cancelled()) {
             if (!sess->headers_written) {
                 sess->headers_written = true;

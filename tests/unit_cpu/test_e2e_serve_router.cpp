@@ -1945,6 +1945,7 @@ TEST_CASE("Responses replays raw reasoning and stores mixed streams on serve and
             CHECK(first.ptr("/output/1/content/0/text").as_string() == "run");
 
             const std::string common = R"({"model":"qwen3-test","preserve_thinking":true,
+                "tool_constraints":"auto",
                 "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
                 "stream":true,)";
             const auto start =

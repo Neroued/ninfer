@@ -78,11 +78,28 @@ struct ChatMessage {
     [[nodiscard]] bool has_media() const noexcept { return !media.empty(); }
 };
 
+enum class ToolPromptField : std::uint8_t {
+    Name,
+    Description,
+    Parameters,
+    Strict,
+    InputExamples,
+};
+
 struct ToolDefinition {
     std::string name;
     std::string description;
     std::string parameters_json;
-    bool strict = false;
+    bool strict          = false;
+    bool has_description = false;
+    bool has_parameters  = false;
+    bool has_strict      = false;
+    std::optional<std::string> input_examples_json{};
+    // Received non-null prompt field order; empty falls back to canonical non-synthetic projection.
+    std::vector<ToolPromptField> prompt_fields{};
+    // Optional wire identity for Responses namespaced tools (reversible internal name <-> wire).
+    std::string wire_namespace{};
+    std::string wire_name{};
 };
 
 struct SamplingParams {
@@ -127,6 +144,7 @@ struct CanonicalRequest {
     std::vector<TokenId> raw_prompt_tokens{};
     std::vector<ToolDefinition> tools{};
     ToolChoice tool_choice{};
+    std::optional<ToolStrictLevel> tool_constraints{};
     std::optional<OutputConstraint> constraint{};
     SamplingParams sampling{};
     std::optional<std::string> previous_response_id{};

@@ -126,7 +126,7 @@ struct alignas(128) Nvfp4TmaSmem {
     static constexpr int kScaleTiles     = (Features + 127 - std::gcd(Features, 128) + 128) / 128;
     static constexpr int kConsWarps      = RowWarps * TokWarps;
     static constexpr bool kUseRegRedist  = (Gate || IsCsf32) && (kConsWarps == 8);
-    static constexpr int kProdWarps      = (Gate || IsCsf32) ? 4 : 1;
+    static constexpr int kProdWarps      = (IsCsf32 || kUseRegRedist) ? 4 : 1;
     static constexpr int kProdThreads    = kProdWarps * 32;
     static constexpr int kTotalThr       = kProdThreads + kConsWarps * 32;
 

@@ -43,7 +43,8 @@ void launch_nvfp4_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                                 const float* shared_coeff, const void* residual, void* out,
                                 DType out_dtype, MoeEpilogue epilogue, float* mid_fp32,
                                 bool enable_decode_pdl, bool compact_sm_schedule,
-                                cudaStream_t stream);
+                                cudaStream_t stream, bool wait_route_pdl = false,
+                                cudaEvent_t shared_ready_event = nullptr);
 
 // Medium / Large-M Persistent Grouped NVFP4 MMA (m16n8k64.mxf4nvf4).
 // Consumes either BF16 x (quantizing inline) OR pre-quantized (preq_codes, preq_scales, preq_scale_stride).
@@ -59,7 +60,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               MoeEpilogue epilogue, const Nvfp4MoeScratch& scratch, int sm_count,
                               std::size_t l2_bytes, int grouped_waves_per_sm,
                               int tma_min_avg_load, bool compact_sm_schedule, int tile_n,
-                              bool use_atomic, int dev, cudaStream_t stream);
+                              bool use_atomic, int dev, cudaStream_t stream,
+                              cudaEvent_t shared_ready_event = nullptr);
 
 // Warp-specialized SM120 TMA NVFP4 / NVFP4_MUL Grouped MMA (GateUp + Down, Swizzled & Csf32).
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,

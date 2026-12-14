@@ -219,8 +219,15 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
         need_packed_bf16 ? (A * H * sizeof(std::uint16_t) + A * sizeof(std::int32_t) + kWsAlign) : 0U;
     routed_acc.add(std::max({det_contrib, atomic_sum, packed_bf16}));
 
-    // 5. Shared output persists alongside routed stage; shared temp scratch is scoped & reclaimed first.
-    return sh.output_bytes + std::max(sh.temp_bytes, routed_acc.bytes);
+    // 5. Shared output persists alongside routed stage; for tokens <= 256, shared expert may run
+    //    concurrently on an auxiliary stream so reserve both shared temp and routed scratch.
+    constexpr std::int32_t kConcurrentSharedMaxTokens = 256;
+    const std::size_t sh_conc_tmp =
+        (shared.kind != SharedExpertKind::None)
+            ? shared_ffn_scratch_budget(shared, std::min(max_tokens, kConcurrentSharedMaxTokens))
+                  .temp_bytes
+            : 0U;
+    return sh.output_bytes + std::max(sh.temp_bytes, sh_conc_tmp + routed_acc.bytes);
 }
 
 std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubsetKind subset,
@@ -263,7 +270,14 @@ std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubse
         plan_route_tokens_workspace_bytes(spec.routing, min_tokens, max_tokens);
     const std::size_t routed_scratch = plan_routed_moe_workspace_bytes(
         spec.routed, spec.shared, subset, output_dtype, epilogue, min_tokens, max_tokens, hw);
-    acc.add(std::max(route_scratch, routed_scratch));
+    constexpr std::int32_t kConcurrentSharedMaxTokens = 256;
+    std::size_t sh_conc_total                         = 0U;
+    if (spec.shared.kind != SharedExpertKind::None) {
+        const auto sh_conc =
+            shared_ffn_scratch_budget(spec.shared, std::min(max_tokens, kConcurrentSharedMaxTokens));
+        sh_conc_total = sh_conc.output_bytes + sh_conc.temp_bytes;
+    }
+    acc.add(std::max(sh_conc_total + route_scratch, routed_scratch));
     return acc.bytes;
 }
 

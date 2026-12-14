@@ -715,7 +715,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               MoeEpilogue epilogue, const Nvfp4MoeScratch& scratch, int sm_count,
                               std::size_t l2_bytes, int grouped_waves_per_sm,
                               int tma_min_avg_load, bool compact_sm_schedule, int tile_n,
-                              bool use_atomic, int dev, cudaStream_t stream) {
+                              bool use_atomic, int dev, cudaStream_t stream,
+                              cudaEvent_t shared_ready_event) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     const std::int32_t K = spec.top_k;
@@ -875,6 +876,10 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
             });
         });
         CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (shared_ready_event != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready_event, 0));
     }
 
     if (use_atomic) {

@@ -716,7 +716,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               std::size_t l2_bytes, int grouped_waves_per_sm,
                               int tma_min_avg_load, bool compact_sm_schedule, int tile_n,
                               bool use_atomic, int dev, cudaStream_t stream,
-                              cudaEvent_t shared_ready_event) {
+                              cudaEvent_t shared_ready_event, bool wait_route_pdl,
+                              bool skip_finalize, bool routed_sum_already_zeroed) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     const std::int32_t K = spec.top_k;
@@ -731,8 +732,11 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                                    : (tile_n >= 64 ? 64
                                                    : (tile_n >= 32 ? 32
                                                                    : (tile_n >= 16 ? 16 : 8))));
-    launch_moe_grouping(route_ids, route_weights, tokens, E, K, eff_tile_n, subset, validity,
-                        hit_counter, scratch.grp, stream);
+    const bool per_assignment = per_assignment_input(experts.calibration);
+    const bool need_input_quant = !per_assignment && (!preq_codes || !preq_scales);
+    const bool grp_armed_pdl = launch_moe_grouping(
+        route_ids, route_weights, tokens, E, K, eff_tile_n, subset, validity, hit_counter,
+        scratch.grp, stream, wait_route_pdl, need_input_quant);
 
     const std::uint8_t* in_codes  = preq_codes;
     const std::uint8_t* in_scales = preq_scales;
@@ -741,8 +745,9 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const float in_quant_div =
         (in_codes && in_scales && preq_divisor > 0.0F) ? preq_divisor : 0.0F;
 
-    const bool fuse_zero_in_quant = use_atomic && (!in_codes || !in_scales);
-    const bool per_assignment = per_assignment_input(experts.calibration);
+    const bool fuse_zero_in_quant =
+        use_atomic && !routed_sum_already_zeroed && (!in_codes || !in_scales);
+    const bool sum_is_zeroed = routed_sum_already_zeroed || fuse_zero_in_quant;
     if (per_assignment) {
         in_scale_stride = static_cast<int>(common::nvfp4_sorted_scale_stride(H));
         launch_nvfp4_quantize_assignments(x_bf16, tokens, H, K, route_ids, experts.calibration,
@@ -753,7 +758,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         in_scale_stride = ((H >> 4) + 7) & ~7;
         launch_nvfp4_quantize_input(x_bf16, tokens, H, in_quant_div, experts.calibration, validity,
                                     scratch.in_codes, scratch.in_scales, in_scale_stride,
-                                    fuse_zero_in_quant ? scratch.routed_sum : nullptr, stream);
+                                    fuse_zero_in_quant ? scratch.routed_sum : nullptr, stream,
+                                    grp_armed_pdl);
         in_codes  = scratch.in_codes;
         in_scales = scratch.in_scales;
     }
@@ -768,7 +774,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         launch_nvfp4_tma_grouped_pair(in_codes, in_scales, in_scale_stride, in_quant_div,
                                       mid_scale_stride, tokens, spec, experts, scratch,
                                       tma_cols, sm_count, l2_bytes, dev, stream,
-                                      fuse_zero_in_quant);
+                                      sum_is_zeroed);
     } else {
         const bool small_sm   = compact_sm_schedule;
         const std::int64_t avg_load =
@@ -841,7 +847,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         });
         CUDA_CHECK(cudaGetLastError());
 
-        if (use_atomic && !fuse_zero_in_quant) {
+        if (use_atomic && !sum_is_zeroed) {
             launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H,
                                     stream);
         }
@@ -883,8 +889,10 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     }
 
     if (use_atomic) {
-        launch_finalize_routed_sum(scratch.routed_sum, shared_out, shared_coeff, residual, out,
-                                   out_dtype, epilogue, validity, H, tokens, stream);
+        if (!skip_finalize) {
+            launch_finalize_routed_sum(scratch.routed_sum, shared_out, shared_coeff, residual, out,
+                                       out_dtype, epilogue, validity, H, tokens, stream);
+        }
     } else {
         launch_combine_contributions(scratch.contributions, route_ids, nullptr, subset,
                                      shared_out, shared_coeff, residual, out, out_dtype, epilogue,

@@ -227,7 +227,20 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
             ? shared_ffn_scratch_budget(shared, std::min(max_tokens, kConcurrentSharedMaxTokens))
                   .temp_bytes
             : 0U;
-    return sh.output_bytes + std::max(sh.temp_bytes, sh_conc_tmp + routed_acc.bytes);
+    const std::size_t sh_deferred =
+        (shared.kind != SharedExpertKind::None) ? (atomic_sum + kWsAlign + sh.temp_bytes) : 0U;
+    // Dual-quantized deferred FP8 shared expert keeps only its quantized intermediate (mid_codes +
+    // mid_scales) live alongside routed_acc; sh_out is not allocated in that mode.
+    const std::size_t sh_live_mid =
+        (shared.kind != SharedExpertKind::None)
+            ? (moe_align_up(T * static_cast<std::size_t>(shared.ffn.intermediate), kWsAlign) +
+               moe_align_up(T * ((static_cast<std::size_t>(shared.ffn.intermediate) + 63U) / 64U) *
+                                sizeof(float),
+                            kWsAlign))
+            : 0U;
+    return std::max(sh_deferred,
+                    std::max(sh.output_bytes, sh_live_mid) +
+                        std::max(sh.temp_bytes, sh_conc_tmp + routed_acc.bytes));
 }
 
 std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubsetKind subset,

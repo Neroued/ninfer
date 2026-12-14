@@ -214,8 +214,7 @@ void eval_shared_expert_body(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         const bool is_mx    = (spec.ffn.gate_up_qtype == QType::MXFP8);
         const bool is_row   = (spec.ffn.gate_up_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
                                spec.ffn.down_qtype == QType::FP8_E4M3FN_ROW_BF16);
-        const int sh_fp8_lim =
-            is_row ? (pol.compact_sm_schedule ? 16 : 32) : pol.fp8_small_t_limit;
+        const int sh_fp8_lim = is_row ? 4 : pol.fp8_small_t_limit;
         if (common::moe_requires_a16(spec.ffn) || tokens <= sh_fp8_lim) {
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
@@ -330,9 +329,17 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     SharedJoinGuard local_shared_guard{};
     SharedJoinGuard* active_shared_guard = prelaunched_shared_guard;
     const __nv_bfloat16* shared_out      = prelaunched_shared_out;
-    if (shared_out == nullptr && !fuse_int_q8_shared && shared.kind != SharedExpertKind::None) {
-        const bool is_nvfp4_pair = common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) &&
-                                   common::is_moe_nvfp4_qtype(spec.ffn.down_qtype);
+    const bool is_nvfp4_pair = common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) &&
+                               common::is_moe_nvfp4_qtype(spec.ffn.down_qtype);
+    const bool defer_fused_fp8_shared =
+        (shared_out == nullptr) && !fuse_int_q8_shared && (shared.kind != SharedExpertKind::None) &&
+        (subset.kind != ExpertSubsetKind::None) && is_nvfp4_pair && !force_a16 &&
+        (tokens > kConcurrentSharedMaxTokens) && (tokens >= pol.atomic_t_thresh) &&
+        (out.dtype == DType::BF16) && (x_bf16 != nullptr) &&
+        !common::moe_requires_a16(shared_spec.ffn) &&
+        sm12x::moe::can_use_fp8_row_shared_tma(shared_spec.ffn, shared.weights);
+    if (shared_out == nullptr && !fuse_int_q8_shared && !defer_fused_fp8_shared &&
+        shared.kind != SharedExpertKind::None) {
         if (subset.kind != ExpertSubsetKind::None && is_nvfp4_pair &&
             tokens <= kConcurrentSharedMaxTokens && x_bf16 != nullptr) {
             shared_out = launch_shared_expert_concurrent(x_bf16, tokens, shared_spec, shared,
@@ -410,50 +417,118 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         }
 
         Nvfp4MoeScratch sc{};
-        sc.grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
         const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
         const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
-        if (!per_assignment && !has_preq_a4) {
-            const std::size_t in_ss = ((H >> 4) + 7U) & ~7U;
-            sc.in_codes  = reinterpret_cast<std::uint8_t*>(
-                ws.alloc_bytes(static_cast<std::size_t>(tokens) * (H >> 1)).data);
-            sc.in_scales = reinterpret_cast<std::uint8_t*>(
-                ws.alloc_bytes(static_cast<std::size_t>(tokens) * in_ss).data);
-        }
-        const std::size_t mid_ss = ((I >> 4) + 15U) & ~15U;
-        sc.mid_codes  = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (I >> 1)).data);
-        sc.mid_scales = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * mid_ss).data);
-
         const bool use_atomic = (tokens >= pol.atomic_t_thresh);
-        if (per_assignment ||
-            sm12x::moe::select_nvfp4_tma_cols(spec, experts.bank,
-                                               has_preq_a4 ? preq.scale_tile_tokens : 0, tokens,
-                                               use_atomic, pol.nvfp4_tma_min_avg_load) > 0) {
-            const std::size_t g_ss = common::nvfp4_sorted_scale_stride(H);
-            sc.gathered_codes =
-                reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
-            sc.gathered_scales =
-                reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * g_ss).data);
-        }
         if (use_atomic) {
             sc.routed_sum = reinterpret_cast<float*>(
                 ws.alloc_bytes(static_cast<std::size_t>(tokens) * H * sizeof(float)).data);
-        } else {
-            sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
         }
-        const int tile_n =
-            choose_grouped_tile_n(tokens, spec.top_k, spec.experts, pol.compact_sm_schedule);
-        sm12x::moe::launch_nvfp4_grouped_mma(
-            x_bf16, has_preq_a4 ? preq.codes : nullptr,
-            has_preq_a4 ? static_cast<const std::uint8_t*>(preq.scales) : nullptr,
-            has_preq_a4 ? preq.scale_stride : 0, has_preq_a4 ? preq.scale_tile_tokens : 0, has_preq_a4 ? preq.nvfp4_divisor : 1.0F, tokens,
-            spec, experts, route_ids, route_weights, dsubset, validity, opts.hit_counter,
-            shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
-            exec.multiprocessor_count(), pol.hw.l2_bytes, pol.grouped_waves_per_sm,
-            pol.nvfp4_tma_min_avg_load, pol.compact_sm_schedule, tile_n, use_atomic,
-            exec.device_id(), cuda_stream_of(exec),
-            active_shared_guard ? active_shared_guard->event() : nullptr);
-        if (active_shared_guard) { active_shared_guard->mark_joined(); }
+        const bool fuse_dual_quant = defer_fused_fp8_shared && !per_assignment && !has_preq_a4 &&
+                                     (H >= 512U) && (H <= 4096U) && ((H % 512U) == 0U) &&
+                                     (shared_spec.ffn.hidden == spec.ffn.hidden);
+        std::uint8_t* sh_mid_codes = nullptr;
+        float* sh_mid_scales       = nullptr;
+        if (fuse_dual_quant) {
+            const std::size_t T  = static_cast<std::size_t>(tokens);
+            const std::size_t sI = static_cast<std::size_t>(shared_spec.ffn.intermediate);
+            sh_mid_codes         = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * sI).data);
+            sh_mid_scales =
+                reinterpret_cast<float*>(ws.alloc_bytes(T * (sI >> 6) * sizeof(float)).data);
+        }
+        {
+            auto routed_scope = ws.scope();
+            sc.grp            = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+            std::int32_t dual_in_ss = 0;
+            if (!per_assignment && !has_preq_a4) {
+                const std::size_t in_ss = ((H >> 4) + 7U) & ~7U;
+                dual_in_ss              = static_cast<std::int32_t>(in_ss);
+                sc.in_codes             = reinterpret_cast<std::uint8_t*>(
+                    ws.alloc_bytes(static_cast<std::size_t>(tokens) * (H >> 1)).data);
+                sc.in_scales = reinterpret_cast<std::uint8_t*>(
+                    ws.alloc_bytes(static_cast<std::size_t>(tokens) * in_ss).data);
+            }
+            if (fuse_dual_quant) {
+                auto pre_sh_scope    = ws.scope();
+                const std::size_t T  = static_cast<std::size_t>(tokens);
+                auto* sh_in_codes    = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * H).data);
+                auto* sh_in_scales   = reinterpret_cast<float*>(ws.alloc_bytes(T * sizeof(float)).data);
+                sm12x::moe::launch_nvfp4_quantize_input(
+                    x_bf16, tokens, spec.ffn.hidden, 0.0F, experts.calibration, validity,
+                    sc.in_codes, sc.in_scales, dual_in_ss, sc.routed_sum, cuda_stream_of(exec),
+                    false, sh_in_codes, sh_in_scales);
+                // Consume L2-hot shared FP8 activations before routed experts stream through L2.
+                (void)sm12x::moe::launch_fp8_row_shared_tma_gate_up(
+                    x_bf16, tokens, shared_spec.ffn, shared.weights, validity, sh_in_codes,
+                    sh_in_scales, sh_mid_codes, sh_mid_scales, exec.device_id(),
+                    cuda_stream_of(exec), /*input_prequantized=*/true);
+            }
+            const std::size_t mid_ss = ((I >> 4) + 15U) & ~15U;
+            sc.mid_codes             = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (I >> 1)).data);
+            sc.mid_scales            = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * mid_ss).data);
+            if (per_assignment ||
+                sm12x::moe::select_nvfp4_tma_cols(spec, experts.bank,
+                                                   has_preq_a4 ? preq.scale_tile_tokens : 0, tokens,
+                                                   use_atomic, pol.nvfp4_tma_min_avg_load) > 0) {
+                const std::size_t g_ss = common::nvfp4_sorted_scale_stride(H);
+                sc.gathered_codes =
+                    reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
+                sc.gathered_scales =
+                    reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * g_ss).data);
+            }
+            if (!use_atomic) {
+                sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
+            }
+            const int tile_n =
+                choose_grouped_tile_n(tokens, spec.top_k, spec.experts, pol.compact_sm_schedule);
+            const std::uint8_t* preq_c =
+                has_preq_a4 ? preq.codes : (fuse_dual_quant ? sc.in_codes : nullptr);
+            const std::uint8_t* preq_s =
+                has_preq_a4 ? static_cast<const std::uint8_t*>(preq.scales)
+                            : (fuse_dual_quant ? sc.in_scales : nullptr);
+            const std::int32_t preq_ss =
+                has_preq_a4 ? preq.scale_stride : (fuse_dual_quant ? dual_in_ss : 0);
+            const std::int32_t preq_tt = has_preq_a4 ? preq.scale_tile_tokens : 0;
+            const float preq_div       = has_preq_a4 ? preq.nvfp4_divisor : 0.0F;
+            sm12x::moe::launch_nvfp4_grouped_mma(
+                x_bf16, preq_c, preq_s, preq_ss, preq_tt, preq_div, tokens, spec, experts,
+                route_ids, route_weights, dsubset, validity, opts.hit_counter, shared_out,
+                shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
+                exec.multiprocessor_count(), pol.hw.l2_bytes, pol.grouped_waves_per_sm,
+                pol.nvfp4_tma_min_avg_load, pol.compact_sm_schedule, tile_n, use_atomic,
+                exec.device_id(), cuda_stream_of(exec),
+                active_shared_guard ? active_shared_guard->event() : nullptr, wait_route_pdl,
+                defer_fused_fp8_shared, fuse_dual_quant);
+            if (active_shared_guard) { active_shared_guard->mark_joined(); }
+        }
+        if (defer_fused_fp8_shared) {
+            const sm12x::moe::Fp8RowSharedEpilogue sh_ep{
+                .routed_sum   = sc.routed_sum,
+                .shared_coeff = shared_coeff,
+                .residual     = static_cast<const __nv_bfloat16*>(res_ptr),
+                .add_residual = (epilogue == MoeEpilogue::AddResidual),
+            };
+            if (fuse_dual_quant) {
+                (void)sm12x::moe::launch_fp8_row_shared_tma_down(
+                    tokens, shared_spec.ffn, shared.weights, validity, sh_mid_codes, sh_mid_scales,
+                    static_cast<__nv_bfloat16*>(out.data), exec.device_id(), cuda_stream_of(exec),
+                    sh_ep);
+            } else {
+                auto sh_scope        = ws.scope();
+                const std::size_t T  = static_cast<std::size_t>(tokens);
+                const std::size_t sH = static_cast<std::size_t>(shared_spec.ffn.hidden);
+                const std::size_t sI = static_cast<std::size_t>(shared_spec.ffn.intermediate);
+                auto* in_codes       = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * sH).data);
+                auto* in_scales      = reinterpret_cast<float*>(ws.alloc_bytes(T * sizeof(float)).data);
+                auto* mid_codes      = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * sI).data);
+                auto* mid_scales =
+                    reinterpret_cast<float*>(ws.alloc_bytes(T * (sI >> 6) * sizeof(float)).data);
+                (void)sm12x::moe::launch_fp8_row_shared_tma(
+                    x_bf16, tokens, shared_spec.ffn, shared.weights, validity, in_codes, in_scales,
+                    mid_codes, mid_scales, static_cast<__nv_bfloat16*>(out.data), exec.device_id(),
+                    cuda_stream_of(exec), sh_ep);
+            }
+        }
         return;
     }
 

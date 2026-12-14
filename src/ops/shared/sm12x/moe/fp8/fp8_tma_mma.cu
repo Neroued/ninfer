@@ -1311,6 +1311,70 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
 
 namespace {
 
+template <int MaxChunks>
+__global__ __launch_bounds__(256, 4) void fp8_row_shared_quantize_regcache_kernel(
+    const __nv_bfloat16* __restrict__ x, std::int32_t hidden, std::int32_t tokens,
+    DeviceValidity validity, std::uint8_t* __restrict__ out_codes,
+    float* __restrict__ out_scales) {
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.x);
+    if (t >= tokens) { return; }
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    auto* dst      = out_codes + static_cast<std::int64_t>(t) * hidden;
+    if (!validity.is_valid(t, tokens)) {
+        for (int i = tid * 16; i < hidden; i += 256 * 16) {
+            common::store_vec(dst + i, make_uint4(0U, 0U, 0U, 0U));
+        }
+        if (tid == 0) { out_scales[t] = 0.0F; }
+        return;
+    }
+
+    const auto* src = x + static_cast<std::int64_t>(t) * hidden;
+    uint4 cached[MaxChunks];
+    float amax = 0.0F;
+#pragma unroll
+    for (int c = 0; c < MaxChunks; ++c) {
+        const int i = (tid + c * 256) * 8;
+        if (i < hidden) {
+            cached[c]    = common::load_vec<uint4>(src + i);
+            const auto p = common::load_vec<common::Bf16x8Pack>(&cached[c]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 v = __bfloat1622float2(p.pair[k]);
+                amax           = fmaxf(amax, fmaxf(fabsf(v.x), fabsf(v.y)));
+            }
+        }
+    }
+    __shared__ float smax[8];
+    __shared__ float sc_s;
+    amax = common::warp_max(amax);
+    if (lane == 0) { smax[warp] = amax; }
+    __syncthreads();
+    if (warp == 0) {
+        const float top = common::warp_max(lane < 8 ? smax[lane] : 0.0F);
+        if (lane == 0) { out_scales[t] = sc_s = top / 448.0F; }
+    }
+    __syncthreads();
+
+    const float inv = sc_s > 0.0F ? (1.0F / sc_s) : 0.0F;
+#pragma unroll
+    for (int c = 0; c < MaxChunks; ++c) {
+        const int i = (tid + c * 256) * 8;
+        if (i < hidden) {
+            const auto p = common::load_vec<common::Bf16x8Pack>(&cached[c]);
+            alignas(8) std::uint16_t packed[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 v = __bfloat1622float2(p.pair[k]);
+                packed[k]      = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv),
+                                                          __NV_SATFINITE, __NV_E4M3);
+            }
+            common::store_vec(dst + i, common::load_vec<uint2>(packed));
+        }
+    }
+}
+
 __global__ __launch_bounds__(256) void fp8_row_shared_quantize_input_kernel(
     const __nv_bfloat16* __restrict__ x, std::int32_t hidden, std::int32_t tokens,
     DeviceValidity validity, std::uint8_t* __restrict__ out_codes,
@@ -1532,21 +1596,26 @@ fp8_row_shared_tma_gate_up_kernel(const __grid_constant__ Fp8RowSharedMaps maps,
     }
 }
 
-template <int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks>
+template <int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks, bool FusedEpilogue = false>
 __global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void
 fp8_row_shared_tma_down_kernel(const __grid_constant__ Fp8RowSharedMaps maps,
                                const float* __restrict__ mid_scales,
                                const __nv_bfloat16* __restrict__ down_scales,
                                DeviceValidity validity, __nv_bfloat16* __restrict__ out_bf16,
-                               int hidden, int intermediate, int tokens) {
+                               int hidden, int intermediate, int tokens,
+                               Fp8RowSharedEpilogue ep) {
     constexpr int kBK            = 128;
     constexpr int kConsumerWarps = WarpsT * WarpsR;
+    constexpr int kTotalWarps    = kConsumerWarps + 1;
     constexpr int kWarpT         = BT / WarpsT;
     constexpr int kWarpR         = BR / WarpsR;
     constexpr int kMmaT          = kWarpT / 16;
     constexpr int kMmaR          = kWarpR / 8;
     constexpr int kOpBytes       = Stages * (BT + BR) * kBK;
     constexpr int kOpAligned     = (kOpBytes + 127) / 128 * 128;
+    constexpr int kOutStride     = BR + 4;
+    static_assert(BR == 64 || BR == 128);
+    static_assert(BT * kOutStride * static_cast<int>(sizeof(float)) <= kOpAligned);
 
     const int tid      = static_cast<int>(threadIdx.x);
     const int row0     = static_cast<int>(blockIdx.x) * BR;
@@ -1570,6 +1639,7 @@ fp8_row_shared_tma_down_kernel(const __grid_constant__ Fp8RowSharedMaps maps,
     }
     __syncthreads();
 
+    float acc[kMmaT][kMmaR][4]{};
     if (tid < 32) {
         if (tid == 0) {
             for (int kt = 0; kt < k_steps; ++kt) {
@@ -1582,99 +1652,199 @@ fp8_row_shared_tma_down_kernel(const __grid_constant__ Fp8RowSharedMaps maps,
                 common::tma_load_2d(w_buf + st * BR * kBK, &maps.w_map, kt * kBK, row0, full + st);
             }
         }
-        return;
-    }
+    } else {
+        const int c_warp = (tid - 32) >> 5;
+        const int lane   = tid & 31;
+        const int wt     = c_warp / WarpsR;
+        const int wr     = c_warp % WarpsR;
 
-    const int c_warp = (tid - 32) >> 5;
-    const int lane   = tid & 31;
-    const int wt     = c_warp / WarpsR;
-    const int wr     = c_warp % WarpsR;
-
-    float acc[kMmaT][kMmaR][4]{};
-    for (int kt = 0; kt < k_steps; ++kt) {
-        const int st   = kt % Stages;
-        const auto* xs = x_buf + st * BT * kBK;
-        const auto* ws = w_buf + st * BR * kBK;
-        common::cta_mbarrier_wait(full + st, (kt / Stages) & 1U);
+        for (int kt = 0; kt < k_steps; ++kt) {
+            const int st   = kt % Stages;
+            const auto* xs = x_buf + st * BT * kBK;
+            const auto* ws = w_buf + st * BR * kBK;
+            common::cta_mbarrier_wait(full + st, (kt / Stages) & 1U);
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            float p[kMmaT][kMmaR][4]{};
+            for (int half = 0; half < 2; ++half) {
+                float p[kMmaT][kMmaR][4]{};
 #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int step = half * 2 + sub;
-                unsigned a_frag[kMmaT][4];
-#pragma unroll
-                for (int mt = 0; mt < kMmaT; ++mt) {
-                    const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                    const int k = step * 32 + (lane >> 4) * 16;
-                    common::ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3],
-                                        common::smem_addr(xs + tma_swizzle_128b(r, k)));
-                }
-#pragma unroll
-                for (int mr = 0; mr < kMmaR; ++mr) {
-                    const int r = wr * kWarpR + mr * 8 + (lane & 7);
-                    const int k = step * 32 + ((lane >> 3) & 1) * 16;
-                    unsigned b0, b1;
-                    common::ldmatrix_x2(b0, b1, common::smem_addr(ws + tma_swizzle_128b(r, k)));
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int step = half * 2 + sub;
+                    unsigned a_frag[kMmaT][4];
 #pragma unroll
                     for (int mt = 0; mt < kMmaT; ++mt) {
-                        auto& d = p[mt][mr];
-                        common::mma_fp8_e4m3(d[0], d[1], d[2], d[3], a_frag[mt][0], a_frag[mt][1],
-                                             a_frag[mt][2], a_frag[mt][3], b0, b1);
+                        const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                        const int k = step * 32 + (lane >> 4) * 16;
+                        common::ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2],
+                                            a_frag[mt][3],
+                                            common::smem_addr(xs + tma_swizzle_128b(r, k)));
+                    }
+#pragma unroll
+                    for (int mr = 0; mr < kMmaR; ++mr) {
+                        const int r = wr * kWarpR + mr * 8 + (lane & 7);
+                        const int k = step * 32 + ((lane >> 3) & 1) * 16;
+                        unsigned b0, b1;
+                        common::ldmatrix_x2(b0, b1,
+                                            common::smem_addr(ws + tma_swizzle_128b(r, k)));
+#pragma unroll
+                        for (int mt = 0; mt < kMmaT; ++mt) {
+                            auto& d = p[mt][mr];
+                            common::mma_fp8_e4m3(d[0], d[1], d[2], d[3], a_frag[mt][0],
+                                                 a_frag[mt][1], a_frag[mt][2], a_frag[mt][3], b0,
+                                                 b1);
+                        }
+                    }
+                }
+                const int g_idx = kt * 2 + half;
+#pragma unroll
+                for (int mt = 0; mt < kMmaT; ++mt) {
+                    const int t0 = tok0 + wt * kWarpT + mt * 16 + (lane >> 2);
+                    const int t1 = t0 + 8;
+                    const float ms0 =
+                        (t0 < tokens)
+                            ? mid_scales[static_cast<std::int64_t>(t0) * num_grps + g_idx]
+                            : 0.0F;
+                    const float ms1 =
+                        (t1 < tokens)
+                            ? mid_scales[static_cast<std::int64_t>(t1) * num_grps + g_idx]
+                            : 0.0F;
+#pragma unroll
+                    for (int mr = 0; mr < kMmaR; ++mr) {
+                        acc[mt][mr][0] = fmaf(p[mt][mr][0], ms0, acc[mt][mr][0]);
+                        acc[mt][mr][1] = fmaf(p[mt][mr][1], ms0, acc[mt][mr][1]);
+                        acc[mt][mr][2] = fmaf(p[mt][mr][2], ms1, acc[mt][mr][2]);
+                        acc[mt][mr][3] = fmaf(p[mt][mr][3], ms1, acc[mt][mr][3]);
                     }
                 }
             }
-            const int g_idx = kt * 2 + half;
-#pragma unroll
-            for (int mt = 0; mt < kMmaT; ++mt) {
-                const int t0    = tok0 + wt * kWarpT + mt * 16 + (lane >> 2);
-                const int t1    = t0 + 8;
-                const float ms0 = (t0 < tokens)
-                                      ? mid_scales[static_cast<std::int64_t>(t0) * num_grps + g_idx]
-                                      : 0.0F;
-                const float ms1 = (t1 < tokens)
-                                      ? mid_scales[static_cast<std::int64_t>(t1) * num_grps + g_idx]
-                                      : 0.0F;
-#pragma unroll
-                for (int mr = 0; mr < kMmaR; ++mr) {
-                    acc[mt][mr][0] = fmaf(p[mt][mr][0], ms0, acc[mt][mr][0]);
-                    acc[mt][mr][1] = fmaf(p[mt][mr][1], ms0, acc[mt][mr][1]);
-                    acc[mt][mr][2] = fmaf(p[mt][mr][2], ms1, acc[mt][mr][2]);
-                    acc[mt][mr][3] = fmaf(p[mt][mr][3], ms1, acc[mt][mr][3]);
-                }
-            }
+            __syncwarp();
+            if (lane == 0) { common::cta_mbarrier_arrive(empty + st); }
         }
-        __syncwarp();
-        if (lane == 0) { common::cta_mbarrier_arrive(empty + st); }
     }
 
-    float2 wsc[kMmaR];
-#pragma unroll
-    for (int mr = 0; mr < kMmaR; ++mr) {
-        const int r = row0 + wr * kWarpR + mr * 8 + 2 * (lane & 3);
-        wsc[mr]     = __bfloat1622float2(common::load_vec<__nv_bfloat162>(down_scales + r));
-    }
-#pragma unroll
-    for (int mt = 0; mt < kMmaT; ++mt) {
-        const int t0   = tok0 + wt * kWarpT + mt * 16 + (lane >> 2);
-        const int t1   = t0 + 8;
-        const bool ok0 = (t0 < tokens) && validity.is_valid(t0, tokens);
-        const bool ok1 = (t1 < tokens) && validity.is_valid(t1, tokens);
+    // Repurpose SMEM as a row-major FP32 staging tile so epilogue loads (routed_sum, residual)
+    // and BF16 output stores execute 100% coalesced across all warps (128B/256B/512B per warp).
+    __syncthreads();
+    auto* out_s = reinterpret_cast<float*>(smem);
+
+    if (tid >= 32) {
+        const int c_warp = (tid - 32) >> 5;
+        const int lane   = tid & 31;
+        const int wt     = c_warp / WarpsR;
+        const int wr     = c_warp % WarpsR;
+        float2 wsc[kMmaR];
 #pragma unroll
         for (int mr = 0; mr < kMmaR; ++mr) {
-            const int r   = row0 + wr * kWarpR + mr * 8 + 2 * (lane & 3);
-            const auto& v = acc[mt][mr];
-            if (t0 < tokens) {
-                const __nv_bfloat162 out2 =
-                    ok0 ? __floats2bfloat162_rn(v[0] * wsc[mr].x, v[1] * wsc[mr].y)
-                        : __floats2bfloat162_rn(0.0F, 0.0F);
-                common::store_vec(out_bf16 + static_cast<std::int64_t>(t0) * hidden + r, out2);
+            const int lr = wr * kWarpR + mr * 8 + 2 * (lane & 3);
+            wsc[mr] = __bfloat1622float2(common::load_vec<__nv_bfloat162>(down_scales + row0 + lr));
+        }
+#pragma unroll
+        for (int mt = 0; mt < kMmaT; ++mt) {
+            const int lt0 = wt * kWarpT + mt * 16 + (lane >> 2);
+            const int lt1 = lt0 + 8;
+#pragma unroll
+            for (int mr = 0; mr < kMmaR; ++mr) {
+                const int lr  = wr * kWarpR + mr * 8 + 2 * (lane & 3);
+                const auto& v = acc[mt][mr];
+                common::store_vec(out_s + lt0 * kOutStride + lr,
+                                  make_float2(v[0] * wsc[mr].x, v[1] * wsc[mr].y));
+                common::store_vec(out_s + lt1 * kOutStride + lr,
+                                  make_float2(v[2] * wsc[mr].x, v[3] * wsc[mr].y));
             }
-            if (t1 < tokens) {
-                const __nv_bfloat162 out2 =
-                    ok1 ? __floats2bfloat162_rn(v[2] * wsc[mr].x, v[3] * wsc[mr].y)
-                        : __floats2bfloat162_rn(0.0F, 0.0F);
-                common::store_vec(out_bf16 + static_cast<std::int64_t>(t1) * hidden + r, out2);
+        }
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int lt = warp; lt < BT; lt += kTotalWarps) {
+        const int t = tok0 + lt;
+        if (t >= tokens) { continue; }
+        const bool ok  = validity.is_valid(t, tokens);
+        const float sc = (FusedEpilogue && ok && ep.shared_coeff) ? ep.shared_coeff[t] : 1.0F;
+        if constexpr (BR == 128) {
+            const int col           = lane * 4;
+            const std::int64_t off  = static_cast<std::int64_t>(t) * hidden + row0 + col;
+            if constexpr (FusedEpilogue) {
+                if (ok) {
+                    const float4 sv = common::load_vec<float4>(out_s + lt * kOutStride + col);
+                    float y0        = sv.x * sc;
+                    float y1        = sv.y * sc;
+                    float y2        = sv.z * sc;
+                    float y3        = sv.w * sc;
+                    if (ep.routed_sum) {
+                        const float4 rs = common::load_vec<float4>(ep.routed_sum + off);
+                        y0 += rs.x;
+                        y1 += rs.y;
+                        y2 += rs.z;
+                        y3 += rs.w;
+                    }
+                    if (ep.add_residual) {
+                        const uint2 rb  = common::load_vec<uint2>(ep.residual + off);
+                        const float2 r0 = common::bf16x2_bits_to_float2(rb.x);
+                        const float2 r1 = common::bf16x2_bits_to_float2(rb.y);
+                        y0 += r0.x;
+                        y1 += r0.y;
+                        y2 += r1.x;
+                        y3 += r1.y;
+                    }
+                    const __nv_bfloat162 b0 = __floats2bfloat162_rn(y0, y1);
+                    const __nv_bfloat162 b1 = __floats2bfloat162_rn(y2, y3);
+                    const uint2 packed      = make_uint2(*reinterpret_cast<const unsigned*>(&b0),
+                                                         *reinterpret_cast<const unsigned*>(&b1));
+                    common::store_vec(out_bf16 + off, packed);
+                } else if (ep.add_residual) {
+                    if (ep.residual != out_bf16) {
+                        common::store_vec(out_bf16 + off,
+                                          common::load_vec<uint2>(ep.residual + off));
+                    }
+                } else {
+                    common::store_vec(out_bf16 + off, make_uint2(0U, 0U));
+                }
+            } else {
+                if (ok) {
+                    const float4 sv         = common::load_vec<float4>(out_s + lt * kOutStride + col);
+                    const __nv_bfloat162 b0 = __floats2bfloat162_rn(sv.x, sv.y);
+                    const __nv_bfloat162 b1 = __floats2bfloat162_rn(sv.z, sv.w);
+                    const uint2 packed      = make_uint2(*reinterpret_cast<const unsigned*>(&b0),
+                                                         *reinterpret_cast<const unsigned*>(&b1));
+                    common::store_vec(out_bf16 + off, packed);
+                } else {
+                    common::store_vec(out_bf16 + off, make_uint2(0U, 0U));
+                }
+            }
+        } else {
+            const int col          = lane * 2;
+            const std::int64_t off = static_cast<std::int64_t>(t) * hidden + row0 + col;
+            if constexpr (FusedEpilogue) {
+                if (ok) {
+                    const float2 sv = common::load_vec<float2>(out_s + lt * kOutStride + col);
+                    float y0        = sv.x * sc;
+                    float y1        = sv.y * sc;
+                    if (ep.routed_sum) {
+                        const float2 rs = common::load_vec<float2>(ep.routed_sum + off);
+                        y0 += rs.x;
+                        y1 += rs.y;
+                    }
+                    if (ep.add_residual) {
+                        const float2 r2 = __bfloat1622float2(
+                            common::load_vec<__nv_bfloat162>(ep.residual + off));
+                        y0 += r2.x;
+                        y1 += r2.y;
+                    }
+                    common::store_vec(out_bf16 + off, __floats2bfloat162_rn(y0, y1));
+                } else if (ep.add_residual) {
+                    if (ep.residual != out_bf16) {
+                        common::store_vec(out_bf16 + off,
+                                          common::load_vec<__nv_bfloat162>(ep.residual + off));
+                    }
+                } else {
+                    common::store_vec(out_bf16 + off, __floats2bfloat162_rn(0.0F, 0.0F));
+                }
+            } else {
+                const float2 sv =
+                    ok ? common::load_vec<float2>(out_s + lt * kOutStride + col)
+                       : make_float2(0.0F, 0.0F);
+                common::store_vec(out_bf16 + off, __floats2bfloat162_rn(sv.x, sv.y));
             }
         }
     }
@@ -1682,30 +1852,51 @@ fp8_row_shared_tma_down_kernel(const __grid_constant__ Fp8RowSharedMaps maps,
 
 } // namespace
 
-bool launch_fp8_row_shared_tma(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,
-                               const SharedExpertWeights& weights, DeviceValidity validity,
-                               std::uint8_t* in_codes, float* in_scales, std::uint8_t* mid_codes,
-                               float* mid_scales, __nv_bfloat16* out_bf16, int dev,
-                               cudaStream_t stream) {
+bool can_use_fp8_row_shared_tma(const MoeFfnSpec& spec,
+                                const SharedExpertWeights& weights) noexcept {
     const std::int32_t H = spec.hidden;
     const std::int32_t I = spec.intermediate;
+    if (spec.gate_up_qtype != QType::FP8_E4M3FN_ROW_BF16 ||
+        spec.down_qtype != QType::FP8_E4M3FN_ROW_BF16) {
+        return false;
+    }
     if (H < 128 || I < 128 || (H % 128) != 0 || (I % 128) != 0) { return false; }
     if ((reinterpret_cast<std::uintptr_t>(weights.gate_up.qdata) & 15U) != 0U ||
         (reinterpret_cast<std::uintptr_t>(weights.down.qdata) & 15U) != 0U) {
         return false;
     }
+    return true;
+}
 
-    fp8_row_shared_quantize_input_kernel<<<tokens, 256, 0, stream>>>(x, H, tokens, validity,
-                                                                     in_codes, in_scales);
-    CUDA_CHECK(cudaGetLastError());
+bool launch_fp8_row_shared_tma_gate_up(const __nv_bfloat16* x, std::int32_t tokens,
+                                       const MoeFfnSpec& spec, const SharedExpertWeights& weights,
+                                       DeviceValidity validity, std::uint8_t* in_codes,
+                                       float* in_scales, std::uint8_t* mid_codes,
+                                       float* mid_scales, int dev, cudaStream_t stream,
+                                       bool input_prequantized) {
+    if (!can_use_fp8_row_shared_tma(spec, weights)) { return false; }
+    const std::int32_t H = spec.hidden;
+    const std::int32_t I = spec.intermediate;
+
+    if (!input_prequantized) {
+        if (H <= 2048) {
+            fp8_row_shared_quantize_regcache_kernel<1><<<tokens, 256, 0, stream>>>(
+                x, H, tokens, validity, in_codes, in_scales);
+        } else if (H <= 4096) {
+            fp8_row_shared_quantize_regcache_kernel<2><<<tokens, 256, 0, stream>>>(
+                x, H, tokens, validity, in_codes, in_scales);
+        } else {
+            fp8_row_shared_quantize_input_kernel<<<tokens, 256, 0, stream>>>(
+                x, H, tokens, validity, in_codes, in_scales);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     const auto* gu_scales = static_cast<const __nv_bfloat16*>(weights.gate_up.scales);
-    const auto* dn_scales = static_cast<const __nv_bfloat16*>(weights.down.scales);
-
-    auto launch_gu = [&]<int BT, int WarpsT, int Stages, int MinB>() {
-        constexpr int kBR        = 64;
-        constexpr int kOpA       = ((Stages * (BT + 2 * kBR) * 128) + 127) / 128 * 128;
-        constexpr int kSmem      = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
+    auto launch_gu        = [&]<int BT, int WarpsT, int Stages, int MinB>() {
+        constexpr int kBR   = 64;
+        constexpr int kOpA  = ((Stages * (BT + 2 * kBR) * 128) + 127) / 128 * 128;
+        constexpr int kSmem = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
         const Fp8RowSharedMaps m{
             make_fp8_tma_map_2d(in_codes, H, tokens, 128U, static_cast<std::uint32_t>(BT)),
             make_fp8_tma_map_2d(weights.gate_up.qdata, H, 2 * I, 128U, kBR),
@@ -1722,6 +1913,28 @@ bool launch_fp8_row_shared_tma(const __nv_bfloat16* x, std::int32_t tokens, cons
         CUDA_CHECK(cudaGetLastError());
     };
 
+    if (tokens <= 256) {
+        launch_gu.template operator()<32, 1, 2, 2>();
+    } else {
+        launch_gu.template operator()<64, 2, 2, 2>();
+    }
+    return true;
+}
+
+bool launch_fp8_row_shared_tma_down(std::int32_t tokens, const MoeFfnSpec& spec,
+                                    const SharedExpertWeights& weights, DeviceValidity validity,
+                                    const std::uint8_t* mid_codes, const float* mid_scales,
+                                    __nv_bfloat16* out_bf16, int dev, cudaStream_t stream,
+                                    Fp8RowSharedEpilogue ep) {
+    if (!can_use_fp8_row_shared_tma(spec, weights)) { return false; }
+    const std::int32_t H  = spec.hidden;
+    const std::int32_t I  = spec.intermediate;
+    const auto* dn_scales = static_cast<const __nv_bfloat16*>(weights.down.scales);
+
+    const bool fused_ep =
+        (ep.routed_sum != nullptr) || (ep.shared_coeff != nullptr) || ep.add_residual;
+    if (ep.add_residual && ep.residual == nullptr) { ep.residual = out_bf16; }
+
     auto launch_dn = [&]<int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinB>() {
         constexpr int kOpA  = ((Stages * (BT + BR) * 128) + 127) / 128 * 128;
         constexpr int kSmem = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
@@ -1730,22 +1943,37 @@ bool launch_fp8_row_shared_tma(const __nv_bfloat16* x, std::int32_t tokens, cons
             make_fp8_tma_map_2d(weights.down.qdata, I, H, 128U, static_cast<std::uint32_t>(BR)),
         };
         const dim3 grid(H / BR, (tokens + BT - 1) / BT);
-        constexpr auto kDn =
-            fp8_row_shared_tma_down_kernel<BT, BR, WarpsT, WarpsR, Stages, MinB>;
-        const int smem = common::prepare_shared<kSmem, kDn, true>(dev);
-        kDn<<<grid, (WarpsT * WarpsR + 1) * 32, smem, stream>>>(
-            m, mid_scales, dn_scales, validity, out_bf16, H, I, tokens);
-        CUDA_CHECK(cudaGetLastError());
+        auto run_dn = [&]<bool Fused>() {
+            constexpr auto kDn =
+                fp8_row_shared_tma_down_kernel<BT, BR, WarpsT, WarpsR, Stages, MinB, Fused>;
+            const int smem = common::prepare_shared<kSmem, kDn, true>(dev);
+            kDn<<<grid, (WarpsT * WarpsR + 1) * 32, smem, stream>>>(
+                m, mid_scales, dn_scales, validity, out_bf16, H, I, tokens, ep);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (fused_ep) { run_dn.template operator()<true>(); }
+        else { run_dn.template operator()<false>(); }
     };
 
     if (tokens <= 256) {
-        launch_gu.template operator()<32, 1, 2, 2>();
         launch_dn.template operator()<32, 64, 1, 2, 3, 2>();
     } else {
-        launch_gu.template operator()<64, 2, 2, 2>();
         launch_dn.template operator()<64, 128, 2, 4, 2, 2>();
     }
     return true;
+}
+
+bool launch_fp8_row_shared_tma(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,
+                               const SharedExpertWeights& weights, DeviceValidity validity,
+                               std::uint8_t* in_codes, float* in_scales, std::uint8_t* mid_codes,
+                               float* mid_scales, __nv_bfloat16* out_bf16, int dev,
+                               cudaStream_t stream, Fp8RowSharedEpilogue ep) {
+    if (!launch_fp8_row_shared_tma_gate_up(x, tokens, spec, weights, validity, in_codes, in_scales,
+                                           mid_codes, mid_scales, dev, stream, false)) {
+        return false;
+    }
+    return launch_fp8_row_shared_tma_down(tokens, spec, weights, validity, mid_codes, mid_scales,
+                                          out_bf16, dev, stream, ep);
 }
 
 } // namespace ninfer::ops::sm12x::moe

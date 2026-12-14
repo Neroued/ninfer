@@ -1,8 +1,13 @@
 #include "shared/sm12x/moe/nvfp4/launch.h"
 
 #include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+
+#include <cuda_fp8.h>
 
 namespace ninfer::ops::sm12x::moe {
 namespace {
@@ -14,8 +19,106 @@ __device__ __forceinline__ void zero_sum(float* zero_routed_sum, int tokens, int
         const std::int64_t total_v4  = total_f32 >> 2;
         auto* dst4                   = reinterpret_cast<float4*>(zero_routed_sum);
         for (std::int64_t i = tid; i < total_v4; i += stride) {
-            dst4[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            // Streaming zero store prevents clearing routed_sum from evicting hot inputs/codes from L2.
+            asm volatile("st.global.cs.v4.b32 [%0], {0,0,0,0};" ::"l"(dst4 + i) : "memory");
         }
+    }
+}
+
+// Single-sweep fused dual quantizer: reads BF16 x once per token, clears routed_sum with streaming
+// stores, and emits both row-wise FP8 E4M3 activations (for shared expert) and G16 NVFP4 activations.
+// Requires hidden in [512, 4096], hidden % 512 == 0 (threads = hidden / 16 is a multiple of 32).
+__global__ void nvfp4_quantize_input_dual_kernel(
+    const __nv_bfloat16* __restrict__ x, std::int32_t tokens, std::int32_t hidden,
+    float explicit_divisor, ExpertActivationCalibration cal, DeviceValidity validity,
+    std::uint8_t* __restrict__ out_codes, std::uint8_t* __restrict__ out_scales,
+    std::int32_t scale_stride, float* __restrict__ zero_routed_sum,
+    std::uint8_t* __restrict__ aux_fp8_codes, float* __restrict__ aux_fp8_scales) {
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.x);
+    if (t >= tokens) { return; }
+    const int groups    = hidden >> 4;
+    const int g         = static_cast<int>(threadIdx.x);
+    const int warp      = g >> 5;
+    const int lane      = g & 31;
+    const int num_warps = groups >> 5;
+
+    if (zero_routed_sum) {
+        auto* sums =
+            reinterpret_cast<float4*>(zero_routed_sum + static_cast<std::int64_t>(t) * hidden);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            auto* dst = sums + g + i * groups;
+            asm volatile("st.global.cs.v4.b32 [%0], {0,0,0,0};" ::"l"(dst) : "memory");
+        }
+    }
+
+    auto* code_dst   = out_codes + static_cast<std::int64_t>(t) * (hidden >> 1) + (g << 3);
+    auto* scale_row  = out_scales + static_cast<std::int64_t>(t) * scale_stride;
+    auto* fp8_dst    = aux_fp8_codes + static_cast<std::int64_t>(t) * hidden + (g << 4);
+    if (!validity.is_valid(t, tokens)) {
+        common::store_vec(code_dst, make_uint2(0U, 0U));
+        scale_row[g] = 0U;
+        if (g == groups - 1) {
+            for (std::int32_t p = groups; p < scale_stride; ++p) { scale_row[p] = 0U; }
+        }
+        common::store_vec(fp8_dst, make_uint4(0U, 0U, 0U, 0U));
+        if (g == 0) { aux_fp8_scales[t] = 0.0F; }
+        return;
+    }
+
+    const auto* src = x + static_cast<std::int64_t>(t) * hidden + (g << 4);
+    const uint4 lo  = common::load_vec<uint4>(src);
+    const uint4 hi  = common::load_vec<uint4>(src + 8);
+    const std::uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    float2 vals[8];
+    float group_max = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vals[i]   = common::bf16x2_bits_to_float2(words[i]);
+        group_max = fmaxf(group_max, fmaxf(fabsf(vals[i].x), fabsf(vals[i].y)));
+    }
+
+    __shared__ float smax[8];
+    __shared__ float inv_s;
+    const float wmax = common::warp_max(group_max);
+    if (lane == 0) { smax[warp] = wmax; }
+    __syncthreads();
+    if (warp == 0) {
+        const float top = common::warp_max(lane < num_warps ? smax[lane] : 0.0F);
+        if (lane == 0) {
+            const float sc    = top > 0.0F ? (top / 448.0F) : 0.0F;
+            aux_fp8_scales[t] = sc;
+            inv_s             = sc > 0.0F ? (1.0F / sc) : 0.0F;
+        }
+    }
+    __syncthreads();
+
+    const float inv = inv_s;
+    alignas(16) std::uint16_t packed[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        packed[i] = __nv_cvt_float2_to_fp8x2(make_float2(vals[i].x * inv, vals[i].y * inv),
+                                             __NV_SATFINITE, __NV_E4M3);
+    }
+    common::store_vec(fp8_dst, common::load_vec<uint4>(packed));
+
+    const float input_divisor = resolve_gate_up_input_divisor(explicit_divisor, cal, 0);
+    const std::uint8_t qscale = common::nvfp4_activation_scale(group_max, input_divisor);
+    std::uint32_t clo         = 0U;
+    std::uint32_t chi         = 0U;
+    if (qscale != 0U) {
+        const float dec = common::decode_e4m3(qscale);
+        float2 qv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            qv[i] = common::nvfp4_activation_values(vals[i], input_divisor, dec);
+        }
+        common::pack_nvfp4_e2m1x16(qv, clo, chi);
+    }
+    common::store_vec(code_dst, make_uint2(clo, chi));
+    scale_row[g] = qscale;
+    if (g == groups - 1) {
+        for (std::int32_t p = groups; p < scale_stride; ++p) { scale_row[p] = 0U; }
     }
 }
 
@@ -105,17 +208,35 @@ void launch_nvfp4_quantize_input(const __nv_bfloat16* x, std::int32_t tokens, st
                                  float input_divisor, ExpertActivationCalibration calibration,
                                  DeviceValidity validity, std::uint8_t* out_codes,
                                  std::uint8_t* out_scales, std::int32_t scale_stride,
-                                 float* zero_routed_sum, cudaStream_t stream) {
+                                 float* zero_routed_sum, cudaStream_t stream, bool pdl_overlap,
+                                 std::uint8_t* aux_fp8_codes, float* aux_fp8_scales) {
+    if (aux_fp8_codes && aux_fp8_scales && hidden >= 512 && hidden <= 4096 &&
+        (hidden % 512) == 0 && tokens > 0) {
+        const int threads = hidden >> 4;
+        nvfp4_quantize_input_dual_kernel<<<static_cast<unsigned>(tokens), threads, 0, stream>>>(
+            x, tokens, hidden, input_divisor, calibration, validity, out_codes, out_scales,
+            scale_stride, zero_routed_sum, aux_fp8_codes, aux_fp8_scales);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const std::int64_t groups = static_cast<std::int64_t>(tokens) * (hidden >> 4);
     const std::int64_t work   = zero_routed_sum
                                     ? std::max(groups, (static_cast<std::int64_t>(tokens) * hidden) >> 2)
                                     : groups;
     const int threads         = 256;
     const int blocks = static_cast<int>(std::min<std::int64_t>((work + threads - 1) / threads, 65535));
-    nvfp4_quantize_input_kernel<<<std::max(blocks, 1), threads, 0, stream>>>(
-        x, tokens, hidden, input_divisor, calibration, validity, out_codes, out_scales,
-        scale_stride, zero_routed_sum);
-    CUDA_CHECK(cudaGetLastError());
+    if (pdl_overlap) {
+        CUDA_CHECK(pdl::launch_dependent(
+            pdl::LaunchConfig{dim3(static_cast<unsigned>(std::max(blocks, 1))), dim3(threads), 0,
+                              stream},
+            nvfp4_quantize_input_kernel, x, tokens, hidden, input_divisor, calibration, validity,
+            out_codes, out_scales, scale_stride, zero_routed_sum));
+    } else {
+        nvfp4_quantize_input_kernel<<<std::max(blocks, 1), threads, 0, stream>>>(
+            x, tokens, hidden, input_divisor, calibration, validity, out_codes, out_scales,
+            scale_stride, zero_routed_sum);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 } // namespace ninfer::ops::sm12x::moe

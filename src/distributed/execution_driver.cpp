@@ -1930,14 +1930,18 @@ void DistributedExecutionDriver::pd_disconnect_peer(const model::PdPeerHandle& r
     impl_->local_backend->pd_disconnect_peer(remote_peer, deadline_ms);
 }
 
-void DistributedExecutionDriver::pd_disconnect_inbound(std::uint64_t instance_id,
-                                                       std::uint64_t incarnation_epoch) {
+model::InboundDrainStatus
+DistributedExecutionDriver::pd_disconnect_inbound(std::uint64_t instance_id,
+                                                  std::uint64_t incarnation_epoch) {
     std::vector<std::byte> frame;
     append_u8(frame, static_cast<std::uint8_t>(ControlOp::PdDisconnectInbound));
     append_u64(frame, instance_id);
     append_u64(frame, incarnation_epoch);
-    (void)impl_->try_broadcast_control(frame);
-    impl_->local_backend->pd_disconnect_inbound(instance_id, incarnation_epoch);
+    const bool bcast_ok = impl_->try_broadcast_control(frame);
+    const auto local_st = impl_->local_backend->pd_disconnect_inbound(instance_id, incarnation_epoch);
+    return (bcast_ok && local_st == model::InboundDrainStatus::Drained)
+               ? model::InboundDrainStatus::Drained
+               : model::InboundDrainStatus::Pending;
 }
 
 model::ModelInstance* DistributedExecutionDriver::local_instance() noexcept {
@@ -2227,7 +2231,7 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 std::size_t pos = 0;
                 const std::uint64_t iid = read_u64(body, pos);
                 const std::uint64_t ep  = read_u64(body, pos);
-                backend.pd_disconnect_inbound(iid, ep);
+                (void)backend.pd_disconnect_inbound(iid, ep);
                 break;
             }
             case ControlOp::Shutdown:

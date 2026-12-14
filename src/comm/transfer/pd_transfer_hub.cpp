@@ -546,13 +546,21 @@ void PdTransferHub::disconnect_peer(const TransferPeerKey& remote,
     }
 }
 
-void PdTransferHub::disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) {
+model::InboundDrainStatus PdTransferHub::disconnect_inbound(std::uint64_t instance_id,
+                                                            std::uint64_t incarnation_epoch) {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    auto status = model::InboundDrainStatus::Drained;
     for (auto& s : impl_->slots) {
         try {
-            s.backend->disconnect_inbound(instance_id, incarnation_epoch);
-        } catch (...) {}
+            if (s.backend->disconnect_inbound(instance_id, incarnation_epoch) !=
+                model::InboundDrainStatus::Drained) {
+                status = model::InboundDrainStatus::Pending;
+            }
+        } catch (...) {
+            status = model::InboundDrainStatus::Pending;
+        }
     }
+    return status;
 }
 
 
@@ -615,9 +623,9 @@ void PdTransferHub::port_disconnect_peer(const model::PdPeerHandle& remote,
                     std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms));
 }
 
-void PdTransferHub::port_disconnect_inbound(std::uint64_t instance_id,
-                                            std::uint64_t incarnation_epoch) {
-    disconnect_inbound(instance_id, incarnation_epoch);
+model::InboundDrainStatus
+PdTransferHub::port_disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) {
+    return disconnect_inbound(instance_id, incarnation_epoch);
 }
 
 } // namespace ninfer::comm

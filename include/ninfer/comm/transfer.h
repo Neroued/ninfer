@@ -142,8 +142,10 @@ public:
     virtual void connect_peer(const TransferPeerKey& local, const TransferPeerKey& remote,
                               std::span<const std::byte> remote_endpoint,
                               TransferQoS qos = {}) = 0;
-    virtual void disconnect_inbound(std::uint64_t /*instance_id*/,
-                                    std::uint64_t /*incarnation_epoch*/) {}
+    [[nodiscard]] virtual model::InboundDrainStatus
+    disconnect_inbound(std::uint64_t /*instance_id*/, std::uint64_t /*incarnation_epoch*/) {
+        return model::InboundDrainStatus::Drained;
+    }
     // Bounded teardown so unresponsive remote peers cannot hang the control plane.
     virtual void disconnect_peer(const TransferPeerKey& remote,
                                  std::chrono::steady_clock::time_point deadline) = 0;
@@ -265,7 +267,8 @@ public:
 
     void disconnect_peer(const TransferPeerKey& remote,
                          std::chrono::steady_clock::time_point deadline);
-    void disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch);
+    [[nodiscard]] model::InboundDrainStatus
+    disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch);
 
     // model::PdTransferPort overrides (narrow L2/L4 adapter).
     [[nodiscard]] std::vector<std::byte>
@@ -285,8 +288,8 @@ public:
     void port_poll_completions(std::vector<model::PdTransferResult>& out) override;
     void port_disconnect_peer(const model::PdPeerHandle& remote,
                               std::uint32_t deadline_ms) override;
-    void port_disconnect_inbound(std::uint64_t instance_id,
-                                 std::uint64_t incarnation_epoch) override;
+    [[nodiscard]] model::InboundDrainStatus
+    port_disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override;
 
 private:
     struct Impl;

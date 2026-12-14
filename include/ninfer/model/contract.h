@@ -378,8 +378,10 @@ public:
     virtual void pd_disconnect_peer(const PdPeerHandle& /*remote_peer*/,
                                     std::uint32_t /*deadline_ms*/) {}
 
-    virtual void pd_disconnect_inbound(std::uint64_t /*instance_id*/,
-                                       std::uint64_t /*incarnation_epoch*/) {}
+    [[nodiscard]] virtual InboundDrainStatus
+    pd_disconnect_inbound(std::uint64_t /*instance_id*/, std::uint64_t /*incarnation_epoch*/) {
+        return InboundDrainStatus::Drained;
+    }
 };
 
 } // namespace ninfer::model

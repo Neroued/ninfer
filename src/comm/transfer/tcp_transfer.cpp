@@ -633,7 +633,8 @@ public:
         }
     }
 
-    void disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override {
+    model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
+                                                 std::uint64_t incarnation_epoch) override {
         std::vector<std::shared_ptr<InboundConn>> victims;
         {
             std::lock_guard<std::mutex> lock(inbound_mu_);
@@ -650,12 +651,15 @@ public:
         }
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
+        bool all_exited = true;
         for (const auto& c : victims) {
             while (!c->exited.load(std::memory_order_acquire) &&
                    std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
+            if (!c->exited.load(std::memory_order_acquire)) { all_exited = false; }
         }
+        return all_exited ? model::InboundDrainStatus::Drained : model::InboundDrainStatus::Pending;
     }
 
     void disconnect_peer(const TransferPeerKey& remote,

@@ -596,7 +596,8 @@ public:
         client_peers_[remote] = std::move(peer);
     }
 
-    void disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override {
+    model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
+                                                 std::uint64_t incarnation_epoch) override {
         std::lock_guard<std::mutex> lock(mu_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
@@ -609,6 +610,7 @@ public:
                 ++it;
             }
         }
+        return model::InboundDrainStatus::Drained;
     }
 
     void disconnect_peer(const TransferPeerKey& remote,
@@ -1500,7 +1502,8 @@ public:
         client_peers_[remote] = std::move(cli);
     }
 
-    void disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override {
+    model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
+                                                 std::uint64_t incarnation_epoch) override {
         std::vector<std::shared_ptr<ServerPeer>> victims;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -1517,6 +1520,7 @@ public:
         const auto dl = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
         for (auto& s : victims) { stop_server_peer(s, dl); }
+        return model::InboundDrainStatus::Drained;
     }
 
     void disconnect_peer(const TransferPeerKey& remote,

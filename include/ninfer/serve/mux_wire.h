@@ -123,6 +123,7 @@ struct MuxDecodeRequest {
     frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
     bool count_only = false;
+    std::uint64_t lease_expires_in_ms = 0;
 };
 
 struct MuxTokenChunk {
@@ -206,6 +207,8 @@ struct MuxHello {
     std::uint32_t replica_count      = 1;
     ModelSamplingDefaults sampling_defaults{};
     std::uint32_t vocab_size = 0;
+    std::string default_chat_template_kwargs_json{};
+    protocol::ToolStrictLevel tool_strict_level = protocol::ToolStrictLevel::Auto;
 };
 
 struct MuxTelemetryDelta {

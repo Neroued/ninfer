@@ -279,8 +279,8 @@ public:
     [[nodiscard]] std::vector<model::PdTransferResult> poll_pd_transfers() override;
     void pd_disconnect_peer(const model::PdPeerHandle& remote_peer,
                             std::uint32_t deadline_ms) override;
-    void pd_disconnect_inbound(std::uint64_t instance_id,
-                               std::uint64_t incarnation_epoch) override;
+    [[nodiscard]] model::InboundDrainStatus
+    pd_disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override;
 
     [[nodiscard]] const ContextPatchStats& patch_stats() const noexcept {
         return patch_applier_.stats();

@@ -238,7 +238,8 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
     CHECK_THROWS((void)ninfer::comm::PdTransferHub(bad_cfg));
 
     d_hub.disconnect_peer(p_key, std::chrono::steady_clock::now() + std::chrono::seconds(2));
-    p_hub.disconnect_inbound(d_key.instance_id, d_key.incarnation_epoch);
+    CHECK(p_hub.disconnect_inbound(d_key.instance_id, d_key.incarnation_epoch) ==
+          ninfer::model::InboundDrainStatus::Drained);
     CHECK_FALSE(d_hub.is_peer_connected(p_key, ninfer::context::StorageTier::Device));
 }
 

@@ -360,6 +360,12 @@ struct PdTransferResult {
     std::string error;
 };
 
+// Definitive inbound reader drain verdict returned when tearing down a disconnected remote peer.
+enum class InboundDrainStatus : std::uint8_t {
+    Drained,
+    Pending,
+};
+
 // Pure-virtual port implemented by L1 comm::PdTransferHub and injected into GpuExecutionBackend.
 class PdTransferPort {
 public:
@@ -389,8 +395,8 @@ public:
     virtual void port_disconnect_peer(const PdPeerHandle& remote,
                                       std::uint32_t deadline_ms) = 0;
 
-    virtual void port_disconnect_inbound(std::uint64_t instance_id,
-                                         std::uint64_t incarnation_epoch) = 0;
+    [[nodiscard]] virtual InboundDrainStatus
+    port_disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) = 0;
 };
 
 [[nodiscard]] std::vector<std::byte> encode_pd_endpoint_layout(const PdEndpointLayout& layout);

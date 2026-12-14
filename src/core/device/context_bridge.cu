@@ -938,14 +938,16 @@ void GpuExecutionBackend::pd_disconnect_peer(const model::PdPeerHandle& remote_p
     if (port != nullptr) { port->port_disconnect_peer(remote_peer, deadline_ms); }
 }
 
-void GpuExecutionBackend::pd_disconnect_inbound(std::uint64_t instance_id,
-                                                std::uint64_t incarnation_epoch) {
+model::InboundDrainStatus
+GpuExecutionBackend::pd_disconnect_inbound(std::uint64_t instance_id,
+                                           std::uint64_t incarnation_epoch) {
     model::PdTransferPort* port = nullptr;
     {
         std::lock_guard lk(pd_mu_);
         port = pd_port_;
     }
-    if (port != nullptr) { port->port_disconnect_inbound(instance_id, incarnation_epoch); }
+    if (port != nullptr) { return port->port_disconnect_inbound(instance_id, incarnation_epoch); }
+    return model::InboundDrainStatus::Drained;
 }
 
 } // namespace ninfer

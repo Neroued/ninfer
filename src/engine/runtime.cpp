@@ -877,7 +877,8 @@ struct EngineRuntime::Impl {
                 }
                 if (!matched_primary.empty()) { ++pd_quarantined_peers_rt; }
                 // 2) Tear down inbound data-plane sockets/QPs proving remote reads have halted!
-                backend_ref.pd_disconnect_inbound(cmd.peer.instance_id, cmd.peer.incarnation_epoch);
+                (void)backend_ref.pd_disconnect_inbound(cmd.peer.instance_id,
+                                                        cmd.peer.incarnation_epoch);
                 // 3) When real PD data plane is active, inbound teardown has already proved DMA halt ->
                 //    reclaim quarantined slots immediately so Zone 3 never leaks on D crash!
                 if (backend_ref.pd_instance_layout().has_value()) {

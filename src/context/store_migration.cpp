@@ -188,11 +188,12 @@ ExportedSequenceContext ContextStore::export_sequence_context(SequenceId seq_id,
 
         const StorageTier native = impl_->native_tier_for_track(t);
         for (std::uint32_t b = 0; b < et.published_blocks; ++b) {
-            if (b < seq.track_window_begin[t] || b >= seq.pinned_nodes.size()) {
+            const auto depth = b + impl_->seal_delay(t);
+            if (b < seq.track_window_begin[t] || depth >= seq.pinned_nodes.size()) {
                 et.blocks.push_back(SlotRef{});
                 continue;
             }
-            const auto nit = impl_->nodes.find(seq.pinned_nodes[b]);
+            const auto nit = impl_->nodes.find(seq.pinned_nodes[depth]);
             if (nit == impl_->nodes.end()) {
                 et.blocks.push_back(SlotRef{});
                 continue;
@@ -379,7 +380,7 @@ std::optional<MigrationPlan> ContextStore::begin_demote_to_host(NodeId node_id,
     auto nit = impl_->nodes.find(node_id);
     if (nit == impl_->nodes.end()) return std::nullopt;
     PrefixNode& n          = nit->second;
-    const std::uint32_t tc = impl_->schema.track_count();
+    const auto slots       = impl_->node_slot_tracks.size();
 
     MigrationPlan plan;
     ActiveMigration mig;
@@ -391,22 +392,33 @@ std::optional<MigrationPlan> ContextStore::begin_demote_to_host(NodeId node_id,
         if (n.migrating_kv_to_host || n.migrating_kv_to_device || !n.has_any_device_block()) {
             return std::nullopt;
         }
-        mig.staged_blocks.resize(tc);
-        for (std::uint32_t t = 0; t < tc; ++t) {
-            if (!n.device_blocks[t].valid() || n.host_blocks[t].valid()) continue;
+        mig.staged_blocks.resize(slots);
+        for (std::uint32_t i = 0; i < slots; ++i) {
+            const auto t = impl_->node_slot_tracks[i];
+            if (!n.device_blocks[i].valid() || n.host_blocks[i].valid()) continue;
+            if (impl_->seal_delay(t)) {
+                const auto& src   = n.device_blocks[i];
+                const auto& owner = impl_->device_tier->slot_owners[t].at(
+                    slot_loc_key(src.slab_id, src.slot_index));
+                if (owner.copy_epoch > impl_->completed_epochs.compute_epoch) {
+                    for (const auto& staged : mig.staged_blocks)
+                        impl_->free_slot_immediately(staged);
+                    return std::nullopt;
+                }
+            }
             auto hs = impl_->alloc_track_slot_raw(StorageTier::Host, t);
             if (!hs.has_value()) {
-                for (std::uint32_t k = 0; k < t; ++k) {
+                for (std::uint32_t k = 0; k < i; ++k) {
                     impl_->free_slot_immediately(mig.staged_blocks[k]);
                 }
                 return std::nullopt;
             }
-            mig.staged_blocks[t] = *hs;
+            mig.staged_blocks[i] = *hs;
             plan.copies.push_back(TransferCopy{
                 StorageTier::Device,
                 StorageTier::Host,
                 t,
-                n.device_blocks[t].byte_offset,
+                n.device_blocks[i].byte_offset,
                 hs->byte_offset,
                 hs->bytes,
             });
@@ -455,21 +467,21 @@ void ContextStore::complete_demote_to_host(MigrationId id, RetirementFence trans
 
     if (mig.kind == MigrationTarget::PagedBlock) {
         n.migrating_kv_to_host = false;
-        for (std::uint32_t t = 0; t < mig.staged_blocks.size(); ++t) {
-            if (!mig.staged_blocks[t].valid()) continue;
-            if (n.host_blocks[t].valid()) {
-                impl_->retire_slot(mig.staged_blocks[t], transfer_fence);
+        for (std::uint32_t i = 0; i < mig.staged_blocks.size(); ++i) {
+            const auto t = impl_->node_slot_tracks[i];
+            if (!mig.staged_blocks[i].valid()) continue;
+            if (n.host_blocks[i].valid()) {
+                impl_->retire_slot(mig.staged_blocks[i], transfer_fence);
             } else {
-                n.host_blocks[t] = mig.staged_blocks[t];
-                impl_->register_slot_owner(
-                    mig.staged_blocks[t],
-                    SlotOwner{SlotOwner::Kind::NodeBlock, mig.node_id, n.depth});
+                n.host_blocks[i] = mig.staged_blocks[i];
+                impl_->register_slot_owner(mig.staged_blocks[i],
+                                           SlotOwner{SlotOwner::Kind::NodeBlock, mig.node_id, i});
             }
-            if (drop_device && n.device_blocks[t].valid() && n.track_active_refs[t] == 0 &&
+            if (drop_device && n.device_blocks[i].valid() && n.track_active_refs[t] == 0 &&
                 n.remote_readers[0] == 0 && n.quarantined_readers[0] == 0 &&
                 !n.migrating_kv_to_device) {
-                impl_->retire_slot(n.device_blocks[t], transfer_fence);
-                n.device_blocks[t] = SlotRef{};
+                impl_->retire_slot(n.device_blocks[i], transfer_fence);
+                n.device_blocks[i] = SlotRef{};
             }
         }
         // Strictly decoupled: NEVER touches n.device_checkpoint!
@@ -517,7 +529,7 @@ std::optional<MigrationPlan> ContextStore::begin_promote_to_device(NodeId node_i
     auto nit = impl_->nodes.find(node_id);
     if (nit == impl_->nodes.end()) return std::nullopt;
     PrefixNode& n          = nit->second;
-    const std::uint32_t tc = impl_->schema.track_count();
+    const auto slots       = impl_->node_slot_tracks.size();
 
     MigrationPlan plan;
     ActiveMigration mig;
@@ -529,24 +541,25 @@ std::optional<MigrationPlan> ContextStore::begin_promote_to_device(NodeId node_i
         if (n.migrating_kv_to_device || n.migrating_kv_to_host || !n.has_any_host_block()) {
             return std::nullopt;
         }
-        mig.staged_blocks.resize(tc);
-        for (std::uint32_t t = 0; t < tc; ++t) {
+        mig.staged_blocks.resize(slots);
+        for (std::uint32_t i = 0; i < slots; ++i) {
+            const auto t      = impl_->node_slot_tracks[i];
             const auto& tspec = impl_->schema.paged_tracks[t].spec;
             if (tspec.residency != TrackResidency::DeviceResident) continue;
-            if (!n.host_blocks[t].valid() || n.device_blocks[t].valid()) continue;
+            if (!n.host_blocks[i].valid() || n.device_blocks[i].valid()) continue;
             auto ds = impl_->alloc_track_slot_raw(StorageTier::Device, t);
             if (!ds.has_value()) {
-                for (std::uint32_t k = 0; k < t; ++k) {
+                for (std::uint32_t k = 0; k < i; ++k) {
                     impl_->free_slot_immediately(mig.staged_blocks[k]);
                 }
                 return std::nullopt;
             }
-            mig.staged_blocks[t] = *ds;
+            mig.staged_blocks[i] = *ds;
             plan.copies.push_back(TransferCopy{
                 StorageTier::Host,
                 StorageTier::Device,
                 t,
-                n.host_blocks[t].byte_offset,
+                n.host_blocks[i].byte_offset,
                 ds->byte_offset,
                 ds->bytes,
             });
@@ -595,18 +608,18 @@ void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence tr
 
     if (mig.kind == MigrationTarget::PagedBlock) {
         n.migrating_kv_to_device = false;
-        for (std::uint32_t t = 0; t < mig.staged_blocks.size(); ++t) {
-            if (!mig.staged_blocks[t].valid()) continue;
-            if (n.device_blocks[t].valid()) {
-                impl_->retire_slot(mig.staged_blocks[t], transfer_fence);
+        for (std::uint32_t i = 0; i < mig.staged_blocks.size(); ++i) {
+            const auto t = impl_->node_slot_tracks[i];
+            if (!mig.staged_blocks[i].valid()) continue;
+            if (n.device_blocks[i].valid()) {
+                impl_->retire_slot(mig.staged_blocks[i], transfer_fence);
             } else {
-                n.device_blocks[t] = mig.staged_blocks[t];
-                impl_->register_slot_owner(
-                    mig.staged_blocks[t],
-                    SlotOwner{SlotOwner::Kind::NodeBlock, mig.node_id, n.depth});
-                if (patch) {
+                n.device_blocks[i] = mig.staged_blocks[i];
+                impl_->register_slot_owner(mig.staged_blocks[i],
+                                           SlotOwner{SlotOwner::Kind::NodeBlock, mig.node_id, i});
+                if (patch && i < impl_->schema.track_count()) {
                     impl_->notify_sequences_of_relocation(mig.node_id, t, n.depth,
-                                                          mig.staged_blocks[t], *patch);
+                                                          mig.staged_blocks[i], *patch);
                 }
             }
         }

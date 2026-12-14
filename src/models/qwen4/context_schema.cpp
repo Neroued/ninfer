@@ -424,11 +424,13 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
         out.mtp_kv_track_id = static_cast<std::uint32_t>(raw.paged_tracks.size());
         raw.paged_tracks.push_back(make_kv_track_spec("mtp_kv", 1U, tc.qsa.head_dim,
                                                       out.local_qsa_kv_heads, out.mtp_kv_format));
+        raw.paged_tracks.back().frontier_lag_tokens = 1;
 
         out.mtp_qsa_index_track_id = static_cast<std::uint32_t>(raw.paged_tracks.size());
         raw.paged_tracks.push_back(make_qsa_index_track_spec(
             "mtp_qsa_index", 1U, tc.qsa.index_dim, tc.qsa.index_kv_heads, opts.block_tokens,
             tc.qsa.compression));
+        raw.paged_tracks.back().frontier_lag_tokens = 1;
     }
 
     // Single contiguous 12-Field Durable StateImageSpec

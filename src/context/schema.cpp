@@ -232,6 +232,12 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
             throw std::invalid_argument("PagedTrackSpec block_tokens must be positive: " +
                                         spec.name);
         }
+        if (spec.frontier_lag_tokens >= spec.block_tokens ||
+            (spec.frontier_lag_tokens &&
+             (spec.sliding_window_blocks || spec.residency != TrackResidency::DeviceResident))) {
+            throw std::invalid_argument(
+                "Shifted tracks require full device history and sub-block lag: " + spec.name);
+        }
         if (compiled.block_tokens == 0) {
             compiled.block_tokens = spec.block_tokens;
         } else if (compiled.block_tokens != spec.block_tokens) {
@@ -306,6 +312,7 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
         hash_u64(fp, static_cast<std::uint64_t>(spec.residency));
         hash_u64(fp, spec.block_tokens);
         hash_u64(fp, spec.sliding_window_blocks);
+        hash_u64(fp, spec.frontier_lag_tokens);
         hash_u64(fp, layout.stride_bytes);
         hash_u64(fp, layout.planes.size());
         for (const auto& pl : layout.planes) {
@@ -423,6 +430,21 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
     compiled.logical_abi_fingerprint =
         (schema.logical_abi_override != Hash128{}) ? schema.logical_abi_override : structural_fp;
     compiled.kv_abi_fingerprint    = compiled.logical_abi_fingerprint;
+    // Logical PD identity is independent of optional draft tracks. Local radix keys must
+    // still distinguish which tracks depend on tokens outside the main prefix.
+    if (schema.logical_abi_override != Hash128{}) {
+        Hasher128 kv;
+        kv.update_value(schema.logical_abi_override);
+        bool shifted = false;
+        for (const auto& tr : schema.paged_tracks) {
+            if (!tr.frontier_lag_tokens) continue;
+            shifted = true;
+            hash_u64(kv, tr.name.size());
+            kv.update(tr.name);
+            hash_u64(kv, tr.frontier_lag_tokens);
+        }
+        if (shifted) compiled.kv_abi_fingerprint = kv.finish();
+    }
     compiled.draft_abi_fingerprint = schema.draft_abi_fingerprint;
     return compiled;
 }

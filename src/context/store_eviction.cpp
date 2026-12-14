@@ -70,16 +70,16 @@ std::size_t ContextStore::Impl::drop_node_state_tier(NodeId id, StorageTier tier
     return freed;
 }
 
-std::size_t ContextStore::Impl::drop_node_unpinned_swa(NodeId id, RetirementFence fence) {
+std::size_t ContextStore::Impl::drop_node_aux(NodeId id, RetirementFence fence) {
     auto it = nodes.find(id);
     if (it == nodes.end()) return 0;
     PrefixNode& n     = it->second;
     std::size_t freed = 0;
-    for (std::uint32_t t = 0; t < n.device_blocks.size(); ++t) {
-        if (is_windowed_track(t) && n.device_blocks[t].valid() && n.track_active_refs[t] == 0) {
-            freed += n.device_blocks[t].bytes;
-            retire_slot(n.device_blocks[t], fence);
-            n.device_blocks[t] = SlotRef{};
+    for (std::size_t i = 0; i < n.device_blocks.size(); ++i) {
+        if (n.device_blocks[i].valid() && reclaimable_aux(n, i)) {
+            freed += n.device_blocks[i].bytes;
+            retire_slot(n.device_blocks[i], fence);
+            n.device_blocks[i] = SlotRef{};
         }
     }
     maybe_prune_empty_node(id);
@@ -124,13 +124,13 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
             return drop_node_state_tier(id, StorageTier::Device, fence);
         };
         auto drain_zero_loss = [&]() {
-            drain_list(LruKind::DeviceSwa,
-                       [&](NodeId id) { return drop_node_unpinned_swa(id, fence); });
+            drain_list(LruKind::DeviceAux, [&](NodeId id) { return drop_node_aux(id, fence); });
             // Invariant I-2: cascade-reclaim unreachable leaf KV tails (0 hit-rate loss).
             drain_list(LruKind::DeadTailKvDev, drop_dev_kv);
         };
 
-        // Pass 0: Zero-loss garbage collection (expired SWA + dead-tail KV leaves).
+        // Pass 0: Zero-loss garbage collection (expired SWA, unreachable templates and dead-tail KV
+        // leaves).
         drain_zero_loss();
         if (freed >= target_bytes) return freed;
 
@@ -287,14 +287,14 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
 }
 
 void ContextStore::Impl::notify_sequences_of_relocation(NodeId node_id, std::uint32_t track_id,
-                                                        std::uint32_t logical_block,
-                                                        SlotRef new_slot,
+                                                        std::uint32_t depth, SlotRef new_slot,
                                                         ContextStepPatch& patch) const {
+    const auto logical_block = depth - seal_delay(track_id);
     for (const auto& [sid, seq] : sequences) {
         (void)sid;
         if (seq.row == kInvalidIndex) continue;
         if (logical_block < seq.published_track_blocks[track_id] &&
-            logical_block < seq.pinned_nodes.size() && seq.pinned_nodes[logical_block] == node_id &&
+            depth < seq.pinned_nodes.size() && seq.pinned_nodes[depth] == node_id &&
             logical_block >= seq.track_window_begin[track_id]) {
             emit_page_write(&patch, seq.row, track_id, logical_block, new_slot);
         }
@@ -381,9 +381,8 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                     any_moved = true;
                     continue;
                 }
-                if (tier == StorageTier::Device && is_windowed_track(best_track) &&
-                    n.track_active_refs[best_track] == 0) {
-                    (void)drop_node_unpinned_swa(owner.id, fence);
+                if (tier == StorageTier::Device && reclaimable_aux(n, owner.index)) {
+                    (void)drop_node_aux(owner.id, fence);
                     any_moved = true;
                     continue;
                 }
@@ -395,7 +394,7 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                     continue;
                 }
                 auto& blocks       = (tier == StorageTier::Device) ? n.device_blocks : n.host_blocks;
-                blocks[best_track] = *dst;
+                blocks[owner.index] = *dst;
                 register_slot_owner(*dst, owner);
                 patch.record_ops.push_back(RecordOp{
                     RecordOp::Kind::RelocatePage,
@@ -406,8 +405,9 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                     dst->byte_offset,
                     old_slot.bytes,
                 });
-                notify_sequences_of_relocation(owner.id, best_track, owner.logical_block, *dst,
-                                               patch);
+                if (owner.index < schema.track_count()) {
+                    notify_sequences_of_relocation(owner.id, best_track, n.depth, *dst, patch);
+                }
                 retire_slot(old_slot, fence);
                 any_moved = true;
             } else {
@@ -422,11 +422,11 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                     continue;
                 }
                 const std::uint32_t pub_b = seq.published_track_blocks[best_track];
-                if (owner.logical_block < pub_b) {
+                if (owner.index < pub_b) {
                     blocked_pin = true;
                     continue;
                 }
-                const std::size_t tidx = owner.logical_block - pub_b;
+                const std::size_t tidx = owner.index - pub_b;
                 if (tidx >= seq.tail_blocks[best_track].size()) {
                     blocked_pin = true;
                     continue;
@@ -447,7 +447,7 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                     dst->byte_offset,
                     old_slot.bytes,
                 });
-                emit_page_write(&patch, seq.row, best_track, owner.logical_block, *dst);
+                emit_page_write(&patch, seq.row, best_track, owner.index, *dst);
                 retire_slot(old_slot, fence);
                 any_moved = true;
             }

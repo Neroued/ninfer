@@ -41,7 +41,12 @@ struct ProcessorInfoDeleter {
 
 struct SystemArray {
     std::unique_ptr<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX[], ProcessorInfoDeleter> data;
-    std::size_t count = 0;
+    // The array packs variable-size records; only its byte length is known. Walk with
+    // entry->Size and terminate at data + bytes: the record sizes sum exactly to the
+    // reported length, so Size stepping lands on the end pointer. Counting fixed-size
+    // elements instead truncates the end before the last record and the walk overshoots
+    // into an unterminated scan past the heap block.
+    std::size_t bytes = 0;
 
     static SystemArray query(LOGICAL_PROCESSOR_RELATIONSHIP relationship) {
         DWORD needed = 0;
@@ -55,13 +60,14 @@ struct SystemArray {
                                           ProcessorInfoDeleter>(block)};
         if (::GetLogicalProcessorInformationEx(relationship, block, &needed) == 0)
             fail("GetLogicalProcessorInformationEx");
-        array.count = needed / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
+        array.bytes = needed;
         return array;
     }
 
     const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* begin() const noexcept { return data.get(); }
     const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* end() const noexcept {
-        return data.get() + count;
+        return reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+            reinterpret_cast<const BYTE*>(data.get()) + bytes);
     }
 };
 

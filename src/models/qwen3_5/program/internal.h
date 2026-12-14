@@ -284,6 +284,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
         std::vector<std::int32_t> h_prev_active;
         std::vector<std::int32_t> h_pair_cu;
         std::vector<std::int32_t> h_mtp_ones;
+        std::vector<MtpVisionEmbeddings> mtp_vision;
         std::vector<std::int32_t> g_rows;
         std::vector<std::int32_t> g_pos;
         std::vector<std::int32_t> g_live;
@@ -337,11 +338,10 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
                                     MemorySpan staging, const ExecutionView& exec);
 
     void execute_zero_source_non_spec(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
-    [[nodiscard]] VisionPrefillArtifacts
-    prepare_vision_and_mrope(const GpuStepContext& ctx,
-                             const std::vector<std::size_t>& active_indices,
-                             const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N,
-                             std::int32_t H, bool any_mrope, bool adp_zero_local, bool use_adp);
+    [[nodiscard]] VisionPrefillArtifacts prepare_vision_and_mrope(
+        const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
+        const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
+        bool any_mrope, bool adp_zero_local, bool use_adp, std::int32_t graph_vision_capacity);
     StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
 
     [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,

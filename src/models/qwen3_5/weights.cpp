@@ -264,10 +264,6 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
             throw std::invalid_argument("Qwen35: EOS outside tokenizer domain");
         }
     }
-    if (opts.load_dflash && cfg.dflash.present &&
-        !out.tokenizer->is_valid_token(cfg.dflash.mask_token_id)) {
-        throw std::invalid_argument("Qwen35: DFlash mask outside tokenizer domain");
-    }
 
     out.device_loader.load(reader, topo, rank, plan.device_specs, MemoryKind::Device, device_id,
                            &upload_exec, artifact::HostAccess::CpuOnly, {},

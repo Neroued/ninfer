@@ -141,13 +141,6 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                                               h_cu[static_cast<std::size_t>(s)]);
     }
 
-    std::optional<WorkspaceArena::Scope> vision_scope(ws.scope());
-    auto vis_art       = prepare_vision_and_mrope(ctx, active_indices, h_cu, S, N, H, any_mrope,
-                                                  adp_zero_local, use_adp);
-    auto& h_pos_3d     = vis_art.h_pos_3d;
-    Tensor vis_feats_t = vis_art.vis_feats_t;
-    auto& h_vis_cols   = vis_art.h_vis_cols;
-
     // 5-bucket RaggedBodyGraph ({64, 128, 256, 512, 1024}) eligibility check!
     const std::uint32_t rag_bucket =
         (!suppress_ragged_graph && st.config.enable_graph && st.max_ragged_graph_tokens > 0 &&
@@ -160,6 +153,14 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const bool use_ragged_graph = (rag_bucket > 0U);
     const std::int32_t N_bucket = static_cast<std::int32_t>(rag_bucket);
     const std::int32_t S_graph  = st.ragged_graph_layout.max_seqs;
+
+    const auto graph_vision_capacity = st.mtp_exec && any_mrope ? N_bucket : 0;
+    std::optional<WorkspaceArena::Scope> vision_scope(ws.scope());
+    auto vis_art       = prepare_vision_and_mrope(ctx, active_indices, h_cu, S, N, H, any_mrope,
+                                                  adp_zero_local, use_adp, graph_vision_capacity);
+    auto& h_pos_3d     = vis_art.h_pos_3d;
+    Tensor vis_feats_t = vis_art.vis_feats_t;
+    auto& h_vis_cols   = vis_art.h_vis_cols;
 
     // Precompute all host metadata arrays (MTP + sampling) so EVERYTHING uploads in ONE async H2D.
     auto& h_skip_first  = rs.h_skip_first;
@@ -308,6 +309,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             previous_off = p3d_off + 3U * N * sizeof(std::int32_t);
         }
     }
+    auto& mtp_vision = rs.mtp_vision;
+    mtp_vision.clear();
     if (!adp_zero_local) {
         tok_off = pack(h_tokens.data(), h_tokens.size() * sizeof(std::int32_t));
         if (use_ragged_graph) {
@@ -326,6 +329,31 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
         if (!h_vis_cols.empty()) {
             vcol_off = pack(h_vis_cols.data(), h_vis_cols.size() * sizeof(std::int32_t));
+            if (n_pairs > 0) {
+                // Split the encoder view only at unpaired fresh-row starts. Resumed
+                // rows keep column zero and pair it with the prior conditioning state.
+                std::size_t row  = 0;
+                const auto count = static_cast<std::int32_t>(h_vis_cols.size());
+                for (auto& col : h_vis_cols) {
+                    while (col >= h_cu[row + 1]) ++row;
+                    const auto local = col - h_cu[row] - h_skip_first[row];
+                    col              = local < 0 ? -1 : h_pair_cu[row] + local;
+                }
+                const auto off = pack(h_vis_cols.data(), h_vis_cols.size() * sizeof(std::int32_t));
+                std::int32_t begin = 0;
+                const auto add_run = [&](std::int32_t end) {
+                    if (end == begin) return;
+                    mtp_vision.push_back(
+                        {vis_feats_t.slice(1, begin, end - begin),
+                         rdev(off + begin * sizeof(std::int32_t), DType::I32, {end - begin})});
+                };
+                for (std::int32_t i = 0; i < count; ++i) {
+                    if (h_vis_cols[i] >= 0) continue;
+                    add_run(i);
+                    begin = i + 1;
+                }
+                add_run(count);
+            }
         }
         if (has_mtp_local) {
             mtp_act_off = pack(h_prev_active.data(), h_prev_active.size() * sizeof(std::int32_t));
@@ -539,9 +567,9 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                 false,
                 -1,
             };
-            // Vision scatter has populated the fixed embedding buffer. Restore the same
-            // workspace base for every capture and replay, independent of media count.
-            vision_scope.reset();
+            // MTP reads encoder features after the trunk. Its fixed bucket reservation
+            // keeps the captured workspace addresses stable across different media counts.
+            if (!graph_vision_capacity) vision_scope.reset();
             (void)st.graph_suite.run_phase(rag_key, exec, [&]() {
                 st.text_exec->forward_ragged(rin, norm_g, raw_g.data != nullptr ? &raw_g : nullptr,
                                              ws, exec);
@@ -647,7 +675,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                     st.ctx_layout.mtp_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
                     local_cp_rank, local_cp_size);
                 st.mtp_exec->forward_ragged_history(pids_t, phid_t, pen_t, cpout.rope, cpout.ragged,
-                                                    mtp_kv, ws, exec, mtp_slot, false, moe_regime);
+                                                    mtp_kv, ws, exec, mtp_slot, false, moe_regime,
+                                                    mtp_vision);
             } else if (mtp_slot > 0 && (use_adp || si.coupled)) {
                 ops::RaggedBatchView empty_rb{};
                 ops::PagedKvTrackView empty_kv{};

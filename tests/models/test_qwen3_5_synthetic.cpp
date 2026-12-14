@@ -326,7 +326,7 @@ struct SynthOptions {
     bool capture_all       = false;
     std::uint32_t layers   = 2;
     std::uint32_t merge_id = 256;
-    std::uint32_t mask_id  = 256;
+    std::uint32_t mask_id  = 257; // First non-public embedding row, like 248077 of 248320
     std::string generation = R"({"eos_token_id":255})";
     std::string mtp_config = "{}";
     std::string axes       = "[11,11,10]";
@@ -955,7 +955,6 @@ TEST_CASE("Qwen3.5 rejects missing draft components, invalid geometry and invali
              Case{"proposal ID", {.invalid_index = true}, Kind::Mtp},
              Case{"tokenizer", {.merge_id = 257}},
              Case{"tokenizer", {.merge_id = 512}},
-             Case{"DFlash mask", {.mask_id = 257}, Kind::DFlash},
              Case{"EOS", {.generation = "{}"}},
              Case{"EOS", {.generation = R"({"eos_token_id":[12,257]})"}},
              Case{"mrope_section", {.axes = "[11,10,10]"}},
@@ -985,6 +984,12 @@ TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attemptin
     opt.parallel.vocab_tp_size = 2;
     // Without the planning guards the next error would be a missing endpoint exchange.
     CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("DFlash"),
+                         std::invalid_argument);
+
+    opt                   = load_options(file);
+    opt.speculative       = model::SpeculativeKind::DFlash;
+    opt.parallel.pcp_size = 2;
+    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("full-attention DFlash"),
                          std::invalid_argument);
 
     opt                            = load_options(file);
@@ -1318,15 +1323,19 @@ TEST_CASE("Shared DFlash parser checks the draft geometry and target domain") {
                                  ("synth_dflash_config_" + std::to_string(::getpid()) + ".ninfer")};
     SynthBuilder builder;
     builder.add_bf16("text/token_embedding", {1, 1});
-    const auto parse = [&](const std::string& config) {
+    const auto parse = [&](const std::string& config, std::uint32_t rows = 512) {
         std::string components = R"("text":{"config":{}})";
         if (!config.empty()) { components += "," + config; }
         builder.write_to(file.path, components);
-        return common::dflash::parse_dflash_config(artifact::Reader(file.path), 2, 512);
+        return common::dflash::parse_dflash_config(artifact::Reader(file.path), 2, rows);
     };
     CHECK_FALSE(parse("").present);
     const std::string base =
         R"("dflash2":{"target":"text","config":{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","max_position_embeddings":4096,"num_hidden_layers":1,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention"],"sliding_window":64,"is_causal":true,"dflash_config":{"target_layer_ids":[1,0],"mask_token_id":511,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})";
+    auto padded = base;
+    padded.replace(padded.find("511"), 3, "248077");
+    CHECK(parse(padded, 248320).mask_token_id == 248077);
+    CHECK_THROWS_AS((void)parse(padded, 248077), artifact::ArtifactError);
     const auto df = parse(base);
     CHECK(df.is_causal);
     CHECK(df.num_sliding_layers() == 1);
@@ -2054,9 +2063,15 @@ struct PairGroup final : comm::CollectiveGroup {
 
     void unregister_window(comm::SymmetricWindowHandle) noexcept override {}
 
-    void exchange(std::span<const comm::PeerTransfer>, const ExecutionView*,
-                  comm::CommExecutionHint) override {
-        throw std::logic_error("unexpected point-to-point call");
+    void exchange(std::span<const comm::PeerTransfer> transfers, const ExecutionView* exec,
+                  comm::CommExecutionHint hint) override {
+        // Forward the packed hidden and position payload from pipeline stage 0 to 1.
+        if (size() != 2 || transfers.size() != 1 || transfers.front().peer != 1 - rank()) {
+            throw std::logic_error("unexpected pipeline transfer");
+        }
+        const auto& x              = transfers.front();
+        const ConstMemorySpan data = rank() == 0 ? x.send : ConstMemorySpan(x.receive);
+        enqueue({comm::Collective::Broadcast, DType::U8, data.bytes}, data, x.receive, exec, hint);
     }
 
     void variable_all_to_all(const comm::DeviceVarlenAllToAll&, const ExecutionView*,
@@ -2161,7 +2176,7 @@ struct PairGroup final : comm::CollectiveGroup {
                                                               PinnedHostBuffer(out.size()));
             std::memcpy(ref.result.data(), out.data(), out.size());
         }
-        copy_bytes(dst, {out.data(), out.size()}, *exec);
+        if (dst.bytes) copy_bytes(dst, {out.data(), out.size()}, *exec);
     }
 };
 
@@ -2745,6 +2760,74 @@ TEST_CASE(
     prefill({0, 1}, 1);
     prefill({1, 0}, 0);
     CHECK(state.graph_suite.body_hits() >= 4);
+}
+
+TEST_CASE("Qwen3.5 shifted visual embeddings distinguish identical pads in cold and resumed rows") {
+    const SyntheticArtifact file{build_synthetic_qwen35(
+        false, false, {.theta = "1.0", .edit = [](SynthBuilder& b) {
+                           coordinate_keys(b);
+                           // Select only the current pair embedding. The preceding hidden is
+                           // irrelevant.
+                           b.fill_bf16("mtp/input_projection")[0] = f32_to_bf16(1);
+                       }})};
+    for (const auto& [graph, pipeline] :
+         {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
+        CAPTURE(graph);
+        CAPTURE(pipeline);
+        auto opt = pipeline ? parallel_options(file) : load_options(file);
+        if (pipeline) {
+            opt.parallel.pp_size      = 2;
+            opt.parallel.stage_layers = {{0, 1}, {1, 2}};
+        }
+        opt.enable_graph = graph;
+        opt.kv_quant     = model::KvQuantKind::Bf16;
+        opt.speculative  = model::SpeculativeKind::Mtp;
+        Qwen35InstanceState stem(opt);
+        bind_pages(stem);
+        std::unique_ptr<Qwen35InstanceState> head;
+        if (pipeline) {
+            opt.rank = 1;
+            head     = std::make_unique<Qwen35InstanceState>(opt);
+            bind_pages(*head);
+        }
+        auto& state = pipeline ? *head : stem;
+        VisionCoordinates coords;
+        for (int row = 0; row < 2; ++row) {
+            for (int t = 0; t < 5; ++t) coords[row].push_back({t, t + row, 2 * t + row});
+        }
+        SignedVision vision(stem, coords);
+        if (pipeline) head->model_cfg.vision = stem.model_cfg.vision;
+        const auto track = state.ctx_layout.mtp_kv_track_id;
+        CHECK(state.ctx_layout.compiled.paged_tracks.at(track).spec.frontier_lag_tokens == 1);
+        for (int cut : {0, 1, 2}) {
+            CAPTURE(cut);
+            const auto prefill = [&](int start, int n, bool packed) {
+                model::StepCommand cmd{};
+                cmd.mode = model::StepMode::Prefill;
+                if (packed) {
+                    auto& first = cmd.work.emplace_back(prompt_row(0, 0, 2));
+                    first.mrope = {0, 0, 0, true, vision.handles[0]};
+                    first.multimodal_slices.push_back({vision.handles[0], {}, 0, 0, 1});
+                }
+                auto& row = cmd.work.emplace_back(prompt_row(1, start, n));
+                row.mrope = {0, 0, 0, true, vision.handles[1]};
+                row.input_tokens.assign(n, 10);
+                row.multimodal_slices.push_back({vision.handles[1], {}, 0, 1, 2});
+                if (pipeline)
+                    run_pair(stem, *head, cmd);
+                else
+                    run_ragged(state, cmd);
+            };
+            if (cut) prefill(0, cut, false);
+            prefill(cut, 5 - cut, true);
+            check_key(state, track, 0, 0, coords[0][0], 1);
+            // Slots 0 and 1 pair the two signed features with positions 0 and 1.
+            for (int i = 0; i < 4; ++i) {
+                check_key(state, track, 1, i, coords[1][i], i == 0 ? -1 : 1);
+            }
+        }
+        if (graph) CHECK(state.graph_suite.body_hits() >= 2);
+    }
 }
 
 TEST_CASE("Qwen3.5 retries a failed vision batch and encodes duplicate keys once") {

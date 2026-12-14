@@ -186,14 +186,14 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
 
 void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,
                                      const Tensor& embedding_enabled, const Tensor& positions,
-                                     const Tensor& rope_positions,
-                                     const Tensor& valid_columns, const Tensor& table_rows,
-                                     const ops::RaggedBatchView* ragged,
+                                     const Tensor& rope_positions, const Tensor& valid_columns,
+                                     const Tensor& table_rows, const ops::RaggedBatchView* ragged,
                                      const ops::PagedKvTrackView& mtp_kv, std::int32_t W,
                                      std::int32_t B, std::int32_t slot_tokens, bool graph_capture,
                                      bool zero_source, bool kv_only, comm::MoeRegime moe_regime,
                                      Tensor& norm_out, Tensor* raw_out, WorkspaceArena& ws,
-                                     const ExecutionView& exec) const {
+                                     const ExecutionView& exec,
+                                     std::span<const MtpVisionEmbeddings> vision) const {
     if (!w_.mtp.loaded) { return; }
     const auto& tc        = cfg_.text;
     const auto& m         = w_.mtp;
@@ -308,6 +308,7 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
                              vtp_size_, distinct_vtp, comm_.vtp_group, ws, exec);
         }
 
+        for (const auto& v : vision) { ops::scatter(v.features, v.columns, emb, exec); }
         Tensor packed = ws.alloc_tensor(DType::BF16, {2 * H, T});
         ops::paired_rmsnorm_concat(emb, conditioning, m.embedding_norm, m.hidden_norm,
                                    embedding_enabled, tc.rms_norm_eps, packed, exec,
@@ -529,21 +530,20 @@ void Qwen35MtpExecutor::forward_batched(const MtpStepInput& in, Tensor& norm_out
     run_mtp_core(in.zero_source ? Tensor{} : in.token_ids.view({W * B}), in.conditioning,
                  in.embedding_enabled, in.positions, in.rope_positions, in.valid_columns,
                  in.table_rows, nullptr, in.mtp_kv, W, B, in.slot_tokens, in.graph_capture_mode,
-                 in.zero_source, in.kv_only, in.moe_regime, norm_out, raw_out, workspace, exec);
+                 in.zero_source, in.kv_only, in.moe_regime, norm_out, raw_out, workspace, exec, {});
 }
 
-void Qwen35MtpExecutor::forward_ragged_history(const Tensor& token_ids, const Tensor& conditioning,
-                                               const Tensor& embedding_enabled,
-                                               const Tensor& rope_positions,
-                                               const ops::RaggedBatchView& batch,
-                                               const ops::PagedKvTrackView& mtp_kv,
-                                               WorkspaceArena& workspace, const ExecutionView& exec,
-                                               std::int32_t slot_tokens, bool zero_source,
-                                               comm::MoeRegime moe_regime) const {
+void Qwen35MtpExecutor::forward_ragged_history(
+    const Tensor& token_ids, const Tensor& conditioning, const Tensor& embedding_enabled,
+    const Tensor& rope_positions, const ops::RaggedBatchView& batch,
+    const ops::PagedKvTrackView& mtp_kv, WorkspaceArena& workspace, const ExecutionView& exec,
+    std::int32_t slot_tokens, bool zero_source, comm::MoeRegime moe_regime,
+    std::span<const MtpVisionEmbeddings> vision) const {
     Tensor empty_norm{};
     run_mtp_core(token_ids, conditioning, embedding_enabled, batch.positions, rope_positions,
                  Tensor{}, Tensor{}, &batch, mtp_kv, 1, batch.num_seqs, slot_tokens, false,
-                 zero_source, /*kv_only=*/true, moe_regime, empty_norm, nullptr, workspace, exec);
+                 zero_source, /*kv_only=*/true, moe_regime, empty_norm, nullptr, workspace, exec,
+                 vision);
 }
 
 void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,

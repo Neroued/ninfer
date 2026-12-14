@@ -138,6 +138,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
 
     const std::uint32_t rep_stage = rid.tp.size * rid.pcp.size;
+    if (enable_dflash && rid.kv_cp.size > 1U && model_cfg.dflash.num_full_layers() > 0U) {
+        throw std::invalid_argument(
+            "Qwen35Instance: full-attention DFlash requires unstriped KV (CP=1)");
+    }
     if (enable_dflash && rid.vocab_tp.size > rep_stage) {
         throw std::invalid_argument("Qwen35Instance: cross-replica VTP is unsupported with DFlash");
     }
@@ -411,7 +415,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         RaggedGraphMetaLayout::build(std::max<std::int32_t>(1, max_ragged_graph_tokens), max_b);
     const std::size_t rmeta_bytes =
         ragged_graph_layout.total_bytes +
-        align_up(static_cast<std::size_t>(max_tok) * 8U * sizeof(std::int32_t) +
+        align_up(static_cast<std::size_t>(max_tok) * (8U + has_mtp_weights) * sizeof(std::int32_t) +
                      static_cast<std::size_t>(max_seqs + 2U) * 19U * sizeof(std::int32_t) + 4096U,
                  256U);
     ragged_meta_dev = DeviceBuffer(config.device_id, rmeta_bytes);
@@ -429,7 +433,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         has_dflash_weights ? static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size())
                            : 0;
     SizingArena plan;
-    if (has_vis && weights.owns_embedding) {
+    if (has_vis && (weights.owns_embedding || enable_mtp)) {
         (void)plan.alloc_tensor(DType::BF16, {hidden, max_tok}); // gathered visual features
     }
     if (has_mtp_weights) {
@@ -589,6 +593,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
 
     ws_dev   = DeviceBuffer(config.device_id, ws_bytes);
+    // Cold ragged graphs can read padded columns before any warmup has run.
+    zero_device_bytes_kernel_async(ws_dev.span(), upload_exec);
     ws_arena = WorkspaceArena(ws_dev.span());
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2Workspace, ws_dev.size());
     dev_ctx.synchronize(StreamDomain::Compute);

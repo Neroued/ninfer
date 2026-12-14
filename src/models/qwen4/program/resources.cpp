@@ -851,6 +851,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
 
     ws_dev   = DeviceBuffer(config.device_id, ws_bytes);
+    // Cold ragged graphs can read padded columns before any warmup has run.
+    zero_device_bytes_kernel_async(ws_dev.span(), upload_exec);
     ws_arena = WorkspaceArena(ws_dev.span());
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2Workspace, ws_dev.size());
     dev_ctx.synchronize(StreamDomain::Compute);

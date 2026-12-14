@@ -2,6 +2,7 @@
 #include "models/glm5next/frontend/tool_decoder.h"
 #include "models/glm5next/frontend/tool_grammar.h"
 #include "text/grammar.h"
+#include "text/json_schema.h"
 
 #include <iostream>
 
@@ -94,6 +95,10 @@ void basic(text::GrammarCompiler& compiler) {
                 accepts(compiler, *bound, call("a"), json) &&
                 !accepts(compiler, *required, "{}", json),
             "combined branch policy differs");
+    constexpr auto max_ws = static_cast<std::size_t>(text::kMaxJsonWhitespace);
+    require(accepts(compiler, *bound, call("{" + std::string(max_ws, ' ') + "}", "n")) &&
+                !accepts(compiler, *bound, call("{" + std::string(max_ws + 1, ' ') + "}", "n")),
+            "basic JSON tool parameter did not enforce structural whitespace bound");
 
     for (const Json& property :
          {Json{{"$ref", "#/$defs/text"}}, Json{{"enum", {"123", "456"}}}, Json{{"const", "123"}},

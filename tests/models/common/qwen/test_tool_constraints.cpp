@@ -3,6 +3,7 @@
 #include "models/common/qwen/frontend/tool_grammar.h"
 #include "models/common/qwen/frontend/tool_call_parser.h"
 #include "text/grammar.h"
+#include "text/json_schema.h"
 
 #include <nlohmann/json.hpp>
 
@@ -253,6 +254,11 @@ void json_body_contracts(ninfer::text::GrammarCompiler& compiled) {
     require(!accepts(compiled, *required, answer, body) &&
                 accepts(compiled, *required, call("2"), body),
             "JSON body whitespace bypassed required tool choice");
+    const auto basic_object = contract(schema({{"type", "object"}}), false);
+    constexpr auto max_ws   = static_cast<std::size_t>(ninfer::text::kMaxJsonWhitespace);
+    require(accepts(compiled, *basic_object, call("{" + std::string(max_ws, ' ') + "}")) &&
+                !accepts(compiled, *basic_object, call("{" + std::string(max_ws + 1, ' ') + "}")),
+            "basic JSON tool parameter did not enforce structural whitespace bound");
 }
 
 void name_transactions() {

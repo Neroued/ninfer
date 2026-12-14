@@ -1,4 +1,5 @@
 #include "text/grammar.h"
+#include "text/json_schema.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -108,8 +109,24 @@ void whitespace_contracts(ninfer::text::GrammarCompiler& compiler) {
          {" \t\r\n{ \n}\t", "{\n  \"x\" \t: [1, true, {\"s\": \" a \\t b \"}]\n}",
           "{\"x\": \"ok\", \"y\": 2}"})
         check(accepts(compiler, object, text), "JSON object rejected structural whitespace");
-    check(accepts(compiler, object, "{" + std::string(80, ' ') + "}"),
-          "JSON whitespace has an arbitrary length limit");
+    constexpr auto max_ws   = static_cast<std::size_t>(ninfer::text::kMaxJsonWhitespace);
+    constexpr auto max_edge = static_cast<std::size_t>(ninfer::text::kMaxJsonEdgeWhitespace);
+    check(accepts(compiler, object, "{" + std::string(max_ws, ' ') + "}") &&
+              !accepts(compiler, object, "{" + std::string(max_ws + 1, ' ') + "}"),
+          "JSON structural whitespace did not enforce its upper bound");
+    check(accepts(compiler, object,
+                  R"({"x":)" + std::string(max_ws, ' ') + "1," + std::string(max_ws, ' ') +
+                      R"("y":[)" + std::string(max_ws, ' ') + "]}") &&
+              !accepts(compiler, object, R"({"x":)" + std::string(max_ws + 1, ' ') + "1}") &&
+              !accepts(compiler, object, R"({"x":1,)" + std::string(max_ws + 1, ' ') + R"("y":2})"),
+          "JSON separator whitespace did not enforce its upper bound");
+    check(accepts(compiler, object, std::string(max_edge, ' ') + "{}" + std::string(max_edge, '\n')) &&
+              !accepts(compiler, object, std::string(max_edge + 1, ' ') + "{}") &&
+              !accepts(compiler, object, "{}" + std::string(max_edge + 1, '\n')),
+          "JSON leading or trailing whitespace did not enforce its upper bound");
+    const Json nested{{"a", Json{{"b", Json{{"c", Json{{"d", 1}}}}}}}};
+    check(accepts(compiler, object, nested.dump(4)),
+          "JSON structural whitespace bound rejected normal 4-space nested indentation");
     for (const std::string text : {" \t\n", "[]", "{} {}", "{\"x\":1,}", "{\"x\":t rue}",
                                    "{\"x\":1 2}", "{\v\"x\":1}", "{\"x\":\"a\nb\"}"})
         check(!accepts(compiler, object, text), "JSON whitespace relaxed its value language");
@@ -185,6 +202,32 @@ void whitespace_token_masks() {
         check(continued->masks({}, words) == 0 && words[0] == expected[3],
               "JSON continuation or reasoning framing lost structural whitespace");
     }
+
+    // Verify bounded edge whitespace forces progress out of leading/trailing whitespace loops.
+    const std::vector<std::string> loop_vocab{
+        "\n", "  ", "\t{\n", "{", "\"status\" \t", ":\r\n", "\"ok\"\n}\n", ""};
+    constexpr int loop_eos = 7;
+    ninfer::text::GrammarCompiler loop_compiler(loop_vocab, {loop_eos}, 4 * 1024 * 1024);
+    auto bounded = loop_compiler.compile(constraint, {}, {});
+    std::array<std::uint32_t, 1> mask{};
+    check(bounded->masks({}, mask) == 0 &&
+              mask[0] == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3)),
+          "initial JSON mask should allow bounded leading whitespace and opening brace");
+    const std::array<std::int32_t, 2> leading_four{1, 1}; // 4 bytes: "  " + "  "
+    bounded->accept(leading_four);
+    bounded->confirm();
+    check(bounded->masks({}, mask) == 0 && mask[0] == (1u << 3),
+          "reaching leading edge whitespace cap must mask out whitespace and force opening brace");
+    const std::array<std::int32_t, 4> body_tokens{3, 4, 5, 6}; // ends with 1 trailing "\n"
+    bounded->accept(body_tokens);
+    bounded->confirm();
+    check(bounded->masks({}, mask) == 0 && mask[0] == ((1u << 0) | (1u << 1) | (1u << loop_eos)),
+          "trailing edge should still allow up to remaining whitespace bytes and EOS");
+    const std::array<std::int32_t, 2> trailing_three{1, 0}; // +3 bytes = 4 trailing bytes total
+    bounded->accept(trailing_three);
+    bounded->confirm();
+    check(bounded->masks({}, mask) == 0 && mask[0] == (1u << loop_eos),
+          "reaching trailing edge whitespace cap must mask out whitespace and force EOS");
 }
 
 void contracts(ninfer::text::GrammarCompiler& compiler) {

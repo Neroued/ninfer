@@ -409,8 +409,9 @@ xgrammar::Grammar build_json_grammar(const OutputConstraint& constraint) {
                                "expected JSON object or schema constraint");
         auto grammar = xgrammar::Grammar::FromJSONSchema(
             source, true, std::nullopt, std::pair<std::string, std::string>{",", ":"}, false,
-            std::nullopt, false, false);
-        auto whitespace = xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]*)");
+            kMaxJsonWhitespace, false, false);
+        auto whitespace = xgrammar::Grammar::FromEBNF(
+            "root ::= [ \\t\\r\\n]{0," + std::to_string(kMaxJsonEdgeWhitespace) + "}");
         return xgrammar::Grammar::Concat({whitespace, grammar, whitespace});
     } catch (const xgrammar::JSONSchemaCompileError& error) {
         const auto kind = error.kind == xgrammar::SchemaErrorType::kUnsupportedSchema

@@ -77,7 +77,7 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
                 &builder,
                 xgrammar::StringConstraints({}, 0, -1, {std::string(kParameterEnd)}, false));
             xgrammar::XMLToolCallingConverter json_codec(std::nullopt, std::nullopt, true,
-                                                         std::nullopt);
+                                                         text::kMaxJsonWhitespace);
             const auto json =
                 xgrammar::SubGrammarAdder::Apply(&builder, json_codec.ConvertJSONValue());
             const auto value = [&](int32_t body) {

@@ -484,6 +484,7 @@ Qwen4SamplingFlags Qwen4StepMeta::stage_decision(
         h_ext[s]  = k_eff;
         h_vcol[s] = 1 + k_eff;
         h_scfg[s] = sampling(w, token_counts, eos_, flags);
+        h_scfg[s].reject_at_extent = dec && dec->grammar_rejected_proposal;
         if (dec != nullptr && dec->mask_active && !dec->grammar_mask.empty()) {
             (void)common::pack_compact_grammar_mask_row(
                 l, device_.data(), h_scfg[s], dec->grammar_mask, 1 + k_eff, h_gmask, compact_words,

@@ -173,18 +173,22 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         std::vector<std::uint32_t> seg_offsets;
         std::vector<ple::TokenTail> ple_tails;
         std::vector<TokenId> flat_ids;
-        seg_offsets.reserve(work_span.size() + 1U);
-        ple_tails.reserve(work_span.size());
-        flat_ids.reserve(static_cast<std::size_t>(N));
-        seg_offsets.push_back(0U);
-        for (const auto& w : work_span) {
-            if (w.ple_token_ids.size() == 2U) {
-                ple_tails.push_back({w.ple_token_ids[0], w.ple_token_ids[1]});
-            } else {
-                ple_tails.push_back({-1, -1});
+        const bool claimed = work_span.size() == 1 &&
+                             st.ple_driver->try_claim(cmd.flight_slot, work_span.front());
+        if (!claimed) {
+            seg_offsets.reserve(work_span.size() + 1U);
+            ple_tails.reserve(work_span.size());
+            flat_ids.reserve(static_cast<std::size_t>(N));
+            seg_offsets.push_back(0U);
+            for (const auto& w : work_span) {
+                if (w.ple_token_ids.size() == 2U) {
+                    ple_tails.push_back({w.ple_token_ids[0], w.ple_token_ids[1]});
+                } else {
+                    ple_tails.push_back({-1, -1});
+                }
+                for (const TokenId tid : w.input_tokens) { flat_ids.push_back(tid); }
+                seg_offsets.push_back(static_cast<std::uint32_t>(flat_ids.size()));
             }
-            for (const TokenId tid : w.input_tokens) { flat_ids.push_back(tid); }
-            seg_offsets.push_back(static_cast<std::uint32_t>(flat_ids.size()));
         }
         // Preserve vision history embeddings outside ctx.workspace if MTP needs them after Suffix.
         bool has_vis_hist   = false;
@@ -219,8 +223,9 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
             df_persist = Tensor(ple_dflash_cap_dev.span(), DType::BF16, {nt * H, N});
         }
 
-        if (!st.ple_driver->begin_ragged(cmd.flight_slot, static_cast<std::uint32_t>(N),
-                                         seg_offsets, ple_tails, flat_ids)) {
+        if (!claimed &&
+            !st.ple_driver->begin_ragged(cmd.flight_slot, static_cast<std::uint32_t>(N),
+                                          seg_offsets, ple_tails, flat_ids)) {
             // All UploadSlots are retiring behind earlier GPU consumers: defer cleanly without error!
             bool has_vis_main   = false;
             std::int32_t vm_cnt = 0;

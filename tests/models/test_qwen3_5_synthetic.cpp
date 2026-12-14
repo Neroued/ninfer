@@ -3240,6 +3240,84 @@ TEST_CASE("Qwen3.5 ADP grammar commits follow sequence IDs across reordered rows
     }
 }
 
+TEST_CASE("Qwen3.5 DFlash2 sparse grammar rejection uses the original proposal across ADP slots") {
+    // Zero logits and selector projections give Q uniform on IDs 0..15. Each
+    // terminal mask exchanges the rejected ID for 16, so only 16 has P > Q.
+    const SyntheticArtifact file{build_synthetic_qwen35(
+        false, true, {.padded_logits = true, .edit = [](SynthBuilder& b) {
+                          b.fill_bf16("dflash2/candidate_selector/hidden_projection");
+                      }})};
+    auto opt             = parallel_options(file);
+    opt.parallel.tp_size = opt.parallel.adp_size = 2;
+    opt.parallel.vocab_tp_size                   = 1;
+    opt.speculative                              = model::SpeculativeKind::DFlash;
+    opt.proposal_head                            = model::ProposalHeadMode::Full;
+    opt.draft_tokens                             = 2;
+    Qwen35InstanceState a(opt);
+    opt.rank = 1;
+    Qwen35InstanceState b(opt);
+    bind_pages(a);
+    bind_pages(b);
+    model::StepCommand pre{};
+    pre.mode = model::StepMode::Prefill;
+    pre.work = {prompt_row(1, 0, 4), prompt_row(0, 0, 4)};
+    run_pair(a, b, pre);
+
+    model::StepCommand cmd{};
+    cmd.mode         = model::StepMode::SpeculativeVerify;
+    cmd.step_id      = 2;
+    cmd.verify_width = 3;
+    for (int row : {1, 0}) {
+        auto& w                    = cmd.work.emplace_back(prompt_row(row, 4, 1));
+        w.kind                     = model::SequenceWorkKind::SpecVerify;
+        w.sample                   = true;
+        w.draft_budget             = 2;
+        w.has_grammar_mask         = true;
+        w.sampling.temperature     = 1.F;
+        w.sampling.return_logprobs = true;
+        w.sampling.seed            = 100 + row;
+    }
+    on_pair(a, b, [&](auto& state) { submit_step(state, cmd); });
+    a.dev_ctx.synchronize();
+    const auto decisions = a.gpu_backend->poll_decisions(0);
+    REQUIRE(decisions.size() == 1);
+    REQUIRE(decisions.front().requests.size() == 2);
+    model::DecisionBatch answer{};
+    answer.step_id   = cmd.step_id;
+    answer.stage     = model::DecisionStage::DraftProposal;
+    const auto words = (a.weights.token_domain() + 31) / 32;
+    for (const auto& request : decisions.front().requests) {
+        REQUIRE(request.proposed_drafts.size() == 2);
+        const auto col = request.seq_id;
+        for (TokenId id : request.proposed_drafts) {
+            REQUIRE(id >= 0);
+            REQUIRE(id < 16);
+        }
+        auto& input                     = answer.inputs.emplace_back();
+        input.request_id                = request.request_id;
+        input.seq_id                    = col;
+        input.mask_active               = true;
+        input.grammar_rejected_proposal = true;
+        input.grammar_mask.resize((col + 1) * words);
+        if (col) {
+            input.approved_drafts.push_back(request.proposed_drafts[0]);
+            input.grammar_mask[0] = 1U << request.proposed_drafts[0];
+        }
+        input.grammar_mask[col * words] = 0x1ffffU & ~(1U << request.proposed_drafts[col]);
+    }
+    on_pair(a, b, [&](auto& state) { state.gpu_backend->submit_decisions(answer); });
+    const auto outputs = finish_step(a);
+    (void)finish_step(b);
+    REQUIRE(outputs.size() == 2);
+    for (const auto& out : outputs) {
+        CHECK(out.accepted_drafts == out.seq_id);
+        REQUIRE(out.generated_tokens.size() == out.seq_id + 1);
+        CHECK(out.generated_tokens.back() == 16);
+        REQUIRE(out.token_logprobs.size() == out.generated_tokens.size());
+        CHECK(out.token_logprobs.back().logprob == doctest::Approx(-std::log(16.F)));
+    }
+}
+
 TEST_CASE("Qwen3.5 restores independent histories with two unretired decode submissions") {
     const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.drafts = false})};
     auto opt         = load_options(file);

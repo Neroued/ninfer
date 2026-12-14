@@ -58,6 +58,8 @@ struct SamplingConfig {
     std::int32_t min_tokens_remaining = 0; // forbid banned_tokens on verify/decode column t < remaining
     std::int32_t num_banned_tokens    = 0;
     std::int32_t banned_tokens[kMaxBannedTokens]{};
+    // Sparse verification only. A rejected draft at current_extent still has a proposal Q.
+    bool reject_at_extent = false;
 };
 
 // Candidate records use views.h pack_candidate_order_key (I64 storage, unsigned 64-bit order).
@@ -136,6 +138,8 @@ void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* conf
                                   const Tensor& live_rows, const ExecutionView& exec);
 
 // Sparse-proposal speculative acceptance (DFlash2 / top-16 conditional proposal q).
+// For stochastic rows with reject_at_extent, current_extent < D and the final reachable
+// column draws from normalized (P-Q)+ using Q[current_extent]. Otherwise it is a bonus.
 void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
                                          const Tensor& drafts, const Tensor& candidate_ids,
                                          const Tensor& proposal_q, const Tensor& current_extents,

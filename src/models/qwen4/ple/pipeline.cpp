@@ -18,6 +18,8 @@ enum class State { Idle, Appending, Preparing, Uploaded, Borrowed, Retiring, Fai
 
 struct Flight {
     std::uint32_t slot = 0, key = 0;
+    // While unclaimed, key identifies the origin for cancellation only.
+    std::optional<std::uint32_t> lookahead_offset;
     State state        = State::Idle;
     std::uint32_t rows = 0, tokens = 0, filled = 0;
     PinnedHostBuffer inputs;
@@ -43,7 +45,7 @@ struct Flight {
 class PrepareService {
 public:
     PrepareService(const HostTable& table, TokenId eos, std::uint32_t workers)
-        : host_(std::in_place, table, eos, workers) {}
+        : host_(std::in_place, table, eos, workers), serial_(std::in_place, table, eos, 1) {}
 
     PrepareService(DiskTable& table, TokenId eos) : disk_(&table), eos_(eos) {}
 
@@ -52,7 +54,12 @@ public:
     void decode_inline(Flight& f, std::span<std::uint16_t> output) noexcept {
         try {
             if (!f.cancelled.load(std::memory_order_relaxed)) {
-                host_->decode(f.batch(), output, f.cancelled);
+                // A cancelled prediction can still own the team's error scratch.
+                // Keep the small demand's inline graph upload order without waiting.
+                if (last_job_ && last_job_->done.load(std::memory_order_acquire))
+                    last_job_ = nullptr;
+                auto& decoder = last_job_ ? *serial_ : *host_;
+                decoder.decode(f.batch(), output, f.cancelled);
             }
         } catch (...) { f.error = std::current_exception(); }
         f.done.store(true, std::memory_order_release);
@@ -79,16 +86,19 @@ public:
             f.done.store(true, std::memory_order_release);
             throw;
         }
-        f.state = State::Preparing;
+        last_job_ = &f;
+        f.state   = State::Preparing;
     }
 
     void drain() noexcept {
         worker_.shutdown();
         host_.reset();
+        serial_.reset();
     }
 
 private:
-    std::optional<RowDecoder> host_;
+    Flight* last_job_ = nullptr; // Single FIFO worker, flights have stable addresses.
+    std::optional<RowDecoder> host_, serial_;
     DiskTable* disk_ = nullptr;
     TokenId eos_     = 0;
     // A single dispatcher owns all DirectReadQueue operations. Host batches
@@ -169,18 +179,31 @@ struct PleDriver::Handoff {
 
     Flight* find(std::uint32_t key) noexcept {
         for (auto& f : flights)
-            if (f.state != State::Idle && f.key == key) return &f;
+            if (f.state != State::Idle && !f.lookahead_offset && f.key == key) return &f;
+        return nullptr;
+    }
+
+    Flight* lookahead() noexcept {
+        for (auto& f : flights)
+            if (f.lookahead_offset && f.state != State::Retiring) return &f;
         return nullptr;
     }
 
     Flight* begin(std::uint32_t key, std::uint32_t rows, std::uint32_t tokens,
                   std::span<const TokenTail> tails, std::span<const std::uint32_t> offsets,
-                  std::span<const std::uint32_t> valid) {
+                  std::span<const std::uint32_t> valid,
+                  std::optional<std::uint32_t> lookahead_offset = {}) {
         if (drained) throw std::logic_error("PLE driver already drained");
-        if (find(key)) return nullptr;
+        if (!lookahead_offset && find(key)) return nullptr;
+        if (auto* prediction = lookahead()) {
+            if (lookahead_offset) return nullptr;
+            cancel(*prediction);
+        }
         for (std::size_t off = 0; off < flights.size(); ++off) {
             const std::size_t idx = (next_slot_cursor + off) % flights.size();
             auto& f               = flights[idx];
+            // Synchronous Host decode can bypass progress() between submissions.
+            if (f.lookahead_offset && f.state == State::Retiring) retire(f, false);
             if (f.state != State::Idle) continue;
             if (!rows || !tokens || std::size_t{rows} * tokens > f.inputs.size() / sizeof(TokenId))
                 throw std::out_of_range("PLE input exceeds slot capacity");
@@ -190,7 +213,8 @@ struct PleDriver::Handoff {
             f.offsets.assign(offsets.begin(), offsets.end());
             f.valid.assign(valid.begin(), valid.end());
             f.batch().validate();
-            f.key = key;
+            f.key              = key;
+            f.lookahead_offset = lookahead_offset;
             f.cancelled.store(false, std::memory_order_relaxed);
             f.error                = nullptr;
             f.inline_upload_stream = {};
@@ -205,7 +229,7 @@ struct PleDriver::Handoff {
         // Small Host RAM batches (MTP0 B<=64, DFlash2 B=1..8) decode in ~4-50 us in RAM;
         // running inline avoids double TaskPool wakeup and poll-loop bubbles.
         constexpr std::size_t kInlineHostMaxTokens = 64U;
-        if (prepare.is_host() && f.ids().size() <= kInlineHostMaxTokens) {
+        if (prepare.is_host() && !f.lookahead_offset && f.ids().size() <= kInlineHostMaxTokens) {
             prepare.decode_inline(f, uploads.host_output(f.slot, f.ids().size()));
             if (f.error) {
                 f.state = State::Failed;
@@ -243,6 +267,7 @@ struct PleDriver::Handoff {
         f.error                = nullptr;
         f.inline_upload_stream = {};
         f.view                 = {};
+        f.lookahead_offset.reset();
         f.state                = State::Idle;
     }
 
@@ -398,6 +423,33 @@ bool PleDriver::begin_ragged(std::uint32_t key, std::uint32_t total,
     return true;
 }
 
+bool PleDriver::prefetch(std::uint32_t origin, const model::PleLookaheadRange& hint) {
+    if (!handoff_ || !hint.token_count) return false;
+    const std::span<const TokenId> ids = hint.ple_token_ids;
+    const TokenTail tail{ids[0], ids[1]};
+    auto* f = handoff_->begin(origin, 1, hint.token_count, {&tail, 1}, {}, {}, hint.token_offset);
+    if (!f) return false;
+    f->filled = hint.token_count;
+    std::ranges::copy(ids.subspan(2, hint.token_count), f->ids().begin());
+    handoff_->submit(*f);
+    return true;
+}
+
+bool PleDriver::try_claim(std::uint32_t key, const model::SequenceStepWork& row) {
+    auto* f = handoff_ ? handoff_->lookahead() : nullptr;
+    if (!f) return false;
+    if (row.kind != model::SequenceWorkKind::Prefill || row.token_offset != *f->lookahead_offset ||
+        row.token_count != f->tokens || !std::ranges::equal(row.ple_token_ids, f->tails.front()) ||
+        !std::ranges::equal(row.input_tokens, f->ids())) {
+        handoff_->cancel(*f);
+        return false;
+    }
+    if (handoff_->find(key)) return false;
+    f->key = key;
+    f->lookahead_offset.reset();
+    return true;
+}
+
 void PleDriver::append_device_tokens(std::uint32_t key, const Tensor& ids, std::uint32_t count,
                                      ExecutionView compute) {
     auto* f = handoff_ ? handoff_->find(key) : nullptr;
@@ -453,6 +505,8 @@ void PleDriver::mark_consumed(std::uint32_t key, ExecutionView compute) {
     if (!f || f->state != State::Borrowed) throw std::logic_error("no borrowed PLE embedding");
     handoff_->uploads.mark_consumed(f->slot, compute);
     f->state = State::Retiring;
+    // Submit the predicted upload during the suffix if preparation has finished.
+    if (auto* next = handoff_->lookahead()) handoff_->advance_noexcept(*next);
 }
 
 void PleDriver::mark_consumed_external(std::uint32_t key) {
@@ -463,7 +517,9 @@ void PleDriver::mark_consumed_external(std::uint32_t key) {
 }
 
 void PleDriver::cancel(std::uint32_t key) noexcept {
-    if (auto* f = handoff_ ? handoff_->find(key) : nullptr) handoff_->cancel(*f);
+    if (!handoff_) return;
+    for (auto& f : handoff_->flights)
+        if (f.key == key) handoff_->cancel(f);
 }
 
 void PleDriver::cancel_all() noexcept {

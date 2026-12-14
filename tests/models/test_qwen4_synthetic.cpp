@@ -881,6 +881,112 @@ TEST_CASE(
     }
 }
 
+TEST_CASE("Qwen4 PLE lookahead claims exact Host and Disk windows and retires stale flights") {
+    DeviceContext dev;
+    const PleFixture fixture(kPleEncodings[1]);
+    const ple::HostTable table(fixture.reader, fixture.params);
+    ple::DiskTable disk_table(fixture.reader, fixture.params, {.cache_bytes = 0});
+    ple::PleDriver host(dev, table, kPleEos, 32);
+    ple::PleDriver disk(dev, disk_table, kPleEos, 32);
+
+    const model::PleLookaheadRange hint{4, 6, {11, 19, 23, 29, 31, 37, 41, 43}};
+    model::SequenceStepWork row{};
+    row.token_offset  = 4;
+    row.token_count   = 6;
+    row.ple_token_ids = {11, 19};
+    row.input_tokens  = {23, 29, 31, 37, 41, 43};
+    const std::array<ple::TokenTail, 1> tails{{{11, 19}}};
+    const std::array<std::uint32_t, 2> offsets{0, row.token_count};
+    std::vector<std::uint16_t> expected(row.token_count * fixture.params.embedding_elements());
+    ple::RowDecoder(table, kPleEos, 1).decode({row.input_tokens, tails}, expected, false);
+    DeviceBuffer reference(dev.device_id(), expected.size() * sizeof(std::uint16_t));
+    reference.copy_from_host(expected.data(), reference.size());
+    Tensor embedding(reference.span(), DType::BF16,
+                     {static_cast<int>(fixture.params.embedding_elements()), 6});
+
+    for (auto* driver : {&host, &disk}) {
+        CAPTURE(driver->is_host_ram());
+        // While the current reader owns a slot, the other can be claimed under
+        // a different flight key. No progress call is needed to claim a pending job.
+        REQUIRE(driver->begin_ragged(1, 6, offsets, tails, row.input_tokens));
+        const auto current = acquire_ple(*driver, 1);
+        current.ready_event->wait(dev.compute_view());
+        const auto before = disk_table.page_reads();
+        {
+            auto copy = hint;
+            REQUIRE(driver->prefetch(1, copy));
+        }
+        REQUIRE(driver->try_claim(2, row));
+        CHECK_FALSE(driver->prefetch(2, hint));
+        driver->mark_consumed(1, dev.compute_view());
+        wait_for_ple(*driver, [&] { return driver->is_retired(1); });
+        check_ple_embedding(dev, *driver, embedding, 2);
+        const auto reads = disk_table.page_reads() - before;
+        if (driver == &disk) REQUIRE(reads > 0);
+
+        // Even when the origin slot is recycled, a prediction has no reader
+        // until claimed. A completed disk lookup must not be issued twice.
+        REQUIRE(driver->prefetch(1, hint));
+        CHECK(driver->is_retired(1));
+        const auto end_reads = before + 2 * reads;
+        if (driver == &disk)
+            wait_for_ple(*driver, [&] { return disk_table.page_reads() == end_reads; });
+        REQUIRE(driver->try_claim(1, row));
+        check_ple_embedding(dev, *driver, embedding, 1);
+        CHECK(disk_table.page_reads() == end_reads);
+
+        for (int change = 0; change < 6; ++change) {
+            CAPTURE(change);
+            auto other = row;
+            REQUIRE(driver->prefetch(1, hint));
+            switch (change) {
+            case 0:
+                ++other.token_offset;
+                break;
+            case 1:
+                --other.token_count;
+                other.input_tokens.pop_back();
+                break;
+            case 2:
+                ++other.ple_token_ids.front();
+                break;
+            case 3:
+                ++other.ple_token_ids.back();
+                break;
+            case 4:
+                ++other.input_tokens.back();
+                break;
+            case 5:
+                driver->cancel(1);
+                break;
+            }
+            CHECK_FALSE(driver->try_claim(2, other));
+            CHECK_FALSE(driver->try_claim(2, row));
+            // A demand can start while cancellation drains. Both slots must
+            // become available again without waiting on a nonexistent reader.
+            REQUIRE(driver->begin_batched(2, 1, 6, tails, row.input_tokens, false));
+            wait_for_ple(*driver, [&] {
+                return driver->begin_batched(3, 1, 6, tails, row.input_tokens, false);
+            });
+            check_ple_embedding(dev, *driver, embedding, 2);
+            driver->cancel(3);
+            wait_for_ple(*driver, [&] { return driver->is_retired(3); });
+        }
+        REQUIRE(driver->prefetch(1, hint));
+        REQUIRE(
+            driver->begin_batched(2, 1, 6, tails, row.input_tokens, false, {}, dev.compute_view()));
+        CHECK_FALSE(driver->try_claim(3, row));
+        if (driver == &host) {
+            auto view = driver->try_consume(2);
+            REQUIRE(view.has_value());
+            CHECK(view->ready_event == nullptr);
+            driver->mark_consumed(2, dev.compute_view());
+        }
+        driver->drain();
+        CHECK_FALSE(driver->unrecoverable_error());
+    }
+}
+
 TEST_CASE("Qwen4 Host PLE shares one immutable node table and LUTs across rank lifetimes") {
     const PleFixture f(kPleEncodings[1]);
     model::ParallelConfig config{};
@@ -1796,6 +1902,28 @@ TEST_CASE("Qwen4 step binding preserves all four page tables, twelve field range
         q4_download<std::uint32_t>({reinterpret_cast<const std::byte*>(configs.front().mask.words),
                                     24, MemoryKind::Device, 0},
                                    exec) == std::vector<std::uint32_t>{0x100, 0, 0, 0, 0, 0});
+
+    row.sampling.temperature = 1.F;
+    model::DecisionBatch decisions{};
+    auto& input       = decisions.inputs.emplace_back();
+    input.seq_id      = row.seq_id;
+    input.mask_active = true;
+    for (const auto approved : {0U, 1U, 2U}) {
+        input.approved_drafts.assign(row.draft_tokens.begin(), row.draft_tokens.begin() + approved);
+        input.grammar_rejected_proposal = approved < row.draft_budget;
+        input.grammar_mask.assign(16 * (1 + approved), 0xffffffffU);
+        if (input.grammar_rejected_proposal)
+            input.grammar_mask[16 * approved + 2] &= ~(1U << (row.draft_tokens[approved] % 32));
+        (void)meta.stage_decision({&row, 1}, s, decisions, true, {}, 0, exec);
+        CHECK(read(s.extents) == std::vector<int>{static_cast<int>(approved), 0});
+        CHECK(read(s.valid_columns) == std::vector<int>{static_cast<int>(approved) + 1, 0});
+        const auto staged = q4_download<ops::SamplingConfig>(
+            {reinterpret_cast<const std::byte*>(s.sampling_configs),
+             2 * sizeof(ops::SamplingConfig), MemoryKind::Device, 0},
+            exec);
+        CHECK(staged[0].reject_at_extent == input.grammar_rejected_proposal);
+        CHECK_FALSE(staged[1].reject_at_extent);
+    }
     dev.synchronize(StreamDomain::Compute);
 }
 } // namespace
@@ -3357,29 +3485,34 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         auto& backend = inst->execution_backend();
         std::vector<TokenId> seq_toks = prompt;
 
-        // 1. Prefill (8 tokens) with logprobs.
+        // 1. Prefill two windows, passing the exact second window to Host/Disk.
         model::StepCommand pre{};
-        pre.step_id       = 100U;
-        pre.flight_slot   = 0U;
+        pre.step_id       = 99U;
         pre.mode          = model::StepMode::Prefill;
         pre.context_patch = make_synth_slot_patch(desc, 2U, 4U);
-        {
-            model::SequenceStepWork w{};
-            w.request_id               = 1U;
-            w.seq_id                   = 1U;
-            w.table_row                = 0U;
-            w.token_offset             = 0U;
-            w.token_count              = static_cast<std::uint32_t>(prompt.size());
-            w.input_tokens             = prompt;
-            w.ple_token_ids            = {-1, -1};
-            w.zero_init_state          = true;
-            w.src_state_offset         = context::kInvalidByteOffset;
-            w.dst_state_offset         = 0U;
-            w.sample                   = true;
-            w.sampling.return_logprobs = true;
-            w.sampling.top_logprobs    = 4U;
-            pre.work.push_back(std::move(w));
-        }
+        auto& chunk       = pre.work.emplace_back();
+        chunk.request_id = chunk.seq_id = 1U;
+        chunk.table_row                 = 0U;
+        chunk.token_count               = 4U;
+        chunk.input_tokens.assign(prompt.begin(), prompt.begin() + 4);
+        chunk.ple_token_ids    = {-1, -1};
+        chunk.ple_lookahead    = {4U, 4U, {prompt.begin() + 2, prompt.end()}};
+        chunk.zero_init_state  = true;
+        chunk.dst_state_offset = 0U;
+        chunk.sample           = false;
+        (void)run_backend_step_blocking(backend, pre);
+
+        pre.step_id            = 100U;
+        pre.context_patch      = {};
+        chunk.zero_init_state  = false;
+        chunk.src_state_offset = 0U;
+        chunk.token_offset     = 4U;
+        chunk.ple_token_ids    = {prompt[2], prompt[3]};
+        chunk.ple_lookahead    = {};
+        chunk.input_tokens.assign(prompt.begin() + 4, prompt.end());
+        chunk.sample                   = true;
+        chunk.sampling.return_logprobs = true;
+        chunk.sampling.top_logprobs    = 4U;
         const auto pre_out = run_backend_step_blocking(backend, pre);
         REQUIRE(pre_out.size() == 1U);
         REQUIRE(pre_out[0].generated_tokens.size() == 1U);

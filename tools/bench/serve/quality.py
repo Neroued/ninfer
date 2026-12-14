@@ -83,15 +83,21 @@ def audit_stream_result(
 
     metrics = result.ninfer_metrics or {}
     tokens = metrics.get("tokens") or {}
+    sched = metrics.get("scheduling") or {}
     prompt_toks = int(tokens.get("prompt", 0))
     cached_toks = int(tokens.get("cached_prompt", 0))
     computed_toks = int(tokens.get("computed_prefill", 0))
     completion_toks = int(tokens.get("completion", 0))
     reasoning_toks = int(tokens.get("reasoning", 0))
+    preemptions = int(sched.get("preemptions", 0))
 
     token_conservation_ok = True
     if metrics:
-        if prompt_toks != cached_toks + computed_toks:
+        if preemptions == 0:
+            if prompt_toks != cached_toks + computed_toks:
+                token_conservation_ok = False
+                flags.append("token_conservation_mismatch")
+        elif cached_toks + computed_toks < prompt_toks:
             token_conservation_ok = False
             flags.append("token_conservation_mismatch")
         if completion_toks <= 0:

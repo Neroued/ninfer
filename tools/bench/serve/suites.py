@@ -451,7 +451,7 @@ async def run_agentic_suite(
                     turn_index=1,
                     check_kind=check_kind,
                     expect_reasoning=thinking,
-                    expect_cold_prefill=True,
+                    expect_cold_prefill=(not prefix_reuse_enabled),
                 )
                 async with rec_lock:
                     wave_records.append(rec)
@@ -504,7 +504,7 @@ async def run_agentic_suite(
                     check_kind=check_kind,
                     expect_reasoning=thinking,
                     expect_cache_hit=(True if (t_idx > 0 and prefix_reuse_enabled) else None),
-                    expect_cold_prefill=(t_idx == 0 and not (prefix_reuse_enabled and bool(tools))),
+                    expect_cold_prefill=(t_idx == 0 and not prefix_reuse_enabled),
                 )
                 async with rec_lock:
                     wave_records.append(rec)

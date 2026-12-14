@@ -1126,6 +1126,117 @@ Tensor wrap_dev(void* ptr, std::size_t bytes, DType dt, std::array<std::int32_t,
 }
 } // namespace
 
+TEST_CASE("DFlash2 sparse grammar rejection preserves the masked target law and logprobs") {
+    DeviceContext dev(0);
+    const auto exec   = dev.compute_view();
+    const auto upload = [&](const auto& host) {
+        DeviceBuffer buf(dev.device_id(), host.size() * sizeof(host[0]));
+        buf.copy_from_host(host.data(), buf.size());
+        return buf;
+    };
+
+    constexpr int batch = 10000, a = 10, b = 11, forbidden = 12, prefix = 13;
+    constexpr int k = kSparseSpeculativeCandidates;
+    for (const int col : {0, 1}) {
+        const int d = col + 1, w = d + 1;
+        std::vector<SamplingConfig> configs(batch);
+        std::vector<int> drafts(batch * d, prefix), extents(batch), positions(batch, 9);
+        std::vector<int> ids(batch * d * k, INT_MAX);
+        std::vector<float> q(ids.size());
+        for (int r = 0; r < batch; ++r) {
+            // Stratify draws from Q=(.4, .1, .5) exactly. Legal proposals must be
+            // accepted under P=(.5, .5, 0). The forbidden half needs a (.2, .8) draw.
+            const int draft             = r % 10 < 4 ? a : (r % 10 == 4 ? b : forbidden);
+            configs[r].temperature      = 1.F;
+            configs[r].seed             = 5000ULL + r;
+            configs[r].reject_at_extent = draft == forbidden;
+            extents[r]                  = draft == forbidden ? col : d;
+            drafts[r * d + col]         = draft;
+            if (col) {
+                ids[r * d * k] = prefix;
+                q[r * d * k]   = 1.F;
+            }
+            const int first = (r * d + col) * k;
+            ids[first]      = a;
+            ids[first + 1]  = b;
+            ids[first + 2]  = forbidden;
+            q[first]        = .4F;
+            q[first + 1]    = .1F;
+            q[first + 2]    = .5F;
+        }
+        auto cfg = upload(configs), proposed = upload(drafts), ext = upload(extents);
+        auto pos = upload(positions), candidates = upload(ids), probs = upload(q);
+        DeviceBuffer tokens(0, batch * w * sizeof(int)), counts(0, batch * sizeof(int));
+        Tensor licensed(tokens.span(), DType::I32, {w, batch});
+        Tensor lengths(counts.span(), DType::I32, {batch});
+        for (const bool emit : {false, true}) {
+            CAPTURE(col);
+            CAPTURE(emit);
+            const int width = kSamplerCandidateCap + emit;
+            std::vector<std::uint64_t> keys(batch * w * width);
+            for (int r = 0; r < batch; ++r) {
+                // Gathered keys for the grammar-masked target. A true bonus has
+                // the same two legal tokens, with no proposal to subtract.
+                auto* row = keys.data() + r * w * width;
+                if (col) row[0] = pack_candidate_order_key(0.F, prefix);
+                for (int t = col; t <= extents[r]; ++t) {
+                    auto* rec = row + t * width;
+                    rec[0]    = pack_candidate_order_key(0.F, a);
+                    rec[1]    = pack_candidate_order_key(0.F, b);
+                    if (emit) rec[kSamplerCandidateCap] = std::bit_cast<unsigned>(std::log(2.F));
+                }
+            }
+            auto target = upload(keys);
+            DeviceBuffer sampled(0, batch * w * sizeof(float));
+            LogprobOutputs lp{};
+            if (emit) lp.sampled_logprobs = Tensor(sampled.span(), DType::FP32, {w, batch});
+            accept_vocabulary_candidates_sparse(
+                Tensor(target.span(), DType::I64, {width, w, batch, 1}),
+                reinterpret_cast<const SamplingConfig*>(cfg.data()),
+                Tensor(proposed.span(), DType::I32, {d, batch}),
+                Tensor(candidates.span(), DType::I32, {k, d, batch}),
+                Tensor(probs.span(), DType::FP32, {k, d, batch}),
+                Tensor(ext.span(), DType::I32, {batch}), Tensor(pos.span(), DType::I32, {batch}),
+                licensed, lengths, lp, {}, exec);
+            dev.synchronize(StreamDomain::Compute);
+            std::vector<int> out(batch * w), count(batch);
+            std::vector<float> logprobs(batch * w);
+            tokens.copy_to_host(out.data(), tokens.size());
+            counts.copy_to_host(count.data(), counts.size());
+            if (emit) sampled.copy_to_host(logprobs.data(), sampled.size());
+
+            int observed_a = 0, corrected_a = 0, bonus_a = 0;
+            for (int r = 0; r < batch; ++r) {
+                const int idx = r * w + col;
+                REQUIRE(count[r] == extents[r] + 1);
+                if (col) REQUIRE(out[r * w] == prefix);
+                REQUIRE((out[idx] == a || out[idx] == b));
+                observed_a += out[idx] == a;
+                if (configs[r].reject_at_extent) {
+                    corrected_a += out[idx] == a;
+                    REQUIRE(out[idx + 1] == 0);
+                    if (emit) REQUIRE(logprobs[idx + 1] == -INFINITY);
+                } else {
+                    REQUIRE(out[idx] == drafts[r * d + col]);
+                    REQUIRE((out[idx + 1] == a || out[idx + 1] == b));
+                    bonus_a += out[idx + 1] == a;
+                }
+                if (emit) {
+                    if (col) REQUIRE(std::abs(logprobs[r * w]) < 1.e-6F);
+                    for (int t = col; t < count[r]; ++t)
+                        REQUIRE(std::abs(logprobs[r * w + t] + std::log(2.F)) < 1.e-6F);
+                }
+            }
+            CAPTURE(observed_a);
+            CAPTURE(corrected_a);
+            CAPTURE(bonus_a);
+            CHECK(std::abs(observed_a / double(batch) - .5) < .015);
+            CHECK(std::abs(corrected_a / double(batch / 2) - .2) < .03);
+            CHECK(std::abs(bonus_a / double(batch / 2) - .5) < .04);
+        }
+    }
+}
+
 TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_k-invariance/VTP/masked/SpecVerify)") {
     DeviceContext ctx(0);
     auto exec = ctx.compute_view();

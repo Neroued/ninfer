@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/core/context_bridge.h"
+#include "ninfer/model/contract.h"
 #include "qwen4/ple/hash.h"
 #include "qwen4/ple/upload.h"
 
@@ -69,6 +70,12 @@ public:
                                     std::span<const std::uint32_t> seg_offsets,
                                     std::span<const TokenTail> ple_prev_tails,
                                     std::span<const TokenId> token_ids);
+    // Submit only into a spare slot. The originating step may cancel this prediction,
+    // but its own retirement never depends on it. A single prefill/replay row can take
+    // ownership before or after upload. Any other demand supersedes the prediction.
+    bool prefetch(std::uint32_t origin, const model::PleLookaheadRange& hint);
+    [[nodiscard]] bool try_claim(std::uint32_t flight_slot, const model::SequenceStepWork& row);
+
     // Append [count_per_row,B] (or a single [B] column), ordered after compute.
     // Keep the source alive and unmodified through D2H on the transfer stream.
     void append_device_tokens(std::uint32_t flight_slot, const Tensor& device_tokens_i32,

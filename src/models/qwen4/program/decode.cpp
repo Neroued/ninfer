@@ -1164,6 +1164,14 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
 
     if (state.phase == PendingPlePhase::RaggedSuffix) {
         if (ple_v->ready_event != nullptr) { ple_v->ready_event->wait(exec); }
+        // Demand DMA is already ordered before the suffix. Start the next lookup on
+        // the worker even for short Host windows, including after slot backpressure.
+        for (const auto& row : cmd.work) {
+            if (row.ple_lookahead.token_count && row.seq_id % rid.adp.size == rid.adp.rank) {
+                st.ple_driver->prefetch(ctx.flight_slot, row.ple_lookahead);
+                break;
+            }
+        }
         const std::int32_t N = state.ragged_n;
         Tensor norm_h        = st.weights.owns_lm_head ? ws.alloc_tensor(DType::BF16, {H, N}) : Tensor{};
         Tensor mtp_cond      = (st.weights.owns_lm_head && st.mtp_exec != nullptr)

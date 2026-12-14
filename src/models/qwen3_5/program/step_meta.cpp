@@ -616,6 +616,7 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
         h_ext[slot_b]  = k_eff;
         h_vcol[slot_b] = 1 + k_eff;
         h_scfg[slot_b] = build_row_sampling(w, any_pen, any_ms, any_lp, max_top_lp_k, exec);
+        h_scfg[slot_b].reject_at_extent = dec && dec->grammar_rejected_proposal;
         if (dec != nullptr && dec->mask_active && !dec->grammar_mask.empty()) {
             (void)pack_compact_grammar_mask_row(h_scfg[slot_b], dec->grammar_mask, 1 + k_eff,
                                                 h_gmask, compact_words,

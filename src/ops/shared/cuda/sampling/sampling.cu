@@ -2040,14 +2040,16 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
             } else {
                 const int token = lane < s.size ? s.ids[lane] : INT_MAX;
                 float weight    = lane < s.size ? s.probabilities[lane] : 0.0F;
-                if (col < extent) {
+                // Grammar truncation leaves Q at the last reachable column, with no
+                // eligible draft. Share the ordinary rejection residual and RNG stream.
+                if (col < extent || cfg.reject_at_extent) {
                     const float own_q = lane < 16 ? proposal.q.at(row, col)[lane] : 0.0F;
                     const int own_id  = own_q > 0.0F ? proposal.ids.at(row, col)[lane] : INT_MAX;
                     const float pd    = warp_sum(token == draft ? weight : 0.0F);
                     const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
                     const float u     = sampling_uniform(cfg.seed, position + col + 1,
                                                          kSamplePurposeSpeculativeAccept, 0U);
-                    reject            = !(pd >= qd || u * qd < pd);
+                    reject            = col == extent || !(pd >= qd || u * qd < pd);
                     if (reject) {
                         float qt = 0.0F;
 #pragma unroll

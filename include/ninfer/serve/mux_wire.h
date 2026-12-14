@@ -63,6 +63,7 @@ struct MuxPrefillRequest {
     frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
     bool count_only = false;
+    router::PrefillDispatch dispatch{};
 };
 
 struct MuxPrefillManifest {
@@ -85,6 +86,8 @@ struct MuxPrefillManifest {
     std::optional<model::TokenLogprob> first_token_logprob{};
     bool has_draft_context             = false;
     std::uint32_t src_replica_id       = 0;
+    // Worker-local ordering against ReplicaTelemetry::acked_export_seq.
+    std::uint64_t export_seq           = 0;
 };
 
 struct MuxDecodeRequest {
@@ -148,6 +151,9 @@ struct MuxDisconnectPeer {
     std::uint64_t instance_id       = 0;
     std::uint64_t incarnation_epoch = 0;
     std::vector<std::uint64_t> active_lease_ids{};
+    // Only this exporter incarnation can interpret the lease IDs above.
+    std::uint64_t prefill_instance_id = 0;
+    std::uint64_t prefill_epoch = 0;
 };
 
 struct MuxBindLeasePeer {
@@ -213,6 +219,8 @@ struct MuxHello {
 
 struct MuxTelemetryDelta {
     router::ReplicaTelemetry telemetry{};
+    // Consumed on publication, never stored in cluster snapshots.
+    std::vector<router::PrefillDispatch> acked_prefill_dispatches{};
 };
 
 struct MuxPrefixDeltaBatch {

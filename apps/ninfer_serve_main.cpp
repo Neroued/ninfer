@@ -581,6 +581,9 @@ int main(int argc, char** argv) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);
         }
         ninfer::runtime::populate_serving_frontend_bootstrap(desc, cfg);
+        cfg.frontend_bootstrap.default_chat_template_kwargs_json =
+            fe_opts.default_chat_template_kwargs_json;
+        cfg.frontend_bootstrap.tool_strict_level = fe_opts.tool_strict_level;
         auto fe =
             ninfer::runtime::build_text_frontend(desc, cfg.model_id, launch.family_override, fe_opts);
         auto grammar = ninfer::runtime::build_grammar_compiler(desc);

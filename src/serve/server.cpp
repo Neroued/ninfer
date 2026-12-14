@@ -246,6 +246,7 @@ struct ServingRuntime::Impl {
         std::vector<TokenId> prompt_tokens;
         std::vector<context::MultimodalTag> mm_tags;
         context::PeerId decode_peer{};
+        router::PrefillDispatch dispatch{};
         std::chrono::steady_clock::time_point started_at;
         std::optional<TokenId> first_token{};
         std::optional<model::TokenLogprob> first_token_logprob{};
@@ -342,6 +343,7 @@ struct ServingRuntime::Impl {
     FlatMap<model::RequestId, std::shared_ptr<DirectRequestSession>> direct_sessions;
     FlatMap<model::RequestId, std::shared_ptr<MuxRequestSession>> mux_requests;
     std::uint64_t last_telemetry_push_ns = 0;
+    FlatMap<std::uint64_t, router::PrefillDispatch> prefill_acks;
 
     static engine::EngineRuntimeConfig make_rt_config(const ServingConfig& cfg) {
         engine::EngineRuntimeConfig rc;
@@ -638,6 +640,9 @@ struct ServingRuntime::Impl {
         h.tokenizer_config_json = config.frontend_bootstrap.tokenizer_config_json;
         h.chat_template_jinja   = config.frontend_bootstrap.chat_template_jinja;
         h.eos_token_ids         = config.frontend_bootstrap.eos_token_ids;
+        h.default_chat_template_kwargs_json =
+            config.frontend_bootstrap.default_chat_template_kwargs_json;
+        h.tool_strict_level     = config.frontend_bootstrap.tool_strict_level;
         h.max_context_tokens    = config.engine.model_spec.max_context_tokens;
         h.draft_abi_hash        = engine_rt.context_schema().draft_abi_fingerprint;
         h.replica_count         = engine_rt.replica_count();
@@ -1064,7 +1069,10 @@ struct ServingRuntime::Impl {
                 }
                 MuxPrefillManifest mf;
                 mf.export_lease_id       = ep.export_lease_id;
-                mf.expires_in_ms         = ep.ttl_ms;
+                // Export and telemetry refer to the same engine publication cycle.
+                mf.export_seq            = ev.metrics->finished_ns;
+                const auto age_ms        = (steady_now_ns() - mf.export_seq + 999'999) / 1'000'000;
+                mf.expires_in_ms         = ep.ttl_ms > age_ms ? ep.ttl_ms - age_ms : 0;
                 mf.prefill_instance_id   = config.numeric_instance_id;
                 mf.prefill_epoch         = config.incarnation_epoch;
                 mf.first_token           = ep.first_token.has_value() ? ep.first_token : ms->first_token;
@@ -1126,6 +1134,7 @@ struct ServingRuntime::Impl {
                  cached_toks = ms->cached_prompt_tokens](engine::ExportedPrefixLease lease) {
                     MuxPrefillManifest mf;
                     mf.export_lease_id      = lease.lease_id;
+                    mf.export_seq           = steady_now_ns();
                     mf.expires_in_ms        = 30000;
                     mf.prefill_instance_id  = config.numeric_instance_id;
                     mf.prefill_epoch        = config.incarnation_epoch;
@@ -1218,6 +1227,8 @@ struct ServingRuntime::Impl {
                     break;
                 case DeliveryItem::Kind::RegisterMux:
                     if (item.mux_sess) {
+                        const auto& ms = *item.mux_sess;
+                        if (ms.dispatch.seq != 0) prefill_acks[ms.sess_id] = ms.dispatch;
                         if (mux_requests.emplace(item.req_id, std::move(item.mux_sess)).second) {
                             mux_requests_active.fetch_add(1, std::memory_order_acq_rel);
                         }
@@ -1279,6 +1290,7 @@ struct ServingRuntime::Impl {
                     }
                     break;
                 case DeliveryItem::Kind::MuxSessionClosed: {
+                    prefill_acks.erase(item.sess_id);
                     std::vector<model::RequestId> orphan_ids;
                     for (const auto& [rid, ms] : mux_requests) {
                         if (ms->sess_id == item.sess_id) orphan_ids.push_back(rid);
@@ -1341,8 +1353,13 @@ struct ServingRuntime::Impl {
                 }
                 if (has_mux) {
                     const auto snap = engine_rt.snapshot();
-                    const auto wire =
-                        encode_mux_telemetry(MuxTelemetryDelta{build_telemetry_from_snapshot(snap)});
+                    MuxTelemetryDelta delta{build_telemetry_from_snapshot(snap)};
+                    delta.telemetry.sample_seq       = now_ns;
+                    delta.telemetry.acked_export_seq = snap.snapshot_ns;
+                    delta.acked_prefill_dispatches.reserve(prefill_acks.size());
+                    for (const auto& [_, ack] : prefill_acks)
+                        delta.acked_prefill_dispatches.push_back(ack);
+                    const auto wire = encode_mux_telemetry(delta);
                     broadcast_mux_control(net::MuxTag::TelemetryDelta, wire);
                 }
             }
@@ -2076,11 +2093,13 @@ struct ServingRuntime::Impl {
         spec.grammar_session = frontend::compile_frontend_grammar(*grammar_compiler, prompt);
     }
 
-    template <class Request>
-    void submit_mux_request(const std::shared_ptr<net::MuxSession>& sess, std::uint32_t sid,
-                            Request& request, engine::RequestSpec&& spec,
-                            context::PeerId peer = {}, std::uint64_t lease_id = 0) {
-        auto reject = [this, sess, sid, id = spec.request_id](MuxErrorPayload error) {
+    static MuxErrorPayload expired_lease() {
+        return {504, "lease_expired", "prefill export expired before import"};
+    }
+
+    auto mux_rejection(const std::shared_ptr<net::MuxSession>& sess, std::uint32_t sid,
+                       model::RequestId id) {
+        return [this, sess, sid, id](MuxErrorPayload error) {
             {
                 std::lock_guard lk(mux_mu);
                 mux_stream_to_req.erase(MuxStreamKey{sess->session_id(), sid});
@@ -2092,10 +2111,18 @@ struct ServingRuntime::Impl {
             (void)sess->send_frame(sid, net::MuxTag::Error, encode_mux_error(error),
                                    net::kMuxFlagEndStream | net::kMuxFlagError);
         };
+    }
+
+    template <class Request>
+    void submit_mux_request(const std::shared_ptr<net::MuxSession>& sess, std::uint32_t sid,
+                            Request& request, engine::RequestSpec&& spec, context::PeerId peer = {},
+                            std::uint64_t lease_id = 0, std::uint64_t lease_deadline_ns = 0) {
+        auto reject = mux_rejection(sess, sid, spec.request_id);
         // EngineRuntime can compile a body constraint synchronously, even without tools.
         const bool compile = grammar_compiler && (request.tool_contract || spec.constraint);
-        auto submit = [this, peer, lease_id, reject, proto = request.chat_protocol,
-                       tools = std::move(request.tool_contract)](engine::RequestSpec& target) mutable {
+        auto submit        = [this, peer, lease_id, lease_deadline_ns, reject,
+                       proto = request.chat_protocol, tools = std::move(request.tool_contract)](
+                          engine::RequestSpec& target) mutable {
             if (!target.imported_from_pd) {
                 if (const auto err = validate_request_limits(
                         static_cast<std::uint32_t>(target.prompt_tokens.size()),
@@ -2106,6 +2133,10 @@ struct ServingRuntime::Impl {
             }
             compile_mux_grammar(target, proto, std::move(tools));
             if (target.imported_from_pd) {
+                if (steady_now_ns() >= lease_deadline_ns) {
+                    reject(expired_lease());
+                    return;
+                }
                 (void)engine_rt.start_pd_import(std::move(target), peer, lease_id, {});
             } else {
                 (void)engine_rt.submit(std::move(target));
@@ -2157,6 +2188,10 @@ struct ServingRuntime::Impl {
         if (frame.header.tag == net::MuxTag::DisconnectPeer) {
             try {
                 const auto dp = decode_mux_disconnect(frame.payload);
+                if (!dp.active_lease_ids.empty() &&
+                    (dp.prefill_instance_id != config.numeric_instance_id ||
+                     dp.prefill_epoch != config.incarnation_epoch))
+                    return;
                 disconnect_rx.fetch_add(1, std::memory_order_relaxed);
                 engine_rt.on_peer_disconnected(
                     context::PeerId{dp.instance_id, dp.incarnation_epoch}, dp.active_lease_ids);
@@ -2287,6 +2322,7 @@ struct ServingRuntime::Impl {
             ms->sess_id                   = sess_id;
             ms->stream_id                 = sid;
             ms->sess                      = sess;
+            ms->dispatch                  = preq.dispatch;
             ms->namespace_id              = preq.namespace_id;
             ms->lora_id                   = preq.lora_id;
             ms->prompt_tokens             = preq.tokens;
@@ -2325,6 +2361,7 @@ struct ServingRuntime::Impl {
 
         if (frame.header.tag == net::MuxTag::DecodeImportRequest ||
             frame.header.tag == net::MuxTag::UnifiedRequest) {
+            const auto received_ns = steady_now_ns();
             MuxDecodeRequest dreq;
             try {
                 dreq = decode_mux_decode_req(frame.payload);
@@ -2337,6 +2374,12 @@ struct ServingRuntime::Impl {
                     sid, net::MuxTag::Error,
                     encode_mux_error(MuxErrorPayload{400, "invalid_request_error", e.what()}),
                     net::kMuxFlagEndStream | net::kMuxFlagError);
+                return;
+            }
+            const auto deadline_ns = received_ns + dreq.lease_expires_in_ms * 1'000'000ULL;
+            if (!dreq.is_unified_direct && steady_now_ns() >= deadline_ns) {
+                (void)sess->send_frame(sid, net::MuxTag::Error, encode_mux_error(expired_lease()),
+                                       net::kMuxFlagEndStream | net::kMuxFlagError);
                 return;
             }
             if (dreq.count_only) {
@@ -2397,6 +2440,7 @@ struct ServingRuntime::Impl {
             if (!dreq.is_unified_direct) {
                 const context::PeerId ppeer{dreq.prefill_instance_id, dreq.prefill_epoch};
                 if (!dreq.context_manifest_blob.empty()) {
+                    auto reject = mux_rejection(sess, sid, req_id);
                     try {
                         if (!dreq.prefill_layout_blob.empty()) {
                             engine_rt.register_remote_pd_layout(
@@ -2410,9 +2454,6 @@ struct ServingRuntime::Impl {
                         // Dispatch 1-RTT PD link check/handshake off the Mux I/O thread!
                         struct PdImportStartCtx {
                             std::shared_ptr<net::MuxSession> sess;
-                            std::uint64_t sess_id = 0;
-                            std::uint32_t sid     = 0;
-                            model::RequestId req_id = 0;
                             context::PeerId ppeer{};
                             std::uint64_t lease_id = 0;
                             engine::RequestSpec rspec;
@@ -2422,85 +2463,43 @@ struct ServingRuntime::Impl {
                                 frontend::QwenChatProtocol::Legacy;
                             std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract;
                         };
-                        auto ictx = std::make_shared<PdImportStartCtx>(PdImportStartCtx{
-                            sess, sess_id, sid, req_id, ppeer, dreq.export_lease_id,
-                            std::move(rspec), std::move(src_mf), *src_layout_opt, dreq.chat_protocol,
-                            std::move(dreq.tool_contract)});
-                        TaskPool::Task task = [this, ictx]() {
-                            const std::string cerr =
+
+                        auto ictx           = std::make_shared<PdImportStartCtx>(PdImportStartCtx{
+                            sess, ppeer, dreq.export_lease_id, std::move(rspec), std::move(src_mf),
+                            *src_layout_opt, dreq.chat_protocol, std::move(dreq.tool_contract)});
+                        TaskPool::Task task = [this, ictx, deadline_ns, reject]() {
+                            const auto expired = [&] {
+                                if (steady_now_ns() < deadline_ns) return false;
+                                reject(expired_lease());
+                                return true;
+                            };
+                            if (expired()) return;
+                            const auto err =
                                 ensure_pd_connected(ictx->sess, ictx->ppeer, ictx->sl, ictx->mf);
-                            if (!cerr.empty()) {
-                                {
-                                    std::lock_guard lk(mux_mu);
-                                    mux_stream_to_req.erase(MuxStreamKey{ictx->sess_id, ictx->sid});
-                                }
-                                DeliveryItem unreg;
-                                unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                                unreg.req_id = ictx->req_id;
-                                push_delivery(std::move(unreg));
-                                (void)ictx->sess->send_frame(
-                                    ictx->sid, net::MuxTag::Error,
-                                    encode_mux_error(MuxErrorPayload{
-                                        503, "decode_import_busy",
-                                        "PD connect failed: " + cerr}),
-                                    net::kMuxFlagEndStream | net::kMuxFlagError);
+                            if (expired()) return;
+                            if (!err.empty()) {
+                                reject({503, "decode_import_busy", "PD connect failed: " + err});
                                 return;
                             }
                             try {
                                 compile_mux_grammar(ictx->rspec, ictx->chat_protocol,
                                                     std::move(ictx->tool_contract));
+                                if (expired()) return;
                                 (void)engine_rt.start_pd_manifest_import(
                                     std::move(ictx->rspec), ictx->ppeer, ictx->lease_id,
                                     std::move(ictx->mf));
                             } catch (const std::exception& ex) {
-                                {
-                                    std::lock_guard lk(mux_mu);
-                                    mux_stream_to_req.erase(MuxStreamKey{ictx->sess_id, ictx->sid});
-                                }
-                                DeliveryItem unreg;
-                                unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                                unreg.req_id = ictx->req_id;
-                                push_delivery(std::move(unreg));
-                                (void)ictx->sess->send_frame(
-                                    ictx->sid, net::MuxTag::Error,
-                                    encode_mux_error(
-                                        MuxErrorPayload{400, "invalid_request_error", ex.what()}),
-                                    net::kMuxFlagEndStream | net::kMuxFlagError);
-                                return;
+                                reject({400, "invalid_request_error", ex.what()});
                             }
                         };
-                        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
-                            {
-                                std::lock_guard lk(mux_mu);
-                                mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                            }
-                            DeliveryItem unreg;
-                            unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                            unreg.req_id = req_id;
-                            push_delivery(std::move(unreg));
-                            (void)sess->send_frame(
-                                sid, net::MuxTag::Error,
-                                encode_mux_error(MuxErrorPayload{503, "decode_import_busy",
-                                                                 "frontend handshake queue full"}),
-                                net::kMuxFlagEndStream | net::kMuxFlagError);
-                        }
+                        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted)
+                            reject({503, "decode_import_busy", "frontend handshake queue full"});
                     } catch (const std::exception& ex) {
-                        {
-                            std::lock_guard lk(mux_mu);
-                            mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                        }
-                        DeliveryItem unreg;
-                        unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                        unreg.req_id = req_id;
-                        push_delivery(std::move(unreg));
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(MuxErrorPayload{500, "decode_import_error", ex.what()}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
+                        reject({500, "decode_import_error", ex.what()});
                     }
                 } else {
                     submit_mux_request(sess, sid, dreq, std::move(rspec), ppeer,
-                                       dreq.export_lease_id);
+                                       dreq.export_lease_id, deadline_ns);
                 }
             } else {
                 submit_mux_request(sess, sid, dreq, std::move(rspec));

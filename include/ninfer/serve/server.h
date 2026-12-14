@@ -39,6 +39,8 @@ struct ServingConfig {
         std::string tokenizer_config_json;
         std::string chat_template_jinja;
         std::vector<TokenId> eos_token_ids{};
+        std::string default_chat_template_kwargs_json{};
+        protocol::ToolStrictLevel tool_strict_level = protocol::ToolStrictLevel::Auto;
     } frontend_bootstrap{};
     // Optional pure-CPU multimodal preprocessor hook (populated by GPU serving binary; null in router).
     std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,

@@ -94,6 +94,14 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Each ordered mux connection has its own source. Acknowledgements must never
+// cover work still in transit on another socket or from another router.
+struct PrefillDispatch {
+    std::uint64_t source = 0;
+    std::uint64_t seq    = 0;
+    bool operator==(const PrefillDispatch&) const noexcept = default;
+};
+
 struct ReplicaTelemetry {
     bool healthy                          = true;
     bool draining                         = false;
@@ -111,6 +119,8 @@ struct ReplicaTelemetry {
     std::size_t device_evictable_bytes    = 0;
     double peak_kv_utilization            = 0.0;
     double decode_step_ms                 = 0.0;
+    std::uint64_t sample_seq              = 0;
+    std::uint64_t acked_export_seq        = 0;
 };
 
 struct ReplicaSnapshotEntry {
@@ -203,7 +213,8 @@ public:
     // Instance membership & telemetry updates (publishes atomic RCU snapshot).
     [[nodiscard]] std::uint32_t register_instance(DiscoveredEndpoint ep,
                                                   ReplicaTelemetry initial = {});
-    void update_telemetry(std::string_view instance_id, const ReplicaTelemetry& telemetry);
+    void update_telemetry(std::string_view instance_id, const ReplicaTelemetry& telemetry,
+                          std::span<const PrefillDispatch> acked_prefill_dispatches = {});
     void update_endpoint_abi(std::string_view instance_id, Hash128 kv_abi_fingerprint);
     void update_endpoint_metadata(std::string_view instance_id, Hash128 kv_abi_fingerprint,
                                   Locality locality, std::uint32_t coupled_ep_domain_id);
@@ -214,16 +225,19 @@ public:
     bool set_draining(std::string_view instance_id, bool draining);
     bool remove_instance(std::string_view instance_id);
 
-    // Zero-clone lock-free per-slot reservations & warming deduplication hooks.
+    // Tagged mux reservations count only until worker acknowledgement. Untagged
+    // local reservations are balanced directly by the caller.
     void reserve_prefill(std::uint32_t slot_id, std::uint32_t tokens,
-                         std::optional<Hash128> warming_key = std::nullopt);
+                         std::optional<Hash128> warming_key = std::nullopt,
+                         PrefillDispatch dispatch = {});
     void release_prefill(std::uint32_t slot_id, std::uint32_t tokens,
-                         std::optional<Hash128> warming_key = std::nullopt);
+                         std::optional<Hash128> warming_key = std::nullopt,
+                         PrefillDispatch dispatch = {});
     void reserve_decode(std::uint32_t slot_id, std::size_t kv_bytes, std::size_t importing_bytes);
     void finish_decode_import(std::uint32_t slot_id, std::size_t importing_bytes);
     void release_decode(std::uint32_t slot_id, std::size_t kv_bytes);
-    void reserve_export_lease(std::uint32_t prefill_slot);
-    void release_export_lease(std::uint32_t prefill_slot);
+    void reserve_export_lease(std::uint32_t prefill_slot, std::uint64_t export_seq = 0);
+    void release_export_lease(std::uint32_t prefill_slot, std::uint64_t export_seq = 0);
 
     // Lock-free EWMA transfer bandwidth learning between source and destination slots.
     void observe_transfer(std::uint32_t src_slot, std::uint32_t dst_slot, std::size_t bytes,

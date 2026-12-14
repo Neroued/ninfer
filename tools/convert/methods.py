@@ -25,6 +25,7 @@ from tools.artifact.formats import (
 from tools.artifact.schema import TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 
+from .quantization.fp4_g256 import quantize_fp4_g256
 from .quantization.fp8_block import quantize_blocks
 from .quantization.fp8_row import quantize_bf16_rows
 from .quantization.groupwise import quantize_matrix
@@ -313,6 +314,38 @@ def fp8_block_maxabs(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
+def fp4_g256_maxabs(request: PrepareRequest) -> PreparedMethod:
+    """Encode packed E2M1 codes with one FP32 multiplier per 256-element K group."""
+    if request.target.format != "fp4_e2m1_g256_fp32" or len(
+        request.target.shape
+    ) not in (2, 3):
+        raise ValueError("fp4_g256_maxabs requires an FP4 G256 matrix or bank")
+    _preflight(request)
+    n, k = request.target.shape[-2:]
+    matrices = request.target.shape[0] if len(request.target.shape) == 3 else 1
+    if matrices <= 0 or n <= 0 or k <= 0 or k % 256:
+        raise ValueError("FP4 G256 target matrices require K divisible by 256")
+    for item in request.inputs:
+        shape = item.source.shape
+        if len(shape) not in (2, 3) or shape[-1] != k or any(extent <= 0 for extent in shape):
+            raise ValueError(f"{item.parameter}: FP4 G256 sources require matching K")
+    chunk = request.chunk_rows(k * 4)
+
+    def produce(output):
+        for matrix in range(matrices):
+            offset = matrix * n * k
+            read = lambda begin, end: request.values(offset + begin, offset + end)
+            for begin, end, values in request.read_chunks(read, n * k, chunk * k):
+                encoded = quantize_fp4_g256(
+                    values.reshape((end - begin) // k, k).to(device=request.device)
+                )
+                output.write_codes(
+                    begin // k, encoded.codes, encoded.scales, matrix=matrix
+                )
+
+    return request.job(produce=produce)
+
+
 def import_encoded(request: PrepareRequest) -> PreparedMethod:
     """Preserve published words, with independent scales for bank matrices."""
     if request.target.layout == "csf_32x2_v1":
@@ -504,6 +537,7 @@ METHODS: dict[str, Method] = {
     "grouped_mse": grouped_mse,
     "fp8_row_maxabs": fp8_row_maxabs,
     "fp8_block_maxabs": fp8_block_maxabs,
+    "fp4_g256_maxabs": fp4_g256_maxabs,
     "import_encoded": import_encoded,
     "stored_scale_mse": stored_scale_mse,
 }

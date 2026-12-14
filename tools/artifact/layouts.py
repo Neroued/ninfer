@@ -19,6 +19,7 @@ from .formats import (
     Fp8BlockFormat,
     Fp8RowFormat,
     Nvfp4Format,
+    Fp4G256Format,
     Mxfp8Format,
     Nf4Format,
     NumericFormat,
@@ -170,7 +171,9 @@ ROW_SCALE_V1 = Layout(
 ROW_PAGED_G16_4K_V1 = Layout(
     "row_paged_g16_4k_v1", 4096, frozenset(("nf4_g16_e4m3fn",))
 )
-ROW_GROUP_SCALE_V1 = Layout("row_group_scale_v1", 256, frozenset(("mxfp8",)))
+ROW_GROUP_SCALE_V1 = Layout(
+    "row_group_scale_v1", 256, frozenset(("mxfp8", "fp4_e2m1_g256_fp32"))
+)
 CSF_32X2_V1 = Layout("csf_32x2_v1", 256, frozenset(("nvfp4_mul",)))
 
 LAYOUTS = MappingProxyType(
@@ -384,20 +387,24 @@ def row_paged_geometry(
 
 
 def row_group_scale_geometry(
-    format: str | Mxfp8Format, shape: Sequence[int]
+    format: str | Mxfp8Format | Fp4G256Format, shape: Sequence[int]
 ) -> RowGroupScaleGeometry:
     spec = _format(format)
-    if not isinstance(spec, Mxfp8Format):
-        raise ValueError("row_group_scale_v1 requires MXFP8")
+    if not isinstance(spec, (Mxfp8Format, Fp4G256Format)):
+        raise ValueError("row_group_scale_v1 requires MXFP8 or FP4_E2M1_G256_FP32")
     dims = _shape(shape)
     if len(dims) not in (2, 3):
-        raise ValueError("MXFP8 requires [N,K] or [E,N,K]")
+        raise ValueError(f"{spec.name} requires [N,K] or [E,N,K]")
     n, k = dims[-2:]
     if k % spec.group_size:
-        raise ValueError("MXFP8 requires K divisible by 32")
+        raise ValueError(f"{spec.name} requires K divisible by {spec.group_size}")
     matrices = dims[0] if len(dims) == 3 else 1
-    codes = matrices * n * k
-    scales = matrices * n * (k // spec.group_size)
+    if isinstance(spec, Mxfp8Format):
+        codes = matrices * n * k
+        scales = matrices * n * (k // spec.group_size)
+    else:
+        codes = matrices * n * (k // 2)
+        scales = matrices * n * (k // spec.group_size) * 4
     offset = align_up(codes, PLANE_ALIGNMENT)
     return RowGroupScaleGeometry(
         matrices, n, k, k // spec.group_size, codes, offset, scales, offset + scales

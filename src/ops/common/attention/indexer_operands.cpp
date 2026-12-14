@@ -73,8 +73,11 @@ IndexerWorkspace indexer_workspace(SparseBlockIndexerGeometry g, int queries, in
     const std::size_t q        = queries;
     const std::size_t metadata = sizeof(IndexerPlan) + q * (2 * sizeof(IndexerTile) + sizeof(int));
     using Layout               = IndexerWorkspace;
-    constexpr std::size_t per_sm = Layout::query_width * Layout::row_keys * sizeof(std::uint64_t);
-    const auto budget            = std::min(per_sm * sms, l2 ? l2 / 2 : per_sm * sms);
+    constexpr std::size_t per_sm            = Layout::query_width * Layout::row_keys * sizeof(std::uint64_t);
+    constexpr std::size_t min_prefill_slots = 160;
+    const auto sm_budget = per_sm * std::max<std::size_t>(sms, min_prefill_slots);
+    const auto l2_budget = l2 ? std::max(l2 / 2, per_sm * min_prefill_slots) : sm_budget;
+    const auto budget    = std::min(sm_budget, l2_budget);
     // Capacity must be monotone in Q. A range that includes one KPool
     // query must also accommodate its wider two-level reduction.
     const std::size_t leaves = q * Layout::max_parts * Layout::row_keys;

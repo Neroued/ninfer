@@ -41,8 +41,10 @@ struct IndexerLaunchArgs {
     std::int32_t num_seqs = 0; // B (batched) or S (ragged)
     int queries           = 0;
     int pool              = 0;
+    int sm_count          = 0;
     bool is_ragged        = false;
     bool weights_fp32     = false;
+    bool use_tree         = false;
 };
 
 void launch_sparse_block_indexer(IndexerLaunchArgs args, const common::ChipHardwareProfile& hw,

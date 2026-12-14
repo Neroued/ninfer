@@ -203,11 +203,7 @@ struct HttpServerState {
     std::mutex global_bp_mu;
     std::vector<std::weak_ptr<ConnectionResponseStream>> global_bp_waiters;
 
-    void register_global_bp_waiter(const std::shared_ptr<ConnectionResponseStream>& st) {
-        std::lock_guard lk(global_bp_mu);
-        global_bp_waiters.push_back(st);
-    }
-
+    bool register_global_bp_waiter(ConnectionResponseStream& st, std::size_t bytes);
     void notify_global_write_freed();
 };
 
@@ -239,7 +235,10 @@ public:
     ~ConnectionResponseStream() override {
         release_active_request_once();
         const std::size_t rem = pending_bytes_.exchange(0, std::memory_order_acq_rel);
-        if (rem > 0) sub_global_write(rem);
+        if (rem > 0) {
+            sub_global_write(rem);
+            server_->notify_global_write_freed();
+        }
     }
 
     bool send_response(HttpResponse resp) override;
@@ -275,6 +274,7 @@ public:
     void wake_writable() {
         {
             std::lock_guard lk(bp_mu_);
+            ++writable_epoch_;
             bp_cv_.notify_all();
         }
         std::function<void()> cb;
@@ -296,7 +296,8 @@ public:
             if (prev < bytes) pending_bytes_.store(0, std::memory_order_release);
             sub_global_write(bytes);
             server_->notify_global_write_freed();
-            if (now <= server_->config.stream_low_watermark_bytes) {
+            if (now <= server_->config.stream_low_watermark_bytes &&
+                local_bp_registered_.exchange(false, std::memory_order_acq_rel)) {
                 wake_writable();
             }
         }
@@ -343,19 +344,26 @@ private:
         }
     }
 
-    bool try_reserve_write(std::size_t bytes) noexcept {
-        const std::size_t cur_stream = pending_bytes_.load(std::memory_order_acquire);
+    bool try_reserve_write(std::size_t bytes) {
         // Allow a single chunk exceeding stream_high_watermark_bytes when stream queue is empty
         // (prevents livelock on >512 KiB single SSE payloads).
-        if (cur_stream > 0 && cur_stream + bytes > server_->config.stream_high_watermark_bytes) {
-            return false;
+        const auto full = [&](std::size_t pending) {
+            return pending > 0 && pending + bytes > server_->config.stream_high_watermark_bytes;
+        };
+        if (full(pending_bytes_.load(std::memory_order_acquire))) {
+            // Pair with the flush-side exchange and recheck in case the queue already drained.
+            local_bp_registered_.exchange(true, std::memory_order_acq_rel);
+            if (full(pending_bytes_.load(std::memory_order_acquire))) return false;
+            // Only the flusher clears the flag, since a concurrent larger writer may still wait.
         }
 
         std::size_t cur_global = server_->total_write_queue_bytes.load(std::memory_order_relaxed);
         while (true) {
             if (cur_global > 0 &&
                 cur_global + bytes > server_->config.global_max_write_queue_bytes) {
-                return false;
+                if (server_->register_global_bp_waiter(*this, bytes)) return false;
+                cur_global = server_->total_write_queue_bytes.load(std::memory_order_acquire);
+                continue;
             }
             if (server_->total_write_queue_bytes.compare_exchange_weak(
                     cur_global, cur_global + bytes, std::memory_order_acq_rel,
@@ -383,26 +391,37 @@ private:
     std::function<void()> on_writable_;
     bool cancel_fired_ = false;
 
+    friend struct HttpServerState;
+    std::atomic<bool> local_bp_registered_{false};
+    std::atomic<bool> global_bp_registered_{false};
+    std::uint64_t writable_epoch_ = 0;
     std::mutex bp_mu_;
     std::condition_variable bp_cv_;
 };
 
+inline bool HttpServerState::register_global_bp_waiter(ConnectionResponseStream& st,
+                                                       std::size_t bytes) {
+    std::lock_guard lk(global_bp_mu);
+    const auto pending = total_write_queue_bytes.load(std::memory_order_acquire);
+    if (pending == 0 || pending + bytes <= config.global_max_write_queue_bytes) return false;
+    if (!st.global_bp_registered_.exchange(true, std::memory_order_acq_rel)) {
+        global_bp_waiters.push_back(st.weak_from_this());
+    }
+    return true;
+}
+
 inline void HttpServerState::notify_global_write_freed() {
-    std::vector<std::shared_ptr<ConnectionResponseStream>> to_wake;
+    std::vector<std::weak_ptr<ConnectionResponseStream>> waiters;
     {
         std::lock_guard lk(global_bp_mu);
-        if (global_bp_waiters.empty()) return;
-        std::vector<std::weak_ptr<ConnectionResponseStream>> alive;
-        alive.reserve(global_bp_waiters.size());
-        for (auto& w : global_bp_waiters) {
-            if (auto st = w.lock()) {
-                to_wake.push_back(st);
-                alive.push_back(w);
-            }
-        }
-        global_bp_waiters.swap(alive);
+        waiters.swap(global_bp_waiters);
     }
-    for (auto& st : to_wake) st->wake_writable();
+    for (auto& waiter : waiters) {
+        if (auto st = waiter.lock()) {
+            st->global_bp_registered_.store(false, std::memory_order_release);
+            st->wake_writable();
+        }
+    }
 }
 
 class HttpConnection : public std::enable_shared_from_this<HttpConnection> {
@@ -1047,7 +1066,6 @@ WriteStatus ConnectionResponseStream::try_write_chunk(std::string data) {
 
     const std::size_t bytes = wire.size();
     if (!try_reserve_write(bytes)) {
-        server_->register_global_bp_waiter(shared_from_this());
         return WriteStatus::Backpressured;
     }
 
@@ -1057,43 +1075,22 @@ WriteStatus ConnectionResponseStream::try_write_chunk(std::string data) {
 
 bool ConnectionResponseStream::write_chunk_blocking(std::string data,
                                                     std::chrono::milliseconds wait_timeout) {
-    const auto deadline   = std::chrono::steady_clock::now() + wait_timeout;
-    bool registered_global = false;
+    const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
     for (;;) {
+        std::unique_lock lk(bp_mu_);
+        const auto observed = writable_epoch_;
+        lk.unlock();
         const WriteStatus st = try_write_chunk(data);
         if (st == WriteStatus::Ok) return true;
         if (st == WriteStatus::Closed) return false;
 
-        if (std::chrono::steady_clock::now() >= deadline) {
-            abort();
-            return false;
-        }
-
-        if (!registered_global) {
-            server_->register_global_bp_waiter(shared_from_this());
-            registered_global = true;
-        }
-
-        const std::size_t observed_global =
-            server_->total_write_queue_bytes.load(std::memory_order_acquire);
-        const std::size_t observed_stream = pending_bytes_.load(std::memory_order_acquire);
-
-        std::unique_lock lk(bp_mu_);
+        lk.lock();
         const bool woke = bp_cv_.wait_until(lk, deadline, [&]() {
-            if (cancelled_.load(std::memory_order_acquire) ||
-                finished_.load(std::memory_order_acquire)) {
-                return true;
-            }
-            const std::size_t cur_s = pending_bytes_.load(std::memory_order_acquire);
-            const std::size_t cur_g =
-                server_->total_write_queue_bytes.load(std::memory_order_acquire);
-            if (observed_stream > server_->config.stream_low_watermark_bytes &&
-                cur_s <= server_->config.stream_low_watermark_bytes) {
-                return true;
-            }
-            return cur_g < observed_global || cur_s < observed_stream;
+            return writable_epoch_ != observed || cancelled_.load(std::memory_order_acquire) ||
+                   finished_.load(std::memory_order_acquire);
         });
         if (!woke || std::chrono::steady_clock::now() >= deadline) {
+            lk.unlock();
             abort();
             return false;
         }

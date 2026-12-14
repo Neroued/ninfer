@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -176,6 +177,59 @@ TEST_CASE("HttpServer handles chunked bodies, Expect 100-continue, 413 reject, S
     }
     server.begin_drain();
     CHECK(server.wait_drained(std::chrono::milliseconds(1000)));
+    server.stop();
+}
+
+TEST_CASE("SSE pressure wakes each global waiter once and leaves a stalled local writer asleep") {
+    HttpServerConfig cfg;
+    cfg.io_threads = 1;
+    constexpr std::size_t stalled_bytes = 8 * 1024 * 1024;
+    cfg.stream_high_watermark_bytes = 256 * 1024;
+    cfg.stream_low_watermark_bytes = 32 * 1024;
+    cfg.global_max_write_queue_bytes = stalled_bytes + 64 * 1024;
+
+    std::atomic<int> local_wakes{0}, global_wakes{0};
+    std::promise<void> stalled, waiting;
+    HttpServer server(cfg, [&](HttpRequest req, std::shared_ptr<ResponseStream> stream) {
+        CHECK(stream->write_headers(200, "text/event-stream"));
+        if (req.path == "/slow") {
+            stream->set_on_writable([&] { ++local_wakes; });
+            CHECK(stream->try_write_chunk(std::string(stalled_bytes, 'x')) == WriteStatus::Ok);
+            for (int i = 0; i < 8; ++i) {
+                CHECK(stream->try_write_chunk("retry") == WriteStatus::Backpressured);
+            }
+            stalled.set_value();
+        } else if (req.path == "/waiting") {
+            stream->set_on_writable([&] { ++global_wakes; });
+            for (int i = 0; i < 8; ++i) {
+                CHECK(stream->try_write_chunk(std::string(128 * 1024, 'w')) ==
+                      WriteStatus::Backpressured);
+            }
+            waiting.set_value();
+        } else {
+            CHECK(stream->try_write_chunk("drained") == WriteStatus::Ok);
+            stream->finish();
+        }
+    });
+    server.start();
+    const int slow = dial_loopback(server.port());
+    const int small = 4096;
+    ::setsockopt(slow, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    write_all(slow, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    REQUIRE(stalled.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const int waiter = dial_loopback(server.port());
+    write_all(waiter, "GET /waiting HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    REQUIRE(waiting.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    for (int i = 0; i < 4; ++i) {
+        const int fd = dial_loopback(server.port());
+        write_all(fd, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        CHECK(read_until_eof(fd).find("drained") != std::string::npos);
+        ::close(fd);
+        CHECK(local_wakes.load() == 0);
+        CHECK(global_wakes.load() == 1);
+    }
+    ::close(waiter);
+    ::close(slow);
     server.stop();
 }
 

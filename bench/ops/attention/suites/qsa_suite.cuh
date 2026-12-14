@@ -28,6 +28,7 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
     std::printf("%-36s | %8s %8s %7s %6s %6s %6s  %-6s\n", "Case", "med_us", "BW_GB/s", "TFLOPS",
                 "%BW", "%COMP", "%ROOF", "BOUND");
 
+    enum class Layout { Uniform, Skew, Padded, Ragged, Capacity };
     struct IdxCase {
         const char* name;
         int HI;
@@ -36,46 +37,59 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         int B;
         int T;
         int L;
+        Layout layout = Layout::Uniform;
     };
+
     const IdxCase idx_cases[] = {
-        {"QSA_Idx_H4_BF16  B=1  T=1    L=2K",   4, false, false,  1,    1,   2048},
-        {"QSA_Idx_H4_BF16  B=1  T=1    L=16K",  4, false, false,  1,    1,  16384},
-        {"QSA_Idx_H4_BF16  B=1  T=1    L=64K",  4, false, false,  1,    1,  65536},
-        {"QSA_Idx_H4_BF16  B=1  T=1    L=256K", 4, false, false,  1,    1, 262144},
-        {"QSA_Idx_H4_BF16  B=16 T=1    L=64K",  4, false, false, 16,    1,  65536},
-        {"QSA_Idx_H4_BF16  B=1  T=8    L=64K",  4, false, false,  1,    8,  65536},
-        {"QSA_Idx_H4_BF16  B=1  T=512  L=64K",  4, false, false,  1,  512,  65536},
-        {"QSA_Idx_H4_BF16  B=1  T=512  L=256K", 4, false, false,  1,  512, 262144},
-        {"QSA_Idx_H4_BF16  B=1  T=2048 L=256K", 4, false, false,  1, 2048, 262144},
-        {"QSA_Idx_H4_BF16  B=1  T=1    L=1M",   4, false, false,  1,    1, 1048576},
-        {"QSA_Idx_H4_BF16  B=1  T=512  L=1M",   4, false, false,  1,  512, 1048576},
-        {"QSA_Idx_H4_BF16  B=1  T=2048 L=1M",   4, false, false,  1, 2048, 1048576},
-        {"KPool_H32_BF16   B=1  T=1    L=16K", 32,  true, false,  1,    1,  16384},
-        {"KPool_H32_BF16   B=1  T=1    L=64K", 32,  true, false,  1,    1,  65536},
-        {"KPool_H32_FP8    B=1  T=1    L=16K", 32,  true,  true,  1,    1,  16384},
-        {"KPool_H32_FP8    B=1  T=1    L=64K", 32,  true,  true,  1,    1,  65536},
-        {"KPool_H32_FP8    B=8  T=1    L=64K", 32,  true,  true,  8,    1,  65536},
-        {"QSA_Idx_H4_BF16  B=1  T=4096 L=256K", 4, false, false,  1, 4096,  262144},
-        {"QSA_Idx_H4_BF16  B=1  T=4096 L=1M",   4, false, false,  1, 4096, 1048576},
-        {"QSA_Idx_H4_BF16  B=64 T=1    L=64K",  4, false, false, 64,    1,   65536},
-        {"QSA_Idx_H4_BF16  B=128 T=1   L=64K",  4, false, false,128,    1,   65536},
-        {"QSA_Idx_H4_BF16  B=256 T=1   L=64K",  4, false, false,256,    1,   65536},
-        {"QSA_Idx_H4_BF16  B=8  T=1    L=1M",   4, false, false,  8,    1, 1048576},
-        {"KPool_H32_BF16   B=1  T=1    L=256K",32,  true, false,  1,    1,  262144},
-        {"KPool_H32_BF16   B=1  T=1    L=1M",  32,  true, false,  1,    1, 1048576},
-        {"KPool_H32_BF16   B=1  T=512  L=256K",32,  true, false,  1,  512,  262144},
-        {"KPool_H32_FP8    B=64 T=1    L=64K", 32,  true,  true, 64,    1,   65536},
-        {"KPool_H32_FP8    B=1  T=1    L=256K",32,  true,  true,  1,    1,  262144},
-        {"KPool_H32_FP8    B=1  T=1    L=1M",  32,  true,  true,  1,    1, 1048576},
-        {"KPool_H32_FP8    B=1  T=8    L=64K", 32,  true,  true,  1,    8,   65536},
-        {"KPool_H32_FP8    B=1  T=512  L=256K",32,  true,  true,  1,  512,  262144},
-        {"KPool_H32_FP8    B=1  T=2048 L=256K",32,  true,  true,  1, 2048,  262144},
+        {"QSA_Idx_H4_BF16  B=1  T=1    L=2K", 4, false, false, 1, 1, 2048},
+        {"QSA_Idx_H4_BF16  B=1  T=1    L=16K", 4, false, false, 1, 1, 16384},
+        {"QSA_Idx_H4_BF16  B=1  T=1    L=64K", 4, false, false, 1, 1, 65536},
+        {"QSA_Idx_H4_BF16  B=1  T=1    L=256K", 4, false, false, 1, 1, 262144},
+        {"QSA_Idx_H4_BF16  B=16 T=1    L=64K", 4, false, false, 16, 1, 65536},
+        {"QSA_Idx_H4_BF16  B=1  T=8    L=64K", 4, false, false, 1, 8, 65536},
+        {"QSA_Idx_H4_BF16  B=1  T=512  L=64K", 4, false, false, 1, 512, 65536},
+        {"QSA_Idx_H4_BF16  B=1  T=512  L=256K", 4, false, false, 1, 512, 262144},
+        {"QSA_Idx_H4_BF16  B=1  T=2048 L=256K", 4, false, false, 1, 2048, 262144},
+        {"QSA_Idx_H4_BF16  B=1  T=1    L=1M", 4, false, false, 1, 1, 1048576},
+        {"QSA_Idx_H4_BF16  B=1  T=512  L=1M", 4, false, false, 1, 512, 1048576},
+        {"QSA_Idx_H4_BF16  B=1  T=2048 L=1M", 4, false, false, 1, 2048, 1048576},
+        {"KPool_H32_BF16   B=1  T=1    L=16K", 32, true, false, 1, 1, 16384},
+        {"KPool_H32_BF16   B=1  T=1    L=64K", 32, true, false, 1, 1, 65536},
+        {"KPool_H32_FP8    B=1  T=1    L=16K", 32, true, true, 1, 1, 16384},
+        {"KPool_H32_FP8    B=1  T=1    L=64K", 32, true, true, 1, 1, 65536},
+        {"KPool_H32_FP8    B=8  T=1    L=64K", 32, true, true, 8, 1, 65536},
+        {"QSA_Idx_H4_BF16  B=1  T=4096 L=256K", 4, false, false, 1, 4096, 262144},
+        {"QSA_Idx_H4_BF16  B=1  T=4096 L=1M", 4, false, false, 1, 4096, 1048576},
+        {"QSA_Idx_H4_BF16  B=64 T=1    L=64K", 4, false, false, 64, 1, 65536},
+        {"QSA_Idx_H4_BF16  B=128 T=1   L=64K", 4, false, false, 128, 1, 65536},
+        {"QSA_Idx_H4_BF16  B=256 T=1   L=64K", 4, false, false, 256, 1, 65536},
+        {"QSA_Idx_H4_BF16  B=8  T=1    L=1M", 4, false, false, 8, 1, 1048576},
+        {"KPool_H32_BF16   B=1  T=1    L=256K", 32, true, false, 1, 1, 262144},
+        {"KPool_H32_BF16   B=1  T=1    L=1M", 32, true, false, 1, 1, 1048576},
+        {"KPool_H32_BF16   B=1  T=512  L=256K", 32, true, false, 1, 512, 262144},
+        {"KPool_H32_FP8    B=64 T=1    L=64K", 32, true, true, 64, 1, 65536},
+        {"KPool_H32_FP8    B=1  T=1    L=256K", 32, true, true, 1, 1, 262144},
+        {"KPool_H32_FP8    B=1  T=1    L=1M", 32, true, true, 1, 1, 1048576},
+        {"KPool_H32_FP8    B=1  T=8    L=64K", 32, true, true, 1, 8, 65536},
+        {"KPool_H32_FP8    B=1  T=512  L=256K", 32, true, true, 1, 512, 262144},
+        {"KPool_H32_FP8    B=1  T=2048 L=256K", 32, true, true, 1, 2048, 262144},
+        {"QSA   1x256K + 15x1K", 4, false, false, 16, 1, 262144, Layout::Skew},
+        {"FP8   1x256K + 15x1K", 32, true, true, 16, 1, 262144, Layout::Skew},
+        {"QSA   1x256K + 63x512", 4, false, false, 64, 1, 262144, Layout::Skew},
+        {"FP8   1x256K + 63x512", 32, true, true, 64, 1, 262144, Layout::Skew},
+        {"QSA   16x64K + 240 padded", 4, false, false, 256, 1, 65536, Layout::Padded},
+        {"FP8   16x64K + 240 padded", 32, true, true, 256, 1, 65536, Layout::Padded},
+        {"QSA   P32K+1024 + 15xD4K", 4, false, false, 16, 1024, 33792, Layout::Ragged},
+        {"FP8   P32K+1024 + 15xD4K", 32, true, true, 16, 1024, 33792, Layout::Ragged},
+        {"QSA", 4, false, false, 1, 1, 262144, Layout::Capacity},
+        {"QSA", 4, false, false, 1, 512, 262144, Layout::Capacity},
+        {"QSA", 4, false, false, 1, 4096, 262144, Layout::Capacity},
     };
 
     for (const auto& c : idx_cases) {
         SparseBlockIndexerGeometry g{128, c.HI, 4, 512, c.weighted};
         const std::uint32_t C_blks = static_cast<std::uint32_t>(c.L / 4);
-        const std::uint32_t max_pg = (C_blks + 15U) / 16U;
+        const std::uint32_t max_pg = c.layout==Layout::Capacity ? 16386 : (C_blks + 15U) / 16U;
         const std::size_t k_rb     = c.is_fp8 ? 128U : 256U;
         const std::size_t k_b      = align256(16U * k_rb);
         const std::size_t s_b      = c.is_fp8 ? align256(16U) : 0U;
@@ -123,45 +137,149 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
             tr.planes[1] = {k_b, 0, DType::U8, context::KvQuantFormat::Fp8Group128Ue8m0, 1, 1, 1};
         }
 
-        const int Q = c.B * c.T;
+        const bool ragged = c.layout == Layout::Ragged;
+        const int Q       = ragged ? c.T + c.B - 1 : c.B * c.T;
+        const int columns = ragged ? Q : c.T, batches = ragged ? 1 : c.B;
         DeviceBuffer q_b(dev.device_id(), static_cast<std::size_t>(Q) * c.HI * 128 * 2);
         CUDA_CHECK(cudaMemset(q_b.data(), 0x3c, q_b.span().bytes));
         DeviceBuffer w_b(dev.device_id(), c.weighted ? static_cast<std::size_t>(Q) * c.HI * 4 : 4);
         if (c.weighted) { CUDA_CHECK(cudaMemset(w_b.data(), 0x3f, w_b.span().bytes)); }
         std::vector<std::int32_t> h_pos(Q, c.L - 1), h_trow(c.B);
         for (int b = 0; b < c.B; ++b) { h_trow[b] = b; }
+        std::vector<int> meta(c.B + 1);
+        if (c.layout == Layout::Skew)
+            std::fill(h_pos.begin() + 1, h_pos.end(), c.B == 16 ? 1023 : 511);
+        if (c.layout == Layout::Padded) {
+            for (int i = 0; i < c.B; ++i) meta[i] = i % 16 == 3;
+        }
+        if (ragged) {
+            std::iota(h_pos.begin(), h_pos.begin() + c.T, 32768);
+            std::fill(h_pos.begin() + c.T, h_pos.end(), 4095);
+            std::iota(meta.begin() + 1, meta.end(), c.T);
+        }
+        DeviceBuffer extra(dev.device_id(), meta.size() * 4);
+        CUDA_CHECK(
+            cudaMemcpy(extra.data(), meta.data(), extra.span().bytes, cudaMemcpyHostToDevice));
         DeviceBuffer pos_b(dev.device_id(), Q * 4), tr_b(dev.device_id(), c.B * 4),
             ids_b(dev.device_id(), static_cast<std::size_t>(Q) * 512 * 4),
             cnt_b(dev.device_id(), Q * 4);
-        CUDA_CHECK(cudaMemcpy(pos_b.data(), h_pos.data(), pos_b.span().bytes, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(tr_b.data(), h_trow.data(), tr_b.span().bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(
+            cudaMemcpy(pos_b.data(), h_pos.data(), pos_b.span().bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(
+            cudaMemcpy(tr_b.data(), h_trow.data(), tr_b.span().bytes, cudaMemcpyHostToDevice));
 
         const std::size_t ws_bytes =
-            sparse_block_indexer_workspace_capacity_bytes(g, c.B, 1, c.T, sms);
-        DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+            ragged ? sparse_block_indexer_ragged_workspace_capacity_bytes(g, 1, Q, 1, c.B, sms)
+                   : sparse_block_indexer_workspace_capacity_bytes(g, c.B, 1, c.T, sms);
+        DeviceBuffer ws_buf(dev.device_id(), ws_bytes);
         WorkspaceArena ws(ws_buf.span());
-        SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, c.T, c.B}),
-                                 Tensor(cnt_b.span(), DType::I32, {c.T, c.B})};
-        Tensor q_t(q_b.span(), DType::BF16, {128, c.HI, c.T, c.B});
-        Tensor w_t = c.weighted ? Tensor(w_b.span(), DType::FP32, {c.HI, c.T, c.B}) : Tensor{};
-        Tensor pos_t(pos_b.span(), DType::I32, {c.T, c.B});
+        SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, columns, batches}),
+                                 Tensor(cnt_b.span(), DType::I32, {columns, batches})};
+        Tensor q_t(q_b.span(), DType::BF16, {128, c.HI, columns, batches});
+        Tensor w_t =
+            c.weighted ? Tensor(w_b.span(), DType::FP32, {c.HI, columns, batches}) : Tensor{};
+        Tensor pos_t(pos_b.span(), DType::I32, {columns, batches});
         Tensor tr_t(tr_b.span(), DType::I32, {c.B});
+        auto run = [&]() {
+            if (ragged) {
+                RaggedBatchView batch{};
+                batch.positions    = pos_t;
+                batch.cu_seqlens   = Tensor(extra.span(), DType::I32, {c.B + 1});
+                batch.table_rows   = tr_t;
+                batch.total_tokens = Q;
+                batch.num_seqs     = c.B;
+                batch.max_seqlen   = c.T;
+                sparse_block_indexer(q_t, w_t, tr, 0, batch, g, ws, sel, exec);
+            } else {
+                auto valid =
+                    c.layout == Layout::Padded ? Tensor(extra.span(), DType::I32, {c.B}) : Tensor{};
+                sparse_block_indexer(q_t, w_t, tr, 0, pos_t, valid, tr_t, g, ws, sel, exec);
+            }
+        };
+        if (c.layout == Layout::Capacity) {
+            // Reuse the same large graph at all lengths. Pair with fresh tight
+            // captures on the same storage, alternating execution order.
+            struct Capture {
+                cudaGraphExec_t graph{};
+                cudaEvent_t begin{}, end{};
+                std::size_t nodes{};
 
+                void destroy() {
+                    CUDA_CHECK(cudaGraphExecDestroy(graph));
+                    CUDA_CHECK(cudaEventDestroy(begin));
+                    CUDA_CHECK(cudaEventDestroy(end));
+                }
+            };
+
+            auto capture = [&](int pages) {
+                tr.page_table        = Tensor(pt_b.span(), DType::I32, {pages, 1});
+                tr.max_pages_per_seq = pages;
+                Capture x;
+                CUDA_CHECK(cudaEventCreate(&x.begin));
+                CUDA_CHECK(cudaEventCreate(&x.end));
+                cudaGraph_t graph{};
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                CUDA_CHECK(cudaEventRecordWithFlags(x.begin, stream, cudaEventRecordExternal));
+                run();
+                CUDA_CHECK(cudaEventRecordWithFlags(x.end, stream, cudaEventRecordExternal));
+                CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+                CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &x.nodes));
+                x.nodes -= 2;
+                CUDA_CHECK(cudaGraphInstantiate(&x.graph, graph, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphDestroy(graph));
+                return x;
+            };
+            auto sample = [&](const Capture& x) {
+                if (cfg.cold_cache) {
+                    constexpr int sink_size = 1024;
+                    auto* ptr               = reinterpret_cast<uint4*>(flush_ptr);
+                    bench::l2_flush_read_kernel<<<1024, 256, 0, stream>>>(
+                        ptr + sink_size, flush_bytes / sizeof(uint4) - sink_size, ptr);
+                }
+                CUDA_CHECK(cudaGraphLaunch(x.graph, stream));
+                CUDA_CHECK(cudaEventSynchronize(x.end));
+                float ms = 0;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, x.begin, x.end));
+                return ms * 1e3;
+            };
+            auto large = capture(16386);
+            for (int length : {2048, 16384, 32768, 65536, 262144}) {
+                std::fill(h_pos.begin(), h_pos.end(), length - 1);
+                CUDA_CHECK(cudaMemcpy(pos_b.data(), h_pos.data(), pos_b.span().bytes,
+                                      cudaMemcpyHostToDevice));
+                auto tight = capture(length / 64);
+                std::vector<double> times[2];
+                for (int j = -std::max(3, cfg.warmup); j < cfg.repeat; ++j) {
+                    for (int side : {j & 1, 1 - (j & 1)}) {
+                        auto us = sample(side ? large : tight);
+                        if (j >= 0) times[side].push_back(us);
+                    }
+                }
+                for (auto& row : times) std::sort(row.begin(), row.end());
+                double small = times[0][cfg.repeat / 2], big = times[1][cfg.repeat / 2];
+                std::printf("capacity %s T=%4d L=%3dK  tight=%8.2f us  16386=%8.2f us  "
+                            "delta=%+.2f%%  launches=%zu/%zu  workspace=%zu\n",
+                            c.name, c.T, length / 1024, small, big, 100 * (big / small - 1),
+                            tight.nodes, large.nodes, ws_bytes);
+                tight.destroy();
+            }
+            large.destroy();
+            continue;
+        }
         const int gbatch = cfg.cold_cache ? 1 : 4;
-        auto stats = ops::bench::measure_op_body(
-            dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
-            [&]() {
-                sparse_block_indexer(q_t, w_t, tr, 0, pos_t, Tensor{}, tr_t, g, ws, sel, exec);
-            },
-            gbatch);
+        auto stats       = ops::bench::measure_op_body(dev, use_graph, cfg.cold_cache, cfg.warmup,
+                                                       cfg.repeat, flush_bytes, flush_ptr, run, gbatch);
+        if (c.layout != Layout::Uniform) {
+            std::printf("%-36s | %8.2f us\n", c.name, stats.median_us);
+            continue;
+        }
         // True unique cold bytes touched (keys + queries + output ids)
         const double unique_bytes =
-            (c.L <= 2048)
-                ? static_cast<double>(Q) * 512.0 * 4.0
-                : static_cast<double>(c.B) * static_cast<double>(C_blks) *
-                          static_cast<double>(c.is_fp8 ? 129 : 256) +
-                      static_cast<double>(Q) *
-                          (static_cast<double>(c.HI) * 128.0 * 2.0 + 512.0 * 4.0);
+            (c.L <= 2048) ? static_cast<double>(Q) * 512.0 * 4.0
+                          : static_cast<double>(c.B) * static_cast<double>(C_blks) *
+                                    static_cast<double>(c.is_fp8 ? 129 : 256) +
+                                static_cast<double>(Q) *
+                                    (static_cast<double>(c.HI) * 128.0 * 2.0 + 512.0 * 4.0);
         const double flops = (c.L <= 2048)
                                  ? 0.0
                                  : static_cast<double>(Q) * static_cast<double>(c.HI) *

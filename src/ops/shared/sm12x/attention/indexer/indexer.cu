@@ -1,9 +1,9 @@
+#include "shared/sm12x/attention/core/split_pool_dev.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
-#include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
-#include "shared/cuda/primitives/reduce.cuh"
 #include "shared/sm12x/attention/indexer/launch.h"
 
 #include <cuda_bf16.h>
@@ -11,13 +11,11 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
+#include <climits>
 
 namespace ninfer::ops::sm12x_attn {
 namespace {
 
-constexpr int kPartBlocks  = 4096;
-constexpr int kMaxFastTopK = 512;
 
 // ============================================================================
 // Device helpers: ordered FP32 key packing, paged key lookup, block scan
@@ -43,56 +41,26 @@ __device__ __forceinline__ float ue8m0_to_float(std::uint8_t e) {
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_float(std::uint8_t b) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3)));
+    return __half2float(
+        __half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3)));
 }
 
-
-__host__ __device__ __forceinline__ int idiv_up(int a, int b) {
-    return (a + b - 1) / b;
-}
-
-__device__ __forceinline__ int swizzle_d128(int row, int col_elems) {
-    return col_elems ^ ((row & 7) << 3);
-}
-
-__device__ __forceinline__ int swizzle_fp8_d128(int row, int col_bytes) {
-    return col_bytes ^ ((row & 7) << 4);
-}
-
-__device__ __forceinline__ void cp_async_4_ca(void* smem_dst, const void* gmem_src) {
-    const std::uint32_t dst = common::smem_addr(smem_dst);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(gmem_src)
-                 : "memory");
-}
-
-__device__ __forceinline__ void cp_async_16_cg(void* smem_dst, const void* gmem_src) {
-    const std::uint32_t dst = common::smem_addr(smem_dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(gmem_src)
-                 : "memory");
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
-}
+__host__ __device__ __forceinline__ int idiv_up(int a, int b) { return (a + b - 1) / b; }
 
 __device__ __forceinline__ int find_ragged_seg(const std::int32_t* cu, int num_seqs, int q_idx) {
     int lo = 0, hi = num_seqs;
     while (lo + 1 < hi) {
         const int mid = (lo + hi) >> 1;
-        if (cu[mid] <= q_idx) lo = mid;
-        else hi = mid;
+        if (cu[mid] <= q_idx)
+            lo = mid;
+        else
+            hi = mid;
     }
     return lo;
 }
 
-__device__ __forceinline__ const std::uint8_t* resolve_page_ptr(const IndexerTrackDeviceDesc& tr,
-                                                                int table_row,
-                                                                std::uint32_t page_idx) {
+__device__ __forceinline__ const std::uint8_t*
+resolve_page_ptr(const IndexerTrackDeviceDesc& tr, int table_row, std::uint32_t page_idx) {
     const std::int64_t idx = static_cast<std::int64_t>(table_row) * tr.max_pages + page_idx;
     if (tr.host_direct) {
         const std::uint64_t off =
@@ -126,29 +94,6 @@ __device__ __forceinline__ void resolve_fp8_key_ptrs(const IndexerTrackDeviceDes
     scale_ptr                = p + tr.key_scale_off + static_cast<std::size_t>(slot) * groups;
 }
 
-template <bool Ragged>
-__device__ __forceinline__ void query_meta(const IndexerLaunchArgs& a, int q_abs, int& table_row,
-                                           int& visible) {
-    int seg = 0;
-    bool ok = true;
-    if constexpr (Ragged) {
-        seg = find_ragged_seg(a.cu_seqlens, a.num_seqs, q_abs);
-    } else {
-        seg = q_abs / a.tokens;
-        if (a.valid_cols != nullptr) {
-            const int t_in_seq = q_abs - seg * a.tokens;
-            if (t_in_seq >= a.valid_cols[seg]) { ok = false; }
-        }
-    }
-    table_row = a.table_rows[seg];
-    if (!ok) {
-        visible = 0;
-        return;
-    }
-    const int pos = a.positions[q_abs];
-    visible       = (pos >= 0) ? ((pos + 1) / a.geom.block_tokens) : 0;
-}
-
 __device__ __forceinline__ float load_head_weight(const IndexerLaunchArgs& a, int q_abs, int h) {
     if (!a.geom.weighted || a.head_weights == nullptr) { return 1.0F; }
     const std::int64_t idx = static_cast<std::int64_t>(q_abs) * a.geom.index_heads + h;
@@ -156,824 +101,13 @@ __device__ __forceinline__ float load_head_weight(const IndexerLaunchArgs& a, in
     return __bfloat162float(static_cast<const __nv_bfloat16*>(a.head_weights)[idx]);
 }
 
-// 256-thread block exclusive prefix sum (2 __syncthreads__, zero CUB dependency)
-__device__ __forceinline__ int block_excl_sum_256(int val, int (&warp_sums)[8]) {
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    int x          = val;
-#pragma unroll
-    for (int offset = 1; offset < 32; offset <<= 1) {
-        const int y = __shfl_up_sync(0xFFFFFFFFU, x, offset);
-        if (lane >= offset) { x += y; }
-    }
-    if (lane == 31) { warp_sums[warp] = x; }
-    __syncthreads();
-    if (warp == 0) {
-        int ws = (lane < 8) ? warp_sums[lane] : 0;
-#pragma unroll
-        for (int offset = 1; offset < 8; offset <<= 1) {
-            const int y = __shfl_up_sync(0xFFFFFFFFU, ws, offset);
-            if (lane >= offset) { ws += y; }
-        }
-        if (lane < 8) { warp_sums[lane] = ws; }
-    }
-    __syncthreads();
-    const int warp_off = (warp > 0) ? warp_sums[warp - 1] : 0;
-    return warp_off + x - val;
-}
-
-// ============================================================================
-// 1-Pass Exponent-Anchored Exact Top-K (with exact 8-bit multi-pass fallback)
-// ============================================================================
-
-struct TopKShared {
-    union {
-        int hist[2][256];
-        std::uint64_t ties[256]; // 2048 bytes == 2 * 256 * sizeof(int)
-    } u;
-    int warp_sums[8];
-    unsigned anchor;
-    int cutoff;
-    int keep;
-    int boundary;
-    int written;
-};
-
-struct StoreIds {
-    std::int32_t* dst;
-    __device__ __forceinline__ void operator()(int idx, std::uint64_t key) const {
-        dst[idx] = unpack_block_id(key);
-    }
-};
-
-struct StoreKeys {
-    std::uint64_t* dst;
-    __device__ __forceinline__ void operator()(int idx, std::uint64_t key) const {
-        dst[idx] = key;
-    }
-};
-
-// Hybrid Zero-Spill Top-K:
-//   Fast path: 1-pass exponent-anchored histogram (covers 16x dynamic range below max, 1 pass!).
-//   Fallback (if outlier / attention sink / wide FP8 exponent spread causes boundary > 256):
-//   MSB 8-bit radix starting at bit 56 (finishes in <=2 passes for arbitrary 10^-38..10^+38 spread,
-//   or continues seamlessly to bit 0 for 100% exact smallest-index tie-breaking on all-equal ties).
-//   Every keys[j] access uses compile-time constant j -> STACK: 0 bytes!
-template <int Items, class Store>
-__device__ void fast_select_topk(const std::uint64_t (&keys)[Items], int valid_count, int top_k,
-                                 TopKShared& sm, Store store) {
-    static_assert(Items <= 32);
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    if (valid_count <= top_k) {
-        std::uint32_t vm = 0U;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (keys[j] != 0ULL) { vm |= (1U << j); }
-        }
-        int idx = block_excl_sum_256(__popc(vm), sm.warp_sums);
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (vm & (1U << j)) { store(idx++, keys[j]); }
-        }
-        __syncthreads();
-        return;
-    }
-
-    // --- Fast 1-pass exponent-anchored attempt ---
-    unsigned hi = 0U;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        if (keys[j] != 0ULL) { hi = max(hi, static_cast<unsigned>(keys[j] >> 32)); }
-    }
-    hi = __reduce_max_sync(0xFFFFFFFFU, hi);
-    if (lane == 0) { sm.warp_sums[warp] = static_cast<int>(hi); }
-    __syncthreads();
-    if (warp == 0) {
-        unsigned wmax = (lane < 8) ? static_cast<unsigned>(sm.warp_sums[lane]) : 0U;
-        wmax          = __reduce_max_sync(0xFFFFFFFFU, wmax);
-        if (lane == 0) {
-            sm.anchor = (wmax > (4U << 23)) ? (wmax - (4U << 23)) : 0U;
-        }
-    }
-    sm.u.hist[0][tid] = 0;
-    sm.u.hist[1][tid] = 0;
-    __syncthreads();
-
-    const unsigned base = sm.anchor;
-    auto bin_for        = [base](std::uint64_t key) -> unsigned {
-        const unsigned sc = static_cast<unsigned>(key >> 32);
-        return min(255U, (max(base, sc) - base) >> 17);
-    };
-
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        if (keys[j] != 0ULL) { atomicAdd(&sm.u.hist[warp & 1][bin_for(keys[j])], 1); }
-    }
-    __syncthreads();
-
-    const int n1     = sm.u.hist[0][tid] + sm.u.hist[1][tid];
-    const int below1 = block_excl_sum_256(n1, sm.warp_sums);
-    const int above1 = valid_count - below1 - n1;
-    if (above1 < top_k && above1 + n1 >= top_k) {
-        sm.cutoff   = tid;
-        sm.keep     = top_k - above1;
-        sm.boundary = n1;
-    }
-    __syncthreads();
-
-    const unsigned cutoff1 = static_cast<unsigned>(sm.cutoff);
-    const int boundary1    = sm.boundary;
-    const int keep1        = sm.keep;
-    if (keep1 == boundary1 || boundary1 <= 256) {
-        std::uint32_t in_mask = 0U, eq_mask = 0U;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (keys[j] != 0ULL) {
-                const unsigned b = bin_for(keys[j]);
-                if (b > cutoff1 || (keep1 == boundary1 && b == cutoff1)) {
-                    in_mask |= (1U << j);
-                } else if (b == cutoff1) {
-                    eq_mask |= (1U << j);
-                }
-            }
-        }
-        const int packed_rank =
-            block_excl_sum_256((__popc(in_mask) << 16) + __popc(eq_mask), sm.warp_sums);
-        __syncthreads();
-        int out_i = packed_rank >> 16;
-        int tie_i = packed_rank & 0xFFFF;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (in_mask & (1U << j)) { store(out_i++, keys[j]); }
-            if (eq_mask & (1U << j)) { sm.u.ties[tie_i++] = keys[j]; }
-        }
-        if (keep1 == boundary1) {
-            __syncthreads();
-            return;
-        }
-        __syncthreads();
-        if (tid < boundary1) {
-            const std::uint64_t my_key = sm.u.ties[tid];
-            int better                 = 0;
-            for (int p = 0; p < boundary1; ++p) { better += (sm.u.ties[p] > my_key); }
-            if (better < keep1) { store(top_k - keep1 + better, my_key); }
-        }
-        __syncthreads();
-        return;
-    }
-
-    // --- Outlier / wide-range / dense-tie fallback: zero-spill MSB 8-bit radix ---
-    std::uint32_t alive = 0U;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        if (keys[j] != 0ULL) { alive |= (1U << j); }
-    }
-    int rem      = top_k;
-    int out_base = 0;
-
-    for (int pass = 0; pass < 8 && rem > 0; ++pass) {
-        const int shift   = 56 - pass * 8;
-        sm.u.hist[0][tid] = 0;
-        sm.u.hist[1][tid] = 0;
-        __syncthreads();
-
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (alive & (1U << j)) {
-                const unsigned b = static_cast<unsigned>((keys[j] >> shift) & 0xFFULL);
-                atomicAdd(&sm.u.hist[warp & 1][b], 1);
-            }
-        }
-        __syncthreads();
-
-        const int cnt   = sm.u.hist[0][tid] + sm.u.hist[1][tid];
-        const int below = block_excl_sum_256(cnt, sm.warp_sums);
-        const int total = sm.warp_sums[7];
-        const int above = total - below - cnt;
-        if (above < rem && above + cnt >= rem) {
-            sm.cutoff   = tid;
-            sm.boundary = cnt;
-            sm.written  = above;
-            sm.keep     = rem - above;
-        }
-        __syncthreads();
-
-        const int cutoff       = sm.cutoff;
-        const int boundary     = sm.boundary;
-        const int keep         = sm.keep;
-        const bool take_all_eq = (keep == boundary);
-        const bool finish_ties = (!take_all_eq && boundary <= 256);
-
-        std::uint32_t emit_mask = 0U;
-        std::uint32_t eq_mask   = 0U;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (alive & (1U << j)) {
-                const int b = static_cast<int>((keys[j] >> shift) & 0xFFULL);
-                if (b > cutoff || (take_all_eq && b == cutoff)) {
-                    emit_mask |= (1U << j);
-                } else if (b == cutoff) {
-                    eq_mask |= (1U << j);
-                }
-            }
-        }
-
-        if (finish_ties) {
-            const int packed =
-                block_excl_sum_256((__popc(emit_mask) << 16) + __popc(eq_mask), sm.warp_sums);
-            __syncthreads();
-            int out_i = out_base + (packed >> 16);
-            int tie_i = packed & 0xFFFF;
-#pragma unroll
-            for (int j = 0; j < Items; ++j) {
-                if (emit_mask & (1U << j)) { store(out_i++, keys[j]); }
-                if (eq_mask & (1U << j)) { sm.u.ties[tie_i++] = keys[j]; }
-            }
-            __syncthreads();
-            if (tid < boundary) {
-                const std::uint64_t my_key = sm.u.ties[tid];
-                int better                 = 0;
-                for (int p = 0; p < boundary; ++p) { better += (sm.u.ties[p] > my_key); }
-                if (better < keep) { store(top_k - keep + better, my_key); }
-            }
-            __syncthreads();
-            return;
-        }
-
-        const int pos = block_excl_sum_256(__popc(emit_mask), sm.warp_sums);
-        int idx       = out_base + pos;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (emit_mask & (1U << j)) { store(idx++, keys[j]); }
-        }
-        const int emitted = sm.warp_sums[7];
-        out_base += emitted;
-        rem -= emitted;
-        alive = eq_mask;
-        __syncthreads();
-    }
-}
-
-// ============================================================================
-// Kernel 1A: QSA H_I=4, D=128, BF16 Full-SM Double-Buffered SIMT Pipeline
-// ============================================================================
-
-template <bool Ragged>
-__global__ __launch_bounds__(256) void indexer_score_qsa_simt_kernel(
-    const __grid_constant__ IndexerLaunchArgs a) {
-    constexpr int kLanes = 16; // 16 * 8 = 128
-    constexpr int kStage = 32; // 32 keys per half-tile (2 stages = 64 keys)
-
-    const int q_win   = a.q_win;
-    const int q_local = static_cast<int>(blockIdx.x) % q_win;
-    const int worker  = static_cast<int>(blockIdx.x) / q_win;
-    const int workers = (static_cast<int>(gridDim.x) - 1 - q_local) / q_win + 1;
-    const int q_abs   = a.q_offset + q_local;
-
-    int table_row = 0, visible = 0;
-    query_meta<Ragged>(a, q_abs, table_row, visible);
-    const int local_limit = min(max(0, visible - a.col_offset), a.slab_cols);
-    const int first       = worker * 64;
-
-    if (visible <= a.geom.top_k || first >= local_limit) {
-        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-        return;
-    }
-
-    const int tid   = threadIdx.x;
-    const int slice = tid & (kLanes - 1);
-    const auto* q_ptr =
-        static_cast<const __nv_bfloat16*>(a.index_query) + static_cast<std::int64_t>(q_abs) * 512;
-    float2 q_reg[4][4];
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        const uint4 w = common::load_vec<uint4>(q_ptr + h * 128 + slice * 8);
-        q_reg[h][0]   = common::bf16x2_bits_to_float2(w.x);
-        q_reg[h][1]   = common::bf16x2_bits_to_float2(w.y);
-        q_reg[h][2]   = common::bf16x2_bits_to_float2(w.z);
-        q_reg[h][3]   = common::bf16x2_bits_to_float2(w.w);
-    }
-
-    __shared__ __align__(16) __nv_bfloat16 sm_keys[2][kStage][128];
-    auto stage_half = [&](int g0, int buf) {
-#pragma unroll
-        for (int i = tid; i < kStage * kLanes; i += 256) {
-            const int r = i >> 4;
-            const int g = g0 + r;
-            if (g < local_limit) {
-                const __nv_bfloat16* src =
-                    resolve_bf16_key_ptr(a.track, table_row, a.col_offset + g, 128) + slice * 8;
-                cp_async_16_cg(&sm_keys[buf][r][slice * 8], src);
-            }
-        }
-        cp_async_commit();
-    };
-
-    float* score_row   = a.ws_scores + static_cast<std::int64_t>(q_local) * a.slab_cols;
-    const int stride_g = workers * 64;
-    const unsigned submask = 0xFFFFU << ((tid & 16));
-
-    stage_half(first, 0);
-    for (int g = first, buf = 0; g < local_limit; buf ^= 1) {
-        cp_async_wait<0>();
-        __syncthreads();
-        const int next_g = ((g & 63) == 0) ? (g + kStage) : (g + stride_g - kStage);
-        if (next_g < local_limit) { stage_half(next_g, buf ^ 1); }
-
-#pragma unroll
-        for (int r = (tid >> 4); r < kStage; r += 16) {
-            const int key_id = g + r;
-            if (key_id >= local_limit) { continue; }
-            const uint4 kw  = common::load_vec<uint4>(&sm_keys[buf][r][slice * 8]);
-            const float2 k0 = common::bf16x2_bits_to_float2(kw.x);
-            const float2 k1 = common::bf16x2_bits_to_float2(kw.y);
-            const float2 k2 = common::bf16x2_bits_to_float2(kw.z);
-            const float2 k3 = common::bf16x2_bits_to_float2(kw.w);
-            float dot[4]{};
-#pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                float d = fmaf(q_reg[h][0].x, k0.x, fmaf(q_reg[h][0].y, k0.y, 0.0F));
-                d       = fmaf(q_reg[h][1].x, k1.x, fmaf(q_reg[h][1].y, k1.y, d));
-                d       = fmaf(q_reg[h][2].x, k2.x, fmaf(q_reg[h][2].y, k2.y, d));
-                dot[h]  = fmaf(q_reg[h][3].x, k3.x, fmaf(q_reg[h][3].y, k3.y, d));
-            }
-            float sc = 0.0F;
-#pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                float v = dot[h];
-#pragma unroll
-                for (int off = 8; off >= 1; off >>= 1) {
-                    v += __shfl_down_sync(submask, v, off, 16);
-                }
-                sc += fmaxf(0.0F, v);
-            }
-            if (slice == 0) { score_row[key_id] = sc; }
-        }
-        g = next_g;
-    }
-
-    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-}
-
-// ============================================================================
-// Kernel 1B: QSA H_I=4, D=128, BF16 Wide MMA (QueryTile in {4, 8, 32})
-// ============================================================================
-
-template <int QueryTile, bool Ragged>
-__global__ __launch_bounds__((QueryTile > 16) ? (QueryTile * 8) : (QueryTile == 4 ? 128 : 256)) void indexer_score_qsa_mma_kernel(
-    const __grid_constant__ IndexerLaunchArgs a, int num_q_tiles, int num_k_stripes) {
-    constexpr int kThreads   = (QueryTile > 16) ? (QueryTile * 8) : (QueryTile == 4 ? 128 : 256);
-    constexpr int kWarps     = kThreads / 32;
-    constexpr int kQGroups   = QueryTile / 4;          // 1, 2, 8, 16, or 32
-    constexpr int kKeyGroups = kWarps / kQGroups;      // 4, 4, 1, 1, or 1
-    constexpr int kKeyTile   = (QueryTile >= 128) ? 32 : 64;
-    constexpr int kWarpKeys  = kKeyTile / kKeyGroups;  // 16, 16, 64, 64, or 32
-    constexpr int kNT        = kWarpKeys / 8;          // 2, 2, 8, 8, or 4
-
-    const int tile_idx  = static_cast<int>(blockIdx.x) / num_k_stripes;
-    const int k_stripe  = static_cast<int>(blockIdx.x) % num_k_stripes;
-    const int q_start   = tile_idx * QueryTile;
-    const int q_end_win = min(a.q_win, q_start + QueryTile);
-
-    const int tid    = threadIdx.x;
-    const int warp   = tid >> 5;
-    const int lane   = tid & 31;
-    const int q_grp  = warp / kKeyGroups;
-    const int k_grp  = warp % kKeyGroups;
-
-    __shared__ __align__(16) __nv_bfloat16 sm_keys[2][kKeyTile][128];
-    __shared__ int sm_max_vis;
-
-    // Partition [q_start, q_end_win) into contiguous same-sequence sub-spans so all queries
-    // in a sub-span share one paged index-key track.
-    for (int sub_q0 = q_start; sub_q0 < q_end_win;) {
-        const int abs_q0 = a.q_offset + sub_q0;
-        int seg = 0;
-        int sub_end = q_end_win;
-        if constexpr (Ragged) {
-            seg     = find_ragged_seg(a.cu_seqlens, a.num_seqs, abs_q0);
-            sub_end = min(q_end_win, a.cu_seqlens[seg + 1] - a.q_offset);
-        } else {
-            seg     = abs_q0 / a.tokens;
-            sub_end = min(q_end_win, (seg + 1) * a.tokens - a.q_offset);
-        }
-        const int table_row = a.table_rows[seg];
-
-        // Warp-parallel max visible across [sub_q0, sub_end) (handles arbitrary unsorted positions).
-        if (warp == 0) {
-            int mv = 0;
-            for (int ql = sub_q0 + lane; ql < sub_end; ql += 32) {
-                int tr_tmp = 0, vis_tmp = 0;
-                query_meta<Ragged>(a, a.q_offset + ql, tr_tmp, vis_tmp);
-                mv = max(mv, vis_tmp);
-            }
-            mv = __reduce_max_sync(0xFFFFFFFFU, mv);
-            if (lane == 0) { sm_max_vis = mv; }
-        }
-        __syncthreads();
-        const int max_vis = sm_max_vis;
-        const int limit   = min(max(0, max_vis - a.col_offset), a.slab_cols);
-        const int first_g = k_stripe * kKeyTile;
-        if (max_vis <= a.geom.top_k || first_g >= limit) {
-            __syncthreads();
-            sub_q0 = sub_end;
-            continue;
-        }
-
-        // Load Q fragment for this warp's 4 queries (16 rows = 4 queries x 4 heads) x K=128
-        unsigned qf[8][4];
-        int q_local_half[2];
-        int q_vis_half[2];
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int row = q_grp * 16 + (lane >> 2) + half * 8;
-            const int ql  = sub_q0 + (row >> 2);
-            const int h   = row & 3;
-            q_local_half[half] = ql;
-            int vis_h = 0, tr_h = 0;
-            if (ql < sub_end) {
-                query_meta<Ragged>(a, a.q_offset + ql, tr_h, vis_h);
-            }
-            q_vis_half[half] =
-                (vis_h > a.geom.top_k) ? min(max(0, vis_h - a.col_offset), a.slab_cols) : 0;
-            const __nv_bfloat16* qp =
-                static_cast<const __nv_bfloat16*>(a.index_query) +
-                (static_cast<std::int64_t>(a.q_offset + ql) * 4 + h) * 128;
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                unsigned v0 = 0U, v1 = 0U;
-                if (q_vis_half[half] > 0) {
-                    const int col0 = ks * 16 + (lane & 3) * 2;
-                    v0 = *reinterpret_cast<const unsigned*>(qp + col0);
-                    v1 = *reinterpret_cast<const unsigned*>(qp + col0 + 8);
-                }
-                qf[ks][half]     = v0;
-                qf[ks][half + 2] = v1;
-            }
-        }
-
-        auto stage_tile = [&](int g0, int buf) {
-            constexpr int kChunks = 128 / 8; // 16 chunks/row -> 1024 chunks total
-            for (int i = tid; i < kKeyTile * kChunks; i += kThreads) {
-                const int r = i >> 4;
-                const int c = (i & 15) << 3;
-                __nv_bfloat16* dst = &sm_keys[buf][r][swizzle_d128(r, c)];
-                const int g = g0 + r;
-                if (g < limit) {
-                    const __nv_bfloat16* src =
-                        resolve_bf16_key_ptr(a.track, table_row, a.col_offset + g, 128) + c;
-                    cp_async_16_cg(dst, src);
-                } else {
-                    common::store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
-                }
-            }
-            cp_async_commit();
-        };
-
-        const int stride_g = num_k_stripes * kKeyTile;
-        stage_tile(first_g, 0);
-        int buf = 0;
-        for (int g0 = first_g; g0 < limit; g0 += stride_g) {
-            cp_async_wait<0>();
-            __syncthreads();
-            const int next_g = g0 + stride_g;
-            if (next_g < limit) { stage_tile(next_g, buf ^ 1); }
-
-            float acc[kNT][4]{};
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-#pragma unroll
-                for (int nt = 0; nt < kNT; ++nt) {
-                    const int k_row = k_grp * kWarpKeys + nt * 8 + (lane & 7);
-                    const int k_col = ks * 16 + ((lane >> 3) & 1) * 8;
-                    unsigned b0, b1;
-                    common::ldmatrix_x2(
-                        b0, b1, common::smem_addr(&sm_keys[buf][k_row][swizzle_d128(k_row, k_col)]));
-                    common::mma_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
-                                              qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
-                }
-            }
-
-            // Reduce 4 ReLU heads across stride-4 lanes (lane^4, lane^8) in registers!
-            const int col_pair = (lane & 3) * 2;
-            const bool is_head0 = ((lane & 12) == 0);
-#pragma unroll
-            for (int nt = 0; nt < kNT; ++nt) {
-                const int key_col = g0 + k_grp * kWarpKeys + nt * 8 + col_pair;
-                float s0 = fmaxf(0.0F, acc[nt][0]);
-                float s1 = fmaxf(0.0F, acc[nt][1]);
-                float s2 = fmaxf(0.0F, acc[nt][2]);
-                float s3 = fmaxf(0.0F, acc[nt][3]);
-                s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 4);
-                s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 4);
-                s2 += __shfl_xor_sync(0xFFFFFFFFU, s2, 4);
-                s3 += __shfl_xor_sync(0xFFFFFFFFU, s3, 4);
-                s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 8);
-                s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 8);
-                s2 += __shfl_xor_sync(0xFFFFFFFFU, s2, 8);
-                s3 += __shfl_xor_sync(0xFFFFFFFFU, s3, 8);
-
-                if (is_head0) {
-                    if (key_col + 1 < q_vis_half[0]) {
-                        *reinterpret_cast<float2*>(
-                            a.ws_scores + static_cast<std::int64_t>(q_local_half[0]) * a.slab_cols +
-                            key_col) = make_float2(s0, s1);
-                    } else if (key_col < q_vis_half[0]) {
-                        a.ws_scores[static_cast<std::int64_t>(q_local_half[0]) * a.slab_cols +
-                                    key_col] = s0;
-                    }
-                    if (key_col + 1 < q_vis_half[1]) {
-                        *reinterpret_cast<float2*>(
-                            a.ws_scores + static_cast<std::int64_t>(q_local_half[1]) * a.slab_cols +
-                            key_col) = make_float2(s2, s3);
-                    } else if (key_col < q_vis_half[1]) {
-                        a.ws_scores[static_cast<std::int64_t>(q_local_half[1]) * a.slab_cols +
-                                    key_col] = s2;
-                    }
-                }
-            }
-            buf ^= 1;
-        }
-        __syncthreads();
-        sub_q0 = sub_end;
-    }
-
-    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-}
-
-// ============================================================================
-// Kernel 1C: KPool H_I=32, D=128 Weighted MMA (BF16 & FP8 UE8M0 G128)
-// ============================================================================
-
-template <bool Fp8Keys, bool Ragged>
-__global__ __launch_bounds__(256) void indexer_score_kpool_mma_kernel(
-    const __grid_constant__ IndexerLaunchArgs a) {
-    // 256 threads = 8 warps = 2 head-groups (16 heads each -> 32 heads) x 4 key-groups.
-    // BF16: 64 keys/tile (32 KiB SMEM), FP8: 128 keys/tile (32 KiB SMEM, 2x work/sync + native f16 MMA).
-    constexpr int kKeyTile  = Fp8Keys ? 128 : 64;
-    constexpr int kWarpKeys = kKeyTile / 4;
-    constexpr int kNT       = kWarpKeys / 8;
-
-    const int q_win   = a.q_win;
-    const int q_local = static_cast<int>(blockIdx.x) % q_win;
-    const int worker  = static_cast<int>(blockIdx.x) / q_win;
-    const int workers = (static_cast<int>(gridDim.x) - 1 - q_local) / q_win + 1;
-    const int q_abs   = a.q_offset + q_local;
-
-    int table_row = 0, visible = 0;
-    query_meta<Ragged>(a, q_abs, table_row, visible);
-    const int limit   = min(max(0, visible - a.col_offset), a.slab_cols);
-    const int first_g = worker * kKeyTile;
-    if (visible <= a.geom.top_k || first_g >= limit) {
-        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-        return;
-    }
-
-    const int tid   = threadIdx.x;
-    const int warp  = tid >> 5;
-    const int lane  = tid & 31;
-    const int h_grp = warp >> 2; // 0 or 1 (heads 0..15 or 16..31)
-    const int k_grp = warp & 3;  // 0..3
-
-    // Load 16 heads of Q into MMA A-fragment registers + corresponding 2 head weights.
-    // For FP8 keys: per-head exact BF16->FP16 pre-scaling (10-bit FP16 mantissa >= 7-bit BF16 -> exact!)
-    // so inner loop uses 1-instruction hardware cvt.rn.f16x2.e4m3x2 + native mma_f16!
-    const int h0   = h_grp * 16 + (lane >> 2);
-    const int h1   = h0 + 8;
-    float w0       = load_head_weight(a, q_abs, h0);
-    float w1       = load_head_weight(a, q_abs, h1);
-
-    const __nv_bfloat16* qp0 = static_cast<const __nv_bfloat16*>(a.index_query) +
-                               (static_cast<std::int64_t>(q_abs) * 32 + h0) * 128;
-    const __nv_bfloat16* qp1 = static_cast<const __nv_bfloat16*>(a.index_query) +
-                               (static_cast<std::int64_t>(q_abs) * 32 + h1) * 128;
-    unsigned qf[8][4];
-    if constexpr (!Fp8Keys) {
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const int col0 = ks * 16 + (lane & 3) * 2;
-            qf[ks][0]      = *reinterpret_cast<const unsigned*>(qp0 + col0);
-            qf[ks][1]      = *reinterpret_cast<const unsigned*>(qp1 + col0);
-            qf[ks][2]      = *reinterpret_cast<const unsigned*>(qp0 + col0 + 8);
-            qf[ks][3]      = *reinterpret_cast<const unsigned*>(qp1 + col0 + 8);
-        }
-    } else {
-        float2 q0_lo[8], q0_hi[8], q1_lo[8], q1_hi[8];
-        float amax0 = 0.0F, amax1 = 0.0F;
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const int col0 = ks * 16 + (lane & 3) * 2;
-            q0_lo[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp0 + col0));
-            q1_lo[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp1 + col0));
-            q0_hi[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp0 + col0 + 8));
-            q1_hi[ks]      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp1 + col0 + 8));
-            amax0          = fmaxf(amax0, fmaxf(fmaxf(fabsf(q0_lo[ks].x), fabsf(q0_lo[ks].y)),
-                                                fmaxf(fabsf(q0_hi[ks].x), fabsf(q0_hi[ks].y))));
-            amax1          = fmaxf(amax1, fmaxf(fmaxf(fabsf(q1_lo[ks].x), fabsf(q1_lo[ks].y)),
-                                                fmaxf(fabsf(q1_hi[ks].x), fabsf(q1_hi[ks].y))));
-        }
-        // Reduce amax across the 4 lanes holding the same head row
-        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFU, amax0, 1));
-        amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFU, amax0, 2));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFU, amax1, 1));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFU, amax1, 2));
-        const float q_sc0  = (amax0 > 0.0F) ? fmaxf(amax0 * (1.0F / 256.0F), 1.0e-30F) : 0.0F;
-        const float q_sc1  = (amax1 > 0.0F) ? fmaxf(amax1 * (1.0F / 256.0F), 1.0e-30F) : 0.0F;
-        const float inv_q0 = (q_sc0 > 0.0F) ? (1.0F / q_sc0) : 0.0F;
-        const float inv_q1 = (q_sc1 > 0.0F) ? (1.0F / q_sc1) : 0.0F;
-        w0 *= q_sc0;
-        w1 *= q_sc1;
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const __half2 h0l = __floats2half2_rn(q0_lo[ks].x * inv_q0, q0_lo[ks].y * inv_q0);
-            const __half2 h1l = __floats2half2_rn(q1_lo[ks].x * inv_q1, q1_lo[ks].y * inv_q1);
-            const __half2 h0h = __floats2half2_rn(q0_hi[ks].x * inv_q0, q0_hi[ks].y * inv_q0);
-            const __half2 h1h = __floats2half2_rn(q1_hi[ks].x * inv_q1, q1_hi[ks].y * inv_q1);
-            qf[ks][0]         = *reinterpret_cast<const unsigned*>(&h0l);
-            qf[ks][1]         = *reinterpret_cast<const unsigned*>(&h1l);
-            qf[ks][2]         = *reinterpret_cast<const unsigned*>(&h0h);
-            qf[ks][3]         = *reinterpret_cast<const unsigned*>(&h1h);
-        }
-    }
-
-    // 32 KiB double-buffered SMEM for both BF16 (64 keys) and FP8 (128 keys)
-    using KeyElemT = typename std::conditional<Fp8Keys, std::uint8_t, __nv_bfloat16>::type;
-    __shared__ __align__(16) KeyElemT sm_keys[2][kKeyTile][128];
-    __shared__ __align__(16) std::uint8_t sm_kscales_u8[2][kKeyTile];
-    __shared__ float sm_hg1[kKeyTile];
-
-    auto stage_tile = [&](int g0, int buf) {
-        if constexpr (!Fp8Keys) {
-            constexpr int kChunks = 128 / 8;
-            for (int i = tid; i < kKeyTile * kChunks; i += 256) {
-                const int r = i >> 4;
-                const int c = (i & 15) << 3;
-                __nv_bfloat16* dst = &sm_keys[buf][r][swizzle_d128(r, c)];
-                const int g = g0 + r;
-                if (g < limit) {
-                    const __nv_bfloat16* src =
-                        resolve_bf16_key_ptr(a.track, table_row, a.col_offset + g, 128) + c;
-                    cp_async_16_cg(dst, src);
-                } else {
-                    common::store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
-                }
-            }
-            cp_async_commit();
-        } else {
-            // 128 keys x 8 chunks of 16 FP8 bytes = 1024 cp.async transfers -> 4 per thread!
-            // 100% async: share page lookup across the 8 lanes per key + async cp.async for 4B scale groups!
-            const std::uint32_t bpp = a.track.blocks_per_page;
-            for (int i = tid; i < kKeyTile * 8; i += 256) {
-                const int r      = i >> 3;
-                const int sub    = i & 7;
-                const int c      = sub << 4;
-                const int g      = g0 + r;
-                std::uint8_t* dst = &sm_keys[buf][r][swizzle_fp8_d128(r, c)];
-                if (g < limit) {
-                    const std::uint32_t abs_b = static_cast<std::uint32_t>(a.col_offset + g);
-                    std::uintptr_t dp_u       = 0;
-                    std::uintptr_t sp_u       = 0;
-                    std::uint32_t slot        = 0;
-                    if (sub == 0) {
-                        const std::uint32_t pg = abs_b / bpp;
-                        slot                   = abs_b - pg * bpp;
-                        const std::uint8_t* p  = resolve_page_ptr(a.track, table_row, pg);
-                        dp_u = reinterpret_cast<std::uintptr_t>(p + a.track.key_data_off +
-                                                                static_cast<std::size_t>(slot) * 128U);
-                        sp_u = reinterpret_cast<std::uintptr_t>(p + a.track.key_scale_off + slot);
-                    }
-                    const int src_lane = lane & ~7;
-                    dp_u = static_cast<std::uintptr_t>(
-                        __shfl_sync(0xFFFFFFFFU, static_cast<unsigned long long>(dp_u), src_lane));
-                    cp_async_16_cg(dst, reinterpret_cast<const std::uint8_t*>(dp_u) + c);
-                    if (sub == 0 && ((r & 3) == 0)) {
-                        if ((slot & 3U) == 0U && (slot + 3U < bpp) && (g + 3 < limit) &&
-                            ((sp_u & 3U) == 0U)) {
-                            cp_async_4_ca(&sm_kscales_u8[buf][r],
-                                          reinterpret_cast<const std::uint8_t*>(sp_u));
-                        } else {
-                            for (int q = 0; q < 4; ++q) {
-                                if (g + q < limit) {
-                                    const std::uint8_t *tdp = nullptr, *tsp = nullptr;
-                                    resolve_fp8_key_ptrs(a.track, table_row, a.col_offset + g + q,
-                                                         128, tdp, tsp);
-                                    sm_kscales_u8[buf][r + q] = tsp[0];
-                                } else {
-                                    sm_kscales_u8[buf][r + q] = 0U;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    if (sub == 0) { sm_kscales_u8[buf][r] = 0U; }
-                    common::store_vec(dst, make_uint4(0U, 0U, 0U, 0U));
-                }
-            }
-            cp_async_commit();
-        }
-    };
-
-    float* score_row   = a.ws_scores + static_cast<std::int64_t>(q_local) * a.slab_cols;
-    const int stride_g = workers * kKeyTile;
-    stage_tile(first_g, 0);
-    int buf = 0;
-    for (int g0 = first_g; g0 < limit; g0 += stride_g) {
-        cp_async_wait<0>();
-        __syncthreads();
-        const int next_g = g0 + stride_g;
-        if (next_g < limit) { stage_tile(next_g, buf ^ 1); }
-
-        float acc[kNT][4]{};
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-#pragma unroll
-            for (int nt = 0; nt < kNT; ++nt) {
-                unsigned b0 = 0U, b1 = 0U;
-                if constexpr (!Fp8Keys) {
-                    const int k_row = k_grp * kWarpKeys + nt * 8 + (lane & 7);
-                    const int k_col = ks * 16 + ((lane >> 3) & 1) * 8;
-                    common::ldmatrix_x2(
-                        b0, b1,
-                        common::smem_addr(&sm_keys[buf][k_row][swizzle_d128(k_row, k_col)]));
-                    common::mma_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
-                                     qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
-                } else {
-                    // 1-instruction hardware cvt.rn.f16x2.e4m3x2 (bit-exact FP8->FP16!) + native mma_f16
-                    const int k_row = k_grp * kWarpKeys + nt * 8 + (lane >> 2);
-                    const int col0  = ks * 16 + (lane & 3) * 2;
-                    const int col1  = col0 + 8;
-                    const std::uint16_t p0 = *reinterpret_cast<const std::uint16_t*>(
-                        &sm_keys[buf][k_row][swizzle_fp8_d128(k_row, col0)]);
-                    const std::uint16_t p1 = *reinterpret_cast<const std::uint16_t*>(
-                        &sm_keys[buf][k_row][swizzle_fp8_d128(k_row, col1)]);
-                    const __half2_raw h0r = __nv_cvt_fp8x2_to_halfraw2(p0, __NV_E4M3);
-                    const __half2_raw h1r = __nv_cvt_fp8x2_to_halfraw2(p1, __NV_E4M3);
-                    b0                    = *reinterpret_cast<const unsigned*>(&h0r);
-                    b1                    = *reinterpret_cast<const unsigned*>(&h1r);
-                    common::mma_f16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
-                                    qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
-                }
-            }
-        }
-
-        const int col_pair = (lane & 3) * 2;
-        float grp_sum[kNT][2];
-#pragma unroll
-        for (int nt = 0; nt < kNT; ++nt) {
-            const int local_k0 = k_grp * kWarpKeys + nt * 8 + col_pair;
-            const float ks0    = Fp8Keys ? ue8m0_to_float(sm_kscales_u8[buf][local_k0]) : 1.0F;
-            const float ks1    = Fp8Keys ? ue8m0_to_float(sm_kscales_u8[buf][local_k0 + 1]) : 1.0F;
-            float s0 = w0 * fmaxf(0.0F, acc[nt][0] * ks0) + w1 * fmaxf(0.0F, acc[nt][2] * ks0);
-            float s1 = w0 * fmaxf(0.0F, acc[nt][1] * ks1) + w1 * fmaxf(0.0F, acc[nt][3] * ks1);
-            s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 4);
-            s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 4);
-            s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 8);
-            s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 8);
-            s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 16);
-            s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 16);
-            grp_sum[nt][0] = s0;
-            grp_sum[nt][1] = s1;
-            if (h_grp == 1 && lane < 4) {
-                sm_hg1[local_k0]     = s0;
-                sm_hg1[local_k0 + 1] = s1;
-            }
-        }
-        __syncthreads();
-        if (h_grp == 0 && lane < 4) {
-#pragma unroll
-            for (int nt = 0; nt < kNT; ++nt) {
-                const int local_k0 = k_grp * kWarpKeys + nt * 8 + col_pair;
-                const int gk0      = g0 + local_k0;
-                const float v0     = grp_sum[nt][0] + sm_hg1[local_k0];
-                const float v1     = grp_sum[nt][1] + sm_hg1[local_k0 + 1];
-                if (gk0 + 1 < limit) {
-                    *reinterpret_cast<float2*>(score_row + gk0) = make_float2(v0, v1);
-                } else if (gk0 < limit) {
-                    score_row[gk0] = v0;
-                }
-            }
-        }
-        buf ^= 1;
-    }
-
-    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-}
-
-// ============================================================================
-// Kernel 1D: Generic fallback scorer (arbitrary H_I, D, BF16/FP8)
-// ============================================================================
-
-template <bool Fp8Keys, bool Ragged>
+template <bool Fp8Keys>
 __device__ float score_single_block_generic(const IndexerLaunchArgs& a, int q_abs, int table_row,
                                             int block_id) {
-    const int H_I = a.geom.index_heads;
-    const int D   = a.geom.head_dim;
-    const __nv_bfloat16* q_base =
-        static_cast<const __nv_bfloat16*>(a.index_query) + static_cast<std::int64_t>(q_abs) * H_I * D;
+    const int H_I               = a.geom.index_heads;
+    const int D                 = a.geom.head_dim;
+    const __nv_bfloat16* q_base = static_cast<const __nv_bfloat16*>(a.index_query) +
+                                  static_cast<std::int64_t>(q_abs) * H_I * D;
     float total = 0.0F;
     if constexpr (!Fp8Keys) {
         const __nv_bfloat16* k_ptr = resolve_bf16_key_ptr(a.track, table_row, block_id, D);
@@ -996,10 +130,9 @@ __device__ float score_single_block_generic(const IndexerLaunchArgs& a, int q_ab
                 const float sc = ue8m0_to_float(sp[g]);
                 float gdot     = 0.0F;
                 for (int d = 0; d < 128; ++d) {
-                    const int idx = (g << 7) + d;
-                    const float kv =
-                        fp8_e4m3_to_float(dp[idx]);
-                    gdot = fmaf(__bfloat162float(qh[idx]), kv, gdot);
+                    const int idx  = (g << 7) + d;
+                    const float kv = fp8_e4m3_to_float(dp[idx]);
+                    gdot           = fmaf(__bfloat162float(qh[idx]), kv, gdot);
                 }
                 dot = fmaf(gdot, sc, dot);
             }
@@ -1009,294 +142,1207 @@ __device__ float score_single_block_generic(const IndexerLaunchArgs& a, int q_ab
     return total;
 }
 
-template <bool Fp8Keys, bool Ragged>
-__global__ __launch_bounds__(256) void indexer_score_generic_kernel(
-    const __grid_constant__ IndexerLaunchArgs a) {
-    const int q_win   = a.q_win;
-    const int q_local = static_cast<int>(blockIdx.x) % q_win;
-    const int worker  = static_cast<int>(blockIdx.x) / q_win;
-    const int workers = (static_cast<int>(gridDim.x) - 1 - q_local) / q_win + 1;
-    const int q_abs   = a.q_offset + q_local;
+using Layout            = common::IndexerWorkspace;
+using Tile              = common::IndexerTile;
+using Key               = std::uint64_t;
+constexpr unsigned full = 0xffffffffU;
 
-    int table_row = 0, visible = 0;
-    query_meta<Ragged>(a, q_abs, table_row, visible);
-    const int limit = min(max(0, visible - a.col_offset), a.slab_cols);
-    if (visible <= a.geom.top_k || limit <= 0) {
-        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-        return;
-    }
-
-    float* score_row = a.ws_scores + static_cast<std::int64_t>(q_local) * a.slab_cols;
-    for (int g = worker * 256 + threadIdx.x; g < limit; g += workers * 256) {
-        score_row[g] =
-            score_single_block_generic<Fp8Keys, Ragged>(a, q_abs, table_row, a.col_offset + g);
-    }
-    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+__device__ __forceinline__ int visibility(const IndexerLaunchArgs& a, int q) {
+    if (a.valid_cols && q % a.tokens >= a.valid_cols[q / a.tokens]) return 0;
+    // block_tokens divides 64 (validated at the public boundary).
+    const int p = a.positions[q];
+    return p < 0 ? 0 : (p + 1) >> (__ffs(a.geom.block_tokens) - 1);
 }
 
-// ============================================================================
-// Kernel 2: PDL-Chained 1-Pass Partition Select & Streaming K-Slab Running Top-K Merge
-//   Supports arbitrary L (64K / 256K / 512K / 1M / 2M+) at 100% Tensor Core speed
-//   with strictly O(1) L-independent workspace (zero scalar SIMT overflow!).
-// ============================================================================
+__device__ __forceinline__ int segment(const IndexerLaunchArgs& a, int q) {
+    return a.is_ragged ? find_ragged_seg(a.cu_seqlens, a.num_seqs, q) : q / a.tokens;
+}
 
-template <bool Ragged>
-__global__ __launch_bounds__(256) void indexer_partition_select_kernel(
-    const __grid_constant__ IndexerLaunchArgs a) {
-    const int raw_q   = static_cast<int>(blockIdx.x) / a.slab_parts;
-    const int part    = static_cast<int>(blockIdx.x) % a.slab_parts;
-    const int q_local = a.q_win - 1 - raw_q;
-    const int q_abs   = a.q_offset + q_local;
-    const int top_k   = a.geom.top_k;
-    const int tid     = threadIdx.x;
-
-    int table_row = 0, visible = 0;
-    query_meta<Ragged>(a, q_abs, table_row, visible);
-
-    const int local_first = part * kPartBlocks;
-    const int g_first     = a.col_offset + local_first;
-    if (visible <= top_k || g_first >= visible) {
-        if (tid == 0) { pdl::trigger_dependents(); }
-        return;
-    }
-
-    pdl::wait_for_dependencies();
-
-    __shared__ TopKShared sm;
-    const float* score_row =
-        a.ws_scores + static_cast<std::int64_t>(q_local) * a.slab_cols + local_first;
-    const int count = min(kPartBlocks, visible - g_first);
-
-    std::uint64_t keys[16];
+__device__ __forceinline__ int prefix(int n, int* sums) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int x          = n;
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int i = j * 256 + tid;
-        keys[j] =
-            (i < count) ? pack_score_key(score_row[i], static_cast<std::uint32_t>(g_first + i)) : 0ULL;
+    for (int s = 1; s < 32; s *= 2) {
+        int v = __shfl_up_sync(full, x, s);
+        if (lane >= s) x += v;
     }
+    if (lane == 31) sums[warp] = x;
+    __syncthreads();
+    const int before = __reduce_add_sync(full, lane < warp ? sums[lane] : 0);
+    return x - n + before;
+}
 
-    // Single-partition fast path (512 < visible <= 4096): write final block_ids directly!
-    if (a.col_offset == 0 && visible <= kPartBlocks) {
-        std::int32_t* dst_ids = a.out_block_ids + static_cast<std::int64_t>(q_abs) * top_k;
-        fast_select_topk<16>(keys, count, top_k, sm, StoreIds{dst_ids});
-        if (tid == 0) { a.out_block_counts[q_abs] = top_k; }
-        if (tid == 0) { pdl::trigger_dependents(); }
-        return;
-    }
+__host__ __device__ constexpr int max_parts(int top) {
+    return top <= 512 ? Layout::max_parts : 16384 / top;
+}
 
-    std::uint64_t* dst_cands =
-        a.ws_cands + (static_cast<std::int64_t>(q_local) * a.slab_parts + part) * top_k;
-
-    if (a.col_offset == 0) {
-        // First K-slab: initialize this partition's running Top-K in ws_cands.
-        fast_select_topk<16>(keys, count, top_k, sm, StoreKeys{dst_cands});
-    } else {
-        // Subsequent K-slab (L > slab_cols, e.g. 512K / 1M+):
-        // Select current slab partition Top-K and merge in-place with running Top-K in ws_cands!
-        __shared__ std::uint64_t sm_chunk_topk[kMaxFastTopK];
-        const int chunk_k = min(count, top_k);
-        fast_select_topk<16>(keys, count, chunk_k, sm, StoreKeys{sm_chunk_topk});
-        std::uint64_t merge_keys[4];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int i   = j * 256 + tid;
-            merge_keys[j] = (i < top_k) ? dst_cands[i] : 0ULL;
+// One CTA compacts same-sequence tiles and schedules the longest first. Only
+// active tiles compete for split slots. An oversubscribed queue is pulled by
+// persistent workers, which can reuse their scratch once an unsplit tile exits.
+__global__ void indexer_plan_kernel(const __grid_constant__ IndexerLaunchArgs a, int width) {
+    __shared__ int sums[32], n, base, shortest, longest;
+    __shared__ unsigned long long total;
+    __shared__ unsigned long long order[1024];
+    const int tid = threadIdx.x;
+    // A uniform window needs neither compaction nor sorting.
+    if (width == 32 && !a.is_ragged && a.batch == 1 && a.queries <= int(blockDim.x)) {
+        const int v = visibility(a, 0);
+        if (__syncthreads_and(tid >= a.queries || visibility(a, tid) == v)) {
+            const int tiles = v > a.geom.top_k ? idiv_up(a.queries, 32) : 0;
+            const int parts = max(1, min(16, min(a.pool / max(1, tiles), v / 1024)));
+            if (tid < tiles)
+                a.tiles[tid] = {tid * 32,        min(32, a.queries - tid * 32),
+                                a.table_rows[0], v,
+                                tid * parts,     parts};
+            if (tid < a.queries) a.query_tile[tid] = tid >> 5;
+            if (!tid) *a.plan = {tiles, a.pool, tiles * parts};
+            return;
         }
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int i       = j * 256 + tid;
-            merge_keys[j + 2] = (i < chunk_k) ? sm_chunk_topk[i] : 0ULL;
+    }
+    if (tid == 0) {
+        n        = 0;
+        total    = 0;
+        base     = 0;
+        shortest = INT_MAX;
+        longest  = 0;
+    }
+    __syncthreads();
+    const int per_seq = idiv_up(a.tokens, width);
+    const int limit   = a.is_ragged ? a.queries : per_seq * a.batch;
+    if (width == 32 && !a.is_ragged) {
+        for (int i = tid / 32; i < limit; i += blockDim.x / 32) {
+            const int seq   = i / per_seq;
+            const int start = seq * a.tokens + (i % per_seq) * 32;
+            const int end   = min(start + 32, (seq + 1) * a.tokens);
+            const int q     = start + (tid & 31);
+            int v           = q < end ? visibility(a, q) : 0;
+            v               = __reduce_max_sync(full, v);
+            if ((tid & 31) || v <= a.geom.top_k) continue;
+            int j                  = atomicAdd(&n, 1);
+            a.tiles[a.queries + j] = {start, end - start, a.table_rows[seq], v, 0, 1};
+            atomicAdd(&total, static_cast<unsigned long long>(v));
+            atomicMin(&shortest, v);
+            atomicMax(&longest, v);
+            if (j < 1024) order[j] = (static_cast<unsigned long long>(v) << 32) | j;
+        }
+    } else
+        for (int i = tid; i < limit; i += blockDim.x) {
+            int seq, start, end;
+            if (a.is_ragged) {
+                seq = segment(a, i);
+                if ((i - a.cu_seqlens[seq]) % width) continue;
+                start = i;
+                end   = min(start + width, a.cu_seqlens[seq + 1]);
+            } else {
+                seq   = i / per_seq;
+                start = seq * a.tokens + (i % per_seq) * width;
+                end   = min(start + width, (seq + 1) * a.tokens);
+            }
+            int v = 0;
+            for (int q = start; q < end; ++q) v = max(v, visibility(a, q));
+            if (v <= a.geom.top_k) continue;
+            int j                  = atomicAdd(&n, 1);
+            a.tiles[a.queries + j] = {start, end - start, a.table_rows[seq], v, 0, 1};
+            atomicAdd(&total, static_cast<unsigned long long>(v));
+            atomicMin(&shortest, v);
+            atomicMax(&longest, v);
+            if (j < 1024) order[j] = (static_cast<unsigned long long>(v) << 32) | j;
+        }
+    __syncthreads();
+    int size        = 1;
+    const bool sort = shortest < longest;
+    if (sort && n <= 1024)
+        while (size < n) size *= 2;
+    for (int i = tid + n; i < size; i += blockDim.x) order[i] = 0;
+    __syncthreads();
+    for (int k = 2; k <= size; k *= 2) {
+        for (int d = k / 2; d; d /= 2) {
+            for (int i = tid; i < size / 2; i += blockDim.x) {
+                const int l = (i * 2 & -(2 * d)) + (i & (d - 1));
+                auto x = order[l], y = order[l + d];
+                order[l]     = l & k ? min(x, y) : max(x, y);
+                order[l + d] = l & k ? max(x, y) : min(x, y);
+            }
+            __syncthreads();
+        }
+    }
+    // Large heterogeneous batches exceed shared sort storage. Merge sorted
+    // runs in the two descriptor arrays using stable per-element ranks.
+    Tile* src = a.tiles + a.queries;
+    if (sort && n > 1024) {
+        Tile* dst = a.tiles;
+        for (int run = 1; run < n; run *= 2) {
+            for (int i = tid; i < n; i += blockDim.x) {
+                const int start = (i & -run) ^ run;
+                int lo = min(start, n), hi = min(start + run, n);
+                const auto item = src[i];
+                while (lo < hi) {
+                    int mid = (lo + hi) / 2;
+                    int v   = src[mid].visible;
+                    if (v > item.visible || (v == item.visible && start < i))
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                dst[(i & -(run * 2)) + (i & (run - 1)) + (lo - min(start, n))] = item;
+            }
+            __syncthreads();
+            Tile* temp = dst;
+            dst        = src;
+            src        = temp;
+        }
+    }
+    for (int off = 0; off < n; off += blockDim.x) {
+        const int i = off + tid;
+        Tile tile{};
+        if (i < n) {
+            int j = sort && n <= 1024 ? static_cast<int>(order[i]) : i;
+            tile  = src[j];
+            // One slot per active tile, then apportion spare slots by
+            // live work. Rounding down keeps their sum within the pool.
+            if (n < a.pool) {
+                const int share =
+                    1 + (static_cast<unsigned long long>(a.pool - n) * tile.visible) / total;
+                tile.splits = min(min(width > 1 ? 16 : max_parts(a.geom.top_k), share),
+                                  max(1, tile.visible / 1024));
+            }
+        }
+        const int index = prefix(tile.splits, sums);
+        tile.base       = base + index;
+        __syncthreads();
+        if (tid == blockDim.x - 1) base = tile.base + tile.splits;
+        if (i < n) {
+            a.tiles[i] = tile;
+            for (int q = tile.first; q < tile.first + tile.count; ++q) a.query_tile[q] = i;
         }
         __syncthreads();
-        fast_select_topk<4>(merge_keys, top_k + chunk_k, top_k, sm, StoreKeys{dst_cands});
     }
-
-    if (tid == 0) { pdl::trigger_dependents(); }
+    if (tid == 0) *a.plan = {n, a.pool, base};
 }
 
-// ============================================================================
-// Kernel 3: PDL-Chained 1-Pass Final Merge & Short-Context Shortcut
-// ============================================================================
-
-template <bool Ragged, int MaxParts>
-__global__ __launch_bounds__(256) void indexer_finish_kernel(
-    const __grid_constant__ IndexerLaunchArgs a) {
-    const int q_local = static_cast<int>(blockIdx.x);
-    const int q_abs   = a.q_offset + q_local;
-    const int top_k   = a.geom.top_k;
-    const int tid     = threadIdx.x;
-
-    int table_row = 0, visible = 0;
-    query_meta<Ragged>(a, q_abs, table_row, visible);
-
-    std::int32_t* dst_ids = a.out_block_ids + static_cast<std::int64_t>(q_abs) * top_k;
-    if (visible <= top_k) {
-        for (int i = tid; i < visible; i += 256) { dst_ids[i] = i; }
-        if (tid == 0) { a.out_block_counts[q_abs] = visible; }
-        return;
+__device__ __forceinline__ Tile planned_tile(const IndexerLaunchArgs& a, int slot) {
+    if (slot >= a.plan->slots) return {};
+    int lo = 0, hi = a.plan->active;
+    if (hi == a.plan->slots) return a.tiles[slot];
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        if (a.tiles[mid].base <= slot)
+            lo = mid;
+        else
+            hi = mid;
     }
-    pdl::wait_for_dependencies();
-    if (visible <= kPartBlocks) {
-        // Kernel 2 already wrote the exact final Top-K block IDs!
-        return;
+    return a.tiles[lo];
+}
+
+__device__ __forceinline__ Tile decode_tile(const IndexerLaunchArgs& a, int slot) {
+    if (a.queries > kMaxDynamicPoolBatch || a.queries > a.pool) return planned_tile(a, slot);
+    int q, v, parts, base;
+    if (a.queries == 1) {
+        q     = 0;
+        v     = visibility(a, 0);
+        parts = min(a.pool, max(1, v / 512));
+        if (slot >= parts || v <= a.geom.top_k) return {};
+        base = 0;
+    } else {
+        common::PersistentSplitConfig cfg{a.pool, max_parts(a.geom.top_k),
+                                          a.queries > 8 ? 2048 : 512};
+        const auto s = compute_warp_split_pool(cfg, a.queries, [&](int i) {
+                           int vis = visibility(a, i);
+                           return vis > a.geom.top_k ? vis : 0;
+                       }).worker(slot);
+        if (s.batch < 0) return {};
+        q     = s.batch;
+        base  = s.partial_base;
+        v     = s.tiles;
+        parts = s.num_splits;
     }
+    Tile t{q, 1, a.table_rows[segment(a, q)], v, base, parts};
+    if (slot == base && !threadIdx.x) a.tiles[q] = t;
+    return t;
+}
 
-    const int active_parts = min(a.slab_parts, (visible + kPartBlocks - 1) / kPartBlocks);
-    const int last_part_valid =
-        (visible > a.slab_cols)
-            ? top_k
-            : min(top_k, visible - (active_parts - 1) * kPartBlocks);
-    const int total_valid = (active_parts - 1) * top_k + last_part_valid;
+__device__ __forceinline__ int next_slot(const IndexerLaunchArgs& a, int& shared) {
+    if (a.plan->slots <= int(gridDim.x)) return -1;
+    __syncthreads();
+    if (!threadIdx.x) shared = atomicAdd(&a.plan->cursor, 1);
+    __syncthreads();
+    return shared;
+}
 
-    const std::uint64_t* src_base =
-        a.ws_cands + static_cast<std::int64_t>(q_local) * a.slab_parts * top_k;
+struct TopKShared {
+    int hist[4][512];
+    int sums[32];
+    unsigned maxima[32];
+    int cutoff, above, boundary;
+    Key ties[128];
+};
 
-    constexpr int kItems = MaxParts * 2; // 8 for MaxParts=4, 32 for MaxParts=16
-    std::uint64_t keys[kItems];
+// Keys are unique even for identical scores. First zoom into the top four
+// exponents; refine a crowded boundary by exact radix bytes down to ID bit 0.
+template <int N, class Store>
+__device__ __forceinline__ void fast_select_topk(const Key (&keys)[N], int k, TopKShared& sm,
+                                                 Store store) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    unsigned hi = 0;
 #pragma unroll
-    for (int j = 0; j < kItems; ++j) {
-        const int i = j * 256 + tid;
-        keys[j]     = (i < total_valid) ? src_base[i] : 0ULL;
+    for (int j = 0; j < N; ++j) hi = max(hi, unsigned(keys[j] >> 32));
+    hi = __reduce_max_sync(full, hi);
+    if (!lane) sm.maxima[warp] = hi;
+    int need = k, emitted = 0;
+    unsigned mask = 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j)
+        if (keys[j]) mask |= 1U << j;
+    for (int pass = -1; pass < 8; ++pass) {
+        for (int i = tid; i < 2048; i += blockDim.x) sm.hist[i >> 9][i & 511] = 0;
+        __syncthreads();
+        const unsigned m =
+            __reduce_max_sync(full, lane < int(blockDim.x) / 32 ? sm.maxima[lane] : 0U);
+        const unsigned anchor = m - min(m, 4U << 23);
+        auto bin              = [&](Key x) {
+            const unsigned v = x >> 32;
+            return pass < 0 ? min(511, int((max(v, anchor) - anchor) >> 16))
+                                         : int(x >> ((7 - pass) * 8)) & 255;
+        };
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            if (mask & (1U << j)) atomicAdd(&sm.hist[warp & 3][bin(keys[j])], 1);
+        __syncthreads();
+        const int b = 511 - tid;
+        auto get    = [&](int i) {
+            return sm.hist[0][i] + sm.hist[1][i] + sm.hist[2][i] + sm.hist[3][i];
+        };
+        const bool pair = blockDim.x == 256;
+        const int c0    = tid < 512 ? get(pair ? 511 - tid * 2 : b) : 0;
+        const int count = c0 + (pair ? get(510 - tid * 2) : 0);
+        const int above = prefix(count, sm.sums);
+        if (above < need && above + count >= need) {
+            const bool second = above + c0 < need;
+            sm.cutoff         = pair ? 511 - tid * 2 - int(second) : b;
+            sm.above          = above + (second ? c0 : 0);
+            sm.boundary       = second ? count - c0 : c0;
+        }
+        __syncthreads();
+        const int cut = sm.cutoff, keep = need - sm.above, boundary = sm.boundary;
+        const bool all   = keep == boundary;
+        const bool small = boundary <= 128;
+        unsigned better = 0, equal = 0;
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const int v = bin(keys[j]);
+            if (mask & (1U << j)) {
+                if (v > cut || (all && v == cut))
+                    better |= 1U << j;
+                else if (v == cut)
+                    equal |= 1U << j;
+            }
+        }
+        int idx = prefix((__popc(better) << 16) + __popc(equal), sm.sums);
+        int out = emitted + (idx >> 16), tie = idx & 65535;
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            if (better & (1U << j)) store(out++, keys[j]);
+            if (small && (equal & (1U << j))) sm.ties[tie++] = keys[j];
+        }
+        if (all) return;
+        if (small) {
+            __syncthreads();
+            // Independent warp per group of contenders.
+            if (tid < boundary) {
+                const auto key = sm.ties[tid];
+                int rank       = 0;
+#pragma unroll 8
+                for (int j = 0; j < boundary; ++j) rank += sm.ties[j] > key;
+                if (rank < keep) store(k - keep + rank, key);
+            }
+            return;
+        }
+        mask    = equal;
+        need    = keep;
+        emitted = k - keep;
+        __syncthreads();
     }
-
-    __shared__ TopKShared sm;
-    fast_select_topk<kItems>(keys, total_valid, top_k, sm, StoreIds{dst_ids});
-    if (tid == 0) { a.out_block_counts[q_abs] = top_k; }
 }
 
+template <int N>
+__device__ __forceinline__ void compress(Key* sm_keys, int n, int k, TopKShared& sm) {
+    Key keys[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        int idx = threadIdx.x + blockDim.x * j;
+        keys[j] = idx < n ? sm_keys[idx] : 0;
+    }
+    fast_select_topk(keys, k, sm, [&](int idx, Key key) { sm_keys[idx] = key; });
+    __syncthreads();
+}
+
+// Compute the exact kth packed key; the score alone is insufficient at ties.
+__device__ __forceinline__ Key kth(Key* keys, int n, TopKShared& sm) {
+    Key value = ~Key(0);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) value = min(value, keys[i]);
+    auto reduce = [](Key x) {
+        auto hi = __reduce_min_sync(full, unsigned(x >> 32));
+        auto lo = __reduce_min_sync(full, hi == unsigned(x >> 32) ? unsigned(x) : full);
+        return Key(hi) << 32 | lo;
+    };
+    value = reduce(value);
+    if (!(threadIdx.x & 31)) sm.ties[threadIdx.x >> 5] = value;
+    __syncthreads();
+    int lane = threadIdx.x & 31;
+    return reduce(lane < int(blockDim.x) / 32 ? sm.ties[lane] : ~Key(0));
+}
+
+__device__ __forceinline__ void emit(const IndexerLaunchArgs& a, int q, int slot, int splits,
+                                     Key* keys, int count) {
+    auto* ids = a.out_block_ids + std::size_t(q) * a.geom.top_k;
+    if (splits == 1) {
+        for (int i = threadIdx.x; i < count; i += blockDim.x) ids[i] = unpack_block_id(keys[i]);
+        if (!threadIdx.x) a.out_block_counts[q] = count;
+    } else {
+        auto* dst = a.ws_cands + std::size_t(slot) * a.geom.top_k;
+        for (int i = threadIdx.x; i < a.geom.top_k; i += blockDim.x)
+            dst[i] = i < count ? keys[i] : 0;
+    }
+}
+
+// Decode keeps both Q and one whole page per warp in registers. Permute the
+// reduction dimension identically in Q and K for contiguous 16-byte loads.
+template <int Heads, bool Fp8>
+struct DecodeMma {
+    static constexpr int groups = (Heads + 7) / 8;
+    uint4 q[groups][4];
+    float weights[groups][2];
+
+    __device__ void init(const IndexerLaunchArgs& a, int query) {
+        const int lane = threadIdx.x & 31;
+#pragma unroll
+        for (int j = 0; j < groups; ++j) {
+            auto* src = static_cast<const __nv_bfloat16*>(a.index_query) +
+                        (std::size_t(query) * Heads + (j * 8 + (lane >> 2)) % Heads) * 128;
+#pragma unroll
+            for (int z = 0; z < 4; ++z)
+                q[j][z] = common::load_vec<uint4>(src + z * 32 + (lane & 3) * 8);
+            if constexpr (Heads == 32) {
+                weights[j][0] = load_head_weight(a, query, j * 8 + (lane & 3) * 2);
+                weights[j][1] = load_head_weight(a, query, j * 8 + (lane & 3) * 2 + 1);
+            }
+        }
+    }
+
+    __device__ __forceinline__ uint4 load(const std::uint8_t* row, int z) {
+        const int col = z * 32 + (threadIdx.x & 3) * 8;
+        if constexpr (!Fp8) return common::load_vec<uint4>(row + col * 2);
+        const auto w = common::load_vec<uint2>(row + col);
+        return make_uint4(
+            common::fp8_e4m3x2_to_bf16x2_bits(w.x), common::fp8_e4m3x2_to_bf16x2_bits(w.x >> 16),
+            common::fp8_e4m3x2_to_bf16x2_bits(w.y), common::fp8_e4m3x2_to_bf16x2_bits(w.y >> 16));
+    }
+
+    __device__ __forceinline__ void score(const IndexerLaunchArgs& a, const std::uint8_t* page,
+                                          float (&s)[2]) {
+        const int lane = threadIdx.x & 31;
+
+        const auto* keys = page + a.track.key_data_off + (lane >> 2) * (Fp8 ? 128 : 256);
+        float acc[groups][4]{};
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+            uint4 ka = load(keys, z), kb = load(keys + 8 * (Fp8 ? 128 : 256), z);
+#pragma unroll
+            for (int j = 0; j < groups; ++j) {
+                const uint4 b = q[j][z];
+                auto& c       = acc[j];
+                common::mma_bf16(c[0], c[1], c[2], c[3], ka.x, kb.x, ka.y, kb.y, b.x, b.y);
+                common::mma_bf16(c[0], c[1], c[2], c[3], ka.z, kb.z, ka.w, kb.w, b.z, b.w);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float v = 0;
+#pragma unroll
+            for (int j = 0; j < groups; ++j) {
+                float x = fmaxf(acc[j][r * 2], 0.0f), y = fmaxf(acc[j][r * 2 + 1], 0.0f);
+                if constexpr (Heads == 4)
+                    v = x + y;
+                else
+                    v += x * weights[j][0] + y * weights[j][1];
+            }
+            v += __shfl_xor_sync(full, v, 1);
+            if constexpr (Heads == 32) v += __shfl_xor_sync(full, v, 2);
+            if constexpr (Fp8)
+                v *= ue8m0_to_float(page[a.track.key_scale_off + (lane >> 2) + r * 8]);
+            s[r] = v;
+        }
+    }
+};
+
+// A verify window shares the page loads across four queries. For short
+// partitions no local reduction is needed: each CTA writes disjoint slices
+// of the 512-key sets. Inactive or shorter rows contribute zero sentinels.
+__device__ __forceinline__ bool verify_window(const IndexerLaunchArgs& a) {
+    if (a.is_ragged || a.batch != 1 || a.tokens < 4 || a.tokens > 16 || a.geom.top_k != 512)
+        return false;
+    const int lane  = threadIdx.x & 31;
+    int v           = lane < a.tokens ? visibility(a, lane) : 0;
+    const int limit = __reduce_max_sync(full, v);
+    if (limit > 32 * 512) return false;
+    if (limit <= 512) return true;
+    int groups    = idiv_up(a.tokens, 4);
+    int splits    = idiv_up(limit, 512);
+    int q0        = blockIdx.x % groups * 4;
+    const int idx = blockIdx.x / groups;
+    int chunks    = (int(gridDim.x) + groups - 1 - int(blockIdx.x % groups)) / groups;
+    if (idx * 128 >= splits * 512) return true;
+    DecodeMma<4, false> mma[2];
+    int vis[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int x  = __shfl_sync(full, v, q0 + j);
+        vis[j] = x > 512 ? x : 0;
+        if (idx == 0 && !threadIdx.x && x > 512)
+            a.tiles[q0 + j] = {q0 + j, 1, 0, x, (q0 + j) * 32, splits};
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        int query = q0 + j * 2 + (lane >> 4);
+        if (lane < 16 ? vis[j * 2] : vis[j * 2 + 1])
+            mma[j].init(a, query);
+        else {
+#pragma unroll
+            for (int z = 0; z < 4; ++z) mma[j].q[0][z] = {};
+        }
+    }
+    for (int g = idx * 128 + (threadIdx.x >> 5) * 16; g < splits * 512; g += chunks * 128) {
+        const auto* page = g < limit ? resolve_page_ptr(a.track, a.table_rows[0], g >> 4) : nullptr;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float s[2]{};
+            if (g < limit) mma[j].score(a, page, s);
+            int l    = 2 * j + ((lane >> 1) & 1);
+            int maxg = vis[l];
+            if (maxg && !(lane & 1)) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    int x                            = g + (lane >> 2) + r * 8;
+                    a.ws_cands[(q0 + l) * 16384 + x] = x < maxg ? pack_score_key(s[r], x) : 0;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+template <int Heads, bool Fp8, int Threads = 256>
+__global__
+__launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ IndexerLaunchArgs a) {
+    __shared__ Key keys[4096];
+    __shared__ TopKShared sm;
+    __shared__ int count, next;
+    constexpr int stride = Heads ? Threads / 2 : Threads;
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int k = a.geom.top_k;
+    if (!tid) pdl::trigger_dependents();
+    if constexpr (Heads == 4 && Threads == 256) {
+        if (verify_window(a)) return;
+    }
+    int slot = blockIdx.x;
+    while (slot >= 0) {
+        // When the entire partition fits in the result, divide its packed
+        // output among independent CTAs. No additional candidate storage.
+        const bool assist = gridDim.x > unsigned(a.pool);
+        const int owners  = gridDim.x / a.pool;
+        const int slice   = assist ? slot / a.pool : 0;
+        if (slice >= owners) break;
+        slot = assist ? slot % a.pool : slot;
+        Tile tile{};
+        if constexpr (Threads == 512) {
+            int v     = visibility(a, 0);
+            int parts = min(a.pool, max(1, v / 512));
+            if constexpr (Heads == 32) {
+                if (a.pool > Layout::max_parts && v <= 16384) {
+                    if (v <= k || slot * 256 >= v) break;
+                    int g = slot * 256 + (tid >> 5) * 16;
+                    if (g >= v) break;
+                    DecodeMma<Heads, Fp8> m;
+                    m.init(a, 0);
+                    float s[2];
+                    m.score(a, resolve_page_ptr(a.track, a.table_rows[0], g >> 4), s);
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        int x = g + (lane >> 2) + r * 8;
+                        if (!(lane & 3) && x < v) a.ws_cands[x] = pack_score_key(s[r], x);
+                    }
+                    break;
+                }
+            }
+            if (v <= k || slot >= parts) break;
+            tile = {0, 1, a.table_rows[0], v, 0, parts};
+        } else
+            tile = decode_tile(a, slot);
+        if (!tile.splits) break;
+        int part  = slot - tile.base;
+        int pages = idiv_up(tile.visible, 16);
+        int begin = 16 * (pages * part / tile.splits);
+        int end   = min(tile.visible, 16 * (pages * (part + 1) / tile.splits));
+        if (slice && end - begin > k) break;
+        DecodeMma<Heads ? Heads : 4, Fp8> mma;
+        if constexpr (Heads) {
+            mma.init(a, tile.first);
+            if ((assist || a.pool > Layout::max_parts) && end - begin <= k && tile.splits > 1) {
+                auto* out = a.ws_cands + std::size_t(slot) * k;
+                for (int g = begin + slice * stride + (tid >> 5) * 16; g < end;
+                     g += stride * owners) {
+                    float score[2];
+                    mma.score(a, resolve_page_ptr(a.track, tile.row, g >> 4), score);
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        int x = g + (lane >> 2) + r * 8;
+                        if (!(lane & 3) && x < end) out[x - begin] = pack_score_key(score[r], x);
+                    }
+                }
+                if (!slice)
+                    for (int j = end - begin + tid; j < k; j += Threads) out[j] = 0;
+                break;
+            }
+        }
+        if (slice) break;
+        Key cutoff = 0;
+        int n      = 0;
+        while (begin < end) {
+            const int stop = min(begin + ((4096 - n) / stride) * stride, end);
+            if (!tid) count = n;
+            __syncthreads();
+            auto append = [&](int g, float score) {
+                Key key = pack_score_key(score, g);
+                if (key > cutoff) {
+                    int i   = cutoff ? atomicAdd(&count, 1) : g - begin;
+                    keys[i] = key;
+                }
+            };
+            if constexpr (Heads) {
+                // One address per lane covers the whole micro-slab. Only
+                // valid pages participate in the table lookup.
+                const int first        = begin + (tid >> 5) * 16;
+                const int pre          = first + lane * stride;
+                unsigned long long ptr = 0;
+                if (pre < stop)
+                    ptr = reinterpret_cast<unsigned long long>(
+                        resolve_page_ptr(a.track, tile.row, pre >> 4));
+#pragma unroll 1
+                for (int g = first, j = 0; g < stop; g += stride, ++j) {
+                    float score[2];
+                    const auto p = __shfl_sync(full, ptr, j);
+                    if constexpr (Heads == 32 && Threads == 512) {
+                        const auto next = __shfl_sync(full, ptr, j + 2);
+                        if (g + 2 * stride < stop) {
+                            auto address = next + a.track.key_data_off + lane * (Fp8 ? 64 : 128);
+                            asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
+                        }
+                    }
+                    mma.score(a, reinterpret_cast<const std::uint8_t*>(p), score);
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        int x = g + (lane >> 2) + r * 8;
+                        if (!(lane & 3) && x < stop) append(x, score[r]);
+                    }
+                }
+            } else {
+                for (int g = begin + tid; g < stop; g += stride)
+                    append(g, score_single_block_generic<Fp8>(a, tile.first, tile.row, g));
+            }
+            __syncthreads();
+            n     = cutoff ? count : stop - begin;
+            begin = stop;
+            if (n > k) {
+                compress<4096 / Threads>(keys, n, k, sm);
+                n = k;
+                if (begin < end) cutoff = kth(keys, k, sm);
+            }
+            __syncthreads();
+        }
+        emit(a, tile.first, slot, tile.splits, keys, n);
+        if constexpr (Threads == 512) break;
+        if (a.queries <= kMaxDynamicPoolBatch && a.queries <= a.pool) break;
+        slot = next_slot(a, next);
+    }
+}
+
+__device__ __forceinline__ int swizzle_d128(int row, int col_elems) {
+    return col_elems ^ ((row & 7) << 3);
+}
+
+__device__ __forceinline__ void cp_async_16_cg(void* smem_dst, const void* gmem_src) {
+    const std::uint32_t dst = common::smem_addr(smem_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(gmem_src)
+                 : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+constexpr int pitch_qsa = Layout::row_keys;
+// Keep the one-shot warp selection in registers. Longer splits start
+// pruning once their first packed candidate buffer has filled.
+constexpr int short_columns = 52 * 32;
+static_assert(short_columns <= 2 * pitch_qsa);
+
+// Refine the kth prefix in one warp, skipping common high bits (particularly
+// useful for dense ties). The packed key is unique at bit zero.
+__device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* hist) {
+    const int lane      = threadIdx.x & 31;
+    constexpr int items = pitch_qsa / 32;
+    Key keys[items];
+    unsigned mask = 0;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        int i = lane + j * 32;
+        if (i < count) mask |= 1U << j;
+        keys[j] = i < count ? data[i] : 0;
+    }
+    int need      = k;
+    Key threshold = 0;
+    while (true) {
+        Key hi = 0, lo = ~Key(0);
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            if (mask & (1U << j)) {
+                hi = max(hi, keys[j]);
+                lo = min(lo, keys[j]);
+            }
+        }
+        unsigned high     = __reduce_max_sync(full, unsigned(hi >> 32));
+        unsigned low      = __reduce_min_sync(full, unsigned(lo >> 32));
+        unsigned mx       = __reduce_max_sync(full, high == (hi >> 32) ? unsigned(hi) : 0U);
+        unsigned mn       = __reduce_min_sync(full, low == (lo >> 32) ? unsigned(lo) : full);
+        const Key largest = Key(high) << 32 | mx, smallest = Key(low) << 32 | mn;
+        if (need == 1) {
+            threshold = largest;
+            break;
+        }
+        const int shift = max(0, 57 - __clzll(largest ^ smallest));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) hist[lane * 4 + j] = 0;
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < items; ++j)
+            if (mask & (1U << j)) atomicAdd(&hist[(keys[j] >> shift) & 127], 1);
+        __syncwarp();
+        const int b = 127 - lane * 4;
+        int a = hist[b], c = hist[b - 1], d = hist[b - 2], e = hist[b - 3];
+        int sum = a + c + d + e;
+#pragma unroll
+        for (int s = 1; s < 32; s *= 2) {
+            const int x = __shfl_up_sync(full, sum, s);
+            if (lane >= s) sum += x;
+        }
+        int before     = sum - a - c - d - e;
+        const int best = __ffs(__ballot_sync(full, sum >= need)) - 1;
+        int bucket     = b;
+        if (need > before + a) {
+            before += a;
+            --bucket;
+            if (need > before + c) {
+                before += c;
+                --bucket;
+                if (need > before + d) {
+                    before += d;
+                    --bucket;
+                }
+            }
+        }
+        need -= __shfl_sync(full, before, best);
+        bucket = __shfl_sync(full, bucket, best);
+        if (!shift) {
+            threshold = (largest & ~Key(127)) | bucket;
+            break;
+        }
+#pragma unroll
+        for (int j = 0; j < items; ++j)
+            if (int((keys[j] >> shift) & 127) != bucket) mask &= ~(1U << j);
+        __syncwarp();
+    }
+    mask = 0;
+#pragma unroll
+    for (int j = 0; j < items; ++j)
+        if (lane + j * 32 < count && keys[j] >= threshold) mask |= 1U << j;
+    int sum = __popc(mask);
+#pragma unroll
+    for (int s = 1; s < 32; s *= 2) {
+        int v = __shfl_up_sync(full, sum, s);
+        if (lane >= s) sum += v;
+    }
+    int i = sum - __popc(mask);
+#pragma unroll
+    for (int j = 0; j < items; ++j)
+        if (mask & (1U << j)) data[i++] = keys[j];
+    __syncwarp();
+    return threshold;
+}
+
+// For a complete short split the block ID is implicit in the column, so
+// one worker can hold twice as many entries before the first compression.
+__device__ __forceinline__ void short_select(Key* buf, int start, int n, int k, int* hist) {
+    constexpr int items = short_columns / 32;
+    const int lane      = threadIdx.x & 31;
+    const auto* src     = reinterpret_cast<const unsigned*>(buf);
+    unsigned score[items];
+    unsigned hi = 0;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        int i    = j * 32 + lane;
+        score[j] = i < n ? src[i] : 0;
+        hi       = max(hi, score[j]);
+    }
+    hi            = __reduce_max_sync(full, hi);
+    int need      = k;
+    unsigned base = 0, end = full;
+    int last = n;
+    // The anchored pass narrows to 18 bits. If it misses the boundary,
+    // restart from the high byte. Resolve any remaining exact ties by ID.
+    for (int pass = -1; pass < 5 && n > k; ++pass) {
+        unsigned anchor = hi - min(hi, (4U << 23) - 1);
+        int shift       = pass < 0 ? 18 : max(0, 25 - pass * 7);
+        unsigned origin = pass < 0 ? anchor : base;
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) hist[lane * 4 + j] = 0;
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            if (score[j] - base <= end - base) {
+                unsigned bucket = (max(score[j], origin) - origin) >> shift;
+                if (bucket) atomicAdd(&hist[bucket], 1);
+            }
+        }
+        __syncwarp();
+        int b   = 127 - lane * 4;
+        int x   = hist[b] + hist[b - 1] + hist[b - 2] + hist[b - 3];
+        int sum = x;
+#pragma unroll
+        for (int s = 1; s < 32; s *= 2) {
+            int v = __shfl_up_sync(full, sum, s);
+            if (lane >= s) sum += v;
+        }
+        const int total = __shfl_sync(full, sum, 31);
+        if (total < need) {
+            if (pass == -1) {
+                __syncwarp();
+                continue;
+            }
+            base = origin;
+            end  = min(end, base + ((1U << shift) - 1));
+            need -= total;
+            __syncwarp();
+            continue;
+        }
+        int before = sum - x;
+        int owner  = __ffs(__ballot_sync(full, sum >= need)) - 1;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int count = hist[b];
+            if (before + count < need) {
+                before += count;
+                --b;
+            }
+        }
+        unsigned cut = __shfl_sync(full, b, owner);
+
+        need -= __shfl_sync(full, before, owner);
+        base    = origin + (cut << shift);
+        end     = min(end, base + ((1U << shift) - 1));
+        int cnt = hist[cut];
+        __syncwarp();
+        if (need == cnt) {
+            need = 0;
+            break;
+        }
+        if (cnt <= 32) {
+            unsigned fill = 0;
+#pragma unroll
+            for (int j = 0; j < items; ++j) {
+                bool candidate = score[j] >= base && score[j] <= end;
+                unsigned live  = __ballot_sync(full, candidate);
+                if (candidate) {
+                    const int idx  = fill + __popc(live & ((1U << lane) - 1));
+                    hist[idx]      = score[j];
+                    hist[idx + 32] = j * 32 + lane;
+                }
+                fill += __popc(live);
+            }
+            __syncwarp();
+            unsigned mine = lane < cnt ? unsigned(hist[lane]) : 0;
+            int better    = 0;
+#pragma unroll 8
+            for (int j = 0; j < cnt; ++j) {
+                unsigned val = hist[j];
+                better += val > mine || (val == mine && j < lane);
+            }
+            int owner = __ffs(__ballot_sync(full, lane < cnt && better == need - 1)) - 1;
+            base      = __shfl_sync(full, mine, owner);
+            last      = hist[owner + 32];
+            need      = 0;
+            break;
+        }
+        if (pass == -1) pass = 1;
+    }
+    if (need > 0 && n > k) {
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            unsigned ties = __ballot_sync(full, score[j] == base);
+            if (need > 0 && __popc(ties) >= need) {
+                int owner =
+                    __ffs(__ballot_sync(full, score[j] == base &&
+                                                  __popc(ties & ((1U << lane) - 1)) == need - 1)) -
+                    1;
+                last = j * 32 + owner;
+            }
+            need -= __popc(ties);
+        }
+    }
+    int index = 0;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int i = j * 32 + lane;
+        unsigned v  = score[j];
+
+        const unsigned less = (1U << lane) - 1;
+        bool take           = i < n && (v > base || (v == base && i <= last));
+        unsigned live       = __ballot_sync(full, take);
+        if (take)
+            buf[index + __popc(live & less)] = (Key(v | 0x80000000U) << 32) | ~unsigned(start + i);
+        index += __popc(live);
+    }
+    for (int i = lane + n; i < k; i += 32) buf[i] = 0;
+    __syncwarp();
+}
+
+// Each warp owns two four-head queries and shares K with all other warps.
+// Packed survivors remain private to this worker until its last iteration.
+template <int Width>
+__global__
+__launch_bounds__(Width *
+                  16) void indexer_prefill_kernel(const __grid_constant__ IndexerLaunchArgs a) {
+    constexpr int Threads = Width * 16;
+    constexpr int columns = 64;
+    __shared__ __align__(16) __nv_bfloat16 sm[2][columns][128];
+    __shared__ int hist[Width / 2][128], next;
+    int tid = threadIdx.x, warp = tid / 32, lane = tid & 31, slot = blockIdx.x;
+    while (slot >= 0) {
+        const auto tile = planned_tile(a, slot);
+        if (!tile.splits) break;
+        const int part   = slot - tile.base;
+        const int chunks = idiv_up(tile.visible, columns);
+        const int begin  = columns * (part * chunks / tile.splits);
+        const int end    = min(tile.visible, columns * ((part + 1) * chunks / tile.splits));
+        int q0           = tile.first + warp * 2;
+        int k            = a.geom.top_k;
+        Key* buf         = a.ws_cands + (blockIdx.x * Width + warp * 2) * pitch_qsa;
+        int visible[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int v      = warp * 2 + j < tile.count ? visibility(a, q0 + j) : 0;
+            visible[j] = v > k ? v : 0;
+        }
+        unsigned long long pages[2]{};
+        auto stage = [&](int g, int b) {
+            const int stripe = ((g - begin) / 64) % 32;
+            if (stripe == 0) {
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int pre = g + lane * 64 + (tid >> 8) * 16 + i * 32;
+                    pages[i]      = pre < end ? reinterpret_cast<unsigned long long>(
+                                               resolve_page_ptr(a.track, tile.row, pre >> 4))
+                                              : 0;
+                }
+            }
+#pragma unroll
+            for (int chunk = 0; chunk < 2; ++chunk) {
+                const int i = tid + chunk * Threads;
+                int r = i >> 4, c = (i & 15) * 8;
+                auto* page =
+                    reinterpret_cast<const std::uint8_t*>(__shfl_sync(full, pages[chunk], stripe));
+                if (g + r < end) {
+                    auto* p = reinterpret_cast<const __nv_bfloat16*>(page + a.track.key_data_off);
+                    cp_async_16_cg(&sm[b][r][swizzle_d128(r, c)], p + (r & 15) * 128 + c);
+                }
+            }
+            cp_async_commit();
+        };
+        stage(begin, 0);
+        unsigned q[8][2];
+        int qid  = q0 + (lane >> 4);
+        auto* qp = static_cast<const __nv_bfloat16*>(a.index_query) +
+                   (std::int64_t(qid) * 4 + ((lane >> 2) & 3)) * 128;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                q[s][j] = (lane < 16 ? visible[0] : visible[1])
+                              ? common::load_vec<unsigned>(qp + s * 16 + (lane & 3) * 2 + j * 8)
+                              : 0;
+        }
+        auto scan = [&]<bool short_part>() {
+            Key cut[2]{};
+            int n[2]{};
+            for (int g = begin, b = 0; g < end; g += columns, b ^= 1) {
+                cp_async_wait<0>();
+                __syncthreads();
+                if (g + columns < end) stage(g + columns, b ^ 1);
+                float acc[4][4]{};
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        int r = j * 16 + (lane & 15), c = s * 16 + (lane >> 4) * 8;
+                        unsigned a0, a1, a2, a3;
+                        common::ldmatrix_x4(a0, a1, a2, a3,
+                                            common::smem_addr(&sm[b][r][swizzle_d128(r, c)]));
+                        common::mma_bf16(acc[j][0], acc[j][1], acc[j][2], acc[j][3], a0, a1, a2, a3,
+                                         q[s][0], q[s][1]);
+                    }
+                }
+                const int half = (lane >> 1) & 1;
+                if constexpr (short_part) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float s0    = fmaxf(acc[j][0], 0.f) + fmaxf(acc[j][1], 0.f);
+                        float s1    = fmaxf(acc[j][2], 0.f) + fmaxf(acc[j][3], 0.f);
+                        float other = __shfl_xor_sync(full, (lane & 1) ? s0 : s1, 1);
+                        s0 += other;
+                        s1 += other;
+                        int col = g + j * 16 + (lane >> 2) + (lane & 1) * 8;
+                        reinterpret_cast<float*>(buf + half * pitch_qsa)[col - begin] =
+                            lane & 1 ? s1 : s0;
+                    }
+                    continue;
+                }
+                int cnt           = half ? n[1] : n[0];
+                const Key kth_key = half ? cut[1] : cut[0];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float s0    = fmaxf(acc[j][0], 0.f) + fmaxf(acc[j][1], 0.f);
+                    float s1    = fmaxf(acc[j][2], 0.f) + fmaxf(acc[j][3], 0.f);
+                    float other = __shfl_xor_sync(full, (lane & 1) ? s0 : s1, 1);
+                    s0 += other;
+                    s1 += other;
+                    int col       = g + j * 16 + (lane >> 2) + (lane & 1) * 8;
+                    Key key       = pack_score_key(lane & 1 ? s1 : s0, col);
+                    bool keep     = key > kth_key && col < (half ? visible[1] : visible[0]);
+                    unsigned live = __ballot_sync(full, keep) & (half ? 0xccccccccU : 0x33333333U);
+                    if (keep) buf[half * pitch_qsa + cnt + __popc(live & ((1U << lane) - 1))] = key;
+                    cnt += __popc(live);
+                }
+                n[0] = __shfl_sync(full, cnt, 0);
+                n[1] = __shfl_sync(full, cnt, 2);
+                if (n[0] > pitch_qsa - columns || n[1] > pitch_qsa - columns ||
+                    g + columns >= end) {
+                    __syncwarp();
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        if (n[j] > k) {
+                            cut[j] = warp_select(buf + j * pitch_qsa, n[j], k, hist[warp]);
+                            n[j]   = k;
+                        }
+                    }
+                }
+            }
+#pragma unroll 1
+            for (int j = 0; j < 2; ++j) {
+                Key* src   = buf + j * pitch_qsa;
+                int limit  = j ? visible[1] : visible[0];
+                int filled = j ? n[1] : n[0];
+                if constexpr (short_part) {
+                    __syncwarp();
+                    short_select(src, begin, max(0, min(end, limit) - begin), k, hist[warp]);
+                    filled = k;
+                }
+                if (tile.splits == 1) {
+                    if (limit) {
+                        auto* dst = a.out_block_ids + std::size_t(q0 + j) * k;
+                        for (int i = lane; i < k; i += 32) dst[i] = unpack_block_id(src[i]);
+                        if (!lane) a.out_block_counts[q0 + j] = k;
+                    }
+                } else {
+                    for (int i = filled + lane; i < k; i += 32) src[i] = 0;
+                }
+            }
+        };
+        if (end - begin <= short_columns)
+            scan.template operator()<true>();
+        else
+            scan.template operator()<false>();
+        slot = next_slot(a, next);
+    }
+    if (!tid) pdl::trigger_dependents();
+}
+
+__global__
+__launch_bounds__(512) void indexer_combine_kernel(const __grid_constant__ IndexerLaunchArgs a) {
+    __shared__ TopKShared sm;
+    if (!threadIdx.x) pdl::trigger_dependents();
+    const int v = visibility(a, 0);
+    if (v <= 16384) {
+        // The next consumer reads the leaves directly on this path.
+        pdl::wait_for_dependencies();
+        return;
+    }
+    const int parts = min(a.pool, v / 512);
+    if (int(blockIdx.x) * Layout::fan_in >= parts) return;
+    pdl::wait_for_dependencies();
+    Key keys[Layout::fan_in];
+#pragma unroll
+    for (int j = 0; j < Layout::fan_in; ++j) {
+        int i   = blockIdx.x * Layout::fan_in + j;
+        keys[j] = i < parts ? a.ws_cands[i * 512 + threadIdx.x] : 0;
+    }
+    Key* dest = a.ws_cands + (a.pool + blockIdx.x) * 512;
+    fast_select_topk(keys, 512, sm, [&](int i, Key key) { dest[i] = key; });
+}
+
+template <int Items>
+__device__ __forceinline__ void merge_cta(const IndexerLaunchArgs& a, int q, const Tile& tile,
+                                          int width, int pitch, TopKShared& sm) {
+    const int k = a.geom.top_k;
+    Key keys[Items];
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        int i = threadIdx.x + blockDim.x * j;
+        if (width == 1) {
+            keys[j] = i < min(tile.splits * k, tile.visible)
+                          ? a.ws_cands[std::size_t(tile.base) * k + i]
+                          : 0;
+            continue;
+        }
+        if (k == 512) {
+            const int part   = i >> 9;
+            const auto index = std::size_t(tile.base + part) * 32 + q - tile.first;
+            keys[j]          = part < tile.splits ? a.ws_cands[index * pitch_qsa + (i & 511)] : 0;
+            continue;
+        }
+        int part = i / k;
+        const auto offset =
+            (std::size_t(tile.base + part) * width + (q - tile.first)) * pitch + i % k;
+        keys[j] = part < tile.splits ? a.ws_cands[offset] : 0;
+    }
+    auto* ids = a.out_block_ids + std::size_t(q) * k;
+    fast_select_topk(keys, k, sm, [&](int idx, Key key) { ids[idx] = unpack_block_id(key); });
+    if (!threadIdx.x) a.out_block_counts[q] = k;
+}
+
+template <int Threads>
+__global__
+__launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ IndexerLaunchArgs a,
+                                                     int width, int pitch, bool planned) {
+    __shared__ TopKShared sm;
+    int q = blockIdx.x;
+    int v = visibility(a, q);
+    if (v <= a.geom.top_k) {
+        for (int i = threadIdx.x; i < v; i += blockDim.x)
+            a.out_block_ids[std::size_t(q) * a.geom.top_k + i] = i;
+        if (!threadIdx.x) a.out_block_counts[q] = v;
+        return;
+    }
+    Tile t{};
+    // A single query has no descriptor dependency. The wider KPool
+    // tree writes its parents after all leaf slots.
+    if (a.queries == 1 && a.pool > Layout::max_parts) {
+        t.splits = idiv_up(v, 512);
+        if (v > 16384) {
+            t.splits = idiv_up(min(v / 512, a.pool), Layout::fan_in);
+            t.base   = a.pool;
+        }
+        pdl::wait_for_dependencies();
+    } else if (a.queries == 1) {
+        t.splits = min(a.pool, max(1, v / 512));
+        pdl::wait_for_dependencies();
+    } else {
+        pdl::wait_for_dependencies();
+        t = a.tiles[planned ? a.query_tile[q] : q];
+    }
+    if (t.splits <= 1) return;
+    // A partial leaf of the direct KPool path has an implicit tail.
+    // The other layouts explicitly zero-pad their partition results.
+    t.visible = a.queries == 1 && a.pool > Layout::max_parts ? v : INT_MAX;
+    if constexpr (Threads == 512) {
+        if (t.splits <= 10)
+            merge_cta<10>(a, q, t, width, pitch, sm);
+        else
+            merge_cta<16>(a, q, t, width, pitch, sm);
+    } else if (t.splits * a.geom.top_k <= 4096)
+        merge_cta<4>(a, q, t, width, pitch, sm);
+    else if (t.splits * a.geom.top_k <= 6144)
+        merge_cta<6>(a, q, t, width, pitch, sm);
+    else if (t.splits * a.geom.top_k <= 8192)
+        merge_cta<8>(a, q, t, width, pitch, sm);
+    else
+        merge_cta<16>(a, q, t, width, pitch, sm);
+}
 
 } // namespace
 
-void launch_sparse_block_indexer_slab(const IndexerLaunchArgs& args,
-                                      const common::ChipHardwareProfile& hw, cudaStream_t stream) {
-    if (args.q_win <= 0) { return; }
-    if (args.geom.top_k > kMaxFastTopK) {
-        throw std::invalid_argument("sparse_block_indexer: top_k > 512 not supported on SM12x");
+void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardwareProfile& hw,
+                                 cudaStream_t stream) {
+    const bool qsa = a.geom.head_dim == 128 && a.geom.index_heads == 4 && !a.geom.weighted &&
+                     !a.track.is_fp8 && a.track.blocks_per_page == 16;
+    const bool kpool =
+        a.geom.head_dim == 128 && a.geom.index_heads == 32 && a.track.blocks_per_page == 16;
+    int width = 1;
+    int pitch = a.geom.top_k;
+    if (qsa && a.geom.top_k <= 512 && a.tokens >= Layout::query_width) {
+        width = Layout::query_width;
+        pitch = pitch_qsa;
     }
+    a.pool    = std::min({a.queries * max_parts(a.geom.top_k), hw.sm_count * (width == 32 ? 1 : 2),
+                          int(a.candidate_bytes / sizeof(Key) / pitch / width)});
+    bool plan = width > 1 || a.queries > kMaxDynamicPoolBatch || a.queries > a.pool;
+    if (plan) {
+        indexer_plan_kernel<<<1, 512, 0, stream>>>(a, width);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    const bool tree = a.queries == 1 && kpool && a.geom.top_k == Layout::tree_top_k;
+    if (tree) a.pool = Layout::leaf_count;
+    const int workers = tree             ? a.pool
+                        : a.queries <= 8 ? std::min(hw.sm_count * 2, 4 * a.pool)
+                                         : a.pool;
+    if (a.queries == 1 && (qsa || kpool)) {
+        if (qsa)
+            indexer_decode_kernel<4, false, 512><<<workers, 512, 0, stream>>>(a);
+        else if (a.track.is_fp8)
+            indexer_decode_kernel<32, true, 512><<<workers, 512, 0, stream>>>(a);
+        else
+            indexer_decode_kernel<32, false, 512><<<workers, 512, 0, stream>>>(a);
+    } else if (width == 32)
+        indexer_prefill_kernel<Layout::query_width><<<a.pool, 512, 0, stream>>>(a);
 
-    const int sms    = std::max<int>(1, hw.sm_count);
-    const int q_win  = args.q_win;
-    const int ktiles = idiv_up(args.slab_cols, 64);
-
-    const bool is_qsa_fast =
-        (!args.track.is_fp8 && !args.geom.weighted && args.geom.head_dim == 128 &&
-         args.geom.index_heads == 4);
-    const bool is_kpool_fast = (args.geom.head_dim == 128 && args.geom.index_heads == 32);
-
-    // 1. Full-SM Decoupled Scorer for [col_offset, col_offset + slab_cols) (triggers PDL)
-    if (is_qsa_fast) {
-        const int eff_t = args.is_ragged ? q_win : args.tokens;
-        if (eff_t < 4) {
-            const int score_grid = std::min<int>(q_win * ktiles, std::max<int>(2 * sms, q_win));
-            if (args.is_ragged) {
-                indexer_score_qsa_simt_kernel<true><<<score_grid, 256, 0, stream>>>(args);
-            } else {
-                indexer_score_qsa_simt_kernel<false><<<score_grid, 256, 0, stream>>>(args);
-            }
-        } else {
-            auto go_mma = [&]<int QTile>() {
-                constexpr int kThr   = (QTile > 16) ? (QTile * 8) : (QTile == 4 ? 128 : 256);
-                constexpr int kKTile = (QTile >= 128) ? 32 : 64;
-                const int k_tiles_qt = idiv_up(args.slab_cols, kKTile);
-                const int num_qt     = idiv_up(q_win, QTile);
-                const int wave_mult  = (QTile >= 128) ? 1 : (QTile >= 64 ? 2 : 4);
-                const int max_total  = std::max<int>(wave_mult * sms, num_qt);
-                const int k_stripes  = std::max<int>(1, std::min<int>(k_tiles_qt, max_total / num_qt));
-                const int grid       = num_qt * k_stripes;
-                if (args.is_ragged) {
-                    indexer_score_qsa_mma_kernel<QTile, true><<<grid, kThr, 0, stream>>>(
-                        args, num_qt, k_stripes);
-                } else {
-                    indexer_score_qsa_mma_kernel<QTile, false><<<grid, kThr, 0, stream>>>(
-                        args, num_qt, k_stripes);
-                }
-            };
-            if (q_win >= 128) {
-                go_mma.template operator()<128>();
-            } else if (q_win >= 64) {
-                go_mma.template operator()<64>();
-            } else if (q_win >= 32) {
-                go_mma.template operator()<32>();
-            } else if (q_win >= 8) {
-                go_mma.template operator()<8>();
-            } else {
-                go_mma.template operator()<4>();
-            }
-        }
-    } else if (is_kpool_fast) {
-        const int kp_ktiles  = args.track.is_fp8 ? idiv_up(args.slab_cols, 128) : ktiles;
-        const int score_grid = std::min<int>(q_win * kp_ktiles, std::max<int>(2 * sms, q_win));
-        if (args.track.is_fp8) {
-            if (args.is_ragged) {
-                indexer_score_kpool_mma_kernel<true, true><<<score_grid, 256, 0, stream>>>(args);
-            } else {
-                indexer_score_kpool_mma_kernel<true, false><<<score_grid, 256, 0, stream>>>(args);
-            }
-        } else {
-            if (args.is_ragged) {
-                indexer_score_kpool_mma_kernel<false, true><<<score_grid, 256, 0, stream>>>(args);
-            } else {
-                indexer_score_kpool_mma_kernel<false, false><<<score_grid, 256, 0, stream>>>(args);
-            }
-        }
+    else if (qsa)
+        indexer_decode_kernel<4, false><<<workers, 256, 0, stream>>>(a);
+    else if (kpool) {
+        if (a.track.is_fp8)
+            indexer_decode_kernel<32, true><<<workers, 256, 0, stream>>>(a);
+        else
+            indexer_decode_kernel<32, false><<<workers, 256, 0, stream>>>(a);
     } else {
-        const int score_grid =
-            std::min<int>(q_win * idiv_up(args.slab_cols, 256), std::max<int>(2 * sms, q_win));
-        if (args.track.is_fp8) {
-            if (args.is_ragged) {
-                indexer_score_generic_kernel<true, true><<<score_grid, 256, 0, stream>>>(args);
-            } else {
-                indexer_score_generic_kernel<true, false><<<score_grid, 256, 0, stream>>>(args);
-            }
-        } else {
-            if (args.is_ragged) {
-                indexer_score_generic_kernel<false, true><<<score_grid, 256, 0, stream>>>(args);
-            } else {
-                indexer_score_generic_kernel<false, false><<<score_grid, 256, 0, stream>>>(args);
-            }
-        }
+        if (a.track.is_fp8)
+            indexer_decode_kernel<0, true><<<workers, 256, 0, stream>>>(a);
+        else
+            indexer_decode_kernel<0, false><<<workers, 256, 0, stream>>>(a);
     }
     CUDA_CHECK(cudaGetLastError());
-
-    // 2. PDL-Chained 1-Pass Partition Select / Streaming Running Top-K Merge
-    const int part_grid = q_win * args.slab_parts;
-    if (args.is_ragged) {
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(static_cast<unsigned>(part_grid)), dim3(256), 0, stream},
-            indexer_partition_select_kernel<true>, args));
-    } else {
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(static_cast<unsigned>(part_grid)), dim3(256), 0, stream},
-            indexer_partition_select_kernel<false>, args));
-    }
-}
-
-void launch_sparse_block_indexer_finish(const IndexerLaunchArgs& args,
-                                        const common::ChipHardwareProfile& /*hw*/,
-                                        cudaStream_t stream) {
-    if (args.q_win <= 0) { return; }
-    const int q_win = args.q_win;
-    if (args.slab_parts <= 4) {
-        if (args.is_ragged) {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
-                indexer_finish_kernel<true, 4>, args));
-        } else {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
-                indexer_finish_kernel<false, 4>, args));
-        }
-    } else {
-        if (args.is_ragged) {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
-                indexer_finish_kernel<true, 16>, args));
-        } else {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(static_cast<unsigned>(q_win)), dim3(256), 0, stream},
-                indexer_finish_kernel<false, 16>, args));
-        }
-    }
+    if (tree)
+        CUDA_CHECK(pdl::launch_dependent({dim3(Layout::parent_count), dim3(512), 0, stream},
+                                         indexer_combine_kernel, a));
+    if (width == 32)
+        CUDA_CHECK(pdl::launch_dependent({dim3(unsigned(a.queries)), dim3(512), 0, stream},
+                                         indexer_merge_kernel<512>, a, width, pitch, plan));
+    else
+        CUDA_CHECK(pdl::launch_dependent({dim3(unsigned(a.queries)), dim3(1024), 0, stream},
+                                         indexer_merge_kernel<1024>, a, width, pitch, plan));
 }
 
 } // namespace ninfer::ops::sm12x_attn

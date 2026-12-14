@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <cstring>
 #include <set>
+#include <numeric>
+#include <map>
 #include <vector>
 
 using namespace ninfer;
@@ -449,7 +451,7 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
         REQUIRE(got_cnt == 4);
         for (int i = 0; i < 4; ++i) { CHECK(got_ids[i] == i); }
 
-        // Replay 2 (SAME static Graph, zero patching!): L=4096 (C=1024) -> [600..609] at front!
+        // Replay 2 (SAME static Graph, zero patching!): L=4096 (C=1024) -> {0..501,600..609}
         const std::int32_t p2 = 4095;
         h2d_sync(pos_b.data(), &p2, 4);
         CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
@@ -457,7 +459,9 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
         d2h_sync(&got_cnt, cnt_b.data(), 4);
         d2h_sync(got_ids.data(), ids_b.data(), 512 * 4);
         REQUIRE(got_cnt == 512);
-        for (int i = 0; i < 10; ++i) { CHECK(got_ids[i] == 600 + i); }
+        std::sort(got_ids.begin(), got_ids.end());
+        for (int i = 0; i < 502; ++i) { CHECK(got_ids[i] == i); }
+        for (int i = 0; i < 10; ++i) { CHECK(got_ids[502+i] == 600+i); }
 
         // Replay 3 (SAME static Graph, zero patching!): L=262144 (256K, C=65536) -> exact [65535..65024]!
         const std::int32_t p3 = 262143;
@@ -523,7 +527,7 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
     }
 }
 
-TEST_CASE("sparse_block_indexer: QTile=128 prefill and L > slab_cols overflow streaming") {
+TEST_CASE("sparse_block_indexer: long prefill with peaks across partition boundaries") {
     DeviceContext dev(0);
     ExecutionView exec  = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -531,8 +535,8 @@ TEST_CASE("sparse_block_indexer: QTile=128 prefill and L > slab_cols overflow st
 
     const SparseBlockIndexerGeometry geom{128, 4, 4, 512, false};
     constexpr int B    = 1;
-    constexpr int C    = 18000; // > 16384 blocks (exercises overflow streaming when slab_parts=4!)
-    constexpr int T_ov = 512;   // exercises QTile=128 + slab_parts=4 (slab_cols=16384) on both 5090 & Spark!
+    constexpr int C    = 18000;
+    constexpr int T_ov = 512;
     auto tr = make_index_track(dev, geom, false, 1, (C + 15) / 16);
 
     XorShift64 rng(0x55aa77cc11223344ULL);
@@ -542,7 +546,7 @@ TEST_CASE("sparse_block_indexer: QTile=128 prefill and L > slab_cols overflow st
         h_k[i]   = float_to_bf16_bits_rn(rng.uniform(-1.0F, 1.0F));
         k_f64[i] = bf16_bits_to_float(h_k[i]);
     }
-    // Inject strong deterministic peaks in BOTH in-slab [0..16384) and overflow [16384..18000)!
+    // Inject strong deterministic peaks across [0..16384) and [16384..18000)!
     for (int b_idx : {100, 5000, 16383, 16384, 17000, 17999}) {
         for (int d = 0; d < 128; ++d) {
             h_k[static_cast<std::size_t>(b_idx) * 128 + d]   = float_to_bf16_bits_rn(4.0F);
@@ -730,5 +734,205 @@ TEST_CASE("sparse_block_indexer: GLM5Next KPool H_I=32 weighted (BF16 & FP8 UE8M
         d2h_sync(&got_cnt, cnt_b.data(), 4);
         reference_sparse_block_indexer_f64(h_q, w_f64, k_f64, pos, geom, ref_ids, ref_cnt);
         check_topk_exact(got_ids, got_cnt, ref_ids, ref_cnt, false);
+    }
+}
+
+TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and fixed capacity Graph") {
+    DeviceContext dev(0);
+    auto exec   = dev.execution_view();
+    auto stream = cuda_stream_of(exec);
+
+    enum Pattern { Ascending, Descending, Zero, Ties, Random };
+
+    enum Layout { Uniform, Skew, Padded, Ragged };
+
+    struct Case {
+        int heads, dim, top;
+        bool fp8, host;
+        Pattern pattern;
+        int batch = 1, tokens = 1;
+        Layout layout = Uniform;
+    };
+
+    const Case cases[]{{4, 128, 512, false, false, Random},
+                       {4, 128, 512, false, false, Random, 1, 512},
+                       {4, 128, 512, false, false, Random, 1, 4096},
+                       {4, 128, 512, false, false, Ascending, 1, 32},
+                       {4, 128, 512, false, false, Zero, 1, 8},
+                       {4, 128, 512, false, false, Ties, 1, 33},
+                       {4, 128, 513, false, false, Ascending},
+                       {4, 128, 1024, false, false, Descending},
+                       {4, 128, 2048, false, true, Ascending},
+                       {32, 128, 512, false, false, Random},
+                       {32, 128, 512, true, false, Ascending},
+                       {32, 128, 512, true, true, Zero},
+                       {32, 128, 1024, true, false, Ties},
+                       {6, 64, 64, false, true, Random},
+                       {3, 256, 2048, true, false, Descending},
+                       {4, 128, 512, false, false, Random, 16, 1, Skew},
+                       {32, 128, 512, true, false, Ties, 16, 1, Skew},
+                       {4, 128, 512, false, false, Descending, 64, 1, Skew},
+                       {4, 128, 512, false, false, Ascending, 256, 1, Padded},
+                       {32, 128, 512, true, false, Random, 256, 1, Padded},
+                       {4, 128, 512, false, false, Random, 16, 1024, Ragged},
+                       {32, 128, 512, true, false, Ties, 16, 1024, Ragged}};
+    for (const auto& c : cases) {
+        INFO("heads=", c.heads, " dim=", c.dim, " top=", c.top, " fp8=", c.fp8, " host=", c.host,
+             " pattern=", int(c.pattern), " layout=", int(c.layout), " B=", c.batch,
+             " T=", c.tokens);
+        SparseBlockIndexerGeometry geom{c.dim, c.heads, 4, c.top, c.heads != 4};
+        const int b = c.batch, t = c.tokens, k = c.top;
+        const bool ragged   = c.layout == Ragged;
+        const int n         = ragged ? t + b - 1 : b * t;
+        const bool extended = k == 513;
+        auto tr             = make_index_track(dev, geom, c.fp8, 1, extended ? 65538 : 16386);
+        PinnedHostBuffer pinned;
+        if (c.host) {
+            tr.pt_buf = DeviceBuffer(0, tr.phys_offs.size() * 8);
+            h2d_sync(tr.pt_buf.data(), tr.phys_offs.data(), tr.pt_buf.span().bytes);
+            tr.track.page_table = Tensor(tr.pt_buf.span(), DType::I64, {16386, 1});
+            tr.track.residency  = context::TrackResidency::HostDirect;
+            pinned              = PinnedHostBuffer(tr.arena.size());
+            tr.track.arena_base = pinned.span();
+            tr.track.arena_base.data =
+                static_cast<std::byte*>(pinned.mapped_view(0).device_address);
+        }
+
+        // A six-digit base-16 dot product is exactly representable by both
+        // codecs. This gives an integer CPU oracle even at the kth tie.
+        const int max_blocks = extended ? 1048577 : 65537;
+        std::vector<int> scores(max_blocks);
+        std::vector<std::uint8_t> keys(tr.page_bytes * ((max_blocks + 15) / 16));
+        XorShift64 rng(127);
+        for (int g = 0; g < max_blocks; ++g) {
+            int v = 0;
+            switch (c.pattern) {
+            case Ascending:
+                v = g;
+                break;
+            case Descending:
+                v = max_blocks - g;
+                break;
+            case Ties:
+                v = g % 5;
+                break;
+            case Random:
+                v = static_cast<int>(rng.uniform(0, 65536));
+                break;
+            case Zero:
+                break;
+            }
+            scores[g]  = v;
+            auto* page = keys.data() + keys.size() - (1 + g / 16) * tr.page_bytes;
+            for (int j = 0; j < 6; ++j) {
+                const float digit = (v >> (4 * j)) & 15;
+                const int ix      = (g % 16) * c.dim + j;
+                if (c.fp8)
+                    page[ix] = __nv_fp8_e4m3(digit).__x;
+                else {
+                    auto bits = float_to_bf16_bits_rn(digit);
+                    std::memcpy(page + 2 * ix, &bits, 2);
+                }
+            }
+            if (c.fp8) std::fill_n(page + tr.s_off + (g % 16) * (c.dim / 128), c.dim / 128, 127);
+        }
+        if (c.host)
+            std::memcpy(pinned.data() + pinned.size() - keys.size(), keys.data(), keys.size());
+        else
+            h2d_sync(tr.arena.data() + tr.arena.span().bytes - keys.size(), keys.data(),
+                     keys.size());
+        std::vector<std::uint16_t> q(n * c.dim * c.heads), w(n * c.heads, float_to_bf16_bits_rn(1));
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < 6; ++j)
+                q[i * c.dim * c.heads + j] = float_to_bf16_bits_rn(1 << (4 * j));
+        std::vector<int> rows(b), cu(b + 1), pos(n), valid(b, 1), ids(n * k), cnt(n);
+        for (int i = 0; i < b; ++i) {
+            cu[i + 1] = cu[i] + (i ? 1 : t);
+            if (c.layout == Padded) valid[i] = (i % 16 == 3);
+        }
+        DeviceBuffer qb(0, q.size() * 2), wb(0, w.size() * 2), pb(0, n * 4), rb(0, b * 4),
+            vb(0, b * 4), cb(0, (b + 1) * 4), ib(0, n * k * 4), nb(0, n * 4);
+        h2d_sync(qb.data(), q.data(), qb.span().bytes);
+        h2d_sync(wb.data(), w.data(), wb.span().bytes);
+        h2d_sync(rb.data(), rows.data(), b * 4);
+        h2d_sync(vb.data(), valid.data(), b * 4);
+        h2d_sync(cb.data(), cu.data(), (b + 1) * 4);
+        const int columns = ragged ? n : t, batches = ragged ? 1 : b;
+        Tensor qt(qb.span(), DType::BF16, {c.dim, c.heads, columns, batches});
+        auto wt =
+            geom.weighted ? Tensor(wb.span(), DType::BF16, {c.heads, columns, batches}) : Tensor{};
+        Tensor pt(pb.span(), DType::I32, {columns, batches}), rt(rb.span(), DType::I32, {b});
+        SparseBlockSelection out{Tensor(ib.span(), DType::I32, {k, columns, batches}),
+                                 Tensor(nb.span(), DType::I32, {columns, batches})};
+        auto bytes = ragged ? sparse_block_indexer_ragged_workspace_capacity_bytes(geom, 1, n, 1, b)
+                            : sparse_block_indexer_workspace_capacity_bytes(geom, b, 1, t);
+        DeviceBuffer scratch(0, bytes);
+        WorkspaceArena ws(scratch.span());
+        cudaGraph_t graph{};
+        cudaGraphExec_t instance{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        if (ragged) {
+            RaggedBatchView batch{};
+            batch.positions    = pt;
+            batch.cu_seqlens   = Tensor(cb.span(), DType::I32, {b + 1});
+            batch.table_rows   = rt;
+            batch.total_tokens = n;
+            batch.num_seqs     = b;
+            batch.max_seqlen   = t;
+            sparse_block_indexer(qt, wt, tr.track, 0, batch, geom, ws, out, exec);
+        } else {
+            auto vc = c.layout == Padded ? Tensor(vb.span(), DType::I32, {b}) : Tensor{};
+            sparse_block_indexer(qt, wt, tr.track, 0, pt, vc, rt, geom, ws, out, exec);
+        }
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        std::size_t nodes = 0;
+        CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &nodes));
+        CHECK(nodes >= 1);
+        CHECK(nodes <= 3);
+        CUDA_CHECK(cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0));
+        std::vector<int> lengths{0,    k - 1, k,    k + 1, 512,   1024,
+                                 4096, 4097,  8192, 16384, 65536, 65537};
+        if (extended) lengths.push_back(max_blocks);
+        if (t >= 512) lengths = {512, 4096, 8192, 16384, 65536};
+        if (c.layout != Uniform) lengths = {65536};
+        std::map<int, std::vector<int>> expected;
+        for (int visible : lengths) {
+            CAPTURE(visible);
+            std::fill(pos.begin(), pos.end(), visible * 4 - 1);
+            if (c.layout == Padded) std::fill(pos.begin(), pos.end(), 65535);
+            if (c.layout == Skew) std::fill(pos.begin() + 1, pos.end(), b == 16 ? 1023 : 511);
+            if (ragged) {
+                std::iota(pos.begin(), pos.begin() + t, 32768);
+                std::fill(pos.begin() + t, pos.end(), 4095);
+            }
+            h2d_sync(pb.data(), pos.data(), n * 4);
+            CUDA_CHECK(cudaGraphLaunch(instance, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            d2h_sync(ids.data(), ib.data(), ib.span().bytes);
+            d2h_sync(cnt.data(), nb.data(), nb.span().bytes);
+            for (int i = 0; i < n; ++i) {
+                CAPTURE(i);
+                int v = c.layout == Padded && !valid[i] ? 0 : (pos[i] + 1) / 4;
+                REQUIRE(cnt[i] == std::min(v, k));
+                if (!expected.count(v)) {
+                    auto& ref = expected[v];
+                    ref.resize(v);
+                    std::iota(ref.begin(), ref.end(), 0);
+                    if (v > k) {
+                        std::partial_sort(
+                            ref.begin(), ref.begin() + k, ref.end(), [&](int x, int y) {
+                                return scores[x] == scores[y] ? x < y : scores[x] > scores[y];
+                            });
+                        ref.resize(k);
+                        std::sort(ref.begin(), ref.end());
+                    }
+                }
+                auto start = ids.begin() + i * k;
+                if (v > k) std::sort(start, start + k);
+                REQUIRE(std::equal(expected[v].begin(), expected[v].end(), start));
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(instance));
+        CUDA_CHECK(cudaGraphDestroy(graph));
     }
 }

@@ -68,34 +68,37 @@ void resolve_index_track(const PagedKvTrackView& track, std::uint32_t layer_idx,
 
 } // namespace
 
+IndexerWorkspace indexer_workspace(SparseBlockIndexerGeometry g, int queries, int sms,
+                                   std::size_t l2) {
+    const std::size_t q        = queries;
+    const std::size_t metadata = sizeof(IndexerPlan) + q * (2 * sizeof(IndexerTile) + sizeof(int));
+    using Layout               = IndexerWorkspace;
+    constexpr std::size_t per_sm = Layout::query_width * Layout::row_keys * sizeof(std::uint64_t);
+    const auto budget            = std::min(per_sm * sms, l2 ? l2 / 2 : per_sm * sms);
+    // Capacity must be monotone in Q. A range that includes one KPool
+    // query must also accommodate its wider two-level reduction.
+    const std::size_t leaves = q * Layout::max_parts * Layout::row_keys;
+    const std::size_t tree   = g.index_heads == 32 && g.top_k == Layout::tree_top_k
+                                   ? (Layout::leaf_count + Layout::parent_count) * Layout::tree_top_k
+                                   : 0;
+    const auto bytes         = std::min(std::max(leaves, tree) * sizeof(std::uint64_t), budget);
+    return {align_up<256U>(metadata), align_up<256U>(bytes)};
+}
+
 std::size_t compute_sparse_block_indexer_workspace_bytes(SparseBlockIndexerGeometry geometry,
                                                          std::int32_t max_queries,
-                                                         std::int32_t sm_count) {
+                                                         std::int32_t sm_count, std::size_t l2) {
     validate_geometry(geometry);
     require(max_queries > 0, "max_queries must be positive");
-    (void)sm_count;
-    // Strictly O(1) L-independent L2-resident score slab + 16-partition candidate ring.
-    // Monotonically non-decreasing in max_queries so a single Graph workspace covers any Q <= max_queries.
-    constexpr std::size_t kMaxSlabCols    = 65536ULL;
-    constexpr std::size_t kMaxScoreFloats = 8ULL << 20; // 32 MiB cap (fits 512q x 64K in 1 window!)
-    constexpr std::size_t kMaxPartsPerQ   = 16ULL;
-    constexpr std::size_t kMaxCandSlots   = 2048ULL;    // 512 queries * 4 parts or 128 * 16 parts
-    const std::size_t score_floats =
-        std::min<std::size_t>(static_cast<std::size_t>(max_queries) * kMaxSlabCols, kMaxScoreFloats);
-    const std::size_t score_bytes = score_floats * sizeof(float);
-    const std::size_t cand_slots =
-        std::min<std::size_t>(static_cast<std::size_t>(max_queries) * kMaxPartsPerQ, kMaxCandSlots);
-    const std::size_t cand_bytes =
-        cand_slots * static_cast<std::size_t>(geometry.top_k) * sizeof(std::uint64_t);
-    return align_up<256U>(score_bytes) + align_up<256U>(cand_bytes);
+    const auto ws = indexer_workspace(geometry, max_queries, std::max(sm_count, 1), l2);
+    return ws.metadata + ws.candidates;
 }
 
 ValidatedIndexerOperands
 validate_sparse_block_indexer_batched(const Tensor& index_query, const Tensor& head_weights,
                                       const PagedKvTrackView& index_track, std::uint32_t layer_idx,
                                       const Tensor& positions, const Tensor& valid_columns,
-                                      const Tensor& table_rows,
-                                      SparseBlockIndexerGeometry geometry,
+                                      const Tensor& table_rows, SparseBlockIndexerGeometry geometry,
                                       const SparseBlockSelection& out) {
     validate_geometry(geometry);
     require(index_query.data != nullptr && index_query.dtype == DType::BF16 &&

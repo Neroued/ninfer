@@ -1,5 +1,12 @@
 #include "cuda_bridge.h"
 
+#if defined(__has_include)
+#if __has_include(<cuda_profiler_api.h>)
+#include <cuda_profiler_api.h>
+#define NINFER_HAS_CUDA_PROFILER_API 1
+#endif
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -556,6 +563,26 @@ DeviceEnvironmentInfo query_device_environment(std::int32_t device_id) {
         info.compute_capability_minor  = props.minor;
     }
     return info;
+}
+
+void profiler_start() noexcept {
+#if defined(NINFER_HAS_CUDA_PROFILER_API)
+    (void)cudaProfilerStart();
+#endif
+}
+
+void profiler_stop() noexcept {
+#if defined(NINFER_HAS_CUDA_PROFILER_API)
+    (void)cudaProfilerStop();
+#endif
+}
+
+void device_synchronize(std::int32_t device_id) noexcept {
+    int prev            = -1;
+    const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!had_prev || prev != device_id) { (void)cudaSetDevice(device_id); }
+    (void)cudaDeviceSynchronize();
+    if (had_prev && prev != device_id) { (void)cudaSetDevice(prev); }
 }
 
 } // namespace ninfer

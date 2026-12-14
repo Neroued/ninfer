@@ -3,33 +3,42 @@
 #include "ninfer/ops/attention/qsa.h"
 #include "common/attention/operands.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops::common {
 
 inline constexpr std::size_t kQsaUnionTileMaxBytes = 24576;
+inline constexpr int kQsaWarpPoolLimit             = 128;
+inline constexpr int kQsaMaxUnionSplits            = 4;
+inline constexpr int kQsaPoolSplitCap              = 32;
+inline constexpr int kQsaMinSplitBlocks            = 16;
 
-[[nodiscard]] inline std::int32_t compute_qsa_max_splits_per_query(
-    std::int32_t kv_heads, std::int32_t queries, std::int32_t sm_count) noexcept {
-    const std::int32_t sms = sm_count > 0 ? sm_count : 1;
-    const std::int32_t hkv = std::max(1, kv_heads);
-    const std::int64_t denom =
-        std::max<std::int64_t>(1, static_cast<std::int64_t>(queries) * hkv);
-    const std::int64_t cap   = (queries <= 2) ? 64 : 32;
-    const std::int64_t raw_q = (static_cast<std::int64_t>(sms) * 2 + denom - 1) / denom;
-    std::int64_t res         = std::clamp<std::int64_t>(raw_q, 1, cap);
-    if (queries >= 8) {
-        const std::int64_t u_denom =
-            ((static_cast<std::int64_t>(queries) + 7) / 8) * static_cast<std::int64_t>(hkv);
-        if (u_denom < static_cast<std::int64_t>(sms) * 2) {
-            const std::int64_t raw_u = (static_cast<std::int64_t>(sms) * 2) / u_denom;
-            res                      = std::max(res, std::clamp<std::int64_t>(raw_u, 1, 4));
-        }
-    }
-    return static_cast<std::int32_t>(res);
-}
+struct QsaScheduleHeader {
+    int num_tiles;
+    int num_fallback_q;
+    int workers; // decode worker count or next fallback job beyond the initial grid
+    int any_split;
+};
+
+struct QsaSplitRow {
+    int offset;
+    int count;
+    int blocks;
+};
+
+struct QsaSparsePlan {
+    int max_tiles          = 0;
+    int union_splits       = 1;
+    int pool_splits        = 0;
+    std::size_t meta_bytes = 0;
+    std::size_t acc_bytes  = 0;
+    std::size_t ml_bytes   = 0;
+};
+
+// segments == 0 denotes rectangular input. No context lengths enter planning.
+[[nodiscard]] QsaSparsePlan plan_qsa_sparse_gqa(AttentionHeadGeometry geometry, bool quantized,
+                                                int batch, int tokens, int segments, int sms);
 
 struct ValidatedQsaPrepare {
     std::int32_t query_heads      = 0;
@@ -85,10 +94,11 @@ validate_qsa_tail_extract(const QsaTailStateView& before, const Tensor& raw_keys
                           const RaggedBatchView* ragged, const QsaTailStateView& after,
                           const Tensor* live_rows);
 
-[[nodiscard]] std::size_t
-compute_qsa_sparse_gqa_workspace_bytes(AttentionHeadGeometry geometry,
-                                       const AttentionKvFormat& kv_format,
-                                       std::int32_t max_queries, std::int32_t sm_count);
+[[nodiscard]] std::size_t compute_qsa_sparse_gqa_workspace_bytes(AttentionHeadGeometry geometry,
+                                                                 const AttentionKvFormat& kv_format,
+                                                                 int batch, int min_tokens,
+                                                                 int max_tokens, int max_segments,
+                                                                 int sm_count);
 
 [[nodiscard]] ValidatedQsaSparseGqa
 validate_qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,

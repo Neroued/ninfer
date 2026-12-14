@@ -300,22 +300,25 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
 
     // 2. qsa_sparse_gqa full sweep (decode, verify, prefill T=512/2048, L=64K/256K, shared/random)
     std::printf(
-        "\n=== M5 qsa_sparse_gqa Roofline (K=512 blks = 2048 tok/q, GPU=%s, BW=%.1f GB/s, TC=%.1f TF) ===\n",
+        "\n=== M5 qsa_sparse_gqa Roofline (K<=512 blks, GPU=%s, BW=%.1f GB/s, TC=%.1f TF) ===\n",
         hw.name, hw.dram_spec_gbs, hw.bf16_f32_tflops);
     std::printf("%-48s | %8s %8s %7s %6s %6s %6s  %-6s\n", "Case", "med_us", "BW_GB/s", "TFLOPS",
                 "%BW", "%COMP", "%ROOF", "BOUND");
 
     struct GqaCase {
-        const char* name;
+        std::string name;
         int Hq;
         int Hkv;
         int B;
         int T;
         int L;
-        int codec_id; // 0=BF16F16, 1=FP8, 2=NVFP4, 3=K8V4
+        int codec_id; // 0=BF16F16, 1=FP8, 2=NVFP4, 3=K8V4, 4=BF16BF16, 5=INT8
         bool random_sel;
+        int full_rows = 0; // Decode skew, zero means uniform.
+        int short_blocks = 0;
+        std::vector<int> lengths{};
     };
-    const GqaCase gqa_cases[] = {
+    std::vector<GqaCase> gqa_cases = {
         // Decode & Verify (Qwen4-35B G=8 & Qwen4-27B G=6, realistic L=64K shuffled pages)
         {"Q4-35B G=8  BF16F16 B=1  T=1    L=64K  shared", 16, 2,  1,    1,  65536, 0, false},
         {"Q4-35B G=8  FP8G128 B=1  T=1    L=64K  shared", 16, 2,  1,    1,  65536, 1, false},
@@ -374,7 +377,23 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         {"Q4-27B G=6  FP8G128 B=1  T=1    L=1M   shared", 24, 4,  1,    1, 1048576, 1, false},
         {"Q4-27B G=6  FP8G128 B=1  T=2048 L=1M   shared", 24, 4,  1, 2048, 1048576, 1, false},
         {"Q4-27B G=6  FP8G128 B=1  T=4096 L=256K shared", 24, 4,  1, 4096,  262144, 1, false},
+        {"Q4-35B FP8 B=16  2 full + 14 short", 16, 2, 16, 1, 65536, 1, false, 2, 16},
+        {"Q4-35B FP8 B=16  2 full + 14 padded", 16, 2, 16, 1, 65536, 1, false, 2},
+        {"Q4-35B FP8 B=256 16 full + 240 short", 16, 2, 256, 1, 65536, 1, false, 16, 16},
+        {"Q4-35B FP8 B=256 16 full + 240 padded", 16, 2, 256, 1, 65536, 1, false, 16},
+        {"Q4-35B FP8 T=64 L=128 shared", 16, 2, 1, 64, 128, 1, false},
+        {"Q4-35B FP8 ragged 1024 + 15 decode L=64K", 16, 2, 16, 1024, 65536, 1, false,
+         0, 0, {1024, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
     };
+    const char* codecs[] = {"BF16F16", "FP8", "NVFP4", "K8V4", "BF16BF16", "INT8"};
+    for (int ratio : {2, 4, 6, 8, 12}) {
+        for (int id = 0; id < 6; ++id) {
+            gqa_cases.push_back({"Ragged mixed G=" + std::to_string(ratio) + " " + codecs[id] +
+                                     " L=64K",
+                                 ratio * 2, 2, 8, 261, 65536, id, false, 0, 0,
+                                 {257, 5, 259, 1, 261, 3, 247, 1}});
+        }
+    }
 
     for (const auto& c : gqa_cases) {
         AttentionHeadGeometry g{256, c.Hq, c.Hkv};
@@ -382,7 +401,11 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         fmt.block_tokens        = 64;
         fmt.v_unquantized_dtype = DType::FP16;
         double kv_bytes_per_tok = 0.0;
-        if (c.codec_id == 0) {
+        if (c.codec_id == 5) {
+            fmt.k_quant = fmt.v_quant = context::KvQuantFormat::Int8Group64F16;
+            kv_bytes_per_tok = 2.0 * c.Hkv * (256 + 8);
+        } else if (c.codec_id == 0 || c.codec_id == 4) {
+            if (c.codec_id == 4) { fmt.v_unquantized_dtype = DType::BF16; }
             fmt.k_quant = fmt.v_quant = context::KvQuantFormat::None;
             kv_bytes_per_tok          = 2.0 * c.Hkv * 256 * 2;
         } else if (c.codec_id == 1) {
@@ -400,11 +423,13 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         const int L = c.L;
         auto drb    = [](context::KvQuantFormat q) -> std::size_t {
             if (q == context::KvQuantFormat::None) return 512U;
+            if (q == context::KvQuantFormat::Int8Group64F16) return 256U;
             if (q == context::KvQuantFormat::Fp8Group128Ue8m0) return 256U;
             return 128U;
         };
         auto srb = [](context::KvQuantFormat q) -> std::size_t {
             if (q == context::KvQuantFormat::Fp8Group128Ue8m0) return 2U;
+            if (q == context::KvQuantFormat::Int8Group64F16) return 8U;
             if (q == context::KvQuantFormat::Nvfp4Group16Ue4m3) return 16U;
             return 0U;
         };
@@ -416,7 +441,9 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         const std::size_t pb  = kb + vb + (has_sc ? (ksb + vsb) : 0U);
         const std::uint32_t max_pg = static_cast<std::uint32_t>((L + 63) / 64);
         const std::uint32_t tot_pg = static_cast<std::uint32_t>(c.B) * max_pg;
-        if (!fits_vram(static_cast<std::size_t>(tot_pg) * pb + (256ULL << 20))) { continue; }
+        if (!fits_vram(static_cast<std::size_t>(tot_pg) * pb + (256ULL << 20))) {
+            throw std::runtime_error("Insufficient VRAM for " + c.name);
+        }
 
         DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(tot_pg) * pb);
         if (!has_sc) {
@@ -461,6 +488,7 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         auto ddt = [](context::KvQuantFormat q, DType u) {
             if (q == context::KvQuantFormat::None) return u;
             if (q == context::KvQuantFormat::Fp8Group128Ue8m0) return DType::FP8_E4M3FN;
+            if (q == context::KvQuantFormat::Int8Group64F16) return DType::I8;
             return DType::U8;
         };
         PagedKvTrackView tr{};
@@ -472,18 +500,26 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         tr.num_planes        = has_sc ? 4 : 2;
         tr.planes[0] = {0, 0, ddt(fmt.k_quant, DType::BF16), fmt.k_quant, 256,
                         static_cast<std::uint32_t>(c.Hkv), 1};
-        tr.planes[1] = {kb, 0, ddt(fmt.v_quant, DType::FP16), fmt.v_quant, 256,
+        tr.planes[1] = {kb, 0, ddt(fmt.v_quant, fmt.v_unquantized_dtype), fmt.v_quant, 256,
                         static_cast<std::uint32_t>(c.Hkv), 1};
         if (has_sc) {
-            tr.planes[2] = {kb + vb, 0, DType::U8, fmt.k_quant,
+            const auto scale_dtype = c.codec_id == 5 ? DType::FP16 : DType::U8;
+            tr.planes[2] = {kb + vb, 0, scale_dtype, fmt.k_quant,
                             static_cast<std::uint32_t>(srb(fmt.k_quant)),
                             static_cast<std::uint32_t>(c.Hkv), 1};
-            tr.planes[3] = {kb + vb + ksb, 0, DType::U8, fmt.v_quant,
+            tr.planes[3] = {kb + vb + ksb, 0, scale_dtype, fmt.v_quant,
                             static_cast<std::uint32_t>(srb(fmt.v_quant)),
                             static_cast<std::uint32_t>(c.Hkv), 1};
         }
 
-        const int Q = c.B * c.T;
+        const bool ragged = !c.lengths.empty();
+        std::vector<int> cu(c.B + 1), valid(c.B, c.T);
+        for (int b = 0; b < c.B; ++b) {
+            cu[b + 1] = cu[b] + (ragged ? c.lengths[b] : c.T);
+            if (c.full_rows && b >= c.full_rows && !c.short_blocks) { valid[b] = 0; }
+        }
+        const int Q = cu.back();
+        int live_queries = 0, blocks = 0, attended = 0;
         DeviceBuffer q_b(dev.device_id(), static_cast<std::size_t>(Q) * c.Hq * 256 * 2),
             g_b(dev.device_id(), static_cast<std::size_t>(Q) * c.Hq * 256 * 2),
             o_b(dev.device_id(), static_cast<std::size_t>(Q) * c.Hq * 256 * 2);
@@ -501,12 +537,16 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
             h_trow[b] = b;
             std::shuffle(order.begin(), order.end(), rng);
             std::vector<std::uint8_t> seen(num_blks, 0);
-            for (int t = 0; t < c.T; ++t) {
-                const int q   = b * c.T + t;
-                const int pos = L - c.T + t;
+            for (int q = cu[b]; q < cu[b + 1]; ++q) {
+                const int pos = L - cu[b + 1] + q;
                 const int C   = (pos + 1) / 4;
                 h_pos[q]      = pos;
-                h_cnt[q]      = 512;
+                h_cnt[q]      = c.full_rows && b >= c.full_rows ? c.short_blocks : std::min(C, 512);
+                if (!valid[b]) { continue; }
+                ++live_queries;
+                blocks += h_cnt[q];
+                attended += 4 * h_cnt[q] + (pos + 1) % 4;
+                if ((pos + 1) % 4) { seen[C] = 1; }
                 int* dst      = h_bids.data() + static_cast<std::size_t>(q) * 512;
                 if (!c.random_sel) {
                     int got = 0;
@@ -514,7 +554,7 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
                         if (g_id < C) {
                             dst[got++] = g_id;
                             seen[g_id] = 1;
-                            if (got == 512) break;
+                            if (got == h_cnt[q]) break;
                         }
                     }
                 } else {
@@ -535,34 +575,53 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         CUDA_CHECK(cudaMemcpy(ids_b.data(), h_bids.data(), ids_b.span().bytes, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(cnt_b.data(), h_cnt.data(), cnt_b.span().bytes, cudaMemcpyHostToDevice));
 
-        const std::size_t ws_bytes =
-            qsa_sparse_gqa_workspace_capacity_bytes(g, fmt, c.B, 1, c.T, sms);
+        const std::size_t ws_bytes = ragged
+            ? qsa_sparse_gqa_ragged_workspace_capacity_bytes(g, fmt, Q, Q, c.B, c.B, sms)
+            : qsa_sparse_gqa_workspace_capacity_bytes(g, fmt, c.B, 1, c.T, sms);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
         WorkspaceArena ws(ws_buf.span());
-        SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, c.T, c.B}),
-                                 Tensor(cnt_b.span(), DType::I32, {c.T, c.B})};
-        Tensor q_t(q_b.span(), DType::BF16, {256, c.Hq, c.T, c.B});
-        Tensor g_t(g_b.span(), DType::BF16, {256, c.Hq, c.T, c.B});
-        Tensor o_t(o_b.span(), DType::BF16, {256, c.Hq, c.T, c.B});
-        Tensor pos_t(pos_b.span(), DType::I32, {c.T, c.B});
+        const int T = ragged ? Q : c.T, B = ragged ? 1 : c.B;
+        SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, T, B}),
+                                 Tensor(cnt_b.span(), DType::I32, {T, B})};
+        Tensor q_t(q_b.span(), DType::BF16, {256, c.Hq, T, B});
+        Tensor g_t(g_b.span(), DType::BF16, {256, c.Hq, T, B});
+        Tensor o_t(o_b.span(), DType::BF16, {256, c.Hq, T, B});
+        Tensor pos_t(pos_b.span(), DType::I32, {T, B});
         Tensor tr_t(tr_b.span(), DType::I32, {c.B});
+        Tensor valid_t{};
+        RaggedBatchView rb{};
+        DeviceBuffer meta(dev.device_id(), 4 * (c.B + 1));
+        if (ragged) {
+            CUDA_CHECK(cudaMemcpy(meta.data(), cu.data(), meta.span().bytes, cudaMemcpyHostToDevice));
+            rb.cu_seqlens = Tensor(meta.span(), DType::I32, {c.B + 1});
+            rb.positions = pos_t;
+            rb.table_rows = tr_t;
+            rb.num_seqs = c.B;
+            rb.total_tokens = Q;
+            rb.max_seqlen = c.T;
+        } else if (c.full_rows) {
+            CUDA_CHECK(cudaMemcpy(meta.data(), valid.data(), 4 * c.B, cudaMemcpyHostToDevice));
+            valid_t = Tensor(meta.span(), DType::I32, {c.B});
+        }
 
         const int rep    = (c.T >= 2048) ? std::min(cfg.repeat, 10) : cfg.repeat;
         const int gbatch = cfg.cold_cache ? 1 : 4;
         auto stats       = ops::bench::measure_op_body(
             dev, use_graph, cfg.cold_cache, cfg.warmup, rep, flush_bytes, flush_ptr,
             [&]() {
-                qsa_sparse_gqa(q_t, g_t, tr, 0, pos_t, Tensor{}, tr_t, sel, g, ws, o_t, exec);
+                if (ragged) {
+                    qsa_sparse_gqa(q_t, g_t, tr, 0, rb, sel, g, ws, o_t, exec);
+                } else {
+                    qsa_sparse_gqa(q_t, g_t, tr, 0, pos_t, valid_t, tr_t, sel, g, ws, o_t, exec);
+                }
             },
             gbatch);
 
-        // True cold unique bytes (unique KV tokens + Q + Gate + Output + block_ids)
+        // Count unique KV blocks (including tail blocks) and work for live rows only.
         const double unique_bytes =
             static_cast<double>(unique_kv_blocks) * 4.0 * kv_bytes_per_tok +
-            static_cast<double>(Q) * (static_cast<double>(c.Hq) * 256.0 * 6.0 + 512.0 * 4.0);
-        // True algorithmic FLOPs: 2 * QK (Q*Hq*2048*256) + 2 * PV (Q*Hq*2048*256) = 4 * Q*Hq*2048*256
-        const double flops =
-            static_cast<double>(Q) * static_cast<double>(c.Hq) * 2048.0 * 256.0 * 4.0;
+            live_queries * c.Hq * 256.0 * 6.0 + blocks * 4.0;
+        const double flops = static_cast<double>(attended) * c.Hq * 256.0 * 4.0;
         const double sec  = stats.median_us * 1e-6;
         const double bw   = (unique_bytes / sec) / 1e9;
         const double tf   = (flops / sec) / 1e12;
@@ -573,7 +632,7 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
                              flops / (hw.bf16_f32_tflops * 1e12) < 3e-6)
                                 ? "LAUNCH"
                                 : (pcmp > pbw ? "COMP" : "MEM");
-        std::printf("%-48s | %8.2f %8.1f %7.2f %5.1f%% %5.1f%% %5.1f%%  %-6s\n", c.name,
+        std::printf("%-48s | %8.2f %8.1f %7.2f %5.1f%% %5.1f%% %5.1f%%  %-6s\n", c.name.c_str(),
                     stats.median_us, bw, tf, pbw, pcmp, roof, bnd);
     }
     // 3. qsa_prepare / qsa_prepare_kv / qsa_tail_extract Roofline

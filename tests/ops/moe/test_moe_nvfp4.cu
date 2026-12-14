@@ -909,3 +909,118 @@ TEST_CASE("NVFP4 logical calibration and extreme rescaling across grouped and TM
         for (int tokens : {8, 64}) { check_calibrated_moe(ctx, qt, tokens); }
     }
 }
+
+TEST_CASE("NVFP4 fused_moe CUDA Graph replay matches eager without PDL workspace aliasing") {
+    DeviceContext ctx(0);
+    auto exec             = ctx.compute_view();
+    const int dev         = ctx.device_id();
+    const auto stream     = cuda_stream_of(exec);
+    constexpr int H       = 2048;
+    constexpr int I       = 512;
+    constexpr int E       = 256;
+    constexpr int K       = 8;
+    constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
+
+    auto gu_bank = DeviceSyntheticBank::create(ctx, QType::NVFP4, layout, E, 2 * I, H, 7101, 0.22F);
+    auto dn_bank = DeviceSyntheticBank::create(ctx, QType::NVFP4, layout, E, H, I, 7102, 0.22F);
+    auto sh_gu   = DeviceSyntheticBank::create(ctx, QType::FP8_E4M3FN_ROW_BF16,
+                                               QuantLayout::RowScale, 1, 2 * I, H, 7103, 0.20F);
+    auto sh_dn   = DeviceSyntheticBank::create(ctx, QType::FP8_E4M3FN_ROW_BF16,
+                                               QuantLayout::RowScale, 1, H, I, 7104, 0.20F);
+
+    // Control matrix [H, E + 1] in BF16 (last row = shared expert sigmoid gate).
+    auto ctrl_bank =
+        DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E + 1, H, 7105, 0.35F);
+    std::uint64_t seq = 0;
+
+    FusedMoeSpec fspec{};
+    fspec.routing = {H, E, K, MoeRoutingKind::TopKSoftmax, true, true};
+    fspec.routed  = {{H, I, QType::NVFP4, QType::NVFP4, layout, layout, ActivationPolicy::AllowA4,
+                      ActivationPolicy::AllowA4},
+                     E,
+                     K};
+    fspec.shared  = {SharedExpertKind::Scaled,
+                     {H, I, QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_BF16,
+                      QuantLayout::RowScale, QuantLayout::RowScale, ActivationPolicy::AllowA8,
+                      ActivationPolicy::AllowA8}};
+    const FusedMoeWeights fweights{
+        MoeRoutingInputs{ctrl_bank.dev_single_weight, {}},
+        MoeExpertsView{
+            {gu_bank.dev_matrix_view, dn_bank.dev_matrix_view, static_cast<std::uint32_t>(E),
+             MemoryKind::Device, dev},
+            {}},
+        SharedExpertWeights{sh_gu.dev_single_weight, sh_dn.dev_single_weight}};
+
+    for (int T : {8, 16, 24, 32, 48}) {
+        CAPTURE(T);
+        std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H);
+        for (auto& v : h_x) {
+            v = float_to_bf16_bits_rn(test_util::uniform_f32(seq++, 7200 + T, -0.8F, 0.8F));
+        }
+        DeviceBuffer d_x(dev, h_x.size() * sizeof(std::uint16_t));
+        CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        auto t_x = make_dev_tensor(d_x, DType::BF16, {H, T});
+
+        constexpr int kSteps = 12;
+        DeviceBuffer d_ref(dev, static_cast<std::size_t>(T) * H * sizeof(std::uint16_t));
+        DeviceBuffer d_out(dev, static_cast<std::size_t>(kSteps) * T * H * sizeof(std::uint16_t));
+        auto t_ref = make_dev_tensor(d_ref, DType::BF16, {H, T});
+
+        const std::size_t ws_bytes = fused_moe_workspace_capacity_bytes(
+            fspec, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, T, T);
+        DeviceBuffer d_ws(dev, ws_bytes);
+        WorkspaceArena ws(d_ws.span());
+
+        // Eager reference (single step on same input).
+        fused_moe(t_x, fspec, fweights, {}, MoeEpilogue::Write, t_ref, ws, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<std::uint16_t> h_ref(static_cast<std::size_t>(T) * H);
+        CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.data(), d_ref.size(), cudaMemcpyDeviceToHost));
+        std::vector<double> ref_f64(h_ref.size());
+        for (std::size_t i = 0; i < h_ref.size(); ++i) {
+            ref_f64[i] = static_cast<double>(bf16_bits_to_float(h_ref[i]));
+            REQUIRE(std::isfinite(ref_f64[i]));
+        }
+
+        // Capture kSteps consecutive fused_moe calls sharing one WorkspaceArena (mirrors multi-layer decode/verify).
+        cudaGraph_t graph{};
+        cudaGraphExec_t graph_exec{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        for (int step = 0; step < kSteps; ++step) {
+            const std::size_t byte_off =
+                static_cast<std::size_t>(step) * T * H * sizeof(std::uint16_t);
+            Tensor t_step(d_out.span().subspan(byte_off, static_cast<std::size_t>(T) * H * 2U),
+                          DType::BF16, {H, T});
+            fused_moe(t_x, fspec, fweights, {}, MoeEpilogue::Write, t_step, ws, exec);
+        }
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+
+        std::vector<std::uint16_t> h_got(static_cast<std::size_t>(kSteps) * T * H);
+        for (int rep = 0; rep < 6; ++rep) {
+            CAPTURE(rep);
+            CUDA_CHECK(cudaMemsetAsync(d_out.data(), 0, d_out.size(), stream));
+            CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
+            for (int step = 0; step < kSteps; ++step) {
+                CAPTURE(step);
+                for (int t = 0; t < T; ++t) {
+                    CAPTURE(t);
+                    std::vector<double> tok_ref(ref_f64.begin() + static_cast<std::ptrdiff_t>(t) * H,
+                                                ref_f64.begin() + static_cast<std::ptrdiff_t>(t + 1) * H);
+                    std::vector<std::uint16_t> tok_got(
+                        h_got.begin() + static_cast<std::ptrdiff_t>(step * T + t) * H,
+                        h_got.begin() + static_cast<std::ptrdiff_t>(step * T + t + 1) * H);
+                    const auto m = compare_f64_vs_bf16(tok_ref, tok_got);
+                    CHECK(m.nonfinite == 0);
+                    CHECK(m.cosine > 0.999);
+                    CHECK(m.rel_l2 < 0.02);
+                    if (m.nonfinite > 0 || m.cosine <= 0.999 || m.rel_l2 >= 0.02) { break; }
+                }
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+}

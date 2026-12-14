@@ -122,6 +122,7 @@ __global__ void nvfp4_quantize_input_dual_kernel(
     }
 }
 
+template <bool PdlWait>
 __global__ void nvfp4_quantize_input_kernel(const __nv_bfloat16* __restrict__ x,
                                             std::int32_t tokens, std::int32_t hidden,
                                             float explicit_divisor, ExpertActivationCalibration cal,
@@ -157,6 +158,9 @@ __global__ void nvfp4_quantize_input_kernel(const __nv_bfloat16* __restrict__ x,
             for (std::int32_t p = groups_per_tok; p < scale_stride; ++p) { scale_row[p] = 0U; }
         }
     }
+    // Wait for upstream moe_group before exiting so downstream grouped MMA never outruns grouping
+    // under CUDA Graph programmatic edges, while still overlapping 100% of quantization work.
+    if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
 }
 
 __global__ void nvfp4_quantize_assignments_kernel(
@@ -229,10 +233,10 @@ void launch_nvfp4_quantize_input(const __nv_bfloat16* x, std::int32_t tokens, st
         CUDA_CHECK(pdl::launch_dependent(
             pdl::LaunchConfig{dim3(static_cast<unsigned>(std::max(blocks, 1))), dim3(threads), 0,
                               stream},
-            nvfp4_quantize_input_kernel, x, tokens, hidden, input_divisor, calibration, validity,
-            out_codes, out_scales, scale_stride, zero_routed_sum));
+            nvfp4_quantize_input_kernel<true>, x, tokens, hidden, input_divisor, calibration,
+            validity, out_codes, out_scales, scale_stride, zero_routed_sum));
     } else {
-        nvfp4_quantize_input_kernel<<<std::max(blocks, 1), threads, 0, stream>>>(
+        nvfp4_quantize_input_kernel<false><<<std::max(blocks, 1), threads, 0, stream>>>(
             x, tokens, hidden, input_divisor, calibration, validity, out_codes, out_scales,
             scale_stride, zero_routed_sum);
         CUDA_CHECK(cudaGetLastError());

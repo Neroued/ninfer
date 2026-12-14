@@ -340,6 +340,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         sm12x::moe::can_use_fp8_row_shared_tma(shared_spec.ffn, shared.weights);
     if (shared_out == nullptr && !fuse_int_q8_shared && !defer_fused_fp8_shared &&
         shared.kind != SharedExpertKind::None) {
+        wait_route_pdl = false;
         if (subset.kind != ExpertSubsetKind::None && is_nvfp4_pair &&
             tokens <= kConcurrentSharedMaxTokens && x_bf16 != nullptr) {
             shared_out = launch_shared_expert_concurrent(x_bf16, tokens, shared_spec, shared,
@@ -497,8 +498,8 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                 exec.multiprocessor_count(), pol.hw.l2_bytes, pol.grouped_waves_per_sm,
                 pol.nvfp4_tma_min_avg_load, pol.compact_sm_schedule, tile_n, use_atomic,
                 exec.device_id(), cuda_stream_of(exec),
-                active_shared_guard ? active_shared_guard->event() : nullptr, wait_route_pdl,
-                defer_fused_fp8_shared, fuse_dual_quant);
+                active_shared_guard ? active_shared_guard->event() : nullptr,
+                wait_route_pdl && !fuse_dual_quant, defer_fused_fp8_shared, fuse_dual_quant);
             if (active_shared_guard) { active_shared_guard->mark_joined(); }
         }
         if (defer_fused_fp8_shared) {
@@ -592,7 +593,10 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
 
     if (common::is_moe_int_qtype(spec.ffn.gate_up_qtype) &&
         common::is_moe_int_qtype(spec.ffn.down_qtype)) {
-        if (active_shared_guard) { active_shared_guard->join(); }
+        if (active_shared_guard) {
+            active_shared_guard->join();
+            wait_route_pdl = false;
+        }
         const auto A = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
         if (tokens <= pol.int_small_t_limit) {
             const std::size_t mid_paths =
@@ -664,7 +668,6 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
                            bool trigger_pdl) {
     common::validate_routing_tensors(x, spec, weights, &routes, shared_coefficients,
                                      exec.device_id(), opts);
-    auto scope           = workspace.scope();
     const std::int32_t T = x.ne[1];
     const auto ctrl_rows =
         spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
@@ -720,6 +723,7 @@ void route_tokens(const Tensor& x, const MoeRoutingSpec& spec, const MoeRoutingI
                   ExpertRoutes& routes, Tensor* shared_coefficients, WorkspaceArena& workspace,
                   const ExecutionView& exec, const MoeExecOptions& opts) {
     if (!exec.valid()) { throw std::invalid_argument("route_tokens: invalid ExecutionView"); }
+    auto scope = workspace.scope();
     run_route_tokens_impl(x, spec, weights, routes, shared_coefficients, workspace, exec, opts,
                           false);
 }
@@ -1022,27 +1026,51 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
     SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t};
     common::validate_shared_expert_term(sh_term, spec.shared, T, exec.device_id());
 
-    const auto* x_bf16 = static_cast<const __nv_bfloat16*>(x.data);
+    const auto& pol          = sm12x::moe::target_moe_policy();
+    const auto* x_bf16       = static_cast<const __nv_bfloat16*>(x.data);
+    const bool fuse_int_q8   = can_fuse_int_q8_shared(spec.routed, spec.shared, sh_term, x_bf16, T,
+                                                      subset.kind);
+    const bool is_nvfp4_pair = common::is_moe_nvfp4_qtype(spec.routed.ffn.gate_up_qtype) &&
+                               common::is_moe_nvfp4_qtype(spec.routed.ffn.down_qtype);
+    const bool is_int_pair   = common::is_moe_int_qtype(spec.routed.ffn.gate_up_qtype) &&
+                               common::is_moe_int_qtype(spec.routed.ffn.down_qtype);
     SharedJoinGuard shared_guard{};
     const __nv_bfloat16* prelaunched_shared_out = nullptr;
     const bool overlap_shared =
         (spec.shared.kind != SharedExpertKind::None) && (T <= kConcurrentSharedMaxTokens) &&
-        !can_fuse_int_q8_shared(spec.routed, spec.shared, sh_term, x_bf16, T, subset.kind);
+        !fuse_int_q8;
     if (overlap_shared) {
         prelaunched_shared_out = launch_shared_expert_concurrent(
             x_bf16, T, spec.shared, sh_term, sm12x::moe::make_device_validity(opts), workspace,
             exec, shared_guard);
     }
 
-    run_route_tokens_impl(x, spec.routing, weights.routing, routes,
-                          spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
-                          exec, opts, true);
+    // Arm routing -> routed PDL only when the routed path directly consumes it without intervening
+    // main-stream work. Keep router logits scratch live in workspace across PDL overlap so
+    // downstream overlapping kernels (e.g. nvfp4_quantize_input, fused Q8 shared) cannot alias it.
+    const bool no_intervening_shared =
+        (spec.shared.kind == SharedExpertKind::None) || overlap_shared || fuse_int_q8;
+    const bool route_pdl =
+        (is_nvfp4_pair && no_intervening_shared) ||
+        (is_int_pair && (T <= pol.int_small_t_limit) && pol.enable_decode_pdl && !overlap_shared &&
+         no_intervening_shared);
+    if (route_pdl) {
+        run_route_tokens_impl(x, spec.routing, weights.routing, routes,
+                              spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
+                              exec, opts, true);
+    } else {
+        auto rscope = workspace.scope();
+        run_route_tokens_impl(x, spec.routing, weights.routing, routes,
+                              spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
+                              exec, opts, false);
+    }
 
     dispatch_routed_moe_core(x_bf16, T, spec.routed, weights.routed,
                              static_cast<const std::int32_t*>(routes.ids.data),
                              static_cast<const float*>(routes.coefficients.data), subset,
-                             spec.shared, sh_term, epilogue, out, workspace, exec, opts, {}, true,
-                             prelaunched_shared_out, overlap_shared ? &shared_guard : nullptr);
+                             spec.shared, sh_term, epilogue, out, workspace, exec, opts, {},
+                             route_pdl, prelaunched_shared_out,
+                             overlap_shared ? &shared_guard : nullptr);
 }
 
 } // namespace ninfer::ops

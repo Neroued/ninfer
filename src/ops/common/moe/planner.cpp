@@ -283,14 +283,10 @@ std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubse
         plan_route_tokens_workspace_bytes(spec.routing, min_tokens, max_tokens);
     const std::size_t routed_scratch = plan_routed_moe_workspace_bytes(
         spec.routed, spec.shared, subset, output_dtype, epilogue, min_tokens, max_tokens, hw);
-    constexpr std::int32_t kConcurrentSharedMaxTokens = 256;
-    std::size_t sh_conc_total                         = 0U;
-    if (spec.shared.kind != SharedExpertKind::None) {
-        const auto sh_conc =
-            shared_ffn_scratch_budget(spec.shared, std::min(max_tokens, kConcurrentSharedMaxTokens));
-        sh_conc_total = sh_conc.output_bytes + sh_conc.temp_bytes;
-    }
-    acc.add(std::max(sh_conc_total + route_scratch, routed_scratch));
+    // Router logits scratch may stay live across PDL handoff into routed_moe (including concurrent
+    // shared expert scratch already accounted for inside routed_scratch), so keep them disjoint.
+    acc.add(route_scratch);
+    acc.add(routed_scratch);
     return acc.bytes;
 }
 

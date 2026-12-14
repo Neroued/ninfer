@@ -25,6 +25,10 @@ void register_builtin_models();
 void normalize_model_parallel_config(const std::string& artifact_path,
                                      model::ParallelConfig& parallel);
 
+// Resolve the single-device ordinal for both the topology and model loader.
+[[nodiscard]] model::ExecutionTopology
+resolve_launch_topology(distributed::DistributedDriverConfig& driver, bool cli_device);
+
 // Dispatches .ninfer artifact to the registered L2 ModelFactory and returns a ModelInstance.
 [[nodiscard]] std::unique_ptr<model::ModelInstance>
 load_model_instance(const model::ModelLoadOptions& options);

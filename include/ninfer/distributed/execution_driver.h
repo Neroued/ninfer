@@ -103,6 +103,7 @@ public:
     DistributedExecutionDriver(const DistributedExecutionDriver&)            = delete;
     DistributedExecutionDriver& operator=(const DistributedExecutionDriver&) = delete;
 
+    void on_execution_thread_start() override;
     void submit_envelope(const model::CollectiveEnvelope& envelope) override;
     [[nodiscard]] std::vector<model::DecisionNeeded> poll_decisions(std::uint64_t now_ns) override;
     void submit_decisions(const model::DecisionBatch& batch) override;

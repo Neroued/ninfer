@@ -119,6 +119,39 @@ void normalize_model_parallel_config(const std::string& artifact_path,
     factory->normalize_parallel_config(artifact_path, parallel);
 }
 
+model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverConfig& driver,
+                                                  bool cli_device) {
+    auto& opt = driver.rank0_options;
+    auto& p   = opt.parallel;
+    if (p.dp_size == 1 && p.pp_size == 1 && p.pcp_size == 1 && p.tp_size == 1) {
+        if (opt.device_id < 0) throw std::invalid_argument("device ordinal must be nonnegative");
+        auto device = static_cast<std::uint32_t>(opt.device_id);
+        auto* deployment = driver.deployment ? &*driver.deployment : nullptr;
+        auto* devices = deployment && !deployment->nodes.empty()
+                            ? &deployment->nodes.front().device_ids
+                            : deployment && deployment->expected_nodes > 0
+                                  ? &deployment->node_defaults.device_ids
+                                  : nullptr;
+        if (!cli_device) {
+            if (!driver.local_device_ids.empty()) device = driver.local_device_ids.front();
+            else if (devices && !devices->empty()) device = devices->front();
+            else if (!p.rank_device_ids.empty()) device = p.rank_device_ids.front();
+        }
+        if (devices) {
+            if (devices->empty()) devices->push_back(device);
+            else devices->front() = device;
+        }
+        if (p.rank_device_ids.empty()) p.rank_device_ids.push_back(device);
+        else p.rank_device_ids.front() = device;
+        opt.device_id = static_cast<std::int32_t>(device);
+    }
+    if (driver.deployment) {
+        driver.deployment->parallel = p;
+        return distributed::build_deployment_topology(*driver.deployment);
+    }
+    return model::build_topology(p);
+}
+
 std::unique_ptr<model::ModelInstance> load_model_instance(const model::ModelLoadOptions& options) {
     register_builtin_models();
     const std::string arch = detect_artifact_architecture(options.artifact_path);
@@ -999,6 +1032,7 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                                 : (m.expert_cache_budget > 0U ? (std::to_string(m.expert_cache_budget >> 20) + "MiB")
                                                               : std::string("off")))
         << "  media_cache=" << (m.media_cache_bytes >> 20) << "MiB\n";
+    if (topo.world_size() == 1) oss << "  device:   " << topo.rank(0).device_id << "\n";
     oss << "  parallel: world=" << topo.world_size() << "  dp=" << p.dp_size
         << " pp=" << p.pp_size << " pcp=" << p.pcp_size << " tp=" << p.tp_size
         << " adp=" << p.adp_size << " dcp=" << p.dcp_size << " sp=" << p.sp_size

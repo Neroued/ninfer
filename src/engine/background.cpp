@@ -290,9 +290,11 @@ PdStats PdCoordinator::stats() const noexcept {
 
 AsyncBackgroundPlane::AsyncBackgroundPlane(HostTransferPacerConfig pacer_cfg,
                                            TransferSubmitter* io_submitter,
-                                           std::size_t ring_capacity)
-    : pacer_(pacer_cfg), io_submitter_(io_submitter), rt_to_bg_(ring_capacity),
-      bg_to_rt_(ring_capacity) {}
+                                           std::size_t ring_capacity,
+                                           bool allow_mock_host_transfers)
+    : pacer_(pacer_cfg), io_submitter_(io_submitter),
+      allow_mock_host_transfers_(allow_mock_host_transfers),
+      rt_to_bg_(ring_capacity), bg_to_rt_(ring_capacity) {}
 
 AsyncBackgroundPlane::~AsyncBackgroundPlane() { stop(); }
 
@@ -355,7 +357,8 @@ bool AsyncBackgroundPlane::try_execute_job(const BgTransferJob& job, std::uint64
 
     pacer_.on_complete(bytes);
     push_event(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id, job.replica_idx,
-                       job.migration_id, job.node_id, bytes, 0, true});
+                       job.migration_id, job.node_id, allow_mock_host_transfers_ ? bytes : 0,
+                       0, allow_mock_host_transfers_});
     return true;
 }
 

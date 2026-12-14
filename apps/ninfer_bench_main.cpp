@@ -31,6 +31,32 @@
 
 namespace {
 
+class LocalTransferSubmitter final : public ninfer::engine::TransferSubmitter {
+public:
+    explicit LocalTransferSubmitter(ninfer::model::ExecutionBackend& backend) : backend_(backend) {}
+
+    bool submit_copies(std::uint64_t id,
+                       std::span<const ninfer::context::TransferCopy> copies) override {
+        return submit_copies_for_replica(id, 0, copies);
+    }
+
+    bool submit_copies_for_replica(std::uint64_t id, std::uint32_t replica,
+                                   std::span<const ninfer::context::TransferCopy> copies) override {
+        return backend_.submit_arena_transfer(id, copies, replica);
+    }
+
+    std::vector<std::uint64_t> poll_completed() override {
+        return backend_.poll_arena_transfers();
+    }
+
+    bool request_release_export_lease(ninfer::context::PeerId, std::uint64_t) override {
+        return false;
+    }
+
+private:
+    ninfer::model::ExecutionBackend& backend_;
+};
+
 using SteadyClock = std::chrono::steady_clock;
 
 std::uint64_t steady_now_ns() noexcept {
@@ -547,6 +573,7 @@ int main(int argc, char** argv) {
             launch.driver.deployment             = std::move(dep);
         }
 
+        bool cli_device = false;
         auto& dcfg          = launch.driver;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
@@ -559,6 +586,7 @@ int main(int argc, char** argv) {
             }
             if (arg == "--prefix-reuse") { explicit_prefix_reuse = true; }
             if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
+                if (arg == "--device") cli_device = true;
                 continue;
             }
             auto next = [&]() -> std::string_view {
@@ -674,12 +702,10 @@ int main(int argc, char** argv) {
         const auto boot_t0 = SteadyClock::now();
         ninfer::runtime::register_builtin_models();
         ninfer::runtime::normalize_model_parallel_config(artifact, dcfg.rank0_options.parallel);
-        const auto topo = dcfg.deployment.has_value()
-                              ? ninfer::distributed::build_deployment_topology(*dcfg.deployment)
-                              : ninfer::model::build_topology(dcfg.rank0_options.parallel);
+        const auto topo = ninfer::runtime::resolve_launch_topology(dcfg, cli_device);
         dcfg.rank0_options.memory.validate();
 
-        const std::int32_t rank0_dev = !topo.ranks.empty() ? topo.ranks[0].device_id : 0;
+        const std::int32_t rank0_dev = static_cast<std::int32_t>(topo.rank(0).device_id);
         const auto t_fab0            = SteadyClock::now();
         const auto& fabric           = ninfer::probe_device_fabric(rank0_dev);
         const auto dev_env           = ninfer::query_device_environment(rank0_dev);
@@ -797,7 +823,8 @@ int main(int argc, char** argv) {
 
         BenchStepObserver observer;
         BatchWaiter waiter;
-        ninfer::engine::EngineRuntime runtime(rcfg, *exec_backend, nullptr, nullptr, &observer);
+        LocalTransferSubmitter transfers(*exec_backend);
+        ninfer::engine::EngineRuntime runtime(rcfg, *exec_backend, nullptr, &transfers, &observer);
         runtime.set_event_callback(
             [&waiter](std::vector<ninfer::engine::RequestDeltaEvent> evs) {
                 waiter.on_events(std::move(evs));

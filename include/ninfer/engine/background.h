@@ -248,7 +248,8 @@ class AsyncBackgroundPlane {
 public:
     explicit AsyncBackgroundPlane(HostTransferPacerConfig pacer_cfg = {},
                                   TransferSubmitter* io_submitter   = nullptr,
-                                  std::size_t ring_capacity         = 1024);
+                                  std::size_t ring_capacity         = 1024,
+                                  bool allow_mock_host_transfers    = false);
     ~AsyncBackgroundPlane();
 
     AsyncBackgroundPlane(const AsyncBackgroundPlane&)            = delete;
@@ -272,6 +273,7 @@ private:
 
     HostTransferPacer pacer_;
     TransferSubmitter* io_submitter_ = nullptr;
+    bool allow_mock_host_transfers_;
     SpscRing<BgTransferJob> rt_to_bg_;
     SpscRing<BgEvent> bg_to_rt_;
     void push_event(BgEvent ev);

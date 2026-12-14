@@ -651,7 +651,7 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
             .first_scheduled_ns      = req.first_scheduled_ns,
             .prefill_done_ns         = req.prefill_done_ns,
             .first_token_ns          = req.first_token_ns,
-            .finished_ns             = last_tick_ns,
+            .finished_ns             = cycle_time_ns,
         };
         events.push_back(std::move(ev));
 
@@ -698,6 +698,13 @@ void EngineCore::Impl::advance_all_cp_epochs(ReplicaState& rep) noexcept {
     }
 
 
+static const char* grammar_mask_error(const text::MaskFillResult& result) noexcept {
+    if (result.terminated_base) return "Grammar matcher already terminated";
+    if (result.state_violated) return "Grammar state violation during mask generation";
+    if ((result.dead_mask & 1U) != 0U) return "ConstraintDeadEnd";
+    return nullptr;
+}
+
 void EngineCore::Impl::dispatch_decision_batch(const model::DecisionNeeded& needed) {
         model::DecisionBatch batch;
         batch.step_id     = needed.step_id;
@@ -739,14 +746,13 @@ void EngineCore::Impl::dispatch_decision_batch(const model::DecisionNeeded& need
             const auto results = text::fill_grammar_masks_batch(batch_items, grammar_pool);
             for (std::size_t k = 0; k < results.size(); ++k) {
                 auto& in             = batch.inputs[item_indices[k]];
-                const bool base_dead = (results[k].dead_mask & 1U) != 0U;
-                if (base_dead) {
+                if (const auto* error = grammar_mask_error(results[k])) {
                     in.dead_end    = true;
                     in.mask_active = false;
                     in.approved_drafts.clear();
                     in.grammar_mask.clear();
                     if (const auto rit = requests.find(item_req_ids[k]); rit != requests.end()) {
-                        rit->second.pending_constraint_dead_end = true;
+                        rit->second.pending_grammar_error = error;
                     }
                     continue;
                 }
@@ -895,16 +901,7 @@ void EngineCore::Impl::handle_discarded_flight(const InFlightStep& flight) {
                 if (req_it == requests.end()) continue;
                 auto& req = req_it->second;
                 if (req.in_flight_count > 0) --req.in_flight_count;
-                req.pending_constraint_dead_end = false;
-
-                if (req.phase == RequestPhase::Completed || req.phase == RequestPhase::Cancelled ||
-                    req.phase == RequestPhase::Failed) {
-                    if (req.in_flight_count == 0) {
-                        finalize_deferred_sequence_release(rep, req);
-                        deferred_erase.push_back(req.id);
-                    }
-                    continue;
-                }
+                req.pending_grammar_error = nullptr;
 
                 if (req.seq_id != context::kInvalidId) {
                     // E5: Roll back tentative StateImage CoW slot instead of keeping mutated state!
@@ -923,9 +920,23 @@ void EngineCore::Impl::handle_discarded_flight(const InFlightStep& flight) {
                                                                 disc_fence);
                         req.pending_spec_capture.reset();
                     }
-                    (void)rep.store->rollback_step(req.seq_id, disc_fence, flight.step_id);
-                    const std::uint32_t keep_blocks = ceil_blocks(req.total_tokens(), block_tokens);
-                    (void)rep.store->truncate_sequence(req.seq_id, keep_blocks, disc_fence);
+                    const auto keep_blocks = ceil_blocks(req.total_tokens(), block_tokens);
+                    for (std::size_t c = 0; c <= req.cp_seq_ids.size(); ++c) {
+                        const auto seq = c == 0 ? req.seq_id : req.cp_seq_ids[c - 1];
+                        if (seq == context::kInvalidId) continue;
+                        (void)rep.cp_stores[c]->rollback_step(seq, disc_fence, flight.step_id);
+                        (void)rep.cp_stores[c]->truncate_sequence(seq, keep_blocks, disc_fence);
+                    }
+                }
+
+                // Terminal release can publish a checkpoint. Restore its committed image first.
+                if (req.phase == RequestPhase::Completed || req.phase == RequestPhase::Cancelled ||
+                    req.phase == RequestPhase::Failed) {
+                    if (req.in_flight_count == 0) {
+                        finalize_deferred_sequence_release(rep, req);
+                        deferred_erase.push_back(req.id);
+                    }
+                    continue;
                 }
 
                 // F3: Finalize cancel requests that arrived during the discard-only interval!
@@ -991,9 +1002,11 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                 auto& req = req_it->second;
                 if (req.in_flight_count > 0) --req.in_flight_count;
                 if (req.seq_id != context::kInvalidId) {
-                    rep.store->commit_step(
-                        req.seq_id,
-                        current_compute_fence(out.completed_epochs.compute_epoch), flight.step_id);
+                    const auto fence = current_compute_fence(out.completed_epochs.compute_epoch);
+                    rep.store->commit_step(req.seq_id, fence, flight.step_id);
+                    for (std::size_t c = 1; c <= req.cp_seq_ids.size(); ++c) {
+                        rep.cp_stores[c]->commit_step(req.cp_seq_ids[c - 1], fence, flight.step_id);
+                    }
                 }
 
                 if (req.phase == RequestPhase::Completed || req.phase == RequestPhase::Cancelled ||
@@ -1048,104 +1061,67 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     if (req.kv_computed_tokens >= req.total_tokens()) {
                         req.high_priority_recovery = false;
                         if (req.prefill_done_ns == 0U) req.prefill_done_ns = now_ns;
-                        if (role == ServingRole::PrefillOnly) {
-                            bool hit_eos = false;
-                            if (so_it != out_map.end() &&
-                                !so_it->second->generated_tokens.empty()) {
-                                const TokenId first_tok = so_it->second->generated_tokens.front();
-                                if (first_tok < 0) {
-                                    domain_batch_invalidated = true;
-                                    pending_finishes.push_back(
-                                        {req.id, FinishReason::Error, "EmptySamplingSupport"});
-                                    continue;
-                                }
-                                hit_eos = (req.generated_count() >= req.sampling.min_tokens &&
-                                           so_it->second->hit_eos) ||
-                                          is_eos_token(first_tok, config.model_spec, req.sampling,
-                                                       req.generated_count());
-                                if (req.grammar) {
-                                    req.grammar->accept(first_tok);
-                                    req.grammar->confirm();
-                                }
-                                req.pd_first_token = first_tok;
-                                if (!so_it->second->token_logprobs.empty()) {
-                                    req.pd_first_token_logprob = so_it->second->token_logprobs.front();
-                                }
-                                if (!hit_eos) {
-                                    req.tokens.push_back(first_tok);
-                                    RequestDeltaEvent ev;
-                                    ev.request_id = req.id;
-                                    ev.new_tokens.push_back(first_tok);
-                                    if (!so_it->second->token_logprobs.empty()) {
-                                        ev.token_logprobs.push_back(so_it->second->token_logprobs.front());
-                                    }
-                                    events.push_back(std::move(ev));
+                        const bool exporting = role == ServingRole::PrefillOnly;
+                        if (!exporting) req.phase = RequestPhase::Decoding;
+                        const bool sampled = so_it != out_map.end() &&
+                                             !so_it->second->generated_tokens.empty();
+                        bool hit_eos = false;
+                        if (sampled) {
+                            const auto& output = *so_it->second;
+                            const TokenId tok = output.generated_tokens.front();
+                            const auto* error = tok < 0 ? "EmptySamplingSupport"
+                                                        : req.try_grammar_token(tok);
+                            if (error) {
+                                domain_batch_invalidated = true;
+                                pending_finishes.push_back({req.id, FinishReason::Error, error});
+                                continue;
+                            }
+                            if (req.grammar) req.grammar->confirm();
+                            hit_eos = (req.generated_count() >= req.sampling.min_tokens &&
+                                       output.hit_eos) ||
+                                      is_eos_token(tok, config.model_spec, req.sampling,
+                                                   req.generated_count());
+                            if (exporting) {
+                                req.pd_first_token = tok;
+                                if (!output.token_logprobs.empty()) {
+                                    req.pd_first_token_logprob = output.token_logprobs.front();
                                 }
                             }
-                            domain_batch_invalidated = true;
-                            pending_finishes.push_back(
-                                {req.id, hit_eos ? FinishReason::Eos : FinishReason::PrefillExported,
-                                 {}});
-                        } else {
-                            req.phase = RequestPhase::Decoding;
-                            if (so_it != out_map.end() &&
-                                !so_it->second->generated_tokens.empty()) {
-                                const TokenId tok = so_it->second->generated_tokens.front();
-                                if (tok < 0) {
-                                    domain_batch_invalidated = true;
-                                    pending_finishes.push_back(
-                                        {req.id, FinishReason::Error, "EmptySamplingSupport"});
-                                    continue;
-                                }
-                                const bool hit_eos =
-                                    (req.generated_count() >= req.sampling.min_tokens &&
-                                     so_it->second->hit_eos) ||
-                                    is_eos_token(tok, config.model_spec, req.sampling,
-                                                 req.generated_count());
-                                if (req.grammar) {
-                                    req.grammar->accept(tok);
-                                    req.grammar->confirm();
-                                }
-                                if (!hit_eos) {
-                                    req.tokens.push_back(tok);
-                                    // Do NOT increment kv_computed_tokens: tok's KV is computed in Decode!
-                                }
-                                if (req.first_token_ns == 0U) req.first_token_ns = now_ns;
+                            if (req.first_token_ns == 0U) req.first_token_ns = now_ns;
+                            if (!hit_eos) {
+                                // The sampled token's KV is computed by the next decode.
+                                req.tokens.push_back(tok);
                                 RequestDeltaEvent ev;
                                 ev.request_id = req.id;
-                                if (!hit_eos) {
-                                    ev.new_tokens.push_back(tok);
-                                    if (!so_it->second->token_logprobs.empty()) {
-                                        ev.token_logprobs.push_back(so_it->second->token_logprobs.front());
-                                    }
+                                ev.new_tokens.push_back(tok);
+                                if (!output.token_logprobs.empty()) {
+                                    ev.token_logprobs.push_back(output.token_logprobs.front());
                                 }
-                                if (!ev.new_tokens.empty()) events.push_back(std::move(ev));
-
-                                const bool grammar_done =
-                                    req.grammar && req.grammar->observation().terminated;
-                                const bool hit_ctx =
-                                    config.model_spec.max_context_tokens > 0 &&
-                                    req.total_tokens() >= config.model_spec.max_context_tokens;
-                                if (hit_eos || grammar_done) {
-                                    domain_batch_invalidated = true;
-                                    pending_finishes.push_back({req.id, FinishReason::Eos, {}});
-                                } else if ((req.max_output_tokens > 0U &&
-                                            req.generated_count() >= req.max_output_tokens) ||
-                                           hit_ctx) {
-                                    domain_batch_invalidated = true;
-                                    pending_finishes.push_back({req.id, FinishReason::Length, {}});
-                                }
+                                events.push_back(std::move(ev));
                             }
+                        }
+                        if (hit_eos || (req.grammar && req.grammar->is_terminated())) {
+                            domain_batch_invalidated = true;
+                            pending_finishes.push_back({req.id, FinishReason::Eos, {}});
+                        } else if (exporting) {
+                            domain_batch_invalidated = true;
+                            pending_finishes.push_back({req.id, FinishReason::PrefillExported, {}});
+                        } else if (sampled &&
+                                   ((req.max_output_tokens > 0U &&
+                                     req.generated_count() >= req.max_output_tokens) ||
+                                    (config.model_spec.max_context_tokens > 0U &&
+                                     req.total_tokens() >= config.model_spec.max_context_tokens))) {
+                            domain_batch_invalidated = true;
+                            pending_finishes.push_back({req.id, FinishReason::Length, {}});
                         }
                     }
                     continue;
                 }
 
                 // Decode or SpecVerify completion.
-                if (req.pending_constraint_dead_end) {
-                    req.pending_constraint_dead_end = false;
-                    domain_batch_invalidated        = true;
-                    pending_finishes.push_back({req.id, FinishReason::Error, "ConstraintDeadEnd"});
+                if (req.pending_grammar_error) {
+                    domain_batch_invalidated = true;
+                    pending_finishes.push_back({req.id, FinishReason::Error, req.pending_grammar_error});
                     continue;
                 }
                 if (so_it == out_map.end()) continue;
@@ -1202,19 +1178,17 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                 bool hit_eos = false;
                 bool hit_len = false;
 
-                bool hit_empty_support = false;
+                const char* sampling_error = nullptr;
                 for (std::size_t ti = 0; ti < so.generated_tokens.size(); ++ti) {
                     const TokenId tok = so.generated_tokens[ti];
                     if (tok < 0) {
-                        hit_empty_support = true;
+                        sampling_error = "EmptySamplingSupport";
                         break;
                     }
                     const bool tok_is_eos = is_eos_token(tok, config.model_spec, req.sampling,
                                                          req.generated_count());
-                    if (req.grammar) {
-                        req.grammar->accept(tok);
-                        req.grammar->confirm();
-                    }
+                    sampling_error = req.try_grammar_token(tok);
+                    if (sampling_error) break;
                     if (tok_is_eos) {
                         hit_eos = true;
                         break;
@@ -1225,7 +1199,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                         committed_logprobs.push_back(so.token_logprobs[ti]);
                     }
 
-                    if (req.grammar && req.grammar->observation().terminated) {
+                    if (req.grammar && req.grammar->is_terminated()) {
                         hit_eos = true;
                         break;
                     }
@@ -1239,6 +1213,15 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                         break;
                     }
                 }
+                if (sampling_error) {
+                    // A speculative row is one transaction. Never publish a partial prefix
+                    // against KV and recurrent state computed for the entire accepted run.
+                    req.tokens.resize(req.tokens.size() - committed_tokens.size());
+                    domain_batch_invalidated = true;
+                    pending_finishes.push_back({req.id, FinishReason::Error, sampling_error});
+                    continue;
+                }
+                if (req.grammar) req.grammar->confirm();
                 if (!hit_eos && so.hit_eos && req.generated_count() >= req.sampling.min_tokens) {
                     hit_eos = true;
                 }
@@ -1266,11 +1249,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     events.push_back(std::move(ev));
                 }
 
-                if (hit_empty_support) {
-                    domain_batch_invalidated = true;
-                    pending_finishes.push_back(
-                        {req.id, FinishReason::Error, "EmptySamplingSupport"});
-                } else if (hit_eos) {
+                if (hit_eos) {
                     domain_batch_invalidated = true;
                     pending_finishes.push_back({req.id, FinishReason::Eos, {}});
                 } else if (hit_len) {
@@ -1347,7 +1326,6 @@ void EngineCore::Impl::maybe_complete_role_switch() {
 
 bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env, bool is_overlap_second,
                                      std::uint64_t now_ns) {
-        std::vector<model::RequestId> dead_end_ids;
         std::vector<model::RequestId> oom_fail_ids;
 
         // Collect all grammar mask jobs across the entire domain to run in ONE batched call!
@@ -1433,57 +1411,24 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 if (w_cur.kind == model::SequenceWorkKind::Prefill) {
                     const std::uint32_t begin =
                         std::min<std::uint32_t>(w_cur.token_offset, req_cur.total_tokens());
-                    std::uint32_t end =
+                    const std::uint32_t end =
                         std::min<std::uint32_t>(begin + w_cur.token_count, req_cur.total_tokens());
 
-                    // Model-agnostic Stage-0 vision windowing & backpressure (when vision_window_tokens > 0).
-                    const std::uint32_t win_cap = config.model_spec.vision_window_tokens;
-                    if (win_cap > 0U && !req_cur.multimodal_slices.empty()) {
-                        std::vector<std::size_t> newly_pinned;
-                        bool backpressured = false;
+                    // The offer has already reserved the aligned footprint. Pin only the
+                    // slices actually selected by the domain planner.
+                    if (config.model_spec.vision_window_tokens > 0U) {
                         for (std::size_t si = 0; si < req_cur.multimodal_slices.size(); ++si) {
-                            const auto& sl             = req_cur.multimodal_slices[si];
-                            const std::uint32_t sl_end = sl.token_position + sl.token_count;
-                            if (sl_end <= begin) continue;
+                            const auto& sl = req_cur.multimodal_slices[si];
+                            if (sl.token_position + sl.token_count <= begin) continue;
                             if (sl.token_position >= end) break;
-                            if (req_cur.pinned_vision_slices.contains(si)) continue;
-
-                            const Hash128 key = slice_vision_key(sl);
-                            const std::uint32_t aligned = align_vision_tokens(
-                                sl.token_count, config.model_spec.vision_block_tokens);
-                            auto pit = rep.active_vision_pins.find(key);
-                            if (pit != rep.active_vision_pins.end()) {
-                                ++pit->second.refcount;
-                                req_cur.pinned_vision_slices.emplace(si, key);
-                                newly_pinned.push_back(si);
-                            } else if (rep.active_vision_tokens + aligned <= win_cap) {
-                                rep.active_vision_pins.emplace(
-                                    key, ReplicaState::ActiveVisionPin{1U, aligned});
-                                rep.active_vision_tokens += aligned;
-                                req_cur.pinned_vision_slices.emplace(si, key);
-                                newly_pinned.push_back(si);
-                            } else if (sl.token_position > begin) {
-                                // Window truncation: run [begin, sl.token_position) now and stream next unit later.
-                                end              = sl.token_position;
-                                w_cur.token_count = end - begin;
-                                w_cur.sample     = false;
-                                break;
-                            } else {
-                                // First unit at `begin` does not fit yet: rollback and defer this request.
-                                for (std::size_t r_si : newly_pinned) {
-                                    release_req_vision_slice(rep, req_cur, r_si, /*emit_release=*/false);
-                                }
-                                backpressured = true;
-                                break;
+                            const auto key = slice_vision_key(sl);
+                            if (!req_cur.pinned_vision_slices.emplace(si, key).second) continue;
+                            auto& pin = rep.active_vision_pins[key];
+                            if (pin.refcount++ == 0) {
+                                pin.aligned_tokens = align_vision_tokens(
+                                    sl.token_count, config.model_spec.vision_block_tokens);
+                                rep.active_vision_tokens += pin.aligned_tokens;
                             }
-                        }
-                        if (backpressured) {
-                            if (rep.active_ids.size() <= 1 && flight_window.empty() &&
-                                rep.active_vision_tokens == 0U) {
-                                oom_fail_ids.push_back(rid);
-                            }
-                            cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
-                            continue;
                         }
                     }
 
@@ -1588,43 +1533,41 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
             }
         }
 
-        if (!gitems.empty()) {
-            const auto results = text::fill_grammar_masks_batch(gitems, grammar_pool);
+        auto fill_sync_masks = [&](auto& items, const auto& jobs) {
+            if (items.empty()) return false;
+            std::vector<model::RequestId> dead_end_ids;
+            const auto results = text::fill_grammar_masks_batch(items, grammar_pool);
             for (std::size_t k = 0; k < results.size(); ++k) {
-                auto& w = env.replica_commands[gjobs[k].cmd_idx].work[gjobs[k].work_idx];
-                if (results[k].dead_mask != 0) {
-                    dead_end_ids.push_back(gjobs[k].req_id);
-                    w.grammar_mask.clear();
-                    w.has_grammar_mask = false;
+                const auto& job = jobs[k];
+                auto& w = env.replica_commands[job.cmd_idx].work[job.work_idx];
+                if (const auto* error = grammar_mask_error(results[k])) {
+                    requests.at(job.req_id).pending_grammar_error = error;
+                    dead_end_ids.push_back(job.req_id);
                 } else if (results[k].active_mask != 0) {
                     w.has_grammar_mask = true;
                 } else {
-                    // Unconstrained free-text/reasoning phase: skip uploading all-ones mask!
+                    // Free-text reasoning needs no upload.
                     w.grammar_mask.clear();
                     w.has_grammar_mask = false;
                 }
             }
-        }
-
-        // Remove any dead-end requests from commands and fail them cleanly with ConstraintDeadEnd.
-        if (!dead_end_ids.empty()) {
+            if (dead_end_ids.empty()) return false;
             for (auto& cmd : env.replica_commands) {
-                std::erase_if(cmd.work, [&](const model::SequenceStepWork& w) {
+                std::erase_if(cmd.work, [&](const auto& w) {
                     return std::ranges::find(dead_end_ids, w.request_id) != dead_end_ids.end();
                 });
                 if (cmd.work.empty() && cmd.mode != model::StepMode::Idle) {
                     cmd.mode = model::StepMode::ZeroSource;
                 }
             }
-            for (model::RequestId id : dead_end_ids) {
-                const auto it = requests.find(id);
-                if (it != requests.end()) {
-                    const std::uint32_t rid = it->second.replica_id;
-                    finish_request_by_id(id, FinishReason::Error, safe_fence_for_replica(rid),
-                                         "ConstraintDeadEnd");
-                }
+            for (const auto id : dead_end_ids) {
+                const auto& req = requests.at(id);
+                finish_request_by_id(id, FinishReason::Error, safe_fence_for_replica(req.replica_id),
+                                     req.pending_grammar_error);
             }
-        }
+            return true;
+        };
+        fill_sync_masks(gitems, gjobs);
 
         for (model::RequestId id : oom_fail_ids) {
             const auto it = requests.find(id);
@@ -1664,43 +1607,8 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     demoted_gjobs.push_back({ci, wi, req.id});
                 }
             }
-            if (!demoted_gitems.empty()) {
-                std::vector<model::RequestId> demoted_dead_ids;
-                const auto results = text::fill_grammar_masks_batch(demoted_gitems, grammar_pool);
-                for (std::size_t k = 0; k < results.size(); ++k) {
-                    auto& w =
-                        env.replica_commands[demoted_gjobs[k].cmd_idx].work[demoted_gjobs[k].work_idx];
-                    if (results[k].dead_mask != 0) {
-                        demoted_dead_ids.push_back(demoted_gjobs[k].req_id);
-                        w.grammar_mask.clear();
-                        w.has_grammar_mask = false;
-                    } else if (results[k].active_mask != 0) {
-                        w.has_grammar_mask = true;
-                    } else {
-                        w.grammar_mask.clear();
-                        w.has_grammar_mask = false;
-                    }
-                }
-                if (!demoted_dead_ids.empty()) {
-                    for (auto& cmd : env.replica_commands) {
-                        std::erase_if(cmd.work, [&](const model::SequenceStepWork& w) {
-                            return std::ranges::find(demoted_dead_ids, w.request_id) !=
-                                   demoted_dead_ids.end();
-                        });
-                        if (cmd.work.empty() && cmd.mode != model::StepMode::Idle) {
-                            cmd.mode = model::StepMode::ZeroSource;
-                        }
-                    }
-                    for (model::RequestId id : demoted_dead_ids) {
-                        const auto it = requests.find(id);
-                        if (it != requests.end()) {
-                            const std::uint32_t rid = it->second.replica_id;
-                            finish_request_by_id(id, FinishReason::Error,
-                                                 safe_fence_for_replica(rid), "ConstraintDeadEnd");
-                        }
-                    }
-                    recompute_collective_geometry(env, coupled_domain);
-                }
+            if (fill_sync_masks(demoted_gitems, demoted_gjobs)) {
+                recompute_collective_geometry(env, coupled_domain);
             }
         }
 
@@ -2094,6 +2002,54 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         return count_envelope_pending_decisions(env) > 0U;
     }
 
+// Bound the sorted offer before the planner spends the prefill budget. Pure and
+// mixed prefill can then use every token left by a truncated or blocked row.
+void EngineCore::Impl::fit_vision_window(const ReplicaState& rep, ReplicaOffer& offer) const {
+    auto& rows = offer.prefill_candidates;
+    if (!rep.active_vision_pins.empty()) {
+        std::stable_partition(rows.begin(), rows.end(), [&](const auto& row) {
+            return !requests.at(row.request_id).pinned_vision_slices.empty();
+        });
+    }
+
+    FlatSet<Hash128> reserved;
+    auto available = config.model_spec.vision_window_tokens - rep.active_vision_tokens;
+    auto budget = offer.prefill_budget;
+    auto out = rows.begin();
+    for (auto& row : rows) {
+        if (budget == 0) break;
+        const auto begin = row.computed_tokens - row.replay_tokens;
+        auto end = begin + std::min(budget, row.remaining_prefill());
+        if (!row.replay_tokens && row.next_capture_token > begin) {
+            end = std::min(end, row.next_capture_token);
+        }
+        for (const auto& slice : requests.at(row.request_id).multimodal_slices) {
+            if (slice.token_position + slice.token_count <= begin) continue;
+            if (slice.token_position >= end) break;
+            const auto key = slice_vision_key(slice);
+            if (rep.active_vision_pins.contains(key) || reserved.contains(key)) continue;
+            const auto cost = align_vision_tokens(slice.token_count,
+                                                  config.model_spec.vision_block_tokens);
+            if (cost > available) {
+                end = std::max(begin, slice.token_position);
+                if (row.replay_tokens) {
+                    row.computed_tokens = end;
+                    row.replay_tokens = end - begin;
+                } else {
+                    row.next_capture_token = end;
+                }
+                break;
+            }
+            available -= cost;
+            reserved.insert(key);
+        }
+        if (end == begin) continue;
+        budget -= end - begin;
+        *out++ = row;
+    }
+    rows.erase(out, rows.end());
+}
+
 bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill) {
         if (out_pure_prefill) *out_pure_prefill = false;
         if (paused || !flight_window.has_free_slot()) return false;
@@ -2201,6 +2157,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
             auto& rep = replicas[ri];
             std::vector<SchedulableSeq> candidates;
             candidates.reserve(rep.active_ids.size());
+            bool has_vision_prefill = false;
 
             for (model::RequestId id : rep.active_ids) {
                 const auto& req = requests.at(id);
@@ -2231,6 +2188,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                     s.computed_tokens    = frontier;
                     s.total_tokens       = req.total_tokens();
                     s.next_capture_token = next_prefill_capture_token(req, frontier);
+                    has_vision_prefill |= !req.multimodal_slices.empty();
                 } else {
                     // E1: computed_tokens is the TRUE 0-based KV write offset for the next token!
                     s.is_decode_ready    = true;
@@ -2251,6 +2209,10 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 rep.replica_id, free_slots, role, is_overlap_second || !pp_prefill_allowed,
                 config.enable_decode_overlap, candidates, config.model_spec, now_ns, pp_size,
                 block_tokens, rep_in_flight_prefill_toks[ri]);
+            if (has_vision_prefill && config.model_spec.vision_window_tokens &&
+                offer.can_accept_prefill) {
+                fit_vision_window(rep, offer);
+            }
             offer.has_waiting_prefill = (rep_waiting_prefill[ri] != 0U);
             offers.push_back(std::move(offer));
         }
@@ -2524,7 +2486,8 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
 }
 
 model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
-                                                     AdoptedPdSequence adopted) {
+                                                     AdoptedPdSequence adopted,
+                                                     std::uint64_t now_ns) {
     validate_token_domain(spec, impl_->config.model_spec.vocab_size);
     if (!impl_->fatal_error_msg.empty()) {
         throw std::runtime_error("EngineCore is unhealthy: " + impl_->fatal_error_msg);
@@ -2577,42 +2540,27 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
     } else if (spec.constraint.has_value() && impl_->grammar_compiler != nullptr) {
         rec.grammar = impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close, spec.continuation);
     }
-    if (rec.pd_first_token.has_value()) {
-        rec.tokens.push_back(*rec.pd_first_token);
-        if (rec.grammar) {
-            rec.grammar->accept(*rec.pd_first_token);
-            rec.grammar->confirm();
-        }
-    }
-
     if (impl_->config.model_spec.max_draft_tokens > 0U && adopted.has_draft_context) {
         rec.spec_state.reset(impl_->config.model_spec.max_draft_tokens);
     } else {
         rec.spec_state.reset(0U);
     }
 
-    auto merge_patch = [](context::ContextStepPatch& dst, const context::ContextStepPatch& src) {
-        dst.device_page_writes.insert(dst.device_page_writes.end(),
-                                      src.device_page_writes.begin(), src.device_page_writes.end());
-        dst.host_page_writes.insert(dst.host_page_writes.end(),
-                                    src.host_page_writes.begin(), src.host_page_writes.end());
-        dst.state_bindings.insert(dst.state_bindings.end(),
-                                  src.state_bindings.begin(), src.state_bindings.end());
-        dst.record_ops.insert(dst.record_ops.end(), src.record_ops.begin(), src.record_ops.end());
-    };
-    merge_patch(rep.pending_patch, adopted.admit_patch);
+    impl_->stats.reused_prompt_tokens += adopted.cached_prompt_tokens;
+    auto& request = impl_->requests.emplace(id, std::move(rec)).first->second;
+    if (now_ns != 0) impl_->cycle_time_ns = now_ns;
+    if (impl_->finish_if_import_terminated(request)) return id;
+
+    append_step_patch(rep.pending_patch, adopted.admit_patch);
     for (std::size_t c = 1; c < rep.cp_pending_patches.size() && c < adopted.cp_admit_patches.size();
          ++c) {
-        merge_patch(rep.cp_pending_patches[c], adopted.cp_admit_patches[c]);
+        append_step_patch(rep.cp_pending_patches[c], adopted.cp_admit_patches[c]);
     }
-
-    impl_->stats.reused_prompt_tokens += adopted.cached_prompt_tokens;
-    impl_->requests.emplace(id, std::move(rec));
     rep.active_ids.push_back(id);
     return id;
 }
 
-bool EngineCore::cancel(model::RequestId request_id) {
+bool EngineCore::cancel(model::RequestId request_id, std::uint64_t now_ns) {
     const auto it = impl_->requests.find(request_id);
     if (it == impl_->requests.end()) return false;
     auto& req = it->second;
@@ -2625,6 +2573,7 @@ bool EngineCore::cancel(model::RequestId request_id) {
     auto& rep            = impl_->replicas[req.local_replica_idx];
 
     if (req.in_flight_count == 0) {
+        if (now_ns != 0) impl_->cycle_time_ns = now_ns;
         impl_->finish_request_by_id(request_id, FinishReason::Cancelled,
                                     impl_->safe_fence_for_replica(rep.replica_id));
         Impl::advance_all_cp_epochs(rep);
@@ -2666,7 +2615,7 @@ std::optional<RequestStatusView> EngineCore::request_status(model::RequestId id)
 }
 
 bool EngineCore::tick(std::uint64_t now_ns) {
-    impl_->last_tick_ns = now_ns;
+    impl_->cycle_time_ns = now_ns;
     bool progressed     = false;
 
     if (impl_->poll_and_process_outcomes(now_ns)) progressed = true;

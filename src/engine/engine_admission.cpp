@@ -306,6 +306,23 @@ bool EngineCore::Impl::start_async_promote_for_request(ReplicaState& rep, Reques
     return true;
 }
 
+bool EngineCore::Impl::finish_if_import_terminated(RequestRecord& req) {
+    if (req.pd_first_token && req.tokens.size() == req.prompt_len) {
+        if (const auto* error = req.try_grammar_token(*req.pd_first_token)) {
+            finish_request_by_id(req.id, FinishReason::Error,
+                                 safe_fence_for_replica(req.replica_id), error);
+            return true;
+        }
+        if (req.grammar) req.grammar->confirm();
+        req.tokens.push_back(*req.pd_first_token);
+    }
+    if (req.grammar && req.grammar->is_terminated()) {
+        finish_request_by_id(req.id, FinishReason::Eos, safe_fence_for_replica(req.replica_id));
+        return true;
+    }
+    return false;
+}
+
 bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model::RequestId>& q) {
     while (!q.empty()) {
         const model::RequestId id = q.front();
@@ -412,47 +429,14 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             (void)rep.cp_stores[c]->attach_prefix(cseq, cm, &cp_admit_patches[c]);
             req.cp_seq_ids.push_back(cseq);
         }
-        req.table_row               = attach->table_row;
-        req.penalties_reset_pending = true;
-        req.published_blocks        = match.matched_blocks;
-        req.replay_tokens_pending = match.exact_replay_tokens;
-        req.last_prefix_key =
-            (match.matched_blocks > 0 && match.matched_blocks <= keys.size())
-                ? keys[match.matched_blocks - 1]
-                : context::PrefixKey{};
-        if (req.imported_from_pd) {
-            const std::uint32_t matched_toks = match.matched_blocks * block_tokens;
-            req.kv_computed_tokens =
-                std::min<std::uint32_t>(req.prompt_len, std::max(matched_toks, req.pd_imported_tokens));
-            req.kv_scheduled_tokens  = req.kv_computed_tokens;
-            req.cached_prompt_tokens = req.kv_computed_tokens;
-            if (req.pd_first_token.has_value() && req.tokens.size() == req.prompt_len) {
-                req.tokens.push_back(*req.pd_first_token);
-                if (req.grammar) {
-                    req.grammar->accept(*req.pd_first_token);
-                    req.grammar->confirm();
-                }
-            }
-            req.phase = (req.kv_computed_tokens < req.prompt_len || req.replay_tokens_pending > 0)
-                            ? RequestPhase::Prefilling
-                            : RequestPhase::Decoding;
-        } else {
-            req.kv_computed_tokens   = match.matched_blocks * block_tokens;
-            req.kv_scheduled_tokens  = req.kv_computed_tokens;
-            req.cached_prompt_tokens = std::min<std::uint32_t>(req.prompt_len, req.kv_computed_tokens);
-            stats.reused_prompt_tokens += req.cached_prompt_tokens;
-            req.phase = (req.kv_computed_tokens < req.total_tokens() || req.replay_tokens_pending > 0)
-                            ? RequestPhase::Prefilling
-                            : RequestPhase::Decoding;
-        }
-
-        // Build high-value CapturePlan (System/Tools + Radix forks + confirmed repeats + SparseStride).
-        build_capture_plan(rep, req, match);
-
-        const std::uint32_t init_needed = ceil_blocks(
-            std::min<std::uint32_t>(
-                req.total_tokens(),
-                req.kv_computed_tokens + config.scheduler.max_prefill_tokens_per_step),
+        const auto matched_tokens = match.matched_blocks * block_tokens;
+        const auto cached = req.imported_from_pd
+                                ? std::min(req.prompt_len, std::max(matched_tokens, req.pd_imported_tokens))
+                                : matched_tokens;
+        const auto initial_tokens = req.total_tokens() +
+            (req.imported_from_pd && req.pd_first_token && req.tokens.size() == req.prompt_len ? 1U : 0U);
+        const auto init_needed = ceil_blocks(
+            std::min(initial_tokens, cached + config.scheduler.max_prefill_tokens_per_step),
             block_tokens);
         if (!ensure_tail_blocks(rep, req, init_needed, &admit_patch, &cp_admit_patches)) {
             const auto rel_fence = current_compute_fence(rep.completed_epochs.compute_epoch);
@@ -463,13 +447,7 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
                 }
             }
             req.cp_seq_ids.clear();
-            req.seq_id               = context::kInvalidId;
-            req.kv_computed_tokens   = 0;
-            req.kv_scheduled_tokens  = 0;
-            req.cached_prompt_tokens = 0;
-            req.published_blocks     = 0;
-            req.table_row            = context::kInvalidIndex;
-            req.capture_plan.clear();
+            req.seq_id = context::kInvalidId;
             if (rep.active_ids.empty() && flight_window.empty()) {
                 finish_request_by_id(id, FinishReason::Error,
                                      safe_fence_for_replica(rep.replica_id),
@@ -480,6 +458,28 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             return false;
         }
 
+        // Commit the admission only once its initial writable tail is secured.
+        req.table_row               = attach->table_row;
+        req.penalties_reset_pending = true;
+        req.published_blocks        = match.matched_blocks;
+        req.replay_tokens_pending = match.exact_replay_tokens;
+        req.last_prefix_key =
+            (match.matched_blocks > 0 && match.matched_blocks <= keys.size())
+                ? keys[match.matched_blocks - 1]
+                : context::PrefixKey{};
+        req.kv_computed_tokens   = cached;
+        req.kv_scheduled_tokens  = cached;
+        req.cached_prompt_tokens = std::min(req.prompt_len, cached);
+        if (req.imported_from_pd) {
+            if (finish_if_import_terminated(req)) continue;
+        } else {
+            stats.reused_prompt_tokens += req.cached_prompt_tokens;
+        }
+        const auto prefill_end = req.imported_from_pd ? req.prompt_len : req.total_tokens();
+        req.phase = (cached < prefill_end || req.replay_tokens_pending > 0)
+                        ? RequestPhase::Prefilling
+                        : RequestPhase::Decoding;
+        build_capture_plan(rep, req, match);
         append_step_patch(rep.pending_patch, admit_patch);
         for (std::size_t c = 1; c < rep.cp_stores.size(); ++c) {
             append_step_patch(rep.cp_pending_patches[c], cp_admit_patches[c]);

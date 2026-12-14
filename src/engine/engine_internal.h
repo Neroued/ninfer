@@ -148,7 +148,22 @@ struct EngineCore::Impl {
         AdaptiveSpecState spec_state{};
         std::uint32_t in_flight_count       = 0;
         model::StepId deferred_release_fence = 0;
-        bool pending_constraint_dead_end    = false;
+        const char* pending_grammar_error = nullptr;
+
+        // try_accept rolls back tentative matcher and state on every failure.
+        [[nodiscard]] const char* try_grammar_token(TokenId token) noexcept {
+            if (!grammar) return nullptr;
+            switch (grammar->try_accept(token)) {
+            case text::GrammarAcceptStatus::Ok: return nullptr;
+            case text::GrammarAcceptStatus::Terminated:
+                return "Grammar matcher already terminated";
+            case text::GrammarAcceptStatus::StateViolation:
+                return "Selected token violates grammar state";
+            case text::GrammarAcceptStatus::GrammarViolation:
+                return "Selected token violates grammar";
+            }
+            return "Grammar acceptance failed";
+        }
 
         // Hybrid cache capture plan & in-flight capture bookkeeping:
         std::vector<PlannedCapture> capture_plan{};
@@ -277,7 +292,7 @@ struct EngineCore::Impl {
     void finalize_deferred_sequence_release(ReplicaState& rep, RequestRecord& req);
     void enter_fatal_state(std::string reason);
     [[nodiscard]] std::optional<ExportedPrefillContext> export_prefill_sequence(ReplicaState& rep, RequestRecord& req);
-    std::uint64_t last_tick_ns              = 0;
+    std::uint64_t cycle_time_ns              = 0;
     std::uint64_t last_observed_preemptions = 0;
     void finish_request_by_id(model::RequestId req_id, FinishReason reason,
                               model::StepId fence_step, std::string error_msg = {});
@@ -297,6 +312,7 @@ struct EngineCore::Impl {
     count_envelope_pending_decisions(const model::CollectiveEnvelope& env) const noexcept;
     [[nodiscard]] bool
     envelope_will_pause_for_decision(const model::CollectiveEnvelope& env) const noexcept;
+    void fit_vision_window(const ReplicaState& rep, ReplicaOffer& offer) const;
     bool try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill = nullptr);
 
     // Admission, vision pins, preemption & promoting (engine_admission.cpp):
@@ -319,6 +335,7 @@ struct EngineCore::Impl {
                                          const context::PrefixMatch& match);
     bool finish_admitting_request(ReplicaState& rep, RequestRecord& req,
                                   std::deque<model::RequestId>* source_queue);
+    bool finish_if_import_terminated(RequestRecord& req);
     bool admit_one_from_queue(ReplicaState& rep, std::deque<model::RequestId>& q);
     void admit_requests();
 

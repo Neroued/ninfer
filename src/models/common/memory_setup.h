@@ -60,6 +60,7 @@ struct GraphCaptureInputs {
     std::uint32_t local_layers;
     bool owns_lm_head;
     std::span<const std::uint32_t> decode_buckets;
+    std::uint32_t max_graph_executables = 0U;
 };
 
 struct GraphCapturePlan {
@@ -80,7 +81,27 @@ struct GraphCapturePlan {
     GraphCaptureMemorySpec memory;
     std::vector<Batch> batches;
     std::vector<Ragged> ragged;
+    bool warmup_extra_heads = true;
 };
+
+// Pure-CPU decode & ragged graph bucket builders.
+[[nodiscard]] std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch);
+[[nodiscard]] std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch);
+[[nodiscard]] std::vector<std::uint32_t> make_ragged_token_buckets(std::uint32_t max_prefill_tokens);
+[[nodiscard]] std::uint32_t select_ragged_token_bucket(std::uint32_t tokens,
+                                                       std::uint32_t max_prefill_tokens) noexcept;
+
+// Selects rank-invariant decode graph buckets honoring a device graph-executable budget.
+// When max_graph_executables == 0 or fine buckets fit in budget, returns fine buckets;
+// otherwise steps down to power-of-two buckets so hot working sets stay resident.
+[[nodiscard]] std::vector<std::uint32_t> select_qwen35_graph_buckets(
+    const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
+    std::uint32_t local_layers, std::uint32_t max_graph_executables,
+    std::span<const std::uint32_t> ragged_buckets, bool has_vision);
+[[nodiscard]] std::vector<std::uint32_t> select_qwen4_graph_buckets(
+    const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
+    std::uint32_t local_layers, std::uint32_t max_graph_executables,
+    model::PlePlacement placement, bool has_ple, std::uint32_t upload_slots);
 
 [[nodiscard]] GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& inputs,
                                                   std::span<const std::uint32_t> ragged_buckets,

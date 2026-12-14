@@ -40,8 +40,10 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;
     runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph && !offload_moe) {
-        runtime_desc.model_spec.graph_buckets =
-            common::make_fine_graph_buckets(config.max_batch_size);
+        runtime_desc.model_spec.graph_buckets = common::select_qwen4_graph_buckets(
+            config, topo, static_cast<std::uint32_t>(weights.layers.size()),
+            dev_ctx.properties().max_graph_executables, config.ple_placement,
+            model_cfg.text.ple.has_value(), ple::kUploadSlotCount);
     }
 
     runtime_desc.weight_arena_bytes              = weights.device_weight_bytes();
@@ -203,7 +205,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
 
     const auto graphs = common::plan_qwen4_graphs(
         {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-         runtime_desc.model_spec.graph_buckets},
+         runtime_desc.model_spec.graph_buckets, dev_ctx.properties().max_graph_executables},
         config.ple_placement, weights.owns_ple_layer, ple::kUploadSlotCount);
 
     // 1. Text Prefill warmup.
@@ -290,7 +292,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         const bool warm_spec = opts.speculative && runtime_desc.speculative_enabled;
         if (warm_spec) warm_eager(config.draft_tokens + 1U);
 
-        step_executor->warmup_capture_extra_heads = true;
+        step_executor->warmup_capture_extra_heads = graphs.warmup_extra_heads;
         for (const auto& batch : graphs.batches) {
             if (batch.verify_width > 1U && !warm_spec) continue;
             auto cmd = make_batched(batch.verify_width, batch.bucket, batch.masked_fold);
@@ -304,8 +306,9 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         report.decode_graph_ms = ms_since(t0);
     }
 
+    const std::size_t graphs_after = graph_suite.cached_entries();
     report.graphs_captured =
-        static_cast<std::uint32_t>(graph_suite.cached_entries() - graphs_before);
+        graphs_after >= graphs_before ? static_cast<std::uint32_t>(graphs_after - graphs_before) : 0U;
 
     // 3. Stage-0 producer Vision warmup.
     if (opts.vision && weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
@@ -513,7 +516,8 @@ public:
                            " body_misses=" + std::to_string(state_->graph_suite.body_misses()) +
                            " head_hits=" + std::to_string(state_->graph_suite.head_hits()) +
                            " head_misses=" + std::to_string(state_->graph_suite.head_misses()) +
-                           " cached=" + std::to_string(state_->graph_suite.cached_entries()) + ")");
+                           " cached=" + std::to_string(state_->graph_suite.cached_entries()) +
+                           " evictions=" + std::to_string(state_->graph_suite.evictions()) + ")");
         }
     }
 

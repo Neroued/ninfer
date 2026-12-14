@@ -334,7 +334,7 @@ void RowDecoder::decode(TokenBatch batch, std::span<std::uint16_t> output,
     };
     std::ranges::fill(errors_, nullptr);
     const auto active = std::min(errors_.size(), batch.ids.size());
-    if (active > 1)
+    if (active > 1 && batch.ids.size() >= 16U)
         team_->run_team(static_cast<std::uint32_t>(active), run, &job);
     else
         run(&job, 0, 1);

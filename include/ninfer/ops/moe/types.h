@@ -138,6 +138,8 @@ struct SharedExpertTerm {
     SharedExpertKind kind = SharedExpertKind::None;
     SharedExpertWeights weights{};
     Tensor coefficients; // Required Device FP32 [T] when kind == SharedExpertKind::Scaled
+    ActivationPolicy gate_up_policy = ActivationPolicy::A16Only;
+    ActivationPolicy down_policy    = ActivationPolicy::A16Only;
 };
 
 struct ExpertRoutes {

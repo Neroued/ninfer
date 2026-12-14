@@ -462,8 +462,10 @@ private:
         auto launch_shared_expert = [&]() {
             if (!need_shared) { return; }
             ops::SharedExpertTerm sh{};
-            sh.kind    = spec_.shared.kind;
-            sh.weights = *input.shared_weights;
+            sh.kind           = spec_.shared.kind;
+            sh.weights        = *input.shared_weights;
+            sh.gate_up_policy = spec_.shared.ffn.gate_up_policy;
+            sh.down_policy    = spec_.shared.ffn.down_policy;
             if (shared_coeff_live.data != nullptr) { sh.coefficients = shared_coeff_live; }
             ops::MoeExecOptions sh_opts{};
             sh_opts.validity = live_val;

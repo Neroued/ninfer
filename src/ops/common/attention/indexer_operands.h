@@ -29,10 +29,39 @@ struct ValidatedIndexerOperands {
     bool has_valid_columns        = false;
 };
 
-// Strictly O(1) workspace capacity independent of context length L:
-// Persistent split-pool candidate buffer for split-block low-concurrency long-context decode.
-[[nodiscard]] std::size_t compute_sparse_block_indexer_workspace_bytes(
-    SparseBlockIndexerGeometry geometry, std::int32_t max_queries, std::int32_t sm_count);
+// Descriptors scale with the query batch. Candidate storage is a fixed pool shared by
+// all waves. Neither depends on the number of pages or on live context lengths.
+struct IndexerTile {
+    int first, count, row, visible;
+    int base, splits;
+};
+
+struct IndexerPlan {
+    int active, cursor, slots;
+};
+
+struct IndexerWorkspace {
+    // A single weighted query has enough arithmetic per page to justify
+    // two reduction levels. Reserve the leaves and their disjoint parents.
+    static constexpr int leaf_count   = 128;
+    static constexpr int fan_in       = 8;
+    static constexpr int parent_count = leaf_count / fan_in;
+    static constexpr int tree_top_k   = 512;
+    static constexpr int query_width  = 32;
+    static constexpr int row_keys     = 960;
+    static constexpr int max_parts    = 32;
+
+    std::size_t metadata;
+    std::size_t candidates;
+};
+
+[[nodiscard]] IndexerWorkspace indexer_workspace(SparseBlockIndexerGeometry geometry, int queries,
+                                                 int sm_count, std::size_t l2);
+
+[[nodiscard]] std::size_t
+compute_sparse_block_indexer_workspace_bytes(SparseBlockIndexerGeometry geometry,
+                                             std::int32_t max_queries, std::int32_t sm_count,
+                                             std::size_t l2 = 0);
 
 [[nodiscard]] ValidatedIndexerOperands
 validate_sparse_block_indexer_batched(const Tensor& index_query, const Tensor& head_weights,

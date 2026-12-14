@@ -285,7 +285,7 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     const std::int32_t sms         = resolve_effective_sm_count(chip, sm_count);
     const std::int32_t eff_max_seg = std::min(max_tokens, max_segments);
     const bool is_mxfp8            = has_tier1_mma && is_mxfp8_kv_codec(codec);
-    // 1. Short-segment Split-KV partials (segments with len <= 16)
+    // 1. Short-segment Split-KV partials (segments with len <= 16) + Fast Path B1 (num_seqs == 1)
     const std::int32_t worst_short_splits = std::max(
         eff_max_seg,
         std::min(eff_max_seg * policy.max_splits_per_seq,
@@ -295,32 +295,43 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     const std::size_t short_partials = compute_partial_workspace_bytes(
         geometry.head_dim, geometry.query_heads, short_tok_w, worst_short_splits,
         worst_short_splits > 1);
-    // 2. Long-segment Tiled Split-KV partials (when narrow/unbalanced chunked prefill uses Split-KV)
-    const std::int32_t long_tile_r = has_tier1_mma ? (is_mxfp8 ? 128 : 64) : 8;
-    const std::int32_t min_long_tiles = std::max<std::int32_t>(1, div_up(min_tokens, long_tile_r));
+    std::size_t single_seq_grouped_partials = 0;
+    if (has_tier1_mma) {
+        const std::int32_t gcap =
+            std::min(max_tokens, policy.grouped_max_width[static_cast<std::size_t>(codec)]);
+        for (std::int32_t w = 1; w <= gcap; ++w) {
+            single_seq_grouped_partials = std::max(
+                single_seq_grouped_partials,
+                plan_causal_grouped_schedule(policy, geometry, codec, 1, w, sms).workspace_bytes);
+        }
+    }
+    // 2. Long-segment Tiled Split-KV partials (strictly monotonic in max_tokens & max_segments)
+    const std::int32_t long_tile_r    = has_tier1_mma ? (is_mxfp8 ? 128 : 64) : 8;
     const std::int32_t max_long_tiles = div_up(max_tokens, long_tile_r) + eff_max_seg;
-    std::int32_t worst_tiled_splits = 1;
+    std::int32_t worst_tiled_splits   = 1;
     if (has_tier1_mma && max_tokens > 16) {
-        const auto p_min = plan_causal_tiled_schedule(
-            policy, geometry, codec, max_tokens, min_long_tiles, sms, /*allow_4wave_mxfp8=*/true);
-        const auto p_max = plan_causal_tiled_schedule(
-            policy, geometry, codec, max_tokens,
-            std::max<std::int32_t>(1, div_up(max_tokens, long_tile_r)), sms,
-            /*allow_4wave_mxfp8=*/true);
-        worst_tiled_splits = std::max(p_min.split.pool_splits, p_max.split.pool_splits);
-        if (is_mxfp8 && max_long_tiles * geometry.query_heads < sms * 4) {
-            worst_tiled_splits = std::max(worst_tiled_splits, policy.tiled_max_splits);
+        const std::int32_t wave_limit = is_mxfp8 ? (sms * 4) : (sms * 2);
+        const std::int32_t max_q_tiles =
+            std::max<std::int32_t>(1, div_up(max_tokens, long_tile_r));
+        const std::int32_t split_tile_hi =
+            std::min(max_q_tiles, std::max<std::int32_t>(1, div_up(wave_limit, geometry.query_heads)));
+        for (std::int32_t t = 1; t <= split_tile_hi; ++t) {
+            const auto p = plan_causal_tiled_schedule(policy, geometry, codec, max_tokens, t, sms,
+                                                      /*allow_4wave_mxfp8=*/true);
+            worst_tiled_splits = std::max(worst_tiled_splits, p.split.pool_splits);
         }
     }
     const std::size_t tiled_partials = compute_partial_workspace_bytes(
         geometry.head_dim, geometry.query_heads, max_tokens, worst_tiled_splits,
         worst_tiled_splits > 1);
-    const std::size_t partials = std::max(short_partials, tiled_partials);
+    const std::size_t partials =
+        std::max({short_partials, single_seq_grouped_partials, tiled_partials});
 
     LayoutBuilder lb;
-    const std::size_t meta_descs =
-        static_cast<std::size_t>(eff_max_seg) + static_cast<std::size_t>(max_long_tiles) + 16U;
-    (void)lb.add(meta_descs * 16U, kAttentionWorkspaceAlign, "ragged_tile_meta");
+    (void)lb.add(64U + static_cast<std::size_t>(eff_max_seg) * 16U, kAttentionWorkspaceAlign,
+                 "ragged_short_meta");
+    (void)lb.add(static_cast<std::size_t>(max_long_tiles) * 16U, kAttentionWorkspaceAlign,
+                 "ragged_long_meta");
     if (partials > 0) {
         (void)lb.add(partials, kAttentionWorkspaceAlign, "ragged_partials");
     }

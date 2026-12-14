@@ -263,15 +263,40 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                                                           layer_idx, out, opts, exec.device_id());
     const auto kv_fmt = kv_format_from_track(track, opts.hadamard_k, opts.hadamard_v);
     const bool has_tier1 = sm12x_attn::sm12x_has_tier1_causal_mma(geometry, val.kv.codec);
-    const std::size_t req_ws = common::plan_causal_ragged_workspace_bytes(
-        target_hw::kChipProfile, target_attention::kPolicy, geometry, kv_fmt, batch.total_tokens,
-        batch.total_tokens, batch.num_seqs, batch.num_seqs, has_tier1, exec.multiprocessor_count());
+    const auto mod       = sm12x_attn::make_device_modifiers(opts, val.scale);
+    const bool tier1_ok  = (mod.logit_softcap == 0.0F && mod.sinks == nullptr) &&
+                          !val.kv.host_direct &&
+                          (val.kv.cp_size <= 1U || val.kv.codec == common::KvCodecKind::Int8G64 ||
+                           val.kv.codec == common::KvCodecKind::Fp8G128) &&
+                          val.kv.block_tokens >= 64U && has_tier1;
+    const std::int32_t sms = exec.multiprocessor_count();
+    std::size_t req_ws     = 0;
+    if (tier1_ok && batch.max_seqlen == 1 && batch.total_tokens == batch.num_seqs) {
+        req_ws = common::plan_causal_grouped_schedule(target_attention::kPolicy, geometry,
+                                                      val.kv.codec, batch.num_seqs, 1, sms)
+                     .workspace_bytes;
+    } else if (tier1_ok && batch.num_seqs == 1) {
+        const std::int32_t gcap =
+            target_attention::kPolicy.grouped_max_width[static_cast<std::size_t>(val.kv.codec)];
+        if (batch.total_tokens <= gcap) {
+            req_ws = common::plan_causal_grouped_schedule(target_attention::kPolicy, geometry,
+                                                          val.kv.codec, 1, batch.total_tokens, sms)
+                         .workspace_bytes;
+        } else {
+            req_ws = common::plan_causal_tiled_schedule(target_attention::kPolicy, geometry,
+                                                        val.kv.codec, batch.total_tokens, 0, sms)
+                         .workspace_bytes;
+        }
+    } else {
+        req_ws = common::plan_causal_ragged_workspace_bytes(
+            target_hw::kChipProfile, target_attention::kPolicy, geometry, kv_fmt, 1,
+            batch.total_tokens, 1, batch.num_seqs, tier1_ok, sms);
+    }
     auto scope   = workspace.scope();
     auto ws_span = workspace.alloc_bytes(req_ws, common::kAttentionWorkspaceAlign);
     sm12x_attn::launch_causal_ragged_attention(
-        q, k, v, batch, geometry, val, sm12x_attn::make_paged_kv_desc(track, val.kv),
-        sm12x_attn::make_device_modifiers(opts, val.scale), target_attention::kPolicy,
-        exec.multiprocessor_count(), ws_span.data, ws_span.bytes, out, cuda_stream_of(exec));
+        q, k, v, batch, geometry, val, sm12x_attn::make_paged_kv_desc(track, val.kv), mod,
+        target_attention::kPolicy, sms, ws_span.data, ws_span.bytes, out, cuda_stream_of(exec));
 }
 
 // ============================================================================

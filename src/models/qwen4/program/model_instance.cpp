@@ -270,7 +270,11 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
             for (const std::uint32_t bucket : runtime_desc.model_spec.graph_buckets) {
                 for (int p = 0; p < passes; ++p) {
                     run_step(make_batched(false, bucket, true, false));
-                    if (warm_spec) { run_step(make_batched(true, bucket, true, false)); }
+                }
+                if (warm_spec) {
+                    for (int p = 0; p < passes; ++p) {
+                        run_step(make_batched(true, bucket, true, false));
+                    }
                 }
             }
             step_executor->warmup_capture_extra_heads = false;

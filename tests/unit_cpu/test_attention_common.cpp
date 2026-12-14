@@ -258,3 +258,52 @@ TEST_CASE("FP64 Reference Oracle satisfies Hadamard orthogonality, SWA boundarie
     CHECK(out_causal[0] == doctest::Approx(0.0));
     CHECK(out_block[0] > 1.0);
 }
+
+TEST_CASE("attention_common: ragged workspace capacity is strictly monotonic in tokens and segments") {
+    ChipHardwareProfile spark{};
+    spark.sm_count = 48;
+    AttentionTargetPolicy policy{};
+    policy.grouped_max_width = {256, 256, 256, 80, 256, 80};
+    policy.tiled_max_splits  = 8;
+
+    const AttentionHeadGeometry q36{256, 16, 2};
+    const AttentionKvFormat fp8_kv{context::KvQuantFormat::Fp8Group128Ue8m0,
+                                   context::KvQuantFormat::Fp8Group128Ue8m0};
+    const std::size_t cap_1024_8 = plan_causal_ragged_workspace_bytes(
+        spark, policy, q36, fp8_kv, 1, 1024, 1, 8, /*has_tier1_mma=*/true, 48);
+    // Regression check: Spark0 Qwen3.6 MTP history calls T=1023, S=1 under a Z2 workspace sized
+    // for (max_tokens=1024, max_segments=8); smaller (T, S) must NEVER exceed the envelope capacity.
+    for (std::int32_t t : {1, 16, 17, 64, 80, 128, 129, 256, 512, 1023, 1024}) {
+        for (std::int32_t s : {1, 2, 4, 8}) {
+            if (s > t) { continue; }
+            const std::size_t exact =
+                plan_causal_ragged_workspace_bytes(spark, policy, q36, fp8_kv, t, t, s, s, true, 48);
+            const std::size_t range =
+                plan_causal_ragged_workspace_bytes(spark, policy, q36, fp8_kv, 1, t, 1, s, true, 48);
+            CHECK(exact <= cap_1024_8);
+            CHECK(range <= cap_1024_8);
+            CHECK(exact == range);
+        }
+    }
+    // Verify monotonic growth across token/segment grid for both FP8 and BF16 on Spark (48) & 5090 (170).
+    for (std::int32_t sms : {48, 170}) {
+        spark.sm_count = sms;
+        for (const auto& fmt : {fp8_kv, AttentionKvFormat{}}) {
+            std::size_t prev_t = 0;
+            for (std::int32_t t : {1, 16, 64, 128, 256, 512, 1024, 4096}) {
+                std::size_t prev_s = 0;
+                for (std::int32_t s : {1, 2, 4, 8, 16}) {
+                    if (s > t) { continue; }
+                    const std::size_t ws =
+                        plan_causal_ragged_workspace_bytes(spark, policy, q36, fmt, 1, t, 1, s, true, sms);
+                    CHECK(ws >= prev_s);
+                    prev_s = ws;
+                }
+                const std::size_t ws_s1 =
+                    plan_causal_ragged_workspace_bytes(spark, policy, q36, fmt, 1, t, 1, 1, true, sms);
+                CHECK(ws_s1 >= prev_t);
+                prev_t = ws_s1;
+            }
+        }
+    }
+}

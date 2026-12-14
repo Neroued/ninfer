@@ -351,9 +351,19 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     const auto& cmd        = ctx.command;
     const auto& exec       = ctx.compute_stream;
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
-    const std::int32_t W =
+    const std::int32_t max_w =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(st.config.draft_tokens + 1U));
+    std::int32_t W =
         is_spec ? std::max<std::int32_t>(static_cast<std::int32_t>(cmd.verify_width), si.verify_w)
                 : 1;
+    // DFlash2 runs a single parallel block pass and masks per-row extents via valid_columns,
+    // so snapping graphed verify width to max_w reuses the warmed graph without eager fallback
+    // or extra width captures when adaptive draft_budget shrinks or requests approach max_tokens.
+    if (is_spec && cmd.use_graph && st.config.enable_graph &&
+        !(si.coupled && si.domain_any_ragged) &&
+        st.config.speculative == model::SpeculativeKind::DFlash && W < max_w) {
+        W = max_w;
+    }
     const std::int32_t B_act = is_zero_src ? 0 : static_cast<std::int32_t>(cmd.work.size());
     std::int32_t B           = B_act;
     if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U) {
@@ -408,10 +418,7 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
                : (any_ms ? common::SamplingPathKind::CandidateMasked
                          : common::SamplingPathKind::FastGreedy);
 
-    const std::int32_t max_w =
-        std::max<std::int32_t>(1, static_cast<std::int32_t>(st.config.draft_tokens + 1U));
     const bool use_graph = cmd.use_graph && st.config.enable_graph &&
-                           (!is_spec || W == max_w) &&
                            !(si.coupled && (si.domain_any_ragged || si.max_tokens > T ||
                                             si.max_samp > B));
     const auto moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill

@@ -81,12 +81,39 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
 }
 
 std::string render_tool_definition(const ToolDefinition& tool) {
-    using Json  = RequestJson;
-    Json schema = Json::parse(tool.input_schema_json);
-    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", tool.strict}};
-    if (!tool.description.empty()) { function["description"] = tool.description; }
-    if (tool.input_examples_json) {
-        function["input_examples"] = Json::parse(*tool.input_examples_json);
+    using Json    = RequestJson;
+    Json function = Json::object();
+    const auto append = [&](ToolPromptField field) {
+        switch (field) {
+        case ToolPromptField::Name:
+            function["name"] = tool.name;
+            break;
+        case ToolPromptField::Description:
+            function["description"] = tool.description;
+            break;
+        case ToolPromptField::Parameters:
+            if (!tool.input_schema_json.empty()) {
+                function["parameters"] = Json::parse(tool.input_schema_json);
+            }
+            break;
+        case ToolPromptField::Strict:
+            function["strict"] = tool.strict;
+            break;
+        case ToolPromptField::InputExamples:
+            if (tool.input_examples_json) {
+                function["input_examples"] = Json::parse(*tool.input_examples_json);
+            }
+            break;
+        }
+    };
+    if (!tool.prompt_fields.empty()) {
+        for (ToolPromptField field : tool.prompt_fields) { append(field); }
+    } else {
+        append(ToolPromptField::Name);
+        if (!tool.description.empty()) { append(ToolPromptField::Description); }
+        if (!tool.input_schema_json.empty()) { append(ToolPromptField::Parameters); }
+        if (tool.input_examples_json) { append(ToolPromptField::InputExamples); }
+        if (tool.strict) { append(ToolPromptField::Strict); }
     }
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }

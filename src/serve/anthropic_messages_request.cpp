@@ -787,6 +787,22 @@ std::vector<ParsedTool> parse_tool_definitions(const Json& body) {
                 parsed.allowed_callers->push_back(caller.get<std::string>());
             }
         }
+        if (parsed.source == ToolSource::UserDefined) {
+            for (const auto& [key, value] : item.items()) {
+                if (value.is_null()) continue;
+                if (key == "name") {
+                    parsed.definition.prompt_fields.push_back(ToolPromptField::Name);
+                } else if (key == "description") {
+                    parsed.definition.prompt_fields.push_back(ToolPromptField::Description);
+                } else if (key == "input_schema") {
+                    parsed.definition.prompt_fields.push_back(ToolPromptField::Parameters);
+                } else if (key == "input_examples") {
+                    parsed.definition.prompt_fields.push_back(ToolPromptField::InputExamples);
+                } else if (key == "strict") {
+                    parsed.definition.prompt_fields.push_back(ToolPromptField::Strict);
+                }
+            }
+        }
         result.push_back(std::move(parsed));
     }
     return result;

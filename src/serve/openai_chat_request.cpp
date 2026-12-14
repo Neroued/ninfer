@@ -577,12 +577,10 @@ void parse_tools(const Json& body, GenerationRequest& output) {
             }
             tool.description = function.at("description").get<std::string>();
         }
-        if (!function.contains("parameters") || function.at("parameters").is_null()) {
-            tool.input_schema_json =
-                Json{{"type", "object"}, {"properties", Json::object()}}.dump();
-        } else if (!function.at("parameters").is_object()) {
-            bad_request("function parameters must be a JSON object", "tools");
-        } else {
+        if (function.contains("parameters") && !function.at("parameters").is_null()) {
+            if (!function.at("parameters").is_object()) {
+                bad_request("function parameters must be a JSON object", "tools");
+            }
             tool.input_schema_json = function.at("parameters").dump();
         }
         if (function.contains("strict") && !function.at("strict").is_null()) {
@@ -590,6 +588,18 @@ void parse_tools(const Json& body, GenerationRequest& output) {
                 bad_request("function strict must be a boolean", "tools");
             }
             tool.strict = function.at("strict").get<bool>();
+        }
+        for (const auto& [key, value] : function.items()) {
+            if (value.is_null()) continue;
+            if (key == "name") {
+                tool.prompt_fields.push_back(ToolPromptField::Name);
+            } else if (key == "description") {
+                tool.prompt_fields.push_back(ToolPromptField::Description);
+            } else if (key == "parameters") {
+                tool.prompt_fields.push_back(ToolPromptField::Parameters);
+            } else if (key == "strict") {
+                tool.prompt_fields.push_back(ToolPromptField::Strict);
+            }
         }
         output.tools.push_back(std::move(tool));
     }

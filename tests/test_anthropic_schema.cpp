@@ -455,12 +455,26 @@ int test_prompt_object_order() {
                      [](const ChatTurn& turn) { return turn.role == ninfer::ChatRole::Assistant; });
     const ninfer::PromptInput translated = prompt(request);
     const std::string expected_tool =
-        R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"object","properties":{"yankee":{"type":"integer"},"bravo":{"type":"boolean"}}}}},"strict":false}})";
+        R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"object","properties":{"yankee":{"type":"integer"},"bravo":{"type":"boolean"}}}}}}})";
     int failures = check(assistant != request.messages.end() && assistant->tool_calls.size() == 1 &&
                              assistant->tool_calls.front().arguments_json == original &&
                              translated.options.tool_jsons.size() == 1 &&
                              translated.options.tool_jsons.front() == expected_tool,
-                         "Anthropic request changed prompt-bearing object member order");
+                         "Anthropic request changed prompt-bearing object member order or synthesized strict");
+
+    const Json ordered_tools = Json::parse(
+        R"({"model":"claude-local","thinking":{"type":"disabled"},"max_tokens":32,"messages":[{"role":"user","content":"run"}],"tools":[)"
+        R"({"name":"bash","description":"Run a command","input_schema":{"type":"object","properties":{"cmd":{"type":"string"}}},"cache_control":{"type":"ephemeral"}},)"
+        R"({"description":"Reversed","input_schema":{"type":"object"},"input_examples":[{"x":1}],"strict":false,"name":"rev","eager_input_streaming":true})"
+        R"(]})");
+    const ninfer::PromptInput ordered_prompt = prompt(parse(ordered_tools).generation);
+    failures += check(
+        ordered_prompt.options.tool_jsons.size() == 2 &&
+            ordered_prompt.options.tool_jsons[0] ==
+                R"({"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}})" &&
+            ordered_prompt.options.tool_jsons[1] ==
+                R"({"type":"function","function":{"description":"Reversed","parameters":{"type":"object"},"input_examples":[{"x":1}],"strict":false,"name":"rev"}})",
+        "Anthropic tool declarations did not preserve received member order and explicit strict");
 
     const GenerationRequest reordered =
         parse_raw(R"({"alpha":{"yankee":2,"bravo":true},"zeta":"last"})");

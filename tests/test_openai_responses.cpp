@@ -639,8 +639,30 @@ int test_tools_and_effective_subset() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
-        "OpenAI Responses changed tool-schema member order before PromptInput");
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
+        "OpenAI Responses changed tool-schema member order or synthesized strict before PromptInput");
+
+    const Json preserved = Json::parse(
+        R"({"model":"m","input":"run","tools":[)"
+        R"({"type":"function","name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}},)"
+        R"({"type":"function","parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev"},)"
+        R"({"type":"function","name":"bare","description":null,"parameters":null,"strict":null})"
+        R"(]})");
+    const OpenAIResponsesCreateRequest preserved_request =
+        parse_openai_responses_create_request(preserved, limits());
+    const ninfer::PromptInput preserved_prompt =
+        to_prompt_input(preserved_request.prompt.generation, PromptOptionInputs{}, {});
+    failures += check(
+        preserved_prompt.options.tool_jsons.size() == 3 &&
+            preserved_prompt.options.tool_jsons[0] ==
+                R"({"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}})" &&
+            preserved_prompt.options.tool_jsons[1] ==
+                R"({"type":"function","function":{"parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev"}})" &&
+            preserved_prompt.options.tool_jsons[2] ==
+                R"({"type":"function","function":{"name":"bare"}})" &&
+            preserved_request.tools[0].at("strict") == false &&
+            preserved_request.tools[2].at("parameters").is_object(),
+        "OpenAI Responses prompt did not preserve received member order without altering canonical response echo");
     return failures;
 }
 
@@ -683,6 +705,15 @@ int test_namespace_tools() {
                           request.prompt.generation.tools[0].description ==
                               "Clock service\n\nRead the current time",
                       "namespace selection keeps all Engine declarations and shared context");
+    const ninfer::PromptInput ns_prompt =
+        to_prompt_input(request.prompt.generation, PromptOptionInputs{}, {});
+    failures += check(
+        ns_prompt.options.tool_jsons.size() == 2 &&
+            ns_prompt.options.tool_jsons[0] ==
+                R"({"type":"function","function":{"name":"mcp__clock__now","description":"Clock service\n\nRead the current time","parameters":{"type":"object"},"strict":false}})" &&
+            ns_prompt.options.tool_jsons[1] ==
+                R"({"type":"function","function":{"name":"mcp__weather__now","description":"Weather service"}})",
+        "namespace tools did not preserve prompt member order and namespace-only description");
     failures +=
         check(request.tool_identities.at("mcp__clock__now").name == "now" &&
                   request.tool_identities.at("mcp__clock__now").wire_namespace == "mcp__clock",

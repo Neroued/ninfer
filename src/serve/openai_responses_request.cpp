@@ -706,7 +706,8 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
         if (!item.at("parameters").is_object()) {
             bad_request("function parameters must be a JSON object", "tools");
         }
-        parameters = item.at("parameters");
+        parameters                          = item.at("parameters");
+        parsed.definition.input_schema_json = parameters.dump();
     }
     if (item.contains("strict") && !item.at("strict").is_null()) {
         if (!item.at("strict").is_boolean()) {
@@ -745,11 +746,35 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
                     "tool_output_schema_not_supported");
     }
 
-    parsed.definition.input_schema_json = parameters.dump();
-    parsed.canonical                    = {{"type", "function"},
-                                           {"name", identity.name},
-                                           {"parameters", parameters},
-                                           {"strict", parsed.definition.strict}};
+    bool has_description = false;
+    for (const auto& [key, value] : item.items()) {
+        if (value.is_null()) continue;
+        if (key == "name") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Name);
+        } else if (key == "description") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Description);
+            has_description = true;
+        } else if (key == "parameters") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Parameters);
+        } else if (key == "strict") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Strict);
+        }
+    }
+    if (!has_description && !parsed.definition.description.empty()) {
+        const auto name_it =
+            std::find(parsed.definition.prompt_fields.begin(),
+                      parsed.definition.prompt_fields.end(), ToolPromptField::Name);
+        parsed.definition.prompt_fields.insert(
+            name_it == parsed.definition.prompt_fields.end()
+                ? parsed.definition.prompt_fields.end()
+                : name_it + 1,
+            ToolPromptField::Description);
+    }
+
+    parsed.canonical = {{"type", "function"},
+                        {"name", identity.name},
+                        {"parameters", parameters},
+                        {"strict", parsed.definition.strict}};
     if (!function_description.empty()) {
         parsed.canonical["description"] = std::move(function_description);
     }

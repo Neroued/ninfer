@@ -77,6 +77,14 @@ struct ContentPart {
     std::optional<CacheBoundary> cache_boundary_after;
 };
 
+enum class ToolPromptField : std::uint8_t {
+    Name,
+    Description,
+    Parameters,
+    Strict,
+    InputExamples,
+};
+
 struct ToolDefinition {
     std::string name;
     std::string description;
@@ -85,6 +93,8 @@ struct ToolDefinition {
     bool strict = false;
     std::optional<std::string> input_examples_json;
     std::optional<CacheBoundary> cache_boundary_after;
+    // Received non-null prompt field order; empty falls back to canonical order in translate.cpp.
+    std::vector<ToolPromptField> prompt_fields;
 };
 
 struct ToolCall {

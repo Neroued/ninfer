@@ -525,8 +525,25 @@ int test_tools() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
-        "OpenAI Chat changed tool-schema member order before PromptInput");
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
+        "OpenAI Chat changed tool-schema member order or synthesized strict before PromptInput");
+
+    const Json preserved = Json::parse(
+        R"({"model":"qwen","messages":[{"role":"user","content":"run"}],"tools":[)"
+        R"({"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}},)"
+        R"({"type":"function","function":{"parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev","defer_loading":true}},)"
+        R"({"type":"function","function":{"name":"bare","description":null,"parameters":null,"strict":null}})"
+        R"(]})");
+    const ninfer::PromptInput preserved_prompt = prompt(parse(preserved).generation);
+    failures += check(
+        preserved_prompt.options.tool_jsons.size() == 3 &&
+            preserved_prompt.options.tool_jsons[0] ==
+                R"({"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}})" &&
+            preserved_prompt.options.tool_jsons[1] ==
+                R"({"type":"function","function":{"parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev"}})" &&
+            preserved_prompt.options.tool_jsons[2] ==
+                R"({"type":"function","function":{"name":"bare"}})",
+        "OpenAI Chat did not preserve received function member order, explicit strict, and omitted/null fields");
     return failures;
 }
 

@@ -304,7 +304,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
     float scaling_factor, float eps, std::int32_t num_groups, std::int32_t top_k_groups,
     DeviceValidity validity, bool trigger_pdl) {
     if (trigger_pdl && threadIdx.x == 0) { pdl::trigger_dependents(); }
-    pdl::wait_for_dependencies();
+    if constexpr (WarpsPerCta == 1) { pdl::wait_for_dependencies(); }
 
     const int warp = (WarpsPerCta == 1) ? 0 : (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;

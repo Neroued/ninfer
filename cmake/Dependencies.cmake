@@ -37,5 +37,8 @@ if(NINFER_BUILD_PRODUCT_SUPPORT)
   add_library(ninfer::httplib INTERFACE IMPORTED GLOBAL)
   target_include_directories(ninfer::httplib INTERFACE
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+  pkg_check_modules(HTTP_CODECS REQUIRED IMPORTED_TARGET GLOBAL zlib libzstd>=1.4)
+  target_compile_definitions(ninfer::httplib INTERFACE CPPHTTPLIB_ZLIB_SUPPORT CPPHTTPLIB_ZSTD_SUPPORT)
+  target_link_libraries(ninfer::httplib INTERFACE PkgConfig::HTTP_CODECS)
   add_subdirectory(third_party/spdlog)
 endif()

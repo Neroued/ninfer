@@ -32,6 +32,8 @@ struct PrepareOptions {
     // MultimodalPreprocessor performs single-pass literal_spans-protected segmented tokenization.
     bool defer_multimodal_tokenization = false;
     ModelSamplingDefaults sampling_defaults{};
+    // 0 = unlimited (for token counting). Generation passes max_context + 1 to stop early.
+    std::size_t max_prompt_tokens = 0;
 };
 
 struct MediaPlaceholderSpan {
@@ -72,6 +74,10 @@ struct PreparedPrompt {
     bool starts_in_reasoning       = false;
     bool tokenized                 = true;
     SamplingPreset sampling_defaults{};
+    std::optional<std::uint32_t> thinking_budget{};
+    std::vector<TokenId> reasoning_close_tokens{};
+    // True when tokenization stopped early because prompt exceeded PrepareOptions::max_prompt_tokens.
+    bool truncated_prompt_budget = false;
 
     [[nodiscard]] bool has_multimodal() const noexcept { return !media_refs.empty(); }
 };

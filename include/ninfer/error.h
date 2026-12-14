@@ -78,6 +78,9 @@ enum class RequestErrorKind : std::uint8_t {
     QueueTimeout,
     Cancelled,
     Unavailable,
+    ModelNotFound,
+    NotFound,
+    PayloadTooLarge,
 };
 
 enum class RequestErrorSource : std::uint8_t {

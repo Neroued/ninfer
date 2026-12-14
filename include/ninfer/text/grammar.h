@@ -104,6 +104,9 @@ public:
     void observe(bool timings, double prepare_seconds = 0.0) noexcept;
     void uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] ConstraintObservation observation() const;
+    // Forces `close_tokens` once `budget` reasoning tokens are consumed without `reasoning_close`.
+    void attach_thinking_budget(std::uint32_t budget, std::string_view reasoning_close,
+                                std::vector<TokenId> close_tokens);
 
 private:
     class Impl;
@@ -139,6 +142,10 @@ public:
                   std::string_view reasoning_close, std::string_view continuation,
                   std::unique_ptr<GrammarStateConstraint> state = {});
     [[nodiscard]] std::shared_ptr<const GrammarVocabulary> vocabulary() const;
+    // Unconstrained session that only enforces thinking_budget closure (zero mask cost until hit).
+    [[nodiscard]] std::unique_ptr<GrammarSession>
+    compile_thinking_budget(std::uint32_t budget, std::string_view reasoning_close,
+                            std::vector<TokenId> close_tokens);
 
 private:
     class Impl;

@@ -107,6 +107,10 @@ struct EngineConfig {
     // 0 = smart HybridCachePolicyConfig (recommended); >0 overrides sparse stride explicitly.
     std::uint32_t checkpoint_interval_blocks = 0;
     HybridCachePolicyConfig cache_policy{};
+    // Direct admission backpressure bounds (0 = disabled / unlimited).
+    std::size_t max_pending_requests      = 0;
+    std::size_t max_pending_prompt_tokens = 0;
+    std::uint64_t pending_queue_timeout_ns = 0;
 };
 
 struct RequestSpec {
@@ -138,6 +142,8 @@ struct RequestSpec {
     std::optional<TokenId> pd_first_token{};
     // Absolute local steady-clock deadline, stamped on receipt before asynchronous setup.
     std::optional<std::uint64_t> pd_lease_deadline_ns = std::nullopt;
+    std::optional<std::uint32_t> thinking_budget{};
+    std::vector<TokenId> reasoning_close_tokens{};
 };
 
 enum class RequestPhase : std::uint8_t {
@@ -203,6 +209,11 @@ struct RequestDeltaEvent {
     std::optional<ExportedPrefillContext> exported_prefill{};
     // Populated exclusively when finished == true.
     std::optional<RequestExecutionMetrics> metrics{};
+    // Emitted once when a queued request is admitted into active prefill.
+    bool admitted = false;
+    // Authoritative expanded prompt token count when known.
+    std::uint32_t prompt_tokens = 0;
+    std::optional<RequestErrorKind> error_kind{};
 };
 
 struct RequestStatusView {

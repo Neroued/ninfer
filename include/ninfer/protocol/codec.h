@@ -22,6 +22,17 @@ namespace ninfer::protocol {
 parse_openai_responses_request(std::string_view body, const ResponseStateStore* store = nullptr);
 [[nodiscard]] CanonicalRequest parse_anthropic_messages_request(std::string_view body,
                                                                 bool count_only = false);
+struct ApiErrorResponse {
+    int http_status = 500;
+    std::string error_type;
+    std::string code{};
+    std::string message;
+    std::string param{};
+};
+
+[[nodiscard]] ApiErrorResponse classify_request_error(const std::exception& error);
+[[nodiscard]] std::string encode_api_error_json(ApiFormat api, const ApiErrorResponse& err,
+                                                std::string_view request_id = {});
 [[nodiscard]] std::string encode_request_error(const std::exception& error);
 void validate_prompt_tokens(std::span<const TokenId> tokens, std::uint32_t vocab_size,
                             std::optional<TokenId> first_token = {});
@@ -73,6 +84,8 @@ void append_anthropic_sse_text_delta(std::string& out, std::uint32_t block_index
                                      std::string_view text_delta);
 void append_anthropic_sse_thinking_delta(std::string& out, std::uint32_t block_index,
                                          std::string_view thinking_delta);
+void append_anthropic_sse_signature_delta(std::string& out, std::uint32_t block_index,
+                                          std::string_view signature);
 void append_anthropic_sse_input_json_delta(std::string& out, std::uint32_t block_index,
                                            std::string_view partial_json);
 void append_anthropic_sse_block_stop(std::string& out, std::uint32_t block_index);
@@ -95,7 +108,8 @@ encode_openai_responses_response(const CanonicalCompletion& comp,
 [[nodiscard]] std::string encode_completion_response(ApiFormat api, const CanonicalCompletion& comp);
 
 [[nodiscard]] std::string encode_error_json(int http_status, std::string_view error_type,
-                                            std::string_view message);
+                                            std::string_view message,
+                                            std::string_view code = {});
 struct ModelCardInfo {
     std::string id;
     std::uint32_t max_model_len = 0;

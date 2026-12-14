@@ -64,6 +64,8 @@ struct MuxPrefillRequest {
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
     bool count_only = false;
     router::PrefillDispatch dispatch{};
+    std::optional<std::uint32_t> thinking_budget{};
+    std::vector<TokenId> reasoning_close_tokens{};
 };
 
 struct MuxPrefillManifest {
@@ -88,6 +90,8 @@ struct MuxPrefillManifest {
     std::uint32_t src_replica_id       = 0;
     // Worker-local ordering against ReplicaTelemetry::acked_export_seq.
     std::uint64_t export_seq           = 0;
+    // Authoritative expanded prompt token count (populated even on immediate hit_eos).
+    std::uint32_t expanded_prompt_token_count = 0;
 };
 
 struct MuxDecodeRequest {
@@ -127,6 +131,8 @@ struct MuxDecodeRequest {
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
     bool count_only = false;
     std::uint64_t lease_expires_in_ms = 0;
+    std::optional<std::uint32_t> thinking_budget{};
+    std::vector<TokenId> reasoning_close_tokens{};
 };
 
 struct MuxTokenChunk {
@@ -145,6 +151,13 @@ struct MuxErrorPayload {
     std::int32_t http_status = 500;
     std::string error_type;
     std::string message;
+    std::string error_code{};
+    std::string param{};
+};
+
+struct MuxAdmittedPayload {
+    std::uint32_t prompt_tokens        = 0;
+    std::uint32_t cached_prompt_tokens = 0;
 };
 
 struct MuxDisconnectPeer {
@@ -247,6 +260,9 @@ struct MuxDrainNotice {
 
 [[nodiscard]] std::vector<std::byte> encode_mux_stream_end(const MuxStreamEnd& m);
 [[nodiscard]] MuxStreamEnd decode_mux_stream_end(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_admitted(const MuxAdmittedPayload& m);
+[[nodiscard]] MuxAdmittedPayload decode_mux_admitted(std::span<const std::byte> data);
 
 [[nodiscard]] std::vector<std::byte> encode_mux_error(const MuxErrorPayload& m);
 [[nodiscard]] MuxErrorPayload decode_mux_error(std::span<const std::byte> data);

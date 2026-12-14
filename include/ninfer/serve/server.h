@@ -46,6 +46,10 @@ struct ServingConfig {
     std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
                        engine::RequestSpec&)>
         multimodal_hook{};
+    // Periodic SSE comment heartbeat while admitted prefill awaits first token (0 = disabled).
+    std::uint32_t sse_heartbeat_interval_ms = 15000;
+    // Aggregate live host vision staging cap across concurrent requests (0 = unlimited).
+    std::size_t max_vision_host_bytes       = std::size_t{256} << 20;
 };
 
 // Complete single-binary inference server (ninfer-serve):

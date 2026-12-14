@@ -47,6 +47,7 @@ public:
     ~PleDriver();
 
     [[nodiscard]] bool requires_handoff() const noexcept;
+    [[nodiscard]] bool is_host_ram() const noexcept;
     void run_device_lookup_batched(const Tensor& token_ids, const Tensor& valid_columns,
                                    const ops::PleTokenTailView& before, Tensor& embedding,
                                    const ExecutionView& exec) const;
@@ -62,7 +63,8 @@ public:
                                      std::span<const TokenTail> ple_prev_tails,
                                      std::span<const TokenId> initial_tokens,
                                      bool expect_device_append,
-                                     std::span<const std::uint32_t> valid_columns = {});
+                                     std::span<const std::uint32_t> valid_columns = {},
+                                     ExecutionView inline_upload_stream = {});
     [[nodiscard]] bool begin_ragged(std::uint32_t flight_slot, std::uint32_t total_tokens,
                                     std::span<const std::uint32_t> seg_offsets,
                                     std::span<const TokenTail> ple_prev_tails,
@@ -79,6 +81,7 @@ public:
     // view abandoned via cancel is fenced on the context's default compute stream.
     [[nodiscard]] std::optional<DeviceEmbeddingView> try_consume(std::uint32_t flight_slot);
     void mark_consumed(std::uint32_t flight_slot, ExecutionView compute_exec);
+    void mark_consumed_external(std::uint32_t flight_slot);
     void cancel(std::uint32_t flight_slot) noexcept;
     void cancel_all() noexcept;
     [[nodiscard]] bool is_retired(std::uint32_t flight_slot) const noexcept;

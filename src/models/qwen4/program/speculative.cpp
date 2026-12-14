@@ -254,6 +254,7 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
     };
     auto pre_fn = [&]() {
         auto sc = ws.scope();
+        run_spec_prepare_inputs(b, exec);
         BatchedTextStepInput bin{};
         bin.token_ids           = v_ids;
         bin.positions           = v_pos;
@@ -323,6 +324,9 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
     };
     auto suf_fn = [&]() {
         auto sc = ws.scope();
+        if (use_trunk_graph && ple_v.ready_event != nullptr) {
+            ple_v.ready_event->wait_external(exec);
+        }
         BatchedTextStepInput bin{};
         bin.token_ids            = v_ids;
         bin.positions            = v_pos;
@@ -342,6 +346,7 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
         bin.graph_capture_mode   = use_trunk_graph;
         bin.zero_source          = false;
         st.text_exec->forward_batched_suffix(bin, cont, ple_v.embedding, norm_wb, ws, exec);
+        if (use_trunk_graph) { ple_v.consumed_event->record_external(exec); }
     };
     if (use_trunk_graph) {
         (void)st.graph_suite.run_phase(suf_key, exec, suf_fn);

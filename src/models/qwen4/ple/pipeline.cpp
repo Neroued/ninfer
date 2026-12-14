@@ -25,6 +25,7 @@ struct Flight {
     bool copying = false;
     std::vector<TokenTail> tails;
     std::vector<std::uint32_t> offsets, valid;
+    ExecutionView inline_upload_stream{};
     DeviceEmbeddingView view{};
 
     // The worker publishes output and error with done. The program never reuses
@@ -45,6 +46,17 @@ public:
         : host_(std::in_place, table, eos, workers) {}
 
     PrepareService(DiskTable& table, TokenId eos) : disk_(&table), eos_(eos) {}
+
+    [[nodiscard]] bool is_host() const noexcept { return host_.has_value(); }
+
+    void decode_inline(Flight& f, std::span<std::uint16_t> output) noexcept {
+        try {
+            if (!f.cancelled.load(std::memory_order_relaxed)) {
+                host_->decode(f.batch(), output, f.cancelled);
+            }
+        } catch (...) { f.error = std::current_exception(); }
+        f.done.store(true, std::memory_order_release);
+    }
 
     void submit(Flight& f, std::span<std::uint16_t> output) {
         TaskPool::Task task = [this, &f, output] {
@@ -180,15 +192,38 @@ struct PleDriver::Handoff {
             f.batch().validate();
             f.key = key;
             f.cancelled.store(false, std::memory_order_relaxed);
-            f.error          = nullptr;
-            f.state          = State::Appending;
+            f.error                = nullptr;
+            f.inline_upload_stream = {};
+            f.state                = State::Appending;
             next_slot_cursor = static_cast<std::uint32_t>((idx + 1U) % flights.size());
             return &f;
         }
         return nullptr;
     }
 
-    void submit(Flight& f) { prepare.submit(f, uploads.host_output(f.slot, f.ids().size())); }
+    void submit(Flight& f, ExecutionView inline_upload_stream = {}) {
+        // Small Host RAM batches (MTP0 B<=64, DFlash2 B=1..8) decode in ~4-50 us in RAM;
+        // running inline avoids double TaskPool wakeup and poll-loop bubbles.
+        constexpr std::size_t kInlineHostMaxTokens = 64U;
+        if (prepare.is_host() && f.ids().size() <= kInlineHostMaxTokens) {
+            prepare.decode_inline(f, uploads.host_output(f.slot, f.ids().size()));
+            if (f.error) {
+                f.state = State::Failed;
+                return;
+            }
+            try {
+                f.view = inline_upload_stream.valid()
+                             ? uploads.upload_on_stream(f.slot, f.tokens, f.rows,
+                                                        inline_upload_stream)
+                             : uploads.upload(f.slot, f.tokens, f.rows);
+                f.state = State::Uploaded;
+            } catch (...) {
+                fail_transfer(f);
+            }
+            return;
+        }
+        prepare.submit(f, uploads.host_output(f.slot, f.ids().size()));
+    }
 
     // A slot has three possible owners: the decoder, transfer and the final
     // reader. Only this transition returns both halves of a flight to the pool.
@@ -204,10 +239,11 @@ struct PleDriver::Handoff {
             if (!failure) failure = {f.key, std::current_exception()};
             return;
         }
-        f.copying = false;
-        f.error   = nullptr;
-        f.view    = {};
-        f.state   = State::Idle;
+        f.copying              = false;
+        f.error                = nullptr;
+        f.inline_upload_stream = {};
+        f.view                 = {};
+        f.state                = State::Idle;
     }
 
     void advance_noexcept(Flight& f) noexcept {
@@ -218,7 +254,8 @@ struct PleDriver::Handoff {
                 if (!f.copied.ready()) return;
                 f.copying = false;
             }
-            if (f.state == State::Appending && f.filled == f.tokens) submit(f);
+            if (f.state == State::Appending && f.filled == f.tokens)
+                submit(f, f.inline_upload_stream);
             if (!f.done.load(std::memory_order_acquire)) return;
             if (f.state == State::Preparing) {
                 if (f.error) {
@@ -248,7 +285,8 @@ struct PleDriver::Handoff {
     void cancel(Flight& f) noexcept {
         if (f.state == State::Idle) return;
         f.cancelled.store(true, std::memory_order_relaxed);
-        if (f.state == State::Borrowed) {
+        if (f.state == State::Borrowed ||
+            (f.state == State::Uploaded && f.view.ready_event == nullptr)) {
             try {
                 uploads.mark_consumed(f.slot, ctx.compute_view());
             } catch (...) {
@@ -304,6 +342,10 @@ const GpuStepFailure& PleDriver::unrecoverable_error() const noexcept {
 
 bool PleDriver::requires_handoff() const noexcept { return handoff_ != nullptr; }
 
+bool PleDriver::is_host_ram() const noexcept {
+    return handoff_ != nullptr && handoff_->prepare.is_host();
+}
+
 void PleDriver::run_device_lookup_batched(const Tensor& ids, const Tensor& valid,
                                           const ops::PleTokenTailView& before, Tensor& embedding,
                                           const ExecutionView& exec) const {
@@ -322,17 +364,19 @@ void PleDriver::run_device_lookup_ragged(const Tensor& ids, const ops::RaggedBat
 
 bool PleDriver::begin_batched(std::uint32_t key, std::uint32_t rows, std::uint32_t tokens,
                               std::span<const TokenTail> tails, std::span<const TokenId> initial,
-                              bool append, std::span<const std::uint32_t> valid) {
+                              bool append, std::span<const std::uint32_t> valid,
+                              ExecutionView inline_upload_stream) {
     if (!handoff_) throw std::logic_error("PLE handoff is inactive");
     if (!rows || rows != tails.size() || initial.size() % rows || initial.size() / rows > tokens ||
         append != (initial.size() / rows < tokens))
         throw std::invalid_argument("invalid PLE batched prefix");
     auto* f = handoff_->begin(key, rows, tokens, tails, {}, valid);
     if (!f) return false;
-    f->filled = static_cast<std::uint32_t>(initial.size() / rows);
+    f->inline_upload_stream = inline_upload_stream;
+    f->filled               = static_cast<std::uint32_t>(initial.size() / rows);
     if (!append) {
         std::ranges::copy(initial, f->ids().begin());
-        handoff_->submit(*f);
+        handoff_->submit(*f, f->inline_upload_stream);
     } else if (f->filled) {
         for (std::size_t b = 0; b < rows; ++b)
             std::copy_n(initial.data() + b * f->filled, f->filled, f->ids().data() + b * tokens);
@@ -360,19 +404,23 @@ void PleDriver::append_device_tokens(std::uint32_t key, const Tensor& ids, std::
     if (!f || f->state != State::Appending) throw std::logic_error("no open PLE append");
     if (!count || count > f->tokens - f->filled)
         throw std::invalid_argument("invalid PLE append length");
-    const auto transfer = handoff_->ctx.transfer_view();
-    const auto width    = count * sizeof(TokenId);
+    const auto width = count * sizeof(TokenId);
     // Single-column vectors are dense. Slices of [tokens, rows] retain the parent pitch.
     const auto pitch = ids.ne[1] == 1 ? width : static_cast<std::size_t>(ids.nb[1]);
     const ConstMemorySpan source{static_cast<const std::byte*>(ids.data),
                                  pitch * (f->rows - 1) + width, ids.memory_kind, ids.device_id};
     const auto offset = f->filled * sizeof(TokenId);
     const auto dst    = f->inputs.span().subspan(offset, f->inputs.size() - offset);
-    f->produced.record(compute);
-    f->produced.wait(transfer);
+    // Small D2H on compute stream avoids cross-stream EventRecord/StreamWaitEvent WDDM latency
+    // (~35 us) so CPU wakes immediately after Proposal finishes while Prefix runs.
     try {
-        copy_rows_async(dst, f->tokens * sizeof(TokenId), source, pitch, width, f->rows, transfer);
-        f->copied.record(transfer); // The last record covers all appends on the same transfer stream.
+        if (f->rows == 1U) {
+            copy_bytes_async(dst.subspan(0, width), source.subspan(0, width), compute);
+        } else {
+            copy_rows_async(dst, f->tokens * sizeof(TokenId), source, pitch, width, f->rows,
+                            compute);
+        }
+        f->copied.record(compute);
     } catch (...) {
         handoff_->fail_transfer(*f);
         throw;
@@ -404,6 +452,13 @@ void PleDriver::mark_consumed(std::uint32_t key, ExecutionView compute) {
     auto* f = handoff_ ? handoff_->find(key) : nullptr;
     if (!f || f->state != State::Borrowed) throw std::logic_error("no borrowed PLE embedding");
     handoff_->uploads.mark_consumed(f->slot, compute);
+    f->state = State::Retiring;
+}
+
+void PleDriver::mark_consumed_external(std::uint32_t key) {
+    auto* f = handoff_ ? handoff_->find(key) : nullptr;
+    if (!f || f->state != State::Borrowed) throw std::logic_error("no borrowed PLE embedding");
+    handoff_->uploads.mark_consumed_external(f->slot);
     f->state = State::Retiring;
 }
 

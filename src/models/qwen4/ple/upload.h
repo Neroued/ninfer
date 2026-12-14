@@ -10,7 +10,7 @@ struct DeviceEmbeddingView {
     Tensor embedding;
     std::uint32_t upload_slot;
     const CompletionEvent* ready_event;
-    const CompletionEvent* consumed_event;
+    CompletionEvent* consumed_event;
 };
 
 // Each stable slot has one CPU producer and one compute stream consumer per use.
@@ -24,7 +24,10 @@ public:
     [[nodiscard]] std::span<std::uint16_t> host_output(std::uint32_t slot, std::size_t count);
     [[nodiscard]] DeviceEmbeddingView upload(std::uint32_t slot, std::uint32_t tokens,
                                              std::uint32_t rows);
+    [[nodiscard]] DeviceEmbeddingView upload_on_stream(std::uint32_t slot, std::uint32_t tokens,
+                                                       std::uint32_t rows, ExecutionView stream);
     void mark_consumed(std::uint32_t slot, ExecutionView compute);
+    void mark_consumed_external(std::uint32_t slot);
     // Poll during normal retirement, wait only during teardown.
     [[nodiscard]] bool release(std::uint32_t slot, bool blocking);
 
@@ -33,7 +36,7 @@ private:
         PinnedHostBuffer host;
         DeviceBuffer device;
         CompletionEvent ready, consumed;
-        bool uploaded = false, consumed_recorded = false;
+        bool uploaded = false, ready_recorded = false, consumed_recorded = false;
     };
 
     const DeviceContext& context_;

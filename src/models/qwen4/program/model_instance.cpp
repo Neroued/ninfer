@@ -70,7 +70,7 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.enable_prefix_cache = config.enable_prefix_cache;
     runtime_desc.enable_decode_overlap =
         config.enable_decode_overlap && (config.speculative == model::SpeculativeKind::None) &&
-        (rid.pp.size == 1U);
+        (rid.pp.size == 1U) && !(ple_driver != nullptr && ple_driver->is_host_ram());
 
     runtime_desc.text_resources.tokenizer_json        = weights.resources.tokenizer_json;
     runtime_desc.text_resources.tokenizer_config_json = weights.resources.tokenizer_config_json;

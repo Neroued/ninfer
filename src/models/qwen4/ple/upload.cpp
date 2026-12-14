@@ -39,8 +39,21 @@ DeviceEmbeddingView UploadSlots::upload(std::uint32_t index, std::uint32_t token
     const auto transfer = context_.transfer_view();
     copy_bytes_async(tensor.memory_span(), slot.host.span().subspan(0, bytes), transfer);
     slot.ready.record(transfer);
-    slot.uploaded = true;
+    slot.uploaded       = true;
+    slot.ready_recorded = true;
     return {tensor, index, &slot.ready, &slot.consumed};
+}
+
+DeviceEmbeddingView UploadSlots::upload_on_stream(std::uint32_t index, std::uint32_t tokens,
+                                                  std::uint32_t rows, ExecutionView stream) {
+    const auto bytes = host_output(index, std::size_t{tokens} * rows).size_bytes();
+    auto& slot       = slots_[index];
+    Tensor tensor(slot.device.span(), DType::BF16,
+                  {static_cast<int>(width_), static_cast<int>(tokens), static_cast<int>(rows)});
+    copy_bytes_async(tensor.memory_span(), slot.host.span().subspan(0, bytes), stream);
+    slot.uploaded       = true;
+    slot.ready_recorded = false;
+    return {tensor, index, nullptr, &slot.consumed};
 }
 
 void UploadSlots::mark_consumed(std::uint32_t index, ExecutionView compute) {
@@ -51,16 +64,24 @@ void UploadSlots::mark_consumed(std::uint32_t index, ExecutionView compute) {
     slot.consumed_recorded = true;
 }
 
+void UploadSlots::mark_consumed_external(std::uint32_t index) {
+    auto& slot = slots_.at(index);
+    if (!slot.uploaded || slot.consumed_recorded)
+        throw std::logic_error("PLE embedding has no outstanding consumer");
+    slot.consumed_recorded = true;
+}
+
 bool UploadSlots::release(std::uint32_t index, bool blocking) {
     auto& slot = slots_.at(index);
     if (!slot.uploaded) return true;
     if (blocking) {
-        slot.ready.synchronize();
+        if (slot.ready_recorded) slot.ready.synchronize();
         if (slot.consumed_recorded) slot.consumed.synchronize();
-    } else if (!slot.ready.ready() || (slot.consumed_recorded && !slot.consumed.ready())) {
+    } else if ((slot.ready_recorded && !slot.ready.ready()) ||
+               (slot.consumed_recorded && !slot.consumed.ready())) {
         return false;
     }
-    slot.uploaded = slot.consumed_recorded = false;
+    slot.uploaded = slot.ready_recorded = slot.consumed_recorded = false;
     return true;
 }
 

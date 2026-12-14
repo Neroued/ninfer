@@ -69,7 +69,8 @@ struct MoeTokenLayout {
     void forward(const MoeFfnWeights& weights, ExpertBankId bank, const Tensor& norm, float epsilon,
                  comm::MoeBackend& backend, std::size_t backend_bytes, Tensor residual, int tokens,
                  int slot_tokens, ops::MoeTokenValidity validity, bool sp_active, bool replicated,
-                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec) const;
+                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec,
+                 const std::uint32_t* active_tokens_dev = nullptr) const;
 
 private:
     const model::RankIdentity& rank_;

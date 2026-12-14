@@ -366,6 +366,10 @@ private:
         } else if (take_local == chunk_slot) {
             x_slot              = x_live;
             route_opts.validity = live_val;
+            if (off == 0U && take_local == static_cast<std::uint32_t>(input.hidden.ne[1]) &&
+                input.exec_options.active_tokens_dev != nullptr) {
+                route_opts.active_tokens_dev = input.exec_options.active_tokens_dev;
+            }
         } else {
             x_slot = alloc_2d(arena, DType::BF16, spec_.hidden_size, chunk_slot);
             const auto slot = x_slot.memory_span();

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,6 +18,7 @@
 
 namespace ninfer {
 class ExecutionView;
+struct DeviceContext;
 } // namespace ninfer
 
 namespace ninfer::comm {
@@ -178,7 +180,12 @@ public:
                          std::chrono::steady_clock::time_point /*deadline*/) {}
     virtual void warmup(const ExecutionView* /*exec*/) {}
     virtual void set_active(bool /*active*/) noexcept {}
-    virtual void check() {}
+    // Host-side failure latch, also observable when a graph replay bypasses enqueue().
+    [[nodiscard]] virtual std::exception_ptr async_error() const noexcept { return {}; }
+    virtual void check() {
+        if (auto error = async_error()) { std::rethrow_exception(error); }
+    }
+    // Wake blocked streams. Keep their backing storage alive until the caller retires them.
     virtual void abort() noexcept {}
     virtual void close(std::chrono::steady_clock::time_point /*deadline*/) {}
 
@@ -209,6 +216,12 @@ public:
     virtual void variable_all_to_all(const DeviceVarlenAllToAll& desc, const ExecutionView* exec,
                                      CommExecutionHint hint = {})                = 0;
 };
+
+// Bound the wait for outstanding stream users before graceful close. On failure, abort
+// the entire set before waiting for those users to exit or releasing any group storage.
+void close_collective_groups(std::span<const std::unique_ptr<CollectiveGroup>> groups,
+                             std::atomic<bool>& stop, const DeviceContext& device,
+                             std::chrono::steady_clock::time_point deadline) noexcept;
 
 // RAII owner for CollectiveGroup::register_window.
 class ScopedSymmetricWindow {

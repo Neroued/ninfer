@@ -343,8 +343,10 @@ void GpuExecutionBackend::cancel_dispatched_flights() noexcept {
 namespace {
 
 std::string describe_failure(const GpuStepFailure& failure) {
-    const auto prefix = "Unrecoverable GPU reader failure in flight slot " +
-                        std::to_string(failure.flight_slot) + ": ";
+    const auto prefix = failure.flight_slot == UINT32_MAX
+                            ? "Unrecoverable collective failure: "
+                            : "Unrecoverable GPU reader failure in flight slot " +
+                                  std::to_string(failure.flight_slot) + ": ";
     try {
         std::rethrow_exception(failure.cause);
     } catch (const std::exception& ex) {
@@ -393,14 +395,16 @@ GpuExecutionBackend::~GpuExecutionBackend() {
                 drained = false;
             }
         }
-        if (const auto* failure = executor_.unrecoverable_error()) {
+        if (drained) { break; }
+        // A collective abort wakes GPU work but does not retire independent host readers.
+        if (const auto* failure = executor_.unrecoverable_error();
+            failure && failure->flight_slot != UINT32_MAX) {
             try {
                 log::error("gpu", describe_failure(*failure) +
                                       ". Stopping teardown wait with unretired readers.");
             } catch (...) {}
             break;
         }
-        if (drained) { break; }
         const auto now = Clock::now();
         if (now >= next_warn) {
             try {
@@ -570,6 +574,7 @@ std::vector<model::DecisionNeeded> GpuExecutionBackend::poll_decisions(std::uint
             continue;
         }
         if (auto dec = executor_.poll_decision(flight.command, now_ns)) {
+            if (executor_.unrecoverable_error()) { return {}; }
             flight.decision_emitted = true;
             out.push_back(std::move(*dec));
         }
@@ -620,17 +625,29 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
         fatal_error_ = std::move(error);
         cancel_dispatched_flights();
         model::StepOutcome err_out;
-        err_out.step_id      = flight.command.step_id;
-        err_out.flight_slot  = flight.command.flight_slot;
-        err_out.replica_id   = flight.command.replica_id;
-        err_out.completed_ns = now_ns;
-        err_out.error        = fatal_error_;
+        err_out.step_id        = flight.command.step_id;
+        err_out.flight_slot    = flight.command.flight_slot;
+        err_out.replica_id     = flight.command.replica_id;
+        err_out.completed_ns   = now_ns;
+        err_out.tokens_ready   = false;
+        err_out.device_retired = false;
+        err_out.error          = fatal_error_;
         outcomes.push_back(std::move(err_out));
     };
     const auto reader_failed = [&] {
         const auto* failure = executor_.unrecoverable_error();
         if (!failure) { return false; }
-        report_error(flights_.at(failure->flight_slot), describe_failure(*failure));
+        // Transport errors affect every flight. Report on the oldest active step. With
+        // no flights the latched error will reject the next submission directly.
+        if (failure->flight_slot == UINT32_MAX) {
+            for (const auto idx : active_indices_) {
+                if (!flights_[idx].active) { continue; }
+                report_error(flights_[idx], describe_failure(*failure));
+                break;
+            }
+        } else {
+            report_error(flights_.at(failure->flight_slot), describe_failure(*failure));
+        }
         return true;
     };
     if (reader_failed()) { return outcomes; }
@@ -666,6 +683,9 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
                 prefix_retired = false;
                 continue;
             }
+            // A transport can publish a failure and release a blocked graph between
+            // the initial check and event readiness. Never decode such a graph's output.
+            if (reader_failed()) { return outcomes; }
             model::StepOutcome tok_out;
             tok_out.step_id        = flight.command.step_id;
             tok_out.flight_slot    = flight.command.flight_slot;

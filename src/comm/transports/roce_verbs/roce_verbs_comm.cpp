@@ -1,4 +1,5 @@
 #include "comm/internal_plugins.h"
+#include "comm/transports/warmup.h"
 #include "comm/transports/roce_verbs/rdma.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
@@ -63,7 +64,7 @@ class RoceVerbsCollectiveGroup final : public CollectiveGroup {
 public:
     explicit RoceVerbsCollectiveGroup(const CommGroupCreateParams& params)
         : description_(params.description), rank_(params.local_group_rank),
-          device_id_(params.device_id), locality_(params.locality) {
+          device_id_(params.device_id), locality_(params.locality), stop_(params.stop) {
         if (description_.members.size() != 2) {
             throw std::invalid_argument("roce_verbs currently requires 2-rank groups");
         }
@@ -135,8 +136,8 @@ public:
 
         auto& eng = shared_progress_engine();
         eng.attach(*small_link_);
-        eng.attach(*bulk_link_);
         attached_ = true;
+        eng.attach(*bulk_link_);
         eng.ensure_started();
     }
 
@@ -149,48 +150,40 @@ public:
         DeviceBuffer dst(device_id_, 256U << 10);
         src.fill(0);
         dst.fill(0);
-        // Prime small (single-rail + dual-rail), 32..64 KiB boundary, and bulk paths cleanly.
-        for (std::size_t bytes :
-             {std::size_t(256), std::size_t(10240), std::size_t(40960), std::size_t(131072)}) {
-            CollectiveCall call{Collective::AllReduce, DType::BF16, bytes / 2U, Reduction::Sum, 0};
-            enqueue(call, src.span().subspan(0, bytes), dst.span().subspan(0, bytes), exec,
-                    CommExecutionHint{0, false, false});
-        }
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(*exec)));
-        check();
+        detail::warmup_collectives(*this, cuda_stream_of(*exec), stop_, [&] {
+            // Prime small (single-rail + dual-rail), 32..64 KiB boundary, and bulk paths cleanly.
+            for (std::size_t bytes :
+                 {std::size_t(256), std::size_t(10240), std::size_t(40960), std::size_t(131072)}) {
+                CollectiveCall call{Collective::AllReduce, DType::BF16, bytes / 2U, Reduction::Sum, 0};
+                enqueue(call, src.span().subspan(0, bytes), dst.span().subspan(0, bytes), exec,
+                        CommExecutionHint{0, false, false});
+            }
+        });
     }
 
     void set_active(bool active) noexcept override { shared_progress_engine().set_active(active); }
-    void check() override { shared_progress_engine().check(); }
+    [[nodiscard]] std::exception_ptr async_error() const noexcept override {
+        return shared_progress_engine().async_error();
+    }
 
     void abort() noexcept override {
-        if (small_link_) { small_link_->signal_abort(); }
-        if (bulk_link_) { bulk_link_->signal_abort(); }
+        small_link_->signal_abort();
+        bulk_link_->signal_abort();
         if (attached_) {
             auto& eng = shared_progress_engine();
-            if (small_link_) { eng.detach(*small_link_); }
-            if (bulk_link_) { eng.detach(*bulk_link_); }
+            eng.detach(*small_link_);
+            eng.detach(*bulk_link_);
             attached_ = false;
         }
-        {
-            std::lock_guard<std::mutex> lock(win_mu_);
-            if (bulk_link_) {
-                for (auto& [id, buf] : owned_windows_) {
-                    (void)buf;
-                    bulk_link_->unregister_window(SymmetricWindowHandle{id, {}, nullptr});
-                }
-            }
-            owned_windows_.clear();
-        }
-        if (small_link_) { small_link_->close(); }
-        if (bulk_link_) { bulk_link_->close(); }
+        // Revoke DMA before window owners can go away. Link control, staging and
+        // owned window storage remain allocated until the owner retires the streams.
+        small_link_->close();
+        bulk_link_->close();
     }
 
     void close(std::chrono::steady_clock::time_point deadline) override {
-        while ((small_link_ && small_link_->pending()) || (bulk_link_ && bulk_link_->pending())) {
-            if (std::chrono::steady_clock::now() >= deadline) { break; }
-            std::this_thread::yield();
-        }
+        if (!attached_) { return; }
+        shared_progress_engine().drain(*small_link_, *bulk_link_, deadline);
         abort();
     }
 
@@ -474,6 +467,7 @@ private:
     std::uint32_t rank_     = 0;
     std::int32_t device_id_ = 0;
     Locality locality_{};
+    std::shared_ptr<std::atomic<bool>> stop_;
     std::vector<Port> ports_;
     std::unique_ptr<Link> small_link_;
     std::unique_ptr<Link> bulk_link_;

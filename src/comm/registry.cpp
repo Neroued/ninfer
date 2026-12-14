@@ -3,13 +3,63 @@
 #include "ninfer/comm/moe.h"
 #include "ninfer/comm/transfer.h"
 
+#if NINFER_HAS_GPU
+#include "ninfer/core/device.h"
+#endif
+
 #include <algorithm>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ninfer::comm {
+
+void close_collective_groups(std::span<const std::unique_ptr<CollectiveGroup>> groups,
+                             std::atomic<bool>& stop, const DeviceContext& device,
+                             std::chrono::steady_clock::time_point deadline) noexcept {
+#if NINFER_HAS_GPU
+    constexpr StreamDomain domains[] = {StreamDomain::Compute, StreamDomain::Pipeline,
+                                        StreamDomain::Comm, StreamDomain::Transfer};
+#else
+    (void)device;
+#endif
+    try {
+#if NINFER_HAS_GPU
+        if (!groups.empty()) {
+            device.bind_to_current_thread();
+            CompletionEvent fence(device);
+            for (auto domain : domains) {
+                if (!device.has_stream(domain)) { continue; }
+                fence.record(device.view(domain));
+                while (!fence.ready()) {
+                    for (const auto& group : groups) { group->check(); }
+                    if (stop.load(std::memory_order_acquire) ||
+                        std::chrono::steady_clock::now() >= deadline) {
+                        throw std::runtime_error("Collective stream drain interrupted");
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        }
+#endif
+        for (const auto& group : groups) {
+            group->check();
+            group->close(deadline);
+        }
+    } catch (...) {
+        stop.store(true, std::memory_order_release);
+        for (const auto& group : groups) { group->abort(); }
+#if NINFER_HAS_GPU
+        for (auto domain : domains) {
+            try { device.synchronize(domain); } catch (...) {}
+        }
+#endif
+        return;
+    }
+    stop.store(true, std::memory_order_release);
+}
 
 void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequirements req) {
     auto it = std::find_if(target.begin(), target.end(),

@@ -244,6 +244,8 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
                                               const BatchedStepBinding& b);
 
     // GpuStepExecutor overrides
+    mutable GpuStepFailure comm_failure{UINT32_MAX, {}};
+    [[nodiscard]] const GpuStepFailure* unrecoverable_error() const noexcept override;
     StepSubmitStatus execute_step(const GpuStepContext& ctx) override;
     StepSubmitStatus poll_step_progress(const GpuStepContext& ctx) override;
     void on_cancel_step(std::uint32_t flight_slot) noexcept override;

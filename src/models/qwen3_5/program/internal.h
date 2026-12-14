@@ -389,6 +389,8 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     StepSubmitStatus execute_adp_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
                                               bool is_spec);
 
+    mutable GpuStepFailure comm_failure{UINT32_MAX, {}};
+    [[nodiscard]] const GpuStepFailure* unrecoverable_error() const noexcept override;
     StepSubmitStatus execute_step(const GpuStepContext& ctx) override;
     [[nodiscard]] std::optional<model::DecisionNeeded>
     poll_decision(const model::StepCommand& command, std::uint64_t now_ns) override;

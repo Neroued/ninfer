@@ -494,7 +494,7 @@ struct Link::Impl {
     std::array<bool, kMaxLanes> rx_has_unacked{};
     std::array<TxReq, kMaxSlots * kMaxLanes> data_reqs{};
     std::array<TxReq, kMaxLanes> ack_reqs{};
-    std::atomic<std::uint64_t> drained_epoch{0};
+    std::atomic<bool> pending{false};
 
     // C3 Direct Zero-Copy state (owned strictly by RoceProgressEngine thread).
     std::uint64_t direct_next_seq       = 1;
@@ -651,6 +651,9 @@ struct Link::Impl {
     }
 
     void close_all() noexcept {
+        for (auto& rail : rails) {
+            for (auto& queue : rail->queues) { queue.close(); }
+        }
         windows.clear(deregister_memory);
         rails.clear();
         connected = false;
@@ -1335,9 +1338,10 @@ void Link::progress() {
     p.post_pending_win_reg();
     p.progress_ring();
     p.progress_direct();
+    p.pending.store(!p.is_idle(), std::memory_order_release);
 }
 
-bool Link::pending() const noexcept { return !impl_->is_idle(); }
+bool Link::pending() const noexcept { return impl_->pending.load(std::memory_order_acquire); }
 
 void Link::signal_abort() noexcept {
     std::uint64_t expected = 0;
@@ -1393,20 +1397,20 @@ struct RoceProgressEngine::Impl {
         }
     }
 
-    void fail(std::string msg) noexcept {
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            error = std::move(msg);
-            for (auto* link : links) { link->signal_abort(); }
-        }
+    void fail(std::exception_ptr cause) noexcept {
+        std::lock_guard<std::mutex> lock(mu);
+        error = std::move(cause);
+        // GPU waits released below can make an entire cached graph ready immediately.
         failed.store(true, std::memory_order_release);
         shared_stop->store(true, std::memory_order_release);
+        for (auto* link : links) { link->signal_abort(); }
     }
 
     void run() noexcept {
         pin_high_freq_cpu();
         auto last_busy = std::chrono::steady_clock::now();
         std::vector<Link*> snapshot;
+        std::uint64_t cached_version = 0;
         try {
             while (!stopping.load(std::memory_order_acquire) &&
                    !shared_stop->load(std::memory_order_acquire)) {
@@ -1420,7 +1424,13 @@ struct RoceProgressEngine::Impl {
                     link->progress();
                     if (link->pending()) { any_pending = true; }
                 }
-                iter_epoch.fetch_add(1U, std::memory_order_release);
+                // Only the worker writes observed_version. Acknowledge after the first
+                // pass over a replacement snapshot, including its pending-state stores.
+                if (observed_version != cached_version) {
+                    std::lock_guard<std::mutex> lock(mu);
+                    observed_version = cached_version;
+                    cv.notify_all();
+                }
                 if (any_pending || active.load(std::memory_order_relaxed)) {
                     last_busy = std::chrono::steady_clock::now();
                     continue;
@@ -1439,7 +1449,10 @@ struct RoceProgressEngine::Impl {
             }
             std::lock_guard<std::mutex> lock(mu);
             for (auto* link : links) { link->signal_abort(); }
-        } catch (const std::exception& e) { fail(e.what()); }
+        } catch (...) { fail(std::current_exception()); }
+        std::lock_guard<std::mutex> lock(mu);
+        running = false;
+        cv.notify_all();
     }
 
     std::shared_ptr<std::atomic<bool>> shared_stop;
@@ -1447,13 +1460,13 @@ struct RoceProgressEngine::Impl {
     std::atomic<bool> stopping{false};
     std::atomic<bool> failed{false};
     std::atomic<std::uint64_t> links_version{0};
-    std::atomic<std::uint64_t> iter_epoch{0};
-    std::uint64_t cached_version = 0;
+    std::uint64_t observed_version = 0;
+    bool running = false;
     std::mutex mu;
     std::condition_variable cv;
     std::vector<Link*> links;
     std::thread worker;
-    std::string error;
+    std::exception_ptr error;
 };
 
 RoceProgressEngine::RoceProgressEngine(std::shared_ptr<std::atomic<bool>> stop)
@@ -1467,27 +1480,38 @@ void RoceProgressEngine::attach(Link& link) {
         impl_->links.push_back(&link);
         impl_->links_version.fetch_add(1U, std::memory_order_release);
     }
-    impl_->cv.notify_one();
+    impl_->cv.notify_all();
 }
 
 void RoceProgressEngine::detach(Link& link) noexcept {
-    bool running = false;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mu);
-        std::erase(impl_->links, &link);
-        impl_->links_version.fetch_add(1U, std::memory_order_release);
-        running = impl_->worker.joinable();
+    std::unique_lock lock(impl_->mu);
+    if (!std::erase(impl_->links, &link)) { return; }
+    const auto version = impl_->links_version.fetch_add(1, std::memory_order_release) + 1;
+    impl_->cv.notify_all();
+    impl_->cv.wait(lock, [&] { return !impl_->running || impl_->observed_version >= version; });
+}
+
+void RoceProgressEngine::drain(Link& small, Link& bulk,
+                               std::chrono::steady_clock::time_point deadline) {
+    // The last GPU store can follow a previously published idle sample. Request a fresh
+    // pass over both links after the caller has fenced the streams.
+    std::unique_lock lock(impl_->mu);
+    const auto version = impl_->links_version.fetch_add(1, std::memory_order_release) + 1;
+    impl_->cv.notify_all();
+    impl_->cv.wait_until(lock, deadline, [&] {
+        return !impl_->running || impl_->observed_version >= version;
+    });
+    check();
+    if (!impl_->running || impl_->observed_version < version) {
+        throw std::runtime_error("roce_verbs: progress stopped or timed out during close");
     }
-    impl_->cv.notify_one();
-    if (running && !impl_->stopping.load(std::memory_order_acquire)) {
-        const auto target = impl_->iter_epoch.load(std::memory_order_acquire) + 2ULL;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-        while (impl_->iter_epoch.load(std::memory_order_acquire) < target &&
-               !impl_->stopping.load(std::memory_order_acquire) &&
-               !impl_->failed.load(std::memory_order_acquire) &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::yield();
+    lock.unlock();
+    while (small.pending() || bulk.pending()) {
+        check();
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("roce_verbs: pending operations at close deadline");
         }
+        std::this_thread::yield();
     }
 }
 
@@ -1496,27 +1520,31 @@ void RoceProgressEngine::ensure_started() {
     if (impl_->worker.joinable()) { return; }
     impl_->stopping.store(false, std::memory_order_release);
     impl_->worker = std::thread([this] { impl_->run(); });
+    impl_->running = true;
 }
 
 void RoceProgressEngine::set_active(bool active) noexcept {
     impl_->active.store(active, std::memory_order_release);
-    if (active) { impl_->cv.notify_one(); }
+    if (active) { impl_->cv.notify_all(); }
 }
 
 void RoceProgressEngine::wake() noexcept {
     impl_->active.store(true, std::memory_order_release);
-    impl_->cv.notify_one();
+    impl_->cv.notify_all();
+}
+
+std::exception_ptr RoceProgressEngine::async_error() const noexcept {
+    if (!impl_->failed.load(std::memory_order_acquire)) { return {}; }
+    return impl_->error;
 }
 
 void RoceProgressEngine::check() {
-    if (!impl_->failed.load(std::memory_order_acquire)) { return; }
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (!impl_->error.empty()) { throw std::runtime_error(impl_->error); }
+    if (auto error = async_error()) { std::rethrow_exception(error); }
 }
 
 void RoceProgressEngine::stop() noexcept {
     impl_->stopping.store(true, std::memory_order_release);
-    impl_->cv.notify_one();
+    impl_->cv.notify_all();
     if (impl_->worker.joinable()) { impl_->worker.join(); }
 }
 

@@ -160,6 +160,13 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
         num_splits   = storage->slice_info[2];
         partial_base = storage->slice_info[3];
         total_tiles  = storage->slice_info[4];
+    } else if (args.split_plan != nullptr) {
+        const auto sl = args.split_plan->worker(args.batch, worker_id);
+        b             = sl.batch;
+        split         = sl.local_split;
+        num_splits    = sl.num_splits;
+        partial_base  = sl.partial_base;
+        total_tiles   = sl.tiles;
     } else {
         b            = worker_id;
         split        = 0;
@@ -701,7 +708,9 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
         for (int j = 0; j < 2; ++j) {
             const int row = row_begin + warp_q * 16 + gid + j * 8;
             const int tok = row / GroupSize;
-            if (tok < width_v) {
+            // Packed segments own only their live tokens. The next row may belong
+            // to another segment even when this CTA has unused query capacity.
+            if (tok < (args.ragged_short ? ep_live : width_v)) {
                 const int qh = kv_head * GroupSize + (row - tok * GroupSize);
                 const std::int64_t row_off =
                     (static_cast<std::int64_t>(ep_q_start) + tok) * q_heads + qh;

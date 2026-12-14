@@ -132,10 +132,59 @@ TEST_CASE("Persistent Split-KV pool preserves exact conservation and balances sk
     // Spark (48 SM), B=16, Hkv=4 -> pool_splits = 24 (no over-splitting!)
     const auto cfgSpark = compute_persistent_split_config(16, 4, 1, 48, 2, 24, 4, 32);
     CHECK(cfgSpark.pool_splits == 24);
-    // B=32, Hkv=4 -> 128 > 96 -> direct output with zero partials!
+    // B=32, Hkv=4 -> one slot per row plus 24 available for outliers.
     const auto cfgSparkLarge = compute_persistent_split_config(32, 4, 1, 48, 2, 24, 4, 32);
-    CHECK(cfgSparkLarge.pool_splits == 32);
-    CHECK_FALSE(cfgSparkLarge.uses_partials);
+    CHECK(cfgSparkLarge.pool_splits == 56);
+    CHECK(cfgSparkLarge.uses_partials);
+}
+
+TEST_CASE("Narrow attention reserves bounded split capacity for outliers and graph padding") {
+    for (int sms : {48, 170}) {
+        for (int n : {128, 129, 256, 512, 16384, 32770}) {
+            CAPTURE(sms);
+            CAPTURE(n);
+            auto cfg = compute_persistent_split_config(n, 4, 1, sms, 2, 64, 2, 32);
+            CHECK(cfg.pool_splits == n + (sms == 48 ? 24 : 64));
+            CHECK(cfg.uses_partials);
+            std::vector<int> tiles(n, 16), counts(n), offsets(n);
+            auto partition = [&] {
+                assign_persistent_pool_splits(cfg, tiles.data(), n, counts.data(), offsets.data());
+                int used        = 0;
+                bool contiguous = true;
+                for (int i = 0; i < n; ++i) {
+                    contiguous &=
+                        offsets[i] == used &&
+                        (tiles[i] == 0 ? counts[i] == 0
+                                       : counts[i] > 0 && counts[i] <= std::min(tiles[i], 64));
+                    used += counts[i];
+                }
+                CHECK(contiguous);
+                CHECK(used <= cfg.pool_splits);
+            };
+            partition();
+            CHECK(std::count(counts.begin(), counts.end(), 1) == n);
+            tiles.back() = 4096;
+            partition();
+            CHECK(counts.back() > 1);
+            if (n == 32770) {
+                // Weighted work exceeds 2^32 tiles. A wrapped sum would over-allocate workers.
+                std::fill(tiles.begin(), tiles.end(), 131072);
+                tiles.front() = 1;
+                partition();
+            }
+            std::fill(tiles.begin(), tiles.end(), 0);
+            std::fill_n(tiles.begin(), 16, 2048);
+            partition();
+            CHECK(*std::min_element(counts.begin(), counts.begin() + 16) >=
+                  std::min(64, cfg.pool_splits / 16));
+            std::fill(tiles.begin(), tiles.end(), 0);
+            partition();
+            CHECK(std::accumulate(counts.begin(), counts.end(), 0) == 0);
+            const auto wide = compute_persistent_split_config(n, 4, 128, sms, 2, 64, 2, 32, 512);
+            CHECK_FALSE(wide.uses_partials);
+            CHECK(wide.pool_splits == n);
+        }
+    }
 }
 
 TEST_CASE("Planner workspace is O(C) context-length invariant and target-aware") {
@@ -292,7 +341,7 @@ TEST_CASE("attention_common: ragged workspace capacity is strictly monotonic in 
             std::size_t prev_t = 0;
             for (std::int32_t t : {1, 16, 64, 128, 256, 512, 1024, 4096}) {
                 std::size_t prev_s = 0;
-                for (std::int32_t s : {1, 2, 4, 8, 16}) {
+                for (std::int32_t s : {1, 2, 4, 8, 16, 128, 129, 256, 512}) {
                     if (s > t) { continue; }
                     const std::size_t ws =
                         plan_causal_ragged_workspace_bytes(spark, policy, q36, fmt, 1, t, 1, s, true, sms);

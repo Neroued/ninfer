@@ -13,72 +13,120 @@
 namespace ninfer::ops::sm12x_attn {
 namespace {
 
-constexpr int kRaggedShortCap = 16;
+using common::kRaggedShortCap;
 
-// Single-CTA GPU planner: partitions segments into short_segs (1 <= len <= kShortCap) and
-// long_tiles (len > kShortCap, Br tiles) and sorts long_tiles in Longest-Job-First (LJF) order
-// by max_query_abs descending so heavy prefix tiles ALWAYS run in Wave 1!
+static_assert(sizeof(RaggedShortSegDesc) == 16 && sizeof(RaggedLongTileDesc) == 32 &&
+              sizeof(RaggedLongWorkItem) == 32);
+
+// Merge adjacent descending runs. Mirroring the first pair of each merge
+// keeps every comparator descending, so absent trailing items need no storage.
+template <class Item, class Key>
+__device__ void sort_long_work(Item* work, int count, Key key) {
+    __shared__ Item local[256];
+    const int tid = threadIdx.x;
+    auto* items   = count <= 256 ? local : work;
+    if (count <= 256 && tid < count) { local[tid] = work[tid]; }
+    __syncthreads();
+    for (int half = 1; half < count; half *= 2) {
+        for (int stride = half; stride; stride >>= 1) {
+            for (int pair = tid; pair < count; pair += blockDim.x) {
+                const int i = pair + (pair & -stride);
+                const int j = i ^ (stride == half ? 2 * stride - 1 : stride);
+                if (j < count && key(items[i]) < key(items[j])) {
+                    const auto tmp = items[i];
+                    items[i]       = items[j];
+                    items[j]       = tmp;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (count <= 256 && tid < count) { work[tid] = local[tid]; }
+}
+
 __global__ void build_ragged_plan_kernel(
     const std::int32_t* __restrict__ cu_seqlens, const std::int32_t* __restrict__ table_rows,
-    const std::int32_t* __restrict__ positions, int num_seqs, int total_tokens, int long_tile_rows,
-    bool split_short, std::int32_t* __restrict__ hdr, RaggedShortSegDesc* __restrict__ short_segs,
-    int max_short, RaggedLongTileDesc* __restrict__ long_tiles, int max_long) {
-    __shared__ int s_short;
-    __shared__ int s_long;
-    if (threadIdx.x == 0) {
-        s_short = 0;
-        s_long  = 0;
-    }
-    for (int t = static_cast<int>(threadIdx.x); t < max_long; t += static_cast<int>(blockDim.x)) {
-        long_tiles[t] = {-1, 0, 0, -1};
+    const std::int32_t* __restrict__ positions, int num_seqs, int total_tokens, int br, int window,
+    int extra, int cap, std::int32_t* __restrict__ hdr, RaggedShortSegDesc* __restrict__ short_segs,
+    RaggedLongTileDesc* __restrict__ tiles, RaggedLongWorkItem* __restrict__ work) {
+    constexpr int bc = 64;
+    const int tid    = threadIdx.x;
+    __shared__ int n_short, n_long, n_work, n_partial, n_merge;
+    __shared__ unsigned long long total, weight;
+    if (!tid) {
+        n_short = n_long = n_work = n_partial = n_merge = 0;
+        total = weight = 0;
     }
     __syncthreads();
-
-    for (int s = static_cast<int>(threadIdx.x); s < num_seqs; s += static_cast<int>(blockDim.x)) {
+    for (int s = tid; s < num_seqs; s += blockDim.x) {
         const int begin = cu_seqlens[s];
         const int end   = cu_seqlens[s + 1];
         if (begin < 0 || end <= begin || end > total_tokens) { continue; }
         const int len = end - begin;
         const int tr  = table_rows[s];
-        if (split_short && len <= kRaggedShortCap) {
-            const int slot = atomicAdd(&s_short, 1);
-            if (slot < max_short) { short_segs[slot] = {begin, len, tr, 0}; }
+        if (len <= kRaggedShortCap) {
+            short_segs[atomicAdd(&n_short, 1)] = {begin, len, tr, 0};
         } else {
-            const int nt   = (len + long_tile_rows - 1) / long_tile_rows;
-            const int base = atomicAdd(&s_long, nt);
-            // Emit tiles in reverse order within each segment (causal longest-job-first!)
-            for (int i = 0; i < nt && (base + i) < max_long; ++i) {
-                const int ti    = nt - 1 - i;
-                const int qs    = begin + ti * long_tile_rows;
-                const int qe    = min(qs + long_tile_rows, end);
-                const int skey  = positions[qe - 1];
-                long_tiles[base + i] = {qs, end, tr, skey};
+            const int nt   = common::div_up(len, br);
+            const int base = atomicAdd(&n_long, nt);
+            for (int i = 0; i < nt; ++i) {
+                const int qs      = begin + (nt - 1 - i) * br;
+                const int qe      = min(qs + br, end);
+                const int lo      = window ? max(0, positions[qs] + 1 - window) & ~(bc - 1) : 0;
+                const int visible = common::div_up(positions[qe - 1] + 1 - lo, bc);
+                tiles[base + i]   = {qs, end, tr, visible, 1, 0, 0};
             }
         }
     }
     __syncthreads();
-
-    // Sort long_tiles descending by sort_key (max_query_abs) when count is modest (<= 256)
-    // so heavy long-prefix segments always launch in Wave 1 ahead of short segments!
-    const int n_short = min(s_short, max_short);
-    const int n_long  = min(s_long, max_long);
-    if (threadIdx.x == 0) {
-        if (n_long > 1 && n_long <= 256) {
-            for (int i = 1; i < n_long; ++i) {
-                const RaggedLongTileDesc key = long_tiles[i];
-                int j                        = i - 1;
-                while (j >= 0 && long_tiles[j].sort_key < key.sort_key) {
-                    long_tiles[j + 1] = long_tiles[j];
-                    --j;
-                }
-                long_tiles[j + 1] = key;
-            }
-        }
+    if (!tid) {
         hdr[0] = n_short;
         hdr[1] = n_long;
-        hdr[2] = 0;
-        hdr[3] = 0;
+        hdr[2] = hdr[3] = hdr[4] = 0;
     }
+    if (!n_long) { return; }
+    if (br == common::kRaggedGeneralRows) {
+        sort_long_work(tiles, n_long, [](const auto& tile) { return tile.tiles; });
+        return;
+    }
+
+    unsigned long long sum = 0;
+    for (int i = tid; i < n_long; i += blockDim.x) { sum += tiles[i].tiles; }
+    if (sum) { atomicAdd(&total, sum); }
+    __syncthreads();
+    // Underfilled grids share the budget by visible work. Once the target
+    // is met, reserve it exclusively for tiles above twice the mean.
+    const int threshold = n_long >= extra ? static_cast<int>(2 * total / n_long) : 0;
+    sum                 = 0;
+    for (int i = tid; i < n_long; i += blockDim.x) { sum += max(0, tiles[i].tiles - threshold); }
+    if (sum) { atomicAdd(&weight, sum); }
+    __syncthreads();
+    for (int i = tid; i < n_long; i += blockDim.x) {
+        auto& tile        = tiles[i];
+        const int t       = tile.tiles;
+        const auto w      = static_cast<unsigned long long>(max(0, t - threshold));
+        const int share   = w ? static_cast<int>(extra * w / weight) : 0;
+        // Outliers already have a base slot. Count it toward the wave target
+        // to keep the last wave from being populated by only a few splits.
+        const int target  = threshold && share ? max(2, share) : 1 + share;
+        const int n       = max(1, min(min(cap, t / 24), target));
+        const int base    = n > 1 ? atomicAdd(&n_partial, n) : 0;
+        tile.num_splits   = n;
+        tile.partial_base = base;
+        if (n > 1) { tiles[atomicAdd(&n_merge, 1)].merge_tile = i; }
+        const int slot = atomicAdd(&n_work, n);
+        for (int j = 0; j < n; ++j) {
+            work[slot + j] = {tile.q_start, tile.seq_end,        tile.tbl_row, i, j, n,
+                              base,         common::div_up(t, n)};
+        }
+    }
+    __syncthreads();
+    if (!tid) {
+        hdr[2] = n_work;
+        hdr[3] = n_merge > 0;
+        hdr[4] = n_merge;
+    }
+    sort_long_work(work, n_work, [](const auto& item) { return item.sort_key; });
 }
 
 // Compact Tier-2 General Ragged fallback (supports arbitrary D, softcap, sinks, gate, CP, HostDirect)
@@ -234,7 +282,8 @@ inline CausalPartialView slice_partials(std::uint8_t* ptr, std::size_t avail, in
     const std::size_t acc_b = rows * static_cast<std::size_t>(D) * sizeof(float);
     const std::size_t m_b   = rows * sizeof(float);
     const std::size_t need  = common::align_up<256>(acc_b) + common::align_up<256>(m_b) + m_b;
-    if (need > avail || pool_splits <= 1) { return {}; }
+    if (pool_splits <= 1) { return {}; }
+    if (need > avail) { throw std::logic_error("causal ragged partial capacity exceeded"); }
     auto* acc = reinterpret_cast<float*>(ptr);
     auto* m   = reinterpret_cast<float*>(ptr + common::align_up<256>(acc_b));
     auto* l   = reinterpret_cast<float*>(ptr + common::align_up<256>(acc_b) +
@@ -281,31 +330,34 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     if (tier1_ok && batch.max_seqlen == 1 && batch.total_tokens == batch.num_seqs) {
         const auto plan = common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec,
                                                                batch.num_seqs, 1, sms);
-        auto partials   = plan.split.uses_partials
-                              ? slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
-                                               geom.head_dim, geom.query_heads, 1,
-                                               plan.split.pool_splits)
-                              : CausalPartialView{};
-        const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
+        const auto table = plan.split.uses_partials
+                               ? common::split_pool_bytes(batch.num_seqs, plan.split.pool_splits)
+                               : 0;
+        auto partials =
+            plan.split.uses_partials
+                ? slice_partials(static_cast<std::uint8_t*>(ws_ptr) + table, ws_bytes - table,
+                                 geom.head_dim, geom.query_heads, 1, plan.split.pool_splits)
+                : CausalPartialView{};
         CausalBatchedLaunchArgs args{
-            .device_id = q.device_id,
-            .q        = q_ptr,
-            .k_in     = k_ptr,
-            .v_in     = v_ptr,
-            .pos      = pos_p,
-            .valid    = nullptr,
-            .tbl_rows = tbl_p,
-            .out      = out_ptr,
-            .geom     = geom,
-            .width    = 1,
-            .batch    = batch.num_seqs,
-            .codec    = v_ops.kv.codec,
-            .split    = use_p ? plan.split
-                              : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
-            .paged    = paged,
-            .partials = partials,
-            .mod      = mod,
+            .device_id  = q.device_id,
+            .q          = q_ptr,
+            .k_in       = k_ptr,
+            .v_in       = v_ptr,
+            .pos        = pos_p,
+            .valid      = nullptr,
+            .tbl_rows   = tbl_p,
+            .out        = out_ptr,
+            .geom       = geom,
+            .width      = 1,
+            .batch      = batch.num_seqs,
+            .codec      = v_ops.kv.codec,
+            .split      = plan.split,
+            .paged      = paged,
+            .partials   = partials,
+            .mod        = mod,
+            .split_plan = table ? static_cast<common::SplitPoolHeader*>(ws_ptr) : nullptr,
         };
+        if (table) { launch_split_pool(args, stream); }
         dispatch_grouped_by_codec(args, stream);
         return;
     }
@@ -318,30 +370,28 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
         if (w <= grouped_max_width) {
             const auto plan =
                 common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec, 1, w, sms);
-            auto partials = plan.split.uses_partials
-                                ? slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
-                                                 geom.head_dim, geom.query_heads, w,
-                                                 plan.split.pool_splits)
-                                : CausalPartialView{};
-            const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
+            auto partials =
+                plan.split.uses_partials
+                    ? slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes, geom.head_dim,
+                                     geom.query_heads, w, plan.split.pool_splits)
+                    : CausalPartialView{};
             CausalBatchedLaunchArgs args{
                 .device_id = q.device_id,
-                .q        = q_ptr,
-                .k_in     = k_ptr,
-                .v_in     = v_ptr,
-                .pos      = pos_p,
-                .valid    = nullptr,
-                .tbl_rows = tbl_p,
-                .out      = out_ptr,
-                .geom     = geom,
-                .width    = w,
-                .batch    = 1,
-                .codec    = v_ops.kv.codec,
-                .split    = use_p ? plan.split
-                                  : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
-                .paged    = paged,
-                .partials = partials,
-                .mod      = mod,
+                .q         = q_ptr,
+                .k_in      = k_ptr,
+                .v_in      = v_ptr,
+                .pos       = pos_p,
+                .valid     = nullptr,
+                .tbl_rows  = tbl_p,
+                .out       = out_ptr,
+                .geom      = geom,
+                .width     = w,
+                .batch     = 1,
+                .codec     = v_ops.kv.codec,
+                .split     = plan.split,
+                .paged     = paged,
+                .partials  = partials,
+                .mod       = mod,
             };
             dispatch_grouped_by_codec(args, stream);
             return;
@@ -350,26 +400,23 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             common::plan_causal_tiled_schedule(policy, geom, v_ops.kv.codec, w, 0, sms);
         auto partials = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes, geom.head_dim,
                                        geom.query_heads, w, plan.split.pool_splits);
-        const bool use_p = partials.acc != nullptr && plan.split.uses_partials;
         CausalBatchedLaunchArgs args{
             .device_id = q.device_id,
-            .q        = q_ptr,
-            .k_in     = k_ptr,
-            .v_in     = v_ptr,
-            .pos      = pos_p,
-            .valid    = nullptr,
-            .tbl_rows = tbl_p,
-            .out      = out_ptr,
-            .geom     = geom,
-            .width    = w,
-            .batch    = 1,
-            .codec    = v_ops.kv.codec,
-            .split    = use_p ? plan.split
-                              : common::PersistentSplitConfig{1, 1, plan.split.min_tiles_per_split,
-                                                              plan.key_tile, false},
-            .paged    = paged,
-            .partials = partials,
-            .mod      = mod,
+            .q         = q_ptr,
+            .k_in      = k_ptr,
+            .v_in      = v_ptr,
+            .pos       = pos_p,
+            .valid     = nullptr,
+            .tbl_rows  = tbl_p,
+            .out       = out_ptr,
+            .geom      = geom,
+            .width     = w,
+            .batch     = 1,
+            .codec     = v_ops.kv.codec,
+            .split     = plan.split,
+            .paged     = paged,
+            .partials  = partials,
+            .mod       = mod,
         };
         dispatch_tiled_by_codec(args, stream);
         return;
@@ -380,7 +427,7 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     //   1. Coalesced ragged KV append (if k/v provided)
     //   2. GPU plan + LJF sort into short_segs (<= 16) and long_tiles (> 16)
     //   3. Native GroupedMMA on short_segs (via unified plan_causal_grouped_schedule)
-    //   4. Native TiledMMA on long_tiles (via unified plan_causal_tiled_schedule)
+    //   4. Native TiledMMA on long_tiles (via the sorted split worklist)
     // =========================================================================
     if (v_ops.appends_kv) {
         launch_causal_append_ragged(k_ptr, v_ptr, cu_p, tbl_p, pos_p, batch.num_seqs,
@@ -388,35 +435,22 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                                     mod.hadamard_v, stream);
     }
 
-    const int long_tile_r = tier1_ok ? (is_mxfp8 ? 128 : 64) : 8;
-    const int max_short   = batch.num_seqs;
-    const int max_long    = common::div_up(batch.total_tokens, long_tile_r) + batch.num_seqs;
-
-    auto* ws_raw        = static_cast<std::uint8_t*>(ws_ptr);
-    auto* hdr           = reinterpret_cast<std::int32_t*>(ws_raw);
-    auto* short_segs    = reinterpret_cast<RaggedShortSegDesc*>(ws_raw + 64U);
-    const std::size_t s_off = common::align_up<256>(
-        64U + static_cast<std::size_t>(max_short) * sizeof(RaggedShortSegDesc));
-    auto* long_tiles    = reinterpret_cast<RaggedLongTileDesc*>(ws_raw + s_off);
-    const std::size_t p_off = common::align_up<256>(
-        s_off + static_cast<std::size_t>(max_long) * sizeof(RaggedLongTileDesc));
-    std::uint8_t* p_raw = ws_raw + p_off;
-    const std::size_t p_avail = ws_bytes > p_off ? (ws_bytes - p_off) : 0U;
-
+    const int long_tile_r = tier1_ok ? (is_mxfp8 ? 128 : 64) : common::kRaggedGeneralRows;
+    const int max_short   = std::min(batch.num_seqs, batch.total_tokens);
+    const auto layout =
+        common::ragged_pool_layout(batch.total_tokens, max_short, long_tile_r, geom.query_heads,
+                                   sms, tier1_ok ? policy.tiled_max_splits : 1);
+    auto* ws_raw       = static_cast<std::uint8_t*>(ws_ptr);
+    auto* hdr          = reinterpret_cast<std::int32_t*>(ws_raw);
+    auto* short_segs   = reinterpret_cast<RaggedShortSegDesc*>(ws_raw + 64U);
+    auto* long_tiles   = reinterpret_cast<RaggedLongTileDesc*>(ws_raw + layout.tile_offset);
+    auto* work         = reinterpret_cast<RaggedLongWorkItem*>(ws_raw + layout.work_offset);
+    auto* p_raw        = ws_raw + layout.partial_offset;
+    const auto p_avail = ws_bytes - layout.partial_offset;
     build_ragged_plan_kernel<<<1, 256, 0, stream>>>(
-        cu_p, tbl_p, pos_p, batch.num_seqs, batch.total_tokens, long_tile_r, tier1_ok, hdr,
-        short_segs, max_short, long_tiles, max_long);
+        cu_p, tbl_p, pos_p, batch.num_seqs, batch.total_tokens, long_tile_r, mod.sliding_window,
+        layout.extra, policy.tiled_max_splits, hdr, short_segs, long_tiles, work);
     CUDA_CHECK(cudaGetLastError());
-
-    if (!tier1_ok) {
-        const dim3 grid(static_cast<unsigned>(max_long), static_cast<unsigned>(geom.query_heads),
-                        1U);
-        causal_ragged_general_kernel<<<grid, 256, 0, stream>>>(
-            q_ptr, pos_p, hdr, long_tiles, geom.head_dim, geom.query_heads, geom.kv_heads,
-            v_ops.kv.codec, paged, mod, out_ptr);
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
 
     const bool has_long  = (batch.max_seqlen == 0 || batch.max_seqlen > kRaggedShortCap);
     const bool has_short = !has_long || batch.max_seqlen == 0 ||
@@ -427,34 +461,27 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             : kRaggedShortCap;
 
     if (has_short) {
-        int max_short_w = kRaggedShortCap;
+        int max_short_w = std::min(kRaggedShortCap, batch.total_tokens);
         if (!has_long && batch.max_seqlen > 0) {
             max_short_w = batch.max_seqlen;
         } else if (has_long && batch.max_seqlen > 0 && batch.num_seqs >= 2) {
             max_short_w = std::clamp(max_other_seq, 1, kRaggedShortCap);
         }
-        const int max_possible_short = std::min(batch.num_seqs, batch.total_tokens);
-        const int eff_short_b =
-            (has_long && batch.max_seqlen > 0)
-                ? std::max(1, std::min(batch.num_seqs - 1, max_possible_short))
-                : std::max(1, max_possible_short);
-        auto plan = common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec,
-                                                         eff_short_b, max_short_w, sms);
-        // In graph-capture ragged mode (max_seqlen == 0), batch.num_seqs is S_graph capacity while
-        // live ragged_hdr[0] can be 1 (e.g. a single long-context tail chunk). Keep dynamic Split-KV
-        // enabled when pool_splits covers eff_short_b <= kMaxDynamicPoolBatch and partials fit.
-        if (batch.max_seqlen == 0 && !plan.split.uses_partials &&
-            eff_short_b <= kMaxDynamicPoolBatch && plan.split.max_splits_per_seq > 1 &&
-            plan.split.pool_splits > 1) {
-            plan.split.uses_partials = true;
-        }
-        auto partials = plan.split.uses_partials
-                            ? slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads,
-                                             max_short_w, plan.split.pool_splits)
-                            : CausalPartialView{};
-        const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
+        const int eff_short_b = (has_long && batch.max_seqlen > 0)
+                                    ? std::max(1, std::min(batch.num_seqs - 1, max_short))
+                                    : std::max(1, max_short);
+        const auto schedule =
+            tier1_ok ? common::plan_causal_grouped_schedule : common::plan_causal_general_schedule;
+        const auto plan  = schedule(policy, geom, v_ops.kv.codec, eff_short_b, max_short_w, sms);
+        const auto table = plan.split.uses_partials
+                               ? common::split_pool_bytes(eff_short_b, plan.split.pool_splits)
+                               : 0;
+        auto partials    = plan.split.uses_partials
+                               ? slice_partials(p_raw + table, p_avail - table, geom.head_dim,
+                                                geom.query_heads, max_short_w, plan.split.pool_splits)
+                               : CausalPartialView{};
         CausalBatchedLaunchArgs sargs{
-            .device_id = q.device_id,
+            .device_id    = q.device_id,
             .q            = q_ptr,
             .k_in         = nullptr,
             .v_in         = nullptr,
@@ -464,52 +491,60 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             .out          = out_ptr,
             .geom         = geom,
             .width        = max_short_w,
-            .batch        = batch.num_seqs,
+            .batch        = eff_short_b,
             .codec        = v_ops.kv.codec,
-            .split        = use_p ? plan.split
-                                  : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
+            .split        = plan.split,
             .paged        = paged,
             .partials     = partials,
             .mod          = mod,
+            .split_plan   = table ? reinterpret_cast<common::SplitPoolHeader*>(p_raw) : nullptr,
             .ragged_short = short_segs,
             .ragged_long  = nullptr,
             .ragged_hdr   = hdr,
         };
-        dispatch_grouped_by_codec(sargs, stream);
+        if (table) { launch_split_pool(sargs, stream); }
+        if (tier1_ok) {
+            dispatch_grouped_by_codec(sargs, stream);
+        } else {
+            launch_causal_general_batched(sargs, stream);
+        }
     }
 
-    if (has_long) {
-        const int est_long_toks =
-            (has_short && max_other_seq <= kRaggedShortCap) ? batch.max_seqlen : batch.total_tokens;
-        const int est_long_tiles = std::max(1, common::div_up(est_long_toks, long_tile_r));
-        const auto plan = common::plan_causal_tiled_schedule(
-            policy, geom, v_ops.kv.codec, batch.total_tokens, est_long_tiles, sms,
-            /*allow_4wave_mxfp8=*/true, /*min_tiles_override=*/24);
-        auto partials = slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads,
-                                       batch.total_tokens, plan.split.pool_splits);
-        const bool use_p = partials.acc != nullptr && plan.split.uses_partials;
+    if (has_long && !tier1_ok) {
+        const dim3 grid(static_cast<unsigned>(layout.max_tiles),
+                        static_cast<unsigned>(geom.query_heads), 1U);
+        causal_ragged_general_kernel<<<grid, 32 * common::kRaggedGeneralRows, 0, stream>>>(
+            q_ptr, pos_p, hdr, long_tiles, geom.head_dim, geom.query_heads, geom.kv_heads,
+            v_ops.kv.codec, paged, mod, out_ptr);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    if (has_long && layout.max_tiles > 0) {
+        auto partials = slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads, long_tile_r,
+                                       layout.partial_slots);
         CausalBatchedLaunchArgs largs{
-            .device_id = q.device_id,
-            .q                = q_ptr,
-            .k_in             = nullptr,
-            .v_in             = nullptr,
-            .pos              = pos_p,
-            .valid            = nullptr,
-            .tbl_rows         = tbl_p,
-            .out              = out_ptr,
-            .geom             = geom,
-            .width            = batch.total_tokens,
-            .batch            = 1,
-            .codec            = v_ops.kv.codec,
-            .split            = use_p ? plan.split
-                                      : common::PersistentSplitConfig{1, 1, 24, plan.key_tile, false},
-            .paged            = paged,
-            .partials         = partials,
-            .mod              = mod,
-            .ragged_short     = nullptr,
-            .ragged_long      = long_tiles,
-            .ragged_hdr       = hdr,
-            .ragged_max_tiles = max_long,
+            .device_id    = q.device_id,
+            .q            = q_ptr,
+            .k_in         = nullptr,
+            .v_in         = nullptr,
+            .pos          = pos_p,
+            .valid        = nullptr,
+            .tbl_rows     = tbl_p,
+            .out          = out_ptr,
+            .geom         = geom,
+            .width        = batch.total_tokens,
+            .batch        = 1,
+            .codec        = v_ops.kv.codec,
+            .split        = {layout.work_slots, policy.tiled_max_splits, 24, 64, layout.extra > 0},
+            .paged        = paged,
+            .partials     = partials,
+            .mod          = mod,
+            .ragged_short = nullptr,
+            .ragged_long  = long_tiles,
+            .ragged_long_work  = work,
+            .ragged_hdr        = hdr,
+            .ragged_max_merges = std::min(layout.max_tiles, layout.extra),
         };
         dispatch_tiled_by_codec(largs, stream);
     }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../workload_builder.cuh"
+#include "decode_suite.cuh"
 
 namespace ninfer::ops::bench_attn {
 
@@ -46,9 +46,13 @@ inline void run_ragged_suite(const DeviceContext& dev, const bench::HardwareRoof
         scenarios.push_back(std::move(sc));
     }
 
-    const std::vector<std::string> fmts =
-        (cfg.profile == "full") ? std::vector<std::string>{"bf16", "fp8", "k8v4"}
-                                : std::vector<std::string>{"bf16", "fp8"};
+    scenarios.push_back({"hetero_1xP256_128K_4xP1024_512",
+                         {{256, 131072}, {1024, 512}, {1024, 512}, {1024, 512}, {1024, 512}}});
+    RaggedScenario skew{"skew_ragged_B256", {}};
+    for (int i = 0; i < 256; ++i) { skew.segs.emplace_back(1, i < 2 ? 131072 : 512); }
+    scenarios.push_back(std::move(skew));
+
+    const std::vector<std::string> fmts{"bf16", "fp8", "k8v4"};
 
     for (const auto& fname : fmts) {
         if (!want_format(cfg, fname.c_str())) { continue; }
@@ -75,12 +79,16 @@ inline void run_ragged_suite(const DeviceContext& dev, const bench::HardwareRoof
             }
             const std::int32_t N     = cu.back();
             const std::uint32_t maxp = static_cast<std::uint32_t>((max_end + 63) / 64);
-            const std::size_t est =
-                static_cast<std::size_t>(S) * maxp * 64 * g.kv_heads * static_cast<std::size_t>(kvb) +
-                (64ULL << 20);
+            std::vector<int> lengths;
+            for (const auto& [w, prefix] : sc.segs) { lengths.push_back(w + prefix); }
+            const auto pages = S > 128 ? static_cast<std::size_t>(uniq_pages)
+                                       : static_cast<std::size_t>(S) * maxp;
+            const std::size_t est = pages * 64 * g.kv_heads * static_cast<std::size_t>(kvb) +
+                                    (64ULL << 20);
             if (!fits_vram(est)) { continue; }
 
-            auto kv                 = BenchPagedKv::create(dev, g, fmt, S, maxp);
+            auto kv                 = S > 128 ? make_variable_paged_kv(dev, g, fmt, lengths)
+                                              : BenchPagedKv::create(dev, g, fmt, S, maxp);
             const std::size_t q_el  = static_cast<std::size_t>(N) * g.query_heads * g.head_dim;
             const std::size_t kv_el = static_cast<std::size_t>(N) * g.kv_heads * g.head_dim;
             DeviceBuffer q_buf(dev.device_id(), q_el * 2);

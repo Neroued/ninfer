@@ -43,7 +43,15 @@ struct alignas(16) RaggedLongTileDesc {
     std::int32_t q_start;  // global token offset of this Br tile (< 0 => inert)
     std::int32_t seq_end;  // exclusive global token end of this segment
     std::int32_t tbl_row;  // L3 table row
-    std::int32_t sort_key; // max_query_abs (for Longest-Job-First sorting)
+    int tiles;
+    int num_splits;
+    int partial_base;
+    int merge_tile; // compact list of tile IDs for the dependent merge
+};
+
+struct alignas(16) RaggedLongWorkItem {
+    int q_start, seq_end, tbl_row, tile_id;
+    int local_split, num_splits, partial_base, sort_key;
 };
 
 struct CausalBatchedLaunchArgs {
@@ -63,12 +71,16 @@ struct CausalBatchedLaunchArgs {
     PagedKvDeviceDesc paged{};
     CausalPartialView partials{};
     DeviceMathModifiers mod{};
+    common::SplitPoolHeader* split_plan = nullptr;
     // Optional Ragged overrides (all nullptr in Batched mode -> zero overhead!)
     const RaggedShortSegDesc* ragged_short = nullptr;
     const RaggedLongTileDesc* ragged_long  = nullptr;
-    const std::int32_t* ragged_hdr         = nullptr; // [0]=num_short, [1]=num_long_tiles
-    std::int32_t ragged_max_tiles          = 0;
+    const RaggedLongWorkItem* ragged_long_work = nullptr;
+    const std::int32_t* ragged_hdr             = nullptr; // short, tiles, work, any_split, merges
+    int ragged_max_merges                      = 0;
 };
+
+void launch_split_pool(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
 
 // Coalesced KV append helpers (used by Prefill TiledMMA, Ragged, and General fallback)
 void launch_causal_append_batched(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
@@ -83,8 +95,8 @@ void launch_causal_append_ragged(const __nv_bfloat16* k, const __nv_bfloat16* v,
 // Unified PDL Merge for Batched Persistent Split-KV (and Tiled Split-KV when B == 1)
 void launch_causal_stateless_merge(const CausalBatchedLaunchArgs& args, bool log2_max,
                                    cudaStream_t stream);
-void launch_causal_tiled_merge(const CausalBatchedLaunchArgs& args, int q_blocks,
-                               int q_tile, bool log2_max, cudaStream_t stream);
+void launch_causal_tiled_merge(const CausalBatchedLaunchArgs& args, int q_tile, bool log2_max,
+                               cudaStream_t stream);
 
 // Per-format GroupedMMA launchers (Persistent Dynamic Split Pool)
 void launch_causal_bf16_grouped(const CausalBatchedLaunchArgs& args, cudaStream_t stream);

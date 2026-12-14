@@ -162,6 +162,13 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
         num_splits   = slice_info[2];
         partial_base = slice_info[3];
         total_tiles  = slice_info[4];
+    } else if (args.split_plan != nullptr) {
+        const auto sl = args.split_plan->worker(args.batch, worker);
+        b             = sl.batch;
+        split         = sl.local_split;
+        num_splits    = sl.num_splits;
+        partial_base  = sl.partial_base;
+        total_tiles   = sl.tiles;
     } else {
         b            = worker;
         split        = 0;

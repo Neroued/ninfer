@@ -103,7 +103,8 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
     const int lane     = tid & 31;
     // Longest-Job-First (LJF) grid order!
     const int q_head   = static_cast<int>(blockIdx.x);
-    const int split    = static_cast<int>(blockIdx.z);
+    int split          = static_cast<int>(blockIdx.z);
+    int partial_base = 0, planned_splits = 0;
     const int q_heads  = args.geom.query_heads;
     const int kv_heads = args.geom.kv_heads;
     const int grp      = q_heads / kv_heads;
@@ -112,15 +113,14 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
     int q0 = 0, live = 0, table_row = 0;
     if (args.ragged_long != nullptr) {
         const int tidx = static_cast<int>(blockIdx.y);
-        if (tidx >= args.ragged_hdr[1]) {
+        if (tidx >= args.ragged_hdr[2]) {
             if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
             return;
         }
-        const auto desc = args.ragged_long[tidx];
-        if (desc.q_start < 0 || desc.q_start >= desc.seq_end) {
-            if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
-            return;
-        }
+        const auto desc = args.ragged_long_work[tidx];
+        split           = desc.local_split;
+        partial_base    = desc.partial_base;
+        planned_splits  = desc.num_splits;
         q0        = desc.q_start;
         live      = desc.seq_end;
         table_row = desc.tbl_row;
@@ -161,9 +161,10 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
 
     const int total_tiles = max_k_end > k_base ? common::div_up(max_k_end - k_base, Bc) : 0;
     const int active_splits =
-        DirectOut ? 1
-                  : max(1, min(args.split.pool_splits,
-                               total_tiles / max(1, args.split.min_tiles_per_split)));
+        DirectOut        ? 1
+        : planned_splits ? planned_splits
+                         : max(1, min(args.split.pool_splits,
+                                      total_tiles / max(1, args.split.min_tiles_per_split)));
     if (split >= active_splits) {
         if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
         return;
@@ -449,6 +450,9 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
 
     // Epilogue (4 Consumer Warps only 鈥?Producers already exited!)
     const bool direct_write = DirectOut || (active_splits == 1);
+    const std::int64_t partial_start =
+        args.ragged_long ? static_cast<std::int64_t>(partial_base + split) * Br - q0
+                         : static_cast<std::int64_t>(split) * width;
     if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
     state0.finish();
     state1.finish();
@@ -522,28 +526,24 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
         for (int n = 0; n < PVNt; ++n) {
             const int d0 = n * 8 + 2 * lid;
             if (qtok0 < live) {
-                const std::int64_t prow =
-                    (static_cast<std::int64_t>(split) * width + qtok0) * q_heads + q_head;
+                const std::int64_t prow = (partial_start + qtok0) * q_heads + q_head;
                 *reinterpret_cast<float2*>(args.partials.acc + prow * D + d0) =
                     make_float2(acc[n][0], acc[n][1]);
             }
             if (qtok1 < live) {
-                const std::int64_t prow =
-                    (static_cast<std::int64_t>(split) * width + qtok1) * q_heads + q_head;
+                const std::int64_t prow = (partial_start + qtok1) * q_heads + q_head;
                 *reinterpret_cast<float2*>(args.partials.acc + prow * D + d0) =
                     make_float2(acc[n][2], acc[n][3]);
             }
         }
         if (lid == 0) {
             if (qtok0 < live) {
-                const std::int64_t prow =
-                    (static_cast<std::int64_t>(split) * width + qtok0) * q_heads + q_head;
+                const std::int64_t prow = (partial_start + qtok0) * q_heads + q_head;
                 args.partials.m[prow] = m0_l2;
                 args.partials.l[prow] = state0.sum;
             }
             if (qtok1 < live) {
-                const std::int64_t prow =
-                    (static_cast<std::int64_t>(split) * width + qtok1) * q_heads + q_head;
+                const std::int64_t prow = (partial_start + qtok1) * q_heads + q_head;
                 args.partials.m[prow] = m1_l2;
                 args.partials.l[prow] = state1.sum;
             }
@@ -560,9 +560,10 @@ inline void launch_causal_nvfp4_tiled_impl(const CausalBatchedLaunchArgs& args,
     constexpr int kSmemBytes = (Br + 2 * Bc) * D * 2 + sizeof(Nvfp4TiledBarriers);
     static_assert(kSmemBytes <= 101376);
 
-    const int q_tiles    = args.ragged_long != nullptr ? args.ragged_max_tiles : common::div_up(args.width, Br);
+    const int q_tiles =
+        args.ragged_long != nullptr ? args.split.pool_splits : common::div_up(args.width, Br);
     const bool direct    = !args.split.uses_partials || args.split.pool_splits <= 1;
-    const int num_splits = direct ? 1 : args.split.pool_splits;
+    const int num_splits = direct || args.ragged_long ? 1 : args.split.pool_splits;
     const bool swa       = (args.paged.swa_blocks > 0U);
 
     const dim3 grid(static_cast<unsigned>(args.geom.query_heads), static_cast<unsigned>(q_tiles),
@@ -588,7 +589,7 @@ inline void launch_causal_nvfp4_tiled_impl(const CausalBatchedLaunchArgs& args,
     } else {
         if (swa) { invoke.template operator()<false, true>(); }
         else { invoke.template operator()<false, false>(); }
-        launch_causal_tiled_merge(args, q_tiles, Br, /*log2_max=*/true, stream);
+        launch_causal_tiled_merge(args, Br, /*log2_max=*/true, stream);
     }
 }
 

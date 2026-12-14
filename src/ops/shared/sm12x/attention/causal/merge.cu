@@ -4,6 +4,25 @@
 
 namespace ninfer::ops::sm12x_attn {
 namespace {
+struct CausalVisibility {
+    __device__ int batch(const CausalBatchedLaunchArgs& a) const {
+        return a.ragged_short ? a.ragged_hdr[0] : a.batch;
+    }
+
+    __device__ int tiles(const CausalBatchedLaunchArgs& a, int b) const {
+        // Decode has one contiguous position per row. Issue both metadata
+        // reads independently, without indexing positions by valid_columns.
+        if (a.width == 1 && !a.ragged_short && !a.mod.sliding_window) {
+            const int pos = a.pos[b];
+            return a.valid && !a.valid[b] ? 0 : 1 + pos / a.split.key_tile;
+        }
+        return causal_seq_visible_tiles(a, b);
+    }
+
+    __device__ int padded(const CausalBatchedLaunchArgs& a, int b) const {
+        return a.valid && a.valid[b] < a.width;
+    }
+};
 
 __device__ __forceinline__ void append_one_kv_row_warp(
     const __nv_bfloat16* __restrict__ k_row, const __nv_bfloat16* __restrict__ v_row, int D,
@@ -92,6 +111,11 @@ __global__ void causal_append_ragged_kernel(
 
 } // namespace
 
+void launch_split_pool(const CausalBatchedLaunchArgs& args, cudaStream_t stream) {
+    build_split_pool(args, CausalVisibility{}, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void launch_causal_append_batched(const CausalBatchedLaunchArgs& args, cudaStream_t stream) {
     const int units  = args.width * args.geom.kv_heads;
     const int blocks = common::div_up(units, 8);
@@ -132,13 +156,17 @@ __launch_bounds__(256) __global__
     const int lane         = tid & 31;
     const int warp         = tid >> 5;
     const int qh           = static_cast<int>(blockIdx.x);
-    const int bt           = static_cast<int>(blockIdx.y);
+    const int bt           = static_cast<int>(blockIdx.y + blockIdx.z * gridDim.y);
     const int width        = args.width;
     const int q_heads      = args.geom.query_heads;
     const int D            = args.geom.head_dim;
     const int b            = bt / width;
     const int tok          = bt - b * width;
     const int eff_batch    = args.ragged_short != nullptr ? args.ragged_hdr[0] : args.batch;
+    if (eff_batch > kMaxDynamicPoolBatch && !args.split_plan->any_split &&
+        !args.split_plan->any_padding) {
+        return;
+    }
     if (qh >= q_heads || b >= eff_batch || tok >= width) { return; }
 
     const int valid = causal_seq_valid(args, b);
@@ -179,8 +207,9 @@ __launch_bounds__(256) __global__
         }
     } else {
         if (tid == 0) {
-            s_info[0] = 1;
-            s_info[1] = b;
+            const auto r = args.split_plan->rows()[b];
+            s_info[0]    = r.count;
+            s_info[1]    = r.offset;
         }
     }
     __syncthreads();
@@ -338,20 +367,22 @@ __launch_bounds__(256) __global__
     const int D       = args.geom.head_dim;
     if (qh >= q_heads) { return; }
 
-    int tok = 0, q0 = 0, q1 = 0, min_query_abs = 0, max_query_abs = 0;
+    int tok = 0, q0 = 0, q1 = 0, num_splits = 0, partial_base = 0;
+    int partial_width = width;
     if (args.ragged_long != nullptr) {
+        if (!args.ragged_hdr[3]) { return; }
         const int blocks_per_tile = q_tile >> 3;
         const int tile_idx        = static_cast<int>(blockIdx.y) / blocks_per_tile;
         const int local_t         = (static_cast<int>(blockIdx.y) - tile_idx * blocks_per_tile) * 8 + warp;
-        if (tile_idx >= args.ragged_hdr[1]) { return; }
-        const auto desc = args.ragged_long[tile_idx];
-        if (desc.q_start < 0) { return; }
+        if (tile_idx >= args.ragged_hdr[4]) { return; }
+        const auto desc = args.ragged_long[args.ragged_long[tile_idx].merge_tile];
+        num_splits      = desc.num_splits;
+        partial_base    = desc.partial_base;
+        partial_width   = q_tile;
         q0  = desc.q_start;
         q1  = min(q0 + q_tile, desc.seq_end);
         tok = q0 + local_t;
         if (tok >= q1) { return; }
-        min_query_abs = args.pos[q0];
-        max_query_abs = args.pos[q1 - 1];
     } else {
         const int live = causal_seq_valid(args, 0);
         tok            = static_cast<int>(blockIdx.y) * 8 + warp;
@@ -360,18 +391,13 @@ __launch_bounds__(256) __global__
         q0                = q_block * q_tile;
         q1                = min(q0 + q_tile, live);
         const int base_p  = args.pos[0];
-        min_query_abs     = base_p + q0;
-        max_query_abs     = base_p + q1 - 1;
+        const int bc      = args.split.key_tile;
+        const int window  = static_cast<int>(args.mod.sliding_window);
+        const int k_begin = window ? max(0, base_p + q0 + 1 - window) & ~(bc - 1) : 0;
+        const int blocks  = common::div_up(base_p + q1 - k_begin, bc);
+        num_splits        = min(args.split.pool_splits, blocks / args.split.min_tiles_per_split);
     }
-    const int Bc            = args.split.key_tile;
-    const int k_begin =
-        (args.mod.sliding_window > 0U &&
-         min_query_abs + 1 > static_cast<int>(args.mod.sliding_window))
-            ? ((min_query_abs + 1 - static_cast<int>(args.mod.sliding_window)) & ~(Bc - 1))
-            : 0;
-    const int total_k_blocks = (max_query_abs + 1 - k_begin + Bc - 1) / Bc;
-    const int num_splits     = max(
-        1, min(args.split.pool_splits, total_k_blocks / max(1, args.split.min_tiles_per_split)));
+    const int ptok = args.ragged_long ? tok - q0 : tok;
     if (num_splits <= 1) { return; }
 
     ninfer::pdl::wait_for_dependencies();
@@ -380,7 +406,8 @@ __launch_bounds__(256) __global__
     float ms = -CUDART_INF_F;
     float ls = 0.0F;
     if (lane < num_splits) {
-        const std::int64_t prow = causal_partial_row(lane, tok, qh, width, q_heads);
+        const std::int64_t prow =
+            causal_partial_row(partial_base + lane, ptok, qh, partial_width, q_heads);
         ms                      = args.partials.m[prow];
         ls                      = args.partials.l[prow];
     }
@@ -393,14 +420,15 @@ __launch_bounds__(256) __global__
     const float inv_l    = l_global > 0.0F ? __frcp_rn(l_global) : 0.0F;
 
     const std::int64_t row_off   = static_cast<std::int64_t>(tok) * q_heads + qh;
-    const std::int64_t stride_el = static_cast<std::int64_t>(width) * q_heads * D;
+    const std::int64_t stride_el = static_cast<std::int64_t>(partial_width) * q_heads * D;
     __nv_bfloat16* dst           = args.out + row_off * D;
     const __nv_bfloat16* gptr =
         args.mod.output_gate != nullptr ? (args.mod.output_gate + row_off * D) : nullptr;
 
     if (D == 256) {
         const float* base_ptr =
-            args.partials.acc + causal_partial_row(0, tok, qh, width, q_heads) * 256 + lane * 8;
+            args.partials.acc +
+            causal_partial_row(partial_base, ptok, qh, partial_width, q_heads) * 256 + lane * 8;
         float vals[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
         for (int s = 0; s < num_splits; ++s) {
             const float ws = __shfl_sync(0xffffffffU, w_lane, s);
@@ -439,7 +467,8 @@ __launch_bounds__(256) __global__
                                      common::pack_bf16x2(vals[6], vals[7])));
     } else if (D == 128) {
         const float* base_ptr =
-            args.partials.acc + causal_partial_row(0, tok, qh, width, q_heads) * 128 + lane * 4;
+            args.partials.acc +
+            causal_partial_row(partial_base, ptok, qh, partial_width, q_heads) * 128 + lane * 4;
         float4 acc{0.0F, 0.0F, 0.0F, 0.0F};
         for (int s = 0; s < num_splits; ++s) {
             const float ws = __shfl_sync(0xffffffffU, w_lane, s);
@@ -468,7 +497,8 @@ __launch_bounds__(256) __global__
             for (int s = 0; s < num_splits; ++s) {
                 const float ws = __shfl_sync(0xffffffffU, w_lane, s);
                 if (ws != 0.0F) {
-                    const std::int64_t prow = causal_partial_row(s, tok, qh, width, q_heads);
+                    const std::int64_t prow =
+                        causal_partial_row(partial_base + s, ptok, qh, partial_width, q_heads);
                     acc = __fmaf_rn(args.partials.acc[prow * D + d], ws, acc);
                 }
             }
@@ -488,8 +518,10 @@ __launch_bounds__(256) __global__
 
 void launch_causal_stateless_merge(const CausalBatchedLaunchArgs& args, bool log2_max,
                                    cudaStream_t stream) {
+    const int rows = args.width * args.batch;
     const dim3 grid(static_cast<unsigned>(args.geom.query_heads),
-                    static_cast<unsigned>(args.width * args.batch));
+                    static_cast<unsigned>(rows <= 65535 ? rows : args.width),
+                    static_cast<unsigned>(rows <= 65535 ? 1 : args.batch));
     const ninfer::pdl::LaunchConfig cfg{grid, dim3(256), 0, stream};
     if (log2_max) {
         CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, causal_stateless_merge_kernel<true>, args));
@@ -498,10 +530,10 @@ void launch_causal_stateless_merge(const CausalBatchedLaunchArgs& args, bool log
     }
 }
 
-void launch_causal_tiled_merge(const CausalBatchedLaunchArgs& args, int q_blocks, int q_tile,
-                               bool log2_max, cudaStream_t stream) {
+void launch_causal_tiled_merge(const CausalBatchedLaunchArgs& args, int q_tile, bool log2_max,
+                               cudaStream_t stream) {
     const unsigned gy = args.ragged_long != nullptr
-                            ? static_cast<unsigned>(q_blocks * (q_tile >> 3))
+                            ? static_cast<unsigned>(args.ragged_max_merges * (q_tile >> 3))
                             : static_cast<unsigned>(common::div_up(args.width, 8));
     const dim3 grid(static_cast<unsigned>(args.geom.query_heads), gy);
     const ninfer::pdl::LaunchConfig cfg{grid, dim3(256), 0, stream};

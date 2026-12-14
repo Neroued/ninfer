@@ -97,6 +97,12 @@ public:
     std::uint64_t completion_delay_polls = 0;
     bool hold_completions                = false;
     bool sample_final_prefill            = false;
+    std::thread::id execution_thread{};
+    unsigned thread_starts = 0;
+    void on_execution_thread_start() override {
+        execution_thread = std::this_thread::get_id();
+        ++thread_starts;
+    }
     std::uint64_t poll_counter           = 0;
     std::uint64_t last_refit_epoch       = 0;
     std::vector<CollectiveEnvelope> submitted_envelopes;
@@ -336,7 +342,7 @@ private:
             const TokenId chosen = first_allowed_token(w.grammar_mask, words_per_pos, 0, pref);
             so.generated_tokens.push_back(chosen);
             if (chosen == kByteEos) {
-                so.hit_eos = true;
+                so.hit_eos = !w.sampling.ignore_eos;
             } else {
                 ++gcur;
             }
@@ -516,6 +522,140 @@ TEST_CASE(
     CHECK(engine.context_store(0).sequence_count() == 0);
     CHECK(cap.pinned_bytes == 0);
     CHECK(cap.retiring_bytes == 0);
+}
+
+TEST_CASE("EngineCore isolates grammar mask and acceptance errors within a live batch") {
+    struct RejectState final : GrammarStateConstraint {
+        bool fail_filter = false;
+        bool allow_y = false;
+        void filter(std::span<std::uint32_t>) override {
+            if (fail_filter) throw std::runtime_error("mask failed");
+        }
+        bool accept(std::string_view bytes) override { return allow_y && bytes == "Y"; }
+        void confirm() noexcept override {}
+        void discard() noexcept override {}
+    };
+
+    auto compiler = make_byte_grammar_compiler();
+    enum class Fault { Prefill, Decode, Mask, Lookahead };
+    for (const auto fault : {Fault::Prefill, Fault::Decode, Fault::Mask, Fault::Lookahead}) {
+        CAPTURE(static_cast<int>(fault));
+        EngineConfig cfg;
+        cfg.model_spec.context_schema = make_kv_only_schema(16, 4096);
+        cfg.model_spec.vocab_size = 257;
+        cfg.model_spec.eos_token_ids = {kByteEos};
+        cfg.context_config.device_arena_bytes = 8 * 1024 * 1024;
+        if (fault == Fault::Lookahead) {
+            cfg.model_spec.max_draft_tokens = 2;
+            cfg.scheduler.speculative.enabled = true;
+            cfg.scheduler.speculative.max_draft_tokens = 2;
+        }
+        MockExecutionBackend backend;
+        backend.sample_final_prefill = fault == Fault::Prefill;
+        backend.completion_delay_polls = 2;
+        EngineCore engine(cfg, backend, &compiler);
+        auto state = std::make_unique<RejectState>();
+        state->fail_filter = fault == Fault::Mask;
+        state->allow_y = fault == Fault::Lookahead;
+        RequestSpec bad;
+        bad.prompt_tokens = {1, 2, 3};
+        bad.max_output_tokens = 4;
+        bad.grammar_session = compiler.compile_model("select-YZ", [&] {
+            return compiler.build_constraint(OutputConstraint::choice({"YZ"}));
+        }, "", "", std::move(state));
+        const auto failed = engine.submit(std::move(bad));
+        backend.scripted_drafts[failed] = {'Y', 'Z'};
+        RequestSpec good;
+        good.prompt_tokens = {4, 5, 6};
+        good.max_output_tokens = 4;
+        const auto healthy = engine.submit(std::move(good));
+        int failures = 0, completions = 0;
+        for (std::uint64_t i = 1; i <= 40; ++i) {
+            (void)engine.tick(i * 1000);
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.request_id == failed) {
+                    CHECK(ev.new_tokens.empty());
+                    REQUIRE(ev.finished);
+                    CHECK(ev.finish_reason == FinishReason::Error);
+                    CHECK_FALSE(ev.error.empty());
+                    ++failures;
+                } else if (ev.finished) {
+                    CHECK(ev.request_id == healthy);
+                    CHECK(ev.finish_reason == FinishReason::Length);
+                    ++completions;
+                }
+            }
+        }
+        CHECK(failures == 1);
+        CHECK(completions == 1);
+        CHECK(engine.healthy());
+        CHECK(engine.context_store(0).sequence_count() == 0);
+        if (fault == Fault::Decode) CHECK(backend.abort_discard_count > 0);
+        if (fault == Fault::Lookahead) {
+            REQUIRE_FALSE(backend.received_decisions.empty());
+            const auto& inputs = backend.received_decisions.front().inputs;
+            const auto it = std::ranges::find(inputs, failed, &SequenceDecisionInput::request_id);
+            REQUIRE(it != inputs.end());
+            CHECK(it->dead_end);
+        }
+    }
+}
+
+TEST_CASE("PD terminates a completed grammar locally and rejects invalid imported first tokens") {
+    auto compiler = make_byte_grammar_compiler();
+    enum class Route { Prefill, Queue, Adopt };
+    for (const auto route : {Route::Prefill, Route::Queue, Route::Adopt}) {
+        for (const bool invalid : {false, true}) {
+            if (invalid && route == Route::Prefill) continue;
+            CAPTURE(static_cast<int>(route));
+            CAPTURE(invalid);
+            EngineConfig cfg;
+            cfg.initial_role = route == Route::Prefill ? ServingRole::PrefillOnly
+                                                        : ServingRole::DecodeOnly;
+            cfg.model_spec.context_schema = make_kv_only_schema(16, 4096);
+            cfg.model_spec.vocab_size = 257;
+            cfg.model_spec.eos_token_ids = {kByteEos};
+            cfg.context_config.device_arena_bytes = 8 * 1024 * 1024;
+            MockExecutionBackend backend;
+            backend.sample_final_prefill = true;
+            EngineCore engine(cfg, backend, &compiler);
+            RequestSpec spec;
+            spec.prompt_tokens = {1, 2, 3};
+            spec.sampling.ignore_eos = true;
+            spec.constraint = OutputConstraint::choice({"Y"});
+            spec.continuation = "Y";
+            if (route != Route::Prefill) {
+                spec.imported_from_pd = true;
+                spec.pd_imported_tokens = 3;
+                spec.pd_first_token = invalid ? 'N' : kByteEos;
+            }
+            if (route == Route::Adopt) {
+                EngineCore::AdoptedPdSequence seq;
+                auto& store = engine.context_store(0);
+                seq.seq_id = store.create_sequence();
+                REQUIRE(store.attach_prefix(seq.seq_id, {}, &seq.admit_patch).has_value());
+                REQUIRE(store.allocate_tail_block(seq.seq_id, 0, &seq.admit_patch).has_value());
+                seq.table_row = store.table_row(seq.seq_id);
+                (void)engine.adopt_imported_sequence(std::move(spec), std::move(seq), 1);
+            } else {
+                (void)engine.submit(std::move(spec));
+            }
+            for (int i = 1; i <= 5; ++i) (void)engine.tick(i);
+            int finished = 0;
+            for (const auto& ev : engine.poll_events()) {
+                if (!ev.finished) continue;
+                ++finished;
+                CHECK(ev.finish_reason == (invalid ? FinishReason::Error : FinishReason::Eos));
+                CHECK_FALSE(ev.exported_prefill.has_value());
+                REQUIRE(ev.metrics.has_value());
+                CHECK(ev.metrics->finished_ns >= 1);
+                if (invalid) CHECK_FALSE(ev.error.empty());
+            }
+            CHECK(finished == 1);
+            CHECK(backend.submitted_envelopes.size() == (route == Route::Prefill ? 1U : 0U));
+            CHECK(engine.context_store(0).sequence_count() == 0);
+        }
+    }
 }
 
 TEST_CASE("EngineCore marks split_head_decision with real GrammarSession on constrained decode") {
@@ -1086,7 +1226,7 @@ TEST_CASE(
     HostTransferPacerConfig pacer_cfg;
     pacer_cfg.enabled            = true;
     pacer_cfg.max_bytes_per_tick = 128 * 1024;
-    AsyncBackgroundPlane bg(pacer_cfg);
+    AsyncBackgroundPlane bg(pacer_cfg, nullptr, 1024, /*allow_mock_host_transfers=*/true);
 
     auto plan = store.begin_demote_to_host(pub.node_id, MigrationTarget::PagedBlock);
     REQUIRE(plan.has_value());
@@ -1340,6 +1480,75 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         CHECK(engine.request_status(idb)->phase == RequestPhase::Cancelled);
         CHECK(engine.request_status(ida)->phase == RequestPhase::Completed);
     }
+}
+
+TEST_CASE("Runtime binds the RT thread once and publishes terminal state before callbacks") {
+    EngineRuntimeConfig cfg;
+    cfg.engine.model_spec.context_schema = make_kv_only_schema(16, 4096);
+    cfg.engine.model_spec.vocab_size = 257;
+    cfg.engine.context_config.device_arena_bytes = 8 * 1024 * 1024;
+    cfg.engine.enable_decode_overlap = false;
+    MockExecutionBackend backend;
+    SUBCASE("Host transfers require an explicit transport or a mock fixture") {
+        cfg.engine.context_config.host_arena_bytes = 8 * 1024 * 1024;
+        CHECK_THROWS_AS(EngineRuntime(cfg, backend), std::invalid_argument);
+        cfg.allow_mock_host_transfers = true;
+        CHECK_NOTHROW(EngineRuntime(cfg, backend));
+
+        AsyncBackgroundPlane plane;
+        BgTransferJob job;
+        job.total_bytes = 4096;
+        REQUIRE(plane.enqueue(std::move(job)));
+        (void)plane.pump_once(1000);
+        BgEvent ev;
+        REQUIRE(plane.poll_event(ev));
+        CHECK(ev.kind == BgEventKind::TransferCompleted);
+        CHECK_FALSE(ev.ok);
+        CHECK(ev.bytes_moved == 0);
+        return;
+    }
+    bool cancel = false;
+    bool pd_failure = false;
+    SUBCASE("Queued cancellation before the first tick") { cancel = true; }
+    SUBCASE("PD import failure before the first tick") { pd_failure = true; }
+    SUBCASE("Normal completion after prefill") {}
+    std::promise<std::pair<RequestDeltaEvent, EngineRuntimeSnapshot>> result;
+    auto future = result.get_future();
+    EngineRuntime rt(cfg, backend);
+    rt.set_event_callback([&](std::vector<RequestDeltaEvent> events) {
+        for (auto& ev : events) {
+            if (ev.finished) result.set_value({std::move(ev), rt.snapshot()});
+        }
+    });
+    RequestSpec request;
+    request.arrival_ns = 100;
+    request.prompt_tokens = {1, 2, 3};
+    request.max_output_tokens = 2;
+    if (pd_failure) {
+        (void)rt.start_pd_manifest_import(std::move(request), {1, 1}, 1, {});
+    } else {
+        const auto id = rt.submit(std::move(request));
+        if (cancel) rt.cancel(id);
+    }
+    rt.start();
+    REQUIRE(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto [event, snapshot] = future.get();
+    rt.stop();
+    CHECK(backend.thread_starts == 1U);
+    CHECK(backend.execution_thread != std::this_thread::get_id());
+    if (pd_failure) {
+        CHECK(event.finish_reason == FinishReason::Error);
+        CHECK(snapshot.pd_stats.active_imports == 0);
+    } else {
+        CHECK(event.finish_reason == (cancel ? FinishReason::Cancelled : FinishReason::Length));
+        REQUIRE(event.metrics.has_value());
+        CHECK(event.metrics->finished_ns >= event.metrics->arrival_ns);
+        CHECK(snapshot.snapshot_ns >= event.metrics->finished_ns);
+    }
+    CHECK(snapshot.running);
+    CHECK(snapshot.drained);
+    CHECK(snapshot.engine_stats.active_requests == 0U);
+    CHECK(snapshot.engine_stats.queued_requests == 0U);
 }
 
 TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapshot, and refit with 0 races") {
@@ -1640,7 +1849,7 @@ TEST_CASE("Pacer oversized transfer, buffered BG events, and clean stop settling
 
     HostTransferPacerConfig nocap;
     nocap.enabled = false;
-    AsyncBackgroundPlane bg(nocap, nullptr, 4);
+    AsyncBackgroundPlane bg(nocap, nullptr, 4, /*allow_mock_host_transfers=*/true);
     for (std::uint64_t i = 1; i <= 10; ++i) {
         BgTransferJob j;
         j.kind         = BgJobKind::DemoteCopy;
@@ -1836,6 +2045,85 @@ TEST_CASE("Single request exceeding StateImage CoW capacity fails cleanly instea
     }
     REQUIRE(reason.has_value());
     CHECK(*reason == FinishReason::Error);
+}
+
+TEST_CASE("A blocked earlier image yields its prefill budget to the current vision owner") {
+    EngineConfig cfg;
+    cfg.model_spec.context_schema = make_kv_only_schema(16, 4096);
+    cfg.model_spec.vocab_size = 257;
+    cfg.model_spec.vision_window_tokens = 64;
+    cfg.model_spec.vision_block_tokens = 16;
+    cfg.model_spec.max_vision_unit_tokens = 64;
+    cfg.context_config.device_arena_bytes = 8 * 1024 * 1024;
+    cfg.scheduler.max_prefill_tokens_per_step = 32;
+    cfg.enable_prefix_cache = false;
+    MockExecutionBackend backend;
+    EngineCore engine(cfg, backend);
+    auto image = [](std::uint64_t handle, std::uint64_t arrival) {
+        RequestSpec spec;
+        spec.arrival_ns = arrival;
+        spec.prompt_tokens.assign(68, 7);
+        spec.multimodal_slices.push_back({handle, {handle, 0}, 0, 2, 64, 1, 16, 16});
+        spec.max_output_tokens = 1;
+        return spec;
+    };
+    const auto owner = engine.submit(image(1, 200));
+    REQUIRE(engine.tick(300));
+    // Earlier request finishes frontend processing after the owner pins its slice.
+    const auto waiting = engine.submit(image(2, 100));
+    REQUIRE(engine.tick(400));
+    REQUIRE(backend.submitted_envelopes.size() == 2);
+    const auto& work = backend.submitted_envelopes.back().replica_commands.front().work;
+    std::uint32_t spent = 0;
+    bool owner_progress = false;
+    for (const auto& row : work) {
+        spent += row.token_count;
+        if (row.request_id == owner && row.token_count > 0) owner_progress = true;
+    }
+    CHECK(owner_progress);
+    CHECK(spent == 32);
+    for (std::uint64_t i = 5; i < 30; ++i) (void)engine.tick(100 * i);
+    for (const auto id : {owner, waiting}) {
+        REQUIRE(engine.request_status(id).has_value());
+        CHECK(engine.request_status(id)->phase == RequestPhase::Completed);
+    }
+}
+
+TEST_CASE("A failed initial tail allocation leaves queue and reuse counters uncommitted") {
+    EngineConfig cfg;
+    cfg.model_spec.context_schema = make_kv_only_schema(16, kChunkBytes);
+    cfg.model_spec.vocab_size = 257;
+    cfg.context_config.device_arena_bytes = 4 * kChunkBytes;
+    cfg.scheduler.max_prefill_tokens_per_step = 64;
+    cfg.enable_decode_overlap = false;
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+    EngineCore engine(cfg, backend);
+    RequestSpec active;
+    active.prompt_tokens.assign(17, 7);
+    active.max_output_tokens = 2;
+    (void)engine.submit(std::move(active));
+    REQUIRE(engine.tick(100));
+    REQUIRE(engine.tick(200));
+    backend.hold_completions = true;
+    RequestSpec pending;
+    pending.prompt_tokens.assign(49, 7);
+    pending.max_output_tokens = 1;
+    const auto id = engine.submit(std::move(pending));
+    for (std::uint64_t i = 3; i <= 5; ++i) {
+        (void)engine.tick(i * 100);
+        REQUIRE(engine.request_status(id).has_value());
+        CHECK(engine.request_status(id)->phase == RequestPhase::Queued);
+        const auto stats = engine.stats();
+        CHECK(stats.queued_requests == 1);
+        CHECK(stats.active_requests == 1);
+        CHECK(stats.reused_prompt_tokens == 0);
+    }
+    backend.hold_completions = false;
+    for (std::uint64_t i = 6; i < 15; ++i) (void)engine.tick(i * 100);
+    REQUIRE(engine.request_status(id).has_value());
+    CHECK(engine.request_status(id)->phase == RequestPhase::Completed);
+    CHECK(engine.stats().reused_prompt_tokens == 16);
 }
 
 TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-image streaming, dedup, backpressure & cancel") {
@@ -2296,6 +2584,50 @@ TEST_CASE("Stage 4: CapturePlan semantic anchor, Overlap CowFreeze, SpecCaptureT
         }
         CHECK(hit_toks == 32U);
         CHECK(eng.context_store(0).capacity().device.pinned_bytes == 0U);
+    }
+
+    SUBCASE("Length termination publishes the committed state before the discarded decode") {
+        EngineConfig cfg;
+        cfg.model_spec.context_schema = make_hybrid_schema(64);
+        cfg.model_spec.vocab_size = 257;
+        cfg.context_config.device_arena_bytes = 16 * 1024 * 1024;
+        cfg.enable_decode_overlap = true;
+        MockExecutionBackend backend;
+        backend.sample_final_prefill = true;
+        backend.completion_delay_polls = 2;
+        EngineCore engine(cfg, backend);
+        RequestSpec spec;
+        spec.prompt_tokens.assign(63, 7);
+        spec.max_output_tokens = 2;
+        const auto id = engine.submit(std::move(spec));
+        backend.scripted_tokens[id] = {42, 43, 44};
+        std::uint64_t now = 1000;
+        (void)pump_engine(engine, now, 32);
+        REQUIRE(engine.stats().optimistic_rollbacks > 0U);
+        REQUIRE(engine.request_status(id).has_value());
+        REQUIRE(engine.request_status(id)->finish_reason == FinishReason::Length);
+        std::uint64_t committed = kInvalidByteOffset;
+        std::uint64_t discarded = kInvalidByteOffset;
+        for (const auto& env : backend.submitted_envelopes) {
+            const auto& cmd = env.replica_commands.front();
+            if (cmd.mode != StepMode::Decode) continue;
+            REQUIRE(cmd.context_patch.state_bindings.size() == 1);
+            const auto dst = cmd.context_patch.state_bindings.front().dst_byte_offset;
+            if (cmd.work.front().token_offset == 63) committed = dst;
+            if (cmd.work.front().token_offset == 64) discarded = dst;
+        }
+        REQUIRE(committed != kInvalidByteOffset);
+        REQUIRE(discarded != kInvalidByteOffset);
+        REQUIRE(committed != discarded);
+        auto& store = engine.context_store(0);
+        std::vector<TokenId> prefix(63, 7);
+        prefix.push_back(42);
+        const auto keys = store.compute_prefix_keys(derive_prefix_namespace(0, 0, 0), prefix);
+        const auto match = store.match_prefix(keys, false);
+        REQUIRE(match.checkpoint_node.has_value());
+        const auto slot = store.node_checkpoint(*match.checkpoint_node, StorageTier::Device);
+        REQUIRE(slot.has_value());
+        CHECK(slot->byte_offset == committed);
     }
 
     SUBCASE("Overlap=1 CowFreezeSource commits checkpoint and leaves zero leaked slabs on EOS") {

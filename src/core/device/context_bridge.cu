@@ -416,6 +416,10 @@ GpuExecutionBackend::~GpuExecutionBackend() {
     }
 }
 
+void GpuExecutionBackend::on_execution_thread_start() {
+    device_ctx_.bind_to_current_thread();
+}
+
 void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envelope) {
     if (const auto* failure = executor_.unrecoverable_error()) {
         throw std::runtime_error(describe_failure(*failure));

@@ -56,8 +56,9 @@ public:
     [[nodiscard]] model::RequestId submit(RequestSpec spec);
     // Directly adopts an already-imported PD sequence into active Decoding (zero copy/re-match).
     [[nodiscard]] model::RequestId adopt_imported_sequence(RequestSpec spec,
-                                                           AdoptedPdSequence adopted);
-    bool cancel(model::RequestId request_id);
+                                                           AdoptedPdSequence adopted,
+                                                           std::uint64_t now_ns = 0);
+    bool cancel(model::RequestId request_id, std::uint64_t now_ns = 0);
     [[nodiscard]] std::vector<RequestDeltaEvent> poll_events();
 
     // Deterministic Host Tier transfer interface (driven asynchronously by EngineRuntime /

@@ -1335,6 +1335,10 @@ DistributedExecutionDriver::DistributedExecutionDriver(model::ExecutionTopology 
 
 DistributedExecutionDriver::~DistributedExecutionDriver() = default;
 
+void DistributedExecutionDriver::on_execution_thread_start() {
+    impl_->local_backend->on_execution_thread_start();
+}
+
 void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope& envelope) {
     bool any_mask = false;
     for (const auto& rc : envelope.replica_commands) {

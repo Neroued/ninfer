@@ -252,6 +252,7 @@ struct EngineRuntime::Impl {
     std::vector<std::uint64_t> last_prefix_delta_seq;
 
     std::thread rt_thread;
+    std::vector<RequestDeltaEvent> command_events;
 
     Impl(EngineRuntimeConfig cfg, model::ExecutionBackend& backend, text::GrammarCompiler* gc,
          TransferSubmitter* pd_submitter, StepObserver* observer)
@@ -268,10 +269,14 @@ struct EngineRuntime::Impl {
                                          : nullptr),
           core(config.engine, backend, gc, observer, grammar_pool.get()),
           pd(pd_submitter_view.get(), config.pd),
-          bg(config.pacer, bg_submitter_view.get()),
+          bg(config.pacer, bg_submitter_view.get(), 1024, config.allow_mock_host_transfers),
           cached_schema(core.context_store(0).schema()),
           cached_replica_count(core.replica_count()),
           last_prefix_delta_seq(core.replica_count(), 0) {
+        if (config.engine.context_config.host_arena_bytes > 0 && !bg_submitter_view &&
+            !config.allow_mock_host_transfers) {
+            throw std::invalid_argument("EngineRuntime host arena requires a TransferSubmitter");
+        }
         publish_snapshot(steady_now_ns());
     }
 
@@ -410,14 +415,14 @@ struct EngineRuntime::Impl {
         }
     }
 
-    void finish_pd_pull_success(ActivePdPull pull) {
+    void finish_pd_pull_success(ActivePdPull pull, std::uint64_t now_ns) {
         if (pull.cancelled) {
             release_pd_pull_sequences(pull);
             RequestDeltaEvent ev;
             ev.request_id    = pull.req_id;
             ev.finished      = true;
             ev.finish_reason = FinishReason::Cancelled;
-            emit_events({std::move(ev)});
+            command_events.push_back(std::move(ev));
             return;
         }
         try {
@@ -454,7 +459,7 @@ struct EngineRuntime::Impl {
             adopted.cp_admit_patches  = std::move(pull.cp_admit_patches);
 
             const model::RequestId rid = pull.req_id;
-            (void)core.adopt_imported_sequence(std::move(pull.spec), std::move(adopted));
+            (void)core.adopt_imported_sequence(std::move(pull.spec), std::move(adopted), now_ns);
             emit_pd_imported(rid);
         } catch (const std::exception& ex) {
             release_pd_pull_sequences(pull);
@@ -463,11 +468,11 @@ struct EngineRuntime::Impl {
             ev.finished      = true;
             ev.finish_reason = FinishReason::Error;
             ev.error         = std::string("decode_import_failed: ") + ex.what();
-            emit_events({std::move(ev)});
+            command_events.push_back(std::move(ev));
         }
     }
 
-    void start_pd_manifest_import_rt(Command& cmd, std::uint64_t /*now_ns*/) {
+    void start_pd_manifest_import_rt(Command& cmd, std::uint64_t now_ns) {
         const model::RequestId rid = cmd.spec.request_id;
         auto emit_fail = [&](std::string msg) {
             RequestDeltaEvent ev;
@@ -475,7 +480,7 @@ struct EngineRuntime::Impl {
             ev.finished      = true;
             ev.finish_reason = FinishReason::Error;
             ev.error         = std::move(msg);
-            emit_events({std::move(ev)});
+            command_events.push_back(std::move(ev));
         };
 
         try {
@@ -682,7 +687,7 @@ struct EngineRuntime::Impl {
             }
 
             if (jobs.empty()) {
-                finish_pd_pull_success(std::move(pull));
+                finish_pd_pull_success(std::move(pull), now_ns);
                 return;
             }
 
@@ -700,11 +705,6 @@ struct EngineRuntime::Impl {
     }
 
     bool process_commands(std::uint64_t now_ns) {
-        cmd_drain_buf.clear();
-        {
-            std::lock_guard lk(cmd_mu);
-            cmd_drain_buf.swap(cmd_queue);
-        }
         if (cmd_drain_buf.empty()) return false;
 
         for (auto& cmd : cmd_drain_buf) {
@@ -718,12 +718,12 @@ struct EngineRuntime::Impl {
                     ev.finished      = true;
                     ev.finish_reason = FinishReason::Error;
                     ev.error         = ex.what();
-                    emit_events({std::move(ev)});
+                    command_events.push_back(std::move(ev));
                 }
                 break;
 
             case CmdKind::Cancel: {
-                (void)core.cancel(cmd.req_id);
+                (void)core.cancel(cmd.req_id, now_ns);
                 const auto pit = pending_pd_imports.find(cmd.req_id);
                 if (pit != pending_pd_imports.end()) {
                     if (pit->second.dst_seq != context::kInvalidId &&
@@ -736,7 +736,7 @@ struct EngineRuntime::Impl {
                     ev.request_id    = cmd.req_id;
                     ev.finished      = true;
                     ev.finish_reason = FinishReason::Cancelled;
-                    emit_events({std::move(ev)});
+                    command_events.push_back(std::move(ev));
                 }
                 if (const auto ait = req_to_pd_pull.find(cmd.req_id); ait != req_to_pd_pull.end()) {
                     if (auto pit2 = active_pd_pulls.find(ait->second);
@@ -979,7 +979,7 @@ struct EngineRuntime::Impl {
                     ev.finished      = true;
                     ev.finish_reason = FinishReason::Error;
                     ev.error         = ex.what();
-                    emit_events({std::move(ev)});
+                    command_events.push_back(std::move(ev));
                 }
                 break;
 
@@ -1062,8 +1062,21 @@ struct EngineRuntime::Impl {
         return any;
     }
 
-    void rt_loop() {
+    void rt_loop(std::promise<void> started) {
+        try {
+            backend_ref.on_execution_thread_start();
+            started.set_value();
+        } catch (...) {
+            stop_flag.store(true, std::memory_order_release);
+            started.set_exception(std::current_exception());
+        }
         while (!stop_flag.load(std::memory_order_acquire)) {
+            cmd_drain_buf.clear();
+            {
+                std::lock_guard lk(cmd_mu);
+                cmd_drain_buf.swap(cmd_queue);
+            }
+            // Timestamp after dequeue so even submit + cancel in one cycle finish after arrival.
             const std::uint64_t now_ns = steady_now_ns();
             bool progressed            = process_commands(now_ns);
             if (process_bg_completions()) progressed = true;
@@ -1102,7 +1115,7 @@ struct EngineRuntime::Impl {
                         ++pd_pulls_completed_rt;
                         pd_bytes_imported_rt += res.bytes;
                         pd_pull_duration_ms_rt += res.duration_ms;
-                        finish_pd_pull_success(std::move(pull));
+                        finish_pd_pull_success(std::move(pull), now_ns);
                     } else {
                         ++pd_pulls_failed_rt;
                         if (!res.remote_retired) {
@@ -1119,7 +1132,7 @@ struct EngineRuntime::Impl {
                         if (!pull.cancelled) {
                             ev.error = "decode_import_failed: " + res.error;
                         }
-                        emit_events({std::move(ev)});
+                        command_events.push_back(std::move(ev));
                     }
                     progressed = true;
                 }
@@ -1165,7 +1178,7 @@ struct EngineRuntime::Impl {
                         ev.finished      = true;
                         ev.finish_reason = FinishReason::Error;
                         ev.error         = ex.what();
-                        emit_events({std::move(ev)});
+                        command_events.push_back(std::move(ev));
                     }
                     progressed = true;
                 }
@@ -1184,7 +1197,7 @@ struct EngineRuntime::Impl {
                     ev.finished      = true;
                     ev.finish_reason = FinishReason::Error;
                     ev.error         = fail.reason;
-                    emit_events({std::move(ev)});
+                    command_events.push_back(std::move(ev));
                     progressed = true;
                 }
             }
@@ -1230,10 +1243,8 @@ struct EngineRuntime::Impl {
                         ++pd_leases_issued_rt;
                     }
                 }
-                emit_events(std::move(evs));
                 progressed = true;
             }
-            if (progressed) poll_and_emit_prefix_deltas();
 
             // Only the RT thread writes latest_snapshot. Readers take snap_mu during publication.
             constexpr std::uint64_t kSnapshotIntervalNs = 20'000'000;
@@ -1246,6 +1257,14 @@ struct EngineRuntime::Impl {
                 active_refit.has_value() != latest_snapshot.paused) {
                 publish_snapshot(now_ns);
             }
+
+            // Command failures and PD completions must observe the same published cycle as
+            // ordinary core completions, including any lease accounting above.
+            if (!command_events.empty()) {
+                emit_events(std::exchange(command_events, {}));
+            }
+            if (!evs.empty()) emit_events(std::move(evs));
+            if (progressed) poll_and_emit_prefix_deltas();
 
             if (!progressed && !stop_flag.load(std::memory_order_acquire)) {
                 if (core.has_in_flight() || !active_pd_pulls.empty()) {
@@ -1328,8 +1347,16 @@ void EngineRuntime::start() {
         impl_->ingress_closed = false;
     }
     impl_->stop_flag.store(false, std::memory_order_release);
-    impl_->bg.start();
-    impl_->rt_thread = std::thread([this]() { impl_->rt_loop(); });
+    std::promise<void> started;
+    auto ready = started.get_future();
+    try {
+        impl_->bg.start();
+        impl_->rt_thread = std::thread(&Impl::rt_loop, impl_.get(), std::move(started));
+        ready.get();
+    } catch (...) {
+        stop();
+        throw;
+    }
 }
 
 void EngineRuntime::stop() {

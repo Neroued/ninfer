@@ -20,6 +20,8 @@ struct EngineRuntimeConfig {
     PdCoordinatorConfig pd{};
     std::chrono::microseconds idle_wait{1000};
     std::chrono::milliseconds pd_maintenance_interval{5};
+    // CPU fixtures only. A real host arena requires a TransferSubmitter.
+    bool allow_mock_host_transfers = false;
 };
 
 // Lock-free / snapshot-published health and telemetry state for /ready and /metrics.

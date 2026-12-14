@@ -195,6 +195,7 @@ int main(int argc, char** argv) {
 
         // Layer 3: Explicit CLI flags (highest precedence — never clobbered by TOML)
         auto& cfg           = launch.serving;
+        bool cli_device = false;
         auto& dcfg          = launch.driver;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
@@ -219,6 +220,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
+                if (arg == "--device") cli_device = true;
                 continue;
             }
             auto next = [&]() -> std::string_view {
@@ -443,25 +445,15 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Sync final CLI-merged parallel config into DeploymentConfig before topology normalization.
-        if (dcfg.deployment.has_value()) {
-            dcfg.deployment->parallel = dcfg.rank0_options.parallel;
-        }
-
         ninfer::runtime::register_builtin_models();
         if (std::filesystem::exists(node0_artifact)) {
             ninfer::runtime::normalize_model_parallel_config(node0_artifact,
                                                              dcfg.rank0_options.parallel);
-            if (dcfg.deployment.has_value()) {
-                dcfg.deployment->parallel = dcfg.rank0_options.parallel;
-            }
         } else if (!launch.dry_run) {
             throw std::runtime_error("artifact file does not exist: " + node0_artifact);
         }
 
-        const auto topo = dcfg.deployment.has_value()
-                              ? ninfer::distributed::build_deployment_topology(*dcfg.deployment)
-                              : ninfer::model::build_topology(dcfg.rank0_options.parallel);
+        const auto topo = ninfer::runtime::resolve_launch_topology(dcfg, cli_device);
 
         dcfg.rank0_options.memory.validate();
         if (launch.dry_run) {
@@ -477,7 +469,7 @@ int main(int argc, char** argv) {
         // Probe L1 physical fabric on rank-0 GPU to fill auto Locality (clique_id / numa_node)
         // without overriding explicit TOML/CLI locality fields.
         const auto t_fabric0         = std::chrono::steady_clock::now();
-        const std::int32_t rank0_dev = !topo.ranks.empty() ? topo.ranks[0].device_id : 0;
+        const std::int32_t rank0_dev = static_cast<std::int32_t>(topo.rank(0).device_id);
         const auto& fabric           = ninfer::probe_device_fabric(rank0_dev);
         const auto dev_env           = ninfer::query_device_environment(rank0_dev);
         const double fabric_probe_ms = ms_since(t_fabric0);

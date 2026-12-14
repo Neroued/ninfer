@@ -71,6 +71,31 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.enable_decode_overlap =
         config.enable_decode_overlap && (config.speculative == model::SpeculativeKind::None) &&
         (rid.pp.size == 1U) && !(ple_driver != nullptr && ple_driver->is_host_ram());
+    runtime_desc.kv_quant_name           = std::string(model::kv_quant_kind_name(config.kv_quant));
+    runtime_desc.linear_state_dtype_name = (config.gdn_state_dtype == DType::BF16) ? "bf16" : "fp32";
+    runtime_desc.ple_placement_name      = !model_cfg.text.ple.has_value()
+                                               ? "none"
+                                               : (ple_placement == ple::ResolvedPlacement::Host
+                                                      ? "host"
+                                                      : (ple_placement == ple::ResolvedPlacement::Disk
+                                                             ? "disk"
+                                                             : "device"));
+    runtime_desc.speculative_mode_name =
+        runtime_desc.speculative_enabled
+            ? std::string(model::speculative_kind_name(config.speculative))
+            : "none";
+    runtime_desc.proposal_head_name =
+        runtime_desc.speculative_enabled
+            ? std::string(model::proposal_head_mode_name(config.proposal_head))
+            : "none";
+    runtime_desc.offload_moe_enabled = offload_moe;
+    runtime_desc.vision_enabled      = config.enable_vision && model_cfg.vision.has_value();
+    runtime_desc.device_name         = dev_ctx.properties().name;
+    if (dev_ctx.properties().compute_capability_major > 0) {
+        runtime_desc.compute_capability =
+            std::to_string(dev_ctx.properties().compute_capability_major) + "." +
+            std::to_string(dev_ctx.properties().compute_capability_minor);
+    }
 
     runtime_desc.text_resources.tokenizer_json        = weights.resources.tokenizer_json;
     runtime_desc.text_resources.tokenizer_config_json = weights.resources.tokenizer_config_json;
@@ -358,7 +383,19 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         report.warmup_driver_growth_bytes      = mrep.warmup_driver_growth_dev;
         report.device_budget_overage_bytes     = mrep.device_budget_overage;
         report.host_os_reserve_shortfall_bytes = mrep.host_os_reserve_shortfall;
-        log::info("qwen4", "memory ledger [post-warmup]: " + mrep.format_summary());
+        log::debug("memory", "post-warmup ledger: " + mrep.format_summary());
+        if (mrep.device_budget_overage > 0U) {
+            log::warn("memory",
+                      "post-warmup device consumption exceeded configured GPU ceiling by " +
+                          std::to_string((mrep.device_budget_overage + (1U << 20) - 1U) >> 20) +
+                          " MiB");
+        }
+        if (mrep.host_os_reserve_shortfall > 0U) {
+            log::warn("memory",
+                      "post-warmup host memory fell below operating system reserve by " +
+                          std::to_string((mrep.host_os_reserve_shortfall + (1U << 20) - 1U) >> 20) +
+                          " MiB");
+        }
     }
 
     report.total_ms = ms_since(t_all0);
@@ -473,13 +510,13 @@ public:
     }
     ~Qwen4ModelInstance() override {
         if (state_ != nullptr) {
-            log::info("qwen4",
-                      "shutdown graph stats (rank=" + std::to_string(state_->config.rank) +
-                          " body_hits=" + std::to_string(state_->graph_suite.body_hits()) +
-                          " body_misses=" + std::to_string(state_->graph_suite.body_misses()) +
-                          " head_hits=" + std::to_string(state_->graph_suite.head_hits()) +
-                          " head_misses=" + std::to_string(state_->graph_suite.head_misses()) +
-                          " cached=" + std::to_string(state_->graph_suite.cached_entries()) + ")");
+            log::debug("model",
+                       "shutdown graph stats (rank=" + std::to_string(state_->config.rank) +
+                           " body_hits=" + std::to_string(state_->graph_suite.body_hits()) +
+                           " body_misses=" + std::to_string(state_->graph_suite.body_misses()) +
+                           " head_hits=" + std::to_string(state_->graph_suite.head_hits()) +
+                           " head_misses=" + std::to_string(state_->graph_suite.head_misses()) +
+                           " cached=" + std::to_string(state_->graph_suite.cached_entries()) + ")");
         }
     }
 

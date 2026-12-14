@@ -678,18 +678,16 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     build_runtime_descriptor(max_seqs);
     runtime_desc.model_spec.vocab_size = token_domain;
 
-    log::info("qwen3_5",
-              "loaded " + config.artifact_path + " (rank=" + std::to_string(config.rank) + "/" +
-                  std::to_string(topo.world_size()) + ", " + capacity_summary.format_capacity() +
-                  ", vis_pool=" + std::to_string(vision_output_dev.size() >> 20) + " MiB/" +
-                  std::to_string(vision_pool_plan.pool_tokens) + "tok (max_unit=" +
-                  std::to_string(vision_pool_plan.max_unit_features) + "), spec=" +
-                  std::to_string(static_cast<int>(config.speculative)) + " K=" +
-                  std::to_string(config.draft_tokens) + ", graph=" +
-                  (config.enable_graph ? "on" : "off") + ", overlap=" +
-                  (runtime_desc.enable_decode_overlap ? "on" : "off") + ", offload_moe=" +
-                  (offload_moe ? "on" : "off") + ")");
-    log::info("qwen3_5", "memory ledger [pre-warmup]: " + mem_planner->report().format_summary());
+    log::debug("model",
+               "initialized qwen3_5 artifact=" + config.artifact_path +
+                   " rank=" + std::to_string(config.rank) + "/" +
+                   std::to_string(topo.world_size()) + " " + capacity_summary.format_capacity() +
+                   " speculative=" + std::string(model::speculative_kind_name(config.speculative)) +
+                   " draft_tokens=" + std::to_string(config.draft_tokens) +
+                   " graph=" + (config.enable_graph ? "on" : "off") +
+                   " overlap=" + (runtime_desc.enable_decode_overlap ? "on" : "off") +
+                   " offload_moe=" + (offload_moe ? "on" : "off"));
+    log::debug("memory", "pre-warmup ledger: " + mem_planner->report().format_summary());
 }
 
 Qwen35InstanceState::~Qwen35InstanceState() {

@@ -473,16 +473,13 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             if (lopts.load_device_ple && ple_device_assignment.needs_all_reduce()) {
                 init_ple_device_group();
             }
-            log::info("qwen4",
-                      "PLE placement resolved: " + std::string(placement_name(ple_placement)) +
-                          " (rank=" + std::to_string(config.rank) + ", uma=" +
-                          (b_in.shared_physical_memory ? "1" : "0") + ", dev_ple=" +
-                          std::to_string(ple_decision.device_weight_bytes >> 20) +
-                          " MiB, node_host_ple=" +
-                          std::to_string(ple_decision.node_shared_host_bytes >> 20) +
-                          " MiB, dev_avail_for_ple=" + std::to_string(dev_avail_for_ple >> 20) +
-                          " MiB, node_host_avail=" + std::to_string(host_avail_node >> 20) +
-                          " MiB)");
+            log::debug("memory",
+                       "PLE placement resolved: " + std::string(placement_name(ple_placement)) +
+                           " (rank=" + std::to_string(config.rank) + ", unified=" +
+                           (b_in.shared_physical_memory ? "1" : "0") + ", device_ple=" +
+                           std::to_string(ple_decision.device_weight_bytes >> 20) +
+                           " MiB, node_host_ple=" +
+                           std::to_string(ple_decision.node_shared_host_bytes >> 20) + " MiB)");
         }
     }
 
@@ -932,18 +929,17 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // 10. Populate ModelRuntimeDescriptor for L4 EngineCore / ServingRuntime.
     build_runtime_descriptor(max_seqs);
 
-    log::info("qwen4",
-              "loaded " + config.artifact_path + " (rank=" + std::to_string(config.rank) + "/" +
-                  std::to_string(topo.world_size()) + ", " + capacity_summary.format_capacity() +
-                  ", ple=" + (has_ple ? placement_name(ple_placement) : "none") +
-                  ", vis_pool=" + std::to_string(vision_output_dev.size() >> 20) + " MiB/" +
-                  std::to_string(vision_pool_plan.pool_tokens) + "tok, spec=" +
-                  std::to_string(static_cast<int>(config.speculative)) + " K=" +
-                  std::to_string(config.draft_tokens) + ", graph=" +
-                  (config.enable_graph ? "on" : "off") + ", overlap=" +
-                  (runtime_desc.enable_decode_overlap ? "on" : "off") + ", offload_moe=" +
-                  (offload_moe ? "on" : "off") + ")");
-    log::info("qwen4", "memory ledger [pre-warmup]: " + mem_planner->report().format_summary());
+    log::debug("model",
+               "initialized qwen4 artifact=" + config.artifact_path +
+                   " rank=" + std::to_string(config.rank) + "/" +
+                   std::to_string(topo.world_size()) + " " + capacity_summary.format_capacity() +
+                   " ple=" + (has_ple ? placement_name(ple_placement) : "none") +
+                   " speculative=" + std::string(model::speculative_kind_name(config.speculative)) +
+                   " draft_tokens=" + std::to_string(config.draft_tokens) +
+                   " graph=" + (config.enable_graph ? "on" : "off") +
+                   " overlap=" + (runtime_desc.enable_decode_overlap ? "on" : "off") +
+                   " offload_moe=" + (offload_moe ? "on" : "off"));
+    log::debug("memory", "pre-warmup ledger: " + mem_planner->report().format_summary());
 }
 
 Qwen4InstanceState::~Qwen4InstanceState() {

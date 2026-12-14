@@ -9,8 +9,10 @@
 #include "ninfer/core/log.h"
 #include "ninfer/core/read_queue.h"
 #include "ninfer/core/task_pool.h"
+#include "ninfer/core/telemetry.h"
 #include "ninfer/error.h"
 #include "ninfer/hash.h"
+#include "ninfer/json/json.h"
 #include "ninfer/types.h"
 
 #include <doctest.h>
@@ -75,11 +77,183 @@ TEST_CASE("L0 structured logging filters by level and forwards context fields") 
     REQUIRE(seen.size() == 1);
     CHECK(seen[0].find("[test]") != std::string::npos);
     CHECK(seen[0].find("trace=trace-abc") != std::string::npos);
-    CHECK(seen[0].find("req=42") != std::string::npos);
+    CHECK(seen[0].find("request=42") != std::string::npos);
     CHECK(seen[0].find("rank=3") != std::string::npos);
     CHECK(seen[0].find("visible warning") != std::string::npos);
     CHECK(log::parse_level("DEBUG") == log::Level::Debug);
     CHECK_THROWS_AS((void)log::parse_level("bogus"), ConfigError);
+    CHECK(log::parse_format("pretty") == log::Format::Pretty);
+    CHECK(log::parse_format("JSON") == log::Format::Json);
+    CHECK_THROWS_AS((void)log::parse_format("yaml"), ConfigError);
+
+    // JSON log format emits single-line valid JSON objects.
+    seen.clear();
+    log::set_observer([&](log::Level, std::string_view, std::string_view line) {
+        std::lock_guard lk(mu);
+        seen.emplace_back(line);
+    });
+    log::set_format(log::Format::Json);
+    const std::array<log::Field, 2> fields{
+        log::Field{"batch", std::uint32_t{8}},
+        log::Field{"cadence_ms", 12.25},
+    };
+    log::emit_event(log::Level::Info, "engine", "heartbeat", "status update", fields,
+                    log::Context{"trace-xyz", 99, 0});
+    log::set_format(log::Format::Pretty);
+    log::set_observer({});
+
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].find('\n') == std::string::npos);
+    const auto doc = json::Doc::parse(seen[0]);
+    CHECK(doc.root().at("level").as_string() == "info");
+    CHECK(doc.root().at("component").as_string() == "engine");
+    CHECK(doc.root().at("event").as_string() == "heartbeat");
+    CHECK(doc.root().at("request_id").as_u64() == 99U);
+    CHECK(doc.root().ptr("/fields/batch").as_u64() == 8U);
+}
+
+TEST_CASE("L0 obs::StepMetricsTable tracks Overlap=1 cadence, step-exact steady decode, and preemption reset") {
+    obs::StepMetricsTable table(64);
+
+    // Prefill step: [0ms, 20ms]
+    table.record_commit(obs::StepCommitRecord{
+        .kind                    = obs::StepKind::Prefill,
+        .active_rows             = 4,
+        .input_tokens            = 1024,
+        .committed_decode_tokens = 0,
+        .submitted_ns            = 0,
+        .committed_ns            = 20'000'000ULL,
+        .pure_decode             = false,
+        .preemption_occurred     = false,
+    });
+
+    // Overlap=1 decode steps at batch=4: each flight takes 10ms, committed every 5ms!
+    // Step 1 establishes steady baseline at t=30ms (not counted in steady delta).
+    table.record_commit(obs::StepCommitRecord{
+        .kind                    = obs::StepKind::Decode,
+        .active_rows             = 4,
+        .input_tokens            = 4,
+        .committed_decode_tokens = 4,
+        .submitted_ns            = 20'000'000ULL,
+        .committed_ns            = 30'000'000ULL,
+        .pure_decode             = true,
+    });
+    // Step 2 overlaps [25ms, 35ms]: flight=10ms, cadence delta=5ms, steady delta=5ms (4 tokens).
+    table.record_commit(obs::StepCommitRecord{
+        .kind                    = obs::StepKind::Decode,
+        .active_rows             = 4,
+        .input_tokens            = 4,
+        .committed_decode_tokens = 4,
+        .submitted_ns            = 25'000'000ULL,
+        .committed_ns            = 35'000'000ULL,
+        .pure_decode             = true,
+    });
+    // Step 3 overlaps [30ms, 40ms]: flight=10ms, cadence delta=5ms, steady delta=5ms (4 tokens).
+    table.record_commit(obs::StepCommitRecord{
+        .kind                    = obs::StepKind::Decode,
+        .active_rows             = 4,
+        .input_tokens            = 4,
+        .committed_decode_tokens = 4,
+        .submitted_ns            = 30'000'000ULL,
+        .committed_ns            = 40'000'000ULL,
+        .pure_decode             = true,
+    });
+    // Preemption breaks steady run on step 4!
+    table.notify_preemption();
+    table.record_commit(obs::StepCommitRecord{
+        .kind                    = obs::StepKind::Decode,
+        .active_rows             = 4,
+        .input_tokens            = 4,
+        .committed_decode_tokens = 4,
+        .submitted_ns            = 40'000'000ULL,
+        .committed_ns            = 50'000'000ULL,
+        .pure_decode             = true,
+    });
+
+    const auto snap = table.snapshot();
+    CHECK(snap.prefill.steps == 1U);
+    CHECK(snap.prefill.cadence_ms() == doctest::Approx(20.0));
+    CHECK(snap.decode.steps == 4U);
+    CHECK(snap.decode.latency_mean_ms() == doctest::Approx(10.0));
+    // busy_cadence_ns = 10 + 5 + 5 + 10 = 30ms across 4 steps = 7.5ms/step (distinguished from 10ms flight!).
+    CHECK(snap.decode.cadence_ms() == doctest::Approx(7.5));
+    // Only steps 2 and 3 are steady: 8 tokens across 10ms = 800 tok/s, 5.0ms steady cadence!
+    REQUIRE(snap.decode_by_batch.size() == 1U);
+    CHECK(snap.decode_by_batch[0].batch == 4U);
+    CHECK(snap.decode_by_batch[0].bucket.steady_steps == 2U);
+    CHECK(snap.decode_by_batch[0].bucket.steady_tokens == 8U);
+    CHECK(snap.decode_by_batch[0].bucket.steady_cadence_ms() == doctest::Approx(5.0));
+    CHECK(snap.decode_by_batch[0].bucket.steady_decode_tokens_per_second() == doctest::Approx(800.0));
+}
+
+TEST_CASE("L0 obs::RollingWindow and pretty formatters avoid ugly abbreviations") {
+    obs::RollingWindow win(16);
+    win.record(obs::WindowSample{
+        .monotonic_ns            = 1'000'000'000ULL,
+        .computed_prefill_tokens = 1000,
+        .committed_decode_tokens = 500,
+        .decode_steps            = 10,
+        .decode_rows             = 40,
+        .decode_busy_ns          = 100'000'000ULL,
+        .spec_drafts_proposed    = 200,
+        .spec_drafts_accepted    = 160,
+        .spec_rounds             = 40,
+    });
+    win.record(obs::WindowSample{
+        .monotonic_ns            = 6'000'000'000ULL,
+        .computed_prefill_tokens = 6000,
+        .committed_decode_tokens = 5500,
+        .decode_steps            = 110,
+        .decode_rows             = 840,
+        .decode_busy_ns          = 1'100'000'000ULL,
+        .spec_drafts_proposed    = 1200,
+        .spec_drafts_accepted    = 960,
+        .spec_rounds             = 240,
+    });
+    const auto rates = win.rates(10U);
+    CHECK(rates.window_seconds == doctest::Approx(5.0));
+    CHECK(rates.prefill_tokens_per_second == doctest::Approx(1000.0));
+    CHECK(rates.decode_tokens_per_second == doctest::Approx(1000.0));
+    CHECK(rates.average_batch == doctest::Approx(8.0));
+    CHECK(rates.step_cadence_ms == doctest::Approx(10.0));
+    CHECK(rates.speculative_acceptance == doctest::Approx(0.8));
+    CHECK(rates.tokens_per_round == doctest::Approx(5.0));
+
+    obs::BootReport br{};
+    br.model_id                        = "qwen4-35b-a3b";
+    br.architecture                    = "qwen4";
+    br.device_name                     = "RTX 5090";
+    br.compute_capability              = "12.0";
+    br.kv_quant                        = "fp8";
+    br.speculative_mode                = "dflash";
+    br.draft_tokens                    = 7;
+    br.proposal_head                   = "full";
+    br.speculative_adaptive            = true;
+    br.graph_enabled                   = true;
+    br.max_batch_size                  = 32;
+    br.max_context_tokens              = 131072;
+    br.prefill_chunk_tokens            = 4096;
+    br.kv_capacity_tokens_peak         = 822543;
+    br.kv_capacity_tokens_at_max_batch = 593920;
+    const std::string card             = obs::format_boot_summary_pretty(br);
+    CHECK(card.find("NInfer Serving Summary") != std::string::npos);
+    CHECK(card.find("MaxContext") != std::string::npos);
+    CHECK(card.find("Workspace") != std::string::npos);
+    const auto bdoc = json::Doc::parse(obs::encode_boot_report_json(br));
+    CHECK(bdoc.root().at("schema_version").as_u64() == 2U);
+    CHECK(bdoc.root().ptr("/model/speculative_mode").as_string() == "dflash");
+
+    obs::HeartbeatSnapshot hb{};
+    hb.running_requests    = 8;
+    hb.decoding_requests   = 8;
+    hb.window              = rates;
+    hb.speculative_enabled = true;
+    const std::string hline = obs::format_heartbeat_pretty(hb);
+    CHECK(hline.find("prefill:") != std::string::npos);
+    CHECK(hline.find("decode:") != std::string::npos);
+    CHECK(hline.find("tok/round") != std::string::npos);
+    CHECK(hline.find("pf:") == std::string::npos);
+    CHECK(hline.find("dec:") == std::string::npos);
 }
 
 TEST_CASE("L0 TOML config parses nested tables, arrays of tables, and rejects type mismatches") {

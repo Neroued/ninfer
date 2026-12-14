@@ -1,4 +1,4 @@
-#include "qwen4/program/step_meta.h"
+#include "qwen4/program/internal.h"
 
 #include "ninfer/core/transfer.h"
 #include "qwen4/execution/mtp.h"
@@ -10,6 +10,18 @@
 #include <stdexcept>
 
 namespace ninfer::models::qwen4 {
+
+const GpuStepFailure* Qwen4StepExecutor::unrecoverable_error() const noexcept {
+    if (const auto* failure = GpuStepExecutor::unrecoverable_error()) { return failure; }
+    if (comm_failure) { return &comm_failure; }
+    for (const auto& group : st.comm_groups) {
+        if (auto error = group->async_error()) {
+            comm_failure.cause = std::move(error);
+            return &comm_failure;
+        }
+    }
+    return nullptr;
+}
 
 Qwen4ContextViews bind_qwen4_context(const Qwen4ContextLayout& layout, MemorySpan arena,
                                      const FixedAuxPool& aux, std::uint32_t cp_rank) {

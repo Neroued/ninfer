@@ -42,6 +42,7 @@
 #include <future>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <spawn.h>
@@ -324,6 +325,7 @@ struct SynthOptions {
     bool zero_context      = false;
     bool padded_logits     = false;
     bool capture_all       = false;
+    bool vision            = false;
     std::uint32_t layers   = 2;
     std::uint32_t merge_id = 256;
     std::uint32_t mask_id  = 257; // First non-public embedding row, like 248077 of 248320
@@ -545,6 +547,11 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
     if (opt.full_proposal) { comps += R"(,"proposal":{"domain":"full"})"; }
     comps += "}";
     if (opt.drafts) { comps += R"(,"mtp":{"config":)" + opt.mtp_config + "}," + df_cfg; }
+    if (opt.vision) {
+        comps += R"(,"vision":{"config":{"depth":1,"hidden_size":128,"intermediate_size":256,
+                     "num_heads":2,"patch_size":16,"temporal_patch_size":2,
+                     "spatial_merge_size":2,"num_position_embeddings":16}})";
+    }
     if (opt.edit) { opt.edit(b); }
     b.write_to(p, comps);
     return p;
@@ -998,6 +1005,13 @@ TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attemptin
     opt.enable_graph               = true;
     opt.memory.expert_cache_budget = 4U << 20;
     CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("ADP"),
+                         std::invalid_argument);
+
+    const SyntheticArtifact vision{build_synthetic_qwen35(true, false, {.vision = true})};
+    opt                  = load_options(vision);
+    opt.parallel.dp_size = opt.parallel.ep_size = 2;
+    opt.enable_vision    = true;
+    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("vision"),
                          std::invalid_argument);
 }
 
@@ -2036,7 +2050,7 @@ struct PairExchange {
     std::promise<Packet> packets[2];
 };
 
-struct PairGroup final : comm::CollectiveGroup {
+struct PairGroup : comm::CollectiveGroup {
     comm::CommGroupCreateParams params;
 
     explicit PairGroup(const comm::CommGroupCreateParams& p) : params(p) {}
@@ -3315,6 +3329,102 @@ TEST_CASE("Qwen3.5 DFlash2 sparse grammar rejection uses the original proposal a
         CHECK(out.generated_tokens.back() == 16);
         REQUIRE(out.token_logprobs.size() == out.generated_tokens.size());
         CHECK(out.token_logprobs.back().logprob == doctest::Approx(-std::log(16.F)));
+    }
+}
+
+TEST_CASE("Qwen3.5 suppresses tokens when a collective fails during cached graph replay") {
+    struct ReplayGroup final : PairGroup {
+        using PairGroup::PairGroup;
+        std::exception_ptr failure;
+        mutable bool publish_after_read = false;
+        std::exception_ptr async_error() const noexcept override {
+            // Publish just after the backend's preliminary check, as a GPU wait wakes.
+            if (std::exchange(publish_after_read, false)) { return {}; }
+            return failure;
+        }
+    };
+
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.drafts = false})};
+    auto opt         = load_options(file);
+    opt.enable_graph = true;
+    Qwen35InstanceState state(opt);
+    auto group = std::make_unique<ReplayGroup>(comm::CommGroupCreateParams{});
+    auto& transport = *group;
+    state.comm_groups.push_back(std::move(group));
+    bind_pages(state);
+    model::StepCommand pre{};
+    pre.mode = model::StepMode::Prefill;
+    pre.work = {prompt_row(0, 0, 4)};
+    run_ragged(state, pre);
+    model::StepCommand cmd{};
+    cmd.step_id           = 2;
+    cmd.mode              = model::StepMode::Decode;
+    cmd.use_graph         = true;
+    cmd.graph_bucket_rows = 1;
+    auto& work = cmd.work.emplace_back(prompt_row(0, 4, 1));
+    work.kind   = model::SequenceWorkKind::Decode;
+    work.sample = true;
+    submit_step(state, cmd);
+    REQUIRE(finish_step(state).size() == 1);
+    const auto hits = state.graph_suite.body_hits();
+    ++cmd.step_id;
+    ++work.token_offset;
+    cmd.flight_slot = 1;
+    submit_step(state, cmd);
+    state.dev_ctx.synchronize();
+    REQUIRE(state.graph_suite.body_hits() > hits);
+
+    transport.failure = std::make_exception_ptr(std::runtime_error("transport lost"));
+    transport.publish_after_read = true;
+    const auto outcomes = state.gpu_backend->poll_outcomes(0);
+    REQUIRE(outcomes.size() == 1);
+    CHECK(outcomes[0].flight_slot == cmd.flight_slot);
+    CHECK(outcomes[0].step_id == cmd.step_id);
+    CHECK_FALSE(outcomes[0].tokens_ready);
+    CHECK_FALSE(outcomes[0].device_retired);
+    CHECK(outcomes[0].outputs.empty());
+    CHECK(outcomes[0].error.find("transport lost") != std::string::npos);
+    transport.failure = {};
+    CHECK(state.step_executor->unrecoverable_error() != nullptr);
+    CHECK_THROWS_WITH_AS(submit_step(state, cmd), doctest::Contains("transport lost"),
+                         std::runtime_error);
+}
+
+TEST_CASE("Qwen3.5 attempts graceful close before cancellation and absorbs finalize errors") {
+    struct Result {
+        bool closed = false;
+        bool stopped_at_close = false;
+        bool aborted = false;
+    };
+    struct FinalizeGroup final : PairGroup {
+        Result& result;
+        bool fail;
+        FinalizeGroup(const comm::CommGroupCreateParams& p, Result& r, bool fail_close)
+            : PairGroup(p), result(r), fail(fail_close) {}
+        void close(std::chrono::steady_clock::time_point) override {
+            result.closed = true;
+            result.stopped_at_close = params.stop->load();
+            if (fail) { throw std::runtime_error("finalize timed out"); }
+        }
+        void abort() noexcept override { result.aborted = true; }
+    };
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.drafts = false})};
+    for (bool fail : {false, true}) {
+        Result first, second;
+        comm::CommGroupCreateParams params{};
+        {
+            Qwen35InstanceState state(load_options(file));
+            params.stop = state.comm_stop;
+            state.comm_groups.push_back(std::make_unique<FinalizeGroup>(params, first, fail));
+            state.comm_groups.push_back(std::make_unique<FinalizeGroup>(params, second, false));
+        }
+        CHECK(first.closed);
+        CHECK_FALSE(first.stopped_at_close);
+        CHECK(first.aborted == fail);
+        CHECK(second.aborted == fail);
+        CHECK(second.closed == !fail);
+        CHECK_FALSE(second.stopped_at_close);
+        CHECK(params.stop->load());
     }
 }
 

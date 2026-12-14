@@ -1,4 +1,5 @@
 #include "comm/internal_plugins.h"
+#include "comm/transports/warmup.h"
 #include "comm/transports/nccl/varlen_a2a.h"
 #include "comm/transports/window_table.h"
 #include "ninfer/core/buffer.h"
@@ -73,7 +74,10 @@ public:
         }
     }
 
-    ~NcclCollectiveGroup() override { abort(); }
+    ~NcclCollectiveGroup() override {
+        abort();
+        release_device_resources();
+    }
 
     [[nodiscard]] std::string_view backend_name() const noexcept override { return backend_label_; }
     [[nodiscard]] model::GroupId group_id() const noexcept override { return description_.id; }
@@ -136,43 +140,48 @@ public:
         src.fill(0);
         dst.fill(0);
         auto stream = cuda_stream_of(*exec);
-        // Prime collective and P2P paths so subsequent CUDA Graph capture has zero lazy allocs.
-        if (description_.usage == model::GroupUsage::PeerExchange) {
-            const std::uint32_t send_peer = (rank_ + 1U) % static_cast<std::uint32_t>(world);
-            const std::uint32_t recv_peer =
-                (rank_ + static_cast<std::uint32_t>(world) - 1U) % static_cast<std::uint32_t>(world);
-            check_nccl(ncclGroupStart(), "NCCL warmup group start");
-            check_nccl(
-                ncclSend(src.data(), 256, ncclUint8, static_cast<int>(send_peer), comm_, stream),
-                "NCCL warmup send");
-            check_nccl(
-                ncclRecv(dst.data(), 256, ncclUint8, static_cast<int>(recv_peer), comm_, stream),
-                "NCCL warmup recv");
-            wait_op(ncclGroupEnd(), "NCCL warmup group end");
-        } else {
-            wait_op(ncclAllReduce(src.data(), dst.data(), 256, ncclBfloat16, ncclSum, comm_, stream),
-                    "NCCL warmup allreduce");
-            wait_op(ncclAllGather(src.data(), dst.data(), 128, ncclUint8, comm_, stream),
-                    "NCCL warmup allgather");
-            wait_op(ncclReduceScatter(src.data(), dst.data(), 128, ncclBfloat16, ncclSum, comm_,
-                                      stream),
-                    "NCCL warmup reducescatter");
-            wait_op(ncclBroadcast(src.data(), dst.data(), 256, ncclUint8, 0, comm_, stream),
-                    "NCCL warmup broadcast");
+        detail::warmup_collectives(*this, stream, stop_, [&] {
+            // Prime collective and P2P paths so subsequent CUDA Graph capture has zero lazy allocs.
+            if (description_.usage == model::GroupUsage::PeerExchange) {
+                const std::uint32_t send_peer = (rank_ + 1U) % static_cast<std::uint32_t>(world);
+                const std::uint32_t recv_peer =
+                    (rank_ + static_cast<std::uint32_t>(world) - 1U) % static_cast<std::uint32_t>(world);
+                check_nccl(ncclGroupStart(), "NCCL warmup group start");
+                check_nccl(
+                    ncclSend(src.data(), 256, ncclUint8, static_cast<int>(send_peer), comm_, stream),
+                    "NCCL warmup send");
+                check_nccl(
+                    ncclRecv(dst.data(), 256, ncclUint8, static_cast<int>(recv_peer), comm_, stream),
+                    "NCCL warmup recv");
+                wait_op(ncclGroupEnd(), "NCCL warmup group end");
+            } else {
+                wait_op(ncclAllReduce(src.data(), dst.data(), 256, ncclBfloat16, ncclSum, comm_, stream),
+                        "NCCL warmup allreduce");
+                wait_op(ncclAllGather(src.data(), dst.data(), 128, ncclUint8, comm_, stream),
+                        "NCCL warmup allgather");
+                wait_op(ncclReduceScatter(src.data(), dst.data(), 128, ncclBfloat16, ncclSum, comm_,
+                                          stream),
+                        "NCCL warmup reducescatter");
+                wait_op(ncclBroadcast(src.data(), dst.data(), 256, ncclUint8, 0, comm_, stream),
+                        "NCCL warmup broadcast");
 #ifdef ncclAlltoAll
-            wait_op(ncclAlltoAll(src.data(), dst.data(), 128, ncclUint8, comm_, stream),
-                    "NCCL warmup alltoall");
+                wait_op(ncclAlltoAll(src.data(), dst.data(), 128, ncclUint8, comm_, stream),
+                        "NCCL warmup alltoall");
 #endif
-        }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        check();
+            }
+        });
     }
 
-    void check() override {
-        if (comm_ == nullptr) { return; }
-        ncclResult_t async_err = ncclSuccess;
-        check_nccl(ncclCommGetAsyncError(comm_, &async_err), "ncclCommGetAsyncError");
-        check_nccl(async_err, "NCCL asynchronous error");
+    [[nodiscard]] std::exception_ptr async_error() const noexcept override {
+        if (comm_ == nullptr) { return {}; }
+        try {
+            ncclResult_t async_err = ncclSuccess;
+            check_nccl(ncclCommGetAsyncError(comm_, &async_err), "ncclCommGetAsyncError");
+            check_nccl(async_err, "NCCL asynchronous error");
+            return {};
+        } catch (...) {
+            return std::current_exception();
+        }
     }
 
     void release_device_resources() noexcept {
@@ -183,7 +192,8 @@ public:
     }
 
     void abort() noexcept override {
-        release_device_resources();
+        // Device API cleanup can synchronize. Defer it until all groups have been
+        // aborted and the owner has retired the streams that reference the windows.
         if (comm_ != nullptr) {
             ncclCommAbort(comm_);
             comm_ = nullptr;
@@ -397,6 +407,7 @@ private:
             check_nccl(ncclCommGetAsyncError(comm_, &status), op);
             if (status == ncclInProgress) { std::this_thread::yield(); }
         }
+        check_nccl(status, op);
     }
 
     std::string backend_label_;

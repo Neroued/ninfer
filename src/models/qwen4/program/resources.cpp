@@ -937,17 +937,15 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 }
 
 Qwen4InstanceState::~Qwen4InstanceState() {
-    comm_stop->store(true, std::memory_order_release);
     if (ple_driver) { ple_driver->cancel_all(); }
+    graph_suite.invalidate_all();
+    comm::close_collective_groups(comm_groups, *comm_stop, dev_ctx,
+                                  std::chrono::steady_clock::now() + std::chrono::seconds(2));
     gpu_backend.reset();
     if (ple_driver) { ple_driver->drain(); }
     ple_driver.reset();
     ple_host_table.reset();
     ple_disk_table.reset();
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    for (auto& g : comm_groups) {
-        if (g) { g->close(dl); }
-    }
 }
 
 void Qwen4InstanceState::init_comm_groups() {

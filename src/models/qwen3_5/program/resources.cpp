@@ -95,6 +95,11 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
 
+    if (config.enable_vision && model_cfg.vision.has_value() && rid.dp.size > 1U) {
+        throw std::invalid_argument(
+            "Qwen35Instance: --vision is unsupported with coupled DP > 1 (process-local media handles)");
+    }
+
     const std::uint32_t rep_stage = rid.tp.size * rid.pcp.size;
     if (enable_dflash && rid.kv_cp.size > 1U && model_cfg.dflash.num_full_layers() > 0U) {
         throw std::invalid_argument(
@@ -663,12 +668,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 }
 
 Qwen35InstanceState::~Qwen35InstanceState() {
-    comm_stop->store(true, std::memory_order_release);
+    graph_suite.invalidate_all();
+    comm::close_collective_groups(comm_groups, *comm_stop, dev_ctx,
+                                  std::chrono::steady_clock::now() + std::chrono::seconds(2));
     gpu_backend.reset();
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    for (auto& g : comm_groups) {
-        if (g) { g->close(dl); }
-    }
 }
 
 void Qwen35InstanceState::init_comm_groups() {

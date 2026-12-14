@@ -254,7 +254,7 @@ void destroy_device_varlen(ncclComm_t comm, DeviceVarlenPtr& state) noexcept {
             (void)ncclDevCommDestroy(comm, &state->dev_comm);
             state->dev_comm_created = false;
         }
-        if (comm != nullptr) { free_nccl_window(comm, state->ctrl_win); }
+        free_nccl_window(comm, state->ctrl_win);
         if (state->epoch_dev != nullptr) {
             (void)cudaFree(state->epoch_dev);
             state->epoch_dev = nullptr;

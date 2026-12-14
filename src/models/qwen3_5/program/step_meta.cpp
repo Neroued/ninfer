@@ -9,6 +9,18 @@
 
 namespace ninfer::models::qwen3_5 {
 
+const GpuStepFailure* Qwen35StepExecutor::unrecoverable_error() const noexcept {
+    if (const auto* failure = GpuStepExecutor::unrecoverable_error()) { return failure; }
+    if (comm_failure) { return &comm_failure; }
+    for (const auto& group : st.comm_groups) {
+        if (auto error = group->async_error()) {
+            comm_failure.cause = std::move(error);
+            return &comm_failure;
+        }
+    }
+    return nullptr;
+}
+
 bool Qwen35StepExecutor::is_token_authority() const noexcept {
     const auto& rid = st.topo.rank(st.config.rank);
     return st.weights.owns_lm_head && rid.tp.rank == 0U && rid.pcp.rank == 0U &&

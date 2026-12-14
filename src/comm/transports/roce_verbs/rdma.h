@@ -89,6 +89,8 @@ public:
 
     void attach(Link& link);
     void detach(Link& link) noexcept;
+    void drain(Link& small, Link& bulk, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] std::exception_ptr async_error() const noexcept;
     void ensure_started();
     void set_active(bool active) noexcept;
     void wake() noexcept;

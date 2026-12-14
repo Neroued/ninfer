@@ -25,10 +25,12 @@ struct GroupedRoutingBuffers {
 
 // Launches device-side grouping + job generation (zero host sync, zero cudaMemsetAsync).
 // tile_n: maximum assignment columns per grouped MMA job (e.g. 16, 32, 64, 128).
-void launch_moe_grouping(const std::int32_t* route_ids, const float* route_weights,
+// Returns true iff the single-block path armed pdl::trigger_dependents() for an overlapping
+// independent kernel (such as input quantization).
+bool launch_moe_grouping(const std::int32_t* route_ids, const float* route_weights,
                          std::int32_t tokens, std::int32_t experts, std::int32_t top_k,
                          std::int32_t tile_n, DeviceSubset subset, DeviceValidity validity,
-                         MoeHitCounter hit_counter, GroupedRoutingBuffers buf,
-                         cudaStream_t stream);
+                         MoeHitCounter hit_counter, GroupedRoutingBuffers buf, cudaStream_t stream,
+                         bool pdl_wait = false, bool pdl_trigger = false);
 
 } // namespace ninfer::ops::sm12x::moe

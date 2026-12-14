@@ -26,12 +26,15 @@ struct Nvfp4MoeScratch {
 };
 
 // Quantizes BF16 x [H, T] -> NVFP4 codes [H/2, T] + E4M3 scales [scale_stride, T].
-// Optionally zeroes `zero_routed_sum` [H, T] in the same kernel launch.
+// Optionally zeroes `zero_routed_sum` [H, T] via streaming stores and/or emits row-wise
+// FP8 E4M3 activations (`aux_fp8_codes`, `aux_fp8_scales`) in the same single sweep of `x`.
 void launch_nvfp4_quantize_input(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t hidden,
                                  float input_divisor, ExpertActivationCalibration calibration,
                                  DeviceValidity validity, std::uint8_t* out_codes,
                                  std::uint8_t* out_scales, std::int32_t scale_stride,
-                                 float* zero_routed_sum, cudaStream_t stream);
+                                 float* zero_routed_sum, cudaStream_t stream,
+                                 bool pdl_overlap = false, std::uint8_t* aux_fp8_codes = nullptr,
+                                 float* aux_fp8_scales = nullptr);
 
 // Small-M Direct-Route A16 NVFP4 / NVFP4_MUL decode (2 kernels: GateUp -> PDL -> Fused Down+Epilogue).
 // Supports both Swizzled (BlockScaleK16M128x4) and Csf32, all 5 activations, all 5 subsets.
@@ -61,7 +64,9 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               std::size_t l2_bytes, int grouped_waves_per_sm,
                               int tma_min_avg_load, bool compact_sm_schedule, int tile_n,
                               bool use_atomic, int dev, cudaStream_t stream,
-                              cudaEvent_t shared_ready_event = nullptr);
+                              cudaEvent_t shared_ready_event = nullptr,
+                              bool wait_route_pdl = false, bool skip_finalize = false,
+                              bool routed_sum_already_zeroed = false);
 
 // Warp-specialized SM120 TMA NVFP4 / NVFP4_MUL Grouped MMA (GateUp + Down, Swizzled & Csf32).
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,

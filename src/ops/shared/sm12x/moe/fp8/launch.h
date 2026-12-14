@@ -86,10 +86,33 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                                  const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                                  const Fp8MoeScratch& scratch, int dev, cudaStream_t stream);
 
+struct Fp8RowSharedEpilogue {
+    const float* routed_sum       = nullptr;
+    const float* shared_coeff     = nullptr;
+    const __nv_bfloat16* residual = nullptr;
+    bool add_residual             = false;
+};
+
+[[nodiscard]] bool can_use_fp8_row_shared_tma(const MoeFfnSpec& spec,
+                                              const SharedExpertWeights& weights) noexcept;
+
+bool launch_fp8_row_shared_tma_gate_up(const __nv_bfloat16* x, std::int32_t tokens,
+                                       const MoeFfnSpec& spec, const SharedExpertWeights& weights,
+                                       DeviceValidity validity, std::uint8_t* in_codes,
+                                       float* in_scales, std::uint8_t* mid_codes,
+                                       float* mid_scales, int dev, cudaStream_t stream,
+                                       bool input_prequantized = false);
+
+bool launch_fp8_row_shared_tma_down(std::int32_t tokens, const MoeFfnSpec& spec,
+                                    const SharedExpertWeights& weights, DeviceValidity validity,
+                                    const std::uint8_t* mid_codes, const float* mid_scales,
+                                    __nv_bfloat16* out_bf16, int dev, cudaStream_t stream,
+                                    Fp8RowSharedEpilogue ep = {});
+
 bool launch_fp8_row_shared_tma(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,
                                const SharedExpertWeights& weights, DeviceValidity validity,
                                std::uint8_t* in_codes, float* in_scales, std::uint8_t* mid_codes,
                                float* mid_scales, __nv_bfloat16* out_bf16, int dev,
-                               cudaStream_t stream);
+                               cudaStream_t stream, Fp8RowSharedEpilogue ep = {});
 
 } // namespace ninfer::ops::sm12x::moe

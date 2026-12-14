@@ -2,6 +2,7 @@
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/log.h"
+#include "ninfer/core/telemetry.h"
 #include "ninfer/hash.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
@@ -135,7 +136,11 @@ void print_usage() {
                  "  --pd-data-host <ip>          PD TCP data-plane bind IP\n"
                  "  --pd-advertise-host <ip>     PD TCP advertised IP for cross-host peers\n"
                  "  --pd-staging-mb <MiB>        PD staged RDMA ring size per peer (default: 32)\n"
-                 "  --log-level <lvl>            trace|debug|info|warn|error\n");
+                 "  --log-level <lvl>            trace|debug|info|warn|error\n"
+                 "  --log-format <fmt>           pretty | json (default: pretty)\n"
+                 "  --status-interval <sec>      Periodic active-traffic heartbeat seconds (0=off, default: 10)\n"
+                 "  --log-requests <0|1>         Log per-request summary at INFO level (default: 0)\n"
+                 "  --always-return-metrics <0|1>  Include ninfer_metrics in all responses (default: 0)\n");
 }
 
 } // namespace
@@ -236,6 +241,15 @@ int main(int argc, char** argv) {
                 cfg.instance_id = std::string(next());
             } else if (arg == "--log-level") {
                 launch.log_level = std::string(next());
+            } else if (arg == "--log-format") {
+                launch.log_format = std::string(next());
+            } else if (arg == "--status-interval") {
+                cfg.status_log_interval_sec =
+                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
+            } else if (arg == "--log-requests") {
+                cfg.log_requests = (std::stoi(std::string(next())) != 0);
+            } else if (arg == "--always-return-metrics") {
+                cfg.always_return_metrics = (std::stoi(std::string(next())) != 0);
             } else if (arg == "--batch-shape") {
                 const auto v = next();
                 if (v == "graph-bucket" || v == "graph_bucket") {
@@ -360,7 +374,14 @@ int main(int argc, char** argv) {
             }
         }
         ninfer::log::set_level(ninfer::log::parse_level(launch.log_level));
+        ninfer::log::set_format(ninfer::log::parse_format(launch.log_format));
         dcfg.log_level = launch.log_level;
+        const auto boot_start = std::chrono::steady_clock::now();
+        auto ms_since = [](std::chrono::steady_clock::time_point t0) -> double {
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+        };
 
         // Resolve Node 0's effective local artifact path (per-node override takes precedence locally).
         std::string node0_artifact = dcfg.rank0_options.artifact_path;
@@ -450,25 +471,32 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        ninfer::log::info("boot", "NInfer v2.0 starting ninfer-serve (instance=" +
+                                      cfg.instance_id + ")");
+
         // Probe L1 physical fabric on rank-0 GPU to fill auto Locality (clique_id / numa_node)
         // without overriding explicit TOML/CLI locality fields.
+        const auto t_fabric0         = std::chrono::steady_clock::now();
+        const std::int32_t rank0_dev = !topo.ranks.empty() ? topo.ranks[0].device_id : 0;
+        const auto& fabric           = ninfer::probe_device_fabric(rank0_dev);
+        const auto dev_env           = ninfer::query_device_environment(rank0_dev);
+        const double fabric_probe_ms = ms_since(t_fabric0);
         {
-            const std::int32_t rank0_dev =
-                !topo.ranks.empty() ? topo.ranks[0].device_id : 0;
-            const auto& fabric    = ninfer::probe_device_fabric(rank0_dev);
-            const auto auto_loc   = ninfer::derive_default_locality(fabric);
+            const auto auto_loc = ninfer::derive_default_locality(fabric);
             if (cfg.locality.node_id == 0U) { cfg.locality.node_id = auto_loc.node_id; }
             if (cfg.locality.clique_id == 0U) { cfg.locality.clique_id = auto_loc.clique_id; }
             if (cfg.locality.numa_node == 0U) { cfg.locality.numa_node = auto_loc.numa_node; }
+            const std::string sm_str =
+                dev_env.compute_capability_major > 0
+                    ? ("SM " + std::to_string(dev_env.compute_capability_major) + "." +
+                       std::to_string(dev_env.compute_capability_minor))
+                    : std::string("unknown");
             ninfer::log::info("fabric",
-                              "rank0 dev=" + std::to_string(rank0_dev) +
-                                  " uuid=" + fabric.gpu_uuid.substr(0, 12) +
-                                  " pci=" + fabric.pci_bus_id +
-                                  " numa=" + std::to_string(fabric.numa_node) +
-                                  " node_id=" + std::to_string(cfg.locality.node_id) +
-                                  " domain_id=" + std::to_string(cfg.locality.domain_id) +
-                                  " clique_id=" + std::to_string(cfg.locality.clique_id) +
-                                  " hcas=" + std::to_string(fabric.rdma_hcas.size()));
+                              "GPU " + std::to_string(rank0_dev) + ": " +
+                                  (dev_env.gpu_name.empty() ? std::string("device") : dev_env.gpu_name) +
+                                  " (" + sm_str + ") | PCI " + fabric.pci_bus_id +
+                                  " | NUMA " + std::to_string(fabric.numa_node) +
+                                  " | RDMA HCAs: " + std::to_string(fabric.rdma_hcas.size()));
             if (fabric.translated_iommu_no_pt) {
                 ninfer::log::warn("fabric",
                                   "kernel cmdline has translated IOMMU without iommu=pt; "
@@ -491,14 +519,18 @@ int main(int argc, char** argv) {
         std::unique_ptr<ninfer::distributed::DistributedExecutionDriver> dist_driver;
         ninfer::model::ExecutionBackend* exec_backend = nullptr;
         ninfer::model::ModelInstance* local_inst      = nullptr;
+        ninfer::model::ModelWarmupReport warmup_rep{};
+        double model_load_ms = 0.0;
 
         if (topo.world_size() > 1U) {
+            const auto t_load0 = std::chrono::steady_clock::now();
             dist_driver = std::make_unique<ninfer::distributed::DistributedExecutionDriver>(
                 dcfg, [](const ninfer::model::ModelLoadOptions& opt) {
                     return ninfer::runtime::load_model_instance(opt);
                 });
-            exec_backend = dist_driver.get();
-            local_inst   = dist_driver->local_instance();
+            model_load_ms = ms_since(t_load0);
+            exec_backend  = dist_driver.get();
+            local_inst    = dist_driver->local_instance();
         } else {
             auto single_opts          = dcfg.rank0_options;
             single_opts.artifact_path = node0_artifact;
@@ -512,21 +544,40 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            single_instance = ninfer::runtime::load_model_instance(single_opts);
+            const auto t_load0 = std::chrono::steady_clock::now();
+            single_instance    = ninfer::runtime::load_model_instance(single_opts);
+            model_load_ms      = ms_since(t_load0);
+            const auto art_bytes =
+                std::filesystem::exists(node0_artifact)
+                    ? static_cast<std::size_t>(std::filesystem::file_size(node0_artifact))
+                    : 0U;
+            char load_buf[256];
+            std::snprintf(load_buf, sizeof(load_buf),
+                          "Loaded %s (%s, %.2f GiB) in %.2fs",
+                          single_instance->descriptor().architecture.c_str(),
+                          std::filesystem::path(node0_artifact).filename().c_str(),
+                          static_cast<double>(art_bytes) / (1024.0 * 1024.0 * 1024.0),
+                          model_load_ms / 1000.0);
+            ninfer::log::info("model", load_buf);
             if (single_opts.enable_warmup) {
-                const auto wrep =
+                warmup_rep =
                     single_instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
-                ninfer::log::info("ninfer-serve",
-                                  "startup warmup completed in " +
-                                      std::to_string(static_cast<std::int64_t>(wrep.total_ms)) +
-                                      " ms (prefill=" +
-                                      std::to_string(static_cast<std::int64_t>(wrep.prefill_ms)) +
-                                      " ms, graphs=" + std::to_string(wrep.graphs_captured) + "/" +
-                                      std::to_string(
-                                          static_cast<std::int64_t>(wrep.decode_graph_ms)) +
-                                      " ms, vision=" +
-                                      std::to_string(static_cast<std::int64_t>(wrep.vision_ms)) +
-                                      " ms)");
+                char wbuf[256];
+                if (warmup_rep.vision_ms > 0.0) {
+                    std::snprintf(
+                        wbuf, sizeof(wbuf),
+                        "Warmup completed in %.2fs (prefill %.0fms | graphs %u captured in %.0fms | vision %.0fms)",
+                        warmup_rep.total_ms / 1000.0, warmup_rep.prefill_ms,
+                        warmup_rep.graphs_captured, warmup_rep.decode_graph_ms,
+                        warmup_rep.vision_ms);
+                } else {
+                    std::snprintf(
+                        wbuf, sizeof(wbuf),
+                        "Warmup completed in %.2fs (prefill %.0fms | graphs %u captured in %.0fms | vision off)",
+                        warmup_rep.total_ms / 1000.0, warmup_rep.prefill_ms,
+                        warmup_rep.graphs_captured, warmup_rep.decode_graph_ms);
+                }
+                ninfer::log::info("boot", wbuf);
             }
             exec_backend = &single_instance->execution_backend();
             local_inst   = single_instance.get();
@@ -542,23 +593,109 @@ int main(int argc, char** argv) {
             ninfer::runtime::build_text_frontend(desc, cfg.model_id, launch.family_override, fe_opts);
         auto grammar = ninfer::runtime::build_grammar_compiler(desc);
 
+        ninfer::obs::BootReport boot{};
+        boot.binary        = "ninfer-serve";
+        boot.instance_id   = cfg.instance_id;
+        boot.role          = (eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly)
+                                 ? "prefill"
+                                 : (eng_overrides.initial_role == ninfer::ServingRole::DecodeOnly
+                                        ? "decode"
+                                        : "unified");
+        boot.listen_host   = cfg.http.bind_host;
+        boot.device_id     = rank0_dev;
+        boot.device_name   = !desc.device_name.empty() ? desc.device_name : dev_env.gpu_name;
+        boot.compute_capability = desc.compute_capability;
+        boot.unified_memory     = desc.shared_physical_memory;
+        boot.numa_node          = fabric.numa_node;
+        boot.rdma_hca_count     = static_cast<std::uint32_t>(fabric.rdma_hcas.size());
+        boot.comm_backend       = dcfg.rank0_options.comm_backend;
+        boot.world_size         = topo.world_size();
+        boot.tp_size            = topo.config.tp_size;
+        boot.pp_size            = topo.config.pp_size;
+        boot.dp_size            = topo.config.dp_size;
+        boot.adp_size           = topo.config.adp_size;
+        boot.cp_size            = topo.config.resolved_kv_cp();
+        boot.ep_size            = topo.config.ep_size;
+        boot.etp_size           = topo.config.etp_size;
+        boot.model_id           = cfg.model_id;
+        boot.architecture       = desc.architecture;
+        boot.artifact_path      = node0_artifact;
+        boot.artifact_bytes     = std::filesystem::exists(node0_artifact)
+                                      ? static_cast<std::size_t>(std::filesystem::file_size(node0_artifact))
+                                      : 0U;
+        boot.kv_quant             = desc.kv_quant_name;
+        boot.linear_state_dtype   = desc.linear_state_dtype_name;
+        boot.ple_placement        = desc.ple_placement_name;
+        boot.speculative_mode     = desc.speculative_mode_name;
+        boot.draft_tokens         = desc.draft_tokens;
+        boot.proposal_head        = desc.proposal_head_name;
+        boot.speculative_adaptive = eng_overrides.spec_adaptive;
+        boot.graph_enabled        = desc.graph_enabled;
+        boot.graph_buckets        = desc.model_spec.graph_buckets;
+        boot.overlap_enabled      = desc.enable_decode_overlap;
+        boot.prefix_reuse_enabled = desc.enable_prefix_cache;
+        boot.vision_enabled       = desc.vision_enabled;
+        boot.offload_moe_enabled  = desc.offload_moe_enabled;
+        boot.max_batch_size       = cfg.engine.scheduler.max_batch_size;
+        boot.max_context_tokens   = desc.effective_max_context_tokens;
+        boot.prefill_chunk_tokens = desc.max_prefill_tokens;
+
+        const auto& mrep                = desc.memory_report;
+        boot.device_total_bytes         = mrep.physical_device_total;
+        boot.device_ceiling_bytes       = mrep.device_ceiling_bytes;
+        boot.device_weights_bytes       = mrep.zone1_weights_device;
+        boot.device_expert_cache_bytes  = mrep.zone1_expert_cache_device;
+        boot.device_workspace_bytes     = mrep.zone2_workspace_device;
+        boot.device_aux_bytes           = mrep.zone2_aux_and_meta_device + mrep.zone2_backend_staging_dev;
+        boot.device_vision_pool_bytes   = mrep.zone2_vision_output_device;
+        boot.device_comm_retained_bytes = mrep.comm_and_retained_device;
+        boot.device_arena_bytes         = mrep.zone3_device_bytes;
+        boot.device_warmup_growth_bytes = mrep.warmup_driver_growth_dev;
+        boot.device_free_post_boot_bytes =
+            mrep.post_warmup_reconciled ? mrep.final_device_available : mrep.initial_device_available;
+        boot.host_total_bytes           = mrep.physical_host_total;
+        boot.host_arena_bytes           = mrep.zone3_host_bytes;
+        boot.host_pinned_bytes          = mrep.tracked_host_total();
+        boot.host_free_post_boot_bytes  =
+            mrep.post_warmup_reconciled ? mrep.final_host_available : mrep.initial_host_available;
+        boot.kv_capacity_tokens_peak         = desc.kv_capacity_tokens_peak;
+        boot.kv_capacity_tokens_at_max_batch = desc.kv_capacity_tokens_at_max_batch;
+        boot.max_state_slots_peak            = desc.max_state_slots_peak;
+        boot.fabric_probe_ms                 = fabric_probe_ms;
+        boot.model_load_ms                   = model_load_ms;
+        boot.warmup_total_ms                 = warmup_rep.total_ms;
+        boot.warmup_prefill_ms               = warmup_rep.prefill_ms;
+        boot.warmup_graph_ms                 = warmup_rep.decode_graph_ms;
+        boot.warmup_vision_ms                = warmup_rep.vision_ms;
+        boot.warmup_graphs_captured          = warmup_rep.graphs_captured;
+
         ninfer::serve::ServingRuntime server(cfg, *exec_backend, std::move(fe), grammar.get());
         server.start();
-        ninfer::log::info("ninfer-serve",
-                          "listening on " + cfg.http.bind_host + ":" +
-                              std::to_string(server.port()) + " (arch=" + desc.architecture +
-                              ", model=" + cfg.model_id + ", world=" +
-                              std::to_string(topo.world_size()) + ", zone3=" +
-                              std::to_string(desc.zone3_device_bytes >> 20) + "MiB, kv_peak=" +
-                              std::to_string(desc.kv_capacity_tokens_peak) + ", max_ctx=" +
-                              std::to_string(desc.effective_max_context_tokens) + ", graph=" +
-                              (desc.graph_enabled ? "1" : "0") + ")");
+        boot.listen_port   = server.port();
+        boot.total_boot_ms = ms_since(boot_start);
+        server.set_boot_report(boot);
+
+        ninfer::log::info("boot",
+                          "Ready — listening on http://" + cfg.http.bind_host + ":" +
+                              std::to_string(server.port()) + " (instance=" + cfg.instance_id +
+                              ", role=" + boot.role + ")");
+        ninfer::log::emit_summary(ninfer::log::Level::Info, "boot", "boot_summary",
+                                  ninfer::obs::format_boot_summary_pretty(boot),
+                                  ninfer::obs::encode_boot_report_json(boot));
 
         while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        ninfer::log::info("ninfer-serve", "shutdown signal received; draining active requests");
+        const auto t_drain0 = std::chrono::steady_clock::now();
+        ninfer::log::info("boot", "Shutdown signal received; draining active requests...");
         server.begin_drain();
         (void)server.wait_drained(std::chrono::seconds(5));
+        const auto ssum = server.shutdown_summary();
         server.stop();
+        char dbuf[128];
+        std::snprintf(dbuf, sizeof(dbuf), "Drain completed in %.2fs", ms_since(t_drain0) / 1000.0);
+        ninfer::log::info("boot", dbuf);
+        ninfer::log::emit_summary(ninfer::log::Level::Info, "boot", "shutdown_summary",
+                                  ninfer::obs::format_shutdown_summary_pretty(ssum),
+                                  ninfer::obs::encode_shutdown_summary_json(ssum));
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "ninfer-serve fatal error: %s\n", ex.what());

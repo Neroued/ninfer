@@ -1513,7 +1513,8 @@ struct RouterRuntime::Impl {
                 comp.tool_calls    = s->decoder->completed_tool_calls();
                 comp.logprobs      = std::move(s->token_logprobs);
                 comp.finish_reason = fr;
-                comp.usage         = {s->prompt_tok_n, s->completion_toks, 0, s->cached_prompt_tokens};
+                comp.usage         = {s->prompt_tok_n, s->completion_toks,
+                                      s->decoder->reasoning_tokens(), s->cached_prompt_tokens};
                 protocol::store_response(response_store, s->creq, comp,
                                          s->emitter.response_output());
                 if (s->started_ns > 0 && now_ns >= s->started_ns) {
@@ -1673,7 +1674,7 @@ struct RouterRuntime::Impl {
             comp.usage = {end_info.prompt_tokens > 0 ? end_info.prompt_tokens : s->prompt_tok_n,
                           end_info.completion_tokens > 0 ? end_info.completion_tokens
                                                          : s->completion_toks,
-                          0, eff_cached};
+                          s->decoder->reasoning_tokens(), eff_cached};
 
             protocol::store_response(response_store, s->creq, comp, s->emitter.response_output());
 
@@ -2045,6 +2046,73 @@ struct RouterRuntime::Impl {
             stream->send_response(net::HttpResponse{
                 200, "text/plain; version=0.0.4", trace_headers(req),
                 protocol::render_prometheus_metrics(snap)});
+            return;
+        }
+        if (req.method == "GET" && req.path == "/stats") {
+            const auto rsnap = replica_router.snapshot();
+            const std::uint64_t req_tot = requests_total.load(std::memory_order_relaxed);
+            const std::uint64_t req_act = requests_active.load(std::memory_order_relaxed);
+            const std::uint64_t req_cmp = req_tot >= req_act ? (req_tot - req_act) : 0ULL;
+            std::string out;
+            out.reserve(512 + rsnap->replicas.size() * 192);
+            json::Writer w(out);
+            w.begin_obj();
+            w.key("schema_version");
+            w.val_u64(2);
+            w.key("instance");
+            w.begin_obj();
+            w.key("model");
+            w.val_str(config.model_id);
+            w.key("ha_role");
+            w.val_str(ha_role.load(std::memory_order_acquire) == RouterHaRole::Active ? "active"
+                                                                                      : "standby");
+            w.key("ready");
+            w.val_bool(is_ready());
+            w.key("draining");
+            w.val_bool(draining.load(std::memory_order_acquire));
+            w.end_obj();
+            w.key("requests");
+            w.begin_obj();
+            w.key("total");
+            w.val_u64(req_tot);
+            w.key("active");
+            w.val_u64(req_act);
+            w.key("completed");
+            w.val_u64(req_cmp);
+            w.key("mux_errors");
+            w.val_u64(mux_errors.load(std::memory_order_relaxed));
+            w.end_obj();
+            w.key("workers");
+            w.begin_arr();
+            for (const auto& r : rsnap->replicas) {
+                w.begin_obj();
+                w.key("instance_id");
+                w.val_str(r.endpoint.instance_id);
+                w.key("role");
+                w.val_str(r.endpoint.role == ServingRole::PrefillOnly
+                              ? "prefill"
+                              : (r.endpoint.role == ServingRole::DecodeOnly ? "decode"
+                                                                            : "unified"));
+                w.key("healthy");
+                w.val_bool(r.telemetry.healthy);
+                w.key("draining");
+                w.val_bool(r.telemetry.draining);
+                w.key("active_requests");
+                w.val_u64(r.telemetry.active_requests);
+                w.key("queued_prefill_tokens");
+                w.val_u64(r.telemetry.queued_prefill_tokens);
+                w.key("active_export_leases");
+                w.val_u64(r.telemetry.active_export_leases);
+                w.key("decode_step_ms");
+                w.val_f64(r.telemetry.decode_step_ms);
+                w.key("peak_kv_utilization");
+                w.val_f64(r.telemetry.peak_kv_utilization);
+                w.end_obj();
+            }
+            w.end_arr();
+            w.end_obj();
+            stream->send_response(
+                net::HttpResponse{200, "application/json", trace_headers(req), std::move(out)});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/promote") {

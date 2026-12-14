@@ -595,6 +595,7 @@ void EngineCore::Impl::handle_host_transfer_completed(std::uint64_t transfer_id,
                 if (rit == requests.end()) continue;
                 auto& req = rit->second;
                 std::erase(req.waiting_migrations, mid);
+                if (ok) ++req.host_restores;
                 if (req.waiting_migrations.empty() && req.phase == RequestPhase::Promoting) {
                     ready_requests.push_back(rid);
                 }

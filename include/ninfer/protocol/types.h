@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/telemetry.h"
 #include "ninfer/text/constraint.h"
 #include "ninfer/types.h"
 
@@ -169,6 +170,7 @@ struct CanonicalStreamDelta {
     std::vector<TokenLogprobEntry> logprobs{};
     std::optional<std::string> finish_reason{};
     std::optional<UsageStats> usage{};
+    std::optional<obs::RequestTelemetry> metrics{};
 };
 
 struct ResponseOutputItem {
@@ -190,6 +192,7 @@ struct CanonicalCompletion {
     std::string finish_reason = "stop";
     std::string stop_sequence{};
     UsageStats usage{};
+    std::optional<obs::RequestTelemetry> metrics{};
 };
 
 // Compact UTF-8 byte record stored for OpenAI /v1/responses state (3-5x smaller than DOM trees).

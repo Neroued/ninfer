@@ -637,6 +637,22 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
         if (reason == FinishReason::PrefillExported) {
             ev.exported_prefill = export_prefill_sequence(rep, req);
         }
+        ev.metrics = RequestExecutionMetrics{
+            .replica_id              = req.replica_id,
+            .computed_prefill_tokens = req.computed_prefill_tokens,
+            .decode_rounds           = req.decode_rounds,
+            .speculative_rounds      = req.speculative_rounds,
+            .drafted_tokens          = req.drafted_tokens,
+            .accepted_tokens         = req.accepted_tokens,
+            .fallback_steps          = req.fallback_steps,
+            .preemptions             = req.preemption_count,
+            .host_restores           = req.host_restores,
+            .arrival_ns              = req.arrival_ns,
+            .first_scheduled_ns      = req.first_scheduled_ns,
+            .prefill_done_ns         = req.prefill_done_ns,
+            .first_token_ns          = req.first_token_ns,
+            .finished_ns             = last_tick_ns,
+        };
         events.push_back(std::move(ev));
 
         record_completed_status(req);
@@ -860,7 +876,7 @@ bool EngineCore::Impl::poll_and_process_outcomes(std::uint64_t now_ns) {
                 continue;
             }
 
-            handle_committed_flight(*finished_flight);
+            handle_committed_flight(*finished_flight, now_ns);
         }
         return true;
     }
@@ -926,7 +942,7 @@ void EngineCore::Impl::handle_discarded_flight(const InFlightStep& flight) {
         }
     }
 
-void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
+void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::uint64_t now_ns) {
         struct PendingFinish {
             model::RequestId id = 0;
             FinishReason reason = FinishReason::None;
@@ -938,6 +954,15 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
         bool domain_batch_invalidated = false;
         std::vector<PendingFinish> pending_finishes;
         std::vector<model::RequestId> deferred_terminal_erases;
+
+        bool step_any_prefill                  = false;
+        bool step_any_decode                   = false;
+        bool step_any_spec_verify              = false;
+        std::uint32_t step_rows                = 0;
+        std::uint32_t step_input_tokens        = 0;
+        std::uint32_t step_committed_decode    = 0;
+        std::uint32_t step_drafted_tokens      = 0;
+        std::uint32_t step_accepted_tokens     = 0;
 
         for (const auto& out : flight.collected_outcomes) {
             const auto local_it = replica_id_to_local.find(out.replica_id);
@@ -994,7 +1019,11 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
 
                 // Branch strictly on per-sequence SequenceWorkKind (supports MixedPacked!).
                 if (w.kind == model::SequenceWorkKind::Prefill) {
+                    step_any_prefill = true;
+                    ++step_rows;
+                    step_input_tokens += w.token_count;
                     stats.computed_prefill_tokens += w.token_count;
+                    req.computed_prefill_tokens += w.token_count;
                     if (req.replay_tokens_pending > 0) {
                         // E6: ExactBoundedReplay suffix step reconstructs state against bound KV.
                         req.replay_tokens_pending =
@@ -1018,6 +1047,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
 
                     if (req.kv_computed_tokens >= req.total_tokens()) {
                         req.high_priority_recovery = false;
+                        if (req.prefill_done_ns == 0U) req.prefill_done_ns = now_ns;
                         if (role == ServingRole::PrefillOnly) {
                             bool hit_eos = false;
                             if (so_it != out_map.end() &&
@@ -1080,6 +1110,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                                     req.tokens.push_back(tok);
                                     // Do NOT increment kv_computed_tokens: tok's KV is computed in Decode!
                                 }
+                                if (req.first_token_ns == 0U) req.first_token_ns = now_ns;
                                 RequestDeltaEvent ev;
                                 ev.request_id = req.id;
                                 if (!hit_eos) {
@@ -1126,12 +1157,30 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                 }
 
                 stats.decode_rounds += 1;
+                ++req.decode_rounds;
+                ++step_rows;
+                const std::uint32_t eff_w =
+                    (cmd_ptr->mode == model::StepMode::SpeculativeVerify) ? cmd_ptr->verify_width : 1U;
+                step_input_tokens += eff_w;
                 const bool had_uncomputed_tail = (req.total_tokens() > req.kv_computed_tokens);
                 if (w.kind == model::SequenceWorkKind::SpecVerify) {
+                    step_any_spec_verify = true;
                     stats.speculative_drafts_proposed += so.proposed_drafts;
                     stats.speculative_drafts_accepted += so.accepted_drafts;
+                    ++req.speculative_rounds;
+                    req.drafted_tokens += so.proposed_drafts;
+                    req.accepted_tokens += so.accepted_drafts;
+                    step_drafted_tokens += so.proposed_drafts;
+                    step_accepted_tokens += so.accepted_drafts;
                     req.spec_state.observe(so.proposed_drafts, so.accepted_drafts,
                                            config.scheduler.speculative);
+                } else {
+                    if (cmd_ptr->mode == model::StepMode::SpeculativeVerify) {
+                        step_any_spec_verify = true;
+                    } else {
+                        step_any_decode = true;
+                    }
+                    if (config.scheduler.speculative.enabled) { ++req.fallback_steps; }
                 }
 
                 // Tokens whose KV was ACTUALLY written on GPU by this forward pass:
@@ -1206,7 +1255,9 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                 }
 
                 stats.committed_decode_tokens += committed_tokens.size();
+                step_committed_decode += static_cast<std::uint32_t>(committed_tokens.size());
                 if (!committed_tokens.empty()) {
+                    if (req.first_token_ns == 0U) req.first_token_ns = now_ns;
                     RequestDeltaEvent ev;
                     ev.request_id     = req.id;
                     ev.new_tokens           = std::move(committed_tokens);
@@ -1257,6 +1308,28 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
 
         for (auto& rep : replicas) {
             advance_all_cp_epochs(rep);
+        }
+
+        if (observer && step_rows > 0U) {
+            obs::StepCommitRecord rec{};
+            if (step_any_prefill && !step_any_decode && !step_any_spec_verify) {
+                rec.kind = obs::StepKind::Prefill;
+            } else if (step_any_spec_verify) {
+                rec.kind = obs::StepKind::SpeculativeVerify;
+            } else {
+                rec.kind = obs::StepKind::Decode;
+            }
+            rec.active_rows             = step_rows;
+            rec.input_tokens            = step_input_tokens;
+            rec.committed_decode_tokens = step_committed_decode;
+            rec.drafted_tokens          = step_drafted_tokens;
+            rec.accepted_tokens         = step_accepted_tokens;
+            rec.submitted_ns            = flight.submitted_ns;
+            rec.committed_ns            = now_ns;
+            rec.pure_decode             = !step_any_prefill && (step_any_decode || step_any_spec_verify);
+            rec.preemption_occurred     = (stats.preemptions != last_observed_preemptions);
+            last_observed_preemptions   = stats.preemptions;
+            observer->on_step_committed(rec);
         }
     }
 
@@ -1893,6 +1966,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     prep_kept_ids.insert(rid);
                     req_ok.penalties_reset_pending = false;
                     ++req_ok.in_flight_count;
+                    if (req_ok.first_scheduled_ns == 0U) req_ok.first_scheduled_ns = now_ns;
                     if (w_ok.kind == model::SequenceWorkKind::Prefill &&
                         req_ok.replay_tokens_pending == 0) {
                         req_ok.kv_scheduled_tokens = std::max(
@@ -1903,6 +1977,9 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     prep_kept_ids.insert(rid);
                     req_it->second.penalties_reset_pending = false;
                     ++req_it->second.in_flight_count;
+                    if (req_it->second.first_scheduled_ns == 0U) {
+                        req_it->second.first_scheduled_ns = now_ns;
+                    }
                     const auto& w_no_seq = cmd.work[wi];
                     if (w_no_seq.kind == model::SequenceWorkKind::Prefill &&
                         req_it->second.replay_tokens_pending == 0) {
@@ -2589,7 +2666,8 @@ std::optional<RequestStatusView> EngineCore::request_status(model::RequestId id)
 }
 
 bool EngineCore::tick(std::uint64_t now_ns) {
-    bool progressed = false;
+    impl_->last_tick_ns = now_ns;
+    bool progressed     = false;
 
     if (impl_->poll_and_process_outcomes(now_ns)) progressed = true;
 
@@ -2693,18 +2771,35 @@ EngineStats EngineCore::stats() const noexcept {
         queued_rq += rep.pending_queue.size() + rep.recovery_queue.size();
     }
     s.queued_requests       = queued_rq;
-    std::uint64_t queued_pt = 0;
+    std::uint64_t queued_pt     = 0;
+    std::uint64_t active_rq     = 0;
+    std::uint64_t prefilling_rq = 0;
+    std::uint64_t decoding_rq   = 0;
+    std::uint64_t promoting_rq  = 0;
     for (const auto& [rid, r] : impl_->requests) {
         (void)rid;
         if (r.phase == RequestPhase::Completed || r.phase == RequestPhase::Cancelled ||
             r.phase == RequestPhase::Failed) {
             continue;
         }
+        if (r.phase == RequestPhase::Prefilling) {
+            ++active_rq;
+            ++prefilling_rq;
+        } else if (r.phase == RequestPhase::Decoding) {
+            ++active_rq;
+            ++decoding_rq;
+        } else if (r.phase == RequestPhase::Promoting) {
+            ++promoting_rq;
+        }
         if (r.prompt_len > r.kv_computed_tokens) {
             queued_pt += (r.prompt_len - r.kv_computed_tokens);
         }
     }
     s.queued_prefill_tokens = queued_pt;
+    s.active_requests       = active_rq;
+    s.prefilling_requests   = prefilling_rq;
+    s.decoding_requests     = decoding_rq;
+    s.promoting_requests    = promoting_rq;
     return s;
 }
 

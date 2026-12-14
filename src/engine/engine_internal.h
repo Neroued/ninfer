@@ -124,8 +124,18 @@ struct EngineCore::Impl {
         std::uint32_t published_blocks      = 0;
         context::PrefixKey last_prefix_key{};
         context::TableRow table_row         = context::kInvalidIndex;
-        std::uint32_t preemption_count      = 0;
-        bool high_priority_recovery         = false;
+        std::uint32_t preemption_count        = 0;
+        std::uint32_t computed_prefill_tokens = 0;
+        std::uint32_t decode_rounds           = 0;
+        std::uint32_t speculative_rounds      = 0;
+        std::uint32_t drafted_tokens          = 0;
+        std::uint32_t accepted_tokens         = 0;
+        std::uint32_t fallback_steps          = 0;
+        std::uint32_t host_restores           = 0;
+        std::uint64_t first_scheduled_ns      = 0;
+        std::uint64_t prefill_done_ns         = 0;
+        std::uint64_t first_token_ns          = 0;
+        bool high_priority_recovery           = false;
         bool cancel_requested               = false;
         bool imported_from_pd               = false;
         std::uint32_t pd_imported_tokens    = 0;
@@ -267,6 +277,8 @@ struct EngineCore::Impl {
     void finalize_deferred_sequence_release(ReplicaState& rep, RequestRecord& req);
     void enter_fatal_state(std::string reason);
     [[nodiscard]] std::optional<ExportedPrefillContext> export_prefill_sequence(ReplicaState& rep, RequestRecord& req);
+    std::uint64_t last_tick_ns              = 0;
+    std::uint64_t last_observed_preemptions = 0;
     void finish_request_by_id(model::RequestId req_id, FinishReason reason,
                               model::StepId fence_step, std::string error_msg = {});
     [[nodiscard]] static bool patch_has_gpu_ops(const context::ContextStepPatch& p) noexcept;
@@ -277,7 +289,7 @@ struct EngineCore::Impl {
     bool flush_pending_head_decisions();
     bool poll_and_process_outcomes(std::uint64_t now_ns);
     void handle_discarded_flight(const InFlightStep& flight);
-    void handle_committed_flight(const InFlightStep& flight);
+    void handle_committed_flight(const InFlightStep& flight, std::uint64_t now_ns);
     void maybe_complete_role_switch();
     bool prepare_and_launch_envelope(model::CollectiveEnvelope env, bool is_overlap_second,
                                      std::uint64_t now_ns);

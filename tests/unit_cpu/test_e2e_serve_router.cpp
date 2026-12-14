@@ -2161,3 +2161,103 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
         server.stop();
     }
 }
+
+TEST_CASE("E2E: v2 Observability API (/stats, /v1/system/info, X-NInfer-Metrics, reasoning_tokens, Router /stats)") {
+    ScriptedCpuBackend backend("step1</think>final answer");
+
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen-obs";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":true})";
+
+    auto scfg = make_serve_cfg("obs-0", 77, ninfer::ServingRole::Unified, "qwen-obs");
+    scfg.status_log_interval_sec = 0; // quiet in unit test
+    obs::BootReport br{};
+    br.instance_id        = "obs-0";
+    br.model_id           = "qwen-obs";
+    br.architecture       = "qwen4";
+    br.device_name        = "CPU-Mock";
+    br.kv_quant           = "fp8";
+    br.max_batch_size     = 8;
+    br.max_context_tokens = 4096;
+    scfg.boot_report      = br;
+
+    serve::ServingRuntime server(scfg, backend, frontend::make_qwen_text_frontend(fcfg));
+    server.start();
+    const std::uint16_t port = server.port();
+
+    // 1. Removed v1 /monitor/snapshot returns 404; /v1/system/info returns BootReport JSON.
+    CHECK(http_call(port, "GET", "/monitor/snapshot").status == 404);
+    const auto info_r = http_call(port, "GET", "/v1/system/info");
+    REQUIRE(info_r.status == 200);
+    const auto info_doc = json::Doc::parse(info_r.body);
+    CHECK(info_doc.root().at("schema_version").as_u64() == 2U);
+    CHECK(info_doc.root().ptr("/model/architecture").as_string() == "qwen4");
+
+    // 2. Default OpenAI response omits ninfer_metrics and reports real reasoning_tokens!
+    const auto default_r = http_call(
+        port, "POST", "/v1/chat/completions",
+        R"({"model":"qwen-obs","max_tokens":64,"messages":[{"role":"user","content":"Think!"}]})");
+    REQUIRE(default_r.status == 200);
+    const auto default_doc = json::Doc::parse(default_r.body);
+    CHECK_FALSE(default_doc.root().contains("ninfer_metrics"));
+    CHECK(default_doc.root().ptr("/choices/0/message/reasoning_content").as_string() == "step1");
+    CHECK(default_doc.root().ptr("/choices/0/message/content").as_string() == "final answer");
+    CHECK(default_doc.root().ptr("/usage/completion_tokens_details/reasoning_tokens").as_u64() == 5U);
+
+    // 3. X-NInfer-Metrics: 1 returns structured ninfer_metrics on both non-streaming & SSE!
+    const auto metrics_req = http_call(
+        port, "POST", "/v1/chat/completions",
+        R"({"model":"qwen-obs","max_tokens":64,"messages":[{"role":"user","content":"Measure"}]})",
+        "X-NInfer-Metrics: 1\r\n");
+    REQUIRE(metrics_req.status == 200);
+    const auto mdoc = json::Doc::parse(metrics_req.body);
+    REQUIRE(mdoc.root().contains("ninfer_metrics"));
+    CHECK(mdoc.root().ptr("/ninfer_metrics/tokens/reasoning").as_u64() == 5U);
+    CHECK(mdoc.root().ptr("/ninfer_metrics/tokens/completion").as_u64() > 5U);
+    CHECK(mdoc.root().ptr("/ninfer_metrics/speculative/decode_rounds").as_u64() > 0U);
+    CHECK(mdoc.root().ptr("/ninfer_metrics/timings_ms/e2e").as_f64() >= 0.0);
+
+    const auto sse_metrics = http_call(
+        port, "POST", "/v1/chat/completions",
+        R"({"model":"qwen-obs","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"Stream"}]})",
+        "X-NInfer-Metrics: 1\r\n");
+    REQUIRE(sse_metrics.status == 200);
+    CHECK(sse_metrics.body.find("\"ninfer_metrics\"") != std::string::npos);
+    CHECK(sse_metrics.body.find("data: [DONE]") != std::string::npos);
+
+    // 4. GET /stats returns clean schema_version 2 with step cadence & steady decode buckets.
+    const auto stats_r = http_call(port, "GET", "/stats");
+    REQUIRE(stats_r.status == 200);
+    const auto sdoc = json::Doc::parse(stats_r.body);
+    CHECK(sdoc.root().at("schema_version").as_u64() == 2U);
+    CHECK(sdoc.root().ptr("/requests/completed").as_u64() == 3U);
+    CHECK(sdoc.root().ptr("/steps/decode/steps").as_u64() > 0U);
+    CHECK(sdoc.root().ptr("/steps/decode_by_batch").size() >= 1U);
+    CHECK(sdoc.root().ptr("/memory/arena_usable_bytes").as_u64() > 0U);
+
+    // 5. Router GET /stats returns cluster snapshot with registered worker.
+    router_service::RouterServerConfig rcfg;
+    rcfg.model_id                 = "qwen-obs";
+    rcfg.http.bind_host           = "127.0.0.1";
+    rcfg.http.port                = 0;
+    rcfg.http.io_threads          = 1;
+    rcfg.mux_connections_per_peer = 1;
+    router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+    router.start();
+    router.register_worker({"obs-0", 1, "127.0.0.1", port, ServingRole::Unified, "qwen-obs",
+                            {}, {}, 0, ""},
+                           router::ReplicaTelemetry{.healthy = true});
+    REQUIRE(wait_until([&]() { return router.ready(); }));
+    const auto rstats = http_call(router.port(), "GET", "/stats");
+    REQUIRE(rstats.status == 200);
+    const auto rdoc = json::Doc::parse(rstats.body);
+    CHECK(rdoc.root().at("schema_version").as_u64() == 2U);
+    CHECK(rdoc.root().ptr("/instance/ha_role").as_string() == "active");
+    REQUIRE(rdoc.root().ptr("/workers").size() == 1U);
+    CHECK(rdoc.root().ptr("/workers/0/instance_id").as_string() == "obs-0");
+
+    const auto ssum = server.shutdown_summary();
+    CHECK(ssum.completed_requests == 3U);
+    router.stop();
+    server.stop();
+}

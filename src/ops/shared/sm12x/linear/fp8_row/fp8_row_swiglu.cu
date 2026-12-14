@@ -76,6 +76,8 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
         return go_gemv.template operator()<Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 1>>();
     case kFp8RowA16Gemv_W4_R2_V8:
         return go_gemv.template operator()<Fp8A16GemvSchedule<4, 2, 8, 4, Fp8CodeCache::Default, 2, 2>>();
+    case kFp8RowA16Gemv_W2_R2_V8:
+        return go_gemv.template operator()<Fp8A16GemvSchedule<2, 2, 8, 4, Fp8CodeCache::Default, 2, 4>>();
 
     case kFp8RowA16Simt_T2_W4:
         return go_simt.template operator()<Fp8A16SimtSchedule<

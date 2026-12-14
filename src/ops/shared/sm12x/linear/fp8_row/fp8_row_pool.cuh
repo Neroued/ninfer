@@ -67,9 +67,12 @@ inline Fp8A8Workspace allocate_fp8_a8_workspace(WorkspaceArena& arena, std::int3
 // Stable FP8_E4M3FN_ROW_BF16 generic pool kernel IDs (4000..4099)
 enum Fp8RowKernelId : std::uint32_t {
     // A16 GEMV (T=1)
-    kFp8RowA16Gemv_W8_R2_V8  = 4001,
-    kFp8RowA16Gemv_W4_R4_V16 = 4002,
-    kFp8RowA16Gemv_W4_R2_V8  = 4003,
+    kFp8RowA16Gemv_W8_R2_V8          = 4001,
+    kFp8RowA16Gemv_W4_R4_V16         = 4002,
+    kFp8RowA16Gemv_W4_R2_V8          = 4003,
+    kFp8RowA16Gemv_W2_R2_V8          = 4004,
+    kFp8RowA16SplitKGemv_R4_KW4_V8   = 4005,
+    kFp8RowA16SplitKGemv_R4_KW2_V16  = 4006,
     // A16 SIMT (T=2..4)
     kFp8RowA16Simt_T2_W4     = 4011,
     kFp8RowA16Simt_T4_W4     = 4012,

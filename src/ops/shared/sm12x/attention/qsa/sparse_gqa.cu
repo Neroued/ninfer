@@ -27,11 +27,11 @@ namespace {
 
 constexpr float kQsaScaleLog2E = 1.4426950408889634074F / 16.0F; // log2(e) / sqrt(256)
 
-// Union tile descriptor for Prefill (T >= 8): ~12 KB per 8-query tile, O(1) independent of L!
+// Union tile descriptor for Prefill (T >= 8): ~16.4 KiB per 8-query tile, O(1) independent of L!
 struct QsaUnionTile {
-    static constexpr int kUnionLimit   = 1024;
-    static constexpr int kSubLimit     = 768;
-    static constexpr int kMaxIds       = 1536; // 2 * kSubLimit
+    static constexpr int kUnionLimit   = 1792;
+    static constexpr int kSubLimit     = 1280;
+    static constexpr int kMaxIds       = 2560; // 2 * kSubLimit
     static constexpr int kKindEmpty    = 0;
     static constexpr int kKindUnion8   = 2;
     static constexpr int kKindSub4     = 3;
@@ -248,18 +248,17 @@ __device__ __forceinline__ void qsa_stage_kv_async(
             }
             common::cp_async_zfill<16, Cache::cg>(kv_raw_dst + row * kD + col16, sp, ok ? 16 : 0);
         }
-        for (int s_i = tid; s_i < N * 2; s_i += kThreads) {
-            const int row  = s_i >> 1;
-            const int half = s_i & 1;
-            std::uint8_t s = 127U;
-            if (row_is_valid(row)) {
-                const int bi = row >> 2;
-                const std::size_t sr =
-                    static_cast<std::size_t>(hkv) * bt +
-                    (static_cast<std::uint32_t>(tok0_arr[bi]) + static_cast<std::uint32_t>(row & 3));
-                s = __ldg(page_ptrs[bi] + scale_off + sr * 2U + static_cast<std::size_t>(half));
+        constexpr int kBlocks = N / 4;
+        if (tid < kBlocks) {
+            const bool ok  = (page_ptrs[tid] != nullptr);
+            const void* sp = dummy_src;
+            if (ok) {
+                const std::size_t sr0 =
+                    static_cast<std::size_t>(hkv) * bt + static_cast<std::uint32_t>(tok0_arr[tid]);
+                sp = page_ptrs[tid] + scale_off + sr0 * 2U;
             }
-            static_cast<std::uint8_t*>(sm_sc)[s_i] = s;
+            common::cp_async_zfill<8, Cache::ca>(
+                static_cast<std::uint8_t*>(sm_sc) + tid * 8, sp, ok ? 8 : 0);
         }
     } else if constexpr (kPlaneIsNvfp4<Codec, IsValue>()) {
         constexpr int kVecs = N * (kD / 32); // N * 8
@@ -339,29 +338,19 @@ __device__ __forceinline__ void qsa_expand_kv_from_raw(
         const int half       = lane >> 4;
         const int col8       = lane * 8;
         const auto* sc_u8    = static_cast<const std::uint8_t*>(sm_sc);
-
-        bool fast_ok = true;
-        for (int s_i = tid; s_i < N * 2; s_i += kThreads) {
-            const int s = static_cast<int>(sc_u8[s_i]);
-            fast_ok     = fast_ok && (s >= 103) && (s <= 142);
-        }
-        const bool all_fast = (__syncthreads_and(fast_ok ? 1 : 0) != 0);
-        if (all_fast) {
 #pragma unroll
-            for (int row = warp; row < N; row += kWarps) {
-                const int sc_i    = static_cast<int>(sc_u8[row * 2 + half]);
-                const __half mult = __float2half_rn(__uint_as_float(static_cast<unsigned>(sc_i) << 23));
-                const int4 dec    = common::fp8_dequant_f16x8_scaled(kv_raw_src + row * kD + col8, mult);
-                common::store_vec(kv_dec_dst + row * kD + common::swizzle_xor_64(row, col8), dec);
-            }
-        } else {
-#pragma unroll
-            for (int row = warp; row < N; row += kWarps) {
-                const int sc_i    = static_cast<int>(sc_u8[row * 2 + half]);
+        for (int row = warp; row < N; row += kWarps) {
+            const int sc_i = static_cast<int>(sc_u8[row * 2 + half]);
+            int4 dec;
+            if (sc_i >= 103 && sc_i <= 142) {
+                const __half mult =
+                    __float2half_rn(__uint_as_float(static_cast<unsigned>(sc_i) << 23));
+                dec = common::fp8_dequant_f16x8_scaled(kv_raw_src + row * kD + col8, mult);
+            } else {
                 const int primary = min(142, max(113, sc_i));
                 const __half first =
                     __ushort_as_half(static_cast<unsigned short>((primary - 112) << 10));
-                int4 dec = common::fp8_dequant_f16x8_scaled(kv_raw_src + row * kD + col8, first);
+                dec = common::fp8_dequant_f16x8_scaled(kv_raw_src + row * kD + col8, first);
                 if (sc_i != primary) {
                     const int residual = min(15, max(-24, sc_i - primary));
                     const __half sec =
@@ -371,8 +360,8 @@ __device__ __forceinline__ void qsa_expand_kv_from_raw(
 #pragma unroll
                     for (int p = 0; p < 4; ++p) { pairs[p] = __hmul2(pairs[p], res_mul); }
                 }
-                common::store_vec(kv_dec_dst + row * kD + common::swizzle_xor_64(row, col8), dec);
             }
+            common::store_vec(kv_dec_dst + row * kD + common::swizzle_xor_64(row, col8), dec);
         }
     } else if constexpr (kPlaneIsNvfp4<Codec, IsValue>()) {
         constexpr int kD    = 256;
@@ -639,11 +628,9 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
     int hkv     = 0;
     int split   = 0;
     if constexpr (OnlyFallback) {
-        const int sp_stride = a.max_splits_q;
-        const int qh_pair   = static_cast<int>(blockIdx.x) / sp_stride;
-        split               = static_cast<int>(blockIdx.x) - qh_pair * sp_stride;
-        q                   = qh_pair / a.geom.kv_heads;
-        hkv                 = qh_pair - q * a.geom.kv_heads;
+        q                   = static_cast<int>(blockIdx.x);
+        split               = static_cast<int>(blockIdx.y);
+        hkv                 = static_cast<int>(blockIdx.z);
         const auto* tiles   = static_cast<const QsaUnionTile*>(a.ws_union_tiles);
         int tile_idx        = 0;
         if constexpr (IsRagged) {
@@ -1183,11 +1170,9 @@ __global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_g
     int hkv     = 0;
     int split   = 0;
     if constexpr (OnlyFallback) {
-        const int sp_stride = a.max_splits_q;
-        const int qh_pair   = static_cast<int>(blockIdx.x) / sp_stride;
-        split               = static_cast<int>(blockIdx.x) - qh_pair * sp_stride;
-        q                   = qh_pair / a.geom.kv_heads;
-        hkv                 = qh_pair - q * a.geom.kv_heads;
+        q                   = static_cast<int>(blockIdx.x);
+        split               = static_cast<int>(blockIdx.y);
+        hkv                 = static_cast<int>(blockIdx.z);
         const auto* tiles   = static_cast<const QsaUnionTile*>(a.ws_union_tiles);
         int tile_idx        = 0;
         if constexpr (IsRagged) {
@@ -1826,7 +1811,7 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
 template <bool IsRagged>
 __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
     const __grid_constant__ QsaSparseGqaLaunchArgs a) {
-    constexpr int kSlots = 2048;
+    constexpr int kSlots = 4096;
     const int tid        = static_cast<int>(threadIdx.x);
     const int m          = tid >> 5;
     const int lane       = tid & 31;
@@ -1925,7 +1910,7 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
             const int id        = is_tail ? C : __ldg(my_bids + i);
             const unsigned mask = (0x01010101U << m) &
                                   (is_tail ? (~0U >> ((4 - tail_len) * 8)) : ~0U);
-            unsigned slot = (static_cast<unsigned>(id) * 2654435761U) >> 21;
+            unsigned slot = (static_cast<unsigned>(id) * 2654435761U) >> 20;
             for (;;) {
                 const int prior = atomicCAS(&h_ids[slot], -1, id);
                 if (prior == -1 || prior == id) {
@@ -1962,7 +1947,7 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
         return;
     }
 
-    // Try Sub4 (2 independent 4-query halves, each <= kSubLimit = 768 blocks!)
+    // Try Sub4 (2 independent 4-query halves, each <= kSubLimit = 1280 blocks!)
     bool sub_ok = (q_count > 4);
     if (sub_ok) {
         for (int half = 0; half < 2; ++half) {
@@ -1977,7 +1962,7 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
                     const int id        = is_tail ? C : __ldg(my_bids + i);
                     const unsigned mask = (0x01010101U << m_sub) &
                                           (is_tail ? (~0U >> ((4 - tail_len) * 8)) : ~0U);
-                    unsigned slot = (static_cast<unsigned>(id) * 2654435761U) >> 21;
+                    unsigned slot = (static_cast<unsigned>(id) * 2654435761U) >> 20;
                     for (;;) {
                         const int prior = atomicCAS(&h_ids[slot], -1, id);
                         if (prior == -1 || prior == id) {
@@ -2842,7 +2827,9 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
              dim3(static_cast<unsigned>(kUnionThreads)), static_cast<std::size_t>(u_smem), stream},
             kUnion, la));
 
-        const int fb_grid = Q * la.geom.kv_heads * split_u;
+        // Keep one KV head's pages L2-resident across all neighboring query CTAs.
+        const dim3 fb_grid(static_cast<unsigned>(Q), static_cast<unsigned>(split_u),
+                           static_cast<unsigned>(la.geom.kv_heads));
         if constexpr (G == 8) {
             // Wide Split-D fallback: 8-warp N=64 on large SM (>= 64), 4-warp N=32 on compact SM
             if (hw.sm_count > 64) {

@@ -10,6 +10,12 @@ bool dispatch_fp8_row_a16_small(std::uint32_t id, const Fp8RowLaunchArgs& a) {
         });
         return true;
     };
+    auto go_split_k_gemv = [&]<int Rows, int KWarps, int Values>() {
+        with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
+            launch_fp8_a16_split_k_gemv<Rows, KWarps, Values>(ops, out, ep, a.stream);
+        });
+        return true;
+    };
     auto go_simt = [&]<class S>() {
         with_fp8_row_output_epilogue(a, [&](auto out, auto ep) {
             launch_fp8_a16_simt<S>(ops, out, ep, a.stream);
@@ -29,6 +35,12 @@ bool dispatch_fp8_row_a16_small(std::uint32_t id, const Fp8RowLaunchArgs& a) {
         return go_gemv.template operator()<Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 1>>();
     case kFp8RowA16Gemv_W4_R2_V8:
         return go_gemv.template operator()<Fp8A16GemvSchedule<4, 2, 8, 4, Fp8CodeCache::Default, 2, 2>>();
+    case kFp8RowA16Gemv_W2_R2_V8:
+        return go_gemv.template operator()<Fp8A16GemvSchedule<2, 2, 8, 4, Fp8CodeCache::Default, 2, 4>>();
+    case kFp8RowA16SplitKGemv_R4_KW4_V8:
+        return go_split_k_gemv.template operator()<4, 4, 8>();
+    case kFp8RowA16SplitKGemv_R4_KW2_V16:
+        return go_split_k_gemv.template operator()<4, 2, 16>();
 
     case kFp8RowA16Simt_T2_W4:
         return go_simt.template operator()<Fp8A16SimtSchedule<

@@ -43,7 +43,10 @@ constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetyp
 
 constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>({
     // A16 GEMV (T=1)
-    mk(kFp8RowA16Gemv_W4_R2_V8,  "fp8_row_a16_gemv_w4r2_v8",  KernelArchetype::Gemv, ActivationPath::A16, 8,  1, 256, 4, 2, 0, 8,  256, 1, 1, 0.90, 0.01, 0.5),
+    []() constexpr { auto d = mk(kFp8RowA16Gemv_W2_R2_V8,         "fp8_row_a16_gemv_w2r2_v8",         KernelArchetype::Gemv, ActivationPath::A16, 4,  1, 256,  1, 4, 0,  4,  256,  1, 1, 0.99,  0.25, 0.45); d.warps_per_cta = 2;  return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA16Gemv_W4_R2_V8,         "fp8_row_a16_gemv_w4r2_v8",         KernelArchetype::Gemv, ActivationPath::A16, 8,  1, 256,  1, 2, 0,  8,  256,  1, 1, 0.995, 0.25, 0.50); d.warps_per_cta = 4;  return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA16SplitKGemv_R4_KW4_V8,  "fp8_row_a16_splitk_gemv_r4kw4_v8", KernelArchetype::Gemv, ActivationPath::A16, 4,  1, 1024, 4, 3, 64, 4,  1024, 1, 1, 0.995, 0.25, 0.25); d.warps_per_cta = 16; return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA16SplitKGemv_R4_KW2_V16, "fp8_row_a16_splitk_gemv_r4kw2_v16",KernelArchetype::Gemv, ActivationPath::A16, 4,  1, 1024, 2, 5, 32, 4,  1024, 1, 1, 0.995, 0.25, 0.30); d.warps_per_cta = 8;  return d; }(),
     // A16 SIMT (T=2..4)
     mk(kFp8RowA16Simt_T2_W4, "fp8_row_a16_simt_t2_w4", KernelArchetype::Simt, ActivationPath::A16, 8, 2, 512, 4, 1, 4096, 8, 512, 2, 2, 0.90, 0.04, 0.6),
     mk(kFp8RowA16Simt_T4_W4, "fp8_row_a16_simt_t4_w4", KernelArchetype::Simt, ActivationPath::A16, 8, 4, 512, 4, 1, 8192, 8, 512, 2, 4, 0.90, 0.05, 0.6),

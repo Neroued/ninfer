@@ -1,6 +1,7 @@
 add_library(ninfer_base STATIC
   hash.cpp
   log.cpp
+  telemetry.cpp
   config.cpp
   json/json.cpp
   cpu/system.cpp

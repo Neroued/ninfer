@@ -243,16 +243,16 @@ void PdTransferHub::register_arenas(MemorySpan device_arena, MemorySpan host_are
                 ++dev_ok;
             } catch (const ArenaUnsupported& e) {
                 last_err = s.name + ": " + e.what();
-                log::info("pd_hub", "backend '" + s.name +
-                                        "' declined Device arena (" + e.what() + ")");
+                log::debug("comm", "PD backend '" + s.name +
+                                       "' declined device arena (" + e.what() + ")");
             } catch (const std::exception& e) {
                 last_err = s.name + ": " + e.what();
                 if (impl_->explicit_mode) {
-                    log::warn("pd_hub", "explicit backend '" + s.name +
-                                            "' failed Device arena registration: " + e.what());
+                    log::warn("comm", "explicit PD backend '" + s.name +
+                                          "' failed device arena registration: " + e.what());
                 } else {
-                    log::info("pd_hub", "backend '" + s.name +
-                                            "' skipped Device arena: " + e.what());
+                    log::debug("comm", "PD backend '" + s.name +
+                                           "' skipped device arena: " + e.what());
                 }
             }
         }
@@ -262,12 +262,12 @@ void PdTransferHub::register_arenas(MemorySpan device_arena, MemorySpan host_are
                 ++host_ok;
             } catch (const ArenaUnsupported& e) {
                 last_err = s.name + ": " + e.what();
-                log::info("pd_hub", "backend '" + s.name +
-                                        "' declined Host arena (" + e.what() + ")");
+                log::debug("comm", "PD backend '" + s.name +
+                                       "' declined host arena (" + e.what() + ")");
             } catch (const std::exception& e) {
                 last_err = s.name + ": " + e.what();
-                log::warn("pd_hub", "backend '" + s.name +
-                                        "' failed Host arena registration: " + e.what());
+                log::warn("comm", "PD backend '" + s.name +
+                                      "' failed host arena registration: " + e.what());
             }
         }
     }
@@ -288,13 +288,13 @@ void PdTransferHub::register_arenas(MemorySpan device_arena, MemorySpan host_are
         if (s.dev_window || s.host_window) {
             if (!summary.empty()) { summary += ", "; }
             summary += s.name + "(";
-            if (s.dev_window) { summary += "dev"; }
+            if (s.dev_window) { summary += "device"; }
             if (s.dev_window && s.host_window) { summary += "+"; }
             if (s.host_window) { summary += "host"; }
             summary += ")";
         }
     }
-    log::info("pd_hub", "registered PD arenas on backends: [" + summary + "]");
+    log::debug("comm", "registered PD arenas on backends: [" + summary + "]");
 }
 
 void PdTransferHub::unregister_arenas() noexcept {

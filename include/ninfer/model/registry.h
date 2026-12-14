@@ -125,6 +125,15 @@ struct ModelRuntimeDescriptor {
     std::uint32_t draft_tokens          = 0;
     bool enable_prefix_cache            = true;
     bool enable_decode_overlap          = false;
+    std::string kv_quant_name           = "int8";
+    std::string linear_state_dtype_name = "fp32";
+    std::string ple_placement_name      = "none";
+    std::string speculative_mode_name   = "none";
+    std::string proposal_head_name      = "none";
+    bool offload_moe_enabled            = false;
+    bool vision_enabled                 = false;
+    std::string device_name{};
+    std::string compute_capability{};
     ModelTextResources text_resources;
 };
 

@@ -202,6 +202,18 @@ bool admits_value(TypeSet types, JsonValueKind kind) {
 
 std::string encode_json_string(std::string_view value) { return Json(std::string(value)).dump(); }
 
+// True while a raw value can still be the literal null, in any ASCII letter case.
+bool null_literal_prefix(std::string_view value) {
+    constexpr std::string_view literal = "null";
+    if (value.size() > literal.size()) return false;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char lower = value[i] >= 'A' && value[i] <= 'Z' ? static_cast<char>(value[i] + 32)
+                                                              : value[i];
+        if (lower != literal[i]) return false;
+    }
+    return true;
+}
+
 // A split UTF-8 codepoint stays in the scanner until its bytes can be published together.
 std::size_t codepoint_bytes(std::string_view input) {
     if (input.empty()) return 0;
@@ -297,23 +309,34 @@ public:
 
     // The prepared contract determines encoding before any value bytes are published.
     void begin_value(Codec selected) {
-        codec = selected;
+        codec        = selected;
+        null_pending = false;
         if (selected == Codec::BufferedNormalize) return;
         arguments((members++ ? "," : "") + encode_json_string(parameter_name) + ":");
         value_offset = calls.back().arguments_json.size();
-        if (selected == Codec::RawString) arguments("\"");
+        if (selected != Codec::RawString) return;
+        // A declared null branch reads a bare null as JSON null. The opening quote waits until
+        // the value can no longer be that literal, so at most four value bytes are held.
+        null_pending = parameter && admits_type(parameter->types, SchemaType::Null);
+        if (!null_pending) arguments("\"");
+    }
+
+    // Free generation may put an LF/CRLF immediately before its loose closing tag.
+    // Only those final framing bytes are undecided; spaces and tabs stream immediately.
+    std::size_t raw_framing_tail() const {
+        if (contract->constrained) return 0;
+        if (value_tail.ends_with("\r\n")) return 2;
+        return value_tail.ends_with('\r') || value_tail.ends_with('\n') ? 1 : 0;
     }
 
     void raw_bytes(std::string_view bytes) {
         value_tail.append(bytes);
-        std::size_t keep = 0;
-        if (!contract->constrained) {
-            // Free generation may put an LF/CRLF immediately before its loose closing tag.
-            // Only those final framing bytes are undecided; spaces and tabs stream immediately.
-            if (value_tail.ends_with("\r\n"))
-                keep = 2;
-            else if (value_tail.ends_with('\r') || value_tail.ends_with('\n'))
-                keep = 1;
+        const auto keep = raw_framing_tail();
+        if (null_pending) {
+            const auto undecided = std::string_view(value_tail).substr(0, value_tail.size() - keep);
+            if (null_literal_prefix(undecided)) return;
+            null_pending = false;
+            arguments("\"");
         }
         const auto count   = value_tail.size() - keep;
         const auto encoded = encode_json_string(std::string_view(value_tail).substr(0, count));
@@ -391,9 +414,15 @@ public:
                 else if (value_tail.ends_with('\n'))
                     value_tail.pop_back();
             }
-            const auto encoded = encode_json_string(value_tail);
-            arguments(encoded.substr(1, encoded.size() - 2));
-            arguments("\"", true);
+            if (null_pending && value_tail.size() == 4 && null_literal_prefix(value_tail)) {
+                arguments("null", true);
+            } else {
+                if (null_pending) arguments("\"");
+                const auto encoded = encode_json_string(value_tail);
+                arguments(encoded.substr(1, encoded.size() - 2));
+                arguments("\"", true);
+            }
+            null_pending = false;
         } else {
             if (tool->strict) arguments(std::move(value_tail));
             const auto value = std::string_view(calls.back().arguments_json).substr(value_offset);
@@ -644,7 +673,7 @@ public:
     std::ptrdiff_t previous_parameter = -1;
     std::size_t members = 0, nested = 0, value_offset = 0, prefix_bytes = 0, cursor = 0;
     bool quoted = false, escaped = false, value_seen = false, buffered_json = false,
-         finished = false;
+         null_pending = false, finished = false;
     std::vector<GeneratedToolCall> calls;
     std::vector<OutputEvent> events, seed;
     ToolCallParseDiagnostics diagnostic;

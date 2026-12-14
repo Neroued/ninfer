@@ -40,6 +40,23 @@ std::size_t suffix(std::string_view text, std::string_view marker) {
 
 std::string json_string(std::string_view text) { return Json(std::string(text)).dump(); }
 
+// True while a raw value can still be the literal null, in any ASCII letter case.
+bool null_literal_prefix(std::string_view value) {
+    constexpr std::string_view literal = "null";
+    if (value.size() > literal.size()) return false;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char lower = value[i] >= 'A' && value[i] <= 'Z' ? static_cast<char>(value[i] + 32)
+                                                              : value[i];
+        if (lower != literal[i]) return false;
+    }
+    return true;
+}
+
+bool admits_null(const Contract::Parameter* parameter) {
+    return parameter &&
+           (parameter->types.bits & static_cast<std::uint8_t>(text::SchemaType::Null)) != 0;
+}
+
 bool admits(const Contract::Parameter& parameter, const Json& value) {
     using Type         = text::SchemaType;
     const auto bit     = [](Type type) { return static_cast<std::uint8_t>(type); };
@@ -127,15 +144,28 @@ public:
     void begin_value() {
         codec = parameter ? parameter->encoding : Codec::BufferedNormalize;
         buffer.clear();
-        quoted = escaped = value_seen = buffered_json = false;
+        quoted = escaped = value_seen = buffered_json = null_pending = false;
         if (codec == Codec::BufferedNormalize) return;
         arguments((members++ ? "," : "") + json_string(name) + ":");
         value_offset = calls.back().arguments_json.size();
-        if (codec == Codec::RawString) arguments("\"");
+        if (codec != Codec::RawString) return;
+        // A declared null branch reads a bare null as JSON null. The opening quote waits until
+        // the value can no longer be that literal, so at most four value bytes are held.
+        null_pending = admits_null(parameter);
+        if (!null_pending) arguments("\"");
     }
 
     void value_bytes(std::string_view bytes) {
         if (codec == Codec::RawString) {
+            if (null_pending) {
+                buffer.append(bytes);
+                if (null_literal_prefix(buffer)) return;
+                null_pending       = false;
+                const auto encoded = json_string(buffer);
+                buffer.clear();
+                arguments(encoded.substr(0, encoded.size() - 1));
+                return;
+            }
             const auto encoded = json_string(bytes);
             arguments(encoded.substr(1, encoded.size() - 2));
             return;
@@ -162,9 +192,17 @@ public:
     }
 
     bool finish_value() {
-        if (codec == Codec::RawString)
-            arguments("\"", true);
-        else if (codec == Codec::BufferedNormalize) {
+        if (codec == Codec::RawString) {
+            if (null_pending && buffer.size() == 4 && null_literal_prefix(buffer)) {
+                arguments("null", true);
+            } else if (null_pending) {
+                arguments(json_string(buffer), true);
+            } else {
+                arguments("\"", true);
+            }
+            buffer.clear();
+            null_pending = false;
+        } else if (codec == Codec::BufferedNormalize) {
             const auto value  = trim(buffer);
             const auto parsed = Json::parse(value, nullptr, false);
             // Unknown encodings retain the original string, including its whitespace.
@@ -386,7 +424,7 @@ public:
     std::size_t cursor = 0, members = 0, value_offset = 0, prefix_bytes = 0;
     std::ptrdiff_t previous_parameter = -1;
     bool quoted = false, escaped = false, value_seen = false, buffered_json = false,
-         finished = false;
+         null_pending = false, finished = false;
     std::vector<GeneratedToolCall> calls;
     Events events, seed;
     ToolCallParseDiagnostics diagnostic;

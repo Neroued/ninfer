@@ -237,6 +237,82 @@ void decoder_boundaries() {
                 Json::parse(continued.calls[0].arguments_json) == Json{{"s", "beginend"}},
             "tool continuation lost its structured prefix");
 }
+
+void nullable_strings() {
+    const Json nullable = {{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}};
+    const auto declared = glm::build_tool_call_output_contract(std::vector<std::string>{
+        declaration(tool_schema({{"body", nullable},
+                                 {"listed", {{"type", {"string", "null"}}}},
+                                 {"plain", {{"type", "string"}}},
+                                 {"string_or_number", {{"type", {"string", "number"}}}}}),
+                    false, "api_fetch")});
+    const auto constrained = glm::select_tool_call_contract(declared, ToolChoice{});
+    struct Case {
+        std::string_view parameter, value;
+        Json expected;
+    };
+    const std::vector<Case> cases = {
+        {"body", "null", nullptr},
+        {"body", "NULL", nullptr},
+        {"body", "nUlL", nullptr},
+        {"listed", "null", nullptr},
+        {"plain", "null", "null"},
+        {"string_or_number", "null", "null"},
+        {"body", "nul", "nul"},
+        {"body", "nullable", "nullable"},
+        {"body", "null value", "null value"},
+        {"body", " null", " null"},
+        {"body", "null ", "null "},
+        {"body", "null\n", "null\n"},
+        {"body", "\"null\"", "\"null\""},
+        {"body", "", ""},
+        {"body", "{\"a\":1}", "{\"a\":1}"},
+    };
+    for (const auto& contract : {declared, constrained}) {
+        for (const auto& item : cases) {
+            const std::string wire = "<tool_call>api_fetch<arg_key>" + std::string(item.parameter) +
+                                     "</arg_key><arg_value>" + std::string(item.value) +
+                                     "</arg_value></tool_call>";
+            const std::string expected = Json{{std::string(item.parameter), item.expected}}.dump();
+            for (std::size_t split = 0; split <= wire.size(); ++split) {
+                glm::ToolCallOutputDecoder decoder(contract, 128);
+                std::string streamed;
+                const auto collect = [&](const models::frontend::PublishedOutput& events) {
+                    for (const auto& event : events)
+                        if (const auto* delta = std::get_if<ToolArgumentsDelta>(&event))
+                            streamed += delta->text;
+                };
+                collect(decoder.feed(std::string_view(wire).substr(0, split)));
+                collect(decoder.feed(std::string_view(wire).substr(split)));
+                collect(decoder.finish(FinishReason::StopToken));
+                const auto calls = decoder.take_tool_calls();
+                require(!decoder.error() && calls.size() == 1 &&
+                            calls[0].arguments_json == expected && streamed == expected &&
+                            decoder.diagnostics().schema_mismatch_arguments == 0,
+                        "GLM nullable string decode changed for " + std::string(item.parameter));
+            }
+        }
+    }
+    for (const auto& [suffix, expected] : std::vector<std::pair<std::string_view, std::string>>{
+             {"ll</arg_value></tool_call>", R"({"body":null})"},
+             {"mber</arg_value></tool_call>", R"({"body":"number"})"}}) {
+        glm::ToolCallOutputDecoder continuation(constrained, 128);
+        continuation.initialize_continuation(
+            "<tool_call>api_fetch<arg_key>body</arg_key><arg_value>nu");
+        std::string streamed;
+        const auto collect = [&](const models::frontend::PublishedOutput& events) {
+            for (const auto& event : events)
+                if (const auto* delta = std::get_if<ToolArgumentsDelta>(&event))
+                    streamed += delta->text;
+        };
+        collect(continuation.feed(suffix));
+        collect(continuation.finish(FinishReason::StopToken));
+        const auto calls = continuation.take_tool_calls();
+        require(!continuation.error() && calls.size() == 1 && calls[0].arguments_json == expected &&
+                    streamed == expected,
+                "GLM nullable continuation failed for " + expected);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -249,6 +325,7 @@ int main(int argc, char** argv) {
                argc > 2 ? std::filesystem::path(argv[2]) : fixtures / "output-golden.json");
         controls(frontend, *tokenizer);
         decoder_boundaries();
+        nullable_strings();
         std::cout << "GLM output transactions, controls and streaming passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

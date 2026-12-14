@@ -88,7 +88,8 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons) {
                 parameter.name = name;
                 if (text::read_schema_types(property, schema, parameter.types)) {
                     parameter.policy = NormalizationPolicy::DeclaredTypes;
-                    // Non-strict string unions use raw text; strict mixed encodings are rejected.
+                    // Non-strict string unions use raw text (with bare null decoded as JSON null
+                    // when a null branch is declared); strict mixed encodings are rejected.
                     parameter.encoding = parameter.types.bits & type_bit(SchemaType::String)
                                              ? Contract::Encoding::RawString
                                              : Contract::Encoding::JsonValue;

@@ -191,6 +191,102 @@ int test_declared_strings_preserve_text() {
     return failures;
 }
 
+int test_nullable_strings_decode_bare_null() {
+    const Json nullable = Json{
+        {"anyOf", Json::array({Json{{"type", "string"}}, Json{{"type", "null"}}})}};
+    const auto declared = output_contract_for(
+        "api_fetch", Json{{"body", nullable},
+                          {"listed", Json{{"type", Json::array({"string", "null"})}}},
+                          {"plain", Json{{"type", "string"}}},
+                          {"string_or_number", Json{{"type", Json::array({"string", "number"})}}}});
+    const auto constrained = fi::select_tool_call_contract(declared, ninfer::ToolChoice{});
+    struct Case {
+        std::string_view parameter, value;
+        Json expected;
+    };
+    const std::vector<Case> cases = {
+        {"body", "null", nullptr},
+        {"body", "NULL", nullptr},
+        {"body", "nUlL", nullptr},
+        {"listed", "null", nullptr},
+        {"plain", "null", "null"},
+        {"string_or_number", "null", "null"},
+        {"body", "nul", "nul"},
+        {"body", "nullable", "nullable"},
+        {"body", "null value", "null value"},
+        {"body", " null", " null"},
+        {"body", "null ", "null "},
+        {"body", "null\n", "null\n"},
+        {"body", "\"null\"", "\"null\""},
+        {"body", "", ""},
+        {"body", "{\"a\":1}", "{\"a\":1}"},
+    };
+
+    int failures = 0;
+    for (const auto& contract : {declared, constrained}) {
+        for (const auto& item : cases) {
+            const auto text     = tool_call("api_fetch", {{item.parameter, item.value}});
+            const auto expected = Json{{std::string(item.parameter), item.expected}}.dump();
+            const auto label    = std::string(contract->constrained ? "constrained " : "free ") +
+                               std::string(item.parameter) + "=" + Json(item.value).dump();
+            const auto parsed   = fi::parse_qwen_tool_call_output(text, 64, *contract);
+            failures += check(parsed.tool_calls.size() == 1 &&
+                                  parsed.tool_calls[0].arguments_json == expected &&
+                                  parsed.diagnostics.schema_mismatch_arguments == 0,
+                              "nullable string decode changed: " + label);
+            for (std::size_t split = 0; split <= text.size(); ++split) {
+                fi::ToolCallOutputDecoder decoder(contract, 64);
+                std::string streamed;
+                const auto collect = [&](const std::vector<ninfer::OutputEvent>& events) {
+                    for (const auto& event : events)
+                        if (const auto* delta = std::get_if<ninfer::ToolArgumentsDelta>(&event))
+                            streamed += delta->text;
+                };
+                collect(decoder.feed(std::string_view(text).substr(0, split)));
+                collect(decoder.feed(std::string_view(text).substr(split)));
+                collect(decoder.finish(ninfer::FinishReason::StopToken));
+                const auto calls = decoder.take_tool_calls();
+                failures += check(!decoder.error() && calls.size() == 1 &&
+                                      calls[0].arguments_json == expected && streamed == expected,
+                                  "split at " + std::to_string(split) + " changed " + label);
+            }
+        }
+    }
+    const auto crlf = fi::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=api_fetch>\n<parameter=body>\r\nnull\r\n</parameter>\n"
+        "</function>\n</tool_call>",
+        64, *declared);
+    failures += check(crlf.tool_calls.size() == 1 &&
+                          crlf.tool_calls[0].arguments_json == R"({"body":null})",
+                      "CRLF framing hid a nullable bare null");
+    const auto bare_cr = fi::parse_qwen_tool_call_output(
+        "<tool_call>\n<function=api_fetch>\n<parameter=body>\nnull\r</parameter>\n"
+        "</function>\n</tool_call>",
+        64, *declared);
+    failures += check(bare_cr.tool_calls.size() == 1 &&
+                          bare_cr.tool_calls[0].arguments_json == R"({"body":"null\r"})",
+                      "trailing CR without LF collapsed into bare null");
+    for (const auto& [suffix, expected] : std::vector<std::pair<std::string_view, std::string>>{
+             {"ll\n</parameter>\n</function>\n</tool_call>", R"({"body":null})"},
+             {"mber\n</parameter>\n</function>\n</tool_call>", R"({"body":"number"})"}}) {
+        fi::ToolCallOutputDecoder continuation(constrained, 64);
+        continuation.initialize_continuation("<tool_call>\n<function=api_fetch>\n<parameter=body>\nnu");
+        std::string streamed;
+        const auto collect = [&](const std::vector<ninfer::OutputEvent>& events) {
+            for (const auto& event : events)
+                if (const auto* delta = std::get_if<ninfer::ToolArgumentsDelta>(&event))
+                    streamed += delta->text;
+        };
+        collect(continuation.feed(suffix));
+        collect(continuation.finish(ninfer::FinishReason::StopToken));
+        const auto calls = continuation.take_tool_calls();
+        failures += check(!continuation.error() && calls.size() == 1 &&
+                              calls[0].arguments_json == expected && streamed == expected,
+                          "continuation across nullable prefix failed for " + expected);
+    }
+    return failures;
+}
+
 int test_string_values_preserve_embedded_tool_markup() {
     const auto contract       = contract_for("bash", Json{{"command", Json{{"type", "string"}}},
                                                           {"timeout", Json{{"type", "integer"}}}});
@@ -697,6 +793,7 @@ int main() {
     failures += test_untyped_parameters();
     failures += test_multiple_calls();
     failures += test_declared_strings_preserve_text();
+    failures += test_nullable_strings_decode_bare_null();
     failures += test_string_values_preserve_embedded_tool_markup();
     failures += test_unrepresentable_parameter_delimiters_fail();
     failures += test_declared_json_types();

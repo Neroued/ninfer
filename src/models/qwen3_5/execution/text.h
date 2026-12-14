@@ -333,7 +333,8 @@ private:
                        std::int32_t slot_tokens, const Tensor& valid_columns,
                        std::int32_t tokens_per_row, bool sp_active, bool graph_capture,
                        bool zero_source, comm::MoeRegime regime, WorkspaceArena& ws,
-                       const ExecutionView& exec) const;
+                       const ExecutionView& exec,
+                       const std::uint32_t* active_tokens_dev = nullptr) const;
     void finish_layer(std::size_t local_idx, const Tensor& active, Tensor& residual,
                       const Tensor& captures, std::int32_t padded_tokens,
                       comm::CollectiveGroup* partition, WorkspaceArena& workspace,

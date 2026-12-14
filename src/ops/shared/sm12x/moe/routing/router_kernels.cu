@@ -471,7 +471,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
                 win_raw = __shfl_sync(0xFFFFFFFFU, win_raw, win_id & 31);
             }
         } else {
-            const float l = row[win_id];
+            const float l = (win_id >= 0 && win_id < experts) ? row[win_id] : -FLT_MAX;
             win_raw       = (Kind == MoeRoutingKind::TopKSoftmax) ? l : (1.0F / (1.0F + __expf(-l)));
         }
 
@@ -488,8 +488,9 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
             const float ex = (lane < top_k) ? __expf(my_sel_raw - m) : 0.0F;
             const float denom = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum(ex), 0);
             if (lane < top_k) {
-                dst_ids[lane] = my_sel_id;
-                dst_wts[lane] = ex / denom;
+                const bool valid_id = (my_sel_id >= 0 && my_sel_id < experts);
+                dst_ids[lane]       = valid_id ? my_sel_id : -1;
+                dst_wts[lane]       = valid_id ? (ex / denom) : 0.0F;
             }
         } else {
             // Full-E softmax denominator
@@ -514,16 +515,18 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
             }
             const float denom = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum(lsum), 0);
             if (lane < top_k) {
-                dst_ids[lane] = my_sel_id;
-                dst_wts[lane] = __expf(my_sel_raw - m) / denom;
+                const bool valid_id = (my_sel_id >= 0 && my_sel_id < experts);
+                dst_ids[lane]       = valid_id ? my_sel_id : -1;
+                dst_wts[lane]       = valid_id ? (__expf(my_sel_raw - m) / denom) : 0.0F;
             }
         }
     } else {
         const float sum = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum((lane < top_k) ? my_sel_raw : 0.0F), 0);
         const float inv = scaling_factor / (sum + eps);
         if (lane < top_k) {
-            dst_ids[lane] = my_sel_id;
-            dst_wts[lane] = my_sel_raw * inv;
+            const bool valid_id = (my_sel_id >= 0 && my_sel_id < experts);
+            dst_ids[lane]       = valid_id ? my_sel_id : -1;
+            dst_wts[lane]       = valid_id ? (my_sel_raw * inv) : 0.0F;
         }
     }
 }

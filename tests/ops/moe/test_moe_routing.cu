@@ -75,6 +75,8 @@ void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int
 
     ExpertRoutes routes{t_ids, t_wts};
     auto exec = ctx.compute_view();
+    // H2D copies above ran on the default stream; make them visible to the non-blocking compute stream.
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     if (test_graph) {
         cudaGraph_t graph = nullptr;

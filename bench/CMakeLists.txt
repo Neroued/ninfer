@@ -64,6 +64,7 @@ if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_linear)
   target_link_libraries(ninfer_bench_moe PRIVATE
     ninfer_ops_moe
     ninfer_ops_linear
+    ninfer_ops_weight_preparer
     ninfer_ops_test_support
     ninfer_device
     ninfer_gpu_internal)

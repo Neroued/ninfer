@@ -1,4 +1,5 @@
 #include "ninfer/ops/residual/ple.h"
+#include "common/target_hardware.h"
 
 #include "ninfer/context/types.h"
 #include "ninfer/core/buffer.h"
@@ -124,6 +125,7 @@ OwnedStateArena make_state_arena(const DeviceContext& dev, std::int32_t num_seqs
 TEST_SUITE("ops_residual_ple") {
 
 TEST_CASE("ngram_embedding_lookup all 3 formats (NF4 / Q8 RowSplit & RowPagedG32_4K / BF16) batched & ragged + Graph") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
 
@@ -327,6 +329,7 @@ TEST_CASE("ngram_embedding_lookup all 3 formats (NF4 / Q8 RowSplit & RowPagedG32
 }
 
 TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_add, ple_state_extract") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
 
@@ -582,6 +585,7 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
 }
 
 TEST_CASE("ple_token_tail_extract preserves raw IDs across checkpoints and graph replays") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
     const auto stream = cuda_stream_of(exec);
@@ -687,6 +691,7 @@ TEST_CASE("ple_token_tail_extract preserves raw IDs across checkpoints and graph
 }
 
 TEST_CASE("PLE cold convolution and exact extraction with independently absent destinations") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
     constexpr int H = 512, D = H * kPleStreams, B = 4, T = 5;
@@ -752,6 +757,7 @@ TEST_CASE("PLE cold convolution and exact extraction with independently absent d
 }
 
 TEST_CASE("ple_gate + ple_conv_add + ple_state_extract (Ragged Prefill & Batched Spec Verify)") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
 

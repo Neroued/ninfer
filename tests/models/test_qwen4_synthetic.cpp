@@ -3348,7 +3348,7 @@ TEST_CASE("Qwen4 explicit cache budgets admit complete, ready experts and suppor
     constexpr auto entry = CacheConsumer::entry_bytes;
     for (const auto insufficient : {std::size_t{1}, entry - 1}) {
         opt.memory.expert_cache_budget = insufficient;
-        CHECK_THROWS_WITH_AS(create_qwen4_instance(opt), doctest::Contains(std::to_string(entry)),
+        CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen4_instance(opt)), doctest::Contains(std::to_string(entry)),
                              std::invalid_argument);
     }
 
@@ -3426,17 +3426,17 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         bad.memory.kv_cache_budget = std::size_t{64} << 20;
 
         bad.speculative = model::SpeculativeKind::Mtp;
-        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
         bad.speculative = model::SpeculativeKind::DFlash;
-        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
 
         bad.speculative          = model::SpeculativeKind::None;
         bad.parallel.pcp_size    = 2U;
-        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
         bad.parallel.pcp_size    = 1U;
         bad.parallel.tp_size     = 2U;
         bad.parallel.adp_size    = 2U;
-        CHECK_THROWS_AS(create_qwen4_instance(bad), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
     }
 
     const bool is_uma = DeviceContext(0).properties().shared_physical_memory;
@@ -3460,7 +3460,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         opt.memory.kv_cache_budget = std::size_t{64} << 20;
 
         if (is_uma && ple_mode == model::PlePlacement::Host) {
-            CHECK_THROWS_AS(create_qwen4_instance(opt), std::invalid_argument);
+            CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(opt)), std::invalid_argument);
             continue;
         }
 
@@ -3651,7 +3651,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
         opt_bad.draft_tokens           = 3U;
         opt_bad.proposal_head          = model::ProposalHeadMode::Optimized;
         opt_bad.memory.kv_cache_budget = std::size_t{64} << 20;
-        CHECK_THROWS_AS(create_qwen4_instance(opt_bad), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(opt_bad)), std::invalid_argument);
     }
 
     for (const auto spec_kind : {model::SpeculativeKind::Mtp, model::SpeculativeKind::DFlash}) {

@@ -3,6 +3,7 @@
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
+#include "common/target_hardware.h"
 
 #include <doctest.h>
 
@@ -288,6 +289,7 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
 } // namespace
 
 TEST_CASE("NVFP4 MoE single-expert graph replay with changing active tokens") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::NVFP4)) { return; }
     DeviceContext ctx(0);
     for (auto qtype : {QType::NVFP4, QType::NVFP4_MUL}) {
         run_nvfp4_case(ctx, 256, 1024, 2, 1, 32, qtype, QuantLayout::BatchedBlockScaleK16M128x4,
@@ -297,6 +299,7 @@ TEST_CASE("NVFP4 MoE single-expert graph replay with changing active tokens") {
 }
 
 TEST_CASE("NVFP4 CPU expert factors cover the selected matrices including shared scalars") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::NVFP4)) { return; }
     constexpr int H = 128, I = 128, E = 2;
     constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
     std::vector<std::uint16_t> input(H, float_to_bf16_bits_rn(0.5F));
@@ -332,6 +335,7 @@ TEST_CASE("NVFP4 CPU expert factors cover the selected matrices including shared
 }
 
 TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Activations)") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::NVFP4)) { return; }
     DeviceContext ctx(0);
 
     // 1. Swizzled NVFP4 Decode (T=1, 4) & Medium Grouped (T=24) & Large Atomic (T=72)
@@ -401,6 +405,7 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
 }
 
 TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::NVFP4)) { return; }
     DeviceContext ctx(0);
     constexpr std::int32_t H = 256, I = 128, E = 8, K = 2, T = 64;
 
@@ -904,6 +909,7 @@ void check_calibrated_moe(DeviceContext& ctx, QType qt, int tokens) {
 } // namespace
 
 TEST_CASE("NVFP4 logical calibration and extreme rescaling across grouped and TMA routes") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::NVFP4)) { return; }
     DeviceContext ctx(0);
     for (auto qt : {QType::NVFP4, QType::NVFP4_MUL}) {
         for (int tokens : {8, 64}) { check_calibrated_moe(ctx, qt, tokens); }

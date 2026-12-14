@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "common/target_hardware.h"
 #include "moe_test_helpers.cuh"
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/moe.h"
@@ -500,6 +501,10 @@ struct TwoRankEpGroup final : comm::CollectiveGroup {
 } // namespace
 
 TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibration") {
+    if (!ops::common::target_capabilities().supports_moe(
+            QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4)) {
+        return;
+    }
     DeviceContext ctx(0);
     constexpr std::int32_t H = 256, I = 256, E = 2, K = 1, T = 2;
     constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;

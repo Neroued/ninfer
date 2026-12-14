@@ -71,6 +71,10 @@ bool is_valid_moe_weight_format(QType qtype, QuantLayout layout) noexcept {
         return layout == QuantLayout::RowScale;
     case QType::MXFP8:
         return layout == QuantLayout::RowGroupScale;
+    case QType::FP4_E2M1_G256_FP32:
+        return layout == QuantLayout::RowGroupScale;
+    case QType::INT4_ROW_FP32:
+        return layout == QuantLayout::RowScale;
     case QType::Q4_G64_FP16:
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:
@@ -98,6 +102,10 @@ std::int32_t moe_weight_k_alignment(QType qtype, QuantLayout layout) noexcept {
         return 32;
     case QType::MXFP8:
         return 32;
+    case QType::FP4_E2M1_G256_FP32:
+        return 256;
+    case QType::INT4_ROW_FP32:
+        return 32;
     case QType::Q4_G64_FP16:
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:
@@ -123,6 +131,8 @@ std::int32_t moe_weight_n_alignment(QType qtype, QuantLayout layout) noexcept {
         return 64;
     case QType::FP8_E4M3FN_ROW_BF16:
     case QType::MXFP8:
+    case QType::FP4_E2M1_G256_FP32:
+    case QType::INT4_ROW_FP32:
     case QType::Q4_G64_FP16:
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:
@@ -150,6 +160,10 @@ double moe_weight_bytes_per_element(QType qtype, QuantLayout layout) noexcept {
         return 1.0;
     case QType::MXFP8:
         return 1.0 + 1.0 / 32.0;
+    case QType::FP4_E2M1_G256_FP32:
+        return 0.5 + 4.0 / 256.0;
+    case QType::INT4_ROW_FP32:
+        return 0.5;
     case QType::Q4_G64_FP16:
         return 0.5 + 2.0 / 64.0;
     case QType::Q5_G64_FP16:

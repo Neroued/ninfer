@@ -299,6 +299,7 @@ int main(int argc, char** argv) {
         std::string master   = "192.168.100.50";
         std::uint16_t port   = 29650;
         std::string backend  = "roce_verbs";
+        std::string fabric   = "auto"; // auto | intra | inter
         unsigned graph_iters = 50;
 
         for (int i = 1; i < argc; ++i) {
@@ -311,6 +312,7 @@ int main(int argc, char** argv) {
             else if (a == "--master") { master = next(); }
             else if (a == "--port") { port = static_cast<std::uint16_t>(std::stoul(next())); }
             else if (a == "--backend") { backend = next(); }
+            else if (a == "--fabric") { fabric = next(); }
             else if (a == "--graph-rounds") { graph_iters = static_cast<unsigned>(std::stoul(next())); }
             else { throw std::invalid_argument("unknown flag: " + a); }
         }
@@ -326,7 +328,15 @@ int main(int argc, char** argv) {
         gp.description.members       = {0, 1};
         gp.description.stream_domain = StreamDomain::Compute;
         gp.description.usage         = model::GroupUsage::General;
-        gp.description.fabric        = model::GroupFabricProfile::InterCliqueRdma;
+        if (fabric == "intra") {
+            gp.description.fabric = model::GroupFabricProfile::IntraNodeHighSpeed;
+        } else if (fabric == "inter") {
+            gp.description.fabric = model::GroupFabricProfile::InterCliqueRdma;
+        } else {
+            gp.description.fabric = (backend == "roce_verbs")
+                                        ? model::GroupFabricProfile::InterCliqueRdma
+                                        : model::GroupFabricProfile::IntraNodeHighSpeed;
+        }
         gp.local_group_rank          = rank;
         gp.device_id                 = ctx.device_id();
         gp.policy                    = (backend == "auto")
@@ -485,6 +495,8 @@ int main(int argc, char** argv) {
         }
 
         // ---- Test 1: ep_varlen_a2a BF16 partitioned (DP2xEP2) + Shared overlap + Graph ----
+        const auto varlen_pl = MoeBackendRegistry::instance().find("ep_varlen_a2a");
+        bool varlen_supported = false;
         {
             MoeTopologySpec ep_spec = base_spec;
             ep_spec.ep_rank         = rank;
@@ -492,11 +504,17 @@ int main(int argc, char** argv) {
             ep_spec.ep_group        = group.get();
             ep_spec.ep_wire_format  = ops::EpWireFormat::Bf16;
 
-            auto pl = MoeBackendRegistry::instance().select(ep_spec);
-            if (pl->name() != "ep_varlen_a2a") {
-                throw std::runtime_error("Auto select did not pick ep_varlen_a2a");
+            auto auto_pl = MoeBackendRegistry::instance().select(ep_spec);
+            if (!auto_pl || (auto_pl->name() != "ep_varlen_a2a" && auto_pl->name() != "ep_dense_agrs")) {
+                throw std::runtime_error("Auto select did not pick an EP MoE backend");
             }
-            auto be = pl->create(ep_spec);
+            varlen_supported = (varlen_pl != nullptr && varlen_pl->priority(ep_spec) >= 0);
+            if (rank == 0 && !varlen_supported) {
+                std::cout << "  SKIP ep_varlen_a2a tests (transport " << group->backend_name()
+                          << " does not expose device variable_all_to_all)\n";
+            }
+            if (varlen_supported) {
+            auto be = varlen_pl->create(ep_spec);
             be->prepare(ep_spec);
             DeviceBuffer ws(0, be->workspace_bytes(ep_spec));
 
@@ -513,8 +531,8 @@ int main(int argc, char** argv) {
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref, h_got, 2.5e-2F, 0.9999F, "ep_varlen_a2a_bf16_eager", rank);
 
-            // Graph capture & replay on roce_verbs (100% device-driven varlen A2A!)
-            if (backend == "roce_verbs") {
+            // Graph capture & replay (100% device-driven varlen A2A!)
+            if (varlen_supported) {
                 din.graph_capture_mode = true;
                 DecodeGraphDefinition gdef;
                 DecodeGraphExecutable gexec;
@@ -596,10 +614,11 @@ int main(int argc, char** argv) {
                 check_bf16_close(h_ref, h_got, 2.5e-2F, 0.9999F, "ep_varlen_a2a_eplb_replicated",
                                  rank);
             }
+            } // if (varlen_supported)
         }
 
         // ---- Test 2: ep_varlen_a2a FP8-g128 wire compression + Graph ----
-        {
+        if (varlen_supported) {
             MoeTopologySpec fp8_spec = base_spec;
             fp8_spec.ep_rank         = rank;
             fp8_spec.ep_size         = 2;
@@ -623,7 +642,7 @@ int main(int argc, char** argv) {
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref, h_got, 8.0e-2F, 0.9990F, "ep_varlen_a2a_fp8g128_eager", rank);
 
-            if (backend == "roce_verbs") {
+            if (varlen_supported) {
                 din.graph_capture_mode = true;
                 DecodeGraphDefinition gdef;
                 DecodeGraphExecutable gexec;

@@ -3,6 +3,7 @@
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
+#include "common/target_hardware.h"
 
 #include <doctest.h>
 
@@ -25,6 +26,7 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
                   MoeActivationSpec act, ExpertSubsetKind subset_kind, MoeEpilogue epilogue,
                   DType out_dtype, bool with_shared, bool with_indexed_absent, bool test_graph,
                   std::uint64_t seed, bool single_expert_replay = false) {
+    if (!common::target_capabilities().supports_moe(qtype, layout)) { return; }
     const std::int32_t phys_e = with_indexed_absent ? (E - 2) : E;
     auto gu_bank = DeviceSyntheticBank::create(ctx, qtype, layout, phys_e, 2 * I, H, seed + 1, 0.25F);
     auto dn_bank = DeviceSyntheticBank::create(ctx, qtype, layout, phys_e, H, I, seed + 2, 0.25F);
@@ -452,6 +454,7 @@ TEST_CASE("FP8 and MXFP8 MoE direct ActivationPacket and MoeTokenPacket consumpt
     for (const auto& c : cases) {
         const QType qt        = c.qt;
         const QuantLayout lay = c.lay;
+        if (!common::target_capabilities().supports_moe(qt, lay)) { continue; }
         const bool is_mx      = (qt == QType::MXFP8);
 
         auto gu_bank = DeviceSyntheticBank::create(ctx, qt, lay, E, 2 * I, H, c.seed, 0.25F);

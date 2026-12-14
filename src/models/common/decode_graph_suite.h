@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <unordered_map>
 #include <vector>
 
@@ -82,19 +83,32 @@ public:
 
     void invalidate_all() noexcept;
 
+    // Sets a hard ceiling on concurrently retained graph executables (0 = unbounded).
+    // When full, run_phase synchronizes the device and evicts least-recently-used entries.
+    void set_max_entries(std::size_t max_entries) noexcept { max_entries_ = max_entries; }
+    [[nodiscard]] std::size_t max_entries() const noexcept { return max_entries_; }
     [[nodiscard]] std::size_t cached_entries() const noexcept { return graphs_.size(); }
+    [[nodiscard]] std::uint64_t evictions() const noexcept { return evictions_; }
     [[nodiscard]] std::uint64_t body_hits() const noexcept { return body_hits_; }
     [[nodiscard]] std::uint64_t body_misses() const noexcept { return body_misses_; }
     [[nodiscard]] std::uint64_t head_hits() const noexcept { return head_hits_; }
     [[nodiscard]] std::uint64_t head_misses() const noexcept { return head_misses_; }
 
 private:
+    struct CacheEntry {
+        ExecutionGraph graph;
+        std::list<DecodeGraphKey>::iterator lru_it;
+    };
+
     static bool is_body_phase(GraphPhaseKind phase) noexcept {
         return phase == GraphPhaseKind::SplitBody || phase == GraphPhaseKind::SpecTarget ||
                phase == GraphPhaseKind::RaggedBody;
     }
 
-    std::unordered_map<DecodeGraphKey, ExecutionGraph, DecodeGraphKeyHash> graphs_;
+    std::unordered_map<DecodeGraphKey, CacheEntry, DecodeGraphKeyHash> graphs_;
+    std::list<DecodeGraphKey> lru_;
+    std::size_t max_entries_   = 0;
+    std::uint64_t evictions_   = 0;
     std::uint64_t body_hits_   = 0;
     std::uint64_t body_misses_ = 0;
     std::uint64_t head_hits_   = 0;

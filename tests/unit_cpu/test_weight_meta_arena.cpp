@@ -551,6 +551,57 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     CHECK(std::ranges::count_if(head.batches, [](const auto& b) { return b.masked_fold; }) == 1);
 }
 
+TEST_CASE("Graph bucket selection and planning respect device executable budgets across ranks") {
+    using namespace models::common;
+    constexpr std::array ragged{64U, 128U, 256U, 512U, 1024U};
+
+    // Unbounded budget (0) keeps fine buckets and full warmup extra heads.
+    model::ModelLoadOptions cfg{};
+    cfg.max_batch_size = 64U;
+    cfg.speculative    = model::SpeculativeKind::Mtp;
+    cfg.draft_tokens   = 3U;
+    const auto single  = model::build_topology(cfg.parallel);
+    const auto fine    = make_fine_graph_buckets(64U);
+    CHECK(select_qwen35_graph_buckets(cfg, single, 40U, 0U, ragged, false) == fine);
+
+    // Non-speculative B=64 fits 85 graphs <= 120, so fine buckets and extra heads are retained.
+    model::ModelLoadOptions no_spec = cfg;
+    no_spec.speculative             = model::SpeculativeKind::None;
+    const auto no_spec_buckets = select_qwen35_graph_buckets(no_spec, single, 40U, 120U, ragged, false);
+    CHECK(no_spec_buckets == fine);
+    const auto no_spec_plan = plan_qwen35_graphs({no_spec, single, 40U, true, no_spec_buckets, 120U},
+                                                 ragged, false);
+    CHECK(no_spec_plan.warmup_extra_heads);
+
+    // Speculative MTP B=64 under 120-handle budget steps down to power-of-two buckets and
+    // skips extra warmup head variants so the hot working set stays comfortably under budget.
+    const auto bounded_buckets = select_qwen35_graph_buckets(cfg, single, 40U, 120U, ragged, false);
+    CHECK(bounded_buckets == make_offload_graph_buckets(64U));
+    const auto bounded_plan = plan_qwen35_graphs({cfg, single, 40U, true, bounded_buckets, 120U},
+                                                 ragged, false);
+    CHECK_FALSE(bounded_plan.warmup_extra_heads);
+    const std::uint64_t total_bounded =
+        bounded_plan.memory.full_trunk_graphs + bounded_plan.memory.segmented_layer_graphs +
+        bounded_plan.memory.lightweight_head_graphs + bounded_plan.memory.zero_source_trunk_graphs;
+    CHECK(total_bounded <= 120U);
+
+    // PP stages must deterministically select identical decode buckets despite differing lm_head ownership.
+    model::ModelLoadOptions pp_cfg = cfg;
+    pp_cfg.parallel.pp_size        = 2U;
+    const auto pp_topo             = model::build_topology(pp_cfg.parallel);
+    pp_cfg.rank                    = 0U;
+    const auto stage0_buckets = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, 120U, ragged, false);
+    pp_cfg.rank               = 1U;
+    const auto stage1_buckets = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, 120U, ragged, false);
+    CHECK(stage0_buckets == stage1_buckets);
+    const auto stage1_plan = plan_qwen35_graphs({pp_cfg, pp_topo, 20U, true, stage1_buckets, 120U},
+                                                ragged, false);
+    const std::uint64_t total_pp =
+        stage1_plan.memory.full_trunk_graphs + stage1_plan.memory.segmented_layer_graphs +
+        stage1_plan.memory.lightweight_head_graphs + stage1_plan.memory.zero_source_trunk_graphs;
+    CHECK(total_pp <= 120U);
+}
+
 TEST_CASE("Vision preparation charges shared live bytes and stops before acquiring the next item") {
     using namespace models::qwen::vision;
     const text::Tokenizer tokenizer({R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]},

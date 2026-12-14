@@ -179,6 +179,19 @@ void merge_json_object(json::MutDoc& doc, json::MutVal dst, json::Val src, bool 
     }
 }
 
+std::vector<TokenId> byte_tokens(std::string_view bytes) {
+    std::vector<TokenId> tokens;
+    tokens.reserve(bytes.size());
+    for (unsigned char byte : bytes) tokens.push_back(byte);
+    return tokens;
+}
+
+std::string_view qwen38_effort(std::string_view effort) {
+    if (effort == "minimal") return "low";
+    if (effort == "high" || effort == "max") return "xhigh";
+    return effort;
+}
+
 std::string_view qwen4_effort(std::string_view effort) {
     if (effort == "none") return "off";
     if (effort == "minimal") return "low";
@@ -409,6 +422,9 @@ class QwenTextFrontend final : public TextFrontend {
 public:
     explicit QwenTextFrontend(TextFrontendConfig cfg)
         : cfg_(std::move(cfg)), protocol_(detect_qwen_chat_protocol(cfg_.tokenizer_config_json)),
+          three_level_effort_(cfg_.chat_template_source.find(
+                                  "resolved_reasoning_effort not in ('xhigh', 'medium', 'low')") !=
+                              std::string::npos),
           tmpl_(cfg_.chat_template_source.empty()
                     ? std::string(protocol_ == QwenChatProtocol::Qwen4
                                       ? std::string_view(kDefaultQwen4ChatTemplate)
@@ -484,22 +500,25 @@ public:
                                                   : fallback_non_thinking;
         pp.sampling_defaults = non_thinking_preset;
 
+        text::EncodeOptions encode_options;
+        if (options.max_prompt_tokens) encode_options.max_tokens = options.max_prompt_tokens;
+
         // Raw completions bypass chat template rendering.
         if (request.api == protocol::ApiFormat::OpenAiCompletions) {
             validate_output_stops(request, false);
             if (!request.raw_prompt_tokens.empty()) {
-                pp.token_ids = request.raw_prompt_tokens;
+                const auto n =
+                    std::min(request.raw_prompt_tokens.size(), encode_options.max_tokens);
+                pp.token_ids.assign(request.raw_prompt_tokens.begin(),
+                                    request.raw_prompt_tokens.begin() + n);
             } else {
                 pp.rendered_prompt = request.raw_prompt;
-                if (cfg_.tokenizer) {
-                    pp.token_ids = cfg_.tokenizer->encode(pp.rendered_prompt);
-                } else {
-                    pp.token_ids.reserve(pp.rendered_prompt.size());
-                    for (unsigned char c : pp.rendered_prompt) {
-                        pp.token_ids.push_back(static_cast<TokenId>(c));
-                    }
-                }
+                pp.token_ids       = cfg_.tokenizer
+                                         ? cfg_.tokenizer->encode(pp.rendered_prompt, encode_options)
+                                         : byte_tokens(std::string_view(pp.rendered_prompt)
+                                                           .substr(0, encode_options.max_tokens));
             }
+            pp.truncated_prompt_budget = pp.token_ids.size() == encode_options.max_tokens;
             return pp;
         }
 
@@ -544,6 +563,12 @@ public:
         // Keep each Qwen4 content part separate so the template can mark its boundaries.
         std::vector<std::uint8_t> media_is_video;
         auto msgs = ctx.arr();
+        if (request.instructions && !request.instructions->empty()) {
+            auto system = ctx.obj();
+            ctx.obj_put(system, "role", ctx.str("system"));
+            ctx.obj_put(system, "content", ctx.str(*request.instructions));
+            ctx.arr_push(msgs, system);
+        }
         std::vector<bool> input_msg_had_reasoning;
         input_msg_had_reasoning.reserve(request.messages.size());
 
@@ -566,7 +591,7 @@ public:
                 throw RequestError(RequestErrorKind::InvalidRequest,
                                    "assistant continuation requires a text-only final turn");
             const auto content_path = [&] {
-                return "/messages/" + std::to_string(mi) + "/content";
+                return "/messages/" + std::to_string(msgs.size()) + "/content";
             };
             const bool tool_error = m.role == "tool" && m.tool_result_is_error;
             if (!m.has_media() && (!qwen4 || m.parts.size() < 2)) {
@@ -730,6 +755,16 @@ public:
         if (pp.starts_in_reasoning) {
             pp.sampling_defaults = thinking_preset;
             pp.reasoning_close   = qwen4 ? kThinkClose : kCanonicalReasoningCloseSerialization;
+            if (request.thinking_budget && request.enable_thinking != false) {
+                pp.thinking_budget = request.thinking_budget;
+                pp.reasoning_close_tokens =
+                    cfg_.tokenizer
+                        ? cfg_.tokenizer->encode(pp.reasoning_close, {.parse_added_tokens = true})
+                        : byte_tokens(pp.reasoning_close);
+                if (pp.reasoning_close_tokens.empty())
+                    throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                                       "thinking budget requires model reasoning close tokens");
+            }
         }
         if (!qwen4 && request.continue_final_message && !layout.messages.empty() &&
             layout.messages.back().role == "assistant") {
@@ -809,8 +844,11 @@ public:
         const std::uint32_t bt = std::max(1U, cfg_.block_tokens);
         if (cfg_.tokenizer) {
             auto bres = cfg_.tokenizer->encode_segmented_with_boundaries(
-                pp.rendered_prompt, all_byte_offsets, pp.segment_boundaries, {}, pp.literal_spans);
+                pp.rendered_prompt, all_byte_offsets, pp.segment_boundaries, encode_options,
+                pp.literal_spans);
             pp.token_ids = std::move(bres.input_ids);
+            pp.truncated_prompt_budget = pp.token_ids.size() == encode_options.max_tokens;
+            if (pp.truncated_prompt_budget) return pp;
 
             const std::size_t n_media = pp.media_placeholders.size();
             for (std::size_t i = 0; i < n_media; ++i) {
@@ -835,10 +873,10 @@ public:
                     static_cast<std::uint32_t>(tok_off), pp.semantic_boundary_roles[j], is_sys});
             }
         } else {
-            pp.token_ids.reserve(pp.rendered_prompt.size());
-            for (unsigned char c : pp.rendered_prompt) {
-                pp.token_ids.push_back(static_cast<TokenId>(c));
-            }
+            pp.token_ids = byte_tokens(
+                std::string_view(pp.rendered_prompt).substr(0, encode_options.max_tokens));
+            pp.truncated_prompt_budget = pp.token_ids.size() == encode_options.max_tokens;
+            if (pp.truncated_prompt_budget) return pp;
             for (std::size_t i = 0; i < pp.media_placeholders.size(); ++i) {
                 pp.mm_tags.push_back(context::MultimodalTag{
                     static_cast<std::uint32_t>(pp.media_placeholders[i].byte_begin / bt),
@@ -936,7 +974,9 @@ private:
             // Compare the request's raw options before folding Qwen4 aliases.
             if (qwen4) {
                 const auto effort = rdoc.root().find("reasoning_effort").try_string();
-                if (request.reasoning_effort && effort && *request.reasoning_effort != *effort)
+                if (request.reasoning_effort && effort &&
+                    protocol::detail::canonical_effort(*request.reasoning_effort) !=
+                        protocol::detail::canonical_effort(*effort))
                     throw RequestError(RequestErrorKind::ConflictingPromptOptions,
                                        "conflicting reasoning_effort values");
                 const auto check_bool = [&](std::string_view key, std::optional<bool> option) {
@@ -995,6 +1035,8 @@ private:
                 ctx.obj_put(root, "reasoning_effort", ctx.str(effort));
             else if (!thinking)
                 ctx.obj_remove(root, "reasoning_effort");
+            else if (three_level_effort_)
+                ctx.obj_put(root, "reasoning_effort", ctx.str(qwen38_effort(effort)));
         }
         if (qwen4) {
             if (!root.contains("enable_thinking"))
@@ -1011,6 +1053,7 @@ private:
 
     TextFrontendConfig cfg_;
     QwenChatProtocol protocol_;
+    bool three_level_effort_;
     text::JinjaTemplate tmpl_;
     json::MutDoc special_tokens_;
     std::vector<std::string> controls_;

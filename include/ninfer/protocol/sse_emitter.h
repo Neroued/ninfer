@@ -29,6 +29,36 @@ struct ResponseText {
 
 bool needs_response_message(const CanonicalCompletion& comp);
 
+// Borrow the canonical request projection for one serialization, without copying tool schemas.
+struct ResponseContext {
+    std::optional<std::string_view> instructions;
+    std::optional<std::string_view> previous_id;
+    bool store;
+    std::optional<std::string_view> metadata_json;
+    std::optional<std::string_view> effort;
+    std::span<const ToolDefinition> tools;
+    const ToolChoice& tool_choice;
+    std::optional<std::uint32_t> max_output_tokens;
+
+    static ResponseContext from(const CanonicalCompletion& comp);
+    void write(json::Writer& w) const;
+};
+
+struct ResponseEnvelope {
+    const CanonicalCompletion& comp;
+    std::span<const ResponseOutputItem> output;
+    ResponseContext context;
+    bool in_progress              = false;
+    const ApiErrorResponse* error = nullptr;
+
+    [[nodiscard]] std::string encode() const;
+    void append_sse(std::string& out, std::uint32_t sequence_number, bool created = false) const;
+
+private:
+    std::string_view status() const;
+    void write(json::Writer& w, std::string_view status) const;
+};
+
 } // namespace detail
 
 // Stateful shared SSE emitter used by both ServingRuntime and RouterRuntime across all 4 APIs.
@@ -65,6 +95,7 @@ public:
     }
 
 private:
+    detail::ResponseContext response_context() const;
     void emit_response_event(std::string& out, std::string_view type, std::size_t index,
                              auto write_payload);
     void emit_response_text(std::string& out, ResponseOutputItem::Kind kind,
@@ -100,6 +131,8 @@ private:
     // Reasoning and message each own one part. Only the last item can be an open
     // text item. Parallel calls retain their original positions until finish.
     std::uint32_t resp_seq_no_ = 0;
+    bool resp_context_set_     = false;
+    std::string resp_reasoning_;
     std::string resp_text_;
     std::vector<ResponseOutputItem> resp_output_;
     std::unordered_map<std::uint32_t, std::size_t> resp_tool_indices_;

@@ -375,6 +375,40 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
         }
         return true;
     };
+    // Use the model's visible added token as the only forced transition into the tool grammar.
+    req.thinking_budget = 1;
+    const auto budgeted = frontend->prepare_prompt(req);
+    REQUIRE(budgeted.thinking_budget == 1);
+    CHECK(budgeted.reasoning_close_tokens == close);
+    auto constrained = compile_frontend_grammar(compiler, budgeted);
+    REQUIRE(constrained);
+    constrained->attach_thinking_budget(*budgeted.thinking_budget, budgeted.reasoning_close,
+                                        budgeted.reasoning_close_tokens);
+    const auto draft = cfg.tokenizer->encode("abx");
+    REQUIRE(draft.size() == 2);
+    std::vector<std::uint32_t> lookahead(3 * constrained->mask_words());
+    const auto result = constrained->fill_masks_ex(draft, lookahead);
+    CHECK(result.valid_drafts == 1);
+    CHECK_FALSE(result.state_violated);
+    CHECK(accepts(*constrained, "ab</think>" + call));
+    req.thinking_budget.reset();
+
+    {
+        const auto limited = frontend->prepare_prompt(req, {.max_prompt_tokens = 5});
+        CHECK(limited.truncated_prompt_budget);
+        CHECK(limited.token_ids ==
+              std::vector<TokenId>(thinking.token_ids.begin(), thinking.token_ids.begin() + 5));
+        CHECK(limited.semantic_boundaries.empty());
+    }
+    const auto generic = make_generic_text_frontend(cfg);
+    const auto raw     = parse_openai_completions_request(R"({"prompt":"ab</think>xyz"})");
+    for (const auto* fe : {frontend.get(), generic.get()}) {
+        const auto limited = fe->prepare_prompt(raw, {.max_prompt_tokens = 2});
+        CHECK(limited.truncated_prompt_budget);
+        CHECK(limited.token_ids == std::vector<TokenId>{262, close.front()});
+        CHECK(fe->prepare_prompt(raw).token_ids.size() == 5);
+    }
+
     auto started = compile_frontend_grammar(compiler, thinking);
     REQUIRE(started != nullptr);
     CHECK(accepts(*started, "Plan</think>" + call + call));

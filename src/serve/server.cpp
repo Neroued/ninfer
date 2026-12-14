@@ -23,6 +23,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -292,6 +293,8 @@ struct ServingRuntime::Impl {
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> draining{false};
     std::atomic<std::uint64_t> next_req_id{1};
+    const std::string response_salt =
+        std::to_string(steady_now_ns() ^ (std::uint64_t{std::random_device{}()} << 32U)) + "_";
     std::atomic<std::uint64_t> next_resp_id{1};
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
@@ -1880,7 +1883,7 @@ struct ServingRuntime::Impl {
 
         const model::RequestId eng_id = next_req_id.fetch_add(1, std::memory_order_relaxed);
         const std::string resp_id =
-            (creq.api == protocol::ApiFormat::OpenAiResponses ? "resp_" : "chatcmpl-") +
+            (creq.api == protocol::ApiFormat::OpenAiResponses ? "resp_" + response_salt : "chatcmpl-") +
             std::to_string(next_resp_id.fetch_add(1, std::memory_order_relaxed));
         const std::int64_t now_ts = static_cast<std::int64_t>(std::time(nullptr));
 
@@ -2043,6 +2046,92 @@ struct ServingRuntime::Impl {
             (void)sess->send_frame(sid, net::MuxTag::Error,
                                    encode_mux_error({503, "overloaded", "multimodal queue full"}),
                                    net::kMuxFlagEndStream | net::kMuxFlagError);
+        }
+    }
+
+    void compile_mux_grammar(engine::RequestSpec& spec, frontend::QwenChatProtocol proto,
+                             std::shared_ptr<const frontend::ToolCallOutputContract> tools) {
+        if (!grammar_compiler || (!tools && !spec.constraint)) return;
+        frontend::PreparedPrompt prompt;
+        prompt.constraint      = spec.constraint;
+        prompt.reasoning_close = spec.reasoning_close;
+        prompt.continuation    = spec.continuation;
+        prompt.chat_protocol   = proto;
+        prompt.tool_contract   = std::move(tools);
+        spec.grammar_session = frontend::compile_frontend_grammar(*grammar_compiler, prompt);
+    }
+
+    template <class Request>
+    void submit_mux_request(const std::shared_ptr<net::MuxSession>& sess, std::uint32_t sid,
+                            Request& request, engine::RequestSpec&& spec,
+                            context::PeerId peer = {}, std::uint64_t lease_id = 0) {
+        auto reject = [this, sess, sid, id = spec.request_id](MuxErrorPayload error) {
+            {
+                std::lock_guard lk(mux_mu);
+                mux_stream_to_req.erase(MuxStreamKey{sess->session_id(), sid});
+            }
+            DeliveryItem unreg;
+            unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+            unreg.req_id = id;
+            push_delivery(std::move(unreg));
+            (void)sess->send_frame(sid, net::MuxTag::Error, encode_mux_error(error),
+                                   net::kMuxFlagEndStream | net::kMuxFlagError);
+        };
+        // EngineRuntime can compile a body constraint synchronously, even without tools.
+        const bool compile = grammar_compiler && (request.tool_contract || spec.constraint);
+        auto submit = [this, peer, lease_id, reject, proto = request.chat_protocol,
+                       tools = std::move(request.tool_contract)](engine::RequestSpec& target) mutable {
+            if (!target.imported_from_pd) {
+                if (const auto err = validate_request_limits(
+                        static_cast<std::uint32_t>(target.prompt_tokens.size()),
+                        target.multimodal_slices, config.engine.model_spec)) {
+                    reject({400, "invalid_request_error", *err});
+                    return;
+                }
+            }
+            compile_mux_grammar(target, proto, std::move(tools));
+            if (target.imported_from_pd) {
+                (void)engine_rt.start_pd_import(std::move(target), peer, lease_id, {});
+            } else {
+                (void)engine_rt.submit(std::move(target));
+            }
+        };
+        if (request.media_refs.empty() && !compile) {
+            try {
+                submit(spec);
+            } catch (const std::exception& ex) {
+                reject({400, "invalid_request_error", ex.what()});
+            }
+            return;
+        }
+
+        std::unique_ptr<frontend::PreparedPrompt> prep;
+        if (!request.media_refs.empty()) {
+            prep = std::make_unique<frontend::PreparedPrompt>(take_mux_prompt(
+                request, std::move(spec.prompt_tokens), std::move(spec.mm_tags)));
+        }
+        TaskPool::Task task = [this, submit = std::move(submit), reject,
+                               prep = std::move(prep), spec = std::move(spec)]() mutable {
+            try {
+                if (prep) {
+                    expand_media({}, *prep, spec);
+                    DeliveryItem upd;
+                    upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
+                    upd.req_id        = spec.request_id;
+                    upd.prompt_tokens = prep->token_ids;
+                    upd.mm_tags       = prep->mm_tags;
+                    push_delivery(std::move(upd));
+                    spec.prompt_tokens = std::move(prep->token_ids);
+                    spec.mm_tags       = std::move(prep->mm_tags);
+                    copy_boundaries(spec, *prep);
+                }
+                submit(spec);
+            } catch (const std::exception& ex) {
+                reject({400, "invalid_request_error", ex.what()});
+            }
+        };
+        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+            reject({503, "overloaded", "frontend queue full"});
         }
     }
 
@@ -2215,134 +2304,7 @@ struct ServingRuntime::Impl {
             rspec.target_replica_id = preq.target_replica_id;
             if (preq.media_refs.empty()) copy_boundaries(rspec, preq);
             rspec.arrival_ns        = steady_now_ns();
-            const auto preq_proto = preq.chat_protocol;
-            auto preq_tc          = std::move(preq.tool_contract);
-            auto compile_mux_grammar = [this](engine::RequestSpec& target,
-                                              frontend::QwenChatProtocol proto,
-                                              std::shared_ptr<const frontend::ToolCallOutputContract> tc) {
-                if (grammar_compiler == nullptr || tc == nullptr) return;
-                frontend::PreparedPrompt gprep;
-                gprep.constraint      = target.constraint;
-                gprep.reasoning_close = target.reasoning_close;
-                gprep.continuation    = target.continuation;
-                gprep.chat_protocol   = proto;
-                gprep.tool_contract   = std::move(tc);
-                target.grammar_session =
-                    frontend::compile_frontend_grammar(*grammar_compiler, gprep);
-            };
-            if (!preq.media_refs.empty()) {
-                auto prep        = std::make_shared<frontend::PreparedPrompt>(take_mux_prompt(
-                    preq, std::move(rspec.prompt_tokens), std::move(rspec.mm_tags)));
-                auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
-                auto cleanup_mux = [this, sess_id, sid, req_id]() {
-                    {
-                        std::lock_guard lk(mux_mu);
-                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                    }
-                    DeliveryItem unreg;
-                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                    unreg.req_id = req_id;
-                    push_delivery(std::move(unreg));
-                };
-                TaskPool::Task task = [this, sess, sid, req_id, cleanup_mux, compile_mux_grammar,
-                                       preq_proto, preq_tc = std::move(preq_tc),
-                                       prep = std::move(prep), rsp = std::move(rsp)]() mutable {
-                    try {
-                        expand_media({}, *prep, *rsp);
-                        DeliveryItem upd;
-                        upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
-                        upd.req_id        = req_id;
-                        upd.prompt_tokens = prep->token_ids;
-                        upd.mm_tags       = prep->mm_tags;
-                        push_delivery(std::move(upd));
-                        rsp->prompt_tokens = std::move(prep->token_ids);
-                        rsp->mm_tags       = std::move(prep->mm_tags);
-                        copy_boundaries(*rsp, *prep);
-                        if (const auto limit_err = validate_request_limits(
-                                static_cast<std::uint32_t>(rsp->prompt_tokens.size()),
-                                rsp->multimodal_slices, config.engine.model_spec)) {
-                            cleanup_mux();
-                            (void)sess->send_frame(
-                                sid, net::MuxTag::Error,
-                                encode_mux_error(
-                                    MuxErrorPayload{400, "invalid_request_error", *limit_err}),
-                                net::kMuxFlagEndStream | net::kMuxFlagError);
-                            return;
-                        }
-                        compile_mux_grammar(*rsp, preq_proto, std::move(preq_tc));
-                        (void)engine_rt.submit(std::move(*rsp));
-                    } catch (const std::exception& ex) {
-                        cleanup_mux();
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(MuxErrorPayload{400, "invalid_request_error", ex.what()}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
-                    }
-                };
-                if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
-                    cleanup_mux();
-                    (void)sess->send_frame(
-                        sid, net::MuxTag::Error,
-                        encode_mux_error(MuxErrorPayload{503, "overloaded", "multimodal queue full"}),
-                        net::kMuxFlagEndStream | net::kMuxFlagError);
-                }
-            } else {
-                if (const auto limit_err = validate_request_limits(
-                        static_cast<std::uint32_t>(rspec.prompt_tokens.size()),
-                        rspec.multimodal_slices, config.engine.model_spec)) {
-                    {
-                        std::lock_guard lk(mux_mu);
-                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                    }
-                    DeliveryItem unreg;
-                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                    unreg.req_id = req_id;
-                    push_delivery(std::move(unreg));
-                    (void)sess->send_frame(
-                        sid, net::MuxTag::Error,
-                        encode_mux_error(MuxErrorPayload{400, "invalid_request_error", *limit_err}),
-                        net::kMuxFlagEndStream | net::kMuxFlagError);
-                    return;
-                }
-                if (grammar_compiler != nullptr && preq_tc != nullptr) {
-                    auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
-                    auto cleanup_mux = [this, sess_id, sid, req_id]() {
-                        {
-                            std::lock_guard lk(mux_mu);
-                            mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                        }
-                        DeliveryItem unreg;
-                        unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                        unreg.req_id = req_id;
-                        push_delivery(std::move(unreg));
-                    };
-                    TaskPool::Task task = [this, sess, sid, cleanup_mux, compile_mux_grammar,
-                                           preq_proto, preq_tc = std::move(preq_tc),
-                                           rsp = std::move(rsp)]() mutable {
-                        try {
-                            compile_mux_grammar(*rsp, preq_proto, std::move(preq_tc));
-                            (void)engine_rt.submit(std::move(*rsp));
-                        } catch (const std::exception& ex) {
-                            cleanup_mux();
-                            (void)sess->send_frame(
-                                sid, net::MuxTag::Error,
-                                encode_mux_error(
-                                    MuxErrorPayload{400, "invalid_request_error", ex.what()}),
-                                net::kMuxFlagEndStream | net::kMuxFlagError);
-                        }
-                    };
-                    if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
-                        cleanup_mux();
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(
-                                MuxErrorPayload{503, "overloaded", "grammar compile queue full"}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
-                    }
-                } else {
-                    (void)engine_rt.submit(std::move(rspec));
-                }
-            }
+            submit_mux_request(sess, sid, preq, std::move(rspec));
             return;
         }
 
@@ -2417,21 +2379,6 @@ struct ServingRuntime::Impl {
 
             rspec.mrope             = dreq.mrope;
             rspec.target_replica_id = dreq.target_replica_id;
-            const auto dreq_proto   = dreq.chat_protocol;
-            auto dreq_tc            = std::move(dreq.tool_contract);
-            auto compile_mux_grammar = [this](engine::RequestSpec& target,
-                                              frontend::QwenChatProtocol proto,
-                                              std::shared_ptr<const frontend::ToolCallOutputContract> tc) {
-                if (grammar_compiler == nullptr || tc == nullptr) return;
-                frontend::PreparedPrompt gprep;
-                gprep.constraint      = target.constraint;
-                gprep.reasoning_close = target.reasoning_close;
-                gprep.continuation    = target.continuation;
-                gprep.chat_protocol   = proto;
-                gprep.tool_contract   = std::move(tc);
-                target.grammar_session =
-                    frontend::compile_frontend_grammar(*grammar_compiler, gprep);
-            };
             if (!dreq.is_unified_direct) {
                 const context::PeerId ppeer{dreq.prefill_instance_id, dreq.prefill_epoch};
                 if (!dreq.context_manifest_blob.empty()) {
@@ -2462,9 +2409,9 @@ struct ServingRuntime::Impl {
                         };
                         auto ictx = std::make_shared<PdImportStartCtx>(PdImportStartCtx{
                             sess, sess_id, sid, req_id, ppeer, dreq.export_lease_id,
-                            std::move(rspec), std::move(src_mf), *src_layout_opt, dreq_proto,
-                            std::move(dreq_tc)});
-                        TaskPool::Task task = [this, ictx, compile_mux_grammar]() {
+                            std::move(rspec), std::move(src_mf), *src_layout_opt, dreq.chat_protocol,
+                            std::move(dreq.tool_contract)});
+                        TaskPool::Task task = [this, ictx]() {
                             const std::string cerr =
                                 ensure_pd_connected(ictx->sess, ictx->ppeer, ictx->sl, ictx->mf);
                             if (!cerr.empty()) {
@@ -2487,6 +2434,9 @@ struct ServingRuntime::Impl {
                             try {
                                 compile_mux_grammar(ictx->rspec, ictx->chat_protocol,
                                                     std::move(ictx->tool_contract));
+                                (void)engine_rt.start_pd_manifest_import(
+                                    std::move(ictx->rspec), ictx->ppeer, ictx->lease_id,
+                                    std::move(ictx->mf));
                             } catch (const std::exception& ex) {
                                 {
                                     std::lock_guard lk(mux_mu);
@@ -2503,9 +2453,6 @@ struct ServingRuntime::Impl {
                                     net::kMuxFlagEndStream | net::kMuxFlagError);
                                 return;
                             }
-                            (void)engine_rt.start_pd_manifest_import(
-                                std::move(ictx->rspec), ictx->ppeer, ictx->lease_id,
-                                std::move(ictx->mf));
                         };
                         if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
                             {
@@ -2536,159 +2483,12 @@ struct ServingRuntime::Impl {
                             encode_mux_error(MuxErrorPayload{500, "decode_import_error", ex.what()}),
                             net::kMuxFlagEndStream | net::kMuxFlagError);
                     }
-                } else if (grammar_compiler != nullptr && dreq_tc != nullptr) {
-                    auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
-                    const auto lid   = dreq.export_lease_id;
-                    auto cleanup_mux = [this, sess_id, sid, req_id]() {
-                        {
-                            std::lock_guard lk(mux_mu);
-                            mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                        }
-                        DeliveryItem unreg;
-                        unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                        unreg.req_id = req_id;
-                        push_delivery(std::move(unreg));
-                    };
-                    TaskPool::Task task = [this, sess, sid, ppeer, lid, cleanup_mux,
-                                           compile_mux_grammar, dreq_proto,
-                                           dreq_tc = std::move(dreq_tc),
-                                           rsp = std::move(rsp)]() mutable {
-                        try {
-                            compile_mux_grammar(*rsp, dreq_proto, std::move(dreq_tc));
-                            (void)engine_rt.start_pd_import(std::move(*rsp), ppeer, lid, {});
-                        } catch (const std::exception& ex) {
-                            cleanup_mux();
-                            (void)sess->send_frame(
-                                sid, net::MuxTag::Error,
-                                encode_mux_error(
-                                    MuxErrorPayload{400, "invalid_request_error", ex.what()}),
-                                net::kMuxFlagEndStream | net::kMuxFlagError);
-                        }
-                    };
-                    if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
-                        cleanup_mux();
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(
-                                MuxErrorPayload{503, "overloaded", "grammar compile queue full"}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
-                    }
                 } else {
-                    (void)engine_rt.start_pd_import(std::move(rspec), ppeer, dreq.export_lease_id,
-                                                    {});
-                }
-            } else if (!dreq.media_refs.empty()) {
-                auto prep        = std::make_shared<frontend::PreparedPrompt>(take_mux_prompt(
-                    dreq, std::move(rspec.prompt_tokens), std::move(rspec.mm_tags)));
-                auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
-                auto cleanup_mux = [this, sess_id, sid, req_id]() {
-                    {
-                        std::lock_guard lk(mux_mu);
-                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                    }
-                    DeliveryItem unreg;
-                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                    unreg.req_id = req_id;
-                    push_delivery(std::move(unreg));
-                };
-                TaskPool::Task task = [this, sess, sid, req_id, cleanup_mux, compile_mux_grammar,
-                                       dreq_proto, dreq_tc = std::move(dreq_tc),
-                                       prep = std::move(prep), rsp = std::move(rsp)]() mutable {
-                    try {
-                        expand_media({}, *prep, *rsp);
-                        DeliveryItem upd;
-                        upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
-                        upd.req_id        = req_id;
-                        upd.prompt_tokens = prep->token_ids;
-                        upd.mm_tags       = prep->mm_tags;
-                        push_delivery(std::move(upd));
-                        rsp->prompt_tokens = std::move(prep->token_ids);
-                        rsp->mm_tags       = std::move(prep->mm_tags);
-                        copy_boundaries(*rsp, *prep);
-                        if (const auto limit_err = validate_request_limits(
-                                static_cast<std::uint32_t>(rsp->prompt_tokens.size()),
-                                rsp->multimodal_slices, config.engine.model_spec)) {
-                            cleanup_mux();
-                            (void)sess->send_frame(
-                                sid, net::MuxTag::Error,
-                                encode_mux_error(
-                                    MuxErrorPayload{400, "invalid_request_error", *limit_err}),
-                                net::kMuxFlagEndStream | net::kMuxFlagError);
-                            return;
-                        }
-                        compile_mux_grammar(*rsp, dreq_proto, std::move(dreq_tc));
-                        (void)engine_rt.submit(std::move(*rsp));
-                    } catch (const std::exception& ex) {
-                        cleanup_mux();
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(MuxErrorPayload{400, "invalid_request_error", ex.what()}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
-                    }
-                };
-                if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
-                    cleanup_mux();
-                    (void)sess->send_frame(
-                        sid, net::MuxTag::Error,
-                        encode_mux_error(MuxErrorPayload{503, "overloaded", "multimodal queue full"}),
-                        net::kMuxFlagEndStream | net::kMuxFlagError);
+                    submit_mux_request(sess, sid, dreq, std::move(rspec), ppeer,
+                                       dreq.export_lease_id);
                 }
             } else {
-                if (const auto limit_err = validate_request_limits(
-                        static_cast<std::uint32_t>(rspec.prompt_tokens.size()),
-                        rspec.multimodal_slices, config.engine.model_spec)) {
-                    {
-                        std::lock_guard lk(mux_mu);
-                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                    }
-                    DeliveryItem unreg;
-                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                    unreg.req_id = req_id;
-                    push_delivery(std::move(unreg));
-                    (void)sess->send_frame(
-                        sid, net::MuxTag::Error,
-                        encode_mux_error(MuxErrorPayload{400, "invalid_request_error", *limit_err}),
-                        net::kMuxFlagEndStream | net::kMuxFlagError);
-                    return;
-                }
-                if (grammar_compiler != nullptr && dreq_tc != nullptr) {
-                    auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
-                    auto cleanup_mux = [this, sess_id, sid, req_id]() {
-                        {
-                            std::lock_guard lk(mux_mu);
-                            mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
-                        }
-                        DeliveryItem unreg;
-                        unreg.kind   = DeliveryItem::Kind::UnregisterMux;
-                        unreg.req_id = req_id;
-                        push_delivery(std::move(unreg));
-                    };
-                    TaskPool::Task task = [this, sess, sid, cleanup_mux, compile_mux_grammar,
-                                           dreq_proto, dreq_tc = std::move(dreq_tc),
-                                           rsp = std::move(rsp)]() mutable {
-                        try {
-                            compile_mux_grammar(*rsp, dreq_proto, std::move(dreq_tc));
-                            (void)engine_rt.submit(std::move(*rsp));
-                        } catch (const std::exception& ex) {
-                            cleanup_mux();
-                            (void)sess->send_frame(
-                                sid, net::MuxTag::Error,
-                                encode_mux_error(
-                                    MuxErrorPayload{400, "invalid_request_error", ex.what()}),
-                                net::kMuxFlagEndStream | net::kMuxFlagError);
-                        }
-                    };
-                    if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
-                        cleanup_mux();
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(
-                                MuxErrorPayload{503, "overloaded", "grammar compile queue full"}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
-                    }
-                } else {
-                    (void)engine_rt.submit(std::move(rspec));
-                }
+                submit_mux_request(sess, sid, dreq, std::move(rspec));
             }
         }
     }

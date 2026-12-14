@@ -716,13 +716,14 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
             }
             auto tails = build_batched_ple_tails(cmd.work, B);
             bool begun = false;
+            const ExecutionView inline_stream =
+                st.ple_driver->is_host_ram() ? exec : ExecutionView{};
             if (any_gpu_prev) {
                 begun = st.ple_driver->begin_batched(cmd.flight_slot, static_cast<std::uint32_t>(B),
-                                                     1U, tails, {}, true, valid_cols);
+                                                     1U, tails, {}, true, valid_cols,
+                                                     inline_stream);
                 if (begun) { st.ple_driver->append_device_tokens(cmd.flight_slot, tok_b, 1U, exec); }
             } else {
-                const ExecutionView inline_stream =
-                    st.ple_driver->is_host_ram() ? exec : ExecutionView{};
                 begun = st.ple_driver->begin_batched(cmd.flight_slot, static_cast<std::uint32_t>(B),
                                                      1U, tails, host_toks, false, valid_cols,
                                                      inline_stream);
@@ -745,19 +746,27 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                 return StepSubmitStatus::InProgress;
             }
 
-            // Host RAM PLE small-batch W==1 fast path: H2D is already queued on Transfer stream,
-            // so capture Prefix + wait_external(ready) + Suffix + record_external(consumed) in
-            // ONE unified CUDA Graph to eliminate the Layer 0->1 WDDM graph-launch bubble.
+            // Host RAM PLE small-batch W==1 fast path: H2D is already queued on compute/Transfer
+            // stream, so capture Prefix + wait_external(ready) + Suffix + record_external(consumed)
+            // (+ FastGreedy/CandidateMasked LM head & commit when eligible) in ONE unified CUDA
+            // Graph to eliminate Layer 0->1 and Trunk->Head WDDM graph-launch bubbles.
             if (!any_gpu_prev && st.ple_driver->is_host_ram()) {
                 if (auto ple_v = st.ple_driver->try_consume(cmd.flight_slot); ple_v.has_value()) {
                     auto cont = bind_ple_continuation(B);
+                    const bool fuse_head =
+                        use_trunk_graph && !has_pp && st.weights.owns_lm_head &&
+                        !b.split_head_decision && !b.any_lp &&
+                        (b.spath == common::SamplingPathKind::FastGreedy ||
+                         b.spath == common::SamplingPathKind::CandidateMasked) &&
+                        !si.coupled && b.B_act > 0 && !warmup_capture_extra_heads;
+                    const bool fast_g = (b.spath == common::SamplingPathKind::FastGreedy);
                     const common::DecodeGraphKey uni_key{
                         static_cast<std::uint32_t>(B),
                         1U,
-                        common::SamplingPathKind::FastGreedy,
+                        fuse_head ? b.spath : common::SamplingPathKind::FastGreedy,
                         common::GraphPhaseKind::SplitBody,
                         false,
-                        -2 - static_cast<std::int32_t>(ple_v->upload_slot),
+                        (fuse_head ? -4 : -2) - static_cast<std::int32_t>(ple_v->upload_slot),
                         false,
                     };
                     auto uni_fn = [&]() {
@@ -777,13 +786,79 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                                                              ws, exec);
                         if (use_trunk_graph) { ple_v->consumed_event->record_external(exec); }
                         run_decode_post_trunk_state(si, b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
+                        if (fuse_head) {
+                            Tensor out_b(g_out_tokens.memory_span(), DType::I32, {B});
+                            st.vocab_exec->sample_step(norm_b, st.weights.output_head.weight,
+                                                       fast_g ? nullptr : b.view.sampling_configs,
+                                                       b.view.base_positions, b.view.live_rows,
+                                                       Tensor{}, Tensor{}, fast_g,
+                                                       ops::kSamplePurposeDecode, out_b, Tensor{},
+                                                       ws, exec, nullptr);
+                            Tensor ltok_mut = b.ltok_t;
+                            ops::commit_row_tokens(out_b, Tensor{}, b.view.table_rows,
+                                                   b.view.live_rows, ltok_mut, b.tcnt_t, Tensor{},
+                                                   Tensor{}, exec);
+                        }
                     };
                     if (use_trunk_graph) {
                         (void)st.graph_suite.run_phase(uni_key, exec, uni_fn);
+                        if (warmup_capture_extra_heads && !has_pp && st.weights.owns_lm_head &&
+                            !b.split_head_decision && !b.any_lp && !si.coupled && b.B_act > 0) {
+                            auto cap_fused = [&](common::SamplingPathKind sp, bool fg,
+                                                 const Tensor& tcnt_arg) {
+                                const common::DecodeGraphKey fkey{
+                                    static_cast<std::uint32_t>(B),
+                                    1U,
+                                    sp,
+                                    common::GraphPhaseKind::SplitBody,
+                                    false,
+                                    -4 - static_cast<std::int32_t>(ple_v->upload_slot),
+                                    false,
+                                };
+                                (void)st.graph_suite.run_phase(fkey, exec, [&]() {
+                                    auto sc = ws.scope();
+                                    ops::resolve_prev_tokens(b.view.anchors, b.ltok_t,
+                                                             b.view.table_rows, b.view.use_gpu_prev,
+                                                             tok_b, exec);
+                                    auto bin = make_bin(true);
+                                    st.text_exec->forward_batched_prefix(bin, cont, ws, exec);
+                                    if (ple_v->ready_event != nullptr) {
+                                        ple_v->ready_event->wait_external(exec);
+                                    }
+                                    st.text_exec->forward_batched_suffix(bin, cont,
+                                                                         ple_v->embedding, norm_b,
+                                                                         ws, exec);
+                                    ple_v->consumed_event->record_external(exec);
+                                    run_decode_post_trunk_state(si, b, tok_b, norm_b, mtp_c, dfc_b,
+                                                                ws, exec);
+                                    Tensor out_b(g_out_tokens.memory_span(), DType::I32, {B});
+                                    st.vocab_exec->sample_step(
+                                        norm_b, st.weights.output_head.weight,
+                                        fg ? nullptr : b.view.sampling_configs,
+                                        b.view.base_positions, b.view.live_rows, Tensor{}, Tensor{},
+                                        fg, ops::kSamplePurposeDecode, out_b, Tensor{}, ws, exec,
+                                        nullptr);
+                                    Tensor ltok_mut = b.ltok_t;
+                                    ops::commit_row_tokens(out_b, Tensor{}, b.view.table_rows,
+                                                           b.view.live_rows, ltok_mut, tcnt_arg,
+                                                           Tensor{}, Tensor{}, exec);
+                                });
+                            };
+                            cap_fused(common::SamplingPathKind::FastGreedy, true, Tensor{});
+                            Tensor tcnt_warm(st.token_counts_dev.span(), DType::I32,
+                                             {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
+                                              max_active_seqs});
+                            cap_fused(common::SamplingPathKind::CandidateMasked, false, tcnt_warm);
+                        }
                         st.ple_driver->mark_consumed_external(cmd.flight_slot);
                     } else {
                         uni_fn();
                         st.ple_driver->mark_consumed(cmd.flight_slot, exec);
+                    }
+                    if (fuse_head) {
+                        slot_had_output[cmd.flight_slot] = true;
+                        enqueue_batched_output_d2h(cmd.flight_slot, b, ctx.output_staging, exec);
+                        return StepSubmitStatus::Completed;
                     }
                     if (has_pp && !st.stage_rt->is_last_stage()) {
                         st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_b, exec, p_exec);
@@ -985,14 +1060,17 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         auto& ws         = ctx.workspace;
         Tensor tok_b(g_resolved_tok.memory_span(), DType::I32, {b.B});
         bool begun = false;
+        const ExecutionView inline_stream =
+            st.ple_driver->is_host_ram() ? exec : ExecutionView{};
         if (pp.ple_any_gpu_prev) {
             begun = st.ple_driver->begin_batched(ctx.flight_slot, static_cast<std::uint32_t>(b.B),
-                                                 1U, pp.ple_tails, {}, true, pp.ple_valid_cols);
+                                                 1U, pp.ple_tails, {}, true, pp.ple_valid_cols,
+                                                 inline_stream);
             if (begun) { st.ple_driver->append_device_tokens(ctx.flight_slot, tok_b, 1U, exec); }
         } else {
             begun = st.ple_driver->begin_batched(ctx.flight_slot, static_cast<std::uint32_t>(b.B),
                                                  1U, pp.ple_tails, pp.ple_flat_ids, false,
-                                                 pp.ple_valid_cols);
+                                                 pp.ple_valid_cols, inline_stream);
         }
         if (!begun) { return StepSubmitStatus::InProgress; }
         const std::int32_t D        = static_cast<std::int32_t>(st.model_cfg.text.residual_width());
@@ -1125,13 +1203,13 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
     }
 
     if (state.phase == PendingPlePhase::DecodeSuffix) {
-        if (ple_v->ready_event != nullptr) { ple_v->ready_event->wait(exec); }
         const auto& b           = state.binding;
         const std::int32_t B    = b.B;
         const bool has_pp       = (rid.pp.size > 1U && st.stage_rt != nullptr && !b.is_zero_src);
         const ExecutionView& p_exec =
             st.comm_bindings.pipeline_exec ? *st.comm_bindings.pipeline_exec : exec;
         const bool use_trunk_graph = b.use_graph && !st.offload_moe;
+        if (!use_trunk_graph && ple_v->ready_event != nullptr) { ple_v->ready_event->wait(exec); }
 
         Tensor tok_b(g_resolved_tok.memory_span(), DType::I32, {B});
         Tensor norm_b(g_norm_h.memory_span(), DType::BF16, {H, B});
@@ -1158,6 +1236,9 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         };
         auto suf_fn = [&]() {
             auto sc = ws.scope();
+            if (use_trunk_graph && ple_v->ready_event != nullptr) {
+                ple_v->ready_event->wait_external(exec);
+            }
             BatchedTextStepInput bin{};
             bin.token_ids            = tok_b.view({1, B});
             bin.positions            = b.view.positions;
@@ -1176,14 +1257,16 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
             bin.graph_capture_mode   = use_trunk_graph;
             bin.zero_source          = false;
             st.text_exec->forward_batched_suffix(bin, state.cont, ple_v->embedding, norm_b, ws, exec);
+            if (use_trunk_graph) { ple_v->consumed_event->record_external(exec); }
             run_decode_post_trunk_state(state.si, b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
         };
         if (use_trunk_graph) {
             (void)st.graph_suite.run_phase(suf_key, exec, suf_fn);
+            st.ple_driver->mark_consumed_external(ctx.flight_slot);
         } else {
             suf_fn();
+            st.ple_driver->mark_consumed(ctx.flight_slot, exec);
         }
-        st.ple_driver->mark_consumed(ctx.flight_slot, exec);
 
         if (has_pp && !st.stage_rt->is_last_stage()) {
             st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_b, exec, p_exec);

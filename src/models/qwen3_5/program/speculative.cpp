@@ -451,6 +451,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
                 ain.moe_regime         = b.moe_regime;
                 ain.graph_capture_mode = cap_z_dec;
                 ain.zero_source        = true;
+                ain.kv_only            = true;
                 Tensor dn{};
                 st.mtp_exec->forward_batched(ain, dn, nullptr, ws, exec);
             }
@@ -551,6 +552,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         ain.moe_regime         = b.moe_regime;
         ain.graph_capture_mode = cap_mode;
         ain.zero_source        = false;
+        ain.kv_only            = true;
         Tensor dummy_norm{};
         st.mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
     };

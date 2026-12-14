@@ -33,6 +33,7 @@ struct MtpStepInput {
     comm::MoeRegime moe_regime = comm::MoeRegime::Unified;
     bool graph_capture_mode    = false;
     bool zero_source           = false;
+    bool kv_only               = false; // History/align mode: project K/V + append KV cache only
 };
 
 // 100% platform-agnostic Qwen3.5 MTP (1-layer Full GQA + Dense/MoE) executor.
@@ -75,7 +76,7 @@ private:
                       const Tensor& valid_columns, const Tensor& table_rows,
                       const ops::RaggedBatchView* ragged, const ops::PagedKvTrackView& mtp_kv,
                       std::int32_t W, std::int32_t B, std::int32_t slot_tokens, bool graph_capture,
-                      bool zero_source, comm::MoeRegime moe_regime, Tensor& norm_out,
+                      bool zero_source, bool kv_only, comm::MoeRegime moe_regime, Tensor& norm_out,
                       Tensor* raw_out, WorkspaceArena& ws, const ExecutionView& exec) const;
 
     const Qwen35Config& cfg_;

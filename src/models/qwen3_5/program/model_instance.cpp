@@ -164,9 +164,9 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
         model::CollectiveEnvelope env{};
         env.step_id     = cmd.step_id;
         env.flight_slot = 0U;
-        const std::uint32_t n_dp = std::max<std::uint32_t>(1U, rid.dp.size);
-        env.replica_commands.reserve(n_dp);
-        for (std::uint32_t r = 0U; r < n_dp; ++r) {
+        const auto& domain = topo.domain(topo.domain_of_rank(config.rank));
+        env.replica_commands.reserve(domain.replica_ids.size());
+        for (const auto r : domain.replica_ids) {
             model::StepCommand rc = cmd;
             rc.replica_id         = r;
             env.replica_commands.push_back(std::move(rc));
@@ -181,6 +181,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
         while (!retired) {
             const auto outs = gpu_backend->poll_outcomes(0U);
             for (const auto& o : outs) {
+                if (!o.ok()) throw std::runtime_error("Qwen35 warmup step failed: " + o.error);
                 if (o.device_retired) { retired = true; }
             }
             if (retired) { break; }
@@ -195,7 +196,13 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
 
     const std::size_t graphs_before = graph_suite.cached_entries();
 
-    // 1. Text Prefill warmup (+ RaggedBodyGraph {64, 128, 256, 512, 1024} pre-capture).
+    const auto graphs = common::plan_qwen35_graphs(
+        {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
+         runtime_desc.model_spec.graph_buckets},
+        common::make_ragged_token_buckets(static_cast<std::uint32_t>(max_ragged_graph_tokens)),
+        runtime_desc.vision_enabled);
+
+    // 1. Text Prefill warmup and ragged graph pre-capture.
     if (opts.prefill) {
         const auto t0 = Clock::now();
         auto run_prefill_len = [&](std::uint32_t tok_n, bool enable_mrope) {
@@ -223,18 +230,19 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
         // Always run 1 eager prefill first so cuBLASLt & CUDA modules finish lazy init outside capture.
         step_executor->suppress_ragged_graph = true;
         run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
-        if (!config.enable_graph || max_ragged_graph_tokens <= 0) {
+        if (graphs.ragged.empty()) {
             if (max_warm_prefill >= 256U) { run_prefill_len(256U, false); }
             if (max_warm_prefill >= 64U) { run_prefill_len(64U, has_vis); }
             run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
         } else {
             step_executor->suppress_ragged_graph = false;
-            const auto rag_buckets = common::make_ragged_token_buckets(
-                std::min<std::uint32_t>(static_cast<std::uint32_t>(max_ragged_graph_tokens),
-                                        max_warm_prefill));
-            for (auto it = rag_buckets.rbegin(); it != rag_buckets.rend(); ++it) {
-                run_prefill_len(*it, false);
-                if (has_vis && *it <= 256U) { run_prefill_len(*it, true); }
+            for (const auto& variant : graphs.ragged) {
+                // A short context may reach larger buckets only via multi-row packed
+                // prefill. Those keys remain reserved even when one warmup row cannot fill them.
+                const auto tokens = std::min(variant.tokens, max_warm_prefill);
+                if (common::select_ragged_token_bucket(tokens, variant.tokens) == variant.tokens) {
+                    run_prefill_len(tokens, variant.mrope);
+                }
             }
             // Finish on tok_n=4 so subsequent Decode warmup at token_offset=4 has valid state.
             run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
@@ -246,14 +254,14 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
     // 2. Decode & SpecVerify warmup + full fine-bucket CUDA/CoreX Graph pre-capture.
     if (opts.decode_graphs) {
         const auto t0     = Clock::now();
-        auto make_batched = [&](bool is_spec, std::uint32_t bucket, bool use_graph,
-                                bool stochastic) -> model::StepCommand {
+        auto make_batched = [&](std::uint32_t width, std::uint32_t bucket, bool stochastic) {
+            const bool is_spec = width > 1U;
             model::StepCommand cmd{};
-            cmd.mode              = is_spec ? model::StepMode::SpeculativeVerify
-                                            : model::StepMode::Decode;
-            cmd.use_graph         = use_graph;
-            cmd.graph_bucket_rows = use_graph ? bucket : 0U;
-            cmd.verify_width      = is_spec ? (config.draft_tokens + 1U) : 1U;
+            cmd.mode = is_spec ? model::StepMode::SpeculativeVerify : model::StepMode::Decode;
+            cmd.is_decode_step    = true;
+            cmd.use_graph         = bucket != 0U;
+            cmd.graph_bucket_rows = bucket;
+            cmd.verify_width      = width;
             cmd.work.reserve(warm_seqs);
             for (std::uint32_t s = 0U; s < warm_seqs; ++s) {
                 model::SequenceStepWork w{};
@@ -269,7 +277,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
                 w.zero_init_state    = false;
                 w.src_state_offset   = static_cast<std::uint64_t>(s) * state_stride;
                 w.dst_state_offset   = static_cast<std::uint64_t>(s) * state_stride;
-                w.draft_budget       = is_spec ? config.draft_tokens : 0U;
+                w.draft_budget       = width - 1U;
                 w.sample             = true;
                 if (stochastic) {
                     w.sampling.temperature = 0.7F;
@@ -280,40 +288,28 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
             return cmd;
         };
 
-        auto make_batched_lp = [&](bool is_spec, std::uint32_t bucket, bool use_graph) {
-            auto cmd = make_batched(is_spec, bucket, use_graph, true);
+        // Initialize libraries and kernels outside stream capture.
+        auto warm_eager = [&](std::uint32_t width) {
+            run_step(make_batched(width, 0U, false));
+            auto cmd = make_batched(width, 0U, true);
             for (auto& w : cmd.work) {
                 w.sampling.return_logprobs = true;
                 w.sampling.top_logprobs    = 5U;
             }
-            return cmd;
+            run_step(std::move(cmd));
         };
+        warm_eager(1U);
+        const bool warm_spec = opts.speculative && runtime_desc.speculative_enabled;
+        if (warm_spec) warm_eager(config.draft_tokens + 1U);
 
-        // Run eager Decode (greedy + stochastic/logprobs) ONCE so all CUDA modules & cuBLASLt
-        // handles finish lazy initialization OUTSIDE stream capture (and warms --graph 0).
-        run_step(make_batched(false, 0U, false, false));
-        run_step(make_batched_lp(false, 0U, false));
-
-        const bool warm_spec = (opts.speculative && runtime_desc.speculative_enabled);
-        if (warm_spec) {
-            run_step(make_batched(true, 0U, false, false));
-            run_step(make_batched_lp(true, 0U, false));
+        step_executor->warmup_capture_extra_heads = true;
+        for (const auto& batch : graphs.batches) {
+            if (batch.verify_width > 1U && !warm_spec) continue;
+            step_executor->forced_adp_b_slot = rid.adp.size > 1U ? batch.bucket : 0U;
+            run_step(make_batched(batch.verify_width, batch.bucket, batch.masked_fold));
         }
-
-        // P1-5: Execute each bucket's heavy Trunk ONCE and capture all 3 lightweight Head variants
-        // (FastGreedy + CandidateMasked + CandidateLogprob) locally on owns_lm_head ranks!
-        if (config.enable_graph && !runtime_desc.model_spec.graph_buckets.empty()) {
-            step_executor->warmup_capture_extra_heads = true;
-            for (const std::uint32_t bucket : runtime_desc.model_spec.graph_buckets) {
-                step_executor->forced_adp_b_slot = (rid.adp.size > 1U) ? bucket : 0U;
-                run_step(make_batched(false, bucket, true, false));
-                if (warm_spec) {
-                    run_step(make_batched(true, bucket, true, false));
-                }
-            }
-            step_executor->warmup_capture_extra_heads = false;
-            step_executor->forced_adp_b_slot          = 0U;
-        }
+        step_executor->forced_adp_b_slot          = 0U;
+        step_executor->warmup_capture_extra_heads = false;
         report.decode_graph_ms = ms_since(t0);
     }
 

@@ -326,14 +326,17 @@ Zone3PlanResult StartupMemoryPlanner::plan_zone3(DeviceMemorySnapshot pre_zone3,
     const std::size_t post_req  = saturating_add(
         req.pending_backend_staging_device, saturating_add(graph_res, safety));
 
+    const auto min_floor = std::max(req.min_zone3_device_bytes, context::kChunkBytes);
     if (post_req >= rem_dev) {
+        const auto required =
+            saturating_add(post_req, std::max(min_floor, policy_.kv_cache_budget));
         std::ostringstream oss;
         oss << "insufficient GPU memory for Zone 3 Context Arena: remaining_within_ceiling="
             << fmt_mib(rem_dev) << " <= post_zone3_required=" << fmt_mib(post_req)
             << " (backend_staging=" << fmt_mib(req.pending_backend_staging_device)
-            << ", graph_reserve=" << fmt_mib(graph_res)
-            << ", safety_margin=" << fmt_mib(safety)
-            << "); " << report_.format_summary();
+            << ", graph_reserve=" << fmt_mib(graph_res) << ", safety_margin=" << fmt_mib(safety)
+            << ", deficit=" << required - rem_dev << " bytes including Zone 3); "
+            << report_.format_summary();
         throw std::runtime_error(oss.str());
     }
 
@@ -344,23 +347,24 @@ Zone3PlanResult StartupMemoryPlanner::plan_zone3(DeviceMemorySnapshot pre_zone3,
             std::ostringstream oss;
             oss << "--kv-cache-budget (" << fmt_mib(policy_.kv_cache_budget)
                 << ") exceeds available Zone 3 GPU budget (" << fmt_mib(raw_zone3_dev)
-                << "); reduce --kv-cache-budget or raise --gpu-memory-utilization/--gpu-memory-budget";
+                << ", graph_reserve=" << fmt_mib(graph_res)
+                << ", deficit=" << policy_.kv_cache_budget - raw_zone3_dev
+                << " bytes); reduce --kv-cache-budget or raise "
+                   "--gpu-memory-utilization/--gpu-memory-budget";
             throw std::runtime_error(oss.str());
         }
         target_zone3_dev = policy_.kv_cache_budget;
     }
 
     const std::size_t aligned_dev = align_down_chunk(target_zone3_dev);
-    const std::size_t min_floor   = std::max<std::size_t>(req.min_zone3_device_bytes,
-                                                          context::kChunkBytes);
     if (aligned_dev < min_floor) {
         std::ostringstream oss;
-        oss << "insufficient GPU memory for Zone 3 Context Arena: planned="
-            << fmt_mib(aligned_dev) << " < minimum_viable=" << fmt_mib(min_floor)
+        oss << "insufficient GPU memory for Zone 3 Context Arena: planned=" << fmt_mib(aligned_dev)
+            << " < minimum_viable=" << fmt_mib(min_floor)
             << " (device_ceiling=" << fmt_mib(report_.device_ceiling_bytes)
-            << ", fixed_consumed=" << fmt_mib(consumed)
-            << ", graph_reserve=" << fmt_mib(graph_res)
-            << ", safety_margin=" << fmt_mib(safety) << ")";
+            << ", fixed_consumed=" << fmt_mib(consumed) << ", graph_reserve=" << fmt_mib(graph_res)
+            << ", safety_margin=" << fmt_mib(safety) << ", deficit=" << min_floor - aligned_dev
+            << " bytes)";
         throw std::runtime_error(oss.str());
     }
 
@@ -464,6 +468,11 @@ void StartupMemoryPlanner::reconcile_post_warmup(DeviceMemorySnapshot post_zone3
             report_.host_os_reserve_bytes - post_warmup.system_available_bytes;
     } else {
         report_.host_os_reserve_shortfall = 0U;
+    }
+    if (report_.graph_driver_reserve_bytes && report_.device_budget_overage) {
+        throw std::runtime_error("post-warmup GPU budget exceeded after graph capture, deficit=" +
+                                 std::to_string(report_.device_budget_overage) + " bytes; " +
+                                 report_.format_summary());
     }
 }
 

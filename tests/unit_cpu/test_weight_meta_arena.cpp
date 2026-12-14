@@ -11,6 +11,7 @@
 
 #include <doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -354,4 +355,196 @@ TEST_CASE("memory_setup resolves unified pool capacity, --min-kv-tokens, --max-c
     CHECK(r3.node_contains_rank0 == true);
     CHECK(r4.local_ranks_on_node == 4U);
     CHECK(r4.node_contains_rank0 == false);
+}
+
+TEST_CASE("Zone 3 capacity and explicit token promises use complete track slabs") {
+    using namespace models::common;
+    constexpr std::size_t MiB = std::size_t{1} << 20;
+
+    struct Case {
+        std::size_t arena_mib, record_bytes, state_mib;
+        std::uint32_t slots, peak, usable, at_batch, rejected, kv_required_mib;
+    };
+
+    // 16 full attention layers, 4 KV heads, 64 tokens per page, K and V including scales.
+    constexpr Case cases[] = {
+        {1024, 2162688, 76, 3, 24576, 20928, 13632, 25600, 1072},     // INT8 G64
+        {4096, 2113536, 100, 7, 114688, 108864, 58688, 120000, 4288}, // FP8 G128
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.record_bytes);
+        const auto arena = c.arena_mib * MiB;
+        context::ContextSchema raw{};
+        raw.paged_tracks.push_back({.name = "main", .explicit_record_bytes = c.record_bytes});
+        raw.state_image =
+            context::StateImageSpec{.name = "state", .explicit_image_bytes = c.state_mib * MiB};
+        const auto schema = context::compile_schema(raw, arena);
+        CHECK(schema.paged_tracks.front().slots_per_slab == c.slots);
+        CHECK(zone3_bytes_for_blocks(schema, c.rejected / 64U, 1U, 0U) == c.kv_required_mib * MiB);
+        CHECK(max_feasible_blocks(arena, schema, 1U, 2U) == c.usable / 64U);
+        auto resolve = [&](std::uint32_t requested, std::uint32_t minimum) {
+            return resolve_context_capacity_and_validate(schema, arena, 0U, 1U, 32U, requested,
+                                                         262144U, minimum);
+        };
+        const auto cap = resolve(0U, c.usable);
+        CHECK(cap.kv_capacity_tokens_peak == c.peak);
+        CHECK(cap.kv_capacity_tokens_at_max_batch == c.at_batch);
+        CHECK(cap.effective_max_context_tokens == c.usable);
+        CHECK(cap.max_context_auto_clamped);
+        CHECK(resolve(c.usable, 0U).effective_max_context_tokens == c.usable);
+        CHECK_THROWS_AS(resolve(c.usable + 1U, 0U), std::runtime_error);
+        CHECK_THROWS_AS(resolve(0U, c.usable + 1U), std::runtime_error);
+        CHECK_THROWS_AS(resolve(c.rejected, 0U), std::runtime_error);
+        CHECK_THROWS_AS(resolve(0U, c.rejected), std::runtime_error);
+    }
+}
+
+TEST_CASE("Zone 3 stripes each resident track after applying its logical window") {
+    using namespace models::common;
+    constexpr std::size_t MiB = std::size_t{1} << 20;
+    context::ContextSchema raw{};
+    raw.paged_tracks.push_back({.name = "full", .explicit_record_bytes = 2162688U});
+    raw.paged_tracks.push_back(
+        {.name = "window", .sliding_window_blocks = 5U, .explicit_record_bytes = MiB});
+    raw.paged_tracks.push_back({.name                  = "host",
+                                .residency             = context::TrackResidency::HostDirect,
+                                .explicit_record_bytes = 2U * MiB});
+    const auto schema = context::compile_schema(raw, 20U * MiB);
+    // Across two ranks, 12 pages take two 8 MiB slabs per rank. The last 5 window
+    // pages need up to 3 local slots (two 2 MiB slabs), even on an odd boundary.
+    CHECK(zone3_bytes_for_blocks(schema, 12U, 2U, 0U) == 20U * MiB);
+    CHECK(zone3_bytes_for_blocks(schema, 13U, 2U, 0U) == 28U * MiB);
+    CHECK(max_feasible_blocks(20U * MiB - 1U, schema, 2U, 0U) == 6U);
+    const auto cap = resolve_context_capacity_and_validate(schema, 20U * MiB, 64U * MiB, 2U, 1U, 0U,
+                                                           4096U, 768U);
+    CHECK(cap.kv_capacity_tokens_peak == 768U);
+    CHECK(cap.effective_max_context_tokens == 768U);
+    CHECK(max_feasible_blocks(22U * MiB, schema, 1U, 0U) == 6U);
+}
+
+TEST_CASE("Graph plans reserve each reachable decode and ragged variant before sizing Zone 3") {
+    using namespace models::common;
+    constexpr std::size_t MiB = std::size_t{1} << 20;
+    model::ModelLoadOptions cfg{};
+    cfg.speculative  = model::SpeculativeKind::Mtp;
+    cfg.draft_tokens = 3U;
+    const auto topo  = model::build_topology(cfg.parallel);
+    constexpr std::array buckets{1U, 10U};
+    constexpr std::array ragged{64U, 128U, 256U, 512U, 1024U};
+    const GraphCaptureInputs in{cfg, topo, 64U, true, buckets};
+    const auto hybrid   = plan_qwen35_graphs(in, ragged, true);
+    const auto resident = plan_qwen4_graphs(in, model::PlePlacement::Device, false, 2U);
+    for (const auto* plan : {&hybrid, &resident}) {
+        REQUIRE(plan->batches.size() == 8U);
+        for (const auto bucket : buckets) {
+            for (const auto width : {1U, 2U, 3U, 4U}) {
+                CHECK(std::ranges::count_if(plan->batches, [&](const auto& b) {
+                          return b.bucket == bucket && b.verify_width == width;
+                      }) == 1);
+            }
+        }
+        CHECK(plan->memory.full_trunk_graphs == plan->batches.size() + plan->ragged.size());
+        // Three decode heads and three sets of proposal plus three decision heads per bucket.
+        CHECK(plan->memory.lightweight_head_graphs == 30U);
+    }
+    REQUIRE(hybrid.ragged.size() == 10U);
+    for (const auto tokens : ragged) {
+        for (const bool mrope : {false, true}) {
+            CHECK(std::ranges::count_if(hybrid.ragged, [&](const auto& r) {
+                      return r.tokens == tokens && r.mrope == mrope;
+                  }) == 1);
+        }
+    }
+    CHECK(estimate_graph_driver_reserve(hybrid.memory) == 168U * MiB);
+    CHECK(estimate_graph_driver_reserve(resident.memory) == 84U * MiB);
+
+    DeviceMemorySnapshot snapshot{};
+    snapshot.total_bytes = snapshot.cuda_free_bytes = 32U * 1024U * MiB;
+    snapshot.system_total_bytes = snapshot.system_available_bytes = 64U * 1024U * MiB;
+    MemoryPolicyConfig policy{};
+    policy.gpu_memory_budget = (1024U + 512U + 168U) * MiB;
+    Zone3PlanRequest request{};
+    request.graph_spec = hybrid.memory;
+    StartupMemoryPlanner automatic(snapshot, policy);
+    CHECK(automatic.plan_zone3(snapshot, request).device_bytes == 1024U * MiB);
+    policy.kv_cache_budget = 1024U * MiB;
+    StartupMemoryPlanner fixed(snapshot, policy);
+    CHECK(fixed.plan_zone3(snapshot, request).device_bytes == policy.kv_cache_budget);
+    auto after = snapshot;
+    after.cuda_free_bytes -= policy.gpu_memory_budget + 1U;
+    CHECK_THROWS_AS(fixed.reconcile_post_warmup(snapshot, after), std::runtime_error);
+    CHECK(fixed.report().device_budget_overage == 1U);
+    --policy.gpu_memory_budget;
+    StartupMemoryPlanner shortfall(snapshot, policy);
+    CHECK_THROWS_AS((void)shortfall.plan_zone3(snapshot, request), std::runtime_error);
+}
+
+TEST_CASE("Graph plans distinguish padded drafts, per-slot PLE bodies and segmented offload") {
+    using namespace models::common;
+    model::ModelLoadOptions cfg{};
+    const auto topo = model::build_topology(cfg.parallel);
+    constexpr std::array buckets{1U};
+    const GraphCaptureInputs in{cfg, topo, 32U, true, buckets};
+    cfg.speculative  = model::SpeculativeKind::DFlash;
+    cfg.draft_tokens = 3U;
+    CHECK(plan_qwen35_graphs(in, {}, false).memory.full_trunk_graphs == 4U);
+    const auto disk = plan_qwen4_graphs(in, model::PlePlacement::Disk, true, 2U);
+    REQUIRE(disk.batches.size() == 4U);
+    CHECK(std::ranges::count_if(disk.batches, [](const auto& b) { return b.verify_width == 4U; }) ==
+          2);
+    CHECK(disk.memory.full_trunk_graphs == 6U); // prefix and two suffixes for decode and verify
+    CHECK(disk.memory.lightweight_head_graphs == 7U);
+    const auto host = plan_qwen4_graphs(in, model::PlePlacement::Host, true, 2U);
+    CHECK(host.memory.full_trunk_graphs == 12U); // two unified + four fused decode bodies
+    CHECK(host.memory.lightweight_head_graphs == 7U);
+    CHECK(std::ranges::count_if(host.batches, [](const auto& b) { return b.split_ple; }) == 2);
+
+    cfg.memory.expert_cache_auto = true;
+    cfg.speculative              = model::SpeculativeKind::Mtp;
+    const auto offload           = plan_qwen35_graphs(in, {}, false);
+    CHECK(offload.memory.segmented_layer_graphs == 128U);
+    CHECK(offload.memory.lightweight_head_graphs == 12U); // eager offloaded MTP proposal
+    CHECK(plan_qwen4_graphs(in, model::PlePlacement::Device, false, 2U).batches.empty());
+    cfg.enable_graph = false;
+    CHECK(estimate_graph_driver_reserve(plan_qwen35_graphs(in, {}, false).memory) == 0U);
+}
+
+TEST_CASE("Graph reservations follow replica domains and pipeline stage ownership") {
+    using namespace models::common;
+    constexpr std::array buckets{1U};
+    constexpr std::array ragged{64U, 128U, 256U, 512U, 1024U};
+    model::ModelLoadOptions cfg{};
+    cfg.speculative        = model::SpeculativeKind::Mtp;
+    cfg.draft_tokens       = 1U;
+    cfg.max_context_tokens = 300U;
+    cfg.max_batch_size     = 1U;
+    cfg.parallel.tp_size   = 2U;
+    const auto tp          = model::build_topology(cfg.parallel);
+    const auto local       = plan_qwen35_graphs({cfg, tp, 32U, true, buckets}, ragged, false);
+    CHECK(local.memory.zero_source_trunk_graphs == 0U);
+    CHECK(local.ragged.size() == 4U); // 300 tokens can still select the padded 512 bucket
+
+    cfg.parallel         = {};
+    cfg.parallel.dp_size = cfg.parallel.ep_size = cfg.parallel.vocab_tp_size = 2U;
+    const auto coupled = model::build_topology(cfg.parallel);
+    const auto dp      = plan_qwen35_graphs({cfg, coupled, 32U, true, buckets}, ragged, false);
+    CHECK(dp.ragged.empty());
+    CHECK(dp.memory.full_trunk_graphs == 2U);
+    CHECK(dp.memory.zero_source_trunk_graphs == 2U);
+    CHECK(dp.memory.lightweight_head_graphs == 14U);
+
+    cfg.parallel         = {};
+    cfg.parallel.pp_size = 2U;
+    const auto pipeline  = model::build_topology(cfg.parallel);
+    const auto prefix    = plan_qwen4_graphs({cfg, pipeline, 16U, false, buckets},
+                                             model::PlePlacement::Disk, true, 2U);
+    cfg.rank             = 1U;
+    const auto head      = plan_qwen4_graphs({cfg, pipeline, 16U, true, buckets},
+                                             model::PlePlacement::Disk, false, 2U);
+    CHECK(prefix.batches.size() == head.batches.size());
+    CHECK(prefix.memory.full_trunk_graphs == 6U);
+    CHECK(head.memory.full_trunk_graphs == 2U);
+    CHECK(prefix.memory.lightweight_head_graphs == 3U); // anchor and two fold variants
+    CHECK(head.memory.lightweight_head_graphs == 9U);
+    CHECK(std::ranges::count_if(head.batches, [](const auto& b) { return b.masked_fold; }) == 1);
 }

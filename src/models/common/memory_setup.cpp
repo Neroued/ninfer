@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -46,21 +47,55 @@ LocalNodeRankInfo compute_local_node_rank_info(const model::ExecutionTopology& t
     return out;
 }
 
-std::size_t compute_min_viable_zone3_bytes(const context::CompiledContextSchema& schema,
-                                           std::size_t warmup_scratch_bytes) noexcept {
-    // Structural floor: ContextStore must be able to instantiate every DeviceResident track pool
-    // plus at least 2 StateImage slabs (active sequence + CoW/overlap slot) on hybrid/SSM models.
-    std::size_t struct_min = 0U;
-    for (const auto& tl : schema.paged_tracks) {
-        if (tl.spec.residency == context::TrackResidency::DeviceResident) {
-            struct_min += tl.slab_bytes;
+std::size_t zone3_bytes_for_blocks(const context::CompiledContextSchema& schema,
+                                   std::uint32_t blocks, std::uint32_t cp_size,
+                                   std::uint32_t state_reserve_slabs) noexcept {
+    std::size_t bytes =
+        schema.state_image ? schema.state_image->slab_bytes * state_reserve_slabs : 0U;
+    for (const auto& track : schema.paged_tracks) {
+        if (track.spec.residency != context::TrackResidency::DeviceResident) continue;
+        const auto window = track.spec.sliding_window_blocks;
+        const auto live   = window ? std::min(blocks, window) : blocks;
+        // Round-robin ownership puts ceil(live / cp_size) blocks on the busiest rank.
+        const auto local = (std::size_t{live} + cp_size - 1U) / cp_size;
+        bytes += ((local + track.slots_per_slab - 1U) / track.slots_per_slab) * track.slab_bytes;
+    }
+    return bytes;
+}
+
+std::uint32_t max_feasible_blocks(std::size_t device_arena_bytes,
+                                  const context::CompiledContextSchema& schema,
+                                  std::uint32_t cp_size,
+                                  std::uint32_t state_reserve_slabs) noexcept {
+    // Demand is a staircase, possibly flat beyond the last bounded window.
+    std::uint32_t lo = 0;
+    std::uint32_t hi = std::numeric_limits<std::uint32_t>::max();
+    while (lo < hi) {
+        const auto blocks = std::midpoint(hi, lo);
+        if (zone3_bytes_for_blocks(schema, blocks, cp_size, state_reserve_slabs) <=
+            device_arena_bytes) {
+            lo = blocks;
+        } else {
+            hi = blocks - 1U;
         }
     }
-    if (schema.state_image.has_value()) {
-        struct_min += schema.state_image->slab_bytes * 2U;
-    }
-    const std::size_t warm_min = align_up_chunk(warmup_scratch_bytes);
-    return std::max<std::size_t>({align_up_chunk(struct_min), warm_min, context::kChunkBytes});
+    return lo;
+}
+
+std::size_t compute_min_viable_zone3_bytes(const context::CompiledContextSchema& schema,
+                                           std::size_t warmup_scratch_bytes) noexcept {
+    const auto floor = zone3_bytes_for_blocks(schema, 1U, 1U, kSingleSequenceStateSlabs);
+    return std::max({floor, align_up_chunk(warmup_scratch_bytes), context::kChunkBytes});
+}
+
+std::size_t requested_zone3_bytes(const context::CompiledContextSchema& schema,
+                                  std::uint32_t cp_size,
+                                  const model::ModelLoadOptions& config) noexcept {
+    if (config.memory.kv_cache_budget) return config.memory.kv_cache_budget;
+    const auto tokens = std::max(config.memory.min_kv_tokens, config.max_context_tokens);
+    if (!tokens || !schema.block_tokens) return 0U;
+    return zone3_bytes_for_blocks(schema, 1U + (tokens - 1U) / schema.block_tokens, cp_size,
+                                  kSingleSequenceStateSlabs);
 }
 
 void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExchangeFn& exchange,
@@ -93,6 +128,127 @@ void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExch
     zone3_host_bytes   = static_cast<std::size_t>(min_host);
 }
 
+namespace {
+
+enum class GraphFamily { Qwen35, Qwen4 };
+
+GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in, GraphFamily family,
+                                     model::PlePlacement placement, bool owns_ple,
+                                     std::uint32_t upload_slots) {
+    GraphCapturePlan plan{};
+    auto& spec         = plan.memory;
+    const auto& cfg    = in.config;
+    const auto& rank   = in.topology.rank(cfg.rank);
+    const auto& domain = in.topology.domain(in.topology.domain_of_rank(cfg.rank));
+    const bool q35     = family == GraphFamily::Qwen35;
+    const bool offload = cfg.memory.offload_moe_requested();
+    spec.local_layers  = in.local_layers;
+    spec.enabled       = cfg.enable_graph && (q35 || !offload);
+    if (!spec.enabled) return plan;
+
+    const bool pipeline = rank.pp.size > 1U;
+    const bool coupled  = domain.coupled_ep || domain.coupled_vocab;
+    const bool mtp      = cfg.speculative == model::SpeculativeKind::Mtp;
+    const bool handoff =
+        placement == model::PlePlacement::Host || placement == model::PlePlacement::Disk;
+    const bool host                        = placement == model::PlePlacement::Host;
+    const auto slots                       = handoff ? upload_slots : 1U;
+    constexpr std::uint32_t sampling_paths = 3U; // greedy, masked, logprobs
+
+    auto add_batch = [&](std::uint32_t bucket, std::uint32_t width) {
+        const bool verify = width > 1U;
+        // All PP stages must run the same passes. Only the PLE stage owns slot-specific keys.
+        // Host decode can consume immediately (unified body), or resume after an async upload.
+        if (host && !verify) {
+            for (std::uint32_t i = 0; i < slots; ++i) {
+                plan.batches.push_back({bucket, width, false, false});
+            }
+            if (owns_ple) {
+                spec.full_trunk_graphs += slots;
+                // Two fused-head bodies per upload slot, in addition to the shared body.
+                if (!pipeline && !coupled && in.owns_lm_head) spec.full_trunk_graphs += 2U * slots;
+            }
+        }
+        // PP verify has two fold keys (with and without token counting). Extra head
+        // captures stop before the backward broadcast, so warm both folds explicitly.
+        const auto passes = std::max(slots, pipeline && verify ? 2U : 1U);
+        for (std::uint32_t i = 0; i < passes; ++i) {
+            plan.batches.push_back({bucket, width, host && !verify, pipeline && verify && i == 1U});
+        }
+
+        if (offload) {
+            if (rank.sp.size == 1U) spec.segmented_layer_graphs += in.local_layers;
+        } else {
+            // Handoff retains one prefix and one suffix per slot, sharing the proposal and heads.
+            spec.full_trunk_graphs += handoff && owns_ple ? 1U + slots : 1U;
+        }
+        if (in.owns_lm_head) spec.lightweight_head_graphs += sampling_paths;
+        if (verify) {
+            // Proposal also resolves the anchor on non-head stages. Offloaded MTP runs it eagerly.
+            if (!(offload && mtp)) ++spec.lightweight_head_graphs;
+            if (pipeline) spec.lightweight_head_graphs += 2U;
+        }
+
+        // Coupled replicas can be idle independently. Reserve these lazy ZeroSource
+        // phases even though warmup issues live work to every replica.
+        if (coupled) {
+            if (!offload) ++spec.zero_source_trunk_graphs;
+            if (!in.owns_lm_head) return;
+            if (!verify) {
+                if (domain.coupled_vocab) spec.lightweight_head_graphs += sampling_paths;
+            } else if (mtp && !offload) {
+                ++spec.lightweight_head_graphs;
+                if (q35) spec.lightweight_head_graphs += domain.coupled_vocab ? sampling_paths : 1U;
+            }
+        }
+    };
+    for (const auto bucket : in.decode_buckets) {
+        add_batch(bucket, 1U);
+        if (cfg.speculative == model::SpeculativeKind::None) continue;
+        // Only Qwen4 DFlash pads truncated drafts back to the maximum graph width.
+        const auto first = !q35 && !mtp ? cfg.draft_tokens : 1U;
+        for (auto draft = first; draft <= cfg.draft_tokens; ++draft) {
+            add_batch(bucket, draft + 1U);
+        }
+    }
+    return plan;
+}
+
+} // namespace
+
+GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& in,
+                                    std::span<const std::uint32_t> ragged_buckets,
+                                    bool has_vision) {
+    auto plan =
+        plan_batched_graphs(in, GraphFamily::Qwen35, model::PlePlacement::Device, false, 0U);
+    const auto& domain = in.topology.domain(in.topology.domain_of_rank(in.config.rank));
+    if (plan.memory.enabled && !in.config.memory.offload_moe_requested() &&
+        in.topology.rank(in.config.rank).adp.size == 1U && !domain.coupled_ep &&
+        !domain.coupled_vocab) {
+        // Prefill buckets round up the total across all packed rows. Keep the first
+        // bucket large enough for the explicit batch limit, even if only partly filled.
+        if (in.config.max_context_tokens) {
+            const auto max_tokens =
+                std::uint64_t{in.config.max_context_tokens} * in.config.max_batch_size;
+            const auto last = std::ranges::lower_bound(ragged_buckets, max_tokens);
+            if (last != ragged_buckets.end()) {
+                ragged_buckets = ragged_buckets.first(last - ragged_buckets.begin() + 1U);
+            }
+        }
+        for (auto it = ragged_buckets.rbegin(); it != ragged_buckets.rend(); ++it) {
+            plan.ragged.push_back({*it, false});
+            if (has_vision) plan.ragged.push_back({*it, true});
+        }
+        plan.memory.full_trunk_graphs += static_cast<std::uint32_t>(plan.ragged.size());
+    }
+    return plan;
+}
+
+GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& in, model::PlePlacement placement,
+                                   bool owns_ple, std::uint32_t upload_slots) {
+    return plan_batched_graphs(in, GraphFamily::Qwen4, placement, owns_ple, upload_slots);
+}
+
 std::string ContextCapacitySummary::format_capacity() const {
     std::ostringstream oss;
     oss << "zone3=" << (zone3_device_bytes / kMiB) << " MiB";
@@ -123,94 +279,54 @@ ContextCapacitySummary resolve_context_capacity_and_validate(
     out.block_tokens       = std::max<std::uint32_t>(1U, schema.block_tokens);
     out.cp_size            = std::max<std::uint32_t>(1U, cp_size);
 
-    std::size_t per_block = 0U;
-    for (const auto& tl : schema.paged_tracks) {
-        if (tl.spec.residency == context::TrackResidency::DeviceResident) {
-            per_block += tl.stride_bytes;
-        }
-    }
-    out.per_block_device_bytes = per_block;
-
-    if (schema.state_image.has_value()) {
-        out.state_slab_bytes = schema.state_image->slab_bytes;
-        if (out.state_slab_bytes > 0U) {
-            out.max_state_slots_peak = clamp_u32(zone3_device_bytes / out.state_slab_bytes);
-        }
-    }
-
-    auto bytes_to_tokens = [&](std::size_t bytes) -> std::uint32_t {
-        if (per_block == 0U) { return 0U; }
-        const std::uint64_t blks = static_cast<std::uint64_t>(bytes / per_block);
-        return clamp_u32(blks * out.block_tokens * out.cp_size);
+    const bool has_kv = schema.device_paged_bytes_per_block > 0U;
+    auto capacity     = [&](std::uint32_t states) {
+        if (!has_kv) return 0U;
+        const auto blocks = max_feasible_blocks(zone3_device_bytes, schema, out.cp_size, states);
+        return clamp_u32(std::uint64_t{blocks} * out.block_tokens);
     };
 
-    out.kv_capacity_tokens_peak = bytes_to_tokens(zone3_device_bytes);
-
-    // Single-sequence physical max context reserves 2 state slabs (active + CoW/overlap) on hybrid models.
-    const std::size_t single_seq_state_bytes = out.state_slab_bytes * 2U;
-    const std::size_t single_seq_kv_bytes =
-        zone3_device_bytes > single_seq_state_bytes ? (zone3_device_bytes - single_seq_state_bytes)
-                                                    : 0U;
-    out.max_physical_context_tokens = bytes_to_tokens(single_seq_kv_bytes);
-
-    // Reference KV capacity when min(max_batch_size, max_state_slots_peak / 2) sequences hold active states.
-    if (out.state_slab_bytes > 0U) {
-        const std::uint32_t ref_states =
-            std::min<std::uint32_t>(std::max<std::uint32_t>(1U, max_batch_size),
-                                    std::max<std::uint32_t>(1U, out.max_state_slots_peak / 2U));
-        out.reference_active_states = ref_states;
-        const std::size_t ref_state_bytes =
-            static_cast<std::size_t>(ref_states) * out.state_slab_bytes;
-        const std::size_t rem_bytes =
-            zone3_device_bytes > ref_state_bytes ? (zone3_device_bytes - ref_state_bytes) : 0U;
-        out.kv_capacity_tokens_at_max_batch = bytes_to_tokens(rem_bytes);
+    out.kv_capacity_tokens_peak = capacity(0U);
+    if (schema.state_image) {
+        out.state_slab_bytes     = schema.state_image->slab_bytes;
+        out.max_state_slots_peak = clamp_u32(zone3_device_bytes / out.state_slab_bytes);
+        out.reference_active_states =
+            std::min(std::max(1U, max_batch_size), std::max(1U, out.max_state_slots_peak / 2U));
+        out.kv_capacity_tokens_at_max_batch = capacity(out.reference_active_states);
+        out.max_physical_context_tokens     = capacity(kSingleSequenceStateSlabs);
     } else {
         out.kv_capacity_tokens_at_max_batch = out.kv_capacity_tokens_peak;
+        out.max_physical_context_tokens     = out.kv_capacity_tokens_peak;
     }
 
-    // 1. Enforce --min-kv-tokens SLA guardrail (using single-sequence usable KV capacity on hybrid models).
-    if (min_kv_tokens > 0U && out.max_physical_context_tokens < min_kv_tokens) {
-        std::ostringstream oss;
-        oss << "--min-kv-tokens (" << min_kv_tokens
-            << ") cannot be satisfied by Zone 3 GPU arena (" << (zone3_device_bytes / kMiB)
-            << " MiB; max usable KV capacity=" << out.max_physical_context_tokens
-            << " tokens after active state reserve, peak=" << out.kv_capacity_tokens_peak
-            << " tokens)";
-        throw std::runtime_error(oss.str());
-    }
-
-    // 2. Align / validate --max-context against physical Zone 3 capacity.
-    const std::uint32_t model_cap =
-        model_max_position_embeddings > 0U ? model_max_position_embeddings : 131072U;
-    if (requested_max_context > 0U) {
-        if (per_block > 0U && requested_max_context > out.max_physical_context_tokens) {
-            std::ostringstream oss;
-            const std::uint64_t req_blks =
-                (static_cast<std::uint64_t>(requested_max_context) +
-                 static_cast<std::uint64_t>(out.block_tokens) * out.cp_size - 1U) /
-                (static_cast<std::uint64_t>(out.block_tokens) * out.cp_size);
-            const std::size_t req_bytes =
-                static_cast<std::size_t>(req_blks) * per_block + single_seq_state_bytes;
-            oss << "explicit --max-context (" << requested_max_context
-                << ") exceeds physical Zone 3 single-sequence capacity ("
-                << out.max_physical_context_tokens << " tokens; Zone 3="
-                << (zone3_device_bytes / kMiB) << " MiB, need >= " << ((req_bytes + kMiB - 1U) / kMiB)
-                << " MiB); reduce --max-context or increase GPU memory budget";
-            throw std::runtime_error(oss.str());
+    auto require_tokens = [&](const char* option, std::uint32_t tokens) {
+        if (tokens <= out.max_physical_context_tokens) return;
+        if (!has_kv) {
+            throw std::runtime_error(std::string(option) + " requires device-resident KV tracks");
         }
+        const auto blocks = 1U + (tokens - 1U) / out.block_tokens;
+        const auto needed =
+            zone3_bytes_for_blocks(schema, blocks, out.cp_size, kSingleSequenceStateSlabs);
+        std::ostringstream oss;
+        oss << option << " (" << tokens << ") exceeds physical Zone 3 capacity ("
+            << out.max_physical_context_tokens << " tokens, arena=" << zone3_device_bytes / kMiB
+            << " MiB, need " << needed / kMiB
+            << " MiB including state reserve, deficit=" << needed - zone3_device_bytes << " bytes)";
+        throw std::runtime_error(oss.str());
+    };
+    require_tokens("--min-kv-tokens", min_kv_tokens);
+    if (requested_max_context > 0U) {
+        if (has_kv) require_tokens("--max-context", requested_max_context);
         out.effective_max_context_tokens = requested_max_context;
     } else {
-        if (per_block > 0U) {
-            const std::uint32_t raw_ctx = std::min(model_cap, out.max_physical_context_tokens);
-            const std::uint32_t aligned =
-                std::max<std::uint32_t>(out.block_tokens, (raw_ctx / out.block_tokens) * out.block_tokens);
-            out.effective_max_context_tokens = aligned;
-            out.max_context_auto_clamped     = (out.max_physical_context_tokens < model_cap);
-        } else {
-            out.effective_max_context_tokens = model_cap;
-        }
+        const auto model_cap =
+            model_max_position_embeddings ? model_max_position_embeddings : 131072U;
+        out.max_context_auto_clamped = has_kv && out.max_physical_context_tokens < model_cap;
+        const auto limit =
+            out.max_context_auto_clamped ? out.max_physical_context_tokens : model_cap;
+        out.effective_max_context_tokens =
+            has_kv && limit >= out.block_tokens ? limit - limit % out.block_tokens : limit;
     }
-
     return out;
 }
 

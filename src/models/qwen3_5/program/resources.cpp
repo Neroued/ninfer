@@ -55,48 +55,6 @@ std::size_t compute_warmup_scratch_bytes(const Qwen35ContextLayout& ctx_layout,
     return align_up(cur_off, 256U);
 }
 
-GraphCaptureMemorySpec build_graph_capture_spec(bool enable_graph, bool offload_moe,
-                                                bool enable_spec, bool has_vis, bool owns_lm_head,
-                                                std::uint32_t world_size,
-                                                std::uint32_t local_layers,
-                                                std::uint32_t max_batch_size,
-                                                std::int32_t max_ragged_graph_tokens) {
-    GraphCaptureMemorySpec spec{};
-    spec.enabled      = enable_graph;
-    spec.local_layers = std::max<std::uint32_t>(1U, local_layers);
-    if (!enable_graph) { return spec; }
-
-    const auto dec_buckets = offload_moe ? common::make_offload_graph_buckets(max_batch_size)
-                                         : common::make_fine_graph_buckets(max_batch_size);
-    const auto rag_buckets = common::make_ragged_token_buckets(
-        static_cast<std::uint32_t>(std::max<std::int32_t>(0, max_ragged_graph_tokens)));
-    const std::uint32_t n_dec   = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(dec_buckets.size()));
-    const std::uint32_t n_modes = enable_spec ? 2U : 1U;
-
-    std::uint32_t n_vis_rag = 0U;
-    if (has_vis) {
-        for (const std::uint32_t r : rag_buckets) {
-            if (r <= 256U) { ++n_vis_rag; }
-        }
-    }
-
-    if (offload_moe) {
-        spec.segmented_layer_graphs = n_dec * n_modes * spec.local_layers;
-        spec.full_trunk_graphs      = static_cast<std::uint32_t>(rag_buckets.size()) + n_vis_rag;
-    } else {
-        spec.full_trunk_graphs =
-            n_dec * n_modes + static_cast<std::uint32_t>(rag_buckets.size()) + n_vis_rag;
-        if (world_size > 1U) {
-            spec.zero_source_trunk_graphs = n_dec * n_modes;
-        }
-    }
-    if (owns_lm_head) {
-        // 3 head variants (FastGreedy, CandidateMasked, CandidateLogprob) + proposal/decision graphs.
-        spec.lightweight_head_graphs = n_dec * n_modes * 4U;
-    }
-    return spec;
-}
-
 } // namespace
 
 Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
@@ -278,6 +236,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     copts.gdn_state_dtype = config.gdn_state_dtype;
     copts.enable_mtp      = enable_mtp;
     copts.enable_dflash   = enable_dflash;
+    if (config.memory.kv_cache_budget) copts.reference_arena_bytes = config.memory.kv_cache_budget;
     ctx_layout            = build_context_layout(model_cfg, topo, config.rank, copts);
 
     const std::uint32_t model_max_pos =
@@ -289,13 +248,21 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         ctx_layout, warm_seqs, config.max_prefill_tokens, provisional_max_ctx);
     const std::size_t provisional_min_zone3 =
         common::compute_min_viable_zone3_bytes(ctx_layout.compiled, warmup_scratch_bytes);
+    const auto reserved_zone3 =
+        std::max(provisional_min_zone3,
+                 common::requested_zone3_bytes(ctx_layout.compiled, rid.kv_cp.size, config));
 
     const bool has_vis = (config.enable_vision && model_cfg.vision.has_value());
-    const GraphCaptureMemorySpec graph_spec = build_graph_capture_spec(
-        config.enable_graph, offload_moe, (enable_mtp || enable_dflash), has_vis,
-        weights.owns_lm_head, topo.world_size(),
-        static_cast<std::uint32_t>(weights.layers.size()), config.max_batch_size,
-        max_ragged_graph_tokens);
+    const auto decode_buckets = offload_moe
+                                    ? common::make_offload_graph_buckets(config.max_batch_size)
+                                    : common::make_fine_graph_buckets(config.max_batch_size);
+    const auto graph_spec =
+        common::plan_qwen35_graphs(
+            {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
+             decode_buckets},
+            common::make_ragged_token_buckets(static_cast<std::uint32_t>(max_ragged_graph_tokens)),
+            has_vis)
+            .memory;
 
     // 4. Allocate deterministic Zone 2 fixed metadata & auxiliary buffers (fully tracked in planner).
     const std::uint32_t max_seqs =
@@ -460,7 +427,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                     context::kChunkBytes);
                 ec_bytes = mem_planner->plan_auto_expert_cache(
                     device_memory_snapshot(config.device_id), weights.host_weight_bytes(), est_ws,
-                    graph_spec, provisional_min_zone3);
+                    graph_spec, reserved_zone3);
             }
             expert_cache.emplace(weights, dev_ctx, *mem_planner, ec_bytes);
         }
@@ -543,8 +510,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     if (is_vis_producer) {
         const auto mem_snap_pre = device_memory_snapshot(config.device_id);
         const std::size_t avail_for_vision = mem_planner->available_device_for_optional(
-            mem_snap_pre, llm_ws_bytes + backend_staging_dev_bytes, graph_spec,
-            provisional_min_zone3);
+            mem_snap_pre, llm_ws_bytes + backend_staging_dev_bytes, graph_spec, reserved_zone3);
 
         const auto& vcfg_m = *model_cfg.vision;
         const std::size_t bytes_per_feature =

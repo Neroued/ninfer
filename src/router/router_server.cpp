@@ -1480,6 +1480,11 @@ struct RouterRuntime::Impl {
                     fail_session(s, 500, "decode_error", ex.what(), false);
                     return;
                 }
+                if (s->decoder->tool_output_status() == frontend::ToolOutputStatus::Malformed) {
+                    fail_session(s, 422, "model_output_error",
+                                 "model emitted malformed tool call arguments", false);
+                    return;
+                }
                 if (s->creq.stream && !s->stream->is_cancelled()) {
                     if (!s->headers_written) {
                         s->headers_written = true;
@@ -1624,6 +1629,11 @@ struct RouterRuntime::Impl {
                                                        end_info.finish_reason == "cancelled");
             } catch (const std::exception& ex) {
                 fail_session(s, 500, "decode_error", ex.what(), false);
+                return;
+            }
+            if (s->decoder->tool_output_status() == frontend::ToolOutputStatus::Malformed) {
+                fail_session(s, 422, "model_output_error",
+                             "model emitted malformed tool call arguments", false);
                 return;
             }
             if (s->creq.stream && !s->stream->is_cancelled()) {

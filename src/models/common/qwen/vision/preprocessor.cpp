@@ -7,7 +7,6 @@
 #include <bit>
 #include <cmath>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -121,72 +120,11 @@ float interp_coord(std::int32_t pos, std::int32_t size, std::int32_t side) noexc
     return static_cast<float>(pos) * static_cast<float>(side - 1) / static_cast<float>(size - 1);
 }
 
-std::vector<std::uint8_t> decode_base64(std::string_view input, std::size_t max_bytes) {
-    static constexpr std::array<std::int8_t, 256> kTable = [] {
-        std::array<std::int8_t, 256> t{};
-        t.fill(-1);
-        for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'A');
-        for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'a' + 26);
-        for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - '0' + 52);
-        t[static_cast<std::size_t>('+')] = 62;
-        t[static_cast<std::size_t>('/')] = 63;
-        t[static_cast<std::size_t>('-')] = 62;
-        t[static_cast<std::size_t>('_')] = 63;
-        return t;
-    }();
-    std::vector<std::uint8_t> out;
-    out.reserve((input.size() * 3) / 4);
-    std::uint32_t val = 0;
-    int valb          = -8;
-    for (unsigned char c : input) {
-        if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') { continue; }
-        const std::int8_t d = kTable[c];
-        if (d < 0) { throw std::invalid_argument("invalid base64 character in media URI"); }
-        val = (val << 6U) | static_cast<std::uint32_t>(d);
-        valb += 6;
-        if (valb >= 0) {
-            if (out.size() >= max_bytes) {
-                throw std::runtime_error("decoded base64 media exceeds max_bytes");
-            }
-            out.push_back(static_cast<std::uint8_t>((val >> static_cast<unsigned>(valb)) & 0xFFU));
-            valb -= 8;
-        }
-    }
-    return out;
-}
-
 } // namespace
 
-std::vector<std::uint8_t> decode_media_uri(std::string_view uri, std::size_t max_bytes) {
-    if (uri.starts_with("data:")) {
-        const auto comma = uri.find(',');
-        if (comma == std::string_view::npos) {
-            throw std::invalid_argument("malformed data: URI (missing comma)");
-        }
-        const auto header  = uri.substr(0, comma);
-        const auto payload = uri.substr(comma + 1);
-        if (header.find(";base64") != std::string_view::npos) {
-            return decode_base64(payload, max_bytes);
-        }
-        if (payload.size() > max_bytes) {
-            throw std::runtime_error("data: URI payload exceeds max_bytes");
-        }
-        return std::vector<std::uint8_t>(payload.begin(), payload.end());
-    }
-    std::string path(uri);
-    if (uri.starts_with("file://")) { path = std::string(uri.substr(7)); }
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) { throw std::runtime_error("failed to open media file: " + path); }
-    const auto sz = file.tellg();
-    if (sz <= 0 || static_cast<std::size_t>(sz) > max_bytes) {
-        throw std::runtime_error("media file size out of allowed bounds: " + path);
-    }
-    file.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
-    if (!file.read(reinterpret_cast<char*>(bytes.data()), sz)) {
-        throw std::runtime_error("failed reading media file: " + path);
-    }
-    return bytes;
+std::vector<std::uint8_t> decode_media_uri(std::string_view uri,
+                                           const media::MediaAcquirePolicy& policy) {
+    return media::acquire_media(uri, policy);
 }
 
 PreparedVisionItem preprocess_image_bytes(std::span<const std::uint8_t> bytes,

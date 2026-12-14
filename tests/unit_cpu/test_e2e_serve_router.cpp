@@ -53,6 +53,8 @@ public:
         return prefill_ends_;
     }
 
+    std::atomic<std::uint32_t> last_decode_offset{0};
+    bool fail_decode = false;
     void set_stall(bool v) noexcept { stall_forever_.store(v, std::memory_order_release); }
 
     void submit_envelope(const model::CollectiveEnvelope& env) override {
@@ -62,6 +64,8 @@ public:
             for (const auto& work : cmd.work) {
                 if (work.kind == model::SequenceWorkKind::Prefill)
                     prefill_ends_.push_back(work.token_offset + work.token_count);
+                else
+                    last_decode_offset.store(work.token_offset);
             }
         }
         pending_.push_back(env);
@@ -86,8 +90,10 @@ public:
                 so.replica_id                     = cmd.replica_id;
                 so.completed_ns                   = now_ns;
                 so.completed_epochs.compute_epoch = cmd.step_id;
-                if (cmd.mode == model::StepMode::Decode ||
-                    (emit_on_prefill_ && cmd.mode == model::StepMode::Prefill)) {
+                if (fail_decode && cmd.mode == model::StepMode::Decode) {
+                    so.error = "simulated decode failure";
+                } else if (cmd.mode == model::StepMode::Decode ||
+                           (emit_on_prefill_ && cmd.mode == model::StepMode::Prefill)) {
                     for (const auto& w : cmd.work) {
                         model::SequenceStepOutput o;
                         o.request_id     = w.request_id;
@@ -205,6 +211,7 @@ struct RawHttpResp {
     int status = 0;
     int last_errno = 0;
     std::size_t raw_bytes = 0;
+    bool clean_chunked_eof = false;
     std::string headers;
     std::string body;
 };
@@ -261,6 +268,7 @@ RawHttpResp http_call(std::uint16_t port, std::string_view method, std::string_v
     RawHttpResp out;
     out.last_errno = last_err;
     out.raw_bytes  = resp.size();
+    out.clean_chunked_eof = resp.ends_with("0\r\n\r\n") && !last_err;
     const std::size_t sep = resp.find("\r\n\r\n");
     if (sep == std::string::npos) return out;
     out.headers = resp.substr(0, sep);
@@ -1341,6 +1349,15 @@ TEST_CASE("E2E: Disaggregated PD max_tokens=1 finishes directly on Prefill & wor
     CHECK(r1.body.find("\"completion_tokens\":1") != std::string::npos);
     CHECK(r1.body.find("\"finish_reason\":\"length\"") != std::string::npos);
 
+    const auto stopped = http_call(
+        router.port(), "POST", "/v1/messages",
+        R"({"model":"alias","messages":[{"role":"user","content":"stop immediately"}],"max_tokens":8,"stop_sequences":["Z"]})");
+    INFO(stopped.body);
+    REQUIRE(stopped.status == 200);
+    CHECK(stopped.body.find(R"("stop_reason":"stop_sequence")") != std::string::npos);
+    CHECK(stopped.body.find(R"("stop_sequence":"Z")") != std::string::npos);
+    CHECK(decode_worker.pd_stats().imports_started == 0);
+
     // Worker begin_drain() drains cleanly when idle!
     prefill_worker.begin_drain();
     CHECK(prefill_worker.wait_drained(std::chrono::milliseconds(500)));
@@ -1545,6 +1562,8 @@ TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") 
             request.semantic_boundary_roles         = {"system", "user"};
             request.rewrite_recovery_boundary_index = 1;
             for (const auto& cuts : {std::vector<std::uint64_t>{}, {1, 8, 1ULL << 33}}) {
+                request.thinking_budget        = 7U;
+                request.reasoning_close_tokens = {4, 8, 19};
                 request.segment_boundaries = cuts;
                 request.chat_protocol      = frontend::QwenChatProtocol::Qwen4;
                 auto tc                    = std::make_shared<frontend::ToolCallOutputContract>();
@@ -1565,6 +1584,8 @@ TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") 
                 request.tool_contract = std::move(tc);
                 auto wire             = encode(request);
                 const auto result     = decode(wire);
+                CHECK(result.thinking_budget == request.thinking_budget);
+                CHECK(result.reasoning_close_tokens == request.reasoning_close_tokens);
                 CHECK(result.segment_boundaries == cuts);
                 CHECK(result.semantic_byte_boundaries == request.semantic_byte_boundaries);
                 CHECK(result.semantic_boundary_roles == request.semantic_boundary_roles);
@@ -1817,6 +1838,7 @@ TEST_CASE("MuxTokenChunk and Router forward OpenAI logprobs in Unified and PD mo
         REQUIRE(pd_ns.status == 200);
         const auto pd_doc = json::Doc::parse(pd_ns.body);
         CHECK(pd_doc.ptr("/choices/0/message/content").as_string() == "PDQ");
+        CHECK(pd_doc.ptr("/usage/completion_tokens").as_u64() == 3);
         const auto pd_lp = pd_doc.ptr("/choices/0/logprobs/content");
         REQUIRE(pd_lp.is_array());
         REQUIRE(pd_lp.size() == 3);
@@ -2401,7 +2423,9 @@ TEST_CASE("Router binds prompt, input count, output codec and defaults to each l
         return json::Doc::parse(r.body).ptr("/input_tokens").as_u64();
     };
     CHECK(count(router.port()) == 5);
-    CHECK(count(router.port(), cfg.model_id) == 5);
+    CHECK(http_call(router.port(), "POST", "/v1/responses/input_tokens",
+                    R"({"input":"Hi","model":")" + cfg.model_id + R"("})")
+              .status == 404);
     add_worker(router, "u2", second->port(), ServingRole::Unified, "second");
     REQUIRE(wait_until([&] { return router.ready(); }));
     const auto cards = json::Doc::parse(http_call(router.port(), "GET", "/v1/models").body);
@@ -2468,8 +2492,17 @@ TEST_CASE("Mux trailing policy, dispatch and TTL fields preserve older frames") 
     request.lease_expires_in_ms = 1ULL << 33;
     wire                        = serve::encode_mux_decode_req(request);
     CHECK(serve::decode_mux_decode_req(wire).lease_expires_in_ms == request.lease_expires_in_ms);
+    wire.resize(wire.size() - 5); // Previous version ended at the lease TTL.
+    CHECK_FALSE(serve::decode_mux_decode_req(wire).thinking_budget.has_value());
     wire.resize(wire.size() - 8);
     CHECK(serve::decode_mux_decode_req(wire).lease_expires_in_ms == 0);
+    serve::MuxPrefillManifest manifest;
+    manifest.hit_eos                     = true;
+    manifest.expanded_prompt_token_count = 123;
+    wire                                 = serve::encode_mux_prefill_manifest(manifest);
+    CHECK(serve::decode_mux_prefill_manifest(wire).expanded_prompt_token_count == 123);
+    wire.resize(wire.size() - 4);
+    CHECK(serve::decode_mux_prefill_manifest(wire).expanded_prompt_token_count == 0);
     router::ReplicaTelemetry sample;
     const std::vector<router::PrefillDispatch> acks{{7, 151}, {9, 321}};
     sample.sample_seq       = 443;
@@ -2864,5 +2897,341 @@ TEST_CASE("A queued decode cannot start a pull after the forwarded lease lifetim
     CHECK(error.get().error_type == "lease_expired");
     CHECK(worker.pd_stats().imports_started == 0);
     session->close();
+    worker.stop();
+}
+
+TEST_CASE(
+    "Direct and routed generation use expanded capacity, bounded prompts and API request IDs") {
+    enum class Route { Direct, Unified, Split };
+    for (auto route : {Route::Direct, Route::Unified, Route::Split}) {
+        CAPTURE(static_cast<int>(route));
+        ScriptedCpuBackend backend("XYZ", 0, false, true), decode("YZ");
+        auto role = route == Route::Split ? ServingRole::PrefillOnly : ServingRole::Unified;
+        auto cfg  = make_serve_cfg("worker", 101, role, "model");
+        cfg.engine.model_spec.max_context_tokens = 32;
+        auto dcfg = make_serve_cfg("decode", 102, ServingRole::DecodeOnly, "model");
+        dcfg.engine.model_spec.max_context_tokens = 32;
+        frontend::TextFrontendConfig fe;
+        fe.model_id                          = "model";
+        fe.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
+        serve::ServingRuntime worker(cfg, backend, frontend::make_qwen_text_frontend(fe));
+        serve::ServingRuntime d(dcfg, decode, frontend::make_qwen_text_frontend(fe));
+        worker.start();
+        router_service::RouterRuntime router(test_router_config(),
+                                             frontend::make_qwen_text_frontend(fe));
+        if (route != Route::Direct) {
+            router.start();
+            add_worker(router, "worker", worker.port(), role, "model");
+            if (route == Route::Split) {
+                d.start();
+                add_worker(router, "decode", d.port(), ServingRole::DecodeOnly, "model");
+            }
+            REQUIRE(wait_until([&] { return router.ready(); }));
+        }
+        const auto port = route == Route::Direct ? worker.port() : router.port();
+        for (const auto length : {32U, 31U, 33U}) {
+            CAPTURE(length);
+            auto response = http_call(port, "POST", "/v1/completions",
+                                      R"({"model":"model","max_tokens":2,"prompt":")" +
+                                          std::string(length, 'x') + R"("})");
+            INFO(response.body);
+            CHECK(response.headers.find("x-request-id: ") != std::string::npos);
+            auto doc = json::Doc::parse(response.body);
+            if (length > 32) {
+                REQUIRE(response.status == 400);
+                CHECK(doc.ptr("/error/code").as_string() == "context_length_exceeded");
+            } else {
+                REQUIRE(response.status == 200);
+                CHECK(doc.ptr("/usage/prompt_tokens").as_u64() == length);
+                CHECK(doc.ptr("/usage/completion_tokens").as_u64() == 33 - length);
+                CHECK(doc.ptr("/choices/0/finish_reason").as_string() == "length");
+                CHECK(d.pd_stats().imports_started ==
+                      (route == Route::Split && length == 31 ? 1 : 0));
+                const auto& decoder = route == Route::Split ? decode : backend;
+                CHECK(decoder.last_decode_offset.load() == (length == 31 ? 31U : 0U));
+            }
+        }
+        for (auto path : {"/v1/chat/completions", "/v1/completions", "/v1/responses",
+                          "/v1/responses/input_tokens"}) {
+            const std::string_view endpoint = path;
+            const auto body =
+                endpoint == "/v1/chat/completions"
+                    ? R"({"model":"unknown","messages":[{"role":"user","content":"hi"}]})"
+                : endpoint == "/v1/completions" ? R"({"model":"unknown","prompt":"hi"})"
+                                                : R"({"model":"unknown","input":"hi"})";
+            const auto response = http_call(port, "POST", path, body);
+            REQUIRE(response.status == 404);
+            CHECK(response.headers.find("x-request-id: ") != std::string::npos);
+            auto doc = json::Doc::parse(response.body);
+            CHECK(doc.ptr("/error/code").as_string() == "model_not_found");
+            CHECK(doc.ptr("/error/param").as_string() == "model");
+        }
+        const auto bad = http_call(port, "POST", "/v1/messages", "{");
+        REQUIRE(bad.status == 400);
+        const auto err = json::Doc::parse(bad.body);
+        CHECK(err.ptr("/type").as_string() == "error");
+        const auto request_id = err.ptr("/request_id").as_string();
+        CHECK_FALSE(request_id.empty());
+        CHECK(bad.headers.find("request-id: " + std::string(request_id)) != std::string::npos);
+        const auto count = http_call(
+            port, "POST", "/v1/responses/input_tokens",
+            R"({"model":"model","input":"A long prompt which exceeds the context limit yet should be counted in full."})");
+        REQUIRE(count.status == 200);
+        CHECK(json::Doc::parse(count.body).ptr("/input_tokens").as_u64() > 32);
+        if (route != Route::Direct) router.stop();
+        if (route == Route::Split) d.stop();
+        worker.stop();
+    }
+}
+
+TEST_CASE("Queue rejection and timeout precede SSE headers while admitted clients get heartbeats") {
+    using namespace std::chrono_literals;
+    ScriptedCpuBackend backend("X", 0, true, true);
+    auto cfg                            = make_serve_cfg("queue", 201, ServingRole::Unified);
+    cfg.engine.scheduler.max_batch_size = 1;
+    cfg.engine.max_pending_requests     = 1;
+    cfg.engine.pending_queue_timeout_ns = 500'000'000;
+    cfg.sse_heartbeat_interval_ms       = 10;
+    serve::ServingRuntime worker(cfg, backend, frontend::make_qwen_text_frontend({}));
+    worker.start();
+    const std::string body = R"({"prompt":"a","max_tokens":1,"stream":true})";
+    const auto send = [&] { return http_call(worker.port(), "POST", "/v1/completions", body); };
+    auto active     = std::async(std::launch::async, send);
+    REQUIRE(wait_until([&] { return !backend.prefill_ends().empty(); }));
+    auto queued = std::async(std::launch::async, send);
+    CHECK(wait_until([&] { return worker.engine_stats().queued_requests == 1; }, 350ms));
+    auto rejected = send();
+    CHECK(rejected.status == 503);
+    CHECK(rejected.body.find("overloaded") != std::string::npos);
+    CHECK(rejected.headers.find("x-request-id: ") != std::string::npos);
+    auto expired = queued.get();
+    CHECK(expired.status == 504);
+    CHECK(expired.body.find("queue_timeout") != std::string::npos);
+    CHECK(expired.headers.find("text/event-stream") == std::string::npos);
+    backend.set_stall(false);
+    auto first = active.get();
+    CHECK(first.status == 200);
+    CHECK(first.body.find(": keep-alive\n\n") != std::string::npos);
+    CHECK(first.clean_chunked_eof);
+    worker.stop();
+}
+
+TEST_CASE(
+    "Admitted SSE heartbeats detect disconnects during prefill and live failures end cleanly") {
+    using namespace std::chrono_literals;
+    for (bool routed : {false, true}) {
+        CAPTURE(routed);
+        auto cfg                       = make_serve_cfg("u", 307, ServingRole::Unified);
+        cfg.sse_heartbeat_interval_ms  = 10;
+        auto rcfg                      = test_router_config();
+        rcfg.sse_heartbeat_interval_ms = 10;
+        ScriptedCpuBackend backend("ABC", 0, true, true);
+        backend.fail_decode = true;
+        serve::ServingRuntime worker(cfg, backend, frontend::make_qwen_text_frontend({}));
+        worker.start();
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend({}));
+        if (routed) {
+            router.start();
+            add_worker(router, "u", worker.port(), ServingRole::Unified, cfg.model_id);
+            REQUIRE(wait_until([&] { return router.ready(); }));
+        }
+        const auto port        = routed ? router.port() : worker.port();
+        const int fd           = connect_tcp(port);
+        const std::string body = R"({"stream":true,"prompt":"client","max_tokens":4})";
+        write_all(fd, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: "
+                      "close\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body);
+        std::string data;
+        for (int i = 0; i < 8 && data.find(": keep-alive\n\n") == data.npos; ++i) {
+            char buf[1024];
+            const auto got = ::recv(fd, buf, sizeof(buf), 0);
+            if (got <= 0) break;
+            data.append(buf, static_cast<std::size_t>(got));
+        }
+        CHECK(data.find(": keep-alive\n\n") != data.npos);
+        ::close(fd);
+        std::this_thread::sleep_for(100ms);
+        backend.set_stall(false);
+        CHECK(wait_until([&] { return worker.engine_stats().active_requests == 0; }));
+        CHECK(worker.ready());
+        const auto error = http_call(port, "POST", "/v1/completions", body);
+        INFO(error.body);
+        REQUIRE(error.status == 200);
+        CHECK(error.headers.find("x-request-id: ") != std::string::npos);
+        CHECK(error.body.find("event: error") != std::string::npos);
+        CHECK(error.body.find("simulated decode failure") != std::string::npos);
+        CHECK(error.clean_chunked_eof);
+        if (routed) router.stop();
+        worker.stop();
+    }
+}
+
+TEST_CASE("Mux cancellation during asynchronous media preparation never reaches the engine") {
+    using namespace std::chrono_literals;
+    ScriptedCpuBackend backend("X");
+    auto cfg = make_serve_cfg("u", 401, ServingRole::Unified);
+    std::promise<void> entered, gate;
+    auto open            = gate.get_future();
+    cfg.frontend_threads = 1;
+    cfg.multimodal_hook  = [&](const auto&, auto& prompt, auto&) {
+        entered.set_value();
+        (void)open.wait_for(3s);
+        prompt.token_ids.assign(30, 42);
+    };
+    serve::ServingRuntime worker(cfg, backend, frontend::make_qwen_text_frontend({}));
+    worker.start();
+    net::MuxClient client;
+    auto session   = client.connect("127.0.0.1", worker.port());
+    const auto sid = session->allocate_stream_id();
+    std::promise<serve::MuxErrorPayload> reply;
+    auto result = reply.get_future();
+    session->set_callbacks(
+        [&](net::MuxFrame frame) {
+            if (frame.header.stream_id == sid && frame.header.tag == net::MuxTag::Error)
+                reply.set_value(serve::decode_mux_error(frame.payload));
+        },
+        [](std::string) {});
+    session->start();
+    serve::MuxDecodeRequest request;
+    request.is_unified_direct = true;
+    request.media_refs.push_back({"image", "unused"});
+    REQUIRE(session->send_frame(sid, net::MuxTag::UnifiedRequest,
+                                serve::encode_mux_decode_req(request)));
+    REQUIRE(entered.get_future().wait_for(1s) == std::future_status::ready);
+    REQUIRE(session->send_cancel(sid));
+    CHECK(result.wait_for(1s) == std::future_status::ready);
+    gate.set_value();
+    if (result.wait_for(0ms) == std::future_status::ready) CHECK(result.get().http_status == 499);
+    session->close();
+    worker.stop();
+    CHECK(backend.prefill_ends().empty());
+}
+
+TEST_CASE(
+    "Anthropic first SSE event agrees with expanded cached usage and worker errors stay typed") {
+    for (const auto role : {ServingRole::Unified, ServingRole::PrefillOnly}) {
+        CAPTURE(static_cast<int>(role));
+        ScriptedCpuBackend backend("X", 0, false, true), decode("Y");
+        auto cfg            = make_serve_cfg("v", 700, role);
+        cfg.multimodal_hook = [](const auto&, frontend::PreparedPrompt& prompt, auto&) {
+            if (prompt.media_refs.front().uri == "large")
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded, "image too large",
+                                   "/image");
+            prompt.token_ids.assign(513, 'x');
+            prompt.mm_tags = {{0, {5, 9}}};
+        };
+        serve::ServingRuntime worker(cfg, backend, frontend::make_qwen_text_frontend({}));
+        serve::ServingRuntime d(make_serve_cfg("d", 701, ServingRole::DecodeOnly), decode,
+                                frontend::make_qwen_text_frontend({}));
+        worker.start();
+        router_service::RouterRuntime router(test_router_config(),
+                                             frontend::make_qwen_text_frontend({}));
+        router.start();
+        std::vector<std::uint16_t> ports{router.port()};
+        add_worker(router, "v", worker.port(), role, cfg.model_id);
+        if (role == ServingRole::PrefillOnly) {
+            d.start();
+            add_worker(router, "d", d.port(), ServingRole::DecodeOnly, cfg.model_id);
+        } else {
+            ports.push_back(worker.port());
+        }
+        REQUIRE(wait_until([&] { return router.ready(); }));
+        for (const auto port : ports) {
+            const auto ask = [&](bool stream) {
+                return http_call(
+                    port, "POST", "/v1/messages",
+                    std::string(R"({"model":"alias","max_tokens":1,"stream":)") +
+                        (stream ? "true" : "false") +
+                        R"(,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.com/image"}}]}]})");
+            };
+            const auto first = ask(false);
+            INFO(first.body);
+            REQUIRE(first.status == 200);
+            const auto warm = ask(false);
+            REQUIRE(warm.status == 200);
+            const auto usage  = json::Doc::parse(warm.body);
+            const auto cached = usage.ptr("/usage/cache_read_input_tokens").as_u64();
+            CHECK(cached == 512);
+            const auto streamed = ask(true);
+            REQUIRE(streamed.status == 200);
+            CHECK(streamed.headers.find("\r\nrequest-id: ") != std::string::npos);
+            auto data = streamed.body.find("event: message_start\ndata: ");
+            REQUIRE(data != std::string::npos);
+            data = streamed.body.find("data: ", data) + 6;
+            auto start =
+                json::Doc::parse(streamed.body.substr(data, streamed.body.find('\n', data) - data));
+            CHECK(start.ptr("/message/usage/cache_read_input_tokens").as_u64() == cached);
+            CHECK(start.ptr("/message/usage/input_tokens").as_u64() ==
+                  usage.ptr("/usage/input_tokens").as_u64());
+            const auto bad = http_call(
+                port, "POST", "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":"large"}]}]})");
+            INFO(bad.body);
+            REQUIRE(bad.status == 400);
+            const auto err = json::Doc::parse(bad.body);
+            CHECK(err.ptr("/error/code").as_string() == "media_budget_exceeded");
+            CHECK(err.ptr("/error/param").as_string() == "image");
+        }
+        router.stop();
+        if (role == ServingRole::PrefillOnly) d.stop();
+        worker.stop();
+    }
+}
+
+TEST_CASE(
+    "Prepared thinking budgets fail on insufficient KV or missing compiler before submission") {
+    class BudgetFrontend final : public frontend::TextFrontend {
+        std::unique_ptr<frontend::TextFrontend> base = frontend::make_qwen_text_frontend({});
+    public:
+        std::string_view family_name() const noexcept override { return "qwen"; }
+
+        std::string_view model_id() const noexcept override { return "model"; }
+
+        frontend::PreparedPrompt
+        prepare_prompt(const protocol::CanonicalRequest& req,
+                       const frontend::PrepareOptions& options) const override {
+            auto result                   = base->prepare_prompt(req, options);
+            result.thinking_budget        = 2;
+            result.reasoning_close_tokens = {1, 2};
+            if (options.max_prompt_tokens && result.token_ids.size() >= options.max_prompt_tokens) {
+                result.token_ids.clear();
+                result.truncated_prompt_budget = true;
+            }
+            return result;
+        }
+
+        std::unique_ptr<frontend::StreamingOutputDecoder>
+        create_output_decoder(const protocol::CanonicalRequest& req,
+                              const frontend::PreparedPrompt* prompt) const override {
+            return base->create_output_decoder(req, prompt);
+        }
+    };
+
+    auto cfg = make_serve_cfg("u", 902, ServingRole::Unified, "model");
+    cfg.engine.model_spec.max_context_tokens = 8;
+    ScriptedCpuBackend backend("X");
+    serve::ServingRuntime worker(cfg, backend, std::make_unique<BudgetFrontend>());
+    worker.start();
+    router_service::RouterRuntime router(test_router_config(), std::make_unique<BudgetFrontend>());
+    router.start();
+    add_worker(router, "u", worker.port(), ServingRole::Unified, "model");
+    REQUIRE(wait_until([&] { return router.ready(); }));
+    for (auto port : {worker.port(), router.port()}) {
+        for (auto n : {4, 6, 9}) {
+            CAPTURE(n);
+            const auto reply = http_call(port, "POST", "/v1/completions",
+                                         R"({"model":"model","prompt":")" + std::string(n, 'x') +
+                                             R"(","max_tokens":6})");
+            INFO(reply.body);
+            REQUIRE(reply.status == 400);
+            auto doc = json::Doc::parse(reply.body);
+            CHECK(doc.ptr("/error/code").as_string() ==
+                  (n > 8 ? "context_length_exceeded" : "thinking_budget_capacity_insufficient"));
+            if (n == 4) CHECK(reply.body.find("grammar compiler") != reply.body.npos);
+            if (n == 9) CHECK(reply.body.find(">= 9") != reply.body.npos);
+        }
+    }
+    CHECK(backend.prefill_ends().empty());
+    router.stop();
     worker.stop();
 }

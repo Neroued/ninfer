@@ -157,6 +157,8 @@ TEST_CASE("HttpServer handles chunked bodies, Expect 100-continue, 413 reject, S
         const std::string resp = read_until_eof(fd);
         ::close(fd);
         CHECK(resp.find("HTTP/1.1 413 Payload Too Large") == 0);
+        CHECK(resp.find("x-request-id: ") != std::string::npos);
+        CHECK(resp.find("request_too_large") != std::string::npos);
     }
 
     // 4. Client SHUT_WR half-close MUST NOT cancel active SSE stream!
@@ -533,3 +535,25 @@ TEST_CASE("HttpServer Keep-Alive 12 consecutive + pipelining, header_timeout_ms,
 }
 
 } // namespace
+
+TEST_CASE("Mux reconnects release closed session ownership on both sides") {
+    HttpServer server({}, {}, [](const auto& session) {
+        session->set_callbacks([](auto) {}, [](auto) {});
+        session->start();
+    });
+    server.start();
+    MuxClient client;
+    for (unsigned i = 0; i < 24; ++i) {
+        auto session = client.connect("127.0.0.1", server.port());
+        auto closed  = std::make_shared<std::promise<void>>();
+        auto done    = closed->get_future();
+        session->set_callbacks([](auto) {}, [closed](auto) { closed->set_value(); });
+        session->start();
+        std::weak_ptr<MuxSession> released = session;
+        session->close();
+        session.reset();
+        REQUIRE(done.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        CHECK(released.expired());
+    }
+    server.stop();
+}

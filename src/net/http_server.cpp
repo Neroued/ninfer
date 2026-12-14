@@ -1,3 +1,4 @@
+#include "ninfer/protocol/codec.h"
 #include "ninfer/net/http.h"
 
 #include "mux_internal.h"
@@ -770,12 +771,26 @@ private:
 
     void send_immediate_error(int status, std::string_view msg) {
         release_reserved_body();
-        std::string body = std::string(R"({"error":")") + std::string(msg) + "\"}";
-        std::string wire = "HTTP/1.1 " + std::to_string(status) + " " +
-                           std::string(http_status_reason(status)) + "\r\n" +
-                           "Content-Type: application/json\r\n" +
-                           "Content-Length: " + std::to_string(body.size()) + "\r\n" +
-                           "Connection: close\r\n\r\n" + body;
+        const bool anthropic = cur_req_.target.starts_with("/v1/messages");
+        const auto id        = "req_" + std::to_string(protocol::next_sampling_seed());
+        const auto trace =
+            TraceContext::from_header_or_new(cur_req_.header("traceparent").value_or(""));
+        const auto api =
+            anthropic ? protocol::ApiFormat::AnthropicMessages : protocol::ApiFormat::OpenAiChat;
+        const auto body = protocol::encode_api_error_json(
+            api,
+            {status, status == 503 ? "overloaded_error" : "invalid_request_error",
+             status == 413   ? "request_too_large"
+             : status == 503 ? "overloaded"
+                             : "invalid_request",
+             std::string(msg)},
+            id);
+        std::string wire =
+            "HTTP/1.1 " + std::to_string(status) + " " + std::string(http_status_reason(status)) +
+            "\r\n" + (anthropic ? "request-id: " : "x-request-id: ") + id + "\r\n" +
+            "traceparent: " + trace.traceparent + "\r\n" + "Content-Type: application/json\r\n" +
+            "Content-Length: " + std::to_string(body.size()) + "\r\n" +
+            "Connection: close\r\n\r\n" + body;
         close_after_write_ = true;
         write_queue_.push_back(WriteItem{std::move(wire), 0, true});
         if (!writing_) do_write();
@@ -816,6 +831,8 @@ private:
                     sess = detail::make_mux_session_from_socket(
                         self->server_, std::move(self->socket_), /*is_client=*/false, mcfg,
                         std::move(trail));
+                    std::erase_if(self->server_->live_mux_sessions,
+                                  [](const auto& s) { return s.expired(); });
                     self->server_->live_mux_sessions.push_back(sess);
                 }
                 if (self->server_->mux_handler && sess) {

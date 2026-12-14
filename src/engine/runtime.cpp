@@ -614,6 +614,7 @@ struct EngineRuntime::Impl {
             ev.finished      = true;
             ev.finish_reason = FinishReason::Error;
             ev.error         = std::string("decode_import_failed: ") + ex.what();
+            if (const auto* e = dynamic_cast<const RequestError*>(&ex)) ev.error_kind = e->kind();
             command_events.push_back(std::move(ev));
         }
     }
@@ -889,6 +890,7 @@ struct EngineRuntime::Impl {
                     ev.finished      = true;
                     ev.finish_reason = FinishReason::Error;
                     ev.error         = ex.what();
+                    if (const auto* e = dynamic_cast<const RequestError*>(&ex)) ev.error_kind = e->kind();
                     command_events.push_back(std::move(ev));
                 }
                 break;
@@ -1092,6 +1094,7 @@ struct EngineRuntime::Impl {
                     ev.finished      = true;
                     ev.finish_reason = FinishReason::Error;
                     ev.error         = ex.what();
+                    if (const auto* e = dynamic_cast<const RequestError*>(&ex)) ev.error_kind = e->kind();
                     command_events.push_back(std::move(ev));
                 }
                 break;
@@ -1338,6 +1341,7 @@ struct EngineRuntime::Impl {
                         ev.finished      = true;
                         ev.finish_reason = FinishReason::Error;
                         ev.error         = ex.what();
+                        if (const auto* e = dynamic_cast<const RequestError*>(&ex)) ev.error_kind = e->kind();
                         command_events.push_back(std::move(ev));
                     }
                     progressed = true;

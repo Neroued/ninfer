@@ -33,6 +33,37 @@
 namespace ninfer::router_service {
 namespace {
 
+struct HttpApi {
+    protocol::ApiFormat api;
+    std::string id = "req_" + std::to_string(protocol::next_sampling_seed());
+
+    explicit HttpApi(std::string_view path)
+        : api(path.starts_with("/v1/messages")    ? protocol::ApiFormat::AnthropicMessages
+              : path.starts_with("/v1/responses") ? protocol::ApiFormat::OpenAiResponses
+              : path == "/v1/completions"         ? protocol::ApiFormat::OpenAiCompletions
+                                                  : protocol::ApiFormat::OpenAiChat) {}
+
+    std::vector<net::HttpHeader> headers() const {
+        return {
+            {api == protocol::ApiFormat::AnthropicMessages ? "request-id" : "x-request-id", id}};
+    }
+
+    net::HttpResponse error(const protocol::ApiErrorResponse& err) const {
+        return {err.http_status, "application/json", headers(),
+                protocol::encode_api_error_json(api, err, id)};
+    }
+};
+
+void check_prompt_limit(const frontend::PreparedPrompt& prompt, std::size_t limit) {
+    if (limit && (prompt.truncated_prompt_budget || prompt.token_ids.size() > limit))
+        throw RequestError(
+            RequestErrorKind::ContextLengthExceeded,
+            "prompt length (" +
+                (prompt.truncated_prompt_budget ? ">= " + std::to_string(limit + 1)
+                                                : std::to_string(prompt.token_ids.size())) +
+                " tokens) exceeds max_context_tokens (" + std::to_string(limit) + ")");
+}
+
 std::uint64_t steady_now_ns() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
@@ -56,6 +87,25 @@ protocol::TokenLogprobEntry materialize_token_logprob(const frontend::TextFronte
         e.top_logprobs.push_back(std::move(top));
     }
     return e;
+}
+
+std::uint32_t output_capacity(const protocol::CanonicalRequest& req,
+                              const frontend::PreparedPrompt& prepared, std::uint32_t context,
+                              std::uint32_t prompt) {
+    auto output = req.sampling.max_tokens.value_or(0);
+    if (context && prompt) {
+        if (prompt > context)
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "expanded prompt exceeds max_context_tokens");
+        const auto cap = context - prompt + 1;
+        if (!output || output > cap) output = cap;
+    }
+    if (prepared.thinking_budget && output &&
+        output < *prepared.thinking_budget +
+                     std::max<std::size_t>(1, prepared.reasoning_close_tokens.size()))
+        throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                           "insufficient output capacity to close reasoning", "/thinking_budget");
+    return output;
 }
 
 struct SessionStreamKey {
@@ -109,7 +159,6 @@ struct LayoutPairKeyHash {
     }
 };
 
-std::vector<net::HttpHeader> trace_headers(const net::HttpRequest&) { return {}; }
 
 } // namespace
 
@@ -179,6 +228,10 @@ struct RouterRuntime::Impl {
 
         router::RouteDecision decision;
         std::uint32_t prompt_tok_n = 0;
+        std::uint32_t max_context       = 0;
+        std::uint32_t effective_output  = 0;
+        std::uint64_t last_heartbeat_ns = 0;
+        std::vector<protocol::CanonicalStreamDelta> first_deltas;
         std::uint32_t block_tokens = 64;
         std::size_t est_kv_bytes   = 0;
         std::size_t import_bytes   = 0;
@@ -241,7 +294,9 @@ struct RouterRuntime::Impl {
               prompt_tok_n(static_cast<std::uint32_t>(prepared.token_ids.size())),
               block_tokens(btoks), est_kv_bytes(kv_b), warming_key(wk),
               prefix_keys(std::move(pkeys)), mm_hashes(std::move(mmh)),
-              binding(std::move(model_binding)) {}
+              binding(std::move(model_binding)) {
+            emitter.set_response_context(creq);
+        }
     };
 
     struct DeliveryEvent {
@@ -980,8 +1035,9 @@ struct RouterRuntime::Impl {
 
     void finish_prefill(RoutedRequestSession& s) {
         if (!s.prefill_reserved) return;
-        replica_router.release_prefill(s.decision.prefill_slot, s.prompt_tok_n, s.warming_key,
-                                       s.dispatch);
+        replica_router.release_prefill(s.decision.prefill_slot,
+                                       static_cast<std::uint32_t>(s.prepared.token_ids.size()),
+                                       s.warming_key, s.dispatch);
         s.prefill_reserved = false;
     }
 
@@ -1017,18 +1073,37 @@ struct RouterRuntime::Impl {
 
     void fail_session(const std::shared_ptr<RoutedRequestSession>& s, int http_status,
                       std::string_view err_type, std::string_view err_msg, bool cancel_upstream,
-                      bool allow_normal_lease_release = false) {
+                      bool allow_normal_lease_release = false, std::string code = {},
+                      std::string param = {}) {
         if (s->phase == RoutedRequestSession::Phase::Done) return;
         if (cancel_upstream && s->active_mux_sess && s->active_stream_id != 0) {
             (void)s->active_mux_sess->send_cancel(s->active_stream_id);
         }
-        if (!s->headers_written && !s->stream->is_cancelled()) {
-            s->stream->send_response(net::HttpResponse{
-                http_status, "application/json", s->thdrs,
-                protocol::encode_error_json(http_status, err_type.empty() ? "bad_gateway" : err_type,
-                                            err_msg)});
-        } else {
-            s->stream->abort();
+        protocol::ApiErrorResponse err{http_status, std::string(err_type), std::move(code),
+                                       std::string(err_msg), std::move(param)};
+        if (!s->stream->is_cancelled()) {
+            if (!s->headers_written) {
+                s->stream->send_response(net::HttpResponse{
+                    http_status, "application/json", s->thdrs,
+                    protocol::encode_api_error_json(s->creq.api, err, s->creq.request_id)});
+            } else if (err_type == "client_timeout") {
+                s->stream->abort();
+            } else {
+                std::string buf;
+                s->emitter.emit_error(buf, err, s->creq.request_id);
+                s->pending_writes.push_back(std::move(buf));
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(config.stream_write_timeout_ms);
+                for (auto& chunk : s->pending_writes) {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now());
+                    if (!s->stream->write_chunk_blocking(std::move(chunk), remaining)) {
+                        s->stream->abort();
+                        break;
+                    }
+                }
+                if (!s->stream->is_cancelled()) s->stream->finish();
+            }
         }
         complete_and_erase_session(s, allow_normal_lease_release);
     }
@@ -1073,25 +1148,31 @@ struct RouterRuntime::Impl {
 
     static constexpr std::size_t kMaxRouterPendingSseBytes = 4ULL * 1024 * 1024;
 
-    void feed_decoded_tokens(const std::shared_ptr<RoutedRequestSession>& s,
-                             std::span<const TokenId> toks,
-                             std::span<const model::TokenLogprob> logprobs,
-                             std::uint64_t now_ns) {
-        if (toks.empty()) return;
+    bool start_stream(const std::shared_ptr<RoutedRequestSession>& s) {
+        if (s->headers_written) return true;
+        if (!s->stream->write_headers(200, "text/event-stream", s->thdrs)) {
+            if (s->active_mux_sess) (void)s->active_mux_sess->send_cancel(s->active_stream_id);
+            complete_and_erase_session(s);
+            return false;
+        }
+        s->headers_written = true;
+        std::string buf;
+        s->emitter.emit_start(buf, s->prompt_tok_n, s->cached_prompt_tokens);
+        enqueue_sse(s, std::move(buf));
+        return true;
+    }
+
+    void deliver_tokens(const std::shared_ptr<RoutedRequestSession>& s,
+                        std::vector<protocol::CanonicalStreamDelta> deltas, std::size_t count,
+                        std::span<const model::TokenLogprob> logprobs, std::uint64_t now_ns) {
+        if (!count) return;
         if (!s->saw_first_token) {
             s->saw_first_token = true;
             if (s->started_ns > 0 && now_ns >= s->started_ns) {
                 ttft_hist.observe_ns(now_ns - s->started_ns);
             }
         }
-        s->completion_toks += static_cast<std::uint32_t>(toks.size());
-        std::vector<protocol::CanonicalStreamDelta> deltas;
-        try {
-            deltas = s->decoder->feed_tokens(toks);
-        } catch (const std::exception& ex) {
-            fail_session(s, 500, "decode_error", ex.what(), true);
-            return;
-        }
+        s->completion_toks += static_cast<std::uint32_t>(count);
         if (s->creq.sampling.return_logprobs && !logprobs.empty()) {
             for (const auto& tlp : logprobs) {
                 auto entry = materialize_token_logprob(*s->binding->fe, tlp);
@@ -1103,13 +1184,7 @@ struct RouterRuntime::Impl {
             }
         }
         if (s->creq.stream && !s->stream->is_cancelled()) {
-            if (!s->headers_written) {
-                s->headers_written = true;
-                s->stream->write_headers(200, "text/event-stream", s->thdrs);
-                std::string start_buf;
-                s->emitter.emit_start(start_buf, s->prompt_tok_n);
-                enqueue_sse(s, std::move(start_buf));
-            }
+            if (!start_stream(s)) return;
             if (!s->pending_stream_logprobs.empty() && !deltas.empty()) {
                 deltas.back().logprobs = std::move(s->pending_stream_logprobs);
                 s->pending_stream_logprobs.clear();
@@ -1266,7 +1341,10 @@ struct RouterRuntime::Impl {
         dreq.namespace_id        = s->prepared.namespace_id;
         const bool expanded      = is_pd && !s->manifest.expanded_prompt_tokens.empty();
         dreq.prompt_tokens = expanded ? s->manifest.expanded_prompt_tokens : s->prepared.token_ids;
-        dreq.max_output_tokens   = s->creq.sampling.max_tokens.value_or(0U);
+        dreq.max_output_tokens   = s->effective_output;
+        if (is_pd && s->manifest.first_token && dreq.max_output_tokens) --dreq.max_output_tokens;
+        dreq.thinking_budget        = s->prepared.thinking_budget;
+        dreq.reasoning_close_tokens = s->prepared.reasoning_close_tokens;
         dreq.first_token         = s->manifest.first_token;
         dreq.traceparent         = s->traceparent;
         dreq.is_unified_direct   = !is_pd;
@@ -1380,7 +1458,9 @@ struct RouterRuntime::Impl {
         preq.dispatch          = s->dispatch;
         preq.tokens            = s->prepared.token_ids;
         preq.namespace_id      = s->prepared.namespace_id;
-        preq.max_output_tokens = 1;
+        preq.max_output_tokens      = s->effective_output;
+        preq.thinking_budget        = s->prepared.thinking_budget;
+        preq.reasoning_close_tokens = s->prepared.reasoning_close_tokens;
         preq.traceparent       = s->traceparent;
         preq.sampling          = s->sampling;
         preq.count_only        = s->count_only;
@@ -1425,6 +1505,9 @@ struct RouterRuntime::Impl {
         ++s->prefill_retries;
         s->decision           = next_dec;
         s->manifest           = {};
+        s->last_heartbeat_ns    = 0;
+        s->prompt_tok_n         = static_cast<std::uint32_t>(s->prepared.token_ids.size());
+        s->cached_prompt_tokens = 0;
         s->lease_reserved     = false;
         s->lease_deadline_ns  = 0;
         dispatch_phase1(s, now_ns);
@@ -1509,7 +1592,8 @@ struct RouterRuntime::Impl {
                         return;
                     }
                 }
-                fail_session(s, err.http_status, err.error_type, err.message, false, true);
+                fail_session(s, err.http_status, err.error_type, err.message, false, true,
+                             err.error_code, err.param);
             } catch (...) {
                 fail_session(s, 502, "bad_gateway", "malformed upstream error", false);
             }
@@ -1518,6 +1602,22 @@ struct RouterRuntime::Impl {
 
         if (s->count_only && frame.header.tag != net::MuxTag::StreamEnd) {
             fail_session(s, 502, "protocol_error", "unexpected token count response", true);
+            return;
+        }
+        if (frame.header.tag == net::MuxTag::Admitted) {
+            // Imported D context is not a prompt cache hit. Only P or Unified owns usage.
+            if (s->phase != RoutedRequestSession::Phase::WaitingPrefill &&
+                s->decision.mode != router::RouteMode::DirectUnified)
+                return;
+            try {
+                const auto admitted     = serve::decode_mux_admitted(frame.payload);
+                s->prompt_tok_n         = admitted.prompt_tokens;
+                s->cached_prompt_tokens = admitted.cached_prompt_tokens;
+                if (s->creq.stream && config.sse_heartbeat_interval_ms)
+                    s->last_heartbeat_ns = now_ns;
+            } catch (const std::exception& ex) {
+                fail_session(s, 502, "bad_gateway", ex.what(), true);
+            }
             return;
         }
         if (frame.header.tag == net::MuxTag::PrefillManifest) {
@@ -1552,107 +1652,38 @@ struct RouterRuntime::Impl {
             }
             try {
                 protocol::validate_prompt_tokens({}, s->vocab_size, s->manifest.first_token);
-                if (s->manifest.cached_prompt_tokens > 0U) {
-                    s->cached_prompt_tokens = s->manifest.cached_prompt_tokens;
-                }
-                if (!s->manifest.expanded_prompt_tokens.empty()) {
+                s->cached_prompt_tokens = s->manifest.cached_prompt_tokens;
+                if (s->manifest.expanded_prompt_token_count)
+                    s->prompt_tok_n = s->manifest.expanded_prompt_token_count;
+                else if (!s->manifest.expanded_prompt_tokens.empty())
                     s->prompt_tok_n =
                         static_cast<std::uint32_t>(s->manifest.expanded_prompt_tokens.size());
-                    s->est_kv_bytes =
-                        std::max<std::size_t>(4096, static_cast<std::size_t>(s->prompt_tok_n) * 1024);
-                }
+                s->est_kv_bytes =
+                    std::max<std::size_t>(4096, static_cast<std::size_t>(s->prompt_tok_n) * 1024);
+                s->effective_output =
+                    output_capacity(s->creq, s->prepared, s->max_context, s->prompt_tok_n);
             } catch (const RequestError& e) {
-                fail_session(s, 400, "invalid_request_error", e.what(), false, true);
+                const auto err = protocol::classify_request_error(e);
+                fail_session(s, err.http_status, err.error_type, err.message, false, true, err.code,
+                             err.param);
                 return;
             }
-            const bool done_on_prefill =
-                s->manifest.hit_eos ||
-                (s->manifest.first_token.has_value() && s->creq.sampling.max_tokens.has_value() &&
-                 *s->creq.sampling.max_tokens <= 1U);
-            if (done_on_prefill) {
-                finish_export(*s, true);
-                if (s->manifest.first_token.has_value() && !s->manifest.hit_eos) {
-                    const TokenId ft = *s->manifest.first_token;
-                    const std::span<const model::TokenLogprob> lp_span =
-                        s->manifest.first_token_logprob.has_value()
-                            ? std::span<const model::TokenLogprob>(&*s->manifest.first_token_logprob, 1)
-                            : std::span<const model::TokenLogprob>{};
-                    feed_decoded_tokens(s, std::span(&ft, 1), lp_span, now_ns);
-                    if (s->phase == RoutedRequestSession::Phase::Done) return;
-                }
-                const std::string fr = s->manifest.hit_eos ? "stop" : "length";
-                release_session_resources(*s, false);
-                std::vector<protocol::CanonicalStreamDelta> tail;
+            // Inspect P once for a stop sequence. Hold its deltas until Imported when D is needed.
+            if (s->manifest.first_token) {
                 try {
-                    tail = s->decoder->finish_for_response(!s->manifest.hit_eos);
+                    s->first_deltas =
+                        s->decoder->feed_tokens(std::span(&*s->manifest.first_token, 1));
                 } catch (const std::exception& ex) {
-                    fail_session(s, 500, "decode_error", ex.what(), false);
+                    fail_session(s, 500, "decode_error", ex.what(), false, true);
                     return;
                 }
-                if (s->decoder->tool_output_status() == frontend::ToolOutputStatus::Malformed) {
-                    fail_session(s, 422, "model_output_error",
-                                 "model emitted malformed tool call arguments", false);
-                    return;
-                }
-                if (s->creq.stream && !s->stream->is_cancelled()) {
-                    if (!s->headers_written) {
-                        s->headers_written = true;
-                        s->stream->write_headers(200, "text/event-stream", s->thdrs);
-                        std::string start_buf;
-                        s->emitter.emit_start(start_buf, s->prompt_tok_n);
-                        enqueue_sse(s, std::move(start_buf));
-                    }
-                    if (!s->pending_stream_logprobs.empty()) {
-                        if (!tail.empty()) {
-                            tail.back().logprobs = std::move(s->pending_stream_logprobs);
-                        } else {
-                            protocol::CanonicalStreamDelta lp_tail{};
-                            lp_tail.logprobs = std::move(s->pending_stream_logprobs);
-                            tail.push_back(std::move(lp_tail));
-                        }
-                        s->pending_stream_logprobs.clear();
-                    }
-                    for (const auto& d : tail) {
-                        std::string chunk;
-                        s->emitter.emit_delta(chunk, d);
-                        enqueue_sse(s, std::move(chunk));
-                    }
-                }
-                protocol::CanonicalCompletion comp;
-                comp.response_id   = s->resp_id;
-                comp.model         = s->creq.model;
-                comp.created_ts    = s->created_ts;
-                comp.content       = s->decoder->accumulated_content();
-                comp.reasoning     = s->decoder->accumulated_reasoning();
-                comp.tool_calls    = s->decoder->completed_tool_calls();
-                comp.logprobs      = std::move(s->token_logprobs);
-                comp.finish_reason = fr;
-                comp.usage         = {s->prompt_tok_n, s->completion_toks,
-                                      s->decoder->reasoning_tokens(), s->cached_prompt_tokens};
-                protocol::store_response(response_store, s->creq, comp,
-                                         s->emitter.response_output());
-                if (s->started_ns > 0 && now_ns >= s->started_ns) {
-                    e2e_hist.observe_ns(now_ns - s->started_ns);
-                }
-                if (s->creq.stream) {
-                    if (!s->stream->is_cancelled()) {
-                        std::string end_buf;
-                        s->emitter.emit_finish(end_buf, comp);
-                        enqueue_sse(s, std::move(end_buf));
-                        s->finish_pending = true;
-                        s->phase          = RoutedRequestSession::Phase::FlushingEnd;
-                        flush_client_writes(s, now_ns);
-                    } else {
-                        complete_and_erase_session(s);
-                    }
-                } else {
-                    if (!s->stream->is_cancelled()) {
-                        s->stream->send_response(net::HttpResponse{
-                            200, "application/json", s->thdrs,
-                            protocol::encode_completion_response(s->creq.api, comp)});
-                    }
-                    complete_and_erase_session(s);
-                }
+            }
+            if (s->manifest.hit_eos || s->effective_output == 1 ||
+                s->decoder->stopped_by_stop_string()) {
+                release_session_resources(*s, true);
+                deliver_prefill_token(s, now_ns);
+                if (s->phase != RoutedRequestSession::Phase::Done)
+                    finish_response(s, s->manifest.hit_eos ? "stop" : "length", now_ns);
                 return;
             }
             begin_decode_phase(s, now_ns, /*late_bind=*/true);
@@ -1678,15 +1709,7 @@ struct RouterRuntime::Impl {
                     s->manifest.prefill_instance_id, s->manifest.prefill_epoch});
             }
             finish_export(*s, true);
-            // If Prefill sampled a first token, emit it immediately into the decoder stream!
-            if (s->manifest.first_token.has_value()) {
-                const TokenId ft = *s->manifest.first_token;
-                const std::span<const model::TokenLogprob> lp_span =
-                    s->manifest.first_token_logprob.has_value()
-                        ? std::span<const model::TokenLogprob>(&*s->manifest.first_token_logprob, 1)
-                        : std::span<const model::TokenLogprob>{};
-                feed_decoded_tokens(s, std::span(&ft, 1), lp_span, now_ns);
-            }
+            deliver_prefill_token(s, now_ns);
             return;
         }
 
@@ -1698,7 +1721,13 @@ struct RouterRuntime::Impl {
             }
             try {
                 const auto tc = serve::decode_mux_token_chunk(frame.payload);
-                feed_decoded_tokens(s, tc.tokens, tc.token_logprobs, now_ns);
+                if (s->decoder->stopped_by_stop_string()) return;
+                try {
+                    deliver_tokens(s, s->decoder->feed_tokens(tc.tokens), tc.tokens.size(),
+                                   tc.token_logprobs, now_ns);
+                } catch (const std::exception& ex) {
+                    fail_session(s, 500, "decode_error", ex.what(), true);
+                }
             } catch (const std::exception& ex) {
                 fail_session(s, 502, "bad_gateway", ex.what(), true);
             }
@@ -1723,95 +1752,113 @@ struct RouterRuntime::Impl {
                 return;
             }
 
-            std::vector<protocol::CanonicalStreamDelta> tail;
-            try {
-                tail = s->decoder->finish_for_response(end_info.finish_reason == "length" ||
-                                                       end_info.finish_reason == "cancelled");
-            } catch (const std::exception& ex) {
-                fail_session(s, 500, "decode_error", ex.what(), false);
-                return;
+            if (s->decision.mode == router::RouteMode::DirectUnified) {
+                if (end_info.prompt_tokens) s->prompt_tok_n = end_info.prompt_tokens;
+                s->cached_prompt_tokens = end_info.cached_prompt_tokens;
             }
-            if (s->decoder->tool_output_status() == frontend::ToolOutputStatus::Malformed) {
-                fail_session(s, 422, "model_output_error",
-                             "model emitted malformed tool call arguments", false);
-                return;
-            }
-            if (s->creq.stream && !s->stream->is_cancelled()) {
-                if (!s->headers_written) {
-                    s->headers_written = true;
-                    s->stream->write_headers(200, "text/event-stream", s->thdrs);
-                    std::string start_buf;
-                    s->emitter.emit_start(start_buf, s->prompt_tok_n);
-                    enqueue_sse(s, std::move(start_buf));
-                }
-                if (!s->pending_stream_logprobs.empty()) {
-                    if (!tail.empty()) {
-                        tail.back().logprobs = std::move(s->pending_stream_logprobs);
-                    } else {
-                        protocol::CanonicalStreamDelta lp_tail{};
-                        lp_tail.logprobs = std::move(s->pending_stream_logprobs);
-                        tail.push_back(std::move(lp_tail));
-                    }
-                    s->pending_stream_logprobs.clear();
-                }
-                for (const auto& d : tail) {
-                    std::string chunk;
-                    s->emitter.emit_delta(chunk, d);
-                    enqueue_sse(s, std::move(chunk));
-                }
-            }
-
-            protocol::CanonicalCompletion comp;
-            comp.response_id   = s->resp_id;
-            comp.model         = s->creq.model;
-            comp.created_ts    = s->created_ts;
-            comp.content       = s->decoder->accumulated_content();
-            comp.reasoning     = s->decoder->accumulated_reasoning();
-            comp.tool_calls    = s->decoder->completed_tool_calls();
-            comp.logprobs      = std::move(s->token_logprobs);
-            comp.finish_reason = s->decoder->stopped_by_stop_string()
-                                     ? "stop"
-                                     : (end_info.finish_reason.empty() ? "stop"
-                                                                       : end_info.finish_reason);
-            if (s->decoder->stopped_by_stop_string()) {
-                comp.stop_sequence = s->decoder->matched_stop_string();
-            }
-            const std::uint32_t eff_cached =
-                (s->decision.mode == router::RouteMode::DisaggregatedPd)
-                    ? s->cached_prompt_tokens
-                    : (end_info.cached_prompt_tokens > 0 ? end_info.cached_prompt_tokens
-                                                         : s->cached_prompt_tokens);
-            comp.usage = {end_info.prompt_tokens > 0 ? end_info.prompt_tokens : s->prompt_tok_n,
-                          end_info.completion_tokens > 0 ? end_info.completion_tokens
-                                                         : s->completion_toks,
-                          s->decoder->reasoning_tokens(), eff_cached};
-
-            protocol::store_response(response_store, s->creq, comp, s->emitter.response_output());
-
-            if (s->started_ns > 0 && now_ns >= s->started_ns) {
-                e2e_hist.observe_ns(now_ns - s->started_ns);
-            }
-            if (s->creq.stream) {
-                if (!s->stream->is_cancelled()) {
-                    std::string fin_buf;
-                    s->emitter.emit_finish(fin_buf, comp);
-                    enqueue_sse(s, std::move(fin_buf));
-                    s->phase          = RoutedRequestSession::Phase::FlushingEnd;
-                    s->finish_pending = true;
-                    flush_client_writes(s, now_ns);
-                } else {
-                    complete_and_erase_session(s);
-                }
-                return;
-            }
-
-            if (!s->stream->is_cancelled()) {
-                s->stream->send_response(net::HttpResponse{
-                    200, "application/json", s->thdrs,
-                    protocol::encode_completion_response(s->creq.api, comp)});
-            }
-            complete_and_erase_session(s);
+            finish_response(s, end_info.finish_reason, now_ns);
         }
+    }
+
+    void deliver_prefill_token(const std::shared_ptr<RoutedRequestSession>& s,
+                               std::uint64_t now_ns) {
+        if (!s->manifest.first_token) return;
+        std::span<const model::TokenLogprob> lp;
+        if (s->manifest.first_token_logprob) lp = std::span(&*s->manifest.first_token_logprob, 1);
+        deliver_tokens(s, std::move(s->first_deltas), 1, lp, now_ns);
+    }
+
+    void finish_response(const std::shared_ptr<RoutedRequestSession>& s, const std::string& reason,
+                         std::uint64_t now_ns) {
+        std::vector<protocol::CanonicalStreamDelta> tail;
+        try {
+            tail = s->decoder->finish_for_response(reason == "length" || reason == "cancelled");
+        } catch (const std::exception& ex) {
+            fail_session(s, 500, "decode_error", ex.what(), false);
+            return;
+        }
+        if (s->decoder->tool_output_status() == frontend::ToolOutputStatus::Malformed) {
+            fail_session(s, 422, "model_output_error",
+                         "model emitted malformed tool call arguments", false);
+            return;
+        }
+        if (s->creq.stream && !s->stream->is_cancelled()) {
+            if (!start_stream(s)) return;
+            if (!s->pending_stream_logprobs.empty()) {
+                if (!tail.empty()) {
+                    tail.back().logprobs = std::move(s->pending_stream_logprobs);
+                } else {
+                    protocol::CanonicalStreamDelta lp_tail{};
+                    lp_tail.logprobs = std::move(s->pending_stream_logprobs);
+                    tail.push_back(std::move(lp_tail));
+                }
+                s->pending_stream_logprobs.clear();
+            }
+            for (const auto& d : tail) {
+                std::string chunk;
+                s->emitter.emit_delta(chunk, d);
+                enqueue_sse(s, std::move(chunk));
+            }
+        }
+
+        protocol::CanonicalCompletion comp;
+        comp.response_id = s->resp_id;
+        comp.model       = s->creq.model;
+        comp.created_ts  = s->created_ts;
+        comp.content     = s->decoder->accumulated_content();
+        comp.reasoning   = s->decoder->accumulated_reasoning();
+        comp.tool_calls  = s->decoder->completed_tool_calls();
+        comp.logprobs    = std::move(s->token_logprobs);
+        comp.finish_reason =
+            s->decoder->stopped_by_stop_string() || reason.empty() ? "stop" : reason;
+        if (s->decoder->stopped_by_stop_string()) {
+            comp.stop_sequence = s->decoder->matched_stop_string();
+        }
+        comp.usage = {s->prompt_tok_n, s->completion_toks, s->decoder->reasoning_tokens(),
+                      s->cached_prompt_tokens};
+        if (s->creq.api == protocol::ApiFormat::OpenAiResponses) {
+            const auto& request       = s->creq;
+            comp.instructions         = request.instructions;
+            comp.previous_response_id = request.previous_response_id;
+            comp.store_response       = request.store_response;
+            comp.metadata_json        = request.metadata_json;
+            comp.reasoning_effort     = request.reasoning_effort;
+            comp.tools                = request.tools;
+            comp.tool_choice          = request.tool_choice;
+            comp.max_output_tokens    = request.sampling.max_tokens;
+        }
+        try {
+            protocol::store_response(response_store, s->creq, comp, s->emitter.response_output());
+        } catch (const RequestError& ex) {
+            const auto err = protocol::classify_request_error(ex);
+            fail_session(s, err.http_status, err.error_type, err.message, false, true, err.code,
+                         err.param);
+            return;
+        }
+
+        if (s->started_ns > 0 && now_ns >= s->started_ns) {
+            e2e_hist.observe_ns(now_ns - s->started_ns);
+        }
+        if (s->creq.stream) {
+            if (!s->stream->is_cancelled()) {
+                std::string fin_buf;
+                s->emitter.emit_finish(fin_buf, comp);
+                enqueue_sse(s, std::move(fin_buf));
+                s->phase          = RoutedRequestSession::Phase::FlushingEnd;
+                s->finish_pending = true;
+                flush_client_writes(s, now_ns);
+            } else {
+                complete_and_erase_session(s);
+            }
+            return;
+        }
+
+        if (!s->stream->is_cancelled()) {
+            s->stream->send_response(
+                net::HttpResponse{200, "application/json", s->thdrs,
+                                  protocol::encode_completion_response(s->creq.api, comp)});
+        }
+        complete_and_erase_session(s);
     }
 
     void delivery_loop() {
@@ -1918,6 +1965,7 @@ struct RouterRuntime::Impl {
             const std::uint64_t write_to_ns =
                 static_cast<std::uint64_t>(config.stream_write_timeout_ms) * 1'000'000ULL;
 
+            std::vector<std::shared_ptr<RoutedRequestSession>> heartbeats;
             std::vector<std::shared_ptr<RoutedRequestSession>> upstream_expired;
             std::vector<std::shared_ptr<RoutedRequestSession>> write_expired;
             for (const auto& [rseq, s] : active_sessions) {
@@ -1939,7 +1987,18 @@ struct RouterRuntime::Impl {
                 if (limit_ns > 0 && now_ns > s->last_activity_ns &&
                     (now_ns - s->last_activity_ns) >= limit_ns) {
                     upstream_expired.push_back(s);
+                } else if (s->last_heartbeat_ns && !s->saw_first_token &&
+                           !s->backpressure_since_ns &&
+                           now_ns - s->last_heartbeat_ns >=
+                               config.sse_heartbeat_interval_ms * 1'000'000ULL) {
+                    heartbeats.push_back(s);
                 }
+            }
+            for (const auto& s : heartbeats) {
+                s->last_heartbeat_ns = now_ns;
+                if (!start_stream(s)) continue;
+                enqueue_sse(s, ": keep-alive\n\n");
+                flush_client_writes(s, now_ns);
             }
             for (auto& s : write_expired) {
                 fail_session(s, 408, "client_timeout", "slow client write backpressure timeout",
@@ -1988,17 +2047,28 @@ struct RouterRuntime::Impl {
         return false;
     }
 
+    std::uint32_t context_limit_locked(const Binding& binding) const {
+        std::uint32_t limit = 0;
+        for (const auto& [_, peer] : peers) {
+            if (peer->binding != binding) continue;
+            const auto n = peer->max_context_tokens;
+            if (n && (!limit || n < limit)) limit = n;
+        }
+        return limit;
+    }
+
     void handle_http(net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
+        const HttpApi api(req.path);
         if (req.method == "GET" && req.path == "/health") {
             stream->send_response(
-                net::HttpResponse{200, "application/json", trace_headers(req), R"({"status":"ok"})"});
+                net::HttpResponse{200, "application/json", api.headers(), R"({"status":"ok"})"});
             return;
         }
         if (req.method == "GET" && req.path == "/ready") {
             const bool ok = is_ready();
-            stream->send_response(net::HttpResponse{
-                ok ? 200 : 503, "application/json", trace_headers(req),
-                ok ? R"({"ready":true})" : R"({"ready":false})"});
+            stream->send_response(
+                net::HttpResponse{ok ? 200 : 503, "application/json", api.headers(),
+                                  ok ? R"({"ready":true})" : R"({"ready":false})"});
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
@@ -2006,17 +2076,11 @@ struct RouterRuntime::Impl {
             {
                 std::lock_guard lk(peers_mu);
                 for (const auto& [id, binding] : models) {
-                    auto& card = cards.emplace_back(protocol::ModelCardInfo{id});
-                    for (const auto& [_, peer] : peers) {
-                        if (peer->binding != binding) continue;
-                        const auto n = peer->max_context_tokens;
-                        if (n && (!card.max_model_len || n < card.max_model_len))
-                            card.max_model_len = n;
-                    }
+                    cards.push_back({id, context_limit_locked(binding)});
                 }
             }
             std::ranges::sort(cards, {}, &protocol::ModelCardInfo::id);
-            stream->send_response(net::HttpResponse{200, "application/json", trace_headers(req),
+            stream->send_response(net::HttpResponse{200, "application/json", api.headers(),
                                                     protocol::encode_models_list_json(cards)});
             return;
         }
@@ -2040,9 +2104,8 @@ struct RouterRuntime::Impl {
                     r.telemetry.healthy, r.telemetry.draining, r.telemetry.active_requests,
                     r.telemetry.active_export_leases, r.telemetry.peak_kv_utilization});
             }
-            stream->send_response(net::HttpResponse{
-                200, "text/plain; version=0.0.4", trace_headers(req),
-                protocol::render_prometheus_metrics(snap)});
+            stream->send_response(net::HttpResponse{200, "text/plain; version=0.0.4", api.headers(),
+                                                    protocol::render_prometheus_metrics(snap)});
             return;
         }
         if (req.method == "GET" && req.path == "/stats") {
@@ -2109,32 +2172,32 @@ struct RouterRuntime::Impl {
             w.end_arr();
             w.end_obj();
             stream->send_response(
-                net::HttpResponse{200, "application/json", trace_headers(req), std::move(out)});
+                net::HttpResponse{200, "application/json", api.headers(), std::move(out)});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/promote") {
             ha_role.store(RouterHaRole::Active, std::memory_order_release);
-            stream->send_response(net::HttpResponse{
-                200, "application/json", trace_headers(req), R"({"role":"active"})"});
+            stream->send_response(
+                net::HttpResponse{200, "application/json", api.headers(), R"({"role":"active"})"});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/demote") {
             ha_role.store(RouterHaRole::Standby, std::memory_order_release);
-            stream->send_response(net::HttpResponse{
-                200, "application/json", trace_headers(req), R"({"role":"standby"})"});
+            stream->send_response(
+                net::HttpResponse{200, "application/json", api.headers(), R"({"role":"standby"})"});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/drain") {
             draining.store(true, std::memory_order_release);
             http->begin_drain();
-            stream->send_response(net::HttpResponse{
-                200, "application/json", trace_headers(req), R"({"draining":true})"});
+            stream->send_response(
+                net::HttpResponse{200, "application/json", api.headers(), R"({"draining":true})"});
             return;
         }
         if (auto reply =
                 protocol::response_resource(response_store, req.method, req.path, req.query)) {
             stream->send_response(net::HttpResponse{reply->status, "application/json",
-                                                    trace_headers(req), std::move(reply->body)});
+                                                    api.headers(), std::move(reply->body)});
             return;
         }
 
@@ -2142,33 +2205,24 @@ struct RouterRuntime::Impl {
             (req.path == "/v1/chat/completions" || req.path == "/v1/completions" ||
              req.path == "/v1/responses" || req.path == "/v1/messages" ||
              protocol::is_input_count_path(req.path))) {
-            if (!is_ready()) {
-                stream->send_response(net::HttpResponse{
-                    503, "application/json", trace_headers(req),
-                    protocol::encode_error_json(503, "unavailable", "router not ready")});
-                return;
-            }
             // Frontend pool ONLY parses, runs Jinja/tokenize, computes PrefixKeys, routes,
             // hands off async RoutedRequestSession to delivery_thread, and RETURNS IMMEDIATELY!
             auto stream_fallback = stream;
-            TaskPool::Task tsk   = [this, r = std::move(req), st = std::move(stream)]() mutable {
-                prepare_and_dispatch(std::move(r), std::move(st));
+            TaskPool::Task tsk = [this, api, r = std::move(req), st = std::move(stream)]() mutable {
+                prepare_and_dispatch(std::move(r), std::move(st), api);
             };
             if (frontend_pool.try_enqueue(tsk) != EnqueueResult::Accepted) {
-                stream_fallback->send_response(net::HttpResponse{
-                    503, "application/json", {},
-                    protocol::encode_error_json(503, "overloaded", "router frontend queue full")});
+                stream_fallback->send_response(
+                    api.error({503, "overloaded", "overloaded", "router frontend queue full"}));
             }
             return;
         }
-        stream->send_response(net::HttpResponse{
-            404, "application/json", trace_headers(req),
-            protocol::encode_error_json(404, "not_found", "unknown endpoint")});
+        stream->send_response(api.error({404, "not_found", "not_found", "unknown endpoint"}));
     }
 
     void prepare_and_dispatch(net::HttpRequest http_req,
-                              std::shared_ptr<net::ResponseStream> stream) {
-        const auto thdrs = trace_headers(http_req);
+                              std::shared_ptr<net::ResponseStream> stream, const HttpApi& api) {
+        const auto thdrs      = api.headers();
         const bool count_only = protocol::is_input_count_path(http_req.path);
         protocol::CanonicalRequest creq;
         try {
@@ -2182,30 +2236,52 @@ struct RouterRuntime::Impl {
             } else {
                 creq = protocol::parse_anthropic_messages_request(http_req.body, count_only);
             }
+            creq.request_id = api.id;
         } catch (const std::exception& e) {
-            stream->send_response(net::HttpResponse{400, "application/json", thdrs,
-                                                    protocol::encode_request_error(e)});
+            stream->send_response(api.error(protocol::classify_request_error(e)));
             return;
         }
         Binding binding;
+        std::uint32_t context          = 0;
+        std::uint32_t effective_output = 0;
+        bool known                     = creq.model.empty();
         {
             std::lock_guard lk(peers_mu);
+            const bool alias =
+                creq.model.empty() || creq.api == protocol::ApiFormat::AnthropicMessages;
             if (creq.model.empty()) creq.model = config.model_id;
-            if (models.size() == 1 && creq.model == config.model_id)
+            if (alias && models.size() == 1 && !models.contains(creq.model))
                 creq.model = models.begin()->first;
-            if (auto it = models.find(creq.model); it != models.end()) binding = it->second;
+            if (auto it = models.find(creq.model); it != models.end()) {
+                binding = it->second;
+                context = context_limit_locked(binding);
+            } else {
+                known = known || std::ranges::any_of(configured_workers, [&](const auto& entry) {
+                            return entry.second.ep.model_id == creq.model;
+                        });
+            }
         }
-        if (!binding) {
+        if (!binding && !known) {
+            stream->send_response(api.error(protocol::classify_request_error(
+                RequestError(RequestErrorKind::ModelNotFound, "unknown model: " + creq.model))));
+            return;
+        }
+        if (!binding || !is_ready()) {
             stream->send_response(
-                net::HttpResponse{404, "application/json", thdrs,
-                                  protocol::encode_error_json(404, "model_not_found",
-                                                              "unknown model: " + creq.model)});
+                api.error({503, "unavailable", "unavailable", "router not ready"}));
             return;
         }
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         try {
-            prepared = binding->fe->prepare_prompt(creq, {.sampling_defaults = binding->sampling});
+            const std::size_t limit = count_only ? 0 : context;
+            prepared =
+                binding->fe->prepare_prompt(creq, {.sampling_defaults = binding->sampling,
+                                                   .max_prompt_tokens = limit ? limit + 1 : 0});
+            check_prompt_limit(prepared, limit);
+            if (!count_only)
+                effective_output = output_capacity(
+                    creq, prepared, context, static_cast<std::uint32_t>(prepared.token_ids.size()));
             protocol::validate_prompt_tokens(prepared.token_ids, binding->vocab_size);
             if (count_only && !prepared.has_multimodal()) {
                 stream->send_response(net::HttpResponse{
@@ -2215,9 +2291,7 @@ struct RouterRuntime::Impl {
             }
             if (!count_only) decoder = binding->fe->create_output_decoder(creq, &prepared);
         } catch (const std::exception& e) {
-            stream->send_response(net::HttpResponse{
-                400, "application/json", thdrs,
-                protocol::encode_error_json(400, "invalid_request_error", e.what())});
+            stream->send_response(api.error(protocol::classify_request_error(e)));
             return;
         }
 
@@ -2246,9 +2320,8 @@ struct RouterRuntime::Impl {
 
         const auto decision = replica_router.route(rreq);
         if (decision.mode == router::RouteMode::Rejected) {
-            stream->send_response(net::HttpResponse{
-                503, "application/json", thdrs,
-                protocol::encode_error_json(503, "overloaded", decision.reject_reason)});
+            stream->send_response(
+                api.error({503, "overloaded", "overloaded", decision.reject_reason}));
             return;
         }
 
@@ -2269,6 +2342,8 @@ struct RouterRuntime::Impl {
             std::move(stream), thdrs, http_req.trace.traceparent, resp_id, now_ts, decision,
             block_toks, est_kv_bytes, warming_key, std::move(prefix_keys), std::move(mm_hashes));
 
+        sess->max_context      = context;
+        sess->effective_output = effective_output;
         sess->count_only = count_only;
         sess->vocab_size = binding->vocab_size;
         sess->sampling =

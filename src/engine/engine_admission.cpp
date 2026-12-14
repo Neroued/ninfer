@@ -166,7 +166,6 @@ void EngineCore::Impl::detach_for_recovery(ReplicaState& rep, RequestRecord& req
     req.pd_imported_tokens     = 0;
     req.pd_first_token.reset();
     req.pd_first_token_logprob.reset();
-    req.cached_prompt_tokens   = 0;
     req.blocked_admission_epoch.reset();
     req.table_row              = context::kInvalidIndex;
     req.kv_computed_tokens     = 0;
@@ -288,6 +287,11 @@ bool EngineCore::Impl::finish_if_import_terminated(RequestRecord& req) {
         }
         if (req.grammar) req.grammar->confirm();
         req.tokens.push_back(*req.pd_first_token);
+    }
+    if (req.pd_first_token && req.max_output_tokens &&
+        req.generated_count() >= req.max_output_tokens) {
+        finish_request_by_id(req.id, FinishReason::Length, safe_fence_for_replica(req.replica_id));
+        return true;
     }
     if (req.grammar && req.grammar->is_terminated()) {
         finish_request_by_id(req.id, FinishReason::Eos, safe_fence_for_replica(req.replica_id));
@@ -434,14 +438,13 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
         req.prefix_keys          = std::vector<context::PrefixKey>{};
         req.kv_computed_tokens   = cached;
         req.kv_scheduled_tokens  = cached;
-        req.cached_prompt_tokens = std::min(req.prompt_len, cached);
+        if (!req.admitted) req.cached_prompt_tokens = std::min(req.prompt_len, cached);
         if (req.imported_from_pd) {
             if (finish_if_import_terminated(req)) continue;
         } else {
-            stats.reused_prompt_tokens += req.cached_prompt_tokens;
+            stats.reused_prompt_tokens += std::min(req.prompt_len, cached);
         }
-        const auto prefill_end = req.imported_from_pd ? req.prompt_len : req.total_tokens();
-        req.phase = (cached < prefill_end || req.replay_tokens_pending > 0)
+        req.phase = (cached < req.prefill_end() || req.replay_tokens_pending > 0)
                         ? RequestPhase::Prefilling
                         : RequestPhase::Decoding;
         build_capture_plan(rep, req, match);
@@ -450,9 +453,36 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             append_step_patch(rep.cp_pending_patches[c], cp_admit_patches[c]);
         }
         rep.active_ids.push_back(id);
+        if (!req.admitted) {
+            leave_pending(req);
+            req.admitted = true;
+            RequestDeltaEvent ev;
+            ev.request_id           = id;
+            ev.admitted             = true;
+            ev.prompt_tokens        = req.prompt_len;
+            ev.cached_prompt_tokens = req.cached_prompt_tokens;
+            events.push_back(std::move(ev));
+        }
         return true;
     }
     return false;
+}
+
+void EngineCore::Impl::expire_pending() {
+    if (!config.pending_queue_timeout_ns || !pending_count) return;
+    // Promotion can return requests to the front in a different arrival order.
+    SmallVector<model::RequestId, 8> expired;
+    for (const auto& rep : replicas) {
+        for (auto id : rep.pending_queue) {
+            const auto& req = requests.at(id);
+            if (!req.admitted && cycle_time_ns > req.arrival_ns &&
+                cycle_time_ns - req.arrival_ns >= config.pending_queue_timeout_ns)
+                expired.push_back(id);
+        }
+    }
+    for (auto id : expired)
+        finish_request_by_id(id, FinishReason::Error, 0, "pending request queue timeout",
+                             RequestErrorKind::QueueTimeout);
 }
 
 void EngineCore::Impl::admit_requests() {

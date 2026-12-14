@@ -1,4 +1,5 @@
 #include "engine_internal.h"
+#include "ninfer/media/acquire.h"
 
 namespace ninfer::engine {
 
@@ -593,7 +594,8 @@ EngineCore::Impl::export_prefill_sequence(ReplicaState& rep, RequestRecord& req)
 }
 
 void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReason reason,
-                              model::StepId release_fence_step, std::string err) {
+                              model::StepId release_fence_step, std::string err,
+                              std::optional<RequestErrorKind> error_kind) {
         const auto it = requests.find(req_id);
         if (it == requests.end()) return;
         auto& req = it->second;
@@ -614,6 +616,7 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
             }
         }
         req.waiting_migrations.clear();
+        if (!req.admitted) leave_pending(req);
         std::erase(rep.pending_queue, req.id);
         std::erase(rep.recovery_queue, req.id);
 
@@ -634,6 +637,8 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
         RequestDeltaEvent ev;
         ev.request_id           = req.id;
         ev.cached_prompt_tokens = req.cached_prompt_tokens;
+        ev.prompt_tokens        = req.prompt_len;
+        ev.error_kind           = error_kind;
         ev.finished             = true;
         ev.finish_reason        = reason;
         ev.error                = std::move(err);
@@ -1063,11 +1068,21 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                         std::max(req.kv_scheduled_tokens, req.kv_computed_tokens);
                     publish_completed_blocks(rep, req, flight.step_id);
 
-                    if (req.kv_computed_tokens >= req.total_tokens()) {
+                    if (req.kv_computed_tokens >= req.prefill_end()) {
                         req.high_priority_recovery = false;
                         if (req.prefill_done_ns == 0U) req.prefill_done_ns = now_ns;
                         const bool exporting = role == ServingRole::PrefillOnly;
                         if (!exporting) req.phase = RequestPhase::Decoding;
+                        // Published KV can be evicted on preemption or invalidated by refit.
+                        // Keep the model's cache pins and M-RoPE registration for that replay.
+                        if (req.multimodal_host_guard && req.phase == RequestPhase::Decoding &&
+                            std::ranges::all_of(req.multimodal_slices, [&](const auto& slice) {
+                                return slice.token_position + slice.token_count <= req.kv_computed_tokens;
+                            })) {
+                            req.vision_replay_guard = media::VisionPreparation::finish_staging(
+                                std::move(req.multimodal_host_guard));
+                        }
+                        if (req.imported_from_pd && req.pd_first_token) continue;
                         const bool sampled = so_it != out_map.end() &&
                                              !so_it->second->generated_tokens.empty();
                         bool hit_eos = false;
@@ -1098,6 +1113,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                                 req.tokens.push_back(tok);
                                 RequestDeltaEvent ev;
                                 ev.request_id = req.id;
+                                ev.prompt_tokens = req.prompt_len;
+                                ev.cached_prompt_tokens = req.cached_prompt_tokens;
                                 ev.new_tokens.push_back(tok);
                                 if (!output.token_logprobs.empty()) {
                                     ev.token_logprobs.push_back(output.token_logprobs.front());
@@ -1105,17 +1122,19 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                                 events.push_back(std::move(ev));
                             }
                         }
-                        if (hit_eos || (req.grammar && req.grammar->is_terminated())) {
+                        if (!sampled && config.model_spec.max_context_tokens &&
+                            req.kv_computed_tokens >= config.model_spec.max_context_tokens) {
+                            domain_batch_invalidated = true;
+                            pending_finishes.push_back({req.id, FinishReason::Error,
+                                                        "Missing final prefill sample at context limit"});
+                        } else if (hit_eos || (req.grammar && req.grammar->is_terminated())) {
                             domain_batch_invalidated = true;
                             pending_finishes.push_back({req.id, FinishReason::Eos, {}});
                         } else if (exporting) {
                             domain_batch_invalidated = true;
                             pending_finishes.push_back({req.id, FinishReason::PrefillExported, {}});
-                        } else if (sampled &&
-                                   ((req.max_output_tokens > 0U &&
-                                     req.generated_count() >= req.max_output_tokens) ||
-                                    (config.model_spec.max_context_tokens > 0U &&
-                                     req.total_tokens() >= config.model_spec.max_context_tokens))) {
+                        } else if (sampled && req.max_output_tokens &&
+                                   req.generated_count() >= req.max_output_tokens) {
                             domain_batch_invalidated = true;
                             pending_finishes.push_back({req.id, FinishReason::Length, {}});
                         }
@@ -1208,12 +1227,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                         hit_eos = true;
                         break;
                     }
-                    const bool hit_ctx =
-                        config.model_spec.max_context_tokens > 0 &&
-                        req.total_tokens() >= config.model_spec.max_context_tokens;
-                    if ((req.max_output_tokens > 0U &&
-                         req.generated_count() >= req.max_output_tokens) ||
-                        hit_ctx) {
+                    if (req.max_output_tokens && req.generated_count() >= req.max_output_tokens) {
                         hit_len = true;
                         break;
                     }
@@ -1248,6 +1262,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     if (req.first_token_ns == 0U) req.first_token_ns = now_ns;
                     RequestDeltaEvent ev;
                     ev.request_id     = req.id;
+                    ev.prompt_tokens = req.prompt_len;
                     ev.new_tokens           = std::move(committed_tokens);
                     ev.cached_prompt_tokens = req.cached_prompt_tokens;
                     ev.token_logprobs = std::move(committed_logprobs);
@@ -1418,6 +1433,10 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
 
                 // Populate input_tokens strictly based on SequenceWorkKind (zero all_tokens() copy!).
                 if (w_cur.kind == model::SequenceWorkKind::Prefill) {
+                    if (req_cur.imported_from_pd && req_cur.pd_first_token) {
+                        w_cur.sample = false;
+                        w_cur.has_grammar_mask = false;
+                    }
                     const std::uint32_t begin =
                         std::min<std::uint32_t>(w_cur.token_offset, req_cur.total_tokens());
                     const std::uint32_t end =
@@ -2091,7 +2110,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 const auto& r = requests.at(id);
                 if (r.cancel_requested) continue;
                 if (r.phase == RequestPhase::Prefilling &&
-                    (r.kv_scheduled_tokens < r.total_tokens() || r.replay_tokens_pending > 0)) {
+                    (r.kv_scheduled_tokens < r.prefill_end() || r.replay_tokens_pending > 0)) {
                     rep_waiting_prefill[ri] = 1U;
                     any_waiting_prefill     = true;
                 } else if (r.phase == RequestPhase::Decoding && r.in_flight_count == 0) {
@@ -2187,9 +2206,13 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 if (req.cancel_requested) continue;
                 const bool is_prefill_phase = (req.phase == RequestPhase::Prefilling);
                 const bool has_unscheduled_prefill =
-                    is_prefill_phase && (req.kv_scheduled_tokens < req.total_tokens());
+                    is_prefill_phase && (req.kv_scheduled_tokens < req.prefill_end());
                 if (is_overlap_second) {
                     if (req.in_flight_count != 1 || is_prefill_phase) continue;
+                    // The previous flight may sample the final token. It needs no KV write.
+                    if (config.model_spec.max_context_tokens &&
+                        req.kv_computed_tokens + 1 >= config.model_spec.max_context_tokens)
+                        continue;
                 } else if (is_pp_pipeline && has_unscheduled_prefill &&
                            req.replay_tokens_pending == 0) {
                     if (req.in_flight_count >= pp_size + 1U) continue;
@@ -2209,7 +2232,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                                                         : req.kv_scheduled_tokens;
                     s.is_decode_ready    = false;
                     s.computed_tokens    = frontier;
-                    s.total_tokens       = req.total_tokens();
+                    s.total_tokens       = req.prefill_end();
                     s.next_capture_token = next_prefill_capture_token(req, frontier);
                     has_vision_prefill |= !req.multimodal_slices.empty();
                 } else {
@@ -2409,6 +2432,50 @@ static void validate_token_domain(const RequestSpec& spec, std::uint32_t vocab_s
     }
 }
 
+namespace {
+
+void limit_output(RequestSpec& spec, std::uint32_t context) {
+    if (context) {
+        if (spec.prompt_tokens.size() > context)
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "prompt exceeds max_context_tokens");
+        if (!spec.prompt_tokens.empty()) {
+            const auto capacity = context - static_cast<std::uint32_t>(spec.prompt_tokens.size()) + 1U;
+            if (!spec.max_output_tokens || spec.max_output_tokens > capacity)
+                spec.max_output_tokens = capacity;
+        }
+    }
+    if (spec.thinking_budget && spec.max_output_tokens &&
+        spec.max_output_tokens < *spec.thinking_budget +
+            std::max<std::size_t>(1, spec.reasoning_close_tokens.size()))
+        throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                           "insufficient output capacity to close reasoning", "/thinking_budget");
+}
+
+std::unique_ptr<text::GrammarSession> request_grammar(RequestSpec& spec,
+                                                       text::GrammarCompiler* compiler) {
+    auto session = std::move(spec.grammar_session);
+    if (!session && spec.constraint && compiler)
+        session = compiler->compile(*spec.constraint, spec.reasoning_close, spec.continuation);
+    if (spec.thinking_budget) {
+        if (session) {
+            session->attach_thinking_budget(*spec.thinking_budget, spec.reasoning_close,
+                                              spec.reasoning_close_tokens);
+        } else if (compiler) {
+            session = compiler->compile_thinking_budget(*spec.thinking_budget, spec.reasoning_close,
+                                                         spec.reasoning_close_tokens);
+        } else {
+            throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                               "thinking_budget enforcement requires a grammar compiler on this route");
+        }
+    }
+    if (!session && spec.constraint)
+        throw std::invalid_argument("OutputConstraint requires a grammar compiler");
+    return session;
+}
+
+} // namespace
+
 model::RequestId EngineCore::submit(RequestSpec spec) {
     validate_token_domain(spec, impl_->config.model_spec.vocab_size);
     if (impl_->backend_fatal) {
@@ -2417,10 +2484,12 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     if (!spec.imported_from_pd && spec.prompt_tokens.empty()) {
         throw std::invalid_argument("EngineCore::submit prompt_tokens cannot be empty");
     }
-    if (impl_->config.model_spec.max_context_tokens > 0 &&
-        spec.prompt_tokens.size() > impl_->config.model_spec.max_context_tokens) {
-        throw std::invalid_argument("EngineCore::submit prompt_tokens exceeds max_context_tokens");
-    }
+    const auto& cfg = impl_->config;
+    limit_output(spec, cfg.model_spec.max_context_tokens);
+    if ((cfg.max_pending_requests && impl_->pending_count >= cfg.max_pending_requests) ||
+        (cfg.max_pending_prompt_tokens &&
+         spec.prompt_tokens.size() > cfg.max_pending_prompt_tokens - impl_->pending_prompt_tokens))
+        throw RequestError(RequestErrorKind::Overloaded, "pending request queue full");
 
     const model::RequestId id = spec.request_id != 0 ? spec.request_id : impl_->next_request_id++;
     if (impl_->requests.contains(id)) {
@@ -2478,17 +2547,9 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.spec_state.reset(std::min(impl_->config.scheduler.speculative.max_draft_tokens,
                                   impl_->config.model_spec.max_draft_tokens));
 
-    if (spec.grammar_session != nullptr) {
-        rec.grammar = std::move(spec.grammar_session);
-    } else if (spec.constraint.has_value()) {
-        if (!impl_->grammar_compiler) {
-            throw std::invalid_argument(
-                "EngineCore::submit request has OutputConstraint but GrammarCompiler is null");
-        }
-        rec.grammar = impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close,
-                                                       spec.continuation);
-    }
-
+    rec.grammar = request_grammar(spec, impl_->grammar_compiler);
+    ++impl_->pending_count;
+    impl_->pending_prompt_tokens += rec.prompt_len;
     impl_->requests.emplace(id, std::move(rec));
     rep.pending_queue.push_back(id);
     return id;
@@ -2498,6 +2559,7 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
                                                      AdoptedPdSequence adopted,
                                                      std::uint64_t now_ns) {
     validate_token_domain(spec, impl_->config.model_spec.vocab_size);
+    limit_output(spec, impl_->config.model_spec.max_context_tokens);
     if (!impl_->fatal_error_msg.empty()) {
         throw std::runtime_error("EngineCore is unhealthy: " + impl_->fatal_error_msg);
     }
@@ -2548,11 +2610,8 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
     rec.penalties_reset_pending   = true;
     rec.phase                     = RequestPhase::Decoding;
 
-    if (spec.grammar_session) {
-        rec.grammar = std::move(spec.grammar_session);
-    } else if (spec.constraint.has_value() && impl_->grammar_compiler != nullptr) {
-        rec.grammar = impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close, spec.continuation);
-    }
+    rec.admitted = true;
+    rec.grammar = request_grammar(spec, impl_->grammar_compiler);
     if (impl_->config.model_spec.max_draft_tokens > 0U && adopted.has_draft_context) {
         rec.spec_state.reset(impl_->config.model_spec.max_draft_tokens);
     } else {
@@ -2686,6 +2745,7 @@ bool EngineCore::tick(std::uint64_t now_ns) {
     bool progressed     = false;
 
     if (impl_->poll_and_process_outcomes(now_ns)) progressed = true;
+    impl_->expire_pending();
 
     if (const auto stall = impl_->watchdog.check(impl_->flight_window, now_ns)) {
         impl_->stats.healthy = false;

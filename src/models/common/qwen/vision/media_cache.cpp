@@ -41,8 +41,8 @@ struct CacheNode {
 
 } // namespace
 
-MediaSnapshot read_media_snapshot(std::string_view uri) {
-    auto bytes        = decode_media_uri(uri);
+MediaSnapshot read_media_snapshot(std::string_view uri, const media::MediaAcquirePolicy& policy) {
+    auto bytes        = decode_media_uri(uri, policy);
     const auto digest = hash128(std::as_bytes(std::span(bytes)));
     return {std::move(bytes), digest};
 }
@@ -139,17 +139,23 @@ MediaPreprocessCache::get_or_build(const MediaCacheKey& key, const Builder& buil
                     impl_->lru.erase(existing->second);
                     impl_->entries.erase(existing);
                 }
-                while (!impl_->lru.empty() &&
+                // Never evict an item still held by a model registration: a later
+                // preemption/refit may need those bytes after staging was released.
+                auto cursor = impl_->lru.end();
+                while (cursor != impl_->lru.begin() &&
                        impl_->retained_bytes + bytes > impl_->capacity_bytes) {
-                    const auto& victim = impl_->lru.back();
-                    impl_->retained_bytes -= victim.bytes;
-                    impl_->entries.erase(victim.key);
-                    impl_->lru.pop_back();
+                    --cursor;
+                    if (cursor->item.use_count() > 1) continue;
+                    impl_->retained_bytes -= cursor->bytes;
+                    impl_->entries.erase(cursor->key);
+                    cursor = impl_->lru.erase(cursor);
                     ++impl_->evictions;
                 }
-                impl_->lru.push_front(CacheNode{key, built, bytes});
-                impl_->entries.emplace(key, impl_->lru.begin());
-                impl_->retained_bytes += bytes;
+                if (impl_->retained_bytes + bytes <= impl_->capacity_bytes) {
+                    impl_->lru.push_front(CacheNode{key, built, bytes});
+                    impl_->entries.emplace(key, impl_->lru.begin());
+                    impl_->retained_bytes += bytes;
+                }
             }
         }
     }
@@ -164,6 +170,39 @@ MediaPreprocessCache::get_or_build(const MediaCacheKey& key, const Builder& buil
 
     if (err) std::rethrow_exception(err);
     return built;
+}
+
+std::shared_ptr<const PreparedVisionItem>
+MediaPreprocessCache::prepare(std::string_view uri, MediaModality modality,
+                              const VisionConfig& config, const VisionPreprocessorOptions& options,
+                              Hash128 options_hash, Hash128& content_hash) {
+    auto* prep = media::VisionPreparation::current();
+    const auto snapshot =
+        read_media_snapshot(uri, prep ? prep->policy : media::MediaAcquirePolicy{});
+    content_hash = snapshot.content_hash;
+    const MediaCacheKey key{content_hash, modality, options_hash};
+    auto item = get_or_build(key, [&] {
+        try {
+            return modality == MediaModality::Video
+                       ? preprocess_video_bytes(snapshot.bytes, config, options)
+                       : preprocess_image_bytes(snapshot.bytes, config, options);
+        } catch (const media::decode::Error& ex) {
+            throw RequestError(ex.kind() == media::decode::ErrorKind::BudgetExceeded
+                                   ? RequestErrorKind::MediaBudgetExceeded
+                                   : RequestErrorKind::InvalidMedia,
+                               ex.what());
+        }
+    });
+    if (prep) {
+        bool cached;
+        {
+            std::lock_guard lk(impl_->mu);
+            const auto hit = impl_->entries.find(key);
+            cached         = hit != impl_->entries.end() && hit->second->item == item;
+        }
+        prep->charge(item->patches_bf16.size() * sizeof(std::uint16_t), cached);
+    }
+    return item;
 }
 
 MediaCacheStats MediaPreprocessCache::stats() const {

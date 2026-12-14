@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <unordered_map>
 #include <unordered_set>
 #include <chrono>
 #include <cmath>
@@ -90,6 +91,68 @@ void parse_response_format(Val rf, std::optional<OutputConstraint>& out,
         return;
     }
     bad_request("unsupported response_format.type: " + std::string(kind));
+}
+
+void parse_output_controls(Val root, std::string_view body, CanonicalRequest& req) {
+    if (const auto mode = root.find("tool_constraints"); mode && !mode.is_null()) {
+        const auto value = mode.try_string();
+        if (value == "auto")
+            req.tool_constraints = ToolStrictLevel::Auto;
+        else if (value == "basic" || value == "function")
+            req.tool_constraints = ToolStrictLevel::Function;
+        else if (value == "parameter")
+            req.tool_constraints = ToolStrictLevel::Parameter;
+        else
+            bad_request("tool_constraints must be auto, basic, function or parameter",
+                        "/tool_constraints");
+    }
+
+    const auto set = [&](std::string_view kind, Val value, const std::string& path) {
+        if (req.constraint) bad_request("conflicting output constraints", path);
+        if (kind == "choice") {
+            if (!value.is_array() || value.empty())
+                bad_request("choice requires a non-empty array of strings", path);
+            std::vector<std::string> choices;
+            for (auto item : value.array()) {
+                if (!item.is_string()) bad_request("choice entries must be strings", path);
+                choices.emplace_back(item.as_string());
+            }
+            req.constraint = OutputConstraint::choice(std::move(choices));
+        } else if (kind == "json") {
+            if (value.is_string()) {
+                try {
+                    const auto schema = Doc::parse(value.as_string());
+                    if (!schema.root().is_object() && !schema.root().is_bool())
+                        bad_request("expected JSON Schema object or boolean", path);
+                } catch (const JsonError&) { bad_request("invalid JSON Schema text", path); }
+                req.constraint = OutputConstraint::json_schema(std::string(value.as_string()));
+            } else if (value.is_object() || value.is_bool()) {
+                req.constraint = OutputConstraint::json_schema(
+                    Doc::parse(body, {.raw_numbers = true}).ptr(path).dump());
+            } else {
+                bad_request("expected JSON Schema object or boolean", path);
+            }
+        } else if (kind == "regex" || kind == "grammar") {
+            if (!value.is_string() || (kind == "grammar" && value.as_string().empty()))
+                bad_request("invalid " + std::string(kind) + " constraint", path);
+            std::string source(value.as_string());
+            req.constraint = kind == "regex" ? OutputConstraint::regex(std::move(source))
+                                             : OutputConstraint::grammar(std::move(source));
+        } else {
+            bad_request("unknown structured_outputs option: " + std::string(kind), path);
+        }
+    };
+    if (const auto so = root.find("structured_outputs"); so && !so.is_null()) {
+        if (!so.is_object() || so.size() != 1)
+            bad_request("structured_outputs requires exactly one option", "/structured_outputs");
+        const auto [kind, value] = *so.object().begin();
+        set(kind, value, "/structured_outputs/" + std::string(kind));
+    }
+    for (const std::string_view key :
+         {"guided_choice", "guided_regex", "guided_grammar", "guided_json", "grammar"}) {
+        if (const auto value = root.find(key); value && !value.is_null())
+            set(key.starts_with("guided_") ? key.substr(7) : key, value, "/" + std::string(key));
+    }
 }
 
 void parse_openai_tool_calls(Val tc_arr, std::vector<ToolCallRecord>& out) {
@@ -234,33 +297,144 @@ void parse_content_into_message(Val content_v, ChatMessage& msg, bool anthropic_
     }
 }
 
-void parse_tools_openai(Val tools_v, std::vector<ToolDefinition>& out) {
-    if (!tools_v.valid() || tools_v.is_null()) return;
-    if (!tools_v.is_array()) bad_request("tools must be an array", "/tools");
-    for (const Val t : tools_v.array()) {
-        if (!t.is_object()) bad_request("tool entry must be an object", "/tools");
-        const Val fn    = t.find("function").is_object() ? t.find("function") : t;
-        const auto name = fn.find("name").try_string();
-        if (!name || name->empty()) bad_request("tool function requires non-empty name", "/tools");
-        ToolDefinition def;
-        def.name        = std::string(*name);
-        def.description = std::string(fn.find("description").try_string().value_or(""));
-        if (const auto st = parse_optional_bool(fn, "strict", "/tools")) {
-            def.strict = *st;
-        } else if (const auto st2 = parse_optional_bool(t, "strict", "/tools")) {
-            def.strict = *st2;
+// Responses names are flattened for the model only. A literal "__" can occur on
+// either side, so every identity in this request must agree on the inverse.
+struct ResponseNames {
+    struct Identity {
+        std::string group;
+        std::string name;
+        bool operator==(const Identity&) const = default;
+    };
+
+    std::unordered_map<std::string, Identity> identities;
+
+    std::string lower(std::string_view name, std::string_view group, std::string_view path) {
+        const auto valid = [](std::string_view part) {
+            return !part.empty() && part.size() <= 64 &&
+                   part.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                          "0123456789_-") == part.npos;
+        };
+        if (!valid(name) || (!group.empty() && !valid(group)))
+            bad_request("invalid Responses function name or namespace", std::string(path));
+        auto internal =
+            group.empty() ? std::string(name) : std::string(group) + "__" + std::string(name);
+        if (internal.size() > 128)
+            bad_request("namespaced function name exceeds 128 bytes", std::string(path));
+        Identity id{std::string(group), std::string(name)};
+        const auto [pos, inserted] = identities.try_emplace(internal, id);
+        if (!inserted && pos->second != id)
+            bad_request("function identity collision: " + internal, std::string(path));
+        return internal;
+    }
+
+    std::string read(Val item, std::string_view path) {
+        const auto ns    = item.find("namespace");
+        const auto group = ns.try_string().value_or("");
+        if (ns && !ns.is_null() && group.empty())
+            bad_request("namespace requires a non-empty string", std::string(path));
+        return lower(item.find("name").try_string().value_or(""), group, path);
+    }
+};
+
+ToolDefinition parse_function(Val fn, bool anthropic) {
+    if (!fn.is_object()) bad_request("tool function must be an object", "/tools");
+    ToolDefinition def;
+    for (const auto& [key, value] : fn.object()) {
+        if (value.is_null()) continue;
+        if (key == "name") {
+            if (!value.is_string()) bad_request("tool name must be a string", "/tools");
+            def.name = value.as_string();
+            def.prompt_fields.push_back(ToolPromptField::Name);
+        } else if (key == "description") {
+            if (!value.is_string()) bad_request("tool description must be a string", "/tools");
+            def.description     = value.as_string();
+            def.has_description = true;
+            def.prompt_fields.push_back(ToolPromptField::Description);
+        } else if (key == (anthropic ? "input_schema" : "parameters")) {
+            if (!value.is_object()) bad_request("tool schema must be an object", "/tools");
+            def.parameters_json = value.dump();
+            def.has_parameters  = true;
+            def.prompt_fields.push_back(ToolPromptField::Parameters);
+        } else if (key == "strict") {
+            if (!value.is_bool()) bad_request("tool strict must be boolean", "/tools");
+            def.strict     = value.as_bool();
+            def.has_strict = true;
+            def.prompt_fields.push_back(ToolPromptField::Strict);
+        } else if (anthropic && key == "input_examples") {
+            if (!value.is_array()) bad_request("input_examples must be an array", "/tools");
+            def.input_examples_json = value.dump();
+            def.prompt_fields.push_back(ToolPromptField::InputExamples);
         }
-        const Val params = fn.find("parameters");
-        if (params.valid() && params.is_object()) {
-            def.parameters_json = params.dump();
-        } else {
-            def.parameters_json = R"({"type":"object","properties":{}})";
+    }
+    if (def.name.empty()) bad_request("tool function requires non-empty name", "/tools");
+    return def;
+}
+
+void parse_tools(Val root, std::string_view body, CanonicalRequest& req,
+                 ResponseNames* names = nullptr) {
+    const auto tools = root.find("tools");
+    if (!tools || tools.is_null()) return;
+    if (!tools.is_array()) bad_request("tools must be an array", "/tools");
+    // Preserve assertion spellings until strict schema preparation, including server-forced strict.
+    const auto raw = Doc::parse(body, {.raw_numbers = true});
+    std::unordered_set<std::string> declarations, groups;
+    const auto add = [&](Val item, std::string_view group = {}, std::string_view context = {}) {
+        if (!item.is_object()) bad_request("tool entry must be an object", "/tools");
+        const auto kind      = item.find("type").try_string().value_or("");
+        const bool anthropic = req.api == ApiFormat::AnthropicMessages;
+        if (!anthropic && kind != "function" && (names || item.contains("type")))
+            bad_request("unsupported tool type: " + std::string(kind), "/tools");
+        const auto fn = req.api == ApiFormat::OpenAiChat && item.contains("function")
+                            ? item.at("function")
+                            : item;
+        auto def      = parse_function(fn, anthropic);
+        if (names) {
+            if (item.find("namespace") && !item.at("namespace").is_null())
+                bad_request("declare namespaces with a namespace tool", "/tools");
+            def.wire_namespace = group;
+            def.wire_name      = def.name;
+            def.name           = names->lower(def.wire_name, group, "/tools");
+            if (!declarations.insert(def.name).second)
+                bad_request("duplicate function tool: " + def.name, "/tools");
+            if (!context.empty()) {
+                if (!def.has_description) {
+                    auto name = std::ranges::find(def.prompt_fields, ToolPromptField::Name);
+                    def.prompt_fields.insert(name + 1, ToolPromptField::Description);
+                }
+                def.description = std::string(context) +
+                                  (def.description.empty() ? "" : "\n\n" + def.description);
+            }
         }
-        out.push_back(std::move(def));
+        req.tools.push_back(std::move(def));
+    };
+    for (const auto item : raw.root().at("tools").array()) {
+        if (!names || item.find("type").try_string() != "namespace") {
+            add(item);
+            continue;
+        }
+        const auto group  = item.find("name").try_string().value_or("");
+        const auto nested = item.find("tools");
+        if (group.empty() || !nested.is_array() || nested.empty())
+            bad_request("namespace requires a name and a non-empty tools array", "/tools");
+        if (!groups.emplace(group).second) bad_request("duplicate tool namespace", "/tools");
+        const auto desc = item.find("description");
+        if (desc && !desc.is_null() && !desc.is_string())
+            bad_request("namespace description must be a string", "/tools");
+        for (const auto child : nested.array()) add(child, group, desc.try_string().value_or(""));
     }
 }
 
-void parse_allowed_tools_object(Val obj, ToolChoice& out) {
+std::string choice_name(Val item, ResponseNames* names) {
+    if (names && item.find("type").try_string() != "function")
+        bad_request("only function tool choices are supported", "/tool_choice");
+    const auto fn = item.find("function").is_object() ? item.at("function") : item;
+    if (names) return names->read(fn, "/tool_choice");
+    const auto name = fn.find("name").try_string();
+    if (!name || name->empty()) bad_request("tool choice requires function name", "/tool_choice");
+    return std::string(*name);
+}
+
+void parse_allowed_tools_object(Val obj, ToolChoice& out, ResponseNames* identities) {
     if (!obj.is_object()) bad_request("allowed_tools must be an object", "/tool_choice");
     const auto mode_s = obj.find("mode").try_string().value_or("auto");
     if (mode_s == "auto") {
@@ -278,21 +452,13 @@ void parse_allowed_tools_object(Val obj, ToolChoice& out) {
         if (!item.is_object()) {
             bad_request("allowed_tools.tools entries must be objects", "/tool_choice");
         }
-        std::optional<std::string_view> name;
-        if (const Val fn = item.find("function"); fn.is_object()) {
-            name = fn.find("name").try_string();
-        } else {
-            name = item.find("name").try_string();
-        }
-        if (!name || name->empty()) {
-            bad_request("allowed_tools.tools entry requires non-empty function name", "/tool_choice");
-        }
-        names.emplace_back(*name);
+        names.push_back(choice_name(item, identities));
     }
     out.allowed_names = std::move(names);
 }
 
-void parse_tool_choice(Val tc, ToolChoice& out, bool anthropic_mode = false) {
+void parse_tool_choice(Val tc, ToolChoice& out, bool anthropic_mode = false,
+                       ResponseNames* names = nullptr) {
     if (!tc.valid() || tc.is_null()) return;
     if (tc.is_string()) {
         const auto s = tc.as_string();
@@ -331,21 +497,12 @@ void parse_tool_choice(Val tc, ToolChoice& out, bool anthropic_mode = false) {
         }
         if (*t == "allowed_tools") {
             const Val inner = tc.find("allowed_tools");
-            parse_allowed_tools_object(inner.is_object() ? inner : tc, out);
+            parse_allowed_tools_object(inner.is_object() ? inner : tc, out, names);
             return;
         }
         if (*t == "function") {
-            std::optional<std::string_view> name;
-            if (const Val fn = tc.find("function"); fn.is_object()) {
-                name = fn.find("name").try_string();
-            } else {
-                name = tc.find("name").try_string();
-            }
-            if (!name || name->empty()) {
-                bad_request("function tool_choice requires non-empty function name", "/tool_choice");
-            }
             out.mode          = ToolChoiceMode::Required;
-            out.allowed_names = std::vector<std::string>{std::string(*name)};
+            out.allowed_names = std::vector<std::string>{choice_name(tc, names)};
             out.parallel      = false;
             return;
         }
@@ -645,11 +802,18 @@ void append_prom_escaped_label(std::string& out, std::string_view v) {
 
 } // namespace
 
+std::string_view openai_finish_reason(const CanonicalCompletion& comp) noexcept {
+    if (comp.finish_reason == "length" || comp.finish_reason == "max_tokens") return "length";
+    if (!comp.stop_sequence.empty() || comp.finish_reason == "stop_sequence") return "stop";
+    if (comp.finish_reason == "stop" && !comp.tool_calls.empty()) return "tool_calls";
+    return comp.finish_reason;
+}
+
 std::string_view map_anthropic_stop_reason(std::string_view canonical_reason, bool has_tool_calls,
                                            bool stopped_by_sequence) noexcept {
-    if (has_tool_calls) return "tool_use";
-    if (stopped_by_sequence) return "stop_sequence";
     if (canonical_reason == "length" || canonical_reason == "max_tokens") return "max_tokens";
+    if (stopped_by_sequence || canonical_reason == "stop_sequence") return "stop_sequence";
+    if (has_tool_calls) return "tool_use";
     if (canonical_reason == "tool_calls" || canonical_reason == "tool_use") return "tool_use";
     return "end_turn";
 }
@@ -691,25 +855,12 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
     }
 
     parse_common_sampling(r, req.sampling);
-    parse_tools_openai(r.find("tools"), req.tools);
+    parse_tools(r, body, req);
     parse_tool_choice(r.find("tool_choice"), req.tool_choice, /*anthropic_mode=*/false);
     parse_parallel_tool_calls(r, req.tool_choice);
     parse_response_format(r.find("response_format"), req.constraint, body, "/response_format");
 
-    if (!req.constraint.has_value()) {
-        if (const Val rx = r.find("guided_regex"); rx.is_string()) {
-            req.constraint = OutputConstraint::regex(std::string(rx.as_string()));
-        } else if (const Val ch = r.find("guided_choice"); ch.is_array()) {
-            std::vector<std::string> choices;
-            for (const Val c : ch.array()) {
-                if (!c.is_string()) bad_request("guided_choice items must be strings");
-                choices.emplace_back(c.as_string());
-            }
-            req.constraint = OutputConstraint::choice(std::move(choices));
-        } else if (const Val gr = r.find("guided_grammar"); gr.is_string()) {
-            req.constraint = OutputConstraint::grammar(std::string(gr.as_string()));
-        }
-    }
+    parse_output_controls(r, body, req);
     return req;
 }
 
@@ -757,6 +908,8 @@ CanonicalRequest parse_openai_completions_request(std::string_view body) {
     }
 
     parse_common_sampling(r, req.sampling);
+    parse_response_format(r.find("response_format"), req.constraint, body, "/response_format");
+    parse_output_controls(r, body, req);
     return req;
 }
 
@@ -838,7 +991,7 @@ void parse_response_content(Val item, json::MutDoc& canonical, ChatMessage& turn
 
 // Keep protocol items intact even when reasoning, content, and parallel calls
 // are rendered together as one assistant message.
-void parse_response_input(Val input, CanonicalRequest& req) {
+void parse_response_input(Val input, CanonicalRequest& req, ResponseNames& names) {
     const auto previous_turns = req.messages.size();
     std::unordered_set<std::string> item_ids;
     bool empty_reasoning = false;
@@ -878,7 +1031,9 @@ void parse_response_input(Val input, CanonicalRequest& req) {
             prefix = "fc_";
             ToolCallRecord tc;
             tc.id             = required_input_string(item, "call_id");
-            tc.name           = required_input_string(item, "name");
+            tc.name           = names.read(item, "/input");
+            tc.wire_name      = required_input_string(item, "name");
+            tc.wire_namespace = item.find("namespace").try_string().value_or("");
             tc.arguments_json = required_input_string(item, "arguments");
             if (tc.id.empty() || tc.name.empty())
                 bad_request("empty function call identity", "/input");
@@ -889,6 +1044,10 @@ void parse_response_input(Val input, CanonicalRequest& req) {
                 prefix            = "fco_";
                 turn.tool_call_id = required_input_string(item, "call_id");
                 if (turn.tool_call_id.empty()) bad_request("empty call_id", "/input");
+                const auto name  = item.find("name");
+                const auto group = item.find("namespace");
+                if ((name && !name.is_null()) || (group && !group.is_null()))
+                    turn.name = names.read(item, "/input");
             } else {
                 canonical.obj_put(root, "role", canonical.str(role));
                 if (auto rc = item.find("reasoning_content").try_string())
@@ -977,15 +1136,22 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
         }
     }
 
-    parse_response_input(r.find("input"), req);
+    ResponseNames names;
+    for (const auto& msg : req.messages) {
+        for (const auto& call : msg.tool_calls)
+            names.lower(call.wire_name.empty() ? call.name : call.wire_name, call.wire_namespace,
+                        "/previous_response_id");
+    }
+    parse_response_input(r.find("input"), req, names);
 
     parse_common_sampling(r, req.sampling);
-    parse_tools_openai(r.find("tools"), req.tools);
-    parse_tool_choice(r.find("tool_choice"), req.tool_choice, /*anthropic_mode=*/false);
+    parse_tools(r, body, req, &names);
+    parse_tool_choice(r.find("tool_choice"), req.tool_choice, false, &names);
     parse_parallel_tool_calls(r, req.tool_choice);
     if (const Val text_obj = r.find("text"); text_obj.is_object()) {
         parse_response_format(text_obj.find("format"), req.constraint, body, "/text/format");
     }
+    parse_output_controls(r, body, req);
     return req;
 }
 
@@ -1121,24 +1287,9 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body, bool co
         }
     }
 
-    if (const Val tools = r.find("tools"); tools.is_array()) {
-        for (const Val t : tools.array()) {
-            if (!t.is_object()) bad_request("anthropic tool must be an object");
-            const auto name = t.find("name").try_string();
-            if (!name || name->empty()) bad_request("anthropic tool requires name");
-            ToolDefinition def;
-            def.name        = std::string(*name);
-            def.description = std::string(t.find("description").try_string().value_or(""));
-            if (const auto st = parse_optional_bool(t, "strict", "/tools")) {
-                def.strict = *st;
-            }
-            const Val isch = t.find("input_schema");
-            def.parameters_json =
-                isch.is_object() ? isch.dump() : R"({"type":"object","properties":{}})";
-            req.tools.push_back(std::move(def));
-        }
-    }
+    parse_tools(r, body, req);
     parse_tool_choice(r.find("tool_choice"), req.tool_choice, /*anthropic_mode=*/true);
+    if (!count_only) parse_output_controls(r, body, req);
     return req;
 }
 
@@ -1296,7 +1447,9 @@ void append_openai_responses_sse_created(std::string& out, std::string_view resp
 
 static bool response_incomplete(const CanonicalCompletion& comp,
                                 std::span<const ResponseOutputItem> output) {
-    return comp.finish_reason == "length" || std::ranges::any_of(output, [](const auto& item) {
+    return openai_finish_reason(comp) == "length" ||
+           std::ranges::any_of(comp.tool_calls, &ToolCallRecord::incomplete) ||
+           std::ranges::any_of(output, [](const auto& item) {
                return item.kind == ResponseOutputItem::Kind::FunctionCall && !item.completed;
            });
 }
@@ -1553,11 +1706,7 @@ std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
     w.end_obj();
     if (!comp.logprobs.empty()) { write_openai_chat_logprobs(w, comp.logprobs); }
     w.key("finish_reason");
-    const std::string_view fr =
-        (!comp.tool_calls.empty() && comp.finish_reason == "stop")
-            ? std::string_view("tool_calls")
-            : std::string_view(comp.finish_reason);
-    w.val_str(fr);
+    w.val_str(openai_finish_reason(comp));
     w.end_obj();
     w.end_arr();
     w.key("usage");
@@ -1592,11 +1741,7 @@ std::string encode_openai_completions_response(const CanonicalCompletion& comp) 
     w.val_str(comp.content);
     if (!comp.logprobs.empty()) { write_openai_completions_logprobs(w, comp.logprobs); }
     w.key("finish_reason");
-    const std::string_view eff_finish =
-        (!comp.tool_calls.empty() && comp.finish_reason == "stop")
-            ? std::string_view("tool_calls")
-            : std::string_view(comp.finish_reason);
-    w.val_str(eff_finish);
+    w.val_str(openai_finish_reason(comp));
     w.end_obj();
     w.end_arr();
     w.key("usage");
@@ -1622,7 +1767,11 @@ std::string encode_response_function_call(const ResponseOutputItem& item, std::s
     w.key("call_id");
     w.val_str(item.call.id);
     w.key("name");
-    w.val_str(item.call.name);
+    w.val_str(item.call.wire_name.empty() ? item.call.name : item.call.wire_name);
+    if (!item.call.wire_namespace.empty()) {
+        w.key("namespace");
+        w.val_str(item.call.wire_namespace);
+    }
     w.key("arguments");
     w.val_str(item.call.arguments_json);
     w.end_obj();
@@ -1686,7 +1835,7 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
         w.key("incomplete_details");
         w.begin_obj();
         w.key("reason");
-        w.val_str("max_output_tokens");
+        w.val_str(openai_finish_reason(comp) == "length" ? "max_output_tokens" : "stop_sequence");
         w.end_obj();
     }
     w.key("model");
@@ -1710,8 +1859,9 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
         for (std::size_t i = 0; i < comp.tool_calls.size(); ++i) {
             const auto id = "fc_" + comp.response_id + "_" + std::to_string(i);
             w.val_raw_json(encode_response_function_call(
-                {ResponseOutputItem::Kind::FunctionCall, id, comp.tool_calls[i], true},
-                "completed"));
+                {ResponseOutputItem::Kind::FunctionCall, id, comp.tool_calls[i],
+                 !comp.tool_calls[i].incomplete},
+                comp.tool_calls[i].incomplete ? "incomplete" : "completed"));
         }
     } else {
         for (const auto& item : output) {
@@ -1773,7 +1923,9 @@ std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) 
         w.val_str(comp.reasoning);
         w.end_obj();
     }
-    if (!comp.content.empty() || comp.tool_calls.empty()) {
+    const bool has_calls =
+        std::ranges::any_of(comp.tool_calls, [](const auto& call) { return !call.incomplete; });
+    if (!comp.content.empty() || !has_calls) {
         w.begin_obj();
         w.key("type");
         w.val_str("text");
@@ -1782,6 +1934,7 @@ std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) 
         w.end_obj();
     }
     for (const auto& tc : comp.tool_calls) {
+        if (tc.incomplete) continue;
         w.begin_obj();
         w.key("type");
         w.val_str("tool_use");
@@ -1795,8 +1948,8 @@ std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) 
     }
     w.end_arr();
     w.key("stop_reason");
-    w.val_str(map_anthropic_stop_reason(comp.finish_reason, !comp.tool_calls.empty(),
-                                        !comp.stop_sequence.empty()));
+    w.val_str(
+        map_anthropic_stop_reason(comp.finish_reason, has_calls, !comp.stop_sequence.empty()));
     w.key("stop_sequence");
     if (!comp.stop_sequence.empty()) {
         w.val_str(comp.stop_sequence);
@@ -1858,6 +2011,7 @@ void store_response(ResponseStateStore& store, const CanonicalRequest& request,
                                                    .content           = comp.content,
                                                    .reasoning_content = comp.reasoning,
                                                    .tool_calls        = comp.tool_calls});
+    std::erase_if(rec.conversation_history.back().tool_calls, &ToolCallRecord::incomplete);
     store.put(std::move(rec));
 }
 

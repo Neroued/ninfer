@@ -53,6 +53,10 @@ struct ToolCallRecord {
     std::string id;
     std::string name;
     std::string arguments_json;
+    std::string wire_namespace{};
+    std::string wire_name{};
+    // An interrupted generation may carry a committed JSON prefix, never executable input.
+    bool incomplete = false;
 };
 
 struct ContentPart {
@@ -165,6 +169,8 @@ struct ToolCallDelta {
     std::string arguments_delta;
     bool is_start = false;
     bool is_end   = false;
+    std::string wire_namespace{};
+    std::string wire_name{};
 };
 
 struct TopLogprobEntry {

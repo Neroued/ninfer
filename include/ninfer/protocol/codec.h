@@ -80,6 +80,7 @@ void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
                                std::uint32_t output_tokens,
                                std::string_view stop_sequence = {});
 
+[[nodiscard]] std::string_view openai_finish_reason(const CanonicalCompletion& comp) noexcept;
 [[nodiscard]] std::string_view map_anthropic_stop_reason(std::string_view canonical_reason,
                                                          bool has_tool_calls,
                                                          bool stopped_by_sequence = false) noexcept;

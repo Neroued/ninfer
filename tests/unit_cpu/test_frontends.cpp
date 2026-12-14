@@ -227,14 +227,15 @@ TEST_CASE("QwenOutputDecoder: strict <think> boundary, pure XML token-by-token s
     {
         auto dec = fe->create_output_decoder(req, &pp);
         const std::string raw =
-            "thinking step</think>\n\n"
+            "thinking step\n</think>\n\n"
             "Sure!\n"
             "<tool_call>\n"
             "<function=write_file>\n"
             "<parameter=zip>\n00123\n</parameter>\n"
             "<parameter=flag>\ntrue\n</parameter>\n"
             "<parameter=empty>\nnull\n</parameter>\n"
-            "<parameter=code>\nline1 \xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x9A\x80\nif tag == \"</parameter>\":\n    pass\n</parameter>\n"
+            "<parameter=code>\nline1 \xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x9A\x80\nif tag == "
+            "\"</parameter>\":\n    pass\n</parameter>\n"
             "<parameter=count>\n42\n</parameter>\n"
             "<parameter=free>\n{\"a\":1}\n</parameter>\n"
             "</function>\n"
@@ -282,8 +283,9 @@ TEST_CASE("QwenOutputDecoder: strict <think> boundary, pure XML token-by-token s
     //    fabricating a coerced string or throwing!
     {
         auto dec = fe->create_output_decoder(req, &pp);
-        (void)dec->feed_text("ok</think>\n\n<tool_call>\n<function=write_file>\n"
-                             "<parameter=count>\nnot_an_int\n</parameter>\n</function>\n</tool_call>");
+        (void)dec->feed_text(
+            "ok\n</think>\n\n<tool_call>\n<function=write_file>\n"
+            "<parameter=count>\nnot_an_int\n</parameter>\n</function>\n</tool_call>");
         (void)dec->finish();
         CHECK(dec->completed_tool_calls().empty());
     }
@@ -584,6 +586,366 @@ TEST_CASE("Sampling overrides preserve explicit zeros independently of the rende
     }
 }
 
+TEST_CASE("Qwen tool JSON preserves prompt member order without planning defaults") {
+    const auto chat = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
+        "tools":[{"type":"function","function":{"parameters":{"type":"object"},"strict":false,
+        "description":"","name":"run","extra":1}},{"type":"function","function":{"name":"ping"}}]})");
+    const auto messages =
+        parse_anthropic_messages_request(R"({"messages":[{"role":"user","content":"go"}],
+        "tools":[{"input_examples":[{"n":1}],"name":"count","strict":true,
+        "input_schema":{"type":"object","additionalProperties":false}}]})");
+    const auto responses = parse_openai_responses_request(R"({"input":"go","tools":[
+        {"type":"function","strict":false,"name":"ping","parameters":null}]})");
+    for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
+        auto fe              = make_qwen_text_frontend(cfg);
+        const auto functions = [&](const CanonicalRequest& req) {
+            const auto prompt = fe->prepare_prompt(req).rendered_prompt;
+            auto pos          = prompt.find("<tools>\n");
+            REQUIRE(pos != prompt.npos);
+            pos += 8;
+            std::vector<std::string> result;
+            while (!std::string_view(prompt).substr(pos).starts_with("</tools>")) {
+                auto end = prompt.find('\n', pos);
+                REQUIRE(end != prompt.npos);
+                auto doc = ninfer::json::Doc::parse(prompt.substr(pos, end - pos));
+                result.push_back(doc.ptr("/function").dump());
+                pos = end + 1;
+            }
+            return result;
+        };
+        CHECK(
+            functions(chat) ==
+            std::vector<std::string>{
+                R"({"parameters":{"type":"object"},"strict":false,"description":"","name":"run"})",
+                R"({"name":"ping"})"});
+        CHECK(
+            functions(messages) ==
+            std::vector<std::string>{
+                R"({"input_examples":[{"n":1}],"name":"count","strict":true,"parameters":{"type":"object","additionalProperties":false}})"});
+        CHECK(functions(responses) ==
+              std::vector<std::string>{R"({"strict":false,"name":"ping"})"});
+    }
+}
+
+TEST_CASE("Responses namespace survives history, tool choice, generated items and SSE") {
+    const auto req = parse_openai_responses_request(R"({
+        "input":[{"role":"user","content":"go"},
+            {"type":"function_call","call_id":"a","namespace":"mcp__clock","name":"now","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","namespace":"mcp__clock","name":"now","output":"12:00"}],
+        "tools":[{"type":"namespace","name":"mcp__clock","description":"Clock service","tools":[
+            {"type":"function","name":"now","description":"Time","strict":false}]}],
+        "tool_choice":{"type":"function","namespace":"mcp__clock","name":"now"},
+        "enable_thinking":false})");
+    REQUIRE(req.tools.size() == 1);
+    CHECK(req.tools[0].wire_namespace == "mcp__clock");
+    CHECK(req.tools[0].wire_name == "now");
+    CHECK(req.tools[0].name == "mcp__clock__now");
+    CHECK(req.tools[0].description == "Clock service\n\nTime");
+    CHECK(req.messages[1].tool_calls[0].name == req.tools[0].name);
+    CHECK(req.messages[2].name == req.tools[0].name);
+    CHECK(ninfer::json::Doc::parse(req.input_items[1].json_utf8).ptr("/name").as_string() == "now");
+    REQUIRE(req.tool_choice.allowed_names);
+    CHECK(*req.tool_choice.allowed_names == std::vector<std::string>{req.tools[0].name});
+    auto fe       = make_qwen_text_frontend({});
+    const auto pp = fe->prepare_prompt(req);
+    CHECK(pp.rendered_prompt.find("<function=mcp__clock__now>") != std::string::npos);
+    auto decoder = fe->create_output_decoder(req, &pp);
+    SseStreamEmitter emitter(ApiFormat::OpenAiResponses, "r", "q", 1);
+    std::string events;
+    for (const auto& delta :
+         decoder->feed_text("<tool_call>\n<function=mcp__clock__now>\n</function>\n</tool_call>"))
+        emitter.emit_delta(events, delta);
+    for (const auto& delta : decoder->finish_for_response(false)) emitter.emit_delta(events, delta);
+    CanonicalCompletion comp;
+    comp.response_id = "r";
+    comp.tool_calls  = decoder->completed_tool_calls();
+    REQUIRE(comp.tool_calls.size() == 1);
+    emitter.emit_finish(events, comp);
+    CHECK(events.find("mcp__clock__now") == events.npos);
+    std::size_t named = 0;
+    std::string_view wire(events);
+    while (!wire.empty()) {
+        const auto data = wire.find("\ndata: ") + 7;
+        const auto end  = wire.find("\n\n");
+        REQUIRE(end != wire.npos);
+        auto event      = ninfer::json::Doc::parse(wire.substr(data, end - data));
+        const auto type = event.ptr("/type").as_string();
+        if (type == "response.output_item.added" || type == "response.output_item.done" ||
+            type == "response.function_call_arguments.done") {
+            auto item = event.root().contains("item") ? event.ptr("/item") : event.root();
+            CHECK(item.at("name").as_string() == "now");
+            CHECK(item.at("namespace").as_string() == "mcp__clock");
+            ++named;
+        }
+        wire.remove_prefix(end + 2);
+    }
+    CHECK(named == 3);
+    const auto final = ninfer::json::Doc::parse(encode_openai_responses_response(comp));
+    CHECK(final.ptr("/output/0/name").as_string() == "now");
+    CHECK(final.ptr("/output/0/namespace").as_string() == "mcp__clock");
+    InMemoryResponseStore store;
+    store_response(store, req, comp);
+    const auto next = parse_openai_responses_request(
+        std::string(
+            R"({"previous_response_id":"r","input":[{"type":"function_call_output","call_id":")") +
+            comp.tool_calls[0].id +
+            R"(","name":"now","namespace":"mcp__clock","output":"12:01"}]})",
+        &store);
+    CHECK_NOTHROW((void)fe->prepare_prompt(next));
+    auto mismatch             = req;
+    mismatch.messages[2].name = "different";
+    CHECK_THROWS_AS((void)fe->prepare_prompt(mismatch), ninfer::RequestError);
+}
+
+TEST_CASE("Tool result order follows the preceding calls without rewriting wire items") {
+    auto responses = parse_openai_responses_request(R"({"input":[{"role":"user","content":"go"},
+        {"type":"function_call","call_id":"a","name":"A","arguments":"{}"},
+        {"type":"function_call","call_id":"b","name":"B","arguments":"{}"},
+        {"type":"function_call_output","call_id":"b","output":"second-result"},
+        {"type":"function_call_output","call_id":"a","output":"first-result"}]})");
+    auto messages = parse_anthropic_messages_request(R"({"messages":[{"role":"user","content":"go"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"A","input":{}},
+                                       {"type":"tool_use","id":"b","name":"B","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"second-result"},
+                                  {"type":"tool_result","tool_use_id":"a","content":"first-result"}]}]})");
+    auto chat = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"},
+        {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"A","arguments":"{}"}},
+                                          {"id":"b","function":{"name":"B","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"b","content":"second-result"},
+        {"role":"tool","tool_call_id":"a","content":"first-result"}]})");
+    for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
+        auto fe = make_qwen_text_frontend(cfg);
+        for (auto req : {responses, messages, chat}) {
+            const auto prompt = fe->prepare_prompt(req).rendered_prompt;
+            REQUIRE(prompt.find("second-result") != prompt.npos);
+            CHECK(prompt.find("first-result") < prompt.find("second-result"));
+            for (const auto* id : {"b", "unknown", ""}) {
+                req.messages.back().tool_call_id = id;
+                CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+            }
+            req.messages.back().tool_call_id = "a";
+            req.messages.insert(req.messages.begin() + 2,
+                                ChatMessage{.role = "user", .content = "other"});
+            CHECK_THROWS_AS((void)fe->prepare_prompt(req), ninfer::RequestError);
+        }
+    }
+    CHECK(
+        ninfer::json::Doc::parse(responses.input_items[3].json_utf8).ptr("/call_id").as_string() ==
+        "b");
+}
+
+TEST_CASE("Client stops see only the answer and constrained reasoning waits for its whole close") {
+    auto fe = make_qwen_text_frontend({});
+    for (const auto& req :
+         {parse_openai_chat_request(
+              R"({"messages":[{"role":"user","content":"go"}],"stop":"Question:"})"),
+          parse_anthropic_messages_request(
+              R"({"messages":[{"role":"user","content":"go"}],"stop_sequences":["Question:"]})")}) {
+        const auto pp          = fe->prepare_prompt(req);
+        const std::string text = "Question: plan</think>\n\nanswerQuestion:ignored";
+        for (std::size_t split = 0; split <= text.size(); ++split) {
+            auto dec = fe->create_output_decoder(req, &pp);
+            std::string answer, reasoning;
+            for (auto part : {text.substr(0, split), text.substr(split)}) {
+                for (const auto& delta : dec->feed_text(part)) {
+                    answer += delta.content_delta;
+                    reasoning += delta.reasoning_delta;
+                }
+            }
+            (void)dec->finish();
+            CHECK(dec->stopped_by_stop_string());
+            CHECK(dec->matched_stop_string() == "Question:");
+            CHECK(answer == "answer");
+            CHECK(reasoning == "Question: plan");
+        }
+        auto eos = fe->create_output_decoder(req, &pp);
+        (void)eos->feed_text("Question: plan<|im_end|>ignored");
+        (void)eos->finish();
+        CHECK(eos->stopped_by_stop_string());
+        CHECK(eos->matched_stop_string().empty());
+        CHECK(eos->accumulated_reasoning() == "Question: plan");
+    }
+    const auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
+        "response_format":{"type":"json_object"}})");
+    const auto pp  = fe->prepare_prompt(req);
+    const std::string thought = "Quote </think> here\n</think>\nmore";
+    const auto text           = thought + "\n</think>\n\n\n{}";
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+        auto dec = fe->create_output_decoder(req, &pp);
+        (void)dec->feed_text(text.substr(0, i));
+        (void)dec->feed_text(text.substr(i));
+        (void)dec->finish();
+        CHECK(dec->accumulated_reasoning() == thought);
+        CHECK(dec->accumulated_content() == "\n{}");
+    }
+}
+
+TEST_CASE("Nullable string tool arguments distinguish bare null at every stream split") {
+    auto fe                 = make_qwen_text_frontend({});
+    auto req                = parse_openai_chat_request(R"({
+        "messages":[{"role":"user","content":"go"}],"enable_thinking":false,
+        "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",
+        "properties":{"body":{"anyOf":[{"type":"string"},{"type":"null"}]},
+        "listed":{"type":["string","null"]},"plain":{"type":"string"},
+        "mixed":{"type":["string","number"]}}}}}]})");
+    const std::string start = "<tool_call>\n<function=f>\n<parameter=";
+    const std::string end   = "</parameter>\n</function>\n</tool_call>";
+    for (const bool constrained : {false, true}) {
+        req.tool_constraints = constrained ? ToolStrictLevel::Function : ToolStrictLevel::Auto;
+        auto pp              = fe->prepare_prompt(req);
+        const auto check     = [&](const std::string& bytes, const std::string& expected) {
+            for (std::size_t split = 0; split <= bytes.size(); ++split) {
+                CAPTURE(constrained);
+                CAPTURE(split);
+                CAPTURE(bytes);
+                auto dec = fe->create_output_decoder(req, &pp);
+                std::string streamed;
+                const auto collect = [&](const auto& deltas) {
+                    for (const auto& delta : deltas)
+                        if (delta.tool_delta) streamed += delta.tool_delta->arguments_delta;
+                };
+                collect(dec->feed_text(std::string_view(bytes).substr(0, split)));
+                collect(dec->feed_text(std::string_view(bytes).substr(split)));
+                collect(dec->finish_for_response(false));
+                REQUIRE(dec->completed_tool_calls().size() == 1);
+                CHECK(dec->schema_mismatch_arguments() == 0);
+                CHECK(dec->completed_tool_calls()[0].arguments_json == expected);
+                CHECK(streamed == expected);
+            }
+        };
+        for (const std::string value :
+             {"null", "NULL", "nUlL", "nul", "nullable", "null value", " null", "null ", "null\n",
+              "\"null\"", "", "{\"a\":1}", "nu中"}) {
+            std::string expected;
+            ninfer::json::Writer writer(expected);
+            writer.begin_obj();
+            writer.key("body");
+            if (value == "null" || value == "NULL" || value == "nUlL")
+                writer.val_null();
+            else
+                writer.val_str(value);
+            writer.end_obj();
+            check(start + "body>\n" + value + "\n" + end, expected);
+        }
+        check(start + "listed>\nnull\n" + end, R"({"listed":null})");
+        check(start + "plain>\nnull\n" + end, R"({"plain":"null"})");
+        check(start + "mixed>\nnull\n" + end, R"({"mixed":"null"})");
+        if (!constrained) {
+            check(start + "body>\r\nnull\r\n" + end, R"({"body":null})");
+            check(start + "body>\nnull\r" + end, R"({"body":"null\r"})");
+        }
+        pp.continuation = start + "body>\nnu";
+        check("ll\n" + end, R"({"body":null})");
+        check("mber\n" + end, R"({"body":"number"})");
+        auto dec = fe->create_output_decoder(req, &pp);
+        std::string partial;
+        for (const auto& delta : dec->feed_text("llx"))
+            if (delta.tool_delta) partial += delta.tool_delta->arguments_delta;
+        CHECK(partial == R"({"body":"nullx)");
+    }
+}
+
+TEST_CASE("Free tool scanning recovers after prose and commits only unambiguous closing tags") {
+    auto fe        = make_qwen_text_frontend({});
+    const auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
+        "enable_thinking":false,"tool_constraints":"auto",
+        "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",
+        "properties":{"text":{"type":"string"}}}}}]})");
+    const auto pp  = fe->prepare_prompt(req);
+    const std::string prose = "Use <tool_call> here. Another <tool_call> example.";
+    const auto raw =
+        prose + "\n<tool_call>\n<function=f>\n<parameter=text>\n"
+                "Explain </parameter>\n</function> here\n</parameter>\n</function>\n</tool_call>";
+    for (std::size_t i = 0; i <= raw.size(); ++i) {
+        auto dec = fe->create_output_decoder(req, &pp);
+        (void)dec->feed_text(raw.substr(0, i));
+        (void)dec->feed_text(raw.substr(i));
+        (void)dec->finish_for_response(false);
+        CHECK(dec->accumulated_content() == prose);
+        REQUIRE(dec->completed_tool_calls().size() == 1);
+        CHECK(dec->completed_tool_calls()[0].arguments_json ==
+              R"({"text":"Explain </parameter>\n</function> here"})");
+    }
+}
+
+TEST_CASE("Non-strict mismatches remain JSON and invalid output stays non-executable") {
+    auto fe  = make_qwen_text_frontend({});
+    auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
+        "enable_thinking":false,"tools":[{"type":"function","function":{"name":"f",
+        "parameters":{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}}}]})");
+    const std::string call = "<tool_call>\n<function=f>\n";
+    const std::string end  = "</function>\n</tool_call>";
+    for (const auto mode :
+         {ToolStrictLevel::Auto, ToolStrictLevel::Function, ToolStrictLevel::Parameter}) {
+        req.tool_constraints = mode;
+        const auto pp        = fe->prepare_prompt(req);
+        for (const std::string value : {"\"tomorrow\"", "oops", "True"}) {
+            auto dec = fe->create_output_decoder(req, &pp);
+            (void)dec->feed_text(call + end + "\n" + call + "<parameter=n>\n" + value +
+                                 "\n</parameter>\n" + end);
+            (void)dec->finish_for_response(false);
+            const auto& calls = dec->completed_tool_calls();
+            REQUIRE_FALSE(calls.empty());
+            CHECK(calls[0].arguments_json == "{}");
+            if (value == "\"tomorrow\"" && mode != ToolStrictLevel::Parameter) {
+                CHECK(dec->tool_output_status() == ToolOutputStatus::Ok);
+                CHECK(dec->schema_mismatch_arguments() == 1);
+                REQUIRE(calls.size() == 2);
+                CHECK(calls[1].arguments_json == R"({"n":"tomorrow"})");
+            } else {
+                CHECK(dec->tool_output_status() == ToolOutputStatus::Malformed);
+                CHECK(calls.size() == 1);
+            }
+        }
+    }
+}
+
+TEST_CASE("Truncated tool records match streamed prefixes including stable parallel call IDs") {
+    auto fe  = make_qwen_text_frontend({});
+    auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
+        "enable_thinking":false,"tools":[{"type":"function","function":{"name":"f",
+        "parameters":{"type":"object","properties":{"text":{"type":"string"}}}}}]})");
+    const std::string header = "<tool_call>\n<function=f>\n";
+    const std::string full   = header + "</function>\n</tool_call>\n";
+    for (const bool stopped : {false, true}) {
+        if (stopped) {
+            req.tool_constraints      = ToolStrictLevel::Auto;
+            req.sampling.stop_strings = {"STOP"};
+        }
+        const auto pp = fe->prepare_prompt(req);
+        for (const auto& previous : {std::string{}, full}) {
+            for (auto suffix : {"", "\n", "\n<", "\n</para", "\n</parameter"}) {
+                const auto text = previous + header + "<parameter=text>\nabc" + suffix +
+                                  (stopped ? "STOPignored" : "");
+                auto dec = fe->create_output_decoder(req, &pp);
+                std::string id, prefix;
+                bool closed = false;
+                for (char c : text) {
+                    for (const auto& delta : dec->feed_text({&c, 1})) {
+                        if (!delta.tool_delta) continue;
+                        const auto& td = *delta.tool_delta;
+                        if (td.is_start) {
+                            id = td.id;
+                            prefix.clear();
+                        }
+                        prefix += td.arguments_delta;
+                        closed = td.is_end;
+                    }
+                }
+                (void)dec->finish_for_response(!stopped);
+                CHECK(dec->stopped_by_stop_string() == stopped);
+                CHECK_FALSE(closed);
+                REQUIRE(dec->completed_tool_calls().size() == (previous.empty() ? 1 : 2));
+                const auto& last = dec->completed_tool_calls().back();
+                CHECK(last.incomplete);
+                CHECK(last.id == id);
+                CHECK(last.arguments_json == R"({"text":"abc)");
+                CHECK(last.arguments_json == prefix);
+            }
+        }
+    }
+}
+
 TEST_CASE("Qwen JSON and tool branches survive streaming and continuation") {
     for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
         auto fe  = make_qwen_text_frontend(cfg);
@@ -667,12 +1029,16 @@ TEST_CASE("Qwen JSON and tool branches survive streaming and continuation") {
         for (bool interrupted : {false, true}) {
             auto decoder = fe->create_output_decoder(req, &pp);
             (void)decoder->feed_text(start + middle);
+            (void)decoder->finish_for_response(interrupted);
             if (interrupted) {
-                CHECK_NOTHROW((void)decoder->finish_for_response(true));
+                REQUIRE(decoder->completed_tool_calls().size() == 1);
+                CHECK(decoder->completed_tool_calls().front().incomplete);
+                CHECK(decoder->completed_tool_calls().front().arguments_json == "{");
+                CHECK(decoder->tool_output_status() == ToolOutputStatus::Incomplete);
             } else {
-                CHECK_THROWS_AS((void)decoder->finish_for_response(false), std::runtime_error);
+                CHECK(decoder->tool_output_status() == ToolOutputStatus::Malformed);
+                CHECK(decoder->completed_tool_calls().empty());
             }
-            CHECK(decoder->completed_tool_calls().empty());
         }
         for (const auto& invalid : {start + middle + end, start + "bad", start + middle + "wrong",
                                     std::string("<tool_call><function=unknown>")}) {

@@ -204,7 +204,7 @@ void SseStreamEmitter::emit_response_tool(std::string& out, const ToolCallDelta&
         close_response_text(out);
         resp_output_.push_back({ItemKind::FunctionCall,
                                 "fc_" + response_id_ + "_" + std::to_string(delta.index),
-                                {delta.id, delta.name, {}}});
+                                {delta.id, delta.name, {}, delta.wire_namespace, delta.wire_name}});
     }
     const auto it = resp_tool_indices_.find(delta.index);
     if (it == resp_tool_indices_.end()) return;
@@ -226,7 +226,11 @@ void SseStreamEmitter::emit_response_tool(std::string& out, const ToolCallDelta&
         w.val_str(response_id_);
         if (item.completed) {
             w.key("name");
-            w.val_str(item.call.name);
+            w.val_str(item.call.wire_name.empty() ? item.call.name : item.call.wire_name);
+            if (!item.call.wire_namespace.empty()) {
+                w.key("namespace");
+                w.val_str(item.call.wire_namespace);
+            }
             w.key("arguments");
             w.val_str(item.call.arguments_json);
         } else {
@@ -298,9 +302,7 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
     if (!started_) emit_start(out, comp.usage.prompt_tokens, comp.usage.cached_tokens);
     finished_ = true;
 
-    const std::string eff_finish =
-        (!comp.tool_calls.empty() && comp.finish_reason == "stop") ? "tool_calls"
-                                                                   : comp.finish_reason;
+    const auto eff_finish = openai_finish_reason(comp);
 
     switch (api_) {
     case ApiFormat::OpenAiChat: {
@@ -335,7 +337,7 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
             if (detail::needs_response_message(comp))
                 emit_response_text(out, ItemKind::Message, comp.content);
         }
-        close_response_text(out, comp.finish_reason != "length");
+        close_response_text(out, eff_finish != "length");
         append_openai_responses_sse_completed(out, comp, resp_output_, resp_seq_no_++);
         break;
     case ApiFormat::AnthropicMessages:

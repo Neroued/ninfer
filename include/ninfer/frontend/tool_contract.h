@@ -38,6 +38,9 @@ struct ToolCallOutputContract {
         std::string schema_json;
         bool strict = false;
         std::vector<Parameter> parameters{};
+        // Local decoder metadata only. The grammar uses the lowered name.
+        std::string wire_namespace{};
+        std::string wire_name{};
     };
 
     bool required    = false;
@@ -52,11 +55,10 @@ struct ToolCallOutputContract {
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const protocol::ToolDefinition> tools);
 
-[[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
-select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,
-                          const protocol::ToolChoice& choice,
-                          protocol::ToolStrictLevel server_strict_level =
-                              protocol::ToolStrictLevel::Auto);
+[[nodiscard]] std::shared_ptr<const ToolCallOutputContract> select_tool_call_contract(
+    const std::shared_ptr<const ToolCallOutputContract>& declarations,
+    const protocol::ToolChoice& choice,
+    protocol::ToolStrictLevel strict_level = protocol::ToolStrictLevel::Function);
 
 // Globally unique high-entropy OpenAI-compatible tool call identifier: "call_<24 alnum>".
 [[nodiscard]] std::string new_tool_call_id();

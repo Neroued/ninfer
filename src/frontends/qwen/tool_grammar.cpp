@@ -102,7 +102,7 @@ xgrammar::Grammar build_qwen_tool_xgrammar(const Contract& contract,
                 &builder,
                 xgrammar::StringConstraints({}, 0, -1, {std::string(kParameterEnd)}, false));
             xgrammar::XMLToolCallingConverter json_codec(std::nullopt, std::nullopt, true,
-                                                         std::nullopt);
+                                                         text::kMaxJsonWhitespace);
             const auto json_v =
                 xgrammar::SubGrammarAdder::Apply(&builder, json_codec.ConvertJSONValue());
             const auto wrap_value = [&](std::int32_t val_rule) {

@@ -75,6 +75,11 @@ struct DeviceFabricInfo {
 [[nodiscard]] const DeviceFabricInfo& probe_device_fabric(std::int32_t device_id);
 [[nodiscard]] Locality derive_default_locality(const DeviceFabricInfo& fabric) noexcept;
 
+// Platform-neutral profiler capture range hooks (e.g. cudaProfilerStart/Stop for nsys).
+void profiler_start() noexcept;
+void profiler_stop() noexcept;
+void device_synchronize(std::int32_t device_id) noexcept;
+
 struct DeviceProperties {
     std::int32_t device_id       = 0;
     std::string name;

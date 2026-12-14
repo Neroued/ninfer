@@ -26,6 +26,10 @@ if(TARGET ninfer_device)
   add_executable(ninfer-serve ninfer_serve_main.cpp)
   target_link_libraries(ninfer-serve PRIVATE ninfer_runtime ninfer_device)
   ninfer_apply_warnings(ninfer-serve)
+
+  add_executable(ninfer-bench ninfer_bench_main.cpp)
+  target_link_libraries(ninfer-bench PRIVATE ninfer_runtime ninfer_device)
+  ninfer_apply_warnings(ninfer-bench)
 endif()
 
 add_executable(ninfer-worker ninfer_worker_main.cpp)

@@ -674,6 +674,10 @@ void write_step_metrics_json(json::Writer& w, const StepMetricsSnapshot& snap) {
         w.val_f64(entry.bucket.min_latency_ms());
         w.key("latency_max_ms");
         w.val_f64(entry.bucket.max_latency_ms());
+        w.key("busy_cadence_ns");
+        w.val_u64(entry.bucket.busy_cadence_ns);
+        w.key("total_latency_ns");
+        w.val_u64(entry.bucket.total_latency_ns);
         w.key("steady_steps");
         w.val_u64(entry.bucket.steady_steps);
         w.key("steady_tokens");

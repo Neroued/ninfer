@@ -144,6 +144,9 @@ public:
     [[nodiscard]] std::uint32_t limit(runtime::ExecutionMember, std::span<const Unit>,
                                       std::uint32_t begin, std::uint32_t end,
                                       std::uint32_t capacity) const;
+    [[nodiscard]] std::uint32_t limit_after(runtime::ExecutionMember, std::span<const Unit>,
+                                            std::uint32_t begin, std::uint32_t end,
+                                            std::uint32_t capacity) const;
     [[nodiscard]] WindowUse reserve(runtime::ExecutionMember, std::shared_ptr<const WindowPlan>);
     void submitted(std::uint64_t id, runtime::ExecutionTicket);
     void consumed(std::uint64_t id, bool complete);

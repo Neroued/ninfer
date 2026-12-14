@@ -1,5 +1,6 @@
 #include "models/qwen4/session/internal.h"
 #include "core/paged_kv_geometry.h"
+#include "runtime/engine/context_cache/capture_policy.h"
 
 #include <algorithm>
 
@@ -183,6 +184,40 @@ std::uint32_t SessionImpl::window_end(const Sequence& s, std::uint32_t begin,
         end = vision_window.limit(member(s), s.request->vision->units, begin,
                                   std::min(end, s.request->summary.prompt_tokens),
                                   plan.vision_max_features);
+    return end;
+}
+
+std::uint32_t SessionImpl::prefetch_window_end(const Sequence& s, std::uint32_t begin,
+                                               std::uint32_t end) const {
+    if (begin >= end) return begin;
+    end = std::min(end, begin + shape.prefill_chunk);
+    if (s.request->vision && begin < s.request->summary.prompt_tokens)
+        end = vision_window.limit_after(member(s), s.request->vision->units, begin,
+                                        std::min(end, s.request->summary.prompt_tokens),
+                                        plan.vision_max_features);
+    if (end <= begin) return begin;
+    const bool reserved_here = s.capture && s.next_capture < s.captures.size() &&
+                               s.captures[s.next_capture].frontier == begin;
+    if (s.capture && s.next_capture < s.captures.size() &&
+        s.captures[s.next_capture].frontier > begin)
+        return std::min(end, s.captures[s.next_capture].frontier);
+    if (s.phase == Phase::Prefill && !s.recovery_peak && s.request->summary.publish_continuation) {
+        std::size_t next_index = s.next_capture;
+        while (next_index < s.captures.size() && s.captures[next_index].frontier <= begin)
+            ++next_index;
+        const auto next_capture = next_index < s.captures.size()
+                                      ? std::optional{s.captures[next_index].frontier}
+                                      : std::nullopt;
+        const auto& advice      = s.request->prompt.context_cache;
+        const auto last_saved   = reserved_here ? begin : s.last_saved;
+        if (advice.automatic_checkpoints && end > s.last_intermediate_attempt) {
+            const auto point = runtime::intermediate_capture(begin, end, last_saved, next_capture,
+                                                             advice.semantic_boundaries,
+                                                             plan.checkpoint_interval);
+            if (point && s.request->can_checkpoint(*point)) end = std::min(end, *point);
+        }
+        if (next_capture) end = std::min(end, *next_capture);
+    }
     return end;
 }
 

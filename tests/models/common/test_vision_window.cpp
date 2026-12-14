@@ -83,10 +83,26 @@ int main() {
                 "rank-major output must scatter into chronological token positions");
         const r::ExecutionMember a{{1, 1}, {{0}, 1}}, b{{2, 1}, {{1}, 1}};
         v::Window window;
-        require(window.limit(a, units, 0, 20, 5) == 14, "capacity limits the next prefill range");
+        require(window.limit(a, units, 0, 20, 5) == 14 &&
+                    window.limit_after(a, units, 0, 20, 5) == 14,
+                "capacity limits the next prefill range");
         const auto first = window.reserve(a, plan);
         require(first.produce && !window.available(b), "window has one producer");
-        require(window.limit(b, units, 0, 20, 5) == 3, "other requests may consume preceding text");
+        require(window.limit(b, units, 0, 20, 5) == 3 &&
+                    window.limit_after(b, units, 0, 20, 5) == 3,
+                "other requests may consume preceding text");
+        // Before active window finishes (begin < consume_end = 10), lookahead stays blocked at 14.
+        require(window.limit(a, units, 6, 20, 5) == 14 &&
+                    window.limit_after(a, units, 6, 20, 5) == 14,
+                "incomplete active window must keep blocking later units");
+        // Once current chunk reaches consume_end (begin >= 10), lookahead sees the released window.
+        const std::vector<v::Unit> after_units{
+            {0, 0, 0, 8, 3, 2, 8},  {1, 0, 0, 12, 7, 3, 20}, {2, 0, 0, 8, 10, 2, 8},
+            {3, 0, 0, 12, 14, 3, 20}, {4, 0, 0, 8, 18, 2, 8}};
+        require(window.limit(a, after_units, 10, 20, 5) == 10 &&
+                    window.limit_after(a, after_units, 10, 20, 5) == 18 &&
+                    window.limit_after(b, after_units, 10, 20, 5) == 10,
+                "completed active window must release for the owner's lookahead only");
         window.submitted(first.id, r::ExecutionTicket{.epoch = {1}, .id = 1});
         window.consumed(first.id, false);
         window.retired(r::ExecutionTicket{.epoch = {1}, .id = 1});

@@ -268,6 +268,8 @@ public:
     [[nodiscard]] std::uint32_t pool_count() const noexcept;
     [[nodiscard]] std::uint32_t window_end(const Sequence&, std::uint32_t begin,
                                            std::uint32_t end) const;
+    [[nodiscard]] std::uint32_t prefetch_window_end(const Sequence&, std::uint32_t begin,
+                                                    std::uint32_t end) const;
     [[nodiscard]] std::uint32_t unit_end(const Sequence&, ExecutionUnitKind, std::uint32_t) const;
     [[nodiscard]] BindingPlan plan_binding(const RequestBasePlan&, runtime::LaneId,
                                            const SourceCandidate&, const ResumeState*,

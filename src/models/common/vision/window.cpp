@@ -10,6 +10,21 @@ namespace {
 bool same(runtime::ExecutionMember a, runtime::ExecutionMember b) {
     return a.sequence == b.sequence && a.residency == b.residency;
 }
+
+std::uint32_t limit_units(std::span<const Unit> units, std::uint32_t begin, std::uint32_t end,
+                          std::uint32_t capacity, bool has_active, bool owner_available,
+                          std::uint32_t consume_end) {
+    std::uint32_t used = 0;
+    const auto first   = std::lower_bound(units.begin(), units.end(), begin,
+                                          [](const Unit& unit, auto p) { return unit.end() <= p; });
+    for (auto it = first; it != units.end() && it->token_begin < end; ++it) {
+        const bool blocked = has_active && (!owner_available || it->token_begin >= consume_end);
+        if (blocked || (!has_active && it->features > capacity - used))
+            return std::max(begin, it->token_begin);
+        used += it->features;
+    }
+    return end;
+}
 } // namespace
 
 void validate_units(std::span<const Unit> units, std::uint32_t capacity,
@@ -105,17 +120,16 @@ const WindowUse* Window::current() const noexcept { return active_ ? &*active_ :
 
 std::uint32_t Window::limit(runtime::ExecutionMember owner, std::span<const Unit> units,
                             std::uint32_t begin, std::uint32_t end, std::uint32_t capacity) const {
-    std::uint32_t used = 0;
-    const auto first   = std::lower_bound(units.begin(), units.end(), begin,
-                                          [](const Unit& unit, auto p) { return unit.end() <= p; });
-    for (auto it = first; it != units.end() && it->token_begin < end; ++it) {
-        const bool blocked =
-            active_ && (!available(owner) || it->token_begin >= active_->plan->consume_end);
-        if (blocked || (!active_ && it->features > capacity - used))
-            return std::max(begin, it->token_begin);
-        used += it->features;
-    }
-    return end;
+    return limit_units(units, begin, end, capacity, active_.has_value(), available(owner),
+                       active_ ? active_->plan->consume_end : 0U);
+}
+
+std::uint32_t Window::limit_after(runtime::ExecutionMember owner, std::span<const Unit> units,
+                                  std::uint32_t begin, std::uint32_t end,
+                                  std::uint32_t capacity) const {
+    const bool retiring = active_ && available(owner) && active_->plan->consume_end <= begin;
+    return limit_units(units, begin, end, capacity, active_.has_value() && !retiring,
+                       available(owner), active_ ? active_->plan->consume_end : 0U);
 }
 
 WindowUse Window::reserve(runtime::ExecutionMember owner, std::shared_ptr<const WindowPlan> plan) {

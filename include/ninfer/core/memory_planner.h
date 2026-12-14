@@ -179,7 +179,8 @@ public:
     void finalize_zone3(std::size_t synced_device_bytes, std::size_t synced_host_bytes,
                         std::size_t min_zone3_device_bytes);
 
-    // Phase 3: Measures real post-warmup driver/graph memory growth and checks ceiling/OS invariants.
+    // Measure driver growth and OS headroom. A graph capture that exceeds the device
+    // ceiling fails startup with the measured deficit, preserving the agreed Zone 3 size.
     void reconcile_post_warmup(DeviceMemorySnapshot post_zone3, DeviceMemorySnapshot post_warmup);
 
     [[nodiscard]] const MemoryBudgetReport& report() const noexcept { return report_; }

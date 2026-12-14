@@ -68,28 +68,6 @@ std::size_t compute_warmup_scratch_bytes(const Qwen4ContextLayout& ctx_layout,
     return align_up(cur_off, 256U);
 }
 
-GraphCaptureMemorySpec build_graph_capture_spec(bool enable_graph, bool offload_moe,
-                                                bool split_ple, bool enable_spec,
-                                                bool owns_lm_head, std::uint32_t world_size,
-                                                std::uint32_t local_layers,
-                                                std::uint32_t max_batch_size) {
-    GraphCaptureMemorySpec spec{};
-    spec.enabled      = enable_graph && !offload_moe;
-    spec.local_layers = std::max<std::uint32_t>(1U, local_layers);
-    if (!spec.enabled) { return spec; }
-
-    const auto dec_buckets = common::make_fine_graph_buckets(max_batch_size);
-    const std::uint32_t n_dec =
-        std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(dec_buckets.size()));
-    const std::uint32_t n_modes = enable_spec ? 2U : 1U;
-    // Host/Disk PLE captures Prefix (1) + Suffix per UploadSlot (2) = 3 segments per bucket.
-    const std::uint32_t ple_mult = split_ple ? 3U : 1U;
-    spec.full_trunk_graphs       = n_dec * n_modes * ple_mult;
-    if (world_size > 1U) { spec.zero_source_trunk_graphs = n_dec * n_modes; }
-    if (owns_lm_head) { spec.lightweight_head_graphs = n_dec * n_modes * 4U; }
-    return spec;
-}
-
 std::pair<std::size_t, std::size_t>
 estimate_non_ple_weight_bytes(const artifact::Reader& reader, const Qwen4Config& cfg,
                               const model::ExecutionTopology& topo, model::RankId rank,
@@ -360,6 +338,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     copts.gdn_state_dtype = config.gdn_state_dtype;
     copts.enable_mtp      = enable_mtp;
     copts.enable_dflash   = enable_dflash;
+    if (config.memory.kv_cache_budget) copts.reference_arena_bytes = config.memory.kv_cache_budget;
     ctx_layout            = build_context_layout(model_cfg, topo, config.rank, copts);
 
     const std::uint32_t model_max_pos =
@@ -371,6 +350,11 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         ctx_layout, warm_seqs, config.max_prefill_tokens, provisional_max_ctx);
     const std::size_t provisional_min_zone3 =
         common::compute_min_viable_zone3_bytes(ctx_layout.compiled, warmup_scratch_bytes);
+    const auto reserved_zone3 =
+        std::max(provisional_min_zone3,
+                 common::requested_zone3_bytes(ctx_layout.compiled, rid.kv_cp.size, config));
+
+    const auto decode_buckets = common::make_fine_graph_buckets(config.max_batch_size);
 
     Qwen4LoadOptions lopts{};
     lopts.load_vision           = config.enable_vision && model_cfg.vision.has_value();
@@ -404,19 +388,20 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                 (initial_snap.available_bytes() > pre_w_snap.available_bytes())
                     ? (initial_snap.available_bytes() - pre_w_snap.available_bytes())
                     : 0U;
-            // Geometry-derived reservation for Zone 2 workspace/aux/graphs + minimum Zone 3 KV floor.
-            const std::size_t min_kv_toks = std::max<std::size_t>(
-                config.memory.min_kv_tokens, static_cast<std::size_t>(config.max_batch_size) * 256U);
-            std::size_t kv_bytes_per_block = 0U;
-            for (const auto& tr : ctx_layout.compiled.paged_tracks) {
-                kv_bytes_per_block += tr.record_bytes;
-            }
-            const std::size_t blk_toks = std::max<std::size_t>(1U, ctx_layout.compiled.block_tokens);
-            const std::size_t per_tok_kv =
-                std::max<std::size_t>(1U, (kv_bytes_per_block + blk_toks - 1U) / blk_toks);
-            const std::size_t kv_floor = align_up(
-                std::max(provisional_min_zone3, min_kv_toks * per_tok_kv + (std::size_t{256} << 20)),
-                context::kChunkBytes);
+            // Evaluate the device placement candidate with its own graph keys.
+            const auto device_graphs = common::plan_qwen4_graphs(
+                {config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
+                 rid.pp.rank + 1U == rid.pp.size, decode_buckets},
+                model::PlePlacement::Device, true, ple::kUploadSlotCount);
+            // Keep the existing 256-token-per-row target for automatic KV sizing.
+            const auto batch_blocks = config.max_batch_size * 256U / copts.block_tokens;
+            const auto kv_floor =
+                config.memory.kv_cache_budget
+                    ? reserved_zone3
+                    : std::max(reserved_zone3,
+                               common::zone3_bytes_for_blocks(ctx_layout.compiled, batch_blocks,
+                                                              rid.kv_cp.size,
+                                                              common::kSingleSequenceStateSlabs));
             const std::size_t est_ws = align_up(
                 static_cast<std::size_t>(max_tok) * model_cfg.text.hidden_size * 48U +
                     (std::size_t{256} << 20),
@@ -427,7 +412,9 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                 (std::size_t{192} << 20);
             const std::size_t est_zone2 = est_ws + est_aux;
             const std::size_t dev_needed_without_ple =
-                dev_used + non_ple_dev_bytes + est_zone2 + kv_floor;
+                dev_used + non_ple_dev_bytes + est_zone2 + kv_floor +
+                estimate_graph_driver_reserve(device_graphs.memory) +
+                mem_planner->report().safety_margin_bytes;
             dev_avail_for_ple =
                 (dev_ceil > dev_needed_without_ple) ? (dev_ceil - dev_needed_without_ple) : 0U;
 
@@ -459,12 +446,17 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         if (config.ple_placement == model::PlePlacement::Auto && topo.world_size() > 1U) {
             const auto synced = ple::sync_ple_placement_across_stage(
                 config.endpoint_exchange, topo, config.rank, model_cfg.text, ple_placement);
+            config.ple_placement = to_explicit_ple_placement(synced);
             if (ple_device_assignment.owns_ple_layer && synced != ple_placement) {
                 b_in.requested = to_explicit_ple_placement(synced);
                 ple_decision   = ple::resolve_ple_placement(*ple_params, ple_device_assignment,
                                                             ple_node_sharing, b_in);
                 ple_placement  = ple_decision.placement;
             }
+        }
+        // Preserve the agreed placement on every stage so all ranks run the same warmup waves.
+        if (config.ple_placement == model::PlePlacement::Auto) {
+            config.ple_placement = to_explicit_ple_placement(ple_placement);
         }
         if (ple_device_assignment.owns_ple_layer) {
             lopts.load_device_ple   = (ple_placement == ple::ResolvedPlacement::Device);
@@ -559,10 +551,11 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
 
     const bool split_ple = (ple_driver != nullptr && ple_driver->requires_handoff());
-    const GraphCaptureMemorySpec graph_spec = build_graph_capture_spec(
-        config.enable_graph, offload_moe, split_ple, (enable_mtp || enable_dflash),
-        weights.owns_lm_head, topo.world_size(),
-        static_cast<std::uint32_t>(weights.layers.size()), config.max_batch_size);
+    const auto graph_spec = common::plan_qwen4_graphs(
+                                {config, topo, static_cast<std::uint32_t>(weights.layers.size()),
+                                 weights.owns_lm_head, decode_buckets},
+                                config.ple_placement, weights.owns_ple_layer, ple::kUploadSlotCount)
+                                .memory;
 
     // 5. Allocate Zone 2 fixed metadata & auxiliary buffers.
     const std::uint32_t max_seqs = std::max<std::uint32_t>(config.max_batch_size * 2U, 16U);
@@ -653,7 +646,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                     context::kChunkBytes);
                 ec_bytes = mem_planner->plan_auto_expert_cache(
                     device_memory_snapshot(config.device_id), weights.host_weight_bytes(), est_ws,
-                    graph_spec, provisional_min_zone3);
+                    graph_spec, reserved_zone3);
             }
             init_expert_cache(ec_bytes);
         }
@@ -781,8 +774,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     if (is_vis_producer) {
         const auto mem_snap_pre = device_memory_snapshot(config.device_id);
         const std::size_t avail_for_vision = mem_planner->available_device_for_optional(
-            mem_snap_pre, llm_ws_bytes + backend_staging_dev_bytes, graph_spec,
-            provisional_min_zone3);
+            mem_snap_pre, llm_ws_bytes + backend_staging_dev_bytes, graph_spec, reserved_zone3);
 
         const auto& vcfg_m = *model_cfg.vision;
         const std::size_t bytes_per_feature =

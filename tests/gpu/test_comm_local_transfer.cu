@@ -208,3 +208,32 @@ TEST_CASE("L1 probe_device_fabric and DirectIpc locality priority") {
     b.memory_kind = ninfer::MemoryKind::HostPinned;
     CHECK(dipc->priority_for(a, b) < 0);
 }
+
+TEST_CASE("Direct IPC refuses to certify drain after exporting a live arena") {
+    using namespace ninfer;
+    using namespace ninfer::comm;
+    const auto plugin = TransferBackendRegistry::instance().find("direct_ipc");
+    REQUIRE(plugin);
+    DeviceBuffer arena(0, 4096);
+    auto server = plugin->create();
+    auto client = plugin->create();
+    const TransferPeerKey src{10, 3, 0}, dst{11, 4, 1};
+    TransferWindowHandle window;
+    try {
+        window = server->register_arena(arena.span(), {});
+    } catch (const ArenaUnsupported&) {
+        // WDDM cannot export CUDA IPC. A refused registration must leave no reader.
+        REQUIRE(probe_device_fabric(0).wsl2_wddm);
+        CHECK(server->disconnect_inbound(11, 4) == model::InboundDrainStatus::Drained);
+        return;
+    }
+    const auto offer = client->prepare_connect_offer(dst, src, window);
+    const auto answer = server->accept_peer(src, dst, window, offer);
+    client->connect_peer(dst, src, answer);
+    CHECK(server->disconnect_inbound(11, 4) == model::InboundDrainStatus::Pending);
+    CHECK(server->disconnect_inbound(11, 5) == model::InboundDrainStatus::Drained);
+    client->disconnect_peer(src, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    // Local importer cleanup is not communicated to the exporter by this protocol.
+    CHECK(server->disconnect_inbound(11, 4) == model::InboundDrainStatus::Pending);
+    server->unregister_arena(window);
+}

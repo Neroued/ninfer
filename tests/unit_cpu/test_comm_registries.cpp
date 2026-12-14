@@ -1,5 +1,10 @@
+#include "../../src/comm/transfer/ipc_exports.h"
+#include "../../src/comm/transfer/rdma_credits.h"
+
+#include <algorithm>
+#include <array>
 #include <chrono>
-#include <cstring>
+#include <deque>
 #include <thread>
 #include <doctest.h>
 
@@ -176,6 +181,101 @@ TEST_CASE("CollectiveGroup::accepts_requirement and OwnedSymmetricWindow CPU con
 }
 
 
+namespace {
+
+using namespace ninfer;
+using namespace ninfer::comm;
+
+struct DrainProbe final : TransferBackend {
+    std::string_view name() const noexcept override { return "drain_probe"; }
+    int priority_for(const RankWindowDescriptor&, const RankWindowDescriptor&) const noexcept
+        override { return -1; }
+    TransferWindowHandle register_arena(MemorySpan, Hash128) override { return {}; }
+    void unregister_arena(TransferWindowHandle) noexcept override {}
+    std::vector<std::byte> export_endpoint(TransferWindowHandle) const override { return {}; }
+    void connect_peer(const TransferPeerKey&, const TransferPeerKey&,
+                      std::span<const std::byte>, TransferQoS) override {}
+    void disconnect_peer(const TransferPeerKey&, std::chrono::steady_clock::time_point) override {}
+    TransferTicket submit_batch(const TransferPeerKey&, TransferWindowHandle, TransferDirection,
+                                std::span<const TransferOp>, TransferQoS, void*) override { return {}; }
+    int poll_fd() const noexcept override { return -1; }
+    void poll_completions(std::vector<CompletedTransfer>&) override {}
+    void abort_ticket(TransferTicket) noexcept override {}
+
+    model::InboundDrainStatus disconnect_inbound(std::uint64_t id, std::uint64_t epoch) override {
+        if (id == 42 && epoch == 1) { return model::InboundDrainStatus::Pending; }
+        if (id == 42 && epoch == 2) { throw std::runtime_error("peer failed to drain"); }
+        return model::InboundDrainStatus::Drained;
+    }
+};
+
+struct DrainProbePlugin final : TransferBackendPlugin {
+    std::string_view name() const noexcept override { return "drain_probe"; }
+    int priority_for(const RankWindowDescriptor&, const RankWindowDescriptor&) const noexcept
+        override { return -1; }
+    std::unique_ptr<TransferBackend> create() const override { return std::make_unique<DrainProbe>(); }
+};
+
+} // namespace
+
+TEST_CASE("PD hub requires positive drain confirmation from every backend") {
+    TransferBackendRegistry::instance().register_plugin(std::make_shared<DrainProbePlugin>());
+    PdTransferConfig cfg;
+    cfg.transfer_backends = {"drain_probe", "tcp"};
+    PdTransferHub hub(cfg);
+    CHECK(hub.port_disconnect_inbound(42, 1) == model::InboundDrainStatus::Pending);
+    CHECK(hub.port_disconnect_inbound(42, 2) == model::InboundDrainStatus::Pending);
+    CHECK(hub.port_disconnect_inbound(42, 3) == model::InboundDrainStatus::Drained);
+}
+
+TEST_CASE("Direct IPC exports quarantine the exporting peer incarnation until importer retirement") {
+    IpcExports exports;
+    CHECK(exports.disconnect_inbound(7, 1) == model::InboundDrainStatus::Drained);
+    exports.record({7, 1, 2});
+    CHECK(exports.disconnect_inbound(7, 1) == model::InboundDrainStatus::Pending);
+    CHECK(exports.disconnect_inbound(7, 1) == model::InboundDrainStatus::Pending);
+    CHECK(exports.disconnect_inbound(7, 2) == model::InboundDrainStatus::Drained);
+    CHECK(exports.disconnect_inbound(8, 1) == model::InboundDrainStatus::Drained);
+    exports.record_unattributed();
+    CHECK(exports.disconnect_inbound(8, 1) == model::InboundDrainStatus::Pending);
+}
+
+TEST_CASE("Signaled RDMA reads share CQ capacity and refill only the completing QP") {
+    for (const auto& [cq, a, b] : {std::array{1024U, 512U, 512U}, std::array{7U, 1U, 3U},
+                                   std::array{3U, 8U, 2U}, std::array{1U, 1U, 1U}}) {
+        CAPTURE(cq);
+        CAPTURE(a);
+        CAPTURE(b);
+        RdmaReadCredits credits(cq);
+        credits.add_qp(19, a);
+        credits.add_qp(42, b);
+        std::array<unsigned, 2> depth{};
+        std::deque<std::size_t> accepted;
+        constexpr unsigned reads = 4097;
+        unsigned posted = 0;
+        for (unsigned retired = 0; retired < reads; ++retired) {
+            while (posted < reads) {
+                auto q = credits.acquire();
+                if (!q) { break; }
+                REQUIRE(*q < depth.size());
+                ++depth[*q];
+                REQUIRE(depth[0] <= a);
+                REQUIRE(depth[1] <= b);
+                accepted.push_back(*q);
+                ++posted;
+            }
+            REQUIRE(accepted.size() == std::min({cq, a + b, reads - retired}));
+            // Out-of-order completions across different QPs.
+            const auto slot = retired % 2 ? accepted.front() : accepted.back();
+            if (retired % 2) { accepted.pop_front(); } else { accepted.pop_back(); }
+            --depth[slot];
+            credits.release(slot == 0 ? 19 : 42);
+        }
+        CHECK(accepted.empty());
+        CHECK(posted == reads);
+    }
+}
+
 TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, and bounded disconnect") {
     constexpr std::size_t kArenaBytes = 256ULL * 1024ULL;
     std::vector<std::byte> src_buf(kArenaBytes);
@@ -189,6 +289,10 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
     pcfg.data_bind_host    = "127.0.0.1";
     pcfg.advertised_host   = "127.0.0.1";
     pcfg.staging_ring_mb   = 1;
+    SUBCASE("normal disconnect") {}
+    SUBCASE("nonblocking disconnect while a worker owns the connection") {
+        pcfg.disconnect_deadline_ms = 0;
+    }
 
     ninfer::comm::PdTransferHub p_hub(pcfg);
     ninfer::comm::PdTransferHub d_hub(pcfg);
@@ -237,10 +341,37 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
     bad_cfg.transfer_backends = {"nonexistent_transfer_backend"};
     CHECK_THROWS((void)ninfer::comm::PdTransferHub(bad_cfg));
 
+    const auto drain = [&] {
+        return p_hub.disconnect_inbound(d_key.instance_id, d_key.incarnation_epoch);
+    };
+    if (!pcfg.disconnect_deadline_ms) { CHECK(drain() == model::InboundDrainStatus::Pending); }
     d_hub.disconnect_peer(p_key, std::chrono::steady_clock::now() + std::chrono::seconds(2));
-    CHECK(p_hub.disconnect_inbound(d_key.instance_id, d_key.incarnation_epoch) ==
-          ninfer::model::InboundDrainStatus::Drained);
+    while (drain() == model::InboundDrainStatus::Pending &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(drain() == model::InboundDrainStatus::Drained);
     CHECK_FALSE(d_hub.is_peer_connected(p_key, ninfer::context::StorageTier::Device));
+
+    // A socket connected before disconnect, but without its first pull header,
+    // cannot obtain an arena reader after a positive drain.
+    const TransferPeerKey delayed{303, 1, 0};
+    const auto tier = context::StorageTier::Device;
+    auto delayed_offer = d_hub.prepare_connect_offer(delayed, p_key, tier);
+    auto delayed_answer = p_hub.accept_peer(p_key, delayed, tier, delayed_offer);
+    REQUIRE(d_hub.connect_peer(delayed, p_key, tier, delayed_answer) == "tcp");
+    REQUIRE(p_hub.disconnect_inbound(303, 1) == model::InboundDrainStatus::Drained);
+    const auto late = d_hub.submit_batch(p_key, tier, TransferDirection::ReadFromRemote, ops);
+    done.clear();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (done.empty() && std::chrono::steady_clock::now() < end) {
+        d_hub.poll_completions(done);
+        std::this_thread::yield();
+    }
+    REQUIRE(done.size() == 1);
+    CHECK(done[0].ticket == late);
+    CHECK_FALSE(done[0].ok);
+    CHECK_FALSE(done[0].remote_retired);
 }
 
 

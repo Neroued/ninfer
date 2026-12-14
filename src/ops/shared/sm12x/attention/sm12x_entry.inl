@@ -475,7 +475,8 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
     const std::int32_t Q = v.is_ragged ? v.tokens : (v.tokens * v.batch);
     if (Q <= 0) { return; }
 
-    const auto& hw = target_hw::kChipProfile;
+    auto hw = target_hw::kChipProfile;
+    if (exec.multiprocessor_count() > 0) { hw.sm_count = exec.multiprocessor_count(); }
     const auto ws = common::indexer_workspace(v.geometry, Q, hw.sm_count, hw.l2_bytes);
     auto scope = workspace.scope();
     auto* plan = reinterpret_cast<common::IndexerPlan*>(

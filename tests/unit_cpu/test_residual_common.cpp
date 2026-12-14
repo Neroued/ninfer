@@ -283,8 +283,8 @@ TEST_CASE("SparseBlockIndexer and QSA O(1) workspace and exact FP64 references")
     // QSA Sparse GQA O(1) workspace + Hadamard round-trip check
     const AttentionHeadGeometry qsa_attn{256, 16, 4};
     AttentionKvFormat kv_fmt{}; kv_fmt.k_quant = context::KvQuantFormat::None; kv_fmt.v_quant = context::KvQuantFormat::None; kv_fmt.v_unquantized_dtype = DType::FP16;
-    const auto gqa_ws1  = compute_qsa_sparse_gqa_workspace_bytes(qsa_attn, kv_fmt, 1, 170);
-    const auto gqa_ws64 = compute_qsa_sparse_gqa_workspace_bytes(qsa_attn, kv_fmt, 64, 170);
+    const auto gqa_ws1  = compute_qsa_sparse_gqa_workspace_bytes(qsa_attn, kv_fmt, 1, 1, 1, 0, 170);
+    const auto gqa_ws64 = compute_qsa_sparse_gqa_workspace_bytes(qsa_attn, kv_fmt, 1, 1, 64, 0, 170);
     CHECK(gqa_ws1 > 0);
     CHECK(gqa_ws64 >= gqa_ws1);
 

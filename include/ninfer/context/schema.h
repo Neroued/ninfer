@@ -36,6 +36,9 @@ struct PagedTrackSpec {
     std::vector<PlaneDesc> planes{};
     // Convenience size when planes is omitted (still requires positive bytes).
     std::size_t explicit_record_bytes   = 0;
+    // Number of trailing tokens by which this track's committed writes lag the main prompt frontier
+    // (0 for normal KV/index tracks; 1 for MTP shifted-pair KV/index tracks where pos F-1 depends on token F).
+    std::uint32_t frontier_lag_tokens   = 0;
 };
 
 // One field packed inside the single contiguous per-sequence StateImage.

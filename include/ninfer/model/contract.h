@@ -273,6 +273,10 @@ class ExecutionBackend {
 public:
     virtual ~ExecutionBackend() = default;
 
+    // Optional hook invoked once when the EngineRuntime real-time thread starts so device-backed
+    // implementations can bind their configured execution device ordinal on that thread.
+    virtual void on_execution_thread_start() {}
+
     // Non-blocking domain-wide launch of one collective step envelope.
     virtual void submit_envelope(const CollectiveEnvelope& envelope) = 0;
 

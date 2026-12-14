@@ -69,6 +69,17 @@ struct MaskFillResult {
     // Longest prefix [0..valid_drafts) of proposed drafts that are allowed, accepted, and lead to
     // non-dead subsequent positions. Safe upper bound for speculative verify extent (prevents GPU trap).
     std::uint32_t valid_drafts = 0;
+    // True when the base matcher (position 0) is already terminated before masking.
+    bool terminated_base = false;
+    // True when a per-request grammar/state violation occurred during lookahead (never kills batch).
+    bool state_violated = false;
+};
+
+enum class GrammarAcceptStatus : std::uint8_t {
+    Ok,
+    Terminated,
+    GrammarViolation,
+    StateViolation,
 };
 
 // One immutable vocabulary/compiler per model; one transactional matcher per request.
@@ -82,6 +93,9 @@ public:
                                                std::span<std::uint32_t> words);
     [[nodiscard]] std::uint32_t masks(std::span<const TokenId> drafts,
                                       std::span<std::uint32_t> words);
+    [[nodiscard]] bool is_terminated() const noexcept;
+    [[nodiscard]] GrammarAcceptStatus try_accept(TokenId token) noexcept;
+    [[nodiscard]] GrammarAcceptStatus try_accept(std::span<const TokenId> tokens) noexcept;
     void accept(TokenId token);
     void accept(std::span<const TokenId> tokens);
     void confirm() noexcept;

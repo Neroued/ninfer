@@ -446,6 +446,10 @@ MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
                     }
                 }
             } else {
+                if (position == 0 && impl_->matcher.IsTerminated()) {
+                    result.terminated_base = true;
+                    result.dead_mask |= 1u;
+                }
                 result.active_mask |= (1u << position);
                 std::fill(mask.begin(), mask.end(), 0);
                 mask[0] = 1;
@@ -456,8 +460,11 @@ MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
                 draft < impl_->vocabulary && (mask[draft / 32] & (1u << (draft % 32))) != 0 &&
                 impl_->matcher.AcceptToken(draft)) {
                 ++advanced;
-                if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[draft]))
-                    throw std::logic_error("grammar state mask admitted an invalid draft");
+                if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[draft])) {
+                    result.state_violated = true;
+                    result.dead_mask |= (1u << position);
+                    reachable = false;
+                }
             } else {
                 reachable = false;
             }
@@ -492,7 +499,12 @@ std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatc
     if (!pool || items.size() == 1) {
         for (std::size_t i = 0; i < items.size(); ++i) {
             if (items[i].session) {
-                out[i] = items[i].session->fill_masks_ex(items[i].drafts, items[i].words);
+                try {
+                    out[i] = items[i].session->fill_masks_ex(items[i].drafts, items[i].words);
+                } catch (...) {
+                    out[i].state_violated = true;
+                    out[i].dead_mask |= 1u;
+                }
             }
         }
         return out;
@@ -501,11 +513,10 @@ std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatc
     std::size_t remaining = 0;
     std::mutex done_mu;
     std::condition_variable done_cv;
-    std::exception_ptr first_error;
     std::exception_ptr enqueue_error;
 
-    // BUG-03 / A10: Maintain remaining strictly under done_mu so workers never touch done_mu/done_cv
-    // after the main thread wakes and destroys stack locals, and always drain accepted tasks on throw!
+    // Maintain remaining strictly under done_mu so workers never touch done_mu/done_cv
+    // after the main thread wakes and destroys stack locals, and isolate per-item faults.
     for (std::size_t i = 0; i < items.size(); ++i) {
         {
             std::lock_guard lk(done_mu);
@@ -513,14 +524,15 @@ std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatc
         }
         try {
             pool->enqueue([&, i]() {
-                std::exception_ptr local_err;
                 try {
                     if (items[i].session) {
                         out[i] = items[i].session->fill_masks_ex(items[i].drafts, items[i].words);
                     }
-                } catch (...) { local_err = std::current_exception(); }
+                } catch (...) {
+                    out[i].state_violated = true;
+                    out[i].dead_mask |= 1u;
+                }
                 std::lock_guard lk(done_mu);
-                if (local_err && !first_error) first_error = std::move(local_err);
                 if (--remaining == 0) done_cv.notify_one();
             });
         } catch (...) {
@@ -535,23 +547,50 @@ std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatc
         done_cv.wait(lk, [&]() { return remaining == 0; });
     }
     if (enqueue_error) std::rethrow_exception(enqueue_error);
-    if (first_error) std::rethrow_exception(first_error);
     return out;
+}
+
+bool GrammarSession::is_terminated() const noexcept { return impl_->matcher.IsTerminated(); }
+
+GrammarAcceptStatus GrammarSession::try_accept(std::int32_t token) noexcept {
+    return try_accept(std::span(&token, 1));
+}
+
+GrammarAcceptStatus GrammarSession::try_accept(std::span<const std::int32_t> tokens) noexcept {
+    try {
+        WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
+        for (const auto token : tokens) {
+            if (impl_->matcher.IsTerminated()) {
+                discard();
+                return GrammarAcceptStatus::Terminated;
+            }
+            if (token < 0 || token >= impl_->vocabulary || !impl_->matcher.AcceptToken(token)) {
+                discard();
+                return GrammarAcceptStatus::GrammarViolation;
+            }
+            ++impl_->tentative;
+            if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[token])) {
+                discard();
+                return GrammarAcceptStatus::StateViolation;
+            }
+        }
+        return GrammarAcceptStatus::Ok;
+    } catch (...) {
+        try {
+            discard();
+        } catch (...) {}
+        return GrammarAcceptStatus::StateViolation;
+    }
 }
 
 void GrammarSession::accept(std::int32_t token) { accept(std::span(&token, 1)); }
 
 void GrammarSession::accept(std::span<const std::int32_t> tokens) {
-    WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
-    for (const auto token : tokens) {
-        if (impl_->matcher.IsTerminated() || !impl_->matcher.AcceptToken(token))
-            throw std::logic_error("selected token violates the request grammar");
-        ++impl_->tentative;
-        if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[token])) {
-            discard();
-            throw std::logic_error("selected token violates the request grammar state");
-        }
-    }
+    const auto status = try_accept(tokens);
+    if (status == GrammarAcceptStatus::Ok) return;
+    if (status == GrammarAcceptStatus::StateViolation)
+        throw std::logic_error("selected token violates the request grammar state");
+    throw std::logic_error("selected token violates the request grammar");
 }
 
 void GrammarSession::observe(bool timings, double prepare_seconds) noexcept {

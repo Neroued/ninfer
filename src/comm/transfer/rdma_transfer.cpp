@@ -1,4 +1,5 @@
 #include "comm/internal_plugins.h"
+#include "comm/transfer/rdma_credits.h"
 #include "comm/transports/roce_verbs/rdma.h"
 #include "ninfer/comm/transfer.h"
 #include "ninfer/core/cpu_topology.h"
@@ -355,6 +356,18 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto it = windows_.find(handle.window_id);
         if (it == windows_.end()) { return; }
+        // Deferred reads borrow the window record. Fence active DMA before dropping
+        // the record, and leave cancellation completions to the next poll.
+        for (auto& [_, peer] : client_peers_) {
+            if (std::any_of(peer->pending.begin(), peer->pending.end(), [&](const auto& entry) {
+                    return entry.second.window_id == handle.window_id;
+                }) && !peer->teardown()) {
+                return;
+            }
+        }
+        for (auto& [_, peer] : inbound_peers_) {
+            if (peer->exported_window == handle.window_id && !peer->teardown()) { return; }
+        }
         for (auto* mr : it->second.mrs) {
             if (mr != nullptr) { ibv_dereg_mr(mr); }
         }
@@ -383,8 +396,7 @@ public:
             throw std::runtime_error("rdma_gdr::prepare_connect_offer: no registered rails");
         }
 
-        auto peer    = std::make_unique<PeerConn>();
-        peer->remote = remote;
+        auto peer = std::make_unique<PeerConn>();
         const std::uint32_t qpr = std::clamp<std::uint32_t>(cfg_.rdma_qps_per_rail, 1U, 4U);
 
         BinW w;
@@ -399,6 +411,7 @@ public:
             rq.local_rail = r;
             rq.cq         = ibv_create_cq(rd.ctx, 1024, nullptr, nullptr, 0);
             if (rq.cq == nullptr) { throw std::runtime_error("rdma_gdr: ibv_create_cq failed"); }
+            rq.credits = RdmaReadCredits(rq.cq->cqe);
             w.pod(rd.port.link_layer);
             w.pod(rd.port.lid);
             w.pod(rd.port.network);
@@ -416,11 +429,12 @@ public:
                 init.cap.max_recv_sge = 1;
                 ibv_qp* qp            = ibv_create_qp(rd.pd, &init);
                 if (qp == nullptr) { throw std::runtime_error("rdma_gdr: ibv_create_qp failed"); }
+                rq.qps.push_back(qp);
                 transition_qp_init(qp, rd.port.port,
                                    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
                                        IBV_ACCESS_REMOTE_WRITE);
                 const std::uint32_t psn = (qp->qp_num * 0x9e3779b1U + q) & 0xFFFFFFU;
-                rq.qps.push_back(qp);
+                rq.credits.add_qp(qp->qp_num, init.cap.max_send_wr);
                 rq.psns.push_back(psn);
                 w.pod(qp->qp_num);
                 w.pod(psn);
@@ -485,8 +499,8 @@ public:
 
         const std::uint8_t tc =
             (qos.traffic_class != 0U) ? qos.traffic_class : cfg_.rdma_traffic_class;
-        auto srv    = std::make_unique<PeerConn>();
-        srv->remote = remote;
+        auto srv = std::make_unique<PeerConn>();
+        srv->exported_window = local_window.window_id;
 
         BinW w;
         w.pod(kRdmaGdrAnswerMagic);
@@ -523,6 +537,7 @@ public:
                 init.cap.max_recv_sge = 1;
                 ibv_qp* qp            = ibv_create_qp(ldev.pd, &init);
                 if (qp == nullptr) { throw std::runtime_error("rdma_gdr: server ibv_create_qp failed"); }
+                rq.qps.push_back(qp);
                 transition_qp_init(qp, ldev.port.port,
                                    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
                                        IBV_ACCESS_REMOTE_WRITE);
@@ -531,7 +546,6 @@ public:
                                       ldev.port.gid_index, psn, eff_mtu, rr.lid, rr.gid,
                                       rr.qpns[q], rr.psns[q], tc, cfg_.rdma_sl,
                                       ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
-                rq.qps.push_back(qp);
                 rq.psns.push_back(psn);
                 w.pod(qp->qp_num);
                 w.pod(psn);
@@ -539,7 +553,11 @@ public:
             srv->rail_qps.push_back(std::move(rq));
         }
 
-        inbound_peers_[remote] = std::move(srv);
+        auto& previous = inbound_peers_[remote];
+        if (previous && !previous->teardown()) {
+            throw std::runtime_error("rdma_gdr: previous inbound QP still live");
+        }
+        previous = std::move(srv);
         return std::move(w.buf);
     }
 
@@ -593,7 +611,11 @@ public:
         // Destroy any unmatched tentative QPs.
         for (auto& rq : peer->rail_qps) { rq.close(); }
         peer->rail_qps       = std::move(active_rails);
-        client_peers_[remote] = std::move(peer);
+        auto& previous = client_peers_[remote];
+        if (previous && !cancel_peer(*previous, "rdma_gdr: connection replaced")) {
+            throw std::runtime_error("rdma_gdr: previous client QP still live");
+        }
+        previous = std::move(peer);
     }
 
     model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
@@ -604,8 +626,11 @@ public:
         for (auto it = inbound_peers_.begin(); it != inbound_peers_.end();) {
             if (it->first.instance_id == instance_id &&
                 it->first.incarnation_epoch == incarnation_epoch) {
-                it->second->teardown(deadline);
+                if (!it->second->teardown()) { return model::InboundDrainStatus::Pending; }
                 it = inbound_peers_.erase(it);
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return model::InboundDrainStatus::Pending;
+                }
             } else {
                 ++it;
             }
@@ -614,22 +639,20 @@ public:
     }
 
     void disconnect_peer(const TransferPeerKey& remote,
-                         std::chrono::steady_clock::time_point deadline) override {
+                         std::chrono::steady_clock::time_point /*deadline*/) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (auto pit = pending_client_peers_.find(remote); pit != pending_client_peers_.end()) {
-            pit->second->teardown(deadline);
-            pending_client_peers_.erase(pit);
-        }
+        pending_client_peers_.erase(remote);
         if (auto cit = client_peers_.find(remote); cit != client_peers_.end()) {
-            cit->second->teardown(deadline);
-            client_peers_.erase(cit);
+            if (cancel_peer(*cit->second, "rdma_gdr: disconnected")) {
+                client_peers_.erase(cit);
+            }
         }
     }
 
     bool needs_reconnect(const TransferPeerKey& remote) const noexcept override {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = client_peers_.find(remote);
-        return it == client_peers_.end() || it->second->failed;
+        return it == client_peers_.end() || it->second->failed();
     }
 
     TransferTicket submit_batch(const TransferPeerKey& remote, TransferWindowHandle local_window,
@@ -641,18 +664,13 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto wit = windows_.find(local_window.window_id);
         auto pit = client_peers_.find(remote);
-        if (wit == windows_.end() || pit == client_peers_.end() || pit->second->failed) {
+        if (wit == windows_.end() || pit == client_peers_.end() || pit->second->failed()) {
             throw std::runtime_error("rdma_gdr::submit_batch: window or peer invalid");
         }
         auto& w    = wit->second;
         auto& peer = *pit->second;
 
         // Flatten 2D ops into 1D RDMA READ segments (each <= 16 MiB).
-        struct Seg {
-            std::uint64_t src_off;
-            std::uint64_t dst_off;
-            std::size_t bytes;
-        };
         std::vector<Seg> segs;
         std::size_t total_bytes = 0;
         for (const auto& op : ops) {
@@ -689,45 +707,14 @@ public:
             return ticket;
         }
 
-        const std::size_t total_qps = peer.total_qps();
-        PendingTicket pt{};
-        pt.ticket   = ticket;
-        pt.remote   = remote;
-        pt.bytes    = total_bytes;
-        pt.start    = std::chrono::steady_clock::now();
-        pt.deadline = pt.start + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
-
-        for (std::size_t i = 0; i < segs.size(); ++i) {
-            const std::size_t qslot = (peer.rr++) % total_qps;
-            auto [r_idx, q_idx]     = peer.decode_qslot(qslot);
-            auto& rq                = peer.rail_qps[r_idx];
-            ibv_mr* lmr             = w.mrs[rq.local_rail];
-
-            ibv_sge sge{};
-            sge.addr   = reinterpret_cast<std::uint64_t>(w.span.data + segs[i].dst_off);
-            sge.length = static_cast<std::uint32_t>(segs[i].bytes);
-            sge.lkey   = lmr->lkey;
-
-            ibv_send_wr wr{};
-            wr.wr_id               = ticket.id;
-            wr.sg_list             = &sge;
-            wr.num_sge             = 1;
-            wr.opcode              = IBV_WR_RDMA_READ;
-            wr.send_flags          = IBV_SEND_SIGNALED;
-            wr.wr.rdma.remote_addr = peer.remote_addr + segs[i].src_off;
-            wr.wr.rdma.rkey        = rq.remote_rkey;
-
-            ibv_send_wr* bad = nullptr;
-            const int rc     = ibv_post_send(rq.qps[q_idx], &wr, &bad);
-            if (rc != 0) {
-                peer.failed = true;
-                throw std::runtime_error("rdma_gdr: ibv_post_send failed: " +
-                                         std::string(std::strerror(rc)));
-            }
-            ++pt.remaining_wrs;
-        }
-
-        pending_tickets_.emplace(ticket.id, pt);
+        // Allocate and register all ticket state before the first WR is visible to the HCA.
+        auto& pt     = peer.pending.try_emplace(ticket.id).first->second;
+        pt.window_id = w.id;
+        pt.segments  = std::move(segs);
+        pt.bytes     = total_bytes;
+        pt.start     = std::chrono::steady_clock::now();
+        pt.deadline  = pt.start + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
+        refill(peer, ticket.id, pt, w);
         return ticket;
     }
 
@@ -737,54 +724,51 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         const auto now = std::chrono::steady_clock::now();
         ibv_wc wcs[64];
-        for (auto& [rkey, peer] : client_peers_) {
+        for (auto& [_, peer] : client_peers_) {
+            if (peer->pending.empty()) { continue; }
+            if (peer->closing || peer->pending.begin()->second.deadline <= now) {
+                cancel_peer(*peer, peer->closing ? "rdma_gdr: connection closed"
+                                                 : "rdma_gdr: transfer stall timeout");
+                continue;
+            }
+            bool poll_failed = false;
             for (auto& rq : peer->rail_qps) {
-                if (rq.cq == nullptr) { continue; }
-                const int n = ibv_poll_cq(rq.cq, 64, wcs);
-                for (int i = 0; i < n; ++i) {
-                    auto it = pending_tickets_.find(wcs[i].wr_id);
-                    if (it == pending_tickets_.end()) { continue; }
-                    if (wcs[i].status != IBV_WC_SUCCESS) {
-                        it->second.had_error = true;
-                        it->second.error     = ibv_wc_status_str(wcs[i].status);
-                        peer->failed         = true;
+                // Drain what is ready before refilling. This loop is bounded by the
+                // reserved CQ credits and never waits for a completion.
+                int n;
+                do {
+                    n = ibv_poll_cq(rq.cq, 64, wcs);
+                    for (int i = 0; i < n; ++i) {
+                        const auto& wc = wcs[i];
+                        rq.credits.release(wc.qp_num);
+                        --peer->pending.at(wc.wr_id).outstanding;
+                        if (wc.status != IBV_WC_SUCCESS && peer->error.empty()) {
+                            peer->error = ibv_wc_status_str(wc.status);
+                        }
                     }
-                    if (it->second.remaining_wrs > 0U) { --it->second.remaining_wrs; }
-                    if (it->second.remaining_wrs == 0U) {
-                        CompletedTransfer c{};
-                        c.ticket         = it->second.ticket;
-                        c.ok             = !it->second.had_error;
-                        c.remote_retired = c.ok;
-                        c.bytes          = it->second.bytes;
-                        c.duration_ms =
-                            std::chrono::duration<double, std::milli>(now - it->second.start)
-                                .count();
-                        c.backend = "rdma_gdr";
-                        c.error   = it->second.error;
-                        completed_.push_back(std::move(c));
-                        pending_tickets_.erase(it);
-                    }
+                } while (n == 64);
+                if (n < 0) {
+                    poll_failed = true;
+                    break;
                 }
             }
-        }
-        // Stall watchdog for timed-out RDMA READ tickets.
-        for (auto it = pending_tickets_.begin(); it != pending_tickets_.end();) {
-            if (now >= it->second.deadline) {
-                const auto rkey = it->second.remote;
-                if (auto pit = client_peers_.find(rkey); pit != client_peers_.end()) {
-                    pit->second->failed = true;
-                    pit->second->teardown(now + std::chrono::milliseconds(500));
+            if (poll_failed) {
+                cancel_peer(*peer, "rdma_gdr: ibv_poll_cq failed");
+                continue;
+            }
+            // A failed post stops new reads, but accepted work owns its buffers until
+            // every completion arrives or the watchdog destroys the connection.
+            for (auto it = peer->pending.begin(); it != peer->pending.end();) {
+                auto& pt = it->second;
+                if (peer->error.empty() && pt.next < pt.segments.size()) {
+                    refill(*peer, it->first, pt, windows_.at(pt.window_id));
                 }
-                CompletedTransfer c{};
-                c.ticket         = it->second.ticket;
-                c.ok             = false;
-                c.remote_retired = false;
-                c.backend        = "rdma_gdr";
-                c.error          = "rdma_gdr: transfer stall timeout";
-                completed_.push_back(std::move(c));
-                it = pending_tickets_.erase(it);
-            } else {
-                ++it;
+                if (!pt.outstanding && (!peer->error.empty() || pt.next == pt.segments.size())) {
+                    complete(it->first, pt, peer->error);
+                    it = peer->pending.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         for (auto& c : completed_) { out.push_back(std::move(c)); }
@@ -809,16 +793,19 @@ private:
         std::vector<ibv_qp*> qps;
         std::vector<std::uint32_t> psns;
 
-        void close() noexcept {
-            for (auto* qp : qps) {
-                if (qp != nullptr) { ibv_destroy_qp(qp); }
+        RdmaReadCredits credits;
+
+        bool close() noexcept {
+            // A successful QP destruction fences even inbound one-sided reads, which
+            // produce no local CQE. Retain any failed handle for a later drain attempt.
+            for (auto*& qp : qps) {
+                if (!qp) { continue; }
+                if (ibv_destroy_qp(qp) != 0) { return false; }
+                qp = nullptr;
             }
-            qps.clear();
-            psns.clear();
-            if (cq != nullptr) {
-                ibv_destroy_cq(cq);
-                cq = nullptr;
-            }
+            if (cq && ibv_destroy_cq(cq) != 0) { return false; }
+            cq = nullptr;
+            return true;
         }
         ~RailQps() { close(); }
         RailQps()                          = default;
@@ -829,7 +816,8 @@ private:
               cq(o.cq),
               remote_rkey(o.remote_rkey),
               qps(std::move(o.qps)),
-              psns(std::move(o.psns)) {
+              psns(std::move(o.psns)),
+              credits(std::move(o.credits)) {
             o.cq = nullptr;
         }
         RailQps& operator=(RailQps&& o) noexcept {
@@ -840,52 +828,103 @@ private:
                 remote_rkey = o.remote_rkey;
                 qps         = std::move(o.qps);
                 psns        = std::move(o.psns);
+                credits     = std::move(o.credits);
                 o.cq        = nullptr;
             }
             return *this;
         }
     };
 
+    struct Seg {
+        std::uint64_t src_off;
+        std::uint64_t dst_off;
+        std::size_t bytes;
+    };
+
+    struct PendingTicket {
+        std::uint64_t window_id = 0;
+        std::vector<Seg> segments;
+        std::size_t bytes       = 0;
+        std::size_t next        = 0;
+        std::size_t outstanding = 0;
+        std::chrono::steady_clock::time_point start{};
+        std::chrono::steady_clock::time_point deadline{};
+    };
+
     struct PeerConn {
-        TransferPeerKey remote{};
+        std::uint64_t exported_window = 0;
         std::uint64_t remote_addr = 0;
         std::size_t remote_bytes  = 0;
         Hash128 remote_abi{};
         std::vector<RailQps> rail_qps;
         std::size_t rr = 0;
-        bool failed    = false;
+        std::map<std::uint64_t, PendingTicket> pending;
+        std::string error;
+        bool closing = false;
 
-        std::size_t total_qps() const noexcept {
-            std::size_t n = 0;
-            for (const auto& rq : rail_qps) { n += rq.qps.size(); }
-            return n;
-        }
-        std::pair<std::size_t, std::size_t> decode_qslot(std::size_t slot) const noexcept {
-            for (std::size_t r = 0; r < rail_qps.size(); ++r) {
-                if (slot < rail_qps[r].qps.size()) { return {r, slot}; }
-                slot -= rail_qps[r].qps.size();
-            }
-            return {0, 0};
-        }
-        void teardown(std::chrono::steady_clock::time_point deadline) noexcept {
+        bool failed() const noexcept { return closing || !error.empty(); }
+
+        bool teardown() noexcept {
+            closing = true;
             for (auto& rq : rail_qps) {
-                for (auto* qp : rq.qps) { transition_qp_err_and_drain(qp, rq.cq, rq.cq, deadline); }
-                rq.close();
+                if (!rq.close()) { return false; }
             }
             rail_qps.clear();
+            return true;
         }
     };
 
-    struct PendingTicket {
-        TransferTicket ticket{};
-        TransferPeerKey remote{};
-        std::size_t bytes         = 0;
-        std::size_t remaining_wrs = 0;
-        bool had_error            = false;
-        std::string error;
-        std::chrono::steady_clock::time_point start{};
-        std::chrono::steady_clock::time_point deadline{};
-    };
+    static void refill(PeerConn& peer, std::uint64_t id, PendingTicket& pt, const WindowRec& w) {
+        std::size_t blocked = 0;
+        while (pt.next < pt.segments.size() && blocked < peer.rail_qps.size()) {
+            auto& rq = peer.rail_qps[peer.rr++ % peer.rail_qps.size()];
+            const auto slot = rq.credits.acquire();
+            if (!slot) {
+                ++blocked;
+                continue;
+            }
+            blocked = 0;
+            const auto& seg = pt.segments[pt.next];
+            ibv_sge sge{};
+            sge.addr   = reinterpret_cast<std::uint64_t>(w.span.data + seg.dst_off);
+            sge.length = static_cast<std::uint32_t>(seg.bytes);
+            sge.lkey   = w.mrs[rq.local_rail]->lkey;
+
+            ibv_send_wr wr{};
+            wr.wr_id               = id;
+            wr.sg_list             = &sge;
+            wr.num_sge             = 1;
+            wr.opcode              = IBV_WR_RDMA_READ;
+            wr.send_flags          = IBV_SEND_SIGNALED;
+            wr.wr.rdma.remote_addr = peer.remote_addr + seg.src_off;
+            wr.wr.rdma.rkey        = rq.remote_rkey;
+            auto* qp = rq.qps[*slot];
+            ibv_send_wr* bad = nullptr;
+            if (const int rc = ibv_post_send(qp, &wr, &bad)) {
+                rq.credits.release(qp->qp_num);
+                peer.error = "rdma_gdr: ibv_post_send failed: " + std::string(std::strerror(rc));
+                return;
+            }
+            ++pt.next;
+            ++pt.outstanding;
+        }
+    }
+
+    void complete(std::uint64_t id, const PendingTicket& pt, const std::string& error) {
+        const auto elapsed = std::chrono::steady_clock::now() - pt.start;
+        const bool ok = error.empty();
+        completed_.push_back(CompletedTransfer{
+            {id}, ok, ok, pt.bytes, std::chrono::duration<double, std::milli>(elapsed).count(),
+            "rdma_gdr", error});
+    }
+
+    bool cancel_peer(PeerConn& peer, const char* reason) {
+        if (peer.error.empty()) { peer.error = reason; }
+        if (!peer.teardown()) { return false; }
+        for (const auto& [id, pt] : peer.pending) { complete(id, pt, peer.error); }
+        peer.pending.clear();
+        return true;
+    }
 
     void ensure_rails_locked(int device_id) {
         if (!rails_.empty()) { return; }
@@ -897,10 +936,6 @@ private:
 
     void cleanup_all() noexcept {
         std::lock_guard<std::mutex> lock(mu_);
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-        for (auto& [_, p] : pending_client_peers_) { p->teardown(dl); }
-        for (auto& [_, p] : client_peers_) { p->teardown(dl); }
-        for (auto& [_, p] : inbound_peers_) { p->teardown(dl); }
         pending_client_peers_.clear();
         client_peers_.clear();
         inbound_peers_.clear();
@@ -923,7 +958,6 @@ private:
     std::map<TransferPeerKey, std::unique_ptr<PeerConn>> pending_client_peers_;
     std::map<TransferPeerKey, std::unique_ptr<PeerConn>> client_peers_;
     std::map<TransferPeerKey, std::unique_ptr<PeerConn>> inbound_peers_;
-    std::map<std::uint64_t, PendingTicket> pending_tickets_;
     std::vector<CompletedTransfer> completed_;
 };
 
@@ -1341,7 +1375,10 @@ public:
             rem_eps.push_back(RdmaRailMatchEndpoint{cr[i].link_layer, cr[i].net});
         }
 
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock lock(mu_);
+        if (!drain_servers(lock, [&](const auto& key) { return key == remote; })) {
+            throw std::runtime_error("rdma_staged: previous inbound reader still live");
+        }
         auto wit = windows_.find(local_window.window_id);
         if (wit == windows_.end()) {
             throw std::invalid_argument("rdma_staged::accept_peer: unknown local window");
@@ -1438,8 +1475,27 @@ public:
             srv->rails.push_back(std::move(sr));
         }
 
-        srv->worker          = std::thread([this, srv] { server_worker_loop(srv); });
-        server_peers_[remote] = std::move(srv);
+        server_peers_.emplace(remote, srv);
+        try {
+            srv->worker = std::thread([this, srv] {
+                cudaStream_t stream = nullptr;
+                bool drained = true;
+                try {
+                    server_worker_loop(srv, stream);
+                } catch (...) { drained = false; }
+                if (stream) {
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) { drained = false; }
+                    (void)cudaStreamDestroy(stream);
+                }
+                std::lock_guard guard(mu_);
+                srv->drained = drained;
+                srv->exited = true;
+                server_cv_.notify_all();
+            });
+        } catch (...) {
+            server_peers_.erase(remote);
+            throw;
+        }
         return std::move(w.buf);
     }
 
@@ -1504,23 +1560,11 @@ public:
 
     model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
                                                  std::uint64_t incarnation_epoch) override {
-        std::vector<std::shared_ptr<ServerPeer>> victims;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            for (auto it = server_peers_.begin(); it != server_peers_.end();) {
-                if (it->first.instance_id == instance_id &&
-                    it->first.incarnation_epoch == incarnation_epoch) {
-                    victims.push_back(std::move(it->second));
-                    it = server_peers_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        const auto dl = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
-        for (auto& s : victims) { stop_server_peer(s, dl); }
-        return model::InboundDrainStatus::Drained;
+        std::unique_lock lock(mu_);
+        const bool drained = drain_servers(lock, [&](const auto& key) {
+            return key.instance_id == instance_id && key.incarnation_epoch == incarnation_epoch;
+        });
+        return drained ? model::InboundDrainStatus::Drained : model::InboundDrainStatus::Pending;
     }
 
     void disconnect_peer(const TransferPeerKey& remote,
@@ -1706,6 +1750,8 @@ private:
         PinnedRingBuf ctrl_recv;
         std::vector<StagedRail> rails;
         std::atomic<bool> stop{false};
+        bool exited = false;
+        bool drained = false;
         std::thread worker;
     };
 
@@ -1731,16 +1777,9 @@ private:
         (void)ibv_post_recv(qp, &wr, &bad);
     }
 
-    void server_worker_loop(const std::shared_ptr<ServerPeer>& srv) {
+    void server_worker_loop(const std::shared_ptr<ServerPeer>& srv, cudaStream_t& st) {
         auto& ctrl_rail = srv->rails[0];
         int cur_dev     = -1;
-        cudaStream_t st = nullptr;
-        auto cleanup_cuda = [&]() {
-            if (st != nullptr) {
-                (void)cudaStreamDestroy(st);
-                st = nullptr;
-            }
-        };
 
         std::deque<std::uint32_t> free_remote_slots;
         for (std::uint32_t s = 0; s < srv->remote_slots; ++s) { free_remote_slots.push_back(s); }
@@ -1853,7 +1892,13 @@ private:
             if (valid && prefix.back() != hdr.total_bytes) { valid = false; }
 
             if (valid && is_device_memory(span.kind) && cur_dev != span.device_id) {
-                cleanup_cuda();
+                if (st) {
+                    if (cudaStreamSynchronize(st) != cudaSuccess) {
+                        throw std::runtime_error("rdma_staged: source stream drain failed");
+                    }
+                    (void)cudaStreamDestroy(st);
+                    st = nullptr;
+                }
                 if (cudaSetDevice(span.device_id) != cudaSuccess ||
                     cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) {
                     valid = false;
@@ -1870,6 +1915,7 @@ private:
 
             bool ok = true;
             do {
+                if (srv->stop.load(std::memory_order_acquire)) { break; }
                 const std::size_t clen =
                     valid ? static_cast<std::size_t>(std::min<std::uint64_t>(tot - stream_off,
                                                                              payload_cap))
@@ -1955,7 +2001,6 @@ private:
             } while (ok);
             if (!ok) { break; }
         }
-        cleanup_cuda();
     }
 
     void client_worker_loop(const std::shared_ptr<ClientPeer>& cli) {
@@ -2177,15 +2222,35 @@ private:
         for (auto& r : cli->rails) { r.close(); }
     }
 
-    void stop_server_peer(const std::shared_ptr<ServerPeer>& srv,
-                          std::chrono::steady_clock::time_point deadline) noexcept {
-        srv->stop.store(true, std::memory_order_release);
-        for (auto& r : srv->rails) {
-            transition_qp_err_and_drain(r.data_qp, r.data_cq, r.data_cq, deadline);
-            transition_qp_err_and_drain(r.ctrl_qp, r.ctrl_cq, r.ctrl_cq, deadline);
+    // Keep timed-out readers discoverable on every retry. Waiting releases mu_ so a
+    // worker in the middle of looking up a source window can finish and publish exit.
+    template <class Matches>
+    bool drain_servers(std::unique_lock<std::mutex>& lock, Matches matches) {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
+        for (const auto& [key, srv] : server_peers_) {
+            if (matches(key)) { srv->stop.store(true, std::memory_order_release); }
         }
-        if (srv->worker.joinable()) { srv->worker.join(); }
-        for (auto& r : srv->rails) { r.close(); }
+        if (!server_cv_.wait_until(lock, deadline, [&] {
+                for (const auto& [key, srv] : server_peers_) {
+                    if (matches(key) && !srv->exited) { return false; }
+                }
+                return true;
+            })) {
+            return false;
+        }
+        for (auto it = server_peers_.begin(); it != server_peers_.end();) {
+            if (!matches(it->first)) {
+                ++it;
+                continue;
+            }
+            auto& srv = *it->second;
+            if (srv.worker.joinable()) { srv.worker.join(); }
+            if (!srv.drained) { return false; }
+            it = server_peers_.erase(it);
+            if (std::chrono::steady_clock::now() >= deadline) { return false; }
+        }
+        return true;
     }
 
     void ensure_rails_locked(int device_id) {
@@ -2217,7 +2282,11 @@ private:
         }
         const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         for (auto& c : clis) { stop_client_peer(c, dl); }
-        for (auto& s : srvs) { stop_server_peer(s, dl); }
+        for (auto& s : srvs) {
+            s->stop.store(true, std::memory_order_release);
+            if (s->worker.joinable()) { s->worker.join(); }
+            for (auto& r : s->rails) { r.close(); }
+        }
         std::lock_guard<std::mutex> lock(mu_);
         windows_.clear();
         rails_.clear();
@@ -2231,6 +2300,7 @@ private:
     std::map<std::uint64_t, LocalWin> windows_;
     std::map<TransferPeerKey, std::shared_ptr<ClientPeer>> pending_clients_;
     std::map<TransferPeerKey, std::shared_ptr<ClientPeer>> client_peers_;
+    std::condition_variable server_cv_;
     std::map<TransferPeerKey, std::shared_ptr<ServerPeer>> server_peers_;
     std::mutex comp_mu_;
     std::vector<CompletedTransfer> completed_;

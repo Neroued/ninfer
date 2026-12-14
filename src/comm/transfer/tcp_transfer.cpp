@@ -26,6 +26,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -635,31 +637,31 @@ public:
 
     model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
                                                  std::uint64_t incarnation_epoch) override {
-        std::vector<std::shared_ptr<InboundConn>> victims;
-        {
-            std::lock_guard<std::mutex> lock(inbound_mu_);
-            for (auto& c : inbound_conns_) {
-                if (c->client_instance_id.load(std::memory_order_acquire) == instance_id &&
-                    c->client_incarnation_epoch.load(std::memory_order_acquire) ==
-                        incarnation_epoch) {
-                    c->abort.store(true, std::memory_order_release);
-                    const int fd = c->fd.load(std::memory_order_acquire);
-                    if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); }
-                    victims.push_back(c);
-                }
-            }
-        }
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
-        bool all_exited = true;
-        for (const auto& c : victims) {
-            while (!c->exited.load(std::memory_order_acquire) &&
-                   std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            if (!c->exited.load(std::memory_order_acquire)) { all_exited = false; }
+        std::unique_lock lock(inbound_mu_);
+        const ClientId peer{instance_id, incarnation_epoch};
+        // Fence first pulls (including sockets still in the listen backlog) against
+        // disconnect. No connection may begin reading this incarnation after the scan.
+        disconnected_.insert(peer);
+        for (const auto& c : inbound_conns_) {
+            if (c->peer != peer) { continue; }
+            c->abort.store(true, std::memory_order_release);
+            const int fd = c->fd.load(std::memory_order_acquire);
+            if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); }
         }
-        return all_exited ? model::InboundDrainStatus::Drained : model::InboundDrainStatus::Pending;
+        while (std::any_of(inbound_conns_.begin(), inbound_conns_.end(), [&](const auto& c) {
+            return c->peer == peer && !c->exited;
+        })) {
+            if (std::chrono::steady_clock::now() >= deadline ||
+                inbound_cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                return model::InboundDrainStatus::Pending;
+            }
+        }
+        for (const auto& c : inbound_conns_) {
+            if (c->peer == peer && !c->drained) { return model::InboundDrainStatus::Pending; }
+        }
+        return model::InboundDrainStatus::Drained;
     }
 
     void disconnect_peer(const TransferPeerKey& remote,
@@ -741,12 +743,15 @@ private:
         Hash128 kv_abi{};
     };
 
+    using ClientId = std::pair<std::uint64_t, std::uint64_t>;
     struct InboundConn {
         std::atomic<int> fd{-1};
         std::atomic<bool> abort{false};
-        std::atomic<bool> exited{false};
-        std::atomic<std::uint64_t> client_instance_id{0};
-        std::atomic<std::uint64_t> client_incarnation_epoch{0};
+        std::optional<ClientId> peer;
+        // Published under inbound_mu_ after the last arena access. A failed stream
+        // fence keeps this connection visible on every disconnect retry.
+        bool exited  = false;
+        bool drained = false;
         std::thread thread;
     };
 
@@ -821,8 +826,17 @@ private:
                 tune_tcp_socket(cfd);
                 auto conn = std::make_shared<InboundConn>();
                 conn->fd.store(cfd, std::memory_order_release);
-                conn->thread = std::thread([this, conn] { server_conn_loop(conn); });
                 std::lock_guard<std::mutex> lock(inbound_mu_);
+                conn->thread = std::thread([this, conn] {
+                    bool drained = false;
+                    try { drained = server_conn_loop(conn); } catch (...) {}
+                    std::lock_guard guard(inbound_mu_);
+                    const int fd = conn->fd.exchange(-1, std::memory_order_acq_rel);
+                    if (fd >= 0) { ::close(fd); }
+                    conn->drained = drained;
+                    conn->exited = true;
+                    inbound_cv_.notify_all();
+                });
                 inbound_conns_.push_back(std::move(conn));
             }
             reap_finished_inbound();
@@ -834,7 +848,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(inbound_mu_);
             for (auto it = inbound_conns_.begin(); it != inbound_conns_.end();) {
-                if ((*it)->exited.load(std::memory_order_acquire)) {
+                if ((*it)->drained) {
                     done.push_back(std::move(*it));
                     it = inbound_conns_.erase(it);
                 } else {
@@ -847,27 +861,30 @@ private:
         }
     }
 
-    void server_conn_loop(const std::shared_ptr<InboundConn>& conn) {
+    bool server_conn_loop(const std::shared_ptr<InboundConn>& conn) {
         const int fd = conn->fd.load(std::memory_order_acquire);
         StagingBuffer stage[2];
         const std::size_t stage_cap = kDefaultChunkBytes;
 #if NINFER_HAS_GPU
-        int cur_cuda_dev     = -1;
-        cudaStream_t cstream = nullptr;
-        cudaEvent_t ev[2]{nullptr, nullptr};
-        auto cleanup_cuda    = [&]() {
-            if (cstream != nullptr) { (void)cudaStreamSynchronize(cstream); }
-            for (auto& e : ev) {
-                if (e != nullptr) {
-                    (void)cudaEventDestroy(e);
-                    e = nullptr;
+        struct SourceStream {
+            cudaStream_t stream = nullptr;
+            cudaEvent_t events[2]{};
+            bool reset() noexcept {
+                if (!stream) { return true; }
+                const auto status = cudaStreamSynchronize(stream);
+                for (auto& event : events) {
+                    if (event) { (void)cudaEventDestroy(event); }
+                    event = nullptr;
                 }
+                (void)cudaStreamDestroy(stream);
+                stream = nullptr;
+                return status == cudaSuccess;
             }
-            if (cstream != nullptr) {
-                (void)cudaStreamDestroy(cstream);
-                cstream = nullptr;
-            }
-        };
+            ~SourceStream() { reset(); }
+        } source;
+        int cur_cuda_dev = -1;
+        auto& cstream = source.stream;
+        auto& ev = source.events;
 #endif
 
         while (!stop_accept_.load(std::memory_order_acquire) &&
@@ -887,9 +904,14 @@ private:
             PullHeader hdr{};
             if (!recv_all_bounded(fd, &hdr, sizeof(hdr), deadline, conn->abort)) { break; }
             if (hdr.magic != kTcpPullMagic || hdr.version != kTcpWireVersion) { break; }
-            conn->client_instance_id.store(hdr.client_instance_id, std::memory_order_release);
-            conn->client_incarnation_epoch.store(hdr.client_incarnation_epoch,
-                                                 std::memory_order_release);
+            const ClientId peer{hdr.client_instance_id, hdr.client_incarnation_epoch};
+            if (!conn->peer) {
+                std::lock_guard lock(inbound_mu_);
+                if (disconnected_.contains(peer)) { break; }
+                conn->peer = peer;
+            } else if (conn->peer != peer) {
+                break;
+            }
 
             std::vector<WireOp> wops(hdr.num_ops);
             if (hdr.num_ops > 0U &&
@@ -963,7 +985,7 @@ private:
             } else {
 #if NINFER_HAS_GPU
                 if (cur_cuda_dev != span.device_id) {
-                    cleanup_cuda();
+                    if (!source.reset()) { return false; }
                     if (cudaSetDevice(span.device_id) != cudaSuccess ||
                         cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking) != cudaSuccess ||
                         cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -1021,7 +1043,6 @@ private:
                         cur_len  = nxt_len;
                         cur_slot = nxt_slot;
                     }
-                    if (!send_ok && cstream != nullptr) { (void)cudaStreamSynchronize(cstream); }
                 }
 #else
                 send_ok = false;
@@ -1031,11 +1052,10 @@ private:
         }
 
 #if NINFER_HAS_GPU
-        cleanup_cuda();
+        return source.reset();
+#else
+        return true;
 #endif
-        const int cfd = conn->fd.exchange(-1, std::memory_order_acq_rel);
-        if (cfd >= 0) { ::close(cfd); }
-        conn->exited.store(true, std::memory_order_release);
     }
 
     void client_worker_loop(const std::shared_ptr<ClientPeerState>& st) {
@@ -1133,7 +1153,9 @@ private:
                 }
                 st->dead.store(true, std::memory_order_release);
                 comp.ok             = false;
-                comp.remote_retired = true;
+                // Only an explicit rejection proves no source reader started. A lost
+                // response can leave the server's D2H copy in flight.
+                comp.remote_retired = ok && rh.magic == kTcpRespMagic && rh.status != 0U;
                 comp.error = !ok ? "tcp_transfer: socket I/O error or timeout"
                                  : "tcp_transfer: remote rejected pull request";
                 push_completion(std::move(comp));
@@ -1240,7 +1262,7 @@ private:
                 }
                 st->dead.store(true, std::memory_order_release);
                 comp.ok             = false;
-                comp.remote_retired = true;
+                comp.remote_retired = false;
                 comp.error          = "tcp_transfer: payload receive or H2D copy failed";
             } else {
                 comp.ok             = true;
@@ -1321,6 +1343,8 @@ private:
     std::thread accept_thread_;
 
     std::mutex inbound_mu_;
+    std::condition_variable inbound_cv_;
+    std::set<ClientId> disconnected_;
     std::vector<std::shared_ptr<InboundConn>> inbound_conns_;
 
     std::atomic<std::uint64_t> next_ticket_id_{1};

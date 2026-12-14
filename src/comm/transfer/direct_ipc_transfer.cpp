@@ -1,4 +1,5 @@
 #include "comm/internal_plugins.h"
+#include "comm/transfer/ipc_exports.h"
 #include "ninfer/comm/transfer.h"
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/device.h"
@@ -232,7 +233,7 @@ public:
     }
 
     std::vector<std::byte> accept_peer(const TransferPeerKey& /*local*/,
-                                       const TransferPeerKey& /*remote*/,
+                                       const TransferPeerKey& remote,
                                        TransferWindowHandle local_window,
                                        std::span<const std::byte> client_offer,
                                        TransferQoS /*qos*/) override {
@@ -294,11 +295,26 @@ public:
                     " (" + rem_pci + ")");
             }
         }
-        return export_endpoint(local_window);
+        std::lock_guard lock(mu_);
+        auto endpoint = endpoint_locked(local_window);
+        exports_.record(remote);
+        return endpoint;
+    }
+
+    model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
+                                                 std::uint64_t incarnation_epoch) override {
+        std::lock_guard lock(mu_);
+        return exports_.disconnect_inbound(instance_id, incarnation_epoch);
     }
 
     std::vector<std::byte> export_endpoint(TransferWindowHandle handle) const override {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard lock(mu_);
+        auto endpoint = endpoint_locked(handle);
+        exports_.record_unattributed();
+        return endpoint;
+    }
+
+    std::vector<std::byte> endpoint_locked(TransferWindowHandle handle) const {
         auto it = windows_.find(handle.window_id);
         if (it == windows_.end()) {
             throw std::invalid_argument("direct_ipc::export_endpoint: unknown window");
@@ -613,6 +629,7 @@ private:
 
     LocalHostIdentity host_id_;
     mutable std::mutex mu_;
+    mutable IpcExports exports_;
     int stream_device_ = -1;
     std::array<cudaStream_t, kTransferStreams> streams_{};
     std::size_t stream_rr_ = 0;

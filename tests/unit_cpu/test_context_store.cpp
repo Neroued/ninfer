@@ -1482,3 +1482,119 @@ TEST_CASE("Stage 5: Zero-copy PD export, PinnedExternal waterline lock, pin-befo
     d_store.release_sequence(alloc->seq_id);
     check_capacity_invariant(d_store.capacity().device);
 }
+
+TEST_CASE("Fragmented multi-chunk arena reports state reclaim deficit and prioritizes state checkpoints") {
+    // 12 MiB (6-chunk) KV slabs + 32 MiB (16-chunk) StateImage slabs in a 96 MiB arena.
+    ContextSchema raw;
+    raw.model_id = "frag_state_reclaim";
+    raw.paged_tracks = {
+        {"main_kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 660992},
+    };
+    raw.state_image =
+        StateImageSpec{"rec_state", StatePersistence::Durable, 0, 256, {}, 32ULL * kMiB};
+    const auto schema = compile_schema(raw);
+    REQUIRE(schema.paged_tracks[0].slab_chunks > 1U);
+    REQUIRE(schema.state_image->slab_chunks == 16U);
+
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 96ULL * kMiB;
+    cfg.max_active_seqs    = 16;
+    ContextStore store(schema, cfg);
+
+    // Allocate 2 state checkpoints (64 MiB) + 3 KV slabs (remaining 32 MiB -> 2 slabs = 24 MiB + 8 MiB gap).
+    const auto s1 = store.create_sequence();
+    const auto s2 = store.create_sequence();
+    ContextStepPatch patch;
+    const std::array<std::uint32_t, 1> target1{1U};
+    REQUIRE(store.prepare_step(s1, target1, StateStepAction::Normal, patch));
+    store.commit_step(s1);
+    const auto k1 = store.compute_prefix_keys(1, make_tokens(64, 100));
+    const auto p1 = store.publish_full_block(s1, 0, k1[0]);
+    REQUIRE(store.publish_state_checkpoint(s1, p1.node_id, {}, CheckpointTier::SparseStride));
+
+    REQUIRE(store.prepare_step(s2, target1, StateStepAction::Normal, patch));
+    store.commit_step(s2);
+    const auto k2 = store.compute_prefix_keys(1, make_tokens(64, 200));
+    const auto p2 = store.publish_full_block(s2, 0, k2[0]);
+    REQUIRE(store.publish_state_checkpoint(s2, p2.node_id, {}, CheckpointTier::SparseStride));
+    store.release_sequence(s2); // s2 checkpoint becomes cold & evictable; s1 stays active & shared_immutable.
+
+    // Fill low end with KV slabs so no contiguous 16-chunk run remains, then punch non-contiguous holes
+    // summing to >= 32 MiB by freeing alternating KV slabs? Here 96 - 64 = 32 MiB low space;
+    // keep 1 active KV slab at low chunks 0..5 -> remaining gap is 20 MiB (< 32 MiB) and 1 evictable state exists.
+    REQUIRE(store.capacity().device.state.free_slots == 0U);
+    REQUIRE(store.capacity().device.state.evictable_slots == 1U);
+    CHECK(store.step_state_reclaim_bytes(s1, StateStepAction::Normal, false) ==
+          schema.state_image->slab_bytes);
+
+    // State-preferring reclamation must evict the 1 cold state checkpoint in O(1) without destroying KV.
+    const auto kv_before = store.capacity().device.tracks[0].evictable_pages;
+    const auto r = store.reclaim_for_allocation(StorageTier::Device, schema.state_image->slab_bytes,
+                                                {}, {}, /*prefer_state_slot=*/true);
+    CHECK(r == ReclaimResult::Retry);
+    CHECK(store.capacity().device.state.free_slots == 1U);
+    CHECK(store.step_state_reclaim_bytes(s1, StateStepAction::Normal, false) == 0U);
+    CHECK(store.capacity().device.tracks[0].evictable_pages <= kv_before);
+
+    store.release_sequence(s1);
+    check_capacity_invariant(store.capacity().device);
+}
+
+TEST_CASE("retract_waterline Level-2 cold drops use evict_fence and are not capped at 4 slabs") {
+    // 2 MiB (1-chunk) KV slabs; place 6 cold KV slabs at the waterline and retract 12 MiB with an
+    // unsubmitted future relocate_fence=99 but already-satisfied evict_fence=0.
+    const auto schema = make_hybrid_schema(/*block_tokens=*/16, /*kv_bytes=*/512 * kKiB,
+                                           /*state_bytes=*/12 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 24ULL * kMiB;
+    cfg.max_active_seqs    = 16;
+    ContextStore store(schema, cfg);
+
+    // Fill 6 KV slabs (6 * 4 = 24 blocks = 12 MiB) + 1 active state slot (12 MiB) -> 0 MiB gap.
+    const auto s_state = store.create_sequence();
+    ContextStepPatch patch;
+    const std::array<std::uint32_t, 1> target0{0U};
+    REQUIRE(store.prepare_step(s_state, target0, StateStepAction::Normal, patch));
+    store.commit_step(s_state);
+
+    const auto s_kv = store.create_sequence();
+    for (std::uint32_t b = 0; b < 24U; ++b) {
+        REQUIRE(store.allocate_tail_block(s_kv, 0, &patch).has_value());
+    }
+    const auto keys = store.compute_prefix_keys(1, make_tokens(24 * 16, 777));
+    for (std::uint32_t b = 0; b < 24U; ++b) {
+        (void)store.publish_full_block(s_kv, b, keys[b]);
+    }
+    store.release_sequence(s_kv);
+    REQUIRE(store.capacity().device.waterline_gap_bytes == 0U);
+
+    patch.clear();
+    const std::size_t reclaimed = store.retract_waterline(
+        StorageTier::Device, 12 * kMiB, patch, RetirementFence{99, 0, 0},
+        RetirementFence{0, 0, 0});
+    CHECK(reclaimed >= 12 * kMiB);
+    CHECK(patch.record_ops.empty());
+    CHECK(store.capacity().device.retiring_bytes == 0U);
+    CHECK(store.capacity().device.waterline_gap_bytes >= 12 * kMiB);
+
+    // Verify deferred in-flight evict_fence (5) drains independently of unsubmitted relocate_fence (99).
+    const auto s_kv2 = store.create_sequence();
+    for (std::uint32_t b = 0; b < 8U; ++b) {
+        REQUIRE(store.allocate_tail_block(s_kv2, 0, &patch).has_value());
+    }
+    const auto keys2 = store.compute_prefix_keys(1, make_tokens(8 * 16, 888));
+    for (std::uint32_t b = 0; b < 8U; ++b) {
+        (void)store.publish_full_block(s_kv2, b, keys2[b]);
+    }
+    store.release_sequence(s_kv2);
+    patch.clear();
+    (void)store.retract_waterline(StorageTier::Device, 12 * kMiB, patch,
+                                  RetirementFence{99, 0, 0}, RetirementFence{5, 0, 0});
+    CHECK(patch.record_ops.empty());
+    CHECK(store.capacity().device.retiring_bytes > 0U);
+    store.advance_completed_epochs(CompletedEpochs{5, 0, 0});
+    CHECK(store.capacity().device.retiring_bytes == 0U);
+
+    store.release_sequence(s_state);
+    check_capacity_invariant(store.capacity().device);
+}

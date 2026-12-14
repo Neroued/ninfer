@@ -234,8 +234,10 @@ bool EngineCore::Impl::start_async_promote_for_request(ReplicaState& rep, Reques
                 const auto need = target == context::MigrationTarget::StateCheckpoint
                                       ? store.schema().state_image->slab_bytes
                                       : store.schema().device_paged_bytes_per_block;
-                if (store.reclaim_for_allocation(context::StorageTier::Device, need,
-                                                 match.node_ids, fence) == context::ReclaimResult::Retry)
+                if (store.reclaim_for_allocation(
+                        context::StorageTier::Device, need, match.node_ids, fence,
+                        target == context::MigrationTarget::StateCheckpoint) ==
+                    context::ReclaimResult::Retry)
                     plan = store.begin_promote_to_device(nid, target);
             }
             if (!plan) return false;
@@ -388,9 +390,11 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
                                                      : store.schema().device_paged_bytes_per_block;
             rollback();
             auto result = store.reclaim_for_allocation(context::StorageTier::Device, need,
-                                                        local.node_ids, fence);
+                                                        local.node_ids, fence,
+                                                        demand.need_state_slot);
             if (result == context::ReclaimResult::Exhausted && !local.node_ids.empty()) {
-                result = store.reclaim_for_allocation(context::StorageTier::Device, need, {}, fence);
+                result = store.reclaim_for_allocation(context::StorageTier::Device, need, {}, fence,
+                                                      demand.need_state_slot);
             }
             if (result != context::ReclaimResult::Retry) return wait_for_capacity();
             matches = match_shards(rep, query, false);

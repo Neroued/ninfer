@@ -294,11 +294,12 @@ struct ContextStore::Impl {
     std::size_t drop_node_aux(NodeId id, RetirementFence fence);
     std::size_t evict_impl(StorageTier tier, std::size_t target_bytes,
                            std::span<const NodeId> excluded_nodes, RetirementFence fence,
-                           bool for_allocation = false);
+                           bool for_allocation = false, bool prefer_state_slot = false);
     void notify_sequences_of_relocation(NodeId node_id, std::uint32_t track_id, std::uint32_t depth,
                                         SlotRef new_slot, ContextStepPatch& patch) const;
     std::size_t retract_waterline_impl(StorageTier tier, std::size_t min_gap_bytes,
-                                       ContextStepPatch& patch, RetirementFence fence);
+                                       ContextStepPatch& patch, RetirementFence fence,
+                                       std::optional<RetirementFence> evict_fence = std::nullopt);
 
     // Implemented in store_migration.cpp:
     [[nodiscard]] std::vector<DemoteCandidate>

@@ -604,10 +604,10 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
         remove_active_id(rep, req.id);
         remove_promoting_id(rep, req.id);
         for (const context::MigrationId mid : req.waiting_migrations) {
-            const auto wit = migration_waiters.find(mid);
-            if (wit != migration_waiters.end()) {
+            const auto wit = rep.migration_waiters.find(mid);
+            if (wit != rep.migration_waiters.end()) {
                 std::erase(wit->second, req.id);
-                if (wit->second.empty()) migration_waiters.erase(wit);
+                if (wit->second.empty()) rep.migration_waiters.erase(wit);
             }
         }
         req.waiting_migrations.clear();
@@ -761,6 +761,7 @@ void EngineCore::Impl::dispatch_decision_batch(const model::DecisionNeeded& need
                 // an all-zero or unreachable tail column (prevents asm("trap") & trims H2D bytes).
                 const std::uint32_t eff_k = std::min<std::uint32_t>(
                     results[k].valid_drafts, static_cast<std::uint32_t>(in.approved_drafts.size()));
+                in.grammar_rejected_proposal = eff_k < in.approved_drafts.size();
                 in.approved_drafts.resize(eff_k);
                 const std::uint32_t active_bits =
                     (eff_k + 1U >= 32U) ? ~0U : ((1U << (eff_k + 1U)) - 1U);
@@ -1037,6 +1038,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     step_input_tokens += w.token_count;
                     stats.computed_prefill_tokens += w.token_count;
                     req.computed_prefill_tokens += w.token_count;
+                    release_consumed_req_vision_pins(rep, req, w.token_offset + w.token_count);
                     if (req.replay_tokens_pending > 0) {
                         // E6: ExactBoundedReplay suffix step reconstructs state against bound KV.
                         req.replay_tokens_pending =
@@ -1055,7 +1057,6 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                         std::max(req.kv_computed_tokens, target_prefill_end);
                     req.kv_scheduled_tokens =
                         std::max(req.kv_scheduled_tokens, req.kv_computed_tokens);
-                    release_consumed_req_vision_pins(rep, req);
                     publish_completed_blocks(rep, req, flight.step_id);
 
                     if (req.kv_computed_tokens >= req.total_tokens()) {
@@ -1377,10 +1378,10 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 }
 
                 const std::uint32_t needed_blocks = ceil_blocks(horizon_tokens, block_tokens);
-                bool alloc_ok                     = ensure_tail_blocks(rep, req, needed_blocks);
+                auto tail = ensure_tail_blocks(rep, req, needed_blocks, is_overlap_second);
                 const model::StepId pending_reloc_fence =
                     patch_has_relocation_ops(rep.pending_patch) ? env.step_id : 0;
-                while (!alloc_ok) {
+                while (tail == TailAllocation::Exhausted && flight_window.empty()) {
                     auto victim = try_preempt_victim(rep, rid, &kept_ids, pending_reloc_fence);
                     if (!victim.has_value()) break;
                     // Prune preempted victim from the remainder of cmd.work (strictly > wi).
@@ -1392,13 +1393,15 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                         }
                     }
                     // Re-fetch req reference (requests map may have erased victim in DecodeOnly).
-                    alloc_ok = ensure_tail_blocks(rep, requests.at(rid), needed_blocks);
+                    tail =
+                        ensure_tail_blocks(rep, requests.at(rid), needed_blocks, is_overlap_second);
                 }
 
                 auto& req_cur = requests.at(rid);
                 auto& w_cur   = cmd.work[wi];
-                if (!alloc_ok) {
-                    if (rep.active_ids.size() <= 1 && flight_window.empty()) {
+                if (tail != TailAllocation::Ready) {
+                    if (tail == TailAllocation::Exhausted && rep.active_ids.size() <= 1 &&
+                        flight_window.empty()) {
                         oom_fail_ids.push_back(rid);
                     }
                     cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
@@ -1675,22 +1678,6 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 }
 
                 if (req_it->second.seq_id != context::kInvalidId) {
-                    if (store_schema.has_state_image()) {
-                        const auto cap = rep.store->device_step_capacity();
-                        // Defer speculative CoW when it would require waterline relocation.
-                        if (is_overlap_second && spec_state_cow && !cap.state_slot_available) {
-                            cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
-                            any_prep_pruned = true;
-                            continue;
-                        }
-                        // Prefer cold LRU eviction to D2D relocation.
-                        if (!cap.state_slot_available && cap.evictable_bytes > 0) {
-                            const std::size_t evict_target = std::max(
-                                store_schema.state_image->slab_bytes * 2, context::kChunkBytes * 2);
-                            (void)try_evict_cold(rep, evict_target);
-                        }
-                    }
-
                     SmallVector<std::uint32_t, 4> target_blocks(tc, 0);
                     for (std::uint32_t t = 0; t < tc; ++t) {
                         target_blocks[t] =
@@ -1753,21 +1740,32 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                         }
                     }
 
+                    if (store_schema.has_state_image()) {
+                        const auto seq = req_it->second.seq_id;
+                        // An optimistic step must never force reclaim or relocation.
+                        bool defer = spec_state_cow &&
+                                     !rep.store->device_step_capacity().state_slot_available;
+                        if (!defer) {
+                            const auto deficit = rep.store->step_state_reclaim_bytes(
+                                seq, state_action, spec_state_cow);
+                            if (deficit) {
+                                defer = try_evict_cold(rep, deficit) ==
+                                        context::ReclaimResult::PendingRetirement;
+                            }
+                        }
+                        if (defer) {
+                            cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
+                            any_prep_pruned = true;
+                            continue;
+                        }
+                    }
+
                     bool froze_src = false;
-                    bool ok = rep.store->prepare_step(
+                    bool ok        = rep.store->prepare_step(
                         req_it->second.seq_id,
                         std::span<const std::uint32_t>(target_blocks.data(), target_blocks.size()),
                         state_action, cmd.context_patch, step_fence, env.step_id, spec_state_cow,
                         &froze_src);
-                    if (!ok) {
-                        (void)try_evict_cold(rep, context::kChunkBytes * 4);
-                        ok = rep.store->prepare_step(
-                            req_it->second.seq_id,
-                            std::span<const std::uint32_t>(target_blocks.data(),
-                                                           target_blocks.size()),
-                            state_action, cmd.context_patch, step_fence, env.step_id,
-                            spec_state_cow, &froze_src);
-                    }
 
                     // If prepare_step still failed (e.g. StateImage CoW exhausted Arena chunks)
                     // and no pending RelocatePage is actively compacting the waterline for this
@@ -1898,6 +1896,11 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     ++wi;
                 }
             }
+            if (config.model_spec.needs_ple_tokens && cmd.work.size() == 1 &&
+                cmd.work.front().kind == model::SequenceWorkKind::Prefill) {
+                auto& work = cmd.work.front();
+                populate_ple_lookahead(rep, requests.at(work.request_id), work);
+            }
             if (rep.cp_stores.size() > 1 && !cmd.cp_context_patches.empty()) {
                 cmd.cp_context_patches[0] = cmd.context_patch;
             }
@@ -2002,6 +2005,24 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         return count_envelope_pending_decisions(env) > 0U;
     }
 
+    std::uint32_t EngineCore::Impl::limit_vision_window(
+        const RequestRecord& req, std::uint32_t begin, std::uint32_t end,
+        const FlatMap<Hash128, ReplicaState::ActiveVisionPin>& pins, FlatSet<Hash128>& reserved,
+        std::uint32_t& available) const {
+        for (const auto& slice : req.multimodal_slices) {
+            if (slice.token_position + slice.token_count <= begin) continue;
+            if (slice.token_position >= end) break;
+            const auto key = slice_vision_key(slice);
+            if (pins.contains(key) || reserved.contains(key)) continue;
+            const auto cost =
+                align_vision_tokens(slice.token_count, config.model_spec.vision_block_tokens);
+            if (cost > available) return std::max(begin, slice.token_position);
+            available -= cost;
+            reserved.insert(key);
+        }
+        return end;
+    }
+
 // Bound the sorted offer before the planner spends the prefill budget. Pure and
 // mixed prefill can then use every token left by a truncated or blocked row.
 void EngineCore::Impl::fit_vision_window(const ReplicaState& rep, ReplicaOffer& offer) const {
@@ -2023,25 +2044,16 @@ void EngineCore::Impl::fit_vision_window(const ReplicaState& rep, ReplicaOffer& 
         if (!row.replay_tokens && row.next_capture_token > begin) {
             end = std::min(end, row.next_capture_token);
         }
-        for (const auto& slice : requests.at(row.request_id).multimodal_slices) {
-            if (slice.token_position + slice.token_count <= begin) continue;
-            if (slice.token_position >= end) break;
-            const auto key = slice_vision_key(slice);
-            if (rep.active_vision_pins.contains(key) || reserved.contains(key)) continue;
-            const auto cost = align_vision_tokens(slice.token_count,
-                                                  config.model_spec.vision_block_tokens);
-            if (cost > available) {
-                end = std::max(begin, slice.token_position);
-                if (row.replay_tokens) {
-                    row.computed_tokens = end;
-                    row.replay_tokens = end - begin;
-                } else {
-                    row.next_capture_token = end;
-                }
-                break;
+        const auto fitted = limit_vision_window(requests.at(row.request_id), begin, end,
+                                                rep.active_vision_pins, reserved, available);
+        if (fitted < end) {
+            end = fitted;
+            if (row.replay_tokens) {
+                row.computed_tokens = end;
+                row.replay_tokens   = end - begin;
+            } else {
+                row.next_capture_token = end;
             }
-            available -= cost;
-            reserved.insert(key);
         }
         if (end == begin) continue;
         budget -= end - begin;

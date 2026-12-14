@@ -64,6 +64,12 @@ struct DemoteCandidate {
     std::size_t bytes      = 0;
 };
 
+enum class ReclaimResult {
+    Retry, // Storage released immediately. The allocator still decides physical fit.
+    PendingRetirement,
+    Exhausted,
+};
+
 struct DeviceStepCapacity {
     bool state_slot_available = false; // Reusable or allocatable without relocation or eviction.
     std::size_t evictable_bytes = 0;
@@ -276,13 +282,21 @@ public:
                                      RetirementFence dedup_fence = {},
                                      ContextStepPatch* patch     = nullptr);
 
-    // 5-Pass O(1) topology-consistent tiered LRU eviction.
+    // Evict for an allocation miss only when no prior reclaim is waiting on readers.
+    // protected_path is an ordered root-to-tip PrefixMatch::node_ids or empty.
+    [[nodiscard]] ReclaimResult reclaim_for_allocation(StorageTier tier, std::size_t target_bytes,
+                                                       std::span<const NodeId> protected_path,
+                                                       RetirementFence fence);
+    // Changes when retirement, resource release or migration can unblock admission.
+    [[nodiscard]] std::uint64_t allocation_epoch() const noexcept;
+
+    // Logical bytes removed from cache, including slots parked behind the fence.
     std::size_t evict_to_free(StorageTier tier, std::size_t target_bytes,
                               std::span<const NodeId> excluded_nodes = {},
                               RetirementFence fence                  = {});
 
-    // O(1) cold demotion candidate picker (high-value un-backed States first, then batched live KV;
-    // skips DeadTailKv so zombie KV is never copied to Host).
+    // Bounded, incremental cold scan: unbacked checkpoints first, then live KV.
+    // A scan may yield an empty batch while traversing an already-backed suffix.
     [[nodiscard]] std::vector<DemoteCandidate>
     pick_demote_candidates(std::size_t max_bytes, std::size_t max_kv_batch_blocks = 32,
                            bool allow_cold_sparse_state = true) const;
@@ -306,6 +320,10 @@ public:
     [[nodiscard]] bool node_has_device_data(NodeId node_id, MigrationTarget target) const noexcept;
 
     // Allocation-free O(1) device pressure for per-sequence step preparation.
+    // Mandatory new state storage, net of reusable slots and unallocated arena space.
+    // Optional source freezes may fall back to an in-place step under pressure.
+    [[nodiscard]] std::size_t step_state_reclaim_bytes(SequenceId seq, StateStepAction action,
+                                                       bool speculative_state_cow) const;
     [[nodiscard]] DeviceStepCapacity device_step_capacity() const noexcept;
 
     // Full per-track capacity telemetry, admission check, and incremental PrefixDelta sync.

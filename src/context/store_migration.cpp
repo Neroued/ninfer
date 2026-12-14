@@ -2,10 +2,8 @@
 
 namespace ninfer::context {
 
-std::vector<DemoteCandidate>
-ContextStore::Impl::pick_demote_candidates_impl(std::size_t max_bytes,
-                                                std::size_t max_kv_batch_blocks,
-                                                bool allow_cold_sparse_state) const {
+std::vector<DemoteCandidate> ContextStore::Impl::pick_demote_candidates_impl(
+    std::size_t max_bytes, std::size_t max_kv_batch_blocks, bool allow_cold_sparse_state) {
     std::vector<DemoteCandidate> out;
     if (effective_host_bytes == 0 || max_bytes == 0) return out;
 
@@ -19,7 +17,7 @@ ContextStore::Impl::pick_demote_candidates_impl(std::size_t max_bytes,
         LruKind::DevStateCold,
     };
     for (const LruKind kind : state_lists) {
-        if (accum >= max_bytes) break;
+        if (!host_tier->state_pool || accum >= max_bytes) break;
         const std::size_t slot = lru_slot_of(kind);
         NodeId cur             = lrus[static_cast<std::size_t>(kind)].head();
         std::size_t scanned    = 0;
@@ -50,40 +48,53 @@ ContextStore::Impl::pick_demote_candidates_impl(std::size_t max_bytes,
         if (!out.empty()) return out;
     }
 
-    // 2. Otherwise batch consecutive un-backed live DeviceKv blocks along the coldest leaf's
-    //    ancestor chain (strictly skipping DeadTailKvDev so zombie KV is never copied to Host!).
+    // Bound visits as well as copies. Keep the first offered block as the resume point
+    // until it is backed or in flight, so declining a batch never loses a candidate.
     if (max_kv_batch_blocks == 0) return out;
-    const std::size_t kv_slot = lru_slot_of(LruKind::DeviceKv);
-    NodeId leaf               = lrus[static_cast<std::size_t>(LruKind::DeviceKv)].head();
-    std::size_t leaves_checked = 0;
-    while (leaf != kInvalidId && out.empty() && leaves_checked < 8U) {
-        ++leaves_checked;
-        NodeId cur = leaf;
-        while (cur != kInvalidId && out.size() < max_kv_batch_blocks && accum < max_bytes) {
-            const auto it = nodes.find(cur);
-            if (it == nodes.end()) break;
-            const PrefixNode& n = it->second;
-            if (!n.migrating_kv_to_host && !n.migrating_kv_to_device && n.has_any_device_block()) {
-                std::size_t block_bytes = 0;
-                for (std::uint32_t t = 0; t < n.device_blocks.size(); ++t) {
-                    if (n.device_blocks[t].valid() && !n.host_blocks[t].valid()) {
-                        block_bytes += n.device_blocks[t].bytes;
+    const std::size_t visit_limit = std::max<std::size_t>(8, 2 * max_kv_batch_blocks);
+    std::size_t visited           = 0;
+    for (const auto kind : {LruKind::DeviceKv, LruKind::AnchorKvDev}) {
+        auto& cursor    = demote_cursor(kind);
+        const auto list = static_cast<std::size_t>(kind);
+        const auto slot = lru_slot_of(kind);
+        if (cursor && cursor->leaf != kInvalidId) {
+            const auto it = nodes.find(cursor->leaf);
+            if (it == nodes.end() || it->second.lru_kind[slot] != list) cursor.reset();
+        }
+        if (!cursor) {
+            const auto head = lrus[list].head();
+            cursor          = DemoteCursor{head, head};
+        }
+        while (cursor->leaf != kInvalidId && visited < visit_limit) {
+            auto cur = cursor->next;
+            while (cur != kInvalidId && visited < visit_limit && out.size() < max_kv_batch_blocks &&
+                   accum < max_bytes) {
+                ++visited;
+                const auto& n     = nodes.at(cur);
+                std::size_t bytes = 0;
+                if (!n.migrating_kv_to_host && !n.migrating_kv_to_device) {
+                    for (std::size_t i = 0; i < n.device_blocks.size(); ++i) {
+                        if (!n.device_blocks[i].valid() || n.host_blocks[i].valid()) continue;
+                        if (!host_tier->track_pools[node_slot_tracks[i]]) {
+                            bytes = 0; // All missing tracks must fit the destination class.
+                            break;
+                        }
+                        bytes += n.device_blocks[i].bytes;
                     }
                 }
-                if (block_bytes > 0) {
-                    if (!out.empty() && accum + block_bytes > max_bytes) break;
-                    out.push_back(DemoteCandidate{
-                        .node_id = cur,
-                        .target  = MigrationTarget::PagedBlock,
-                        .tier    = n.ckpt_tier,
-                        .bytes   = block_bytes,
-                    });
-                    accum += block_bytes;
+                if (bytes) {
+                    if (!out.empty() && accum + bytes > max_bytes) break;
+                    out.push_back({cur, MigrationTarget::PagedBlock, n.ckpt_tier, bytes});
+                    accum += bytes;
                 }
+                cur = n.parent_id;
+                if (out.empty()) cursor->next = cur;
             }
-            cur = n.parent_id;
+            if (!out.empty()) return out;
+            if (cur != kInvalidId) break;
+            const auto leaf = nodes.at(cursor->leaf).lru[slot].next;
+            cursor          = DemoteCursor{leaf, leaf};
         }
-        leaf = nodes.at(leaf).lru[kv_slot].next;
     }
     return out;
 }
@@ -354,6 +365,7 @@ std::size_t ContextStore::release_quarantined_peer(PeerId peer, RetirementFence 
 }
 
 std::size_t ContextStore::advance_completed_epochs(CompletedEpochs completed) {
+    if (completed.compute_epoch > impl_->completed_epochs.compute_epoch) ++impl_->allocation_epoch;
     impl_->completed_epochs.compute_epoch =
         std::max(impl_->completed_epochs.compute_epoch, completed.compute_epoch);
     impl_->completed_epochs.pipeline_epoch =
@@ -367,6 +379,7 @@ std::size_t ContextStore::advance_completed_epochs(CompletedEpochs completed) {
     const std::size_t n =
         impl_->retirement.drain_ready(impl_->completed_epochs, ready_slots, ready_rows, ready_refs);
     for (const SlotRef s : ready_slots) impl_->free_slot_immediately(s);
+    if (!ready_rows.empty()) ++impl_->allocation_epoch;
     for (const TableRow r : ready_rows) impl_->free_table_rows.push_back(r);
     for (const auto& rr : ready_refs) {
         impl_->apply_node_ref_release(rr.node_id, rr.kind, rr.index);
@@ -460,6 +473,7 @@ void ContextStore::complete_demote_to_host(MigrationId id, RetirementFence trans
     }
     ActiveMigration mig = std::move(mit->second);
     impl_->migrations.erase(mit);
+    ++impl_->allocation_epoch;
 
     auto nit = impl_->nodes.find(mig.node_id);
     if (nit == impl_->nodes.end()) return;
@@ -510,6 +524,7 @@ void ContextStore::abort_demote_to_host(MigrationId id) {
     if (mit == impl_->migrations.end() || !mit->second.to_host) return;
     ActiveMigration mig = std::move(mit->second);
     impl_->migrations.erase(mit);
+    ++impl_->allocation_epoch;
 
     for (const SlotRef s : mig.staged_blocks) impl_->free_slot_immediately(s);
     impl_->free_slot_immediately(mig.staged_state);
@@ -518,6 +533,7 @@ void ContextStore::abort_demote_to_host(MigrationId id) {
     if (nit == impl_->nodes.end()) return;
     if (mig.kind == MigrationTarget::PagedBlock) {
         nit->second.migrating_kv_to_host = false;
+        impl_->demote_cursors            = {};
     } else {
         nit->second.migrating_state_to_host = false;
     }
@@ -587,6 +603,7 @@ std::optional<MigrationPlan> ContextStore::begin_promote_to_device(NodeId node_i
 
     mig.id  = impl_->next_migration_id++;
     plan.id = mig.id;
+    impl_->promotion_index(target).emplace(node_id, mig.id);
     impl_->migrations.emplace(mig.id, std::move(mig));
     impl_->refresh_node(node_id);
     return plan;
@@ -600,7 +617,9 @@ void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence tr
             "ContextStore::complete_promote_to_device invalid migration id");
     }
     ActiveMigration mig = std::move(mit->second);
+    impl_->promotion_index(mig.kind).erase(mig.node_id);
     impl_->migrations.erase(mit);
+    ++impl_->allocation_epoch;
 
     auto nit = impl_->nodes.find(mig.node_id);
     if (nit == impl_->nodes.end()) return;
@@ -642,7 +661,9 @@ void ContextStore::abort_promote_to_device(MigrationId id) {
     const auto mit = impl_->migrations.find(id);
     if (mit == impl_->migrations.end() || mit->second.to_host) return;
     ActiveMigration mig = std::move(mit->second);
+    impl_->promotion_index(mig.kind).erase(mig.node_id);
     impl_->migrations.erase(mit);
+    ++impl_->allocation_epoch;
 
     for (const SlotRef s : mig.staged_blocks) impl_->free_slot_immediately(s);
     impl_->free_slot_immediately(mig.staged_state);
@@ -659,9 +680,8 @@ void ContextStore::abort_promote_to_device(MigrationId id) {
 
 std::optional<MigrationId>
 ContextStore::active_promote_migration(NodeId node_id, MigrationTarget target) const noexcept {
-    for (const auto& [mid, mig] : impl_->migrations) {
-        if (!mig.to_host && mig.node_id == node_id && mig.kind == target) { return mid; }
-    }
+    const auto& index = impl_->promotion_index(target);
+    if (const auto it = index.find(node_id); it != index.end()) return it->second;
     return std::nullopt;
 }
 

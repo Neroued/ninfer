@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -121,6 +122,16 @@ struct SequenceRecord {
 
     NodeId host_promote_pin = kInvalidId;
 
+    enum class StateDemand { InPlace, OptionalFreeze, Required };
+
+    [[nodiscard]] StateDemand state_demand(StateStepAction action,
+                                           bool speculative) const noexcept {
+        if (!state_slot.valid() || state_shared_immutable || speculative)
+            return StateDemand::Required;
+        return action == StateStepAction::CowFreezeSource ? StateDemand::OptionalFreeze
+                                                          : StateDemand::InPlace;
+    }
+
     struct StepBorrowPin {
         std::uint64_t step_id         = 0;
         NodeId primary                = kInvalidId;
@@ -181,8 +192,28 @@ struct ContextStore::Impl {
 
     FlatMap<ReaderLeaseId, RemoteLease> leases;
     FlatMap<MigrationId, ActiveMigration> migrations;
+    // A KV migration stages all missing tracks of one node together. State is independent.
+    std::array<std::unordered_map<NodeId, MigrationId>, 2> promotions;
+
+    auto& promotion_index(MigrationTarget target) noexcept {
+        return promotions[static_cast<std::size_t>(target)];
+    }
+
+    // A missing cursor starts at the LRU head. An invalid leaf marks an exhausted list.
+    struct DemoteCursor {
+        NodeId leaf;
+        NodeId next;
+    };
+
+    std::array<std::optional<DemoteCursor>, 2> demote_cursors;
+
+    auto& demote_cursor(LruKind kind) noexcept {
+        return demote_cursors[kind == LruKind::AnchorKvDev ? 1 : 0];
+    }
+
     RetirementQueue retirement;
     CompletedEpochs completed_epochs{};
+    std::uint64_t allocation_epoch = 0;
 
     std::vector<PrefixDelta> delta_ring;
     std::uint64_t next_delta_seq   = 1;
@@ -261,7 +292,8 @@ struct ContextStore::Impl {
     std::size_t drop_node_state_tier(NodeId id, StorageTier tier, RetirementFence fence);
     std::size_t drop_node_aux(NodeId id, RetirementFence fence);
     std::size_t evict_impl(StorageTier tier, std::size_t target_bytes,
-                           std::span<const NodeId> excluded_nodes, RetirementFence fence);
+                           std::span<const NodeId> excluded_nodes, RetirementFence fence,
+                           bool for_allocation = false);
     void notify_sequences_of_relocation(NodeId node_id, std::uint32_t track_id, std::uint32_t depth,
                                         SlotRef new_slot, ContextStepPatch& patch) const;
     std::size_t retract_waterline_impl(StorageTier tier, std::size_t min_gap_bytes,
@@ -270,7 +302,7 @@ struct ContextStore::Impl {
     // Implemented in store_migration.cpp:
     [[nodiscard]] std::vector<DemoteCandidate>
     pick_demote_candidates_impl(std::size_t max_bytes, std::size_t max_kv_batch_blocks,
-                                bool allow_cold_sparse_state) const;
+                                bool allow_cold_sparse_state);
 };
 
 inline void append_patch(ContextStepPatch& dst, const ContextStepPatch& src) {

@@ -157,6 +157,49 @@ EngineCore::Impl::next_prefill_capture_token(const RequestRecord& req,
     return 0U;
 }
 
+void EngineCore::Impl::populate_ple_lookahead(const ReplicaState& rep, const RequestRecord& req,
+                                              model::SequenceStepWork& work) const {
+    const auto begin  = work.token_offset + work.token_count;
+    const bool replay = req.replay_tokens_pending != 0;
+    const auto limit  = replay ? req.kv_computed_tokens : req.prompt_len;
+    if (begin >= limit) return;
+    auto end = begin + std::min(limit - begin, config.scheduler.max_prefill_tokens_per_step);
+    if (!replay) {
+        // The plan already spaces sparse captures from each reserved anchor. Skip the
+        // current frontier even when publication is still waiting for this flight.
+        const auto capture = next_prefill_capture_token(req, begin);
+        if (capture) end = std::min(end, capture);
+    }
+    if (config.model_spec.vision_window_tokens && !req.multimodal_slices.empty()) {
+        // Project just this row's consumed references. Shared keys remain charged until
+        // the last user retires. The live reservation table changes only at commit.
+        auto pins      = rep.active_vision_pins;
+        auto available = config.model_spec.vision_window_tokens - rep.active_vision_tokens;
+        for (const auto& [idx, key] : req.pinned_vision_slices) {
+            const auto& slice = req.multimodal_slices[idx];
+            if (slice.token_position + slice.token_count > begin) continue;
+            const auto pin = pins.find(key);
+            if (--pin->second.refcount == 0) {
+                available += pin->second.aligned_tokens;
+                pins.erase(pin);
+            }
+        }
+        FlatSet<Hash128> reserved;
+        end = limit_vision_window(req, begin, end, pins, reserved, available);
+    }
+    if (begin >= end) return;
+
+    auto& hint        = work.ple_lookahead;
+    hint.token_offset = begin;
+    hint.token_count  = end - begin;
+    // Every emitted row consumes at least one token, so only predecessor -2 can be absent.
+    hint.ple_token_ids.reserve(hint.token_count + 2);
+    if (begin == 1) hint.ple_token_ids.push_back(-1);
+    hint.ple_token_ids.insert(hint.ple_token_ids.end(),
+                              req.tokens.begin() + (begin > 1 ? begin - 2 : 0),
+                              req.tokens.begin() + end);
+}
+
 std::optional<context::CheckpointTier>
 EngineCore::Impl::planned_capture_tier_at_token(const RequestRecord& req,
                                                 std::uint32_t token_boundary) const noexcept {
@@ -508,8 +551,9 @@ void EngineCore::Impl::maybe_schedule_host_demotions() {
             if (!plan.has_value()) {
                 // Evict cold Host entries to make room only if candidate is valuable or Host has
                 // evictable cold data.
-                (void)try_evict_cold(rep, std::max(c.bytes, context::kChunkBytes * 2), {},
-                                     context::StorageTier::Host);
+                if (try_evict_cold(rep, c.bytes, {}, context::StorageTier::Host) !=
+                    context::ReclaimResult::Retry)
+                    continue;
                 plan = rep.store->begin_demote_to_host(c.node_id, c.target);
             }
             if (!plan.has_value()) continue;
@@ -570,31 +614,24 @@ void EngineCore::Impl::handle_host_transfer_completed(std::uint64_t transfer_id,
     }
     if (ok) ++stats.host_promotions_completed;
 
+    rep.promoting_reserved_bytes -= xfer.total_bytes;
     std::vector<model::RequestId> ready_requests;
     for (const context::MigrationId mid : xfer.migration_ids) {
-        const auto bit = promote_migration_bytes.find(mid);
-        if (bit != promote_migration_bytes.end()) {
-            rep.promoting_reserved_bytes = rep.promoting_reserved_bytes >= bit->second
-                                               ? (rep.promoting_reserved_bytes - bit->second)
-                                               : 0U;
-            promote_migration_bytes.erase(bit);
-        }
-
         if (ok) {
             rep.store->complete_promote_to_device(mid, fence, &rep.pending_patch);
         } else {
             rep.store->abort_promote_to_device(mid);
         }
 
-        const auto wit = migration_waiters.find(mid);
-        if (wit != migration_waiters.end()) {
+        const auto wit = rep.migration_waiters.find(mid);
+        if (wit != rep.migration_waiters.end()) {
             auto waiters = std::move(wit->second);
-            migration_waiters.erase(wit);
+            rep.migration_waiters.erase(wit);
             for (const model::RequestId rid : waiters) {
                 const auto rit = requests.find(rid);
                 if (rit == requests.end()) continue;
                 auto& req = rit->second;
-                std::erase(req.waiting_migrations, mid);
+                req.waiting_migrations.erase(mid);
                 if (ok) ++req.host_restores;
                 if (req.waiting_migrations.empty() && req.phase == RequestPhase::Promoting) {
                     ready_requests.push_back(rid);

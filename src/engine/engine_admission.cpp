@@ -33,78 +33,58 @@ void EngineCore::Impl::release_all_req_vision_pins(ReplicaState& rep, RequestRec
     for (std::size_t si : idxs) { release_req_vision_slice(rep, req, si, emit_release); }
 }
 
-void EngineCore::Impl::release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req) {
+void EngineCore::Impl::release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req,
+                                                        std::uint32_t through) {
     if (req.pinned_vision_slices.empty()) return;
     std::vector<std::size_t> done;
     for (const auto& [si, key] : req.pinned_vision_slices) {
         (void)key;
         if (si < req.multimodal_slices.size()) {
             const auto& sl = req.multimodal_slices[si];
-            if (sl.token_position + sl.token_count <= req.kv_computed_tokens) {
-                done.push_back(si);
-            }
+            if (sl.token_position + sl.token_count <= through) { done.push_back(si); }
         }
     }
     for (std::size_t si : done) { release_req_vision_slice(rep, req, si, /*emit_release=*/true); }
 }
 
-std::size_t EngineCore::Impl::try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
-                                             std::span<const context::NodeId> excluded_nodes,
-                                             context::StorageTier tier) {
-    const auto fence        = current_compute_fence(safe_fence_for_replica(rep.replica_id));
-    const std::size_t freed = rep.store->evict_to_free(tier, target_bytes, excluded_nodes, fence);
-    for (std::size_t c = 1; c < rep.cp_stores.size(); ++c) {
-        (void)rep.cp_stores[c]->evict_to_free(tier, target_bytes, {}, fence);
-    }
-    advance_all_cp_epochs(rep);
-    return freed;
+context::ReclaimResult
+EngineCore::Impl::try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
+                                 std::span<const context::NodeId> protected_path,
+                                 context::StorageTier tier) {
+    const auto fence = current_compute_fence(safe_fence_for_replica(rep.replica_id));
+    return rep.store->reclaim_for_allocation(tier, target_bytes, protected_path, fence);
 }
 
-bool EngineCore::Impl::ensure_tail_blocks(ReplicaState& rep, RequestRecord& req,
-                                          std::uint32_t target_blocks,
-                                          context::ContextStepPatch* dst_patch,
-                                          std::vector<context::ContextStepPatch>* dst_cp) {
-    if (block_tokens == 0 || req.seq_id == context::kInvalidId) return true;
-    context::ContextStepPatch* patch = dst_patch ? dst_patch : &rep.pending_patch;
-    const std::uint32_t tc           = rep.store->schema().track_count();
-    for (std::uint32_t t = 0; t < tc; ++t) {
-        while (rep.store->sequence_total_blocks(req.seq_id, t) < target_blocks) {
-            if (rep.store->allocate_tail_block(req.seq_id, t, patch).has_value()) {
-                for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req.cp_seq_ids.size();
-                     ++c) {
-                    if (req.cp_seq_ids[c - 1] != context::kInvalidId) {
-                        context::ContextStepPatch* cp_p =
-                            (dst_cp && c < dst_cp->size()) ? &(*dst_cp)[c]
-                                                           : &rep.cp_pending_patches[c];
-                        (void)rep.cp_stores[c]->allocate_tail_block(req.cp_seq_ids[c - 1], t, cp_p);
-                    }
-                }
-                continue;
+EngineCore::Impl::TailAllocation EngineCore::Impl::ensure_tail_blocks(
+    ReplicaState& rep, RequestRecord& req, std::uint32_t target_blocks, bool optimistic,
+    context::ContextStepPatch* dst_patch, std::vector<context::ContextStepPatch>* dst_cp) {
+    if (block_tokens == 0 || req.seq_id == context::kInvalidId) return TailAllocation::Ready;
+    for (std::size_t c = 0; c <= req.cp_seq_ids.size(); ++c) {
+        auto& store    = *rep.cp_stores[c];
+        const auto seq = c ? req.cp_seq_ids[c - 1] : req.seq_id;
+        if (seq == context::kInvalidId) continue;
+        auto* patch = c ? (dst_cp ? &(*dst_cp)[c] : &rep.cp_pending_patches[c])
+                        : (dst_patch ? dst_patch : &rep.pending_patch);
+        for (std::uint32_t t = 0; t < store.schema().track_count(); ++t) {
+            while (store.sequence_total_blocks(seq, t) < target_blocks) {
+                if (store.allocate_tail_block(seq, t, patch)) continue;
+                if (optimistic) return TailAllocation::Deferred;
+                // A hole in an existing slab suffices. Recheck physical fit after each
+                // reclaim, and only charge the CP shard that actually missed.
+                const auto& track = store.schema().paged_tracks[t];
+                const auto tier   = track.spec.residency == context::TrackResidency::HostDirect
+                                        ? context::StorageTier::Host
+                                        : context::StorageTier::Device;
+                const auto fence  = current_compute_fence(safe_fence_for_replica(rep.replica_id));
+                const auto result =
+                    store.reclaim_for_allocation(tier, track.stride_bytes, {}, fence);
+                if (result == context::ReclaimResult::PendingRetirement)
+                    return TailAllocation::Deferred;
+                if (result == context::ReclaimResult::Exhausted) return TailAllocation::Exhausted;
             }
-            const auto tier =
-                rep.store->schema().paged_tracks[t].spec.residency ==
-                        context::TrackResidency::HostDirect
-                    ? context::StorageTier::Host
-                    : context::StorageTier::Device;
-            const std::size_t need =
-                std::max(rep.store->schema().paged_tracks[t].slab_bytes, context::kChunkBytes);
-            (void)try_evict_cold(rep, need, {}, tier);
-            if (rep.store->allocate_tail_block(req.seq_id, t, patch).has_value()) {
-                for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req.cp_seq_ids.size();
-                     ++c) {
-                    if (req.cp_seq_ids[c - 1] != context::kInvalidId) {
-                        context::ContextStepPatch* cp_p =
-                            (dst_cp && c < dst_cp->size()) ? &(*dst_cp)[c]
-                                                           : &rep.cp_pending_patches[c];
-                        (void)rep.cp_stores[c]->allocate_tail_block(req.cp_seq_ids[c - 1], t, cp_p);
-                    }
-                }
-                continue;
-            }
-            return false;
         }
     }
-    return true;
+    return TailAllocation::Ready;
 }
 
 std::optional<model::RequestId>
@@ -225,10 +205,10 @@ bool EngineCore::Impl::start_async_promote_for_request(ReplicaState& rep, Reques
     if (needed.empty()) return false;
 
     std::vector<context::MigrationId> newly_started;
-    std::vector<context::MigrationId> all_waited;
+    FlatSet<context::MigrationId> all_waited;
+    all_waited.reserve(needed.size());
     std::vector<context::TransferCopy> copies;
     std::size_t new_bytes = 0;
-    std::vector<std::pair<context::MigrationId, std::size_t>> new_mig_bytes;
 
     auto abort_new = [&]() {
         for (const context::MigrationId mid : newly_started) {
@@ -239,48 +219,41 @@ bool EngineCore::Impl::start_async_promote_for_request(ReplicaState& rep, Reques
     for (const auto& item : needed) {
         // Coalesce onto an already in-flight promote of the exact same Radix node (0 duplicate H2D!).
         if (const auto existing = rep.store->active_promote_migration(item.nid, item.target)) {
-            all_waited.push_back(*existing);
+            all_waited.insert(*existing);
             ++stats.host_promotions_coalesced;
             continue;
         }
         auto plan = rep.store->begin_promote_to_device(item.nid, item.target);
         if (!plan.has_value()) {
-            const std::size_t evict_b =
-                (item.target == context::MigrationTarget::StateCheckpoint &&
-                 rep.store->schema().state_image.has_value())
-                    ? rep.store->schema().state_image->slab_bytes * 2
-                    : context::kChunkBytes * 2;
-            (void)try_evict_cold(rep, evict_b, match.node_ids, context::StorageTier::Device);
-            plan = rep.store->begin_promote_to_device(item.nid, item.target);
+            const std::size_t evict_b = (item.target == context::MigrationTarget::StateCheckpoint &&
+                                         rep.store->schema().state_image.has_value())
+                                            ? rep.store->schema().state_image->slab_bytes
+                                            : rep.store->schema().device_paged_bytes_per_block;
+            if (try_evict_cold(rep, evict_b, match.node_ids) == context::ReclaimResult::Retry)
+                plan = rep.store->begin_promote_to_device(item.nid, item.target);
         }
         if (!plan.has_value()) {
             abort_new();
             return false;
         }
-        std::size_t mb = 0;
         for (const auto& cp : plan->copies) {
-            mb += cp.bytes;
+            new_bytes += cp.bytes;
             copies.push_back(cp);
         }
         newly_started.push_back(plan->id);
-        all_waited.push_back(plan->id);
-        new_mig_bytes.emplace_back(plan->id, mb);
-        new_bytes += mb;
+        all_waited.insert(plan->id);
     }
 
     if (all_waited.empty()) return false;
 
     req.phase              = RequestPhase::Promoting;
-    req.waiting_migrations = all_waited;
+    req.waiting_migrations = std::move(all_waited);
     rep.promoting_ids.push_back(req.id);
-    for (const context::MigrationId mid : all_waited) {
-        migration_waiters[mid].push_back(req.id);
+    for (const context::MigrationId mid : req.waiting_migrations) {
+        rep.migration_waiters[mid].push_back(req.id);
     }
 
     if (!newly_started.empty()) {
-        for (const auto& [mid, mb] : new_mig_bytes) {
-            promote_migration_bytes[mid] = mb;
-        }
         rep.promoting_reserved_bytes += new_bytes;
 
         PendingHostTransfer xfer;
@@ -342,13 +315,27 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
 
         const std::uint64_t ns =
             context::derive_prefix_namespace(req.namespace_id, weight_epoch, req.lora_id);
-        std::vector<context::PrefixKey> keys;
-        auto compute_match = [&](bool allow_host) -> context::PrefixMatch {
-            if (!config.enable_prefix_cache || block_tokens == 0 || req.tokens.empty()) {
-                return {};
-            }
+        if (ns != req.prefix_namespace) {
+            req.prefix_namespace = ns;
+            req.prefix_keys.clear();
+            req.blocked_admission_epoch.reset();
+        }
+        if (req.blocked_admission_epoch && *req.blocked_admission_epoch == rep.allocation_epoch())
+            return false;
+        req.blocked_admission_epoch.reset();
+        auto wait_for_capacity = [&] {
+            // Snapshot after tearing down provisional resources, never before rollback.
+            req.blocked_admission_epoch = rep.allocation_epoch();
+            return false;
+        };
+
+        auto& keys = req.prefix_keys;
+        if (keys.empty() && config.enable_prefix_cache && block_tokens &&
+            req.prompt_len >= block_tokens) {
             const std::span<const TokenId> prompt_span(req.tokens.data(), req.prompt_len);
             keys = rep.store->compute_prefix_keys(ns, prompt_span, req.mm_tags);
+        }
+        auto compute_match = [&](bool allow_host) -> context::PrefixMatch {
             if (keys.empty()) return {};
             std::span<const context::PrefixKey> query = keys;
             if (!req.imported_from_pd &&
@@ -381,50 +368,43 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
         context::AdmissionDemand demand;
         demand.need_state_slot =
             rep.store->schema().has_state_image() && !match.checkpoint_node.has_value();
-        if (!rep.store->can_admit(demand)) {
-            (void)try_evict_cold(rep, context::kChunkBytes * 2, match.node_ids);
-            if (!rep.store->can_admit(demand)) return false;
-        }
+        // can_admit already counts evictable storage. Eviction cannot create a
+        // table row or turn a genuine capacity deficit into a viable admission.
+        if (!rep.store->can_admit(demand)) return wait_for_capacity();
 
         context::ContextStepPatch admit_patch;
         std::vector<context::ContextStepPatch> cp_admit_patches(rep.cp_stores.size());
 
         const context::SequenceId seq_id = rep.store->create_sequence();
         auto attach = rep.store->attach_prefix(seq_id, match, &admit_patch);
-        if (!attach.has_value()) {
-            admit_patch.clear();
-            (void)try_evict_cold(rep, context::kChunkBytes * 2, match.node_ids);
-            attach = rep.store->attach_prefix(seq_id, match, &admit_patch);
-            if (!attach.has_value() && !match.node_ids.empty()) {
-                admit_patch.clear();
-                (void)try_evict_cold(rep, context::kChunkBytes * 2);
-                match  = compute_match(/*allow_host=*/false);
-                attach = rep.store->attach_prefix(seq_id, match, &admit_patch);
+        while (!attach) {
+            const auto& schema = rep.store->schema();
+            const auto need    = schema.state_image && !match.checkpoint_node
+                                     ? schema.state_image->slab_bytes
+                                     : schema.device_paged_bytes_per_block;
+            auto result        = try_evict_cold(rep, need, match.node_ids);
+            if (result == context::ReclaimResult::Exhausted && !match.node_ids.empty()) {
+                result = try_evict_cold(rep, need);
+                if (result == context::ReclaimResult::Retry)
+                    match = compute_match(/*allow_host=*/false);
             }
+            if (result != context::ReclaimResult::Retry) break;
+            attach = rep.store->attach_prefix(seq_id, match, &admit_patch);
         }
-        if (!attach.has_value()) {
-            rep.store->release_sequence(
-                seq_id, current_compute_fence(rep.completed_epochs.compute_epoch));
-            return false;
+        if (!attach) {
+            rep.store->release_sequence(seq_id);
+            return wait_for_capacity();
         }
 
         q.pop_front();
         req.seq_id = seq_id;
         req.cp_seq_ids.clear();
         for (std::size_t c = 1; c < rep.cp_stores.size(); ++c) {
-            const auto cseq  = rep.cp_stores[c]->create_sequence();
-            const auto ckeys = (config.enable_prefix_cache && block_tokens > 0 && !req.tokens.empty())
-                                   ? rep.cp_stores[c]->compute_prefix_keys(
-                                         ns, std::span<const TokenId>(req.tokens.data(), req.prompt_len),
-                                         req.mm_tags)
-                                   : std::vector<context::PrefixKey>{};
+            const auto cseq = rep.cp_stores[c]->create_sequence();
             context::PrefixMatch cm{};
-            if (!ckeys.empty()) {
-                const std::size_t qn = std::min<std::size_t>(ckeys.size(), match.matched_blocks);
-                if (qn > 0) {
-                    cm = rep.cp_stores[c]->match_prefix(
-                        std::span<const context::PrefixKey>(ckeys.data(), qn), false);
-                }
+            if (match.matched_blocks) {
+                cm = rep.cp_stores[c]->match_prefix(
+                    std::span<const context::PrefixKey>(keys).first(match.matched_blocks), false);
             }
             (void)rep.cp_stores[c]->attach_prefix(cseq, cm, &cp_admit_patches[c]);
             req.cp_seq_ids.push_back(cseq);
@@ -438,7 +418,9 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
         const auto init_needed = ceil_blocks(
             std::min(initial_tokens, cached + config.scheduler.max_prefill_tokens_per_step),
             block_tokens);
-        if (!ensure_tail_blocks(rep, req, init_needed, &admit_patch, &cp_admit_patches)) {
+        const auto tail = ensure_tail_blocks(rep, req, init_needed, /*optimistic=*/false,
+                                             &admit_patch, &cp_admit_patches);
+        if (tail != TailAllocation::Ready) {
             const auto rel_fence = current_compute_fence(rep.completed_epochs.compute_epoch);
             rep.store->release_sequence(seq_id, rel_fence);
             for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req.cp_seq_ids.size(); ++c) {
@@ -448,14 +430,15 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             }
             req.cp_seq_ids.clear();
             req.seq_id = context::kInvalidId;
-            if (rep.active_ids.empty() && flight_window.empty()) {
+            if (tail == TailAllocation::Exhausted && rep.active_ids.empty() &&
+                flight_window.empty()) {
                 finish_request_by_id(id, FinishReason::Error,
                                      safe_fence_for_replica(rep.replica_id),
                                      "Request exceeds available KV cache capacity");
                 continue;
             }
             q.push_front(id);
-            return false;
+            return wait_for_capacity();
         }
 
         // Commit the admission only once its initial writable tail is secured.
@@ -467,6 +450,8 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             (match.matched_blocks > 0 && match.matched_blocks <= keys.size())
                 ? keys[match.matched_blocks - 1]
                 : context::PrefixKey{};
+        // Active rows only need the rolling key. Release the admission scratch now.
+        req.prefix_keys          = std::vector<context::PrefixKey>{};
         req.kv_computed_tokens   = cached;
         req.kv_scheduled_tokens  = cached;
         req.cached_prompt_tokens = std::min(req.prompt_len, cached);

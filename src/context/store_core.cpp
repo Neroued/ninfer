@@ -100,6 +100,7 @@ void ContextStore::Impl::unregister_slot_owner(SlotRef slot) {
 
 void ContextStore::Impl::free_slot_immediately(SlotRef slot) {
     if (!slot.valid()) return;
+    ++allocation_epoch;
     unregister_slot_owner(slot);
     auto& tp = tier_pools(slot.tier);
     if (slot.track_id == kStateTrackId) {
@@ -129,6 +130,7 @@ void ContextStore::Impl::retire_table_row(TableRow row, RetirementFence fence) {
     if (row == kInvalidIndex) return;
     if (completed_epochs.satisfies(fence)) {
         free_table_rows.push_back(row);
+        ++allocation_epoch;
     } else {
         retirement.enqueue_row(row, fence);
     }
@@ -139,6 +141,7 @@ void ContextStore::Impl::apply_node_ref_release(NodeId nid, DeferredRefKind kind
     auto nit = nodes.find(nid);
     if (nit == nodes.end()) return;
     PrefixNode& n = nit->second;
+    ++allocation_epoch;
     switch (kind) {
     case DeferredRefKind::TrackActive:
         if (index < n.track_active_refs.size() && n.track_active_refs[index] > 0) {
@@ -309,10 +312,25 @@ void ContextStore::Impl::refresh_node(NodeId id) {
             const std::uint8_t cur_k = n.lru_kind[slot];
             if (cur_k != want[slot]) {
                 if (cur_k != kNoLruKind) {
-                    lrus[cur_k].remove(nodes, id, static_cast<LruKind>(cur_k));
+                    const auto kind = static_cast<LruKind>(cur_k);
+                    if (kind == LruKind::DeviceKv || kind == LruKind::AnchorKvDev) {
+                        // A migration unlinks the leaf and can reinsert it at the tail.
+                        // Continue with its old successor so other lineages aren't skipped.
+                        auto& cursor = demote_cursor(kind);
+                        if (cursor && cursor->leaf == id) {
+                            const auto next = n.lru[slot].next;
+                            cursor          = DemoteCursor{next, next};
+                        }
+                    }
+                    lrus[cur_k].remove(nodes, id, kind);
                 }
                 if (want[slot] != kNoLruKind) {
-                    lrus[want[slot]].push_back(nodes, id, static_cast<LruKind>(want[slot]));
+                    const auto kind = static_cast<LruKind>(want[slot]);
+                    lrus[want[slot]].push_back(nodes, id, kind);
+                    if (kind == LruKind::DeviceKv || kind == LruKind::AnchorKvDev) {
+                        auto& cursor = demote_cursor(kind);
+                        if (cursor && cursor->leaf == kInvalidId) cursor = DemoteCursor{id, id};
+                    }
                 }
             }
         }
@@ -1041,8 +1059,7 @@ bool ContextStore::prepare_step(SequenceId seq_id,
         binding.seq_id    = seq_id;
         binding.table_row = row;
 
-        const bool want_freeze = (state_action == StateStepAction::CowFreezeSource) &&
-                                 seq.state_slot.valid() && !seq.state_shared_immutable;
+        const auto demand = seq.state_demand(state_action, speculative_state_cow);
 
         if (!seq.state_slot.valid()) {
             auto fresh = impl_->alloc_state_slot_raw(StorageTier::Device);
@@ -1077,16 +1094,16 @@ bool ContextStore::prepare_step(SequenceId seq_id,
                 seq.host_promote_pin = kInvalidId;
             }
             seq.pending_step_borrows.push_back(step_pin);
-        } else if (seq.state_shared_immutable || speculative_state_cow || want_freeze) {
+        } else if (demand != SequenceRecord::StateDemand::InPlace) {
             auto dst = impl_->alloc_state_slot_raw(StorageTier::Device);
-            if (!dst.has_value() && (seq.state_shared_immutable || speculative_state_cow)) {
+            if (!dst.has_value() && demand == SequenceRecord::StateDemand::Required) {
                 (void)impl_->retract_waterline_impl(
                     StorageTier::Device, impl_->schema.state_image->slab_bytes, reloc_patch,
                     relocate_fence);
                 dst = impl_->alloc_state_slot_raw(StorageTier::Device);
             }
             if (!dst.has_value()) {
-                if (want_freeze && !seq.state_shared_immutable && !speculative_state_cow) {
+                if (demand == SequenceRecord::StateDemand::OptionalFreeze) {
                     // Graceful degradation: skip optional Overlap=1 freeze when HBM is tight!
                     binding.src_byte_offset = seq.state_slot.byte_offset;
                     binding.dst_byte_offset = seq.state_slot.byte_offset;
@@ -1121,7 +1138,7 @@ bool ContextStore::prepare_step(SequenceId seq_id,
                         step_pin.rollback_dst             = *dst;
                         step_pin.restore_shared_immutable = true;
                     }
-                } else if (want_freeze) {
+                } else if (state_action == StateStepAction::CowFreezeSource) {
                     // Preserve old private slot for step-k publish (and allow safe rollback!).
                     step_pin.rollback_src = seq.state_slot;
                     step_pin.rollback_dst = *dst;
@@ -1376,6 +1393,7 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
                     emit_page_write(patch, seq.row, t, page, dst);
                 } else {
                     dst = slot;
+                    if (res.deduplicated && slot.tier == StorageTier::Device) demote_cursors = {};
                     register_slot_owner(slot, SlotOwner{SlotOwner::Kind::NodeBlock, node.id, t});
                 }
             }
@@ -1391,6 +1409,7 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
         if (!snapshot) continue; // Still usable as an ancestor, never as a fork tip.
         const auto src        = tail.front();
         node.device_blocks[i] = *snapshot;
+        if (res.deduplicated) demote_cursors = {};
         // Publication queues work after the already-issued flights covered by fence.
         // Preserve both endpoints through that patch even on immediate dedup or release.
         const auto epoch = fence.compute_epoch ? fence.compute_epoch + 1 : 0;
@@ -2003,6 +2022,19 @@ NodeId ContextStore::sequence_node_at(SequenceId seq_id,
     return sit->second.pinned_nodes[block_index];
 }
 
+std::uint64_t ContextStore::allocation_epoch() const noexcept { return impl_->allocation_epoch; }
+
+std::size_t ContextStore::step_state_reclaim_bytes(SequenceId seq_id, StateStepAction action,
+                                                   bool speculative_state_cow) const {
+    const auto& tp = *impl_->device_tier;
+    if (!tp.state_pool || tp.state_pool->free_slots()) return 0;
+    const auto& seq = impl_->sequences.at(seq_id);
+    if (seq.state_demand(action, speculative_state_cow) != SequenceRecord::StateDemand::Required)
+        return 0;
+    const auto bytes = tp.state_pool->layout().slab_bytes;
+    return bytes - std::min(bytes, tp.arena.free_bytes());
+}
+
 DeviceStepCapacity ContextStore::device_step_capacity() const noexcept {
     const auto& tp = *impl_->device_tier;
     const auto& pool = tp.state_pool;
@@ -2029,8 +2061,14 @@ bool ContextStore::can_admit(const AdmissionDemand& demand) const noexcept {
         const std::size_t ti = tier_idx(tier);
         const std::size_t trimmable_state =
             tp.state_pool ? (tp.state_pool->free_slots() * tp.state_pool->layout().slab_bytes) : 0;
+        // Cache accounting counts payload bytes. Each evictable state releases a full slab.
+        const auto& stats = impl_->stats[ti];
+        const std::size_t state_padding =
+            tp.state_pool ? stats.evictable_state_slots * (tp.state_pool->layout().slab_bytes -
+                                                           tp.state_pool->layout().stride_bytes)
+                          : 0;
         const std::size_t shared_budget =
-            tp.arena.free_bytes() + trimmable_state + impl_->stats[ti].evictable_bytes;
+            tp.arena.free_bytes() + trimmable_state + stats.evictable_bytes + state_padding;
 
         std::size_t needed_shared_bytes = 0;
         for (std::uint32_t t = 0; t < tc; ++t) {

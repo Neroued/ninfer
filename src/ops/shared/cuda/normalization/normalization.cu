@@ -978,12 +978,14 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
         throw std::invalid_argument(std::string(op_name) + ": x must be [K, T] or [D_head, H, T]");
     }
     const auto head_width = static_cast<std::int64_t>(x.ne[0]) * x.ne[1];
-    const bool is_head_norm = (x.ne[0] != out_packet.k || x.ne[2] > 1) && head_width == out_packet.k;
+    const bool is_head_norm =
+        (x.ne[2] > 1) ||
+        (out_packet.k > 0 && x.ne[0] != out_packet.k && head_width == out_packet.k);
     if (!is_head_norm && x.ne[2] != 1) {
         throw std::invalid_argument(std::string(op_name) + ": x must be 2D [K, T] or 3D [D_head, H, T]");
     }
     const int head_dim = is_head_norm ? x.ne[0] : 0;
-    const int k        = is_head_norm ? out_packet.k : x.ne[0];
+    const int k        = is_head_norm ? static_cast<int>(head_width) : x.ne[0];
     const int tokens   = is_head_norm ? x.ne[2] : x.ne[1];
     auto bound         = out_packet;
     const auto tgt = cuda_detail::bind_fused_packet_target(plan, bound, k, tokens, opts.write_bf16,

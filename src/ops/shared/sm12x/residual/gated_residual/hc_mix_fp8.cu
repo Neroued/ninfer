@@ -929,7 +929,8 @@ __global__ __launch_bounds__(128, 3) void hc_fp8_up_a16_folded_kernel(
 //   Kernel 3 : hc_fp8_k3_up_tma_folded (BT=16/32/64 generalized 2-stage ring TMA + FoldStreams)
 // ============================================================================
 
-template <int H, int Threads, bool Combine, bool Unit, bool InPlace, bool InjectFp8, bool HasInject>
+template <int H, int Threads, bool Combine, bool Unit, bool InPlace, bool InjectFp8, bool HasInject,
+          bool UsePdl = true>
 __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ block_output,
     const float* __restrict__ prev_injection, const __nv_bfloat16* __restrict__ norm_weight,
@@ -952,7 +953,9 @@ __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
     const std::int64_t m   = static_cast<std::int64_t>(blockIdx.x);
     const std::int64_t row = m * kStreams + stream;
 
-    if (tid == 0) { pdl::trigger_dependents(); }
+    if constexpr (UsePdl) {
+        if (tid == 0) { pdl::trigger_dependents(); }
+    }
 
     common::Bf16x8Pack vals[kSlots];
     __shared__ float sums[kWarps];
@@ -970,7 +973,8 @@ __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
 #pragma unroll
         for (int i = 0; i < kSlots; ++i) {
             const int v       = local + i * kStreamTh;
-            const uint4 rbits = InPlace ? in_ptr[v] : common::streaming_load(in_ptr + v);
+            const uint4 rbits =
+                (InPlace && UsePdl) ? in_ptr[v] : common::streaming_load(in_ptr + v);
             auto pack         = common::load_vec<common::Bf16x8Pack>(&rbits);
             const uint4 bbits = blk_ptr[v];
             const auto bpack  = common::load_vec<common::Bf16x8Pack>(&bbits);
@@ -982,11 +986,9 @@ __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
             }
             vals[i]            = pack;
             const uint4 packed = common::load_vec<uint4>(&pack);
-            if constexpr (InPlace) {
-                store_uint4_streaming(upd_ptr + v, packed);
-            } else {
-                store_uint4_retained(upd_ptr + v, packed);
-            }
+            // Retain updated_residual in L2 for immediate consumption by Kernel 3 (src_res = upd_s),
+            // even when updated_residual aliases residual in-place.
+            store_uint4_retained(upd_ptr + v, packed);
         }
         ss = common::warp_reduce_sum(ss);
         if (lane == 0) { sums[warp] = ss; }
@@ -1003,7 +1005,8 @@ __global__ __launch_bounds__(Threads) void hc_fp8_k1_encode_inject_kernel(
 #pragma unroll
         for (int i = 0; i < kSlots; ++i) {
             const int v       = local + i * kStreamTh;
-            const uint4 rbits = common::streaming_load(in_ptr + v);
+            const uint4 rbits =
+                (InPlace && UsePdl) ? in_ptr[v] : common::streaming_load(in_ptr + v);
             vals[i]           = common::load_vec<common::Bf16x8Pack>(&rbits);
         }
     }
@@ -1297,7 +1300,8 @@ __global__ __launch_bounds__(256) void hc_fp8_k2b_reduce_silu_quant_kernel(
 
 // Kernel 2-Cluster (R=256, large M): Full-K TMA Down + DSMEM Cluster Row-Max + SiLU + FP8 Quant!
 // Eliminates global partials and Kernel 2b completely (3-kernel Regime C pipeline).
-template <int R, int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks = 2>
+template <int R, int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks = 2,
+          bool UsePdl = true>
 __global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void
 hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8TmaDescriptors maps,
                                          const float* __restrict__ x_scales,
@@ -1317,7 +1321,7 @@ hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8Tma
     constexpr int kOpBytes       = Stages * (BT + BR) * kBK;
     constexpr int kOpAligned     = (kOpBytes + 127) / 128 * 128;
     static_assert(R % BR == 0 && kClusterSize == 4 && kWarpT % 16 == 0 && kWarpR % 8 == 0);
-    static_assert(BR == 64 && BT == 64);
+    static_assert(BR == 64 && (BT == 32 || BT == 64));
     static_assert((BT * BR + 2 * BT) * static_cast<int>(sizeof(float)) <= kOpAligned);
 
     const auto cluster = cooperative_groups::this_cluster();
@@ -1349,11 +1353,13 @@ hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8Tma
         if (tid == 0) {
             common::cta_mbarrier_arrive_expect_tx(full + 0, (BT + BR) * kBK);
             common::tma_load_2d(w_buf, &maps.weight, 0, row0, full + 0);
-            pdl::wait_for_dependencies();
+            if constexpr (UsePdl) { pdl::wait_for_dependencies(); }
             common::tma_load_2d(x_buf, &maps.activation, 0, tok0, full + 0);
             for (int kt = 1; kt < k_steps; ++kt) {
                 const int st = kt % Stages;
-                common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
+                if (kt >= Stages) {
+                    common::cta_mbarrier_wait(empty + st, 1U ^ ((kt / Stages) & 1U));
+                }
                 common::cta_mbarrier_arrive_expect_tx(full + st, (BT + BR) * kBK);
                 common::tma_load_2d(x_buf + st * BT * kBK, &maps.activation, kt * kBK, tok0,
                                     full + st);
@@ -1366,34 +1372,48 @@ hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8Tma
         const int wt     = c_warp / WarpsR;
         const int wr     = c_warp % WarpsR;
 
+        auto load_frags = [&](const std::uint8_t* xs, const std::uint8_t* ws, int step,
+                              unsigned (&af)[kMmaT][4], unsigned (&bf)[kMmaR][2]) {
+#pragma unroll
+            for (int mt = 0; mt < kMmaT; ++mt) {
+                const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int k = step * 32 + (lane >> 4) * 16;
+                common::ldmatrix_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                                    common::smem_addr(xs + r * kBK + tma_fp8_swizzle_byte<kBK>(r, k)));
+            }
+#pragma unroll
+            for (int mr = 0; mr < kMmaR; ++mr) {
+                const int r = wr * kWarpR + mr * 8 + (lane & 7);
+                const int k = step * 32 + ((lane >> 3) & 1) * 16;
+                common::ldmatrix_x2(bf[mr][0], bf[mr][1],
+                                    common::smem_addr(ws + r * kBK + tma_fp8_swizzle_byte<kBK>(r, k)));
+            }
+        };
+
         for (int kt = 0; kt < k_steps; ++kt) {
             const int st   = kt % Stages;
             const auto* xs = x_buf + st * BT * kBK;
             const auto* ws = w_buf + st * BR * kBK;
             common::cta_mbarrier_wait(full + st, (kt / Stages) & 1U);
 
+            unsigned a_frag[2][kMmaT][4];
+            unsigned b_frag[2][kMmaR][2];
+            load_frags(xs, ws, 0, a_frag[0], b_frag[0]);
 #pragma unroll
             for (int step = 0; step < kBK / 32; ++step) {
-                unsigned a_frag[kMmaT][4];
-#pragma unroll
-                for (int mt = 0; mt < kMmaT; ++mt) {
-                    const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                    const int k = step * 32 + (lane >> 4) * 16;
-                    common::ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3],
-                                        common::smem_addr(xs + r * kBK + tma_fp8_swizzle_byte<kBK>(r, k)));
+                const int sl = step & 1;
+                if (step + 1 < kBK / 32) {
+                    load_frags(xs, ws, step + 1, a_frag[sl ^ 1], b_frag[sl ^ 1]);
                 }
 #pragma unroll
-                for (int mr = 0; mr < kMmaR; ++mr) {
-                    const int r = wr * kWarpR + mr * 8 + (lane & 7);
-                    const int k = step * 32 + ((lane >> 3) & 1) * 16;
-                    unsigned b0, b1;
-                    common::ldmatrix_x2(
-                        b0, b1, common::smem_addr(ws + r * kBK + tma_fp8_swizzle_byte<kBK>(r, k)));
+                for (int mt = 0; mt < kMmaT; ++mt) {
 #pragma unroll
-                    for (int mt = 0; mt < kMmaT; ++mt) {
+                    for (int mr = 0; mr < kMmaR; ++mr) {
                         auto& v = acc[mt][mr];
-                        common::mma_fp8_e4m3(v[0], v[1], v[2], v[3], a_frag[mt][0], a_frag[mt][1],
-                                             a_frag[mt][2], a_frag[mt][3], b0, b1);
+                        common::mma_fp8_e4m3(v[0], v[1], v[2], v[3], a_frag[sl][mt][0],
+                                             a_frag[sl][mt][1], a_frag[sl][mt][2],
+                                             a_frag[sl][mt][3], b_frag[sl][mr][0],
+                                             b_frag[sl][mr][1]);
                     }
                 }
             }
@@ -1466,7 +1486,9 @@ hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8Tma
     }
     cluster.sync();
 
-    if (tid == 0) { pdl::trigger_dependents(); }
+    if constexpr (UsePdl) {
+        if (tid == 0) { pdl::trigger_dependents(); }
+    }
 
     constexpr int kVecsPerRow = BR / 8;
     for (int idx = tid; idx < BT * kVecsPerRow; idx += kTotalThreads) {
@@ -1496,7 +1518,8 @@ hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8Tma
 }
 
 // Kernel 3: Generalized 2-Stage Ring TMA Up + Warp FoldStreams Mix (BT in {16,32,64}, BR in {64,128}).
-template <int H, int R, int BT, int BR, int BK, int WarpsT, int WarpsR, bool Combine, int MinBlocks = 2>
+template <int H, int R, int BT, int BR, int BK, int WarpsT, int WarpsR, bool Combine,
+          int MinBlocks = 2, bool UsePdl = true, int GroupF = 8>
 __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_tma_folded_kernel(
     const __grid_constant__ fp8_row::Fp8TmaDescriptors maps, const float* __restrict__ u_scales,
     const __nv_bfloat16* __restrict__ w_scales, const __nv_bfloat16* __restrict__ res_or_norm,
@@ -1519,7 +1542,7 @@ __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_
     const int wt       = warp / WarpsR;
     const int f_tiles     = H / kF;
     const int tok_tiles   = (M + BT - 1) / BT;
-    constexpr int kGroupF = 8;
+    constexpr int kGroupF = GroupF;
     const int g_id        = static_cast<int>(blockIdx.x) / (kGroupF * tok_tiles);
     const int first_f     = g_id * kGroupF;
     const int g_w         = min(kGroupF, f_tiles - first_f);
@@ -1542,7 +1565,7 @@ __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_
             common::cta_mbarrier_init(empty + st, kThreads / 32);
         }
         common::cta_mbarrier_fence_init();
-        // Prefetch W_up Stage 0 & 1 BEFORE PDL wait on Kernel 2b!
+        // Prefetch W_up Stage 0 & 1 BEFORE optional PDL wait on Kernel 2/2b!
 #pragma unroll
         for (int st = 0; st < kStages; ++st) {
             common::cta_mbarrier_arrive_expect_tx(full + st, (BT + BR) * BK);
@@ -1552,7 +1575,7 @@ __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_
                                     s * H + first_d, full + st);
             }
         }
-        pdl::wait_for_dependencies();
+        if constexpr (UsePdl) { pdl::wait_for_dependencies(); }
 #pragma unroll
         for (int st = 0; st < kStages; ++st) {
             common::tma_load_2d(x_buf + st * BT * BK, &maps.activation, st * BK, tok0, full + st);
@@ -1569,6 +1592,23 @@ __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_
             asm volatile("prefetch.global.L2 [%0];" ::"l"(ptr));
         }
     }
+    auto load_up_frags = [&](const std::uint8_t* xs, const std::uint8_t* ws, int step,
+                             unsigned (&af)[kMmaT][4], unsigned (&bf)[kStreams][2]) {
+#pragma unroll
+        for (int mt = 0; mt < kMmaT; ++mt) {
+            const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+            const int k = step * 32 + (lane >> 4) * 16;
+            common::ldmatrix_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                                common::smem_addr(xs + r * BK + tma_fp8_swizzle_byte<BK>(r, k)));
+        }
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const int r = s * kF + wr * 8 + (lane & 7);
+            const int k = step * 32 + ((lane >> 3) & 1) * 16;
+            common::ldmatrix_x2(bf[s][0], bf[s][1],
+                                common::smem_addr(ws + r * BK + tma_fp8_swizzle_byte<BK>(r, k)));
+        }
+    };
     float sum[kMmaT][kStreams][4]{};
     for (int kt = 0; kt < kSteps; ++kt) {
         const int st      = kt % kStages;
@@ -1577,28 +1617,23 @@ __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_
 
         const auto* xs = x_buf + st * BT * BK;
         const auto* ws = w_buf + st * BR * BK;
+        unsigned a_frag[2][kMmaT][4];
+        unsigned b_frag[2][kStreams][2];
+        load_up_frags(xs, ws, 0, a_frag[0], b_frag[0]);
 #pragma unroll
         for (int step = 0; step < BK / 32; ++step) {
-            unsigned a_frag[kMmaT][4];
-#pragma unroll
-            for (int mt = 0; mt < kMmaT; ++mt) {
-                const int r = wt * kWarpT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                const int k = step * 32 + (lane >> 4) * 16;
-                common::ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3],
-                                    common::smem_addr(xs + r * BK + tma_fp8_swizzle_byte<BK>(r, k)));
+            const int sl = step & 1;
+            if (step + 1 < BK / 32) {
+                load_up_frags(xs, ws, step + 1, a_frag[sl ^ 1], b_frag[sl ^ 1]);
             }
 #pragma unroll
-            for (int s = 0; s < kStreams; ++s) {
-                const int r = s * kF + wr * 8 + (lane & 7);
-                const int k = step * 32 + ((lane >> 3) & 1) * 16;
-                unsigned b0, b1;
-                common::ldmatrix_x2(b0, b1,
-                                    common::smem_addr(ws + r * BK + tma_fp8_swizzle_byte<BK>(r, k)));
+            for (int mt = 0; mt < kMmaT; ++mt) {
 #pragma unroll
-                for (int mt = 0; mt < kMmaT; ++mt) {
+                for (int s = 0; s < kStreams; ++s) {
                     auto& v = sum[mt][s];
-                    common::mma_fp8_e4m3(v[0], v[1], v[2], v[3], a_frag[mt][0], a_frag[mt][1],
-                                         a_frag[mt][2], a_frag[mt][3], b0, b1);
+                    common::mma_fp8_e4m3(v[0], v[1], v[2], v[3], a_frag[sl][mt][0],
+                                         a_frag[sl][mt][1], a_frag[sl][mt][2], a_frag[sl][mt][3],
+                                         b_frag[sl][s][0], b_frag[sl][s][1]);
                 }
             }
         }
@@ -2005,7 +2040,8 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
         const int sm = std::min(slab_max, M - off);
         auto scope   = workspace.scope();
 
-        const bool use_cluster_fused = (R == 256) && (hw.sm_count > 64) && (sm >= 2048);
+        const bool use_cluster_fused =
+            (R == 256) && ((hw.sm_count > 64 && sm >= 2048) || (hw.sm_count <= 64 && sm >= 192));
         const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64));
         const int d_br = (sm <= 32) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64);
         const int sk   = use_cluster_fused ? 1 : choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);
@@ -2054,11 +2090,23 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                                 ? static_cast<const __nv_bfloat16*>(next_norm_weight->data)
                                 : nullptr;
 
+        // On compact UMA GPUs (SM <= 64, e.g. GB10 48 SMs), PDL overlapping a 4-CTA cluster
+        // kernel (k2_cluster) with 8-wave k1/k3 causes SM starvation and L2 thrashing.
+        const bool use_slab_pdl = !use_cluster_fused || (hw.sm_count > 64);
+
         // Kernel 1: Combine + Norm + Inject + FP8 A8 Encode
         const auto run_k1 = [&]<int Threads, bool Comb, bool Un, bool InP, bool InjF8>() {
-            hc_fp8_k1_encode_inject_kernel<H, Threads, Comb, Un, InP, HasInject && InjF8, HasInject>
-                <<<sm, Threads, 0, stream>>>(in_s, blk_s, inj_s, gn_p, inj_w, inj_sc, upd_s, fp8_z,
-                                             fp8_z_sc, inv_buf, next_s, epsilon);
+            if (use_slab_pdl) {
+                hc_fp8_k1_encode_inject_kernel<H, Threads, Comb, Un, InP, HasInject && InjF8,
+                                               HasInject, true>
+                    <<<sm, Threads, 0, stream>>>(in_s, blk_s, inj_s, gn_p, inj_w, inj_sc, upd_s,
+                                                 fp8_z, fp8_z_sc, inv_buf, next_s, epsilon);
+            } else {
+                hc_fp8_k1_encode_inject_kernel<H, Threads, Comb, Un, InP, HasInject && InjF8,
+                                               HasInject, false>
+                    <<<sm, Threads, 0, stream>>>(in_s, blk_s, inj_s, gn_p, inj_w, inj_sc, upd_s,
+                                                 fp8_z, fp8_z_sc, inv_buf, next_s, epsilon);
+            }
             CUDA_CHECK(cudaGetLastError());
         };
         const auto dispatch_k1_th = [&]<int Threads>() {
@@ -2107,41 +2155,54 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
             dispatch_k1_th.template operator()<256>();
         }
 
-        // Kernel 2 (+ Kernel 2b unless Cluster-Fused): FP8 A8 TMA Down (PDL-dependent on Kernel 1)
+        // Kernel 2 (+ Kernel 2b unless Cluster-Fused): FP8 A8 TMA Down
         if (use_cluster_fused) {
             if constexpr (R == 256) {
-                constexpr int kBT     = 64;
-                constexpr int kBR     = 64;
-                constexpr int kStages = 3;
-                constexpr int kOpA    = ((kStages * (kBT + kBR) * 128) + 127) / 128 * 128;
-                constexpr int kSmem   = kOpA + 2 * kStages * static_cast<int>(sizeof(std::uint64_t));
-                constexpr auto kernel =
-                    hc_fp8_k2_down_tma_cluster_encode_kernel<R, kBT, kBR, 2, 2, kStages, 2>;
-                const fp8_row::Fp8TmaDescriptors maps{
-                    fp8_row::fp8_tma_map(fp8_z, sm, H * kStreams, kBT, 128),
-                    fp8_row::fp8_tma_map(down_codes, R, H * kStreams, kBR, 128),
-                };
-                const int dyn_smem =
-                    common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
-                const int blocks = 4 * ((sm + kBT - 1) / kBT);
-                cudaLaunchAttribute attrs[2]{};
-                attrs[0].id             = cudaLaunchAttributeClusterDimension;
-                attrs[0].val.clusterDim = {4U, 1U, 1U};
-                int num_attrs           = 1;
+                const auto launch_cluster =
+                    [&]<int BT, int WarpsT, int WarpsR, int Stages, int MinB, bool UsePdl>() {
+                        constexpr int kBR   = 64;
+                        constexpr int kOpA  = ((Stages * (BT + kBR) * 128) + 127) / 128 * 128;
+                        constexpr int kSmem = kOpA + 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
+                        constexpr auto kernel =
+                            hc_fp8_k2_down_tma_cluster_encode_kernel<R, BT, kBR, WarpsT, WarpsR,
+                                                                     Stages, MinB, UsePdl>;
+                        const fp8_row::Fp8TmaDescriptors maps{
+                            fp8_row::fp8_tma_map(fp8_z, sm, H * kStreams, BT, 128),
+                            fp8_row::fp8_tma_map(down_codes, R, H * kStreams, kBR, 128),
+                        };
+                        const int dyn_smem =
+                            common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
+                        const int blocks = 4 * ((sm + BT - 1) / BT);
+                        cudaLaunchAttribute attrs[2]{};
+                        attrs[0].id             = cudaLaunchAttributeClusterDimension;
+                        attrs[0].val.clusterDim = {4U, 1U, 1U};
+                        int num_attrs           = 1;
 #if defined(NINFER_HAS_PDL) && NINFER_HAS_PDL && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-                attrs[1].val.programmaticStreamSerializationAllowed = 1;
-                num_attrs                                           = 2;
+                        if constexpr (UsePdl) {
+                            attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                            attrs[1].val.programmaticStreamSerializationAllowed = 1;
+                            num_attrs                                           = 2;
+                        }
 #endif
-                cudaLaunchConfig_t cfg{};
-                cfg.gridDim          = dim3(blocks);
-                cfg.blockDim         = dim3(160);
-                cfg.dynamicSmemBytes = static_cast<std::size_t>(dyn_smem);
-                cfg.stream           = stream;
-                cfg.attrs            = attrs;
-                cfg.numAttrs         = num_attrs;
-                CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, maps, fp8_z_sc, down_sc, fp8_u,
-                                              fp8_u_sc, H * kStreams, sm));
+                        cudaLaunchConfig_t cfg{};
+                        cfg.gridDim          = dim3(blocks);
+                        cfg.blockDim         = dim3((WarpsT * WarpsR + 1) * 32);
+                        cfg.dynamicSmemBytes = static_cast<std::size_t>(dyn_smem);
+                        cfg.stream           = stream;
+                        cfg.attrs            = attrs;
+                        cfg.numAttrs         = num_attrs;
+                        CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, maps, fp8_z_sc, down_sc, fp8_u,
+                                                      fp8_u_sc, H * kStreams, sm));
+                    };
+                if (hw.sm_count <= 64) {
+                    if (sm <= 192) {
+                        launch_cluster.template operator()<32, 2, 4, 3, 1, false>();
+                    } else {
+                        launch_cluster.template operator()<32, 2, 4, 4, 1, false>();
+                    }
+                } else {
+                    launch_cluster.template operator()<64, 2, 2, 3, 2, true>();
+                }
             }
         } else {
             const auto launch_k2 = [&]<int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBlocks>() {
@@ -2178,34 +2239,44 @@ void launch_fp8_shape(bool combine, const Tensor& input_or_res, const Tensor* bl
                 fp8_z_sc, down_sc, fp8_u, fp8_u_sc, sm, sk));
         }
 
-        // Kernel 3: Generalized 2-Stage Ring TMA Up + Warp FoldStreams Mix (PDL-dependent on 2/2b)
+        // Kernel 3: Generalized 2-Stage Ring TMA Up + Warp FoldStreams Mix
         {
             constexpr int kBK    = (R % 128 == 0) ? 128 : 64;
             const auto* src_res  = combine ? upd_s : in_s;
-            const auto launch_k3 = [&]<int BT, int BR, int WarpsT, int WarpsR, bool Comb, int MinBlocks>() {
+            const auto launch_k3 = [&]<int BT, int BR, int WarpsT, int WarpsR, bool Comb,
+                                       int MinBlocks, bool UsePdl, int GroupF>() {
                 constexpr int kF       = BR / kStreams;
                 constexpr int kOpBytes = 2 * (BT + BR) * kBK;
                 constexpr int kSmem    = kOpBytes + 4 * static_cast<int>(sizeof(std::uint64_t));
                 constexpr auto kernel =
-                    hc_fp8_k3_up_tma_folded_kernel<H, R, BT, BR, kBK, WarpsT, WarpsR, Comb, MinBlocks>;
+                    hc_fp8_k3_up_tma_folded_kernel<H, R, BT, BR, kBK, WarpsT, WarpsR, Comb,
+                                                   MinBlocks, UsePdl, GroupF>;
                 const fp8_row::Fp8TmaDescriptors maps{
                     fp8_row::fp8_tma_map(fp8_u, sm, R, BT, kBK),
                     fp8_row::fp8_tma_map(up_codes, H * kStreams, R, kF, kBK),
                 };
                 const int dyn_smem = common::prepare_shared<kSmem, kernel, true>(input_or_res.device_id);
                 const int blocks   = (H / kF) * ((sm + BT - 1) / BT);
-                CUDA_CHECK(pdl::launch_dependent(
-                    {dim3(blocks), dim3(WarpsT * WarpsR * 32), static_cast<std::size_t>(dyn_smem),
-                     stream},
-                    kernel, maps, fp8_u_sc, up_sc, src_res, gn_p, inv_buf, x_s, sm));
+                if constexpr (UsePdl) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {dim3(blocks), dim3(WarpsT * WarpsR * 32), static_cast<std::size_t>(dyn_smem),
+                         stream},
+                        kernel, maps, fp8_u_sc, up_sc, src_res, gn_p, inv_buf, x_s, sm));
+                } else {
+                    kernel<<<dim3(blocks), dim3(WarpsT * WarpsR * 32), static_cast<std::size_t>(dyn_smem),
+                             stream>>>(maps, fp8_u_sc, up_sc, src_res, gn_p, inv_buf, x_s, sm);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             };
             const auto dispatch_k3 = [&]<bool Comb>() {
                 if (sm <= 32) {
-                    launch_k3.template operator()<16, 64, 1, 2, Comb, 4>();
+                    launch_k3.template operator()<16, 64, 1, 2, Comb, 4, true, 8>();
                 } else if (sm <= 128 && !(R >= 512 && sm > 64)) {
-                    launch_k3.template operator()<32, 128, 1, 4, Comb, 2>();
+                    launch_k3.template operator()<32, 128, 1, 4, Comb, 2, true, 8>();
+                } else if (!use_slab_pdl) {
+                    launch_k3.template operator()<64, 128, 2, 4, Comb, 2, false, 4>();
                 } else {
-                    launch_k3.template operator()<64, 128, 2, 4, Comb, 2>();
+                    launch_k3.template operator()<64, 128, 2, 4, Comb, 2, true, 8>();
                 }
             };
             if (combine) { dispatch_k3.template operator()<true>(); }
@@ -2270,7 +2341,8 @@ std::size_t hc_fp8_workspace_bytes(bool combine, bool has_inject, std::int32_t H
         const int slab_max  = compute_hc_l2_slab(hw, H, R, true);
         const auto check_sm = [&](int sm) {
             if (sm < a8_crossover) { return; }
-            const bool use_cluster_fused = (R == 256) && (hw.sm_count > 64) && (sm >= 2048);
+            const bool use_cluster_fused =
+            (R == 256) && ((hw.sm_count > 64 && sm >= 2048) || (hw.sm_count <= 64 && sm >= 192));
             const int d_bt = (sm <= 32) ? 16 : ((sm <= 128) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64));
             const int d_br = (sm <= 32) ? 32 : ((sm >= 512 && R >= 512 && (R % 128 == 0)) ? 128 : 64);
             const int sk   = use_cluster_fused ? 1 : choose_down_split_k(hw, sm, H, R, d_bt, d_br, 128);

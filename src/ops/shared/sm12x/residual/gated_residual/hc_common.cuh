@@ -50,11 +50,13 @@ inline int compute_hc_l2_slab(const common::ChipHardwareProfile& hw, int H, int 
     const std::size_t avail = l2_cap - w_total;
     const std::size_t raw =
         std::min<std::size_t>(4096U, avail / std::max<std::size_t>(l2_per_tok, 1U));
-    // Snap to power-of-2 slab height (4096/2048/1024/512/256/128) so M never emits uneven tails.
+    // Snap to wave-friendly slab height (4096/2048/1024/512/384/256/128) so M avoids tiny slabs
+    // on 24 MiB L2 (GB10: raw=448 -> 384 = 8 full waves on 48 SMs instead of 256).
     const int slab = (raw >= 3584U)   ? 4096
                      : (raw >= 1792U) ? 2048
                      : (raw >= 896U)  ? 1024
                      : (raw >= 512U)  ? 512
+                     : (raw >= 384U)  ? 384
                      : (raw >= 256U)  ? 256
                      : (raw >= 128U)  ? 128
                                       : 0;

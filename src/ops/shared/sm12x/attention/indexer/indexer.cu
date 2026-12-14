@@ -1053,14 +1053,14 @@ __global__ __launch_bounds__(256) void indexer_partition_select_kernel(
     int table_row = 0, visible = 0;
     query_meta<Ragged>(a, q_abs, table_row, visible);
 
-    pdl::wait_for_dependencies();
-
     const int local_first = part * kPartBlocks;
     const int g_first     = a.col_offset + local_first;
     if (visible <= top_k || g_first >= visible) {
         if (tid == 0) { pdl::trigger_dependents(); }
         return;
     }
+
+    pdl::wait_for_dependencies();
 
     __shared__ TopKShared sm;
     const float* score_row =
@@ -1129,14 +1129,13 @@ __global__ __launch_bounds__(256) void indexer_finish_kernel(
     int table_row = 0, visible = 0;
     query_meta<Ragged>(a, q_abs, table_row, visible);
 
-    pdl::wait_for_dependencies();
-
     std::int32_t* dst_ids = a.out_block_ids + static_cast<std::int64_t>(q_abs) * top_k;
     if (visible <= top_k) {
         for (int i = tid; i < visible; i += 256) { dst_ids[i] = i; }
         if (tid == 0) { a.out_block_counts[q_abs] = visible; }
         return;
     }
+    pdl::wait_for_dependencies();
     if (visible <= kPartBlocks) {
         // Kernel 2 already wrote the exact final Top-K block IDs!
         return;

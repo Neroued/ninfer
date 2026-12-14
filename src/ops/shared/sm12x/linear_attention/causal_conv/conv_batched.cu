@@ -109,8 +109,8 @@ __device__ __forceinline__ uint4 pack_8_act(const float (&vals)[8], bool apply_s
 
 // 128-bit vectorized Batched Update / Record kernel (8 channels per thread, PDL-aware).
 // Handles arbitrary W>=1, B>=1, masked valid_columns, zero-init kInvalidStateOffset, in-place & CoW.
-template <bool WeightFp32, bool IsSplit, bool IsRecord, bool PdlDependent>
-__global__ __launch_bounds__(256, 2) void conv_batched_vec8_kernel(
+template <bool WeightFp32, bool IsSplit, bool IsRecord, bool PdlDependent, int BlockThreads = 256>
+__global__ __launch_bounds__(BlockThreads, 2) void conv_batched_vec8_kernel(
     const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
     const std::byte* arena_base, std::size_t state_field_offset,
     const std::int64_t* __restrict__ src_offsets, const std::int64_t* __restrict__ dst_offsets,
@@ -189,6 +189,69 @@ __global__ __launch_bounds__(256, 2) void conv_batched_vec8_kernel(
             store_out_8<IsSplit>(out, col0 + t, c_base, channels, zero);
         }
     }
+}
+
+// Parallel-in-time Record kernel (IsRecord=true, width>1): st_in is read-only so all W tokens
+// compute concurrently across grid.y (e.g. C=8192, W=8, B=1 -> 128 CTAs instead of 4 serial CTAs).
+template <bool WeightFp32, bool IsSplit, bool PdlDependent>
+__global__ __launch_bounds__(64, 4) void conv_batched_vec8_record_par_t_kernel(
+    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
+    const std::byte* arena_base, std::size_t state_field_offset,
+    const std::int64_t* __restrict__ src_offsets, const std::int32_t* __restrict__ valid_columns,
+    __nv_bfloat16* __restrict__ conv_record, OutPtrs out, std::int32_t channels,
+    std::int32_t width, std::int32_t batch, bool apply_silu) {
+    const std::int32_t c_base =
+        (static_cast<std::int32_t>(blockIdx.x) * 64 + static_cast<std::int32_t>(threadIdx.x)) * 8;
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t b = static_cast<std::int32_t>(blockIdx.z);
+    if (c_base >= channels || t >= width || b >= batch) { return; }
+
+    if constexpr (PdlDependent) { pdl::wait_for_dependencies(); }
+
+    const std::int32_t valid = valid_columns ? valid_columns[b] : width;
+    const std::int64_t col   = static_cast<std::int64_t>(b) * width + t;
+    if (t >= valid) {
+        store_out_8<IsSplit>(out, col, c_base, channels, uint4{0, 0, 0, 0});
+        return;
+    }
+
+    float w0[8], w1[8], w2[8], w3[8];
+    load_weight_8<WeightFp32>(w0, weight, c_base);
+    load_weight_8<WeightFp32>(w1, weight, static_cast<std::int64_t>(channels) + c_base);
+    load_weight_8<WeightFp32>(w2, weight, static_cast<std::int64_t>(2) * channels + c_base);
+    load_weight_8<WeightFp32>(w3, weight, static_cast<std::int64_t>(3) * channels + c_base);
+
+    const std::int64_t col0    = static_cast<std::int64_t>(b) * width;
+    const std::int64_t src_off = src_offsets[b];
+    const auto* st_in          = is_valid_state_offset(src_off)
+                                     ? reinterpret_cast<const __nv_bfloat16*>(arena_base + src_off +
+                                                                              state_field_offset)
+                                     : nullptr;
+
+    auto load_tap = [&](std::int32_t rel, float (&dst)[8]) {
+        if (rel >= 0) {
+            load_bf16_8(dst, x + (col0 + rel) * channels + c_base);
+        } else if (st_in != nullptr) {
+            load_bf16_8(dst, st_in + static_cast<std::int64_t>(3 + rel) * channels + c_base);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { dst[i] = 0.0F; }
+        }
+    };
+
+    float p0[8], p1[8], p2[8], cur[8];
+    load_tap(t - 3, p0);
+    load_tap(t - 2, p1);
+    load_tap(t - 1, p2);
+    const uint4 cur_bits = load_bf16_8(cur, x + col * channels + c_base);
+    store_uint4_streaming(conv_record + col * channels + c_base, cur_bits);
+
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] = fmaf(w3[i], cur[i], fmaf(w2[i], p2[i], fmaf(w1[i], p1[i], w0[i] * p0[i])));
+    }
+    store_out_8<IsSplit>(out, col, c_base, channels, pack_8_act(acc, apply_silu));
 }
 
 // Scalar fallback for odd channel counts (C % 8 != 0) or < 16B alignment.
@@ -307,12 +370,33 @@ void launch_causal_conv_batched(const void* x, const void* weight, const std::by
     const OutPtrs op{static_cast<__nv_bfloat16*>(out.out0), static_cast<__nv_bfloat16*>(out.out1),
                      static_cast<__nv_bfloat16*>(out.out2), out.c0, out.c1, out.c2};
     const int c_threads = vec8 ? (v.channels / 8) : v.channels;
+    const bool par_t    = vec8 && is_record && v.width > 1;
+    const bool small_ctas =
+        vec8 && !par_t && (static_cast<std::int64_t>(common::div_up(c_threads, 256)) * v.batch < 32);
     const dim3 block(256);
     const dim3 grid(common::div_up(c_threads, 256), static_cast<unsigned>(v.batch));
 
     const auto dispatch = [&]<bool W, bool S, bool R, bool P>() {
-        if (vec8) {
-            submit_maybe_pdl(P, grid, block, stream, conv_batched_vec8_kernel<W, S, R, P>,
+        if (par_t) {
+            if constexpr (R) {
+                const dim3 pgrid(common::div_up(c_threads, 64), static_cast<unsigned>(v.width),
+                                 static_cast<unsigned>(v.batch));
+                submit_maybe_pdl(P, pgrid, dim3(64), stream,
+                                 conv_batched_vec8_record_par_t_kernel<W, S, P>,
+                                 static_cast<const __nv_bfloat16*>(x), weight, arena_base,
+                                 v.state_field_offset, src_offsets, valid_columns,
+                                 static_cast<__nv_bfloat16*>(conv_record), op, v.channels, v.width,
+                                 v.batch, v.apply_silu);
+            }
+        } else if (vec8 && small_ctas) {
+            const dim3 sgrid(common::div_up(c_threads, 64), static_cast<unsigned>(v.batch));
+            submit_maybe_pdl(P, sgrid, dim3(64), stream, conv_batched_vec8_kernel<W, S, R, P, 64>,
+                             static_cast<const __nv_bfloat16*>(x), weight, arena_base,
+                             v.state_field_offset, src_offsets, dst_offsets, valid_columns,
+                             static_cast<__nv_bfloat16*>(conv_record), op, v.channels, v.width,
+                             v.batch, v.apply_silu);
+        } else if (vec8) {
+            submit_maybe_pdl(P, grid, block, stream, conv_batched_vec8_kernel<W, S, R, P, 256>,
                              static_cast<const __nv_bfloat16*>(x), weight, arena_base,
                              v.state_field_offset, src_offsets, dst_offsets, valid_columns,
                              static_cast<__nv_bfloat16*>(conv_record), op, v.channels, v.width,

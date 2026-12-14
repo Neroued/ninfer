@@ -2493,6 +2493,26 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
             if (u.parameter == "proposal/head" && u.input == "mtp/final_hidden")
                 u.policy = "AllowA8";
         }
+        // Encode layer-0 attention_hc down/up as FP8_E4M3FN_ROW_BF16 (AllowA8) while keeping
+        // inject as BF16 (A16Only): bind_hc must preserve AllowA8 rather than downgrading to A16Only.
+        const auto encode_fp8_row = [&](const std::string& name) {
+            auto& binding = b.binding(name);
+            auto& obj     = *std::ranges::find(
+                b.objs, binding.single_obj.empty() ? binding.parts.front().obj : binding.single_obj,
+                &Builder::Obj::id);
+            const auto geometry =
+                weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, obj.shape);
+            REQUIRE(geometry.bytes <= obj.bytes);
+            obj.layout = artifact::layout_name(QuantLayout::RowScale);
+            obj.format = artifact::format_name(QType::FP8_E4M3FN_ROW_BF16);
+            obj.bytes  = geometry.bytes;
+            std::memset(b.payload.data() + obj.offset, 0, obj.bytes);
+        };
+        encode_fp8_row("text/layers/0/attention_hc/down");
+        encode_fp8_row("text/layers/0/attention_hc/up");
+        use(b, "text/layers/0/attention_hc/down").policy   = "AllowA8";
+        use(b, "text/layers/0/attention_hc/up").policy     = "AllowA8";
+        use(b, "text/layers/0/attention_hc/inject").policy = "A16Only";
     };
     const auto load = [&](bool optimized, bool offload) {
         artifact::Reader reader(file.path);
@@ -2503,6 +2523,8 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
     for (bool offload : {false, true}) {
         CAPTURE(offload);
         const auto w    = load(false, offload);
+        CHECK(w.layers[0].attention_hc.policy == ops::ActivationPolicy::AllowA8);
+        CHECK(w.layers[0].attention_hc.mix.inject.qtype == QType::BF16);
         const auto& m   = w.layers[0].moe;
         const auto& cal = m.calibration;
         CHECK(m.host_experts.has_value() == offload);

@@ -152,7 +152,6 @@ HcWeights bind_hc(artifact::Binder& binder, const common::ParallelWeightLoader& 
     const auto down   = resolve_use(binder, p + "down", p + "normalized_streams");
     const auto inject = resolve_use(binder, p + "inject", p + "normalized_streams");
     const auto up     = resolve_use(binder, p + "up", p + "lowrank_activation");
-    out.policy        = std::min({down.policy, up.policy, inject.policy});
     if (fused) {
         const auto di = p + "down_inject";
         out.mix.down  = loader.bind_weight_row_slice(di, 0U, tc.hc.lowrank, down.scalar());
@@ -163,6 +162,13 @@ HcWeights bind_hc(artifact::Binder& binder, const common::ParallelWeightLoader& 
         out.mix.inject = loader.bind_weight(p + "inject", inject.scalar());
     }
     out.mix.up = loader.bind_weight(p + "up", up.scalar());
+    // BF16 inject always consumes unquantized BF16 activations (before FP8 A8 encoding in
+    // hc_mix_fp8), so its A16Only use must not downgrade FP8 down/up from AllowA8.
+    const bool fp8_down_up = (out.mix.down.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                              out.mix.up.qtype == QType::FP8_E4M3FN_ROW_BF16);
+    out.policy = (fp8_down_up && out.mix.inject.qtype == QType::BF16)
+                     ? std::min(down.policy, up.policy)
+                     : std::min({down.policy, up.policy, inject.policy});
     return out;
 }
 

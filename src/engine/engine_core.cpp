@@ -223,21 +223,22 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
                           rep.pending_queue.size() + rep.recovery_queue.size();
             max_load = std::max(max_load, req_load[i]);
 
-            if (rep.store != nullptr) {
-                const auto& cap = rep.store->capacity().device;
+            for (const auto& store : rep.cp_stores) {
+                const auto& cap = store->capacity().device;
                 if (cap.usable_bytes > 0U) {
                     // Non-evictable working set only (cold evictable Radix cache is reclaimable).
                     const std::size_t non_evict =
                         cap.pinned_bytes + cap.retiring_bytes + cap.quarantined_bytes;
-                    kv_util[i] = std::min(1.0, static_cast<double>(non_evict) /
-                                                   static_cast<double>(cap.usable_bytes));
+                    kv_util[i] = std::max(kv_util[i], std::min(1.0, static_cast<double>(non_evict) /
+                                                   static_cast<double>(cap.usable_bytes)));
                 }
             }
             if (kv_util[i] < 0.70) { any_kv_below_70 = true; }
 
             std::uint64_t hit_credit = 0;
             if (!prefix_keys.empty() && rep.store != nullptr) {
-                const auto m = rep.store->match_prefix(prefix_keys, true);
+                const auto matches = match_shards(rep, prefix_keys, true);
+                const auto& m = matches.front();
                 const std::uint64_t dev_hit =
                     static_cast<std::uint64_t>(m.device_only_blocks) * block_tokens;
                 const std::uint64_t host_only =
@@ -449,28 +450,21 @@ void EngineCore::Impl::finalize_deferred_sequence_release(ReplicaState& rep, Req
         } else {
             clear_rolling_tail_on_release(rep, req, /*preserve_as_durable=*/false, fence);
         }
-        for (const auto& fr : req.pending_state_freezes) {
-            rep.store->discard_frozen_checkpoint(req.seq_id, fr.freeze_step_id, fence);
-        }
-        req.pending_state_freezes.clear();
-        if (req.pending_spec_capture.has_value()) {
-            rep.store->release_spec_checkpoint_slot(req.seq_id,
-                                                    req.pending_spec_capture->step_id, fence);
-            req.pending_spec_capture.reset();
-        }
-        if (req.seq_id != context::kInvalidId) {
-            const context::SequenceId old_seq = req.seq_id;
-            rep.store->release_sequence(old_seq, fence);
-            req.seq_id = context::kInvalidId;
-            backend.on_release_sequence(rep.replica_id, old_seq);
-        }
-        for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req.cp_seq_ids.size(); ++c) {
-            if (req.cp_seq_ids[c - 1] != context::kInvalidId) {
-                rep.cp_stores[c]->release_sequence(req.cp_seq_ids[c - 1], fence);
-            }
-        }
-        req.cp_seq_ids.clear();
+        release_sequences(rep, req, fence);
     }
+
+void EngineCore::Impl::release_sequences(ReplicaState& rep, RequestRecord& req,
+                                          context::RetirementFence fence) {
+    // Each store releases its own staged captures and unresolved borrows with the sequence.
+    req.pending_state_freezes.clear();
+    req.pending_spec_capture.reset();
+    if (req.seq_id == context::kInvalidId) return;
+    for (std::size_t c = 0; c < rep.cp_stores.size(); ++c)
+        rep.cp_stores[c]->release_sequence(req.sequence(c), fence);
+    backend.on_release_sequence(rep.replica_id, req.seq_id);
+    req.seq_id = context::kInvalidId;
+    req.cp_seq_ids.clear();
+}
 
 void EngineCore::Impl::enter_fatal_state(std::string reason) {
     if (reason.empty()) reason = "fatal execution backend error";
@@ -483,6 +477,15 @@ void EngineCore::Impl::enter_fatal_state(std::string reason) {
     }
     flight_window.clear();
     pending_head_decisions.clear();
+    // A failed rank cannot certify DMA retirement. Stop dispatch and settle waiters
+    // below, retaining the store's migration pins until backend teardown.
+    outgoing_host_transfers.clear();
+    active_host_transfers.clear();
+    for (auto& rep : replicas) {
+        rep.inflight_promotions = 0;
+        rep.inflight_demotions = 0;
+        rep.promoting_reserved_bytes = 0;
+    }
 
     std::vector<model::RequestId> live_ids;
     live_ids.reserve(requests.size());
@@ -529,7 +532,7 @@ EngineCore::Impl::export_prefill_sequence(ReplicaState& rep, RequestRecord& req)
     }
 
     ExportedPrefillContext out{};
-    out.export_lease_id = exported[0].lease_id;
+    out.export_lease_id = allocate_external_lease_id();
     out.cp_lease_ids.reserve(kv_cp);
     for (std::uint32_t c = 0; c < kv_cp; ++c) { out.cp_lease_ids.push_back(exported[c].lease_id); }
     out.replica_idx            = req.local_replica_idx;
@@ -603,7 +606,7 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
         release_all_req_vision_pins(rep, req, /*emit_release=*/true);
         remove_active_id(rep, req.id);
         remove_promoting_id(rep, req.id);
-        for (const context::MigrationId mid : req.waiting_migrations) {
+        for (const auto& mid : req.waiting_migrations) {
             const auto wit = rep.migration_waiters.find(mid);
             if (wit != rep.migration_waiters.end()) {
                 std::erase(wit->second, req.id);
@@ -917,8 +920,9 @@ void EngineCore::Impl::handle_discarded_flight(const InFlightStep& flight) {
                     }
                     if (req.pending_spec_capture.has_value() &&
                         req.pending_spec_capture->step_id == flight.step_id) {
-                        rep.store->release_spec_checkpoint_slot(req.seq_id, flight.step_id,
-                                                                disc_fence);
+                        for (std::size_t c = 0; c < rep.cp_stores.size(); ++c)
+                            rep.cp_stores[c]->release_spec_checkpoint_slot(
+                                req.sequence(c), flight.step_id, disc_fence);
                         req.pending_spec_capture.reset();
                     }
                     const auto keep_blocks = ceil_blocks(req.total_tokens(), block_tokens);
@@ -1233,9 +1237,9 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                 if (w.kind == model::SequenceWorkKind::SpecVerify &&
                     req.seq_id != context::kInvalidId && block_tokens > 0) {
                     const std::uint32_t keep_blocks = ceil_blocks(req.total_tokens(), block_tokens);
-                    (void)rep.store->truncate_sequence(
-                        req.seq_id, keep_blocks,
-                        current_compute_fence(safe_fence_for_replica(rep.replica_id)));
+                    const auto trim = current_compute_fence(safe_fence_for_replica(rep.replica_id));
+                    for (std::size_t c = 0; c < rep.cp_stores.size(); ++c)
+                        rep.cp_stores[c]->truncate_sequence(req.sequence(c), keep_blocks, trim);
                 }
 
                 stats.committed_decode_tokens += committed_tokens.size();
@@ -1380,7 +1384,9 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 const std::uint32_t needed_blocks = ceil_blocks(horizon_tokens, block_tokens);
                 auto tail = ensure_tail_blocks(rep, req, needed_blocks, is_overlap_second);
                 const model::StepId pending_reloc_fence =
-                    patch_has_relocation_ops(rep.pending_patch) ? env.step_id : 0;
+                    (patch_has_relocation_ops(rep.pending_patch) ||
+                     std::ranges::any_of(rep.cp_pending_patches, patch_has_relocation_ops))
+                        ? env.step_id : 0;
                 while (tail == TailAllocation::Exhausted && flight_window.empty()) {
                     auto victim = try_preempt_victim(rep, rid, &kept_ids, pending_reloc_fence);
                     if (!victim.has_value()) break;
@@ -1629,7 +1635,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 }
                 return false;
             });
-        if (!any_real_work && !any_pending_reloc) return false;
+        if (!any_real_work && !any_pending_reloc && !drain_for_import) return false;
 
         // Commit launch bookkeeping: increment in_flight_count and swap double slot if optimistic.
         bool any_prep_pruned  = false;
@@ -1684,7 +1690,14 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                             rep.store->sequence_total_blocks(req_it->second.seq_id, t);
                     }
                     const std::size_t sb_idx     = cmd.context_patch.state_bindings.size();
-                    const std::size_t ops_before = cmd.context_patch.record_ops.size();
+                    auto shard_patch = [&](std::size_t c) -> context::ContextStepPatch& {
+                        return c ? cmd.cp_context_patches[c] : cmd.context_patch;
+                    };
+                    auto state_available = [&] {
+                        return std::ranges::all_of(rep.cp_stores, [](const auto& store) {
+                            return store->device_step_capacity().state_slot_available;
+                        });
+                    };
                     context::StateStepAction state_action = context::StateStepAction::Normal;
                     std::optional<PendingOverlapFreeze> candidate_freeze;
                     if (is_overlap_second && has_durable_fixed_state && block_tokens > 0 &&
@@ -1728,7 +1741,8 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                                 // frontier instead of dropping the anchor or failing OOM.
                                 if (*tier == context::CheckpointTier::SharedAnchor &&
                                     store_schema.has_state_image() &&
-                                    !rep.store->device_step_capacity().state_slot_available) {
+                                    !state_available()) {
+                                    rollback_growth(rep, req_it->second, &cmd);
                                     cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
                                     any_prep_pruned = true;
                                     continue;
@@ -1741,96 +1755,86 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     }
 
                     if (store_schema.has_state_image()) {
-                        const auto seq = req_it->second.seq_id;
-                        // An optimistic step must never force reclaim or relocation.
-                        bool defer = spec_state_cow &&
-                                     !rep.store->device_step_capacity().state_slot_available;
-                        if (!defer) {
-                            const auto deficit = rep.store->step_state_reclaim_bytes(
-                                seq, state_action, spec_state_cow);
+                        bool defer = spec_state_cow && !state_available();
+                        const auto reclaim_fence = current_compute_fence(safe_fence_for_replica(rep.replica_id));
+                        for (std::size_t c = 0; !defer && c < rep.cp_stores.size(); ++c) {
+                            auto& store = *rep.cp_stores[c];
+                            const auto deficit = store.step_state_reclaim_bytes(
+                                req_it->second.sequence(c), state_action, spec_state_cow);
                             if (deficit) {
-                                defer = try_evict_cold(rep, deficit) ==
-                                        context::ReclaimResult::PendingRetirement;
+                                defer = store.reclaim_for_allocation(context::StorageTier::Device,
+                                    deficit, {}, reclaim_fence) == context::ReclaimResult::PendingRetirement;
                             }
                         }
                         if (defer) {
+                            rollback_growth(rep, req_it->second, &cmd);
                             cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
                             any_prep_pruned = true;
                             continue;
                         }
+                        if (candidate_freeze && !spec_state_cow && !state_available())
+                            state_action = context::StateStepAction::Normal;
                     }
 
                     bool froze_src = false;
-                    bool ok        = rep.store->prepare_step(
-                        req_it->second.seq_id,
-                        std::span<const std::uint32_t>(target_blocks.data(), target_blocks.size()),
-                        state_action, cmd.context_patch, step_fence, env.step_id, spec_state_cow,
-                        &froze_src);
-
-                    // If prepare_step still failed (e.g. StateImage CoW exhausted Arena chunks)
-                    // and no pending RelocatePage is actively compacting the waterline for this
-                    // step, preempt a non-in-flight victim so the replica never livelocks!
-                    const bool has_reloc_pending =
-                        (cmd.context_patch.record_ops.size() > ops_before) ||
-                        patch_has_relocation_ops(cmd.context_patch);
-                    if (!ok && !is_overlap_second && !has_reloc_pending) {
-                        while (!ok) {
-                            auto victim = try_preempt_victim(rep, rid, &prep_kept_ids);
-                            if (!victim.has_value()) break;
-                            any_prep_pruned = true;
-                            for (std::size_t j = wi + 1; j < cmd.work.size();) {
-                                if (cmd.work[j].request_id == *victim) {
-                                    cmd.work.erase(cmd.work.begin() +
-                                                   static_cast<std::ptrdiff_t>(j));
-                                } else {
-                                    ++j;
+                    auto prepare = [&](RequestRecord& req) {
+                        froze_src = candidate_freeze.has_value();
+                        for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
+                            bool frozen = false;
+                            if (!rep.cp_stores[c]->prepare_step(req.sequence(c), target_blocks,
+                                    state_action, shard_patch(c), step_fence, env.step_id,
+                                    spec_state_cow, &frozen)) {
+                                // Only tentative state bindings are local to this row.
+                                // Relocations are owned by the envelope and must still run.
+                                for (std::size_t j = 0; j < c; ++j) {
+                                    rep.cp_stores[j]->rollback_step(req.sequence(j), {}, env.step_id);
+                                    shard_patch(j).state_bindings.pop_back();
                                 }
+                                return false;
                             }
-                            auto& req_cur = requests.at(rid);
-                            for (std::uint32_t t = 0; t < tc; ++t) {
-                                target_blocks[t] =
-                                    rep.store->sequence_total_blocks(req_cur.seq_id, t);
-                            }
-                            const std::size_t ops_pre_retry = cmd.context_patch.record_ops.size();
-                            ok = rep.store->prepare_step(
-                                req_cur.seq_id,
-                                std::span<const std::uint32_t>(target_blocks.data(),
-                                                               target_blocks.size()),
-                                context::StateStepAction::Normal, cmd.context_patch, step_fence,
-                                env.step_id, spec_state_cow);
-                            if (!ok && cmd.context_patch.record_ops.size() > ops_pre_retry) {
-                                // Freeing the victim unlocked waterline RelocatePage compaction;
-                                // execute that relocation step before preempting any more victims.
-                                break;
-                            }
+                            froze_src &= frozen;
                         }
+                        return true;
+                    };
+                    auto reloc_pending = [&] {
+                        return patch_has_relocation_ops(cmd.context_patch) ||
+                               std::ranges::any_of(cmd.cp_context_patches, patch_has_relocation_ops);
+                    };
+                    bool ok = prepare(req_it->second);
+                    while (!ok && !is_overlap_second && !reloc_pending()) {
+                        auto victim = try_preempt_victim(rep, rid, &prep_kept_ids);
+                        if (!victim) break;
+                        any_prep_pruned = true;
+                        std::erase_if(cmd.work, [&](const auto& work) {
+                            return work.request_id == *victim;
+                        });
+                        ok = prepare(requests.at(rid));
                     }
-
+                    auto& req_ok = requests.at(rid);
                     if (!ok) {
+                        rollback_growth(rep, req_ok, &cmd);
                         if (!is_overlap_second && rep.active_ids.size() <= 1 &&
-                            flight_window.empty() && !patch_has_gpu_ops(cmd.context_patch) &&
-                            rep.store->device_step_capacity().retiring_bytes == 0) {
+                            flight_window.empty() && !reloc_pending() &&
+                            std::ranges::none_of(rep.cp_stores, [](const auto& store) {
+                                return store->device_step_capacity().retiring_bytes != 0;
+                            })) {
+                            // No launch will consume this row. Its admission may have supplied
+                            // page writes before the last CP owner rejected the state binding.
+                            for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
+                                const auto row = rep.cp_stores[c]->table_row(req_ok.sequence(c));
+                                auto& patch = shard_patch(c);
+                                auto abandoned = [row](const auto& w) { return w.table_row == row; };
+                                std::erase_if(patch.device_page_writes, abandoned);
+                                std::erase_if(patch.host_page_writes, abandoned);
+                            }
                             prep_oom_fail_ids.push_back(rid);
                         }
-                        // E3: Never launch work whose state binding failed!
                         cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
                         any_prep_pruned = true;
                         continue;
                     }
-
-                    auto& req_ok = requests.at(rid);
-                    auto& w_ok   = cmd.work[wi];
-                    for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req_ok.cp_seq_ids.size(); ++c) {
-                        if (req_ok.cp_seq_ids[c - 1] != context::kInvalidId &&
-                            c < cmd.cp_context_patches.size()) {
-                            (void)rep.cp_stores[c]->prepare_step(
-                                req_ok.cp_seq_ids[c - 1],
-                                std::span<const std::uint32_t>(target_blocks.data(),
-                                                               target_blocks.size()),
-                                context::StateStepAction::Normal, cmd.cp_context_patches[c],
-                                step_fence, env.step_id, spec_state_cow);
-                        }
-                    }
+                    req_ok.growth_base.clear();
+                    auto& w_ok = cmd.work[wi];
                     w_ok.table_row = rep.store->table_row(req_ok.seq_id);
                     if (froze_src && candidate_freeze.has_value()) {
                         req_ok.pending_state_freezes.push_back(*candidate_freeze);
@@ -1851,15 +1855,32 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                         const std::uint32_t cap_tok    = (next_blk + 1U) * block_tokens;
                         if (cap_tok > base_tok && cap_tok < base_tok + step_width) {
                             if (const auto dec = should_capture_decode_block(rep, req_ok, next_blk)) {
-                                if (const auto ckpt_off = rep.store->allocate_spec_checkpoint_slot(
-                                        req_ok.seq_id, env.step_id, cmd.context_patch,
-                                        step_fence)) {
+                                SmallVector<std::uint64_t, 4> capture_offsets;
+                                for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
+                                    auto dst = rep.cp_stores[c]->allocate_spec_checkpoint_slot(
+                                        req_ok.sequence(c), env.step_id, shard_patch(c), step_fence);
+                                    if (!dst) break;
+                                    capture_offsets.push_back(*dst);
+                                }
+                                if (capture_offsets.size() != rep.cp_stores.size()) {
+                                    for (std::size_t c = 0; c < capture_offsets.size(); ++c)
+                                        rep.cp_stores[c]->release_spec_checkpoint_slot(
+                                            req_ok.sequence(c), env.step_id);
+                                } else {
+                                    // On secondary shards the capture binding follows its live
+                                    // row binding. The worker resolves both before dispatch.
+                                    for (std::size_t c = 1; c < rep.cp_stores.size(); ++c) {
+                                        auto& bindings = shard_patch(c).state_bindings;
+                                        auto capture = bindings.back();
+                                        capture.dst_byte_offset = capture_offsets[c];
+                                        bindings.push_back(capture);
+                                    }
                                     cmd.spec_capture_targets.push_back(model::SpecCaptureTarget{
                                         .work_index         = static_cast<std::uint32_t>(wi),
                                         .cap_cols           = cap_tok - base_tok,
                                         .src_state_offset   = w_ok.src_state_offset,
                                         .live_state_offset  = w_ok.dst_state_offset,
-                                        .dst_state_offset   = *ckpt_off,
+                                        .dst_state_offset   = capture_offsets.front(),
                                         .target_block_index = next_blk,
                                         .tier               = dec->first,
                                     });
@@ -1927,27 +1948,17 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                            c.mode != model::StepMode::Idle && !c.work.empty();
                 });
             if (!still_work) {
-                if (!is_overlap_second && envelope_has_maintenance_ops(env)) {
+                if (!is_overlap_second && (drain_for_import || envelope_has_maintenance_ops(env))) {
                     // Submit as a ZeroSource maintenance envelope so RelocatePage D2D copies
                     // execute on GPU and advance compute_epoch to reclaim retracted slabs!
                     launch_as_maint = true;
                 } else {
-                    // Save any committed relocation maintenance ops back to pending_patch!
                     for (auto& cmd : env.replica_commands) {
-                        if (!cmd.context_patch.empty()) {
-                            auto& rep = replicas[replica_id_to_local.at(cmd.replica_id)];
-                            auto& dst = rep.pending_patch;
-                            dst.device_page_writes.insert(
-                                dst.device_page_writes.end(),
-                                cmd.context_patch.device_page_writes.begin(),
-                                cmd.context_patch.device_page_writes.end());
-                            dst.host_page_writes.insert(dst.host_page_writes.end(),
-                                                        cmd.context_patch.host_page_writes.begin(),
-                                                        cmd.context_patch.host_page_writes.end());
-                            dst.record_ops.insert(dst.record_ops.end(),
-                                                  cmd.context_patch.record_ops.begin(),
-                                                  cmd.context_patch.record_ops.end());
-                        }
+                        auto& rep = replicas[replica_id_to_local.at(cmd.replica_id)];
+                        append_step_patch(rep.pending_patch, cmd.context_patch);
+                        for (std::size_t c = 1; c < cmd.cp_context_patches.size(); ++c)
+                            append_step_patch(rep.patch(c), cmd.cp_context_patches[c]);
+                        rep.pending_vision_releases = std::move(cmd.released_vision_keys);
                     }
                     return false;
                 }
@@ -2245,21 +2256,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                         return false;
                     });
                 if (need_maint_flush) {
-                    model::CollectiveEnvelope maint_env;
-                    maint_env.step_id      = base_step_id;
-                    maint_env.flight_slot  = first_slot;
-                    maint_env.replica_commands.reserve(replicas.size());
-                    for (const auto& r : replicas) {
-                        model::StepCommand cmd;
-                        cmd.step_id      = base_step_id;
-                        cmd.flight_slot  = first_slot;
-                        cmd.replica_id   = r.replica_id;
-                        cmd.mode         = model::StepMode::ZeroSource;
-                        cmd.eplb_epoch   = eplb_epoch;
-                        cmd.weight_epoch = weight_epoch;
-                        maint_env.replica_commands.push_back(std::move(cmd));
-                    }
-                    return prepare_and_launch_envelope(std::move(maint_env), false, now_ns);
+                    return launch_maintenance(now_ns);
                 }
             }
             return false;
@@ -2518,6 +2515,10 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
     }
 
     auto& rep = impl_->replicas[adopted.local_replica_idx];
+    if (adopted.cp_seq_ids.size() + 1 != rep.cp_stores.size() ||
+        std::ranges::find(adopted.cp_seq_ids, context::kInvalidId) != adopted.cp_seq_ids.end()) {
+        throw std::invalid_argument("EngineCore::adopt_imported_sequence: missing CP sequence");
+    }
     Impl::RequestRecord rec;
     rec.id                        = id;
     rec.replica_id                = rep.replica_id;
@@ -2626,6 +2627,60 @@ std::optional<RequestStatusView> EngineCore::request_status(model::RequestId id)
     return std::nullopt;
 }
 
+bool EngineCore::Impl::launch_maintenance(std::uint64_t now_ns) {
+    const auto base_step_id = next_step_id;
+    const auto first_slot = flight_window.allocate_slot();
+    model::CollectiveEnvelope maint_env;
+    maint_env.step_id      = base_step_id;
+    maint_env.flight_slot  = first_slot;
+    maint_env.replica_commands.reserve(replicas.size());
+    for (const auto& r : replicas) {
+        model::StepCommand cmd;
+        cmd.step_id      = base_step_id;
+        cmd.flight_slot  = first_slot;
+        cmd.replica_id   = r.replica_id;
+        cmd.mode         = model::StepMode::ZeroSource;
+        cmd.eplb_epoch   = eplb_epoch;
+        cmd.weight_epoch = weight_epoch;
+        maint_env.replica_commands.push_back(std::move(cmd));
+    }
+    return prepare_and_launch_envelope(std::move(maint_env), false, now_ns);
+}
+
+context::PrefixMatch EngineCore::match_export_prefix(
+    std::uint32_t replica_idx, std::span<const context::PrefixKey> keys) const {
+    auto matches = impl_->match_shards(impl_->replicas.at(replica_idx), keys, false);
+    return std::move(matches.front());
+}
+
+context::RetirementFence EngineCore::replica_retirement_fence(std::uint32_t replica_idx) const {
+    const auto& rep = impl_->replicas.at(replica_idx);
+    return impl_->current_compute_fence(impl_->safe_fence_for_replica(rep.replica_id));
+}
+
+bool EngineCore::compact_for_pd_import(std::uint32_t replica_idx, std::uint32_t cp_rank,
+                                        context::PdImportShortfall need, std::uint64_t now_ns) {
+    if (!need.slab_bytes || !healthy() || impl_->paused) return false;
+    if (!is_drained()) {
+        impl_->drain_for_import = true;
+        return true;
+    }
+    auto& rep = impl_->replicas.at(replica_idx);
+    auto& patch = rep.patch(cp_rank);
+    const auto before = patch.record_ops.size();
+    const auto capacity = [&] {
+        const auto cap = rep.cp_stores.at(cp_rank)->capacity();
+        return need.tier == context::StorageTier::Device ? cap.device.retiring_bytes
+                                                        : cap.host.retiring_bytes;
+    };
+    const auto retiring = capacity();
+    const auto freed = rep.cp_stores.at(cp_rank)->retract_waterline(
+        need.tier, need.slab_bytes, patch, impl_->current_compute_fence(impl_->next_step_id));
+    if (patch.record_ops.size() == before && capacity() == retiring) return freed != 0;
+    impl_->drain_for_import = true;
+    return impl_->launch_maintenance(now_ns);
+}
+
 bool EngineCore::tick(std::uint64_t now_ns) {
     impl_->cycle_time_ns = now_ns;
     bool progressed     = false;
@@ -2643,6 +2698,10 @@ bool EngineCore::tick(std::uint64_t now_ns) {
         return progressed;
     }
 
+    if (impl_->drain_for_import) {
+        if (is_drained()) impl_->drain_for_import = false;
+        return progressed;
+    }
     impl_->maybe_complete_role_switch();
     impl_->admit_requests();
 
@@ -2686,29 +2745,27 @@ void EngineCore::refit_weights(std::uint64_t new_weight_epoch) {
     impl_->weight_epoch       = new_weight_epoch;
     impl_->stats.weight_epoch = new_weight_epoch;
 
-    // Reset any still-active sequences back to recovery so none resume on old-epoch KV/State!
+    // A decode-only worker has no prefill route. Imported media may also have no
+    // retained input slices, so require a fresh import for those requests.
+    std::vector<model::RequestId> incompatible;
+    for (const auto& [id, req] : impl_->requests) {
+        if (req.imported_from_pd && (impl_->role == ServingRole::DecodeOnly ||
+            req.prompt_len == 0 || !req.mm_tags.empty() || req.seq_id == context::kInvalidId)) {
+            incompatible.push_back(id);
+        }
+    }
+    for (const auto id : incompatible) {
+        impl_->finish_request_by_id(id, FinishReason::Error, impl_->completed_epochs.compute_epoch,
+                                    "Weight refit invalidated PD context and requires a new import");
+    }
     for (auto& rep : impl_->replicas) {
         const auto active_copy = rep.active_ids;
-        rep.active_ids.clear();
-        for (model::RequestId id : active_copy) {
-            auto it = impl_->requests.find(id);
-            if (it == impl_->requests.end()) continue;
-            auto& req = it->second;
-            if (req.seq_id != context::kInvalidId) {
-                const auto old_seq = req.seq_id;
-                rep.store->release_sequence(
-                    old_seq, impl_->current_compute_fence(rep.completed_epochs.compute_epoch));
-                req.seq_id = context::kInvalidId;
-                impl_->backend.on_release_sequence(rep.replica_id, old_seq);
-            }
-            req.kv_computed_tokens     = 0;
-            req.kv_scheduled_tokens    = 0;
-            req.published_blocks       = 0;
-            req.replay_tokens_pending  = 0;
-            req.high_priority_recovery = true;
-            req.phase                  = RequestPhase::PreemptedRecovery;
+        for (auto id : active_copy) {
+            auto& req = impl_->requests.at(id);
+            impl_->detach_for_recovery(rep, req, rep.completed_epochs.compute_epoch);
             rep.recovery_queue.push_back(id);
         }
+        Impl::advance_all_cp_epochs(rep);
     }
 }
 
@@ -2768,32 +2825,34 @@ KvPressureSummary EngineCore::kv_pressure() const {
     KvPressureSummary out{};
     bool first = true;
     for (const auto& rep : impl_->replicas) {
-        const auto tiered = rep.store->capacity();
-        const auto& cap   = tiered.device;
-        out.total_usable_bytes += cap.usable_bytes;
-        out.total_live_bytes += cap.live_bytes;
-        out.total_avail_bytes += cap.avail_bytes;
-        out.total_evictable_bytes += cap.evictable_bytes;
-        out.total_retiring_bytes += cap.retiring_bytes;
-        out.total_host_avail_bytes += tiered.host.avail_bytes;
-        if (rep.store->schema().has_host_direct_tracks) {
-            out.total_host_direct_avail_bytes += tiered.host.avail_bytes;
-        }
+        for (const auto& shard : rep.cp_stores) {
+            const auto tiered = shard->capacity();
+            const auto& cap   = tiered.device;
+            out.total_usable_bytes += cap.usable_bytes;
+            out.total_live_bytes += cap.live_bytes;
+            out.total_avail_bytes += cap.avail_bytes;
+            out.total_evictable_bytes += cap.evictable_bytes;
+            out.total_retiring_bytes += cap.retiring_bytes;
+            out.total_host_avail_bytes += tiered.host.avail_bytes;
+            if (shard->schema().has_host_direct_tracks) {
+                out.total_host_direct_avail_bytes += tiered.host.avail_bytes;
+            }
 
-        const double used_ratio =
-            cap.usable_bytes > 0
-                ? static_cast<double>(cap.usable_bytes -
-                                      std::min(cap.usable_bytes, cap.avail_bytes)) /
-                      static_cast<double>(cap.usable_bytes)
-                : 0.0;
-        if (first || used_ratio > out.peak_utilization) {
-            out.peak_utilization      = used_ratio;
-            out.bottleneck_replica_id = rep.replica_id;
+            const double used_ratio =
+                cap.usable_bytes > 0
+                    ? static_cast<double>(cap.usable_bytes -
+                                          std::min(cap.usable_bytes, cap.avail_bytes)) /
+                          static_cast<double>(cap.usable_bytes)
+                    : 0.0;
+            if (first || used_ratio > out.peak_utilization) {
+                out.peak_utilization      = used_ratio;
+                out.bottleneck_replica_id = rep.replica_id;
+            }
+            if (first || cap.avail_tokens < out.min_avail_tokens) {
+                out.min_avail_tokens = cap.avail_tokens;
+            }
+            first = false;
         }
-        if (first || cap.avail_tokens < out.min_avail_tokens) {
-            out.min_avail_tokens = cap.avail_tokens;
-        }
-        first = false;
     }
     return out;
 }

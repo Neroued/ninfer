@@ -33,6 +33,7 @@ struct PrefixMatch {
     std::optional<NodeId> device_only_checkpoint_node;
     std::size_t host_promote_bytes = 0;
     std::vector<std::uint32_t> fork_hint_blocks;
+    std::vector<NodeId> promote_kv_nodes;
 };
 
 struct AttachResult {
@@ -100,6 +101,11 @@ struct ExportedSequenceContext {
 struct ImportKvMatch {
     std::uint32_t matched_blocks = 0;
     std::vector<NodeId> node_ids;
+};
+
+struct PdImportShortfall {
+    StorageTier tier = StorageTier::Device;
+    std::size_t slab_bytes = 0; // Zero for non-arena failures such as exhausted table rows.
 };
 
 struct PdImportAllocation {
@@ -252,7 +258,9 @@ public:
 
     // Remote reader leases (PD export / RDMA / IPC) and full-reader union delayed retirement.
     [[nodiscard]] ReaderLeaseId acquire_remote_reader(PeerId peer, StorageTier tier,
-                                                      std::span<const NodeId> node_ids);
+                                                      std::span<const NodeId> node_ids,
+                                                      bool pin_host_tier = false);
+    [[nodiscard]] std::vector<PrefixKey> prefix_path_keys(std::span<const NodeId> path) const;
     // Zero-copy atomic export of a completed sequence BEFORE release_sequence():
     // pins all published Radix blocks and transfers ownership of unpublished tail pages + private
     // terminal StateImage directly into a non-relocatable (PinnedExternal) RemoteLease.
@@ -276,7 +284,8 @@ public:
     begin_pd_import_sequence(const ImportKvMatch& match,
                              std::span<const std::uint32_t> target_track_blocks,
                              bool allocate_private_state, ContextStepPatch* patch = nullptr,
-                             RetirementFence evict_fence = {});
+                             RetirementFence evict_fence = {},
+                             PdImportShortfall* shortfall = nullptr);
     void finalize_pd_import_sequence(SequenceId seq, std::span<const PrefixKey> full_block_keys,
                                      std::span<const std::uint32_t> publish_blocks_per_track,
                                      RetirementFence dedup_fence = {},

@@ -94,6 +94,27 @@ public:
         bool aborted             = false;
     };
 
+    std::atomic<InboundDrainStatus> inbound{InboundDrainStatus::Drained};
+    std::atomic<unsigned> drain_attempts{0};
+    std::atomic<std::uint64_t> last_drain_peer{0};
+    std::atomic<std::uint64_t> submitted_pull{0};
+    std::atomic<bool> fail_pull{false};
+    std::optional<PdInstanceLayout> pd_layout;
+    InboundDrainStatus pd_disconnect_inbound(std::uint64_t instance, std::uint64_t) override {
+        last_drain_peer = instance;
+        ++drain_attempts;
+        return inbound.load();
+    }
+    std::optional<PdInstanceLayout> pd_instance_layout() const override { return pd_layout; }
+    bool submit_pd_transfer(std::uint64_t id, std::span<const PdRankTransferJob>) override {
+        submitted_pull = id;
+        return true;
+    }
+    std::vector<PdTransferResult> poll_pd_transfers() override {
+        if (!fail_pull.exchange(false)) return {};
+        return {{submitted_pull.load(), false, false, 0, 0, {}, "rank 1 disconnected"}};
+    }
+
     std::uint64_t completion_delay_polls = 0;
     bool hold_completions                = false;
     bool sample_final_prefill            = false;
@@ -1519,6 +1540,150 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
     }
 }
 
+template<class Predicate>
+bool await_runtime(Predicate ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+TEST_CASE("PD lease identity spans replicas and prefix exports, with drain-gated reclamation") {
+    EngineRuntimeConfig cfg;
+    ParallelConfig pc;
+    pc.dp_size = pc.ep_size = 2;
+    cfg.engine.topology = build_topology(pc);
+    cfg.engine.initial_role = ServingRole::PrefillOnly;
+    cfg.engine.model_spec.context_schema = make_kv_only_schema();
+    cfg.engine.context_config.device_arena_bytes = 8 * 1024 * 1024;
+    cfg.pd_maintenance_interval = std::chrono::milliseconds(1);
+    MockExecutionBackend backend;
+    backend.inbound = InboundDrainStatus::Pending;
+    std::array<std::promise<ExportedPrefillContext>, 2> exports;
+    EngineRuntime rt(cfg, backend);
+    rt.set_event_callback([&](auto events) {
+        for (auto& ev : events) {
+            if (!ev.exported_prefill) continue;
+            auto& entry = *ev.exported_prefill;
+            exports.at(entry.replica_idx).set_value(std::move(entry));
+        }
+    });
+    for (std::uint32_t r = 0; r < 2; ++r) {
+        RequestSpec spec;
+        spec.target_replica_id = r;
+        spec.prompt_tokens.assign(17, static_cast<TokenId>(r + 1));
+        (void)rt.submit(std::move(spec));
+    }
+    rt.start();
+    auto f0 = exports[0].get_future();
+    auto f1 = exports[1].get_future();
+    REQUIRE(f0.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    REQUIRE(f1.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto a = f0.get();
+    const auto b = f1.get();
+    CHECK(a.export_lease_id != b.export_lease_id);
+    CHECK(rt.snapshot().pd_stats.active_export_leases == 2);
+    std::promise<ExportedPrefixLease> prefix;
+    rt.export_prefix_lease_async(0, std::vector<TokenId>(16, 1), {}, {}, 0,
+                                 [&](auto lease) { prefix.set_value(std::move(lease)); });
+    auto lease = prefix.get_future().get();
+    REQUIRE(lease.lease_id);
+    CHECK(lease.lease_id != a.export_lease_id);
+    CHECK(lease.lease_id != b.export_lease_id);
+    rt.release_export_lease(lease.lease_id);
+    rt.bind_export_lease_peer(b.export_lease_id, {33, 1});
+    rt.on_peer_disconnected({33, 1});
+    REQUIRE(await_runtime([&] { return backend.drain_attempts >= 2; }));
+    CHECK(rt.snapshot().pd_stats.active_export_leases == 2);
+    rt.release_export_lease(b.export_lease_id);
+    rt.release_export_lease(a.export_lease_id);
+    REQUIRE(await_runtime([&] { return rt.snapshot().export_leases_released == 3; }));
+
+    const auto bound = rt.issue_export_lease(0, {91, 4}, lease.node_ids, 1).get();
+    (void)rt.issue_export_lease(0, {}, lease.node_ids, 1).get();
+    REQUIRE(await_runtime([&] { return rt.snapshot().pd_stats.expired_export_leases == 2; }));
+    CHECK(rt.snapshot().pd_stats.active_export_leases == 1);
+    CHECK(rt.snapshot().export_leases_released == 4);
+    const auto attempts = backend.drain_attempts.load();
+    rt.bind_export_lease_peer(bound, {13, 2});
+    REQUIRE(await_runtime([&] { return backend.drain_attempts > attempts + 2; }));
+    CHECK(backend.last_drain_peer == 91);
+    CHECK(rt.snapshot().pd_stats.active_export_leases == 1);
+    backend.inbound = InboundDrainStatus::Drained;
+    REQUIRE(await_runtime([&] { return rt.snapshot().export_leases_released == 5; }));
+    CHECK(rt.snapshot().pd_stats.active_export_leases == 0);
+    rt.stop();
+}
+
+TEST_CASE("Manifest pulls reject stale starts and settle cancelled unretired transfers") {
+    EngineRuntimeConfig cfg;
+    cfg.engine.initial_role = ServingRole::DecodeOnly;
+    cfg.engine.model_spec.context_schema = make_kv_only_schema();
+    cfg.engine.context_config.device_arena_bytes = 8 * 1024 * 1024;
+    MockExecutionBackend backend;
+    PdInstanceLayout layout;
+    layout.topology = build_topology(ParallelConfig{});
+    layout.block_tokens = 16;
+    layout.rank_layouts.resize(1);
+    TrackPdPlacement track;
+    track.name = "kv";
+    track.block_tokens = 16;
+    PlanePlacementDesc plane;
+    plane.name = "k";
+    plane.logical_layers = {0};
+    plane.row_bytes = 256;
+    plane.head_stride_bytes = plane.layer_stride_bytes = 4096;
+    track.planes.push_back(plane);
+    layout.rank_layouts[0].tracks.push_back(track);
+    backend.pd_layout = layout;
+    PdContextManifest manifest;
+    manifest.prompt_tokens_covered = 3;
+    manifest.tracks.resize(1);
+    manifest.tracks[0].total_blocks = 1;
+    manifest.tracks[0].page_offsets_256 = {0};
+    std::promise<RequestDeltaEvent> terminal;
+    auto event = terminal.get_future();
+    EngineRuntime rt(cfg, backend);
+    rt.register_remote_pd_layout({4, 2}, layout);
+    rt.set_event_callback([&](auto events) {
+        for (auto& ev : events) if (ev.finished) terminal.set_value(std::move(ev));
+    });
+    RequestSpec spec;
+    spec.prompt_tokens = {1, 2, 3};
+    bool expired = false;
+    bool cancel = false;
+    SUBCASE("deadline already expired at dequeue") { expired = true; spec.pd_lease_deadline_ns = 0; }
+    SUBCASE("rank failure during pull") {}
+    SUBCASE("rank failure after cancellation") { cancel = true; }
+    const auto id = rt.start_pd_manifest_import(std::move(spec), {4, 2}, 5, manifest);
+    rt.start();
+    if (!expired) {
+        REQUIRE(await_runtime([&] { return backend.submitted_pull != 0; }));
+        if (cancel) {
+            rt.cancel(id);
+            (void)rt.request_status(id);
+        }
+        backend.fail_pull = true;
+    }
+    REQUIRE(event.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto done = event.get();
+    CHECK(done.request_id == id);
+    CHECK(done.finish_reason == (cancel ? FinishReason::Cancelled : FinishReason::Error));
+    CHECK(rt.snapshot().pd_stats.active_imports == 0);
+    if (expired) {
+        CHECK(backend.submitted_pull == 0);
+        CHECK(done.error.find("expired") != std::string::npos);
+        CHECK(rt.snapshot().kv_pressure.total_live_bytes == 0);
+    } else {
+        if (!cancel) CHECK(done.error.find("rank 1 disconnected") != std::string::npos);
+        CHECK(rt.snapshot().pd_stats.quarantined_peers == 1);
+        CHECK(rt.snapshot().kv_pressure.total_live_bytes > 0);
+    }
+    rt.stop();
+}
+
 TEST_CASE("Runtime binds the RT thread once and publishes terminal state before callbacks") {
     EngineRuntimeConfig cfg;
     cfg.engine.model_spec.context_schema = make_kv_only_schema(16, 4096);
@@ -1961,6 +2126,351 @@ TEST_CASE("Single-row PLE lookahead follows prefill, replay, checkpoint and visi
         const auto& rows = backend.submitted_envelopes.front().replica_commands.front().work;
         REQUIRE(rows.size() == 2);
         for (const auto& row : rows) CHECK(row.ple_lookahead.ple_token_ids.empty());
+    }
+}
+
+TEST_CASE("PD import compaction runs a retirement-tracked maintenance flight") {
+    EngineConfig cfg;
+    cfg.model_spec.context_schema = make_hybrid_schema(16, 512 * 1024, 4 * 1024 * 1024);
+    cfg.context_config.device_arena_bytes = 16 * 1024 * 1024;
+    MockExecutionBackend backend;
+    EngineCore engine(cfg, backend);
+    auto& store = engine.context_store(0);
+    std::vector<SequenceId> live;
+    for (int i = 0; i < 8; ++i) {
+        live.push_back(store.create_sequence());
+        for (int j = 0; j < 4; ++j) REQUIRE(store.allocate_tail_block(live.back(), 0));
+    }
+    for (std::size_t i = 0; i < live.size(); i += 2) store.release_sequence(live[i]);
+    PdImportShortfall need;
+    const std::uint32_t target[] = {1};
+    REQUIRE_FALSE(store.begin_pd_import_sequence({}, target, true, nullptr, {}, &need));
+    backend.hold_completions = true;
+    REQUIRE(engine.compact_for_pd_import(0, 0, need, 100));
+    REQUIRE(engine.has_in_flight());
+    REQUIRE(backend.submitted_envelopes.size() == 1);
+    const auto& cmd = backend.submitted_envelopes.front().replica_commands.front();
+    CHECK(cmd.mode == StepMode::ZeroSource);
+    CHECK(cmd.step_id != 0);
+    CHECK_FALSE(cmd.context_patch.record_ops.empty());
+    CHECK_FALSE(cmd.context_patch.device_page_writes.empty());
+    (void)engine.tick(200);
+    CHECK(store.capacity().device.retiring_bytes > 0);
+    backend.hold_completions = false;
+    REQUIRE(engine.tick(300));
+    REQUIRE(engine.is_drained());
+    CHECK(store.capacity().device.retiring_bytes == 0);
+    auto imported = store.begin_pd_import_sequence({}, target, true);
+    REQUIRE(imported);
+    store.release_sequence(imported->seq_id);
+    for (std::size_t i = 1; i < live.size(); i += 2) store.release_sequence(live[i]);
+    CHECK(store.capacity().device.live_bytes == 0);
+}
+
+TEST_CASE("DP host promotions with colliding store IDs settle only their owning replica") {
+    EngineConfig cfg;
+    ParallelConfig pc;
+    pc.dp_size = 2;
+    pc.pcp_size = 2;
+    pc.ep_size = 4;
+    cfg.topology = build_topology(pc);
+    cfg.model_spec.context_schema = make_hybrid_schema();
+    cfg.context_config.device_arena_bytes = cfg.context_config.host_arena_bytes = 16 * 1024 * 1024;
+    cfg.cache_policy.min_host_promote_tokens = 1;
+    cfg.cache_policy.promote_benefit_margin = 10;
+    MockExecutionBackend backend;
+    EngineCore engine(cfg, backend);
+    const std::vector<TokenId> prefix(32, 7);
+    const auto keys = engine.context_store(0).compute_prefix_keys(
+        derive_prefix_namespace(0, 0, 0), prefix);
+    std::array<RequestId, 2> requests;
+    for (std::uint32_t r = 0; r < 2; ++r) {
+        for (std::uint32_t c = 0; c < 2; ++c) {
+            auto& st = engine.context_store(r, c);
+            auto seq = st.create_sequence();
+            REQUIRE(st.attach_prefix(seq, {}));
+            for (std::uint32_t b = 0; b < 2; ++b) {
+                REQUIRE(st.allocate_tail_block(seq, 0));
+                (void)st.publish_full_block(seq, b, keys[b]);
+            }
+            REQUIRE(st.publish_state_checkpoint(seq, st.sequence_node_at(seq, 1)));
+            auto node = st.sequence_node_at(seq, c);
+            st.release_sequence(seq);
+            const auto demote = st.begin_demote_to_host(node, MigrationTarget::PagedBlock);
+            REQUIRE(demote);
+            st.complete_demote_to_host(demote->id, {}, true);
+            CHECK(st.match_prefix(keys, true).matched_blocks == 2);
+            CHECK(st.match_prefix(keys, false).matched_blocks == 0);
+        }
+        RequestSpec spec;
+        spec.prompt_tokens = prefix;
+        spec.prompt_tokens.push_back(9);
+        spec.max_output_tokens = 1;
+        spec.target_replica_id = r;
+        requests[r] = engine.submit(std::move(spec));
+    }
+    RequestSpec waiter;
+    waiter.target_replica_id = 1;
+    waiter.prompt_tokens = prefix;
+    waiter.prompt_tokens.push_back(12);
+    auto cancelled = engine.submit(std::move(waiter));
+    (void)engine.tick(100);
+    auto tx = engine.poll_pending_host_transfers();
+    REQUIRE(tx.size() == 2);
+    REQUIRE(tx[0].replica_idx != tx[1].replica_idx);
+    CHECK(tx[0].migration_ids == tx[1].migration_ids);
+    for (const auto& t : tx) {
+        REQUIRE(t.is_promote);
+        REQUIRE(t.copies.size() == 2);
+        CHECK(t.cp_ends == std::vector<std::uint32_t>{1, 2});
+    }
+    CHECK(engine.cancel(cancelled));
+    const auto first = tx[0].replica_idx;
+    const auto second = tx[1].replica_idx;
+    engine.on_host_transfer_completed(tx[0].transfer_id, true);
+    (void)engine.tick(200);
+    CHECK(engine.request_status(requests[first])->cached_prompt_tokens == 32);
+    CHECK(engine.request_status(requests[second])->phase == RequestPhase::Promoting);
+    for (std::uint32_t c = 0; c < 2; ++c) {
+        CHECK(engine.context_store(first, c).sequence_count() == 1);
+        CHECK(engine.context_store(second, c).sequence_count() == 0);
+    }
+    engine.on_host_transfer_completed(tx[1].transfer_id, true);
+    for (std::uint64_t i = 3; i <= 12; ++i) (void)engine.tick(i * 100);
+    for (auto id : requests) {
+        CHECK(engine.request_status(id)->cached_prompt_tokens == 32);
+        CHECK(engine.request_status(id)->phase == RequestPhase::Completed);
+    }
+    CHECK(engine.request_status(cancelled)->phase == RequestPhase::Cancelled);
+}
+
+TEST_CASE("CP owners share admission, state and speculative settlement") {
+    EngineConfig cfg;
+    ParallelConfig pc;
+    pc.pcp_size = 2;
+    cfg.topology = build_topology(pc);
+    cfg.model_spec.context_schema = make_hybrid_schema();
+    cfg.context_config.device_arena_bytes = 16 * 1024 * 1024;
+    cfg.model_spec.vocab_size = 512;
+    cfg.checkpoint_interval_blocks = 1;
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+
+    SUBCASE("secondary table pressure rolls back the primary before retry") {
+        cfg.context_config.max_active_seqs = 1;
+        EngineCore engine(cfg, backend);
+        auto& other = engine.context_store(0, 1);
+        const auto held = other.create_sequence();
+        REQUIRE(other.attach_prefix(held, {}));
+        RequestSpec spec;
+        spec.prompt_tokens.assign(33, 7);
+        const auto rid = engine.submit(std::move(spec));
+        (void)engine.tick(10);
+        CHECK(engine.request_status(rid)->phase == RequestPhase::Queued);
+        CHECK(backend.submitted_envelopes.empty());
+        CHECK(engine.context_store(0).sequence_count() == 0);
+        CHECK(engine.context_store(0).capacity().device.live_bytes == 0);
+        other.release_sequence(held);
+        REQUIRE(engine.tick(20));
+        CHECK(engine.context_store(0).sequence_count() == 1);
+        CHECK(other.sequence_count() == 1);
+    }
+
+    SUBCASE("secondary tail allocation miss tears down both provisional sequences") {
+        cfg.context_config.device_arena_bytes = 4 * 1024 * 1024;
+        EngineCore engine(cfg, backend);
+        auto& other = engine.context_store(0, 1);
+        auto held = other.create_sequence();
+        REQUIRE(other.attach_prefix(held, {}));
+        RequestSpec spec;
+        spec.prompt_tokens.assign(32, 5);
+        auto id = engine.submit(std::move(spec));
+        (void)engine.tick(10);
+        CHECK(engine.request_status(id)->phase == RequestPhase::Failed);
+        CHECK(backend.submitted_envelopes.empty());
+        CHECK(engine.context_store(0).sequence_count() == 0);
+        CHECK(engine.context_store(0).capacity().device.live_bytes == 0);
+        CHECK(other.sequence_count() == 1);
+        other.release_sequence(held);
+        CHECK(other.capacity().device.live_bytes == 0);
+    }
+
+    SUBCASE("a secondary state miss rolls back the primary borrowed checkpoint") {
+        cfg.context_config.device_arena_bytes = 6 * 1024 * 1024;
+        EngineCore engine(cfg, backend);
+        const std::vector<TokenId> prompt(33, 9);
+        auto keys = engine.context_store(0).compute_prefix_keys(
+            derive_prefix_namespace(0, 0, 0), prompt);
+        for (std::uint32_t c = 0; c < 2; ++c) {
+            auto& st = engine.context_store(0, c);
+            auto seq = st.create_sequence();
+            REQUIRE(st.attach_prefix(seq, {}));
+            for (std::uint32_t b = 0; b < 2; ++b) {
+                REQUIRE(st.allocate_tail_block(seq, 0));
+                (void)st.publish_full_block(seq, b, keys[b]);
+            }
+            REQUIRE(st.publish_state_checkpoint(seq, st.sequence_node_at(seq, 1)));
+            st.release_sequence(seq);
+        }
+        auto& secondary = engine.context_store(0, 1);
+        const auto held = secondary.create_sequence();
+        REQUIRE(secondary.attach_prefix(held, {}));
+        RequestSpec spec;
+        spec.prompt_tokens = prompt;
+        const auto id = engine.submit(std::move(spec));
+        (void)engine.tick(10);
+        CHECK(engine.request_status(id)->phase == RequestPhase::Failed);
+        CHECK(backend.submitted_envelopes.empty());
+        secondary.release_sequence(held);
+        for (std::uint32_t c = 0; c < 2; ++c) {
+            auto& st = engine.context_store(0, c);
+            CHECK(st.sequence_count() == 0);
+            CHECK(st.match_prefix(keys, false).matched_blocks == 2);
+            CHECK(st.capacity().device.state.live_slots == 1);
+            CHECK(st.capacity().device.pinned_bytes == 0);
+        }
+    }
+
+    SUBCASE("a shorter secondary checkpoint forces a common prefix") {
+        EngineCore engine(cfg, backend);
+        const std::vector<TokenId> prompt(49, 15);
+        const auto keys = engine.context_store(0).compute_prefix_keys(
+            derive_prefix_namespace(0, 0, 0), prompt);
+        for (std::uint32_t c = 0; c < 2; ++c) {
+            auto& st = engine.context_store(0, c);
+            auto seq = st.create_sequence();
+            REQUIRE(st.attach_prefix(seq, {}));
+            for (std::uint32_t b = 0; b < 3; ++b) {
+                ContextStepPatch patch;
+                const std::uint32_t target[] = {b + 1};
+                REQUIRE(st.prepare_step(seq, target, StateStepAction::Normal, patch));
+                st.commit_step(seq);
+                const auto node = st.publish_full_block(seq, b, keys[b]).node_id;
+                if (b == 0 || (b == 2 && !c)) REQUIRE(st.publish_state_checkpoint(seq, node));
+            }
+            st.release_sequence(seq);
+        }
+        RequestSpec spec;
+        spec.prompt_tokens = prompt;
+        const auto rid = engine.submit(std::move(spec));
+        REQUIRE(engine.tick(10));
+        REQUIRE(engine.request_status(rid)->cached_prompt_tokens == 16);
+        const auto& cmd = backend.submitted_envelopes.front().replica_commands.front();
+        REQUIRE(cmd.work.size() == 1);
+        CHECK(cmd.work.front().token_offset == 16);
+        for (const auto& patch : cmd.cp_context_patches) {
+            REQUIRE(patch.state_bindings.size() == 1);
+            auto sb = patch.state_bindings.front();
+            CHECK(sb.src_byte_offset != sb.dst_byte_offset);
+        }
+    }
+
+    SUBCASE("overlap commits and terminal rollback release both stores") {
+        cfg.enable_decode_overlap = true;
+        backend.completion_delay_polls = 2;
+        EngineCore engine(cfg, backend);
+        RequestSpec spec;
+        spec.prompt_tokens.assign(31, 7);
+        spec.max_output_tokens = 19;
+        const auto id = engine.submit(std::move(spec));
+        backend.scripted_tokens[id].assign(24, 42);
+        for (std::uint64_t i = 1; i < 80; ++i) (void)engine.tick(i * 100);
+        CHECK(engine.request_status(id)->phase == RequestPhase::Completed);
+        CHECK(engine.stats().optimistic_rollbacks > 0);
+        CHECK(engine.stats().overlap_checkpoints_captured > 0);
+        std::vector<TokenId> prefix(31, 7);
+        prefix.resize(48, 42);
+        for (std::uint32_t c = 0; c < 2; ++c) {
+            auto& st = engine.context_store(0, c);
+            const auto keys = st.compute_prefix_keys(derive_prefix_namespace(0, 0, 0), prefix);
+            CHECK(st.match_prefix(keys, false).matched_blocks == 3);
+            CHECK(st.sequence_count() == 0);
+            CHECK(st.capacity().device.pinned_bytes == 0);
+            CHECK(st.capacity().device.retiring_bytes == 0);
+        }
+    }
+
+    SUBCASE("speculative rejection truncates both logical tails") {
+        cfg.enable_decode_overlap = false;
+        cfg.scheduler.speculative.enabled = true;
+        cfg.scheduler.speculative.max_draft_tokens = cfg.model_spec.max_draft_tokens = 3;
+        EngineCore engine(cfg, backend);
+        RequestSpec spec;
+        spec.prompt_tokens.assign(14, 7);
+        const auto id = engine.submit(std::move(spec));
+        REQUIRE(engine.tick(10));
+        REQUIRE(engine.tick(20));
+        const auto& cmd = backend.submitted_envelopes.back().replica_commands.front();
+        REQUIRE(cmd.mode == StepMode::SpeculativeVerify);
+        REQUIRE(cmd.cp_context_patches.size() == 2);
+        engine.pause_drain();
+        for (std::uint64_t i = 3; i < 10 && !engine.is_drained(); ++i) (void)engine.tick(i * 10);
+        REQUIRE(engine.is_drained());
+        for (std::uint32_t c = 0; c < 2; ++c) {
+            auto& st = engine.context_store(0, c);
+            auto seq = cmd.cp_context_patches[c].state_bindings.front().seq_id;
+            CHECK(st.sequence_total_blocks(seq, 0) == 1);
+            CHECK(st.capacity().device.state.live_slots == 1);
+        }
+        CHECK(engine.cancel(id));
+    }
+
+    SUBCASE("refit detaches adopted CP rows and rebuilds only with prefill") {
+        for (auto role : {ServingRole::Unified, ServingRole::DecodeOnly}) {
+            cfg.initial_role = role;
+            EngineCore engine(cfg, backend);
+            EngineCore::AdoptedPdSequence adopted;
+            adopted.cp_admit_patches.resize(2);
+            for (std::uint32_t c = 0; c < 2; ++c) {
+                auto& st = engine.context_store(0, c);
+                const std::uint32_t target[] = {2};
+                auto alloc = st.begin_pd_import_sequence({}, target, true);
+                REQUIRE(alloc);
+                st.set_sequence_importing(alloc->seq_id, false);
+                if (!c) {
+                    adopted.seq_id = alloc->seq_id;
+                    adopted.table_row = alloc->table_row;
+                } else {
+                    adopted.cp_seq_ids.push_back(alloc->seq_id);
+                }
+            }
+            RequestSpec spec;
+            spec.prompt_tokens.assign(23, 7);
+            spec.pd_first_token = 42;
+            auto id = engine.adopt_imported_sequence(std::move(spec), std::move(adopted));
+            engine.pause_drain();
+            engine.refit_weights(7);
+            for (std::uint32_t c = 0; c < 2; ++c) {
+                CHECK(engine.context_store(0, c).sequence_count() == 0);
+                CHECK(engine.context_store(0, c).capacity().device.live_bytes == 0);
+            }
+            engine.resume();
+            auto before = backend.submitted_envelopes.size();
+            (void)engine.tick(20);
+            if (role == ServingRole::DecodeOnly) {
+                CHECK(engine.request_status(id)->phase == RequestPhase::Failed);
+                CHECK(backend.submitted_envelopes.size() == before);
+            } else {
+                REQUIRE(backend.submitted_envelopes.size() == before + 1);
+                const auto& work = backend.submitted_envelopes.back().replica_commands.front().work;
+                REQUIRE(work.size() == 1);
+                CHECK(work.front().kind == SequenceWorkKind::Prefill);
+                CHECK(work.front().token_offset == 0);
+                // Checkpoint scheduling can split the replay into multiple prefill chunks.
+                std::uint32_t replayed = 0;
+                for (std::size_t i = before; replayed < 24; ++i) {
+                    REQUIRE(i < backend.submitted_envelopes.size());
+                    const auto& rows = backend.submitted_envelopes[i].replica_commands.front().work;
+                    REQUIRE(rows.size() == 1);
+                    REQUIRE(rows.front().kind == SequenceWorkKind::Prefill);
+                    CHECK(rows.front().token_offset == replayed);
+                    replayed += rows.front().token_count;
+                    if (replayed < 24) REQUIRE(engine.tick(30 + i));
+                }
+                CHECK(replayed == 24);
+                backend.pending.clear();
+            }
+        }
     }
 }
 

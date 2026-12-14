@@ -1,6 +1,6 @@
 #include "ninfer/core/task_pool.h"
 #include "ninfer/engine/runtime.h"
-#include "flat_map.h"
+#include "engine_internal.h"
 
 #include "ninfer/core/log.h"
 
@@ -30,7 +30,23 @@ std::uint64_t steady_now_ns() noexcept {
 // PdCoordinator (kPdTransferIdBit set) and AsyncBackgroundPlane (R2: zero completion stealing!).
 class TransferDispatchMux {
 public:
-    explicit TransferDispatchMux(TransferSubmitter* inner) noexcept : inner_(inner) {}
+    TransferDispatchMux(TransferSubmitter* inner, DistributedArenaPort* arena) noexcept
+        : inner_(inner), arena_(arena) {}
+
+    void set_ranges(std::uint64_t id, std::vector<std::uint32_t> ends) {
+        if (!arena_) return;
+        std::lock_guard lk(mu_);
+        ranges_[id] = std::move(ends);
+    }
+
+    std::optional<ArenaTransferResult> take_failure(std::uint64_t id) {
+        if (!arena_) return {};
+        std::lock_guard lk(mu_);
+        ranges_.erase(id);
+        auto node = failures_.extract(id);
+        if (node.empty()) return {};
+        return std::move(node.mapped());
+    }
 
     class View final : public TransferSubmitter {
     public:
@@ -70,12 +86,25 @@ public:
                                    std::span<const context::TransferCopy> copies) {
         if (!inner_) return false;
         std::lock_guard lk(mu_);
+        if (arena_) {
+            auto ranges = ranges_.extract(id);
+            if (!ranges.empty())
+                return arena_->submit_arena_shards(id, copies, ranges.mapped(), replica_idx);
+        }
         return inner_->submit_copies_for_replica(id, replica_idx, copies);
     }
 
     std::vector<std::uint64_t> poll_for(bool is_pd) {
         if (!inner_) return {};
         std::lock_guard lk(mu_);
+        if (arena_) {
+            // BG uses job IDs to retire pacing credits. Keep the full failure until the
+            // RT owner consumes that job so a failed DMA can never publish its destination.
+            for (auto& result : arena_->poll_arena_transfer_results()) {
+                bg_done_.push_back(result.transfer_id);
+                if (!result.ok) failures_.emplace(result.transfer_id, std::move(result));
+            }
+        }
         for (std::uint64_t done_id : inner_->poll_completed()) {
             if ((done_id & PdCoordinator::kPdTransferIdBit) != 0) {
                 pd_done_.push_back(done_id);
@@ -97,6 +126,9 @@ public:
 
 private:
     TransferSubmitter* inner_ = nullptr;
+    DistributedArenaPort* arena_;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> ranges_;
+    std::unordered_map<std::uint64_t, ArenaTransferResult> failures_;
     std::mutex mu_;
     std::vector<std::uint64_t> pd_done_;
     std::vector<std::uint64_t> bg_done_;
@@ -137,6 +169,7 @@ struct EngineRuntime::Impl {
         std::vector<context::TransferCopy> copies;
         std::vector<std::uint64_t> lease_ids;
         model::PdContextManifest src_manifest{};
+        std::optional<std::uint64_t> import_epoch;
         std::vector<TokenId> tokens;
         std::vector<context::MultimodalTag> mm_tags;
         std::function<void(ExportedPrefixLease)> export_cb;
@@ -155,6 +188,7 @@ struct EngineRuntime::Impl {
         std::uint32_t replica_idx     = 0;
         context::SequenceId dst_seq   = context::kInvalidId;
         std::uint32_t reserved_blocks = 0;
+        std::uint64_t weight_epoch = 0;
         std::size_t transferred_bytes = 0;
     };
 
@@ -196,6 +230,7 @@ struct EngineRuntime::Impl {
         std::vector<std::uint64_t> cp_lease_ids{};
         context::PeerId peer{};
         std::uint64_t expires_ns = 0;
+        bool quarantined = false;
     };
 
     struct RemapCacheKey {
@@ -227,6 +262,7 @@ struct EngineRuntime::Impl {
         std::vector<context::ContextStepPatch> cp_admit_patches{};
         std::vector<model::PdPeerHandle> remote_rank_peers{};
         bool cancelled                = false;
+        std::uint64_t weight_epoch = 0;
     };
 
     mutable std::mutex pd_layout_mu;
@@ -234,9 +270,10 @@ struct EngineRuntime::Impl {
     std::map<RemapCacheKey, model::PdRemapPlan> remap_plan_cache;
     std::unordered_map<std::uint64_t, ExportedLeaseEntry> active_export_leases;
     std::unordered_map<std::uint64_t, ActivePdPull> active_pd_pulls;
+    std::deque<Command> deferred_pulls;
     std::unordered_map<model::RequestId, std::uint64_t> req_to_pd_pull;
     std::uint64_t next_pd_pull_tid       = 1;
-    std::uint64_t pd_leases_issued_rt    = 0;
+    std::map<context::PeerId, std::size_t> draining_peers;
     std::uint64_t pd_leases_expired_rt   = 0;
     std::uint64_t pd_pulls_completed_rt  = 0;
     std::uint64_t pd_pulls_failed_rt     = 0;
@@ -262,7 +299,8 @@ struct EngineRuntime::Impl {
           grammar_pool(gc ? std::make_unique<TaskPool>(TaskPoolOptions{
                                 std::clamp(std::thread::hardware_concurrency() / 4U, 2U, 4U), 64, {}, {}})
                           : nullptr),
-          dispatch_mux(pd_submitter ? std::make_unique<TransferDispatchMux>(pd_submitter) : nullptr),
+          dispatch_mux(pd_submitter ? std::make_unique<TransferDispatchMux>(
+                                     pd_submitter, dynamic_cast<DistributedArenaPort*>(&backend)) : nullptr),
           pd_submitter_view(dispatch_mux ? std::make_unique<TransferDispatchMux::View>(*dispatch_mux, true)
                                          : nullptr),
           bg_submitter_view(dispatch_mux ? std::make_unique<TransferDispatchMux::View>(*dispatch_mux, false)
@@ -276,6 +314,11 @@ struct EngineRuntime::Impl {
         if (config.engine.context_config.host_arena_bytes > 0 && !bg_submitter_view &&
             !config.allow_mock_host_transfers) {
             throw std::invalid_argument("EngineRuntime host arena requires a TransferSubmitter");
+        }
+        if (core.cp_size() > 1 && config.engine.context_config.host_arena_bytes &&
+            !config.engine.context_config.shared_physical_memory &&
+            !config.allow_mock_host_transfers && !dynamic_cast<DistributedArenaPort*>(&backend)) {
+            throw std::invalid_argument("CP host transfers require a distributed arena driver");
         }
         publish_snapshot(steady_now_ns());
     }
@@ -396,6 +439,107 @@ struct EngineRuntime::Impl {
     }
 
 
+    template<class Fn>
+    void for_each_reader(const ExportedLeaseEntry& lease, Fn fn) {
+        for (std::uint32_t c = 0; c < lease.cp_lease_ids.size(); ++c) {
+            fn(core.context_store(lease.replica_idx, c), lease.cp_lease_ids[c]);
+        }
+    }
+
+    std::uint64_t issue_prefix_lease(std::uint32_t replica, context::PeerId peer,
+                                     std::span<const context::NodeId> nodes,
+                                     std::uint64_t now_ns, std::uint64_t ttl_ns) {
+        ExportedLeaseEntry lease{replica, {}, peer,
+                                 now_ns + (ttl_ns ? ttl_ns : config.pd.default_lease_ttl_ns)};
+        auto& primary = core.context_store(replica);
+        const auto keys = core.cp_size() > 1 ? primary.prefix_path_keys(nodes)
+                                             : std::vector<context::PrefixKey>{};
+        lease.cp_lease_ids.reserve(core.cp_size());
+        const auto id = allocate_external_lease_id();
+        try {
+            for (std::uint32_t c = 0; c < core.cp_size(); ++c) {
+                auto& store = core.context_store(replica, c);
+                const auto local = c ? store.match_prefix(keys, false) : context::PrefixMatch{};
+                if (c && local.matched_blocks != nodes.size()) {
+                    throw std::runtime_error("Incomplete CP prefix for export");
+                }
+                lease.cp_lease_ids.push_back(store.acquire_remote_reader(
+                    peer, context::StorageTier::Device, c ? std::span(local.node_ids) : nodes,
+                    store.schema().has_host_direct_tracks));
+            }
+            active_export_leases.emplace(id, std::move(lease));
+        } catch (...) {
+            for_each_reader(lease, [](auto& store, auto lid) { store.release_remote_reader(lid); });
+            throw;
+        }
+        return id;
+    }
+
+    auto release_export(decltype(active_export_leases)::iterator it,
+                        context::RetirementFence fence = {}) {
+        for_each_reader(it->second, [&](auto& store, auto lid) {
+            store.release_remote_reader(lid, fence);
+        });
+        if (it->second.quarantined) {
+            auto peer = draining_peers.find(it->second.peer);
+            if (--peer->second == 0) draining_peers.erase(peer);
+        }
+        ++export_leases_released;
+        return active_export_leases.erase(it);
+    }
+
+    void quarantine(ExportedLeaseEntry& lease, context::PeerId peer) {
+        if (lease.quarantined) return;
+        lease.peer = peer;
+        lease.quarantined = true;
+        for_each_reader(lease, [&](auto& store, auto lid) { store.quarantine_lease(lid, peer); });
+        if (++draining_peers[peer] == 1) ++pd_quarantined_peers_rt;
+    }
+
+    void drain_peer(context::PeerId peer, context::RetirementFence fence = {}) {
+        try {
+            if (backend_ref.pd_disconnect_inbound(peer.instance_id, peer.incarnation_epoch) !=
+                model::InboundDrainStatus::Drained) return;
+        } catch (const std::exception& ex) {
+            ninfer::log::error("engine", std::string("PD drain failed: ") + ex.what());
+            return;
+        }
+        for (auto it = active_export_leases.begin(); it != active_export_leases.end();) {
+            if (it->second.quarantined && it->second.peer == peer) it = release_export(it, fence);
+            else ++it;
+        }
+    }
+
+    void maintain_exports(std::uint64_t now_ns) {
+        for (auto it = active_export_leases.begin(); it != active_export_leases.end();) {
+            auto& lease = it->second;
+            if (!lease.quarantined && now_ns >= lease.expires_ns) {
+                ++pd_leases_expired_rt;
+                if (!lease.peer.instance_id) {
+                    it = release_export(it);
+                    continue;
+                }
+                quarantine(lease, lease.peer);
+            }
+            ++it;
+        }
+        for (auto it = draining_peers.begin(); it != draining_peers.end();) drain_peer((it++)->first);
+    }
+
+    void quarantine_pull(ActivePdPull& pull) {
+        // Ownership of every private destination passes to a non-relocatable lease.
+        // A failed rank cannot prove that outbound DMA stopped. Keep the quarantine
+        // for the lifetime of this backend, independently of inbound disconnects.
+        for (std::uint32_t c = 0; c < core.cp_size(); ++c) {
+            auto& store = core.context_store(pull.replica_idx, c);
+            auto seq = c ? pull.cp_seq_ids[c - 1] : pull.dst_seq;
+            const auto lease = store.export_sequence_context(seq, pull.prefill_peer);
+            store.quarantine_lease(lease.lease_id, pull.prefill_peer);
+        }
+        ++pd_quarantined_peers_rt;
+        release_pd_pull_sequences(pull);
+    }
+
     void release_pd_pull_sequences(ActivePdPull& pull) {
         if (pull.replica_idx >= core.replica_count()) { return; }
         if (pull.dst_seq != context::kInvalidId) {
@@ -426,6 +570,8 @@ struct EngineRuntime::Impl {
             return;
         }
         try {
+            if (pull.weight_epoch != core.stats().weight_epoch)
+                throw std::runtime_error("Weight refit invalidated PD import");
             const std::uint32_t kv_cp = core.cp_size();
             auto& st0 = core.context_store(pull.replica_idx, 0U);
             st0.finalize_pd_import_sequence(pull.dst_seq, pull.full_keys,
@@ -445,7 +591,7 @@ struct EngineRuntime::Impl {
             EngineCore::AdoptedPdSequence adopted{};
             adopted.local_replica_idx    = pull.replica_idx;
             adopted.seq_id               = pull.dst_seq;
-            adopted.cp_seq_ids           = std::move(pull.cp_seq_ids);
+            adopted.cp_seq_ids           = pull.cp_seq_ids;
             adopted.table_row            = pull.table_row;
             adopted.published_blocks     = pub_main;
             adopted.cached_prompt_tokens = std::min<std::uint32_t>(
@@ -483,7 +629,25 @@ struct EngineRuntime::Impl {
             command_events.push_back(std::move(ev));
         };
 
+        ActivePdPull pull{};
+        auto expired = [&] {
+            return cmd.spec.pd_lease_deadline_ns && steady_now_ns() >= *cmd.spec.pd_lease_deadline_ns;
+        };
         try {
+            if (expired()) {
+                emit_fail("decode_import_failed: export lease expired");
+                return;
+            }
+            if (!core.healthy()) {
+                emit_fail(core.fatal_error());
+                return;
+            }
+            const auto epoch = core.stats().weight_epoch;
+            if (cmd.import_epoch && *cmd.import_epoch != epoch) {
+                emit_fail("decode_import_failed: weight refit invalidated PD import");
+                return;
+            }
+            cmd.import_epoch = epoch;
             const auto dst_inst_opt = backend_ref.pd_instance_layout();
             if (!dst_inst_opt.has_value()) {
                 emit_fail("decode_import_failed: local backend lacks PdInstanceLayout");
@@ -570,68 +734,60 @@ struct EngineRuntime::Impl {
                 }
             }
 
-            const auto match0 = st0.match_kv_prefix_for_import(full_keys);
-            const bool need_state = sc.has_state_image();
-            context::ContextStepPatch admit_patch;
-            std::vector<context::ContextStepPatch> cp_admit_patches(kv_cp);
-
-            auto alloc0 =
-                st0.begin_pd_import_sequence(match0, target_blocks, need_state, &admit_patch);
-            if (!alloc0.has_value()) {
-                emit_fail("decode_import_busy: insufficient KV/table capacity on decode replica");
-                return;
+            std::vector<context::ImportKvMatch> matches;
+            auto common = full_keys.size();
+            for (std::uint32_t c = 0; c < kv_cp; ++c) {
+                matches.push_back(core.context_store(ridx, c).match_kv_prefix_for_import(
+                    std::span(full_keys).first(common)));
+                common = matches.back().matched_blocks;
             }
-
-            SmallVector<context::SequenceId, 4> cp_seqs;
+            pull.replica_idx = ridx;
+            pull.weight_epoch = epoch;
+            pull.cp_admit_patches.resize(kv_cp);
             std::vector<context::PdImportAllocation> cp_allocs;
-            cp_allocs.push_back(*alloc0);
-            bool cp_ok = true;
-            for (std::uint32_t c = 1; c < kv_cp; ++c) {
-                auto& stc        = core.context_store(ridx, c);
-                const auto cm    = stc.match_kv_prefix_for_import(
-                    std::span<const context::PrefixKey>(full_keys.data(),
-                                                        std::min<std::size_t>(full_keys.size(),
-                                                                              alloc0->matched_blocks)));
-                auto ca = stc.begin_pd_import_sequence(cm, target_blocks, need_state,
-                                                       &cp_admit_patches[c]);
-                if (!ca.has_value()) {
-                    cp_ok = false;
-                    break;
+            cp_allocs.reserve(kv_cp);
+            for (std::uint32_t c = 0; c < kv_cp; ++c) {
+                auto& match = matches[c];
+                match.node_ids.resize(common);
+                match.matched_blocks = static_cast<std::uint32_t>(common);
+                context::PdImportShortfall need{};
+                auto alloc = core.context_store(ridx, c).begin_pd_import_sequence(
+                    match, target_blocks, sc.has_state_image(),
+                    c ? &pull.cp_admit_patches[c] : &pull.admit_patch,
+                    core.replica_retirement_fence(ridx), &need);
+                if (!alloc) {
+                    release_pd_pull_sequences(pull);
+                    if (core.compact_for_pd_import(ridx, c, need, now_ns)) {
+                        deferred_pulls.push_back(std::move(cmd));
+                    } else {
+                        emit_fail("decode_import_busy: insufficient KV/table capacity on decode replica");
+                    }
+                    return;
                 }
-                cp_seqs.push_back(ca->seq_id);
-                cp_allocs.push_back(*ca);
+                if (c) pull.cp_seq_ids.push_back(alloc->seq_id);
+                else pull.dst_seq = alloc->seq_id;
+                cp_allocs.push_back(std::move(*alloc));
             }
-            if (!cp_ok) {
-                st0.set_sequence_importing(alloc0->seq_id, false);
-                st0.release_sequence(alloc0->seq_id);
-                for (std::uint32_t c = 1; c < cp_allocs.size(); ++c) {
-                    auto& stc = core.context_store(ridx, c);
-                    stc.set_sequence_importing(cp_allocs[c].seq_id, false);
-                    stc.release_sequence(cp_allocs[c].seq_id);
-                }
-                emit_fail("decode_import_busy: insufficient KV capacity on decode CP rank");
-                return;
-            }
+            const auto& alloc0 = cp_allocs.front();
 
             // Merge per-CP allocated destination track blocks into global logical block order.
             std::vector<context::ExportedTrackBlocks> merged_dst_tracks(tc);
             for (std::uint32_t t = 0; t < tc; ++t) {
                 auto& dt            = merged_dst_tracks[t];
                 dt.track_id         = t;
-                dt.published_blocks = alloc0->tracks[t].published_blocks;
+                // Windowed tracks can have different resident lengths. Only expose
+                // writable destinations, irrespective of the primary's resident length.
                 dt.blocks.resize(target_blocks[t]);
                 for (std::uint32_t b = 0; b < target_blocks[t]; ++b) {
                     const std::uint32_t owner_cp = (kv_cp > 1U) ? (b % kv_cp) : 0U;
-                    if (owner_cp < cp_allocs.size() && t < cp_allocs[owner_cp].tracks.size() &&
-                        b < cp_allocs[owner_cp].tracks[t].blocks.size()) {
-                        dt.blocks[b] = cp_allocs[owner_cp].tracks[t].blocks[b];
-                    }
+                    const auto& owner = cp_allocs[owner_cp].tracks[t];
+                    if (b >= owner.published_blocks) dt.blocks[b] = owner.blocks[b];
                 }
             }
 
             const std::uint32_t dst_adp_lane =
                 (config.engine.adp_size > 1U)
-                    ? static_cast<std::uint32_t>(alloc0->seq_id % config.engine.adp_size)
+                    ? static_cast<std::uint32_t>(alloc0.seq_id % config.engine.adp_size)
                     : 0U;
             const std::uint32_t dst_replica_id =
                 ridx;
@@ -652,30 +808,39 @@ struct EngineRuntime::Impl {
                 rit                  = remap_plan_cache.emplace(rkey, std::move(plan)).first;
             }
 
-            const std::optional<context::SlotRef> dst_state_slot =
-                (alloc0->state_slot.has_value() && alloc0->state_slot->valid())
-                    ? alloc0->state_slot
-                    : std::nullopt;
-            const auto transfers = model::materialize_pd_transfers(rit->second, mf,
-                                                                   merged_dst_tracks, dst_state_slot);
+            // The remapper accepts one state base per invocation. Separate state
+            // placements when CP shards have independently allocated their slabs.
+            auto transfers = model::materialize_pd_transfers(
+                rit->second, mf, merged_dst_tracks, kv_cp == 1 ? alloc0.state_slot : std::nullopt);
+            if (kv_cp > 1 && sc.has_state_image()) {
+                const auto& plan = rit->second;
+                for (std::size_t i = 0; i < plan.dst_ranks.size(); ++i) {
+                    const auto dst = plan.dst_ranks[i];
+                    const auto cp = dst_inst.topology.rank(dst).kv_cp.rank;
+                    const auto& slot = cp_allocs[cp].state_slot.value();
+                    for (const auto& op : plan.state_ops_for(i)) {
+                        const auto src_cp = src_inst.topology.rank(op.src_rank).kv_cp.rank;
+                        auto copy = op.op;
+                        const auto base = mf.state_byte_offsets.at(src_cp);
+                        if (base == context::kInvalidByteOffset)
+                            throw std::invalid_argument("PD manifest missing CP state");
+                        copy.src_offset += base;
+                        copy.dst_offset += slot.byte_offset;
+                        transfers.push_back({dst, op.src_rank, op.src_tier, slot.tier, {copy}});
+                    }
+                }
+            }
 
-            ActivePdPull pull{};
             pull.transfer_id              = next_pd_pull_tid++;
             pull.req_id                   = rid;
             pull.spec                     = std::move(cmd.spec);
             pull.prefill_peer             = cmd.peer;
             pull.remote_lease_id          = cmd.u64_arg;
-            pull.replica_idx              = ridx;
-            pull.dst_seq                  = alloc0->seq_id;
-            pull.cp_seq_ids               = std::move(cp_seqs);
-            pull.table_row                = alloc0->table_row;
-            pull.matched_blocks           = alloc0->matched_blocks;
+            pull.table_row                = alloc0.table_row;
+            pull.matched_blocks           = alloc0.matched_blocks;
             pull.full_keys                = full_keys;
             pull.publish_blocks_per_track = std::move(publish_blocks);
             pull.has_draft_context        = include_draft;
-            pull.admit_patch              = std::move(admit_patch);
-            pull.cp_admit_patches         = std::move(cp_admit_patches);
-
             std::vector<model::PdRankTransferJob> jobs;
             jobs.reserve(transfers.size());
             for (const auto& tr : transfers) {
@@ -692,6 +857,11 @@ struct EngineRuntime::Impl {
             }
 
             const std::uint64_t tid = pull.transfer_id;
+            if (pull.spec.pd_lease_deadline_ns && steady_now_ns() >= *pull.spec.pd_lease_deadline_ns) {
+                release_pd_pull_sequences(pull);
+                emit_fail("decode_import_failed: export lease expired");
+                return;
+            }
             if (!backend_ref.submit_pd_transfer(tid, jobs)) {
                 release_pd_pull_sequences(pull);
                 emit_fail("decode_import_failed: backend rejected submit_pd_transfer");
@@ -700,6 +870,7 @@ struct EngineRuntime::Impl {
             req_to_pd_pull[rid] = tid;
             active_pd_pulls.emplace(tid, std::move(pull));
         } catch (const std::exception& ex) {
+            release_pd_pull_sequences(pull);
             emit_fail(std::string("decode_import_failed: ") + ex.what());
         }
     }
@@ -724,6 +895,15 @@ struct EngineRuntime::Impl {
 
             case CmdKind::Cancel: {
                 (void)core.cancel(cmd.req_id, now_ns);
+                if (std::erase_if(deferred_pulls, [&](const Command& queued) {
+                        return queued.req_id == cmd.req_id;
+                    })) {
+                    RequestDeltaEvent ev;
+                    ev.request_id = cmd.req_id;
+                    ev.finished = true;
+                    ev.finish_reason = FinishReason::Cancelled;
+                    command_events.push_back(std::move(ev));
+                }
                 const auto pit = pending_pd_imports.find(cmd.req_id);
                 if (pit != pending_pd_imports.end()) {
                     if (pit->second.dst_seq != context::kInvalidId &&
@@ -765,8 +945,7 @@ struct EngineRuntime::Impl {
                     const std::uint32_t idx =
                         cmd.replica_idx < core.replica_count() ? cmd.replica_idx : 0U;
                     const std::uint64_t lid =
-                        pd.issue_export_lease(core.context_store(idx), cmd.peer, cmd.node_ids,
-                                              now_ns, cmd.ttl_ns, idx);
+                        issue_prefix_lease(idx, cmd.peer, cmd.node_ids, now_ns, cmd.ttl_ns);
                     if (cmd.u64_promise) cmd.u64_promise->set_value(lid);
                 } catch (...) {
                     if (cmd.u64_promise) cmd.u64_promise->set_exception(std::current_exception());
@@ -785,7 +964,7 @@ struct EngineRuntime::Impl {
                         auto& st        = core.context_store(r);
                         const auto keys = st.compute_prefix_keys(effective_ns, cmd.tokens, cmd.mm_tags);
                         if (keys.empty()) continue;
-                        auto m = st.match_prefix(keys, false);
+                        auto m = core.match_export_prefix(r, keys);
                         if (m.node_ids.size() > best_m.node_ids.size()) {
                             best_m = std::move(m);
                             best_r = r;
@@ -793,9 +972,8 @@ struct EngineRuntime::Impl {
                     }
                     res.replica_idx = best_r;
                     if (!best_m.node_ids.empty()) {
-                        res.lease_id = pd.issue_export_lease(core.context_store(best_r), cmd.peer,
-                                                             best_m.node_ids, now_ns, cmd.ttl_ns,
-                                                             best_r);
+                        res.lease_id = issue_prefix_lease(best_r, cmd.peer, best_m.node_ids,
+                                                          now_ns, cmd.ttl_ns);
                         res.node_ids = std::move(best_m.node_ids);
                     }
                 } catch (...) {}
@@ -808,112 +986,42 @@ struct EngineRuntime::Impl {
             }
 
             case CmdKind::BindExportLeasePeer: {
-                if (auto it = active_export_leases.find(cmd.u64_arg);
-                    it != active_export_leases.end()) {
-                    it->second.peer = cmd.peer;
-                    const std::uint32_t ridx = it->second.replica_idx;
-                    for (std::uint32_t c = 0;
-                         c < it->second.cp_lease_ids.size() && c < core.cp_size(); ++c) {
-                        if (it->second.cp_lease_ids[c] != 0U) {
-                            (void)core.context_store(ridx, c)
-                                .bind_remote_reader_peer(it->second.cp_lease_ids[c], cmd.peer);
-                        }
-                    }
-                }
+                auto it = active_export_leases.find(cmd.u64_arg);
+                if (it == active_export_leases.end()) break;
+                auto& lease = it->second;
+                if (lease.quarantined || lease.peer.instance_id || !cmd.peer.instance_id ||
+                    steady_now_ns() >= lease.expires_ns) break;
+                lease.peer = cmd.peer;
+                for_each_reader(lease, [&](auto& store, auto lid) {
+                    store.bind_remote_reader_peer(lid, cmd.peer);
+                });
                 break;
             }
 
-            case CmdKind::ReleaseExportLease: {
-                bool released = false;
+            case CmdKind::ReleaseExportLease:
                 if (auto it = active_export_leases.find(cmd.u64_arg);
                     it != active_export_leases.end()) {
-                    const std::uint32_t ridx = it->second.replica_idx;
-                    for (std::uint32_t c = 0;
-                         c < it->second.cp_lease_ids.size() && c < core.cp_size(); ++c) {
-                        if (it->second.cp_lease_ids[c] != 0U) {
-                            core.context_store(ridx, c)
-                                .release_remote_reader(it->second.cp_lease_ids[c], cmd.fence);
-                        }
-                    }
-                    active_export_leases.erase(it);
-                    ++export_leases_released;
-                    released = true;
-                }
-                if (!released) {
-                    const auto ridx = pd.export_lease_replica(cmd.u64_arg);
-                    if (ridx.has_value() && *ridx < core.replica_count()) {
-                        if (pd.release_export_lease(core.context_store(*ridx), cmd.u64_arg,
-                                                    cmd.fence)) {
-                            ++export_leases_released;
-                        }
-                    }
+                    release_export(it, cmd.fence);
                 }
                 break;
-            }
 
-            case CmdKind::PeerDisconnected: {
-                // 1) Quarantine leases bound to peer AND any explicit active leases reported by Router.
-                std::vector<std::uint64_t> matched_primary;
-                for (const auto& [lid, entry] : active_export_leases) {
-                    bool match = (entry.peer == cmd.peer);
-                    if (!match) {
-                        for (std::uint64_t elid : cmd.lease_ids) {
-                            if (elid == lid) { match = true; break; }
-                        }
-                    }
-                    if (match) {
-                        matched_primary.push_back(lid);
-                        for (std::uint32_t c = 0;
-                             c < entry.cp_lease_ids.size() && c < core.cp_size(); ++c) {
-                            if (entry.cp_lease_ids[c] != 0U) {
-                                (void)core.context_store(entry.replica_idx, c)
-                                    .quarantine_lease(entry.cp_lease_ids[c], cmd.peer);
-                            }
-                        }
+            case CmdKind::PeerDisconnected:
+                for (auto& [lid, lease] : active_export_leases) {
+                    if (lease.peer == cmd.peer ||
+                        (!lease.peer.instance_id &&
+                         std::ranges::find(cmd.lease_ids, lid) != cmd.lease_ids.end())) {
+                        quarantine(lease, cmd.peer);
                     }
                 }
-                for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
-                    (void)pd.on_peer_disconnected(core.context_store(i), cmd.peer, i);
-                }
-                if (!matched_primary.empty()) { ++pd_quarantined_peers_rt; }
-                // 2) Tear down inbound data-plane sockets/QPs proving remote reads have halted!
-                (void)backend_ref.pd_disconnect_inbound(cmd.peer.instance_id,
-                                                        cmd.peer.incarnation_epoch);
-                // 3) When real PD data plane is active, inbound teardown has already proved DMA halt ->
-                //    reclaim quarantined slots immediately so Zone 3 never leaks on D crash!
-                if (backend_ref.pd_instance_layout().has_value()) {
-                    for (std::uint64_t lid : matched_primary) {
-                        auto it = active_export_leases.find(lid);
-                        if (it != active_export_leases.end()) {
-                            for (std::uint32_t c = 0;
-                                 c < it->second.cp_lease_ids.size() && c < core.cp_size(); ++c) {
-                                if (it->second.cp_lease_ids[c] != 0U) {
-                                    core.context_store(it->second.replica_idx, c)
-                                        .release_remote_reader(it->second.cp_lease_ids[c], {});
-                                }
-                            }
-                            active_export_leases.erase(it);
-                            ++export_leases_released;
-                        }
-                    }
-                    for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
-                        for (std::uint32_t c = 0; c < core.cp_size(); ++c) {
-                            (void)core.context_store(i, c).release_quarantined_peer(cmd.peer, {});
-                        }
-                    }
-                }
+                drain_peer(cmd.peer);
                 break;
-            }
 
             case CmdKind::StartPdManifestImport:
                 start_pd_manifest_import_rt(cmd, now_ns);
                 break;
 
             case CmdKind::PeerQuarantineReclaimed:
-                for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
-                    (void)pd.on_peer_quarantine_reclaimed(core.context_store(i), cmd.peer,
-                                                          cmd.fence, i);
-                }
+                drain_peer(cmd.peer, cmd.fence);
                 break;
 
             case CmdKind::StartPdImport:
@@ -926,6 +1034,10 @@ struct EngineRuntime::Impl {
                     PendingPdImport rec;
                     rec.spec        = std::move(cmd.spec);
                     rec.replica_idx = ridx;
+                    rec.weight_epoch = core.stats().weight_epoch;
+                    if (rec.spec.pd_lease_deadline_ns &&
+                        steady_now_ns() >= *rec.spec.pd_lease_deadline_ns)
+                        throw std::runtime_error("decode_import_failed: export lease expired");
 
                     std::vector<context::TransferCopy> copies = std::move(cmd.copies);
                     const std::uint32_t n_blocks =
@@ -996,7 +1108,12 @@ struct EngineRuntime::Impl {
                         job.node_id      = cmd.node_id;
                         job.copies       = std::move(plan->copies);
                         for (const auto& c : job.copies) job.total_bytes += c.bytes;
+                        // The explicit node handle belongs to the primary store only.
+                        const auto id = job.job_id;
+                        if (dispatch_mux) dispatch_mux->set_ranges(id, std::vector<std::uint32_t>(
+                            core.cp_size(), static_cast<std::uint32_t>(job.copies.size())));
                         if (!bg.enqueue(std::move(job))) {
+                            if (dispatch_mux) (void)dispatch_mux->take_failure(id);
                             store.abort_demote_to_host(plan->id);
                         }
                     }
@@ -1026,7 +1143,10 @@ struct EngineRuntime::Impl {
             job.replica_idx = tx.replica_idx;
             job.copies      = std::move(tx.copies);
             job.total_bytes = tx.total_bytes;
+            const auto id = job.job_id;
+            if (dispatch_mux) dispatch_mux->set_ranges(id, std::move(tx.cp_ends));
             if (!bg.enqueue(std::move(job))) {
+                if (dispatch_mux) (void)dispatch_mux->take_failure(id);
                 core.on_host_transfer_completed(tx.transfer_id, false, 0);
             }
         }
@@ -1039,6 +1159,16 @@ struct EngineRuntime::Impl {
         while (bg.poll_event(ev)) {
             any = true;
             if (ev.kind != BgEventKind::TransferCompleted) continue;
+            if (dispatch_mux) {
+                if (auto error = dispatch_mux->take_failure(ev.job_id)) {
+                    if (!error->remote_retired) {
+                        // The driver's fatal outcome closes admission. Retain both migration
+                        // pins until backend destruction because DMA may still be in flight.
+                        continue;
+                    }
+                    ev.ok = false;
+                }
+            }
             if ((ev.job_id & kCoreTransferIdBit) != 0ULL) {
                 const std::uint64_t core_tx_id = ev.job_id & ~kCoreTransferIdBit;
                 core.on_host_transfer_completed(core_tx_id, ev.ok, ev.elapsed_ns);
@@ -1048,7 +1178,8 @@ struct EngineRuntime::Impl {
             auto& store = core.context_store(ev.replica_idx);
             if (ev.job_kind == BgJobKind::DemoteCopy) {
                 if (ev.ok) {
-                    store.complete_demote_to_host(ev.migration_id, {}, /*drop_device=*/true);
+                    store.complete_demote_to_host(ev.migration_id, core.replica_retirement_fence(ev.replica_idx),
+                                                  /*drop_device=*/true);
                 } else {
                     store.abort_demote_to_host(ev.migration_id);
                 }
@@ -1104,6 +1235,16 @@ struct EngineRuntime::Impl {
                 progressed = true;
             }
 
+            // Give all waiting imports one turn after the drain, before decode can
+            // occupy the flight window again. A new relocation starts another drain.
+            for (auto count = deferred_pulls.size(); count && (core.is_drained() || !core.healthy());
+                 --count) {
+                auto retry = std::move(deferred_pulls.front());
+                deferred_pulls.pop_front();
+                start_pd_manifest_import_rt(retry, now_ns);
+                progressed = true;
+            }
+
             // Stage 5 real heterogeneous PD data-plane pull completions (RT-exclusive).
             if (!active_pd_pulls.empty()) {
                 for (const auto& res : backend_ref.poll_pd_transfers()) {
@@ -1112,7 +1253,7 @@ struct EngineRuntime::Impl {
                     auto pull = std::move(it->second);
                     active_pd_pulls.erase(it);
                     req_to_pd_pull.erase(pull.req_id);
-                    if (res.ok) {
+                    if (res.ok && res.remote_retired) {
                         ++pd_pulls_completed_rt;
                         pd_bytes_imported_rt += res.bytes;
                         pd_pull_duration_ms_rt += res.duration_ms;
@@ -1121,10 +1262,16 @@ struct EngineRuntime::Impl {
                         ++pd_pulls_failed_rt;
                         if (!res.remote_retired) {
                             for (const auto& rp : pull.remote_rank_peers) {
-                                backend_ref.pd_disconnect_peer(rp, 1000U);
+                                try {
+                                    backend_ref.pd_disconnect_peer(rp, 1000U);
+                                } catch (const std::exception& ex) {
+                                    ninfer::log::error("engine", ex.what());
+                                }
                             }
+                            quarantine_pull(pull);
+                        } else {
+                            release_pd_pull_sequences(pull);
                         }
-                        release_pd_pull_sequences(pull);
                         RequestDeltaEvent ev;
                         ev.request_id    = pull.req_id;
                         ev.finished      = true;
@@ -1146,6 +1293,18 @@ struct EngineRuntime::Impl {
                 if (it != pending_pd_imports.end()) {
                     PendingPdImport rec = std::move(it->second);
                     pending_pd_imports.erase(it);
+                    if (rec.weight_epoch != core.stats().weight_epoch) {
+                        if (rec.dst_seq != context::kInvalidId)
+                            core.context_store(rec.replica_idx).release_sequence(rec.dst_seq);
+                        RequestDeltaEvent ev;
+                        ev.request_id = rid;
+                        ev.finished = true;
+                        ev.finish_reason = FinishReason::Error;
+                        ev.error = "Weight refit invalidated PD import";
+                        command_events.push_back(std::move(ev));
+                        progressed = true;
+                        continue;
+                    }
                     rec.spec.imported_from_pd = true;
 
                     if (rec.dst_seq != context::kInvalidId &&
@@ -1209,25 +1368,7 @@ struct EngineRuntime::Impl {
                     .count());
             if (now_ns - last_pd_maint_ns >= maint_ns) {
                 last_pd_maint_ns = now_ns;
-                for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
-                    (void)pd.expire_export_leases(core.context_store(i), now_ns, {}, i);
-                }
-                for (auto it = active_export_leases.begin(); it != active_export_leases.end();) {
-                    if (now_ns >= it->second.expires_ns) {
-                        for (std::uint32_t c = 0;
-                             c < it->second.cp_lease_ids.size() && c < core.cp_size(); ++c) {
-                            if (it->second.cp_lease_ids[c] != 0U) {
-                                core.context_store(it->second.replica_idx, c)
-                                    .release_remote_reader(it->second.cp_lease_ids[c], {});
-                            }
-                        }
-                        it = active_export_leases.erase(it);
-                        ++export_leases_released;
-                        ++pd_leases_expired_rt;
-                    } else {
-                        ++it;
-                    }
-                }
+                maintain_exports(now_ns);
             }
 
             if (core.tick(now_ns)) progressed = true;
@@ -1238,10 +1379,9 @@ struct EngineRuntime::Impl {
                     if (ev.exported_prefill.has_value() &&
                         ev.exported_prefill->export_lease_id != 0U) {
                         const auto& ep = *ev.exported_prefill;
-                        active_export_leases[ep.export_lease_id] = ExportedLeaseEntry{
+                        active_export_leases.emplace(ep.export_lease_id, ExportedLeaseEntry{
                             ep.replica_idx, ep.cp_lease_ids, context::PeerId{0, 0},
-                            now_ns + ep.ttl_ms * 1'000'000ULL};
-                        ++pd_leases_issued_rt;
+                            now_ns + ep.ttl_ms * 1'000'000ULL});
                     }
                 }
                 progressed = true;
@@ -1310,8 +1450,9 @@ struct EngineRuntime::Impl {
         pending_pd_imports.clear();
         for (auto& [tid, pull] : active_pd_pulls) {
             (void)tid;
-            release_pd_pull_sequences(pull);
+            quarantine_pull(pull);
         }
+        deferred_pulls.clear();
         active_pd_pulls.clear();
         req_to_pd_pull.clear();
         publish_snapshot(steady_now_ns());

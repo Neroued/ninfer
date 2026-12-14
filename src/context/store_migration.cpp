@@ -106,8 +106,16 @@ ContextStore::pick_demote_candidates(std::size_t max_bytes, std::size_t max_kv_b
                                               allow_cold_sparse_state);
 }
 
+std::vector<PrefixKey> ContextStore::prefix_path_keys(std::span<const NodeId> path) const {
+    std::vector<PrefixKey> keys;
+    keys.reserve(path.size());
+    for (auto nid : path) keys.push_back(impl_->nodes.at(nid).key);
+    return keys;
+}
+
 ReaderLeaseId ContextStore::acquire_remote_reader(PeerId peer, StorageTier tier,
-                                                  std::span<const NodeId> node_ids) {
+                                                  std::span<const NodeId> node_ids,
+                                                  bool pin_host_tier) {
     for (NodeId nid : node_ids) {
         if (!impl_->nodes.contains(nid)) {
             throw std::invalid_argument("ContextStore::acquire_remote_reader unknown node_id");
@@ -119,10 +127,12 @@ ReaderLeaseId ContextStore::acquire_remote_reader(PeerId peer, StorageTier tier,
     lease.id   = lid;
     lease.peer = peer;
     lease.tier = tier;
+    lease.pin_host_tier = pin_host_tier;
     lease.node_ids.assign(node_ids.begin(), node_ids.end());
     for (NodeId nid : lease.node_ids) {
         auto& n = impl_->nodes.at(nid);
         ++n.remote_readers[ti];
+        if (pin_host_tier) ++n.remote_readers[1];
         impl_->refresh_node(nid);
     }
     impl_->leases.emplace(lid, std::move(lease));
@@ -378,7 +388,7 @@ std::size_t ContextStore::advance_completed_epochs(CompletedEpochs completed) {
     std::vector<RetiringNodeRef> ready_refs;
     const std::size_t n =
         impl_->retirement.drain_ready(impl_->completed_epochs, ready_slots, ready_rows, ready_refs);
-    for (const SlotRef s : ready_slots) impl_->free_slot_immediately(s);
+    for (const SlotRef s : ready_slots) impl_->free_unowned_slot(s);
     if (!ready_rows.empty()) ++impl_->allocation_epoch;
     for (const TableRow r : ready_rows) impl_->free_table_rows.push_back(r);
     for (const auto& rr : ready_refs) {
@@ -409,7 +419,7 @@ std::optional<MigrationPlan> ContextStore::begin_demote_to_host(NodeId node_id,
         for (std::uint32_t i = 0; i < slots; ++i) {
             const auto t = impl_->node_slot_tracks[i];
             if (!n.device_blocks[i].valid() || n.host_blocks[i].valid()) continue;
-            if (impl_->seal_delay(t)) {
+            {
                 const auto& src   = n.device_blocks[i];
                 const auto& owner = impl_->device_tier->slot_owners[t].at(
                     slot_loc_key(src.slab_id, src.slot_index));

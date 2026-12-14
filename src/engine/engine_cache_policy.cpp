@@ -272,7 +272,6 @@ EngineCore::Impl::should_capture_decode_block(const ReplicaState& rep, const Req
 }
 
 void EngineCore::Impl::record_checkpoint_published(ReplicaState& rep, RequestRecord& req,
-                                                   context::NodeId node_id,
                                                    std::uint32_t block_index, bool is_rolling,
                                                    context::RetirementFence fence) {
     ++stats.checkpoints_published;
@@ -282,24 +281,12 @@ void EngineCore::Impl::record_checkpoint_published(ReplicaState& rep, RequestRec
         ++req.next_capture_idx;
     }
 
-    if (is_rolling) {
+    if (req.rolling_tail_block && *req.rolling_tail_block != block_index)
+        clear_rolling_tail_on_release(rep, req, false, fence);
+    if (is_rolling && !req.rolling_tail_block) {
         ++stats.rolling_tail_captures;
-        // Replace previous temporary rolling slot so each active sequence holds <= 1 rolling slot.
-        if (req.rolling_tail_node != context::kInvalidId && req.rolling_tail_node != node_id) {
-            (void)rep.store->evict_node_checkpoint(req.rolling_tail_node,
-                                                   context::StorageTier::Device, fence);
-            if (rep.active_rolling_slots > 0) --rep.active_rolling_slots;
-        }
-        if (req.rolling_tail_node != node_id) {
-            req.rolling_tail_node = node_id;
-            ++rep.active_rolling_slots;
-        }
-    } else if (req.rolling_tail_node != context::kInvalidId && req.rolling_tail_node != node_id) {
-        // A durable checkpoint superseded the older temporary rolling tail -> retire the temp one.
-        (void)rep.store->evict_node_checkpoint(req.rolling_tail_node,
-                                               context::StorageTier::Device, fence);
-        req.rolling_tail_node = context::kInvalidId;
-        if (rep.active_rolling_slots > 0) --rep.active_rolling_slots;
+        req.rolling_tail_block = block_index;
+        ++rep.active_rolling_slots;
     }
 }
 
@@ -326,84 +313,55 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
                 req.last_prefix_key = context::compute_next_prefix_key(
                     req.last_prefix_key, b, blk_span, req.mm_tags, ns, abi);
 
-                const auto pub = rep.store->publish_full_block(req.seq_id, b, req.last_prefix_key,
-                                                               fence, &rep.pending_patch);
-
-                bool published_ckpt_here = false;
-                context::CheckpointTier ckpt_tier = context::CheckpointTier::TurnAnchor;
-                bool ckpt_is_rolling              = false;
-
-                // Path 1: ReplaySSM cross-boundary speculative capture (pre-folded before Commit!).
-                if (has_durable_fixed_state && req.pending_spec_capture.has_value() &&
-                    req.pending_spec_capture->step_id == committed_step_id &&
+                bool wants_checkpoint = false;
+                for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
+                    auto pub = rep.cp_stores[c]->publish_full_block(
+                        req.sequence(c), b, req.last_prefix_key, fence, &rep.patch(c));
+                    wants_checkpoint |= pub.wants_checkpoint;
+                }
+                // Select one capture point for the replica, using each store's local node and slot.
+                auto publish = [&](auto capture, bool rolling) {
+                    bool complete = true;
+                    for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
+                        auto& store = *rep.cp_stores[c];
+                        const auto seq = req.sequence(c);
+                        complete &= capture(store, seq, store.sequence_node_at(seq, b));
+                    }
+                    if (complete) record_checkpoint_published(rep, req, b, rolling, fence);
+                    return complete;
+                };
+                bool captured = false;
+                if (req.pending_spec_capture && req.pending_spec_capture->step_id == committed_step_id &&
                     req.pending_spec_capture->target_block == b) {
                     const auto sc = *req.pending_spec_capture;
                     req.pending_spec_capture.reset();
-                    if (rep.store->commit_spec_checkpoint_slot(req.seq_id, sc.step_id, pub.node_id,
-                                                               fence, sc.tier)) {
-                        published_ckpt_here = true;
-                        ckpt_tier           = sc.tier;
-                        ckpt_is_rolling     = sc.is_rolling;
-                        ++stats.spec_checkpoints_captured;
-                        record_checkpoint_published(rep, req, pub.node_id, b, sc.is_rolling, fence);
+                    captured = publish([&](auto& store, auto seq, auto node) {
+                        return store.commit_spec_checkpoint_slot(seq, sc.step_id, node, fence, sc.tier);
+                    }, sc.is_rolling);
+                    if (captured) ++stats.spec_checkpoints_captured;
+                }
+                if (!captured && !req.pending_state_freezes.empty()) {
+                    auto& freezes = req.pending_state_freezes;
+                    const auto it = std::ranges::find(freezes, b, &PendingOverlapFreeze::target_block);
+                    if (it != freezes.end()) {
+                        const auto fr = *it;
+                        freezes.erase(it);
+                        captured = publish([&](auto& store, auto seq, auto node) {
+                            return store.publish_frozen_checkpoint(seq, fr.freeze_step_id, node,
+                                                                    fence, fr.tier);
+                        }, fr.is_rolling);
+                        if (captured) ++stats.overlap_checkpoints_captured;
                     }
                 }
-
-                // Path 2: Zero-copy CowFreezeSource capture (Overlap=1 Decode or multi-chunk PP Prefill).
-                if (!published_ckpt_here && has_durable_fixed_state &&
-                    !req.pending_state_freezes.empty()) {
-                    for (std::size_t fi = 0; fi < req.pending_state_freezes.size(); ++fi) {
-                        if (req.pending_state_freezes[fi].target_block == b) {
-                            const auto fr = req.pending_state_freezes[fi];
-                            req.pending_state_freezes.erase(
-                                req.pending_state_freezes.begin() +
-                                static_cast<std::ptrdiff_t>(fi));
-                            if (rep.store->publish_frozen_checkpoint(
-                                    req.seq_id, fr.freeze_step_id, pub.node_id, fence, fr.tier)) {
-                                published_ckpt_here = true;
-                                ckpt_tier           = fr.tier;
-                                ckpt_is_rolling     = fr.is_rolling;
-                                ++stats.overlap_checkpoints_captured;
-                                record_checkpoint_published(rep, req, pub.node_id, b,
-                                                            fr.is_rolling, fence);
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                // Path 3: Exact frontier zero-copy handoff (Prefill aligned boundary / non-Overlap
-                //         Decode / speculative exact-boundary landing).
-                const bool exact_state_frontier =
-                    ((b + 1U) * block_tokens == req.kv_computed_tokens) &&
-                    (req.in_flight_count == 0);
-                if (!published_ckpt_here && has_durable_fixed_state && exact_state_frontier) {
+                if (!captured && has_durable_fixed_state && req.in_flight_count == 0 &&
+                    (b + 1U) * block_tokens == req.kv_computed_tokens) {
                     auto decision = should_capture_decode_block(rep, req, b);
-                    if (!decision.has_value() && pub.wants_checkpoint) {
+                    if (!decision && wants_checkpoint)
                         decision = std::make_pair(context::CheckpointTier::SharedAnchor, false);
-                    }
-                    if (decision.has_value()) {
-                        ckpt_tier       = decision->first;
-                        ckpt_is_rolling = decision->second;
-                        if (rep.store->publish_state_checkpoint(req.seq_id, pub.node_id, fence,
-                                                                ckpt_tier)) {
-                            published_ckpt_here = true;
-                            record_checkpoint_published(rep, req, pub.node_id, b, ckpt_is_rolling,
-                                                        fence);
-                        }
-                    }
-                }
-
-                for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req.cp_seq_ids.size();
-                     ++c) {
-                    if (req.cp_seq_ids[c - 1] != context::kInvalidId) {
-                        const auto cpub = rep.cp_stores[c]->publish_full_block(
-                            req.cp_seq_ids[c - 1], b, req.last_prefix_key, fence,
-                            &rep.cp_pending_patches[c]);
-                        if (published_ckpt_here && exact_state_frontier) {
-                            (void)rep.cp_stores[c]->publish_state_checkpoint(
-                                req.cp_seq_ids[c - 1], cpub.node_id, fence, ckpt_tier);
-                        }
+                    if (decision) {
+                        publish([&](auto& store, auto seq, auto node) {
+                            return store.publish_state_checkpoint(seq, node, fence, decision->first);
+                        }, decision->second);
                     }
                 }
                 ++req.published_blocks;
@@ -416,7 +374,8 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
         req.pending_spec_capture->step_id == committed_step_id) {
         const auto sc = *req.pending_spec_capture;
         req.pending_spec_capture.reset();
-        rep.store->release_spec_checkpoint_slot(req.seq_id, sc.step_id, fence);
+        for (std::size_t c = 0; c < rep.cp_stores.size(); ++c)
+            rep.cp_stores[c]->release_spec_checkpoint_slot(req.sequence(c), sc.step_id, fence);
     }
 
     // E10: Always release expired sliding-window prefix blocks regardless of prefix cache flag!
@@ -440,12 +399,15 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
 void EngineCore::Impl::clear_rolling_tail_on_release(ReplicaState& rep, RequestRecord& req,
                                                      bool preserve_as_durable,
                                                      context::RetirementFence fence) {
-    if (req.rolling_tail_node == context::kInvalidId) return;
+    if (!req.rolling_tail_block) return;
     if (!preserve_as_durable) {
-        (void)rep.store->evict_node_checkpoint(req.rolling_tail_node, context::StorageTier::Device,
-                                               fence);
+        for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
+            auto& store = *rep.cp_stores[c];
+            const auto node = store.sequence_node_at(req.sequence(c), *req.rolling_tail_block);
+            store.evict_node_checkpoint(node, context::StorageTier::Device, fence);
+        }
     }
-    req.rolling_tail_node = context::kInvalidId;
+    req.rolling_tail_block.reset();
     if (rep.active_rolling_slots > 0) --rep.active_rolling_slots;
 }
 
@@ -463,12 +425,16 @@ void EngineCore::Impl::capture_eos_checkpoint_if_aligned(ReplicaState& rep, Requ
         req.in_flight_count == 0) {
         const std::uint32_t final_blocks = req.kv_computed_tokens / block_tokens;
         if (final_blocks > req.last_ckpt_blocks && final_blocks == req.published_blocks) {
-            const context::NodeId tip = rep.store->sequence_node_at(req.seq_id, final_blocks - 1U);
-            if (tip != context::kInvalidId &&
-                rep.store->publish_state_checkpoint(req.seq_id, tip, fence,
-                                                    context::CheckpointTier::TurnAnchor)) {
-                record_checkpoint_published(rep, req, tip, final_blocks - 1U, /*is_rolling=*/false,
-                                            fence);
+            bool complete = true;
+            for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
+                auto& store = *rep.cp_stores[c];
+                const auto seq = req.sequence(c);
+                const auto tip = store.sequence_node_at(seq, final_blocks - 1U);
+                complete &= tip != context::kInvalidId && store.publish_state_checkpoint(
+                    seq, tip, fence, context::CheckpointTier::TurnAnchor);
+            }
+            if (complete) {
+                record_checkpoint_published(rep, req, final_blocks - 1U, false, fence);
                 return;
             }
         }
@@ -507,61 +473,47 @@ void EngineCore::Impl::maybe_schedule_host_demotions() {
 
     for (std::uint32_t ri = 0; ri < replicas.size(); ++ri) {
         auto& rep      = replicas[ri];
-        const auto cap = rep.store->capacity();
-        if (cap.host.usable_bytes == 0 || cap.device.usable_bytes == 0) continue;
-
-        // Promote always has strict priority over background Demote.
-        if (rep.inflight_promotions > 0 || rep.inflight_demotions >= pol.max_inflight_demotions) {
+        if (rep.inflight_promotions || rep.inflight_demotions >= pol.max_inflight_demotions)
             continue;
+
+        double pressure = 0;
+        for (const auto& shard : rep.cp_stores) {
+            const auto cap = shard->capacity();
+            if (cap.host.usable_bytes && cap.device.usable_bytes) {
+                pressure = std::max(pressure, 1.0 - static_cast<double>(cap.device.shared_free_chunk_bytes)
+                                                        / static_cast<double>(cap.device.usable_bytes));
+            }
         }
-
-        const std::size_t used_bytes =
-            cap.device.usable_bytes >= cap.device.shared_free_chunk_bytes
-                ? (cap.device.usable_bytes - cap.device.shared_free_chunk_bytes)
-                : 0U;
-        const double used_ratio =
-            static_cast<double>(used_bytes) / static_cast<double>(cap.device.usable_bytes);
-
-        if (!rep.demote_active) {
-            if (used_ratio < pol.demote_high_watermark) continue;
-            rep.demote_active = true;
-        } else if (used_ratio < pol.demote_low_watermark) {
-            rep.demote_active = false;
-            continue;
-        }
-
-        const double host_free_ratio =
-            cap.host.usable_bytes > 0
-                ? static_cast<double>(cap.host.avail_bytes) /
-                      static_cast<double>(cap.host.usable_bytes)
-                : 0.0;
-        const bool allow_cold_sparse = (host_free_ratio > 0.40);
-        const auto cands = rep.store->pick_demote_candidates(
-            pol.demote_batch_max_bytes, pol.demote_kv_batch_blocks, allow_cold_sparse);
-        if (cands.empty()) continue;
-
+        rep.demote_active = pressure >= (rep.demote_active ? pol.demote_low_watermark
+                                                           : pol.demote_high_watermark);
+        if (!rep.demote_active) continue;
         PendingHostTransfer xfer;
         xfer.transfer_id             = next_host_transfer_id++;
-        xfer.is_promote              = false;
         xfer.replica_idx             = ri;
-        xfer.drop_device_on_complete = (used_ratio >= pol.demote_urgent_drop_watermark);
-
-        for (const auto& c : cands) {
-            auto plan = rep.store->begin_demote_to_host(c.node_id, c.target);
-            if (!plan.has_value()) {
-                // Evict cold Host entries to make room only if candidate is valuable or Host has
-                // evictable cold data.
-                if (try_evict_cold(rep, c.bytes, {}, context::StorageTier::Host) !=
-                    context::ReclaimResult::Retry)
-                    continue;
-                plan = rep.store->begin_demote_to_host(c.node_id, c.target);
+        xfer.drop_device_on_complete = pressure >= pol.demote_urgent_drop_watermark;
+        const auto fence = current_compute_fence(safe_fence_for_replica(rep.replica_id));
+        for (std::uint32_t c = 0; c < rep.cp_stores.size(); ++c) {
+            auto& store = *rep.cp_stores[c];
+            const auto host = store.capacity().host;
+            const bool allow_sparse = static_cast<double>(host.avail_bytes) >
+                                      0.4 * static_cast<double>(host.usable_bytes);
+            for (const auto& cand : store.pick_demote_candidates(
+                     pol.demote_batch_max_bytes, pol.demote_kv_batch_blocks, allow_sparse)) {
+                auto plan = store.begin_demote_to_host(cand.node_id, cand.target);
+                if (!plan) {
+                    if (store.reclaim_for_allocation(context::StorageTier::Host, cand.bytes,
+                                                     {}, fence) != context::ReclaimResult::Retry)
+                        continue;
+                    plan = store.begin_demote_to_host(cand.node_id, cand.target);
+                }
+                if (!plan) continue;
+                xfer.migration_ids.emplace_back(c, plan->id);
+                for (const auto& copy : plan->copies) {
+                    xfer.total_bytes += copy.bytes;
+                    xfer.copies.push_back(copy);
+                }
             }
-            if (!plan.has_value()) continue;
-            xfer.migration_ids.push_back(plan->id);
-            for (const auto& cp : plan->copies) {
-                xfer.total_bytes += cp.bytes;
-                xfer.copies.push_back(cp);
-            }
+            xfer.cp_ends.push_back(static_cast<std::uint32_t>(xfer.copies.size()));
         }
 
         if (xfer.migration_ids.empty()) continue;
@@ -594,11 +546,11 @@ void EngineCore::Impl::handle_host_transfer_completed(std::uint64_t transfer_id,
 
     if (!xfer.is_promote) {
         if (rep.inflight_demotions > 0) --rep.inflight_demotions;
-        for (const context::MigrationId mid : xfer.migration_ids) {
+        for (const auto& [c, mid] : xfer.migration_ids) {
             if (ok) {
-                rep.store->complete_demote_to_host(mid, fence, xfer.drop_device_on_complete);
+                rep.cp_stores[c]->complete_demote_to_host(mid, fence, xfer.drop_device_on_complete);
             } else {
-                rep.store->abort_demote_to_host(mid);
+                rep.cp_stores[c]->abort_demote_to_host(mid);
             }
         }
         if (ok) ++stats.host_demotions_completed;
@@ -616,11 +568,12 @@ void EngineCore::Impl::handle_host_transfer_completed(std::uint64_t transfer_id,
 
     rep.promoting_reserved_bytes -= xfer.total_bytes;
     std::vector<model::RequestId> ready_requests;
-    for (const context::MigrationId mid : xfer.migration_ids) {
+    for (const auto& mid : xfer.migration_ids) {
+        const auto& [c, id] = mid;
         if (ok) {
-            rep.store->complete_promote_to_device(mid, fence, &rep.pending_patch);
+            rep.cp_stores[c]->complete_promote_to_device(id, fence, &rep.patch(c));
         } else {
-            rep.store->abort_promote_to_device(mid);
+            rep.cp_stores[c]->abort_promote_to_device(id);
         }
 
         const auto wit = rep.migration_waiters.find(mid);

@@ -7,6 +7,7 @@
 #include "ninfer/hash.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,12 @@
 #include <vector>
 
 namespace ninfer::engine {
+
+// Public leases cross replicas, export APIs and runtime lifetimes in this process.
+inline std::uint64_t allocate_external_lease_id() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 inline constexpr std::size_t kMaxCompletedHistory = 4096;
 
@@ -88,7 +95,7 @@ struct ActiveHostTransfer {
     std::uint64_t transfer_id    = 0;
     bool is_promote              = false;
     std::uint32_t replica_idx    = 0;
-    std::vector<context::MigrationId> migration_ids{};
+    std::vector<ShardMigration> migration_ids{};
     std::size_t total_bytes      = 0;
     bool drop_device_on_complete = false;
 };
@@ -100,6 +107,7 @@ struct EngineCore::Impl {
         std::uint32_t local_replica_idx     = 0;
         context::SequenceId seq_id          = context::kInvalidId;
         SmallVector<context::SequenceId, 4> cp_seq_ids{};
+        SmallVector<std::uint32_t, 4> growth_base{};
         std::uint64_t namespace_id          = 0;
         std::uint64_t arrival_ns            = 0;
         std::vector<TokenId> tokens;
@@ -173,12 +181,16 @@ struct EngineCore::Impl {
         std::vector<PlannedCapture> capture_plan{};
         std::size_t next_capture_idx        = 0;
         std::uint32_t last_ckpt_blocks      = 0; // Block count (1-based) of most recent checkpoint
-        context::NodeId rolling_tail_node   = context::kInvalidId;
+        std::optional<std::uint32_t> rolling_tail_block;
         SmallVector<PendingOverlapFreeze, 4> pending_state_freezes{};
         std::optional<PendingSpecCapture> pending_spec_capture{};
 
         // Async Host Promoting wait set (non-empty only while phase == RequestPhase::Promoting).
-        FlatSet<context::MigrationId> waiting_migrations{};
+        FlatSet<ShardMigration> waiting_migrations{};
+
+        [[nodiscard]] context::SequenceId sequence(std::size_t cp) const noexcept {
+            return cp ? cp_seq_ids[cp - 1] : seq_id;
+        }
 
         [[nodiscard]] std::uint32_t total_tokens() const noexcept {
             return static_cast<std::uint32_t>(tokens.size());
@@ -219,12 +231,16 @@ struct EngineCore::Impl {
 
         // Per-replica Host Tier async state:
         // Migration IDs are local to this replica's store.
-        FlatMap<context::MigrationId, std::vector<model::RequestId>> migration_waiters;
+        FlatMap<ShardMigration, std::vector<model::RequestId>> migration_waiters;
         bool demote_active                   = false;
         std::uint32_t inflight_demotions     = 0;
         std::uint32_t inflight_promotions    = 0;
         std::size_t promoting_reserved_bytes = 0;
         std::uint32_t active_rolling_slots   = 0;
+
+        context::ContextStepPatch& patch(std::size_t cp) {
+            return cp ? cp_pending_patches[cp] : pending_patch;
+        }
 
         [[nodiscard]] std::uint64_t allocation_epoch() const noexcept {
             std::uint64_t epoch = 0;
@@ -249,6 +265,7 @@ struct EngineCore::Impl {
     ServingRole role = ServingRole::Unified;
     std::optional<ServingRole> pending_role;
     bool paused                       = false;
+    bool drain_for_import             = false;
     bool coupled_domain               = false;
     std::uint32_t pp_size             = 1;
     std::uint32_t block_tokens        = 64;
@@ -327,6 +344,7 @@ struct EngineCore::Impl {
     void populate_ple_lookahead(const ReplicaState& rep, const RequestRecord& req,
                                 model::SequenceStepWork& work) const;
     void fit_vision_window(const ReplicaState& rep, ReplicaOffer& offer) const;
+    bool launch_maintenance(std::uint64_t now_ns);
     bool try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill = nullptr);
 
     // Admission, vision pins, preemption & promoting (engine_admission.cpp):
@@ -336,9 +354,7 @@ struct EngineCore::Impl {
                                      bool emit_release = true);
     void release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req,
                                           std::uint32_t through);
-    context::ReclaimResult try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
-                                          std::span<const context::NodeId> protected_path = {},
-                                          context::StorageTier tier = context::StorageTier::Device);
+    void rollback_growth(ReplicaState& rep, RequestRecord& req, model::StepCommand* cmd = nullptr);
     enum class TailAllocation { Ready, Deferred, Exhausted };
     TailAllocation ensure_tail_blocks(ReplicaState& rep, RequestRecord& req,
                                       std::uint32_t target_blocks, bool optimistic,
@@ -348,10 +364,14 @@ struct EngineCore::Impl {
     try_preempt_victim(ReplicaState& rep, model::RequestId protected_id,
                        const FlatSet<model::RequestId>* protected_batch = nullptr,
                        model::StepId min_fence_step                     = 0);
+    void detach_for_recovery(ReplicaState& rep, RequestRecord& req, model::StepId fence);
+    void release_sequences(ReplicaState& rep, RequestRecord& req, context::RetirementFence fence);
+    using ShardMatches = SmallVector<context::PrefixMatch, 1>;
+    [[nodiscard]] ShardMatches match_shards(const ReplicaState& rep,
+                                            std::span<const context::PrefixKey> keys,
+                                            bool allow_host) const;
     bool start_async_promote_for_request(ReplicaState& rep, RequestRecord& req,
-                                         const context::PrefixMatch& match);
-    bool finish_admitting_request(ReplicaState& rep, RequestRecord& req,
-                                  std::deque<model::RequestId>* source_queue);
+                                         const ShardMatches& matches);
     bool finish_if_import_terminated(RequestRecord& req);
     bool admit_one_from_queue(ReplicaState& rep, std::deque<model::RequestId>& q);
     void admit_requests();
@@ -369,7 +389,7 @@ struct EngineCore::Impl {
     should_capture_decode_block(const ReplicaState& rep, const RequestRecord& req,
                                 std::uint32_t block_index) const noexcept;
     void record_checkpoint_published(ReplicaState& rep, RequestRecord& req,
-                                     context::NodeId node_id, std::uint32_t block_index,
+                                     std::uint32_t block_index,
                                      bool is_rolling, context::RetirementFence fence);
     void publish_completed_blocks(ReplicaState& rep, RequestRecord& req,
                                   model::StepId committed_step_id);

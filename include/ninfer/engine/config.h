@@ -136,6 +136,8 @@ struct RequestSpec {
     // First token sampled by Prefill (kept outside prompt_len so D computes its KV at prompt_len
     // and preserves exact prompt/completion usage, EOS, and max_tokens=1 semantics).
     std::optional<TokenId> pd_first_token{};
+    // Absolute local steady-clock deadline, stamped on receipt before asynchronous setup.
+    std::optional<std::uint64_t> pd_lease_deadline_ns = std::nullopt;
 };
 
 enum class RequestPhase : std::uint8_t {

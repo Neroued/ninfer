@@ -1334,6 +1334,52 @@ TEST_CASE("Stage 4: 5-pass tiered eviction, Invariant I-1/I-2, decoupled demotio
 } // namespace
 
 
+TEST_CASE("PD allocation leaves live pages untouched when private state needs compaction") {
+    auto schema = make_hybrid_schema(16, 512 * kKiB, 4 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 16 * kMiB;
+    ContextStore store(schema, cfg);
+    // Alternate free and occupied slabs. There are four free chunks but no adjacent pair.
+    std::vector<SequenceId> seqs;
+    for (int i = 0; i < 8; ++i) {
+        const auto seq = store.create_sequence();
+        seqs.push_back(seq);
+        for (int b = 0; b < 4; ++b) REQUIRE(store.allocate_tail_block(seq, 0));
+    }
+    for (std::size_t i = 0; i < seqs.size(); i += 2) store.release_sequence(seqs[i]);
+    const auto live = seqs.back();
+    const auto before = store.sequence_block(live, 0, 0)->byte_offset;
+    const std::uint32_t targets[] = {1};
+    ContextStepPatch import;
+    PdImportShortfall need;
+    CHECK_FALSE(store.begin_pd_import_sequence({}, targets, true, &import, {}, &need));
+    CHECK(store.sequence_count() == 4U);
+    CHECK(import.empty());
+    CHECK(store.sequence_block(live, 0, 0)->byte_offset == before);
+    REQUIRE(need.slab_bytes == 4 * kMiB);
+
+    ContextStepPatch maintenance;
+    (void)store.retract_waterline(need.tier, need.slab_bytes, maintenance, {11});
+    REQUIRE_FALSE(maintenance.record_ops.empty());
+    const auto after = store.sequence_block(live, 0, 0)->byte_offset;
+    CHECK(after != before);
+    CHECK(std::ranges::any_of(maintenance.record_ops, [&](const auto& op) {
+        return op.kind == RecordOp::Kind::RelocatePage && op.src_byte_offset == before &&
+               op.dst_byte_offset == after;
+    }));
+    (void)store.advance_completed_epochs({10});
+    CHECK(store.capacity().device.retiring_bytes > 0);
+    CHECK_FALSE(store.begin_pd_import_sequence({}, targets, true, &import));
+    (void)store.advance_completed_epochs({11});
+    REQUIRE(store.capacity().device.retiring_bytes == 0);
+    const auto retry = store.begin_pd_import_sequence({}, targets, true, &import);
+    REQUIRE(retry);
+    store.release_sequence(retry->seq_id);
+    CHECK(store.sequence_block(live, 0, 0)->byte_offset == after);
+    for (std::size_t i = 1; i < seqs.size(); i += 2) store.release_sequence(seqs[i]);
+    CHECK(store.capacity().device.live_bytes == 0);
+}
+
 TEST_CASE("Stage 5: Zero-copy PD export, PinnedExternal waterline lock, pin-before-evict import, and quarantine") {
     const auto schema = make_hybrid_schema(/*block_tokens=*/16, /*kv_bytes=*/256 * kKiB,
                                            /*state_bytes=*/1 * kMiB);

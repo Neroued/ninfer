@@ -374,7 +374,8 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                 blocked_pin = true;
                 continue;
             }
-            const SlotOwner owner = oit->second;
+            SlotOwner owner = oit->second;
+            owner.copy_epoch = std::max(owner.copy_epoch, fence.compute_epoch);
             if (owner.kind == SlotOwner::Kind::PinnedExternal) {
                 blocked_pin = true;
                 continue;
@@ -403,6 +404,17 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                 if (tier == StorageTier::Device && reclaimable_aux(n, owner.index)) {
                     (void)drop_node_aux(owner.id, fence);
                     any_moved = true;
+                    continue;
+                }
+
+                // Import admission patches remain private until adoption. A relocation of a
+                // shared prefix in that interval would make its deferred table write stale.
+                if (std::ranges::any_of(sequences, [&](const auto& item) {
+                        const auto& seq = item.second;
+                        return seq.importing && n.depth < seq.pinned_nodes.size() &&
+                               seq.pinned_nodes[n.depth] == owner.id;
+                    })) {
+                    blocked_pin = true;
                     continue;
                 }
 

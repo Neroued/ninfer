@@ -272,6 +272,7 @@ void print_usage() {
                  "  --ignore-eos <0|1>                        Default: 1 (synthetic), 0 (prompt/messages)\n"
                  "  --prefix-hit-ratio <f>                    Shared prefix ratio in [0.0, 1.0) (default: 0.0)\n"
                  "  --warmup <N>                              Unmeasured warmup rounds per point (default: 1)\n"
+                 "  --model-warmup <0|1>                      Enable model graph/kernel startup warmup (default: 1)\n"
                  "  --repeats <N>                             Measured rounds per point (default: 3)\n"
                  "  --profile-measured                        Gate cudaProfilerStart/Stop + NVTX on 1 single point\n"
                  "  --temperature <f> / --top-p <f> / --top-k <N> / --presence-penalty <f> / --seed <u64>\n"
@@ -584,17 +585,25 @@ int main(int argc, char** argv) {
                 ++i;
                 continue;
             }
-            if (arg == "--prefix-reuse") { explicit_prefix_reuse = true; }
-            if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
-                if (arg == "--device") cli_device = true;
-                continue;
-            }
             auto next = [&]() -> std::string_view {
                 if (i + 1 >= argc) {
                     throw std::invalid_argument("missing value for " + std::string(arg));
                 }
                 return argv[++i];
             };
+            if (arg == "--warmup") {
+                bopt.warmup = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                continue;
+            }
+            if (arg == "--model-warmup") {
+                dcfg.rank0_options.enable_warmup = (std::stoi(std::string(next())) != 0);
+                continue;
+            }
+            if (arg == "--prefix-reuse") { explicit_prefix_reuse = true; }
+            if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
+                if (arg == "--device") cli_device = true;
+                continue;
+            }
             if (arg == "--input-mode") {
                 const auto v = next();
                 if (v == "synthetic") {
@@ -625,8 +634,7 @@ int main(int argc, char** argv) {
                 if (bopt.prefix_hit_ratio < 0.0 || bopt.prefix_hit_ratio >= 1.0) {
                     throw std::invalid_argument("--prefix-hit-ratio must be in [0.0, 1.0)");
                 }
-            } else if (arg == "--warmup") {
-                bopt.warmup = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+
             } else if (arg == "--repeats") {
                 bopt.repeats = static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--profile-measured") {

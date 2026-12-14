@@ -54,7 +54,8 @@ public:
     }
 
     std::atomic<std::uint32_t> last_decode_offset{0};
-    bool fail_decode = false;
+    bool fail_decode       = false;
+    bool obey_grammar_mask = false;
     void set_stall(bool v) noexcept { stall_forever_.store(v, std::memory_order_release); }
 
     void submit_envelope(const model::CollectiveEnvelope& env) override {
@@ -99,7 +100,24 @@ public:
                         o.request_id     = w.request_id;
                         o.seq_id         = w.seq_id;
                         std::size_t& pos = cursors_[w.request_id];
-                        if (pos < output_.size()) {
+                        TokenId forced   = -1;
+                        if (obey_grammar_mask && w.has_grammar_mask && !w.grammar_mask.empty()) {
+                            for (std::size_t wi = 0; wi < w.grammar_mask.size(); ++wi) {
+                                if (w.grammar_mask[wi] != 0U) {
+                                    for (std::uint32_t b = 0; b < 32U; ++b) {
+                                        if ((w.grammar_mask[wi] & (1U << b)) != 0U) {
+                                            forced = static_cast<TokenId>(wi * 32U + b);
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if (forced >= 0) {
+                            o.generated_tokens.push_back(forced);
+                            o.hit_eos = (forced == 256);
+                        } else if (pos < output_.size()) {
                             const TokenId tid =
                                 static_cast<TokenId>(static_cast<unsigned char>(output_[pos++]));
                             o.generated_tokens.push_back(tid);
@@ -2211,8 +2229,11 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
             REQUIRE(ant.status == 200);
             const auto reply = post("/v1/messages", body);
             REQUIRE(reply.status == 200);
+            const auto reply_usage = json::Doc::parse(reply.body);
+            const auto uncached    = reply_usage.root().ptr("/usage/input_tokens").as_u64();
+            const auto cached      = reply_usage.root().ptr("/usage/cache_read_input_tokens").as_u64();
             CHECK(json::Doc::parse(ant.body).root().at("input_tokens").as_u64() ==
-                  json::Doc::parse(reply.body).root().ptr("/usage/input_tokens").as_u64());
+                  uncached + cached);
         }
         auto other                                                               = scfg;
         other.instance_id                                                        = "conflict";
@@ -3234,4 +3255,55 @@ TEST_CASE(
     CHECK(backend.prefill_ends().empty());
     router.stop();
     worker.stop();
+}
+
+TEST_CASE("Thinking budget forces reasoning closure across direct, unified, and P/D routes") {
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+    vocab.emplace_back();
+    text::GrammarCompiler compiler(std::move(vocab), {256}, 4 * 1024 * 1024);
+
+    enum class Route { Direct, Unified, Split };
+    for (const auto route : {Route::Direct, Route::Unified, Route::Split}) {
+        CAPTURE(static_cast<int>(route));
+        ScriptedCpuBackend prefill("RRROK", 0, false, true);
+        prefill.obey_grammar_mask = true;
+        ScriptedCpuBackend decode("RROK", 0, false, false);
+        decode.obey_grammar_mask = true;
+        const auto wrole =
+            route == Route::Split ? ServingRole::PrefillOnly : ServingRole::Unified;
+        auto wcfg = make_serve_cfg("w", 910, wrole, "qwen3-test");
+        auto dcfg = make_serve_cfg("d", 911, ServingRole::DecodeOnly, "qwen3-test");
+        frontend::TextFrontendConfig fcfg;
+        fcfg.model_id = "qwen3-test";
+        serve::ServingRuntime worker(wcfg, prefill, frontend::make_qwen_text_frontend(fcfg),
+                                     &compiler);
+        serve::ServingRuntime dec(dcfg, decode, frontend::make_qwen_text_frontend(fcfg), &compiler);
+        worker.start();
+        router_service::RouterRuntime router(test_router_config(),
+                                             frontend::make_qwen_text_frontend(fcfg));
+        if (route != Route::Direct) {
+            router.start();
+            add_worker(router, "w", worker.port(), wrole, "qwen3-test");
+            if (route == Route::Split) {
+                dec.start();
+                add_worker(router, "d", dec.port(), ServingRole::DecodeOnly, "qwen3-test");
+            }
+            REQUIRE(wait_until([&] { return router.ready(); }));
+        }
+        const auto port  = route == Route::Direct ? worker.port() : router.port();
+        const auto reply = http_call(
+            port, "POST", "/v1/chat/completions",
+            R"({"model":"qwen3-test","thinking_budget":3,"max_tokens":32,"messages":[{"role":"user","content":"Hi"}]})");
+        INFO(reply.body);
+        REQUIRE(reply.status == 200);
+        const auto doc = json::Doc::parse(reply.body);
+        // Legacy Qwen closes with canonical "\n</think>\n\n"; parser splits at "</think>".
+        CHECK(doc.ptr("/choices/0/message/reasoning_content").as_string() == "RRR\n");
+        CHECK(doc.ptr("/choices/0/message/content").as_string() == "OK");
+        CHECK(doc.ptr("/usage/completion_tokens").as_u64() == 16);
+        if (route != Route::Direct) router.stop();
+        if (route == Route::Split) dec.stop();
+        worker.stop();
+    }
 }

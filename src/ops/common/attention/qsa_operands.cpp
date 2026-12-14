@@ -379,29 +379,89 @@ validate_qsa_tail_extract(const QsaTailStateView& before, const Tensor& raw_keys
     return out;
 }
 
-std::size_t compute_qsa_sparse_gqa_workspace_bytes(AttentionHeadGeometry geometry,
-                                                   const AttentionKvFormat& /*kv_format*/,
-                                                   std::int32_t max_queries,
-                                                   std::int32_t sm_count) {
-    require(geometry.head_dim == kQsaHeadDim && geometry.query_heads > 0 &&
-                geometry.kv_heads > 0 && (geometry.query_heads % geometry.kv_heads) == 0,
+namespace {
+int union_waves(AttentionHeadGeometry g) { return g.query_heads / g.kv_heads <= 8 ? 2 : 1; }
+} // namespace
+
+QsaSparsePlan plan_qsa_sparse_gqa(AttentionHeadGeometry g, bool quantized, int batch, int tokens,
+                                  int segments, int sms) {
+    QsaSparsePlan plan{};
+    const int ratio = g.query_heads / g.kv_heads;
+    if (ratio != 4 && ratio != 6 && ratio != 8 && ratio != 12) { return plan; }
+
+    int partial_slots = 0;
+    const int q       = batch * tokens;
+    const int tiles   = batch * div_up(tokens, 8);
+    if (tokens >= 8 && tiles * g.kv_heads >= 16) {
+        // Reserve an extra boundary tile per ragged segment, but base the
+        // split budget on packed tiles so padding cannot suppress splitting.
+        plan.max_tiles = tiles + segments;
+        plan.union_splits =
+            std::clamp(sms * union_waves(g) / (tiles * g.kv_heads), 1, kQsaMaxUnionSplits);
+        if (segments && plan.union_splits == 1) {
+            plan.pool_splits = std::max(1, 2 * sms / g.kv_heads);
+        }
+        partial_slots   = plan.union_splits > 1 ? q * plan.union_splits : plan.pool_splits;
+        plan.meta_bytes = plan.max_tiles * kQsaUnionTileMaxBytes + sizeof(QsaScheduleHeader) +
+                          q * sizeof(int) * (plan.union_splits > 1 ? 2 : 1);
+    } else {
+        // Split-D targets three waves. Compact kernels can round up to the
+        // next whole split per row without exceeding four resident CTAs/SM.
+        const int waves = ratio == 8 ? 3 : 2;
+        const int raw   = std::max(1, sms * waves / g.kv_heads);
+        if (q == 1) {
+            const int want   = ratio != 8  ? 4 * sms / g.kv_heads
+                               : sms <= 64 ? sms / g.kv_heads
+                               : quantized ? 32
+                                           : 64;
+            plan.pool_splits = std::clamp(want, 1, 64);
+        } else if (q <= kQsaWarpPoolLimit) {
+            const int target =
+                ratio == 8 ? raw : div_up((q <= 8 ? 2 : 3) * sms, g.kv_heads) + q - 1;
+            plan.pool_splits = std::min(q * kQsaPoolSplitCap,
+                                        std::max(target, q + std::min(raw, kQsaPoolSplitCap)));
+        } else {
+            // One primary worker per row plus one shared wave budget for stragglers.
+            plan.pool_splits = q + raw;
+            plan.meta_bytes  = sizeof(QsaScheduleHeader) + q * sizeof(QsaSplitRow) +
+                              plan.pool_splits * sizeof(int);
+        }
+        partial_slots = plan.pool_splits;
+    }
+
+    const std::size_t heads = static_cast<std::size_t>(partial_slots) * g.query_heads;
+    plan.acc_bytes          = heads * kQsaHeadDim * sizeof(float);
+    plan.ml_bytes           = heads * 2 * sizeof(float);
+    return plan;
+}
+
+std::size_t compute_qsa_sparse_gqa_workspace_bytes(AttentionHeadGeometry g,
+                                                   const AttentionKvFormat& fmt, int batch,
+                                                   int min_tokens, int max_tokens, int max_segments,
+                                                   int sms) {
+    require(g.head_dim == kQsaHeadDim && g.query_heads > 0 && g.kv_heads > 0 &&
+                (g.query_heads % g.kv_heads) == 0,
             "qsa_sparse_gqa_workspace_capacity_bytes",
             "requires head_dim=256 and positive Hq % Hkv == 0");
-    require(max_queries > 0, "qsa_sparse_gqa_workspace_capacity_bytes",
-            "max_queries must be positive");
-    const std::int32_t max_splits =
-        compute_qsa_max_splits_per_query(geometry.kv_heads, max_queries, sm_count);
-    const std::size_t total_slots =
-        (max_splits > 1)
-            ? static_cast<std::size_t>(max_queries) * static_cast<std::size_t>(max_splits)
-            : 0U;
-    const std::size_t acc_bytes = total_slots * static_cast<std::size_t>(geometry.query_heads) *
-                                  static_cast<std::size_t>(kQsaHeadDim) * sizeof(float);
-    const std::size_t ml_bytes =
-        total_slots * static_cast<std::size_t>(geometry.query_heads) * 2U * sizeof(float);
-    const std::size_t union_bytes =
-        static_cast<std::size_t>(div_up(max_queries, 8)) * kQsaUnionTileMaxBytes;
-    return align_up<256U>(acc_bytes) + align_up<256U>(ml_bytes) + align_up<256U>(union_bytes);
+
+    // Within each regime all allocations are monotone. Check the right edge before
+    // switching to Union, and the last token at each Union split depth.
+    std::size_t peak = 0;
+    auto check       = [&](int t) {
+        if (t < min_tokens || t > max_tokens) { return; }
+        const auto p = plan_qsa_sparse_gqa(g, fmt.k_quant != context::KvQuantFormat::None, batch, t,
+                                                 max_segments, sms);
+        peak         = std::max(peak, align_up<256U>(p.meta_bytes) + align_up<256U>(p.acc_bytes) +
+                                                align_up<256U>(p.ml_bytes));
+    };
+    check(max_tokens);
+    check(1);
+    check(kQsaWarpPoolLimit / batch);
+    check(std::max(7, (15 / g.kv_heads / batch) * 8));
+    for (int splits = 2; splits <= kQsaMaxUnionSplits; ++splits) {
+        check(8 * (sms * union_waves(g) / g.kv_heads / batch / splits));
+    }
+    return peak;
 }
 
 ValidatedQsaSparseGqa

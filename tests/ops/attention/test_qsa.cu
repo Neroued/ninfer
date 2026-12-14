@@ -490,7 +490,153 @@ TEST_CASE("qsa_prepare + qsa_tail_extract: multi-step block boundary, 3D M-RoPE,
     }
 }
 
-TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=3, Decode Split-D, Prefill union8/sub4/fallback, Ragged, and Graph") {
+namespace {
+
+void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
+                           const PagedKvTrackView& track, const AttentionKvFormat& fmt,
+                           const std::vector<double>& k, const std::vector<double>& v, int ratio,
+                           int batch, const std::vector<int>& lengths) {
+    const bool ragged = !lengths.empty();
+    const int S       = ragged ? static_cast<int>(lengths.size()) : batch;
+    std::vector<int> cu(S + 1), rows(S);
+    for (int s = 0; s < S; ++s) {
+        cu[s + 1] = cu[s] + (ragged ? lengths[s] : 1);
+        rows[s]   = s % 2;
+    }
+    const int Q = cu.back();
+    const int T = ragged ? Q : 1;
+    const int B = ragged ? 1 : batch;
+    const AttentionHeadGeometry g{256, ratio * 2, 2};
+    const int stride    = g.query_heads * 256;
+    const int device    = dev.device_id();
+    const int sms       = dev.multiprocessor_count();
+    cudaStream_t stream = cuda_stream_of(exec);
+    XorShift64 rng(733);
+    std::vector<std::uint16_t> query(Q * stride), gate(query.size()), got(query.size());
+    for (auto& x : query) { x = float_to_bf16_bits_rn(rng.uniform(-0.8F, 0.8F)); }
+    for (auto& x : gate) { x = float_to_bf16_bits_rn(rng.uniform(-2.0F, 2.0F)); }
+    std::vector<int> ids(Q * 512), counts(Q), positions(Q), valid(B);
+    for (int q = 0; q < Q; ++q) {
+        for (int i = 0; i < 512; ++i) { ids[q * 512 + i] = 2 * i + (q & 1); }
+    }
+    const auto capacity =
+        ragged ? qsa_sparse_gqa_ragged_workspace_capacity_bytes(g, fmt, 1, Q, 1, S, sms)
+               : qsa_sparse_gqa_workspace_capacity_bytes(g, fmt, B, 1, 1, sms);
+    DeviceBuffer backing(device, std::max<std::size_t>(256, capacity));
+    WorkspaceArena workspace(backing.span());
+    DeviceBuffer qb(device, query.size() * 2), gb(device, gate.size() * 2),
+        ob(device, got.size() * 2), ib(device, ids.size() * 4), cb(device, Q * 4),
+        pb(device, Q * 4), vb(device, B * 4), rb(device, S * 4), ub(device, (S + 1) * 4);
+    auto upload = [](DeviceBuffer& dst, const auto& data) {
+        h2d_sync(dst.data(), data.data(), dst.span().bytes);
+    };
+    upload(qb, query);
+    upload(gb, gate);
+    upload(ib, ids);
+    upload(rb, rows);
+    upload(ub, cu);
+    Tensor qt(qb.span(), DType::BF16, {256, g.query_heads, T, B});
+    Tensor gt(gb.span(), DType::BF16, {256, g.query_heads, T, B});
+    Tensor out(ob.span(), DType::BF16, {256, g.query_heads, T, B});
+    Tensor pt(pb.span(), DType::I32, {T, B});
+    Tensor rt(rb.span(), DType::I32, {S});
+    SparseBlockSelection sel{Tensor(ib.span(), DType::I32, {512, T, B}),
+                             Tensor(cb.span(), DType::I32, {T, B})};
+
+    cudaGraph_t graph{};
+    cudaGraphExec_t replay{};
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    if (ragged) {
+        RaggedBatchView view{};
+        view.cu_seqlens   = Tensor(ub.span(), DType::I32, {S + 1});
+        view.table_rows   = rt;
+        view.positions    = pt;
+        view.num_seqs     = S;
+        view.total_tokens = Q;
+        view.max_seqlen   = *std::max_element(lengths.begin(), lengths.end());
+        qsa_sparse_gqa(qt, gt, track, 0, view, sel, g, workspace, out, exec);
+    } else {
+        qsa_sparse_gqa(qt, gt, track, 0, pt, Tensor(vb.span(), DType::I32, {B}), rt, sel, g,
+                       workspace, out, exec);
+    }
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+    for (int step = 0; step < (ragged ? 1 : 5); ++step) {
+        INFO("ratio=", ratio, " Q=", Q, " step=", step);
+        std::fill(valid.begin(), valid.end(), 1);
+        for (int s = 0; s < S; ++s) {
+            for (int q = cu[s]; q < cu[s + 1]; ++q) {
+                positions[q] = 65536 - cu[s + 1] + q;
+                counts[q]    = 512;
+                if (ragged) { continue; }
+                if (step < 2 && q >= (B == 16 ? 2 : 16)) {
+                    counts[q] = step == 0 ? 16 : 0;
+                    valid[q]  = step == 0;
+                } else if (step == 2) {
+                    constexpr int sizes[] = {0, 8, 64, 512};
+                    counts[q]             = sizes[q % 4];
+                    valid[q]              = q % 9 != 3;
+                    positions[q]          = q % 11 == 1 ? -1 : 65535 - q % 4;
+                } else if (step == 3) {
+                    counts[q] = 64;
+                } else if (step == 4) {
+                    valid[q] = 0;
+                }
+            }
+        }
+        upload(pb, positions);
+        upload(cb, counts);
+        upload(vb, valid);
+        CUDA_CHECK(cudaMemsetAsync(ob.data(), 0x42, ob.span().bytes, stream));
+        CUDA_CHECK(cudaGraphLaunch(replay, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        d2h_sync(got.data(), ob.data(), ob.span().bytes);
+        for (int s = 0; s < S; ++s) {
+            for (int q = cu[s]; q < cu[s + 1]; ++q) {
+                CAPTURE(q);
+                const auto actual = std::span(got).subspan(q * stride, stride);
+                if (!ragged && !valid[q]) {
+                    CHECK(std::all_of(actual.begin(), actual.end(),
+                                      [](auto x) { return x == 0x4242; }));
+                    continue;
+                }
+                if (positions[q] < 0 || (!counts[q] && (positions[q] + 1) % 4 == 0)) {
+                    CHECK(std::all_of(actual.begin(), actual.end(), [](auto x) { return x == 0; }));
+                    continue;
+                }
+                // Sample both ends of every long segment, including both sides of each seam.
+                if (ragged && q - cu[s] >= 2 && cu[s + 1] - q > 2 && q % 257) { continue; }
+                // Each table row repeats its own 4096-token prefix. Translate logical
+                // addresses back into the decoded physical history for the FP64 reference.
+                std::vector<int> blocks(counts[q]);
+                for (int i = 0; i < counts[q]; ++i) {
+                    blocks[i] = rows[s] * 1024 + ids[q * 512 + i];
+                }
+                const int pos = rows[s] * 4096 + positions[q] % 4096;
+                std::vector<double> ref;
+                reference_qsa_sparse_gqa_query_f64(
+                    std::span(query).subspan(q * stride, stride),
+                    std::span(gate).subspan(q * stride, stride), k, v, pos, blocks, g,
+                    fmt.k_quant != context::KvQuantFormat::None,
+                    fmt.v_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3, ref);
+                double err = 0;
+                for (int i = 0; i < stride; ++i) {
+                    const double delta = std::abs(bf16_bits_to_float(actual[i]) - ref[i]);
+                    if (!std::isfinite(delta)) { FAIL("nonfinite attention result"); }
+                    err = std::max(err, delta);
+                }
+                CHECK(err < 0.02);
+            }
+        }
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(replay));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+}
+
+} // namespace
+
+TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=2/3, Decode Split-D, "
+          "Prefill union8/sub4/fallback, Ragged, and Graph") {
     DeviceContext dev(0);
     ExecutionView exec = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -510,10 +656,10 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=3, D
     for (std::size_t ci = 0; ci < codecs.size(); ++ci) {
         const auto& fmt = codecs[ci];
         const AttentionHeadGeometry geom{.head_dim = 256, .query_heads = 16, .kv_heads = 2};
-        constexpr int L = 195; // 48 complete blocks + 3 tail tokens!
+        constexpr int L     = 8192; // Two independent 4096-token histories.
         constexpr int K_SEL = 40;
-        auto main_tr  = make_main_track(dev, geom.kv_heads, fmt, 1, 8);
-        auto index_tr = make_qsa_index_track(dev, 1, 8);
+        auto main_tr        = make_main_track(dev, geom.kv_heads, fmt, 1, L / 64);
+        auto index_tr       = make_qsa_index_track(dev, 1, L / 64);
         auto tail_st  = make_tail_state(dev, 1, true);
 
         XorShift64 rng(0x5000ULL + ci * 17ULL);
@@ -563,7 +709,7 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=3, D
         // Make distinct!
         for (int i = 0; i < K_SEL; ++i) { h_bids[i] = (i * 5) % 48; }
         // Wait: gcd(5, 48) == 1 -> guaranteed 40 distinct blocks in [0..47]!
-        const std::int32_t q_pos = L - 1;
+        const std::int32_t q_pos = 194; // 48 complete blocks + 3 tail tokens
         const std::int32_t q_cnt = K_SEL;
 
         DeviceBuffer q_b(dev.device_id(), h_q.size() * 2), g_b(dev.device_id(), h_gate.size() * 2),
@@ -600,15 +746,44 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=3, D
         const double err = max_abs_diff_bf16_vs_f64(got_o, ref_o);
         INFO("Codec idx=", ci, " max_err=", err);
         CHECK(err < 0.02);
+
+        // Repeat the physical prefix in a logical 64K page table. The two rows are
+        // disjoint so an erroneous cross-sequence tile changes the actual answers.
+        std::vector<int> pages(2 * 1024);
+        for (int j = 0; j < 2048; ++j) {
+            pages[j] = static_cast<int>(main_tr.phys_offs[(j / 1024) * 64 + j % 64] >> 8);
+        }
+        DeviceBuffer table(dev.device_id(), pages.size() * 4);
+        h2d_sync(table.data(), pages.data(), table.span().bytes);
+        auto track              = main_tr.track;
+        track.page_table        = Tensor(table.span(), DType::I32, {1024, 2});
+        track.max_pages_per_seq = 1024;
+        for (int ratio : {2, 4, 6, 8, 12}) {
+            exercise_qsa_schedule(dev, exec, track, fmt, hist_k, hist_v, ratio, 1,
+                                  {257, 5, 259, 1, 261, 3, 247, 1});
+        }
+        if (fmt.k_quant == context::KvQuantFormat::Fp8Group128Ue8m0 && !had_v) {
+            std::vector<int> mixed(16, 1);
+            mixed[0] = 1024;
+            exercise_qsa_schedule(dev, exec, track, fmt, hist_k, hist_v, 8, 1, mixed);
+            for (int b : {16, 128, 256, 273}) {
+                exercise_qsa_schedule(dev, exec, track, fmt, hist_k, hist_v, 8, b, {});
+            }
+        }
     }
 
-    // 2. All GqaRatios {4, 6, 8, 12} + Generic G=3 + Prefill Union8 (T=16) + Ragged + Graph Replay!
-    for (int G : {3, 4, 6, 8, 12}) {
+    // Preserve the short non-Union path and exercise direct Union output at L=128.
+    struct Shape {
+        int G, T, L;
+        bool k8v4 = false;
+    };
+
+    for (const auto [G, T, L, k8v4] :
+         {Shape{3, 16, 129}, Shape{4, 16, 129}, Shape{6, 16, 129}, Shape{8, 16, 129, true},
+          Shape{12, 16, 129}, Shape{3, 64, 128}, Shape{4, 64, 128}, Shape{6, 64, 128},
+          Shape{8, 64, 128}, Shape{8, 64, 128, true}, Shape{12, 64, 128}}) {
         const AttentionHeadGeometry geom{.head_dim = 256, .query_heads = G * 2, .kv_heads = 2};
-        const AttentionKvFormat fmt =
-            (G == 8) ? fmt_k8v4() : fmt_fp8();
-        constexpr int L = 129; // 32 complete blocks + 1 tail token
-        constexpr int T = 16;  // Exercises Prefill union8 MMA path (T >= 8)!
+        const AttentionKvFormat fmt = k8v4 ? fmt_k8v4() : fmt_fp8();
         auto main_tr  = make_main_track(dev, geom.kv_heads, fmt, 1, 4);
         auto index_tr = make_qsa_index_track(dev, 1, 4);
         auto tail_st  = make_tail_state(dev, 1, true);
@@ -655,16 +830,10 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=3, D
 
         std::vector<std::int32_t> h_qpos(T), h_cnt(T), h_bids(T * 512, 0);
         for (int t = 0; t < T; ++t) {
-            h_qpos[t]     = L - T + t; // spans 113..128 (mix of tail_len = 0,1,2,3!)
+            h_qpos[t]     = L - T + t;
             const int C_t = (h_qpos[t] + 1) / 4;
             h_cnt[t]      = std::min(20, C_t);
-            for (int i = 0; i < h_cnt[t]; ++i) { h_bids[t * 512 + i] = (i * 3 + t) % C_t; }
-            // Ensure distinct blocks per query!
-            std::vector<std::int32_t> uniq;
-            for (int i = 0; i < C_t && static_cast<int>(uniq.size()) < h_cnt[t]; ++i) {
-                uniq.push_back((i + t) % C_t);
-            }
-            for (int i = 0; i < h_cnt[t]; ++i) { h_bids[t * 512 + i] = uniq[i]; }
+            for (int i = 0; i < h_cnt[t]; ++i) { h_bids[t * 512 + i] = (i + t) % C_t; }
         }
 
         DeviceBuffer q_b(dev.device_id(), h_q.size() * 2), g_b(dev.device_id(), h_gate.size() * 2),
@@ -728,26 +897,12 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
     cudaStream_t stream = cuda_stream_of(exec);
     const int sms       = dev.multiprocessor_count();
 
-    // A. Multi-split Decode (K=512 blocks = 2048 tokens -> triggers eff_splits > 1 + PDL merge!)
-    //    AND Prefill Sub4 + Fallback (disjoint block sets across 8 queries forcing overflow!)
-    {
-        const AttentionHeadGeometry geom{.head_dim = 256, .query_heads = 16, .kv_heads = 2};
-        const AttentionKvFormat fmt = fmt_k8v4(); // Tests Hadamard-K + Hadamard-V in multi-split merge!
-        constexpr int L = 16386;                  // 4096 blocks + 2 tail tokens
-        auto main_tr  = make_main_track(dev, geom.kv_heads, fmt, 1, 260);
-        auto index_tr = make_qsa_index_track(dev, 1, 260);
-        auto tail_st  = make_tail_state(dev, 1, true);
-
-        // Populate 2048 tokens [0..2047] and 2048 tokens [8192..10239] + tail [16384..16385]
-        // Actually populate a compact 4200-block arena with 2200 tokens? For speed in UT, use L=5000 (1250 blocks)!
-        (void)L;
-    }
     {
         const AttentionHeadGeometry geom{.head_dim = 256, .query_heads = 16, .kv_heads = 2};
         const AttentionKvFormat fmt = fmt_k8v4();
-        constexpr int L             = 4609; // 1152 complete blocks + 1 tail token
-        auto main_tr  = make_main_track(dev, geom.kv_heads, fmt, 1, 74);
-        auto index_tr = make_qsa_index_track(dev, 1, 74);
+        constexpr int L             = 16385; // Eight disjoint 512-block rows plus a tail.
+        auto main_tr                = make_main_track(dev, geom.kv_heads, fmt, 1, 257);
+        auto index_tr               = make_qsa_index_track(dev, 1, 257);
         auto tail_st  = make_tail_state(dev, 1, true);
 
         XorShift64 rng(0x5B4FBULL);
@@ -821,23 +976,19 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             CHECK(max_abs_diff_bf16_vs_f64(got_o, ref_o) < 0.02);
         }
 
-        // 2) Prefill T=16 where tile 0 forces Sub4 (half0 union=600, half1 union=600 -> total=1100 > 1024 -> Sub4!)
-        //    and tile 1 is Ragged cross-segment (forces Fallback!)
-        {
-            constexpr int T = 8;
+        // Mix shared and disjoint rows. The longer input requires persistent
+        // workers to fetch further jobs after their first fallback query.
+        for (int T : {64, 384}) {
             std::vector<std::uint16_t> h_q(T * geom.query_heads * 256),
                 h_g(T * geom.query_heads * 256);
             for (auto& x : h_q) { x = float_to_bf16_bits_rn(rng.uniform(-0.7F, 0.7F)); }
             for (auto& x : h_g) { x = float_to_bf16_bits_rn(rng.uniform(-2.0F, 2.0F)); }
             std::vector<std::int32_t> h_qp(T, L - 1), h_cnt(T, 512), h_bids(T * 512, 0);
-            // Half 0 (m=0..3): blocks in [0..560] -> union ~ 560 <= 768
-            // Half 1 (m=4..7): blocks in [560..1120] -> union ~ 560 <= 768
-            // Combined 8-query union = 1120 > 1024 -> forces Sub4!
-            for (int m = 0; m < 4; ++m) {
-                for (int i = 0; i < 512; ++i) { h_bids[m * 512 + i] = m * 16 + i; }
-            }
-            for (int m = 4; m < 8; ++m) {
-                for (int i = 0; i < 512; ++i) { h_bids[m * 512 + i] = 560 + (m - 4) * 16 + i; }
+            for (int m = 0; m < T; ++m) {
+                const int start = m < 8       ? (m / 4) * 1024 + (m % 4) * 168
+                                  : m < T - 8 ? (m % 8) * 512
+                                              : 0;
+                for (int i = 0; i < 512; ++i) { h_bids[m * 512 + i] = start + i; }
             }
             DeviceBuffer q_b(dev.device_id(), h_q.size() * 2), g_b(dev.device_id(), h_g.size() * 2),
                 o_b(dev.device_id(), h_q.size() * 2), qp_b(dev.device_id(), T * 4),
@@ -861,7 +1012,7 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             CUDA_CHECK(cudaStreamSynchronize(stream));
             std::vector<std::uint16_t> got_o(h_q.size());
             d2h_sync(got_o.data(), o_b.data(), o_b.span().bytes);
-            for (int t : {0, 3, 4, 7}) {
+            for (int t : {0, 3, 4, 7, 8, 12, 15, 16, T / 2, T - 9, T - 1}) {
                 std::vector<double> ref_o;
                 reference_qsa_sparse_gqa_query_f64(
                     std::span<const std::uint16_t>(h_q.data() + t * geom.query_heads * 256,
@@ -877,7 +1028,7 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             }
         }
 
-        // 3) Ragged cross-segment (S=2, N=10 = 3 + 7 -> tile 0 crosses segment boundary -> Fallback!)
+        // 3) Short ragged batch below the prefill threshold
         {
             constexpr int N = 10, S = 2;
             const std::vector<std::int32_t> h_cu = {0, 3, 10}, h_tr = {0, 0};

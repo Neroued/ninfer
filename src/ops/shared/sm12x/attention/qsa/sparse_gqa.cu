@@ -12,6 +12,7 @@
 #include "shared/sm12x/attention/core/kv_codec.cuh"
 #include "shared/sm12x/attention/core/page_accessor.cuh"
 #include "shared/sm12x/attention/core/softmax.cuh"
+#include "shared/sm12x/attention/core/split_pool_dev.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
@@ -27,8 +28,10 @@ namespace {
 
 constexpr float kQsaScaleLog2E = 1.4426950408889634074F / 16.0F; // log2(e) / sqrt(256)
 
-// Union tile descriptor for Prefill (T >= 8): ~16.4 KiB per 8-query tile, O(1) independent of L!
-struct QsaUnionTile {
+static_assert(common::kQsaWarpPoolLimit == kMaxDynamicPoolBatch);
+
+// Up to two independent lists of block IDs and per-token masks per eight queries.
+struct alignas(32) QsaUnionTile {
     static constexpr int kUnionLimit   = 1792;
     static constexpr int kSubLimit     = 1280;
     static constexpr int kMaxIds       = 2560; // 2 * kSubLimit
@@ -38,16 +41,16 @@ struct QsaUnionTile {
     static constexpr int kKindFallback = 4;
 
     std::int32_t kind         = kKindEmpty;
-    std::int32_t count        = 0; // Union8 blocks or Dense max_tokens
+    std::int32_t count        = 0; // Union8 block count
     std::int32_t sub_count[2] = {0, 0};
     std::uint32_t live_mask   = 0;
     std::int32_t table_row    = 0;
     std::int32_t q_start      = 0;
-    std::int32_t q_count      = 0;
+    std::uint16_t q_count     = 0;
+    std::uint16_t eff_splits  = 1;
     std::int32_t ids[kMaxIds];
     std::uint32_t masks[kMaxIds];
 };
-static_assert(sizeof(QsaUnionTile) <= common::kQsaUnionTileMaxBytes);
 
 __device__ __forceinline__ int locate_ragged_seq_gqa(const std::int32_t* cu_seqlens, int num_seqs,
                                                      int q) {
@@ -413,8 +416,7 @@ constexpr int qsa_compact_smem_bytes() {
 
 struct CompactMetaReg {
     const std::uint8_t* ptr = nullptr;
-    std::uint16_t tok0      = 0U;
-    std::uint8_t len        = 0U;
+    unsigned row_len = 0; // (head-relative page row << 3) | valid tokens, zero for a missing page
 };
 
 struct CompactScaleReg {
@@ -423,31 +425,35 @@ struct CompactScaleReg {
 };
 
 template <common::KvCodecKind Codec, bool IsValue>
-__device__ __forceinline__ CompactScaleReg qsa_stage_kv_async_64(
-    const QsaSparseGqaLaunchArgs& a, int hkv, CompactMetaReg meta, std::uint16_t* kv_dec_dst,
-    std::uint8_t* kv_raw_dst, int tid) {
+__device__ __forceinline__ CompactScaleReg qsa_stage_kv_async_64(const QsaSparseGqaLaunchArgs& a,
+                                                                 CompactMetaReg meta,
+                                                                 std::uint16_t* kv_dec_dst,
+                                                                 std::uint8_t* kv_raw_dst,
+                                                                 int tid) {
     constexpr int kN            = 32;
     constexpr int kD            = 256;
     const std::size_t data_off  = IsValue ? a.main_desc.v_data_off : a.main_desc.k_data_off;
     const std::size_t scale_off = IsValue ? a.main_desc.v_scale_off : a.main_desc.k_scale_off;
-    const std::uint32_t bt      = a.main_desc.block_tokens;
     const void* dummy_src       = a.main_desc.arena_base;
-
-    const auto meta_ptr_u  = reinterpret_cast<std::uintptr_t>(meta.ptr);
-    const auto meta_tok_u  = static_cast<std::uint32_t>(meta.tok0);
-    const int meta_len_i   = static_cast<int>(meta.len);
-
     auto fetch_row_src = [&](int row, const std::uint8_t*& pg_out, std::size_t& sr_out) -> bool {
-        const int bi  = row >> 2;
-        const int sub = row & 3;
-        const auto p  = __shfl_sync(0xffffffffU, meta_ptr_u, bi);
-        const auto t0 = __shfl_sync(0xffffffffU, meta_tok_u, bi);
-        const int bl  = __shfl_sync(0xffffffffU, meta_len_i, bi);
-        pg_out        = reinterpret_cast<const std::uint8_t*>(p);
-        sr_out        = static_cast<std::size_t>(hkv) * bt + (t0 + static_cast<std::uint32_t>(sub));
-        return (pg_out != nullptr) && (sub < bl);
+        const auto ptr = reinterpret_cast<std::uintptr_t>(meta.ptr);
+        pg_out = reinterpret_cast<const std::uint8_t*>(__shfl_sync(0xffffffffU, ptr, row >> 2));
+        const unsigned info = __shfl_sync(0xffffffffU, meta.row_len, row >> 2);
+        sr_out              = (info >> 3) + (row & 3);
+        return (row & 3) < int(info & 7U);
     };
 
+    constexpr int row_bytes = !kCodecQuantized<Codec>()         ? 512
+                              : kPlaneIsNvfp4<Codec, IsValue>() ? 128
+                                                                : 256;
+    const auto base         = reinterpret_cast<std::uintptr_t>(
+        meta.ptr ? meta.ptr + data_off + (meta.row_len >> 3) * row_bytes : a.main_desc.arena_base);
+    auto source = [&](int row, int col, bool& ok) {
+        const auto addr    = __shfl_sync(0xffffffffU, base, row >> 2);
+        const unsigned len = __shfl_sync(0xffffffffU, meta.row_len & 7U, row >> 2);
+        ok                 = (row & 3) < len;
+        return reinterpret_cast<const void*>(addr + (row & 3) * row_bytes + col);
+    };
     CompactScaleReg rsc{};
 
     if constexpr (!kCodecQuantized<Codec>()) {
@@ -456,11 +462,9 @@ __device__ __forceinline__ CompactScaleReg qsa_stage_kv_async_64(
         for (int i = tid; i < kVecs; i += 64) {
             const int row  = i >> 5;
             const int col8 = (i & 31) * 8;
-            const std::uint8_t* pg = nullptr;
-            std::size_t sr         = 0;
-            const bool ok          = fetch_row_src(row, pg, sr);
-            auto* dst              = kv_dec_dst + row * kD + common::swizzle_xor_64(row, col8);
-            const void* sp         = ok ? (pg + data_off + (sr * kD + col8) * 2U) : dummy_src;
+            bool ok;
+            const void* sp = source(row, col8 * 2, ok);
+            auto* dst      = kv_dec_dst + row * kD + common::swizzle_xor_64(row, col8);
             common::cp_async_zfill<16, Cache::cg>(dst, sp, ok ? 16 : 0);
         }
     } else if constexpr (kPlaneIsFp8<Codec, IsValue>()) {
@@ -469,10 +473,8 @@ __device__ __forceinline__ CompactScaleReg qsa_stage_kv_async_64(
         for (int i = tid; i < kVecs; i += 64) {
             const int row   = i >> 4;
             const int col16 = (i & 15) * 16;
-            const std::uint8_t* pg = nullptr;
-            std::size_t sr         = 0;
-            const bool ok          = fetch_row_src(row, pg, sr);
-            const void* sp         = ok ? (pg + data_off + sr * kD + col16) : dummy_src;
+            bool ok;
+            const void* sp = source(row, col16, ok);
             common::cp_async_zfill<16, Cache::cg>(kv_raw_dst + row * kD + col16, sp, ok ? 16 : 0);
         }
         // Warp 0 holds rows 0..15 scales (2 per row = 32 lanes), Warp 1 holds rows 16..31!
@@ -489,10 +491,8 @@ __device__ __forceinline__ CompactScaleReg qsa_stage_kv_async_64(
         for (int i = tid; i < kVecs; i += 64) {
             const int row   = i >> 3;
             const int off16 = (i & 7) * 16;
-            const std::uint8_t* pg = nullptr;
-            std::size_t sr         = 0;
-            const bool ok          = fetch_row_src(row, pg, sr);
-            const void* sp         = ok ? (pg + data_off + sr * 128U + off16) : dummy_src;
+            bool ok;
+            const void* sp = source(row, off16, ok);
             common::cp_async_zfill<16, Cache::cg>(kv_raw_dst + row * 128 + off16, sp, ok ? 16 : 0);
         }
         if (tid < kN) {
@@ -543,13 +543,13 @@ __device__ __forceinline__ void qsa_expand_kv_from_raw_64(
         const int half      = lane >> 4;
         const int my_sc     = static_cast<int>(rsc.fp8_sc);
         const bool fast_ok  = (my_sc >= 103) && (my_sc <= 142);
-        const bool all_fast = (__syncthreads_and(fast_ok ? 1 : 0) != 0);
+        const bool all_fast = __all_sync(0xffffffffU, fast_ok);
         if (all_fast) {
+            const auto scale = __float2half_rn(__uint_as_float(unsigned(my_sc) << 23));
 #pragma unroll
             for (int r = 0; r < 16; ++r) {
                 const int row     = warp * 16 + r;
-                const int sc_i    = __shfl_sync(0xffffffffU, my_sc, r * 2 + half);
-                const __half mult = __float2half_rn(__uint_as_float(static_cast<unsigned>(sc_i) << 23));
+                const __half mult = __shfl_sync(0xffffffffU, scale, r * 2 + half);
                 const int4 dec    = common::fp8_dequant_f16x8_scaled(kv_raw_src + row * kD + col8, mult);
                 common::store_vec(kv_dec_dst + row * kD + common::swizzle_xor_64(row, col8), dec);
             }
@@ -601,9 +601,181 @@ __device__ __forceinline__ void qsa_expand_kv_from_raw_64(
     }
 }
 
-template <common::KvCodecKind Codec, int G, bool IsRagged, bool OnlyFallback>
-__global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
-    const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+__device__ __forceinline__ bool qsa_valid(const QsaSparseGqaLaunchArgs& a, int q) {
+    if (!a.valid_cols) { return true; }
+    const int b = q / a.tokens;
+    return q - b * a.tokens < a.valid_cols[b];
+}
+
+__device__ __forceinline__ int qsa_blocks(const QsaSparseGqaLaunchArgs& a, int q) {
+    const int end = max(0, a.positions[q] + 1);
+    return min(min(a.top_k, end >> 2), max(0, a.block_counts[q])) + ((end & 3) != 0);
+}
+
+__device__ __forceinline__ int qsa_single_count(const QsaSparseGqaLaunchArgs& a, int blocks) {
+    const int shift = a.pool_splits > 32 && a.geom.query_heads == 8 * a.geom.kv_heads ? 3 : 4;
+    return min(a.pool_splits, (blocks + (1 << shift) - 1) >> shift);
+}
+
+__device__ __forceinline__ WarpSplitPool qsa_warp_pool(const QsaSparseGqaLaunchArgs& a, int Q) {
+    const common::PersistentSplitConfig cfg{a.pool_splits, common::kQsaPoolSplitCap,
+                                            common::kQsaMinSplitBlocks};
+    return compute_warp_split_pool(cfg, Q, [&](int q) {
+        // A valid row with no keys still needs a zero writer. Saturate only
+        // the scheduling weight once another block cannot add a split. The
+        // producer reads the full count, including the partial four-token tail.
+        const int cap = cfg.max_splits_per_seq * cfg.min_tiles_per_split;
+        return qsa_valid(a, q) ? min(cap, max(1, qsa_blocks(a, q))) : 0;
+    });
+}
+
+// One primary worker per live row. Divide a shared wave in proportion to
+// useful blocks beyond the direct-write regime. Uniform large batches use
+// floor(budget / Q) workers each. Even when every row needs at least one
+// worker, the total cannot exceed Q + budget.
+__global__ void qsa_build_split_pool_kernel(const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+    const int Q    = a.batch * a.tokens;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    __shared__ int weight, used, any_split;
+    if (!tid) { weight = used = any_split = 0; }
+    const auto cost = [](int blocks) {
+        return blocks >= 2 * common::kQsaMinSplitBlocks ? blocks : 0;
+    };
+    int first = 0;
+    int sum   = 0;
+    for (int q = tid; q < Q; q += blockDim.x) {
+        const int b      = qsa_blocks(a, q);
+        const int blocks = qsa_valid(a, q) ? b : -1;
+        if (q == tid) {
+            first = blocks;
+        } else {
+            a.rows[q].blocks = blocks;
+        }
+        sum += cost(blocks);
+    }
+    sum = __reduce_add_sync(0xffffffffU, sum);
+    __syncthreads();
+    if (!lane) { atomicAdd(&weight, sum); }
+    __syncthreads();
+    const int budget = a.pool_splits - Q;
+    for (int q = tid; q < Q; q += blockDim.x) {
+        const int blocks = q == tid ? first : a.rows[q].blocks;
+        const int share  = budget * cost(blocks) / max(1, weight);
+        const int count  = blocks < 0 ? 0
+                                      : max(1, min(share, min(common::kQsaPoolSplitCap,
+                                                              blocks / common::kQsaMinSplitBlocks)));
+        const int offset = atomicAdd(&used, count);
+        if (count > 1) { atomicExch(&any_split, 1); }
+        a.rows[q] = {offset, count, max(0, blocks)};
+#pragma unroll
+        for (int i = 0; i < common::kQsaPoolSplitCap; ++i) {
+            if (i < count) { a.workers[offset + i] = q; }
+        }
+    }
+    __syncthreads();
+    if (!tid) {
+        a.hdr->workers   = used;
+        a.hdr->any_split = any_split;
+    }
+}
+
+__device__ __noinline__ StatelessWorkerSlice qsa_warp_worker(const QsaSparseGqaLaunchArgs& a, int Q,
+                                                             int slot) {
+    return qsa_warp_pool(a, Q).worker(slot);
+}
+
+__device__ __forceinline__ StatelessWorkerSlice qsa_pool_worker(const QsaSparseGqaLaunchArgs& a) {
+    const int Q    = a.batch * a.tokens;
+    const int slot = blockIdx.x / a.geom.kv_heads;
+    if (Q == 1) {
+        const int blocks = qsa_valid(a, 0) ? qsa_blocks(a, 0) : -1;
+        const int count  = blocks < 0 ? 0 : max(1, qsa_single_count(a, blocks));
+        return {slot < count ? 0 : -1, slot, count, 0, blocks};
+    }
+    if (Q <= kMaxDynamicPoolBatch) { return qsa_warp_worker(a, Q, slot); }
+    if (slot >= a.hdr->workers) { return {-1, 0, 0, 0, 0}; }
+    const int q    = a.workers[slot];
+    const auto row = a.rows[q];
+    return {q, slot - row.offset, row.count, row.offset, row.blocks};
+}
+
+__device__ __noinline__ StatelessRowSplit qsa_warp_merge(const QsaSparseGqaLaunchArgs& a, int Q,
+                                                         int q) {
+    return qsa_warp_pool(a, Q).row(q);
+}
+
+template <bool Union>
+__device__ __forceinline__ StatelessRowSplit qsa_merge_row(const QsaSparseGqaLaunchArgs& a, int q) {
+    if constexpr (Union) { return {q * a.union_splits, a.union_counts[q], 0}; }
+    const int Q = a.batch * a.tokens;
+    if (Q == 1) { return {0, qsa_valid(a, q) ? qsa_single_count(a, qsa_blocks(a, q)) : 0, 0}; }
+    if (Q <= kMaxDynamicPoolBatch) { return qsa_warp_merge(a, Q, q); }
+    if (!a.hdr->any_split) { return {}; }
+    const auto row = a.rows[q];
+    return {row.offset, row.count, row.blocks};
+}
+
+// A few decode tokens next to a large ragged prefill must not run a full
+// 512-block scan serially after the last Union CTA. Divide one bounded pool
+// across the compact list when Union itself does not need partial storage.
+__device__ __forceinline__ int qsa_fallback_quota(const QsaSparseGqaLaunchArgs& a, int n) {
+    return a.pool_splits ? min(common::kQsaPoolSplitCap, max(1, a.pool_splits / n))
+                         : a.union_splits;
+}
+
+__device__ __forceinline__ int qsa_fallback_count(int quota, int blocks) {
+    return blocks <= 32 ? 1 : min(quota, (blocks + 15) / 16);
+}
+
+template <bool OnlyFallback, class Body>
+__device__ __forceinline__ void qsa_visit_workers(const QsaSparseGqaLaunchArgs& a, Body body) {
+    if constexpr (OnlyFallback) {
+        const int n = a.hdr->num_fallback_q;
+        if (!n) {
+            if (!threadIdx.x) { pdl::trigger_dependents(); }
+            return;
+        }
+        const int quota    = qsa_fallback_quota(a, n);
+        const int per_head = n * quota;
+        const int jobs     = per_head * a.geom.kv_heads;
+        // Reuse the dead KV stage between jobs. A separate static allocation
+        // would displace the fourth 24 KiB compact CTA from each SM.
+        extern __shared__ __align__(128) unsigned char smem[];
+        auto& next = *reinterpret_cast<int*>(smem);
+        int job    = blockIdx.x;
+        while (job < jobs) {
+            const int head  = job / per_head;
+            const int local = job - head * per_head;
+            const int split = local / n;
+            const int idx   = local - split * n;
+            const int q = (n == a.tokens * a.batch && !a.pool_splits) ? idx : a.fallback_q_ids[idx];
+            const int blocks = qsa_blocks(a, q);
+            const int count  = qsa_fallback_count(quota, blocks);
+            if (split == 0 && head == 0 && !threadIdx.x && a.union_counts) {
+                a.union_counts[q] = count;
+            }
+            if (split < count) {
+                const int base = (a.pool_splits ? idx : q) * quota;
+                body({q, split, count, base, blocks}, head);
+            }
+            if (jobs <= gridDim.x) { break; }
+            __syncthreads();
+            if (!threadIdx.x) { next = gridDim.x + atomicAdd(&a.hdr->workers, 1); }
+            __syncthreads();
+            job = next;
+            __syncthreads();
+        }
+    } else {
+        const auto w = qsa_pool_worker(a);
+        if (w.batch >= 0) { body(w, blockIdx.x % a.geom.kv_heads); }
+    }
+    if (!threadIdx.x) { pdl::trigger_dependents(); }
+}
+
+template <common::KvCodecKind Codec, int G>
+__device__ __forceinline__ void qsa_compact_worker(const QsaSparseGqaLaunchArgs& a,
+                                                   StatelessWorkerSlice w, int hkv) {
     static_assert(G == 4 || G == 6 || G == 8 || G == 12);
     constexpr int kHeadPackets   = (G <= 8) ? 1 : 2;
     constexpr int kPacketHeads   = G / kHeadPackets; // 4, 6, 8, or 6
@@ -623,106 +795,25 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
     const int gid   = lane >> 2; // 0..7
     const int lid   = lane & 3;  // 0..3
 
-    const int Q = a.is_ragged ? a.tokens : (a.tokens * a.batch);
-    int q       = 0;
-    int hkv     = 0;
-    int split   = 0;
-    if constexpr (OnlyFallback) {
-        q                   = static_cast<int>(blockIdx.x);
-        split               = static_cast<int>(blockIdx.y);
-        hkv                 = static_cast<int>(blockIdx.z);
-        const auto* tiles   = static_cast<const QsaUnionTile*>(a.ws_union_tiles);
-        int tile_idx        = 0;
-        if constexpr (IsRagged) {
-            tile_idx = q >> 3;
-        } else {
-            const int b = q / a.tokens;
-            const int t = q - b * a.tokens;
-            tile_idx    = b * ((a.tokens + 7) >> 3) + (t >> 3);
-        }
-        if (tiles[tile_idx].kind != QsaUnionTile::kKindFallback) { return; }
-    } else {
-        const int qh_pair = static_cast<int>(blockIdx.x) / a.max_splits_q;
-        split             = static_cast<int>(blockIdx.x) - qh_pair * a.max_splits_q;
-        q                 = qh_pair / a.geom.kv_heads;
-        hkv               = qh_pair - q * a.geom.kv_heads;
-    }
-    if (q >= Q || hkv >= a.geom.kv_heads) { return; }
-
-    int seg = 0;
-    if constexpr (IsRagged) {
-        seg = locate_ragged_seq_gqa(a.cu_seqlens, a.num_seqs, q);
-    } else {
-        seg         = q / a.tokens;
-        const int t = q - seg * a.tokens;
-        if (a.valid_cols != nullptr && t >= a.valid_cols[seg]) {
-            if (a.max_splits_q > 1 && split == 0 && tid == 0) {
-                for (int h = 0; h < G; ++h) {
-                    const std::int64_t slot0 =
-                        (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads +
-                        hkv * G + h;
-                    a.ws_ml[slot0 * 2 + 1] = -1.0F;
-                }
-            }
-            return;
-        }
-    }
-
-    const int pos      = a.positions[q];
+    const int q        = w.batch;
     const int first_qh = hkv * G;
-    if (pos < 0) {
-        if (split == 0) {
-            auto* ob = static_cast<__nv_bfloat16*>(a.out) +
-                       (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
-            for (int i = tid; i < G * (kD / 8); i += kThreads) {
-                common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
-            }
-            if (a.max_splits_q > 1 && tid < G) {
-                const std::int64_t slot0 =
-                    (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads +
-                    first_qh + tid;
-                a.ws_ml[slot0 * 2 + 1] = -1.0F;
-            }
+    const int total_b  = qsa_blocks(a, q);
+    if (!total_b) {
+        auto* ob = static_cast<__nv_bfloat16*>(a.out) +
+                   (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
+        for (int i = tid; i < G * (kD / 8); i += kThreads) {
+            common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
         }
         return;
     }
-
-    const int C        = (pos + 1) / 4;
-    const int tail_len = (pos + 1) & 3;
-    const int bcnt     = min(a.top_k, min(C, a.block_counts[q]));
-    const int total_b  = bcnt + (tail_len > 0 ? 1 : 0);
-    const int n_splits = a.max_splits_q;
-    const int eff_splits =
-        (OnlyFallback || n_splits <= 1)
-            ? n_splits
-            : ((total_b <= 16) ? 1 : min(n_splits, (total_b + 15) / 16));
-    if (split >= eff_splits) {
-        if (n_splits > 1 && tid == 0) { pdl::trigger_dependents(); }
-        return;
-    }
-
-    const int blk_begin = (eff_splits > 1) ? ((split * total_b) / eff_splits) : 0;
-    const int blk_end   = (eff_splits > 1) ? (((split + 1) * total_b) / eff_splits) : total_b;
-
-    if (blk_begin >= blk_end) {
-        if (n_splits > 1) {
-            if (tid < G) {
-                const std::int64_t slot =
-                    (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads +
-                    first_qh + tid;
-                a.ws_ml[slot * 2 + 0] = -CUDART_INF_F;
-                a.ws_ml[slot * 2 + 1] = 0.0F;
-            }
-            if (tid == 0) { pdl::trigger_dependents(); }
-        } else {
-            auto* ob = static_cast<__nv_bfloat16*>(a.out) +
-                       (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
-            for (int i = tid; i < G * (kD / 8); i += kThreads) {
-                common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
-            }
-        }
-        return;
-    }
+    const int seg = a.is_ragged ? locate_ragged_seq_gqa(a.cu_seqlens, a.num_seqs, q) : q / a.tokens;
+    const int C   = (a.positions[q] + 1) >> 2;
+    const int tail_len  = (a.positions[q] + 1) & 3;
+    const int bcnt      = total_b - (tail_len != 0);
+    const int n_splits  = w.num_splits;
+    const int partial   = w.partial_base + w.local_split;
+    const int blk_begin = n_splits == 1 ? 0 : (w.local_split * total_b) / n_splits;
+    const int blk_end   = n_splits == 1 ? total_b : ((w.local_split + 1) * total_b) / n_splits;
 
     extern __shared__ __align__(128) unsigned char smem[];
     auto* kv_dec = reinterpret_cast<std::uint16_t*>(smem);
@@ -758,24 +849,22 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
     const int table_row         = a.table_rows[seg];
     const std::int32_t* my_bids = a.block_ids + static_cast<std::int64_t>(q) * a.top_k;
 
-    // 100% register-resident tile metadata (lanes 0..7 in each warp, ZERO SMEM, ZERO barrier!)
+    // A warp resolves four consecutive eight-block MMA steps per page-table gather.
     auto resolve_meta_reg = [&](int b_base) -> CompactMetaReg {
         CompactMetaReg m{};
-        if (lane < kBlocksPerTile) {
-            const int nb = min(kBlocksPerTile, blk_end - b_base);
-            if (lane < nb) {
-                const int idx                = b_base + lane;
-                const bool is_tail           = (idx == bcnt);
-                const int g_blk              = is_tail ? C : __ldg(my_bids + idx);
-                const std::uint32_t p0_tok   = static_cast<std::uint32_t>(g_blk) * 4U;
-                const std::uint32_t page_idx = p0_tok >> a.main_desc.page_shift;
-                const std::uint64_t pg_off =
-                    resolve_logical_page_offset_any(a.main_desc, table_row, page_idx);
-                m.ptr  = (pg_off != context::kInvalidByteOffset)
-                             ? (a.main_desc.arena_base + pg_off)
-                             : nullptr;
-                m.tok0 = static_cast<std::uint16_t>(p0_tok & a.main_desc.page_mask);
-                m.len  = static_cast<std::uint8_t>(is_tail ? tail_len : 4);
+        if (lane < blk_end - b_base) {
+            const int idx                = b_base + lane;
+            const bool is_tail           = (idx == bcnt);
+            const int g_blk              = is_tail ? C : __ldg(my_bids + idx);
+            const std::uint32_t p0_tok   = static_cast<std::uint32_t>(g_blk) * 4U;
+            const std::uint32_t page_idx = p0_tok >> a.main_desc.page_shift;
+            const std::uint64_t pg_off =
+                resolve_logical_page_offset_any(a.main_desc, table_row, page_idx);
+            if (pg_off != context::kInvalidByteOffset) {
+                m.ptr = a.main_desc.arena_base + pg_off;
+                const unsigned row =
+                    hkv * a.main_desc.block_tokens + (p0_tok & a.main_desc.page_mask);
+                m.row_len = (row << 3) | (is_tail ? tail_len : 4);
             }
         }
         return m;
@@ -789,7 +878,7 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
     CompactScaleReg k_sc{};
     if (blk_begin < blk_end) {
         cur_meta = resolve_meta_reg(blk_begin);
-        k_sc = qsa_stage_kv_async_64<Codec, false>(a, hkv, cur_meta, kv_dec, kv_raw, tid);
+        k_sc     = qsa_stage_kv_async_64<Codec, false>(a, cur_meta, kv_dec, kv_raw, tid);
     }
 
     const int src_lane      = lid * 8 + (gid >> 1);
@@ -804,10 +893,19 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
         }
         CompactScaleReg v_sc{};
         if constexpr (kCodecQuantized<Codec>()) {
-            v_sc = qsa_stage_kv_async_64<Codec, true>(a, hkv, cur_meta, kv_dec, kv_raw, tid);
+            v_sc = qsa_stage_kv_async_64<Codec, true>(a, cur_meta, kv_dec, kv_raw, tid);
         }
         CompactMetaReg nxt_meta{};
-        if (b0 + kBlocksPerTile < blk_end) { nxt_meta = resolve_meta_reg(b0 + kBlocksPerTile); }
+        if (b0 + kBlocksPerTile < blk_end) {
+            if ((b0 + kBlocksPerTile - blk_begin) & 31) {
+                const auto addr = reinterpret_cast<std::uintptr_t>(cur_meta.ptr);
+                nxt_meta.ptr    = reinterpret_cast<const std::uint8_t*>(
+                    __shfl_down_sync(0xffffffffU, addr, kBlocksPerTile));
+                nxt_meta.row_len = __shfl_down_sync(0xffffffffU, cur_meta.row_len, kBlocksPerTile);
+            } else {
+                nxt_meta = resolve_meta_reg(b0 + kBlocksPerTile);
+            }
+        }
 
         // Compute K * Q^T across kTiles (2 tiles = 32 keys for G==12, 1 tile = 16 keys for G<=8)
         float sc[kTiles][4]{};
@@ -826,19 +924,16 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
             }
         }
 
-        const auto cur_ptr_u = reinterpret_cast<std::uintptr_t>(cur_meta.ptr);
-        const int cur_len_i  = static_cast<int>(cur_meta.len);
+        const int cur_len_i  = static_cast<int>(cur_meta.row_len & 7U);
         float tmax[2]        = {-CUDART_INF_F, -CUDART_INF_F};
 #pragma unroll
         for (int kt = 0; kt < kTiles; ++kt) {
             const int k0   = (seq_w * kTiles + kt) * 16 + gid;
             const int k1   = k0 + 8;
-            const auto p0u = __shfl_sync(0xffffffffU, cur_ptr_u, k0 >> 2);
             const int l0i  = __shfl_sync(0xffffffffU, cur_len_i, k0 >> 2);
-            const auto p1u = __shfl_sync(0xffffffffU, cur_ptr_u, k1 >> 2);
             const int l1i  = __shfl_sync(0xffffffffU, cur_len_i, k1 >> 2);
-            const bool v0  = (p0u != 0U) && ((k0 & 3) < l0i);
-            const bool v1  = (p1u != 0U) && ((k1 & 3) < l1i);
+            const bool v0  = ((k0 & 3) < l0i);
+            const bool v1  = ((k1 & 3) < l1i);
             if (!v0) {
                 sc[kt][0] = -CUDART_INF_F;
                 sc[kt][1] = -CUDART_INF_F;
@@ -904,11 +999,11 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
             qsa_expand_kv_from_raw_64<Codec, true>(kv_raw, kv_dec, v_sc, tid);
             __syncthreads();
             if (b0 + kBlocksPerTile < blk_end) {
-                k_sc = qsa_stage_kv_async_64<Codec, false>(a, hkv, nxt_meta, kv_dec, kv_raw, tid);
+                k_sc = qsa_stage_kv_async_64<Codec, false>(a, nxt_meta, kv_dec, kv_raw, tid);
             }
         } else {
             __syncthreads();
-            (void)qsa_stage_kv_async_64<Codec, true>(a, hkv, cur_meta, kv_dec, kv_raw, tid);
+            (void)qsa_stage_kv_async_64<Codec, true>(a, cur_meta, kv_dec, kv_raw, tid);
             common::cp_wait<0>();
             __syncthreads();
         }
@@ -935,7 +1030,7 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
         if constexpr (!kCodecQuantized<Codec>()) {
             __syncthreads();
             if (b0 + kBlocksPerTile < blk_end) {
-                (void)qsa_stage_kv_async_64<Codec, false>(a, hkv, nxt_meta, kv_dec, kv_raw, tid);
+                (void)qsa_stage_kv_async_64<Codec, false>(a, nxt_meta, kv_dec, kv_raw, tid);
             }
         }
         cur_meta = nxt_meta;
@@ -957,8 +1052,7 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
                 if (n_splits > 1) {
                     if (gid == 0) {
                         const std::int64_t slot =
-                            (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads +
-                            first_qh + h;
+                            static_cast<std::int64_t>(partial) * a.geom.query_heads + first_qh + h;
                         a.ws_ml[slot * 2 + 0] = m_head[j];
                         a.ws_ml[slot * 2 + 1] = l_head[j];
                     }
@@ -989,7 +1083,7 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
             const float4 a1 = common::load_vec<float4>(sp + 4);
             if (n_splits > 1) {
                 const std::int64_t slot =
-                    (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads + qh_id;
+                    static_cast<std::int64_t>(partial) * a.geom.query_heads + qh_id;
                 float* dst = a.ws_acc + slot * kD + d0;
                 common::store_vec(dst, a0);
                 common::store_vec(dst + 4, a1);
@@ -1085,7 +1179,7 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
             }
             if (n_splits > 1) {
                 const std::int64_t slot =
-                    (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads + qh_id;
+                    static_cast<std::int64_t>(partial) * a.geom.query_heads + qh_id;
                 float* dst = a.ws_acc + slot * kD + d0;
                 common::store_vec(dst, make_float4(vals[0], vals[1], vals[2], vals[3]));
                 common::store_vec(dst + 4, make_float4(vals[4], vals[5], vals[6], vals[7]));
@@ -1123,8 +1217,13 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
             }
         }
     }
+}
 
-    if (n_splits > 1 && tid == 0) { pdl::trigger_dependents(); }
+template <common::KvCodecKind Codec, int G, bool OnlyFallback>
+__global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
+    const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+    qsa_visit_workers<OnlyFallback>(
+        a, [&](StatelessWorkerSlice w, int hkv) { qsa_compact_worker<Codec, G>(a, w, hkv); });
 }
 
 // ============================================================================
@@ -1133,7 +1232,7 @@ __global__ __launch_bounds__(64, 4) void qsa_sparse_gqa_compact_kernel(
 //   (~112 regs -> 2-4 CTAs/SM = 16 warps/SM) and reuses dead kv_dec for partial
 //   QK score exchange (<= 48.5 KiB SMEM even at N=64 FP8 -> 2 CTAs/SM!).
 //   - Warps=4, N=32: Decode/short-Q (T=1..8) and small-SM random fallback
-//   - Warps=8, N=64: Large-SM random prefill fallback (OnlyFallback=true)
+//   - Warps=8, N=64: Large batches and prefill fallback on large chips
 // ============================================================================
 template <common::KvCodecKind Codec, int N>
 __host__ __device__ constexpr int qsa_split_d_smem_bytes() {
@@ -1143,9 +1242,9 @@ __host__ __device__ constexpr int qsa_split_d_smem_bytes() {
     return kDecBytes + (kTail > kMlBytes ? kTail : kMlBytes);
 }
 
-template <common::KvCodecKind Codec, int Warps, int N, bool IsRagged, bool OnlyFallback>
-__global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_gqa_split_d_kernel(
-    const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+template <common::KvCodecKind Codec, int Warps, int N>
+__device__ __forceinline__ void qsa_split_d_worker(const QsaSparseGqaLaunchArgs& a,
+                                                   StatelessWorkerSlice w, int hkv) {
     static_assert(Warps == 4 || Warps == 8);
     static_assert((Warps == 4 && N == 32) || (Warps == 8 && N == 64));
     constexpr int G              = 8;
@@ -1165,108 +1264,25 @@ __global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_g
     const int gid    = lane >> 2;
     const int lid    = lane & 3;
 
-    const int Q = a.is_ragged ? a.tokens : (a.tokens * a.batch);
-    int q       = 0;
-    int hkv     = 0;
-    int split   = 0;
-    if constexpr (OnlyFallback) {
-        q                   = static_cast<int>(blockIdx.x);
-        split               = static_cast<int>(blockIdx.y);
-        hkv                 = static_cast<int>(blockIdx.z);
-        const auto* tiles   = static_cast<const QsaUnionTile*>(a.ws_union_tiles);
-        int tile_idx        = 0;
-        if constexpr (IsRagged) {
-            tile_idx = q >> 3;
-        } else {
-            const int b = q / a.tokens;
-            const int t = q - b * a.tokens;
-            tile_idx    = b * ((a.tokens + 7) >> 3) + (t >> 3);
-        }
-        if (tiles[tile_idx].kind != QsaUnionTile::kKindFallback) { return; }
-    } else {
-        const int qh_pair = static_cast<int>(blockIdx.x) / a.max_splits_q;
-        split             = static_cast<int>(blockIdx.x) - qh_pair * a.max_splits_q;
-        q                 = qh_pair / a.geom.kv_heads;
-        hkv               = qh_pair - q * a.geom.kv_heads;
-    }
-    if (q >= Q || hkv >= a.geom.kv_heads) { return; }
-
-    int seg = 0;
-    if constexpr (IsRagged) {
-        seg = locate_ragged_seq_gqa(a.cu_seqlens, a.num_seqs, q);
-    } else {
-        seg         = q / a.tokens;
-        const int t = q - seg * a.tokens;
-        if (a.valid_cols != nullptr && t >= a.valid_cols[seg]) {
-            if (a.max_splits_q > 1 && split == 0 && tid == 0) {
-                for (int h = 0; h < G; ++h) {
-                    const std::int64_t slot0 =
-                        (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads +
-                        hkv * G + h;
-                    a.ws_ml[slot0 * 2 + 1] = -1.0F;
-                }
-            }
-            if (a.max_splits_q > 1 && tid == 0) { pdl::trigger_dependents(); }
-            return;
-        }
-    }
-
-    const int pos      = a.positions[q];
+    const int q        = w.batch;
     const int first_qh = hkv * G;
-    if (pos < 0) {
-        if (split == 0) {
-            auto* ob = static_cast<__nv_bfloat16*>(a.out) +
-                       (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
-            for (int i = tid; i < G * (kD / 8); i += kThreads) {
-                common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
-            }
-            if (a.max_splits_q > 1 && tid < G) {
-                const std::int64_t slot0 =
-                    (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads +
-                    first_qh + tid;
-                a.ws_ml[slot0 * 2 + 1] = -1.0F;
-            }
-        }
-        if (a.max_splits_q > 1 && tid == 0) { pdl::trigger_dependents(); }
-        return;
-    }
-
-    const int C        = (pos + 1) / 4;
-    const int tail_len = (pos + 1) & 3;
-    const int bcnt     = min(a.top_k, min(C, a.block_counts[q]));
-    const int total_b  = bcnt + (tail_len > 0 ? 1 : 0);
-    const int n_splits = a.max_splits_q;
-    const int min_blk  = (n_splits > 32) ? 8 : 16;
-    const int eff_splits =
-        (OnlyFallback || n_splits <= 1)
-            ? n_splits
-            : ((total_b <= min_blk) ? 1 : min(n_splits, (total_b + min_blk - 1) / min_blk));
-    if (split >= eff_splits) {
-        if (n_splits > 1 && tid == 0) { pdl::trigger_dependents(); }
-        return;
-    }
-
-    const int blk_begin = (eff_splits > 1) ? ((split * total_b) / eff_splits) : 0;
-    const int blk_end   = (eff_splits > 1) ? (((split + 1) * total_b) / eff_splits) : total_b;
-    if (blk_begin >= blk_end) {
-        if (n_splits > 1) {
-            if (tid < G) {
-                const std::int64_t slot =
-                    (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads +
-                    first_qh + tid;
-                a.ws_ml[slot * 2 + 0] = -CUDART_INF_F;
-                a.ws_ml[slot * 2 + 1] = 0.0F;
-            }
-            if (tid == 0) { pdl::trigger_dependents(); }
-        } else {
-            auto* ob = static_cast<__nv_bfloat16*>(a.out) +
-                       (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
-            for (int i = tid; i < G * (kD / 8); i += kThreads) {
-                common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
-            }
+    const int total_b  = qsa_blocks(a, q);
+    if (!total_b) {
+        auto* ob = static_cast<__nv_bfloat16*>(a.out) +
+                   (static_cast<std::int64_t>(q) * a.geom.query_heads + first_qh) * kD;
+        for (int i = tid; i < G * (kD / 8); i += kThreads) {
+            common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
         }
         return;
     }
+    const int seg = a.is_ragged ? locate_ragged_seq_gqa(a.cu_seqlens, a.num_seqs, q) : q / a.tokens;
+    const int C   = (a.positions[q] + 1) >> 2;
+    const int tail_len  = (a.positions[q] + 1) & 3;
+    const int bcnt      = total_b - (tail_len != 0);
+    const int n_splits  = w.num_splits;
+    const int partial   = w.partial_base + w.local_split;
+    const int blk_begin = n_splits == 1 ? 0 : (w.local_split * total_b) / n_splits;
+    const int blk_end   = n_splits == 1 ? total_b : ((w.local_split + 1) * total_b) / n_splits;
 
     extern __shared__ __align__(128) unsigned char smem[];
     auto* kv_dec = reinterpret_cast<std::uint16_t*>(smem);
@@ -1532,7 +1548,7 @@ __global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_g
         }
         if (n_splits > 1) {
             const std::int64_t slot =
-                (static_cast<std::int64_t>(q) * n_splits + split) * a.geom.query_heads + qh_id;
+                static_cast<std::int64_t>(partial) * a.geom.query_heads + qh_id;
             float* dst = a.ws_acc + slot * kD + d0;
             common::store_vec(dst, make_float4(vals[0], vals[1], vals[2], vals[3]));
             common::store_vec(dst + 4, make_float4(vals[4], vals[5], vals[6], vals[7]));
@@ -1569,8 +1585,14 @@ __global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_g
                                               common::pack_bf16x2(vals[6], vals[7])));
         }
     }
+}
 
-    if (n_splits > 1 && tid == 0) { pdl::trigger_dependents(); }
+template <common::KvCodecKind Codec, int Warps, int N, bool OnlyFallback>
+__global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_gqa_split_d_kernel(
+    const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+    qsa_visit_workers<OnlyFallback>(a, [&](StatelessWorkerSlice w, int hkv) {
+        qsa_split_d_worker<Codec, Warps, N>(a, w, hkv);
+    });
 }
 
 // ============================================================================
@@ -1579,7 +1601,7 @@ __global__ __launch_bounds__(Warps * 32, (Warps == 8) ? 2 : 3) void qsa_sparse_g
 //   - Dimension-parallel 4-warp merge (4 blocks/head for !HadV, 1 block/head for HadV)
 //     for small Q (up to 16x higher merge parallelism on decode!)
 // ============================================================================
-template <bool IsUnionSplit, bool HadV>
+template <bool Single, bool HadV>
 __global__ __launch_bounds__(128) void qsa_sparse_gqa_dim_merge_kernel(
     const __grid_constant__ QsaSparseGqaLaunchArgs a) {
     constexpr int kD = 256;
@@ -1592,20 +1614,13 @@ __global__ __launch_bounds__(128) void qsa_sparse_gqa_dim_merge_kernel(
 
     pdl::wait_for_dependencies();
 
-    const std::int64_t slot0 =
-        (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads + h;
-    if (a.ws_ml[slot0 * 2 + 1] < 0.0F) { return; }
-
-    int eff_splits = a.max_splits_q;
-    if constexpr (!IsUnionSplit) {
-        const int pos        = a.positions[q];
-        const int C          = (pos >= 0) ? ((pos + 1) / 4) : 0;
-        const int tail_len   = (pos >= 0) ? ((pos + 1) - 4 * C) : 0;
-        const int blk_cnt    = min(a.top_k, max(0, a.block_counts[q]));
-        const int total_blks = blk_cnt + (tail_len > 0 ? 1 : 0);
-        const int min_blk    = (a.max_splits_q > 32) ? 8 : 16;
-        eff_splits = (total_blks <= min_blk) ? 1 : min(a.max_splits_q, (total_blks + min_blk - 1) / min_blk);
-    }
+    const auto row =
+        Single
+            ? StatelessRowSplit{0, qsa_valid(a, 0) ? qsa_single_count(a, qsa_blocks(a, 0)) : 0, 0}
+            : qsa_merge_row<false>(a, q);
+    const int eff_splits = row.count;
+    if (eff_splits <= 1) { return; }
+    const std::int64_t slot0 = static_cast<std::int64_t>(row.offset) * a.geom.query_heads + h;
 
     // All 4 warps compute global m_all across eff_splits in parallel via warp_max + SMEM
     float m_local = -CUDART_INF_F;
@@ -1727,25 +1742,24 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
     constexpr int kD = 256;
     const int lane   = static_cast<int>(threadIdx.x);
     const int qh_idx = static_cast<int>(blockIdx.x);
-    const int q      = qh_idx / a.geom.query_heads;
+    int q            = qh_idx / a.geom.query_heads;
     const int h      = qh_idx % a.geom.query_heads;
 
     pdl::wait_for_dependencies();
-
-    const std::int64_t slot0 =
-        (static_cast<std::int64_t>(q) * a.max_splits_q) * a.geom.query_heads + h;
-    if (a.ws_ml[slot0 * 2 + 1] < 0.0F) { return; }
-
-    int eff_splits = a.max_splits_q;
-    if constexpr (!IsUnionSplit) {
-        const int pos        = a.positions[q];
-        const int C          = (pos >= 0) ? ((pos + 1) / 4) : 0;
-        const int tail_len   = (pos >= 0) ? ((pos + 1) - 4 * C) : 0;
-        const int blk_cnt    = min(a.top_k, max(0, a.block_counts[q]));
-        const int total_blks = blk_cnt + (tail_len > 0 ? 1 : 0);
-        const int min_blk    = (a.max_splits_q > 32) ? 8 : 16;
-        eff_splits = (total_blks <= min_blk) ? 1 : min(a.max_splits_q, (total_blks + min_blk - 1) / min_blk);
+    StatelessRowSplit row{};
+    if (IsUnionSplit && a.pool_splits) {
+        const int n = a.hdr->num_fallback_q;
+        if (q >= n) { return; }
+        const int quota = qsa_fallback_quota(a, n);
+        row.offset      = q * quota;
+        q               = a.fallback_q_ids[q];
+        row.count       = qsa_fallback_count(quota, qsa_blocks(a, q));
+    } else {
+        row = qsa_merge_row<IsUnionSplit>(a, q);
     }
+    const int eff_splits = row.count;
+    if (eff_splits <= 1) { return; }
+    const std::int64_t slot0 = static_cast<std::int64_t>(row.offset) * a.geom.query_heads + h;
 
     float m_all = -CUDART_INF_F;
     for (int sp = 0; sp < eff_splits; ++sp) {
@@ -1781,7 +1795,7 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
     if (a.hadamard_v) { hadamard_d256_warp_contiguous(vals, lane); }
 
     const auto* gate = static_cast<const __nv_bfloat16*>(a.output_gate) +
-                       static_cast<std::int64_t>(qh_idx) * kD + d0;
+                       (static_cast<std::int64_t>(q) * a.geom.query_heads + h) * kD + d0;
     const uint4 graw = common::load_vec<uint4>(gate);
     const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
     const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
@@ -1796,7 +1810,8 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
     vals[6] *= common::sigmoid(g3.x);
     vals[7] *= common::sigmoid(g3.y);
 
-    auto* out = static_cast<__nv_bfloat16*>(a.out) + static_cast<std::int64_t>(qh_idx) * kD + d0;
+    auto* out = static_cast<__nv_bfloat16*>(a.out) +
+                (static_cast<std::int64_t>(q) * a.geom.query_heads + h) * kD + d0;
     common::store_vec(out, make_uint4(common::pack_bf16x2(vals[0], vals[1]),
                                       common::pack_bf16x2(vals[2], vals[3]),
                                       common::pack_bf16x2(vals[4], vals[5]),
@@ -1804,10 +1819,53 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
 }
 
 // ============================================================================
-// REGIME 2: Prefill Double-Buffered union8 / sub4 / dense MMA Pipeline
-//   Kernel 2A: Classify each 8-query tile on device (Graph-safe, zero ContextBucket!)
-//   Kernel 2B: 8-warp (1 warp per query) double-buffered K<->V MMA with 8x KV reuse!
+// REGIME 2: Sequence-aligned Union8 / Sub4 prefill with compact fallback.
 // ============================================================================
+// Keep the plan contiguous in the unused end of the tile reservation. This
+// avoids scattering three small stores every 20 KiB from a single CTA.
+struct alignas(16) QsaTileRange {
+    int start;
+    int count;
+    int table_row;
+};
+
+static_assert(sizeof(QsaUnionTile) + sizeof(QsaTileRange) <= common::kQsaUnionTileMaxBytes);
+
+__device__ __forceinline__ QsaTileRange* qsa_tile_ranges(const QsaSparseGqaLaunchArgs& a) {
+    auto* tiles = static_cast<QsaUnionTile*>(a.ws_union_tiles);
+    return reinterpret_cast<QsaTileRange*>(tiles + a.max_tiles);
+}
+
+// One warp per segment. A long segment needs one reservation regardless of its length.
+__global__ void
+qsa_build_ragged_union_plan_kernel(const __grid_constant__ QsaSparseGqaLaunchArgs a) {
+    __shared__ int tiles, fallback;
+    if (!threadIdx.x) { tiles = fallback = 0; }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    for (int s = threadIdx.x >> 5; s < a.num_seqs; s += blockDim.x >> 5) {
+        const int begin = a.cu_seqlens[s], end = a.cu_seqlens[s + 1];
+        const int len = end - begin;
+        const int row = a.table_rows[s];
+        if (len <= 2) {
+            const int base = __shfl_sync(0xffffffffU, lane ? 0 : atomicAdd(&fallback, len), 0);
+            if (lane < len) { a.fallback_q_ids[base + lane] = begin + lane; }
+        } else {
+            const int n    = (len + 7) >> 3;
+            const int base = __shfl_sync(0xffffffffU, lane ? 0 : atomicAdd(&tiles, n), 0);
+            for (int i = lane; i < n; i += 32) {
+                qsa_tile_ranges(a)[base + i] = {begin + 8 * i, min(8, len - 8 * i), row};
+            }
+        }
+    }
+    __syncthreads();
+    if (!threadIdx.x) {
+        a.hdr->workers        = 0;
+        a.hdr->num_tiles      = tiles;
+        a.hdr->num_fallback_q = fallback;
+    }
+}
+
 template <bool IsRagged>
 __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
     const __grid_constant__ QsaSparseGqaLaunchArgs a) {
@@ -1818,65 +1876,65 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
     const int tile_idx   = static_cast<int>(blockIdx.x);
     auto& tile           = static_cast<QsaUnionTile*>(a.ws_union_tiles)[tile_idx];
 
-    int q_start = 0;
-    int q_count = 0;
-    int seg     = 0;
-    bool cross_seg = false;
-    if constexpr (!IsRagged) {
+    int q_start, q_count;
+    if constexpr (IsRagged) {
+        if (tile_idx >= a.hdr->num_tiles) {
+            if (!tid) { pdl::trigger_dependents(); }
+            return;
+        }
+        const auto range = qsa_tile_ranges(a)[tile_idx];
+        q_start          = range.start;
+        q_count          = range.count;
+        if (!tid) { tile.table_row = range.table_row; }
+    } else {
         const int tiles_per_b = (a.tokens + 7) / 8;
-        seg                   = tile_idx / tiles_per_b;
+        const int seg         = tile_idx / tiles_per_b;
         const int t0          = (tile_idx % tiles_per_b) * 8;
-        const int lim =
-            (a.valid_cols != nullptr) ? min(a.tokens, max(0, a.valid_cols[seg])) : a.tokens;
+        const int lim         = a.valid_cols ? min(a.tokens, a.valid_cols[seg]) : a.tokens;
         q_start = seg * a.tokens + t0;
         q_count = max(0, min(8, lim - t0));
-    } else {
-        q_start = tile_idx * 8;
-        q_count = max(0, min(8, a.tokens - q_start));
-        if (q_count > 0) {
-            seg = locate_ragged_seq_gqa(a.cu_seqlens, a.num_seqs, q_start);
-            if (q_start + q_count > a.cu_seqlens[seg + 1]) { cross_seg = true; }
+        if (!tid) { tile.table_row = q_count ? a.table_rows[seg] : 0; }
+        if (a.union_counts && tid >= q_count && tid < min(8, a.tokens - t0)) {
+            a.union_counts[q_start + tid] = 0;
         }
     }
-
-    if (tid == 0) {
-        tile.q_start   = q_start;
-        tile.q_count   = q_count;
-        tile.table_row = (q_count > 0 && !cross_seg) ? a.table_rows[seg] : 0;
+    if (!tid) {
+        tile.q_start    = q_start;
+        tile.q_count    = q_count;
         tile.live_mask = 0;
-        tile.count     = 0;
-        tile.sub_count[0] = 0;
-        tile.sub_count[1] = 0;
+        tile.eff_splits = 1;
     }
-    if (cross_seg) {
-        if (tid == 0) { tile.kind = QsaUnionTile::kKindFallback; }
-        if (tid == 0) { pdl::trigger_dependents(); }
-        return;
-    }
+    auto enqueue = [&] {
+        tile.kind      = QsaUnionTile::kKindFallback;
+        const int base = atomicAdd(&a.hdr->num_fallback_q, q_count);
+        for (int i = 0; i < q_count; ++i) { a.fallback_q_ids[base + i] = q_start + i; }
+        pdl::trigger_dependents();
+    };
+    auto finish = [&](int kind, int blocks) {
+        tile.kind       = kind;
+        const int count = min(a.union_splits, max(1, (blocks + 31) / 32));
+        tile.eff_splits = count;
+        if (a.union_counts) {
+            for (int i = 0; i < q_count; ++i) {
+                a.union_counts[q_start + i] = (tile.live_mask & (1U << i)) ? count : 0;
+            }
+        }
+        pdl::trigger_dependents();
+    };
 
     const bool my_live = (m < q_count) && (a.positions[q_start + m] >= 0);
     const int pos      = my_live ? a.positions[q_start + m] : -1;
-    const int C        = my_live ? ((pos + 1) / 4) : 0;
-    const int tail_len = my_live ? ((pos + 1) - 4 * C) : 0;
-    const int bcnt     = my_live ? min(a.top_k, max(0, a.block_counts[q_start + m])) : 0;
+    const int C        = (pos + 1) / 4;
+    const int tail_len = (pos + 1) & 3;
+    const int bcnt     = my_live ? min(C, min(a.top_k, max(0, a.block_counts[q_start + m]))) : 0;
 
-    const unsigned any_live = __syncthreads_or(my_live ? 1 : 0);
-    if (!any_live) {
-        if (tid == 0) {
-            tile.kind = QsaUnionTile::kKindEmpty;
-            pdl::trigger_dependents();
-        }
+    if (!__syncthreads_or(my_live)) {
+        if (!tid) { finish(QsaUnionTile::kKindEmpty, 0); }
         return;
     }
 
-    // Check Dense fast path: every live query has bcnt == C and pos + 1 <= 2048 and standard blocks 0..C-1?
-    // Wait: to be 100% safe even if caller passes custom block_ids with bcnt == C, only take Dense
-    // when block_ids are NOT permuted OR just run Union8 (which takes ~1 us and is ALWAYS exact for any block_ids!).
-    // Wait: Union8 handles C <= 512 trivially in 1 hash pass AND verifies exact block_ids! Let's run Union8 -> Sub4 -> Fallback!
-
     __shared__ int h_ids[kSlots];
     __shared__ unsigned h_masks[kSlots];
-    __shared__ int h_used;
     __shared__ int h_written;
     __shared__ unsigned s_live_mask;
 
@@ -1886,7 +1944,6 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
             h_masks[i] = 0U;
         }
         if (tid == 0) {
-            h_used    = 0;
             h_written = 0;
         }
         __syncthreads();
@@ -1902,47 +1959,73 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
         my_live ? (a.block_ids + static_cast<std::int64_t>(q_start + m) * a.top_k) : nullptr;
     const int my_total = bcnt + (tail_len > 0 ? 1 : 0);
 
-    bool overflow = false;
-    for (int base = 0; base < a.top_k + 1; base += 32) {
-        const int i = base + lane;
-        if (my_live && i < my_total) {
-            const bool is_tail  = (i == bcnt);
-            const int id        = is_tail ? C : __ldg(my_bids + i);
-            const unsigned mask = (0x01010101U << m) &
-                                  (is_tail ? (~0U >> ((4 - tail_len) * 8)) : ~0U);
-            unsigned slot = (static_cast<unsigned>(id) * 2654435761U) >> 20;
-            for (;;) {
-                const int prior = atomicCAS(&h_ids[slot], -1, id);
-                if (prior == -1 || prior == id) {
-                    if (prior == -1) { atomicAdd(&h_used, 1); }
-                    atomicOr(&h_masks[slot], mask);
-                    break;
-                }
-                slot = (slot + 1U) & (kSlots - 1U);
+    // Fetch independent cache lines together. A round may insert at most
+    // 4 * 256 IDs before the next overflow check, well below the hash capacity.
+    auto collect = [&](bool active, int bit, int limit) {
+        constexpr int kFetch = 4;
+        static_assert(QsaUnionTile::kUnionLimit + kFetch * 256 < kSlots);
+        int used = 0;
+        for (int base = 0; base <= a.top_k; base += 32 * kFetch) {
+            int ids[kFetch];
+#pragma unroll
+            for (int r = 0; r < kFetch; ++r) {
+                const int i = base + r * 32 + lane;
+                ids[r]      = active && i < bcnt ? __ldg(my_bids + i) : C;
             }
+            unsigned inserted = 0;
+#pragma unroll
+            for (int r = 0; r < kFetch; ++r) {
+                const int i = base + r * 32 + lane;
+                if (active && i < my_total) {
+                    const unsigned mask =
+                        (0x01010101U << bit) & (i == bcnt ? (~0U >> ((4 - tail_len) * 8)) : ~0U);
+                    const int id  = ids[r];
+                    unsigned slot = (static_cast<unsigned>(id) * 2654435761U) >> 20;
+                    for (;;) {
+                        const int prior = atomicCAS(&h_ids[slot], -1, id);
+                        if (prior == -1 || prior == id) {
+                            if (prior == -1) { inserted |= 1U << r; }
+                            atomicOr(&h_masks[slot], mask);
+                            break;
+                        }
+                        slot = (slot + 1U) & (kSlots - 1U);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < kFetch; ++r) { used += __syncthreads_count((inserted >> r) & 1U); }
+            if (used > limit) { return false; }
         }
-        __syncthreads();
-        if (h_used > QsaUnionTile::kUnionLimit) {
-            overflow = true;
-            break;
-        }
-        __syncthreads();
-    }
+        return true;
+    };
 
-    if (!overflow) {
+    auto emit = [&](int offset) {
         for (int i = tid; i < kSlots; i += 256) {
             const int id = h_ids[i];
+            const unsigned active = __ballot_sync(0xffffffffU, id != -1);
+            const int base =
+                __shfl_sync(0xffffffffU, lane ? 0 : atomicAdd(&h_written, __popc(active)), 0);
             if (id != -1) {
-                const int dst    = atomicAdd(&h_written, 1);
-                tile.ids[dst]    = id;
-                tile.masks[dst]  = h_masks[i];
+                const int dst   = offset + base + __popc(active & ((1U << lane) - 1));
+                tile.ids[dst]   = id;
+                tile.masks[dst] = h_masks[i];
             }
         }
         __syncthreads();
+    };
+    if (collect(my_live, m, QsaUnionTile::kUnionLimit)) {
+        emit(0);
         if (tid == 0) {
-            tile.kind  = QsaUnionTile::kKindUnion8;
             tile.count = h_written;
-            pdl::trigger_dependents();
+            // An underfilled Split-D prefill can expose eight times as many
+            // direct writers by scheduling short rows independently. The
+            // short rows still have one split and never touch partials.
+            if (a.union_splits == common::kQsaMaxUnionSplits && h_written <= 32 &&
+                a.geom.query_heads == 8 * a.geom.kv_heads) {
+                enqueue();
+            } else {
+                finish(QsaUnionTile::kKindUnion8, h_written);
+            }
         }
         return;
     }
@@ -1953,65 +2036,28 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
         for (int half = 0; half < 2; ++half) {
             clear_hash();
             const bool in_half = my_live && ((m >> 2) == half);
-            const int m_sub    = m & 3;
-            bool h_over        = false;
-            for (int base = 0; base < a.top_k + 1; base += 32) {
-                const int i = base + lane;
-                if (in_half && i < my_total) {
-                    const bool is_tail  = (i == bcnt);
-                    const int id        = is_tail ? C : __ldg(my_bids + i);
-                    const unsigned mask = (0x01010101U << m_sub) &
-                                          (is_tail ? (~0U >> ((4 - tail_len) * 8)) : ~0U);
-                    unsigned slot = (static_cast<unsigned>(id) * 2654435761U) >> 20;
-                    for (;;) {
-                        const int prior = atomicCAS(&h_ids[slot], -1, id);
-                        if (prior == -1 || prior == id) {
-                            if (prior == -1) { atomicAdd(&h_used, 1); }
-                            atomicOr(&h_masks[slot], mask);
-                            break;
-                        }
-                        slot = (slot + 1U) & (kSlots - 1U);
-                    }
-                }
-                __syncthreads();
-                if (h_used > QsaUnionTile::kSubLimit) {
-                    h_over = true;
-                    break;
-                }
-                __syncthreads();
-            }
-            if (h_over) {
+            if (!collect(in_half, m & 3, QsaUnionTile::kSubLimit)) {
                 sub_ok = false;
                 break;
             }
-            const int off = half * QsaUnionTile::kSubLimit;
-            for (int i = tid; i < kSlots; i += 256) {
-                const int id = h_ids[i];
-                if (id != -1) {
-                    const int dst         = atomicAdd(&h_written, 1);
-                    tile.ids[off + dst]   = id;
-                    tile.masks[off + dst] = h_masks[i];
-                }
-            }
-            __syncthreads();
+            emit(half * QsaUnionTile::kSubLimit);
             if (tid == 0) { tile.sub_count[half] = h_written; }
             __syncthreads();
         }
     }
 
     if (tid == 0) {
-        tile.kind = sub_ok ? QsaUnionTile::kKindSub4 : QsaUnionTile::kKindFallback;
-        pdl::trigger_dependents();
+        if (sub_ok) {
+            finish(QsaUnionTile::kKindSub4, max(tile.sub_count[0], tile.sub_count[1]));
+        } else {
+            enqueue();
+        }
     }
 }
 
 // ============================================================================
-// Kernel 2B: Zero-Spill Full-8-Query Prefill Union MMA Kernel
-//   - G <= 8: 256 threads (4 query-pairs x 2 D-slices), 2 CTAs/SM (<= 48.5 KiB SMEM),
-//             ks=0..3 in qf[4][4] registers + ks=4..7 in 16 KiB q_smem_hi!
-//   - G == 12: 512 threads (8 queries x 2 D-slices), 1 CTA/SM (16 warps/SM, <= 96.5 KiB),
-//              all 96 Q rows in 48 KiB q_smem -> 0 Q registers, 1x union KV load!
-//   - Zero register spills (STACK=0), bank-conflict-free FP8/Int8 SMEM expand.
+// Union MMA. Two warps cooperate across the head dimension. For G <= 8
+// they cover a pair of queries, and for G == 12 they cover a single query.
 // ============================================================================
 template <common::KvCodecKind Codec, int G>
 __host__ __device__ constexpr int qsa_union_smem_bytes() {
@@ -2054,67 +2100,36 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
     const int tile_idx = static_cast<int>(blockIdx.x);
     const int hkv      = static_cast<int>(blockIdx.y);
     const int s_idx    = static_cast<int>(blockIdx.z);
-    const int split_u  = static_cast<int>(gridDim.z);
     const int first_qh = hkv * G;
-
+    if (a.is_ragged && tile_idx >= a.hdr->num_tiles) {
+        if (!tid) { pdl::trigger_dependents(); }
+        return;
+    }
     const auto& tile = static_cast<const QsaUnionTile*>(a.ws_union_tiles)[tile_idx];
-    if (tile.kind == QsaUnionTile::kKindFallback) { return; }
+    const int split_u = tile.eff_splits;
+    if (tile.kind == QsaUnionTile::kKindFallback || s_idx >= split_u) {
+        if (!tid) { pdl::trigger_dependents(); }
+        return;
+    }
 
     const int q_lo_idx = kPack2Q ? (2 * qp) : qp;
     const int q_hi_idx = kPack2Q ? (2 * qp + 1) : qp;
     const int q_lo_abs = tile.q_start + q_lo_idx;
     const int q_hi_abs = tile.q_start + q_hi_idx;
 
-    const int tile_span = a.is_ragged
-                              ? min(8, a.tokens - tile.q_start)
-                              : min(8, a.tokens - (tile.q_start % a.tokens));
-
-    if (tile.kind == QsaUnionTile::kKindEmpty) {
-        if (s_idx == 0) {
-            for (int m = 0; m < tile_span; ++m) {
-                const int q_abs = tile.q_start + m;
-                if (m < tile.q_count) {
-                    auto* ob = static_cast<__nv_bfloat16*>(a.out) +
-                               (static_cast<std::int64_t>(q_abs) * a.geom.query_heads + first_qh) *
-                                   kD;
-                    for (int i = tid; i < G * (kD / 8); i += kThreads) {
-                        common::store_vec(ob + i * 8, make_uint4(0, 0, 0, 0));
-                    }
-                }
-                if (split_u > 1 && tid < G) {
-                    const std::int64_t slot0 =
-                        (static_cast<std::int64_t>(q_abs) * a.max_splits_q) * a.geom.query_heads +
-                        first_qh + tid;
-                    a.ws_ml[slot0 * 2 + 1] = -1.0F;
-                }
-            }
-        }
-        return;
-    }
-
     const bool live_lo = ((tile.live_mask >> q_lo_idx) & 1U) != 0U;
     const bool live_hi = kPack2Q ? (((tile.live_mask >> q_hi_idx) & 1U) != 0U) : live_lo;
-
-    if (s_idx == 0) {
-        for (int m = warp; m < tile_span; m += kWarps) {
-            if (m >= tile.q_count || (((tile.live_mask >> m) & 1U) == 0U)) {
-                const int q_abs = tile.q_start + m;
-                if (m < tile.q_count) {
-                    auto* ob = static_cast<__nv_bfloat16*>(a.out) +
-                               (static_cast<std::int64_t>(q_abs) * a.geom.query_heads + first_qh) *
-                                   kD;
-                    for (int h = 0; h < G; ++h) {
-                        common::store_vec(ob + h * kD + lane * 8, make_uint4(0, 0, 0, 0));
-                    }
-                }
-                if (split_u > 1 && lane < G) {
-                    const std::int64_t slot0 =
-                        (static_cast<std::int64_t>(q_abs) * a.max_splits_q) * a.geom.query_heads +
-                        first_qh + lane;
-                    a.ws_ml[slot0 * 2 + 1] = -1.0F;
-                }
-            }
+    if (s_idx == 0 && warp < tile.q_count && !(tile.live_mask & (1U << warp))) {
+        auto* ob =
+            static_cast<__nv_bfloat16*>(a.out) +
+            (static_cast<std::int64_t>(tile.q_start + warp) * a.geom.query_heads + first_qh) * kD;
+        for (int h = 0; h < G; ++h) {
+            common::store_vec(ob + h * kD + lane * 8, make_uint4(0, 0, 0, 0));
         }
+    }
+    if (tile.kind == QsaUnionTile::kKindEmpty) {
+        if (!tid) { pdl::trigger_dependents(); }
+        return;
     }
 
     extern __shared__ __align__(128) unsigned char smem[];
@@ -2135,6 +2150,10 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
     auto* mask_all            = reinterpret_cast<std::uint32_t*>(tok0_all + 16);
     void* sm_sc               = meta_base + 256;
 
+    // Quantized KV leaves room for two 16-wide Q fragments per warp.
+    // Stage them in 8 KiB to relieve register pressure at two CTAs per SM.
+    constexpr bool kStageQ = kPack2Q && kCodecQuantized<Codec>();
+    __shared__ uint4 staged_q[kStageQ ? 2 * kThreads : 1];
     unsigned qf[(kRegKs > 0) ? kRegKs : 1][4];
     if constexpr (kPack2Q) {
         auto* q_lo_stage = kv_dec0; // 16 KiB temporary for ks=0..3
@@ -2188,6 +2207,13 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
                 common::smem_addr(q_lo_stage + (slice * 64 + r) * 64 +
                                   common::swizzle_xor_64(r, d_lo)));
         }
+        if constexpr (kStageQ) {
+#pragma unroll
+            for (int i = 2; i < 4; ++i) {
+                staged_q[(i - 2) * kThreads + tid] =
+                    make_uint4(qf[i][0], qf[i][1], qf[i][2], qf[i][3]);
+            }
+        }
         __syncthreads();
     } else {
         for (int row = warp; row < 96; row += kWarps) {
@@ -2221,7 +2247,6 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
         const bool act_lo    = pass_owns && live_lo;
         const bool act_hi    = pass_owns && live_hi;
         const int bit_lo     = is_sub4 ? (q_lo_idx & 3) : q_lo_idx;
-        const int bit_hi     = is_sub4 ? (q_hi_idx & 3) : q_hi_idx;
 
         const int blk_begin = (split_u > 1) ? ((s_idx * list_cnt) / split_u) : 0;
         const int blk_end   = (split_u > 1) ? (((s_idx + 1) * list_cnt) / split_u) : list_cnt;
@@ -2289,7 +2314,13 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
                     for (int ks = 0; ks < kHalfD / 16; ++ks) {
                         unsigned qa0, qa1, qa2, qa3;
                         if constexpr (kPack2Q) {
-                            if (ks < kRegKs) {
+                            if (kStageQ && ks >= 2 && ks < 4) {
+                                const uint4 qv = staged_q[(ks - 2) * kThreads + tid];
+                                qa0            = qv.x;
+                                qa1            = qv.y;
+                                qa2            = qv.z;
+                                qa3            = qv.w;
+                            } else if (ks < kRegKs) {
                                 qa0 = qf[ks][0];
                                 qa1 = qf[ks][1];
                                 qa2 = qf[ks][2];
@@ -2334,6 +2365,7 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
 
             unsigned pf[kPvKs][4]{};
             if (act_lo || act_hi) {
+                float4 scores[kQkNt];
                 float tmax[2] = {-CUDART_INF_F, -CUDART_INF_F};
 #pragma unroll
                 for (int nt = 0; nt < kQkNt; ++nt) {
@@ -2348,17 +2380,12 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
                     float s2               = mv.z + ov.z;
                     float s3               = mv.w + ov.w;
                     const int col0         = nt * 8 + (lane & 3) * 2;
-                    const int col1         = col0 + 1;
-                    const std::uint32_t m0 = m_cur[col0 >> 2] >> ((col0 & 3) * 8);
-                    const std::uint32_t m1 = m_cur[col1 >> 2] >> ((col1 & 3) * 8);
-                    const bool v0_lo       = act_lo && (((m0 >> bit_lo) & 1U) != 0U);
-                    const bool v1_lo       = act_lo && (((m1 >> bit_lo) & 1U) != 0U);
-                    const bool v0_hi       = act_hi && (((m0 >> bit_hi) & 1U) != 0U);
-                    const bool v1_hi       = act_hi && (((m1 >> bit_hi) & 1U) != 0U);
-                    if (!v0_lo) { s0 = -CUDART_INF_F; }
-                    if (!v1_lo) { s1 = -CUDART_INF_F; }
-                    if (!v0_hi) { s2 = -CUDART_INF_F; }
-                    if (!v1_hi) { s3 = -CUDART_INF_F; }
+                    const unsigned bits    = m_cur[col0 >> 2] >> ((col0 & 3) * 8 + bit_lo);
+                    if (!(bits & 1U)) { s0 = -CUDART_INF_F; }
+                    if (!(bits & 256U)) { s1 = -CUDART_INF_F; }
+                    if (!(bits & (kPack2Q ? 2U : 1U))) { s2 = -CUDART_INF_F; }
+                    if (!(bits & (kPack2Q ? 512U : 256U))) { s3 = -CUDART_INF_F; }
+                    scores[nt] = make_float4(s0, s1, s2, s3);
                     tmax[0] = fmaxf(tmax[0], fmaxf(s0, s1));
                     tmax[1] = fmaxf(tmax[1], fmaxf(s2, s3));
                 }
@@ -2388,24 +2415,15 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
                 float psum[2] = {0.0F, 0.0F};
 #pragma unroll
                 for (int nt = 0; nt < kQkNt; ++nt) {
-                    const float* mine =
-                        score_smem + (((qp * 2 + slice) * kQkNt + nt) * 32 + lane) * 4;
-                    const float* partner =
-                        score_smem + (((qp * 2 + (1 - slice)) * kQkNt + nt) * 32 + lane) * 4;
-                    const float4 mv        = common::load_vec<float4>(mine);
-                    const float4 ov        = common::load_vec<float4>(partner);
-                    const int col0         = nt * 8 + (lane & 3) * 2;
-                    const int col1         = col0 + 1;
-                    const std::uint32_t m0 = m_cur[col0 >> 2] >> ((col0 & 3) * 8);
-                    const std::uint32_t m1 = m_cur[col1 >> 2] >> ((col1 & 3) * 8);
-                    const bool v0_lo       = act_lo && (((m0 >> bit_lo) & 1U) != 0U);
-                    const bool v1_lo       = act_lo && (((m1 >> bit_lo) & 1U) != 0U);
-                    const bool v0_hi       = act_hi && (((m0 >> bit_hi) & 1U) != 0U);
-                    const bool v1_hi       = act_hi && (((m1 >> bit_hi) & 1U) != 0U);
-                    const float p0 = v0_lo ? exp2f((mv.x + ov.x - m_row[0]) * kQsaScaleLog2E) : 0.0F;
-                    const float p1 = v1_lo ? exp2f((mv.y + ov.y - m_row[0]) * kQsaScaleLog2E) : 0.0F;
-                    const float p2 = v0_hi ? exp2f((mv.z + ov.z - m_row[1]) * kQsaScaleLog2E) : 0.0F;
-                    const float p3 = v1_hi ? exp2f((mv.w + ov.w - m_row[1]) * kQsaScaleLog2E) : 0.0F;
+                    const auto sc = scores[nt];
+                    const float p0 =
+                        sc.x == -CUDART_INF_F ? 0.0F : exp2f((sc.x - m_row[0]) * kQsaScaleLog2E);
+                    const float p1 =
+                        sc.y == -CUDART_INF_F ? 0.0F : exp2f((sc.y - m_row[0]) * kQsaScaleLog2E);
+                    const float p2 =
+                        sc.z == -CUDART_INF_F ? 0.0F : exp2f((sc.z - m_row[1]) * kQsaScaleLog2E);
+                    const float p3 =
+                        sc.w == -CUDART_INF_F ? 0.0F : exp2f((sc.w - m_row[1]) * kQsaScaleLog2E);
                     psum[0] += p0 + p1;
                     psum[1] += p2 + p3;
                     pf[nt >> 1][(nt & 1) * 2 + 0] = qsa_pack_p<Codec>(p0, p1);
@@ -2457,7 +2475,7 @@ __global__ __launch_bounds__((G <= 8) ? 256 : 512, (G <= 8) ? 2 : 1) void qsa_pr
         if (split_u > 1) {
             auto write_split_row = [&](int q_abs, int h, int row_half, float m_v, float l_v) {
                 const std::int64_t slot =
-                    (static_cast<std::int64_t>(q_abs) * a.max_splits_q + s_idx) *
+                    (static_cast<std::int64_t>(q_abs) * a.union_splits + s_idx) *
                         a.geom.query_heads +
                     first_qh + h;
                 float* dst = a.ws_acc + slot * kD;
@@ -2705,7 +2723,7 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_generic_kernel(
 
     const int C                = (pos + 1) / 4;
     const int tail_len         = (pos + 1) - 4 * C;
-    const int blk_cnt          = min(a.top_k, max(0, a.block_counts[q]));
+    const int blk_cnt          = min(C, min(a.top_k, max(0, a.block_counts[q])));
     const int total_blks       = blk_cnt + (tail_len > 0 ? 1 : 0);
     const std::int32_t trow    = a.table_rows[seg];
     const std::int32_t* q_bids = a.block_ids + static_cast<std::int64_t>(q) * a.top_k;
@@ -2790,168 +2808,95 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_generic_kernel(
 template <common::KvCodecKind Codec, int G>
 void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
                           const common::ChipHardwareProfile& hw, int dev, cudaStream_t stream) {
-    const int Q              = args.is_ragged ? args.tokens : (args.tokens * args.batch);
+    const int Q              = args.tokens * args.batch;
     constexpr int kCompactSm = qsa_compact_smem_bytes<Codec>();
-    constexpr int kCompactCt = 4;
 
-    const bool use_union_prefill = (args.tokens >= 8 && args.ws_union_tiles != nullptr);
-    if (use_union_prefill) {
-        const int num_tiles = args.is_ragged
-                                  ? common::div_up(args.tokens, 8)
-                                  : (args.batch * common::div_up(args.tokens, 8));
+    if (args.max_tiles) {
+        const int num_tiles         = args.max_tiles;
+        const int split_u           = args.union_splits;
         constexpr int kUnionThreads = (G <= 8) ? 256 : 512;
-        constexpr int kUnionMinCtas = (G <= 8) ? 2 : 1;
         constexpr int kUnionSmem    = qsa_union_smem_bytes<Codec, G>();
-        const int base_ctas         = num_tiles * args.geom.kv_heads;
-        const int want_su           = std::max(1, (hw.sm_count * kUnionMinCtas) / std::max(1, base_ctas));
-        const int split_u =
-            (args.max_splits_q > 1 && base_ctas < hw.sm_count * kUnionMinCtas)
-                ? std::clamp(want_su, 1, std::min(args.max_splits_q, 16))
-                : 1;
-
-        QsaSparseGqaLaunchArgs la = args;
-        la.max_splits_q           = split_u;
-
-        if (la.is_ragged) {
-            qsa_classify_union_tiles_kernel<true><<<num_tiles, 256, 0, stream>>>(la);
+        if (args.is_ragged) {
+            qsa_build_ragged_union_plan_kernel<<<1, 512, 0, stream>>>(args);
+            CUDA_CHECK(cudaGetLastError());
+            qsa_classify_union_tiles_kernel<true><<<num_tiles, 256, 0, stream>>>(args);
         } else {
-            qsa_classify_union_tiles_kernel<false><<<num_tiles, 256, 0, stream>>>(la);
+            CUDA_CHECK(cudaMemsetAsync(args.hdr, 0, sizeof(*args.hdr), stream));
+            qsa_classify_union_tiles_kernel<false><<<num_tiles, 256, 0, stream>>>(args);
         }
         CUDA_CHECK(cudaGetLastError());
-
         constexpr auto kUnion = qsa_prefill_union_mma_kernel<Codec, G>;
         const int u_smem      = common::prepare_shared<kUnionSmem, kUnion, true>(dev);
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(static_cast<unsigned>(num_tiles), static_cast<unsigned>(la.geom.kv_heads),
-                  static_cast<unsigned>(split_u)),
-             dim3(static_cast<unsigned>(kUnionThreads)), static_cast<std::size_t>(u_smem), stream},
-            kUnion, la));
+        CUDA_CHECK(
+            pdl::launch_dependent({dim3(num_tiles, args.geom.kv_heads, split_u),
+                                   dim3(kUnionThreads), static_cast<std::size_t>(u_smem), stream},
+                                  kUnion, args));
 
-        // Keep one KV head's pages L2-resident across all neighboring query CTAs.
-        const dim3 fb_grid(static_cast<unsigned>(Q), static_cast<unsigned>(split_u),
-                           static_cast<unsigned>(la.geom.kv_heads));
+        // Preserve head-major traversal for L2 locality. Reuse resident CTAs for longer lists.
+        const int max_jobs = std::max(Q * split_u, args.pool_splits) * args.geom.kv_heads;
+        const int resident = G == 8 ? 2 : 4;
+        const dim3 fb_grid(std::min(max_jobs, resident * hw.sm_count));
         if constexpr (G == 8) {
-            // Wide Split-D fallback: 8-warp N=64 on large SM (>= 64), 4-warp N=32 on compact SM
             if (hw.sm_count > 64) {
-                constexpr int kSdSmem = qsa_split_d_smem_bytes<Codec, 64>();
-                if (la.is_ragged) {
-                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 8, 64, true, true>;
-                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
-                    kFb<<<fb_grid, 256, static_cast<std::size_t>(f_smem), stream>>>(la);
-                } else {
-                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 8, 64, false, true>;
-                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
-                    kFb<<<fb_grid, 256, static_cast<std::size_t>(f_smem), stream>>>(la);
-                }
+                constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 8, 64, true>;
+                const int sm =
+                    common::prepare_shared<qsa_split_d_smem_bytes<Codec, 64>(), k, true>(dev);
+                k<<<fb_grid, 256, sm, stream>>>(args);
             } else {
-                constexpr int kSdSmem = qsa_split_d_smem_bytes<Codec, 32>();
-                if (la.is_ragged) {
-                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, true, true>;
-                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
-                    kFb<<<fb_grid, 128, static_cast<std::size_t>(f_smem), stream>>>(la);
-                } else {
-                    constexpr auto kFb = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, false, true>;
-                    const int f_smem   = common::prepare_shared<kSdSmem, kFb, true>(dev);
-                    kFb<<<fb_grid, 128, static_cast<std::size_t>(f_smem), stream>>>(la);
-                }
+                constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, true>;
+                const int sm =
+                    common::prepare_shared<qsa_split_d_smem_bytes<Codec, 32>(), k, true>(dev);
+                k<<<fb_grid, 128, sm, stream>>>(args);
             }
         } else {
-            if (la.is_ragged) {
-                constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, true, true>;
-                const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
-                kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
-            } else {
-                constexpr auto kFb = qsa_sparse_gqa_compact_kernel<Codec, G, false, true>;
-                const int f_smem   = common::prepare_shared<kCompactSm, kFb, true>(dev);
-                kFb<<<fb_grid, 64, static_cast<std::size_t>(f_smem), stream>>>(la);
-            }
+            constexpr auto k = qsa_sparse_gqa_compact_kernel<Codec, G, true>;
+            const int sm     = common::prepare_shared<kCompactSm, k, true>(dev);
+            k<<<fb_grid, 64, sm, stream>>>(args);
         }
         CUDA_CHECK(cudaGetLastError());
-
-        if (split_u > 1) {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(static_cast<unsigned>(Q * la.geom.query_heads)), dim3(32), 0, stream},
-                qsa_sparse_gqa_merge_kernel<true>, la));
+        if (split_u > 1 || args.pool_splits > 1) {
+            const int merges = split_u > 1 ? Q : std::min(Q, args.pool_splits / 2);
+            CUDA_CHECK(
+                pdl::launch_dependent({dim3(merges * args.geom.query_heads), dim3(32), 0, stream},
+                                      qsa_sparse_gqa_merge_kernel<true>, args));
         }
         return;
     }
 
-    QsaSparseGqaLaunchArgs la = args;
-    const int base_q          = std::max(1, Q * args.geom.kv_heads);
+    if (Q > kMaxDynamicPoolBatch) {
+        qsa_build_split_pool_kernel<<<1, 256, 0, stream>>>(args);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    const dim3 grid(args.pool_splits * args.geom.kv_heads);
     if constexpr (G == 8) {
-        if (args.max_splits_q > 1) {
-            int want = 1;
-            if (hw.sm_count <= 64) {
-                // Compact SM (e.g. Spark 48 SM): exact wave fit at T=1 (24 splits=48 CTAs),
-                // 3 waves at T=8 (9 splits=144 CTAs).
-                const int waves = (Q == 1) ? 1 : 3;
-                want            = std::max(1, (hw.sm_count * waves) / base_q);
-            } else {
-                // Large SM (e.g. 5090 170 SM): BF16 uses 64 splits at T=1 (128 CTAs), quant 32.
-                if (Q == 1) {
-                    want = kCodecQuantized<Codec>() ? 32 : 64;
-                } else {
-                    want = std::max(1, (hw.sm_count * 2) / base_q);
-                }
-            }
-            la.max_splits_q = std::clamp(want, 1, args.max_splits_q);
-        }
-
-        const int grid        = Q * la.geom.kv_heads * la.max_splits_q;
-        constexpr int kSdSmem = qsa_split_d_smem_bytes<Codec, 32>();
-        if (la.is_ragged) {
-            constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, true, false>;
-            const int smem_b = common::prepare_shared<kSdSmem, k, true>(dev);
-            k<<<grid, 128, static_cast<std::size_t>(smem_b), stream>>>(la);
+        if (Q >= 128 && hw.sm_count > 64) {
+            constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 8, 64, false>;
+            const int sm =
+                common::prepare_shared<qsa_split_d_smem_bytes<Codec, 64>(), k, true>(dev);
+            k<<<grid, 256, sm, stream>>>(args);
         } else {
-            constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, false, false>;
-            const int smem_b = common::prepare_shared<kSdSmem, k, true>(dev);
-            k<<<grid, 128, static_cast<std::size_t>(smem_b), stream>>>(la);
+            constexpr auto k = qsa_sparse_gqa_split_d_kernel<Codec, 4, 32, false>;
+            const int sm =
+                common::prepare_shared<qsa_split_d_smem_bytes<Codec, 32>(), k, true>(dev);
+            k<<<grid, 128, sm, stream>>>(args);
         }
-        CUDA_CHECK(cudaGetLastError());
-
-        if (la.max_splits_q > 1) {
-            const int total_qh = Q * la.geom.query_heads;
-            if (total_qh <= hw.sm_count * 2) {
-                if constexpr (kCodecHadV<Codec>()) {
-                    CUDA_CHECK(pdl::launch_dependent(
-                        {dim3(static_cast<unsigned>(total_qh)), dim3(128), 0, stream},
-                        qsa_sparse_gqa_dim_merge_kernel<false, true>, la));
-                } else {
-                    CUDA_CHECK(pdl::launch_dependent(
-                        {dim3(static_cast<unsigned>(total_qh), 4U), dim3(128), 0, stream},
-                        qsa_sparse_gqa_dim_merge_kernel<false, false>, la));
-                }
-            } else {
-                CUDA_CHECK(pdl::launch_dependent(
-                    {dim3(static_cast<unsigned>(total_qh)), dim3(32), 0, stream},
-                    qsa_sparse_gqa_merge_kernel<false>, la));
-            }
-        }
-        return;
-    }
-
-    if (args.max_splits_q > 1) {
-        const int wave_splits = (hw.sm_count * kCompactCt) / base_q;
-        la.max_splits_q       = std::clamp(wave_splits, 1, args.max_splits_q);
-    }
-
-    const int grid = Q * la.geom.kv_heads * la.max_splits_q;
-    if (la.is_ragged) {
-        constexpr auto k = qsa_sparse_gqa_compact_kernel<Codec, G, true, false>;
-        const int smem_b = common::prepare_shared<kCompactSm, k, true>(dev);
-        k<<<grid, 64, static_cast<std::size_t>(smem_b), stream>>>(la);
     } else {
-        constexpr auto k = qsa_sparse_gqa_compact_kernel<Codec, G, false, false>;
-        const int smem_b = common::prepare_shared<kCompactSm, k, true>(dev);
-        k<<<grid, 64, static_cast<std::size_t>(smem_b), stream>>>(la);
+        constexpr auto k = qsa_sparse_gqa_compact_kernel<Codec, G, false>;
+        const int sm     = common::prepare_shared<kCompactSm, k, true>(dev);
+        k<<<grid, 64, sm, stream>>>(args);
     }
     CUDA_CHECK(cudaGetLastError());
-
-    if (la.max_splits_q > 1) {
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(static_cast<unsigned>(Q * la.geom.query_heads)), dim3(32), 0, stream},
-            qsa_sparse_gqa_merge_kernel<false>, la));
+    if (args.pool_splits <= 1) { return; }
+    const int heads = Q * args.geom.query_heads;
+    if (G == 8 && heads <= hw.sm_count * 2) {
+        constexpr bool had_v = kCodecHadV<Codec>();
+        CUDA_CHECK(pdl::launch_dependent({dim3(heads, had_v ? 1 : 4), dim3(128), 0, stream},
+                                         (Q == 1 ? qsa_sparse_gqa_dim_merge_kernel<true, had_v>
+                                                 : qsa_sparse_gqa_dim_merge_kernel<false, had_v>),
+                                         args));
+    } else {
+        CUDA_CHECK(pdl::launch_dependent({dim3(heads), dim3(32), 0, stream},
+                                         qsa_sparse_gqa_merge_kernel<false>, args));
     }
 }
 

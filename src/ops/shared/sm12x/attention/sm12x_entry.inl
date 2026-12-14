@@ -646,32 +646,18 @@ void run_qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
     const std::int32_t Q = v.is_ragged ? v.tokens : (v.tokens * v.batch);
     const std::int32_t sms =
         exec.multiprocessor_count() > 0 ? exec.multiprocessor_count() : target_hw::kChipProfile.sm_count;
-    const std::int32_t max_splits_q =
-        common::compute_qsa_max_splits_per_query(geometry.kv_heads, Q, sms);
-
-    auto scope         = workspace.scope();
-    float* ws_acc      = nullptr;
-    float* ws_ml       = nullptr;
-    void* ws_union     = nullptr;
-    const int ratio    = geometry.query_heads / geometry.kv_heads;
-    const bool is_fast = (ratio == 4 || ratio == 6 || ratio == 8 || ratio == 12);
-    const std::size_t n_tiles =
-        v.is_ragged ? static_cast<std::size_t>(common::div_up(v.tokens, 8))
-                    : static_cast<std::size_t>(v.batch) * static_cast<std::size_t>(common::div_up(v.tokens, 8));
-    const bool use_union =
-        (is_fast && v.tokens >= 8 &&
-         n_tiles * static_cast<std::size_t>(geometry.kv_heads) >= 16U);
-    if (use_union) {
-        ws_union = workspace.alloc_bytes(n_tiles * common::kQsaUnionTileMaxBytes, 256).data;
-    }
-    if (is_fast && max_splits_q > 1) {
-        const std::size_t slots =
-            static_cast<std::size_t>(Q) * static_cast<std::size_t>(max_splits_q);
-        ws_acc = reinterpret_cast<float*>(
-            workspace.alloc_bytes(slots * static_cast<std::size_t>(geometry.query_heads) * kQsaHeadDim * sizeof(float), 256).data);
-        ws_ml = reinterpret_cast<float*>(
-            workspace.alloc_bytes(slots * static_cast<std::size_t>(geometry.query_heads) * 2U * sizeof(float), 256).data);
-    }
+    const auto plan = common::plan_qsa_sparse_gqa(geometry, v.main_kv.has_k_scale, v.batch,
+                                                  v.tokens, v.is_ragged ? v.num_seqs : 0, sms);
+    auto scope = workspace.scope();
+    auto alloc = [&](std::size_t bytes) -> void* {
+        return bytes ? workspace.alloc_bytes(bytes, 256).data : nullptr;
+    };
+    auto* meta = static_cast<std::uint8_t*>(alloc(plan.meta_bytes));
+    auto* hdr = meta ? reinterpret_cast<common::QsaScheduleHeader*>(
+                           meta + plan.max_tiles * common::kQsaUnionTileMaxBytes)
+                     : nullptr;
+    auto* rows = hdr && !plan.max_tiles ? reinterpret_cast<common::QsaSplitRow*>(hdr + 1) : nullptr;
+    auto* fallback = plan.max_tiles ? reinterpret_cast<int*>(hdr + 1) : nullptr;
 
     const sm12x_attn::QsaSparseGqaLaunchArgs args{
         .query          = query.data,
@@ -688,9 +674,14 @@ void run_qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
                                       : nullptr,
         .block_ids      = static_cast<const std::int32_t*>(selected.block_ids.data),
         .block_counts   = static_cast<const std::int32_t*>(selected.block_counts.data),
-        .ws_acc         = ws_acc,
-        .ws_ml          = ws_ml,
-        .ws_union_tiles = ws_union,
+        .ws_acc         = static_cast<float*>(alloc(plan.acc_bytes)),
+        .ws_ml          = static_cast<float*>(alloc(plan.ml_bytes)),
+        .hdr            = hdr,
+        .rows           = rows,
+        .workers        = rows ? reinterpret_cast<int*>(rows + Q) : nullptr,
+        .ws_union_tiles = plan.max_tiles ? meta : nullptr,
+        .fallback_q_ids = fallback,
+        .union_counts   = plan.union_splits > 1 ? fallback + Q : nullptr,
         .main_desc      = sm12x_attn::make_paged_kv_desc(main_track, v.main_kv),
         .geom           = geometry,
         .codec          = v.main_kv.codec,
@@ -702,7 +693,9 @@ void run_qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
         .batch          = v.batch,
         .num_seqs       = v.num_seqs,
         .top_k          = v.top_k,
-        .max_splits_q   = max_splits_q,
+        .max_tiles      = plan.max_tiles,
+        .union_splits   = plan.union_splits,
+        .pool_splits    = plan.pool_splits,
         .is_ragged      = v.is_ragged,
     };
     sm12x_attn::launch_qsa_sparse_gqa(args, target_hw::kChipProfile, exec.device_id(), cuda_stream_of(exec));
@@ -868,48 +861,8 @@ std::size_t qsa_sparse_gqa_workspace_capacity_bytes(AttentionHeadGeometry geomet
         throw std::invalid_argument("qsa_sparse_gqa_workspace: invalid batch/token range");
     }
     const std::int32_t sms = sm_count > 0 ? sm_count : target_hw::kChipProfile.sm_count;
-    std::size_t peak       = 0;
-    const auto check_t     = [&](std::int32_t t) {
-        if (t >= min_tokens && t <= max_tokens) {
-            const std::int32_t q = batch_size * t;
-            std::size_t bytes =
-                common::compute_qsa_sparse_gqa_workspace_bytes(geometry, kv_format, q, sms);
-            if (t >= 8) {
-                const std::size_t q_tiles = static_cast<std::size_t>(common::div_up(q, 8));
-                const std::size_t b_tiles = static_cast<std::size_t>(batch_size) *
-                                            static_cast<std::size_t>(common::div_up(t, 8));
-                if (b_tiles > q_tiles) {
-                    bytes += common::align_up<256U>((b_tiles - q_tiles) *
-                                                    common::kQsaUnionTileMaxBytes);
-                }
-            }
-            peak = std::max(peak, bytes);
-        }
-    };
-    check_t(min_tokens);
-    check_t(max_tokens);
-    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128, 256, 512}) { check_t(bnd); }
-    for (std::int32_t s = 2; s <= 32; ++s) {
-        const std::int64_t denom =
-            static_cast<std::int64_t>(s - 1) * std::max<std::int64_t>(1, geometry.kv_heads);
-        const std::int64_t q_peak = (static_cast<std::int64_t>(sms) * 2 - 1) / denom;
-        if (q_peak >= 1) {
-            const std::int32_t t_peak = static_cast<std::int32_t>(q_peak / batch_size);
-            check_t(t_peak);
-            check_t(t_peak + 1);
-        }
-    }
-    for (std::int32_t su = 2; su <= 4; ++su) {
-        const std::int64_t u_tiles =
-            (static_cast<std::int64_t>(sms) * 2) /
-            (static_cast<std::int64_t>(su) * std::max<std::int64_t>(1, geometry.kv_heads));
-        if (u_tiles >= 1) {
-            const std::int64_t q_u = u_tiles * 8;
-            check_t(static_cast<std::int32_t>(q_u / batch_size));
-            check_t(static_cast<std::int32_t>(q_u / batch_size) + 1);
-        }
-    }
-    return peak;
+    return common::compute_qsa_sparse_gqa_workspace_bytes(
+        geometry, kv_format, batch_size, min_tokens, max_tokens, 0, sms);
 }
 
 std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(
@@ -921,34 +874,8 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(
         throw std::invalid_argument("qsa_sparse_gqa_ragged_workspace: invalid token/segment range");
     }
     const std::int32_t sms = sm_count > 0 ? sm_count : target_hw::kChipProfile.sm_count;
-    std::size_t peak       = 0;
-    const auto check_t     = [&](std::int32_t t) {
-        if (t >= min_tokens && t <= max_tokens) {
-            peak = std::max(peak, common::compute_qsa_sparse_gqa_workspace_bytes(geometry, kv_format,
-                                                                                 t, sms));
-        }
-    };
-    check_t(min_tokens);
-    check_t(max_tokens);
-    for (std::int32_t bnd : {1, 2, 4, 7, 8, 16, 32, 64, 128, 256, 512}) { check_t(bnd); }
-    for (std::int32_t s = 2; s <= 32; ++s) {
-        const std::int64_t denom =
-            static_cast<std::int64_t>(s - 1) * std::max<std::int64_t>(1, geometry.kv_heads);
-        const std::int64_t q_peak = (static_cast<std::int64_t>(sms) * 2 - 1) / denom;
-        if (q_peak >= 1) {
-            check_t(static_cast<std::int32_t>(q_peak));
-            check_t(static_cast<std::int32_t>(q_peak + 1));
-        }
-    }
-    for (std::int32_t su = 2; su <= 4; ++su) {
-        const std::int64_t u_tiles =
-            (static_cast<std::int64_t>(sms) * 2) /
-            (static_cast<std::int64_t>(su) * std::max<std::int64_t>(1, geometry.kv_heads));
-        if (u_tiles >= 1) {
-            check_t(static_cast<std::int32_t>(u_tiles * 8));
-        }
-    }
-    return peak;
+    return common::compute_qsa_sparse_gqa_workspace_bytes(
+        geometry, kv_format, 1, min_tokens, max_tokens, max_segments, sms);
 }
 
 void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,

@@ -97,7 +97,12 @@ struct QsaSparseGqaLaunchArgs {
     const std::int32_t* block_counts = nullptr; // I32 [Q]
     float* ws_acc                    = nullptr; // FP32 [slots, Hq, 256]
     float* ws_ml                     = nullptr; // FP32 [slots, Hq, 2]
-    void* ws_union_tiles             = nullptr; // UnionTile metadata for prefill
+    common::QsaScheduleHeader* hdr   = nullptr;
+    common::QsaSplitRow* rows        = nullptr; // large decode batches
+    int* workers                     = nullptr; // slot -> query for large batches
+    void* ws_union_tiles             = nullptr;
+    int* fallback_q_ids              = nullptr;
+    int* union_counts                = nullptr; // effective merge depth per query
     PagedKvDeviceDesc main_desc{};
     AttentionHeadGeometry geom{};
     common::KvCodecKind codec      = common::KvCodecKind::Bf16F16;
@@ -109,7 +114,9 @@ struct QsaSparseGqaLaunchArgs {
     std::int32_t batch             = 0; // B (batched) or 1 (ragged)
     std::int32_t num_seqs          = 0;
     std::int32_t top_k             = kQsaSelectedBlocks;
-    std::int32_t max_splits_q      = 1;
+    int max_tiles                  = 0;
+    int union_splits               = 1;
+    int pool_splits                = 0; // decode pool or ragged fallback pool
     bool is_ragged                 = false;
 };
 

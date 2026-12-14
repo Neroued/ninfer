@@ -2,6 +2,7 @@
 #include "moe_test_helpers.cuh"
 #include "ninfer/core/task_pool.h"
 #include "ninfer/ops/moe/moe.h"
+#include "common/target_hardware.h"
 
 #include <doctest.h>
 
@@ -270,6 +271,7 @@ void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::i
 } // namespace
 
 TEST_CASE("GPU Groupwise-Int (Q4/Q5/Q6/Q8 & Mixed) MoE and GPU-vs-CPU Offload cross-check") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::Q4_G64_FP16)) { return; }
     DeviceContext ctx(0);
 
     // 1. Q4 + Q4: Decode T=1 + Grouped T=20 + Atomic T=72 + Shared + Graph
@@ -298,6 +300,7 @@ TEST_CASE("GPU Groupwise-Int (Q4/Q5/Q6/Q8 & Mixed) MoE and GPU-vs-CPU Offload cr
 }
 
 TEST_CASE("fused integer MoE concurrent stream submission and simultaneous graph replay") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::Q8_G32_FP16)) { return; }
     DeviceContext ctx(0);
     constexpr int H = 128, I = 128, shared_i = 1024, E = 8, K = 2, T = 4;
     constexpr int replays = 4;

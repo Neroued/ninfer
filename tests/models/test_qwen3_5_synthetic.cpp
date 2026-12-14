@@ -978,7 +978,8 @@ TEST_CASE("Qwen3.5 rejects missing draft components, invalid geometry and invali
         const SyntheticArtifact file{build_synthetic_qwen35(false, false, test.options)};
         auto opt        = load_options(file);
         opt.speculative = test.kind;
-        CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains(test.rejected_field),
+        CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
+                             doctest::Contains(test.rejected_field),
                              std::invalid_argument);
     }
 }
@@ -990,29 +991,31 @@ TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attemptin
     opt.parallel.dp_size       = 2;
     opt.parallel.vocab_tp_size = 2;
     // Without the planning guards the next error would be a missing endpoint exchange.
-    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("DFlash"),
+    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
+                         doctest::Contains("DFlash"),
                          std::invalid_argument);
 
     opt                   = load_options(file);
     opt.speculative       = model::SpeculativeKind::DFlash;
     opt.parallel.pcp_size = 2;
-    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("full-attention DFlash"),
-                         std::invalid_argument);
+    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
+                         doctest::Contains("full-attention DFlash"), std::invalid_argument);
 
     opt                            = load_options(file);
     opt.parallel.tp_size           = 2;
     opt.parallel.adp_size          = 2;
     opt.enable_graph               = true;
     opt.memory.expert_cache_budget = 4U << 20;
-    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("ADP"),
+    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
+                         doctest::Contains("ADP"),
                          std::invalid_argument);
 
     const SyntheticArtifact vision{build_synthetic_qwen35(true, false, {.vision = true})};
     opt                  = load_options(vision);
     opt.parallel.dp_size = opt.parallel.ep_size = 2;
     opt.enable_vision    = true;
-    CHECK_THROWS_WITH_AS(create_qwen3_5_instance(opt), doctest::Contains("vision"),
-                         std::invalid_argument);
+    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
+                         doctest::Contains("vision"), std::invalid_argument);
 }
 
 TEST_CASE("Qwen3.5 pipeline stages share the tied vocabulary shard without repeating embedding") {
@@ -1771,7 +1774,8 @@ TEST_CASE("Qwen3.5 truncates partial rotary width and respects bounded interleav
     for (const auto& opt :
          {SynthOptions{.axes = "[10,12,10]"}, SynthOptions{.factor = "0.2490234375"}}) { // 63.75
         const SyntheticArtifact file{build_synthetic_qwen35(false, false, opt)};
-        CHECK_THROWS_AS(parse_config(artifact::Reader(file.path)), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(parse_config(artifact::Reader(file.path))),
+                        std::invalid_argument);
     }
 }
 
@@ -1803,10 +1807,10 @@ TEST_CASE("Qwen3.5 validates media offsets before reading images and preserves l
                           Case{"x", "image", {{0, 1, 0, false}}}, Case{"", "video"}}) {
         CAPTURE(c.prompt);
         const std::array media{model::MediaInput{c.kind, "missing-media-for-invalid-prompt"}};
-        CHECK_THROWS_WITH_AS(mm->expand({c.prompt, media, c.literals, c.pads}),
+        CHECK_THROWS_WITH_AS(static_cast<void>(mm->expand({c.prompt, media, c.literals, c.pads})),
                              doctest::Contains("placeholder"), std::invalid_argument);
     }
-    CHECK_THROWS_AS(mm->expand({"<|video_pad|>"}), std::invalid_argument);
+    CHECK_THROWS_AS(static_cast<void>(mm->expand({"<|video_pad|>"})), std::invalid_argument);
 
     const std::array media{model::MediaInput{
         "image", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+"
@@ -1936,7 +1940,8 @@ TEST_CASE("Qwen3.5 rejects conflicting fused uses and missing required calibrati
             }})};
         artifact::Reader reader(file.path);
         CHECK_THROWS_WITH_AS(
-            load_weights(reader, parse_config(reader), topo, 0, 0, dev.compute_view()),
+            static_cast<void>(
+                load_weights(reader, parse_config(reader), topo, 0, 0, dev.compute_view())),
             doctest::Contains(i == 3 ? "missing A4 calibration" : "inconsistent fused"),
             std::invalid_argument);
     }

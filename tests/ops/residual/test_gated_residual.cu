@@ -1,4 +1,5 @@
 #include "ninfer/ops/residual/gated_residual.h"
+#include "common/target_hardware.h"
 
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
@@ -159,6 +160,7 @@ double rel_l2_f32_vs_f64(const std::vector<float>& got, const std::vector<double
 TEST_SUITE("ops_residual_gated_residual") {
 
 TEST_CASE("hc_expand_norm, grouped_rmsnorm, combine, stream_mean, combine_norm (all H)") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
 
@@ -233,6 +235,7 @@ TEST_CASE("hc_expand_norm, grouped_rmsnorm, combine, stream_mean, combine_norm (
 }
 
 TEST_CASE("hc_mix & hc_combine_mix FP8 (Qwen4-35B H=2048 R=256 & 27B H=5120 R=640) all regimes + Graph") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
 
@@ -372,6 +375,7 @@ TEST_CASE("hc_mix & hc_combine_mix FP8 (Qwen4-35B H=2048 R=256 & 27B H=5120 R=64
 }
 
 TEST_CASE("hc_mix & hc_combine_mix BF16 (Flash-Next H=2560 R=320) & Generic Regime D (H=3072 R=192)") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
 
@@ -441,6 +445,7 @@ TEST_CASE("hc_mix & hc_combine_mix BF16 (Flash-Next H=2560 R=320) & Generic Regi
 }
 
 TEST_CASE("Final HC mix uses down/up only, standalone and fused with weighted or unit add") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
     struct Case {

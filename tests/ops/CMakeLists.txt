@@ -67,20 +67,20 @@ endif()
 
 if(TARGET ninfer_ops_moe)
   ninfer_add_ops_test(test_ops_moe_routing moe/test_moe_routing.cu
-    LIBS ninfer_ops_moe)
+    LIBS ninfer_ops_moe ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_moe_bf16_backend moe/test_moe_bf16_backend.cu
-    LIBS ninfer_ops_moe ninfer_comm)
+    LIBS ninfer_ops_moe ninfer_ops_weight_preparer ninfer_comm)
   ninfer_add_ops_test(test_ops_moe_int_and_cpu moe/test_moe_int_and_cpu.cu
-    LIBS ninfer_ops_moe)
+    LIBS ninfer_ops_moe ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_moe_ep_wire moe/test_moe_ep_wire.cu
-    LIBS ninfer_ops_moe)
+    LIBS ninfer_ops_moe ninfer_ops_weight_preparer)
 endif()
 
 if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_linear)
   ninfer_add_ops_test(test_ops_moe_nvfp4 moe/test_moe_nvfp4.cu
-    LIBS ninfer_ops_moe ninfer_ops_linear)
+    LIBS ninfer_ops_moe ninfer_ops_linear ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_moe_fp8 moe/test_moe_fp8.cu
-    LIBS ninfer_ops_moe ninfer_ops_linear)
+    LIBS ninfer_ops_moe ninfer_ops_linear ninfer_ops_weight_preparer)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")

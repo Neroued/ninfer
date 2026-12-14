@@ -382,8 +382,14 @@ TEST_CASE("normalization: packet binding permits in-place sums and a BF16 tail")
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
     constexpr int k = 256, t = 2;
-    const ActivationConsumerDesc consumers[] = {
-        {QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, k, 1.0F, 1024}};
+    const auto& caps = common::target_capabilities();
+    const ActivationConsumerDesc consumer =
+        caps.supports_linear(QType::NVFP4, QuantLayout::BlockScaleK16M128x4)
+            ? ActivationConsumerDesc{QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
+                                     ActivationPolicy::AllowA4, k, 1.0F, 1024}
+            : ActivationConsumerDesc{QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
+                                     ActivationPolicy::AllowA8, k, 1.0F, 1024};
+    const ActivationConsumerDesc consumers[] = {consumer};
     const auto plan = plan_activation_packet(consumers, t, t, {.allow_alias_bf16 = false,
                                                              .require_bf16 = true});
     const auto stride = std::max<std::size_t>(plan.packet_bytes, k * t * sizeof(std::uint16_t));

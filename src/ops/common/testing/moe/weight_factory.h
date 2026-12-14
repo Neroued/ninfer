@@ -80,7 +80,7 @@ struct SyntheticWeightBank {
         parent.device_id     = -1;
         parent.data          = storage.data();
         parent.matrix_scales = matrix_scales;
-        if (matrices >= 1 && parent.geometry.layout != QuantLayout::RowScale) {
+        if (matrices >= 1) {
             WeightBankRegion reg{};
             reg.row_begin  = 0;
             reg.rows       = rows;
@@ -258,6 +258,29 @@ inline SyntheticWeightBank make_synthetic_moe_bank(QType format, QuantLayout lay
         for (std::uint64_t i = 0; i < total_groups; ++i) {
             // UE8M0 exponents around 2^-3 .. 2^-1 (124..126)
             s_dst[i] = static_cast<std::uint8_t>(124 + (i % 3));
+        }
+    } else if (format == QType::FP4_E2M1_G256_FP32) {
+        auto* c_dst = reinterpret_cast<std::uint8_t*>(out.storage.data());
+        for (std::uint64_t i = 0; i < g.code_bytes; ++i) {
+            const std::uint8_t n0 = float_to_fp4_e2m1_host(rand_signed() * 6.0F);
+            const std::uint8_t n1 = float_to_fp4_e2m1_host(rand_signed() * 6.0F);
+            c_dst[i]              = static_cast<std::uint8_t>(n0 | (n1 << 4));
+        }
+        auto* s_dst = reinterpret_cast<float*>(out.storage.data() + g.scale_offset);
+        const std::uint64_t total_groups = matrices * rows * (cols / 256);
+        for (std::uint64_t i = 0; i < total_groups; ++i) {
+            s_dst[i] = 0.06F + 0.02F * static_cast<float>(i % 7);
+        }
+    } else if (format == QType::INT4_ROW_FP32) {
+        auto* c_dst = reinterpret_cast<std::uint8_t*>(out.storage.data());
+        for (std::uint64_t i = 0; i < g.code_bytes; ++i) {
+            const int v0 = std::clamp(static_cast<int>(std::lround(rand_signed() * 7.0F)), -8, 7);
+            const int v1 = std::clamp(static_cast<int>(std::lround(rand_signed() * 7.0F)), -8, 7);
+            c_dst[i]     = static_cast<std::uint8_t>((v0 & 0x0F) | ((v1 & 0x0F) << 4));
+        }
+        auto* s_dst = reinterpret_cast<float*>(out.storage.data() + g.scale_offset);
+        for (std::uint64_t r = 0; r < matrices * rows; ++r) {
+            s_dst[r] = 0.04F + 0.015F * static_cast<float>(r % 7);
         }
     } else if (format == QType::Q4_G64_FP16 || format == QType::Q5_G64_FP16 ||
                format == QType::Q6_G64_FP16 || format == QType::Q8_G32_FP16) {

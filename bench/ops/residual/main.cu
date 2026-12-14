@@ -517,8 +517,9 @@ void bench_dgc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
         opts.group_size = 16;
         opts.side       = 1;
         opts.residual   = &dres.t;
+        Tensor& out_t = cfg.inplace ? dres.t : dout.t;
         const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
-            dynamic_grouped_conv(dx.t, dbase.t, ddel.t, dout.t, exec, opts);
+            dynamic_grouped_conv(dx.t, dbase.t, ddel.t, out_t, exec, opts);
         });
         const double peak_bw = common::target_chip_profile(dev.device_id()).hbm_bw_gbps;
         // Read x(H*W*B) + res(H*W*B) + delta(4*G*W*B) + base(4*H) + write out(H*W*B), all BF16
@@ -551,8 +552,9 @@ int main(int argc, char** argv) {
     auto* fptr = reinterpret_cast<std::uint64_t*>(flush_buf.data());
 
     wake_gpu_clocks(dev, fptr, flush_bytes);
-    if (cfg.suite == "all" || cfg.suite == "hc") { bench_hc_suite(dev, cfg, flush_bytes, fptr); }
-    if (cfg.suite == "all" || cfg.suite == "ple") { bench_ple_suite(dev, cfg, flush_bytes, fptr); }
+    const bool has_hc_ple = ops::common::target_capabilities().has_hc_ple;
+    if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "hc") { bench_hc_suite(dev, cfg, flush_bytes, fptr); }
+    if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "ple") { bench_ple_suite(dev, cfg, flush_bytes, fptr); }
     if (cfg.suite == "all" || cfg.suite == "dgc") { bench_dgc_suite(dev, cfg, flush_bytes, fptr); }
     return 0;
 }

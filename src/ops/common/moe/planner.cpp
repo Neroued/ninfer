@@ -37,10 +37,11 @@ SharedScratchBudget shared_ffn_scratch_budget(const SharedExpertSpec& shared,
     small_tmp.add(I * T * sizeof(float));
 
     WorkspaceAccumulator large_tmp;
-    large_tmp.add(H * T);                                 // in_codes (max 1B/elem for FP8/MXFP8)
+    large_tmp.add(H * T);                                 // in_codes (max 1B/elem for FP8/MXFP8/INT8)
     large_tmp.add(T * ((H + 15) / 16) * sizeof(float));   // in_scales (worst case)
-    large_tmp.add(I * T * sizeof(std::uint16_t));         // mid_bf16 / mid_codes
+    large_tmp.add(2 * I * T * sizeof(std::uint16_t));     // gate_up BF16 or mid_bf16 / mid_codes
     large_tmp.add(T * ((I + 15) / 16) * sizeof(float));   // mid_scales (worst case)
+    large_tmp.add(T * sizeof(std::int32_t) * 2);          // optional INT8 x_sums
 
     return SharedScratchBudget{out_acc.bytes, std::max(small_tmp.bytes, large_tmp.bytes)};
 }
@@ -58,6 +59,14 @@ MoeTokenPacketLayout compute_moe_token_packet_layout(std::int32_t hidden, std::i
         l.act_bytes    = moe_align_up(h, 16);
         l.scale_offset = l.act_bytes;
         l.scale_bytes  = moe_align_up(((h + 127) / 128) * sizeof(float), 16);
+    } else if (tag == kMoePacketTagFp8Row) {
+        l.act_bytes    = moe_align_up(h, 16);
+        l.scale_offset = l.act_bytes;
+        l.scale_bytes  = 16; // float scale at +0 (padded to 16B)
+    } else if (tag == kMoePacketTagInt8Row) {
+        l.act_bytes    = moe_align_up(h, 16);
+        l.scale_offset = l.act_bytes;
+        l.scale_bytes  = 16; // float scale at +0, int32 x_sum at +4 (padded to 16B)
     } else if (tag == kMoePacketTagMxfp8) {
         l.act_bytes    = moe_align_up(h, 16);
         l.scale_offset = l.act_bytes;
@@ -93,6 +102,8 @@ std::uint64_t select_moe_token_packet_tag(const RoutedMoeSpec& consumer) noexcep
     if (is_moe_fp8_non_mx_qtype(qt)) { return kMoePacketTagFp8Group128; }
     if (qt == QType::MXFP8) { return kMoePacketTagMxfp8; }
     if (is_moe_nvfp4_qtype(qt)) { return kMoePacketTagNvfp4; }
+    if (is_moe_fp4_g256_qtype(qt)) { return kMoePacketTagFp8Row; }
+    if (is_moe_int4_row_qtype(qt)) { return kMoePacketTagInt8Row; }
     return kMoePacketTagBf16;
 }
 
@@ -112,10 +123,10 @@ std::size_t plan_route_tokens_workspace_bytes(const MoeRoutingSpec& spec,
     return acc.bytes;
 }
 
-MoeTokenPacketPlan plan_moe_token_packet_common(const MoeRoutingSpec& routing,
-                                                const RoutedMoeSpec& consumer,
-                                                std::int32_t min_tokens,
-                                                std::int32_t max_tokens) {
+MoeTokenPacketPlan plan_moe_token_packet_with_tag(const MoeRoutingSpec& routing,
+                                                  const RoutedMoeSpec& consumer, std::uint64_t tag,
+                                                  std::int32_t min_tokens,
+                                                  std::int32_t max_tokens) {
     validate_moe_routing_spec(routing);
     validate_routed_moe_spec(consumer);
     validate_moe_token_interval(min_tokens, max_tokens);
@@ -123,7 +134,6 @@ MoeTokenPacketPlan plan_moe_token_packet_common(const MoeRoutingSpec& routing,
         routing.top_k != consumer.top_k) {
         throw std::invalid_argument("plan_moe_token_packet: routing and consumer geometry disagree");
     }
-    const auto tag    = select_moe_token_packet_tag(consumer);
     const auto layout = compute_moe_token_packet_layout(routing.hidden, routing.top_k, tag);
     WorkspaceAccumulator scratch;
     scratch.add(plan_route_tokens_workspace_bytes(routing, min_tokens, max_tokens));
@@ -134,6 +144,14 @@ MoeTokenPacketPlan plan_moe_token_packet_common(const MoeRoutingSpec& routing,
         .prepare_scratch_bytes = scratch.bytes,
         .opaque_encoding_tag   = tag,
     };
+}
+
+MoeTokenPacketPlan plan_moe_token_packet_common(const MoeRoutingSpec& routing,
+                                                const RoutedMoeSpec& consumer,
+                                                std::int32_t min_tokens,
+                                                std::int32_t max_tokens) {
+    return plan_moe_token_packet_with_tag(routing, consumer, select_moe_token_packet_tag(consumer),
+                                          min_tokens, max_tokens);
 }
 
 std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
@@ -181,10 +199,16 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
     routed_acc.add(A * sizeof(std::int32_t));            // optional unpacked route ids
     routed_acc.add(A * sizeof(float));                   // optional unpacked route weights
     routed_acc.add(T * H * sizeof(std::uint16_t));       // optional unpacked BF16 x (for shared / BF16 fallback)
-    if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype)) {
+    const bool gu_a8_quant = is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype) ||
+                             is_moe_fp4_g256_qtype(spec.ffn.gate_up_qtype) ||
+                             is_moe_int4_row_qtype(spec.ffn.gate_up_qtype);
+    if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || gu_a8_quant) {
         const std::size_t code_b = is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) ? (T * (H / 2)) : (T * H);
-        routed_acc.add(code_b);                          // quantized input codes
+        routed_acc.add(code_b);                              // quantized input codes
         routed_acc.add(T * ((H + 15) / 16) * sizeof(float)); // worst-case input scales
+        if (is_moe_int4_row_qtype(spec.ffn.gate_up_qtype)) {
+            routed_acc.add(T * sizeof(std::int32_t));        // per-token INT8 x_sum
+        }
     }
     if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype)) {
         // Calibration is bound at execution, so reserve all assignments even for non-TMA jobs.
@@ -204,8 +228,14 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
         forced_a16_fp32 ? (A * I * sizeof(float))
                         : (std::min<std::size_t>(T, 32) * mid_paths * I * sizeof(float));
     routed_acc.add(std::max(mid_bf16, mid_fp32));
-    if (is_moe_nvfp4_qtype(spec.ffn.down_qtype) || is_moe_fp8_family_qtype(spec.ffn.down_qtype)) {
+    const bool dn_a8_quant = is_moe_fp8_family_qtype(spec.ffn.down_qtype) ||
+                             is_moe_fp4_g256_qtype(spec.ffn.down_qtype) ||
+                             is_moe_int4_row_qtype(spec.ffn.down_qtype);
+    if (is_moe_nvfp4_qtype(spec.ffn.down_qtype) || dn_a8_quant) {
         routed_acc.add(A * ((I + 15) / 16) * sizeof(float)); // worst-case mid scales
+        if (is_moe_int4_row_qtype(spec.ffn.down_qtype)) {
+            routed_acc.add(A * sizeof(std::int32_t));        // per-assignment INT8 x_sum
+        }
     }
 
     // 4. Reduction / combine buffer:

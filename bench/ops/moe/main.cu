@@ -10,7 +10,9 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
+#include "ninfer/ops/weight_preparer.h"
 #include "common/moe/operands.h"
+#include "common/target_hardware.h"
 #include "common/quant/csf32.h"
 #include "common/testing/moe/weight_factory.h"
 
@@ -46,46 +48,37 @@ namespace {
 struct MoeHwRoofline {
     std::string name;
     int sm_count         = 0;
-    double peak_bw_gbps  = 1792.0; // physical DRAM peak
+    double peak_bw_gbps  = 1000.0; // physical DRAM/HBM peak
     double meas_bw_gbps  = 0.0;    // measured device copy peak
-    double peak_bf16_tf  = 209.5;
-    double peak_fp8_tf   = 838.0;
-    double peak_fp4_tf   = 1676.0;
+    double peak_bf16_tf  = 200.0;
+    double peak_fp8_tf   = 400.0;
+    double peak_fp4_tf   = 400.0;
+    double peak_int8_tf  = 400.0;
 };
 
-__global__ void bw_probe_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst,
-                                std::size_t count) {
+__global__ void bw_probe_kernel(const uint4* __restrict__ src, std::uint32_t* __restrict__ dst,
+                                std::size_t count_vec4) {
     const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    for (std::size_t i = idx; i < count; i += stride) {
-        dst[i] = src[i];
+    for (std::size_t i = idx; i < count_vec4; i += stride) {
+        const uint4 v      = src[i];
+        dst[i * 4 + 0]     = v.x;
+        dst[i * 4 + 1]     = v.y;
+        dst[i * 4 + 2]     = v.z;
+        dst[i * 4 + 3]     = v.w;
     }
 }
 
 MoeHwRoofline detect_moe_roofline(const DeviceContext& dev) {
-    cudaDeviceProp prop{};
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, dev.device_id()));
+    const auto& prof = common::target_chip_profile(dev.device_id());
     MoeHwRoofline hw{};
-    hw.name     = prop.name;
-    hw.sm_count = prop.multiProcessorCount;
-    if (prop.major == 12 && prop.minor == 1) {
-        // NVIDIA GB10 (DGX Spark, SM121a, LPDDR5X 256-bit @ 273 GB/s)
-        hw.peak_bw_gbps = 273.0;
-        hw.peak_bf16_tf = 50.0;
-        hw.peak_fp8_tf  = 200.0;
-        hw.peak_fp4_tf  = 400.0;
-    } else if (prop.major == 12 && prop.minor == 0) {
-        // RTX 5090 (SM120a, GDDR7 512-bit @ 1792 GB/s)
-        hw.peak_bw_gbps = 1792.0;
-        hw.peak_bf16_tf = 209.5;
-        hw.peak_fp8_tf  = 838.0;
-        hw.peak_fp4_tf  = 1676.0;
-    } else {
-        hw.peak_bw_gbps = 1000.0;
-        hw.peak_bf16_tf = 200.0;
-        hw.peak_fp8_tf  = 400.0;
-        hw.peak_fp4_tf  = 800.0;
-    }
+    hw.name         = prof.name;
+    hw.sm_count     = prof.sm_count;
+    hw.peak_bw_gbps = prof.dram_spec_gbps > 0.0 ? prof.dram_spec_gbps : prof.hbm_bw_gbps;
+    hw.peak_bf16_tf = prof.bf16_tflops;
+    hw.peak_fp8_tf  = prof.fp8_tflops;
+    hw.peak_fp4_tf  = prof.fp4_tflops > 0.0 ? prof.fp4_tflops : prof.fp8_tflops;
+    hw.peak_int8_tf = prof.int8_tflops > 0.0 ? prof.int8_tflops : prof.fp8_tflops;
 
     constexpr std::size_t kBytes = 256ULL << 20;
     DeviceBuffer a(dev.device_id(), kBytes), b(dev.device_id(), kBytes);
@@ -95,7 +88,8 @@ MoeHwRoofline detect_moe_roofline(const DeviceContext& dev) {
     const std::size_t vecs = kBytes / sizeof(uint4);
     for (int i = 0; i < 3; ++i) {
         bw_probe_kernel<<<1024, 256, 0, stream>>>(
-            reinterpret_cast<const uint4*>(a.data()), reinterpret_cast<uint4*>(b.data()), vecs);
+            reinterpret_cast<const uint4*>(a.data()),
+            reinterpret_cast<std::uint32_t*>(b.data()), vecs);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     cudaEvent_t s = nullptr, e = nullptr;
@@ -105,7 +99,8 @@ MoeHwRoofline detect_moe_roofline(const DeviceContext& dev) {
     constexpr int kReps = 10;
     for (int i = 0; i < kReps; ++i) {
         bw_probe_kernel<<<1024, 256, 0, stream>>>(
-            reinterpret_cast<const uint4*>(a.data()), reinterpret_cast<uint4*>(b.data()), vecs);
+            reinterpret_cast<const uint4*>(a.data()),
+            reinterpret_cast<std::uint32_t*>(b.data()), vecs);
     }
     CUDA_CHECK(cudaEventRecord(e, stream));
     CUDA_CHECK(cudaEventSynchronize(e));
@@ -119,9 +114,10 @@ MoeHwRoofline detect_moe_roofline(const DeviceContext& dev) {
 
 double peak_tflops_for(const MoeHwRoofline& hw, QType qt) {
     if (qt == QType::NVFP4 || qt == QType::NVFP4_MUL) { return hw.peak_fp4_tf; }
+    if (qt == QType::INT4_ROW_FP32) { return hw.peak_int8_tf; }
     if (qt == QType::FP8_E4M3FN_BLOCK128X128_BF16 || qt == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
         qt == QType::FP8_E4M3FN_BLOCK64X64_BF16 || qt == QType::FP8_E4M3FN_ROW_BF16 ||
-        qt == QType::MXFP8) {
+        qt == QType::MXFP8 || qt == QType::FP4_E2M1_G256_FP32) {
         return hw.peak_fp8_tf;
     }
     return hw.peak_bf16_tf;
@@ -205,8 +201,9 @@ struct GpuBenchBank {
     std::vector<float> host_matrix_scales;
     std::uint64_t bytes_per_expert = 0;
 
-    GpuBenchBank(int dev_id, QType qtype, QuantLayout qlayout, std::uint64_t E, std::uint64_t rows,
-                 std::uint64_t cols, std::uint32_t seed) {
+    GpuBenchBank(const DeviceContext& dev, QType qtype, QuantLayout qlayout, std::uint64_t E,
+                 std::uint64_t rows, std::uint64_t cols, std::uint32_t seed) {
+        const int dev_id = dev.device_id();
         std::vector<std::uint64_t> shape;
         if (qlayout == QuantLayout::RowSplit || qlayout == QuantLayout::RowScale ||
             qlayout == QuantLayout::BlockScaleM128K128 || qlayout == QuantLayout::BlockScaleM64K64 ||
@@ -346,6 +343,14 @@ struct GpuBenchBank {
             fill_f32_scales_kernel<<<1024, 256>>>(
                 reinterpret_cast<float*>(base_ptr + g.scale_offset), scale_elems, seed + 1, 0.02F,
                 0.08F);
+        } else if (qtype == QType::FP4_E2M1_G256_FP32 || qtype == QType::INT4_ROW_FP32) {
+            const std::size_t code_bytes  = static_cast<std::size_t>(g.code_bytes);
+            const std::size_t scale_elems = static_cast<std::size_t>(g.scale_bytes / 4);
+            fill_random_u32_kernel<<<1024, 256>>>(reinterpret_cast<std::uint32_t*>(base_ptr),
+                                                  code_bytes / 4, seed);
+            fill_f32_scales_kernel<<<1024, 256>>>(
+                reinterpret_cast<float*>(base_ptr + g.scale_offset), scale_elems, seed + 1, 0.02F,
+                0.08F);
         } else {
             const std::size_t code_bytes  = static_cast<std::size_t>(g.scale_offset);
             const std::size_t scale_elems = static_cast<std::size_t>((g.bytes - g.scale_offset) / 2);
@@ -360,6 +365,10 @@ struct GpuBenchBank {
         parent.device_id   = dev_id;
         parent.data        = storage.data();
         if (!host_matrix_scales.empty()) { parent.matrix_scales = host_matrix_scales; }
+        if (auto preparer = ninfer::ops::make_weight_preparer()) {
+            preparer->prepare_device_weight(parent, storage.span(), dev.compute_view());
+            dev.synchronize();
+        }
         if (E == 1 && qlayout == QuantLayout::RowScale) {
             single_only = true;
         } else {
@@ -604,7 +613,7 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw, const 
         const int R = E + (rc.spec.has_shared_gate ? 1 : 0);
 
         DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(max_T) * H * 2);
-        GpuBenchBank rw_bank(dev.device_id(), QType::BF16, QuantLayout::Contiguous, 1, R, H, 102);
+        GpuBenchBank rw_bank(dev, QType::BF16, QuantLayout::Contiguous, 1, R, H, 102);
         DeviceBuffer d_bias(dev.device_id(), static_cast<std::size_t>(E) * 4);
         DeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(max_T) * K * 4);
         DeviceBuffer d_wts(dev.device_id(), static_cast<std::size_t>(max_T) * K * 4);
@@ -695,8 +704,8 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                     const MoeBenchConfig& cfg, std::size_t flush_bytes, std::uint64_t* flush_buf) {
     const int max_T = *std::max_element(opt.tokens.begin(), opt.tokens.end());
 
-    GpuBenchBank gu_bank(dev.device_id(), cfg.gu_q, cfg.gu_l, cfg.E, 2 * cfg.I, cfg.H, 201);
-    GpuBenchBank dn_bank(dev.device_id(), cfg.dn_q, cfg.dn_l, cfg.E, cfg.H, cfg.I, 202);
+    GpuBenchBank gu_bank(dev, cfg.gu_q, cfg.gu_l, cfg.E, 2 * cfg.I, cfg.H, 201);
+    GpuBenchBank dn_bank(dev, cfg.dn_q, cfg.dn_l, cfg.E, cfg.H, cfg.I, 202);
     ExpertActivationCalibration nvfp4_cal{};
     if ((cfg.gu_q == QType::NVFP4 || cfg.gu_q == QType::NVFP4_MUL) &&
         cfg.act_policy == ActivationPolicy::AllowA4) {
@@ -707,9 +716,9 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
 
     std::unique_ptr<GpuBenchBank> sh_gu_bank, sh_dn_bank;
     if (cfg.has_shared) {
-        sh_gu_bank = std::make_unique<GpuBenchBank>(dev.device_id(), cfg.shared_q, cfg.shared_l, 1,
+        sh_gu_bank = std::make_unique<GpuBenchBank>(dev, cfg.shared_q, cfg.shared_l, 1,
                                                     2 * cfg.shared_I, cfg.H, 203);
-        sh_dn_bank = std::make_unique<GpuBenchBank>(dev.device_id(), cfg.shared_q, cfg.shared_l, 1,
+        sh_dn_bank = std::make_unique<GpuBenchBank>(dev, cfg.shared_q, cfg.shared_l, 1,
                                                     cfg.H, cfg.shared_I, 204);
     }
 
@@ -777,7 +786,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
     DeviceBuffer d_wts(dev.device_id(), static_cast<std::size_t>(max_T) * cfg.K * 4);
 
     const int router_rows = cfg.E + (fspec.routing.has_shared_gate ? 1 : 0);
-    GpuBenchBank rw_bank(dev.device_id(), QType::BF16, QuantLayout::Contiguous, 1, router_rows,
+    GpuBenchBank rw_bank(dev, QType::BF16, QuantLayout::Contiguous, 1, router_rows,
                          cfg.H, 303);
     DeviceBuffer d_rbias(dev.device_id(), static_cast<std::size_t>(cfg.E) * 4);
     const bool controlled_routing = (router_rows <= cfg.H);
@@ -969,6 +978,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                 route_tokens(tx, fspec.routing, fw.routing, probe_routes,
                              fspec.routing.has_shared_gate ? &probe_sh : nullptr, ws,
                              dev.compute_view());
+                dev.synchronize();
                 std::vector<std::int32_t> h_probe_ids(static_cast<std::size_t>(T) * cfg.K);
                 CUDA_CHECK(cudaMemcpy(h_probe_ids.data(), d_probe_ids.data(),
                                       h_probe_ids.size() * sizeof(std::int32_t),
@@ -1017,9 +1027,9 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
                   std::size_t flush_bytes, std::uint64_t* flush_buf) {
     constexpr int H = 2560, I = 640, E = 512, K = 10;
     constexpr int T_cap = 512;
-    GpuBenchBank gu_bank(dev.device_id(), QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, E,
+    GpuBenchBank gu_bank(dev, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, E,
                          2 * I, H, 501);
-    GpuBenchBank dn_bank(dev.device_id(), QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, E,
+    GpuBenchBank dn_bank(dev, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, E,
                          H, I, 502);
     const MoeExpertsView experts_view{device_expert_bank(gu_bank.view, dn_bank.view), {}};
 
@@ -1157,7 +1167,7 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
     // MoeTokenPacket zero-copy consumption (T=64, 512)
     {
         MoeRoutingSpec rts{H, E, K, MoeRoutingKind::TopKSoftmax, false, true, 1.0F, 1e-20F, 1, 1};
-        GpuBenchBank rw_bank(dev.device_id(), QType::BF16, QuantLayout::Contiguous, 1, E, H, 509);
+        GpuBenchBank rw_bank(dev, QType::BF16, QuantLayout::Contiguous, 1, E, H, 509);
         MoeRoutingInputs rw{};
         rw.control = rw_bank.as_single_weight(0);
 
@@ -1363,6 +1373,17 @@ int main(int argc, char** argv) {
         run_suite_routing(dev, hw, opt, kFlushBytes, flush_ptr);
     }
 
+    const auto& caps = common::target_capabilities();
+    auto cfg_supported = [&](const MoeBenchConfig& c) {
+        if (!caps.supports_moe(c.gu_q, c.gu_l) || !caps.supports_moe(c.dn_q, c.dn_l)) {
+            return false;
+        }
+        if (c.has_shared && !caps.supports_moe(c.shared_q, c.shared_l)) {
+            return false;
+        }
+        return true;
+    };
+
     if (want_suite(opt, "qwen4")) {
         const std::vector<MoeBenchConfig> cfgs = {
             {"qwen4", "qwen4_35b", "nvfp4", 2048, 512, 256, 8, QType::NVFP4, QType::NVFP4,
@@ -1390,7 +1411,7 @@ int main(int argc, char** argv) {
              SharedExpertKind::Scaled, 640, QType::BF16, QuantLayout::Contiguous, 512},
         };
         for (const auto& c : cfgs) {
-            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
+            if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }
@@ -1414,9 +1435,29 @@ int main(int argc, char** argv) {
              QuantLayout::Contiguous, QuantLayout::Contiguous, ActivationPolicy::A16Only,
              {MoeActivationKind::SwiGlu}, MoeRoutingKind::TopKSoftmax, true,
              SharedExpertKind::Scaled, 512, QType::BF16, QuantLayout::Contiguous, 256},
+            {"qwen35", "qwen35", "fp8_row", 2048, 512, 256, 8, QType::FP8_E4M3FN_ROW_BF16,
+             QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, QuantLayout::RowScale,
+             ActivationPolicy::AllowA8, {MoeActivationKind::SwiGlu}, MoeRoutingKind::TopKSoftmax,
+             true, SharedExpertKind::Scaled, 512, QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
+             256},
+            {"qwen35", "qwen35", "fp8_b128", 2048, 512, 256, 8, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+             QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128,
+             QuantLayout::BlockScaleM128K128, ActivationPolicy::AllowA8,
+             {MoeActivationKind::SwiGlu}, MoeRoutingKind::TopKSoftmax, true,
+             SharedExpertKind::Scaled, 512, QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 256},
+            {"qwen35", "qwen35", "fp4_g256", 2048, 512, 256, 8, QType::FP4_E2M1_G256_FP32,
+             QType::FP4_E2M1_G256_FP32, QuantLayout::RowGroupScale, QuantLayout::RowGroupScale,
+             ActivationPolicy::AllowA8, {MoeActivationKind::SwiGlu}, MoeRoutingKind::TopKSoftmax,
+             true, SharedExpertKind::Scaled, 512, QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
+             256},
+            {"qwen35", "qwen35", "int4_row", 2048, 512, 256, 8, QType::INT4_ROW_FP32,
+             QType::INT4_ROW_FP32, QuantLayout::RowScale, QuantLayout::RowScale,
+             ActivationPolicy::AllowA8, {MoeActivationKind::SwiGlu}, MoeRoutingKind::TopKSoftmax,
+             true, SharedExpertKind::Scaled, 512, QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
+             256},
         };
         for (const auto& c : cfgs) {
-            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
+            if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }
@@ -1433,15 +1474,34 @@ int main(int argc, char** argv) {
              QuantLayout::Csf32, QuantLayout::Csf32, ActivationPolicy::AllowA4,
              {MoeActivationKind::ClampedSwiGlu, 7.0F}, MoeRoutingKind::TopKSigmoid, true,
              SharedExpertKind::Unscaled, 1024, QType::BF16, QuantLayout::Contiguous, 144},
+            {"glm", "glm_ep2", "bf16", 4096, 1536, 128, 8, QType::BF16, QType::BF16,
+             QuantLayout::Contiguous, QuantLayout::Contiguous, ActivationPolicy::A16Only,
+             {MoeActivationKind::ClampedSwiGlu, 7.0F}, MoeRoutingKind::TopKSigmoid, true,
+             SharedExpertKind::Unscaled, 1024, QType::BF16, QuantLayout::Contiguous, 64},
+            {"glm", "glm_ep2", "fp8_row", 4096, 2048, 288, 8, QType::FP8_E4M3FN_ROW_BF16,
+             QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, QuantLayout::RowScale,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 7.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1024,
+             QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 144},
             {"glm", "glm_ep2", "fp8_b128", 4096, 2048, 288, 8,
              QType::FP8_E4M3FN_BLOCK128X128_BF16, QType::FP8_E4M3FN_BLOCK128X128_BF16,
              QuantLayout::BlockScaleM128K128, QuantLayout::BlockScaleM128K128,
              ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 7.0F},
              MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1024, QType::BF16,
              QuantLayout::Contiguous, 144},
+            {"glm", "glm_ep2", "fp4_g256", 4096, 2048, 288, 8, QType::FP4_E2M1_G256_FP32,
+             QType::FP4_E2M1_G256_FP32, QuantLayout::RowGroupScale, QuantLayout::RowGroupScale,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 7.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1024,
+             QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 144},
+            {"glm", "glm_ep2", "int4_row", 4096, 2048, 288, 8, QType::INT4_ROW_FP32,
+             QType::INT4_ROW_FP32, QuantLayout::RowScale, QuantLayout::RowScale,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 7.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1024,
+             QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 144},
         };
         for (const auto& c : cfgs) {
-            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
+            if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }
@@ -1460,14 +1520,16 @@ int main(int argc, char** argv) {
              false, SharedExpertKind::None, 0, QType::BF16, QuantLayout::Contiguous, 128},
         };
         for (const auto& c : cfgs) {
-            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
+            if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
             }
         }
     }
 
     if (want_suite(opt, "ep")) {
-        run_suite_ep(dev, hw, opt, kFlushBytes, flush_ptr);
+        if (caps.supports_moe(QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4)) {
+            run_suite_ep(dev, hw, opt, kFlushBytes, flush_ptr);
+        }
     }
 
     if (want_suite(opt, "cpu")) {

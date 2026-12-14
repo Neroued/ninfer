@@ -44,11 +44,13 @@ struct AttentionKvSupport {
 // probe supported formats cleanly without vendor #ifdefs or warp_size heuristics.
 struct TargetCapabilities {
     std::span<const LinearFormatSupport> linear_formats{};
+    std::span<const LinearFormatSupport> moe_formats{};
     std::span<const QType> embedding_qtypes{};
     std::span<const QType> kv_materialize_qtypes{};
     std::span<const AttentionKvSupport> attention_kv_formats{};
     bool has_fused_bf16_swiglu = false;
     bool has_sparse_attention  = false;
+    bool has_hc_ple            = false;
 
     [[nodiscard]] bool supports_linear(QType qtype, QuantLayout layout) const noexcept {
         for (const auto& f : linear_formats) {
@@ -59,6 +61,20 @@ struct TargetCapabilities {
 
     [[nodiscard]] bool supports_linear_qtype(QType qtype) const noexcept {
         for (const auto& f : linear_formats) {
+            if (f.qtype == qtype) { return true; }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool supports_moe(QType qtype, QuantLayout layout) const noexcept {
+        for (const auto& f : moe_formats) {
+            if (f.qtype == qtype && f.layout == layout) { return true; }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool supports_moe_qtype(QType qtype) const noexcept {
+        for (const auto& f : moe_formats) {
             if (f.qtype == qtype) { return true; }
         }
         return false;

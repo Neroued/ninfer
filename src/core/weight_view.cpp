@@ -95,6 +95,7 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
         layout == QuantLayout::BlockScaleM128K128 || layout == QuantLayout::BlockScaleM64K64;
     const bool matrix_bank = fp8_block || layout == QuantLayout::Csf32 ||
                              layout == QuantLayout::RowGroupScale ||
+                             layout == QuantLayout::RowScale ||
                              layout == QuantLayout::Ix30KMajorPack32;
     if ((nvfp4_bank && shape.size() != 3) ||
         (matrix_bank && shape.size() != 2 && shape.size() != 3) ||

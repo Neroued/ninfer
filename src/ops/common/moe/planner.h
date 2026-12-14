@@ -15,6 +15,8 @@ inline constexpr std::uint64_t kMoePacketTagBf16        = 0x4D4F455F42463136ULL;
 inline constexpr std::uint64_t kMoePacketTagFp8Group128 = 0x4D4F455F46503831ULL;
 inline constexpr std::uint64_t kMoePacketTagMxfp8       = 0x4D4F455F4D584638ULL;
 inline constexpr std::uint64_t kMoePacketTagNvfp4       = 0x4D4F455F4E563431ULL;
+inline constexpr std::uint64_t kMoePacketTagFp8Row      = 0x4D4F455F46503852ULL;
+inline constexpr std::uint64_t kMoePacketTagInt8Row     = 0x4D4F455F49385257ULL;
 
 // Both projections share one activation path. A stricter policy on either
 // one must also govern packet production and intermediate scratch sizing.
@@ -47,6 +49,11 @@ compute_moe_token_packet_layout(std::int32_t hidden, std::int32_t top_k, std::ui
 [[nodiscard]] std::size_t
 plan_route_tokens_workspace_bytes(const MoeRoutingSpec& spec,
                                   std::int32_t min_tokens, std::int32_t max_tokens);
+
+[[nodiscard]] MoeTokenPacketPlan
+plan_moe_token_packet_with_tag(const MoeRoutingSpec& routing, const RoutedMoeSpec& consumer,
+                               std::uint64_t tag, std::int32_t min_tokens,
+                               std::int32_t max_tokens);
 
 [[nodiscard]] MoeTokenPacketPlan
 plan_moe_token_packet_common(const MoeRoutingSpec& routing, const RoutedMoeSpec& consumer,

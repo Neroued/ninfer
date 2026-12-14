@@ -5,6 +5,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/core/weight_bank.h"
+#include "ninfer/ops/weight_preparer.h"
 #include "common/testing/linear/reference.h"
 #include "common/testing/moe/reference.h"
 #include "common/testing/moe/weight_factory.h"
@@ -54,6 +55,10 @@ struct DeviceSyntheticBank {
         out.dev_parent.memory_kind = MemoryKind::Device;
         out.dev_parent.device_id   = ctx.device_id();
         out.dev_parent.data        = out.dev_buf.data();
+        if (auto preparer = ops::make_weight_preparer()) {
+            preparer->prepare_device_weight(out.dev_parent, out.dev_buf.span(), ctx.compute_view());
+            ctx.synchronize();
+        }
         if (!out.host.matrix_scales.empty()) {
             out.dev_matrix_scales =
                 DeviceBuffer(ctx.device_id(), out.host.matrix_scales.size() * sizeof(float));
@@ -62,21 +67,13 @@ struct DeviceSyntheticBank {
                                   cudaMemcpyHostToDevice));
         }
 
-        if (matrices >= 1 && layout != QuantLayout::RowScale) {
+        if (matrices >= 1) {
             out.dev_bank_view   = bind_weight_bank(out.dev_parent, out.host.bank_layout);
             out.dev_matrix_view = device_weight_bank(out.dev_bank_view);
             if (!out.host.matrix_scales.empty()) {
                 out.dev_matrix_view.matrix_scales =
                     reinterpret_cast<const float*>(out.dev_matrix_scales.data());
             }
-        } else if (layout == QuantLayout::RowScale) {
-            out.dev_matrix_view.codes        = out.dev_buf.data();
-            out.dev_matrix_view.scales       = out.dev_buf.data() + out.dev_parent.geometry.scale_offset;
-            out.dev_matrix_view.code_stride  = rows * out.dev_parent.geometry.code_bytes_per_row;
-            out.dev_matrix_view.scale_stride = rows * out.dev_parent.geometry.scale_row_bytes;
-            out.dev_matrix_view.format       = format;
-            out.dev_matrix_view.layout       = layout;
-            out.dev_matrix_view.physical_count = static_cast<std::uint32_t>(matrices);
         }
 
         if (matrices == 1) {

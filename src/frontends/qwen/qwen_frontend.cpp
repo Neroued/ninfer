@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -270,6 +271,90 @@ void validate_protocol(const text::JinjaTemplate& tmpl, QwenChatProtocol protoco
         throw std::invalid_argument("legacy tokenizer cannot use a Qwen4 chat template");
 }
 
+// Legacy results carry no IDs on the model side. Keep protocol input items and
+// Qwen4 media indices in wire order (the Qwen4 template sorts by call ID itself).
+std::vector<std::size_t> prompt_order(const protocol::CanonicalRequest& request, bool qwen4) {
+    const auto& messages = request.messages;
+    std::vector<std::size_t> order;
+    order.reserve(messages.size());
+    std::unordered_set<std::string_view> seen;
+    const auto invalid = [](std::string message) {
+        throw RequestError(RequestErrorKind::InvalidRequest, std::move(message), "/messages");
+    };
+    for (std::size_t i = 0; i < messages.size();) {
+        const auto& turn = messages[i];
+        if (turn.role == "tool") invalid("tool result must immediately follow its assistant calls");
+        order.push_back(i++);
+        if (turn.tool_calls.empty()) continue;
+        if (turn.role != "assistant") invalid("only assistant messages can contain tool calls");
+        std::unordered_map<std::string_view, std::size_t> positions;
+        for (std::size_t j = 0; j < turn.tool_calls.size(); ++j) {
+            const auto& call = turn.tool_calls[j];
+            if (call.incomplete) invalid("incomplete tool calls cannot enter history");
+            if (call.id.empty()) continue;
+            if (!seen.insert(call.id).second) invalid("duplicate tool call id: " + call.id);
+            positions.emplace(call.id, j);
+        }
+        const auto first = i;
+        std::vector<std::size_t> results(turn.tool_calls.size(), messages.size());
+        while (i < messages.size() && messages[i].role == "tool") {
+            const auto& result = messages[i];
+            const auto pos     = positions.find(result.tool_call_id);
+            if (pos == positions.end())
+                invalid("tool result has no matching call in this group: " + result.tool_call_id);
+            const auto index = pos->second;
+            if (results[index] != messages.size())
+                invalid("duplicate tool result: " + result.tool_call_id);
+            if (request.api == protocol::ApiFormat::OpenAiResponses && !result.name.empty() &&
+                result.name != turn.tool_calls[index].name)
+                invalid("function_call_output identity does not match call_id");
+            results[index] = i++;
+        }
+        for (std::size_t j = 0; j < i - first; ++j) {
+            if (results[j] == messages.size())
+                invalid("partial tool results must cover a prefix of the call group");
+            order.push_back(qwen4 ? first + j : results[j]);
+        }
+    }
+    return order;
+}
+
+json::MutVal prompt_function(json::MutDoc& ctx, const protocol::ToolDefinition& tool) {
+    using Field       = protocol::ToolPromptField;
+    auto fn           = ctx.obj();
+    const auto append = [&](Field field) {
+        switch (field) {
+        case Field::Name:
+            ctx.obj_put(fn, "name", ctx.str(tool.name));
+            break;
+        case Field::Description:
+            ctx.obj_put(fn, "description", ctx.str(tool.description));
+            break;
+        case Field::Parameters:
+            ctx.obj_put(fn, "parameters", ctx.copy(json::Doc::parse(tool.parameters_json).root()));
+            break;
+        case Field::Strict:
+            ctx.obj_put(fn, "strict", ctx.boolean(tool.strict));
+            break;
+        case Field::InputExamples:
+            ctx.obj_put(fn, "input_examples",
+                        ctx.copy(json::Doc::parse(*tool.input_examples_json).root()));
+            break;
+        }
+    };
+    if (tool.prompt_fields.empty()) {
+        // Direct C++ callers have no wire member order.
+        append(Field::Name);
+        if (tool.has_description || !tool.description.empty()) append(Field::Description);
+        if (!tool.parameters_json.empty()) append(Field::Parameters);
+        if (tool.input_examples_json) append(Field::InputExamples);
+        if (tool.has_strict || tool.strict) append(Field::Strict);
+    } else {
+        for (auto field : tool.prompt_fields) append(field);
+    }
+    return fn;
+}
+
 json::MutVal tool_arguments(json::MutDoc& ctx, const protocol::ToolCallRecord& call,
                             std::size_t message, std::size_t index, QwenChatProtocol protocol) {
     const bool qwen4   = protocol == QwenChatProtocol::Qwen4;
@@ -430,9 +515,7 @@ public:
 
         // Build & validate tool contract before rendering so invalid tool_choice / strict schemas
         // fail cleanly with HTTP 400.
-        const auto declarations = build_tool_call_output_contract(request.tools);
-        pp.tool_contract =
-            select_tool_call_contract(declarations, request.tool_choice, cfg_.tool_strict_level);
+        pp.tool_contract = tool_contract(request);
 
         validate_output_stops(request, pp.tool_contract && pp.tool_contract->constrained);
 
@@ -464,7 +547,7 @@ public:
         std::vector<bool> input_msg_had_reasoning;
         input_msg_had_reasoning.reserve(request.messages.size());
 
-        for (std::size_t mi = 0; mi < request.messages.size(); ++mi) {
+        for (const auto mi : prompt_order(request, qwen4)) {
             const auto& m = request.messages[mi];
             input_msg_had_reasoning.push_back(m.role == "assistant" &&
                                               !m.reasoning_content.empty());
@@ -567,17 +650,7 @@ public:
             for (const auto& t : request.tools) {
                 auto to = ctx.obj();
                 ctx.obj_put(to, "type", ctx.str("function"));
-                auto fn = ctx.obj();
-                ctx.obj_put(fn, "name", ctx.str(t.name));
-                if (!qwen4 || !t.description.empty())
-                    ctx.obj_put(fn, "description", ctx.str(t.description));
-                if (!t.parameters_json.empty()) {
-                    const auto pdoc = json::Doc::parse(t.parameters_json);
-                    ctx.obj_put(fn, "parameters", ctx.copy(pdoc.root()));
-                } else {
-                    ctx.obj_put(fn, "parameters", ctx.obj());
-                }
-                ctx.obj_put(to, "function", fn);
+                ctx.obj_put(to, "function", prompt_function(ctx, t));
                 ctx.arr_push(tools_arr, to);
             }
             ctx.obj_put(root, "tools", tools_arr);
@@ -789,11 +862,6 @@ public:
     std::unique_ptr<StreamingOutputDecoder>
     create_output_decoder(const protocol::CanonicalRequest& request,
                           const PreparedPrompt* prepared) const override {
-        auto stops = request.sampling.stop_strings;
-        for (const auto& s : default_stops_) {
-            if (std::ranges::find(stops, s) == stops.end()) stops.push_back(s);
-        }
-
         bool starts_in_reasoning = false;
         std::shared_ptr<const ToolCallOutputContract> contract;
         std::string continuation;
@@ -813,21 +881,35 @@ public:
             } else {
                 starts_in_reasoning = true; // Qwen3.5/3.8 template default
             }
-            const auto decls = build_tool_call_output_contract(request.tools);
-            contract =
-                select_tool_call_contract(decls, request.tool_choice, cfg_.tool_strict_level);
+            contract = tool_contract(request);
             validate_output_stops(request, contract && contract->constrained);
         }
 
-        const bool combined =
-            combined_json_tools(prepared ? prepared->constraint : request.constraint, contract);
-        return make_qwen_output_decoder(cfg_.tokenizer, cfg_.eos_token_ids, std::move(stops),
-                                        starts_in_reasoning, std::move(contract),
-                                        prepared ? prepared->chat_protocol : protocol_,
-                                        std::move(continuation), combined);
+        const auto& body       = prepared ? prepared->constraint : request.constraint;
+        const bool combined    = combined_json_tools(body, contract);
+        const auto protocol    = prepared ? prepared->chat_protocol : protocol_;
+        std::string_view close = kThinkClose;
+        if (starts_in_reasoning && (body || (contract && contract->constrained))) {
+            close = prepared ? std::string_view(prepared->reasoning_close)
+                    : protocol == QwenChatProtocol::Qwen4 ? kThinkClose
+                                                          : kCanonicalReasoningCloseSerialization;
+        }
+        return make_qwen_output_decoder(cfg_.tokenizer, cfg_.eos_token_ids, default_stops_,
+                                        request.sampling.stop_strings, starts_in_reasoning, close,
+                                        std::move(contract), protocol, std::move(continuation),
+                                        combined);
     }
 
 private:
+    std::shared_ptr<const ToolCallOutputContract>
+    tool_contract(const protocol::CanonicalRequest& request) const {
+        const auto level =
+            std::max(cfg_.tool_strict_level,
+                     request.tool_constraints.value_or(protocol::ToolStrictLevel::Function));
+        return select_tool_call_contract(build_tool_call_output_contract(request.tools),
+                                         request.tool_choice, level);
+    }
+
     json::MutDoc template_parameters(const protocol::CanonicalRequest& request) const {
         const bool qwen4 = protocol_ == QwenChatProtocol::Qwen4;
         json::MutDoc ctx;

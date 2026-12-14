@@ -58,7 +58,8 @@ combined_json_tools(const std::optional<OutputConstraint>& body,
 
 [[nodiscard]] std::unique_ptr<StreamingOutputDecoder>
 make_qwen_output_decoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
-                         std::vector<std::string> stop_strings, bool starts_in_reasoning,
+                         std::vector<std::string> model_stops, std::vector<std::string> user_stops,
+                         bool starts_in_reasoning, std::string_view reasoning_close,
                          std::shared_ptr<const ToolCallOutputContract> tool_contract,
                          QwenChatProtocol protocol, std::string continuation, bool combined);
 

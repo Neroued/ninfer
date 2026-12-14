@@ -61,6 +61,169 @@ TEST_CASE("Anthropic format constrains generation and leaves counting prompt-onl
     }
 }
 
+TEST_CASE("Structured output controls are exclusive and validated on all generation APIs") {
+    using ninfer::OutputConstraint;
+    const auto chat = [](const std::string& extra) {
+        return parse_openai_chat_request(R"({"messages":[{"role":"user","content":"x"}],)" + extra +
+                                         "}");
+    };
+    const auto completions = [](const std::string& extra) {
+        return parse_openai_completions_request(R"({"prompt":"run",)" + extra + "}");
+    };
+    const auto responses = [](const std::string& extra) {
+        return parse_openai_responses_request(R"({"input":"run",)" + extra + "}");
+    };
+    const auto messages = [](const std::string& extra) {
+        return parse_anthropic_messages_request(R"({"messages":[{"role":"user","content":"x"}],)" +
+                                                extra + "}");
+    };
+    for (auto parse : {+chat, +completions, +responses, +messages}) {
+        CHECK(parse(R"("structured_outputs":{"choice":["yes","no"]})").constraint ==
+              OutputConstraint::choice({"yes", "no"}));
+        CHECK(parse(R"("structured_outputs":{"regex":"[a-z]+"})").constraint ==
+              OutputConstraint::regex("[a-z]+"));
+        CHECK(parse(R"("structured_outputs":{"grammar":"root ::= \"A\""})").constraint ==
+              OutputConstraint::grammar(R"(root ::= "A")"));
+        for (auto json : {R"("structured_outputs":{"json":{"const":0.10000000000000001}})",
+                          R"("guided_json":{"const":0.10000000000000001})",
+                          R"("guided_json":"{\"const\":0.10000000000000001}")"})
+            CHECK(parse(json).constraint ==
+                  OutputConstraint::json_schema(R"({"const":0.10000000000000001})"));
+        for (auto bad :
+             {R"("guided_choice":[])", R"("guided_choice":[1])", R"("guided_json":3)",
+              R"("guided_regex":false)", R"("guided_grammar":"")",
+              R"("guided_choice":["a"],"guided_regex":"a")",
+              R"("structured_outputs":{"choice":[]})", R"("structured_outputs":{"other":true})",
+              R"("structured_outputs":{"regex":"a","grammar":"abc"})",
+              R"("structured_outputs":{"json":true},"guided_choice":["x"])"}) {
+            CAPTURE(bad);
+            CHECK_THROWS_AS((void)parse(bad), ninfer::RequestError);
+        }
+    }
+    CHECK_THROWS_AS((void)chat(R"("response_format":{"type":"json_object"},"guided_regex":"a")"),
+                    ninfer::RequestError);
+    CHECK_THROWS_AS(
+        (void)responses(R"("text":{"format":{"type":"json_object"}},"guided_json":true)"),
+        ninfer::RequestError);
+    CHECK_THROWS_AS(
+        (void)messages(
+            R"("output_config":{"format":{"type":"json_schema","schema":true}},"guided_choice":["a"])"),
+        ninfer::RequestError);
+    for (auto parse : {+chat, +responses, +messages}) {
+        CHECK(parse(R"("tool_constraints":"auto")").tool_constraints == ToolStrictLevel::Auto);
+        CHECK(parse(R"("tool_constraints":"basic")").tool_constraints == ToolStrictLevel::Function);
+        CHECK(parse(R"("tool_constraints":"function")").tool_constraints ==
+              ToolStrictLevel::Function);
+        CHECK(parse(R"("tool_constraints":"parameter")").tool_constraints ==
+              ToolStrictLevel::Parameter);
+        CHECK_THROWS_AS((void)parse(R"("tool_constraints":"loose")"), ninfer::RequestError);
+    }
+}
+
+TEST_CASE("Tool declarations preserve received presence, order and numeric assertion bytes") {
+    using F         = ToolPromptField;
+    const auto chat = parse_openai_chat_request(R"({
+        "messages":[{"role":"user","content":"x"}],"tools":[
+        {"type":"function","function":{"parameters":{"const":9007199254740993.0},
+         "strict":false,"description":"","unknown":true,"name":"a"}},
+        {"type":"function","function":{"description":null,"name":"b","parameters":null,"strict":null}}]})");
+    REQUIRE(chat.tools.size() == 2);
+    const auto& a = chat.tools[0];
+    CHECK(a.prompt_fields == std::vector<F>{F::Parameters, F::Strict, F::Description, F::Name});
+    CHECK(a.has_parameters);
+    CHECK(a.parameters_json == R"({"const":9007199254740993.0})");
+    CHECK(a.has_description);
+    CHECK(a.has_strict);
+    CHECK_FALSE(a.strict);
+    const auto& b = chat.tools[1];
+    CHECK(b.prompt_fields == std::vector<F>{F::Name});
+    CHECK(b.parameters_json.empty());
+    CHECK_FALSE(b.has_parameters);
+    CHECK_FALSE(b.has_description);
+    CHECK_FALSE(b.has_strict);
+    const auto anthropic = parse_anthropic_messages_request(R"({
+        "messages":[{"role":"user","content":"x"}],"tools":[{"strict":true,
+        "input_examples":[{"x":"abc"}],"name":"a","input_schema":{"type":"object"}}]})");
+    REQUIRE(anthropic.tools.size() == 1);
+    CHECK(anthropic.tools.front().prompt_fields ==
+          std::vector<F>{F::Strict, F::InputExamples, F::Name, F::Parameters});
+    CHECK(anthropic.tools.front().input_examples_json == R"([{"x":"abc"}])");
+    const auto responses = parse_openai_responses_request(R"({"input":"x",
+        "tools":[{"type":"function","description":"run","name":"f","strict":false}]})");
+    REQUIRE(responses.tools.size() == 1);
+    CHECK(responses.tools[0].prompt_fields == std::vector<F>{F::Description, F::Name, F::Strict});
+    CHECK(responses.tools[0].parameters_json.empty());
+}
+
+TEST_CASE("Responses namespace lowering rejects ambiguous identities and unsupported tool kinds") {
+    const std::string ns =
+        R"({"type":"namespace","name":"mcp__clock","tools":[{"type":"function","name":"now"}]})";
+    for (
+        auto tools :
+        {ns + "," + ns, ns + R"(,{"type":"function","name":"mcp__clock__now"})",
+         ns +
+             R"(,{"type":"namespace","name":"mcp","tools":[{"type":"function","name":"clock__now"}]})",
+         std::string(R"({"type":"web_search","name":"search"})"),
+         std::string(
+             R"({"type":"namespace","name":"ns","tools":[{"type":"custom","name":"x"}]})")}) {
+        CAPTURE(tools);
+        CHECK_THROWS_AS(
+            (void)parse_openai_responses_request(R"({"input":"run","tools":[)" + tools + "]}"),
+            ninfer::RequestError);
+    }
+    const auto req = parse_openai_responses_request(
+        R"({"input":"run","tools":[)" + ns +
+        R"(],"tool_choice":{"type":"allowed_tools","tools":[{"type":"function","namespace":"mcp__clock","name":"now"}]}})");
+    REQUIRE(req.tool_choice.allowed_names);
+    CHECK(*req.tool_choice.allowed_names == std::vector<std::string>{"mcp__clock__now"});
+    CHECK_THROWS_AS(
+        (void)parse_openai_responses_request(
+            R"({"input":[{"type":"function_call","name":"mcp__clock__now","call_id":"a","arguments":"{}"}],"tools":[)" +
+            ns + "]}"),
+        ninfer::RequestError);
+}
+
+TEST_CASE("Length and client stops take precedence over tool use in aggregate and SSE") {
+    for (bool length : {true, false}) {
+        CanonicalCompletion comp;
+        comp.response_id   = "r";
+        comp.finish_reason = length ? "length" : "stop";
+        if (!length) comp.stop_sequence = "DONE";
+        comp.tool_calls          = {{"1", "f", "{}"}, {"2", "f", R"({"text":"abc)", {}, {}, true}};
+        const auto chat          = Doc::parse(encode_openai_chat_response(comp));
+        const auto expected_chat = length ? "length" : "stop";
+        CHECK(chat.ptr("/choices/0/finish_reason").as_string() == expected_chat);
+        CHECK(chat.ptr("/choices/0/message/tool_calls/1/function/arguments").as_string() ==
+              comp.tool_calls[1].arguments_json);
+        const auto messages          = Doc::parse(encode_anthropic_messages_response(comp));
+        const auto expected_messages = length ? "max_tokens" : "stop_sequence";
+        CHECK(messages.ptr("/stop_reason").as_string() == expected_messages);
+        REQUIRE(messages.ptr("/content").size() == 1);
+        CHECK(messages.ptr("/content/0/id").as_string() == "1");
+        for (auto api : {ApiFormat::OpenAiChat, ApiFormat::AnthropicMessages}) {
+            SseStreamEmitter emitter(api, "r", "m", 1);
+            std::string events;
+            emitter.emit_finish(events, comp);
+            auto reason = api == ApiFormat::OpenAiChat
+                              ? std::string(R"("finish_reason":")") + expected_chat
+                              : std::string(R"("stop_reason":")") + expected_messages;
+            CHECK(events.find(reason + "\"") != events.npos);
+        }
+        const auto req = parse_openai_responses_request(R"({"input":"run"})");
+        InMemoryResponseStore store;
+        store_response(store, req, comp);
+        const auto stored = store.get("r");
+        REQUIRE(stored);
+        REQUIRE(stored->conversation_history.back().tool_calls.size() == 1);
+        CHECK(stored->conversation_history.back().tool_calls[0].id == "1");
+        const auto response = Doc::parse(stored->compact_json_utf8);
+        CHECK(response.ptr("/status").as_string() == "incomplete");
+        CHECK(response.ptr("/output/0/status").as_string() == "completed");
+        CHECK(response.ptr("/output/1/status").as_string() == "incomplete");
+        CHECK(response.ptr("/output/1/arguments").as_string() == comp.tool_calls[1].arguments_json);
+    }
+}
+
 TEST_CASE("Responses stores this turn's normalized input independently of the assistant run") {
     CHECK_THROWS_AS((void)parse_openai_responses_request(R"({"input":"hi","background":true})"),
                     ninfer::RequestError);

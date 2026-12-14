@@ -256,17 +256,6 @@ void validate_output_stops(const protocol::CanonicalRequest& request, bool const
     }
 }
 
-std::vector<protocol::CanonicalStreamDelta>
-StreamingOutputDecoder::finish_for_response(bool interrupted) {
-    auto deltas = finish();
-    if (tool_output_status() == ToolOutputStatus::Malformed)
-        throw std::runtime_error("malformed tool call");
-    if (tool_output_status() == ToolOutputStatus::Incomplete && !interrupted &&
-        !stopped_by_stop_string())
-        throw std::runtime_error("model stopped inside a tool call");
-    return deltas;
-}
-
 StopStringMatcher::StopStringMatcher(std::vector<std::string> stop_strings) {
     for (auto& s : stop_strings) {
         if (s.empty()) continue;

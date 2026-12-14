@@ -49,16 +49,43 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
     cfg.model_id = "qwen3.5";
     auto fe      = make_qwen_text_frontend(cfg);
 
-    // 1. tool_choice="auto" with non-strict tools -> nullptr (zero grammar overhead!).
+    // Auto tool choice constrains structure by default. Only explicit auto opts out.
     {
-        const auto req = parse_openai_chat_request(R"({
+        auto req           = parse_openai_chat_request(R"({
             "model": "q", "enable_thinking": false,
             "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
+            "tools": [{"type": "function", "function": {"name": "calc", "parameters":
+                {"type":"object","properties":{"obj":{"type":"object"}}}}}]
         })");
         const auto pp = fe->prepare_prompt(req);
-        auto sess     = compile_frontend_grammar(compiler, pp);
-        CHECK(sess == nullptr);
+        const auto accepts = [&](const std::string& value) {
+            auto sess = compile_frontend_grammar(compiler, pp);
+            REQUIRE(sess);
+            return accepts_sequence(*sess, value);
+        };
+        CHECK(accepts("ordinary text"));
+        CHECK_FALSE(accepts("<tool_call>\n<function=missing>\n</function>\n</tool_call>"));
+        const auto call = [](const std::string& value) {
+            return "<tool_call>\n<function=calc>\n<parameter=obj>\n" + value +
+                   "\n</parameter>\n</function>\n</tool_call>";
+        };
+        CHECK(accepts(call("{" + std::string(32, ' ') + "}")));
+        CHECK_FALSE(accepts(call("{" + std::string(33, ' ') + "}")));
+        CHECK(accepts(call("{\n    \"x\": \"" + std::string(80, ' ') + "\"\n}")));
+        req.tool_constraints = ToolStrictLevel::Auto;
+        CHECK_FALSE(compile_frontend_grammar(compiler, fe->prepare_prompt(req)));
+        req.tool_choice.parallel = false;
+        CHECK(compile_frontend_grammar(compiler, fe->prepare_prompt(req)));
+        req.tool_choice.parallel = true;
+        req.tool_choice.mode     = ToolChoiceMode::Required;
+        CHECK(compile_frontend_grammar(compiler, fe->prepare_prompt(req)));
+        req.tool_choice.mode = ToolChoiceMode::Auto;
+        req.enable_thinking  = true;
+        req.tool_constraints.reset();
+        const auto thinking = fe->prepare_prompt(req);
+        CHECK_FALSE(accepts_sequence(*compile_frontend_grammar(compiler, thinking), call("{}")));
+        CHECK(accepts_sequence(*compile_frontend_grammar(compiler, thinking),
+                               "plan\n</think>\n\n" + call("{}")));
     }
 
     // 2. tool_choice="none" with declared tools -> grammar blocks <tool_call> while allowing text!
@@ -228,6 +255,46 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
         rspec.grammar_session = std::move(sess);
         // Must succeed WITHOUT throwing "GrammarCompiler is null" because pre-compiled session is moved in!
         CHECK_NOTHROW((void)core.submit(std::move(rspec)));
+    }
+}
+
+TEST_CASE("Strict tool schema composition shares one ordered object with the decoder") {
+    auto compiler       = make_byte_compiler();
+    const auto frontend = make_qwen_text_frontend({});
+
+    struct Example {
+        std::string schema;
+        std::string parameters;
+        std::string expected;
+    };
+
+    for (
+        const auto& example :
+        {Example{
+             R"({"type":"object","additionalProperties":false,"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"],"allOf":[{"properties":{"b":{"type":"string"}}},true]})",
+             "<parameter=b>\nabc\n</parameter>\n<parameter=a>\n42\n</parameter>\n",
+             R"({"b":"abc","a":42})"},
+         Example{
+             R"({"allOf":[{"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":false},{"required":["x"]}]})",
+             "<parameter=x>\nnull\n</parameter>\n", R"({"x":"null"})"},
+         Example{
+             R"({"$defs":{"object":{"type":"object","properties":{"x":{"$ref":"#/$defs/n"}},"additionalProperties":false},"n":{"type":"integer"}},"allOf":[{"$ref":"#/$defs/object"},{"required":["x"]}]})",
+             "<parameter=x>\n42\n</parameter>\n", R"({"x":42})"}}) {
+        CAPTURE(example.schema);
+        auto req = parse_openai_chat_request(
+            R"({"messages":[{"role":"user","content":"run"}],"enable_thinking":false,"tool_choice":"required","tools":[{"type":"function","function":{"name":"run","strict":true,"parameters":)" +
+            example.schema + "}}]}");
+        const auto prepared = frontend->prepare_prompt(req);
+        const std::string call =
+            "<tool_call>\n<function=run>\n" + example.parameters + "</function>\n</tool_call>";
+        REQUIRE(accepts_sequence(*compile_frontend_grammar(compiler, prepared), call));
+        CHECK_FALSE(accepts_sequence(*compile_frontend_grammar(compiler, prepared),
+                                     "<tool_call>\n<function=run>\n</function>\n</tool_call>"));
+        auto decoder = frontend->create_output_decoder(req, &prepared);
+        (void)decoder->feed_text(call);
+        (void)decoder->finish_for_response(false);
+        REQUIRE(decoder->completed_tool_calls().size() == 1);
+        CHECK(decoder->completed_tool_calls()[0].arguments_json == example.expected);
     }
 }
 

@@ -58,6 +58,15 @@ std::size_t suffix_prefix(std::string_view value, std::string_view marker) noexc
     return 0;
 }
 
+bool null_literal_prefix(std::string_view bytes) noexcept {
+    constexpr std::string_view literal = "null";
+    if (bytes.size() > literal.size()) return false;
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        if (bytes[i] != literal[i] && bytes[i] != literal[i] - ('a' - 'A')) return false;
+    }
+    return true;
+}
+
 std::size_t codepoint_bytes(std::string_view input) noexcept {
     if (input.empty()) return 0;
     const auto lead         = static_cast<unsigned char>(input.front());
@@ -242,19 +251,20 @@ const Contract::Parameter* find_parameter(const Contract::Tool& tool,
 class QwenOutputDecoder final : public StreamingOutputDecoder {
 public:
     QwenOutputDecoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
-                      std::vector<std::string> stop_strings, bool starts_in_reasoning,
+                      std::vector<std::string> model_stops, std::vector<std::string> user_stops,
+                      bool starts_in_reasoning, std::string_view reasoning_close,
                       std::shared_ptr<const Contract> tool_contract, QwenChatProtocol protocol,
                       std::string continuation, bool combined)
-        : tok_(std::move(tok)), eos_ids_(std::move(eos_ids)), matcher_(std::move(stop_strings)),
-          protocol_(protocol), in_reasoning_(starts_in_reasoning),
+        : tok_(std::move(tok)), eos_ids_(std::move(eos_ids)), model_stops_(std::move(model_stops)),
+          user_stops_(std::move(user_stops)), protocol_(protocol),
+          in_reasoning_(starts_in_reasoning), reasoning_close_(reasoning_close),
           contract_(std::move(tool_contract)),
           constrained_(combined || (contract_ && contract_->constrained)),
           state_(combined ? State::Branch : State::Text) {
         if (!in_reasoning_ && !continuation.empty() && has_active_tools()) {
             suppress_prefix_bytes_ = continuation.size();
-            process_post_reasoning(continuation);
-            if (state_ == State::Failed || !completed_calls_.empty() ||
-                (!combined && state_ == State::Plain)) {
+            process_body(continuation);
+            if (state_ == State::Failed || !completed_calls_.empty()) {
                 throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                    "tool continuation contains a malformed or completed call");
             }
@@ -265,7 +275,7 @@ public:
 
     std::vector<protocol::CanonicalStreamDelta>
     feed_tokens(std::span<const TokenId> tokens) override {
-        if (matcher_.stopped() || tokens.empty()) return {};
+        if (stopped_by_stop_string() || tokens.empty()) return {};
         if (!in_reasoning_) {
             std::string piece;
             if (tok_) {
@@ -286,7 +296,7 @@ public:
         }
         std::vector<protocol::CanonicalStreamDelta> all_deltas;
         for (TokenId id : tokens) {
-            if (matcher_.stopped() || is_eos(id, eos_ids_)) break;
+            if (stopped_by_stop_string() || is_eos(id, eos_ids_)) break;
             const bool was_reasoning       = in_reasoning_;
             const std::size_t prev_r_bytes = reasoning_.size();
             std::string tok_piece;
@@ -318,19 +328,19 @@ public:
     }
 
     std::vector<protocol::CanonicalStreamDelta> feed_text(std::string_view text) override {
-        if (matcher_.stopped() || text.empty()) return {};
-        auto res = matcher_.feed(text);
+        if (stopped_by_stop_string() || text.empty()) return {};
+        auto res = model_stops_.feed(text);
         if (!res.emit_text.empty()) { process_clean_text(res.emit_text); }
         return drain_deltas();
     }
 
     std::vector<protocol::CanonicalStreamDelta> finish() override {
         const std::string tail_utf8 = utf8_dec_.finish();
-        if (!tail_utf8.empty() && !matcher_.stopped()) {
-            auto res = matcher_.feed(tail_utf8);
+        if (!tail_utf8.empty() && !stopped_by_stop_string()) {
+            auto res = model_stops_.feed(tail_utf8);
             if (!res.emit_text.empty()) process_clean_text(res.emit_text);
         }
-        const std::string tail_stop = matcher_.flush();
+        const std::string tail_stop = model_stops_.flush();
         if (!tail_stop.empty()) { process_clean_text(tail_stop); }
 
         if (in_reasoning_) {
@@ -342,16 +352,11 @@ public:
             return drain_deltas();
         }
 
-        if (!has_active_tools()) {
-            if (!pending_.empty()) {
-                emit_content(std::exchange(pending_, {}));
-            }
-            return drain_deltas();
-        }
+        process_body(user_stops_.flush());
+        if (!has_active_tools()) return drain_deltas();
 
-        // Finalize tool parser at EOF (resolves any lookahead waiting on </parameter> at EOF).
-        while (step_tool_parser(/*at_eof=*/true)) {}
-        compact_pending();
+        // The scanner has consumed all unambiguous bytes. Never reinterpret a withheld
+        // structural suffix as parameter data just because the stream ended.
 
         switch (state_) {
         case State::Branch:
@@ -382,11 +387,27 @@ public:
         return drain_deltas();
     }
 
+    std::vector<protocol::CanonicalStreamDelta> finish_for_response(bool interrupted) override {
+        auto deltas = finish();
+        if (status_ == ToolOutputStatus::Incomplete) {
+            if (interrupted || user_stops_.stopped()) {
+                if (active_call_) save_call(true);
+            } else {
+                status_ = ToolOutputStatus::Malformed;
+            }
+        }
+        return deltas;
+    }
+
     ToolOutputStatus tool_output_status() const noexcept override { return status_; }
 
-    bool stopped_by_stop_string() const noexcept override { return matcher_.stopped(); }
+    std::size_t schema_mismatch_arguments() const noexcept override { return mismatches_; }
+
+    bool stopped_by_stop_string() const noexcept override {
+        return user_stops_.stopped() || model_stops_.stopped();
+    }
     std::string_view matched_stop_string() const noexcept override {
-        return matcher_.matched_stop();
+        return user_stops_.matched_stop();
     }
     const std::string& accumulated_content() const noexcept override { return content_; }
     const std::string& accumulated_reasoning() const noexcept override { return reasoning_; }
@@ -457,6 +478,8 @@ private:
         td.index    = call.index;
         td.id       = call.id;
         td.name     = call.name;
+        td.wire_namespace = tool_->wire_namespace;
+        td.wire_name      = tool_->wire_name;
         td.is_start = true;
         d.tool_delta = std::move(td);
         pending_deltas_.push_back(std::move(d));
@@ -484,12 +507,12 @@ private:
         pending_deltas_.push_back(std::move(d));
     }
 
-    void complete_active_call() {
-        if (!active_call_.has_value()) return;
-        emit_tool_args("}", /*is_end=*/true);
-        completed_calls_.push_back(protocol::ToolCallRecord{
-            std::move(active_call_->id), std::move(active_call_->name),
-            std::move(active_call_->arguments_json)});
+    void save_call(bool incomplete) {
+        if (!incomplete) emit_tool_args("}", /*is_end=*/true);
+        completed_calls_.push_back(
+            protocol::ToolCallRecord{std::move(active_call_->id), std::move(active_call_->name),
+                                     std::move(active_call_->arguments_json), tool_->wire_namespace,
+                                     tool_->wire_name, incomplete});
         active_call_.reset();
     }
 
@@ -522,16 +545,18 @@ private:
             // Strictly stay inside reasoning until explicit </think>; never implicitly close on
             // <tool_call> because thinking text may legitimately discuss tool-call examples.
             think_pending_.append(text);
-            const std::size_t pos = think_pending_.find(kThinkClose);
+            const std::size_t pos = think_pending_.find(reasoning_close_);
             if (pos != std::string::npos) {
                 if (pos > 0) emit_reasoning(think_pending_.substr(0, pos));
-                std::string rest = think_pending_.substr(pos + kThinkClose.size());
+                std::string rest = think_pending_.substr(pos + reasoning_close_.size());
                 think_pending_.clear();
                 in_reasoning_              = false;
-                strip_post_think_newlines_ = protocol_ == QwenChatProtocol::Qwen4 ? 0 : 2;
+                strip_post_think_newlines_ =
+                    protocol_ == QwenChatProtocol::Legacy && reasoning_close_ == kThinkClose ? 2
+                                                                                             : 0;
                 if (!rest.empty()) process_post_reasoning(rest);
             } else {
-                const std::size_t hold = suffix_prefix(think_pending_, kThinkClose);
+                const std::size_t hold = suffix_prefix(think_pending_, reasoning_close_);
                 const std::size_t safe = think_pending_.size() - hold;
                 if (safe > 0) {
                     emit_reasoning(think_pending_.substr(0, safe));
@@ -559,8 +584,14 @@ private:
             break;
         }
         text.remove_prefix(off);
-        if (text.empty()) return;
+        if (user_stops_.empty())
+            process_body(text);
+        else
+            process_body(user_stops_.feed(text).emit_text);
+    }
 
+    void process_body(std::string_view text) {
+        if (text.empty()) return;
         if (!has_active_tools()) {
             emit_content(std::string(text));
             return;
@@ -568,7 +599,7 @@ private:
 
         if (state_ == State::Failed) return;
         pending_.append(text);
-        while (step_tool_parser(/*at_eof=*/false)) {}
+        while (step_tool_parser()) {}
         compact_pending();
     }
 
@@ -586,36 +617,44 @@ private:
             return fail_tool_call();
         }
         emit_content(std::exchange(preamble_, {}));
-        flush_pending_as_content();
-        state_ = State::Plain;
-        return false;
+        emit_content(std::string(kToolOpen));
+        consume(kToolOpen.size());
+        state_ = State::Text;
+        return true;
     }
 
     void begin_value(Codec selected) {
         codec_ = selected;
         if (codec_ == Codec::BufferedNormalize) return;
         std::string prefix = (members_++ > 0 ? "," : "") + encode_json_string(parameter_name_) + ":";
-        if (codec_ == Codec::RawString) prefix.push_back('"');
+        // Defer the opening quote only while a declared nullable string could be bare null.
+        null_pending_ =
+            codec_ == Codec::RawString && admits_type(parameter_->types, SchemaType::Null);
+        if (codec_ == Codec::RawString && !null_pending_) prefix.push_back('"');
         emit_tool_args(std::move(prefix));
         value_offset_ = active_call_->arguments_json.size();
     }
 
     void emit_raw_string_bytes(std::string_view bytes) {
-        if (constrained_) {
+        if (constrained_ && !null_pending_) {
             emit_tool_args(escape_json_string_content(bytes));
             return;
         }
-        // In unconstrained mode, hold back at most a single trailing \r\n or \n so the canonical
-        // Qwen framing newline right before </parameter> is stripped cleanly while preserving all
-        // internal newlines immediately!
         value_tail_.append(bytes);
+        // Free mode owns the framing LF/CRLF. Constrained mode includes LF in the delimiter.
         std::size_t hold = 0;
-        if (value_tail_.ends_with("\r\n")) {
-            hold = 2;
-        } else if (value_tail_.ends_with("\n") || value_tail_.ends_with("\r")) {
-            hold = 1;
+        if (!constrained_) {
+            if (value_tail_.ends_with("\r\n"))
+                hold = 2;
+            else if (value_tail_.ends_with('\n') || value_tail_.ends_with('\r'))
+                hold = 1;
         }
         const std::size_t ready = value_tail_.size() - hold;
+        if (null_pending_) {
+            if (null_literal_prefix(std::string_view(value_tail_).substr(0, ready))) return;
+            null_pending_ = false;
+            emit_tool_args("\"");
+        }
         if (ready > 0) {
             emit_tool_args(escape_json_string_content(std::string_view(value_tail_).substr(0, ready)));
             value_tail_.erase(0, ready);
@@ -705,11 +744,15 @@ private:
                 } else if (value_tail_.ends_with("\n")) {
                     value_tail_.resize(value_tail_.size() - 1);
                 }
-                if (!value_tail_.empty()) {
-                    emit_tool_args(escape_json_string_content(value_tail_));
-                }
             }
-            emit_tool_args("\"");
+            if (null_pending_ && value_tail_.size() == 4 && null_literal_prefix(value_tail_)) {
+                emit_tool_args("null");
+            } else {
+                if (null_pending_) emit_tool_args("\"");
+                if (!value_tail_.empty()) emit_tool_args(escape_json_string_content(value_tail_));
+                emit_tool_args("\"");
+            }
+            null_pending_ = false;
         } else {
             // Codec::JsonValue: strict JSON value & declared schema type check (zero fabrication).
             const std::string_view val =
@@ -718,9 +761,11 @@ private:
             if (!classify_json_value(val, kind)) return fail_tool_call();
             if (parameter_ && parameter_->policy == NormalizationPolicy::DeclaredTypes &&
                 !admits_value(parameter_->types, kind)) {
-                return fail_tool_call();
+                if (tool_->strict) return fail_tool_call();
+                ++mismatches_;
             }
         }
+        if (!parameter_) ++mismatches_;
         buffered_value_.clear();
         value_tail_.clear();
         parameter_ = nullptr;
@@ -729,7 +774,7 @@ private:
         return true;
     }
 
-    bool step_tool_parser(bool at_eof) {
+    bool step_tool_parser() {
         if (cursor_ == pending_.size()) return false;
         const std::string_view input = std::string_view(pending_).substr(cursor_);
 
@@ -762,10 +807,6 @@ private:
                 consume(marker);
                 state_ = State::Header;
                 return true;
-            }
-            if (at_eof) {
-                flush_pending_as_content();
-                return false;
             }
             std::size_t count = input.size() - suffix_prefix(input, kToolOpen);
             if (protocol_ == QwenChatProtocol::Legacy) {
@@ -850,7 +891,7 @@ private:
             return true;
         }
         case State::ValueStart: {
-            if (input == "\r" && !at_eof) return false;
+            if (input == "\r") return false;
             const std::size_t frame =
                 input.starts_with("\r\n") ? 2U : (input.starts_with('\n') ? 1U : 0U);
             if (constrained_ && frame != 1U) return fail_tool_call();
@@ -869,7 +910,7 @@ private:
         case State::Value: {
             const std::string_view delimiter = constrained_ ? kParameterEnd : kParamClose;
             if (!(quoted_ && (codec_ == Codec::JsonValue || (buffered_json_ && !constrained_)))) {
-                if (!at_eof && input.size() < delimiter.size() && delimiter.starts_with(input)) {
+                if (input.size() < delimiter.size() && delimiter.starts_with(input)) {
                     return false;
                 }
                 if (input.starts_with(delimiter)) {
@@ -880,26 +921,24 @@ private:
                         return true;
                     }
                     if (!constrained_) {
-                        // Look ahead past optional whitespace after </parameter>: only confirm
-                        // parameter close if followed by <parameter= or </function> (or EOF).
-                        // This prevents standalone literal "</parameter>" inside code text from
-                        // prematurely terminating the parameter!
+                        // A quoted pair of closing tags in prose is still data. Only commit
+                        // a function boundary when the entire structural suffix is present.
                         std::size_t after = delimiter.size();
                         skip_format_whitespace(input, after);
-                        const std::string_view tail = input.substr(after);
-                        if (tail.empty()) {
-                            if (!at_eof) return false;
-                        } else if (tail.starts_with(kParamOpen) ||
-                                   tail.starts_with(kFunctionClose)) {
-                            // Confirmed real parameter boundary!
-                        } else if (!at_eof &&
-                                   ((kParamOpen.starts_with(tail) &&
-                                     tail.size() < kParamOpen.size()) ||
-                                    (kFunctionClose.starts_with(tail) &&
-                                     tail.size() < kFunctionClose.size()))) {
+                        auto tail     = input.substr(after);
+                        bool boundary = tail.starts_with(kParamOpen);
+                        if (tail.starts_with(kFunctionClose)) {
+                            after += kFunctionClose.size();
+                            skip_format_whitespace(input, after);
+                            tail = input.substr(after);
+                            if (tail.size() < kToolClose.size() && kToolClose.starts_with(tail))
+                                return false;
+                            boundary = tail.starts_with(kToolClose);
+                        } else if (!boundary && (kParamOpen.starts_with(tail) ||
+                                                 kFunctionClose.starts_with(tail))) {
                             return false;
-                        } else {
-                            // Embedded literal </parameter> inside parameter body!
+                        }
+                        if (!boundary) {
                             feed_value_bytes(delimiter);
                             consume(delimiter.size());
                             return true;
@@ -909,8 +948,7 @@ private:
                     return finish_value();
                 }
                 if (!constrained_ && codec_ != Codec::JsonValue) {
-                    if (!at_eof && kParamOpen.starts_with(input) &&
-                        input.size() < kParamOpen.size()) {
+                    if (kParamOpen.starts_with(input) && input.size() < kParamOpen.size()) {
                         return false;
                     }
                     if (input.starts_with(kParamOpen)) {
@@ -942,7 +980,7 @@ private:
             if (!input.starts_with(marker)) return fail_tool_call();
             if (state_ == State::ToolClose) {
                 consume(marker.size());
-                complete_active_call();
+                save_call(false);
                 state_ = State::Between;
             } else {
                 state_ = State::Header;
@@ -958,13 +996,15 @@ private:
     std::shared_ptr<const text::Tokenizer> tok_;
     std::vector<TokenId> eos_ids_;
     text::Utf8IncrementalDecoder utf8_dec_;
-    StopStringMatcher matcher_;
+    StopStringMatcher model_stops_;
+    StopStringMatcher user_stops_;
 
     QwenChatProtocol protocol_;
     bool in_reasoning_                 = false;
     std::uint32_t reasoning_tokens_    = 0;
     std::uint32_t pending_think_tokens_ = 0;
     int strip_post_think_newlines_     = 0;
+    std::string reasoning_close_;
     std::string think_pending_;
 
     std::shared_ptr<const Contract> contract_;
@@ -991,6 +1031,8 @@ private:
     bool escaped_       = false;
     bool value_seen_    = false;
     bool buffered_json_ = false;
+    bool null_pending_      = false;
+    std::size_t mismatches_ = 0;
     std::size_t nested_ = 0;
 
     std::optional<ActiveCall> active_call_;
@@ -1004,12 +1046,14 @@ private:
 
 std::unique_ptr<StreamingOutputDecoder>
 make_qwen_output_decoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
-                         std::vector<std::string> stop_strings, bool starts_in_reasoning,
+                         std::vector<std::string> model_stops, std::vector<std::string> user_stops,
+                         bool starts_in_reasoning, std::string_view reasoning_close,
                          std::shared_ptr<const ToolCallOutputContract> tool_contract,
                          QwenChatProtocol protocol, std::string continuation, bool combined) {
     return std::make_unique<QwenOutputDecoder>(
-        std::move(tok), std::move(eos_ids), std::move(stop_strings), starts_in_reasoning,
-        std::move(tool_contract), protocol, std::move(continuation), combined);
+        std::move(tok), std::move(eos_ids), std::move(model_stops), std::move(user_stops),
+        starts_in_reasoning, reasoning_close, std::move(tool_contract), protocol,
+        std::move(continuation), combined);
 }
 
 } // namespace ninfer::frontend::qwen_detail

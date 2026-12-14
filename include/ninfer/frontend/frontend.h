@@ -90,6 +90,7 @@ public:
     [[nodiscard]] StopMatchResult feed(std::string_view text);
     [[nodiscard]] std::string flush();
 
+    [[nodiscard]] bool empty() const noexcept { return stops_.empty(); }
     [[nodiscard]] bool stopped() const noexcept { return stopped_; }
 
     [[nodiscard]] std::string_view matched_stop() const noexcept { return matched_; }
@@ -124,17 +125,23 @@ public:
 
     [[nodiscard]] virtual std::vector<protocol::CanonicalStreamDelta> finish() = 0;
     // A length bound or client stop can interrupt a valid call. A model EOS cannot.
-    [[nodiscard]] std::vector<protocol::CanonicalStreamDelta> finish_for_response(bool interrupted);
+    [[nodiscard]] virtual std::vector<protocol::CanonicalStreamDelta>
+    finish_for_response(bool /*interrupted*/) {
+        return finish();
+    }
 
     [[nodiscard]] virtual bool stopped_by_stop_string() const noexcept              = 0;
     [[nodiscard]] virtual std::string_view matched_stop_string() const noexcept     = 0;
     [[nodiscard]] virtual const std::string& accumulated_content() const noexcept   = 0;
     [[nodiscard]] virtual const std::string& accumulated_reasoning() const noexcept = 0;
     [[nodiscard]] virtual std::uint32_t reasoning_tokens() const noexcept { return 0U; }
+
+    // finish() retains only complete calls. finish_for_response() also publishes a final
+    // interrupted record with incomplete=true and no end delta.
     [[nodiscard]] virtual const std::vector<protocol::ToolCallRecord>&
     completed_tool_calls() const noexcept = 0;
 
-    // After finish(), a partial call has no end delta and never enters completed_tool_calls().
+    [[nodiscard]] virtual std::size_t schema_mismatch_arguments() const noexcept { return 0; }
     [[nodiscard]] virtual ToolOutputStatus tool_output_status() const noexcept {
         return ToolOutputStatus::Ok;
     }

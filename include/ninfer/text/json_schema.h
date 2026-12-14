@@ -23,6 +23,10 @@ struct SchemaTypes {
     std::uint8_t bits = 0;
 };
 
+// Consecutive formatting bytes in the model's JSON language, outside string payloads.
+inline constexpr int kMaxJsonEdgeWhitespace = 4;
+inline constexpr int kMaxJsonWhitespace     = 32;
+
 // Validate the supported JSON Schema dialect, retaining property order and literal data.
 // Returns normalized schema text for the grammar compiler; errors carry a JSON Pointer.
 std::string prepare_json_schema(std::string_view source);

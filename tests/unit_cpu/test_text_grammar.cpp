@@ -169,6 +169,48 @@ TEST_CASE("Grammar constraints match their public languages") {
     }
 }
 
+TEST_CASE("JSON formatting bounds count bytes across token boundaries and exclude strings") {
+    auto compiler = byte_compiler();
+    for (const auto& constraint :
+         {OutputConstraint::json_object(), OutputConstraint::json_schema(R"({"type":"object"})")}) {
+        CHECK(accepts(compiler, constraint, " \t\r\n{}\n\n\n\n"));
+        CHECK_FALSE(accepts(compiler, constraint, " \t\r\n {}"));
+        CHECK_FALSE(accepts(compiler, constraint, "{}\n\n\n\n\n"));
+        for (const auto& pattern :
+             {std::pair{"{", "}"}, std::pair{"{\"x\":", "1}"}, std::pair{"{\"x\":1,", "\"y\":2}"},
+              std::pair{"{\"x\":[", "]}"}}) {
+            CHECK(accepts(compiler, constraint,
+                          pattern.first + std::string(32, ' ') + pattern.second));
+            CHECK_FALSE(accepts(compiler, constraint,
+                                pattern.first + std::string(33, ' ') + pattern.second));
+        }
+        CHECK(accepts(compiler, constraint,
+                      "{\n    \"a\": {\n        \"text\": \"" + std::string(80, ' ') +
+                          "\"\n    }\n}"));
+    }
+
+    GrammarCompiler pieces({"  ", "\t{\n", "{", "\"x\" \t", ":\r\n", "\"ok\"\n}\n", "\n", ""}, {7},
+                           4 * 1024 * 1024);
+    auto sess = pieces.compile(OutputConstraint::json_object(), {}, {});
+    std::array<std::uint32_t, 1> mask{};
+    auto allowed = [&](int id) {
+        REQUIRE(sess->masks({}, mask) == 0);
+        return (mask[0] & (1u << id)) != 0;
+    };
+    for (int id : {0, 0, 2, 3, 4, 5, 0, 6}) {
+        REQUIRE(allowed(id));
+        if (id == 2) {
+            CHECK_FALSE(allowed(0));
+            CHECK_FALSE(allowed(1));
+        }
+        sess->accept(id);
+        sess->confirm();
+    }
+    CHECK(allowed(7));
+    CHECK_FALSE(allowed(6));
+    CHECK_FALSE(allowed(0));
+}
+
 TEST_CASE("Grammar cache and speculative sessions expose committed state") {
     const auto constraint = OutputConstraint::choice({"ab", "ac"});
     const std::vector<std::string> vocab{"a", "b", "c", "d", ""};

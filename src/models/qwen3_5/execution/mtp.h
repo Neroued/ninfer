@@ -13,12 +13,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer {
 class ExecutionView;
 } // namespace ninfer
 
 namespace ninfer::models::qwen3_5 {
+
+struct MtpVisionEmbeddings {
+    Tensor features; // Encoder BF16 [H, count]
+    Tensor columns;  // I32 [count] in the packed causal pairs
+};
 
 struct MtpStepInput {
     Tensor token_ids;         // Device I32 [W, B] (or [N] for ragged)
@@ -59,8 +65,9 @@ public:
                                 const ops::RaggedBatchView& batch,
                                 const ops::PagedKvTrackView& mtp_kv, WorkspaceArena& workspace,
                                 const ExecutionView& exec, std::int32_t slot_tokens = 0,
-                                bool zero_source = false,
-                                comm::MoeRegime moe_regime = comm::MoeRegime::Prefill) const;
+                                bool zero_source           = false,
+                                comm::MoeRegime moe_regime = comm::MoeRegime::Prefill,
+                                std::span<const MtpVisionEmbeddings> vision = {}) const;
 
     // Proposes greedy Top-1 token IDs [B] from normalized hidden [H, B] using Indexed Proposal Head
     // in Optimized mode when loaded, otherwise the full CoupledVocabExecutor::propose_top1.
@@ -72,12 +79,13 @@ public:
 private:
     void run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,
                       const Tensor& embedding_enabled, const Tensor& positions,
-                      const Tensor& rope_positions,
-                      const Tensor& valid_columns, const Tensor& table_rows,
-                      const ops::RaggedBatchView* ragged, const ops::PagedKvTrackView& mtp_kv,
-                      std::int32_t W, std::int32_t B, std::int32_t slot_tokens, bool graph_capture,
-                      bool zero_source, bool kv_only, comm::MoeRegime moe_regime, Tensor& norm_out,
-                      Tensor* raw_out, WorkspaceArena& ws, const ExecutionView& exec) const;
+                      const Tensor& rope_positions, const Tensor& valid_columns,
+                      const Tensor& table_rows, const ops::RaggedBatchView* ragged,
+                      const ops::PagedKvTrackView& mtp_kv, std::int32_t W, std::int32_t B,
+                      std::int32_t slot_tokens, bool graph_capture, bool zero_source, bool kv_only,
+                      comm::MoeRegime moe_regime, Tensor& norm_out, Tensor* raw_out,
+                      WorkspaceArena& ws, const ExecutionView& exec,
+                      std::span<const MtpVisionEmbeddings> vision) const;
 
     const Qwen35Config& cfg_;
     const Qwen35ContextLayout& ctx_;

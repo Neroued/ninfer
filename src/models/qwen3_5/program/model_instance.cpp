@@ -363,8 +363,9 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
                 vb, dummy_out, ws_arena,
                 slot_vision_staging_pinned[0].span().subspan(0U, req_stage),
                 dev_ctx.compute_view());
+            // The next shape reuses the same pinned upload buffer.
+            dev_ctx.synchronize(StreamDomain::Compute);
         }
-        dev_ctx.synchronize(StreamDomain::Compute);
         report.vision_ms = ms_since(t0);
     }
 

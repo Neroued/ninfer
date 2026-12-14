@@ -68,7 +68,7 @@ std::size_t VisionItemStore::size() const {
 VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
     const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
-    bool any_mrope, bool adp_zero_local, bool use_adp) {
+    bool any_mrope, bool adp_zero_local, bool use_adp, std::int32_t graph_vision_capacity) {
     const auto& cmd  = ctx.command;
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;
@@ -147,7 +147,9 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     // Under TP/PCP > 1, Stage-0 producer (tp.rank==0 && pcp.rank==0) encodes/gathers and broadcasts vis_feats_t.
     Tensor vis_feats_t{};
     std::vector<std::int32_t> h_vis_cols;
-    if (st.weights.owns_embedding && st.model_cfg.vision.has_value()) {
+    const bool forward_vision =
+        rid.pp.size > 1U && st.config.speculative == model::SpeculativeKind::Mtp;
+    if ((st.weights.owns_embedding || forward_vision) && st.model_cfg.vision.has_value()) {
         std::int32_t total = 0;
         std::int32_t first = 0;
         struct VisGatherCopy {
@@ -263,8 +265,15 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         if (reservations) reservations->commit();
 
         // Broadcast the same extent on every TP/PCP rank, including lanes with no rows.
-        if (total > 0) {
-            Tensor all_vis_feats = ws.alloc_tensor(DType::BF16, {H, total});
+        // After the temporary encoder scope, reserve a fixed extent for every replay of
+        // this graph key, including M-RoPE chunks with no intersecting image columns.
+        Tensor features{};
+        const auto count = st.weights.owns_embedding ? total : static_cast<int>(h_vis_cols.size());
+        if (count || graph_vision_capacity) {
+            features = ws.alloc_tensor(DType::BF16, {H, std::max(count, graph_vision_capacity)});
+        }
+        if (st.weights.owns_embedding && total > 0) {
+            Tensor all_vis_feats = features.slice(1, 0, total);
             if (producer) {
                 const std::size_t feat_bytes = static_cast<std::size_t>(H) * 2U;
                 const std::uint32_t blk_f    = st.vision_output_pool->block_features();
@@ -298,6 +307,18 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                 vis_feats_t =
                     all_vis_feats.slice(1, first, static_cast<std::int32_t>(h_vis_cols.size()));
             }
+        }
+        if (forward_vision && !h_vis_cols.empty()) {
+            // The target stem is on the first stage, the MTP stem on the last. Relay only
+            // this lane's encoder columns, in the same order as the replicated work rows.
+            if (!st.weights.owns_embedding) vis_feats_t = features.slice(1, 0, count);
+            const auto& pipeline = *st.comm_bindings.pipeline_exec;
+            pp_ctrl_ev_a.record(exec);
+            pp_ctrl_ev_a.wait(pipeline);
+            group_broadcast(st.comm_bindings.pp_prev_group, vis_feats_t, 0U, pipeline);
+            group_broadcast(st.comm_bindings.pp_next_group, vis_feats_t, 0U, pipeline);
+            pp_ctrl_ev_b.record(pipeline);
+            pp_ctrl_ev_b.wait(exec);
         }
     }
 

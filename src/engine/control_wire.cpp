@@ -173,6 +173,10 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.u64(sw.mrope.host_positions_handle);
             w.u32(static_cast<std::uint32_t>(sw.ple_token_ids.size()));
             for (TokenId pt : sw.ple_token_ids) w.i32(pt);
+            w.u32(sw.ple_lookahead.token_offset);
+            w.u32(sw.ple_lookahead.token_count);
+            w.u32(static_cast<std::uint32_t>(sw.ple_lookahead.ple_token_ids.size()));
+            for (TokenId pt : sw.ple_lookahead.ple_token_ids) w.i32(pt);
             w.u32(static_cast<std::uint32_t>(sw.generated_tokens.size()));
             for (TokenId t : sw.generated_tokens) w.i32(t);
         }
@@ -340,6 +344,12 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             r.require(static_cast<std::size_t>(nple) * 4U);
             sw.ple_token_ids.resize(nple);
             for (std::uint32_t k = 0; k < nple; ++k) sw.ple_token_ids[k] = r.i32();
+            sw.ple_lookahead.token_offset = r.u32();
+            sw.ple_lookahead.token_count  = r.u32();
+            const std::uint32_t nlook     = r.u32();
+            r.require(static_cast<std::size_t>(nlook) * 4U);
+            sw.ple_lookahead.ple_token_ids.resize(nlook);
+            for (std::uint32_t k = 0; k < nlook; ++k) sw.ple_lookahead.ple_token_ids[k] = r.i32();
             if (const auto n = r.u32(); n != 0) {
                 r.require(std::size_t{n} * sizeof(TokenId));
                 std::vector<TokenId> history(n);
@@ -572,6 +582,7 @@ std::vector<std::byte> encode_decision_batch(const model::DecisionBatch& batch) 
         w.u64(inp.seq_id);
         w.u8(inp.mask_active ? 1U : 0U);
         w.u8(inp.dead_end ? 1U : 0U);
+        w.u8(inp.grammar_rejected_proposal ? 1U : 0U);
         w.u32(static_cast<std::uint32_t>(inp.approved_drafts.size()));
         for (TokenId t : inp.approved_drafts) w.i32(t);
         w.u32(inp.grammar_mask_word_begin);
@@ -593,14 +604,15 @@ model::DecisionBatch decode_decision_batch(std::span<const std::byte> bytes) {
     batch.stage         = static_cast<model::DecisionStage>(r.u8());
     batch.abort_discard = r.u8() != 0;
     const std::uint32_t n_inp = r.u32();
-    r.require(static_cast<std::size_t>(n_inp) * 26U);
+    r.require(static_cast<std::size_t>(n_inp) * 27U);
     batch.inputs.reserve(n_inp);
     for (std::uint32_t i = 0; i < n_inp; ++i) {
         model::SequenceDecisionInput inp{};
-        inp.request_id  = r.u64();
-        inp.seq_id      = r.u64();
-        inp.mask_active = r.u8() != 0;
-        inp.dead_end    = r.u8() != 0;
+        inp.request_id                = r.u64();
+        inp.seq_id                    = r.u64();
+        inp.mask_active               = r.u8() != 0;
+        inp.dead_end                  = r.u8() != 0;
+        inp.grammar_rejected_proposal = r.u8() != 0;
         const std::uint32_t n_ad = r.u32();
         r.require(static_cast<std::size_t>(n_ad) * 4U);
         inp.approved_drafts.resize(n_ad);

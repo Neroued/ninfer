@@ -5,6 +5,7 @@
 #include "ninfer/serve/router_server.h"
 #include "ninfer/serve/mux_wire.h"
 #include "ninfer/serve/server.h"
+#include "ninfer/text/grammar.h"
 #include "ninfer/text/tokenizer.h"
 
 #include <arpa/inet.h>
@@ -414,6 +415,68 @@ TEST_CASE("E2E: ninfer-serve direct 0-hop OpenAI Chat/Responses, Anthropic Messa
     CHECK(http_call(port, "GET", "/ready").status == 503);
     CHECK(server.wait_drained(std::chrono::seconds(2)));
     server.stop();
+}
+
+TEST_CASE("Mux rejects an invalid body schema and accepts a fresh stream on the same connection") {
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+    vocab.emplace_back();
+    text::GrammarCompiler compiler(std::move(vocab), {256}, 4 * 1024 * 1024);
+    for (const auto role : {ServingRole::PrefillOnly, ServingRole::Unified}) {
+        CAPTURE(static_cast<int>(role));
+        ScriptedCpuBackend backend("ok");
+        frontend::TextFrontendConfig fcfg;
+        fcfg.model_id = "qwen3-test";
+        serve::ServingRuntime worker(make_serve_cfg("schema", 11, role), backend,
+                                      frontend::make_qwen_text_frontend(fcfg), &compiler);
+        worker.start();
+        net::MuxClient client;
+        auto session = client.connect("127.0.0.1", worker.port());
+        const auto bad = session->allocate_stream_id();
+        const auto good = session->allocate_stream_id();
+        auto error = std::make_shared<std::promise<net::MuxFrame>>();
+        auto success = std::make_shared<std::promise<net::MuxFrame>>();
+        auto bad_result = error->get_future();
+        auto good_result = success->get_future();
+        session->set_callbacks([=](net::MuxFrame frame) {
+            if (!(frame.header.flags & net::kMuxFlagEndStream)) return;
+            if (frame.header.stream_id == bad) error->set_value(std::move(frame));
+            else if (frame.header.stream_id == good) success->set_value(std::move(frame));
+        }, [](std::string) {});
+        session->start();
+        auto send = [&](std::uint32_t id) {
+            const auto invalid = OutputConstraint::json_schema(R"({"type":"unknown"})");
+            if (role == ServingRole::PrefillOnly) {
+                serve::MuxPrefillRequest request;
+                request.tokens = {1, 2, 3};
+                if (id == bad) request.constraint = invalid;
+                return session->send_frame(id, net::MuxTag::PrefillRequest,
+                                           serve::encode_mux_prefill_req(request));
+            }
+            serve::MuxDecodeRequest request;
+            request.is_unified_direct = true;
+            request.prompt_tokens = {1, 2, 3};
+            if (id == bad) request.constraint = invalid;
+            return session->send_frame(id, net::MuxTag::UnifiedRequest,
+                                       serve::encode_mux_decode_req(request));
+        };
+        REQUIRE(send(bad));
+        REQUIRE(bad_result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        const auto frame = bad_result.get();
+        REQUIRE(frame.header.tag == net::MuxTag::Error);
+        const auto payload = serve::decode_mux_error(frame.payload);
+        CHECK(payload.http_status == 400);
+        CHECK(payload.error_type == "invalid_request_error");
+        CHECK_FALSE(payload.message.empty());
+        CHECK(backend.prefill_ends().empty());
+        REQUIRE(send(good));
+        REQUIRE(good_result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(good_result.get().header.tag == (role == ServingRole::PrefillOnly
+                                                   ? net::MuxTag::PrefillManifest
+                                                   : net::MuxTag::StreamEnd));
+        session->close();
+        worker.stop();
+    }
 }
 
 TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport Decode -> SSE) & DirectUnified") {

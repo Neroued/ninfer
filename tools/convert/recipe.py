@@ -27,6 +27,7 @@ from .methods import (
     METHODS,
     cast_direct,
     grouped_mse,
+    fp4_g256_maxabs,
     fp8_block_maxabs,
     fp8_row_maxabs,
     import_encoded,
@@ -74,7 +75,7 @@ class PreparedRecipe:
 
 
 def default_layout(format: str) -> str:
-    if format == "mxfp8":
+    if format in ("mxfp8", "fp4_e2m1_g256_fp32"):
         return "row_group_scale_v1"
     kind = get_format(format)
     if isinstance(kind, DirectFormat):
@@ -574,6 +575,7 @@ class Recipe:
             grouped_mse,
             fp8_row_maxabs,
             fp8_block_maxabs,
+            fp4_g256_maxabs,
             import_encoded,
         )
         for names in self.model.packing_groups:

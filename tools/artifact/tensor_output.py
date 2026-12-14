@@ -13,12 +13,14 @@ from .codecs.direct import encode_direct
 from .codecs.fp8_block import validate_fp8_block_words
 from .codecs.fp8_row import encode_fp8_row_scaled
 from .codecs.nvfp4 import matrix_scale_words, swizzle_nvfp4_scales
+from .codecs.fp4_g256 import validate_fp4_g256_words
 from .codecs.mxfp8 import validate_mxfp8_words
 from .codecs._tensor_bytes import _exact_uint8_matrix
 from .codecs.nf4 import divisor_word, nf4_rows
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
     DirectFormat,
+    Fp4G256Format,
     Fp8BlockFormat,
     Fp8RowFormat,
     Nvfp4Format,
@@ -89,7 +91,7 @@ class TensorOutput:
         elif isinstance(self.format, Fp8BlockFormat):
             g = fp8_block_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
-        elif isinstance(self.format, Mxfp8Format):
+        elif isinstance(self.format, (Mxfp8Format, Fp4G256Format)):
             g = row_group_scale_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
@@ -194,6 +196,23 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + parent_row * g.groups_per_row,
                 memoryview(s.numpy()).cast("B"),
+            )
+        elif isinstance(self.format, Fp4G256Format):
+            g = row_group_scale_geometry(self.format, obj.shape)
+            q = _exact_uint8_matrix(codes, (rows, k // 2), "FP4 G256 codes")
+            if scales.dtype != torch.float32 or tuple(scales.shape) != (
+                rows,
+                g.groups_per_row,
+            ):
+                raise TypeError(
+                    "FP4 G256 scales must be FP32 with shape (rows, groups_per_row)"
+                )
+            s = scales.detach().contiguous().cpu()
+            validate_fp4_g256_words(q, s)
+            self.write_bytes(parent_row * (k // 2), memoryview(q.numpy()).cast("B"))
+            self.write_bytes(
+                g.scale_plane_offset + parent_row * g.groups_per_row * 4,
+                encode_direct(s, "fp32"),
             )
         elif isinstance(self.format, Nvfp4Format):
             if row_begin % 128 or rows % 128 or weight_scale is None:

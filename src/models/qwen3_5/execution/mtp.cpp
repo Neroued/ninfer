@@ -7,6 +7,7 @@
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
+#include "ninfer/ops/kv_cache.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
@@ -190,8 +191,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
                                      const ops::RaggedBatchView* ragged,
                                      const ops::PagedKvTrackView& mtp_kv, std::int32_t W,
                                      std::int32_t B, std::int32_t slot_tokens, bool graph_capture,
-                                     bool zero_source, comm::MoeRegime moe_regime, Tensor& norm_out,
-                                     Tensor* raw_out, WorkspaceArena& ws,
+                                     bool zero_source, bool kv_only, comm::MoeRegime moe_regime,
+                                     Tensor& norm_out, Tensor* raw_out, WorkspaceArena& ws,
                                      const ExecutionView& exec) const {
     if (!w_.mtp.loaded) { return; }
     const auto& tc        = cfg_.text;
@@ -268,10 +269,12 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
             vtp_embed_tokens(z_ids, w_.mtp_token_embedding, w_.vocab_shard_begin, z_emb, vtp_size_,
                              true, comm_.vtp_group, ws, exec);
         }
-        if (!tc.is_moe && adp_size_ > 1U && comm_.adp_group != nullptr) {
-            run_adp_dense_ffn(nullptr, 0, true);
-        } else if (tc.is_moe) {
-            run_moe({});
+        if (!kv_only) {
+            if (!tc.is_moe && adp_size_ > 1U && comm_.adp_group != nullptr) {
+                run_adp_dense_ffn(nullptr, 0, true);
+            } else if (tc.is_moe) {
+                run_moe({});
+            }
         }
         return;
     }
@@ -317,12 +320,64 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
     {
         auto asc = ws.scope();
         Tensor h = ws.alloc_tensor(DType::BF16, {H, T});
+        ops::rmsnorm(residual, m.input_norm, h, exec,
+                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+
+        const ops::RopeSpec rspec{
+            .layout            = ops::RopeLayout::SplitHalf,
+            .rotary_dim        = static_cast<std::int32_t>(tc.rotary_dim),
+            .theta             = tc.rope_theta,
+            .mrope_sections    = tc.mrope_section,
+            .mrope_interleaved = tc.mrope_interleaved,
+        };
+        const Tensor& rope_pos = rope_positions.data ? rope_positions : positions;
+
+        if (kv_only) {
+            Tensor k = ws.alloc_tensor(DType::BF16, {Hk * D, T});
+            Tensor v = ws.alloc_tensor(DType::BF16, {Hk * D, T});
+            if (m.attn.split_4_proj) {
+                ops::linear(h, m.attn.k_proj.weight, k, m.attn.k_proj.policy, ws, exec);
+                ops::linear(h, m.attn.v_proj.weight, v, m.attn.v_proj.policy, ws, exec);
+            } else if (m.attn.single_parent) {
+                Tensor q = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                Tensor g = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                const std::array<ops::SplitOutputSlice, 4> outs{
+                    {{q, 0, Hq * D}, {k, 0, Hk * D}, {g, 0, Hq * D}, {v, 0, Hk * D}}};
+                ops::linear_split(h, m.attn.proj0.weight, outs, m.attn.proj0.policy, ws, exec);
+            } else {
+                Tensor q = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                Tensor g = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                const std::array<ops::SplitOutputSlice, 2> o0{{{q, 0, Hq * D}, {k, 0, Hk * D}}};
+                ops::linear_split(h, m.attn.proj0.weight, o0, m.attn.proj0.policy, ws, exec);
+                const std::array<ops::SplitOutputSlice, 2> o1{{{g, 0, Hq * D}, {v, 0, Hk * D}}};
+                ops::linear_split(h, m.attn.proj1.weight, o1, m.attn.proj1.policy, ws, exec);
+            }
+            const ops::KvAppendOptions kv_opts{
+                .hadamard_k     = ctx_.mtp_kv_format.hadamard_k,
+                .hadamard_v     = ctx_.mtp_kv_format.hadamard_v,
+                .store_v_as_f16 = (mtp_kv.num_planes >= 2U && mtp_kv.planes[1].dtype == DType::FP16),
+            };
+            if (ragged != nullptr) {
+                Tensor k3 = k.view({D, Hk, T});
+                Tensor v3 = v.view({D, Hk, T});
+                ops::rmsnorm_rope(rope_pos, m.attn.key_norm, tc.rms_norm_eps, rspec, k3, exec, true);
+                ops::kv_cache_append(k3, v3, mtp_kv, 0, *ragged, exec, kv_opts);
+            } else {
+                Tensor k4 = k.view({D, Hk, W, B});
+                Tensor v4 = v.view({D, Hk, W, B});
+                ops::rmsnorm_rope(rope_pos, m.attn.key_norm, tc.rms_norm_eps, rspec, k4, exec, true);
+                ops::kv_cache_append_prefix(
+                    k4, v4, positions, valid_columns, table_rows,
+                    ops::KvPrefixEnvelope{0U, static_cast<std::uint32_t>(W)}, mtp_kv, 0, exec,
+                    kv_opts);
+            }
+            return;
+        }
+
         Tensor q = ws.alloc_tensor(DType::BF16, {Hq * D, T});
         Tensor k = ws.alloc_tensor(DType::BF16, {Hk * D, T});
         Tensor g = ws.alloc_tensor(DType::BF16, {Hq * D, T});
         Tensor v = ws.alloc_tensor(DType::BF16, {Hk * D, T});
-        ops::rmsnorm(residual, m.input_norm, h, exec,
-                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
         if (m.attn.split_4_proj) {
             ops::linear(h, m.attn.q_proj.weight, q, m.attn.q_proj.policy, ws, exec);
             ops::linear(h, m.attn.k_proj.weight, k, m.attn.k_proj.policy, ws, exec);
@@ -339,19 +394,11 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
             ops::linear_split(h, m.attn.proj1.weight, o1, m.attn.proj1.policy, ws, exec);
         }
 
-        const ops::RopeSpec rspec{
-            .layout            = ops::RopeLayout::SplitHalf,
-            .rotary_dim        = static_cast<std::int32_t>(tc.rotary_dim),
-            .theta             = tc.rope_theta,
-            .mrope_sections    = tc.mrope_section,
-            .mrope_interleaved = tc.mrope_interleaved,
-        };
         ops::AttentionMathOptions aopts{};
         aopts.hadamard_k = ctx_.mtp_kv_format.hadamard_k;
         aopts.hadamard_v = ctx_.mtp_kv_format.hadamard_v;
 
         Tensor attn_out = ws.alloc_tensor(DType::BF16, {Hq * D, T});
-        const Tensor& rope_pos = rope_positions.data ? rope_positions : positions;
         if (ragged != nullptr) {
             Tensor q3 = q.view({D, Hq, T}), k3 = k.view({D, Hk, T}), v3 = v.view({D, Hk, T});
             Tensor g3 = g.view({D, Hq, T}), o3 = attn_out.view({D, Hq, T});
@@ -482,7 +529,7 @@ void Qwen35MtpExecutor::forward_batched(const MtpStepInput& in, Tensor& norm_out
     run_mtp_core(in.zero_source ? Tensor{} : in.token_ids.view({W * B}), in.conditioning,
                  in.embedding_enabled, in.positions, in.rope_positions, in.valid_columns,
                  in.table_rows, nullptr, in.mtp_kv, W, B, in.slot_tokens, in.graph_capture_mode,
-                 in.zero_source, in.moe_regime, norm_out, raw_out, workspace, exec);
+                 in.zero_source, in.kv_only, in.moe_regime, norm_out, raw_out, workspace, exec);
 }
 
 void Qwen35MtpExecutor::forward_ragged_history(const Tensor& token_ids, const Tensor& conditioning,
@@ -496,7 +543,7 @@ void Qwen35MtpExecutor::forward_ragged_history(const Tensor& token_ids, const Te
     Tensor empty_norm{};
     run_mtp_core(token_ids, conditioning, embedding_enabled, batch.positions, rope_positions,
                  Tensor{}, Tensor{}, &batch, mtp_kv, 1, batch.num_seqs, slot_tokens, false,
-                 zero_source, moe_regime, empty_norm, nullptr, workspace, exec);
+                 zero_source, /*kv_only=*/true, moe_regime, empty_norm, nullptr, workspace, exec);
 }
 
 void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,

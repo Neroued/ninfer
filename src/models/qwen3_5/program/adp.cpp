@@ -334,6 +334,7 @@ void Qwen35StepExecutor::run_adp_decode_body(const model::StepCommand& cmd,
                 min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = b.use_graph;
                 min.zero_source        = false;
+                min.kv_only            = true;
                 Tensor dummy_n{};
                 st.mtp_exec->forward_batched(min, dummy_n, nullptr, ws, exec);
             }
@@ -814,6 +815,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
             ain.moe_regime         = b.moe_regime;
             ain.graph_capture_mode = b.use_graph;
             ain.zero_source        = false;
+            ain.kv_only            = true;
             Tensor dummy_norm{};
             st.mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
         }

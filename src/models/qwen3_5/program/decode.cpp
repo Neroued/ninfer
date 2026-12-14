@@ -314,6 +314,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
             min.moe_regime         = b.moe_regime;
             min.graph_capture_mode = cap_mode;
             min.zero_source        = b.is_zero_src;
+            min.kv_only            = true;
             Tensor dummy_norm{};
             st.mtp_exec->forward_batched(min, dummy_norm, nullptr, ws, exec);
         }
@@ -352,6 +353,7 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
                 min.moe_regime         = b.moe_regime;
                 min.graph_capture_mode = cap_z;
                 min.zero_source        = true;
+                min.kv_only            = true;
                 Tensor dummy_mtp{};
                 st.mtp_exec->forward_batched(min, dummy_mtp, nullptr, ws, exec);
             }

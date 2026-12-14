@@ -2972,10 +2972,28 @@ TEST_CASE("Qwen3.5 dispatches same-format expert layers with their own policies 
             check_experts(state, 0, w.input_tokens.back());
             const auto regime = decode ? comm::MoeRegime::Decode : comm::MoeRegime::Prefill;
             using enum ops::ActivationPolicy;
+            // MTP history/alignment runs KV-only (no wasted MoE FFN); only the two text layers dispatch.
             CHECK(observer->calls == std::vector<PolicyCall>{{regime, reverse ? A16Only : AllowA8},
-                                                             {regime, reverse ? AllowA8 : A16Only},
-                                                             {regime, A16Only}});
+                                                             {regime, reverse ? AllowA8 : A16Only}});
         }
+        // Speculative verify runs MTP proposal (1 MoE dispatch) + target verify (2 text MoE layers),
+        // while post-verify MTP alignment stays KV-only.
+        observer->calls.clear();
+        model::StepCommand spec_cmd{};
+        spec_cmd.step_id      = 3;
+        spec_cmd.mode         = model::StepMode::SpeculativeVerify;
+        spec_cmd.verify_width = 2;
+        auto& sw              = spec_cmd.work.emplace_back(prompt_row(0, 64, 1));
+        sw.kind          = model::SequenceWorkKind::SpecVerify;
+        sw.sample        = true;
+        sw.draft_budget  = 1;
+        submit_step(state, spec_cmd);
+        (void)finish_step(state);
+        using enum ops::ActivationPolicy;
+        CHECK(observer->calls ==
+              std::vector<PolicyCall>{{comm::MoeRegime::Decode, A16Only},
+                                      {comm::MoeRegime::Decode, reverse ? A16Only : AllowA8},
+                                      {comm::MoeRegime::Decode, reverse ? AllowA8 : A16Only}});
     }
 }
 

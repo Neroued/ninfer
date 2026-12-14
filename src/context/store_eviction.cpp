@@ -51,6 +51,7 @@ std::size_t ContextStore::Impl::drop_node_kv_tier(NodeId id, StorageTier tier,
         }
     }
 
+    if (dropped_any && tier == StorageTier::Host) demote_cursors = {};
     if (dropped_any && emit_delta) { record_delta(PrefixDeltaKind::Remove, tier, key); }
     maybe_prune_empty_node(id);
     return freed;
@@ -88,26 +89,44 @@ std::size_t ContextStore::Impl::drop_node_aux(NodeId id, RetirementFence fence) 
 
 std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_bytes,
                                            std::span<const NodeId> excluded_nodes,
-                                           RetirementFence fence) {
+                                           RetirementFence fence, bool for_allocation) {
     if (target_bytes == 0) return 0;
     FlatSet<NodeId> excluded;
-    excluded.reserve(excluded_nodes.size());
-    for (NodeId ex : excluded_nodes) excluded.insert(ex);
+    if (!for_allocation) {
+        excluded.reserve(excluded_nodes.size());
+        for (NodeId ex : excluded_nodes) excluded.insert(ex);
+    }
+    auto protected_node = [&](NodeId id) {
+        if (!for_allocation) return excluded.contains(id);
+        if (excluded_nodes.empty()) return false;
+        // Allocation retries protect one radix path. Index it by depth instead of
+        // rebuilding a full exclusion set on every page miss during promotion.
+        const auto depth = nodes.at(id).depth;
+        return depth < excluded_nodes.size() && excluded_nodes[depth] == id;
+    };
 
     std::size_t freed = 0;
+    // A state record can be much smaller than its slab. As soon as a slot is
+    // released, let the allocator reuse it or trim it for pages before evicting more.
+    const auto* states     = for_allocation ? tier_pools(tier).state_pool.get() : nullptr;
+    const auto free_states = states ? states->free_slots() : 0;
+    auto enough            = [&] {
+        return freed >= target_bytes || (states && (states->free_slots() > free_states ||
+                                                    retirement.pending_state_slots(tier)));
+    };
 
     auto peek_eligible = [&](LruKind kind) -> NodeId {
         const std::size_t slot = lru_slot_of(kind);
         NodeId cur             = lrus[static_cast<std::size_t>(kind)].head();
         while (cur != kInvalidId) {
-            if (!excluded.contains(cur)) return cur;
+            if (!protected_node(cur)) return cur;
             cur = nodes.at(cur).lru[slot].next;
         }
         return kInvalidId;
     };
 
     auto drain_list = [&](LruKind kind, auto&& action) {
-        while (freed < target_bytes) {
+        while (!enough()) {
             const NodeId id = peek_eligible(kind);
             if (id == kInvalidId) break;
             const std::size_t f = action(id);
@@ -132,10 +151,10 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
         // Pass 0: Zero-loss garbage collection (expired SWA, unreachable templates and dead-tail KV
         // leaves).
         drain_zero_loss();
-        if (freed >= target_bytes) return freed;
+        if (enough()) return freed;
 
         // Pass 1: Evict Host-backed Device State checkpoints first (0 recompute loss, huge HBM).
-        while (freed < target_bytes) {
+        while (!enough()) {
             const NodeId id = peek_eligible(LruKind::DevStateBacked);
             if (id == kInvalidId) break;
             const std::size_t f = drop_dev_state(id);
@@ -143,7 +162,7 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
             freed += f;
             drain_zero_loss();
         }
-        if (freed >= target_bytes) return freed;
+        if (enough()) return freed;
 
         // Pass 2: Soft State-cache guardrail — if *evictable cached* Device State exceeds the
         // soft ratio of Device Arena, trim cold un-hit State checkpoints first (and immediately
@@ -153,7 +172,7 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
         const double ratio = std::clamp(config.state_cache_soft_ratio, 0.05, 0.95);
         const std::size_t soft_state_limit =
             static_cast<std::size_t>(static_cast<double>(effective_device_bytes) * ratio);
-        while (freed < target_bytes && state_slab > 0 &&
+        while (!enough() && state_slab > 0 &&
                stats[0].evictable_state_slots * state_slab > soft_state_limit) {
             const NodeId id = peek_eligible(LruKind::DevStateCold);
             if (id == kInvalidId) break;
@@ -162,11 +181,11 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
             freed += f;
             drain_zero_loss();
         }
-        if (freed >= target_bytes) return freed;
+        if (enough()) return freed;
 
         // Pass 3: O(1) age-balanced head-to-head competition between DeviceKv and
         // DevStateCold / DevStateWarm (SharedAnchor stays strictly protected until Pass 4!).
-        while (freed < target_bytes) {
+        while (!enough()) {
             const NodeId kv_id = peek_eligible(LruKind::DeviceKv);
             NodeId st_id       = peek_eligible(LruKind::DevStateCold);
             bool st_is_warm    = false;
@@ -196,10 +215,10 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
             freed += f;
             drain_zero_loss();
         }
-        if (freed >= target_bytes) return freed;
+        if (enough()) return freed;
 
         // Pass 4: Fallback under extreme pressure — drain remaining Warm, Anchor, and KV.
-        while (freed < target_bytes) {
+        while (!enough()) {
             const std::size_t before = freed;
             for (const LruKind k :
                  {LruKind::DevStateWarm, LruKind::DevStateAnchor}) {
@@ -207,7 +226,7 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
                 if (id != kInvalidId) {
                     freed += drop_dev_state(id);
                     drain_zero_loss();
-                    if (freed >= target_bytes) return freed;
+                    if (enough()) return freed;
                     break;
                 }
             }
@@ -234,9 +253,9 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
     auto drain_host_dead = [&]() { drain_list(LruKind::DeadTailKvHost, drop_host_kv); };
 
     drain_host_dead();
-    if (freed >= target_bytes) return freed;
+    if (enough()) return freed;
 
-    while (freed < target_bytes) {
+    while (!enough()) {
         const NodeId kv_id = peek_eligible(LruKind::HostKv);
         NodeId st_id       = peek_eligible(LruKind::HostStateCold);
         bool st_is_warm    = false;
@@ -266,9 +285,9 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
         freed += f;
         drain_host_dead();
     }
-    if (freed >= target_bytes) return freed;
+    if (enough()) return freed;
 
-    while (freed < target_bytes) {
+    while (!enough()) {
         const std::size_t before = freed;
         const NodeId anc_id      = peek_eligible(LruKind::HostStateAnchor);
         if (anc_id != kInvalidId) {
@@ -468,6 +487,16 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
 std::size_t ContextStore::retract_waterline(StorageTier tier, std::size_t min_gap_bytes,
                                             ContextStepPatch& patch, RetirementFence fence) {
     return impl_->retract_waterline_impl(tier, min_gap_bytes, patch, fence);
+}
+
+ReclaimResult ContextStore::reclaim_for_allocation(StorageTier tier, std::size_t target_bytes,
+                                                   std::span<const NodeId> protected_path,
+                                                   RetirementFence fence) {
+    if (impl_->retirement.pending_bytes(tier)) return ReclaimResult::PendingRetirement;
+    const auto removed = impl_->evict_impl(tier, target_bytes, protected_path, fence,
+                                           /*for_allocation=*/true);
+    if (removed > impl_->retirement.pending_bytes(tier)) return ReclaimResult::Retry;
+    return removed ? ReclaimResult::PendingRetirement : ReclaimResult::Exhausted;
 }
 
 std::size_t ContextStore::evict_to_free(StorageTier tier, std::size_t target_bytes,

@@ -456,6 +456,151 @@ TEST_CASE("Host demotion keeps KV and State checkpoints decoupled, and non-leaf 
     check_capacity_invariant(store.capacity().device);
 }
 
+TEST_CASE("Host write-back bounds backed suffix scans and restores a long prefix once") {
+    constexpr std::uint32_t blocks = 2048;
+    constexpr std::size_t page     = 4 * kKiB;
+    constexpr std::size_t batch    = 32;
+    ContextSchema raw;
+    raw.model_id     = "long_host_restore";
+    raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 16, 0, 256, {}, page}};
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = cfg.host_arena_bytes = blocks * page;
+    ContextStore store(compile_schema(raw), cfg);
+    const auto keys = store.compute_prefix_keys(0, make_tokens(blocks * 16));
+    const auto seq  = store.create_sequence();
+    REQUIRE(store.attach_prefix(seq, {}));
+    std::vector<NodeId> path;
+    for (std::uint32_t i = 0; i < blocks; ++i) {
+        REQUIRE(store.allocate_tail_block(seq, 0));
+        path.push_back(store.publish_full_block(seq, i, keys[i]).node_id);
+    }
+    store.release_sequence(seq);
+
+    constexpr auto kv = MigrationTarget::PagedBlock;
+    std::vector<MigrationId> wave;
+    auto finish_wave = [&] {
+        for (const auto id : wave) store.complete_demote_to_host(id, {}, false);
+        wave.clear();
+    };
+    // An already-backed suffix longer than a tick's scan must yield before reaching
+    // the remaining work. Subsequent ticks must advance across it without dropping KV.
+    constexpr auto suffix = 256U;
+    for (auto i = blocks; i-- > blocks - suffix;) {
+        const auto plan = store.begin_demote_to_host(path[i], kv);
+        REQUIRE(plan);
+        wave.push_back(plan->id);
+    }
+    finish_wave();
+    REQUIRE(store.pick_demote_candidates(batch * page, batch).empty());
+    std::size_t backed = suffix;
+    for (std::size_t i = 0; i < 2 * blocks / batch && backed < blocks; ++i) {
+        const auto candidates = store.pick_demote_candidates(batch * page, batch);
+        REQUIRE(candidates.size() <= batch);
+        for (const auto& c : candidates) {
+            REQUIRE(c.target == kv);
+            const auto plan = store.begin_demote_to_host(c.node_id, c.target);
+            REQUIRE(plan);
+            wave.push_back(plan->id);
+            ++backed;
+        }
+        finish_wave();
+    }
+    REQUIRE(backed == blocks);
+    for (int i = 0; i < 100; ++i) CHECK(store.pick_demote_candidates(batch * page, batch).empty());
+    CHECK(store.match_prefix(keys, false).matched_blocks == blocks);
+    // Host eviction invalidates a completed scan. An aborted write remains eligible.
+    REQUIRE(store.evict_to_free(StorageTier::Host, page) == page);
+    for (bool abort : {true, false}) {
+        const auto retry = store.pick_demote_candidates(batch * page, batch);
+        REQUIRE(retry.size() == 1);
+        CHECK(retry.front().node_id == path.back());
+        const auto plan = store.begin_demote_to_host(path.back(), kv);
+        REQUIRE(plan);
+        if (abort)
+            store.abort_demote_to_host(plan->id);
+        else
+            store.complete_demote_to_host(plan->id, {}, false);
+    }
+
+    REQUIRE(store.evict_to_free(StorageTier::Device, blocks * page) == blocks * page);
+    REQUIRE(store.match_prefix(keys, true).host_only_blocks == blocks);
+    for (const auto nid : path) {
+        REQUIRE_FALSE(store.active_promote_migration(nid, kv));
+        const auto plan = store.begin_promote_to_device(nid, kv);
+        REQUIRE(plan);
+        REQUIRE(plan->copies.size() == 1);
+        wave.push_back(plan->id);
+    }
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        const auto nid = path[i];
+        CHECK(store.active_promote_migration(nid, kv) == wave[i]);
+        CHECK_FALSE(store.active_promote_migration(nid, MigrationTarget::StateCheckpoint));
+        if (i == path.size() / 2) {
+            store.abort_promote_to_device(wave[i]);
+            CHECK_FALSE(store.active_promote_migration(nid, kv));
+            const auto retry = store.begin_promote_to_device(nid, kv);
+            REQUIRE(retry);
+            wave[i] = retry->id;
+        }
+        store.complete_promote_to_device(wave[i]);
+        CHECK_FALSE(store.active_promote_migration(nid, kv));
+    }
+    CHECK(store.match_prefix(keys, false).matched_blocks == blocks);
+}
+
+TEST_CASE("Non-dropping write-back visits other cold leaves when a migration reorders the LRU") {
+    ContextSchema raw;
+    raw.model_id     = "writeback";
+    raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 4096}};
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = cfg.host_arena_bytes = kChunkBytes;
+    ContextStore store(compile_schema(raw), cfg);
+    for (int i = 0; i < 12; ++i) {
+        const auto seq = store.create_sequence();
+        REQUIRE(store.attach_prefix(seq, {}));
+        REQUIRE(store.allocate_tail_block(seq, 0));
+        const auto keys = store.compute_prefix_keys(0, make_tokens(16, 17 * i));
+        (void)store.publish_full_block(seq, 0, keys.front());
+        store.release_sequence(seq);
+    }
+    for (int i = 0; i < 12; ++i) {
+        const auto batch = store.pick_demote_candidates(kChunkBytes, 1);
+        REQUIRE(batch.size() == 1);
+        const auto plan = store.begin_demote_to_host(batch.front().node_id, batch.front().target);
+        REQUIRE(plan);
+        store.complete_demote_to_host(plan->id, {}, false);
+    }
+    CHECK(store.capacity().host.tracks.front().live_pages == 12);
+}
+
+TEST_CASE("A host arena smaller than one state slab still backs live KV") {
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 8 * kChunkBytes;
+    cfg.host_arena_bytes   = 2 * kChunkBytes;
+    ContextStore store(make_hybrid_schema(16, 64 * kKiB, 3 * kChunkBytes), cfg);
+    const auto keys = store.compute_prefix_keys(0, make_tokens(32));
+    const auto seq  = store.create_sequence();
+    REQUIRE(store.attach_prefix(seq, {}));
+    REQUIRE(store.allocate_tail_block(seq, 0));
+    const auto root = store.publish_full_block(seq, 0, keys[0]).node_id;
+    REQUIRE(store.allocate_tail_block(seq, 0));
+    const auto tip = store.publish_full_block(seq, 1, keys[1]).node_id;
+    REQUIRE(store.publish_state_checkpoint(seq, tip, {}, CheckpointTier::SharedAnchor));
+    store.release_sequence(seq);
+    const auto candidates = store.pick_demote_candidates(kChunkBytes);
+    REQUIRE(candidates.size() == 2);
+    for (const auto& c : candidates) {
+        REQUIRE(c.target == MigrationTarget::PagedBlock);
+        const auto plan = store.begin_demote_to_host(c.node_id, c.target);
+        REQUIRE(plan);
+        store.complete_demote_to_host(plan->id, {}, false);
+    }
+    CHECK(store.pick_demote_candidates(kChunkBytes).empty());
+    CHECK(store.node_checkpoint(tip, StorageTier::Device).has_value());
+    CHECK(store.node_block(root, 0, StorageTier::Host).has_value());
+    CHECK(store.node_block(tip, 0, StorageTier::Host).has_value());
+}
+
 TEST_CASE("Multi-track Main + MTP KV supports independent frontiers and per-track speculative truncation") {
     ContextSchema s;
     s.model_id = "qwen4_mtp_tracks";

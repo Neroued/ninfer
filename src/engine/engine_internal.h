@@ -123,6 +123,10 @@ struct EngineCore::Impl {
         std::uint32_t replay_tokens_pending = 0;
         std::uint32_t published_blocks      = 0;
         context::PrefixKey last_prefix_key{};
+        // Immutable prompt hashes survive admission retries and asynchronous promotion.
+        std::vector<context::PrefixKey> prefix_keys;
+        std::uint64_t prefix_namespace = 0;
+        std::optional<std::uint64_t> blocked_admission_epoch;
         context::TableRow table_row         = context::kInvalidIndex;
         std::uint32_t preemption_count        = 0;
         std::uint32_t computed_prefill_tokens = 0;
@@ -174,7 +178,7 @@ struct EngineCore::Impl {
         std::optional<PendingSpecCapture> pending_spec_capture{};
 
         // Async Host Promoting wait set (non-empty only while phase == RequestPhase::Promoting).
-        std::vector<context::MigrationId> waiting_migrations{};
+        FlatSet<context::MigrationId> waiting_migrations{};
 
         [[nodiscard]] std::uint32_t total_tokens() const noexcept {
             return static_cast<std::uint32_t>(tokens.size());
@@ -214,11 +218,19 @@ struct EngineCore::Impl {
         bool prefill_frozen                = false;
 
         // Per-replica Host Tier async state:
+        // Migration IDs are local to this replica's store.
+        FlatMap<context::MigrationId, std::vector<model::RequestId>> migration_waiters;
         bool demote_active                   = false;
         std::uint32_t inflight_demotions     = 0;
         std::uint32_t inflight_promotions    = 0;
         std::size_t promoting_reserved_bytes = 0;
         std::uint32_t active_rolling_slots   = 0;
+
+        [[nodiscard]] std::uint64_t allocation_epoch() const noexcept {
+            std::uint64_t epoch = 0;
+            for (const auto& shard : cp_stores) epoch += shard->allocation_epoch();
+            return epoch;
+        }
     };
 
     EngineConfig config;
@@ -266,10 +278,6 @@ struct EngineCore::Impl {
     std::uint64_t next_host_transfer_id = 1;
     std::vector<PendingHostTransfer> outgoing_host_transfers;
     FlatMap<std::uint64_t, ActiveHostTransfer> active_host_transfers;
-    // Maps in-flight promote MigrationId -> waiting Promoting request IDs (concurrent coalescing!).
-    FlatMap<context::MigrationId, std::vector<model::RequestId>> migration_waiters;
-    // Tracks which transfer owns each in-flight promote MigrationId (for reserved-bytes accounting).
-    FlatMap<context::MigrationId, std::size_t> promote_migration_bytes;
     double ewma_h2d_bytes_per_ms      = 25.0 * 1024.0 * 1024.0;
     double ewma_prefill_tokens_per_ms = 4.0;
 
@@ -312,6 +320,12 @@ struct EngineCore::Impl {
     count_envelope_pending_decisions(const model::CollectiveEnvelope& env) const noexcept;
     [[nodiscard]] bool
     envelope_will_pause_for_decision(const model::CollectiveEnvelope& env) const noexcept;
+    [[nodiscard]] std::uint32_t
+    limit_vision_window(const RequestRecord& req, std::uint32_t begin, std::uint32_t end,
+                        const FlatMap<Hash128, ReplicaState::ActiveVisionPin>& pins,
+                        FlatSet<Hash128>& reserved, std::uint32_t& available) const;
+    void populate_ple_lookahead(const ReplicaState& rep, const RequestRecord& req,
+                                model::SequenceStepWork& work) const;
     void fit_vision_window(const ReplicaState& rep, ReplicaOffer& offer) const;
     bool try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill = nullptr);
 
@@ -320,13 +334,16 @@ struct EngineCore::Impl {
                                   bool emit_release);
     void release_all_req_vision_pins(ReplicaState& rep, RequestRecord& req,
                                      bool emit_release = true);
-    void release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req);
-    std::size_t try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
-                               std::span<const context::NodeId> excluded_nodes = {},
-                               context::StorageTier tier = context::StorageTier::Device);
-    bool ensure_tail_blocks(ReplicaState& rep, RequestRecord& req, std::uint32_t target_blocks,
-                            context::ContextStepPatch* dst_patch = nullptr,
-                            std::vector<context::ContextStepPatch>* dst_cp = nullptr);
+    void release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req,
+                                          std::uint32_t through);
+    context::ReclaimResult try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
+                                          std::span<const context::NodeId> protected_path = {},
+                                          context::StorageTier tier = context::StorageTier::Device);
+    enum class TailAllocation { Ready, Deferred, Exhausted };
+    TailAllocation ensure_tail_blocks(ReplicaState& rep, RequestRecord& req,
+                                      std::uint32_t target_blocks, bool optimistic,
+                                      context::ContextStepPatch* dst_patch           = nullptr,
+                                      std::vector<context::ContextStepPatch>* dst_cp = nullptr);
     std::optional<model::RequestId>
     try_preempt_victim(ReplicaState& rep, model::RequestId protected_id,
                        const FlatSet<model::RequestId>* protected_batch = nullptr,

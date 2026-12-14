@@ -280,7 +280,9 @@ public:
         }
 
         ops::SharedExpertTerm sh{};
-        sh.kind = spec_.shared.kind;
+        sh.kind           = spec_.shared.kind;
+        sh.gate_up_policy = spec_.shared.ffn.gate_up_policy;
+        sh.down_policy    = spec_.shared.ffn.down_policy;
         if (input.shared_weights.has_value()) { sh.weights = *input.shared_weights; }
         if (shared_coeff.data != nullptr) { sh.coefficients = shared_coeff; }
 

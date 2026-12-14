@@ -240,8 +240,10 @@ public:
         if (need_shared) {
             shared_out = alloc_2d(arena, DType::BF16, spec_.hidden_size, local_tokens);
             ops::SharedExpertTerm sh{};
-            sh.kind    = spec_.shared.kind;
-            sh.weights = *input.shared_weights;
+            sh.kind           = spec_.shared.kind;
+            sh.weights        = *input.shared_weights;
+            sh.gate_up_policy = spec_.shared.ffn.gate_up_policy;
+            sh.down_policy    = spec_.shared.ffn.down_policy;
             if (shared_coeff.data != nullptr) { sh.coefficients = shared_coeff; }
             auto sh_opts         = input.exec_options;
             sh_opts.aux_residual = nullptr;

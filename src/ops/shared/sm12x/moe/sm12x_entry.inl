@@ -656,6 +656,8 @@ SharedExpertSpec infer_shared_spec(const SharedExpertTerm& term, std::int32_t hi
         s.ffn.down_qtype     = term.weights.down.qtype;
         s.ffn.gate_up_layout = term.weights.gate_up.layout;
         s.ffn.down_layout    = term.weights.down.layout;
+        s.ffn.gate_up_policy = term.gate_up_policy;
+        s.ffn.down_policy    = term.down_policy;
         s.ffn.activation     = default_act;
     }
     return s;
@@ -1011,7 +1013,8 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
             run_route_tokens_impl(x, spec.routing, weights.routing, dummy, &shared_coeff_t,
                                   workspace, exec, opts, false);
         }
-        SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t};
+        SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t,
+                                 spec.shared.ffn.gate_up_policy, spec.shared.ffn.down_policy};
         common::validate_shared_expert_term(sh_term, spec.shared, T, exec.device_id());
         dispatch_routed_moe_core(static_cast<const __nv_bfloat16*>(x.data), T, spec.routed,
                                  weights.routed, nullptr, nullptr, subset, spec.shared, sh_term,
@@ -1023,7 +1026,8 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
     auto wts_t = workspace.alloc_tensor(DType::FP32, {spec.routing.top_k, T});
     ExpertRoutes routes{ids_t, wts_t};
 
-    SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t};
+    SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t,
+                             spec.shared.ffn.gate_up_policy, spec.shared.ffn.down_policy};
     common::validate_shared_expert_term(sh_term, spec.shared, T, exec.device_id());
 
     const auto& pol          = sm12x::moe::target_moe_policy();

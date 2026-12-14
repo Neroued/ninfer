@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "tools_coding": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a line range from a source file in the repository.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {"type": "string", "description": "Relative repository file path"},
+            "start_line": {"type": "integer", "description": "1-based start line"},
+            "end_line": {"type": "integer", "description": "1-based inclusive end line"}
+          },
+          "required": ["path"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "grep_search",
+        "description": "Search for a pattern across repository source files.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pattern": {"type": "string"},
+            "path": {"type": "string"}
+          },
+          "required": ["pattern"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "run_tests",
+        "description": "Run a targeted unit test filter and return stdout/stderr.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target": {"type": "string"},
+            "filter": {"type": "string"}
+          },
+          "required": ["target"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "apply_patch",
+        "description": "Apply a unified diff patch to a file in the working tree.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {"type": "string"},
+            "diff": {"type": "string"}
+          },
+          "required": ["path", "diff"]
+        }
+      }
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "agent_debug_4turn",
+      "category": "multi_turn_agent",
+      "kind": "multi_turn",
+      "dev_representative": true,
+      "thinking": false,
+      "tools_ref": "tools_coding",
+      "check_kind": "tool_or_text",
+      "system": "You are a senior systems engineer debugging a C++20 GPU inference engine. Inspect code carefully using tools before proposing fixes. Keep intermediate tool calls concise and provide a complete unified diff in the final answer.",
+      "turns": [
+        {
+          "role": "user",
+          "max_tokens_release": 512,
+          "max_tokens_dev": 256,
+          "context_pad_blocks": 8,
+          "prompt": "CI reported intermittent corruption on concurrent batch=2 CUDA Graph decode in `src/runtime/moe_dispatch.cpp`. Request 0 stays valid while request 1 produces NaN logits starting at step 2. Under eager mode (`--graph 0`) all requests pass. Below is the repository architecture map and recent commit log. Please start by inspecting `src/runtime/moe_dispatch.cpp` around `dispatch_fused_moe`."
+        },
+        {
+          "role": "user",
+          "max_tokens_release": 512,
+          "max_tokens_dev": 256,
+          "context_pad_blocks": 10,
+          "prompt": "Tool output from `read_file(path='src/runtime/moe_dispatch.cpp', start_line=180, end_line=310)`:\n```cpp\nvoid run_router(const Tensor& x, const RouterWeights& w, Routes& out, WorkspaceArena& ws, cudaStream_t s, bool trigger_pdl) {\n    auto scope = ws.scope(); // frees scores when returning!\n    float* scores = ws.alloc<float>(aligned_experts * x.tokens);\n    launch_router_gemv(x.data, w.ctrl, scores, x.tokens, s); // calls pdl::trigger_dependents()\n    launch_topk_select(scores, out.ids, out.weights, x.tokens, s, trigger_pdl); // pdl::launch_dependent + trigger_pdl\n}\n\nvoid dispatch_fused_moe(const Tensor& x, const MoeWeights& w, Tensor& y, WorkspaceArena& ws, cudaStream_t s) {\n    auto outer = ws.scope();\n    Routes routes = alloc_routes(ws, x.tokens, kTopK);\n    run_router(x, w.router, routes, ws, s, /*trigger_pdl=*/true);\n    // Immediately allocates grouping + input quantization buffers from ws:\n    GroupBuffers grp = alloc_group_buffers(ws, x.tokens, kExperts, kTopK);\n    uint8_t* in_codes = ws.alloc<uint8_t>(x.tokens * kHidden / 2);\n    launch_group_single_block(routes, grp, s, /*pdl_wait=*/true, /*pdl_trigger=*/true);\n    launch_quantize_input(x.data, in_codes, s, /*pdl_overlap=*/true); // no wait_for_dependencies\n    launch_grouped_mma(in_codes, grp, w.experts, y.data, s);\n}\n```\nPlease analyze what is happening at `T=8` vs `T=16` (`E=256, K=8, H=2048`), and inspect the workspace planner test output next."
+        },
+        {
+          "role": "user",
+          "max_tokens_release": 512,
+          "max_tokens_dev": 256,
+          "context_pad_blocks": 8,
+          "prompt": "Tool output from `run_tests(target='test_moe_graph', filter='*T=16*')`:\n```\n[FAIL] T=16 rep=0 step=1 token=8: cosine=-0.047, rel_l2=1.027\n[FAIL] T=16 rep=2 step=0 token=0: cosine=0.626, rel_l2=0.835\n[PASS] T=8  all 12 steps: cosine=0.9999, rel_l2=0.001\nByte offsets at T=16: scores=[0, 17408), grp=[0, 9472), in_codes=[9472, 25856).\nByte offsets at T=8:  scores=[0, 8704),  grp=[0, 8704), in_codes=[8704, 16896).\n```\nAlso note `plan_fused_moe_workspace_bytes` currently computes `max(route_scratch, routed_scratch)`. Please check if there are any other subtle CUDA Graph PDL ordering hazards in `launch_quantize_input`, and prepare the full fix."
+        },
+        {
+          "role": "user",
+          "max_tokens_release": 1536,
+          "max_tokens_dev": 512,
+          "context_pad_blocks": 0,
+          "prompt": "Great diagnosis. Now output the complete final engineering writeup containing: (1) exact byte-level root cause for both token=8 and token=0 failures, (2) a complete unified diff fixing `moe_dispatch.cpp`, `planner.cpp`, and `quantize_input.cu` without losing PDL overlap, and (3) a focused regression test plan."
+        }
+      ]
+    },
+    {
+      "id": "agent_refactor_4turn",
+      "category": "multi_turn_agent",
+      "kind": "multi_turn",
+      "dev_representative": false,
+      "thinking": false,
+      "tools_ref": "tools_coding",
+      "check_kind": "tool_or_text",
+      "system": "You are a principal inference systems architect refactoring an HTTP serving telemetry subsystem in C++20. Use tools when inspecting files and return a thorough, concrete engineering plan in the final turn.",
+      "turns": [
+        {
+          "role": "user",
+          "max_tokens_release": 512,
+          "max_tokens_dev": 256,
+          "context_pad_blocks": 10,
+          "prompt": "We need to migrate `ServingRuntime` from ad-hoc `fprintf` status lines to a lock-free `StepMetricsTable` (single writer on the engine RT thread, concurrent HTTP `/stats` readers) plus per-request `RequestTelemetry` returned via `X-NInfer-Metrics: 1`. Review the existing module overview below and inspect `include/ninfer/core/telemetry.h` and `src/serve/server.cpp`."
+        },
+        {
+          "role": "user",
+          "max_tokens_release": 512,
+          "max_tokens_dev": 256,
+          "context_pad_blocks": 12,
+          "prompt": "Tool output from `grep_search(pattern='StepCommitRecord|record_commit', path='src/')`:\n```text\nsrc/engine/engine_core.cpp:1412: observer_->on_step_committed(rec);\nsrc/engine/engine_core.cpp:1508: observer_->on_preempt(req_id, tokens);\nsrc/serve/server.cpp:178: void on_step_committed(const obs::StepCommitRecord& r) override { table.record_commit(r); }\nsrc/serve/server.cpp:1508: const auto ssnap = step_observer.table.snapshot();\n```\nConstraints: (a) hot path `record_commit` must do zero heap allocations and zero mutex locks; (b) `steady_decode_tokens_per_second` per batch `B` must only count consecutive pure-decode steps with identical `active_rows == B` and zero intervening preemptions; (c) `/stats` readers must see consistent snapshots across all buckets. Examine the SeqLock fencing and bucket layout."
+        },
+        {
+          "role": "user",
+          "max_tokens_release": 512,
+          "max_tokens_dev": 256,
+          "context_pad_blocks": 8,
+          "prompt": "Tool output from `read_file(path='tests/unit_cpu/test_telemetry.cpp', start_line=1, end_line=120)`:\nCurrent tests only cover single-threaded increments. We also noticed that when `stream=true` and the client omits `stream_options.include_usage` but sets header `X-NInfer-Metrics: 1`, the final SSE usage/metrics chunk was skipped in an earlier prototype. Verify how `SseStreamEmitter::emit_finish` should handle `include_usage_ || comp.metrics.has_value()` and how rolling 10-second windows avoid drift."
+        },
+        {
+          "role": "user",
+          "max_tokens_release": 1536,
+          "max_tokens_dev": 512,
+          "context_pad_blocks": 0,
+          "prompt": "Deliver the final refactoring design and implementation guide: (1) exact SeqLock memory ordering protocol for `StepMetricsTable::record_commit` and `snapshot()`, (2) steady-state per-batch state machine transitions, (3) SSE finish chunk contract for `X-NInfer-Metrics: 1`, and (4) multithreaded TSan/ASan unit test cases."
+        }
+      ]
+    },
+    {
+      "id": "code_kernel_impl",
+      "category": "code_generation",
+      "kind": "single_turn",
+      "dev_representative": true,
+      "thinking": false,
+      "check_kind": "general",
+      "max_tokens_release": 2048,
+      "max_tokens_dev": 512,
+      "context_pad_blocks": 6,
+      "prompt": "Implement a self-contained C++20 header-only `RadixPrefixIndex` for an LLM KV-cache manager with the following exact contract:\n1. Blocks are keyed by 64-bit chained content hashes (`uint64_t block_hash`), each covering `block_tokens` tokens.\n2. Support O(1) hash lookup for longest prefix match (`match_prefix(span<const uint64_t> block_hashes) -> MatchResult`), pin/unpin reference counting (`pin_chain`, `unpin_chain`), and O(1) LRU eviction of unpinned leaf blocks (`evict_lru(size_t target_blocks) -> vector<uint32_t>`).\n3. When an interior node's last child is evicted and its own refcount is 0, it must automatically become evictable without scanning the tree.\n4. Provide zero-exception hot paths, explicit invariants, and 5 unit tests covering shared prefixes, refcount protection, cascading leaf eviction, and duplicate insertion.\nOutput clean, well-structured C++20 code."
+    },
+    {
+      "id": "code_bugfix_diff",
+      "category": "code_generation",
+      "kind": "single_turn",
+      "dev_representative": false,
+      "thinking": false,
+      "check_kind": "general",
+      "max_tokens_release": 2048,
+      "max_tokens_dev": 512,
+      "context_pad_blocks": 11,
+      "prompt": "Review the C++20 async paged-KV transfer scheduler below. It contains three subtle production bugs involving (1) ABA reuse of slot generations during async H2D promotion, (2) deadlock when `max_inflight == 1` and a promotion coalesces onto an already-failed transfer, and (3) integer overflow when computing transfer byte budget across mixed-dtype layers.\n```cpp\nstruct TransferJob {\n    uint64_t id;\n    uint32_t slot;\n    uint32_t bytes;\n    bool completed;\n    bool ok;\n    std::vector<uint64_t> waiters;\n};\nclass TransferScheduler {\n    std::unordered_map<uint32_t, uint64_t> slot_to_job_;\n    std::unordered_map<uint64_t, TransferJob> jobs_;\n    uint32_t inflight_ = 0;\n    uint32_t max_inflight_ = 2;\npublic:\n    uint64_t enqueue_or_coalesce(uint32_t slot, uint64_t req_id, uint32_t layer_bytes, uint32_t num_layers) {\n        auto it = slot_to_job_.find(slot);\n        if (it != slot_to_job_.end()) {\n            jobs_[it->second].waiters.push_back(req_id);\n            return it->second;\n        }\n        if (inflight_ >= max_inflight_) return 0;\n        uint64_t jid = ++next_id_;\n        jobs_[jid] = TransferJob{jid, slot, layer_bytes * num_layers, false, true, {req_id}};\n        slot_to_job_[slot] = jid;\n        ++inflight_;\n        return jid;\n    }\n    void complete(uint64_t jid, bool ok) {\n        auto it = jobs_.find(jid);\n        if (it == jobs_.end()) return;\n        it->second.completed = true;\n        it->second.ok = ok;\n        --inflight_;\n        if (ok) slot_to_job_.erase(it->second.slot);\n    }\nprivate:\n    uint64_t next_id_ = 0;\n};\n```\nExplain all three bugs precisely and provide a complete corrected C++20 implementation with a unified diff and targeted regression test cases."
+    },
+    {
+      "id": "reason_lockfree_triage",
+      "category": "deep_reasoning",
+      "kind": "single_turn",
+      "dev_representative": true,
+      "thinking": true,
+      "check_kind": "general",
+      "max_tokens_release": 8192,
+      "max_tokens_dev": 1536,
+      "context_pad_blocks": 2,
+      "prompt": "Analyze the following subtle concurrency and GPU scheduling problem step by step:\n\nA CUDA Graph captures 40 transformer layers on a single primary stream `S_main` plus one auxiliary stream `S_aux` forked via `cudaEventRecord(E_fork, S_main)` -> `cudaStreamWaitEvent(S_aux, E_fork)` and joined via `cudaEventRecord(E_join, S_aux)` -> `cudaStreamWaitEvent(S_main, E_join)`. All 40 layers reuse the same `E_fork`, `E_join`, `S_aux`, and bump-allocated `WorkspaceArena`.\n\n1. Prove whether reusing a single `cudaEvent_t` pair `(E_fork, E_join)` across 40 consecutive layers inside one CUDA Graph capture is valid and race-free in CUDA Graph DAG construction.\n2. Now suppose Layer `L` launches a 3-hop Programmatic Dependent Launch (PDL) chain `A -> B -> C -> D` on `S_main`, where `A` writes buffer `P`, `B` reads `P` after `cudaGridDependencySynchronize()`, `C` triggers `D` before waiting on `B`, and `D` writes buffer `Q` without waiting on `C`. If the host bump allocator releases `P` before allocating `Q` (so `Q` overlaps the upper half of `P`), explain why Eager stream execution can appear clean while CUDA Graph replay deterministically corrupts BOTH the upper half of `P` (read by `B`) AND the lower part of `Q` (read by `E` after `D`).\n3. Finally, prove whether adding `cudaGridDependencySynchronize()` at the end of `D` (after `D`'s stores) can ever deadlock on a GPU with finite SMs when `C` is a 1-CTA block and `D` has `M` blocks."
+    },
+    {
+      "id": "reason_algo_proof",
+      "category": "deep_reasoning",
+      "kind": "single_turn",
+      "dev_representative": false,
+      "thinking": true,
+      "check_kind": "general",
+      "max_tokens_release": 8192,
+      "max_tokens_dev": 1536,
+      "context_pad_blocks": 0,
+      "prompt": "Consider an online continuous-batching scheduler serving `N` requests on a single GPU with KV capacity `M` blocks. Request `i` arrives at time `0`, needs `p_i` prompt blocks and `d_i` decode blocks (each decode step adds 1 token, occupying `ceil((p_i + t)/B)` blocks at step `t`), and produces 1 output token per step while active. A step with `k` active requests takes time `a + b * k` milliseconds (memory-bandwidth floor `a > 0` plus per-request compute slope `b > 0`).\n\n1. Assuming `p_i = 0` for all `i` and total blocks never exceed `M`, prove which ordering / concurrency policy minimizes the **sum of completion times** (mean latency) versus which policy minimizes **makespan**.\n2. Show with an explicit numerical counterexample that maximizing instantaneous aggregate throughput `k / (a + b * k)` can strictly worsen mean completion time when `d_i` has high variance (e.g. one long request mixed with short requests).\n3. Derive the exact threshold condition on `(a, b, d_short, d_long)` where admitting a short request ahead of a long request (or preempting) strictly improves average TTFT + E2E latency."
+    },
+    {
+      "id": "struct_jsonl_80",
+      "category": "structured_output",
+      "kind": "single_turn",
+      "dev_representative": true,
+      "thinking": false,
+      "check_kind": "jsonl",
+      "max_tokens_release": 2048,
+      "max_tokens_dev": 512,
+      "context_pad_blocks": 0,
+      "prompt": "Generate exactly 80 valid JSONL lines (one JSON object per line, no markdown fences, no commentary) representing Kubernetes GPU inference pod telemetry records. Every object must contain these exact keys with valid JSON types: `id` (integer 1..80), `cluster` (string from `us-west`, `eu-central`, `ap-east`), `node` (string like `gpu-node-01`), `gpu_util_pct` (integer 0..100), `vram_used_gib` (number with 1 decimal), `active_batch` (integer 0..32), `kv_cache_pct` (number with 1 decimal), `status` (string from `healthy`, `degraded`, `draining`). Output all 80 JSON lines directly."
+    },
+    {
+      "id": "struct_log_triage",
+      "category": "structured_output",
+      "kind": "single_turn",
+      "dev_representative": false,
+      "thinking": false,
+      "check_kind": "json_object",
+      "max_tokens_release": 1536,
+      "max_tokens_dev": 512,
+      "context_pad_blocks": 10,
+      "prompt": "Extract a strict JSON incident report object from the mixed inference cluster logs below. Output ONLY a single valid JSON object (no markdown fences, no extra prose) matching this schema:\n{\n  \"incident_id\": string,\n  \"affected_nodes\": [string],\n  \"root_cause_category\": \"vram_oom\" | \"rdma_timeout\" | \"prefix_eviction\" | \"graph_capture\",\n  \"timeline\": [{\"ts\": string, \"node\": string, \"event\": string}],\n  \"metrics_summary\": {\"peak_kv_pct\": number, \"failed_requests\": integer, \"pd_timeouts\": integer},\n  \"recommended_actions\": [string]\n}\n\nKey cluster log excerpt:\n2026-12-14T08:11:02Z info  [node-03] startup ready role=prefill kv_capacity=640000\n2026-12-14T08:14:19Z warn  [node-07] role=decode pd_pull peer=node-03 lease=9941 retry=1 elapsed_ms=420\n2026-12-14T08:14:21Z error [node-07] role=decode pd_pull peer=node-03 lease=9941 status=transfer_timeout qp_err=RNR_RETRY_EXCEEDED\n2026-12-14T08:14:22Z warn  [router]  quarantined peer=node-03 reason=pd_transfer_timeout count=3\n2026-12-14T08:14:25Z info  [node-07] fallback_local_prefill req=48120 tokens=16384 peak_kv_pct=84.6\n2026-12-14T08:14:31Z error [node-07] req=48125 status=503 reason=pd_pull_timeout\n2026-12-14T08:14:32Z error [node-07] req=48128 status=503 reason=pd_pull_timeout\n2026-12-14T08:15:00Z info  [router]  summary incident=INC-2026-1214-RDMA failed_requests=2 pd_timeouts=3 peak_kv_pct=84.6"
+    }
+  ]
+}

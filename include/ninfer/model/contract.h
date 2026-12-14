@@ -99,6 +99,14 @@ struct ModelSpec {
     ModelSamplingDefaults sampling_defaults{};
 };
 
+struct PleLookaheadRange {
+    std::uint32_t token_offset = 0; // Start position of the predicted next prefill/replay window
+    std::uint32_t token_count  = 0; // 0 = no lookahead hint
+    // Raw IDs at token_offset - 2 and token_offset - 1 (-1 when missing), followed by
+    // token_count predicted tokens [token_offset .. token_offset + token_count).
+    std::vector<TokenId> ple_token_ids{};
+};
+
 struct SequenceStepWork {
     RequestId request_id            = 0;
     context::SequenceId seq_id      = 0;
@@ -125,6 +133,8 @@ struct SequenceStepWork {
     MRopeDelta mrope{};
     // When requested, raw IDs at token_offset - 2 and token_offset - 1, with -1 for missing history.
     std::vector<TokenId> ple_token_ids;
+    // Optional next-window PLE prefetch hint (non-empty when token_count > 0).
+    PleLookaheadRange ple_lookahead{};
     // On reset_penalties, rebuild the row from all committed output tokens (including
     // a PD first token). Empty means clear only. Prompt/replay tokens never count.
     std::span<const TokenId> generated_tokens{};
@@ -220,6 +230,10 @@ struct SequenceDecisionInput {
     context::SequenceId seq_id = 0;
     bool mask_active           = false;
     bool dead_end              = false;
+    // True when approved_drafts was truncated because proposed_drafts[approved_drafts.size()]
+    // violated the grammar. Stochastic DFlash2 must apply rejection residual max(P - Q, 0) on
+    // that final reachable column instead of an unconditional bonus draw.
+    bool grammar_rejected_proposal = false;
     std::vector<TokenId> approved_drafts;
     std::uint32_t grammar_mask_word_begin = 0; // 0 = full vocab; >0 = pre-sharded word offset
     std::vector<std::uint32_t> grammar_mask;

@@ -44,7 +44,10 @@ struct ContextSwaLaunchArgs {
     common::PersistentSplitConfig split{};
     ContextSwaPartialView partials{};
     DeviceMathModifiers mod{};
+    common::SplitPoolHeader* split_plan = nullptr;
 };
+
+void launch_split_pool(const ContextSwaLaunchArgs& args, cudaStream_t stream);
 
 void launch_context_paged_attention(const ContextSwaLaunchArgs& args,
                                     const PagedKvDeviceDesc& paged, bool causal,

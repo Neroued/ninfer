@@ -39,7 +39,8 @@ __launch_bounds__((Br / 16) * 32, 1) __global__
 
     const bool qblock_first = (args.ragged_long == nullptr && !args.split.uses_partials);
     const int q_head  = static_cast<int>(qblock_first ? blockIdx.y : blockIdx.x);
-    const int split   = static_cast<int>(blockIdx.z);
+    int split               = static_cast<int>(blockIdx.z);
+    int partial_base = 0, planned_splits = 0;
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
@@ -53,15 +54,14 @@ __launch_bounds__((Br / 16) * 32, 1) __global__
     int q0 = 0, live = 0, table_row = 0;
     if (args.ragged_long != nullptr) {
         const int tidx = static_cast<int>(blockIdx.y);
-        if (tidx >= args.ragged_hdr[1]) {
+        if (tidx >= args.ragged_hdr[2]) {
             if (args.split.uses_partials) { ninfer::pdl::trigger_dependents(); }
             return;
         }
-        const auto desc = args.ragged_long[tidx];
-        if (desc.q_start < 0 || desc.q_start >= desc.seq_end) {
-            if (args.split.uses_partials) { ninfer::pdl::trigger_dependents(); }
-            return;
-        }
+        const auto desc = args.ragged_long_work[tidx];
+        split           = desc.local_split;
+        partial_base    = desc.partial_base;
+        planned_splits  = desc.num_splits;
         q0        = desc.q_start;
         live      = desc.seq_end;
         table_row = desc.tbl_row;
@@ -110,9 +110,10 @@ __launch_bounds__((Br / 16) * 32, 1) __global__
     int kb_begin   = 0;
     int kb_end     = total_k_blocks;
     if (args.split.uses_partials) {
-        num_splits = max(
-            1, min(args.split.pool_splits,
-                   total_k_blocks / max(1, args.split.min_tiles_per_split)));
+        num_splits = planned_splits
+                         ? planned_splits
+                         : max(1, min(args.split.pool_splits,
+                                      total_k_blocks / max(1, args.split.min_tiles_per_split)));
         if (split >= num_splits) {
             ninfer::pdl::trigger_dependents();
             return;
@@ -417,6 +418,9 @@ __launch_bounds__((Br / 16) * 32, 1) __global__
     for (int kb = kb_begin; kb < full_end; ++kb) { step.template operator()<true>(kb); }
     for (int kb = full_end; kb < kb_end; ++kb) { step.template operator()<false>(kb); }
 
+    const std::int64_t partial_start =
+        args.ragged_long ? static_cast<std::int64_t>(partial_base + split) * Br - q0
+                         : static_cast<std::int64_t>(split) * width;
     if (args.split.uses_partials) { ninfer::pdl::trigger_dependents(); }
     state0.finish();
     state1.finish();
@@ -447,8 +451,7 @@ __launch_bounds__((Br / 16) * 32, 1) __global__
                 args.mod.lse_out[row_off] = natural_lse_from_log2(m_l2, l_sum);
             }
         } else {
-            const std::int64_t prow =
-                (static_cast<std::int64_t>(split) * width + qrow) * q_heads + q_head;
+            const std::int64_t prow = (partial_start + qrow) * q_heads + q_head;
             float* pdst = args.partials.acc + prow * D;
 #pragma unroll
             for (int n = 0; n < PVNt; ++n) {
@@ -473,8 +476,9 @@ inline void launch_bf16_tiled_for_d(const CausalBatchedLaunchArgs& args, cudaStr
     if (args.k_in != nullptr && args.ragged_long == nullptr) { launch_causal_append_batched(args, stream); }
     constexpr int Br = 64;
     constexpr int Bc = 64;
-    const int q_blocks = args.ragged_long != nullptr ? args.ragged_max_tiles : common::div_up(args.width, Br);
-    const int splits   = args.split.uses_partials ? args.split.pool_splits : 1;
+    const int q_blocks =
+        args.ragged_long != nullptr ? args.split.pool_splits : common::div_up(args.width, Br);
+    const int splits = args.split.uses_partials && !args.ragged_long ? args.split.pool_splits : 1;
     const bool qblock_first = (args.ragged_long == nullptr && !args.split.uses_partials);
     const dim3 grid = qblock_first
                           ? dim3(static_cast<unsigned>(q_blocks),
@@ -499,7 +503,7 @@ inline void launch_bf16_tiled_for_d(const CausalBatchedLaunchArgs& args, cudaStr
     else { run_tiled.template operator()<false>(); }
     CUDA_CHECK(cudaGetLastError());
     if (args.split.uses_partials) {
-        launch_causal_tiled_merge(args, q_blocks, Br, /*log2_max=*/true, stream);
+        launch_causal_tiled_merge(args, Br, /*log2_max=*/true, stream);
     }
 }
 

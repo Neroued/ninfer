@@ -20,6 +20,13 @@
 namespace ninfer::ops {
 namespace {
 
+common::SplitPoolHeader* alloc_split_pool(WorkspaceArena& workspace, int batch,
+                                           const common::PersistentSplitConfig& split) {
+    if (!split.uses_partials || batch <= common::kWarpPoolRows) { return nullptr; }
+    return reinterpret_cast<common::SplitPoolHeader*>(workspace.alloc_bytes(
+        common::split_pool_bytes(batch, split.pool_splits), common::kAttentionWorkspaceAlign).data);
+}
+
 sm12x_attn::ContextSwaPartialView
 alloc_context_swa_partials(WorkspaceArena& workspace, AttentionHeadGeometry g, std::int32_t tokens,
                            const common::PersistentSplitConfig& split) {
@@ -228,7 +235,9 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         .paged    = sm12x_attn::make_paged_kv_desc(track, val.kv),
         .partials = partials,
         .mod      = sm12x_attn::make_device_modifiers(opts, val.scale),
+        .split_plan = alloc_split_pool(workspace, val.batch, plan.split),
     };
+    if (args.split_plan) { sm12x_attn::launch_split_pool(args, cuda_stream_of(exec)); }
 
     if (plan.engine == common::CausalEngineKind::General) {
         sm12x_attn::launch_causal_general_batched(args, cuda_stream_of(exec));
@@ -364,7 +373,9 @@ void context_query_attention(const Tensor& q, const Tensor& query_k, const Tenso
         .split               = plan.split,
         .partials            = partials,
         .mod                 = sm12x_attn::make_device_modifiers(opts, v.scale),
+        .split_plan = alloc_split_pool(workspace, v.batch, plan.split),
     };
+    if (args.split_plan) { sm12x_attn::launch_split_pool(args, cuda_stream_of(exec)); }
     sm12x_attn::launch_context_paged_attention(args, paged, causal, cuda_stream_of(exec));
 }
 
@@ -432,7 +443,9 @@ void cyclic_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
         .split               = plan.split,
         .partials            = partials,
         .mod                 = sm12x_attn::make_device_modifiers(opts, v.scale),
+        .split_plan = alloc_split_pool(workspace, v.batch, plan.split),
     };
+    if (args.split_plan) { sm12x_attn::launch_split_pool(args, cuda_stream_of(exec)); }
     switch (mode) {
     case CyclicWindowMode::Symmetric:
         sm12x_attn::launch_cyclic_swa_symmetric(args, ring, cuda_stream_of(exec));

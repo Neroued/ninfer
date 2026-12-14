@@ -961,3 +961,187 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         }
     }
 }
+
+TEST_CASE("Large dynamic decode and ragged worklists replay against FP64 page sums") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr AttentionHeadGeometry g{256, 16, 4};
+    constexpr int page = 64, stride = 2052, row = g.query_heads * g.head_dim;
+    auto bf16_v                = make_kv_format_bf16();
+    bf16_v.v_unquantized_dtype = DType::BF16;
+
+    struct Case {
+        AttentionKvFormat fmt;
+        bool general = false;
+    };
+
+    for (const Case& c :
+         {Case{make_kv_format_bf16()}, Case{bf16_v}, Case{make_kv_format_int8_g64()},
+          Case{make_kv_format_fp8_g128()}, Case{make_kv_format_nvfp4_g16()},
+          Case{make_kv_format_k8v4()}, Case{make_kv_format_bf16(), true}}) {
+        const auto& fmt = c.fmt;
+        CAPTURE(static_cast<int>(fmt.k_quant));
+        CAPTURE(static_cast<int>(fmt.v_quant));
+        CAPTURE(c.general);
+        // Four different shared, read-only pages. Multiplicity-weighted FP64 sums
+        // avoid materializing or rescanning 128K keys per query on the CPU.
+        auto kv = make_paged_kv(dev, g, fmt, 4, 1);
+        std::vector<std::vector<double>> keys, values;
+        populate_history_via_kv_append(dev, kv.track, g, fmt, {page, page, page, page}, keys,
+                                       values, 2811);
+        std::vector<int> physical(4), table(257 * stride);
+        kv.pt_buf.copy_to_host(physical.data(), 4 * sizeof(int));
+        auto page_id = [](int b, int p) { return (b + p / 3 + p / 32 + p / 512) % 4; };
+        for (int b = 0; b < 257; ++b) {
+            for (int p = 0; p < stride; ++p) { table[b * stride + p] = physical[page_id(b, p)]; }
+        }
+        auto pt                    = upload_i32(dev, {stride, 257}, table);
+        kv.track.page_table        = pt.tensor;
+        kv.track.max_pages_per_seq = stride;
+        std::vector<std::uint16_t> q_page(row * page);
+        std::vector<int> indices(page);
+        for (int t = 0; t < page; ++t) {
+            indices[t] = t;
+            for (int i = 0; i < row; ++i) {
+                q_page[t * row + i] = float_to_bf16_bits_rn(uniform_f32(i, 331, -0.3F, 0.3F));
+            }
+        }
+        ReferenceAttentionModifiers mods{};
+        mods.hadamard_k    = fmt.hadamard_k;
+        mods.hadamard_v    = fmt.hadamard_v;
+        mods.logit_softcap = c.general ? 1.0F : 0.0F;
+        std::vector<double> ref[4], lse[4];
+        for (int p = 0; p < 4; ++p) {
+            reference_causal_sequence_f64(q_page, indices, page, keys[p], values[p], page, g, page,
+                                          0, 1, mods, ref[p], &lse[p]);
+        }
+
+        struct Shape {
+            int batch;
+            bool ragged;
+            int width;
+        };
+
+        std::vector<Shape> shapes{{128, false, 1}, {256, false, 1}};
+        shapes.push_back({3, true, 1});
+        shapes.push_back({256, true, 1});
+        if (!c.general) {
+            shapes.push_back({5, true, 1024});
+            if (fmt == make_kv_format_bf16()) { shapes.push_back({257, true, 17}); }
+        }
+        for (const auto [B, ragged, width] : shapes) {
+            CAPTURE(B);
+            CAPTURE(ragged);
+            std::vector<int> cu{0}, rows(B), valid(B, 1);
+            for (int b = 0; b < B; ++b) {
+                cu.push_back(cu.back() + (width == 1024 && !b ? 256 : width));
+                rows[b] = b;
+            }
+            const int N = cu.back();
+            std::vector<int> pos(N);
+            std::vector<std::uint16_t> q(N * row), got(N * row);
+            for (int i = 0; i < N; ++i) { std::copy_n(q_page.data(), row, q.data() + i * row); }
+            auto dq =
+                upload_bf16(dev, {g.head_dim, g.query_heads, ragged ? N : 1, ragged ? 1 : B}, q);
+            auto dpos = upload_i32(dev, {ragged ? N : 1, ragged ? 1 : B}, pos);
+            auto dval = upload_i32(dev, {B}, valid);
+            auto dtbl = upload_i32(dev, {B}, rows);
+            auto dcu  = upload_i32(dev, {B + 1}, cu);
+            RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, B, N, 0};
+            CanaryDeviceBuffer ob(dev.device_id(), got.size() * 2);
+            Tensor out(ob.span(), DType::BF16,
+                       {g.head_dim, g.query_heads, ragged ? N : 1, ragged ? 1 : B});
+            std::vector<float> logs(N * g.query_heads);
+            DeviceBuffer lb(dev.device_id(), logs.size() * sizeof(float));
+            Tensor log_out(lb.span(), DType::FP32, {g.query_heads, ragged ? N : 1, ragged ? 1 : B});
+            AttentionMathOptions opts{};
+            opts.hadamard_k    = fmt.hadamard_k;
+            opts.hadamard_v    = fmt.hadamard_v;
+            opts.logit_softcap = mods.logit_softcap;
+            opts.lse_out       = &log_out;
+            const auto sms     = dev.multiprocessor_count();
+            const auto bytes =
+                ragged ? causal_paged_attention_ragged_workspace_capacity_bytes(g, fmt, N, N, B, B,
+                                                                                sms)
+                       : causal_paged_attention_workspace_capacity_bytes(g, fmt, B, 1, 1, sms);
+            CanaryDeviceBuffer tmp(dev.device_id(), bytes);
+            WorkspaceArena ws(tmp.span());
+            DecodeGraphDefinition def;
+            def.capture(cuda_stream_of(exec), [&] {
+                if (ragged) {
+                    causal_paged_attention(dq.tensor, {}, {}, rb, g, kv.track, 0, ws, out, exec,
+                                           opts);
+                } else {
+                    causal_paged_attention(dq.tensor, {}, {}, dpos.tensor, dval.tensor, dtbl.tensor,
+                                           g, kv.track, 0, ws, out, exec, opts);
+                }
+            });
+            DecodeGraphExecutable graph;
+            graph.instantiate(def);
+            for (int step = 0; step < (ragged ? 2 : 3); ++step) {
+                CAPTURE(step);
+                for (int b = 0; b < B; ++b) {
+                    const int heavy = ragged && width == 1 ? 2 : 1;
+                    int prefix      = step == 1 && b < heavy ? 131072 : 512;
+                    if (step == 2) {
+                        prefix   = 65536;
+                        valid[b] = b % (B / 16) == 0;
+                    }
+                    for (int i = cu[b]; i < cu[b + 1]; ++i) { pos[i] = prefix + i - cu[b]; }
+                }
+                dpos.buf.copy_from_host(pos.data(), N * sizeof(int));
+                dval.buf.copy_from_host(valid.data(), B * sizeof(int));
+                memset_sync(out.data, 0xff, got.size() * 2);
+                memset_sync(lb.data(), 0xff, logs.size() * sizeof(float));
+                graph.launch(cuda_stream_of(exec));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+                d2h_sync(got.data(), out.data, got.size() * 2);
+                lb.copy_to_host(logs.data(), logs.size() * sizeof(float));
+                CHECK(ob.verify_guards());
+                CHECK(tmp.verify_guards());
+                double max_err = 0, max_lse = 0;
+                bool padding_ok = true;
+                for (int b = 0; b < B; ++b) {
+                    for (int i = cu[b]; i < cu[b + 1]; ++i) {
+                        if (!valid[b]) {
+                            for (int d = 0; d < row; ++d) { padding_ok &= got[i * row + d] == 0; }
+                            for (int h = 0; h < g.query_heads; ++h) {
+                                padding_ok &= logs[i * g.query_heads + h] == -INFINITY;
+                            }
+                            continue;
+                        }
+                        const int full = pos[i] / page;
+                        int repeats[4]{};
+                        for (int p = 0; p < full; ++p) { ++repeats[page_id(b, p)]; }
+                        const int last = page_id(b, full);
+                        for (int h = 0; h < g.query_heads; ++h) {
+                            const int end  = (page - 1) * g.query_heads + h;
+                            const int tail = (pos[i] % page) * g.query_heads + h;
+                            const double w = std::exp(lse[last][tail]);
+                            double mass    = w, weights[4];
+                            for (int p = 0; p < 4; ++p) {
+                                weights[p] = repeats[p] * std::exp(lse[p][end]);
+                                mass += weights[p];
+                            }
+                            const int r     = i * g.query_heads + h;
+                            const double dl = std::abs(logs[r] - std::log(mass));
+                            max_lse         = std::isfinite(dl) ? std::max(max_lse, dl) : INFINITY;
+                            for (int d = 0; d < g.head_dim; ++d) {
+                                double sum = w * ref[last][tail * g.head_dim + d];
+                                for (int p = 0; p < 4; ++p) {
+                                    sum += weights[p] * ref[p][end * g.head_dim + d];
+                                }
+                                const double err = std::abs(
+                                    bf16_bits_to_float(got[r * g.head_dim + d]) - sum / mass);
+                                max_err = std::isfinite(err) ? std::max(max_err, err) : INFINITY;
+                            }
+                        }
+                    }
+                }
+                CHECK(padding_ok);
+                CHECK(max_err < 0.015);
+                CHECK(max_lse < 0.015);
+            }
+        }
+    }
+}

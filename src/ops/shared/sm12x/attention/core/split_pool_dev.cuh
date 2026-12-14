@@ -4,27 +4,14 @@
 
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 
 namespace ninfer::ops::sm12x_attn {
 
-inline constexpr int kMaxDynamicPoolBatch = 128;
-
-// Pure warp-register stateless split-KV pool (ZERO global writes, ZERO reset kernel, ZERO SMEM,
-// ~20 cycles/CTA, 64-bit arithmetic supporting L = 1..4M+, up to B <= 128 sequences in 4 regs/lane).
-struct StatelessRowSplit {
-    int offset; // base partial slot in [0, pool_splits)
-    int count;  // active splits assigned to this sequence (0 = empty/inactive)
-    int tiles;  // visible KV tiles for this sequence
-};
-
-struct StatelessWorkerSlice {
-    int batch;        // assigned sequence in [0, B), or -1 if idle CTA
-    int local_split;  // [0, num_splits)
-    int num_splits;   // total active splits for this sequence
-    int partial_base; // base partial slot in [0, pool_splits)
-    int tiles;        // visible KV tiles for this sequence
-};
+inline constexpr int kMaxDynamicPoolBatch = common::kWarpPoolRows;
+using common::StatelessRowSplit;
+using common::StatelessWorkerSlice;
 
 struct WarpSplitPool {
     StatelessRowSplit s[4]; // handles lanes b = lane + 32*k for k in 0..3 (B <= 128)
@@ -177,6 +164,121 @@ __device__ __forceinline__ WarpSplitPool compute_warp_split_pool(
     pool.s[2] = {tot1 + pref[2] - cnt[2], cnt[2], t[2]};
     pool.s[3] = {tot2 + pref[3] - cnt[3], cnt[3], t[3]};
     return pool;
+}
+
+// One block owns the whole table. Strip-mining keeps SMEM constant even for
+// thousands of slots. Each thread holds the first stripe in registers.
+template <bool SingleStripe, class Args, class Visibility>
+__global__ void build_large_batch_split_pool_kernel(Args args, Visibility visibility) {
+    constexpr int threads   = 256;
+    constexpr unsigned mask = 0xffffffffU;
+    const int tid           = threadIdx.x;
+    const int lane          = tid & 31;
+    const int warp          = tid >> 5;
+    const int batch         = visibility.batch(args);
+    if (batch <= kMaxDynamicPoolBatch) { return; } // ragged live count can shrink on replay
+    auto* hdr      = args.split_plan;
+    auto* rows     = hdr->rows();
+    auto* workers  = hdr->workers(args.batch);
+    const auto cfg = args.split;
+
+    __shared__ int4 fanout[threads];
+    __shared__ int jobs;
+    if (!tid) { jobs = 0; }
+    __shared__ unsigned long long weight[8];
+    __shared__ int count[8], smallest[8], padding[8], prefix[8];
+    int active = 0, shortest = INT_MAX, padded = 0, first = 0;
+    unsigned long long total = 0;
+#pragma unroll 1
+    for (int b = tid; b < batch; b += threads) {
+        const int t = visibility.tiles(args, b);
+        if (b == tid) {
+            first = t;
+        } else {
+            rows[b].tiles = t;
+        }
+        active += t > 0;
+        if (t > 0) { shortest = min(shortest, t); }
+        padded |= visibility.padded(args, b);
+        total += t;
+        if constexpr (SingleStripe) { break; }
+    }
+    if constexpr (SingleStripe) {
+        // Each warp has at most 32 rows of 32-token tiles. A single
+        // warp sum fits uint32, but the block sum and weighting need 64 bits.
+        total = __reduce_add_sync(mask, static_cast<unsigned>(total));
+    } else {
+        for (int i = 16; i > 0; i >>= 1) { total += __shfl_down_sync(mask, total, i); }
+    }
+    active   = __reduce_add_sync(mask, active);
+    shortest = __reduce_min_sync(mask, shortest);
+    padded   = __reduce_or_sync(mask, padded);
+    if (!lane) {
+        weight[warp]   = total;
+        count[warp]    = active;
+        smallest[warp] = shortest;
+        padding[warp]  = padded;
+    }
+    __syncthreads();
+    total = weight[lane & 7];
+    for (int i = 4; i > 0; i >>= 1) { total += __shfl_xor_sync(mask, total, i); }
+    active   = __reduce_add_sync(mask, lane < 8 ? count[lane] : 0);
+    shortest = __reduce_min_sync(mask, lane < 8 ? smallest[lane] : INT_MAX);
+    padded   = __reduce_or_sync(mask, lane < 8 ? padding[lane] : 0);
+
+    int used = 0;
+#pragma unroll 1
+    for (int base = 0; base < batch; base += threads) {
+        const int b = base + tid;
+        const int t = base == 0 ? first : (b < batch ? rows[b].tiles : 0);
+        const int n = common::large_pool_count(cfg, t, active, shortest, total);
+        int sum     = n;
+#pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            const int prev = __shfl_up_sync(mask, sum, step);
+            if (lane >= step) { sum += prev; }
+        }
+        if (lane == 31) { prefix[warp] = sum; }
+        __syncthreads();
+        const int wsum   = lane < 8 ? prefix[lane] : 0;
+        const int offset = used + __reduce_add_sync(mask, lane < warp ? wsum : 0) + sum - n;
+        used += __reduce_add_sync(mask, wsum);
+        if (b < batch) { rows[b] = {offset, n, t}; }
+        // Schedule each large expansion as one warp job. In particular, a
+        // contiguous live prefix in a padded graph can occupy all eight warps.
+        if (n >= 8) {
+            fanout[atomicAdd(&jobs, 1)] = make_int4(b, offset, n, t);
+        } else {
+#pragma unroll 1
+            for (int i = 0; i < n; ++i) { workers[offset + i] = {b, offset, n, t}; }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int j = warp; j < jobs; j += 8) {
+            const auto job = fanout[j];
+#pragma unroll 1
+            for (int i = lane; i < job.z; i += 32) {
+                workers[job.y + i] = {job.x, job.y, job.z, job.w};
+            }
+        }
+        if constexpr (SingleStripe) { break; }
+        if (base + threads < batch) {
+            __syncthreads();
+            if (!tid) { jobs = 0; }
+        }
+    }
+#pragma unroll 1
+    for (int i = used + tid; i < cfg.pool_splits; i += threads) { workers[i] = {-1, 0, 0, 0}; }
+    if (!tid) { *hdr = {used > active, padded != 0}; }
+}
+
+template <class Args, class Visibility>
+inline void build_split_pool(const Args& args, Visibility visibility, cudaStream_t stream) {
+    if (args.batch <= 256) {
+        build_large_batch_split_pool_kernel<true><<<1, 256, 0, stream>>>(args, visibility);
+    } else {
+        build_large_batch_split_pool_kernel<false><<<1, 256, 0, stream>>>(args, visibility);
+    }
 }
 
 } // namespace ninfer::ops::sm12x_attn

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../workload_builder.cuh"
+#include "decode_suite.cuh"
 
 namespace ninfer::ops::bench_attn {
 
@@ -69,6 +69,88 @@ inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoo
                                      cfg.cold_cache, ts, flops, min_bytes, hw.bf16_f32_tflops);
         print_record(rec);
         out.push_back(std::move(rec));
+    }
+
+    for (int B : {192, 256}) {
+        for (bool sparse : {false, true}) {
+            for (bool cyclic : {false, true}) {
+                constexpr int Q = 16, L = 65536;
+                // A ring reserves the full window for every slot, even when empty.
+                const AttentionHeadGeometry geom = cyclic ? AttentionHeadGeometry{128, 8, 2} : g;
+                const int live                   = sparse ? 2 : B;
+                std::vector<int> lengths(B, sparse ? 0 : 256), valid(B), table(B);
+                lengths[0] = lengths[1] = L;
+                std::fill_n(valid.begin(), live, Q);
+                std::iota(table.begin(), table.end(), 0);
+                auto ctx        = DeviceI32::from_host(dev, {B}, lengths);
+                auto val        = DeviceI32::from_host(dev, {B}, valid);
+                auto tbl        = DeviceI32::from_host(dev, {B}, table);
+                const int q_el  = B * Q * geom.query_heads * geom.head_dim;
+                const int kv_el = B * Q * geom.kv_heads * geom.head_dim;
+                DeviceBuffer qb(dev.device_id(), q_el * 2), ob(dev.device_id(), q_el * 2);
+                DeviceBuffer kb(dev.device_id(), kv_el * 2), vb(dev.device_id(), kv_el * 2);
+                fill_bf16_fast(dev, qb.data(), q_el, 601);
+                fill_bf16_fast(dev, kb.data(), kv_el, 602);
+                fill_bf16_fast(dev, vb.data(), kv_el, 603);
+                Tensor q(qb.span(), DType::BF16, {geom.head_dim, geom.query_heads, Q, B});
+                Tensor k(kb.span(), DType::BF16, {geom.head_dim, geom.kv_heads, Q, B});
+                Tensor v(vb.span(), DType::BF16, {geom.head_dim, geom.kv_heads, Q, B});
+                Tensor o(ob.span(), DType::BF16, {geom.head_dim, geom.query_heads, Q, B});
+                constexpr auto mode = CyclicWindowMode::BlockWide;
+                const auto sms      = dev.multiprocessor_count();
+                const auto size =
+                    cyclic ? cyclic_sliding_window_attention_workspace_capacity_bytes(geom, L, mode,
+                                                                                      B, Q, Q, sms)
+                           : context_query_attention_workspace_capacity_bytes(geom, B, Q, Q, sms);
+                DeviceBuffer tmp(dev.device_id(), std::max<std::size_t>(size, 256));
+                WorkspaceArena ws(tmp.span());
+                bench::TimingStats ts{};
+                if (cyclic) {
+                    const std::size_t field = L * geom.head_dim * geom.kv_heads * 2;
+                    DeviceBuffer arena(dev.device_id(), B * 2 * field);
+                    fill_u32_pattern_kernel<<<2048, 256, 0, cuda_stream_of(exec)>>>(
+                        reinterpret_cast<std::uint32_t*>(arena.data()), B * field / 2, 0x3c003c00U);
+                    std::vector<std::int64_t> offsets(B);
+                    for (int i = 0; i < B; ++i) { offsets[i] = i * 2 * field; }
+                    auto off = DeviceI64::from_host(dev, {B}, offsets);
+                    StateImageBatchView state{};
+                    state.arena_base  = arena.span();
+                    state.src_offsets = state.dst_offsets = off.tensor;
+                    state.image_bytes                     = 2 * field;
+                    state.num_seqs                        = B;
+                    CyclicKvRingView ring{state,
+                                          {0, field, field, DType::BF16, 1},
+                                          {field, field, field, DType::FP16, 1},
+                                          0U,
+                                          L,
+                                          L};
+                    auto anchor = CyclicWindowAnchor::from_context_lengths(ctx.tensor);
+                    ts          = time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, [&]() {
+                        ws.reset();
+                        cyclic_sliding_window_attention(q, k, v, anchor, val.tensor, geom, L, mode,
+                                                                 ring, ws, o, exec, {});
+                    });
+                } else {
+                    auto kv = make_variable_paged_kv(dev, geom, fmt, lengths);
+                    ts      = time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, [&]() {
+                        ws.reset();
+                        context_query_attention(q, k, v, ctx.tensor, val.tensor, tbl.tensor, geom,
+                                                     kv.track, 0, ws, o, exec, {});
+                    });
+                }
+                const double keys = std::accumulate(lengths.begin(), lengths.end(), 0.0) + live * Q;
+                const double bytes = keys * geom.kv_heads * geom.head_dim * 4.0 +
+                                     (B + live) * Q * geom.query_heads * geom.head_dim * 2.0;
+                char name[64];
+                std::snprintf(name, sizeof(name), "%s B=%d 2x64K %s", cyclic ? "CyclicBlk" : "CtxQ",
+                              B, sparse ? "padded" : "skew");
+                auto rec = evaluate_roofline(
+                    hw, "context", "", name, "bf16", L, B, Q, L, use_graph, cfg.cold_cache, ts,
+                    4.0 * Q * geom.query_heads * geom.head_dim * keys, bytes, hw.bf16_f32_tflops);
+                print_record(rec);
+                out.push_back(std::move(rec));
+            }
+        }
     }
 
     // attention_lse_merge (Context Parallel partial-LSE merge, D=128/256, R=2/4/8, T=1..256)

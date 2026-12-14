@@ -18,8 +18,7 @@ namespace ninfer::ops::common {
 // L1 Graph-Invariant Persistent Contract:
 //   - For fixed static capture dimensions (B, W, Hkv, query_tiles, sm_count), `pool_splits` is a
 //     launch-time constant completely independent of live sequence length L (1 .. 1M+).
-//   - `pool_splits` is floor-aligned to exact SM wave capacity (zero spillover tail wave) and
-//     shared across all B sequences:
+//   - All B sequences share the wave capacity and any extra slots for stragglers.
 //       * Uniform batches receive exact equal per-sequence split count `floor(pool_splits / B)`
 //         (capped by live visible tiles and `max_splits_per_seq`), eliminating uneven 5-vs-6 load
 //         imbalance and redundant merge depth.
@@ -42,12 +41,45 @@ struct SequenceSplitSlice {
     std::int32_t tile_end     = 0;
 };
 
-// Host/device pure-math computation of fixed persistent pool size (strictly independent of L).
-// Uses floor division `target_ctas / head_tiles` so total CTAs never spill into a tiny tail wave!
+inline constexpr int kWarpPoolRows = 128;
+
+struct StatelessRowSplit {
+    int offset, count, tiles;
+};
+
+struct StatelessWorkerSlice {
+    int batch, local_split, num_splits, partial_base, tiles;
+};
+
+// One vector transaction per worker. Its local index is implicit in its slot.
+struct alignas(16) SplitPlanWorker {
+    int batch, partial_base, num_splits, tiles;
+};
+
+// Followed by rows[round_up(batch, 4)] and workers[pool_splits].
+struct alignas(16) SplitPoolHeader {
+    unsigned any_split : 1;
+    unsigned any_padding : 1;
+
+    NINFER_ATTN_HD StatelessRowSplit* rows() {
+        return reinterpret_cast<StatelessRowSplit*>(this + 1);
+    }
+
+    NINFER_ATTN_HD SplitPlanWorker* workers(int batch) {
+        return reinterpret_cast<SplitPlanWorker*>(rows() + align_up<4>(batch));
+    }
+
+    NINFER_ATTN_HD StatelessWorkerSlice worker(int batch, int slot) {
+        const auto r = workers(batch)[slot];
+        return {r.batch, slot - r.partial_base, r.num_splits, r.partial_base, r.tiles};
+    }
+};
+
+// Length-independent launch shape for batched and short ragged attention.
 NINFER_ATTN_HD PersistentSplitConfig compute_persistent_split_config(
     std::int32_t batch_size, std::int32_t kv_heads, std::int32_t query_tiles_per_head,
     std::int32_t sm_count, std::int32_t target_waves, std::int32_t max_splits_per_seq,
-    std::int32_t min_tiles_per_split, std::int32_t key_tile) noexcept {
+    std::int32_t min_tiles_per_split, std::int32_t key_tile, std::int32_t width = 1) noexcept {
     const std::int32_t head_tiles = kv_heads * query_tiles_per_head;
     const std::int32_t target_ctas =
         (sm_count > 0 && target_waves > 0) ? (sm_count * target_waves) : 1;
@@ -58,6 +90,11 @@ NINFER_ATTN_HD PersistentSplitConfig compute_persistent_split_config(
     const std::int32_t max_pool    = min_pool * clamped_max;
     std::int32_t pool              = raw_pool < min_pool ? min_pool : raw_pool;
     if (pool > max_pool) { pool = max_pool; }
+    // Reserve additional slots only for narrow requests. An unsplit sequence writes directly.
+    if (width <= 16 && batch_size > 1 && batch_size >= raw_pool && clamped_max > 1) {
+        const int extra = raw_pool < 1 ? 1 : (raw_pool < clamped_max ? raw_pool : clamped_max);
+        pool            = batch_size + extra;
+    }
     const bool uses_partials = (pool > min_pool) && (clamped_max > 1);
     return PersistentSplitConfig{
         .pool_splits         = pool,
@@ -85,13 +122,49 @@ NINFER_ATTN_HD std::int32_t select_tiled_makespan_splits(std::int32_t q_ctas, st
     return best_splits;
 }
 
-// Host/device deterministic makespan-optimal pool assignment across `batch_size` sequences.
+// Underfilled batches divide spare slots by live work. When the base rows
+// already fill the machine, allocate by excess over the shortest live row.
+// The sum of floor-rounded shares cannot exceed the spare budget.
+NINFER_ATTN_HD int large_pool_count(const PersistentSplitConfig& cfg, int tiles, int active,
+                                    int shortest, std::uint64_t total) noexcept {
+    if (tiles == 0) { return 0; }
+    const int spare       = cfg.pool_splits - active;
+    const int floor_tiles = spare < active ? shortest : 0;
+    const auto weight     = total - static_cast<std::uint64_t>(floor_tiles) * active;
+    if (tiles == floor_tiles) { return 1; }
+    const auto work = static_cast<std::uint64_t>(tiles - floor_tiles) * spare;
+    const int share = 1 + static_cast<int>(work / weight);
+    const int cap   = tiles / cfg.min_tiles_per_split;
+    const int limit = cap < 1 ? 1 : (cap < cfg.max_splits_per_seq ? cap : cfg.max_splits_per_seq);
+    return share < limit ? share : limit;
+}
+
+// Host/device deterministic pool assignment across `batch_size` sequences.
 NINFER_ATTN_HD void assign_persistent_pool_splits(const PersistentSplitConfig& cfg,
                                                   const std::int32_t* seq_tiles,
                                                   std::int32_t batch_size,
                                                   std::int32_t* out_splits,
                                                   std::int32_t* out_offsets) noexcept {
     if (batch_size <= 0) { return; }
+
+    if (batch_size > kWarpPoolRows) {
+        std::uint64_t total = 0;
+        int active = 0, shortest = 0;
+        for (int b = 0; b < batch_size; ++b) {
+            const int t = seq_tiles[b];
+            if (t <= 0) { continue; }
+            if (!active || t < shortest) { shortest = t; }
+            ++active;
+            total += t;
+        }
+        int offset = 0;
+        for (int b = 0; b < batch_size; ++b) {
+            out_offsets[b] = offset;
+            out_splits[b]  = large_pool_count(cfg, seq_tiles[b], active, shortest, total);
+            offset += out_splits[b];
+        }
+        return;
+    }
 
     // Check uniform fast path: all sequences have equal tile count -> exact equal share
     // `floor(pool_splits / batch_size)` avoids uneven 5-vs-6 imbalance and extra merge work.

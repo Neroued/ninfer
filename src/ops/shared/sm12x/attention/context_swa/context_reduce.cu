@@ -4,6 +4,17 @@
 
 namespace ninfer::ops::sm12x_attn {
 namespace {
+struct ContextVisibility {
+    __device__ int batch(const ContextSwaLaunchArgs& a) const { return a.batch; }
+
+    __device__ int tiles(const ContextSwaLaunchArgs& a, int b) const {
+        return seq_visible_tile_count(a, b);
+    }
+
+    __device__ int padded(const ContextSwaLaunchArgs& a, int b) const {
+        return a.valid[b] < a.tokens;
+    }
+};
 
 __device__ __forceinline__ void resolve_reduce_seq_splits(const ContextSwaLaunchArgs& args, int b,
                                                           int warp, int lane, int& num_splits,
@@ -37,8 +48,9 @@ __device__ __forceinline__ void resolve_reduce_seq_splits(const ContextSwaLaunch
         partial_base = s_bo[1];
         return;
     }
-    num_splits   = 1;
-    partial_base = b;
+    const auto r = args.split_plan->rows()[b];
+    num_splits   = r.count;
+    partial_base = r.offset;
 }
 
 template <bool Log2Max>
@@ -69,6 +81,7 @@ __device__ __forceinline__ float finish_lse(float mg, float lg) {
 template <bool SplitParallel, bool Log2Max>
 __launch_bounds__(128, 4) __global__ void context_swa_reduce_d128_kernel(
     ContextSwaLaunchArgs args) {
+    if (args.split_plan && !args.split_plan->any_split && !args.split_plan->any_padding) { return; }
     constexpr int kWarps      = 4;
     constexpr int D           = 128;
     constexpr int kMaxCachedS = 128;
@@ -374,6 +387,7 @@ __launch_bounds__(128, 4) __global__ void context_swa_reduce_d128_kernel(
 
 // Arbitrary-D fallback reducer for Tier-2 general_warp_kernel (D in [16, 256]).
 __global__ void context_swa_reduce_general_kernel(ContextSwaLaunchArgs args) {
+    if (args.split_plan && !args.split_plan->any_split && !args.split_plan->any_padding) { return; }
     constexpr int kWarps = 4;
     const int tid        = static_cast<int>(threadIdx.x);
     const int warp       = tid >> 5;
@@ -449,6 +463,11 @@ __global__ void context_swa_reduce_general_kernel(ContextSwaLaunchArgs args) {
 }
 
 } // namespace
+
+void launch_split_pool(const ContextSwaLaunchArgs& args, cudaStream_t stream) {
+    build_split_pool(args, ContextVisibility{}, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void launch_context_swa_reduce(const ContextSwaLaunchArgs& args, std::int32_t, std::int32_t,
                                bool log2_max, cudaStream_t stream) {

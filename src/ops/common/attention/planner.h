@@ -71,11 +71,15 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     return codec != KvCodecKind::Bf16F16 && codec != KvCodecKind::Bf16Bf16;
 }
 
-[[nodiscard]] inline std::size_t compute_partial_workspace_bytes(std::int32_t head_dim,
-                                                                 std::int32_t query_heads,
-                                                                 std::int32_t width,
-                                                                 std::int32_t pool_splits,
-                                                                 bool uses_partials) {
+[[nodiscard]] inline std::size_t split_pool_bytes(int batch, int pool) {
+    if (batch <= kWarpPoolRows) { return 0; }
+    return align_up<256>(sizeof(SplitPoolHeader) + align_up<4>(batch) * sizeof(StatelessRowSplit) +
+                         pool * sizeof(SplitPlanWorker));
+}
+
+[[nodiscard]] inline std::size_t
+compute_partial_workspace_bytes(std::int32_t head_dim, std::int32_t query_heads, std::int32_t width,
+                                std::int32_t pool_splits, bool uses_partials, int batch = 1) {
     if (!uses_partials || pool_splits <= 1) { return 0; }
     // Partial storage layout (independent of batch_size B when B <= pool_splits):
     //   - partial_acc: FP32 [D, Hq, W, pool_splits]
@@ -89,7 +93,8 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
                  kAttentionWorkspaceAlign, "attn_partial_acc");
     (void)lb.add(rows * sizeof(float), kAttentionWorkspaceAlign, "attn_partial_m");
     (void)lb.add(rows * sizeof(float), kAttentionWorkspaceAlign, "attn_partial_l");
-    return lb.finish(kAttentionWorkspaceAlign, "attn_partials");
+    return lb.finish(kAttentionWorkspaceAlign, "attn_partials") +
+           split_pool_bytes(batch, pool_splits);
 }
 
 [[nodiscard]] inline std::int32_t resolve_effective_sm_count(const ChipHardwareProfile& chip,
@@ -147,10 +152,10 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
         is_quant ? std::max<std::int32_t>(4, policy.min_tiles_per_split) : policy.min_tiles_per_split;
     plan.split = compute_persistent_split_config(
         batch_size, geometry.kv_heads, plan.query_tiles_per_head, sms, waves,
-        policy.max_splits_per_seq, min_t, plan.key_tile);
-    plan.workspace_bytes = compute_partial_workspace_bytes(
-        geometry.head_dim, geometry.query_heads, width, plan.split.pool_splits,
-        plan.split.uses_partials);
+        policy.max_splits_per_seq, min_t, plan.key_tile, width);
+    plan.workspace_bytes = compute_partial_workspace_bytes(geometry.head_dim, geometry.query_heads,
+                                                           width, plan.split.pool_splits,
+                                                           plan.split.uses_partials, batch_size);
     return plan;
 }
 
@@ -192,6 +197,25 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     return plan;
 }
 
+[[nodiscard]] inline CausalBatchedPlan
+plan_causal_general_schedule(const AttentionTargetPolicy& policy, AttentionHeadGeometry geometry,
+                             KvCodecKind codec, int batch_size, int width, int sms) {
+    CausalBatchedPlan plan{};
+    plan.engine               = CausalEngineKind::General;
+    plan.codec                = codec;
+    plan.query_tile           = 16;
+    plan.key_tile             = 32;
+    plan.query_tiles_per_head = div_up(width * geometry.group_size(), plan.query_tile);
+    const std::int32_t waves  = width == 1 ? policy.decode_waves : policy.verify_waves;
+    plan.split                = compute_persistent_split_config(
+        batch_size, geometry.kv_heads, plan.query_tiles_per_head, sms, waves,
+        policy.max_splits_per_seq, policy.min_tiles_per_split, plan.key_tile, width);
+    plan.workspace_bytes = compute_partial_workspace_bytes(geometry.head_dim, geometry.query_heads,
+                                                           width, plan.split.pool_splits,
+                                                           plan.split.uses_partials, batch_size);
+    return plan;
+}
+
 [[nodiscard]] inline CausalBatchedPlan plan_causal_batched(
     const ChipHardwareProfile& chip, const AttentionTargetPolicy& policy,
     AttentionHeadGeometry geometry, KvCodecKind codec, std::int32_t batch_size,
@@ -199,26 +223,12 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     if (!geometry.valid() || batch_size < 1 || width < 1) {
         throw std::invalid_argument("plan_causal_batched: invalid geometry, batch_size, or width");
     }
-    const std::int32_t sms = resolve_effective_sm_count(chip, sm_count);
-    const std::int32_t grp = geometry.group_size();
+    const std::int32_t sms         = resolve_effective_sm_count(chip, sm_count);
     const std::size_t ci   = static_cast<std::size_t>(codec);
     const std::int32_t grouped_cap = policy.grouped_max_width[ci];
 
     if (!use_tier1_mma) {
-        CausalBatchedPlan plan{};
-        plan.engine               = CausalEngineKind::General;
-        plan.codec                = codec;
-        plan.query_tile           = 16;
-        plan.key_tile             = 32;
-        plan.query_tiles_per_head = div_up(width * grp, plan.query_tile);
-        const std::int32_t waves  = width == 1 ? policy.decode_waves : policy.verify_waves;
-        plan.split = compute_persistent_split_config(
-            batch_size, geometry.kv_heads, plan.query_tiles_per_head, sms, waves,
-            policy.max_splits_per_seq, policy.min_tiles_per_split, plan.key_tile);
-        plan.workspace_bytes = compute_partial_workspace_bytes(
-            geometry.head_dim, geometry.query_heads, width, plan.split.pool_splits,
-            plan.split.uses_partials);
-        return plan;
+        return plan_causal_general_schedule(policy, geometry, codec, batch_size, width, sms);
     }
 
     if (batch_size == 1 && width > grouped_cap) {
@@ -270,6 +280,38 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     return peak;
 }
 
+// Short and long attention execute serially, so their partial buffers can overlap.
+// Only split tiles need partials. Each consumes one extra slot or more, hence at most
+// twice the extra budget of partial slots, independent of total query length.
+inline constexpr int kRaggedShortCap    = 16;
+inline constexpr int kRaggedGeneralRows = 8;
+
+struct RaggedPoolLayout {
+    int max_tiles;
+    int extra;
+    int work_slots;
+    int partial_slots;
+    std::size_t tile_offset;
+    std::size_t work_offset;
+    std::size_t partial_offset;
+};
+
+[[nodiscard]] inline RaggedPoolLayout ragged_pool_layout(int tokens, int segments, int br,
+                                                         int heads, int sms, int cap) {
+    const int tiles = br == kRaggedGeneralRows ? segments + (tokens - segments) / br
+                                               : std::min(tokens / (kRaggedShortCap + 1),
+                                                          segments + (tokens - segments) / br);
+    // MXFP8 uses twice the query height. Keep the four-wave cutover of
+    // its tiled schedule so partially populated waves can share the pool.
+    const int waves        = br == 128 ? 4 : 2;
+    const int extra        = std::min(tiles * (cap - 1), std::max(1, waves * sms / heads));
+    const int work         = br == kRaggedGeneralRows ? 0 : tiles + extra;
+    const auto tile_off    = align_up<256>(64U + segments * 16ULL);
+    const auto work_off    = align_up<256>(tile_off + tiles * 32ULL);
+    const auto partial_off = align_up<256>(work_off + work * 32ULL);
+    return {tiles, extra, work, std::min(work, 2 * extra), tile_off, work_off, partial_off};
+}
+
 [[nodiscard]] inline std::size_t plan_causal_ragged_workspace_bytes(
     const ChipHardwareProfile& chip, const AttentionTargetPolicy& policy,
     AttentionHeadGeometry geometry, const AttentionKvFormat& kv_format, std::int32_t min_tokens,
@@ -284,19 +326,25 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
     }
     const std::int32_t sms         = resolve_effective_sm_count(chip, sm_count);
     const std::int32_t eff_max_seg = std::min(max_tokens, max_segments);
-    const bool is_mxfp8            = has_tier1_mma && is_mxfp8_kv_codec(codec);
-    // 1. Short-segment Split-KV partials (segments with len <= 16) + Fast Path B1 (num_seqs == 1)
-    const std::int32_t worst_short_splits = std::max(
-        eff_max_seg,
-        std::min(eff_max_seg * policy.max_splits_per_seq,
-                 div_up(sms * std::max(policy.decode_waves, policy.verify_waves),
-                        geometry.kv_heads)));
-    const std::int32_t short_tok_w = std::min(max_tokens, 16);
+    const bool is_mxfp8            = is_mxfp8_kv_codec(codec);
+    const auto general             = ragged_pool_layout(max_tokens, eff_max_seg, kRaggedGeneralRows,
+                                                        geometry.query_heads, sms, 1);
+    const auto long_pool = ragged_pool_layout(max_tokens, eff_max_seg, is_mxfp8 ? 128 : 64,
+                                              geometry.query_heads, sms, policy.tiled_max_splits);
+    const int raw = sms * std::max(policy.decode_waves, policy.verify_waves) / geometry.kv_heads;
+    const int worst_short_splits = std::min(
+        eff_max_seg * policy.max_splits_per_seq,
+        std::max(raw, eff_max_seg + std::min(std::max(1, raw), policy.max_splits_per_seq)));
     const std::size_t short_partials = compute_partial_workspace_bytes(
-        geometry.head_dim, geometry.query_heads, short_tok_w, worst_short_splits,
-        worst_short_splits > 1);
+        geometry.head_dim, geometry.query_heads, std::min(max_tokens, kRaggedShortCap),
+        worst_short_splits, worst_short_splits > 1, eff_max_seg);
+    const auto general_bytes = general.partial_offset + short_partials;
+    if (!has_tier1_mma) { return general_bytes; }
+    const std::size_t long_partials = compute_partial_workspace_bytes(
+        geometry.head_dim, geometry.query_heads, is_mxfp8 ? 128 : 64, long_pool.partial_slots,
+        long_pool.partial_slots > 1);
     std::size_t single_seq_grouped_partials = 0;
-    if (has_tier1_mma) {
+    {
         const std::int32_t gcap =
             std::min(max_tokens, policy.grouped_max_width[static_cast<std::size_t>(codec)]);
         for (std::int32_t w = 1; w <= gcap; ++w) {
@@ -305,37 +353,18 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
                 plan_causal_grouped_schedule(policy, geometry, codec, 1, w, sms).workspace_bytes);
         }
     }
-    // 2. Long-segment Tiled Split-KV partials (strictly monotonic in max_tokens & max_segments)
-    const std::int32_t long_tile_r    = has_tier1_mma ? (is_mxfp8 ? 128 : 64) : 8;
-    const std::int32_t max_long_tiles = div_up(max_tokens, long_tile_r) + eff_max_seg;
-    std::int32_t worst_tiled_splits   = 1;
-    if (has_tier1_mma && max_tokens > 16) {
-        const std::int32_t wave_limit = is_mxfp8 ? (sms * 4) : (sms * 2);
-        const std::int32_t max_q_tiles =
-            std::max<std::int32_t>(1, div_up(max_tokens, long_tile_r));
-        const std::int32_t split_tile_hi =
-            std::min(max_q_tiles, std::max<std::int32_t>(1, div_up(wave_limit, geometry.query_heads)));
-        for (std::int32_t t = 1; t <= split_tile_hi; ++t) {
-            const auto p = plan_causal_tiled_schedule(policy, geometry, codec, max_tokens, t, sms,
-                                                      /*allow_4wave_mxfp8=*/true);
-            worst_tiled_splits = std::max(worst_tiled_splits, p.split.pool_splits);
-        }
+    // Preserve the single-sequence fast path envelope. A split is possible only
+    // below the wave limit. Bound width by that tile count, even for very large T.
+    const int br = is_mxfp8 ? 128 : 64;
+    const int hi = std::min(div_up(max_tokens, br), div_up(2 * sms, geometry.query_heads));
+    std::size_t single_seq_tiled = 0;
+    for (int t = 1; t <= hi; ++t) {
+        const auto plan  = plan_causal_tiled_schedule(policy, geometry, codec,
+                                                      std::min(max_tokens, t * br), t, sms);
+        single_seq_tiled = std::max(single_seq_tiled, plan.workspace_bytes);
     }
-    const std::size_t tiled_partials = compute_partial_workspace_bytes(
-        geometry.head_dim, geometry.query_heads, max_tokens, worst_tiled_splits,
-        worst_tiled_splits > 1);
-    const std::size_t partials =
-        std::max({short_partials, single_seq_grouped_partials, tiled_partials});
-
-    LayoutBuilder lb;
-    (void)lb.add(64U + static_cast<std::size_t>(eff_max_seg) * 16U, kAttentionWorkspaceAlign,
-                 "ragged_short_meta");
-    (void)lb.add(static_cast<std::size_t>(max_long_tiles) * 16U, kAttentionWorkspaceAlign,
-                 "ragged_long_meta");
-    if (partials > 0) {
-        (void)lb.add(partials, kAttentionWorkspaceAlign, "ragged_partials");
-    }
-    return lb.finish(kAttentionWorkspaceAlign, "causal_ragged_workspace");
+    return std::max({general_bytes, single_seq_grouped_partials, single_seq_tiled,
+                     long_pool.partial_offset + std::max(short_partials, long_partials)});
 }
 
 [[nodiscard]] inline ContextSwaPlan plan_context_or_swa(
@@ -360,23 +389,24 @@ inline constexpr std::int32_t kPackedDescriptorRows   = 64;
             std::max<std::int32_t>(1, div_up(window_tiles, policy.swa_min_tiles));
         max_splits = std::min(max_splits, win_split_cap);
     }
-    auto split = compute_persistent_split_config(
-        batch_size, geometry.kv_heads, q_tiles, sms, policy.swa_waves, max_splits,
-        policy.swa_min_tiles, key_tile);
-    if (batch_size > 1 && split.pool_splits > batch_size &&
-        split.pool_splits < batch_size * 2) {
+    auto split = compute_persistent_split_config(batch_size, geometry.kv_heads, q_tiles, sms,
+                                                 policy.swa_waves, max_splits, policy.swa_min_tiles,
+                                                 key_tile, tokens);
+    if (batch_size > 1 && split.pool_splits > batch_size && split.pool_splits < batch_size * 2 &&
+        batch_size < sms * policy.swa_waves / (geometry.kv_heads * q_tiles)) {
         if (max_splits >= 2 && window_cap > 0U) {
             const std::int32_t target_per_seq = std::clamp<std::int32_t>(
                 div_up(sms * 4, batch_size * geometry.kv_heads * q_tiles), 2, max_splits);
             split.pool_splits   = batch_size * target_per_seq;
             split.uses_partials = true;
-        } else {
+        } else if (tokens > 16) {
             split.pool_splits   = batch_size;
             split.uses_partials = false;
         }
     }
-    const std::size_t bytes = compute_partial_workspace_bytes(
-        geometry.head_dim, geometry.query_heads, tokens, split.pool_splits, split.uses_partials);
+    const std::size_t bytes =
+        compute_partial_workspace_bytes(geometry.head_dim, geometry.query_heads, tokens,
+                                        split.pool_splits, split.uses_partials, batch_size);
     return ContextSwaPlan{
         .key_tile             = key_tile,
         .query_tiles_per_head = q_tiles,

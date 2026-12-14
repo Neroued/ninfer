@@ -55,8 +55,9 @@ __device__ __forceinline__ int seq_visible_tile_count(const ContextSwaLaunchArgs
     if (v <= 0) { return 0; }
     const int ctx = seq_visible_context_count(a, b);
     const int kt  = a.split.key_tile;
-    const int ct  = ctx > 0 ? ((ctx + kt - 1) / kt) : 0;
-    const int tt  = (v + kt - 1) / kt;
+    const int shift = __ffs(kt) - 1; // key tiles are powers of two
+    const int ct    = ctx > 0 ? ((ctx + kt - 1) >> shift) : 0;
+    const int tt    = (v + kt - 1) >> shift;
     return ct + tt;
 }
 
@@ -68,8 +69,8 @@ __device__ __forceinline__ std::int64_t partial_row_index(int slot, int tok, int
 
 // Zero-SMEM split resolution for ContextQ / Cyclic SWA:
 //   - batch == 1: 4 ALU ops, 0 SMEM, 0 __syncthreads()
-//   - batch <= 32: register-only warp-0 compute_warp_split_pool (broadcast via 5-int SMEM)
-//   - batch > 32: 1 split/seq fallback
+//   - batch <= 128: register-only warp-0 compute_warp_split_pool (broadcast via 5-int SMEM)
+//   - batch > 128: precomputed worker table
 __device__ __forceinline__ common::SequenceSplitSlice resolve_context_swa_worker(
     const ContextSwaLaunchArgs& args, int worker_id, int warp, int lane, int (&s_info)[5]) {
     common::SequenceSplitSlice slice{};
@@ -145,28 +146,33 @@ __device__ __forceinline__ common::SequenceSplitSlice resolve_context_swa_worker
         }
         return slice;
     }
-    if (worker_id < args.batch) {
-        slice.batch        = worker_id;
-        slice.local_split  = 0;
-        slice.num_splits   = 1;
-        slice.partial_base = worker_id;
-        slice.tile_begin   = 0;
-        slice.tile_end     = seq_visible_tile_count(args, worker_id);
+    const auto sl = args.split_plan->worker(args.batch, worker_id);
+    if (sl.batch >= 0) {
+        const int base = sl.tiles / sl.num_splits;
+        const int rem  = sl.tiles - base * sl.num_splits;
+        const int t0   = sl.local_split * base + min(sl.local_split, rem);
+        slice          = {sl.batch,
+                          sl.local_split,
+                          sl.num_splits,
+                          sl.partial_base,
+                          t0,
+                          t0 + base + (sl.local_split < rem)};
     }
     return slice;
 }
 
 // ============================================================================
 // Tier 1 SM12x 2-Stage Pipelined MMA Engine (D == 128, GroupSize in {3, 4, 8}, KeyBlock == 32)
-//   - 2-stage K+V cp.async pipeline (32 KiB SMEM -> 3 blocks/SM on SM120, 1 barrier/tile!)
+//   - Wide paged queries overlap whole K+V tiles. Smaller grids pipeline K and V separately.
 //   - Zero SplitPoolSmem, rolling 32-page PageOffset256 cache for Paged
 //   - Double-buffered ldmatrix_x4 QK + double-buffered ldmatrix_x4_t PV
 //   - Branchless full-tile OnlineSoftmaxRow (log2 domain) + early PDL trigger
 // ============================================================================
-template <bool IsPaged, ContextSwaVis Vis, int GroupSize, int WarpsPerCta, bool ValueIsF16>
-__launch_bounds__(WarpsPerCta * 32, 2) __global__ void context_swa_mma_d128_kernel(
-    ContextSwaLaunchArgs args, PagedKvDeviceDesc paged, CyclicRingDeviceDesc ring,
-    int q_tiles_per_head) {
+template <bool IsPaged, ContextSwaVis Vis, int GroupSize, int WarpsPerCta, bool ValueIsF16,
+          bool DoubleBuffer = false>
+__launch_bounds__(WarpsPerCta * 32, 2) __global__
+    void context_swa_mma_d128_kernel(ContextSwaLaunchArgs args, PagedKvDeviceDesc paged,
+                                     CyclicRingDeviceDesc ring, int q_tiles_per_head) {
     constexpr int D            = 128;
     constexpr int KeyBlock     = 32;
     constexpr int Threads      = WarpsPerCta * 32;
@@ -259,8 +265,8 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void context_swa_mma_d128_kern
     const std::int32_t table_row = IsPaged ? args.tbl_rows[b] : 0;
     const int total_pages        = IsPaged && L > 0 ? ((L + static_cast<int>(paged.page_mask)) >> paged.page_shift) : 0;
 
-    // 16 KiB K+V buffer (reused during prologue to stage Q into registers -> 0 spills, 96 KiB L1!).
-    __shared__ __align__(16) __nv_bfloat16 smem_kv[2 * KeyBlock * D];
+    // Each K+V buffer takes 16 KiB. The prologue reuses the first buffer to stage Q.
+    __shared__ __align__(16) __nv_bfloat16 smem_kv[(DoubleBuffer ? 4 : 2) * KeyBlock * D];
     __nv_bfloat16* k_s = smem_kv;
     std::uint16_t* v_s = reinterpret_cast<std::uint16_t*>(smem_kv + KeyBlock * D);
     __shared__ std::uint64_t s_page_offs[kPageWindow];
@@ -317,13 +323,13 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void context_swa_mma_d128_kern
     const int q_pos0 = live0 ? (batch_pos != nullptr ? batch_pos[tok0] : (L + tok0)) : 0;
     const int q_pos1 = live1 ? (batch_pos != nullptr ? batch_pos[tok1] : (L + tok1)) : 0;
 
-    const unsigned k_lane_base = common::smem_addr(k_s) + static_cast<unsigned>(b_rin * RowBytes) +
-                                 static_cast<unsigned>((lane >> 4) * 8 * RowBytes);
+    const unsigned k_lane_base0 = common::smem_addr(k_s) + static_cast<unsigned>(b_rin * RowBytes) +
+                                  static_cast<unsigned>((lane >> 4) * 8 * RowBytes);
     const unsigned k_as        = static_cast<unsigned>((b_koff >> 3) << 4);
     const unsigned k_r         = static_cast<unsigned>(b_rin << 4);
-    const unsigned v_lane_base = common::smem_addr(v_s) +
-                                 static_cast<unsigned>(((lane >> 3) & 1) * 8 * RowBytes) +
-                                 static_cast<unsigned>(b_rin * RowBytes);
+    const unsigned v_lane_base0 = common::smem_addr(v_s) +
+                                  static_cast<unsigned>(((lane >> 3) & 1) * 8 * RowBytes) +
+                                  static_cast<unsigned>(b_rin * RowBytes);
     const unsigned v_as        = static_cast<unsigned>((lane >> 4) << 4);
     const unsigned v_r         = static_cast<unsigned>(b_rin << 4);
 
@@ -526,14 +532,31 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void context_swa_mma_d128_kern
     OnlineSoftmaxRow state0, state1;
     const float scale_log2e = args.mod.scale * common::kLog2E;
 
-    if (total_iters > 0) { stage_k_tile(0); }
+    if (total_iters > 0) {
+        stage_k_tile(0);
+        if constexpr (DoubleBuffer) { stage_v_tile(0); }
+    }
 
     for (int iter = 0; iter < total_iters; ++iter) {
         common::cp_wait<0>();
         __syncthreads();
 
-        // Issue V[iter] NOW (100% overlapped with QK MMA + Softmax!)
-        stage_v_tile(iter);
+        // The barrier completes this tile and retires all readers of the other
+        // buffer before it becomes the destination for the next prefetch.
+        constexpr unsigned tile_bytes = 2 * KeyBlock * RowBytes;
+        const unsigned current        = DoubleBuffer ? (iter & 1) * tile_bytes : 0;
+        const unsigned k_lane_base    = k_lane_base0 + current;
+        const unsigned v_lane_base    = v_lane_base0 + current;
+        if constexpr (DoubleBuffer) {
+            if (iter + 1 < total_iters) {
+                k_s = smem_kv + ((iter + 1) & 1) * 2 * KeyBlock * D;
+                v_s = reinterpret_cast<std::uint16_t*>(k_s + KeyBlock * D);
+                stage_k_tile(iter + 1);
+                stage_v_tile(iter + 1);
+            }
+        } else {
+            stage_v_tile(iter);
+        }
 
         const int gtile    = tile_begin + iter;
         const bool is_temp = (gtile >= ctx_tiles_all);
@@ -675,11 +698,11 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void context_swa_mma_d128_kern
             acc[n][3] *= alpha1;
         }
 
-        if (!(is_temp && ValueIsF16)) { common::cp_wait<0>(); }
-        __syncthreads();
-
-        // Issue K[iter+1] NOW (100% overlapped with double-buffered ldmatrix_x4_t PV MMA!)
-        if (iter + 1 < total_iters) { stage_k_tile(iter + 1); }
+        if constexpr (!DoubleBuffer) {
+            if (!(is_temp && ValueIsF16)) { common::cp_wait<0>(); }
+            __syncthreads();
+            if (iter + 1 < total_iters) { stage_k_tile(iter + 1); }
+        }
 
         constexpr int PVPairs = PVNt / 2; // 8
         constexpr int PVLoads = PVKs * PVPairs;
@@ -1034,6 +1057,14 @@ inline void dispatch_context_swa_split(const ContextSwaLaunchArgs& args,
         const dim3 block(static_cast<unsigned>(warps * 32), 1U, 1U);
 
         auto launch_gw = [&]<int G, int W, bool F16>() {
+            if constexpr (IsPaged && W == 4) {
+                if (!args.split.uses_partials && qtiles > 1) {
+                    context_swa_mma_d128_kernel<IsPaged, Vis, G, W, F16, true>
+                        <<<grid, block, 0, stream>>>(args, paged, ring, qtiles);
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+            }
             context_swa_mma_d128_kernel<IsPaged, Vis, G, W, F16>
                 <<<grid, block, 0, stream>>>(args, paged, ring, qtiles);
             CUDA_CHECK(cudaGetLastError());

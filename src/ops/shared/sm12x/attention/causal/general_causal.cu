@@ -38,16 +38,18 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
     const int warp       = tid >> 5;
     const int lane       = tid & 31;
 
+    const int batch = args.ragged_short ? args.ragged_hdr[0] : args.batch;
+    if (!batch) { return; }
     __shared__ int s_slice[5]; // {batch, local_split, num_splits, partial_base, total_tiles}
     int b = 0, local_split = 0, num_splits = 1, partial_base = 0, total_tiles = 0;
-    if (!args.split.uses_partials || args.batch > kMaxDynamicPoolBatch) {
-        if (worker_id >= args.batch) { return; }
+    if (!args.split.uses_partials) {
+        if (worker_id >= batch) { return; }
         b            = worker_id;
         local_split  = 0;
         total_tiles  = causal_seq_visible_tiles(args, b);
         num_splits   = 1;
         partial_base = b;
-    } else if (args.batch == 1) {
+    } else if (batch == 1) {
         b           = 0;
         total_tiles = causal_seq_visible_tiles(args, 0);
         if (total_tiles > 0) {
@@ -65,10 +67,21 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
             ninfer::pdl::trigger_dependents();
             return;
         }
+    } else if (batch > kMaxDynamicPoolBatch) {
+        const auto sl = args.split_plan->worker(args.batch, worker_id);
+        b             = sl.batch;
+        local_split   = sl.local_split;
+        num_splits    = sl.num_splits;
+        partial_base  = sl.partial_base;
+        total_tiles   = sl.tiles;
+        if (b < 0) {
+            ninfer::pdl::trigger_dependents();
+            return;
+        }
     } else {
         if (warp == 0) {
             const auto pool = compute_warp_split_pool(
-                args.split, args.batch, [&](int bi) { return causal_seq_visible_tiles(args, bi); });
+                args.split, batch, [&](int bi) { return causal_seq_visible_tiles(args, bi); });
             const auto sl = pool.worker(worker_id);
             if (lane == 0) {
                 s_slice[0] = sl.batch;
@@ -101,18 +114,16 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
     const int q_heads    = args.geom.query_heads;
     const int group_size = q_heads / args.geom.kv_heads;
     const int width      = args.width;
-    const int row_count  = width * group_size;
+    const int row_count  = (args.ragged_short ? valid : width) * group_size;
     const int row_base   = q_tile * 16;
 
-    const std::int64_t q_batch_off = static_cast<std::int64_t>(b) * width * q_heads * D;
+    const std::int64_t q_start     = causal_seq_q_start(args, b);
+    const std::int64_t q_batch_off = q_start * q_heads * D;
     const __nv_bfloat16* q_ptr     = args.q + q_batch_off;
     __nv_bfloat16* out_ptr         = args.out + q_batch_off;
     const __nv_bfloat16* gate_base =
         args.mod.output_gate != nullptr ? (args.mod.output_gate + q_batch_off) : nullptr;
-    float* lse_ptr =
-        args.mod.lse_out != nullptr
-            ? (args.mod.lse_out + static_cast<std::int64_t>(b) * width * q_heads)
-            : nullptr;
+    float* lse_ptr = args.mod.lse_out != nullptr ? (args.mod.lse_out + q_start * q_heads) : nullptr;
 
     if (valid <= 0) {
         if (!args.split.uses_partials) {
@@ -133,7 +144,7 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
         return;
     }
 
-    const std::int32_t* bpos = args.pos + static_cast<std::int64_t>(b) * width;
+    const std::int32_t* bpos = args.pos + q_start;
     const int p_first        = bpos[0];
     const int p_last         = bpos[valid - 1];
     const int k_begin =
@@ -143,7 +154,7 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
     const int kt          = args.split.key_tile;
     const int split_k0    = k_begin + slice.tile_begin * kt;
     const int split_k1    = min(p_last + 1, k_begin + slice.tile_end * kt);
-    const std::int32_t table_row = args.tbl_rows[b];
+    const int table_row   = args.ragged_short ? args.ragged_short[b].tbl_row : args.tbl_rows[b];
     const auto kq         = general_k_quant(args.codec);
     const auto vq         = general_v_quant(args.codec);
 

@@ -375,3 +375,157 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
         }
     }
 }
+
+TEST_CASE("Large ContextQ and cyclic graphs redistribute skew and clear padded slots") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr AttentionHeadGeometry g{128, 4, 1};
+    constexpr int L = 65536, D = g.head_dim;
+    constexpr auto mode = CyclicWindowMode::BlockWide;
+    constexpr int field = L * D * 2;
+    constexpr int plane = 64 * D * 2;
+
+    // Shared read-only prefix. The two halves have different logits and values,
+    // so omitting one region changes both the FP64 numerator and the partition sum.
+    struct Shape {
+        int batch, tokens;
+        bool cyclic, causal = false, fp16 = false;
+    };
+
+    const Shape shapes[] = {{192, 16, false},
+                            {192, 16, true},
+                            {256, 16, false},
+                            {256, 16, true},
+                            {513, 16, false},
+                            {513, 16, true},
+                            {129, 65, false, false, true},
+                            {129, 80, false, true}};
+    for (const auto& [B, T, cyclic, causal, fp16] : shapes) {
+        CAPTURE(B);
+        CAPTURE(T);
+        CAPTURE(cyclic);
+        std::vector<std::uint16_t> history(2 * L * D);
+        std::vector<int> pages(B * (L / 64));
+        for (int i = 0; i < L; ++i) {
+            const int start    = cyclic ? i * D : (i / 64 * 128 + i % 64) * D;
+            const int v_offset = cyclic ? L * D : 64 * D;
+            std::fill_n(history.data() + start, D,
+                        float_to_bf16_bits_rn(i < L / 2 ? 0.25F : -0.125F));
+            const float value = i < L / 2 ? 0.5F : -0.25F;
+            std::fill_n(history.data() + start + v_offset, D,
+                        fp16 ? float_to_fp16_bits_rn(value) : float_to_bf16_bits_rn(value));
+        }
+        for (int i = 0; i < B * (L / 64); ++i) { pages[i] = (i % (L / 64)) * (2 * plane / 256); }
+        DeviceBuffer arena(dev.device_id(), 2 * field);
+        arena.copy_from_host(history.data(), 2 * field);
+        auto offsets = upload_i64(dev, {B}, std::vector<std::int64_t>(B, 0));
+        StateImageBatchView state{};
+        state.arena_base  = arena.span();
+        state.src_offsets = state.dst_offsets = offsets.tensor;
+        state.image_bytes                     = 2 * field;
+        state.num_seqs                        = B;
+        CyclicKvRingView ring{
+            state, {0, field, field, DType::BF16, 1}, {field, field, field, DType::BF16, 1}, 0, L,
+            L};
+        auto pt = upload_i32(dev, {L / 64, B}, pages);
+        PagedKvTrackView track{};
+        track.arena_base        = arena.span();
+        track.page_table        = pt.tensor;
+        track.residency         = context::TrackResidency::DeviceResident;
+        track.block_tokens      = 64;
+        track.max_pages_per_seq = L / 64;
+        track.record_bytes      = 2 * plane;
+        track.num_planes        = 2;
+        track.planes[0]         = {0, plane, DType::BF16, context::KvQuantFormat::None, D, 1, 1, 1};
+        track.planes[1]         = {
+            plane, plane, fp16 ? DType::FP16 : DType::BF16, context::KvQuantFormat::None, D, 1,
+            1,     1};
+        std::vector<int> valid(B, T), lengths(B, 256), rows(B);
+        for (int i = 0; i < B; ++i) { rows[i] = i; }
+        auto ctx          = upload_i32(dev, {B}, lengths);
+        auto val          = upload_i32(dev, {B}, valid);
+        auto tbl          = upload_i32(dev, {B}, rows);
+        const auto anchor = CyclicWindowAnchor::from_context_lengths(ctx.tensor);
+        const int n       = B * T * g.query_heads;
+        std::vector<std::uint16_t> got(n * D, float_to_bf16_bits_rn(0.25F));
+        auto q = upload_bf16(dev, {D, g.query_heads, T, B}, got);
+        auto k = upload_bf16(dev, {D, 1, T, B}, std::vector<std::uint16_t>(B * T * D, 0));
+        auto v = upload_bf16(dev, {D, 1, T, B},
+                             std::vector<std::uint16_t>(B * T * D, float_to_bf16_bits_rn(-0.5F)));
+        CanaryDeviceBuffer ob(dev.device_id(), n * D * 2);
+        Tensor out(ob.span(), DType::BF16, {D, g.query_heads, T, B});
+        DeviceBuffer lb(dev.device_id(), n * sizeof(float));
+        Tensor lse(lb.span(), DType::FP32, {g.query_heads, T, B});
+        std::vector<float> logs(n);
+        AttentionMathOptions opts{};
+        opts.lse_out   = &lse;
+        const auto sms = dev.multiprocessor_count();
+        const auto bytes =
+            cyclic
+                ? cyclic_sliding_window_attention_workspace_capacity_bytes(g, L, mode, B, T, T, sms)
+                : context_query_attention_workspace_capacity_bytes(g, B, T, T, sms);
+        CanaryDeviceBuffer tmp(dev.device_id(), bytes);
+        WorkspaceArena ws(tmp.span());
+        DecodeGraphDefinition def;
+        def.capture(cuda_stream_of(exec), [&] {
+            if (cyclic) {
+                cyclic_sliding_window_attention(q.tensor, k.tensor, v.tensor, anchor, val.tensor, g,
+                                                L, mode, ring, ws, out, exec, opts);
+            } else {
+                context_query_attention(q.tensor, k.tensor, v.tensor, ctx.tensor, val.tensor,
+                                        tbl.tensor, g, track, 0, ws, out, exec, opts, causal);
+            }
+        });
+        DecodeGraphExecutable graph;
+        graph.instantiate(def);
+        for (int step = 0; step < 4; ++step) {
+            CAPTURE(step);
+            if (step == 1) {
+                lengths.front() = L;
+                lengths.back()  = T > 16 ? L - 13 : L;
+            }
+            if (step == 2) {
+                std::fill(valid.begin(), valid.end(), 0);
+                valid.front() = T;
+                valid.back()  = 7;
+            }
+            if (step == 3) { std::fill(valid.begin(), valid.end(), 0); }
+            ctx.buf.copy_from_host(lengths.data(), B * sizeof(int));
+            val.buf.copy_from_host(valid.data(), B * sizeof(int));
+            memset_sync(out.data, 0xff, got.size() * 2);
+            memset_sync(lb.data(), 0xff, n * sizeof(float));
+            graph.launch(cuda_stream_of(exec));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            d2h_sync(got.data(), out.data, got.size() * 2);
+            lb.copy_to_host(logs.data(), n * sizeof(float));
+            CHECK(ob.verify_guards());
+            CHECK(tmp.verify_guards());
+            bool padded    = true;
+            double max_err = 0, max_lse = 0;
+            for (int b = 0; b < B; ++b) {
+                const double a = std::min(lengths[b], L / 2) * std::exp(std::sqrt(D) / 16);
+                const double z = std::max(0, lengths[b] - L / 2) * std::exp(-std::sqrt(D) / 32);
+                for (int r = 0; r < T * g.query_heads; ++r) {
+                    const int i = b * T * g.query_heads + r;
+                    if (r / g.query_heads >= valid[b]) {
+                        padded &= logs[i] == -INFINITY;
+                        for (int d = 0; d < D; ++d) { padded &= got[i * D + d] == 0; }
+                        continue;
+                    }
+                    const int cols        = causal ? r / g.query_heads + 1 : valid[b];
+                    const double sum      = a + z + cols;
+                    const double expected = (a * 0.5 - z * 0.25 - cols * 0.5) / sum;
+                    const double dl       = std::abs(logs[i] - std::log(sum));
+                    max_lse               = std::isfinite(dl) ? std::max(max_lse, dl) : INFINITY;
+                    for (int d = 0; d < D; ++d) {
+                        const double err = std::abs(bf16_bits_to_float(got[i * D + d]) - expected);
+                        max_err          = std::isfinite(err) ? std::max(max_err, err) : INFINITY;
+                    }
+                }
+            }
+            CHECK(padded);
+            CHECK(max_err < 8e-3);
+            CHECK(max_lse < 8e-3);
+        }
+    }
+}

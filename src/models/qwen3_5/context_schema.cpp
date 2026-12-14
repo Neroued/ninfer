@@ -304,6 +304,7 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
         out.mtp_kv_track_id = static_cast<std::uint32_t>(raw.paged_tracks.size());
         raw.paged_tracks.push_back(make_kv_track_spec(
             "mtp_kv", 1U, tc.head_dim, out.local_attn_kv_heads, out.mtp_kv_format));
+        raw.paged_tracks.back().frontier_lag_tokens = 1;
     }
 
     // Track 2 (optional): dflash_full_kv

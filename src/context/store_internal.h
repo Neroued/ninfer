@@ -31,7 +31,8 @@ struct SlotOwner {
     enum class Kind : std::uint8_t { NodeBlock, SeqTail, PinnedExternal };
     Kind kind                   = Kind::NodeBlock;
     std::uint64_t id            = kInvalidId; // NodeId or SequenceId
-    std::uint32_t logical_block = 0;
+    std::uint32_t index         = 0;          // Node slot index or sequence logical block
+    std::uint64_t copy_epoch    = 0;          // Pending snapshot must finish before reuse or D2H
 };
 
 struct NodeAccounted {
@@ -109,6 +110,7 @@ struct SequenceRecord {
     bool importing = false; // Blocks retract_waterline Level-3 relocation during PD import I/O
 
     std::vector<NodeId> pinned_nodes;
+    // Sealed page count. For shifted tracks the current frontier stays at tail_blocks.front().
     SmallVector<std::uint32_t, 4> published_track_blocks;
     SmallVector<std::uint32_t, 4> track_window_begin;
     SmallVector<TailQueue, 4> tail_blocks;
@@ -160,6 +162,14 @@ struct ContextStore::Impl {
     std::unique_ptr<TierPools> device_tier;
     std::unique_ptr<TierPools> host_tier;
 
+    // Physical slot layout shared by all radix nodes and both tiers.
+    SmallVector<std::uint32_t, 4> node_slot_tracks;
+    SmallVector<std::uint32_t, 4> template_slot;
+
+    [[nodiscard]] std::uint32_t seal_delay(std::uint32_t track) const noexcept {
+        return template_slot[track] != kInvalidIndex ? 1U : 0U;
+    }
+
     FlatMap<NodeId, PrefixNode> nodes;
     FlatMap<ParentChildKey, NodeId, ParentChildHasher> children_index;
     FlatMap<NodeId, NodeAccounted> accounted;
@@ -209,6 +219,17 @@ struct ContextStore::Impl {
         return schema.paged_tracks[track_id].spec.sliding_window_blocks > 0;
     }
 
+    // A durable fork requires a checkpoint. Discarding an unreachable template
+    // cannot invalidate deeper hits, which use the successor's sealed page.
+    [[nodiscard]] bool reclaimable_aux(const PrefixNode& n, std::size_t slot) const noexcept {
+        if (slot >= schema.track_count()) {
+            return schema.has_durable_state && !n.device_checkpoint.valid() &&
+                   !n.host_checkpoint.valid() && !n.migrating_state_to_dev &&
+                   !n.migrating_state_to_host;
+        }
+        return is_windowed_track(static_cast<std::uint32_t>(slot)) && !n.track_active_refs[slot];
+    }
+
     void record_delta(PrefixDeltaKind kind, StorageTier tier, PrefixKey key);
     void register_slot_owner(SlotRef slot, SlotOwner owner);
     void unregister_slot_owner(SlotRef slot);
@@ -226,8 +247,11 @@ struct ContextStore::Impl {
     void maybe_prune_empty_node(NodeId id);
     void touch_node_lrus(NodeId id, bool update_clock = true);
     TableRow ensure_table_row(SequenceRecord& seq);
-    [[nodiscard]] bool swa_window_intact(const std::vector<NodeId>& path, std::uint32_t length,
-                                         bool allow_host_hit) const;
+    BlockPublishResult publish_block(SequenceRecord& seq, std::uint32_t depth, PrefixKey key,
+                                     RetirementFence fence, ContextStepPatch* patch,
+                                     std::span<const std::uint32_t> import_limits = {});
+    [[nodiscard]] bool tip_intact(const std::vector<NodeId>& path, std::uint32_t length,
+                                  bool allow_host_hit) const;
     [[nodiscard]] TierCapacity build_tier_capacity(StorageTier tier) const;
     void account_ephemeral_quarantine(const RemoteLease& lease, bool add) noexcept;
 
@@ -235,12 +259,11 @@ struct ContextStore::Impl {
     std::size_t drop_node_kv_tier(NodeId id, StorageTier tier, RetirementFence fence,
                                   bool emit_delta);
     std::size_t drop_node_state_tier(NodeId id, StorageTier tier, RetirementFence fence);
-    std::size_t drop_node_unpinned_swa(NodeId id, RetirementFence fence);
+    std::size_t drop_node_aux(NodeId id, RetirementFence fence);
     std::size_t evict_impl(StorageTier tier, std::size_t target_bytes,
                            std::span<const NodeId> excluded_nodes, RetirementFence fence);
-    void notify_sequences_of_relocation(NodeId node_id, std::uint32_t track_id,
-                                        std::uint32_t logical_block, SlotRef new_slot,
-                                        ContextStepPatch& patch) const;
+    void notify_sequences_of_relocation(NodeId node_id, std::uint32_t track_id, std::uint32_t depth,
+                                        SlotRef new_slot, ContextStepPatch& patch) const;
     std::size_t retract_waterline_impl(StorageTier tier, std::size_t min_gap_bytes,
                                        ContextStepPatch& patch, RetirementFence fence);
 

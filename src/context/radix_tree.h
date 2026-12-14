@@ -15,7 +15,7 @@ namespace ninfer::context {
 //   Slot 1: HostKv   | DeadTailKvHost
 //   Slot 2: DevStateBacked | DevStateCold | DevStateWarm | DevStateAnchor
 //   Slot 3: HostStateCold  | HostStateWarm | HostStateAnchor
-//   Slot 4: DeviceSwa
+//   Slot 4: DeviceAux (expired SWA and unneeded frontier templates)
 enum class LruKind : std::uint8_t {
     DeviceKv        = 0,
     DeadTailKvDev   = 1,
@@ -30,7 +30,7 @@ enum class LruKind : std::uint8_t {
     HostStateCold   = 10,
     HostStateWarm   = 11,
     HostStateAnchor = 12,
-    DeviceSwa       = 13,
+    DeviceAux       = 13,
     Count           = 14,
 };
 
@@ -52,7 +52,7 @@ inline constexpr std::uint8_t kNoLruKind   = 0xFFu;
     case LruKind::HostStateCold:
     case LruKind::HostStateWarm:
     case LruKind::HostStateAnchor: return 3;
-    case LruKind::DeviceSwa: return 4;
+    case LruKind::DeviceAux: return 4;
     default: return 0;
     }
 }
@@ -70,7 +70,9 @@ struct PrefixNode {
     std::uint32_t depth       = 0; // 0-indexed logical block index
     std::uint32_t child_count = 0;
 
-    // Per-track resident slots (size == track_count; invalid SlotRef means absent on that tier).
+    // First one sealed page per track (depth - 1 for shifted tracks, depth otherwise),
+    // then one immutable depth-page template per shifted track. Never map templates directly.
+    // Both tiers use the same slot ordering, including holes for nonlocal CP pages.
     SmallVector<SlotRef, 4> device_blocks;
     SmallVector<SlotRef, 4> host_blocks;
 

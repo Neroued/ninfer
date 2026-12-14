@@ -3,6 +3,7 @@
 
 #include "common/dflash/executor.h"
 #include "ninfer/artifact/reader.h"
+#include "ninfer/context/store.h"
 #include "qwen4/program/internal.h"
 #include "ninfer/artifact/schema.h"
 #include "ninfer/model/sharding.h"
@@ -19,6 +20,7 @@
 #include <functional>
 #include <limits>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -1800,6 +1802,148 @@ TEST_CASE("Qwen4 step binding preserves all four page tables, twelve field range
 
 namespace {
 
+// Run the production page-table patcher and MTP history stem against two forks of
+// a real 64-token checkpoint. Identity K/V/index projections expose the stem signs.
+void check_mtp_forks(const Qwen4Config& cfg, Qwen4Weights& weights, Q4Matrices& matrices,
+                     const model::ExecutionTopology& topo, const DeviceContext& dev) {
+    using namespace context;
+    constexpr int H = 256, D = 4 * H;
+    const auto exec = dev.compute_view();
+    auto& proj      = weights.mtp.qsa.history_kv_proj.weight;
+    proj            = matrices.make(proj.n, H, [](int r, int c) { return r % H == c ? 1.F : 0.F; });
+
+    const auto layout = build_context_layout(
+        cfg, topo, 0, {.kv_quant = model::KvQuantKind::Bf16, .enable_mtp = true});
+    const auto& schema = layout.compiled;
+    const auto kv = layout.mtp_kv_track_id, index = layout.mtp_qsa_index_track_id;
+    constexpr std::size_t bytes = 64U << 20;
+    ContextStore store(schema, {.device_arena_bytes = bytes, .max_active_seqs = 3});
+    ArenaBacking arena(MemoryKind::Device, 0, bytes);
+    zero_device_bytes_kernel_async(arena.span(), exec);
+    const auto plan = plan_fixed_aux_pool({schema, 3, 2, 1, {}, {}});
+    DeviceBuffer aux_mem(0, plan.device_bytes);
+    FixedAuxPool aux(plan, aux_mem.span());
+    const auto ctx = bind_qwen4_context(layout, arena.span(), aux);
+    Qwen4MtpExecutor mtp(cfg, layout, weights, topo, 0, {.device_context = &dev}, 2);
+    Qwen4StepMeta meta(cfg, weights, 64, 2, 4, 0);
+    DeviceBuffer scratch(0, mtp.workspace_bytes(64, 2)), hidden(0, 64 * D * 2);
+    WorkspaceArena ws(scratch.span());
+    std::vector<std::uint16_t> conditioning(64 * D);
+    for (int i = 0; i < 64; ++i) std::fill_n(conditioning.begin() + i * D, H, q4_bf16(2.F));
+    q4_upload(hidden.span(), conditioning, exec);
+    ContextPatchApplier applier(dev);
+    ContextStepPatch patch;
+    std::vector<ResolvedStateBinding> resolved;
+    const auto apply = [&] {
+        applier.apply(patch, 0, exec, arena, nullptr, aux, schema.device_state_bytes, resolved);
+        dev.synchronize(StreamDomain::Compute);
+        patch.clear();
+    };
+    const auto run = [&](std::span<const model::SequenceStepWork> rows) {
+        const auto step = meta.stage_ragged(rows, exec);
+        Tensor h(hidden.span(), DType::BF16, {D, step.tokens});
+        mtp.materialize_history_ragged(step, ctx, {.conditioning = h}, ws, exec);
+        dev.synchronize(StreamDomain::Compute);
+    };
+    const auto prepare = [&](SequenceId seq, model::SequenceStepWork& row, unsigned blocks) {
+        const std::vector<std::uint32_t> target(schema.track_count(), blocks);
+        REQUIRE(store.prepare_step(seq, target, StateStepAction::Normal, patch));
+        row.table_row        = store.table_row(seq);
+        row.src_state_offset = patch.state_bindings.back().src_byte_offset;
+        row.dst_state_offset = patch.state_bindings.back().dst_byte_offset;
+    };
+    const auto page = [&](SequenceId seq, std::uint32_t track) {
+        const auto slot = store.sequence_block(seq, track, 0).value();
+        return q4_download<std::uint16_t>(arena.span().subspan(slot.byte_offset, slot.bytes), exec);
+    };
+
+    const auto seed = store.create_sequence();
+    REQUIRE(store.attach_prefix(seed, {}, &patch));
+    model::SequenceStepWork prefix{};
+    prefix.input_tokens.assign(64, 64);
+    // The last three raw index keys are +1/2, -1/4, -1/4, summing to zero.
+    prefix.input_tokens[62] = prefix.input_tokens[63] = 65;
+    prefix.zero_init_state                            = true;
+    prepare(seed, prefix, 1);
+    apply();
+    run({&prefix, 1});
+    store.commit_step(seed);
+    const auto keys = store.compute_prefix_keys(0, prefix.input_tokens);
+    const auto pub  = store.publish_full_block(seed, 0, keys.front(), {}, &patch);
+    REQUIRE(store.publish_state_checkpoint(seed, pub.node_id));
+    const auto before_kv = page(seed, kv), before_index = page(seed, index);
+
+    for (const bool packed : {true, false}) {
+        CAPTURE(packed);
+        const auto match = store.match_prefix(keys);
+        REQUIRE(match.matched_blocks == 1);
+        const std::array seq{store.create_sequence(), store.create_sequence()};
+        std::array<model::SequenceStepWork, 2> rows{};
+        for (int i = 0; i < 2; ++i) {
+            REQUIRE(store.attach_prefix(seq[i], match, &patch));
+            rows[i].token_offset = 64;
+            rows[i].input_tokens = {64 + i};
+            prepare(seq[i], rows[i], 2);
+        }
+        apply();
+        for (auto id : seq) {
+            CHECK(page(id, kv) == before_kv);
+            CHECK(page(id, index) == before_index);
+        }
+        if (packed) {
+            run(rows);
+        } else {
+            run({&rows[0], 1});
+            const auto first_kv = page(seq[0], kv), first_index = page(seq[0], index);
+            run({&rows[1], 1});
+            CHECK(page(seq[0], kv) == first_kv);
+            CHECK(page(seq[0], index) == first_index);
+        }
+        for (int i = 0; i < 2; ++i) {
+            const auto data = page(seq[i], kv), pooled = page(seq[i], index);
+            const auto check_key = [&](const std::uint16_t* key, int width, int position) {
+                // Each key starts with identical components. RMS normalization preserves
+                // the sign, then partial RoPE rotates the first 32 pairs.
+                for (int d = 0; d < width; ++d) {
+                    const double angle =
+                        position * std::pow(cfg.text.qsa.rope_theta, -(d % 32) / 32.);
+                    const double rotated =
+                        d < 64 ? std::cos(angle) + (d < 32 ? -1 : 1) * std::sin(angle) : 1.;
+                    const float actual =
+                        std::bit_cast<float>(static_cast<std::uint32_t>(key[d]) << 16);
+                    CHECK(actual == doctest::Approx(i ? -rotated : rotated).epsilon(0.01));
+                }
+            };
+            for (const auto& plane : schema.paged_tracks[kv].planes) {
+                for (unsigned head = 0; head < layout.local_qsa_kv_heads; ++head) {
+                    const auto base = plane.offset_bytes / 2 + head * 64 * H;
+                    const auto last = base + 63 * H;
+                    CHECK(std::equal(data.begin() + base, data.begin() + last,
+                                     before_kv.begin() + base));
+                    if (plane.spec.name == "v_data") {
+                        // The unquantized format stores BF16 keys and FP16 values.
+                        REQUIRE(plane.spec.dtype == DType::FP16);
+                        for (int d = 0; d < H; ++d) {
+                            const auto value =
+                                static_cast<float>(std::bit_cast<_Float16>(data.at(last + d)));
+                            CHECK(value == doctest::Approx(i ? -0.25F : 0.5F).epsilon(0.01));
+                        }
+                    } else {
+                        check_key(data.data() + last, H, 63);
+                    }
+                }
+            }
+            CHECK(std::equal(pooled.begin(), pooled.begin() + 15 * 128, before_index.begin()));
+            check_key(pooled.data() + 15 * 128, 128, 60);
+            store.commit_step(seq[i]);
+            store.release_sequence(seq[i]);
+        }
+        CHECK(page(seed, kv) == before_kv);
+        CHECK(page(seed, index) == before_index);
+    }
+    store.release_sequence(seed);
+}
+
 TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts and verify "
           "checkpoints") {
     CHECK(mtp_history_frontier(-1) == 0);
@@ -2038,6 +2182,7 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
                                        exec);
         dev.synchronize(StreamDomain::Compute);
         check_state(2, {0, 0, 0}, {0, 0, 0}, -1);
+        if (!is_moe && fused) check_mtp_forks(cfg, weights, matrices, topo, dev);
         CHECK(ws.used_bytes() == 0);
     }
 }

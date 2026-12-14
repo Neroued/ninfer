@@ -23,8 +23,14 @@ ContextStore::Impl::Impl(CompiledContextSchema s, ContextStoreConfig cfg)
     device_tier            = std::make_unique<TierPools>(effective_device_bytes, tc);
     host_tier              = std::make_unique<TierPools>(effective_host_bytes, tc);
 
+    template_slot.assign(tc, kInvalidIndex);
+    for (std::uint32_t t = 0; t < tc; ++t) node_slot_tracks.push_back(t);
     for (std::uint32_t t = 0; t < tc; ++t) {
         const auto& tl = schema.paged_tracks[t];
+        if (tl.spec.frontier_lag_tokens) {
+            template_slot[t] = static_cast<std::uint32_t>(node_slot_tracks.size());
+            node_slot_tracks.push_back(t);
+        }
         if (tl.spec.residency == TrackResidency::DeviceResident &&
             device_tier->arena.total_chunks() >= tl.slab_chunks) {
             device_tier->track_pools[t] =
@@ -81,7 +87,9 @@ void ContextStore::Impl::record_delta(PrefixDeltaKind kind, StorageTier tier, Pr
 void ContextStore::Impl::register_slot_owner(SlotRef slot, SlotOwner owner) {
     if (!slot.valid() || slot.track_id == kStateTrackId) return;
     auto& tp = tier_pools(slot.tier);
-    tp.slot_owners[slot.track_id][slot_loc_key(slot.slab_id, slot.slot_index)] = owner;
+    auto& entry      = tp.slot_owners[slot.track_id][slot_loc_key(slot.slab_id, slot.slot_index)];
+    owner.copy_epoch = std::max(entry.copy_epoch, owner.copy_epoch);
+    entry            = owner;
 }
 
 void ContextStore::Impl::unregister_slot_owner(SlotRef slot) {
@@ -103,6 +111,12 @@ void ContextStore::Impl::free_slot_immediately(SlotRef slot) {
 
 void ContextStore::Impl::retire_slot(SlotRef slot, RetirementFence fence) {
     if (!slot.valid()) return;
+    if (slot.track_id != kStateTrackId && seal_delay(slot.track_id)) {
+        auto& owners  = tier_pools(slot.tier).slot_owners[slot.track_id];
+        const auto it = owners.find(slot_loc_key(slot.slab_id, slot.slot_index));
+        if (it != owners.end())
+            fence.compute_epoch = std::max(fence.compute_epoch, it->second.copy_epoch);
+    }
     unregister_slot_owner(slot);
     if (completed_epochs.satisfies(fence)) {
         free_slot_immediately(slot);
@@ -192,8 +206,7 @@ void ContextStore::Impl::refresh_node(NodeId id) {
     while (id != kInvalidId) {
         auto it = nodes.find(id);
         if (it == nodes.end()) return;
-        PrefixNode& n          = it->second;
-        const std::uint32_t tc = schema.track_count();
+        PrefixNode& n = it->second;
 
         // 1. Recompute per-tier KV subtree presence & decoupled KV pin status.
         const bool has_dev_kv  = n.has_any_device_block();
@@ -234,13 +247,12 @@ void ContextStore::Impl::refresh_node(NodeId id) {
                                       n.remote_readers[1] == 0 && n.quarantined_readers[1] == 0 &&
                                       !n.migrating_state_to_host && !n.migrating_state_to_dev;
 
-        bool has_unpinned_swa = false;
+        bool has_reclaimable_aux = false;
         if (!dev_kv_leaf_evict && n.remote_readers[0] == 0 && n.quarantined_readers[0] == 0 &&
             !n.migrating_kv_to_host && !n.migrating_kv_to_device) {
-            for (std::uint32_t t = 0; t < tc; ++t) {
-                if (is_windowed_track(t) && n.device_blocks[t].valid() &&
-                    n.track_active_refs[t] == 0) {
-                    has_unpinned_swa = true;
+            for (std::size_t i = 0; i < n.device_blocks.size(); ++i) {
+                if (n.device_blocks[i].valid() && reclaimable_aux(n, i)) {
+                    has_reclaimable_aux = true;
                     break;
                 }
             }
@@ -291,7 +303,7 @@ void ContextStore::Impl::refresh_node(NodeId id) {
             }
             want[3] = static_cast<std::uint8_t>(hk);
         }
-        if (has_unpinned_swa) { want[4] = static_cast<std::uint8_t>(LruKind::DeviceSwa); }
+        if (has_reclaimable_aux) { want[4] = static_cast<std::uint8_t>(LruKind::DeviceAux); }
 
         for (std::size_t slot = 0; slot < kLruSlotCount; ++slot) {
             const std::uint8_t cur_k = n.lru_kind[slot];
@@ -307,9 +319,9 @@ void ContextStore::Impl::refresh_node(NodeId id) {
 
         // 3. Reconcile exact O(1) accounting.
         auto& acc = accounted[id];
-        if (acc.track_cat[0].size() != tc) {
-            acc.track_cat[0].assign(tc, 0);
-            acc.track_cat[1].assign(tc, 0);
+        if (acc.track_cat[0].size() != node_slot_tracks.size()) {
+            acc.track_cat[0].assign(node_slot_tracks.size(), 0);
+            acc.track_cat[1].assign(node_slot_tracks.size(), 0);
         }
 
         for (std::size_t ti = 0; ti < 2; ++ti) {
@@ -322,20 +334,20 @@ void ContextStore::Impl::refresh_node(NodeId id) {
             std::size_t new_evict_bytes = 0;
             std::size_t new_quar_bytes  = 0;
 
-            for (std::uint32_t t = 0; t < tc; ++t) {
+            for (std::size_t i = 0; i < blocks.size(); ++i) {
+                const auto t     = node_slot_tracks[i];
                 std::uint8_t cat = 0;
-                if (blocks[t].valid()) {
+                if (blocks[i].valid()) {
                     if (quarantined) {
                         cat = 2;
-                        new_quar_bytes += blocks[t].bytes;
+                        new_quar_bytes += blocks[i].bytes;
                     } else if (kv_evictable_subtree ||
-                               (ti == 0 && has_unpinned_swa && is_windowed_track(t) &&
-                                n.track_active_refs[t] == 0)) {
+                               (ti == 0 && has_reclaimable_aux && reclaimable_aux(n, i))) {
                         cat = 1;
-                        new_evict_bytes += blocks[t].bytes;
+                        new_evict_bytes += blocks[i].bytes;
                     }
                 }
-                const std::uint8_t old = acc.track_cat[ti][t];
+                const std::uint8_t old = acc.track_cat[ti][i];
                 if (old != cat) {
                     if (old == 1 && stats[ti].evictable_track_pages[t] > 0) {
                         --stats[ti].evictable_track_pages[t];
@@ -347,7 +359,7 @@ void ContextStore::Impl::refresh_node(NodeId id) {
                     } else if (cat == 2) {
                         ++stats[ti].quarantined_track_pages[t];
                     }
-                    acc.track_cat[ti][t] = cat;
+                    acc.track_cat[ti][i] = cat;
                 }
             }
 
@@ -482,11 +494,18 @@ TableRow ContextStore::Impl::ensure_table_row(SequenceRecord& seq) {
     return seq.row;
 }
 
-bool ContextStore::Impl::swa_window_intact(const std::vector<NodeId>& path, std::uint32_t length,
-                                           bool allow_host_hit) const {
-    if (length == 0 || !schema.has_windowed_tracks) return true;
+bool ContextStore::Impl::tip_intact(const std::vector<NodeId>& path, std::uint32_t length,
+                                    bool allow_host_hit) const {
+    if (!schema.has_windowed_tracks && node_slot_tracks.size() == schema.track_count()) return true;
+    const auto& tip        = nodes.at(path[length - 1]);
     const std::uint32_t tc = schema.track_count();
     for (std::uint32_t t = 0; t < tc; ++t) {
+        if (seal_delay(t) && owns_block(length - 1)) {
+            const auto i = template_slot[t];
+            if (!tip.device_blocks[i].valid() && !(allow_host_hit && tip.host_blocks[i].valid())) {
+                return false;
+            }
+        }
         const std::uint32_t wb = schema.paged_tracks[t].spec.sliding_window_blocks;
         if (wb == 0) continue;
         const std::uint32_t win_begin = length > wb ? (length - wb) : 0;
@@ -642,30 +661,19 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
         if (cit == impl_->children_index.end()) break;
         const NodeId nid    = cit->second;
         const PrefixNode& n = impl_->nodes.at(nid);
-        if (impl_->owns_block(b)) {
-            bool all_required_present = true;
-            bool all_device_present   = true;
-            for (std::uint32_t t = 0; t < tc; ++t) {
-                const auto& tspec = impl_->schema.paged_tracks[t].spec;
-                if (tspec.residency == TrackResidency::HostDirect) {
-                    if (!n.host_blocks[t].valid()) {
-                        all_required_present = false;
-                        all_device_present   = false;
-                        break;
-                    }
-                } else if (tspec.sliding_window_blocks == 0) {
-                    const bool dev_ok = n.device_blocks[t].valid();
-                    const bool ok     = dev_ok || (allow_host_hit && n.host_blocks[t].valid());
-                    if (!dev_ok) all_device_present = false;
-                    if (!ok) {
-                        all_required_present = false;
-                        break;
-                    }
-                }
+        bool available      = true;
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            const auto delay = impl_->seal_delay(t);
+            if (b < delay || !impl_->owns_block(b - delay) || impl_->is_windowed_track(t)) continue;
+            const bool direct = impl_->native_tier_for_track(t) == StorageTier::Host;
+            if (!direct && n.device_blocks[t].valid()) continue;
+            if ((!direct && !allow_host_hit) || !n.host_blocks[t].valid()) {
+                available = false;
+                break;
             }
-            if (!all_required_present) break;
-            if (!all_device_present) device_chain_intact = false;
+            if (!direct) device_chain_intact = false;
         }
+        if (!available) break;
         path.push_back(nid);
         if (device_chain_intact) device_raw_kv_blocks = static_cast<std::uint32_t>(path.size());
         cur = nid;
@@ -688,14 +696,14 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
         for (std::uint32_t len = device_raw_kv_blocks; len > 0; --len) {
             const PrefixNode& n = impl_->nodes.at(path[len - 1]);
             if (!n.device_checkpoint.valid()) continue;
-            if (!impl_->swa_window_intact(path, len, /*allow_host_hit=*/false)) continue;
+            if (!impl_->tip_intact(path, len, /*allow_host_hit=*/false)) continue;
             out.device_only_blocks          = len;
             out.device_only_checkpoint_node = path[len - 1];
             break;
         }
     } else {
         for (std::uint32_t len = device_raw_kv_blocks; len > 0; --len) {
-            if (!impl_->swa_window_intact(path, len, /*allow_host_hit=*/false)) continue;
+            if (!impl_->tip_intact(path, len, /*allow_host_hit=*/false)) continue;
             out.device_only_blocks = len;
             break;
         }
@@ -715,7 +723,7 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
             const bool has_dev  = n.device_checkpoint.valid();
             const bool has_host = allow_host_hit && n.host_checkpoint.valid();
             if (!has_dev && !has_host) continue;
-            if (!impl_->swa_window_intact(path, len, allow_host_hit)) continue;
+            if (!impl_->tip_intact(path, len, allow_host_hit)) continue;
             effective_blocks    = len;
             out.checkpoint_node = path[len - 1];
             out.checkpoint_tier = has_dev ? StorageTier::Device : StorageTier::Host;
@@ -723,7 +731,7 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
         }
     } else {
         for (std::uint32_t len = out.raw_kv_blocks; len > 0; --len) {
-            if (!impl_->swa_window_intact(path, len, allow_host_hit)) continue;
+            if (!impl_->tip_intact(path, len, allow_host_hit)) continue;
             effective_blocks = len;
             break;
         }
@@ -749,7 +757,6 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
     for (std::uint32_t b = 0; b < effective_blocks; ++b) {
         const PrefixNode& n = impl_->nodes.at(out.node_ids[b]);
         if (n.wants_checkpoint) out.wants_checkpoint_hint = true;
-        if (!impl_->owns_block(b)) continue;
         bool block_needs_promote = false;
         for (std::uint32_t t = 0; t < tc; ++t) {
             const auto& tspec = impl_->schema.paged_tracks[t].spec;
@@ -758,10 +765,14 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
                 b + tspec.sliding_window_blocks < effective_blocks) {
                 continue;
             }
-            if (!n.device_blocks[t].valid() && n.host_blocks[t].valid()) {
-                block_needs_promote = true;
-                out.host_promote_bytes += n.host_blocks[t].bytes;
-            }
+            const auto count_promote = [&](std::uint32_t i) {
+                if (!n.device_blocks[i].valid() && n.host_blocks[i].valid()) {
+                    block_needs_promote = true;
+                    out.host_promote_bytes += n.host_blocks[i].bytes;
+                }
+            };
+            count_promote(t);
+            if (impl_->seal_delay(t)) count_promote(impl_->template_slot[t]);
         }
         if (block_needs_promote) ++out.host_only_blocks;
     }
@@ -818,10 +829,28 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
             (wb > 0 && match.matched_blocks > wb) ? (match.matched_blocks - wb) : 0;
     }
 
+    SmallVector<SlotRef, 4> frontiers;
+    auto fail = [&]() -> std::optional<AttachResult> {
+        for (const auto& slot : frontiers) impl_->free_slot_immediately(slot);
+        return std::nullopt;
+    };
+    if (match.matched_blocks && impl_->owns_block(match.matched_blocks - 1)) {
+        const auto& tip = impl_->nodes.at(match.node_ids.back());
+        for (std::size_t i = tc; i < impl_->node_slot_tracks.size(); ++i) {
+            if (!patch || (!tip.device_blocks[i].valid() && !tip.host_blocks[i].valid())) {
+                return fail();
+            }
+            auto slot =
+                impl_->alloc_track_slot_raw(StorageTier::Device, impl_->node_slot_tracks[i]);
+            if (!slot) return fail();
+            frontiers.push_back(*slot);
+        }
+    }
+
     if (impl_->schema.has_state_image()) {
         if (match.checkpoint_node.has_value()) {
             auto cit = impl_->nodes.find(*match.checkpoint_node);
-            if (cit == impl_->nodes.end()) return std::nullopt;
+            if (cit == impl_->nodes.end()) return fail();
             PrefixNode& cn = cit->second;
             // Record confirmed reuse hit (promotes TurnAnchor from Cold -> Warm in O(1)).
             if (cn.ckpt_hit_count < std::numeric_limits<std::uint16_t>::max()) {
@@ -837,7 +866,7 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
             } else if (cn.host_checkpoint.valid()) {
                 res.needs_state_promote = true;
                 auto fresh              = impl_->alloc_state_slot_raw(StorageTier::Device);
-                if (!fresh.has_value()) return std::nullopt;
+                if (!fresh.has_value()) return fail();
                 seq.state_slot             = *fresh;
                 seq.state_shared_immutable = false;
                 if (patch) {
@@ -856,11 +885,11 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
                     });
                 }
             } else {
-                return std::nullopt;
+                return fail();
             }
         } else {
             auto fresh = impl_->alloc_state_slot_raw(StorageTier::Device);
-            if (!fresh.has_value()) return std::nullopt;
+            if (!fresh.has_value()) return fail();
             seq.state_slot             = *fresh;
             seq.state_shared_immutable = false;
             if (patch) {
@@ -879,6 +908,25 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
 
     seq.pinned_nodes = match.node_ids;
     seq.published_track_blocks.assign(tc, match.matched_blocks);
+    if (match.matched_blocks) {
+        const auto b    = match.matched_blocks - 1;
+        const auto& tip = impl_->nodes.at(match.node_ids.back());
+        for (std::size_t i = tc; i < impl_->node_slot_tracks.size(); ++i) {
+            const auto t                  = impl_->node_slot_tracks[i];
+            seq.published_track_blocks[t] = b;
+            const SlotRef dst             = impl_->owns_block(b) ? frontiers[i - tc] : SlotRef{};
+            seq.tail_blocks[t].push_back(dst);
+            if (!dst.valid()) continue;
+            const auto src =
+                tip.device_blocks[i].valid() ? tip.device_blocks[i] : tip.host_blocks[i];
+            impl_->register_slot_owner(dst, SlotOwner{SlotOwner::Kind::SeqTail, seq_id, b});
+            patch->record_ops.push_back(
+                RecordOp{src.tier == StorageTier::Device ? RecordOp::Kind::RelocatePage
+                                                         : RecordOp::Kind::PromoteH2D,
+                         src.tier, dst.tier, t, src.byte_offset, dst.byte_offset, dst.bytes});
+            impl_->emit_page_write(patch, row, t, b, dst);
+        }
+    }
     for (std::uint32_t b = 0; b < match.matched_blocks; ++b) {
         const NodeId nid = match.node_ids[b];
         PrefixNode& n    = impl_->nodes.at(nid);
@@ -887,15 +935,16 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
             if (b < seq.track_window_begin[t]) continue;
             ++n.track_active_refs[t];
             ++n.total_track_active_refs;
-            if (!impl_->owns_block(b)) continue;
+            const auto delay = impl_->seal_delay(t);
+            if (b < delay || !impl_->owns_block(b - delay)) continue;
             if (impl_->native_tier_for_track(t) == StorageTier::Device) {
                 if (n.device_blocks[t].valid()) {
-                    impl_->emit_page_write(patch, row, t, b, n.device_blocks[t]);
+                    impl_->emit_page_write(patch, row, t, b - delay, n.device_blocks[t]);
                 } else if (n.host_blocks[t].valid()) {
                     needs_prom = true;
                 }
             } else if (n.host_blocks[t].valid()) {
-                impl_->emit_page_write(patch, row, t, b, n.host_blocks[t]);
+                impl_->emit_page_write(patch, row, t, b - delay, n.host_blocks[t]);
             }
         }
         if (needs_prom) res.blocks_needing_promote.push_back(nid);
@@ -1249,150 +1298,114 @@ BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint
     if (sit == impl_->sequences.end()) {
         throw std::invalid_argument("ContextStore::publish_full_block unknown sequence");
     }
-    auto& seq              = sit->second;
-    const std::uint32_t tc = impl_->schema.track_count();
+    return impl_->publish_block(sit->second, block_index, key, dedup_fence, patch);
+}
 
-    if (block_index < seq.pinned_nodes.size()) {
-        const NodeId nid = seq.pinned_nodes[block_index];
-        PrefixNode& n    = impl_->nodes.at(nid);
-        BlockPublishResult res;
-        res.node_id          = nid;
-        res.deduplicated     = true;
-        res.wants_checkpoint = n.wants_checkpoint;
-        for (std::uint32_t t = 0; t < tc; ++t) {
-            if (seq.published_track_blocks[t] != block_index) continue;
-            if (seq.tail_blocks[t].empty()) continue;
-            const SlotRef tail            = seq.tail_blocks[t].pop_front();
-            seq.published_track_blocks[t] = block_index + 1U;
-            ++n.track_active_refs[t];
-            ++n.total_track_active_refs;
-            if (!tail.valid()) continue;
-
-            const StorageTier native = impl_->native_tier_for_track(t);
-            auto& dst_slots = (native == StorageTier::Device) ? n.device_blocks : n.host_blocks;
-            if (dst_slots[t].valid()) {
-                impl_->retire_slot(tail, dedup_fence);
-                impl_->emit_page_write(patch, seq.row, t, block_index, dst_slots[t]);
-            } else {
-                dst_slots[t] = tail;
-                impl_->register_slot_owner(tail,
-                                           SlotOwner{SlotOwner::Kind::NodeBlock, nid, block_index});
-            }
-        }
-        impl_->refresh_node(nid);
-        impl_->touch_node_lrus(nid);
-        return res;
-    }
-
-    if (block_index != seq.pinned_nodes.size()) {
+BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::uint32_t depth,
+                                                     PrefixKey key, RetirementFence fence,
+                                                     ContextStepPatch* patch,
+                                                     std::span<const std::uint32_t> import_limits) {
+    if (depth > seq.pinned_nodes.size()) {
         throw std::invalid_argument(
             "ContextStore::publish_full_block must publish the oldest unpublished block in order");
     }
 
-    SmallVector<SlotRef, 4> pulled;
-    pulled.resize(tc);
-    SmallVector<std::uint8_t, 4> track_advancing;
-    track_advancing.assign(tc, 0);
-    for (std::uint32_t t = 0; t < tc; ++t) {
-        if (seq.published_track_blocks[t] == block_index && !seq.tail_blocks[t].empty()) {
-            pulled[t]          = seq.tail_blocks[t].pop_front();
-            track_advancing[t] = 1;
-        } else if (seq.published_track_blocks[t] == block_index && !impl_->owns_block(block_index)) {
-            track_advancing[t] = 1;
-        }
-    }
-
-    const NodeId parent_id = seq.pinned_nodes.empty() ? kInvalidId : seq.pinned_nodes.back();
-    const auto existing    = impl_->children_index.find(ParentChildKey{parent_id, key});
-
+    const auto tc        = schema.track_count();
+    const bool extending = depth == seq.pinned_nodes.size();
     BlockPublishResult res;
-    if (existing != impl_->children_index.end()) {
-        const NodeId nid = existing->second;
-        PrefixNode& n    = impl_->nodes.at(nid);
-        res.node_id      = nid;
+    if (!extending) {
+        res.node_id      = seq.pinned_nodes[depth];
         res.deduplicated = true;
-
-        for (std::uint32_t t = 0; t < tc; ++t) {
-            if (!track_advancing[t]) continue;
-            seq.published_track_blocks[t] = block_index + 1U;
-            ++n.track_active_refs[t];
-            ++n.total_track_active_refs;
-            if (!pulled[t].valid()) continue;
-
-            const StorageTier native = impl_->native_tier_for_track(t);
-            auto& dst_slots = (native == StorageTier::Device) ? n.device_blocks : n.host_blocks;
-            if (dst_slots[t].valid()) {
-                impl_->retire_slot(pulled[t], dedup_fence);
-                impl_->emit_page_write(patch, seq.row, t, block_index, dst_slots[t]);
-            } else {
-                dst_slots[t] = pulled[t];
-                impl_->register_slot_owner(pulled[t],
-                                           SlotOwner{SlotOwner::Kind::NodeBlock, nid, block_index});
+    } else {
+        const auto parent = depth ? seq.pinned_nodes.back() : kInvalidId;
+        const auto [it, inserted] =
+            children_index.emplace(ParentChildKey{parent, key}, next_node_id);
+        res.node_id      = it->second;
+        res.deduplicated = !inserted;
+        if (inserted) {
+            ++next_node_id;
+            auto& node     = nodes[res.node_id];
+            node.id        = res.node_id;
+            node.parent_id = parent;
+            node.key       = key;
+            node.depth     = depth;
+            node.device_blocks.resize(node_slot_tracks.size());
+            node.host_blocks.resize(node_slot_tracks.size());
+            node.track_active_refs.assign(tc, 0);
+            if (parent != kInvalidId) {
+                auto& p = nodes.at(parent);
+                ++p.child_count;
+                if (config.fork_checkpoint_threshold &&
+                    p.child_count >= config.fork_checkpoint_threshold) {
+                    p.wants_checkpoint   = true;
+                    res.wants_checkpoint = true;
+                }
+                refresh_node(parent);
             }
         }
-        seq.pinned_nodes.push_back(nid);
-        res.wants_checkpoint = n.wants_checkpoint;
-        impl_->refresh_node(nid);
-        impl_->touch_node_lrus(nid);
-        return res;
+        seq.pinned_nodes.push_back(res.node_id);
     }
 
-    const NodeId nid = impl_->next_node_id++;
-    PrefixNode node;
-    node.id               = nid;
-    node.parent_id        = parent_id;
-    node.key              = key;
-    node.depth            = block_index;
-    node.last_access_tick = ++impl_->access_clock;
-    node.device_blocks.resize(tc);
-    node.host_blocks.resize(tc);
-    node.track_active_refs.assign(tc, 0);
-    node.total_track_active_refs = 0;
-
-    bool has_dev_block  = false;
-    bool has_host_block = false;
+    auto& node = nodes.at(res.node_id);
+    if (res.deduplicated) res.wants_checkpoint = node.wants_checkpoint;
     for (std::uint32_t t = 0; t < tc; ++t) {
-        if (!track_advancing[t]) continue;
-        seq.published_track_blocks[t] = block_index + 1U;
-        node.track_active_refs[t]     = 1;
-        ++node.total_track_active_refs;
-        if (!pulled[t].valid()) continue;
-        if (pulled[t].tier == StorageTier::Device) {
-            node.device_blocks[t] = pulled[t];
-            has_dev_block         = true;
-        } else {
-            node.host_blocks[t] = pulled[t];
-            has_host_block      = true;
+        auto& tail       = seq.tail_blocks[t];
+        auto& published  = seq.published_track_blocks[t];
+        const auto delay = seal_delay(t);
+        // The first shifted node has no sealed page, but still pins the template.
+        if (depth < delay && extending) {
+            ++node.track_active_refs[t];
+            ++node.total_track_active_refs;
         }
-        impl_->register_slot_owner(pulled[t],
-                                   SlotOwner{SlotOwner::Kind::NodeBlock, nid, block_index});
-    }
-
-    impl_->nodes.emplace(nid, std::move(node));
-    impl_->children_index.emplace(ParentChildKey{parent_id, key}, nid);
-
-    bool parent_forked = false;
-    if (parent_id != kInvalidId) {
-        auto pit = impl_->nodes.find(parent_id);
-        if (pit != impl_->nodes.end()) {
-            ++pit->second.child_count;
-            if (impl_->config.fork_checkpoint_threshold > 0 &&
-                pit->second.child_count >= impl_->config.fork_checkpoint_threshold) {
-                pit->second.wants_checkpoint = true;
-                parent_forked                = true;
+        if (!import_limits.empty() && depth >= import_limits[t] + delay) continue;
+        if (depth >= delay && published == depth - delay &&
+            (!tail.empty() || !owns_block(published))) {
+            const auto page = published++;
+            const auto slot = tail.empty() ? SlotRef{} : tail.pop_front();
+            if (page < seq.track_window_begin[t]) {
+                retire_slot(slot, fence);
+                continue;
             }
-            impl_->refresh_node(parent_id);
+            ++node.track_active_refs[t];
+            ++node.total_track_active_refs;
+            if (slot.valid()) {
+                auto& dst =
+                    slot.tier == StorageTier::Device ? node.device_blocks[t] : node.host_blocks[t];
+                if (dst.valid()) {
+                    retire_slot(slot, fence);
+                    emit_page_write(patch, seq.row, t, page, dst);
+                } else {
+                    dst = slot;
+                    register_slot_owner(slot, SlotOwner{SlotOwner::Kind::NodeBlock, node.id, t});
+                }
+            }
         }
+
+        // Only the first B-lag positions belong to this key. The final positions are
+        // overwritten on continuation, even if a packed prefill already populated them.
+        if (!delay || !patch || published != depth || tail.empty() || !tail.front().valid())
+            continue;
+        const auto i = template_slot[t];
+        if (node.device_blocks[i].valid() || node.host_blocks[i].valid()) continue;
+        const auto snapshot = alloc_track_slot_raw(StorageTier::Device, t);
+        if (!snapshot) continue; // Still usable as an ancestor, never as a fork tip.
+        const auto src        = tail.front();
+        node.device_blocks[i] = *snapshot;
+        // Publication queues work after the already-issued flights covered by fence.
+        // Preserve both endpoints through that patch even on immediate dedup or release.
+        const auto epoch = fence.compute_epoch ? fence.compute_epoch + 1 : 0;
+        register_slot_owner(src, SlotOwner{SlotOwner::Kind::SeqTail, seq.id, depth, epoch});
+        register_slot_owner(*snapshot, SlotOwner{SlotOwner::Kind::NodeBlock, node.id, i, epoch});
+        patch->record_ops.push_back(RecordOp{RecordOp::Kind::RelocatePage, src.tier, snapshot->tier,
+                                             t, src.byte_offset, snapshot->byte_offset, src.bytes});
     }
-
-    seq.pinned_nodes.push_back(nid);
-    impl_->refresh_node(nid);
-    if (has_dev_block) impl_->record_delta(PrefixDeltaKind::Add, StorageTier::Device, key);
-    if (has_host_block) impl_->record_delta(PrefixDeltaKind::Add, StorageTier::Host, key);
-
-    res.node_id          = nid;
-    res.deduplicated     = false;
-    res.wants_checkpoint = parent_forked;
+    refresh_node(node.id);
+    touch_node_lrus(node.id);
+    if (!res.deduplicated) {
+        if (node.has_any_device_block())
+            record_delta(PrefixDeltaKind::Add, StorageTier::Device, key);
+        if (node.has_any_host_block()) record_delta(PrefixDeltaKind::Add, StorageTier::Host, key);
+    }
     return res;
 }
 
@@ -1708,7 +1721,9 @@ void ContextStore::release_sequence(SequenceId seq_id, RetirementFence fence) {
     for (std::size_t b = seq.pinned_nodes.size(); b-- > 0;) {
         const NodeId nid = seq.pinned_nodes[b];
         for (std::uint32_t t = 0; t < tc; ++t) {
-            if (b < seq.track_window_begin[t] || b >= seq.published_track_blocks[t]) continue;
+            if (b < seq.track_window_begin[t] ||
+                b >= seq.published_track_blocks[t] + impl_->seal_delay(t))
+                continue;
             impl_->retire_node_ref(nid, DeferredRefKind::TrackActive, t, fence);
         }
     }
@@ -1764,19 +1779,19 @@ ImportKvMatch ContextStore::match_kv_prefix_for_import(
         if (it == impl_->children_index.end()) break;
         const NodeId nid    = it->second;
         const PrefixNode& n = impl_->nodes.at(nid);
-        if (impl_->owns_block(b)) {
-            bool all_ready = true;
-            for (std::uint32_t t : req_ts) {
-                const StorageTier native = impl_->native_tier_for_track(t);
-                const SlotRef& s =
-                    (native == StorageTier::Device) ? n.device_blocks[t] : n.host_blocks[t];
-                if (!s.valid()) {
-                    all_ready = false;
-                    break;
-                }
+        bool all_ready      = true;
+        for (std::uint32_t t : req_ts) {
+            const auto delay = impl_->seal_delay(t);
+            if (b < delay || !impl_->owns_block(b - delay)) continue;
+            const auto& slots = impl_->native_tier_for_track(t) == StorageTier::Device
+                                    ? n.device_blocks
+                                    : n.host_blocks;
+            if (!slots[t].valid()) {
+                all_ready = false;
+                break;
             }
-            if (!all_ready) break;
         }
+        if (!all_ready) break;
         out.node_ids.push_back(nid);
         parent = nid;
     }
@@ -1820,10 +1835,19 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
         }
         const StorageTier native = impl_->native_tier_for_track(t);
         std::uint32_t skip_t     = 0;
-        const std::uint32_t cap  = std::min<std::uint32_t>(match.matched_blocks, target_track_blocks[t]);
+        // Only skip sealed pages. The sender's private frontier always arrives via PD.
+        const auto delay = impl_->seal_delay(t);
+        const auto cap   = std::min(match.matched_blocks ? match.matched_blocks - delay : 0U,
+                                  target_track_blocks[t]);
+        if (delay && match.matched_blocks) {
+            auto& root = impl_->nodes.at(match.node_ids.front());
+            ++root.track_active_refs[t];
+            ++root.total_track_active_refs;
+            impl_->refresh_node(root.id);
+        }
         while (skip_t < cap) {
             if (skip_t >= seq.track_window_begin[t] && impl_->owns_block(skip_t)) {
-                const PrefixNode& n = impl_->nodes.at(match.node_ids[skip_t]);
+                const PrefixNode& n = impl_->nodes.at(match.node_ids[skip_t + delay]);
                 const SlotRef& s =
                     (native == StorageTier::Device) ? n.device_blocks[t] : n.host_blocks[t];
                 if (!s.valid()) break;
@@ -1836,7 +1860,7 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
         out.tracks[t].blocks.reserve(target_track_blocks[t]);
 
         for (std::uint32_t b = 0; b < skip_t; ++b) {
-            const NodeId nid = match.node_ids[b];
+            const NodeId nid = match.node_ids[b + delay];
             PrefixNode& n    = impl_->nodes.at(nid);
             if (b < seq.track_window_begin[t]) {
                 out.tracks[t].blocks.push_back(SlotRef{});
@@ -1928,140 +1952,15 @@ void ContextStore::finalize_pd_import_sequence(
 
     seq.importing = false;
 
-    for (std::uint32_t b = 0; b < seq.pinned_nodes.size(); ++b) {
-        const NodeId nid = seq.pinned_nodes[b];
-        PrefixNode& n    = impl_->nodes.at(nid);
-        bool touched     = false;
-        for (std::uint32_t t = 0; t < tc; ++t) {
-            if (b >= publish_blocks_per_track[t]) continue;
-            if (seq.published_track_blocks[t] != b || seq.tail_blocks[t].empty()) continue;
-            const SlotRef tail            = seq.tail_blocks[t].pop_front();
-            seq.published_track_blocks[t] = b + 1U;
-            if (b < seq.track_window_begin[t]) {
-                if (tail.valid()) impl_->retire_slot(tail, dedup_fence);
-                continue;
-            }
-            ++n.track_active_refs[t];
-            ++n.total_track_active_refs;
-            touched = true;
-            if (!tail.valid()) continue;
-            const StorageTier native = impl_->native_tier_for_track(t);
-            auto& dst_slots = (native == StorageTier::Device) ? n.device_blocks : n.host_blocks;
-            if (dst_slots[t].valid()) {
-                impl_->retire_slot(tail, dedup_fence);
-                impl_->emit_page_write(patch, seq.row, t, b, dst_slots[t]);
-            } else {
-                dst_slots[t] = tail;
-                impl_->register_slot_owner(tail, SlotOwner{SlotOwner::Kind::NodeBlock, nid, b});
-            }
-        }
-        if (touched) {
-            impl_->refresh_node(nid);
-            impl_->touch_node_lrus(nid);
+    std::uint32_t max_pub = 0;
+    for (std::uint32_t t = 0; t < tc; ++t) {
+        if (publish_blocks_per_track[t]) {
+            max_pub = std::max(max_pub, publish_blocks_per_track[t] + impl_->seal_delay(t));
         }
     }
-
-    std::uint32_t max_pub = 0;
-    for (std::uint32_t t = 0; t < tc; ++t) { max_pub = std::max(max_pub, publish_blocks_per_track[t]); }
-    max_pub = std::min<std::uint32_t>(max_pub, static_cast<std::uint32_t>(full_block_keys.size()));
-
-    for (std::uint32_t b = static_cast<std::uint32_t>(seq.pinned_nodes.size()); b < max_pub; ++b) {
-        SmallVector<SlotRef, 4> pulled;
-        pulled.resize(tc);
-        SmallVector<std::uint8_t, 4> advancing;
-        advancing.assign(tc, 0);
-        for (std::uint32_t t = 0; t < tc; ++t) {
-            if (b >= publish_blocks_per_track[t]) continue;
-            if (seq.published_track_blocks[t] == b && !seq.tail_blocks[t].empty()) {
-                pulled[t]    = seq.tail_blocks[t].pop_front();
-                advancing[t] = 1;
-            } else if (seq.published_track_blocks[t] == b && !impl_->owns_block(b)) {
-                advancing[t] = 1;
-            }
-        }
-
-        const NodeId parent_id = seq.pinned_nodes.empty() ? kInvalidId : seq.pinned_nodes.back();
-        const auto existing    = impl_->children_index.find(ParentChildKey{parent_id, full_block_keys[b]});
-        if (existing != impl_->children_index.end()) {
-            const NodeId nid = existing->second;
-            PrefixNode& n    = impl_->nodes.at(nid);
-            for (std::uint32_t t = 0; t < tc; ++t) {
-                if (!advancing[t]) continue;
-                seq.published_track_blocks[t] = b + 1U;
-                if (b < seq.track_window_begin[t]) {
-                    if (pulled[t].valid()) impl_->retire_slot(pulled[t], dedup_fence);
-                    continue;
-                }
-                ++n.track_active_refs[t];
-                ++n.total_track_active_refs;
-                if (!pulled[t].valid()) continue;
-                const StorageTier native = impl_->native_tier_for_track(t);
-                auto& dst_slots = (native == StorageTier::Device) ? n.device_blocks : n.host_blocks;
-                if (dst_slots[t].valid()) {
-                    impl_->retire_slot(pulled[t], dedup_fence);
-                    impl_->emit_page_write(patch, seq.row, t, b, dst_slots[t]);
-                } else {
-                    dst_slots[t] = pulled[t];
-                    impl_->register_slot_owner(pulled[t],
-                                               SlotOwner{SlotOwner::Kind::NodeBlock, nid, b});
-                }
-            }
-            seq.pinned_nodes.push_back(nid);
-            impl_->refresh_node(nid);
-            impl_->touch_node_lrus(nid);
-            continue;
-        }
-
-        const NodeId nid = impl_->next_node_id++;
-        PrefixNode node;
-        node.id               = nid;
-        node.parent_id        = parent_id;
-        node.key              = full_block_keys[b];
-        node.depth            = b;
-        node.last_access_tick = ++impl_->access_clock;
-        node.device_blocks.resize(tc);
-        node.host_blocks.resize(tc);
-        node.track_active_refs.assign(tc, 0);
-        node.total_track_active_refs = 0;
-
-        bool has_dev  = false;
-        bool has_host = false;
-        for (std::uint32_t t = 0; t < tc; ++t) {
-            if (!advancing[t]) continue;
-            seq.published_track_blocks[t] = b + 1U;
-            if (b < seq.track_window_begin[t]) {
-                if (pulled[t].valid()) impl_->retire_slot(pulled[t], dedup_fence);
-                continue;
-            }
-            node.track_active_refs[t] = 1;
-            ++node.total_track_active_refs;
-            if (!pulled[t].valid()) continue;
-            if (pulled[t].tier == StorageTier::Device) {
-                node.device_blocks[t] = pulled[t];
-                has_dev               = true;
-            } else {
-                node.host_blocks[t] = pulled[t];
-                has_host            = true;
-            }
-            impl_->register_slot_owner(pulled[t], SlotOwner{SlotOwner::Kind::NodeBlock, nid, b});
-        }
-
-        impl_->nodes.emplace(nid, std::move(node));
-        impl_->children_index.emplace(ParentChildKey{parent_id, full_block_keys[b]}, nid);
-        if (parent_id != kInvalidId) {
-            if (auto pit = impl_->nodes.find(parent_id); pit != impl_->nodes.end()) {
-                ++pit->second.child_count;
-                if (impl_->config.fork_checkpoint_threshold > 0 &&
-                    pit->second.child_count >= impl_->config.fork_checkpoint_threshold) {
-                    pit->second.wants_checkpoint = true;
-                }
-                impl_->refresh_node(parent_id);
-            }
-        }
-        seq.pinned_nodes.push_back(nid);
-        impl_->refresh_node(nid);
-        if (has_dev) impl_->record_delta(PrefixDeltaKind::Add, StorageTier::Device, full_block_keys[b]);
-        if (has_host) impl_->record_delta(PrefixDeltaKind::Add, StorageTier::Host, full_block_keys[b]);
+    for (std::uint32_t b = 0; b < max_pub && b < full_block_keys.size(); ++b) {
+        impl_->publish_block(seq, b, full_block_keys[b], dedup_fence, patch,
+                             publish_blocks_per_track);
     }
 }
 
@@ -2075,7 +1974,8 @@ std::optional<SlotRef> ContextStore::sequence_block(SequenceId seq_id, std::uint
     const std::uint32_t pub_b = seq.published_track_blocks[track_id];
     if (block_index < pub_b) {
         if (block_index < seq.track_window_begin[track_id]) return std::nullopt;
-        const auto nit = impl_->nodes.find(seq.pinned_nodes[block_index]);
+        const auto nit =
+            impl_->nodes.find(seq.pinned_nodes[block_index + impl_->seal_delay(track_id)]);
         if (nit == impl_->nodes.end()) return std::nullopt;
         const StorageTier tier = impl_->native_tier_for_track(track_id);
         const SlotRef s        = (tier == StorageTier::Device) ? nit->second.device_blocks[track_id]

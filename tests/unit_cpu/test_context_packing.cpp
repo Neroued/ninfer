@@ -308,6 +308,19 @@ TEST_CASE("kv_abi_fingerprint strictly differentiates dtype, quant format, geome
     fp16_s.paged_tracks[0].planes[0].dtype = DType::FP16;
     CHECK(compile_schema(bf16_s).kv_abi_fingerprint != compile_schema(fp16_s).kv_abi_fingerprint);
 
+    for (const auto logical : {ninfer::Hash128{}, ninfer::Hash128{7, 13}}) {
+        auto shifted                 = base;
+        shifted.logical_abi_override = logical;
+        auto& track                  = shifted.paged_tracks.back();
+        const auto unshifted         = compile_schema(shifted);
+        track.frontier_lag_tokens    = 1;
+        const auto compiled          = compile_schema(shifted);
+        CHECK(compiled.kv_abi_fingerprint != unshifted.kv_abi_fingerprint);
+        if (logical != ninfer::Hash128{}) CHECK(compiled.logical_abi_fingerprint == logical);
+        track.frontier_lag_tokens = track.block_tokens;
+        CHECK_THROWS_AS((void)compile_schema(shifted), std::invalid_argument);
+    }
+
     auto quant_changed = base;
     quant_changed.paged_tracks[0].planes[0].quant = KvQuantFormat::Int8Group64F16;
     CHECK(compile_schema(quant_changed).kv_abi_fingerprint != fp_base);

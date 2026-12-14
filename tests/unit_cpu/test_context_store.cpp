@@ -494,13 +494,210 @@ TEST_CASE("Multi-track Main + MTP KV supports independent frontiers and per-trac
     check_capacity_invariant(store.capacity().device);
 }
 
+TEST_CASE("Shifted KV and index pages seal under the successor key and fork privately") {
+    ContextSchema schema;
+    schema.paged_tracks = {
+        {"main", TrackResidency::DeviceResident, 64, 0, 256, {}, 4096},
+        {"draft", TrackResidency::DeviceResident, 64, 0, 256, {}, 2048, 1},
+        {"index", TrackResidency::DeviceResident, 64, 0, 256, {}, 512, 1},
+    };
+    const auto layout = compile_schema(schema);
+    for (const auto cp : {1U, 2U}) {
+        for (unsigned rank = 0; rank < cp; ++rank) {
+            CAPTURE(cp);
+            CAPTURE(rank);
+            ContextStore store(layout, {.device_arena_bytes = 32 * kMiB,
+                                        .host_arena_bytes   = 32 * kMiB,
+                                        .cp_rank            = rank,
+                                        .cp_size            = cp});
+            auto tokens     = make_tokens(128);
+            const auto keys = store.compute_prefix_keys(0, tokens);
+            tokens[64] += 1;
+            const auto other = store.compute_prefix_keys(0, tokens);
+            ContextStepPatch patch;
+            const auto cold = [&] {
+                const auto seq = store.create_sequence();
+                REQUIRE(store.attach_prefix(seq, {}, &patch));
+                const std::uint32_t target[] = {2, 2, 2};
+                REQUIRE(store.prepare_step(seq, target, StateStepAction::Normal, patch));
+                store.commit_step(seq);
+                return seq;
+            };
+            const auto a = cold(), b = cold();
+            const auto first = store.publish_full_block(a, 0, keys[0], {}, &patch);
+            REQUIRE(store.publish_full_block(b, 0, other[0], {}, &patch).deduplicated);
+            const auto fork = [&](unsigned blocks) {
+                auto match = store.match_prefix({keys.data(), blocks}, false);
+                REQUIRE(match.matched_blocks == blocks);
+                const auto seq = store.create_sequence();
+                patch.clear();
+                REQUIRE(store.attach_prefix(seq, match, &patch));
+                CHECK(patch.record_ops.size() == (rank == (blocks - 1) % cp ? 2U : 0U));
+                CHECK(store.sequence_block(seq, 0, 0) ==
+                      store.node_block(match.node_ids.front(), 0, StorageTier::Device));
+                for (auto t : {1U, 2U}) {
+                    CHECK(store.sequence_published_blocks(seq, t) == blocks - 1);
+                    if (blocks > 1) {
+                        CHECK(store.sequence_block(seq, t, 0) ==
+                              store.node_block(match.node_ids.back(), t, StorageTier::Device));
+                    }
+                    const auto dst = store.sequence_block(seq, t, blocks - 1);
+                    if (rank != (blocks - 1) % cp) {
+                        CHECK_FALSE(dst);
+                        continue;
+                    }
+                    REQUIRE(dst);
+                    CHECK(dst != store.sequence_block(a, t, blocks - 1));
+                    CHECK(dst != store.sequence_block(b, t, blocks - 1));
+                    const auto& op = patch.record_ops[t - 1];
+                    CHECK(op.kind == RecordOp::Kind::RelocatePage);
+                    CHECK(op.dst_byte_offset == dst->byte_offset);
+                    CHECK(op.src_byte_offset != dst->byte_offset);
+                    CHECK(op.bytes == dst->bytes);
+                    CHECK(std::ranges::find(patch.device_page_writes,
+                                            PageTableWrite{t, store.table_row(seq), blocks - 1,
+                                                           dst->device_page_offset()}) !=
+                          patch.device_page_writes.end());
+                }
+                return seq;
+            };
+            const auto c = fork(1);
+            const auto d = fork(1);
+            for (auto t : {1U, 2U}) {
+                if (rank) continue;
+                CHECK(store.sequence_block(a, t, 0) != store.sequence_block(b, t, 0));
+                CHECK(store.sequence_block(c, t, 0) != store.sequence_block(d, t, 0));
+            }
+            const auto second = store.publish_full_block(a, 1, keys[1], {}, &patch);
+            CHECK_FALSE(store.publish_full_block(b, 1, other[1], {}, &patch).deduplicated);
+            const auto e = fork(2);
+            const auto f = cold();
+            REQUIRE(store.publish_full_block(f, 0, keys[0], {}, &patch).deduplicated);
+            REQUIRE(store.publish_full_block(f, 1, keys[1], {}, &patch).deduplicated);
+            for (auto t : {1U, 2U}) {
+                CHECK(store.sequence_block(a, t, 0) == store.sequence_block(f, t, 0));
+                if (!rank) CHECK(store.sequence_block(a, t, 0) != store.sequence_block(b, t, 0));
+            }
+            const auto frontier = store.sequence_block(e, 1, 1);
+            const auto exported = store.export_sequence_context(e, {1, 1});
+            CHECK(exported.tracks[1].published_blocks == 1);
+            CHECK(exported.tracks[1].blocks[1] == frontier.value_or(SlotRef{}));
+            const std::uint32_t target[]    = {2, 2, 2};
+            const std::uint32_t published[] = {2, 1, 1};
+            auto imported = store.begin_pd_import_sequence(store.match_kv_prefix_for_import(keys),
+                                                           target, false, &patch);
+            REQUIRE(imported);
+            CHECK(imported->tracks[1].published_blocks == 1);
+            store.finalize_pd_import_sequence(imported->seq_id, keys, published, {}, &patch);
+            CHECK(store.sequence_block(imported->seq_id, 1, 0) == store.sequence_block(a, 1, 0));
+            if (frontier) CHECK(store.sequence_block(imported->seq_id, 1, 1) != frontier);
+            for (const auto seq : {a, b, c, d, e, f, imported->seq_id}) store.release_sequence(seq);
+            store.release_remote_reader(exported.lease_id);
+            CHECK(store.capacity().device.pinned_bytes == 0);
+            for (const auto nid : {first.node_id, second.node_id}) {
+                if (nid == first.node_id && rank) continue;
+                const auto demote = store.begin_demote_to_host(nid, MigrationTarget::PagedBlock);
+                REQUIRE(demote);
+                store.complete_demote_to_host(demote->id, {}, true);
+                CHECK(store.match_prefix(keys, false).matched_blocks < 2);
+                CHECK(store.match_prefix(keys, true).matched_blocks == 2);
+                const auto promote =
+                    store.begin_promote_to_device(nid, MigrationTarget::PagedBlock);
+                REQUIRE(promote);
+                CHECK(promote->copies.size() == demote->copies.size());
+                store.complete_promote_to_device(promote->id, {}, &patch);
+            }
+            store.release_sequence(fork(2));
+            (void)store.evict_to_free(StorageTier::Device, 32 * kMiB);
+            (void)store.evict_to_free(StorageTier::Host, 32 * kMiB);
+            CHECK(store.node_count() == 0);
+            CHECK(store.capacity().device.live_bytes == 0);
+            CHECK(store.capacity().host.live_bytes == 0);
+        }
+    }
+}
+
+TEST_CASE("A missing shifted template prevents tip reuse but permits deeper sealed hits") {
+    ContextSchema schema;
+    schema.paged_tracks = {
+        {"main", TrackResidency::DeviceResident, 64, 0, 256, {}, 4096},
+        {"draft", TrackResidency::DeviceResident, 64, 0, 256, {}, 2048, 1},
+    };
+    ContextStore store(compile_schema(schema), {.device_arena_bytes = 16 * kMiB});
+    const auto keys = store.compute_prefix_keys(0, make_tokens(128));
+    const auto seq  = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch));
+    const std::uint32_t target[] = {2, 2};
+    REQUIRE(store.prepare_step(seq, target, StateStepAction::Normal, patch));
+    store.commit_step(seq);
+    (void)store.publish_full_block(seq, 0, keys[0]);
+    CHECK(store.match_prefix(keys).matched_blocks == 0);
+    (void)store.publish_full_block(seq, 1, keys[1], {3, 0, 0}, &patch);
+    CHECK(store.match_prefix(keys).matched_blocks == 2);
+    store.release_sequence(seq, {3, 0, 0});
+    (void)store.advance_completed_epochs({3, 0, 0});
+    (void)store.evict_to_free(StorageTier::Device, 16 * kMiB);
+    CHECK(store.capacity().device.retiring_bytes == 4096);
+    (void)store.advance_completed_epochs({4, 0, 0});
+    CHECK(store.capacity().device.live_bytes == 0);
+    CHECK(store.capacity().device.retiring_bytes == 0);
+}
+
+TEST_CASE("Shifted frontier allocation rolls back atomically under device pressure") {
+    ContextSchema schema;
+    schema.paged_tracks = {
+        {"main", TrackResidency::DeviceResident, 64, 0, 256, {}, kChunkBytes},
+        {"draft", TrackResidency::DeviceResident, 64, 0, 256, {}, kChunkBytes, 1},
+        {"index", TrackResidency::DeviceResident, 64, 0, 256, {}, kChunkBytes, 1},
+    };
+    schema.state_image =
+        StateImageSpec{"state", StatePersistence::Durable, 0, 256, {}, kChunkBytes};
+    ContextStore store(compile_schema(schema), {.device_arena_bytes = 7 * kChunkBytes});
+    const auto keys = store.compute_prefix_keys(0, make_tokens(64));
+    const auto seq  = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch));
+    const std::uint32_t target[] = {1, 1, 1};
+    REQUIRE(store.prepare_step(seq, target, StateStepAction::Normal, patch));
+    store.commit_step(seq);
+    const auto pub = store.publish_full_block(seq, 0, keys.front(), {}, &patch);
+    REQUIRE(store.capacity().device.live_bytes == 6 * kChunkBytes);
+    SUBCASE("Without state, both templates can be reclaimed even while the writer is active") {
+        CHECK(store.capacity().device.evictable_bytes == 2 * kChunkBytes);
+        CHECK(store.evict_to_free(StorageTier::Device, 2 * kChunkBytes) == 2 * kChunkBytes);
+        REQUIRE(store.publish_state_checkpoint(seq, pub.node_id));
+        CHECK(store.match_prefix(keys).matched_blocks == 0);
+        CHECK(store.sequence_block(seq, 1, 0).has_value());
+        store.release_sequence(seq);
+    }
+    SUBCASE("Only one destination fits until the writer releases its private pages") {
+        REQUIRE(store.publish_state_checkpoint(seq, pub.node_id));
+        const auto match = store.match_prefix(keys);
+        REQUIRE(match.matched_blocks == 1);
+        const auto fork = store.create_sequence();
+        patch.clear();
+        CHECK_FALSE(store.attach_prefix(fork, match, &patch));
+        CHECK(patch.empty());
+        CHECK(store.capacity().device.live_bytes == 6 * kChunkBytes);
+        store.release_sequence(seq);
+        REQUIRE(store.attach_prefix(fork, match, &patch));
+        CHECK(patch.record_ops.size() == 2);
+        store.release_sequence(fork);
+    }
+    (void)store.evict_to_free(StorageTier::Device, 7 * kChunkBytes);
+    CHECK(store.capacity().device.live_bytes == 0);
+    CHECK(store.node_count() == 0);
+}
+
 TEST_CASE("Randomized 8000-step hybrid fuzz preserves exact accounting, SWA, HostDirect, waterline, migrations, and zero-leak drain") {
     ContextSchema s;
     s.model_id = "hybrid_fuzz_full";
     s.paged_tracks = {
         {"full_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 128 * kKiB},
-        {"swa_kv",  TrackResidency::DeviceResident, 16, 3, 256, {},  64 * kKiB},
-        {"host_kv", TrackResidency::HostDirect,     16, 0, 256, {},  64 * kKiB},
+        {"swa_kv", TrackResidency::DeviceResident, 16, 3, 256, {}, 64 * kKiB},
+        {"host_kv", TrackResidency::HostDirect, 16, 0, 256, {}, 64 * kKiB},
+        {"draft", TrackResidency::DeviceResident, 16, 0, 256, {}, 32 * kKiB, 1},
     };
     s.state_image = StateImageSpec{"state", StatePersistence::Durable, 0, 256, {}, 2 * kMiB};
     const auto schema = compile_schema(s);
@@ -589,7 +786,7 @@ TEST_CASE("Randomized 8000-step hybrid fuzz preserves exact accounting, SWA, Hos
     auto validate_patch = [&](const ContextStepPatch& patch) {
         for (const auto& w : patch.device_page_writes) {
             REQUIRE(w.table_row < cfg.max_active_seqs);
-            REQUIRE(w.track_id < 2);
+            REQUIRE((w.track_id < 2 || w.track_id == 3));
             if (w.offset.valid()) {
                 REQUIRE(w.offset.bytes() < cfg.device_arena_bytes);
                 REQUIRE((w.offset.bytes() % 256) == 0);
@@ -647,7 +844,7 @@ TEST_CASE("Randomized 8000-step hybrid fuzz preserves exact accounting, SWA, Hos
             const std::uint32_t add  = (rng() % 3 == 0) ? 2U : 1U;
             const std::uint32_t target = std::min<std::uint32_t>(
                 kChainBlks, std::max({cur0, cur1, cur2}) + add);
-            const std::uint32_t targets[3] = {target, target, target};
+            const std::uint32_t targets[4] = {target, target, target, target};
             const bool want_ckpt           = (rng() % 4 == 0);
 
             ContextStepPatch patch;

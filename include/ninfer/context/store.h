@@ -138,6 +138,8 @@ public:
     // Active sequence lifecycle (single active StateImage slot + stable table_row).
     [[nodiscard]] SequenceId create_sequence();
 
+    // A local shifted frontier needs a patch to copy its immutable template into a
+    // writable tail. Allocation failure leaves the sequence available for retry.
     [[nodiscard]] std::optional<AttachResult>
     attach_prefix(SequenceId seq, const PrefixMatch& match, ContextStepPatch* patch = nullptr);
 
@@ -170,7 +172,10 @@ public:
     allocate_tail_block(SequenceId seq, std::uint32_t track_id = 0,
                         ContextStepPatch* patch = nullptr);
 
-    // Publishes one completed block across all tracks whose tail covers block_index.
+    // Publishes one completed main block. Shifted tracks seal the preceding page and
+    // keep this page private. With a patch, snapshot it for future forks when space
+    // permits. A nonzero compute fence covers already issued flights; submit the
+    // resulting copy in the next compute patch, before any dependent page-table use.
     [[nodiscard]] BlockPublishResult
     publish_full_block(SequenceId seq, std::uint32_t block_index, PrefixKey key,
                        RetirementFence dedup_fence = {}, ContextStepPatch* patch = nullptr);

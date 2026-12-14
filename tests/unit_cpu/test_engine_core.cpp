@@ -1,3 +1,4 @@
+#include "ninfer/media/acquire.h"
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/runtime.h"
 #include "ninfer/core/task_pool.h"
@@ -596,6 +597,7 @@ TEST_CASE("EngineCore isolates grammar mask and acceptance errors within a live 
             for (const auto& ev : engine.poll_events()) {
                 if (ev.request_id == failed) {
                     CHECK(ev.new_tokens.empty());
+                    if (ev.admitted) continue;
                     REQUIRE(ev.finished);
                     CHECK(ev.finish_reason == FinishReason::Error);
                     CHECK_FALSE(ev.error.empty());
@@ -1385,7 +1387,7 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         // Prompt exceeding max_context_tokens MUST throw on submit.
         RequestSpec too_long;
         too_long.prompt_tokens = std::vector<TokenId>(65, 1);
-        CHECK_THROWS_AS((void)engine.submit(std::move(too_long)), std::invalid_argument);
+        CHECK_THROWS_AS((void)engine.submit(std::move(too_long)), ninfer::RequestError);
 
         // Submit r1 and complete its prefill so it enters Decode.
         RequestSpec r1;
@@ -4724,4 +4726,140 @@ TEST_CASE("Pre-PD EngineCore: unlimited max_output_tokens=0, min_tokens, reset_p
         }
         CHECK(err_cnt == 2);
     }
+}
+
+TEST_CASE("KV frontier permits a final sample and publishes admission usage before output") {
+    for (const auto prompt : {32U, 31U, 30U}) {
+        CAPTURE(prompt);
+        EngineConfig cfg;
+        cfg.model_spec.context_schema         = make_kv_only_schema();
+        cfg.model_spec.vocab_size             = 257;
+        cfg.model_spec.max_context_tokens     = 32;
+        cfg.context_config.device_arena_bytes = 8ULL << 20;
+        MockExecutionBackend backend;
+        backend.sample_final_prefill   = true;
+        backend.completion_delay_polls = 2;
+        EngineCore core(cfg, backend);
+        for (int run = 0; run < 2; ++run) {
+            RequestSpec spec;
+            spec.prompt_tokens.assign(prompt, 7);
+            spec.max_output_tokens = prompt == 30 ? 0 : 2;
+            const auto id          = core.submit(std::move(spec));
+            unsigned admissions = 0, delivered = 0;
+            bool finished = false;
+            for (int i = 1; i <= 48 && !finished; ++i) {
+                (void)core.tick(100 * run + i);
+                for (const auto& ev : core.poll_events()) {
+                    CHECK(ev.request_id == id);
+                    CHECK(ev.prompt_tokens == prompt);
+                    CHECK(ev.cached_prompt_tokens == (run ? 16 : 0));
+                    if (ev.admitted) ++admissions;
+                    CHECK(admissions == 1);
+                    delivered += ev.new_tokens.size();
+                    if (ev.finished) {
+                        finished = true;
+                        CHECK(ev.finish_reason == FinishReason::Length);
+                    }
+                }
+            }
+            CHECK(finished);
+            CHECK(delivered == 33 - prompt);
+        }
+        for (const auto& env : backend.submitted_envelopes)
+            for (const auto& cmd : env.replica_commands)
+                for (const auto& work : cmd.work) CHECK(work.token_offset + work.token_count <= 32);
+    }
+}
+
+TEST_CASE("Pending admission limits, timeout boundary, and typed reasoning rejections") {
+    using ninfer::RequestError;
+    using ninfer::RequestErrorKind;
+    for (bool count : {true, false}) {
+        EngineConfig cfg;
+        cfg.model_spec.context_schema         = make_kv_only_schema();
+        cfg.model_spec.vocab_size             = 257;
+        cfg.model_spec.max_context_tokens     = 32;
+        cfg.context_config.device_arena_bytes = 8ULL << 20;
+        cfg.max_pending_requests              = count ? 1 : 0;
+        cfg.max_pending_prompt_tokens         = count ? 0 : 32;
+        cfg.pending_queue_timeout_ns          = 50;
+        MockExecutionBackend backend;
+        EngineCore core(cfg, backend);
+        core.pause_drain();
+        RequestSpec spec;
+        spec.prompt_tokens.assign(32, 7);
+        spec.arrival_ns            = 100;
+        spec.multimodal_host_guard = std::make_shared<int>(1);
+        std::weak_ptr<void> guard  = spec.multimodal_host_guard;
+        const auto pending         = core.submit(std::move(spec));
+        for (auto kind :
+             {RequestErrorKind::Overloaded, RequestErrorKind::ThinkingBudgetCapacityInsufficient}) {
+            try {
+                RequestSpec next;
+                next.prompt_tokens = {1};
+                if (kind == RequestErrorKind::ThinkingBudgetCapacityInsufficient) {
+                    next.prompt_tokens.resize(32);
+                    next.thinking_budget = 1;
+                }
+                (void)core.submit(std::move(next));
+                FAIL("submission should be rejected");
+            } catch (const RequestError& e) { CHECK(e.kind() == kind); }
+        }
+        (void)core.tick(149);
+        CHECK(core.poll_events().empty());
+        CHECK_FALSE(guard.expired());
+        (void)core.tick(150);
+        const auto events = core.poll_events();
+        REQUIRE(events.size() == 1);
+        CHECK(events.front().request_id == pending);
+        CHECK(events.front().finish_reason == FinishReason::Error);
+        CHECK(events.front().error_kind == RequestErrorKind::QueueTimeout);
+        CHECK(guard.expired());
+        CHECK(backend.submitted_envelopes.empty());
+        RequestSpec missing;
+        missing.prompt_tokens   = {1, 2};
+        missing.thinking_budget = 2;
+        try {
+            (void)core.submit(std::move(missing));
+            FAIL("budget requires grammar enforcement");
+        } catch (const RequestError& ex) {
+            CHECK(ex.kind() == RequestErrorKind::ThinkingBudgetCapacityInsufficient);
+        }
+        RequestSpec accepted;
+        accepted.prompt_tokens = {1, 2};
+        CHECK(core.cancel(core.submit(std::move(accepted))));
+    }
+}
+
+TEST_CASE("Prefill relinquishes staging and keeps replay registrations until final release") {
+    using namespace ninfer::media;
+    EngineConfig cfg;
+    cfg.model_spec.context_schema         = make_kv_only_schema();
+    cfg.model_spec.vocab_size             = 257;
+    cfg.context_config.device_arena_bytes = 8ULL << 20;
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+    EngineCore core(cfg, backend);
+    VisionHostBudget budget(128);
+    RequestSpec spec;
+    spec.prompt_tokens.assign(20, 7);
+    spec.multimodal_slices         = {{1, {42, 1}, 0, 4, 8}};
+    spec.max_output_tokens         = 5;
+    auto replay                    = std::make_shared<int>(1);
+    std::weak_ptr<void> registered = replay;
+    {
+        VisionPreparation prep(budget, 64, {});
+        prep.lease->charge(128);
+        spec.multimodal_host_guard = prep.bind(std::move(replay));
+    }
+    const auto id = core.submit(std::move(spec));
+    (void)core.tick(1);
+    VisionHostBudget::Lease next(budget);
+    CHECK_THROWS_AS(next.charge(128), ninfer::RequestError);
+    (void)core.tick(2);
+    CHECK_NOTHROW(next.charge(128));
+    CHECK_FALSE(registered.expired());
+    CHECK(core.cancel(id));
+    for (unsigned i = 3; i < 10 && !registered.expired(); ++i) (void)core.tick(i);
+    CHECK(registered.expired());
 }

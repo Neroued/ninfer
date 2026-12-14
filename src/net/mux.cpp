@@ -472,6 +472,7 @@ struct MuxClientIoHolder {
 
     void register_session(const std::shared_ptr<MuxSession>& s) {
         std::lock_guard lk(mu);
+        std::erase_if(live_sessions, [](const auto& s) { return s.expired(); });
         live_sessions.push_back(s);
     }
 

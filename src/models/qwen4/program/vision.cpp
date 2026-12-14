@@ -88,49 +88,12 @@ public:
         const auto pads = qwen::vision::locate_media(input);
         model::MultimodalExpandResult result;
         auto& tokens = result.expanded_tokens;
-        std::vector<Hash128> contents(pads.size());
+        auto [prompt, encoded, contents, items, grids] = qwen::vision::prepare_media_prompt(
+            input, pads, *tok_, cache_, config_, options_, options_hash_, max_unit_);
+        const auto semantic_count = input.semantic_byte_boundaries.size();
         std::vector<VisionHostEntry> entries(pads.size() + 1);
-        std::vector<qwen::vision::PreparedVisionItem> grids(pads.size());
+        for (std::size_t i = 0; i < items.size(); ++i) entries[i].item = std::move(items[i]);
         std::vector<qwen::vision::MediaTokenRun> runs;
-        for (const auto& ph : pads) {
-            const auto& ref     = input.media[ph.media_index];
-            const auto modality = ph.is_video ? qwen::vision::MediaModality::Video
-                                              : qwen::vision::MediaModality::Image;
-            const auto snapshot      = qwen::vision::read_media_snapshot(ref.uri);
-            contents[ph.media_index] = snapshot.content_hash;
-            const qwen::vision::MediaCacheKey key{snapshot.content_hash, modality, options_hash_};
-            auto& item        = entries[ph.media_index].item;
-            item              = cache_.get_or_build(key, [&] {
-                const auto& bytes = snapshot.bytes;
-                if (ph.is_video)
-                    return qwen::vision::preprocess_video_bytes(bytes, config_, options_);
-                return qwen::vision::preprocess_image_bytes(bytes, config_, options_);
-            });
-            const auto frames = static_cast<std::uint32_t>(item->grid.temporal);
-            const auto count  = item->feature_count / frames;
-            if (max_unit_ && count > max_unit_)
-                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
-                                   "Qwen4 vision unit needs " + std::to_string(count) +
-                                       " tokens, limit " + std::to_string(max_unit_),
-                                   {}, RequestErrorSource::Frontend);
-            auto& grid         = grids[ph.media_index];
-            grid.grid          = item->grid;
-            grid.modality      = item->modality;
-            grid.feature_count = item->feature_count;
-            grid.patch_count   = item->patch_count;
-            grid.timestamps    = item->timestamps;
-        }
-
-        // Timestamp text participates in BPE. Rebase cuts, literal spans and message boundaries
-        // before encoding, then expand the single encoded pad of each temporal unit.
-        auto prompt               = qwen::vision::expand_vision_prompt(input, pads, grids);
-        const auto semantic_count = prompt.markers.size();
-        for (const auto& ph : prompt.units) {
-            prompt.markers.insert(prompt.markers.end(), {ph.byte_begin, ph.byte_end});
-            prompt.cuts.insert(prompt.cuts.end(), {ph.byte_begin, ph.byte_end});
-        }
-        const auto encoded = tok_->encode_segmented_with_boundaries(
-            prompt.text, prompt.markers, prompt.cuts, {}, prompt.literals);
         std::vector<std::size_t> expanded_ends;
         std::size_t cursor = 0;
         for (std::size_t i = 0; i < prompt.units.size(); ++i) {

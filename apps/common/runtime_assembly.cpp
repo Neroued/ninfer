@@ -1,6 +1,7 @@
 #include "common/runtime_assembly.h"
 
 #include "ninfer/artifact/reader.h"
+#include "ninfer/media/acquire.h"
 #include "ninfer/text/tokenizer.h"
 
 #ifdef NINFER_HAS_MODEL_QWEN3_5
@@ -271,10 +272,10 @@ build_multimodal_hook(model::ModelInstance& instance) {
     return [mm](const protocol::CanonicalRequest&, frontend::PreparedPrompt& prepared,
                 engine::RequestSpec& rspec) {
         if (prepared.media_refs.empty()) { return; }
-        std::vector<model::MediaInput> media;
-        media.reserve(prepared.media_refs.size());
+        std::vector<model::MediaInput> inputs;
+        inputs.reserve(prepared.media_refs.size());
         for (const auto& ref : prepared.media_refs) {
-            media.push_back(model::MediaInput{
+            inputs.push_back(model::MediaInput{
                 .kind = ref.kind,
                 .uri  = ref.uri,
                 // URI hashes are router affinity hints only. The model snapshots the bytes.
@@ -289,7 +290,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
         }
         model::MultimodalExpandInput exp_in{
             .rendered_prompt          = prepared.rendered_prompt,
-            .media                    = media,
+            .media                    = inputs,
             .literal_spans            = prepared.literal_spans,
             .placeholders             = placeholders,
             .semantic_byte_boundaries = prepared.semantic_byte_boundaries,
@@ -310,7 +311,10 @@ build_multimodal_hook(model::ModelInstance& instance) {
         }
         rspec.multimodal_slices     = std::move(res.slices);
         rspec.mrope                 = res.mrope;
-        rspec.multimodal_host_guard = std::move(res.host_guard);
+        if (auto* prep = media::VisionPreparation::current())
+            rspec.multimodal_host_guard = prep->bind(std::move(res.host_guard));
+        else
+            rspec.multimodal_host_guard = std::move(res.host_guard);
     };
 }
 

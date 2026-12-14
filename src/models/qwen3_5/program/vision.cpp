@@ -359,62 +359,10 @@ public:
         const auto& vopts = model_cfg_.vision_preprocessor;
         const std::uint32_t m2 = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
 
-        // 1. Snapshot raw media bytes once per URI, hash the exact decoded snapshot, and fetch/build
-        //    preprocessed BF16 patches via bounded LRU + Singleflight cache (zero TOCTOU / empty-hash collisions).
-        std::vector<Hash128> content_hashes(input.media.size());
-        std::vector<std::shared_ptr<const qwen::vision::PreparedVisionItem>> items;
-        items.reserve(input.media.size());
-        for (std::size_t mi = 0; mi < input.media.size(); ++mi) {
-            const auto& ref     = input.media[mi];
-            const auto modality = (ref.kind == "video") ? qwen::vision::MediaModality::Video
-                                                        : qwen::vision::MediaModality::Image;
-            const auto snapshot = qwen::vision::read_media_snapshot(ref.uri);
-            content_hashes[mi]  = snapshot.content_hash;
-            const qwen::vision::MediaCacheKey key{snapshot.content_hash, modality, options_hash_};
-            auto item = media_cache_.get_or_build(key, [&]() -> qwen::vision::PreparedVisionItem {
-                if (modality == qwen::vision::MediaModality::Video) {
-                    return qwen::vision::preprocess_video_bytes(snapshot.bytes, vcfg, vopts);
-                }
-                return qwen::vision::preprocess_image_bytes(snapshot.bytes, vcfg, vopts);
-            });
-            const std::uint32_t frame_features = item->grid.patches_per_frame() / m2;
-            if (max_unit_tokens_ > 0U && frame_features > max_unit_tokens_) {
-                throw RequestError(
-                    RequestErrorKind::MediaBudgetExceeded,
-                    "MediaBudgetExceeded: single vision unit requires " +
-                        std::to_string(frame_features) +
-                        " tokens, exceeding max_vision_unit_tokens=" +
-                        std::to_string(max_unit_tokens_) +
-                        " (use a smaller resolution or increase --vision-memory-budget)",
-                    {}, RequestErrorSource::Frontend);
-            }
-            items.push_back(std::move(item));
-        }
-
-        // 3. Expand per-temporal-unit video timestamps (<X.X seconds><|vision_start|>...<|vision_end|>)
-        //    and rebase cuts, literal spans, and semantic boundaries before BPE encoding.
-        std::vector<qwen::vision::PreparedVisionItem> grid_meta;
-        grid_meta.reserve(items.size());
-        for (const auto& sp : items) {
-            qwen::vision::PreparedVisionItem meta{};
-            meta.modality           = sp->modality;
-            meta.grid               = sp->grid;
-            meta.patch_count        = sp->patch_count;
-            meta.feature_count      = sp->feature_count;
-            meta.features_per_patch = sp->features_per_patch;
-            meta.timestamps         = sp->timestamps;
-            grid_meta.push_back(std::move(meta));
-        }
-
-        auto prompt               = qwen::vision::expand_vision_prompt(input, placeholders, grid_meta);
-        const auto semantic_count = prompt.markers.size();
-        for (const auto& ph : prompt.units) {
-            prompt.markers.insert(prompt.markers.end(), {ph.byte_begin, ph.byte_end});
-            prompt.cuts.insert(prompt.cuts.end(), {ph.byte_begin, ph.byte_end});
-        }
-        const auto encoded = tok_->encode_segmented_with_boundaries(
-            prompt.text, prompt.markers, prompt.cuts, {}, prompt.literals);
-
+        auto [prompt, encoded, content_hashes, items, grid_meta] =
+            qwen::vision::prepare_media_prompt(input, placeholders, *tok_, media_cache_, vcfg,
+                                               vopts, options_hash_, max_unit_tokens_);
+        const auto semantic_count = input.semantic_byte_boundaries.size();
         const std::uint32_t bt = std::max(1U, ctx_layout_.compiled.block_tokens);
         std::vector<TokenId> expanded;
         std::vector<context::MultimodalTag> tags;

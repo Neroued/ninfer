@@ -73,5 +73,9 @@ endif()
 
 find_package(JPEG REQUIRED)
 find_package(PNG REQUIRED)
+pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
   libavformat libavcodec libavutil libswscale)
+
+# HTTP parse and body-limit failures precede the application handler.
+cmake_language(DEFER CALL target_link_libraries ninfer_net PRIVATE ninfer_protocol)

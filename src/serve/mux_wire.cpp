@@ -493,6 +493,9 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.u8(m.count_only ? 1U : 0U);
     w.u64(m.dispatch.source);
     w.u64(m.dispatch.seq);
+    w.u8(m.thinking_budget.has_value() ? 1U : 0U);
+    if (m.thinking_budget) w.u32(*m.thinking_budget);
+    w.tokens(m.reasoning_close_tokens);
     return w.take();
 }
 
@@ -523,6 +526,10 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
     m.tool_contract      = r.tool_contract();
     m.count_only         = r.u8() != 0;
     if (r.has_more()) m.dispatch = {r.u64(), r.u64()};
+    if (r.has_more()) {
+        if (r.u8()) m.thinking_budget = r.u32();
+        m.reasoning_close_tokens = r.tokens();
+    }
     return m;
 }
 
@@ -547,6 +554,7 @@ std::vector<std::byte> encode_mux_prefill_manifest(const MuxPrefillManifest& m) 
     w.u8(m.has_draft_context ? 1U : 0U);
     w.u32(m.src_replica_id);
     w.u64(m.export_seq);
+    w.u32(m.expanded_prompt_token_count);
     return w.take();
 }
 
@@ -571,6 +579,7 @@ MuxPrefillManifest decode_mux_prefill_manifest(std::span<const std::byte> data) 
     m.has_draft_context   = r.u8() != 0;
     m.src_replica_id      = r.u32();
     if (r.has_more()) m.export_seq = r.u64();
+    if (r.has_more()) m.expanded_prompt_token_count = r.u32();
     return m;
 }
 
@@ -611,6 +620,9 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.tool_contract(m.tool_contract);
     w.u8(m.count_only ? 1U : 0U);
     w.u64(m.lease_expires_in_ms);
+    w.u8(m.thinking_budget.has_value() ? 1U : 0U);
+    if (m.thinking_budget) w.u32(*m.thinking_budget);
+    w.tokens(m.reasoning_close_tokens);
     return w.take();
 }
 
@@ -650,6 +662,10 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     m.tool_contract      = r.tool_contract();
     m.count_only         = r.u8() != 0;
     if (r.has_more()) m.lease_expires_in_ms = r.u64();
+    if (r.has_more()) {
+        if (r.u8()) m.thinking_budget = r.u32();
+        m.reasoning_close_tokens = r.tokens();
+    }
     return m;
 }
 

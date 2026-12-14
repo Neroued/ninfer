@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/qwen/vision/config.h"
+#include "ninfer/media/acquire.h"
 #include "ninfer/media/decode.h"
 #include "ninfer/model/multimodal.h"
 
@@ -87,9 +88,8 @@ struct MropePositions {
     std::int32_t rope_delta = 0;
 };
 
-// Decodes a data: URI (base64), file:// URI, or local filesystem path to raw bytes.
-[[nodiscard]] std::vector<std::uint8_t> decode_media_uri(std::string_view uri,
-                                                         std::size_t max_bytes = 256ULL << 20);
+[[nodiscard]] std::vector<std::uint8_t>
+decode_media_uri(std::string_view uri, const media::MediaAcquirePolicy& policy = {});
 
 [[nodiscard]] PreparedVisionItem
 preprocess_image_bytes(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,

@@ -8,6 +8,7 @@
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
 #include "ninfer/net/mux.h"
+#include "ninfer/media/acquire.h"
 #include "ninfer/protocol/codec.h"
 #include "ninfer/protocol/sse_emitter.h"
 #include "ninfer/serve/mux_wire.h"
@@ -33,6 +34,37 @@
 
 namespace ninfer::serve {
 namespace {
+
+struct HttpApi {
+    protocol::ApiFormat api;
+    std::string id = "req_" + std::to_string(protocol::next_sampling_seed());
+
+    explicit HttpApi(std::string_view path)
+        : api(path.starts_with("/v1/messages")    ? protocol::ApiFormat::AnthropicMessages
+              : path.starts_with("/v1/responses") ? protocol::ApiFormat::OpenAiResponses
+              : path == "/v1/completions"         ? protocol::ApiFormat::OpenAiCompletions
+                                                  : protocol::ApiFormat::OpenAiChat) {}
+
+    std::vector<net::HttpHeader> headers() const {
+        return {
+            {api == protocol::ApiFormat::AnthropicMessages ? "request-id" : "x-request-id", id}};
+    }
+
+    net::HttpResponse error(const protocol::ApiErrorResponse& err) const {
+        return {err.http_status, "application/json", headers(),
+                protocol::encode_api_error_json(api, err, id)};
+    }
+};
+
+void check_prompt_limit(const frontend::PreparedPrompt& prompt, std::size_t limit) {
+    if (limit && (prompt.truncated_prompt_budget || prompt.token_ids.size() > limit))
+        throw RequestError(
+            RequestErrorKind::ContextLengthExceeded,
+            "prompt length (" +
+                (prompt.truncated_prompt_budget ? ">= " + std::to_string(limit + 1)
+                                                : std::to_string(prompt.token_ids.size())) +
+                " tokens) exceeds max_context_tokens (" + std::to_string(limit) + ")");
+}
 
 std::uint64_t steady_now_ns() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -71,31 +103,17 @@ std::string finish_reason_str(engine::FinishReason r) {
     return "stop";
 }
 
-std::optional<std::string> validate_request_limits(
-    std::uint32_t prompt_n, std::span<const model::MultimodalSliceRef> slices,
-    const model::ModelSpec& spec) {
-    if (prompt_n == 0U) { return "prompt_tokens cannot be empty"; }
-    if (spec.max_context_tokens > 0U && prompt_n > spec.max_context_tokens) {
-        return "prompt length (" + std::to_string(prompt_n) +
-               " tokens) exceeds max_context_tokens (" +
-               std::to_string(spec.max_context_tokens) + ")";
-    }
-    const std::uint32_t max_u = spec.max_vision_unit_tokens;
-    const std::uint32_t win_c = spec.vision_window_tokens;
-    const std::uint32_t blk_t = std::max<std::uint32_t>(1U, spec.vision_block_tokens);
-    for (const auto& sl : slices) {
-        if (max_u > 0U && sl.token_count > max_u) {
-            return "MediaBudgetExceeded: multimodal unit requires " +
-                   std::to_string(sl.token_count) + " tokens, exceeding max_vision_unit_tokens=" +
-                   std::to_string(max_u);
-        }
-        const std::uint32_t aligned = ((sl.token_count + blk_t - 1U) / blk_t) * blk_t;
-        if (win_c > 0U && aligned > win_c) {
-            return "MediaBudgetExceeded: multimodal unit requires " + std::to_string(aligned) +
-                   " aligned tokens, exceeding vision_window_tokens=" + std::to_string(win_c);
-        }
-    }
-    return std::nullopt;
+protocol::ApiErrorResponse engine_error(const engine::RequestDeltaEvent& ev,
+                                        std::string_view type) {
+    if (ev.error_kind)
+        return protocol::classify_request_error(RequestError(*ev.error_kind, ev.error));
+    if (ev.error.starts_with("decode_import_busy"))
+        return {503, "decode_import_busy", "overloaded", ev.error};
+    return {500, std::string(type), {}, ev.error.empty() ? "engine execution error" : ev.error};
+}
+
+MuxErrorPayload mux_error(const protocol::ApiErrorResponse& e) {
+    return {e.http_status, e.error_type, e.message, e.code, e.param};
 }
 
 struct MuxStreamKey {
@@ -207,6 +225,7 @@ struct ServingRuntime::Impl {
         std::uint64_t first_token_ns        = 0;
         std::string trace_id{};
         bool return_metrics                 = false;
+        std::uint64_t last_heartbeat_ns     = 0;
         bool recorded_ttft                  = false;
         bool headers_written                = false;
         bool finish_pending                 = false;
@@ -218,24 +237,22 @@ struct ServingRuntime::Impl {
                              std::shared_ptr<net::ResponseStream> st,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
                              std::vector<net::HttpHeader> hdrs)
-            : req_id(id),
-              creq(std::move(req)),
-              resp_id(std::move(rid)),
-              created_ts(ts),
-              prompt_tokens(pt),
-              stream(std::move(st)),
-              decoder(std::move(dec)),
+            : req_id(id), creq(std::move(req)), resp_id(std::move(rid)), created_ts(ts),
+              prompt_tokens(pt), stream(std::move(st)), decoder(std::move(dec)),
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
-              thdrs(std::move(hdrs)),
-              received_ns(recv_ns),
-              started_ns(submit_ns),
-              trace_id(std::move(tid)),
-              return_metrics(want_metrics) {}
+              thdrs(std::move(hdrs)), received_ns(recv_ns), started_ns(submit_ns),
+              trace_id(std::move(tid)), return_metrics(want_metrics) {
+            emitter.set_response_context(creq);
+        }
     };
 
     // Mux worker request session driven strictly on delivery_thread.
     struct MuxRequestSession {
         enum class Mode : std::uint8_t { Prefill, Decode, Unified };
+        enum class State { Pending, Submitted, Cancelled };
+        std::atomic<State> state{State::Pending};
+
+        bool cancelled() const { return state.load() == State::Cancelled; }
         Mode mode               = Mode::Unified;
         model::RequestId req_id = 0;
         std::uint64_t sess_id   = 0;
@@ -281,6 +298,7 @@ struct ServingRuntime::Impl {
     };
 
     ServingConfig config;
+    media::VisionHostBudget vision_budget{config.max_vision_host_bytes};
     model::ExecutionBackend& backend_ref;
     std::unique_ptr<BackendTransferAdapter> default_transfer;
     ServeStepObserver step_observer;
@@ -330,7 +348,7 @@ struct ServingRuntime::Impl {
     // Connected router Mux sessions (guarded by mux_mu).
     mutable std::mutex mux_mu;
     FlatMap<std::uint64_t, std::shared_ptr<net::MuxSession>> mux_sessions;
-    FlatMap<MuxStreamKey, model::RequestId, MuxStreamKeyHash> mux_stream_to_req;
+    FlatMap<MuxStreamKey, std::shared_ptr<MuxRequestSession>, MuxStreamKeyHash> mux_stream_to_req;
 
     // Delivery queue & dedicated delivery thread (strict single-owner of Direct & Mux sessions!).
     std::mutex delivery_mu;
@@ -572,11 +590,6 @@ struct ServingRuntime::Impl {
         delivery_cv.notify_one();
     }
 
-    static std::vector<net::HttpHeader> trace_headers(const net::HttpRequest& req) {
-        (void)req;
-        return {};
-    }
-
     router::ReplicaTelemetry build_telemetry_from_snapshot(const engine::EngineRuntimeSnapshot& snap) {
         router::ReplicaTelemetry tel;
         tel.healthy  = snap.healthy && !draining.load(std::memory_order_acquire);
@@ -727,11 +740,9 @@ struct ServingRuntime::Impl {
     bool enqueue_sse_bytes(const std::shared_ptr<DirectRequestSession>& sess, std::string data) {
         if (data.empty()) return true;
         if (sess->pending_bytes + data.size() > kMaxPendingSseBytes) {
-            sess->pending_writes.clear();
-            sess->pending_bytes = 0;
             if (!sess->engine_done) engine_rt.cancel(sess->req_id);
-            sess->stream->abort();
-            finish_direct_session(sess->req_id);
+            fail_direct(
+                sess, {504, "timeout_error", "slow_consumer", "client SSE backlog exceeded limit"});
             return false;
         }
         sess->pending_bytes += data.size();
@@ -739,10 +750,56 @@ struct ServingRuntime::Impl {
         return true;
     }
 
+    void fail_direct(const std::shared_ptr<DirectRequestSession>& sess,
+                     const protocol::ApiErrorResponse& error) {
+        if (!sess->stream->is_cancelled()) {
+            if (!sess->headers_written) {
+                sess->stream->send_response(net::HttpResponse{
+                    error.http_status, "application/json", sess->thdrs,
+                    protocol::encode_api_error_json(sess->creq.api, error, sess->creq.request_id)});
+            } else {
+                std::string buf;
+                sess->emitter.emit_error(buf, error, sess->creq.request_id);
+                sess->pending_writes.push_back(std::move(buf));
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(config.stream_write_timeout_ms);
+                for (auto& chunk : sess->pending_writes) {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now());
+                    if (!sess->stream->write_chunk_blocking(std::move(chunk), remaining)) {
+                        sess->stream->abort();
+                        break;
+                    }
+                }
+                if (!sess->stream->is_cancelled()) sess->stream->finish();
+            }
+        }
+        finish_direct_session(sess->req_id);
+    }
+
+    bool start_direct_stream(const std::shared_ptr<DirectRequestSession>& sess) {
+        if (sess->headers_written) return true;
+        if (!sess->stream->write_headers(200, "text/event-stream", sess->thdrs)) {
+            if (!sess->engine_done) engine_rt.cancel(sess->req_id);
+            finish_direct_session(sess->req_id);
+            return false;
+        }
+        sess->headers_written = true;
+        std::string buf;
+        sess->emitter.emit_start(buf, sess->prompt_tokens, sess->cached_prompt_tokens);
+        return enqueue_sse_bytes(sess, std::move(buf));
+    }
+
     void handle_direct_delta(const std::shared_ptr<DirectRequestSession>& sess,
                              const engine::RequestDeltaEvent& ev, std::uint64_t now_ns) {
-        if (ev.cached_prompt_tokens > 0U) {
+        if (ev.prompt_tokens) {
+            sess->prompt_tokens        = ev.prompt_tokens;
             sess->cached_prompt_tokens = ev.cached_prompt_tokens;
+        }
+        if (ev.admitted) {
+            if (sess->creq.stream && config.sse_heartbeat_interval_ms)
+                sess->last_heartbeat_ns = now_ns;
+            return;
         }
         if (sess->stream->is_cancelled()) {
             if (!ev.finished) engine_rt.cancel(sess->req_id);
@@ -766,14 +823,7 @@ struct ServingRuntime::Impl {
                 requests_failed.fetch_add(1, std::memory_order_relaxed);
                 log::warn("serve", std::string("decode_error during stream: ") + ex.what(),
                           log::Context{{}, sess->req_id, -1});
-                if (!sess->headers_written) {
-                    sess->stream->send_response(net::HttpResponse{
-                        500, "application/json", sess->thdrs,
-                        protocol::encode_error_json(500, "decode_error", ex.what())});
-                } else {
-                    sess->stream->abort();
-                }
-                finish_direct_session(sess->req_id);
+                fail_direct(sess, {500, "decode_error", {}, ex.what()});
                 return;
             }
             if (sess->creq.sampling.return_logprobs && !ev.token_logprobs.empty()) {
@@ -787,14 +837,7 @@ struct ServingRuntime::Impl {
                 }
             }
             if (sess->creq.stream) {
-                if (!sess->headers_written) {
-                    sess->headers_written = true;
-                    sess->stream->write_headers(200, "text/event-stream", sess->thdrs);
-                    std::string start_buf;
-                    sess->emitter.emit_start(start_buf, sess->prompt_tokens,
-                                             sess->cached_prompt_tokens);
-                    enqueue_sse_bytes(sess, std::move(start_buf));
-                }
+                if (!start_direct_stream(sess)) return;
                 if (!sess->pending_stream_logprobs.empty() && !deltas.empty()) {
                     deltas.back().logprobs = std::move(sess->pending_stream_logprobs);
                     sess->pending_stream_logprobs.clear();
@@ -802,7 +845,7 @@ struct ServingRuntime::Impl {
                 for (const auto& d : deltas) {
                     std::string chunk;
                     sess->emitter.emit_delta(chunk, d);
-                    enqueue_sse_bytes(sess, std::move(chunk));
+                    if (!enqueue_sse_bytes(sess, std::move(chunk))) return;
                 }
                 flush_direct_session(sess, now_ns);
                 if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
@@ -815,23 +858,13 @@ struct ServingRuntime::Impl {
         if (!ev.finished) return;
         sess->engine_done = true;
 
-        // Error finish MUST return HTTP 500 (never 200)!
         if (ev.finish_reason == engine::FinishReason::Error) {
             requests_failed.fetch_add(1, std::memory_order_relaxed);
             log::warn("serve",
                       "engine_error: " + (ev.error.empty() ? std::string("unknown") : ev.error) +
                           " (completion_tokens=" + std::to_string(sess->completion_toks) + ")",
                       log::Context{{}, sess->req_id, -1});
-            if (!sess->headers_written) {
-                sess->stream->send_response(net::HttpResponse{
-                    500, "application/json", sess->thdrs,
-                    protocol::encode_error_json(500, "engine_error",
-                                                ev.error.empty() ? "engine execution error"
-                                                                 : ev.error)});
-            } else {
-                sess->stream->abort();
-            }
-            finish_direct_session(sess->req_id);
+            fail_direct(sess, engine_error(ev, "engine_error"));
             return;
         }
 
@@ -844,40 +877,20 @@ struct ServingRuntime::Impl {
             requests_failed.fetch_add(1, std::memory_order_relaxed);
             log::warn("serve", std::string("decode_error during finish: ") + ex.what(),
                       log::Context{{}, sess->req_id, -1});
-            if (!sess->headers_written) {
-                sess->stream->send_response(net::HttpResponse{
-                    500, "application/json", sess->thdrs,
-                    protocol::encode_error_json(500, "decode_error", ex.what())});
-            } else {
-                sess->stream->abort();
-            }
-            finish_direct_session(sess->req_id);
+            fail_direct(sess, {500, "decode_error", {}, ex.what()});
             return;
         }
         if (sess->decoder->tool_output_status() == frontend::ToolOutputStatus::Malformed) {
             requests_failed.fetch_add(1, std::memory_order_relaxed);
             log::warn("serve", "model emitted malformed tool call output",
                       log::Context{{}, sess->req_id, -1});
-            if (!sess->headers_written) {
-                sess->stream->send_response(net::HttpResponse{
-                    422, "application/json", sess->thdrs,
-                    protocol::encode_error_json(422, "model_output_error",
-                                                "model emitted malformed tool call arguments")});
-            } else {
-                sess->stream->abort();
-            }
-            finish_direct_session(sess->req_id);
+            fail_direct(
+                sess,
+                {422, "model_output_error", {}, "model emitted malformed tool call arguments"});
             return;
         }
         if (sess->creq.stream && !sess->stream->is_cancelled()) {
-            if (!sess->headers_written) {
-                sess->headers_written = true;
-                sess->stream->write_headers(200, "text/event-stream", sess->thdrs);
-                std::string start_buf;
-                sess->emitter.emit_start(start_buf, sess->prompt_tokens,
-                                         sess->cached_prompt_tokens);
-                enqueue_sse_bytes(sess, std::move(start_buf));
-            }
+            if (!start_direct_stream(sess)) return;
             if (!sess->pending_stream_logprobs.empty()) {
                 if (!tail.empty()) {
                     tail.back().logprobs = std::move(sess->pending_stream_logprobs);
@@ -891,7 +904,7 @@ struct ServingRuntime::Impl {
             for (const auto& d : tail) {
                 std::string chunk;
                 sess->emitter.emit_delta(chunk, d);
-                enqueue_sse_bytes(sess, std::move(chunk));
+                if (!enqueue_sse_bytes(sess, std::move(chunk))) return;
             }
         }
 
@@ -913,10 +926,16 @@ struct ServingRuntime::Impl {
         comp.usage = {sess->prompt_tokens, sess->completion_toks, reasoning_toks,
                       sess->cached_prompt_tokens};
 
-        if (ev.finish_reason == engine::FinishReason::Cancelled) {
-            requests_cancelled.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            requests_completed.fetch_add(1, std::memory_order_relaxed);
+        if (sess->creq.api == protocol::ApiFormat::OpenAiResponses) {
+            const auto& request       = sess->creq;
+            comp.instructions         = request.instructions;
+            comp.previous_response_id = request.previous_response_id;
+            comp.store_response       = request.store_response;
+            comp.metadata_json        = request.metadata_json;
+            comp.reasoning_effort     = request.reasoning_effort;
+            comp.tools                = request.tools;
+            comp.tool_choice          = request.tool_choice;
+            comp.max_output_tokens    = request.sampling.max_tokens;
         }
 
         obs::RequestTelemetry req_metrics{};
@@ -997,6 +1016,15 @@ struct ServingRuntime::Impl {
             comp.metrics = req_metrics;
         }
 
+        try {
+            protocol::store_response(response_store, sess->creq, comp,
+                                     sess->emitter.response_output());
+        } catch (const RequestError& ex) {
+            requests_failed.fetch_add(1, std::memory_order_relaxed);
+            fail_direct(sess, protocol::classify_request_error(ex));
+            return;
+        }
+
         if (config.log_requests || log::level() <= log::Level::Debug) {
             const log::Level lvl = config.log_requests ? log::Level::Info : log::Level::Debug;
             const std::string_view log_trace =
@@ -1007,12 +1035,16 @@ struct ServingRuntime::Impl {
                       log::Context{log_trace, req_metrics.request_id, -1});
         }
 
-        protocol::store_response(response_store, sess->creq, comp, sess->emitter.response_output());
+        if (ev.finish_reason == engine::FinishReason::Cancelled) {
+            requests_cancelled.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            requests_completed.fetch_add(1, std::memory_order_relaxed);
+        }
 
         if (sess->creq.stream) {
             std::string fin_buf;
             sess->emitter.emit_finish(fin_buf, comp);
-            enqueue_sse_bytes(sess, std::move(fin_buf));
+            if (!enqueue_sse_bytes(sess, std::move(fin_buf))) return;
             sess->finish_pending = true;
             flush_direct_session(sess, now_ns);
             return;
@@ -1031,8 +1063,13 @@ struct ServingRuntime::Impl {
 
     void handle_mux_delta(const std::shared_ptr<MuxRequestSession>& ms,
                           const engine::RequestDeltaEvent& ev) {
-        if (ev.cached_prompt_tokens > 0U) {
-            ms->cached_prompt_tokens = ev.cached_prompt_tokens;
+        if (ev.prompt_tokens) ms->cached_prompt_tokens = ev.cached_prompt_tokens;
+        if (ev.admitted) {
+            if (!ms->sess->send_frame(
+                    ms->stream_id, net::MuxTag::Admitted,
+                    encode_mux_admitted({ev.prompt_tokens, ev.cached_prompt_tokens})))
+                engine_rt.cancel(ms->req_id);
+            return;
         }
         if (ms->mode == MuxRequestSession::Mode::Prefill) {
             if (!ev.new_tokens.empty() && !ms->first_token.has_value()) {
@@ -1053,7 +1090,7 @@ struct ServingRuntime::Impl {
             if (ev.finish_reason == engine::FinishReason::Error) {
                 (void)ms->sess->send_frame(
                     ms->stream_id, net::MuxTag::Error,
-                    encode_mux_error(MuxErrorPayload{500, "prefill_error", ev.error}),
+                    encode_mux_error(mux_error(engine_error(ev, "prefill_error"))),
                     net::kMuxFlagEndStream | net::kMuxFlagError);
                 return;
             }
@@ -1068,6 +1105,7 @@ struct ServingRuntime::Impl {
                     engine_rt.bind_export_lease_peer(ep.export_lease_id, ms->decode_peer);
                 }
                 MuxPrefillManifest mf;
+                mf.expanded_prompt_token_count = ev.prompt_tokens;
                 mf.export_lease_id       = ep.export_lease_id;
                 // Export and telemetry refer to the same engine publication cycle.
                 mf.export_seq            = ev.metrics->finished_ns;
@@ -1107,6 +1145,7 @@ struct ServingRuntime::Impl {
             }
             if (hit_eos) {
                 MuxPrefillManifest mf;
+                mf.expanded_prompt_token_count = ev.prompt_tokens;
                 mf.prefill_instance_id  = config.numeric_instance_id;
                 mf.prefill_epoch        = config.incarnation_epoch;
                 mf.first_token          = ms->first_token;
@@ -1131,8 +1170,10 @@ struct ServingRuntime::Impl {
                 30'000'000'000ULL,
                 [this, sess = ms->sess, sid = ms->stream_id, t0 = ms->started_at,
                  ft = ms->first_token, ft_lp = ms->first_token_logprob, hit_eos,
-                 cached_toks = ms->cached_prompt_tokens](engine::ExportedPrefixLease lease) {
+                 prompt_count = ev.prompt_tokens,
+                 cached_toks  = ms->cached_prompt_tokens](engine::ExportedPrefixLease lease) {
                     MuxPrefillManifest mf;
+                    mf.expanded_prompt_token_count = prompt_count;
                     mf.export_lease_id      = lease.lease_id;
                     mf.export_seq           = steady_now_ns();
                     mf.expires_in_ms        = 30000;
@@ -1187,12 +1228,9 @@ struct ServingRuntime::Impl {
         }
 
         if (ev.finish_reason == engine::FinishReason::Error) {
-            const bool is_busy = ev.error.starts_with("decode_import_busy");
             (void)ms->sess->send_frame(
                 ms->stream_id, net::MuxTag::Error,
-                encode_mux_error(MuxErrorPayload{is_busy ? 503 : 500,
-                                                 is_busy ? "decode_import_busy" : "decode_error",
-                                                 ev.error}),
+                encode_mux_error(mux_error(engine_error(ev, "decode_error"))),
                 net::kMuxFlagEndStream | net::kMuxFlagError);
         } else {
             (void)ms->sess->send_frame(
@@ -1296,7 +1334,6 @@ struct ServingRuntime::Impl {
                         if (ms->sess_id == item.sess_id) orphan_ids.push_back(rid);
                     }
                     for (model::RequestId rid : orphan_ids) {
-                        engine_rt.cancel(rid);
                         if (mux_requests.erase(rid) > 0) {
                             if (mux_requests_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                                 std::lock_guard lk(mux_drain_mu);
@@ -1323,13 +1360,24 @@ struct ServingRuntime::Impl {
             // Sweep backpressured direct streaming sessions for slow-client write timeouts.
             const std::uint64_t write_to_ns =
                 static_cast<std::uint64_t>(config.stream_write_timeout_ms) * 1'000'000ULL;
+            std::vector<std::shared_ptr<DirectRequestSession>> heartbeats;
             std::vector<model::RequestId> timed_out;
             for (const auto& [rid, sess] : direct_sessions) {
                 if (sess->backpressure_since_ns != 0 && write_to_ns > 0 &&
                     now_ns > sess->backpressure_since_ns &&
                     (now_ns - sess->backpressure_since_ns) >= write_to_ns) {
                     timed_out.push_back(rid);
+                } else if (sess->last_heartbeat_ns && !sess->recorded_ttft && !sess->engine_done &&
+                           !sess->backpressure_since_ns &&
+                           now_ns - sess->last_heartbeat_ns >=
+                               config.sse_heartbeat_interval_ms * 1'000'000ULL) {
+                    heartbeats.push_back(sess);
                 }
+            }
+            for (const auto& sess : heartbeats) {
+                sess->last_heartbeat_ns = now_ns;
+                if (start_direct_stream(sess) && enqueue_sse_bytes(sess, ": keep-alive\n\n"))
+                    flush_direct_session(sess, now_ns);
             }
             for (model::RequestId rid : timed_out) {
                 if (auto it = direct_sessions.find(rid); it != direct_sessions.end()) {
@@ -1436,17 +1484,16 @@ struct ServingRuntime::Impl {
     // ---------- External HTTP/1.1 handling ----------
 
     void handle_http(net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
+        const HttpApi api(req.path);
         if (req.method == "GET" && req.path == "/health") {
             const auto snap = engine_rt.snapshot();
             if (snap.healthy) {
-                stream->send_response(net::HttpResponse{200, "application/json", trace_headers(req),
+                stream->send_response(net::HttpResponse{200, "application/json", api.headers(),
                                                         R"({"status":"ok"})"});
             } else {
-                stream->send_response(net::HttpResponse{
-                    503, "application/json", trace_headers(req),
-                    protocol::encode_error_json(
-                        503, "unhealthy",
-                        snap.fatal_error.empty() ? "engine unhealthy" : snap.fatal_error)});
+                stream->send_response(
+                    api.error({503, "unhealthy", "unhealthy",
+                               snap.fatal_error.empty() ? "engine unhealthy" : snap.fatal_error}));
             }
             return;
         }
@@ -1463,9 +1510,8 @@ struct ServingRuntime::Impl {
             w.key("draining");
             w.val_bool(draining.load(std::memory_order_acquire));
             w.end_obj();
-            stream->send_response(
-                net::HttpResponse{is_ready ? 200 : 503, "application/json", trace_headers(req),
-                                  std::move(body)});
+            stream->send_response(net::HttpResponse{is_ready ? 200 : 503, "application/json",
+                                                    api.headers(), std::move(body)});
             return;
         }
         if (req.method == "GET" && req.path == "/v1/system/info") {
@@ -1485,15 +1531,15 @@ struct ServingRuntime::Impl {
                 fallback.max_context_tokens = config.engine.model_spec.max_context_tokens;
                 br                          = std::move(fallback);
             }
-            stream->send_response(net::HttpResponse{200, "application/json", trace_headers(req),
+            stream->send_response(net::HttpResponse{200, "application/json", api.headers(),
                                                     obs::encode_boot_report_json(*br)});
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
             const std::array<protocol::ModelCardInfo, 1> models{protocol::ModelCardInfo{
                 config.model_id, config.engine.model_spec.max_context_tokens, "ninfer"}};
-            stream->send_response(net::HttpResponse{
-                200, "application/json", trace_headers(req), protocol::encode_models_list_json(models)});
+            stream->send_response(net::HttpResponse{200, "application/json", api.headers(),
+                                                    protocol::encode_models_list_json(models)});
             return;
         }
         if (req.method == "GET" && req.path == "/metrics") {
@@ -1532,9 +1578,8 @@ struct ServingRuntime::Impl {
             snap.ttft_seconds               = ttft_hist.snapshot();
             snap.tpot_seconds               = tpot_hist.snapshot();
             snap.e2e_latency_seconds        = e2e_hist.snapshot();
-            stream->send_response(net::HttpResponse{
-                200, "text/plain; version=0.0.4", trace_headers(req),
-                protocol::render_prometheus_metrics(snap)});
+            stream->send_response(net::HttpResponse{200, "text/plain; version=0.0.4", api.headers(),
+                                                    protocol::render_prometheus_metrics(snap)});
             return;
         }
         if (req.method == "GET" && req.path == "/stats") {
@@ -1738,7 +1783,7 @@ struct ServingRuntime::Impl {
 
             w.end_obj();
             stream->send_response(
-                net::HttpResponse{200, "application/json", trace_headers(req), std::move(out)});
+                net::HttpResponse{200, "application/json", api.headers(), std::move(out)});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/drain") {
@@ -1747,8 +1792,8 @@ struct ServingRuntime::Impl {
             DeliveryItem item;
             item.kind = DeliveryItem::Kind::BroadcastDrain;
             push_delivery(std::move(item));
-            stream->send_response(net::HttpResponse{
-                200, "application/json", trace_headers(req), R"({"draining":true})"});
+            stream->send_response(
+                net::HttpResponse{200, "application/json", api.headers(), R"({"draining":true})"});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/refit") {
@@ -1760,14 +1805,14 @@ struct ServingRuntime::Impl {
                 }
             } catch (...) {}
             (void)engine_rt.request_refit(new_epoch);
-            stream->send_response(net::HttpResponse{
-                200, "application/json", trace_headers(req), R"({"refit_queued":true})"});
+            stream->send_response(net::HttpResponse{200, "application/json", api.headers(),
+                                                    R"({"refit_queued":true})"});
             return;
         }
         if (auto reply =
                 protocol::response_resource(response_store, req.method, req.path, req.query)) {
             stream->send_response(net::HttpResponse{reply->status, "application/json",
-                                                    trace_headers(req), std::move(reply->body)});
+                                                    api.headers(), std::move(reply->body)});
             return;
         }
 
@@ -1775,49 +1820,18 @@ struct ServingRuntime::Impl {
             (req.path == "/v1/chat/completions" || req.path == "/v1/completions" ||
              req.path == "/v1/responses" || req.path == "/v1/messages" ||
              protocol::is_input_count_path(req.path))) {
-            if (draining.load(std::memory_order_acquire)) {
-                stream->send_response(net::HttpResponse{
-                    503, "application/json", trace_headers(req),
-                    protocol::encode_error_json(503, "draining", "server is draining")});
-                return;
-            }
-            const auto esnap = engine_rt.snapshot();
-            if (!esnap.healthy) {
-                stream->send_response(net::HttpResponse{
-                    503, "application/json", trace_headers(req),
-                    protocol::encode_error_json(
-                        503, "service_unavailable",
-                        esnap.fatal_error.empty() ? "engine is unhealthy" : esnap.fatal_error)});
-                return;
-            }
-            if (esnap.role == ServingRole::PrefillOnly || esnap.role == ServingRole::DecodeOnly) {
-                const char* role_name =
-                    (esnap.role == ServingRole::PrefillOnly) ? "prefill-only" : "decode-only";
-                stream->send_response(net::HttpResponse{
-                    503, "application/json", trace_headers(req),
-                    protocol::encode_error_json(
-                        503, "role_mismatch",
-                        std::string("this instance runs in ") + role_name +
-                            " mode and only accepts internal PD mux requests")});
-                return;
-            }
-            // Frontend pool ONLY does JSON parse + Jinja + tokenization, then returns IMMEDIATELY!
             auto stream_fallback = stream;
-            TaskPool::Task tsk   = [this, r = std::move(req), st = std::move(stream)]() mutable {
-                prepare_and_submit_direct(std::move(r), std::move(st));
+            TaskPool::Task tsk = [this, api, r = std::move(req), st = std::move(stream)]() mutable {
+                prepare_and_submit_direct(std::move(r), std::move(st), api);
             };
             if (frontend_pool.try_enqueue(tsk) != EnqueueResult::Accepted) {
-                // MoveOnlyFunction preserved task on Full/Closed? Re-check: capture st only when accepted!
-                stream_fallback->send_response(net::HttpResponse{
-                    503, "application/json", {},
-                    protocol::encode_error_json(503, "overloaded", "frontend queue saturated")});
+                stream_fallback->send_response(
+                    api.error({503, "overloaded", "overloaded", "frontend queue saturated"}));
             }
             return;
         }
 
-        stream->send_response(net::HttpResponse{
-            404, "application/json", trace_headers(req),
-            protocol::encode_error_json(404, "not_found", "unknown endpoint")});
+        stream->send_response(api.error({404, "not_found", "not_found", "unknown endpoint"}));
     }
 
     template <class Prompt>
@@ -1835,7 +1849,10 @@ struct ServingRuntime::Impl {
     }
 
     void expand_media(const protocol::CanonicalRequest& request, frontend::PreparedPrompt& prompt,
-                      engine::RequestSpec& spec) {
+                      engine::RequestSpec& spec, bool count_only, std::function<bool()> cancelled) {
+        media::VisionPreparation prep(
+            vision_budget, count_only ? 0 : config.engine.model_spec.max_context_tokens,
+            {.allow_local_files = false, .is_cancelled = std::move(cancelled)});
         config.multimodal_hook(request, prompt, spec);
         // The template identifies the last intact turn by ordinal. Its token offset
         // is meaningful only after the preprocessor has inserted all visual units.
@@ -1845,12 +1862,55 @@ struct ServingRuntime::Impl {
         }
     }
 
+    void prepare_output(engine::RequestSpec& spec) {
+        const auto context = config.engine.model_spec.max_context_tokens;
+        const auto prompt  = spec.prompt_tokens.size();
+        if (!prompt && !spec.imported_from_pd)
+            throw std::invalid_argument("prompt_tokens cannot be empty");
+        if (context && prompt) {
+            if (prompt > context)
+                throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                                   "expanded prompt length (" + std::to_string(prompt) +
+                                       ") exceeds max_context_tokens (" + std::to_string(context) +
+                                       ")");
+            const auto cap = context - static_cast<std::uint32_t>(prompt) + 1U;
+            if (!spec.max_output_tokens || spec.max_output_tokens > cap)
+                spec.max_output_tokens = cap;
+        }
+        if (spec.thinking_budget && spec.max_output_tokens &&
+            spec.max_output_tokens <
+                *spec.thinking_budget +
+                    std::max<std::size_t>(1, spec.reasoning_close_tokens.size()))
+            throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                               "insufficient output capacity to close reasoning",
+                               "/thinking_budget");
+    }
+
+    void bind_thinking_budget(engine::RequestSpec& spec) {
+        if (!spec.thinking_budget) return;
+        if (spec.grammar_session) {
+            spec.grammar_session->attach_thinking_budget(
+                *spec.thinking_budget, spec.reasoning_close, spec.reasoning_close_tokens);
+        } else if (grammar_compiler) {
+            spec.grammar_session = grammar_compiler->compile_thinking_budget(
+                *spec.thinking_budget, spec.reasoning_close, spec.reasoning_close_tokens);
+        } else {
+            throw RequestError(
+                RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                "thinking_budget enforcement requires a grammar compiler on this route",
+                "/thinking_budget");
+        }
+        // The precompiled session owns enforcement. Core binds only uncompiled requests.
+        spec.thinking_budget.reset();
+    }
+
     void prepare_and_submit_direct(net::HttpRequest http_req,
-                                   std::shared_ptr<net::ResponseStream> stream) {
+                                   std::shared_ptr<net::ResponseStream> stream,
+                                   const HttpApi& api) {
         const std::uint64_t received_ns = steady_now_ns();
         const bool want_metrics         = header_requests_metrics(http_req);
         const std::string trace_id      = http_req.trace.traceparent;
-        const auto thdrs                = trace_headers(http_req);
+        const auto thdrs                = api.headers();
         const bool count_only = protocol::is_input_count_path(http_req.path);
         protocol::CanonicalRequest creq;
         try {
@@ -1864,47 +1924,78 @@ struct ServingRuntime::Impl {
             } else {
                 creq = protocol::parse_anthropic_messages_request(http_req.body, count_only);
             }
+            creq.request_id = api.id;
+            if (creq.api != protocol::ApiFormat::AnthropicMessages && !creq.model.empty() &&
+                creq.model != config.model_id)
+                throw RequestError(RequestErrorKind::ModelNotFound, "unknown model: " + creq.model);
         } catch (const std::exception& e) {
-            stream->send_response(net::HttpResponse{400, "application/json", thdrs,
-                                                    protocol::encode_request_error(e)});
+            stream->send_response(api.error(protocol::classify_request_error(e)));
             return;
         }
 
+        if (draining.load(std::memory_order_acquire)) {
+            stream->send_response(api.error({503, "draining", "draining", "server is draining"}));
+            return;
+        }
+        const auto esnap = engine_rt.snapshot();
+        if (!esnap.healthy) {
+            stream->send_response(
+                api.error({503, "service_unavailable", "service_unavailable",
+                           esnap.fatal_error.empty() ? "engine is unhealthy" : esnap.fatal_error}));
+            return;
+        }
+        if (esnap.role == ServingRole::PrefillOnly || esnap.role == ServingRole::DecodeOnly) {
+            const char* role_name =
+                (esnap.role == ServingRole::PrefillOnly) ? "prefill-only" : "decode-only";
+            stream->send_response(
+                api.error({503, "role_mismatch", "role_mismatch",
+                           std::string("this instance runs in ") + role_name +
+                               " mode and only accepts internal PD mux requests"}));
+            return;
+        }
         if (creq.model.empty()) creq.model = config.model_id;
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
-        std::unique_ptr<text::GrammarSession> grammar_session;
+        engine::RequestSpec rspec;
         try {
+            const std::size_t limit = count_only ? 0 : config.engine.model_spec.max_context_tokens;
             const frontend::PrepareOptions prep_opts{
                 .defer_multimodal_tokenization = static_cast<bool>(config.multimodal_hook),
                 .sampling_defaults             = config.engine.model_spec.sampling_defaults,
+                .max_prompt_tokens             = limit ? limit + 1 : 0,
             };
             prepared = frontend->prepare_prompt(creq, prep_opts);
+            check_prompt_limit(prepared, limit);
             if (prepared.has_multimodal() && !config.multimodal_hook) {
                 throw std::invalid_argument("model cannot process media inputs");
             }
-            if (!prepared.has_multimodal()) {
-                protocol::validate_prompt_tokens(prepared.token_ids,
-                                                 config.engine.model_spec.vocab_size);
+            if (prepared.has_multimodal()) {
+                if (stream->is_cancelled()) return;
+                expand_media(creq, prepared, rspec, count_only,
+                             [stream] { return stream->is_cancelled(); });
+                check_prompt_limit(prepared, limit);
             }
+            protocol::validate_prompt_tokens(prepared.token_ids,
+                                             config.engine.model_spec.vocab_size);
             if (count_only) {
-                if (prepared.has_multimodal()) {
-                    engine::RequestSpec scratch;
-                    expand_media(creq, prepared, scratch);
-                }
                 stream->send_response(net::HttpResponse{
                     200, "application/json", thdrs,
                     protocol::encode_input_count(creq.api, prepared.token_ids.size())});
                 return;
             }
             decoder  = frontend->create_output_decoder(creq, &prepared);
-            if (grammar_compiler != nullptr) {
-                grammar_session = frontend::compile_frontend_grammar(*grammar_compiler, prepared);
-            }
+            rspec.prompt_tokens          = std::move(prepared.token_ids);
+            rspec.max_output_tokens      = creq.sampling.max_tokens.value_or(0U);
+            rspec.thinking_budget        = prepared.thinking_budget;
+            rspec.reasoning_close_tokens = std::move(prepared.reasoning_close_tokens);
+            prepare_output(rspec);
+            if (grammar_compiler)
+                rspec.grammar_session =
+                    frontend::compile_frontend_grammar(*grammar_compiler, prepared);
+            rspec.reasoning_close = std::move(prepared.reasoning_close);
+            bind_thinking_budget(rspec);
         } catch (const std::exception& e) {
-            stream->send_response(net::HttpResponse{
-                400, "application/json", thdrs,
-                protocol::encode_error_json(400, "invalid_request_error", e.what())});
+            stream->send_response(api.error(protocol::classify_request_error(e)));
             return;
         }
 
@@ -1919,38 +2010,13 @@ struct ServingRuntime::Impl {
             std::to_string(next_resp_id.fetch_add(1, std::memory_order_relaxed));
         const std::int64_t now_ts = static_cast<std::int64_t>(std::time(nullptr));
 
-        engine::RequestSpec rspec;
-        rspec.request_id = eng_id;
-        if (prepared.has_multimodal()) {
-            try {
-                expand_media(creq, prepared, rspec);
-            } catch (const std::exception& e) {
-                requests_active.fetch_sub(1, std::memory_order_relaxed);
-                stream->send_response(net::HttpResponse{
-                    400, "application/json", thdrs,
-                    protocol::encode_error_json(400, "invalid_request_error", e.what())});
-                return;
-            }
-        }
-        // Compute prompt_n AFTER multimodal expansion so usage.prompt_tokens reflects true expanded tokens.
-        const std::uint32_t prompt_n = static_cast<std::uint32_t>(prepared.token_ids.size());
-        if (const auto limit_err = validate_request_limits(prompt_n, rspec.multimodal_slices,
-                                                           config.engine.model_spec)) {
-            requests_active.fetch_sub(1, std::memory_order_relaxed);
-            stream->send_response(net::HttpResponse{
-                400, "application/json", thdrs,
-                protocol::encode_error_json(400, "invalid_request_error", *limit_err)});
-            return;
-        }
+        const auto prompt_n     = static_cast<std::uint32_t>(rspec.prompt_tokens.size());
+        rspec.request_id        = eng_id;
         rspec.namespace_id      = prepared.namespace_id;
-        rspec.prompt_tokens     = std::move(prepared.token_ids);
         rspec.mm_tags           = std::move(prepared.mm_tags);
-        rspec.max_output_tokens = creq.sampling.max_tokens.value_or(0U);
         rspec.sampling          = resolve_sampling(creq.sampling, prepared.sampling_defaults);
         rspec.constraint        = std::move(prepared.constraint);
-        rspec.reasoning_close   = std::move(prepared.reasoning_close);
         rspec.continuation      = std::move(prepared.continuation);
-        rspec.grammar_session   = std::move(grammar_session);
         copy_boundaries(rspec, prepared);
         const std::uint64_t arrival_ns = steady_now_ns();
         rspec.arrival_ns               = arrival_ns;
@@ -2007,7 +2073,10 @@ struct ServingRuntime::Impl {
                     mux_sessions.erase(sid);
                     for (auto it = mux_stream_to_req.begin(); it != mux_stream_to_req.end();) {
                         if (it->first.session_id == sid) {
-                            to_cancel.push_back(it->second);
+                            auto& ms = *it->second;
+                            if (ms.state.exchange(MuxRequestSession::State::Cancelled) ==
+                                MuxRequestSession::State::Submitted)
+                                to_cancel.push_back(ms.req_id);
                             it = mux_stream_to_req.erase(it);
                         } else {
                             ++it;
@@ -2056,41 +2125,19 @@ struct ServingRuntime::Impl {
         return prompt;
     }
 
-    void count_media_tokens(const std::shared_ptr<net::MuxSession>& sess, std::uint32_t sid,
-                            frontend::PreparedPrompt prompt) {
-        TaskPool::Task task = [this, sess, sid, prompt = std::move(prompt)]() mutable {
-            try {
-                if (!config.multimodal_hook || !prompt.has_multimodal())
-                    throw std::invalid_argument("model cannot count media tokens");
-                engine::RequestSpec scratch;
-                expand_media({}, prompt, scratch);
-                const auto count = static_cast<std::uint32_t>(prompt.token_ids.size());
-                (void)sess->send_frame(sid, net::MuxTag::StreamEnd,
-                                       encode_mux_stream_end({"stop", count}),
-                                       net::kMuxFlagEndStream);
-            } catch (const std::exception& ex) {
-                (void)sess->send_frame(sid, net::MuxTag::Error,
-                                       encode_mux_error({400, "invalid_request_error", ex.what()}),
-                                       net::kMuxFlagEndStream | net::kMuxFlagError);
-            }
-        };
-        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
-            (void)sess->send_frame(sid, net::MuxTag::Error,
-                                   encode_mux_error({503, "overloaded", "multimodal queue full"}),
-                                   net::kMuxFlagEndStream | net::kMuxFlagError);
-        }
-    }
-
     void compile_mux_grammar(engine::RequestSpec& spec, frontend::QwenChatProtocol proto,
                              std::shared_ptr<const frontend::ToolCallOutputContract> tools) {
-        if (!grammar_compiler || (!tools && !spec.constraint)) return;
-        frontend::PreparedPrompt prompt;
-        prompt.constraint      = spec.constraint;
-        prompt.reasoning_close = spec.reasoning_close;
-        prompt.continuation    = spec.continuation;
-        prompt.chat_protocol   = proto;
-        prompt.tool_contract   = std::move(tools);
-        spec.grammar_session = frontend::compile_frontend_grammar(*grammar_compiler, prompt);
+        prepare_output(spec);
+        if (grammar_compiler && (tools || spec.constraint)) {
+            frontend::PreparedPrompt prompt;
+            prompt.constraint      = spec.constraint;
+            prompt.reasoning_close = spec.reasoning_close;
+            prompt.continuation    = spec.continuation;
+            prompt.chat_protocol   = proto;
+            prompt.tool_contract   = std::move(tools);
+            spec.grammar_session   = frontend::compile_frontend_grammar(*grammar_compiler, prompt);
+        }
+        bind_thinking_budget(spec);
     }
 
     static MuxErrorPayload expired_lease() {
@@ -2102,7 +2149,9 @@ struct ServingRuntime::Impl {
         return [this, sess, sid, id](MuxErrorPayload error) {
             {
                 std::lock_guard lk(mux_mu);
-                mux_stream_to_req.erase(MuxStreamKey{sess->session_id(), sid});
+                const auto it = mux_stream_to_req.find(MuxStreamKey{sess->session_id(), sid});
+                if (it == mux_stream_to_req.end() || it->second->req_id != id) return;
+                mux_stream_to_req.erase(it);
             }
             DeliveryItem unreg;
             unreg.kind   = DeliveryItem::Kind::UnregisterMux;
@@ -2113,40 +2162,78 @@ struct ServingRuntime::Impl {
         };
     }
 
-    template <class Request>
-    void submit_mux_request(const std::shared_ptr<net::MuxSession>& sess, std::uint32_t sid,
-                            Request& request, engine::RequestSpec&& spec, context::PeerId peer = {},
-                            std::uint64_t lease_id = 0, std::uint64_t lease_deadline_ns = 0) {
-        auto reject = mux_rejection(sess, sid, spec.request_id);
-        // EngineRuntime can compile a body constraint synchronously, even without tools.
-        const bool compile = grammar_compiler && (request.tool_contract || spec.constraint);
-        auto submit        = [this, peer, lease_id, lease_deadline_ns, reject,
-                       proto = request.chat_protocol, tools = std::move(request.tool_contract)](
-                          engine::RequestSpec& target) mutable {
-            if (!target.imported_from_pd) {
-                if (const auto err = validate_request_limits(
-                        static_cast<std::uint32_t>(target.prompt_tokens.size()),
-                        target.multimodal_slices, config.engine.model_spec)) {
-                    reject({400, "invalid_request_error", *err});
-                    return;
-                }
+    void count_media_tokens(const std::shared_ptr<net::MuxSession>& sess, std::uint32_t sid,
+                            frontend::PreparedPrompt prompt) {
+        auto ms       = std::make_shared<MuxRequestSession>();
+        ms->req_id    = next_req_id.fetch_add(1, std::memory_order_relaxed);
+        ms->sess_id   = sess->session_id();
+        ms->stream_id = sid;
+        ms->sess      = sess;
+        {
+            std::lock_guard lk(mux_mu);
+            mux_stream_to_req[MuxStreamKey{ms->sess_id, sid}] = ms;
+        }
+        auto reject         = mux_rejection(sess, sid, ms->req_id);
+        TaskPool::Task task = [this, ms, reject, prompt = std::move(prompt)]() mutable {
+            if (ms->cancelled()) return;
+            try {
+                if (!config.multimodal_hook || !prompt.has_multimodal())
+                    throw std::invalid_argument("model cannot count media tokens");
+                engine::RequestSpec scratch;
+                expand_media({}, prompt, scratch, true, [ms] { return ms->cancelled(); });
+                erase_mux_tracking(*ms);
+                if (ms->cancelled()) return;
+                const auto count = static_cast<std::uint32_t>(prompt.token_ids.size());
+                (void)ms->sess->send_frame(ms->stream_id, net::MuxTag::StreamEnd,
+                                           encode_mux_stream_end({"stop", count}),
+                                           net::kMuxFlagEndStream);
+            } catch (const std::exception& ex) {
+                reject(mux_error(protocol::classify_request_error(ex)));
             }
-            compile_mux_grammar(target, proto, std::move(tools));
-            if (target.imported_from_pd) {
-                if (steady_now_ns() >= lease_deadline_ns) {
+        };
+        if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted)
+            reject({503, "overloaded", "multimodal queue full"});
+    }
+
+    template <class Submit>
+    void handoff(const std::shared_ptr<MuxRequestSession>& ms, Submit submit) {
+        // Serialize the CAS and enqueue with Cancel, so cancel never overtakes submit.
+        std::lock_guard lk(mux_mu);
+        auto pending = MuxRequestSession::State::Pending;
+        if (ms->state.compare_exchange_strong(pending, MuxRequestSession::State::Submitted))
+            submit();
+    }
+
+    template <class Request>
+    void submit_mux_request(const std::shared_ptr<MuxRequestSession>& ms, Request& request,
+                            engine::RequestSpec&& spec, context::PeerId peer = {},
+                            std::uint64_t lease_id = 0, std::uint64_t lease_deadline_ns = 0) {
+        auto reject = mux_rejection(ms->sess, ms->stream_id, spec.request_id);
+        // EngineRuntime can compile a body constraint synchronously, even without tools.
+        const bool compile =
+            grammar_compiler && (request.tool_contract || spec.constraint || spec.thinking_budget);
+        auto submit =
+            [this, ms, peer, lease_id, lease_deadline_ns, reject, proto = request.chat_protocol,
+             tools = std::move(request.tool_contract)](engine::RequestSpec& target) mutable {
+                if (ms->cancelled()) return;
+                compile_mux_grammar(target, proto, std::move(tools));
+                if (target.imported_from_pd && steady_now_ns() >= lease_deadline_ns) {
                     reject(expired_lease());
                     return;
                 }
-                (void)engine_rt.start_pd_import(std::move(target), peer, lease_id, {});
-            } else {
-                (void)engine_rt.submit(std::move(target));
-            }
-        };
+                handoff(ms, [&] {
+                    target.arrival_ns = steady_now_ns();
+                    if (target.imported_from_pd)
+                        (void)engine_rt.start_pd_import(std::move(target), peer, lease_id, {});
+                    else
+                        (void)engine_rt.submit(std::move(target));
+                });
+            };
         if (request.media_refs.empty() && !compile) {
             try {
                 submit(spec);
             } catch (const std::exception& ex) {
-                reject({400, "invalid_request_error", ex.what()});
+                reject(mux_error(protocol::classify_request_error(ex)));
             }
             return;
         }
@@ -2156,11 +2243,13 @@ struct ServingRuntime::Impl {
             prep = std::make_unique<frontend::PreparedPrompt>(take_mux_prompt(
                 request, std::move(spec.prompt_tokens), std::move(spec.mm_tags)));
         }
-        TaskPool::Task task = [this, submit = std::move(submit), reject,
-                               prep = std::move(prep), spec = std::move(spec)]() mutable {
+        TaskPool::Task task = [this, ms, submit = std::move(submit), reject, prep = std::move(prep),
+                               spec = std::move(spec)]() mutable {
             try {
                 if (prep) {
-                    expand_media({}, *prep, spec);
+                    if (ms->cancelled()) return;
+                    expand_media({}, *prep, spec, false, [ms] { return ms->cancelled(); });
+                    if (ms->cancelled()) return;
                     DeliveryItem upd;
                     upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
                     upd.req_id        = spec.request_id;
@@ -2173,7 +2262,7 @@ struct ServingRuntime::Impl {
                 }
                 submit(spec);
             } catch (const std::exception& ex) {
-                reject({400, "invalid_request_error", ex.what()});
+                reject(mux_error(protocol::classify_request_error(ex)));
             }
         };
         if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
@@ -2269,13 +2358,19 @@ struct ServingRuntime::Impl {
         }
 
         if (frame.header.tag == net::MuxTag::Cancel) {
-            model::RequestId req_id = 0;
+            std::shared_ptr<MuxRequestSession> ms;
+            using State = MuxRequestSession::State;
+            State prior;
             {
                 std::lock_guard lk(mux_mu);
                 const auto it = mux_stream_to_req.find(MuxStreamKey{sess_id, sid});
-                if (it != mux_stream_to_req.end()) req_id = it->second;
+                if (it == mux_stream_to_req.end()) return;
+                ms    = it->second;
+                prior = ms->state.exchange(State::Cancelled);
             }
-            if (req_id != 0) engine_rt.cancel(req_id);
+            if (prior == State::Submitted) engine_rt.cancel(ms->req_id);
+            if (prior == State::Pending)
+                mux_rejection(sess, sid, ms->req_id)({499, "request_cancelled", "cancelled"});
             return;
         }
 
@@ -2300,7 +2395,7 @@ struct ServingRuntime::Impl {
             } catch (const std::exception& e) {
                 (void)sess->send_frame(
                     sid, net::MuxTag::Error,
-                    encode_mux_error(MuxErrorPayload{400, "invalid_request_error", e.what()}),
+                    encode_mux_error(mux_error(protocol::classify_request_error(e))),
                     net::kMuxFlagEndStream | net::kMuxFlagError);
                 return;
             }
@@ -2332,13 +2427,13 @@ struct ServingRuntime::Impl {
 
             {
                 std::lock_guard lk(mux_mu);
-                mux_stream_to_req[MuxStreamKey{sess_id, sid}] = req_id;
+                mux_stream_to_req[MuxStreamKey{sess_id, sid}] = ms;
             }
 
             DeliveryItem reg;
             reg.kind     = DeliveryItem::Kind::RegisterMux;
             reg.req_id   = req_id;
-            reg.mux_sess = std::move(ms);
+            reg.mux_sess = ms;
             push_delivery(std::move(reg));
 
             engine::RequestSpec rspec;
@@ -2349,13 +2444,15 @@ struct ServingRuntime::Impl {
             rspec.max_output_tokens = preq.max_output_tokens;
             rspec.sampling          = std::move(preq.sampling);
             rspec.constraint        = std::move(preq.constraint);
+            rspec.thinking_budget        = preq.thinking_budget;
+            rspec.reasoning_close_tokens = std::move(preq.reasoning_close_tokens);
             rspec.reasoning_close   = std::move(preq.reasoning_close);
             rspec.continuation      = std::move(preq.continuation);
             rspec.lora_id           = preq.lora_id;
             rspec.target_replica_id = preq.target_replica_id;
             if (preq.media_refs.empty()) copy_boundaries(rspec, preq);
             rspec.arrival_ns        = steady_now_ns();
-            submit_mux_request(sess, sid, preq, std::move(rspec));
+            submit_mux_request(ms, preq, std::move(rspec));
             return;
         }
 
@@ -2372,7 +2469,7 @@ struct ServingRuntime::Impl {
             } catch (const std::exception& e) {
                 (void)sess->send_frame(
                     sid, net::MuxTag::Error,
-                    encode_mux_error(MuxErrorPayload{400, "invalid_request_error", e.what()}),
+                    encode_mux_error(mux_error(protocol::classify_request_error(e))),
                     net::kMuxFlagEndStream | net::kMuxFlagError);
                 return;
             }
@@ -2409,13 +2506,13 @@ struct ServingRuntime::Impl {
 
             {
                 std::lock_guard lk(mux_mu);
-                mux_stream_to_req[MuxStreamKey{sess_id, sid}] = req_id;
+                mux_stream_to_req[MuxStreamKey{sess_id, sid}] = ms;
             }
 
             DeliveryItem reg;
             reg.kind     = DeliveryItem::Kind::RegisterMux;
             reg.req_id   = req_id;
-            reg.mux_sess = std::move(ms);
+            reg.mux_sess = ms;
             push_delivery(std::move(reg));
 
             engine::RequestSpec rspec;
@@ -2426,12 +2523,17 @@ struct ServingRuntime::Impl {
             rspec.max_output_tokens = dreq.max_output_tokens;
             rspec.sampling          = std::move(dreq.sampling);
             rspec.constraint        = std::move(dreq.constraint);
+            rspec.thinking_budget        = dreq.thinking_budget;
+            rspec.reasoning_close_tokens = std::move(dreq.reasoning_close_tokens);
             rspec.reasoning_close   = std::move(dreq.reasoning_close);
             rspec.continuation      = std::move(dreq.continuation);
             rspec.lora_id           = dreq.lora_id;
             rspec.imported_from_pd  = !dreq.is_unified_direct;
             rspec.pd_imported_nodes = std::move(dreq.exported_node_ids);
             rspec.pd_first_token    = dreq.first_token;
+            // D receives a remaining budget. The engine counts the imported P token too.
+            if (rspec.imported_from_pd && rspec.pd_first_token && rspec.max_output_tokens)
+                ++rspec.max_output_tokens;
             if (dreq.media_refs.empty()) copy_boundaries(rspec, dreq);
             rspec.arrival_ns        = steady_now_ns();
 
@@ -2468,8 +2570,9 @@ struct ServingRuntime::Impl {
                         auto ictx           = std::make_shared<PdImportStartCtx>(PdImportStartCtx{
                             sess, ppeer, dreq.export_lease_id, std::move(rspec), std::move(src_mf),
                             *src_layout_opt, dreq.chat_protocol, std::move(dreq.tool_contract)});
-                        TaskPool::Task task = [this, ictx, deadline_ns, reject]() {
+                        TaskPool::Task task = [this, ms, ictx, deadline_ns, reject]() {
                             const auto expired = [&] {
+                                if (ms->cancelled()) return true;
                                 if (steady_now_ns() < deadline_ns) return false;
                                 reject(expired_lease());
                                 return true;
@@ -2486,11 +2589,13 @@ struct ServingRuntime::Impl {
                                 compile_mux_grammar(ictx->rspec, ictx->chat_protocol,
                                                     std::move(ictx->tool_contract));
                                 if (expired()) return;
-                                (void)engine_rt.start_pd_manifest_import(
-                                    std::move(ictx->rspec), ictx->ppeer, ictx->lease_id,
-                                    std::move(ictx->mf));
+                                handoff(ms, [&] {
+                                    (void)engine_rt.start_pd_manifest_import(
+                                        std::move(ictx->rspec), ictx->ppeer, ictx->lease_id,
+                                        std::move(ictx->mf));
+                                });
                             } catch (const std::exception& ex) {
-                                reject({400, "invalid_request_error", ex.what()});
+                                reject(mux_error(protocol::classify_request_error(ex)));
                             }
                         };
                         if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted)
@@ -2499,11 +2604,11 @@ struct ServingRuntime::Impl {
                         reject({500, "decode_import_error", ex.what()});
                     }
                 } else {
-                    submit_mux_request(sess, sid, dreq, std::move(rspec), ppeer,
-                                       dreq.export_lease_id, deadline_ns);
+                    submit_mux_request(ms, dreq, std::move(rspec), ppeer, dreq.export_lease_id,
+                                       deadline_ns);
                 }
             } else {
-                submit_mux_request(sess, sid, dreq, std::move(rspec));
+                submit_mux_request(ms, dreq, std::move(rspec));
             }
         }
     }

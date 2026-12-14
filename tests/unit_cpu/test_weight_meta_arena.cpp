@@ -1,3 +1,5 @@
+#include "common/qwen/vision/media_cache.h"
+#include <future>
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
 #include "common/memory_setup.h"
@@ -547,4 +549,62 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     CHECK(prefix.memory.lightweight_head_graphs == 3U); // anchor and two fold variants
     CHECK(head.memory.lightweight_head_graphs == 9U);
     CHECK(std::ranges::count_if(head.batches, [](const auto& b) { return b.masked_fold; }) == 1);
+}
+
+TEST_CASE("Vision preparation charges shared live bytes and stops before acquiring the next item") {
+    using namespace models::qwen::vision;
+    const text::Tokenizer tokenizer({R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]},
+        "decoder":{"type":"ByteLevel"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+            {"type":"Split","pattern":{"Regex":"a"},"behavior":"Isolated"},
+            {"type":"Split","pattern":{"Regex":"b"},"behavior":"Isolated"},
+            {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},
+        "added_tokens":[{"id":1,"content":"<|image_pad|>","special":true,"single_word":false,"normalized":false,"lstrip":false,"rstrip":false}]})",
+                                     "{}"});
+    constexpr auto png = "data:image/"
+                         "png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+"
+                         "A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const VisionConfig config;
+    const VisionPreprocessorOptions options;
+    const auto ref   = preprocess_image_bytes(decode_media_uri(png), config, options);
+    const auto bytes = ref.patches_bf16.size() * sizeof(std::uint16_t);
+    REQUIRE(bytes > 0);
+    MediaPreprocessCache cache(bytes * 2);
+    const std::array inputs{model::MediaInput{"image", png},
+                            model::MediaInput{"image", "data:;base64,!"}};
+    const model::MultimodalExpandInput request{"aa<|image_pad|><|image_pad|>", inputs};
+    const auto pads = locate_media(request);
+    auto prepare    = [&] {
+        return prepare_media_prompt(request, pads, tokenizer, cache, config, options,
+                                       hash_vision_options(config, options), 0);
+    };
+    media::VisionHostBudget budget(bytes);
+    for (auto kind :
+         {RequestErrorKind::ContextLengthExceeded, RequestErrorKind::MediaBudgetExceeded}) {
+        CAPTURE(static_cast<int>(kind));
+        media::VisionPreparation prep(budget, ref.feature_count + 1, {});
+        if (kind == RequestErrorKind::MediaBudgetExceeded) prep.lease->charge(1);
+        try {
+            (void)prepare();
+            FAIL("expected the first image to exhaust the budget");
+        } catch (const RequestError& e) { CHECK(e.kind() == kind); }
+    }
+    std::shared_ptr<void> guard;
+    {
+        media::VisionPreparation prep(budget, 0, {});
+        prep.lease->charge(bytes);
+        guard = prep.bind({});
+    }
+    auto request_over_cap = std::async(std::launch::async, [&] {
+        media::VisionPreparation prep(budget, 0, {});
+        try {
+            prep.lease->charge(1);
+            return false;
+        } catch (const RequestError& e) {
+            return e.kind() == RequestErrorKind::MediaBudgetExceeded;
+        }
+    });
+    CHECK(request_over_cap.get());
+    guard.reset();
+    media::VisionHostBudget::Lease again(budget);
+    CHECK_NOTHROW(again.charge(bytes));
 }

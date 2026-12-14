@@ -113,7 +113,6 @@ struct EngineCore::Impl {
         std::vector<TokenId> tokens;
         std::uint32_t prompt_len            = 0;
         std::uint32_t cached_prompt_tokens  = 0;
-        bool sent_cached_tokens_event       = false;
         std::vector<context::MultimodalTag> mm_tags;
         std::vector<model::MultimodalSliceRef> multimodal_slices;
         std::vector<SemanticCacheBoundary> semantic_boundaries;
@@ -121,6 +120,7 @@ struct EngineCore::Impl {
         FlatMap<std::size_t, Hash128> pinned_vision_slices;
         model::MRopeDelta mrope{};
         std::shared_ptr<void> multimodal_host_guard{};
+        std::shared_ptr<void> vision_replay_guard{};
         bool penalties_reset_pending        = true;
         std::uint32_t max_output_tokens     = 0;
         model::SamplingConfig sampling{};
@@ -148,6 +148,7 @@ struct EngineCore::Impl {
         std::uint64_t prefill_done_ns         = 0;
         std::uint64_t first_token_ns          = 0;
         bool high_priority_recovery           = false;
+        bool admitted = false;
         bool cancel_requested               = false;
         bool imported_from_pd               = false;
         std::uint32_t pd_imported_tokens    = 0;
@@ -194,6 +195,12 @@ struct EngineCore::Impl {
 
         [[nodiscard]] std::uint32_t total_tokens() const noexcept {
             return static_cast<std::uint32_t>(tokens.size());
+        }
+
+        // A partial import replays the missing prompt suffix. The P token remains
+        // the input of the first decode and must not be prefetched or sampled twice.
+        [[nodiscard]] std::uint32_t prefill_end() const noexcept {
+            return imported_from_pd ? prompt_len : total_tokens();
         }
 
         [[nodiscard]] std::uint32_t generated_count() const noexcept {
@@ -319,8 +326,17 @@ struct EngineCore::Impl {
     [[nodiscard]] std::optional<ExportedPrefillContext> export_prefill_sequence(ReplicaState& rep, RequestRecord& req);
     std::uint64_t cycle_time_ns              = 0;
     std::uint64_t last_observed_preemptions = 0;
+    std::size_t pending_count = 0;
+    std::size_t pending_prompt_tokens = 0;
+
+    void leave_pending(RequestRecord& req) {
+        --pending_count;
+        pending_prompt_tokens -= req.prompt_len;
+    }
+    void expire_pending();
     void finish_request_by_id(model::RequestId req_id, FinishReason reason,
-                              model::StepId fence_step, std::string error_msg = {});
+                              model::StepId fence_step, std::string error_msg = {},
+                              std::optional<RequestErrorKind> error_kind = {});
     [[nodiscard]] static bool patch_has_gpu_ops(const context::ContextStepPatch& p) noexcept;
     [[nodiscard]] static bool patch_has_relocation_ops(const context::ContextStepPatch& p) noexcept;
     [[nodiscard]] static bool

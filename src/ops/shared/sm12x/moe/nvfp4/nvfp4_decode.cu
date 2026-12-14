@@ -187,14 +187,16 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gu_bank,
     const std::int32_t* __restrict__ route_ids, DeviceSubset subset, DeviceValidity validity,
     MoeHitCounter hit_counter, Act act, float* __restrict__ mid_fp32, std::int32_t hidden,
-    std::int32_t intermediate, bool is_mul, std::int32_t tokens, std::int32_t top_k) {
-    if constexpr (UsePdl) {
-        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-    }
+    std::int32_t intermediate, bool is_mul, std::int32_t tokens, std::int32_t top_k,
+    bool wait_route_pdl) {
     const std::int32_t t = blockIdx.z;
     const std::int32_t j = blockIdx.y;
     if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
 
+    if (wait_route_pdl) { pdl::wait_for_dependencies(); }
+    if constexpr (UsePdl) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
     const std::int32_t a = t * top_k + j;
     const std::int32_t e = route_ids[a];
     if (blockIdx.x == 0 && threadIdx.x == 0 && hit_counter.base && e >= 0) {
@@ -288,7 +290,8 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gu_bank,
     const std::int32_t* __restrict__ route_ids, DeviceSubset subset, DeviceValidity validity,
     MoeHitCounter hit_counter, Act act, float* __restrict__ mid_fp32, std::int32_t hidden,
-    std::int32_t intermediate, bool is_mul, std::int32_t tokens, std::int32_t top_k) {
+    std::int32_t intermediate, bool is_mul, std::int32_t tokens, std::int32_t top_k,
+    bool wait_route_pdl) {
     constexpr int kChunkGroups = 128;
     __shared__ std::uint8_t s_g_scales[32][kChunkGroups];
     __shared__ std::uint8_t s_u_scales[32][kChunkGroups];
@@ -297,6 +300,10 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
     const std::int32_t j = blockIdx.y;
     if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
 
+    if (wait_route_pdl) { pdl::wait_for_dependencies(); }
+    if constexpr (UsePdl) {
+        if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    }
     const std::int32_t a = t * top_k + j;
     const std::int32_t e = route_ids[a];
     if (blockIdx.x == 0 && threadIdx.x == 0 && hit_counter.base && e >= 0) {
@@ -777,48 +784,67 @@ void launch_nvfp4_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                                 const float* shared_coeff, const void* residual, void* out,
                                 DType out_dtype, MoeEpilogue epilogue, float* mid_fp32,
                                 bool enable_decode_pdl, bool compact_sm_schedule,
-                                cudaStream_t stream) {
-    const std::int32_t H = spec.ffn.hidden;
-    const std::int32_t I = spec.ffn.intermediate;
-    const std::int32_t K = spec.top_k;
-    const bool gu_mul    = (spec.ffn.gate_up_qtype == QType::NVFP4_MUL);
-    const bool dn_mul    = (spec.ffn.down_qtype == QType::NVFP4_MUL);
-    const bool gu_csf    = (bank.gate_up.layout == QuantLayout::Csf32);
-    const bool dn_csf    = (bank.down.layout == QuantLayout::Csf32);
-    const bool use_pdl   = enable_decode_pdl;
+                                cudaStream_t stream, bool wait_route_pdl,
+                                cudaEvent_t shared_ready_event) {
+    const std::int32_t H    = spec.ffn.hidden;
+    const std::int32_t I    = spec.ffn.intermediate;
+    const std::int32_t K    = spec.top_k;
+    const bool gu_mul       = (spec.ffn.gate_up_qtype == QType::NVFP4_MUL);
+    const bool dn_mul       = (spec.ffn.down_qtype == QType::NVFP4_MUL);
+    const bool gu_csf       = (bank.gate_up.layout == QuantLayout::Csf32);
+    const bool dn_csf       = (bank.down.layout == QuantLayout::Csf32);
+    const bool use_down_pdl = enable_decode_pdl && (shared_ready_event == nullptr);
+    const bool use_rt_pdl   = enable_decode_pdl && wait_route_pdl;
 
     dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
-        if (gu_csf) {
-            const dim3 grid((I + 31) / 32, K, tokens);
-            if (use_pdl) {
-                nvfp4_csf32_direct_gate_up_kernel<true><<<grid, 128, 0, stream>>>(
-                    x, bank.gate_up, route_ids, subset, validity, hit_counter, act, mid_fp32, H, I,
-                    gu_mul, tokens, K);
+        using ActT = decltype(act);
+        auto go_gu = [&]<bool DownPdl>() {
+            if (gu_csf) {
+                const dim3 grid((I + 31) / 32, K, tokens);
+                constexpr auto kGu = nvfp4_csf32_direct_gate_up_kernel<DownPdl, ActT>;
+                if (use_rt_pdl) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        pdl::LaunchConfig{grid, dim3(128), 0, stream}, kGu, x, bank.gate_up,
+                        route_ids, subset, validity, hit_counter, act, mid_fp32, H, I, gu_mul,
+                        tokens, K, true));
+                } else {
+                    kGu<<<grid, 128, 0, stream>>>(x, bank.gate_up, route_ids, subset, validity,
+                                                  hit_counter, act, mid_fp32, H, I, gu_mul, tokens,
+                                                  K, false);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             } else {
-                nvfp4_csf32_direct_gate_up_kernel<false><<<grid, 128, 0, stream>>>(
-                    x, bank.gate_up, route_ids, subset, validity, hit_counter, act, mid_fp32, H, I,
-                    gu_mul, tokens, K);
+                const dim3 grid((I + 3) / 4, K, tokens);
+                constexpr auto kGu = nvfp4_swizzled_direct_gate_up_kernel<DownPdl, ActT>;
+                if (use_rt_pdl) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        pdl::LaunchConfig{grid, dim3(128), 0, stream}, kGu, x, bank.gate_up,
+                        route_ids, subset, validity, hit_counter, act, mid_fp32, H, I, gu_mul,
+                        tokens, K, true));
+                } else {
+                    kGu<<<grid, 128, 0, stream>>>(x, bank.gate_up, route_ids, subset, validity,
+                                                  hit_counter, act, mid_fp32, H, I, gu_mul, tokens,
+                                                  K, false);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             }
+        };
+        if (use_down_pdl) {
+            go_gu.template operator()<true>();
         } else {
-            const dim3 grid((I + 3) / 4, K, tokens);
-            if (use_pdl) {
-                nvfp4_swizzled_direct_gate_up_kernel<true><<<grid, 128, 0, stream>>>(
-                    x, bank.gate_up, route_ids, subset, validity, hit_counter, act, mid_fp32, H, I,
-                    gu_mul, tokens, K);
-            } else {
-                nvfp4_swizzled_direct_gate_up_kernel<false><<<grid, 128, 0, stream>>>(
-                    x, bank.gate_up, route_ids, subset, validity, hit_counter, act, mid_fp32, H, I,
-                    gu_mul, tokens, K);
-            }
+            go_gu.template operator()<false>();
         }
     });
-    CUDA_CHECK(cudaGetLastError());
+
+    if (shared_ready_event != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready_event, 0));
+    }
 
     const bool use_10w = (K == 9 || K == 10);
     if (dn_csf) {
         const dim3 grid((H + 31) / 32, tokens);
         auto run_csf_dn = [&]<int W>() {
-            if (use_pdl) {
+            if (use_down_pdl) {
                 CUDA_CHECK(pdl::launch_dependent(
                     pdl::LaunchConfig{grid, dim3(W * 32), 0, stream},
                     nvfp4_csf32_direct_down_fused_kernel<W, true>, mid_fp32, bank.down, route_ids,
@@ -836,7 +862,7 @@ void launch_nvfp4_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
     } else {
         auto run_swz_dn = [&]<int W, int R>() {
             const dim3 grid((H + R - 1) / R, tokens);
-            if (use_pdl) {
+            if (use_down_pdl) {
                 CUDA_CHECK(pdl::launch_dependent(
                     pdl::LaunchConfig{grid, dim3(W * 32), 0, stream},
                     nvfp4_swizzled_direct_down_fused_kernel<W, R, true>, mid_fp32, bank.down,

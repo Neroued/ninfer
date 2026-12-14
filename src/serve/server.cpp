@@ -2438,6 +2438,7 @@ struct ServingRuntime::Impl {
             rspec.mrope             = dreq.mrope;
             rspec.target_replica_id = dreq.target_replica_id;
             if (!dreq.is_unified_direct) {
+                rspec.pd_lease_deadline_ns = deadline_ns;
                 const context::PeerId ppeer{dreq.prefill_instance_id, dreq.prefill_epoch};
                 if (!dreq.context_manifest_blob.empty()) {
                     auto reject = mux_rejection(sess, sid, req_id);

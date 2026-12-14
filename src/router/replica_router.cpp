@@ -163,7 +163,50 @@ struct alignas(64) SlotReservation {
     std::atomic<std::uint32_t> export_leases{0};
     std::atomic<std::uint64_t> last_delta_seq{0};
 
+    // Writers reconcile tags per slot. Route readers only touch the atomics
+    // above, including when an acknowledgement beats a manifest on another link.
+    alignas(64) std::mutex mux_mu;
+
+    struct DispatchHash {
+        std::size_t operator()(PrefillDispatch tag) const noexcept {
+            return Hash128FlatHasher{}({tag.source, tag.seq});
+        }
+    };
+
+    FlatMap<PrefillDispatch, std::uint32_t, DispatchHash> pending_prefills;
+    FlatMap<std::uint64_t, std::uint32_t> pending_exports;
+    std::uint64_t acked_export_seq = 0;
+
+    void reconcile(std::span<const PrefillDispatch> acks, std::uint64_t export_seq) {
+        std::lock_guard lk(mux_mu);
+        for (auto it = pending_prefills.begin(); it != pending_prefills.end();) {
+            const auto acknowledged = [&](PrefillDispatch ack) {
+                return ack.source == it->first.source && ack.seq >= it->first.seq;
+            };
+            if (std::ranges::any_of(acks, acknowledged)) {
+                prefill_active.fetch_sub(1U, std::memory_order_relaxed);
+                prefill_tokens.fetch_sub(it->second, std::memory_order_relaxed);
+                it = pending_prefills.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        acked_export_seq = export_seq;
+        for (auto it = pending_exports.begin(); it != pending_exports.end();) {
+            if (it->first <= acked_export_seq) {
+                export_leases.fetch_sub(it->second, std::memory_order_relaxed);
+                it = pending_exports.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     void reset() noexcept {
+        std::lock_guard lk(mux_mu);
+        pending_prefills.clear();
+        pending_exports.clear();
+        acked_export_seq = 0;
         prefill_active.store(0, std::memory_order_relaxed);
         prefill_tokens.store(0, std::memory_order_relaxed);
         decode_reserved_bytes.store(0, std::memory_order_relaxed);
@@ -900,11 +943,17 @@ std::uint32_t ReplicaRouter::register_instance(DiscoveredEndpoint ep, ReplicaTel
 }
 
 void ReplicaRouter::update_telemetry(std::string_view instance_id,
-                                     const ReplicaTelemetry& telemetry) {
+                                     const ReplicaTelemetry& telemetry,
+                                     std::span<const PrefillDispatch> acked_prefill_dispatches) {
     std::lock_guard lk(impl_->write_mu);
     const auto it = impl_->id_to_slot.find(std::string(instance_id));
     if (it == impl_->id_to_slot.end()) return;
-    impl_->entries.at(it->second).telemetry = telemetry;
+    auto& prior = impl_->entries.at(it->second).telemetry;
+    // Every connection in a pool carries the same sample, potentially reordered.
+    if (prior.sample_seq != 0 && telemetry.sample_seq <= prior.sample_seq) return;
+    if (auto* sr = impl_->slot_res(it->second))
+        sr->reconcile(acked_prefill_dispatches, telemetry.acked_export_seq);
+    prior = telemetry;
     impl_->publish_locked();
 }
 
@@ -1038,8 +1087,13 @@ bool ReplicaRouter::remove_instance(std::string_view instance_id) {
 }
 
 void ReplicaRouter::reserve_prefill(std::uint32_t slot_id, std::uint32_t tokens,
-                                    std::optional<Hash128> warming_key) {
+                                    std::optional<Hash128> warming_key, PrefillDispatch dispatch) {
     if (auto* sr = impl_->slot_res(slot_id)) {
+        std::unique_lock lk(sr->mux_mu, std::defer_lock);
+        if (dispatch.seq != 0) {
+            lk.lock();
+            sr->pending_prefills.emplace(dispatch, tokens);
+        }
         sr->prefill_active.fetch_add(1U, std::memory_order_relaxed);
         sr->prefill_tokens.fetch_add(tokens, std::memory_order_relaxed);
     }
@@ -1061,10 +1115,14 @@ void ReplicaRouter::reserve_prefill(std::uint32_t slot_id, std::uint32_t tokens,
 }
 
 void ReplicaRouter::release_prefill(std::uint32_t slot_id, std::uint32_t tokens,
-                                    std::optional<Hash128> warming_key) {
+                                    std::optional<Hash128> warming_key, PrefillDispatch dispatch) {
     if (auto* sr = impl_->slot_res(slot_id)) {
-        saturating_sub_atomic(sr->prefill_active, 1U);
-        saturating_sub_atomic(sr->prefill_tokens, static_cast<std::uint64_t>(tokens));
+        std::unique_lock lk(sr->mux_mu, std::defer_lock);
+        if (dispatch.seq != 0) lk.lock();
+        if (dispatch.seq == 0 || sr->pending_prefills.erase(dispatch)) {
+            saturating_sub_atomic(sr->prefill_active, 1U);
+            saturating_sub_atomic(sr->prefill_tokens, static_cast<std::uint64_t>(tokens));
+        }
     }
     if (warming_key.has_value()) {
         std::lock_guard lk(impl_->warm_mu);
@@ -1105,14 +1163,27 @@ void ReplicaRouter::release_decode(std::uint32_t slot_id, std::size_t kv_bytes) 
     }
 }
 
-void ReplicaRouter::reserve_export_lease(std::uint32_t prefill_slot) {
+void ReplicaRouter::reserve_export_lease(std::uint32_t prefill_slot, std::uint64_t export_seq) {
     if (auto* sr = impl_->slot_res(prefill_slot)) {
+        std::unique_lock lk(sr->mux_mu, std::defer_lock);
+        if (export_seq != 0) {
+            lk.lock();
+            if (export_seq <= sr->acked_export_seq) return;
+            ++sr->pending_exports[export_seq];
+        }
         sr->export_leases.fetch_add(1U, std::memory_order_relaxed);
     }
 }
 
-void ReplicaRouter::release_export_lease(std::uint32_t prefill_slot) {
+void ReplicaRouter::release_export_lease(std::uint32_t prefill_slot, std::uint64_t export_seq) {
     if (auto* sr = impl_->slot_res(prefill_slot)) {
+        std::unique_lock lk(sr->mux_mu, std::defer_lock);
+        if (export_seq != 0) {
+            lk.lock();
+            auto it = sr->pending_exports.find(export_seq);
+            if (it == sr->pending_exports.end()) return;
+            if (--it->second == 0) sr->pending_exports.erase(it);
+        }
         saturating_sub_atomic(sr->export_leases, 1U);
     }
 }

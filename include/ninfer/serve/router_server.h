@@ -38,6 +38,8 @@ struct RouterServerConfig {
     bool require_frontend_bootstrap         = false;
     net::HttpServerConfig http{};
     router::ReplicaRouterConfig routing{};
+    // Includes cancelled imports awaiting a terminal reply or lease expiry.
+    std::size_t max_tracked_imports = 262144;
 };
 
 // 100% pure-CPU cluster orchestrator (ninfer-router, zero GPU, zero src/media/):

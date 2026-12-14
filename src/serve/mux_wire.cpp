@@ -491,6 +491,8 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.u8(static_cast<std::uint8_t>(m.chat_protocol));
     w.tool_contract(m.tool_contract);
     w.u8(m.count_only ? 1U : 0U);
+    w.u64(m.dispatch.source);
+    w.u64(m.dispatch.seq);
     return w.take();
 }
 
@@ -520,6 +522,7 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
     m.chat_protocol      = r.chat_protocol();
     m.tool_contract      = r.tool_contract();
     m.count_only         = r.u8() != 0;
+    if (r.has_more()) m.dispatch = {r.u64(), r.u64()};
     return m;
 }
 
@@ -543,6 +546,7 @@ std::vector<std::byte> encode_mux_prefill_manifest(const MuxPrefillManifest& m) 
     w.opt_logprob(m.first_token_logprob);
     w.u8(m.has_draft_context ? 1U : 0U);
     w.u32(m.src_replica_id);
+    w.u64(m.export_seq);
     return w.take();
 }
 
@@ -566,6 +570,7 @@ MuxPrefillManifest decode_mux_prefill_manifest(std::span<const std::byte> data) 
     m.first_token_logprob = r.opt_logprob();
     m.has_draft_context   = r.u8() != 0;
     m.src_replica_id      = r.u32();
+    if (r.has_more()) m.export_seq = r.u64();
     return m;
 }
 
@@ -605,6 +610,7 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.u8(static_cast<std::uint8_t>(m.chat_protocol));
     w.tool_contract(m.tool_contract);
     w.u8(m.count_only ? 1U : 0U);
+    w.u64(m.lease_expires_in_ms);
     return w.take();
 }
 
@@ -643,6 +649,7 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     m.chat_protocol      = r.chat_protocol();
     m.tool_contract      = r.tool_contract();
     m.count_only         = r.u8() != 0;
+    if (r.has_more()) m.lease_expires_in_ms = r.u64();
     return m;
 }
 
@@ -705,6 +712,8 @@ std::vector<std::byte> encode_mux_disconnect(const MuxDisconnectPeer& m) {
     w.u64(m.instance_id);
     w.u64(m.incarnation_epoch);
     w.u64_vec(m.active_lease_ids);
+    w.u64(m.prefill_instance_id);
+    w.u64(m.prefill_epoch);
     return w.take();
 }
 
@@ -714,6 +723,10 @@ MuxDisconnectPeer decode_mux_disconnect(std::span<const std::byte> data) {
     m.instance_id       = r.u64();
     m.incarnation_epoch = r.u64();
     if (r.has_more()) { m.active_lease_ids = r.u64_vec(); }
+    if (r.has_more()) {
+        m.prefill_instance_id = r.u64();
+        m.prefill_epoch       = r.u64();
+    }
     return m;
 }
 
@@ -781,6 +794,8 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     write_preset(m.sampling_defaults.thinking);
     write_preset(m.sampling_defaults.non_thinking);
     w.u32(m.vocab_size);
+    w.str(m.default_chat_template_kwargs_json);
+    w.u8(static_cast<std::uint8_t>(m.tool_strict_level));
     return w.take();
 }
 
@@ -821,6 +836,13 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
     m.sampling_defaults.thinking     = read_preset();
     m.sampling_defaults.non_thinking = read_preset();
     m.vocab_size                     = r.u32();
+    if (r.has_more()) {
+        m.default_chat_template_kwargs_json = r.str();
+        const auto level                    = r.u8();
+        if (level > static_cast<std::uint8_t>(protocol::ToolStrictLevel::Parameter))
+            throw std::invalid_argument("mux_wire: invalid tool strictness");
+        m.tool_strict_level = static_cast<protocol::ToolStrictLevel>(level);
+    }
     return m;
 }
 
@@ -842,6 +864,13 @@ std::vector<std::byte> encode_mux_telemetry(const MuxTelemetryDelta& m) {
     w.u64(t.device_evictable_bytes);
     w.f64(t.peak_kv_utilization);
     w.f64(t.decode_step_ms);
+    w.u64(t.sample_seq);
+    w.u64(t.acked_export_seq);
+    w.u32(static_cast<std::uint32_t>(m.acked_prefill_dispatches.size()));
+    for (const auto ack : m.acked_prefill_dispatches) {
+        w.u64(ack.source);
+        w.u64(ack.seq);
+    }
     return w.take();
 }
 
@@ -864,6 +893,15 @@ MuxTelemetryDelta decode_mux_telemetry(std::span<const std::byte> data) {
     t.device_evictable_bytes  = static_cast<std::size_t>(r.u64());
     t.peak_kv_utilization     = r.f64();
     t.decode_step_ms          = r.f64();
+    if (r.has_more()) {
+        t.sample_seq       = r.u64();
+        t.acked_export_seq = r.u64();
+        const auto n       = r.u32();
+        r.require_array(n, 16);
+        m.acked_prefill_dispatches.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i)
+            m.acked_prefill_dispatches.push_back({r.u64(), r.u64()});
+    }
     return m;
 }
 

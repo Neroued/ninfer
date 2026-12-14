@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -76,11 +77,16 @@ struct PeerEpochKey {
     bool operator==(const PeerEpochKey&) const noexcept = default;
 };
 
-struct PeerEpochKeyHash {
-    using is_avalanching = void;
-    std::size_t operator()(const PeerEpochKey& k) const noexcept {
-        return static_cast<std::size_t>((k.instance_id * 0x9E3779B97F4A7C15ULL) ^
-                                        (k.epoch * 0xBF58476D1CE4E5B9ULL));
+struct LeaseKey {
+    PeerEpochKey exporter;
+    std::uint64_t id;
+    bool operator==(const LeaseKey&) const noexcept = default;
+};
+
+struct LeaseKeyHash {
+    std::size_t operator()(const LeaseKey& k) const noexcept {
+        return static_cast<std::size_t>((k.exporter.instance_id * 0x9E3779B97F4A7C15ULL) ^
+                                        (k.exporter.epoch * 0xBF58476D1CE4E5B9ULL) ^ k.id);
     }
 };
 
@@ -108,35 +114,33 @@ std::vector<net::HttpHeader> trace_headers(const net::HttpRequest&) { return {};
 } // namespace
 
 struct RouterRuntime::Impl {
+    struct ModelBinding {
+        std::string model_id;
+        Hash128 fingerprint;
+        ModelSamplingDefaults sampling;
+        std::uint32_t vocab_size;
+        Hash128 kv_abi;
+        std::uint32_t block_tokens;
+        std::shared_ptr<const frontend::TextFrontend> fe;
+    };
+
+    using Binding = std::shared_ptr<const ModelBinding>;
+
     struct WorkerPeer {
         router::DiscoveredEndpoint ep;
         std::uint32_t slot_id = 0;
-        std::atomic<std::uint64_t> numeric_instance_id{0};
-        std::atomic<std::uint64_t> incarnation_epoch{1};
-        std::atomic<std::uint32_t> block_tokens{16};
-        std::atomic<std::uint32_t> max_context_tokens{0};
-        std::atomic<std::uint32_t> replica_count{1};
+        // Set once at Hello, before publishing the peer as usable.
+        PeerEpochKey identity{};
+        Binding binding;
+        std::uint32_t max_context_tokens = 0;
+        std::uint32_t replica_count      = 1;
+        bool rejected                    = false;
         std::atomic<std::uint32_t> next_replica_rr{0};
         std::atomic<bool> hello_received{false};
         router::ReplicaTelemetry initial_telemetry;
-        Hash128 kv_abi_fingerprint{};
-        mutable std::mutex layout_mu;
-        Hash128 draft_abi_hash{};
         std::vector<std::byte> pd_layout_blob{};
         std::unique_ptr<net::MuxPool> pool;
     };
-
-    static std::uint64_t peer_numeric_id(const WorkerPeer& p) noexcept {
-        return p.hello_received.load(std::memory_order_acquire)
-                   ? p.numeric_instance_id.load(std::memory_order_acquire)
-                   : static_cast<std::uint64_t>(p.slot_id + 1);
-    }
-
-    static std::uint64_t peer_epoch(const WorkerPeer& p) noexcept {
-        return p.hello_received.load(std::memory_order_acquire)
-                   ? p.incarnation_epoch.load(std::memory_order_acquire)
-                   : p.ep.incarnation_epoch;
-    }
 
     struct ConfiguredWorker {
         router::DiscoveredEndpoint ep;
@@ -185,12 +189,17 @@ struct RouterRuntime::Impl {
         std::vector<std::uint32_t> excluded_decode_slots{};
         std::uint32_t prefill_retries        = 0;
         std::uint32_t decode_retries         = 0;
-        PeerEpochKey bound_decode_peer{};
+        router::PrefillDispatch dispatch{};
+        std::uint64_t lease_deadline_ns = 0;
+
+        LeaseKey lease_key() const noexcept {
+            return {{manifest.prefill_instance_id, manifest.prefill_epoch},
+                    manifest.export_lease_id};
+        }
 
         // Reservation tracking (guarantees exact balanced release on every exit path).
         bool prefill_reserved  = false;
-        bool lease_reserved    = false;
-        bool lease_released    = false;
+        bool lease_reserved     = false;
         bool decode_reserved   = false;
         bool import_outstanding = false;
 
@@ -212,37 +221,27 @@ struct RouterRuntime::Impl {
         std::deque<std::string> pending_writes;
         std::size_t pending_bytes          = 0;
         std::uint64_t backpressure_since_ns = 0;
-        std::shared_ptr<frontend::TextFrontend> fe;
+        Binding binding;
         std::vector<protocol::TokenLogprobEntry> token_logprobs;
         std::vector<protocol::TokenLogprobEntry> pending_stream_logprobs;
 
         RoutedRequestSession(std::uint64_t seq, protocol::CanonicalRequest req,
                              frontend::PreparedPrompt pp,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
-                             std::shared_ptr<frontend::TextFrontend> frontend_ref,
-                             std::shared_ptr<net::ResponseStream> st,
+                             Binding model_binding, std::shared_ptr<net::ResponseStream> st,
                              std::vector<net::HttpHeader> hdrs, std::string tp, std::string rid,
                              std::int64_t ts, router::RouteDecision rdec, std::uint32_t btoks,
                              std::size_t kv_b, std::optional<Hash128> wk,
                              std::vector<Hash128> pkeys, std::vector<Hash128> mmh)
-            : req_seq(seq),
-              creq(std::move(req)),
-              prepared(std::move(pp)),
-              decoder(std::move(dec)),
-              stream(std::move(st)),
-              thdrs(std::move(hdrs)),
-              traceparent(std::move(tp)),
-              resp_id(std::move(rid)),
-              created_ts(ts),
+            : req_seq(seq), creq(std::move(req)), prepared(std::move(pp)), decoder(std::move(dec)),
+              stream(std::move(st)), thdrs(std::move(hdrs)), traceparent(std::move(tp)),
+              resp_id(std::move(rid)), created_ts(ts),
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
               decision(std::move(rdec)),
               prompt_tok_n(static_cast<std::uint32_t>(prepared.token_ids.size())),
-              block_tokens(btoks),
-              est_kv_bytes(kv_b),
-              warming_key(wk),
-              prefix_keys(std::move(pkeys)),
-              mm_hashes(std::move(mmh)),
-              fe(std::move(frontend_ref)) {}
+              block_tokens(btoks), est_kv_bytes(kv_b), warming_key(wk),
+              prefix_keys(std::move(pkeys)), mm_hashes(std::move(mmh)),
+              binding(std::move(model_binding)) {}
     };
 
     struct DeliveryEvent {
@@ -262,13 +261,12 @@ struct RouterRuntime::Impl {
         net::MuxFrame frame{};
         std::string reason;
         bool was_present = false;
+        std::uint64_t received_ns = 0;
     };
 
     RouterServerConfig config;
-    std::shared_ptr<frontend::TextFrontend> frontend;
-    std::string frontend_family;
-    bool frontend_bootstrapped = false;
-    std::atomic<bool> frontend_ready{true};
+    const std::shared_ptr<const frontend::TextFrontend> fallback_frontend;
+    const bool qwen;
     router::ReplicaRouter replica_router;
     protocol::InMemoryResponseStore response_store;
     std::unique_ptr<net::MuxClient> mux_client;
@@ -281,25 +279,19 @@ struct RouterRuntime::Impl {
     std::atomic<std::uint64_t> next_req_seq{1};
     std::atomic<std::uint64_t> next_resp_id{1};
     std::string id_boot_salt;
+    std::uint64_t dispatch_salt     = 0;
+    std::uint64_t next_dispatch_seq = 1;
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
     std::atomic<std::uint64_t> mux_errors{0};
     protocol::AtomicLatencyHistogram ttft_hist;
     protocol::AtomicLatencyHistogram e2e_hist;
 
-    // Learned prefix-hash metadata from workers' MuxHello (protected by meta_mu).
-    mutable std::mutex meta_mu;
-    Hash128 learned_kv_abi{};
-    std::uint32_t learned_block_tokens = 16;
-
-    struct ModelDefaults {
-        ModelSamplingDefaults sampling;
-        std::uint32_t vocab_size;
-    };
-
-    FlatMap<std::string, ModelDefaults> learned_defaults;
-
+    // Serialize expensive tokenizer construction without holding the membership
+    // lock. Publication and retirement share peers_mu with worker selection.
+    std::mutex handshake_mu;
     mutable std::mutex peers_mu;
+    FlatMap<std::string, Binding> models;
     FlatMap<std::string, std::shared_ptr<WorkerPeer>> peers;
     FlatMap<std::string, ConfiguredWorker> configured_workers;
     std::shared_ptr<router::DiscoveryProvider> discovery;
@@ -325,7 +317,19 @@ struct RouterRuntime::Impl {
     FlatMap<std::uint64_t, std::shared_ptr<RoutedRequestSession>> active_sessions;
     FlatMap<SessionStreamKey, std::uint64_t, SessionStreamKeyHash> stream_to_req;
     std::vector<PendingLeaseRelease> pending_lease_releases;
-    FlatMap<PeerEpochKey, std::vector<std::uint64_t>, PeerEpochKeyHash> peer_active_leases;
+
+    struct Import {
+        std::shared_ptr<WorkerPeer> exporter;
+        PeerEpochKey reader;
+        SessionStreamKey stream;
+        std::uint64_t deadline_ns;
+        std::uint64_t export_seq;
+        bool detached = false;
+    };
+
+    FlatMap<LeaseKey, Import, LeaseKeyHash> imports;
+    FlatMap<SessionStreamKey, LeaseKey, SessionStreamKeyHash> detached_streams;
+    std::uint64_t next_detached_expiry = std::numeric_limits<std::uint64_t>::max();
     std::unordered_set<LayoutPairKey, LayoutPairKeyHash> confirmed_layout_pairs;
 
     void send_or_enqueue_lease_release(const std::shared_ptr<WorkerPeer>& peer,
@@ -375,22 +379,19 @@ struct RouterRuntime::Impl {
     }
 
     Impl(RouterServerConfig cfg, std::unique_ptr<frontend::TextFrontend> fe)
-        : config(std::move(cfg)),
-          frontend(std::move(fe)),
-          frontend_family(frontend ? std::string(frontend->family_name()) : std::string("qwen")),
-          frontend_ready(!config.require_frontend_bootstrap),
-          replica_router(config.routing),
-          mux_client(std::make_unique<net::MuxClient>(2)),
+        : config(std::move(cfg)), fallback_frontend(std::move(fe)),
+          qwen(!fallback_frontend || fallback_frontend->family_name() == "qwen"),
+          replica_router(config.routing), mux_client(std::make_unique<net::MuxClient>(2)),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
                                         {},
                                         {}}),
-          ha_role(config.initial_ha_role),
-          learned_block_tokens(std::max(1U, config.default_block_tokens)) {
+          ha_role(config.initial_ha_role) {
         {
             std::random_device rd;
             const std::uint64_t salt =
                 (static_cast<std::uint64_t>(rd()) << 32U) ^ static_cast<std::uint64_t>(rd());
+            dispatch_salt                = salt;
             static constexpr char kHex[] = "0123456789abcdef";
             id_boot_salt.resize(8);
             for (int i = 0; i < 8; ++i) {
@@ -412,10 +413,11 @@ struct RouterRuntime::Impl {
         delivery_cv.notify_one();
     }
 
-    std::shared_ptr<WorkerPeer> find_peer(const std::string& id) const {
+    std::shared_ptr<WorkerPeer> find_peer(const std::string& id, const Binding& binding) const {
         std::lock_guard lk(peers_mu);
         const auto it = peers.find(id);
-        if (it == peers.end() || !it->second->hello_received.load(std::memory_order_acquire))
+        if (it == peers.end() || it->second->binding != binding ||
+            !it->second->hello_received.load(std::memory_order_acquire))
             return nullptr;
         return it->second;
     }
@@ -423,32 +425,204 @@ struct RouterRuntime::Impl {
     std::shared_ptr<WorkerPeer> find_peer_by_numeric(std::uint64_t num_id,
                                                      std::uint64_t epoch) const {
         std::lock_guard lk(peers_mu);
-        std::shared_ptr<WorkerPeer> fallback;
         for (const auto& [id, p] : peers) {
             (void)id;
-            if (!p) continue;
-            if (peer_numeric_id(*p) == num_id) {
-                if (epoch == 0 || peer_epoch(*p) == epoch) return p;
-                fallback = p;
+            if (p->hello_received && p->identity == PeerEpochKey{num_id, epoch}) return p;
+        }
+        return nullptr;
+    }
+
+    // Once the client is gone only a lease and its original mux stream remain.
+    // A cancellation request is not proof that the reader has stopped.
+    void finish_export(RoutedRequestSession& s, bool safe_to_release) {
+        if (!s.lease_reserved) return;
+        s.lease_reserved = false;
+        const auto key   = s.lease_key();
+        if (auto it = imports.find(key); it != imports.end()) {
+            if (!safe_to_release) {
+                auto& record    = it->second;
+                record.detached = true;
+                detached_streams.emplace(record.stream, key);
+                next_detached_expiry = std::min(next_detached_expiry, record.deadline_ns);
+                return;
+            }
+            imports.erase(it);
+        }
+        if (safe_to_release) send_or_enqueue_lease_release(s.prefill_peer, key.id);
+        replica_router.release_export_lease(s.decision.prefill_slot, s.manifest.export_seq);
+    }
+
+    void retire_detached(const Import& record) {
+        detached_streams.erase(record.stream);
+        replica_router.release_export_lease(record.exporter->slot_id, record.export_seq);
+    }
+
+    void finish_detached(SessionStreamKey stream, net::MuxTag tag) {
+        if (tag != net::MuxTag::Imported && tag != net::MuxTag::StreamEnd &&
+            tag != net::MuxTag::Error && tag != net::MuxTag::Cancel)
+            return;
+        const auto sit = detached_streams.find(stream);
+        if (sit == detached_streams.end()) return;
+        const auto it = imports.find(sit->second);
+        send_or_enqueue_lease_release(it->second.exporter, it->first.id);
+        retire_detached(it->second);
+        imports.erase(it);
+    }
+
+    void expire_detached(std::uint64_t now_ns) {
+        if (now_ns < next_detached_expiry) return;
+        next_detached_expiry = std::numeric_limits<std::uint64_t>::max();
+        for (auto it = imports.begin(); it != imports.end();) {
+            const auto& record = it->second;
+            if (record.detached) {
+                if (record.deadline_ns <= now_ns) {
+                    retire_detached(record);
+                    it = imports.erase(it);
+                    continue;
+                }
+                next_detached_expiry = std::min(next_detached_expiry, record.deadline_ns);
+            }
+            ++it;
+        }
+    }
+
+    void notify_disconnect(const std::shared_ptr<WorkerPeer>& dead, PeerEpochKey key) {
+        std::unordered_map<std::shared_ptr<WorkerPeer>, std::vector<std::uint64_t>> targets;
+        for (auto it = imports.begin(); it != imports.end();) {
+            const auto& record = it->second;
+            if (record.reader == key || record.exporter == dead) {
+                if (record.reader == key) targets[record.exporter].push_back(it->first.id);
+                if (record.detached) retire_detached(record);
+                it = imports.erase(it);
+            } else {
+                ++it;
             }
         }
-        return fallback;
-    }
-
-    void track_peer_lease(PeerEpochKey dkey, std::uint64_t lease_id) {
-        if (dkey.instance_id == 0 || lease_id == 0) return;
-        auto& vec = peer_active_leases[dkey];
-        if (std::find(vec.begin(), vec.end(), lease_id) == vec.end()) {
-            vec.push_back(lease_id);
+        // A lost P also invalidates cached transfer links on its model's D workers.
+        // This notification carries no export IDs.
+        if (dead->ep.role == ServingRole::PrefillOnly) {
+            std::lock_guard lk(peers_mu);
+            for (const auto& [_, peer] : peers) {
+                if (peer->ep.role == ServingRole::DecodeOnly && peer->binding == dead->binding)
+                    targets.try_emplace(peer);
+            }
+        }
+        for (auto& [peer, ids] : targets) {
+            if (auto session = peer->pool->pick_session()) {
+                serve::MuxDisconnectPeer msg{key.instance_id, key.epoch, std::move(ids)};
+                if (!msg.active_lease_ids.empty()) {
+                    msg.prefill_instance_id = peer->identity.instance_id;
+                    msg.prefill_epoch       = peer->identity.epoch;
+                }
+                (void)session->send_frame(0U, net::MuxTag::DisconnectPeer,
+                                          serve::encode_mux_disconnect(msg));
+            }
         }
     }
 
-    void untrack_peer_lease(PeerEpochKey dkey, std::uint64_t lease_id) {
-        if (dkey.instance_id == 0 || lease_id == 0) return;
-        auto it = peer_active_leases.find(dkey);
-        if (it == peer_active_leases.end()) return;
-        std::erase(it->second, lease_id);
-        if (it->second.empty()) peer_active_leases.erase(it);
+    static Hash128 frontend_fingerprint(const serve::MuxHello& h) {
+        Hasher128 hash;
+        for (const auto* field : {&h.tokenizer_json, &h.tokenizer_config_json,
+                                  &h.chat_template_jinja, &h.default_chat_template_kwargs_json}) {
+            hash.update_value(field->size());
+            hash.update(*field);
+        }
+        hash.update_value(h.tool_strict_level);
+        hash.update(std::as_bytes(std::span(h.eos_token_ids)));
+        return hash.finish();
+    }
+
+    std::shared_ptr<const frontend::TextFrontend> make_frontend(const serve::MuxHello& h,
+                                                                const std::string& model_id,
+                                                                std::uint32_t block_tokens) const {
+        frontend::TextFrontendConfig cfg;
+        if (!h.tokenizer_json.empty()) {
+            const auto proto = qwen ? frontend::detect_qwen_chat_protocol(h.tokenizer_config_json)
+                                    : frontend::QwenChatProtocol::Legacy;
+            cfg.tokenizer    = std::make_shared<text::Tokenizer>(
+                text::TokenizerResources{h.tokenizer_json, h.tokenizer_config_json,
+                                         frontend::qwen_visible_added_tokens(proto)});
+        } else if (config.require_frontend_bootstrap) {
+            throw std::invalid_argument("missing tokenizer for " + model_id);
+        } else if (fallback_frontend && fallback_frontend->model_id() == model_id &&
+                   h.chat_template_jinja.empty() && h.tokenizer_config_json.empty() &&
+                   h.eos_token_ids.empty() && h.default_chat_template_kwargs_json.empty() &&
+                   h.tool_strict_level == protocol::ToolStrictLevel::Auto) {
+            return fallback_frontend;
+        }
+        cfg.model_id                          = model_id;
+        cfg.tokenizer_config_json             = h.tokenizer_config_json;
+        cfg.chat_template_source              = h.chat_template_jinja;
+        cfg.default_chat_template_kwargs_json = h.default_chat_template_kwargs_json;
+        cfg.tool_strict_level                 = h.tool_strict_level;
+        cfg.block_tokens                      = block_tokens;
+        cfg.eos_token_ids                     = h.eos_token_ids;
+        return qwen ? frontend::make_qwen_text_frontend(std::move(cfg))
+                    : frontend::make_generic_text_frontend(std::move(cfg));
+    }
+
+    bool current_peer_locked(const std::shared_ptr<WorkerPeer>& peer) const {
+        const auto it = peers.find(peer->ep.instance_id);
+        return it != peers.end() && it->second == peer;
+    }
+
+    void retire_peer_locked(const std::shared_ptr<WorkerPeer>& peer) {
+        peers.erase(peer->ep.instance_id);
+        (void)replica_router.remove_instance(peer->ep.instance_id);
+        if (peer->binding && std::ranges::none_of(peers, [&](const auto& entry) {
+                return entry.second->binding == peer->binding;
+            })) {
+            models.erase(peer->binding->model_id);
+        }
+    }
+
+    void accept_hello(const std::shared_ptr<WorkerPeer>& peer, const serve::MuxHello& h) {
+        const auto& id       = peer->ep.instance_id;
+        const auto& model_id = !peer->ep.model_id.empty() ? peer->ep.model_id
+                               : !h.model_id.empty()      ? h.model_id
+                                                          : config.model_id;
+        if (!h.model_id.empty() && model_id != h.model_id)
+            throw std::invalid_argument("worker model differs from registered model " + model_id);
+        const auto fingerprint = frontend_fingerprint(h);
+        const auto blocks =
+            h.block_tokens ? h.block_tokens : std::max(1U, config.default_block_tokens);
+        Binding binding;
+        {
+            std::lock_guard lk(peers_mu);
+            if (!current_peer_locked(peer)) return;
+            if (auto it = models.find(model_id); it != models.end()) binding = it->second;
+        }
+        if (binding) {
+            if (binding->fingerprint != fingerprint || binding->sampling != h.sampling_defaults ||
+                binding->vocab_size != h.vocab_size || binding->block_tokens != blocks)
+                throw std::invalid_argument("inconsistent replica contract for " + model_id);
+        } else {
+            binding = std::make_shared<const ModelBinding>(
+                ModelBinding{model_id, fingerprint, h.sampling_defaults, h.vocab_size,
+                             h.kv_abi_fingerprint, blocks, make_frontend(h, model_id, blocks)});
+        }
+
+        std::lock_guard lk(peers_mu);
+        if (!current_peer_locked(peer)) return;
+        const PeerEpochKey identity{h.numeric_instance_id, h.incarnation_epoch};
+        if (peer->hello_received) {
+            if (peer->binding != binding || peer->identity != identity)
+                throw std::invalid_argument("inconsistent mux pool identity for " + id);
+            return;
+        }
+        peer->identity           = identity;
+        peer->max_context_tokens = h.max_context_tokens;
+        peer->replica_count      = std::max(1U, h.replica_count);
+        peer->pd_layout_blob     = h.pd_layout_blob;
+        auto endpoint            = peer->ep;
+        endpoint.model_id        = model_id;
+        if (h.kv_abi_fingerprint != Hash128{}) endpoint.kv_abi_fingerprint = h.kv_abi_fingerprint;
+        endpoint.locality             = h.locality;
+        endpoint.coupled_ep_domain_id = h.coupled_ep_domain_id;
+        models[model_id]              = binding;
+        peer->binding                 = std::move(binding);
+        (void)replica_router.register_instance(std::move(endpoint), peer->initial_telemetry);
+        peer->hello_received.store(true, std::memory_order_release);
     }
 
     // ---------- Worker Control-Plane (MuxClient I/O thread -> lock-free / delivery_queue) ----------
@@ -457,105 +631,30 @@ struct RouterRuntime::Impl {
                             net::MuxFrame frame) {
         // Control-plane metadata frames handled immediately without touching HTTP sockets!
         if (frame.header.tag == net::MuxTag::Hello) {
+            std::lock_guard handshake(handshake_mu);
+            if (peer->rejected) return;
             try {
-                const auto h = serve::decode_mux_hello(frame.payload);
-                {
-                    std::lock_guard lk(meta_mu);
-                    const auto& model_id = h.model_id.empty() ? peer->ep.model_id : h.model_id;
-                    auto [it, inserted]  = learned_defaults.try_emplace(
-                        model_id, ModelDefaults{h.sampling_defaults, h.vocab_size});
-                    if (!inserted && (it->second.sampling != h.sampling_defaults ||
-                                      it->second.vocab_size != h.vocab_size)) {
-                        peer->hello_received.store(false, std::memory_order_release);
-                        auto rejected    = peer->initial_telemetry;
-                        rejected.healthy = false;
-                        replica_router.update_telemetry(peer->ep.instance_id, rejected);
-                        mux_errors.fetch_add(1, std::memory_order_relaxed);
-                        ninfer::log::warn("router",
-                                          "inconsistent sampling defaults or vocabulary for " +
-                                              model_id + " from " + peer->ep.instance_id);
-                        return;
-                    }
-                }
-                peer->numeric_instance_id.store(h.numeric_instance_id, std::memory_order_release);
-                peer->incarnation_epoch.store(h.incarnation_epoch, std::memory_order_release);
-                if (h.block_tokens > 0) {
-                    peer->block_tokens.store(h.block_tokens, std::memory_order_release);
-                }
-                if (h.max_context_tokens > 0) {
-                    peer->max_context_tokens.store(h.max_context_tokens, std::memory_order_release);
-                }
-                peer->replica_count.store(std::max<std::uint32_t>(1U, h.replica_count),
-                                          std::memory_order_release);
-                {
-                    std::lock_guard lk(peer->layout_mu);
-                    peer->draft_abi_hash = h.draft_abi_hash;
-                    peer->pd_layout_blob = h.pd_layout_blob;
-                }
-                replica_router.update_endpoint_metadata(peer->ep.instance_id, h.kv_abi_fingerprint,
-                                                        h.locality, h.coupled_ep_domain_id);
-                bool need_tok_boot = false;
-                {
-                    std::lock_guard lk(meta_mu);
-                    if (h.kv_abi_fingerprint != Hash128{}) {
-                        peer->kv_abi_fingerprint = h.kv_abi_fingerprint;
-                        learned_kv_abi           = h.kv_abi_fingerprint;
-                    }
-                    if (h.block_tokens > 0) learned_block_tokens = h.block_tokens;
-                    if (!frontend_bootstrapped && !h.tokenizer_json.empty()) {
-                        need_tok_boot = true;
-                    }
-                }
-                if (!peer->hello_received.exchange(true, std::memory_order_acq_rel)) {
-                    replica_router.update_telemetry(peer->ep.instance_id, peer->initial_telemetry);
-                }
-                if (need_tok_boot) {
-                    try {
-                        const auto proto =
-                            frontend_family == "qwen"
-                                ? frontend::detect_qwen_chat_protocol(h.tokenizer_config_json)
-                                : frontend::QwenChatProtocol::Legacy;
-                        text::TokenizerResources tres{};
-                        tres.tokenizer_json        = h.tokenizer_json;
-                        tres.tokenizer_config_json = h.tokenizer_config_json;
-                        tres.visible_added_tokens  = frontend::qwen_visible_added_tokens(proto);
-                        auto tok = std::make_shared<text::Tokenizer>(tres);
-                        frontend::TextFrontendConfig fcfg{};
-                        fcfg.model_id             = !h.model_id.empty() ? h.model_id : config.model_id;
-                        fcfg.tokenizer            = std::move(tok);
-                        fcfg.tokenizer_config_json = h.tokenizer_config_json;
-                        fcfg.chat_template_source  = h.chat_template_jinja;
-                        fcfg.block_tokens         = h.block_tokens > 0 ? h.block_tokens : 64U;
-                        fcfg.eos_token_ids        = h.eos_token_ids;
-                        std::shared_ptr<frontend::TextFrontend> new_fe =
-                            (frontend_family == "qwen")
-                                ? std::shared_ptr<frontend::TextFrontend>(
-                                      frontend::make_qwen_text_frontend(std::move(fcfg)))
-                                : std::shared_ptr<frontend::TextFrontend>(
-                                      frontend::make_generic_text_frontend(std::move(fcfg)));
-                        std::lock_guard lk(meta_mu);
-                        if (!frontend_bootstrapped) {
-                            frontend              = std::move(new_fe);
-                            frontend_bootstrapped = true;
-                            frontend_ready.store(true, std::memory_order_release);
-                            ninfer::log::info("router",
-                                              "bootstrapped pure-CPU BPE frontend from worker " +
-                                                  peer->ep.instance_id + " (model=" + h.model_id + ")");
-                        }
-                    } catch (const std::exception& ex) {
-                        ninfer::log::warn("router",
-                                          std::string("failed to bootstrap BPE frontend from MuxHello: ") +
-                                              ex.what());
-                    }
-                }
-            } catch (...) {}
+                accept_hello(peer, serve::decode_mux_hello(frame.payload));
+            } catch (const std::exception& ex) {
+                std::lock_guard lk(peers_mu);
+                if (!current_peer_locked(peer)) return;
+                peer->rejected       = true;
+                peer->hello_received = false;
+                (void)replica_router.set_draining(peer->ep.instance_id, true);
+                mux_errors.fetch_add(1, std::memory_order_relaxed);
+                log::warn("router",
+                          "rejected Hello from " + peer->ep.instance_id + ": " + ex.what());
+            }
             return;
         }
         if (!peer->hello_received.load(std::memory_order_acquire)) return;
         if (frame.header.tag == net::MuxTag::TelemetryDelta) {
             try {
                 const auto td = serve::decode_mux_telemetry(frame.payload);
-                replica_router.update_telemetry(peer->ep.instance_id, td.telemetry);
+                std::lock_guard lk(peers_mu);
+                if (current_peer_locked(peer) && peer->hello_received)
+                    replica_router.update_telemetry(peer->ep.instance_id, td.telemetry,
+                                                    td.acked_prefill_dispatches);
             } catch (...) {}
             return;
         }
@@ -625,6 +724,7 @@ struct RouterRuntime::Impl {
         ev.kind       = DeliveryEvent::Kind::WorkerFrame;
         ev.session_id = session_id;
         ev.peer       = peer;
+        ev.received_ns = steady_now_ns();
         ev.frame      = std::move(frame);
         push_event(std::move(ev));
     }
@@ -646,7 +746,7 @@ struct RouterRuntime::Impl {
                 std::lock_guard lk(peers_mu);
                 const auto it = peers.find(dead_peer->ep.instance_id);
                 if (it != peers.end() && it->second == dead_peer) {
-                    peers.erase(it);
+                    retire_peer_locked(dead_peer);
                     was_present = true;
                 }
                 if (was_present) {
@@ -662,7 +762,6 @@ struct RouterRuntime::Impl {
             }
             if (was_present) {
                 mux_errors.fetch_add(1, std::memory_order_relaxed);
-                (void)replica_router.remove_instance(dead_peer->ep.instance_id);
                 reconnect_cv.notify_one();
             }
         }
@@ -681,20 +780,29 @@ struct RouterRuntime::Impl {
         // its model contract has been checked.
         auto pending             = initial;
         pending.healthy          = false;
-        const std::uint32_t slot = replica_router.register_instance(ep, pending);
 
         net::MuxSessionConfig mcfg;
         mcfg.heartbeat_interval_ms = config.mux_heartbeat_interval_ms;
         mcfg.heartbeat_timeout_ms  = config.mux_heartbeat_timeout_ms;
 
         auto peer     = std::make_shared<WorkerPeer>();
-        peer->ep      = ep;
-        peer->slot_id = slot;
+        peer->ep                = ep;
         peer->initial_telemetry = initial;
-        peer->incarnation_epoch.store(ep.incarnation_epoch, std::memory_order_relaxed);
         peer->pool = std::make_unique<net::MuxPool>(
             *mux_client, ep.host, ep.port, config.mux_connections_per_peer, mcfg, "/internal/mux");
 
+        {
+            std::lock_guard lk(peers_mu);
+            const auto it = configured_workers.find(ep.instance_id);
+            if (it == configured_workers.end() || peers.contains(ep.instance_id)) return;
+            const auto& current = it->second.ep;
+            if (current.host != ep.host || current.port != ep.port ||
+                current.incarnation_epoch != ep.incarnation_epoch ||
+                current.model_id != ep.model_id)
+                return;
+            peer->slot_id = replica_router.register_instance(ep, pending);
+            peers.emplace(ep.instance_id, peer);
+        }
         std::weak_ptr<WorkerPeer> weak_peer = peer;
         try {
             peer->pool->start_with_session(
@@ -709,26 +817,24 @@ struct RouterRuntime::Impl {
                         on_worker_session_closed_io(p, sid, std::move(reason));
                 });
         } catch (...) {
-            (void)replica_router.remove_instance(ep.instance_id);
+            std::lock_guard lk(peers_mu);
+            if (current_peer_locked(peer)) retire_peer_locked(peer);
             throw;
         }
 
-        std::shared_ptr<WorkerPeer> old_peer;
         {
             std::lock_guard lk(peers_mu);
-            auto it = peers.find(ep.instance_id);
-            if (it != peers.end()) old_peer = std::move(it->second);
-            peers[ep.instance_id] = std::move(peer);
+            if (!current_peer_locked(peer)) return;
             if (auto cit = configured_workers.find(ep.instance_id);
                 cit != configured_workers.end()) {
                 cit->second.connected  = true;
                 cit->second.backoff_ms = std::max<std::uint32_t>(100U, config.reconnect_base_ms);
             }
         }
-        if (old_peer && old_peer->pool) old_peer->pool->close_all();
     }
 
     void register_worker(router::DiscoveredEndpoint ep, router::ReplicaTelemetry initial) {
+        (void)remove_worker(ep.instance_id);
         {
             std::lock_guard lk(peers_mu);
             configured_workers[ep.instance_id] = ConfiguredWorker{
@@ -746,8 +852,8 @@ struct RouterRuntime::Impl {
             removed_cfg = (configured_workers.erase(key) > 0);
             const auto it = peers.find(key);
             if (it != peers.end()) {
-                peer = std::move(it->second);
-                peers.erase(it);
+                peer = it->second;
+                retire_peer_locked(peer);
             }
         }
         if (peer) {
@@ -759,8 +865,7 @@ struct RouterRuntime::Impl {
             ev.was_present = true;
             push_event(std::move(ev));
         }
-        const bool removed_rr = replica_router.remove_instance(instance_id);
-        return peer != nullptr || removed_cfg || removed_rr;
+        return peer != nullptr || removed_cfg;
     }
 
     void reconcile_discovery(const std::vector<router::DiscoveredEndpoint>& eps) {
@@ -786,7 +891,7 @@ struct RouterRuntime::Impl {
             for (const auto& ep : eps) {
                 const auto it = peers.find(ep.instance_id);
                 if (it == peers.end() || it->second->ep.host != ep.host ||
-                    it->second->ep.port != ep.port ||
+                    it->second->ep.port != ep.port || it->second->ep.model_id != ep.model_id ||
                     it->second->ep.incarnation_epoch != ep.incarnation_epoch) {
                     to_add.push_back(ep);
                 }
@@ -873,6 +978,13 @@ struct RouterRuntime::Impl {
 
     // ---------- Delivery Thread: Async RoutedRequestSession State Machine ----------
 
+    void finish_prefill(RoutedRequestSession& s) {
+        if (!s.prefill_reserved) return;
+        replica_router.release_prefill(s.decision.prefill_slot, s.prompt_tok_n, s.warming_key,
+                                       s.dispatch);
+        s.prefill_reserved = false;
+    }
+
     void release_session_resources(RoutedRequestSession& s, bool allow_normal_lease_release) {
         if (s.active_mux_sess_id != 0 && s.active_stream_id != 0) {
             stream_to_req.erase(SessionStreamKey{s.active_mux_sess_id, s.active_stream_id});
@@ -881,10 +993,7 @@ struct RouterRuntime::Impl {
         }
         s.active_mux_sess.reset();
 
-        if (s.prefill_reserved) {
-            replica_router.release_prefill(s.decision.prefill_slot, s.prompt_tok_n, s.warming_key);
-            s.prefill_reserved = false;
-        }
+        finish_prefill(s);
         if (s.import_outstanding) {
             replica_router.finish_decode_import(s.decision.decode_slot, s.import_bytes);
             s.import_outstanding = false;
@@ -893,19 +1002,7 @@ struct RouterRuntime::Impl {
             replica_router.release_decode(s.decision.decode_slot, s.est_kv_bytes);
             s.decode_reserved = false;
         }
-        // Only send normal ReleaseLease when Decode cleanly refused/never started transfer;
-        // if Decode crashed/disconnected/timed-out mid-import, leave lease to DisconnectPeer
-        // quarantine or TTL so Prefill HBM is never freed under an in-flight RDMA read!
-        if (s.lease_reserved && !s.lease_released) {
-            s.lease_released = true;
-            if (allow_normal_lease_release && s.manifest.export_lease_id != 0) {
-                untrack_peer_lease(s.bound_decode_peer, s.manifest.export_lease_id);
-                s.bound_decode_peer = {};
-                send_or_enqueue_lease_release(s.prefill_peer, s.manifest.export_lease_id);
-            }
-            replica_router.release_export_lease(s.decision.prefill_slot);
-            s.lease_reserved = false;
-        }
+        finish_export(s, allow_normal_lease_release);
     }
 
     void complete_and_erase_session(const std::shared_ptr<RoutedRequestSession>& s,
@@ -995,9 +1092,9 @@ struct RouterRuntime::Impl {
             fail_session(s, 500, "decode_error", ex.what(), true);
             return;
         }
-        if (s->creq.sampling.return_logprobs && !logprobs.empty() && s->fe) {
+        if (s->creq.sampling.return_logprobs && !logprobs.empty()) {
             for (const auto& tlp : logprobs) {
-                auto entry = materialize_token_logprob(*s->fe, tlp);
+                auto entry = materialize_token_logprob(*s->binding->fe, tlp);
                 if (s->creq.stream) {
                     s->pending_stream_logprobs.push_back(std::move(entry));
                 } else {
@@ -1080,6 +1177,12 @@ struct RouterRuntime::Impl {
                             bool late_bind = false) {
         const bool is_pd = (s->decision.mode == router::RouteMode::DisaggregatedPd);
 
+        if (is_pd && steady_now_ns() >= s->lease_deadline_ns) {
+            fail_session(s, 504, "lease_expired", "prefill export expired before decode", false,
+                         true);
+            return;
+        }
+
         // Stage 5 Phase-2 Late-Bind: re-evaluate freshest RCU snapshot for D after Prefill completes!
         if (is_pd && late_bind) {
             const auto lb = replica_router.route(make_route_request(*s, s->decision.prefill_slot));
@@ -1099,7 +1202,7 @@ struct RouterRuntime::Impl {
             }
         }
 
-        s->decode_peer = find_peer(s->decision.decode_instance_id);
+        s->decode_peer = find_peer(s->decision.decode_instance_id, s->binding);
         auto dsess     = (s->decode_peer && s->decode_peer->pool)
                              ? s->decode_peer->pool->pick_session()
                              : nullptr;
@@ -1108,7 +1211,7 @@ struct RouterRuntime::Impl {
                 make_route_request(*s, is_pd ? std::optional<std::uint32_t>(s->decision.prefill_slot)
                                              : std::nullopt));
             if (alt.mode != router::RouteMode::Rejected) {
-                auto alt_peer = find_peer(alt.decode_instance_id);
+                auto alt_peer = find_peer(alt.decode_instance_id, s->binding);
                 if (alt_peer && alt_peer->pool) {
                     if (auto alt_sess = alt_peer->pool->pick_session()) {
                         s->decision.decode_slot        = alt.decode_slot;
@@ -1124,19 +1227,20 @@ struct RouterRuntime::Impl {
             return;
         }
 
-        const PeerEpochKey dkey{peer_numeric_id(*s->decode_peer), peer_epoch(*s->decode_peer)};
+        const auto dkey = s->decode_peer->identity;
         if (is_pd && s->manifest.export_lease_id != 0) {
-            // 0-RTT async 24B BindLeasePeer so Prefill knows exact reader PeerId for quarantine!
-            if (s->prefill_peer && s->prefill_peer->pool) {
-                if (auto psess = s->prefill_peer->pool->pick_session()) {
-                    (void)psess->send_frame(
-                        0U, net::MuxTag::BindLeasePeer,
-                        serve::encode_mux_bind_lease_peer(serve::MuxBindLeasePeer{
-                            s->manifest.export_lease_id, dkey.instance_id, dkey.epoch}));
-                }
+            if (imports.size() >= config.max_tracked_imports) {
+                fail_session(s, 503, "overloaded", "import tracking capacity reached", false, true);
+                return;
             }
-            s->bound_decode_peer = dkey;
-            track_peer_lease(dkey, s->manifest.export_lease_id);
+            auto psess = s->prefill_peer->pool->pick_session();
+            if (!psess || !psess->send_frame(
+                              0U, net::MuxTag::BindLeasePeer,
+                              serve::encode_mux_bind_lease_peer(
+                                  {s->manifest.export_lease_id, dkey.instance_id, dkey.epoch}))) {
+                fail_session(s, 502, "bad_gateway", "cannot bind prefill lease", false, true);
+                return;
+            }
         }
 
         s->import_bytes = is_pd ? s->est_kv_bytes : 0;
@@ -1189,17 +1293,26 @@ struct RouterRuntime::Impl {
             // Push opaque PdInstanceLayout until (D, P) pair is confirmed by Imported!
             const LayoutPairKey lpkey{dkey.instance_id, dkey.epoch,
                                       s->manifest.prefill_instance_id, s->manifest.prefill_epoch};
-            if (s->prefill_peer && confirmed_layout_pairs.find(lpkey) == confirmed_layout_pairs.end()) {
-                std::lock_guard lk(s->prefill_peer->layout_mu);
+            if (s->prefill_peer &&
+                confirmed_layout_pairs.find(lpkey) == confirmed_layout_pairs.end()) {
                 dreq.prefill_layout_blob = s->prefill_peer->pd_layout_blob;
             }
         }
-        if (const std::uint32_t rcnt = s->decode_peer->replica_count.load(std::memory_order_acquire);
-            rcnt > 1U) {
+        if (const std::uint32_t rcnt = s->decode_peer->replica_count; rcnt > 1U) {
             dreq.target_replica_id =
                 s->decode_peer->next_replica_rr.fetch_add(1U, std::memory_order_relaxed) % rcnt;
         }
 
+        if (is_pd) {
+            const auto send_ns = steady_now_ns();
+            if (send_ns < s->lease_deadline_ns)
+                dreq.lease_expires_in_ms = (s->lease_deadline_ns - send_ns) / 1'000'000ULL;
+            if (!dreq.lease_expires_in_ms) {
+                fail_session(s, 504, "lease_expired", "prefill export expired before decode", false,
+                             true);
+                return;
+            }
+        }
         const auto tag = is_pd ? net::MuxTag::DecodeImportRequest : net::MuxTag::UnifiedRequest;
         if (!dsess->send_frame(dsid, tag, serve::encode_mux_decode_req(dreq))) {
             stream_to_req.erase(SessionStreamKey{mux_sid, dsid});
@@ -1214,10 +1327,6 @@ struct RouterRuntime::Impl {
                 replica_router.release_decode(s->decision.decode_slot, s->est_kv_bytes);
                 s->decode_reserved = false;
             }
-            if (is_pd && s->manifest.export_lease_id != 0) {
-                untrack_peer_lease(s->bound_decode_peer, s->manifest.export_lease_id);
-                s->bound_decode_peer = {};
-            }
             if (is_pd && s->decode_retries < 2U) {
                 s->excluded_decode_slots.push_back(s->decision.decode_slot);
                 ++s->decode_retries;
@@ -1225,6 +1334,12 @@ struct RouterRuntime::Impl {
                 return;
             }
             fail_session(s, 502, "bad_gateway", "decode send failed", false, true);
+        } else if (is_pd && s->lease_reserved) {
+            imports.emplace(s->lease_key(), Import{s->prefill_peer,
+                                                   dkey,
+                                                   {mux_sid, dsid},
+                                                   s->lease_deadline_ns,
+                                                   s->manifest.export_seq});
         }
     }
 
@@ -1235,8 +1350,8 @@ struct RouterRuntime::Impl {
         }
 
         // Stage 5 Disaggregated PD Phase 1: send PrefillRequest (late-bind D in Phase 2!).
-        s->prefill_peer = find_peer(s->decision.prefill_instance_id);
-        s->decode_peer  = find_peer(s->decision.decode_instance_id);
+        s->prefill_peer = find_peer(s->decision.prefill_instance_id, s->binding);
+        s->decode_peer  = find_peer(s->decision.decode_instance_id, s->binding);
         auto psess      = (s->prefill_peer && s->prefill_peer->pool)
                               ? s->prefill_peer->pool->pick_session()
                               : nullptr;
@@ -1246,10 +1361,13 @@ struct RouterRuntime::Impl {
             return;
         }
 
-        replica_router.reserve_prefill(s->decision.prefill_slot, s->prompt_tok_n, s->warming_key);
+        const std::uint64_t mux_sid = psess->session_id();
+        s->dispatch                 = {hash64(std::as_bytes(std::span(&mux_sid, 1)), dispatch_salt),
+                                       next_dispatch_seq++};
+        replica_router.reserve_prefill(s->decision.prefill_slot, s->prompt_tok_n, s->warming_key,
+                                       s->dispatch);
         s->prefill_reserved = true;
 
-        const std::uint64_t mux_sid = psess->session_id();
         const std::uint32_t psid    = psess->allocate_stream_id();
         s->active_mux_sess          = psess;
         s->active_mux_sess_id       = mux_sid;
@@ -1259,6 +1377,7 @@ struct RouterRuntime::Impl {
         stream_to_req[SessionStreamKey{mux_sid, psid}] = s->req_seq;
 
         serve::MuxPrefillRequest preq;
+        preq.dispatch          = s->dispatch;
         preq.tokens            = s->prepared.token_ids;
         preq.namespace_id      = s->prepared.namespace_id;
         preq.max_output_tokens = 1;
@@ -1275,8 +1394,7 @@ struct RouterRuntime::Impl {
         // Leave decode_instance_id = 0 for true Phase-2 Late-Bind (bound via BindLeasePeer).
         preq.decode_instance_id = 0;
         preq.decode_epoch       = 0;
-        if (const std::uint32_t rcnt = s->prefill_peer->replica_count.load(std::memory_order_acquire);
-            rcnt > 1U) {
+        if (const std::uint32_t rcnt = s->prefill_peer->replica_count; rcnt > 1U) {
             preq.target_replica_id =
                 s->prefill_peer->next_replica_rr.fetch_add(1U, std::memory_order_relaxed) % rcnt;
         }
@@ -1287,11 +1405,7 @@ struct RouterRuntime::Impl {
             s->active_mux_sess.reset();
             s->active_mux_sess_id = 0;
             s->active_stream_id   = 0;
-            if (s->prefill_reserved) {
-                replica_router.release_prefill(s->decision.prefill_slot, s->prompt_tok_n,
-                                               s->warming_key);
-                s->prefill_reserved = false;
-            }
+            finish_prefill(*s);
             if (try_retry_phase1(s, now_ns, s->decision.prefill_slot, std::nullopt)) return;
             fail_session(s, 502, "bad_gateway", "prefill send failed", false);
         }
@@ -1312,8 +1426,7 @@ struct RouterRuntime::Impl {
         s->decision           = next_dec;
         s->manifest           = {};
         s->lease_reserved     = false;
-        s->lease_released     = false;
-        s->bound_decode_peer  = {};
+        s->lease_deadline_ns  = 0;
         dispatch_phase1(s, now_ns);
         return true;
     }
@@ -1345,10 +1458,13 @@ struct RouterRuntime::Impl {
     }
 
     void handle_worker_frame_delivery(std::uint64_t session_id, net::MuxFrame& frame,
-                                      std::uint64_t now_ns) {
+                                      std::uint64_t now_ns, std::uint64_t received_ns) {
         const SessionStreamKey key{session_id, frame.header.stream_id};
         const auto sit = stream_to_req.find(key);
-        if (sit == stream_to_req.end()) return;
+        if (sit == stream_to_req.end()) {
+            finish_detached(key, frame.header.tag);
+            return;
+        }
         const std::uint64_t rseq = sit->second;
         if ((frame.header.flags & net::kMuxFlagEndStream) != 0) {
             stream_to_req.erase(sit);
@@ -1379,8 +1495,7 @@ struct RouterRuntime::Impl {
                         replica_router.release_decode(s->decision.decode_slot, s->est_kv_bytes);
                         s->decode_reserved = false;
                     }
-                    untrack_peer_lease(s->bound_decode_peer, s->manifest.export_lease_id);
-                    s->bound_decode_peer = {};
+                    imports.erase(s->lease_key());
                     s->excluded_decode_slots.push_back(s->decision.decode_slot);
                     ++s->decode_retries;
                     begin_decode_phase(s, now_ns, /*late_bind=*/true);
@@ -1389,11 +1504,7 @@ struct RouterRuntime::Impl {
                 // Pre-output Prefill 5xx failover: retry on another healthy P worker!
                 if (s->phase == RoutedRequestSession::Phase::WaitingPrefill &&
                     err.http_status >= 500 && !s->saw_first_token && !s->headers_written) {
-                    if (s->prefill_reserved) {
-                        replica_router.release_prefill(s->decision.prefill_slot, s->prompt_tok_n,
-                                                       s->warming_key);
-                        s->prefill_reserved = false;
-                    }
+                    finish_prefill(*s);
                     if (try_retry_phase1(s, now_ns, s->decision.prefill_slot, std::nullopt)) {
                         return;
                     }
@@ -1414,20 +1525,23 @@ struct RouterRuntime::Impl {
             s->active_mux_sess.reset();
             s->active_mux_sess_id = 0;
             s->active_stream_id   = 0;
-            if (s->prefill_reserved) {
-                replica_router.release_prefill(s->decision.prefill_slot, s->prompt_tok_n,
-                                               s->warming_key);
-                s->prefill_reserved = false;
-            }
+            finish_prefill(*s);
             try {
                 s->manifest = serve::decode_mux_prefill_manifest(frame.payload);
+                s->lease_deadline_ns = received_ns + s->manifest.expires_in_ms * 1'000'000ULL;
             } catch (const std::exception& e) {
                 fail_session(s, 502, "bad_gateway", e.what(), false);
                 return;
             }
             // Until decode starts, the router can immediately release an invalid export.
             if (s->manifest.export_lease_id != 0) {
-                replica_router.reserve_export_lease(s->decision.prefill_slot);
+                if (s->lease_key().exporter != s->prefill_peer->identity) {
+                    fail_session(s, 502, "protocol_error", "manifest exporter differs from Hello",
+                                 false);
+                    return;
+                }
+                replica_router.reserve_export_lease(s->decision.prefill_slot,
+                                                    s->manifest.export_seq);
                 s->lease_reserved = true;
             }
             if (!s->manifest.hit_eos && s->prepared.has_multimodal() &&
@@ -1456,12 +1570,7 @@ struct RouterRuntime::Impl {
                 (s->manifest.first_token.has_value() && s->creq.sampling.max_tokens.has_value() &&
                  *s->creq.sampling.max_tokens <= 1U);
             if (done_on_prefill) {
-                if (s->manifest.export_lease_id != 0) {
-                    send_or_enqueue_lease_release(s->prefill_peer, s->manifest.export_lease_id);
-                    replica_router.release_export_lease(s->decision.prefill_slot);
-                    s->lease_reserved = false;
-                    s->lease_released = true;
-                }
+                finish_export(*s, true);
                 if (s->manifest.first_token.has_value() && !s->manifest.hit_eos) {
                     const TokenId ft = *s->manifest.first_token;
                     const std::span<const model::TokenLogprob> lp_span =
@@ -1565,19 +1674,10 @@ struct RouterRuntime::Impl {
             }
             if (s->decode_peer && s->manifest.prefill_instance_id != 0) {
                 confirmed_layout_pairs.insert(LayoutPairKey{
-                    peer_numeric_id(*s->decode_peer), peer_epoch(*s->decode_peer),
+                    s->decode_peer->identity.instance_id, s->decode_peer->identity.epoch,
                     s->manifest.prefill_instance_id, s->manifest.prefill_epoch});
             }
-            if (s->manifest.export_lease_id != 0) {
-                untrack_peer_lease(s->bound_decode_peer, s->manifest.export_lease_id);
-                s->bound_decode_peer = {};
-                send_or_enqueue_lease_release(s->prefill_peer, s->manifest.export_lease_id);
-                s->lease_released = true;
-                if (s->lease_reserved) {
-                    replica_router.release_export_lease(s->decision.prefill_slot);
-                    s->lease_reserved = false;
-                }
-            }
+            finish_export(*s, true);
             // If Prefill sampled a first token, emit it immediately into the decoder stream!
             if (s->manifest.first_token.has_value()) {
                 const TokenId ft = *s->manifest.first_token;
@@ -1614,7 +1714,7 @@ struct RouterRuntime::Impl {
                 return;
             }
 
-            release_session_resources(*s, false);
+            release_session_resources(*s, true);
             if (s->count_only) {
                 s->stream->send_response(net::HttpResponse{
                     200, "application/json", s->thdrs,
@@ -1727,172 +1827,54 @@ struct RouterRuntime::Impl {
             if (stop_flag.load(std::memory_order_acquire)) break;
 
             const std::uint64_t now_ns = steady_now_ns();
+            expire_detached(now_ns);
             for (auto& ev : delivery_drain_buf) {
                 switch (ev.kind) {
                 case DeliveryEvent::Kind::StartSession:
                     if (ev.sess) start_routed_session(ev.sess, now_ns);
                     break;
                 case DeliveryEvent::Kind::WorkerFrame:
-                    handle_worker_frame_delivery(ev.session_id, ev.frame, now_ns);
+                    handle_worker_frame_delivery(ev.session_id, ev.frame, now_ns, ev.received_ns);
                     break;
-                case DeliveryEvent::Kind::WorkerSessionClosed: {
-                    std::vector<std::shared_ptr<RoutedRequestSession>> affected;
-                    for (const auto& [rseq, s] : active_sessions) {
-                        (void)rseq;
-                        if (s->active_mux_sess_id == ev.session_id) affected.push_back(s);
-                    }
-                    for (auto& s : affected) {
-                        if (s->active_mux_sess_id != 0 && s->active_stream_id != 0) {
-                            stream_to_req.erase(
-                                SessionStreamKey{s->active_mux_sess_id, s->active_stream_id});
-                            s->active_mux_sess_id = 0;
-                            s->active_stream_id   = 0;
-                        }
-                        s->active_mux_sess.reset();
-                        // Pre-output failover when a worker session drops mid-Prefill or mid-Import!
-                        if (!s->saw_first_token && !s->headers_written) {
-                            if (s->phase == RoutedRequestSession::Phase::WaitingPrefill) {
-                                if (s->prefill_reserved) {
-                                    replica_router.release_prefill(s->decision.prefill_slot,
-                                                                   s->prompt_tok_n, s->warming_key);
-                                    s->prefill_reserved = false;
-                                }
-                                if (try_retry_phase1(s, now_ns, s->decision.prefill_slot,
-                                                     std::nullopt)) {
-                                    continue;
-                                }
-                            } else if (s->phase == RoutedRequestSession::Phase::WaitingImport) {
-                                // Keep lease_id in peer_active_leases so WorkerDead broadcasts
-                                // DisconnectPeer quarantine; do NOT send normal ReleaseLease!
-                                if (s->import_outstanding) {
-                                    replica_router.finish_decode_import(s->decision.decode_slot,
-                                                                        s->import_bytes);
-                                    s->import_outstanding = false;
-                                }
-                                if (s->decode_reserved) {
-                                    replica_router.release_decode(s->decision.decode_slot,
-                                                                  s->est_kv_bytes);
-                                    s->decode_reserved = false;
-                                }
-                                if (s->lease_reserved && !s->lease_released) {
-                                    s->lease_released = true;
-                                    replica_router.release_export_lease(s->decision.prefill_slot);
-                                    s->lease_reserved = false;
-                                }
-                                if (try_retry_phase1(s, now_ns, std::nullopt,
-                                                     s->decision.decode_slot)) {
-                                    continue;
-                                }
-                            }
-                        }
-                        fail_session(s, 502, "bad_gateway",
-                                     "upstream mux session closed: " + ev.reason, false);
-                    }
-                    break;
-                }
                 case DeliveryEvent::Kind::WorkerDead: {
+                    if (!ev.was_present || !ev.peer->binding) break;
                     std::erase_if(pending_lease_releases, [&](const PendingLeaseRelease& item) {
-                        return !item.prefill_peer || item.prefill_peer == ev.peer;
+                        return item.prefill_peer == ev.peer;
                     });
-                    const PeerEpochKey dead_key =
-                        ev.peer ? PeerEpochKey{peer_numeric_id(*ev.peer), peer_epoch(*ev.peer)}
-                                : PeerEpochKey{};
-                    // Collect all active leases bound to dead_peer (even if WorkerSessionClosed ran first!).
-                    std::vector<std::uint64_t> active_lease_ids;
-                    if (const auto pit = peer_active_leases.find(dead_key);
-                        pit != peer_active_leases.end()) {
-                        active_lease_ids = std::move(pit->second);
-                        peer_active_leases.erase(pit);
-                    }
+                    const auto dead = ev.peer->identity;
+                    notify_disconnect(ev.peer, dead);
+                    std::erase_if(confirmed_layout_pairs, [&](const LayoutPairKey& pair) {
+                        return (pair.decode_id == dead.instance_id &&
+                                pair.decode_epoch == dead.epoch) ||
+                               (pair.prefill_id == dead.instance_id &&
+                                pair.prefill_epoch == dead.epoch);
+                    });
+                    [[fallthrough]];
+                }
+                case DeliveryEvent::Kind::WorkerSessionClosed: {
+                    using Phase = RoutedRequestSession::Phase;
                     std::vector<std::shared_ptr<RoutedRequestSession>> affected;
-                    for (const auto& [rseq, s] : active_sessions) {
-                        (void)rseq;
-                        if ((s->phase == RoutedRequestSession::Phase::WaitingPrefill &&
-                             s->prefill_peer == ev.peer) ||
-                            ((s->phase == RoutedRequestSession::Phase::WaitingImport ||
-                              s->phase == RoutedRequestSession::Phase::StreamingDecode) &&
-                             s->decode_peer == ev.peer)) {
-                            if (s->decode_peer == ev.peer && s->manifest.export_lease_id != 0 &&
-                                !s->lease_released &&
-                                std::find(active_lease_ids.begin(), active_lease_ids.end(),
-                                          s->manifest.export_lease_id) == active_lease_ids.end()) {
-                                active_lease_ids.push_back(s->manifest.export_lease_id);
-                            }
+                    for (const auto& [_, s] : active_sessions) {
+                        if (ev.kind == DeliveryEvent::Kind::WorkerSessionClosed) {
+                            if (s->active_mux_sess_id == ev.session_id) affected.push_back(s);
+                        } else if ((s->phase == Phase::WaitingPrefill &&
+                                    s->prefill_peer == ev.peer) ||
+                                   ((s->phase == Phase::WaitingImport ||
+                                     s->phase == Phase::StreamingDecode) &&
+                                    s->decode_peer == ev.peer)) {
                             affected.push_back(s);
                         }
                     }
-                    // Evict stale confirmed layout entries for dead_key.
-                    if (dead_key.instance_id != 0) {
-                        std::erase_if(confirmed_layout_pairs, [&](const LayoutPairKey& lk) {
-                            return (lk.decode_id == dead_key.instance_id &&
-                                    lk.decode_epoch == dead_key.epoch) ||
-                                   (lk.prefill_id == dead_key.instance_id &&
-                                    lk.prefill_epoch == dead_key.epoch);
-                        });
-                    }
-                    // Broadcast DisconnectPeer(dead_key, active_lease_ids[]) to all surviving workers!
-                    if (ev.was_present && ev.peer && !stop_flag.load(std::memory_order_acquire)) {
-                        std::vector<std::shared_ptr<WorkerPeer>> survivors;
-                        {
-                            std::lock_guard lk(peers_mu);
-                            for (const auto& [id, p] : peers) {
-                                (void)id;
-                                if (p) survivors.push_back(p);
-                            }
-                        }
-                        const auto disc_wire = serve::encode_mux_disconnect(
-                            serve::MuxDisconnectPeer{dead_key.instance_id, dead_key.epoch,
-                                                     active_lease_ids});
-                        for (auto& p : survivors) {
-                            if (p->pool) {
-                                if (auto ps = p->pool->pick_session()) {
-                                    (void)ps->send_frame(0U, net::MuxTag::DisconnectPeer, disc_wire);
-                                }
-                            }
-                        }
-                    }
                     for (auto& s : affected) {
-                        if (s->active_mux_sess_id != 0 && s->active_stream_id != 0) {
-                            stream_to_req.erase(
-                                SessionStreamKey{s->active_mux_sess_id, s->active_stream_id});
-                            s->active_mux_sess_id = 0;
-                            s->active_stream_id   = 0;
-                        }
-                        s->active_mux_sess.reset();
-                        // Dead Decode peer was quarantined via DisconnectPeer; NEVER send normal ReleaseLease!
-                        if (s->decode_peer == ev.peer && s->lease_reserved && !s->lease_released) {
-                            s->lease_released = true;
-                            replica_router.release_export_lease(s->decision.prefill_slot);
-                            s->lease_reserved = false;
-                        }
-                        if (!s->saw_first_token && !s->headers_written) {
-                            if (s->phase == RoutedRequestSession::Phase::WaitingPrefill) {
-                                if (s->prefill_reserved) {
-                                    replica_router.release_prefill(s->decision.prefill_slot,
-                                                                   s->prompt_tok_n, s->warming_key);
-                                    s->prefill_reserved = false;
-                                }
-                                if (try_retry_phase1(s, now_ns, s->decision.prefill_slot,
-                                                     std::nullopt)) {
-                                    continue;
-                                }
-                            } else if (s->phase == RoutedRequestSession::Phase::WaitingImport) {
-                                if (s->import_outstanding) {
-                                    replica_router.finish_decode_import(s->decision.decode_slot,
-                                                                        s->import_bytes);
-                                    s->import_outstanding = false;
-                                }
-                                if (s->decode_reserved) {
-                                    replica_router.release_decode(s->decision.decode_slot,
-                                                                  s->est_kv_bytes);
-                                    s->decode_reserved = false;
-                                }
-                                if (try_retry_phase1(s, now_ns, std::nullopt,
-                                                     s->decision.decode_slot)) {
-                                    continue;
-                                }
-                            }
-                        }
+                        // A single closed socket cannot prove reader retirement.
+                        // WorkerDead may follow and will also see detached imports.
+                        release_session_resources(*s, false);
+                        if (s->phase == Phase::WaitingPrefill &&
+                            try_retry_phase1(s, now_ns, s->decision.prefill_slot, std::nullopt))
+                            continue;
+                        if (s->phase == Phase::WaitingImport &&
+                            try_retry_phase1(s, now_ns, std::nullopt, s->decision.decode_slot))
+                            continue;
                         fail_session(s, 502, "bad_gateway",
                                      "upstream worker disconnected: " + ev.reason, false);
                     }
@@ -1985,7 +1967,6 @@ struct RouterRuntime::Impl {
     bool is_ready() const noexcept {
         if (draining.load(std::memory_order_acquire)) return false;
         if (ha_role.load(std::memory_order_acquire) != RouterHaRole::Active) return false;
-        if (!frontend_ready.load(std::memory_order_acquire)) return false;
         // A conflicting handshake keeps the configured pool unready until removed.
         {
             std::lock_guard lk(peers_mu);
@@ -1994,14 +1975,17 @@ struct RouterRuntime::Impl {
             }
         }
         const auto snap = replica_router.snapshot();
-        bool has_p = false, has_d = false, has_u = false;
         for (const auto& r : snap->replicas) {
             if (!r.telemetry.healthy || r.telemetry.draining) continue;
-            if (r.endpoint.role == ServingRole::PrefillOnly) has_p = true;
-            if (r.endpoint.role == ServingRole::DecodeOnly) has_d = true;
-            if (r.endpoint.role == ServingRole::Unified) has_u = true;
+            if (r.endpoint.role == ServingRole::Unified) return true;
+            if (r.endpoint.role != ServingRole::PrefillOnly) continue;
+            if (std::ranges::any_of(snap->replicas, [&](const auto& d) {
+                    return d.endpoint.role == ServingRole::DecodeOnly && d.telemetry.healthy &&
+                           !d.telemetry.draining && d.endpoint.model_id == r.endpoint.model_id;
+                }))
+                return true;
         }
-        return has_u || (has_p && has_d);
+        return false;
     }
 
     void handle_http(net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
@@ -2018,19 +2002,22 @@ struct RouterRuntime::Impl {
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
-            std::uint32_t min_ctx = 0U;
+            std::vector<protocol::ModelCardInfo> cards;
             {
                 std::lock_guard lk(peers_mu);
-                for (const auto& [id, p] : peers) {
-                    (void)id;
-                    const std::uint32_t c = p->max_context_tokens.load(std::memory_order_acquire);
-                    if (c > 0U && (min_ctx == 0U || c < min_ctx)) { min_ctx = c; }
+                for (const auto& [id, binding] : models) {
+                    auto& card = cards.emplace_back(protocol::ModelCardInfo{id});
+                    for (const auto& [_, peer] : peers) {
+                        if (peer->binding != binding) continue;
+                        const auto n = peer->max_context_tokens;
+                        if (n && (!card.max_model_len || n < card.max_model_len))
+                            card.max_model_len = n;
+                    }
                 }
             }
-            const std::array<protocol::ModelCardInfo, 1> models{
-                protocol::ModelCardInfo{config.model_id, min_ctx, "ninfer"}};
-            stream->send_response(net::HttpResponse{
-                200, "application/json", trace_headers(req), protocol::encode_models_list_json(models)});
+            std::ranges::sort(cards, {}, &protocol::ModelCardInfo::id);
+            stream->send_response(net::HttpResponse{200, "application/json", trace_headers(req),
+                                                    protocol::encode_models_list_json(cards)});
             return;
         }
         if (req.method == "GET" && req.path == "/metrics") {
@@ -2155,13 +2142,6 @@ struct RouterRuntime::Impl {
             (req.path == "/v1/chat/completions" || req.path == "/v1/completions" ||
              req.path == "/v1/responses" || req.path == "/v1/messages" ||
              protocol::is_input_count_path(req.path))) {
-            if (!frontend_ready.load(std::memory_order_acquire)) {
-                stream->send_response(net::HttpResponse{
-                    503, "application/json", trace_headers(req),
-                    protocol::encode_error_json(503, "service_unavailable",
-                                                "router frontend bootstrapping from worker")});
-                return;
-            }
             if (!is_ready()) {
                 stream->send_response(net::HttpResponse{
                     503, "application/json", trace_headers(req),
@@ -2207,29 +2187,33 @@ struct RouterRuntime::Impl {
                                                     protocol::encode_request_error(e)});
             return;
         }
-        if (creq.model.empty()) creq.model = config.model_id;
-
-        ModelDefaults defaults{};
-        std::shared_ptr<frontend::TextFrontend> fe_local;
+        Binding binding;
         {
-            std::lock_guard lk(meta_mu);
-            fe_local          = frontend;
-            if (auto it = learned_defaults.find(creq.model); it != learned_defaults.end()) {
-                defaults = it->second;
-            }
+            std::lock_guard lk(peers_mu);
+            if (creq.model.empty()) creq.model = config.model_id;
+            if (models.size() == 1 && creq.model == config.model_id)
+                creq.model = models.begin()->first;
+            if (auto it = models.find(creq.model); it != models.end()) binding = it->second;
+        }
+        if (!binding) {
+            stream->send_response(
+                net::HttpResponse{404, "application/json", thdrs,
+                                  protocol::encode_error_json(404, "model_not_found",
+                                                              "unknown model: " + creq.model)});
+            return;
         }
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         try {
-            prepared = fe_local->prepare_prompt(creq, {.sampling_defaults = defaults.sampling});
-            protocol::validate_prompt_tokens(prepared.token_ids, defaults.vocab_size);
+            prepared = binding->fe->prepare_prompt(creq, {.sampling_defaults = binding->sampling});
+            protocol::validate_prompt_tokens(prepared.token_ids, binding->vocab_size);
             if (count_only && !prepared.has_multimodal()) {
                 stream->send_response(net::HttpResponse{
                     200, "application/json", thdrs,
                     protocol::encode_input_count(creq.api, prepared.token_ids.size())});
                 return;
             }
-            if (!count_only) decoder = fe_local->create_output_decoder(creq, &prepared);
+            if (!count_only) decoder = binding->fe->create_output_decoder(creq, &prepared);
         } catch (const std::exception& e) {
             stream->send_response(net::HttpResponse{
                 400, "application/json", thdrs,
@@ -2240,15 +2224,10 @@ struct RouterRuntime::Impl {
         if (stream->is_cancelled()) return;
 
         // Stateless prefix key computation for true prefix-cache affinity routing!
-        Hash128 kv_abi{};
-        std::uint32_t block_toks = 16;
-        {
-            std::lock_guard lk(meta_mu);
-            kv_abi     = learned_kv_abi;
-            block_toks = learned_block_tokens;
-        }
-        const auto prefix_keys = ninfer::context::compute_prefix_keys(
-            prepared.namespace_id, kv_abi, block_toks, prepared.token_ids, prepared.mm_tags);
+        const auto block_toks = binding->block_tokens;
+        const auto prefix_keys =
+            ninfer::context::compute_prefix_keys(prepared.namespace_id, binding->kv_abi, block_toks,
+                                                 prepared.token_ids, prepared.mm_tags);
 
         std::vector<Hash128> mm_hashes;
         mm_hashes.reserve(prepared.mm_tags.size());
@@ -2286,12 +2265,12 @@ struct RouterRuntime::Impl {
             prefix_keys.empty() ? std::nullopt : std::optional<Hash128>(prefix_keys.back());
 
         auto sess = std::make_shared<RoutedRequestSession>(
-            rseq, std::move(creq), std::move(prepared), std::move(decoder), std::move(fe_local),
+            rseq, std::move(creq), std::move(prepared), std::move(decoder), binding,
             std::move(stream), thdrs, http_req.trace.traceparent, resp_id, now_ts, decision,
             block_toks, est_kv_bytes, warming_key, std::move(prefix_keys), std::move(mm_hashes));
 
         sess->count_only = count_only;
-        sess->vocab_size = defaults.vocab_size;
+        sess->vocab_size = binding->vocab_size;
         sess->sampling =
             serve::resolve_sampling(sess->creq.sampling, sess->prepared.sampling_defaults);
         DeliveryEvent ev;
@@ -2345,6 +2324,7 @@ void RouterRuntime::stop() {
             all.push_back(std::move(p));
         }
         impl_->peers.clear();
+        impl_->models.clear();
         impl_->configured_workers.clear();
     }
     for (auto& p : all) {

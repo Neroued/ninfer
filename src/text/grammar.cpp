@@ -622,6 +622,21 @@ void GrammarSession::discard() {
     if (impl_->state) impl_->state->discard();
 }
 
+void GrammarSession::attach_thinking_budget(std::uint32_t /*budget*/,
+                                            std::string_view /*reasoning_close*/,
+                                            std::vector<TokenId> /*close_tokens*/) {
+    throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                       "thinking_budget enforcement not yet initialized");
+}
+
+std::unique_ptr<GrammarSession>
+GrammarCompiler::compile_thinking_budget(std::uint32_t /*budget*/,
+                                         std::string_view /*reasoning_close*/,
+                                         std::vector<TokenId> /*close_tokens*/) {
+    throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                       "thinking_budget enforcement not yet initialized");
+}
+
 struct CompiledGrammarSpecBridge {
     static CompiledGrammarSpec wrap(xgrammar::Grammar g) {
         return CompiledGrammarSpec(std::make_unique<CompiledGrammarSpec::Impl>(std::move(g)));

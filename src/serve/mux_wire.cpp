@@ -695,6 +695,8 @@ std::vector<std::byte> encode_mux_error(const MuxErrorPayload& m) {
     w.i32(m.http_status);
     w.str(m.error_type);
     w.str(m.message);
+    w.str(m.error_code);
+    w.str(m.param);
     return w.take();
 }
 
@@ -704,6 +706,23 @@ MuxErrorPayload decode_mux_error(std::span<const std::byte> data) {
     m.http_status = r.i32();
     m.error_type  = r.str();
     m.message     = r.str();
+    if (r.has_more()) { m.error_code = r.str(); }
+    if (r.has_more()) { m.param = r.str(); }
+    return m;
+}
+
+std::vector<std::byte> encode_mux_admitted(const MuxAdmittedPayload& m) {
+    BinWriter w;
+    w.u32(m.prompt_tokens);
+    w.u32(m.cached_prompt_tokens);
+    return w.take();
+}
+
+MuxAdmittedPayload decode_mux_admitted(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxAdmittedPayload m;
+    m.prompt_tokens        = r.u32();
+    m.cached_prompt_tokens = r.u32();
     return m;
 }
 

@@ -351,4 +351,75 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
     }
 }
 
+void SseStreamEmitter::set_response_context(const CanonicalRequest& request) {
+    resp_instructions_      = request.instructions;
+    resp_previous_id_       = request.previous_response_id;
+    resp_store_response_    = request.store_response;
+    resp_metadata_json_     = request.metadata_json;
+    resp_reasoning_effort_  = request.reasoning_effort;
+    resp_tools_             = request.tools;
+    resp_tool_choice_       = request.tool_choice;
+    resp_max_output_tokens_ = request.sampling.max_tokens;
+}
+
+void SseStreamEmitter::emit_error(std::string& out, const ApiErrorResponse& err,
+                                  std::string_view request_id) {
+    if (finished_) return;
+    finished_ = true;
+    switch (api_) {
+    case ApiFormat::OpenAiChat:
+    case ApiFormat::OpenAiCompletions:
+        out.append("event: error\ndata: ");
+        out.append(encode_api_error_json(api_, err, request_id));
+        out.append("\n\n");
+        break;
+    case ApiFormat::OpenAiResponses: {
+        close_response_text(out, false);
+        out.append("event: response.failed\ndata: ");
+        json::Writer w(out);
+        w.begin_obj();
+        w.key("type");
+        w.val_str("response.failed");
+        w.key("sequence_number");
+        w.val_u64(resp_seq_no_++);
+        w.key("response");
+        w.begin_obj();
+        w.key("id");
+        w.val_str(response_id_);
+        w.key("object");
+        w.val_str("response");
+        w.key("created_at");
+        w.val_i64(created_ts_);
+        w.key("status");
+        w.val_str("failed");
+        w.key("model");
+        w.val_str(model_);
+        w.key("output");
+        w.begin_arr();
+        w.end_arr();
+        w.key("error");
+        w.begin_obj();
+        w.key("code");
+        if (err.code.empty()) {
+            w.val_null();
+        } else {
+            w.val_str(err.code);
+        }
+        w.key("message");
+        w.val_str(err.message);
+        w.end_obj();
+        w.end_obj();
+        w.end_obj();
+        out.append("\n\n");
+        break;
+    }
+    case ApiFormat::AnthropicMessages:
+        close_anthropic_block(out);
+        out.append("event: error\ndata: ");
+        out.append(encode_api_error_json(api_, err, request_id));
+        out.append("\n\n");
+        break;
+    }
+}
+
 } // namespace ninfer::protocol

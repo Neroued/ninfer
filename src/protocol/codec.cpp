@@ -1587,6 +1587,26 @@ void append_anthropic_sse_thinking_delta(std::string& out, std::uint32_t block_i
     out.append("\n\n");
 }
 
+void append_anthropic_sse_signature_delta(std::string& out, std::uint32_t block_index,
+                                          std::string_view signature) {
+    out.append("event: content_block_delta\ndata: ");
+    Writer w(out);
+    w.begin_obj();
+    w.key("type");
+    w.val_str("content_block_delta");
+    w.key("index");
+    w.val_u64(block_index);
+    w.key("delta");
+    w.begin_obj();
+    w.key("type");
+    w.val_str("signature_delta");
+    w.key("signature");
+    w.val_str(signature);
+    w.end_obj();
+    w.end_obj();
+    out.append("\n\n");
+}
+
 void append_anthropic_sse_input_json_delta(std::string& out, std::uint32_t block_index,
                                            std::string_view partial_json) {
     out.append("event: content_block_delta\ndata: ");
@@ -2173,17 +2193,126 @@ std::optional<ResponseResourceReply> response_resource(ResponseStateStore& store
     return ResponseResourceReply{200, std::move(rec->compact_json_utf8)};
 }
 
-std::string encode_request_error(const std::exception& error) {
-    if (const auto* e = dynamic_cast<const RequestError*>(&error);
-        e && e->kind() == RequestErrorKind::UnsupportedOutputCombination &&
-        e->pointer() == "/background") {
-        return response_error(400, "background_not_supported", "background", e->what()).body;
+ApiErrorResponse classify_request_error(const std::exception& error) {
+    if (const auto* e = dynamic_cast<const RequestError*>(&error)) {
+        std::string param = e->pointer();
+        if (!param.empty() && param.front() == '/') { param.erase(param.begin()); }
+        switch (e->kind()) {
+        case RequestErrorKind::ContextLengthExceeded:
+            return {400, "invalid_request_error", "context_length_exceeded", e->what(),
+                    std::move(param)};
+        case RequestErrorKind::MediaBudgetExceeded:
+            return {400, "invalid_request_error", "media_budget_exceeded", e->what(),
+                    std::move(param)};
+        case RequestErrorKind::ThinkingBudgetCapacityInsufficient:
+            return {400, "invalid_request_error", "thinking_budget_capacity_insufficient",
+                    e->what(), std::move(param)};
+        case RequestErrorKind::InvalidMedia:
+            return {400, "invalid_request_error", "invalid_media", e->what(), std::move(param)};
+        case RequestErrorKind::ModelNotFound:
+            return {404, "invalid_request_error", "model_not_found", e->what(),
+                    param.empty() ? "model" : std::move(param)};
+        case RequestErrorKind::NotFound:
+            return {404, "invalid_request_error", "response_not_found", e->what(),
+                    std::move(param)};
+        case RequestErrorKind::PayloadTooLarge:
+            return {413, "invalid_request_error", "request_too_large", e->what(),
+                    std::move(param)};
+        case RequestErrorKind::Overloaded:
+            return {503, "overloaded_error", "overloaded", e->what(), std::move(param)};
+        case RequestErrorKind::QueueTimeout:
+            return {504, "timeout_error", "queue_timeout", e->what(), std::move(param)};
+        case RequestErrorKind::Unavailable:
+            return {503, "server_error", "service_unavailable", e->what(), std::move(param)};
+        case RequestErrorKind::Cancelled:
+            return {499, "request_cancelled", "cancelled", e->what(), std::move(param)};
+        case RequestErrorKind::UnsupportedOutputCombination:
+            if (e->pointer() == "/background") {
+                return {400, "invalid_request_error", "background_not_supported", e->what(),
+                        "background"};
+            }
+            return {400, "invalid_request_error", "unsupported_output_combination", e->what(),
+                    std::move(param)};
+        default:
+            return {400, "invalid_request_error", {}, e->what(), std::move(param)};
+        }
     }
-    return encode_error_json(400, "invalid_request_error", error.what());
+    return {400, "invalid_request_error", {}, error.what(), {}};
+}
+
+std::string encode_api_error_json(ApiFormat api, const ApiErrorResponse& err,
+                                  std::string_view request_id) {
+    if (api == ApiFormat::AnthropicMessages) {
+        std::string_view a_type = err.error_type;
+        if (err.http_status == 404) {
+            a_type = "not_found_error";
+        } else if (err.http_status == 413) {
+            a_type = "request_too_large";
+        } else if (err.http_status == 429 || err.http_status == 503 ||
+                   err.error_type == "overloaded_error" || err.error_type == "server_busy") {
+            a_type = "overloaded_error";
+        } else if (err.http_status == 504 || err.error_type == "timeout_error") {
+            a_type = "timeout_error";
+        } else if (err.http_status >= 500) {
+            a_type = "api_error";
+        } else if (a_type.empty()) {
+            a_type = "invalid_request_error";
+        }
+        std::string out;
+        Writer w(out);
+        w.begin_obj();
+        w.key("type");
+        w.val_str("error");
+        w.key("error");
+        w.begin_obj();
+        w.key("type");
+        w.val_str(a_type);
+        w.key("message");
+        w.val_str(err.message);
+        w.end_obj();
+        if (!request_id.empty()) {
+            w.key("request_id");
+            w.val_str(request_id);
+        }
+        w.end_obj();
+        return out;
+    }
+    std::string out;
+    Writer w(out);
+    w.begin_obj();
+    w.key("error");
+    w.begin_obj();
+    w.key("message");
+    w.val_str(err.message);
+    w.key("type");
+    w.val_str(err.error_type.empty() ? "invalid_request_error" : err.error_type);
+    w.key("param");
+    if (err.param.empty()) {
+        w.val_null();
+    } else {
+        w.val_str(err.param);
+    }
+    w.key("code");
+    if (!err.code.empty()) {
+        w.val_str(err.code);
+    } else {
+        w.val_null();
+    }
+    w.end_obj();
+    w.end_obj();
+    return out;
+}
+
+std::string encode_request_error(const std::exception& error) {
+    const auto err = classify_request_error(error);
+    if (!err.code.empty() || !err.param.empty()) {
+        return encode_api_error_json(ApiFormat::OpenAiChat, err);
+    }
+    return encode_error_json(err.http_status, err.error_type, err.message, err.code);
 }
 
 std::string encode_error_json(int http_status, std::string_view error_type,
-                              std::string_view message) {
+                              std::string_view message, std::string_view code) {
     std::string out;
     Writer w(out);
     w.begin_obj();
@@ -2194,7 +2323,11 @@ std::string encode_error_json(int http_status, std::string_view error_type,
     w.key("message");
     w.val_str(message);
     w.key("code");
-    w.val_i64(http_status);
+    if (!code.empty()) {
+        w.val_str(code);
+    } else {
+        w.val_i64(http_status);
+    }
     w.end_obj();
     w.end_obj();
     return out;

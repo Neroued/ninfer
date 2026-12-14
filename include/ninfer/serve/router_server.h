@@ -40,6 +40,8 @@ struct RouterServerConfig {
     router::ReplicaRouterConfig routing{};
     // Includes cancelled imports awaiting a terminal reply or lease expiry.
     std::size_t max_tracked_imports = 262144;
+    // Periodic SSE comment heartbeat while admitted prefill awaits first token (0 = disabled).
+    std::uint32_t sse_heartbeat_interval_ms = 15000;
 };
 
 // 100% pure-CPU cluster orchestrator (ninfer-router, zero GPU, zero src/media/):

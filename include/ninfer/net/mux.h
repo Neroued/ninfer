@@ -36,6 +36,7 @@ enum class MuxTag : std::uint8_t {
     StreamEnd           = 22,
     Cancel              = 23,
     Error               = 24,
+    Admitted            = 25,
     ControlBroadcast    = 32,
     ControlAck          = 33,
 };

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/protocol/codec.h"
 #include "ninfer/protocol/types.h"
 
 #include <cstdint>
@@ -38,6 +39,9 @@ public:
     SseStreamEmitter(ApiFormat api, std::string response_id, std::string model,
                      std::int64_t created_ts, bool include_usage = false);
 
+    // Optional canonical request projection echoed in Responses lifecycle/error envelopes.
+    void set_response_context(const CanonicalRequest& request);
+
     // Emits initial stream framing (Anthropic message_start, Responses response.created, etc.).
     void emit_start(std::string& out, std::uint32_t prompt_tokens,
                     std::uint32_t cached_tokens = 0);
@@ -48,6 +52,10 @@ public:
     // Closes open blocks, emits final finish_reason / usage / terminal events.
     // The completion carries the decoder's accumulated text and confirmed calls.
     void emit_finish(std::string& out, const CanonicalCompletion& comp);
+
+    // Emits a protocol-level terminal error event on an already-started live SSE stream.
+    void emit_error(std::string& out, const ApiErrorResponse& err,
+                    std::string_view request_id = {});
 
     [[nodiscard]] bool started() const noexcept { return started_; }
     [[nodiscard]] bool finished() const noexcept { return finished_; }
@@ -95,6 +103,14 @@ private:
     std::string resp_text_;
     std::vector<ResponseOutputItem> resp_output_;
     std::unordered_map<std::uint32_t, std::size_t> resp_tool_indices_;
+    std::optional<std::string> resp_instructions_{};
+    std::optional<std::string> resp_previous_id_{};
+    bool resp_store_response_ = true;
+    std::optional<std::string> resp_metadata_json_{};
+    std::optional<std::string> resp_reasoning_effort_{};
+    std::vector<ToolDefinition> resp_tools_{};
+    ToolChoice resp_tool_choice_{};
+    std::optional<std::uint32_t> resp_max_output_tokens_{};
 };
 
 } // namespace ninfer::protocol

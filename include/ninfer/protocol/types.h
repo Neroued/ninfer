@@ -153,6 +153,11 @@ struct CanonicalRequest {
     SamplingParams sampling{};
     std::optional<std::string> previous_response_id{};
     std::vector<ResponseInputItem> input_items{};
+    std::optional<std::uint32_t> thinking_budget{};
+    // Request-scoped Responses instructions (never persisted into durable conversation history).
+    std::optional<std::string> instructions{};
+    std::optional<std::string> metadata_json{};
+    std::string raw_tools_json{};
 };
 
 struct UsageStats {
@@ -217,6 +222,15 @@ struct CanonicalCompletion {
     std::string stop_sequence{};
     UsageStats usage{};
     std::optional<obs::RequestTelemetry> metrics{};
+    std::string thinking_signature{};
+    std::optional<std::string> instructions{};
+    std::optional<std::string> previous_response_id{};
+    bool store_response = true;
+    std::optional<std::string> metadata_json{};
+    std::optional<std::string> reasoning_effort{};
+    std::vector<ToolDefinition> tools{};
+    ToolChoice tool_choice{};
+    std::optional<std::uint32_t> max_output_tokens{};
 };
 
 // Compact UTF-8 byte record stored for OpenAI /v1/responses state (3-5x smaller than DOM trees).
@@ -226,6 +240,9 @@ struct StoredResponseRecord {
     std::string compact_json_utf8;
     std::vector<ChatMessage> conversation_history{};
     std::vector<ResponseInputItem> input_items{};
+    std::optional<bool> preserve_thinking{};
+    std::optional<bool> enable_thinking{};
+    std::optional<std::string> reasoning_effort{};
 };
 
 class ResponseStateStore {

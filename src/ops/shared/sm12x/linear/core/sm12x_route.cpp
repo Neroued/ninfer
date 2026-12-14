@@ -366,6 +366,10 @@ bool swiglu_kernel_supports_fused(QType qtype, const sm12x::KernelDescriptor& d,
     }
     if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
         if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.id == fp8_row::kFp8RowA16SplitKGemv_R4_KW4_V8 ||
+            d.id == fp8_row::kFp8RowA16SplitKGemv_R4_KW2_V16) {
+            return false;
+        }
         return (gate_up_rows % d.bm) == 0;
     }
     if (qtype == QType::MXFP8) {

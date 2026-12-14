@@ -9,7 +9,7 @@
 
 namespace ninfer::ops::common {
 
-inline constexpr std::size_t kQsaUnionTileMaxBytes = 16384;
+inline constexpr std::size_t kQsaUnionTileMaxBytes = 24576;
 
 [[nodiscard]] inline std::int32_t compute_qsa_max_splits_per_query(
     std::int32_t kv_heads, std::int32_t queries, std::int32_t sm_count) noexcept {

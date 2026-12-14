@@ -29,6 +29,24 @@ void launch_fp8_a16_gemv(const Fp8A16Operands& p, Output output, Epilogue epilog
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int Rows, int KWarps, int Values, class Output, class Epilogue>
+void launch_fp8_a16_split_k_gemv(const Fp8A16Operands& p, Output output, Epilogue epilogue,
+                                 cudaStream_t stream) {
+    constexpr int kThreads = Rows * KWarps * 32;
+    constexpr int kStepK   = KWarps * 32 * Values;
+    if (sm12x::maybe_capture_occ(
+            fp8_a16_split_k_gemv_kernel<Rows, KWarps, Values, Output, Epilogue>, kThreads, 0)) {
+        return;
+    }
+    if (p.tokens != 1 || p.rows <= 0 || p.k <= 0 || (p.rows % Rows) != 0 || (p.k % kStepK) != 0) {
+        throw std::invalid_argument("FP8 split-K GEMV requires T=1 and complete row/K tiles");
+    }
+    fp8_a16_split_k_gemv_kernel<Rows, KWarps, Values>
+        <<<p.rows / Rows, kThreads, 0, stream>>>(p.x, p.codes, p.scales, output, epilogue, p.rows,
+                                                 p.k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_simt(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                          cudaStream_t stream, Rows rows = {}) {

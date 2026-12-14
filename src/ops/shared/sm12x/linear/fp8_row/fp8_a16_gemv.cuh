@@ -189,4 +189,50 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
     }
 }
 
+// Intra-CTA warp-split-K T=1 FP8 GEMV: KWarps warps cooperate on each output row across K and
+// reduce in a tiny shared array (zero workspace, zero extra launches). Saturates wide-SM GPUs
+// at small N (e.g. N=2048, K=4096/6144 o_proj) where 1-warp-per-row under-occupies SMs.
+template <int Rows, int KWarps, int Values, class Output, class Epilogue>
+__global__ __launch_bounds__(Rows* KWarps * 32) void fp8_a16_split_k_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
+    const __nv_bfloat16* __restrict__ row_scales, Output output, Epilogue epilogue, int rows,
+    int k_dim) {
+    static_assert(Values == 8 || Values == 16);
+    constexpr int kWarpTile = 32 * Values;
+    constexpr int kStepK    = KWarps * kWarpTile;
+    __shared__ float partials[Rows][KWarps];
+
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const int warp      = static_cast<int>(threadIdx.x) >> 5;
+    const int local_row = warp / KWarps;
+    const int part      = warp % KWarps;
+    const int row       = static_cast<int>(blockIdx.x) * Rows + local_row;
+    if (row >= rows) { return; }
+
+    const std::uint8_t* codes = weight_codes + static_cast<std::int64_t>(row) * k_dim;
+    const auto* act_pairs     = reinterpret_cast<const std::uint32_t*>(x);
+    float sums[1][4]{};
+
+    for (int k = part * kWarpTile + lane * Values; k < k_dim; k += kStepK) {
+        const Fp8CodePack<Values> packed[1]{
+            load_fp8_codes<Fp8CodeCache::Default, Values>(codes + k)};
+        accumulate_rows(packed, act_pairs + (k >> 1), sums);
+    }
+
+    const float total =
+        common::warp_reduce_sum((sums[0][0] + sums[0][1]) + (sums[0][2] + sums[0][3]));
+    if (lane == 0) { partials[local_row][part] = total; }
+    __syncthreads();
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    if (lane == 0 && part == 0) {
+        float sum = 0.0F;
+#pragma unroll
+        for (int i = 0; i < KWarps; ++i) { sum += partials[local_row][i]; }
+        const auto& dst =
+            linear_output_tile<Rows>(output, static_cast<int>(blockIdx.x) * Rows);
+        const float values[1]{sum * __bfloat162float(__ldg(row_scales + row))};
+        linear_finish_row(dst, epilogue, row, 0, values, 1);
+    }
+}
+
 } // namespace ninfer::ops::sm12x::fp8_row

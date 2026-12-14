@@ -49,7 +49,8 @@ inline int choose_down_split_k(const common::ChipHardwareProfile& hw, int sm, in
     const std::size_t bytes_per_sk = static_cast<std::size_t>(sm) * static_cast<std::size_t>(R) * 4U;
     const int max_sk_l2 =
         std::max(1, static_cast<int>((hw.l2_bytes / 4U) / std::max<std::size_t>(bytes_per_sk, 1U)));
-    int sk = std::min({target_sk, max_sk_k, max_sk_l2, 32});
+    const int sk_cap = (sm <= 32) ? 16 : 32;
+    int sk           = std::min({target_sk, max_sk_k, max_sk_l2, sk_cap});
     while (sk > 1 && (k_tiles % sk) != 0) { --sk; }
     return sk;
 }

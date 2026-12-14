@@ -138,12 +138,17 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             f"graph=`{model.get('graph_enabled', '-')}`, overlap=`{model.get('overlap_enabled', '-')}` |"
         )
     if mem:
+        state_str = (
+            f", state_slots=`{mem.get('max_state_slots_peak')}`"
+            if mem.get("max_state_slots_peak")
+            else ""
+        )
         lines.append(
             f"| Memory Ledger | total `{_gib(mem.get('device_total_bytes'))}`, "
             f"weights `{_gib(mem.get('device_weights_bytes'))}`, "
             f"arena `{_gib(mem.get('device_arena_bytes'))}`, "
             f"free_post_boot `{_gib(mem.get('device_free_post_boot_bytes'))}`, "
-            f"kv_peak_tokens=`{mem.get('kv_capacity_tokens_peak', '-')}` |"
+            f"kv_peak_tokens=`{mem.get('kv_capacity_tokens_peak', '-')}`{state_str} |"
         )
 
     boots = manifest.get("boot_reports") or {}

@@ -504,6 +504,19 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("zero_reasoning_tokens", audit["flags"])
         self.assertIn("abbreviated_output", audit["flags"])
 
+        # Preempted request recomputes extra prefill tokens; must NOT trigger conservation mismatch.
+        sr_preempt = ChatStreamResult(
+            http_status=200,
+            content="ok",
+            finish_reason="stop",
+            ninfer_metrics={
+                "tokens": {"prompt": 100, "cached_prompt": 0, "computed_prefill": 250, "completion": 20, "reasoning": 0},
+                "scheduling": {"preemptions": 1, "host_restores": 0},
+            },
+        )
+        audit_p = audit_stream_result(sr_preempt)
+        self.assertTrue(audit_p["ok"])
+
     async def test_full_end_to_end_external_cli_against_mock_server(self) -> None:
         srv = _MockNInferServer(max_context=32768, kv_peak=32768)
         await srv.start()

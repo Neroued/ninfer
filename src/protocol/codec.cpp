@@ -377,6 +377,7 @@ void parse_tools(Val root, std::string_view body, CanonicalRequest& req,
     if (!tools.is_array()) bad_request("tools must be an array", "/tools");
     // Preserve assertion spellings until strict schema preparation, including server-forced strict.
     const auto raw = Doc::parse(body, {.raw_numbers = true});
+    if (names) req.raw_tools_json = raw.root().at("tools").dump();
     std::unordered_set<std::string> declarations, groups;
     const auto add = [&](Val item, std::string_view group = {}, std::string_view context = {}) {
         if (!item.is_object()) bad_request("tool entry must be an object", "/tools");
@@ -514,7 +515,6 @@ void parse_tool_choice(Val tc, ToolChoice& out, bool anthropic_mode = false,
             }
             out.mode          = ToolChoiceMode::Required;
             out.allowed_names = std::vector<std::string>{std::string(*name)};
-            out.parallel      = false;
             return;
         }
         bad_request("unsupported tool_choice type: " + std::string(*t), "/tool_choice");
@@ -581,16 +581,22 @@ void parse_template_and_thinking_options(Val r, CanonicalRequest& req,
                 bad_request("chat_template_kwargs.reasoning_effort must be a string",
                             "/chat_template_kwargs/reasoning_effort");
             }
-            if (req.reasoning_effort.has_value() &&
-                *req.reasoning_effort != nested_effort.as_string()) {
+            const auto effort = detail::canonical_effort(nested_effort.as_string());
+            if (req.reasoning_effort && *req.reasoning_effort != effort)
                 bad_request("conflicting reasoning_effort values", "/reasoning_effort");
-            }
-            // Leave model-native effort values (e.g. Qwen4 "off") in chat_template_kwargs_json
-            // for family-specific validation; promote standard OpenAI values to req.reasoning_effort.
-            if (is_valid_reasoning_effort(nested_effort.as_string())) {
-                req.reasoning_effort = std::string(nested_effort.as_string());
-            }
+            if (is_valid_reasoning_effort(effort)) req.reasoning_effort = effort;
         }
+    }
+
+    if (const auto v = r.find("thinking_budget"); v && !v.is_null()) {
+        const auto budget = v.try_u64();
+        if (!budget || !*budget || *budget > UINT32_MAX)
+            bad_request("thinking_budget must be a positive integer", "/thinking_budget");
+        if (req.enable_thinking == false)
+            throw RequestError(RequestErrorKind::ConflictingPromptOptions,
+                               "thinking_budget conflicts with disabled thinking",
+                               "/thinking_budget", RequestErrorSource::Request);
+        req.thinking_budget = static_cast<std::uint32_t>(*budget);
     }
 
     if (req.reasoning_effort.has_value()) {
@@ -610,6 +616,11 @@ void parse_template_and_thinking_options(Val r, CanonicalRequest& req,
         bad_request("continue_final_message and add_generation_prompt cannot both be true",
                     "/continue_final_message");
     }
+}
+
+void require_single_choice(Val root) {
+    if (const auto n = root.find("n"); n && !n.is_null() && n.try_u64() != 1)
+        bad_request("n must be the integer 1", "/n");
 }
 
 void parse_common_sampling(Val root, SamplingParams& sp) {
@@ -758,7 +769,9 @@ void write_usage_object(Writer& w, const UsageStats& u, bool anthropic_style = f
     w.begin_obj();
     if (anthropic_style) {
         w.key("input_tokens");
-        w.val_u64(u.prompt_tokens);
+        const std::uint32_t uncached_input =
+            u.prompt_tokens >= u.cached_tokens ? u.prompt_tokens - u.cached_tokens : 0U;
+        w.val_u64(uncached_input);
         w.key("cache_read_input_tokens");
         w.val_u64(u.cached_tokens);
         w.key("output_tokens");
@@ -826,6 +839,7 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
     req.api    = ApiFormat::OpenAiChat;
     req.model  = std::string(r.find("model").try_string().value_or(""));
     req.stream = r.find("stream").try_bool().value_or(false);
+    require_single_choice(r);
     if (const Val so = r.find("stream_options"); so.is_object()) {
         req.include_usage = so.find("include_usage").try_bool().value_or(false);
     }
@@ -882,6 +896,7 @@ CanonicalRequest parse_openai_completions_request(std::string_view body) {
     req.api    = ApiFormat::OpenAiCompletions;
     req.model  = std::string(r.find("model").try_string().value_or(""));
     req.stream = r.find("stream").try_bool().value_or(false);
+    require_single_choice(r);
     if (const Val so = r.find("stream_options"); so.is_object()) {
         req.include_usage = so.find("include_usage").try_bool().value_or(false);
     }
@@ -899,6 +914,7 @@ CanonicalRequest parse_openai_completions_request(std::string_view body) {
                 req.raw_prompt_tokens.push_back(static_cast<TokenId>(*v));
             }
         } else if (p.at(0).is_string()) {
+            if (p.size() != 1) bad_request("only one string prompt is supported", "/prompt");
             req.raw_prompt = std::string(p.at(0).as_string());
         } else {
             bad_request("unsupported prompt array element type", "/prompt");
@@ -955,6 +971,7 @@ void parse_response_content(Val item, json::MutDoc& canonical, ChatMessage& turn
                 part, "type",
                 canonical.str(turn.role == "assistant" ? "output_text" : "input_text"));
             canonical.obj_put(part, "text", canonical.str(content.as_string()));
+            if (turn.role == "assistant") canonical.obj_put(part, "annotations", canonical.arr());
             canonical.arr_push(parts, part);
             canonical.obj_put(root, key, parts);
         }
@@ -965,6 +982,8 @@ void parse_response_content(Val item, json::MutDoc& canonical, ChatMessage& turn
         const auto kind = part.find("type").try_string().value_or("");
         if (kind == "input_text" || (turn.role == "assistant" && kind == "output_text")) {
             if (!part.find("text").is_string()) bad_request("missing input text", "/input");
+            if (kind == "output_text" && !part.contains("annotations"))
+                canonical.obj_put(part, "annotations", canonical.arr());
             append_text_part(turn, part.at("text").as_string());
         } else if (turn.role == "assistant" && kind == "refusal") {
             if (!part.find("refusal").is_string()) bad_request("missing refusal", "/input");
@@ -1110,30 +1129,25 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
     req.store_response = r.find("store").try_bool().value_or(true);
     parse_template_and_thinking_options(r, req, /*responses_mode=*/true);
 
-    if (const auto prev_id = r.find("previous_response_id").try_string();
-        prev_id && !prev_id->empty()) {
-        req.previous_response_id = std::string(*prev_id);
-        if (!store) bad_request("previous_response_id requires an enabled ResponseStateStore");
-        const auto prior = store->get(*prev_id);
-        if (!prior.has_value()) {
-            bad_request("previous_response_id not found: " + std::string(*prev_id),
-                        "/previous_response_id");
-        }
-        req.messages = prior->conversation_history;
-    }
+    if (const auto inst = r.find("instructions").try_string()) req.instructions = *inst;
+    if (const auto metadata = r.find("metadata"); metadata.is_object())
+        req.metadata_json = metadata.dump();
 
-    // Avoid duplicating leading system message when chaining with previous_response_id.
-    if (const auto inst = r.find("instructions").try_string(); inst && !inst->empty()) {
-        if (!req.messages.empty() && req.messages.front().role == "system") {
-            req.messages.front().content.clear();
-            req.messages.front().parts.clear();
-            append_text_part(req.messages.front(), *inst);
-        } else {
-            ChatMessage sys;
-            sys.role = "system";
-            append_text_part(sys, *inst);
-            req.messages.insert(req.messages.begin(), std::move(sys));
-        }
+    if (const auto prev_id = r.find("previous_response_id").try_string()) {
+        req.previous_response_id = *prev_id;
+        auto prior               = store ? store->get(*prev_id) : std::nullopt;
+        if (!prior)
+            throw RequestError(RequestErrorKind::NotFound, "response not found",
+                               "/previous_response_id", RequestErrorSource::Request);
+        req.messages = std::move(prior->conversation_history);
+        if (!req.preserve_thinking) req.preserve_thinking = prior->preserve_thinking;
+        // An explicit switch or effort also supersedes a contradictory inherited setting.
+        if (!req.enable_thinking &&
+            (!req.reasoning_effort || prior->enable_thinking == (*req.reasoning_effort != "none")))
+            req.enable_thinking = prior->enable_thinking;
+        if (!req.reasoning_effort && prior->reasoning_effort &&
+            (!req.enable_thinking || *req.enable_thinking == (*prior->reasoning_effort != "none")))
+            req.reasoning_effort = std::move(prior->reasoning_effort);
     }
 
     ResponseNames names;
@@ -1258,6 +1272,13 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body, bool co
     }
     if (const Val config = r.find("output_config"); config.valid() && !config.is_null()) {
         if (!config.is_object()) bad_request("output_config must be an object", "/output_config");
+        if (const auto effort = config.find("effort"); effort && !effort.is_null()) {
+            const auto value = effort.try_string();
+            if (value != "low" && value != "medium" && value != "high" && value != "max" &&
+                value != "none")
+                bad_request("invalid output_config.effort", "/output_config/effort");
+            req.reasoning_effort = *value;
+        }
         const Val format = config.find("format");
         if (!count_only && format.valid() && !format.is_null()) {
             if (!format.is_object() || format.find("type").try_string() != "json_schema" ||
@@ -1276,11 +1297,29 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body, bool co
 
     if (const Val th = r.find("thinking"); th.valid() && !th.is_null()) {
         if (!th.is_object()) bad_request("thinking must be an object", "/thinking");
+        if (const auto display = th.find("display");
+            display && !display.is_null() && display.try_string() != "summarized") {
+            bad_request(display.try_string() == "omitted"
+                            ? "thinking.display 'omitted' is not supported"
+                            : "thinking.display must be 'summarized'",
+                        "/thinking/display");
+        }
         const auto ttype = th.find("type").try_string().value_or("");
         if (ttype == "enabled" || ttype == "adaptive") {
             req.enable_thinking = true;
+            if (ttype == "enabled") {
+                const auto budget = th.find("budget_tokens").try_u64();
+                if (!budget || *budget < 1024 || *budget > UINT32_MAX)
+                    bad_request("thinking.budget_tokens must be an integer of at least 1024",
+                                "/thinking/budget_tokens");
+                if (!count_only && req.sampling.max_tokens && *budget >= *req.sampling.max_tokens)
+                    bad_request("thinking.budget_tokens must be less than max_tokens",
+                                "/thinking/budget_tokens");
+                req.thinking_budget = static_cast<std::uint32_t>(*budget);
+            }
         } else if (ttype == "disabled") {
             req.enable_thinking = false;
+            req.reasoning_effort.reset();
         } else {
             bad_request("thinking.type must be 'enabled', 'adaptive', or 'disabled'",
                         "/thinking/type");
@@ -1421,57 +1460,19 @@ void append_openai_completions_sse_chunk(std::string& out, std::string_view resp
 
 void append_openai_responses_sse_created(std::string& out, std::string_view response_id,
                                          std::string_view model, std::int64_t created_ts) {
-    out.append("event: response.created\ndata: ");
-    Writer w(out);
-    w.begin_obj();
-    w.key("type");
-    w.val_str("response.created");
-    w.key("sequence_number");
-    w.val_u64(0);
-    w.key("response");
-    w.begin_obj();
-    w.key("id");
-    w.val_str(response_id);
-    w.key("object");
-    w.val_str("response");
-    w.key("created_at");
-    w.val_i64(created_ts);
-    w.key("status");
-    w.val_str("in_progress");
-    w.key("model");
-    w.val_str(model);
-    w.end_obj();
-    w.end_obj();
-    out.append("\n\n");
-}
-
-static bool response_incomplete(const CanonicalCompletion& comp,
-                                std::span<const ResponseOutputItem> output) {
-    return openai_finish_reason(comp) == "length" ||
-           std::ranges::any_of(comp.tool_calls, &ToolCallRecord::incomplete) ||
-           std::ranges::any_of(output, [](const auto& item) {
-               return item.kind == ResponseOutputItem::Kind::FunctionCall && !item.completed;
-           });
+    CanonicalCompletion comp;
+    comp.response_id = response_id;
+    comp.model       = model;
+    comp.created_ts  = created_ts;
+    detail::ResponseEnvelope{comp, {}, detail::ResponseContext::from(comp), true}.append_sse(out, 0,
+                                                                                             true);
 }
 
 void append_openai_responses_sse_completed(std::string& out, const CanonicalCompletion& comp,
                                            std::span<const ResponseOutputItem> output,
                                            std::uint32_t sequence_number) {
-    const bool incomplete          = response_incomplete(comp, output);
-    const std::string_view ev_type = incomplete ? "response.incomplete" : "response.completed";
-    out.append("event: ");
-    out.append(ev_type);
-    out.append("\ndata: ");
-    Writer w(out);
-    w.begin_obj();
-    w.key("type");
-    w.val_str(ev_type);
-    w.key("sequence_number");
-    w.val_u64(sequence_number);
-    w.key("response");
-    w.val_raw_json(encode_openai_responses_response(comp, output));
-    w.end_obj();
-    out.append("\n\n");
+    detail::ResponseEnvelope{comp, output, detail::ResponseContext::from(comp)}.append_sse(
+        out, sequence_number);
 }
 
 void append_anthropic_sse_start(std::string& out, std::string_view response_id,
@@ -1500,14 +1501,8 @@ void append_anthropic_sse_start(std::string& out, std::string_view response_id,
     w.key("stop_sequence");
     w.val_null();
     w.key("usage");
-    w.begin_obj();
-    w.key("input_tokens");
-    w.val_u64(input_tokens);
-    w.key("cache_read_input_tokens");
-    w.val_u64(cached_tokens);
-    w.key("output_tokens");
-    w.val_u64(0);
-    w.end_obj();
+    write_usage_object(w, {.prompt_tokens = input_tokens, .cached_tokens = cached_tokens},
+                       /*anthropic_style=*/true);
     w.end_obj();
     w.end_obj();
     out.append("\n\n");
@@ -1804,6 +1799,11 @@ void detail::ResponseText::write_part(Writer& w) const {
     w.val_str(kind == ResponseOutputItem::Kind::Reasoning ? "reasoning_text" : "output_text");
     w.key("text");
     w.val_str(text);
+    if (kind == ResponseOutputItem::Kind::Message) {
+        w.key("annotations");
+        w.begin_arr();
+        w.end_arr();
+    }
     w.end_obj();
 }
 
@@ -1836,11 +1836,170 @@ bool detail::needs_response_message(const CanonicalCompletion& comp) {
            (comp.reasoning.empty() && comp.tool_calls.empty() && comp.finish_reason != "length");
 }
 
-std::string encode_openai_responses_response(const CanonicalCompletion& comp,
-                                             std::span<const ResponseOutputItem> output) {
-    std::string out;
-    out.reserve(256 + comp.content.size() + comp.reasoning.size());
+namespace {
+
+void write_response_tools(Writer& w, std::span<const ToolDefinition> tools) {
+    w.begin_arr();
+    std::string_view group;
+    for (const auto& tool : tools) {
+        if (tool.wire_namespace != group) {
+            if (!group.empty()) {
+                w.end_arr();
+                w.end_obj();
+            }
+            group = tool.wire_namespace;
+            if (!group.empty()) {
+                w.begin_obj();
+                w.key("type");
+                w.val_str("namespace");
+                w.key("name");
+                w.val_str(group);
+                w.key("tools");
+                w.begin_arr();
+            }
+        }
+        w.begin_obj();
+        w.key("type");
+        w.val_str("function");
+        w.key("name");
+        w.val_str(tool.wire_name.empty() ? tool.name : tool.wire_name);
+        if (tool.has_description || !tool.description.empty()) {
+            w.key("description");
+            w.val_str(tool.description);
+        }
+        if (!tool.parameters_json.empty()) {
+            w.key("parameters");
+            w.val_raw_json(tool.parameters_json);
+        }
+        if (tool.has_strict || tool.strict) {
+            w.key("strict");
+            w.val_bool(tool.strict);
+        }
+        w.end_obj();
+    }
+    if (!group.empty()) {
+        w.end_arr();
+        w.end_obj();
+    }
+    w.end_arr();
+}
+
+void write_response_choice(Writer& w, const ToolChoice& choice,
+                           std::span<const ToolDefinition> tools) {
+    const auto mode = choice.mode == ToolChoiceMode::None       ? "none"
+                      : choice.mode == ToolChoiceMode::Required ? "required"
+                                                                : "auto";
+    if (!choice.allowed_names) {
+        w.val_str(mode);
+        return;
+    }
+    const auto write_function = [&](const std::string& name) {
+        const auto tool = std::ranges::find(tools, name, &ToolDefinition::name);
+        w.begin_obj();
+        w.key("type");
+        w.val_str("function");
+        w.key("name");
+        w.val_str(tool != tools.end() && !tool->wire_name.empty() ? tool->wire_name : name);
+        if (tool != tools.end() && !tool->wire_namespace.empty()) {
+            w.key("namespace");
+            w.val_str(tool->wire_namespace);
+        }
+        w.end_obj();
+    };
+    if (choice.mode == ToolChoiceMode::Required && choice.allowed_names->size() == 1 &&
+        !choice.parallel) {
+        write_function(choice.allowed_names->front());
+        return;
+    }
+    w.begin_obj();
+    w.key("type");
+    w.val_str("allowed_tools");
+    w.key("mode");
+    w.val_str(mode);
+    w.key("tools");
+    w.begin_arr();
+    for (const auto& name : *choice.allowed_names) write_function(name);
+    w.end_arr();
+    w.end_obj();
+}
+
+} // namespace
+
+detail::ResponseContext detail::ResponseContext::from(const CanonicalCompletion& comp) {
+    return {comp.instructions,  comp.previous_response_id, comp.store_response,
+            comp.metadata_json, comp.reasoning_effort,     comp.tools,
+            comp.tool_choice,   comp.max_output_tokens};
+}
+
+void detail::ResponseContext::write(Writer& w) const {
+    const auto optional_string = [&](std::string_view key, std::optional<std::string_view> value) {
+        w.key(key);
+        if (value)
+            w.val_str(*value);
+        else
+            w.val_null();
+    };
+    optional_string("instructions", instructions);
+    optional_string("previous_response_id", previous_id);
+    w.key("store");
+    w.val_bool(store);
+    w.key("metadata");
+    w.val_raw_json(metadata_json.value_or("{}"));
+    w.key("reasoning");
+    w.begin_obj();
+    optional_string("effort", effort);
+    w.end_obj();
+    w.key("tools");
+    write_response_tools(w, tools);
+    w.key("tool_choice");
+    write_response_choice(w, tool_choice, tools);
+    w.key("parallel_tool_calls");
+    w.val_bool(tool_choice.parallel);
+    w.key("max_output_tokens");
+    if (max_output_tokens)
+        w.val_u64(*max_output_tokens);
+    else
+        w.val_null();
+}
+
+std::string_view detail::ResponseEnvelope::status() const {
+    if (error) return "failed";
+    if (in_progress) return "in_progress";
+    if (openai_finish_reason(comp) == "length" ||
+        std::ranges::any_of(comp.tool_calls, &ToolCallRecord::incomplete) ||
+        std::ranges::any_of(output, [](const auto& item) {
+            return item.kind == ResponseOutputItem::Kind::FunctionCall && !item.completed;
+        }))
+        return "incomplete";
+    return "completed";
+}
+
+void detail::ResponseEnvelope::append_sse(std::string& out, std::uint32_t sequence_number,
+                                          bool created) const {
+    const auto phase = status();
+    const auto type  = "response." + std::string(created ? "created" : phase);
+    out.append("event: ").append(type).append("\ndata: ");
     Writer w(out);
+    w.begin_obj();
+    w.key("type");
+    w.val_str(type);
+    w.key("sequence_number");
+    w.val_u64(sequence_number);
+    w.key("response");
+    write(w, phase);
+    w.end_obj();
+    out.append("\n\n");
+}
+
+std::string detail::ResponseEnvelope::encode() const {
+    std::string out;
+    out.reserve(512 + comp.content.size() + comp.reasoning.size());
+    Writer w(out);
+    write(w, status());
+    return out;
+}
+
+void detail::ResponseEnvelope::write(Writer& w, std::string_view phase) const {
     w.begin_obj();
     w.key("id");
     w.val_str(comp.response_id);
@@ -1848,18 +2007,34 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
     w.val_str("response");
     w.key("created_at");
     w.val_i64(comp.created_ts);
-    const bool incomplete = response_incomplete(comp, output);
     w.key("status");
-    w.val_str(incomplete ? "incomplete" : "completed");
-    if (incomplete) {
-        w.key("incomplete_details");
+    w.val_str(phase);
+    w.key("error");
+    if (error) {
+        w.begin_obj();
+        w.key("code");
+        if (error->code.empty())
+            w.val_null();
+        else
+            w.val_str(error->code);
+        w.key("message");
+        w.val_str(error->message);
+        w.end_obj();
+    } else {
+        w.val_null();
+    }
+    w.key("incomplete_details");
+    if (phase == "incomplete") {
         w.begin_obj();
         w.key("reason");
         w.val_str(openai_finish_reason(comp) == "length" ? "max_output_tokens" : "stop_sequence");
         w.end_obj();
+    } else {
+        w.val_null();
     }
     w.key("model");
     w.val_str(comp.model);
+    context.write(w);
     w.key("output");
     w.begin_arr();
     using Kind = ResponseOutputItem::Kind;
@@ -1867,10 +2042,10 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
     // already completed earlier items, even if a later item hits the token limit.
     const auto write_text = [&](Kind kind, std::string_view id, bool completed) {
         const auto& text = kind == Kind::Reasoning ? comp.reasoning : comp.content;
-        detail::ResponseText{kind, id, text}.write_item(w, completed || !incomplete ? "completed"
-                                                                                    : "incomplete");
+        detail::ResponseText{kind, id, text}.write_item(
+            w, completed || phase == "completed" ? "completed" : "incomplete");
     };
-    if (output.empty()) {
+    if (output.empty() && !in_progress && !error) {
         if (!comp.reasoning.empty())
             write_text(Kind::Reasoning, "rs_" + comp.response_id,
                        !comp.content.empty() || !comp.tool_calls.empty());
@@ -1899,6 +2074,11 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
     }
     w.end_arr();
     w.key("usage");
+    if (in_progress || error) {
+        w.val_null();
+        w.end_obj();
+        return;
+    }
     w.begin_obj();
     w.key("input_tokens");
     w.val_u64(comp.usage.prompt_tokens);
@@ -1909,6 +2089,11 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
     w.end_obj();
     w.key("output_tokens");
     w.val_u64(comp.usage.completion_tokens);
+    w.key("output_tokens_details");
+    w.begin_obj();
+    w.key("reasoning_tokens");
+    w.val_u64(comp.usage.reasoning_tokens);
+    w.end_obj();
     w.key("total_tokens");
     w.val_u64(static_cast<std::uint64_t>(comp.usage.prompt_tokens) + comp.usage.completion_tokens);
     w.end_obj();
@@ -1917,7 +2102,11 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
         obs::write_request_telemetry_json(w, *comp.metrics);
     }
     w.end_obj();
-    return out;
+}
+
+std::string encode_openai_responses_response(const CanonicalCompletion& comp,
+                                             std::span<const ResponseOutputItem> output) {
+    return detail::ResponseEnvelope{comp, output, detail::ResponseContext::from(comp)}.encode();
 }
 
 std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) {
@@ -1941,6 +2130,8 @@ std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) 
         w.val_str("thinking");
         w.key("thinking");
         w.val_str(comp.reasoning);
+        w.key("signature");
+        w.val_str(comp.thinking_signature.empty() ? comp.response_id : comp.thinking_signature);
         w.end_obj();
     }
     const bool has_calls =
@@ -2024,9 +2215,16 @@ void store_response(ResponseStateStore& store, const CanonicalRequest& request,
     StoredResponseRecord rec;
     rec.response_id          = comp.response_id;
     rec.model                = comp.model;
-    rec.compact_json_utf8    = encode_openai_responses_response(comp, output);
+    const detail::ResponseContext context{request.instructions,     request.previous_response_id,
+                                          request.store_response,   request.metadata_json,
+                                          request.reasoning_effort, request.tools,
+                                          request.tool_choice,      request.sampling.max_tokens};
+    rec.compact_json_utf8    = detail::ResponseEnvelope{comp, output, context}.encode();
     rec.conversation_history = request.messages;
     rec.input_items          = request.input_items;
+    rec.preserve_thinking    = request.preserve_thinking;
+    rec.enable_thinking      = request.enable_thinking;
+    rec.reasoning_effort     = request.reasoning_effort;
     rec.conversation_history.push_back(ChatMessage{.role              = "assistant",
                                                    .content           = comp.content,
                                                    .reasoning_content = comp.reasoning,

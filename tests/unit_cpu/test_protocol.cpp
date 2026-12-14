@@ -12,6 +12,189 @@ namespace {
 
 using namespace ninfer::protocol;
 using ninfer::json::Doc;
+using ninfer::RequestError;
+using ninfer::RequestErrorKind;
+
+std::vector<Doc> sse_payloads(std::string_view wire) {
+    std::vector<Doc> events;
+    while (!wire.empty()) {
+        const auto end = wire.find("\n\n");
+        REQUIRE(end != wire.npos);
+        const auto event = wire.substr(0, end);
+        wire.remove_prefix(end + 2);
+        if (event == "data: [DONE]") {
+            CHECK(wire.empty());
+            break;
+        }
+        const auto data = event.find("data: ");
+        REQUIRE(data != event.npos);
+        events.push_back(Doc::parse(event.substr(data + 6)));
+        if (data != 0)
+            CHECK(event.substr(0, data) ==
+                  "event: " + std::string(events.back().ptr("/type").as_string()) + "\n");
+    }
+    return events;
+}
+
+void check_invalid(auto parse, const std::string& body, std::string_view pointer,
+                   RequestErrorKind kind = RequestErrorKind::InvalidRequest) {
+    CAPTURE(body);
+    try {
+        (void)parse(body);
+        FAIL("invalid request accepted");
+    } catch (const RequestError& e) {
+        CHECK(e.kind() == kind);
+        CHECK(e.pointer() == pointer);
+        CHECK(classify_request_error(e).http_status == 400);
+    }
+}
+
+TEST_CASE("OpenAI budget and multiplicity use strict integer fields") {
+    const auto chat = [](const std::string& fields) {
+        return parse_openai_chat_request(R"({"messages":[{"role":"user","content":"run"}],)" +
+                                         fields + "}");
+    };
+    const auto completions = [](const std::string& fields) {
+        return parse_openai_completions_request(R"({"prompt":"run",)" + fields + "}");
+    };
+    const auto responses = [](const std::string& fields) {
+        return parse_openai_responses_request(R"({"input":"run",)" + fields + "}");
+    };
+    for (auto parse : {+chat, +completions}) {
+        CHECK_NOTHROW((void)parse(R"("n":1)"));
+        CHECK_NOTHROW((void)parse(R"("n":null)"));
+        for (const auto* value : {"0", "-1", "2", "1.0", "true", "\"1\""})
+            check_invalid(parse, std::string("\"n\":") + value, "/n");
+    }
+    CHECK(parse_openai_completions_request(R"({"prompt":["one"]})").raw_prompt == "one");
+    for (auto body : {R"({"prompt":["x","y"]})", R"({"prompt":[]})", R"({"prompt":["x",1]})"})
+        check_invalid(parse_openai_completions_request, body, "/prompt");
+
+    for (auto parse : {+chat, +responses}) {
+        CHECK(parse(R"("thinking_budget":1)").thinking_budget == 1);
+        for (auto value : {"0", "-1", "1.0", "true", "\"12\"", "4294967296"})
+            check_invalid(parse, std::string("\"thinking_budget\":") + value, "/thinking_budget");
+        for (auto fields :
+             {R"("thinking_budget":2,"enable_thinking":false)",
+              R"("thinking_budget":2,"chat_template_kwargs":{"enable_thinking":false})"})
+            check_invalid(parse, fields, "/thinking_budget",
+                          RequestErrorKind::ConflictingPromptOptions);
+        CHECK(
+            parse(R"("reasoning_effort":"none","chat_template_kwargs":{"reasoning_effort":"off"})")
+                .reasoning_effort == "none");
+        check_invalid(parse, R"("reasoning_effort":"off")", "/reasoning_effort");
+    }
+    check_invalid(responses, R"("reasoning":{"effort":"off"})", "/reasoning/effort");
+}
+
+TEST_CASE("Anthropic thinking budgets, display, effort and named tool policy") {
+    const auto parse = [](const std::string& fields, bool count = false) {
+        return parse_anthropic_messages_request(
+            R"({"messages":[{"role":"user","content":"run"}],)" + fields + "}", count);
+    };
+    for (const auto* value : {"null", "32", "1023", "1024.0", "\"1024\"", "true", "4294967296"})
+        check_invalid(parse,
+                      std::string(R"("thinking":{"type":"enabled","budget_tokens":)") + value + "}",
+                      "/thinking/budget_tokens");
+    check_invalid(parse, R"("thinking":{"type":"enabled"})", "/thinking/budget_tokens");
+    for (const auto* limit : {"1023", "1024"}) {
+        const auto fields =
+            std::string(R"("thinking":{"type":"enabled","budget_tokens":1024},"max_tokens":)") +
+            limit;
+        check_invalid(parse, fields, "/thinking/budget_tokens");
+        CHECK(parse(fields, true).thinking_budget == 1024);
+    }
+    CHECK(
+        parse(
+            R"("max_tokens":1025,"thinking":{"type":"enabled","budget_tokens":1024,"display":"summarized"})")
+            .thinking_budget == 1024);
+    CHECK(parse(R"("thinking":{"type":"adaptive","display":null})").enable_thinking == true);
+    for (auto value : {"\"omitted\"", "\"full\"", "7", "false"})
+        check_invalid(parse,
+                      std::string(R"("thinking":{"type":"adaptive","display":)") + value + "}",
+                      "/thinking/display");
+    for (auto effort : {"low", "medium", "high", "max", "none"}) {
+        const auto fields = std::string(R"("output_config":{"effort":")") + effort + R"("})";
+        CHECK(parse(fields).reasoning_effort == effort);
+        const auto disabled = parse(fields + R"(,"thinking":{"type":"disabled"})");
+        CHECK(disabled.enable_thinking == false);
+        CHECK_FALSE(disabled.reasoning_effort);
+    }
+    for (auto value : {"\"minimal\"", "\"xhigh\"", "\"off\"", "true"})
+        check_invalid(parse, std::string(R"("output_config":{"effort":)") + value + "}",
+                      "/output_config/effort");
+
+    for (const auto& [extra, parallel] : {std::pair{"", true},
+                                          {R"(,"disable_parallel_tool_use":false)", true},
+                                          {R"(,"disable_parallel_tool_use":true)", false}}) {
+        const auto choice =
+            parse(std::string(R"("tool_choice":{"type":"tool","name":"calc")") + extra + "}")
+                .tool_choice;
+        CHECK(choice.mode == ToolChoiceMode::Required);
+        REQUIRE(choice.allowed_names);
+        CHECK(*choice.allowed_names == std::vector<std::string>{"calc"});
+        CHECK(choice.parallel == parallel);
+    }
+}
+
+TEST_CASE("Anthropic usage excludes cached tokens and thinking has a replayable signature") {
+    for (const auto& [cached, expected] : {std::pair{0u, 10u}, {4u, 6u}, {10u, 0u}, {12u, 0u}}) {
+        CanonicalCompletion comp;
+        comp.response_id = "msg_7";
+        comp.reasoning   = "plan";
+        comp.content     = "answer";
+        comp.usage       = {10, 5, 1, cached};
+        const auto doc   = Doc::parse(encode_anthropic_messages_response(comp));
+        CHECK(doc.ptr("/usage/input_tokens").as_u64() == expected);
+        CHECK(doc.ptr("/usage/cache_read_input_tokens").as_u64() == cached);
+        CHECK(doc.ptr("/content/0/signature").as_string() == comp.response_id);
+        comp.thinking_signature = "provided";
+        const auto signed_doc   = Doc::parse(encode_anthropic_messages_response(comp));
+        CHECK(signed_doc.ptr("/content/0/signature").as_string() == "provided");
+        const auto replay =
+            parse_anthropic_messages_request(R"({"messages":[{"role":"assistant","content":)" +
+                                             signed_doc.ptr("/content").dump() + "}]}");
+        REQUIRE(replay.messages.size() == 1);
+        CHECK(replay.messages[0].reasoning_content == "plan");
+
+        SseStreamEmitter emitter(ApiFormat::AnthropicMessages, "msg_7", "m", 1);
+        std::string wire;
+        emitter.emit_start(wire, 10, cached);
+        emitter.emit_delta(wire, {.content_delta = "answer", .reasoning_delta = "plan"});
+        emitter.emit_finish(wire, comp);
+        const auto events = sse_payloads(wire);
+        REQUIRE(events.size() >= 5);
+        CHECK(events[0].ptr("/message/usage/input_tokens").as_u64() == expected);
+        CHECK(events[0].ptr("/message/usage/cache_read_input_tokens").as_u64() == cached);
+        CHECK(events[2].ptr("/delta/type").as_string() == "thinking_delta");
+        CHECK(events[3].ptr("/delta/type").as_string() == "signature_delta");
+        CHECK(events[3].ptr("/delta/signature").as_string() == comp.response_id);
+        CHECK(events[3].ptr("/index").as_u64() == 0);
+        CHECK(events[4].ptr("/type").as_string() == "content_block_stop");
+        CHECK(events[4].ptr("/index").as_u64() == 0);
+    }
+}
+
+TEST_CASE("Completions sends optional usage after the finish choice") {
+    for (bool include : {false, true}) {
+        SseStreamEmitter emitter(ApiFormat::OpenAiCompletions, "c", "m", 1, include);
+        CanonicalCompletion comp;
+        comp.usage = {11, 6, 2, 3};
+        std::string wire;
+        emitter.emit_finish(wire, comp);
+        CHECK(wire.ends_with("data: [DONE]\n\n"));
+        const auto events = sse_payloads(wire);
+        REQUIRE(events.size() == (include ? 2 : 1));
+        CHECK(events[0].ptr("/choices/0/finish_reason").as_string() == "stop");
+        CHECK_FALSE(events[0].ptr("/usage").valid());
+        if (include) {
+            CHECK(events[1].ptr("/object").as_string() == "text_completion");
+            CHECK(events[1].ptr("/choices").array().size() == 0);
+            CHECK(events[1].ptr("/usage/total_tokens").as_u64() == 17);
+            CHECK(events[1].ptr("/usage/prompt_tokens_details/cached_tokens").as_u64() == 3);
+        }
+    }
+}
 
 TEST_CASE("Sampling and raw prompt validation precedes numeric narrowing") {
     for (const auto field :
@@ -265,8 +448,193 @@ TEST_CASE("Responses stores this turn's normalized input independently of the as
     StoredResponseRecord large;
     large.response_id = "huge";
     large.input_items.push_back({"id", std::string(1024, 'x')});
-    limited.put(std::move(large));
+    CHECK_THROWS_AS(limited.put(std::move(large)), RequestError);
     CHECK(limited.size() == 0);
+}
+
+TEST_CASE("Responses chains restore durable turns and reasoning defaults only") {
+    InMemoryResponseStore store;
+    const auto first = parse_openai_responses_request(R"({
+        "instructions":"temporary","preserve_thinking":true,"enable_thinking":true,
+        "reasoning":{"effort":"high"},"metadata": { "label": "parent" },
+        "input":[{"role":"system","content":"durable"},{"role":"user","content":"begin"}]})");
+    CHECK(first.instructions == "temporary");
+    CHECK(first.metadata_json == R"({"label":"parent"})");
+    REQUIRE(first.messages.size() == 2);
+    CHECK(first.messages[0].content == "durable");
+    CanonicalCompletion comp;
+    comp.response_id = "p";
+    comp.content     = "answer";
+    comp.reasoning   = "plan";
+    store_response(store, first, comp);
+    const auto second = parse_openai_responses_request(
+        R"({"previous_response_id":"p","input":"continue"})", &store);
+    CHECK_FALSE(second.instructions);
+    CHECK_FALSE(second.metadata_json);
+    REQUIRE(second.messages.size() == 4);
+    CHECK(second.messages[0].content == "durable");
+    CHECK(second.messages[2].reasoning_content == "plan");
+    CHECK(second.messages[3].content == "continue");
+    CHECK(second.preserve_thinking == true);
+    CHECK(second.enable_thinking == true);
+    CHECK(second.reasoning_effort == "high");
+
+    const auto override = parse_openai_responses_request(R"({
+        "previous_response_id":"p","input":"again","instructions":"replace",
+        "preserve_thinking":false,"enable_thinking":false,"reasoning":{"effort":"none"}})",
+                                                         &store);
+    CHECK(override.messages[0].content == "durable");
+    CHECK(override.instructions == "replace");
+    CHECK(override.enable_thinking == false);
+    CHECK(override.preserve_thinking == false);
+    CHECK(override.reasoning_effort == "none");
+    const auto disabled = parse_openai_responses_request(
+        R"({"previous_response_id":"p","input":"stop","enable_thinking":false})", &store);
+    CHECK_FALSE(disabled.reasoning_effort);
+
+    try {
+        (void)parse_openai_responses_request(R"({"previous_response_id":"missing","input":"next"})",
+                                             &store);
+        FAIL("missing parent accepted");
+    } catch (const RequestError& e) {
+        CHECK(e.kind() == RequestErrorKind::NotFound);
+        CHECK(e.source() == ninfer::RequestErrorSource::Request);
+        CHECK(e.pointer() == "/previous_response_id");
+        const auto error = classify_request_error(e);
+        CHECK(error.http_status == 404);
+        CHECK(error.code == "response_not_found");
+        CHECK(error.param == "previous_response_id");
+    }
+}
+
+TEST_CASE("Oversize Responses records leave prior entries and replacements intact") {
+    InMemoryResponseStore store(2, 512);
+    store.put({"a", "m", "original"});
+    store.put({"b", "m", "other"});
+    const auto baseline = store.approx_bytes();
+    for (bool parts : {false, true}) {
+        StoredResponseRecord record;
+        record.response_id = parts ? "a" : "c";
+        auto& turn         = record.conversation_history.emplace_back();
+        if (parts)
+            turn.parts.push_back({ContentPart::Kind::Text, std::string(600, 'p')});
+        else
+            turn.reasoning_content.assign(600, 'r');
+        try {
+            store.put(std::move(record));
+            FAIL("oversize record accepted");
+        } catch (const RequestError& e) {
+            CHECK(e.kind() == RequestErrorKind::PayloadTooLarge);
+            CHECK(e.source() == ninfer::RequestErrorSource::Request);
+            CHECK(e.pointer() == "store");
+            CHECK(classify_request_error(e).http_status == 413);
+        }
+        CHECK(store.approx_bytes() == baseline);
+        CHECK(store.size() == 2);
+        REQUIRE(store.get("a"));
+        CHECK(store.get("a")->compact_json_utf8 == "original");
+        CHECK(store.get("b").has_value());
+    }
+    StoredResponseRecord record;
+    record.response_id = "a";
+    auto& turn         = record.conversation_history.emplace_back();
+    auto& call         = turn.tool_calls.emplace_back();
+    store.put(record);
+    const auto before       = store.approx_bytes();
+    call.wire_namespace     = "calendar";
+    call.wire_name          = "add";
+    record.reasoning_effort = "low";
+    turn.parts.emplace_back();
+    store.put(record);
+    CHECK(store.approx_bytes() >= before + sizeof(ContentPart) + 14);
+}
+
+TEST_CASE("Responses request echo agrees across lifecycle, failure, JSON and stored GET") {
+    using ninfer::json::Val;
+    InMemoryResponseStore store;
+    store.put({"previous", "m", "{}"});
+    const auto req = parse_openai_responses_request(R"({
+        "previous_response_id":"previous","input":"hello","instructions":"answer",
+        "metadata":{"thread":"t"},"reasoning":{"effort":"minimal"},"max_output_tokens":80,
+        "tools":[{"type":"namespace","name":"calendar","tools":[
+            {"type":"function","name":"add","parameters":{"type":"object"},"strict":false}]}],
+        "tool_choice":{"type":"function","namespace":"calendar","name":"add"}})",
+                                                    &store);
+    CanonicalCompletion comp;
+    comp.response_id          = "r";
+    comp.model                = "m";
+    comp.created_ts           = 13;
+    comp.content              = "answer";
+    comp.reasoning            = "plan";
+    comp.usage                = {12, 5, 2, 4};
+    comp.instructions         = req.instructions;
+    comp.previous_response_id = req.previous_response_id;
+    comp.metadata_json        = req.metadata_json;
+    comp.reasoning_effort     = req.reasoning_effort;
+    comp.tools                = req.tools;
+    comp.tool_choice          = req.tool_choice;
+    comp.max_output_tokens    = req.sampling.max_tokens;
+
+    for (const bool fail : {false, true}) {
+        auto request           = req;
+        request.store_response = !fail;
+        SseStreamEmitter emitter(ApiFormat::OpenAiResponses, "r", "m", 13);
+        emitter.set_response_context(request);
+        std::string wire;
+        emitter.emit_start(wire, 12, 4);
+        emitter.emit_delta(wire, {.content_delta = "answer", .reasoning_delta = "plan"});
+        if (fail) {
+            emitter.emit_delta(wire, {.content_delta   = {},
+                                      .reasoning_delta = {},
+                                      .tool_delta      = ToolCallDelta{0, "c", "calendar__add", "{",
+                                                                  true, false, "calendar", "add"}});
+            emitter.emit_error(wire, {500, "server_error", "internal_error", "interrupted", {}});
+        } else {
+            store_response(store, request, comp, emitter.response_output());
+            emitter.emit_finish(wire, comp);
+        }
+
+        const auto events = sse_payloads(wire);
+        REQUIRE(events.size() > 3);
+        CHECK(events[0].ptr("/type").as_string() == "response.created");
+        CHECK(events[1].ptr("/type").as_string() == "response.in_progress");
+        for (auto index : {std::size_t{0}, std::size_t{1}, events.size() - 1}) {
+            const auto r = events[index].ptr("/response");
+            CHECK(r.at("instructions").as_string() == "answer");
+            CHECK(r.at("previous_response_id").as_string() == "previous");
+            CHECK(r.at("store").as_bool() == !fail);
+            CHECK(r.ptr("/metadata/thread").as_string() == "t");
+            CHECK(r.ptr("/reasoning/effort").as_string() == "minimal");
+            CHECK(r.at("max_output_tokens").as_u64() == 80);
+            CHECK(r.ptr("/tools/0/name").as_string() == "calendar");
+            CHECK(r.ptr("/tools/0/tools/0/name").as_string() == "add");
+            CHECK(r.ptr("/tools/0/tools/0/strict").try_bool() == false);
+            CHECK(r.ptr("/tools/0/tools/0/parameters/type").as_string() == "object");
+            CHECK(r.ptr("/tool_choice/namespace").as_string() == "calendar");
+            CHECK(r.ptr("/tool_choice/name").as_string() == "add");
+            CHECK(r.at("incomplete_details").is_null());
+        }
+        const auto terminal = events.back().ptr("/response");
+        CHECK(terminal.ptr("/output/0/content/0/text").as_string() == "plan");
+        CHECK(terminal.ptr("/output/1/content/0/text").as_string() == "answer");
+        CHECK(terminal.ptr("/output/1/content/0/annotations").array().size() == 0);
+        if (fail) {
+            CHECK(events.back().ptr("/type").as_string() == "response.failed");
+            CHECK(terminal.at("status").as_string() == "failed");
+            CHECK(terminal.ptr("/error/code").as_string() == "internal_error");
+            CHECK(terminal.ptr("/error/message").as_string() == "interrupted");
+            CHECK(terminal.ptr("/output/2/status").as_string() == "incomplete");
+            CHECK(terminal.ptr("/output/2/arguments").as_string() == "{");
+        } else {
+            CHECK(terminal.at("error").is_null());
+            CHECK(terminal.ptr("/usage/input_tokens_details/cached_tokens").as_u64() == 4);
+            CHECK(terminal.ptr("/usage/output_tokens_details/reasoning_tokens").as_u64() == 2);
+            const auto get = response_resource(store, "GET", "/v1/responses/r", "");
+            REQUIRE(get);
+            CHECK(Val::equals(terminal, Doc::parse(get->body).root()));
+            CHECK(Val::equals(terminal, Doc::parse(encode_openai_responses_response(comp)).root()));
+        }
+    }
 }
 
 TEST_CASE("Responses reasoning inputs restore only raw reasoning_text") {
@@ -358,22 +726,16 @@ TEST_CASE("Responses closes text before the next item and preserves parallel too
             emitter.emit_finish(wire, comp);
             emitter.emit_finish(wire, comp);
 
-            std::vector<Doc> events;
-            std::string_view remaining(wire);
-            while (!remaining.empty()) {
-                const auto data = remaining.find("\ndata: ");
-                const auto end  = remaining.find("\n\n");
-                REQUIRE(data < end);
-                REQUIRE(end != remaining.npos);
-                events.push_back(Doc::parse(remaining.substr(data + 7, end - data - 7)));
-                const auto& event = events.back();
-                CHECK(remaining.substr(0, data) ==
-                      "event: " + std::string(event.ptr("/type").as_string()));
-                CHECK(event.ptr("/sequence_number").as_u64() == events.size() - 1);
-                remaining.remove_prefix(end + 2);
-            }
-            REQUIRE(events.size() >= 2);
-            CHECK(events.front().ptr("/type").as_string() == "response.created");
+            const auto events = sse_payloads(wire);
+            for (std::size_t i = 0; i < events.size(); ++i)
+                CHECK(events[i].ptr("/sequence_number").as_u64() == i);
+            REQUIRE(events.size() >= 3);
+            CHECK(events[0].ptr("/type").as_string() == "response.created");
+            CHECK(events[1].ptr("/type").as_string() == "response.in_progress");
+            CHECK(Val::equals(events[0].ptr("/response"), events[1].ptr("/response")));
+            CHECK(events[0].ptr("/response/output").array().size() == 0);
+            CHECK(events[0].ptr("/response/error").is_null());
+            CHECK(events[0].ptr("/response/incomplete_details").is_null());
             const auto& final = events.back();
             CHECK(final.ptr("/type").as_string() ==
                   (truncate ? "response.incomplete" : "response.completed"));
@@ -391,7 +753,7 @@ TEST_CASE("Responses closes text before the next item and preserves parallel too
             const auto first_call =
                 static_cast<std::size_t>(reasoning) + static_cast<std::size_t>(message);
             REQUIRE(output.size() == first_call + static_cast<std::size_t>(calls));
-            std::size_t cursor = 1;
+            std::size_t cursor = 2;
             const auto next    = [&](std::string_view type, std::size_t index) {
                 CAPTURE(cursor);
                 REQUIRE(cursor < events.size() - 1);
@@ -437,6 +799,7 @@ TEST_CASE("Responses closes text before the next item and preserves parallel too
                 const auto part = next("response.content_part.added", index).at("part");
                 CHECK(part.at("type").as_string() == part_type);
                 CHECK(part.at("text").as_string().empty());
+                if (!thinking) CHECK(part.at("annotations").array().size() == 0);
                 const auto prefix = std::string("response.") + part_type;
                 CHECK(next(prefix + ".delta", index).at("delta").as_string() ==
                       (thinking ? "plan " : "run"));
@@ -446,6 +809,7 @@ TEST_CASE("Responses closes text before the next item and preserves parallel too
                 const auto done = next("response.content_part.done", index).at("part");
                 CHECK(done.at("type").as_string() == part_type);
                 CHECK(done.at("text").as_string() == text);
+                if (!thinking) CHECK(done.at("annotations").array().size() == 0);
                 REQUIRE(item.at("content").size() == 1);
                 CHECK(Val::equals(done, item.ptr("/content/0")));
                 CHECK(item.at("status").as_string() ==
@@ -559,11 +923,11 @@ TEST_CASE("Protocol parsers handle OpenAI Chat, Completions, Responses chaining,
         const auto chained = parse_openai_responses_request(
             R"({"model":"qwen4","previous_response_id":"resp_1","instructions":"Answer in English","input":"Population?"})",
             &store);
-        REQUIRE(chained.messages.size() == 4);
-        CHECK(chained.messages[0].role == "system");
-        CHECK(chained.messages[1].content == "Capital of France?");
-        CHECK(chained.messages[2].content == "Paris");
-        CHECK(chained.messages[3].content == "Population?");
+        REQUIRE(chained.messages.size() == 3);
+        CHECK(chained.instructions == "Answer in English");
+        CHECK(chained.messages[0].content == "Capital of France?");
+        CHECK(chained.messages[1].content == "Paris");
+        CHECK(chained.messages[2].content == "Population?");
         CHECK(store.erase("resp_1"));
         CHECK(store.size() == 0);
     }
@@ -573,8 +937,8 @@ TEST_CASE("Protocol parsers handle OpenAI Chat, Completions, Responses chaining,
         const auto req = parse_anthropic_messages_request(R"({
             "model": "claude-compat",
             "system": "You are helpful.",
-            "max_tokens": 64,
-            "thinking": {"type": "enabled", "budget_tokens": 32},
+            "max_tokens": 2048,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
             "messages": [{"role": "user", "content": "Hi"}],
             "tools": [{"name": "calc", "description": "math", "input_schema": {"type": "object"}}]
         })");
@@ -766,7 +1130,8 @@ TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn t
         })", &store);
         REQUIRE(chained.messages.size() == 3);
         CHECK(chained.messages[0].role == "system");
-        CHECK(chained.messages[0].content == "new_sys"); // Replaced, NOT duplicated!
+        CHECK(chained.messages[0].content == "old_sys");
+        CHECK(chained.instructions == "new_sys");
         CHECK(chained.messages[2].role == "tool");
         CHECK(chained.messages[2].tool_call_id == "c1");
 

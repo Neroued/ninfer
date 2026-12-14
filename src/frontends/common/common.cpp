@@ -13,15 +13,6 @@ namespace {
 constexpr std::string_view kGenericChatTemplate =
     "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: ";
 
-std::vector<TokenId> encode_text_with_optional_tokenizer(const text::Tokenizer* tok,
-                                                         std::string_view text) {
-    if (tok) { return tok->encode(text); }
-    std::vector<TokenId> out;
-    out.reserve(text.size());
-    for (unsigned char c : text) out.push_back(static_cast<TokenId>(c));
-    return out;
-}
-
 bool is_eos(TokenId id, std::span<const TokenId> eos_ids) noexcept {
     return std::ranges::find(eos_ids, id) != eos_ids.end();
 }
@@ -148,20 +139,46 @@ public:
     }
 
     PreparedPrompt prepare_prompt(const protocol::CanonicalRequest& request,
-                                  const PrepareOptions& /*options*/) const override {
+                                  const PrepareOptions& options) const override {
+        if (request.thinking_budget)
+            throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                               "generic frontend does not support thinking_budget enforcement");
         validate_output_stops(request, false);
         PreparedPrompt pp;
         pp.namespace_id = cfg_.cache_namespace_id;
         pp.constraint   = request.constraint;
 
+        text::EncodeOptions encode_options;
+        if (options.max_prompt_tokens) encode_options.max_tokens = options.max_prompt_tokens;
+        const auto encode = [&](std::span<const std::size_t> offsets,
+                                std::span<const text::ByteSpan> literals) {
+            std::vector<text::TokenBoundaryResult> boundaries;
+            if (cfg_.tokenizer) {
+                auto result  = cfg_.tokenizer->encode_with_boundaries(pp.rendered_prompt, offsets,
+                                                                      encode_options, literals);
+                pp.token_ids = std::move(result.input_ids);
+                boundaries   = std::move(result.boundaries);
+            } else {
+                const auto bytes =
+                    std::string_view(pp.rendered_prompt).substr(0, encode_options.max_tokens);
+                pp.token_ids.reserve(bytes.size());
+                for (unsigned char c : bytes) pp.token_ids.push_back(c);
+            }
+            pp.truncated_prompt_budget = pp.token_ids.size() == encode_options.max_tokens;
+            return boundaries;
+        };
+
         if (request.api == protocol::ApiFormat::OpenAiCompletions) {
             if (!request.raw_prompt_tokens.empty()) {
-                pp.token_ids = request.raw_prompt_tokens;
-                return pp;
+                const auto n =
+                    std::min(request.raw_prompt_tokens.size(), encode_options.max_tokens);
+                pp.token_ids.assign(request.raw_prompt_tokens.begin(),
+                                    request.raw_prompt_tokens.begin() + n);
+                pp.truncated_prompt_budget = n == encode_options.max_tokens;
+            } else {
+                pp.rendered_prompt = request.raw_prompt;
+                encode({}, {});
             }
-            pp.rendered_prompt = request.raw_prompt;
-            pp.token_ids =
-                encode_text_with_optional_tokenizer(cfg_.tokenizer.get(), pp.rendered_prompt);
             return pp;
         }
 
@@ -169,6 +186,8 @@ public:
         json::MutDoc ctx;
         auto root = ctx.obj();
         auto msgs = ctx.arr();
+        if (request.instructions && !request.instructions->empty())
+            ctx.arr_push(msgs, build_jinja_message(ctx, {.role = "system"}, *request.instructions));
         std::vector<std::string> markers;
         for (const auto& m : request.messages) {
             std::string c = m.content;
@@ -186,50 +205,30 @@ public:
         ctx.obj_put(root, "add_generation_prompt", ctx.boolean(true));
         ctx.set_root(root);
 
-        const auto rendered = tmpl_.render(ctx.root());
-        pp.rendered_prompt  = rendered.text;
-
-        const std::uint32_t bt = std::max(1U, cfg_.block_tokens);
-        if (!pp.media_refs.empty()) {
-            std::vector<std::size_t> byte_offsets;
-            byte_offsets.reserve(markers.size());
-            std::size_t search_from = 0;
-            for (const auto& mk : markers) {
-                const std::size_t pos = pp.rendered_prompt.find(mk, search_from);
-                if (pos != std::string::npos) {
-                    byte_offsets.push_back(pos);
-                    search_from = pos + mk.size();
-                } else {
-                    byte_offsets.push_back(0);
-                }
-            }
-            if (cfg_.tokenizer) {
-                const auto bres = cfg_.tokenizer->encode_with_boundaries(
-                    pp.rendered_prompt, byte_offsets, {}, rendered.literal_spans);
-                pp.token_ids = bres.input_ids;
-                for (std::size_t i = 0; i < pp.media_refs.size(); ++i) {
-                    const std::size_t tok_off =
-                        (i < bres.boundaries.size())
-                            ? bres.boundaries[i].exact_frontier.value_or(
-                                  bres.boundaries[i].stable_frontier)
-                            : 0U;
-                    pp.mm_tags.push_back(context::MultimodalTag{
-                        static_cast<std::uint32_t>(tok_off / bt), hash_media_ref(pp.media_refs[i])});
-                }
+        auto rendered      = tmpl_.render(ctx.root());
+        pp.rendered_prompt = std::move(rendered.text);
+        std::vector<std::size_t> byte_offsets;
+        byte_offsets.reserve(markers.size());
+        std::size_t search_from = 0;
+        for (const auto& mk : markers) {
+            const std::size_t pos = pp.rendered_prompt.find(mk, search_from);
+            if (pos != std::string::npos) {
+                byte_offsets.push_back(pos);
+                search_from = pos + mk.size();
             } else {
-                pp.token_ids = encode_text_with_optional_tokenizer(nullptr, pp.rendered_prompt);
-                for (std::size_t i = 0; i < pp.media_refs.size(); ++i) {
-                    pp.mm_tags.push_back(context::MultimodalTag{
-                        static_cast<std::uint32_t>(byte_offsets[i] / bt),
-                        hash_media_ref(pp.media_refs[i])});
-                }
+                byte_offsets.push_back(0);
             }
-        } else if (cfg_.tokenizer) {
-            const auto bres = cfg_.tokenizer->encode_with_boundaries(
-                pp.rendered_prompt, {}, {}, rendered.literal_spans);
-            pp.token_ids = bres.input_ids;
-        } else {
-            pp.token_ids = encode_text_with_optional_tokenizer(nullptr, pp.rendered_prompt);
+        }
+        const auto boundaries = encode(byte_offsets, rendered.literal_spans);
+        if (pp.truncated_prompt_budget) return pp;
+        const std::uint32_t bt = std::max(1U, cfg_.block_tokens);
+        for (std::size_t i = 0; i < pp.media_refs.size(); ++i) {
+            const auto offset =
+                cfg_.tokenizer
+                    ? boundaries[i].exact_frontier.value_or(boundaries[i].stable_frontier)
+                    : byte_offsets[i];
+            pp.mm_tags.push_back(context::MultimodalTag{static_cast<std::uint32_t>(offset / bt),
+                                                        hash_media_ref(pp.media_refs[i])});
         }
         return pp;
     }

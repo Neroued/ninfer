@@ -16,6 +16,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 
 namespace ninfer::text {
@@ -100,16 +101,22 @@ xgrammar::Grammar choice_grammar(const std::vector<std::string>& choices) {
         builder.Get(builder.AddRuleWithHint("root", builder.AddChoices(alternatives))));
 }
 
-// Consume through the first complete delimiter, including tokens that cross it.
-xgrammar::Grammar reasoning_prefix(std::string_view delimiter) {
-    if (delimiter.empty()) throw std::logic_error("empty reasoning delimiter");
-    const int length = static_cast<int>(delimiter.size());
-    std::vector<int> failure(length);
-    for (int i = 1, matched = 0; i < length; ++i) {
+// Both the grammar and the budget track the longest suffix matching a delimiter prefix.
+std::vector<int> prefix_table(std::string_view delimiter) {
+    std::vector<int> failure(delimiter.size());
+    for (int i = 1, matched = 0; i < static_cast<int>(delimiter.size()); ++i) {
         while (matched && delimiter[i] != delimiter[matched]) matched = failure[matched - 1];
         if (delimiter[i] == delimiter[matched]) ++matched;
         failure[i] = matched;
     }
+    return failure;
+}
+
+// Consume through the first complete delimiter, including tokens that cross it.
+xgrammar::Grammar reasoning_prefix(std::string_view delimiter) {
+    if (delimiter.empty()) throw std::logic_error("empty reasoning delimiter");
+    const int length   = static_cast<int>(delimiter.size());
+    const auto failure = prefix_table(delimiter);
     xgrammar::FSM fsm;
     for (int state = 0; state <= length; ++state) fsm.AddState();
     // The first complete delimiter is terminal. A separate arbitrary-prefix rule
@@ -240,36 +247,139 @@ public:
     xgrammar::GrammarCompiler compiler;
 };
 
+namespace {
+
+class ThinkingBudget {
+public:
+    ThinkingBudget(std::uint32_t limit, std::string_view close, std::vector<TokenId> tokens)
+        : limit_(limit), close_(close), failure_(prefix_table(close)), tokens_(std::move(tokens)) {}
+
+    std::optional<TokenId> forced_token() const noexcept {
+        if (current_.reasoning && current_.count == limit_) return tokens_[current_.index];
+        return {};
+    }
+
+    void advance(TokenId token, const std::vector<std::string>& pieces) noexcept {
+        if (!current_.reasoning) return;
+        if (current_.count == limit_) {
+            if (++current_.index == tokens_.size()) current_.reasoning = false;
+            return;
+        }
+        auto& matched = current_.matched;
+        for (char c : pieces[token]) {
+            while (matched && c != close_[matched]) matched = failure_[matched - 1];
+            if (c == close_[matched] && ++matched == close_.size()) {
+                current_.reasoning = false;
+                matched            = 0;
+                return;
+            }
+        }
+        if (++current_.count == limit_ && matched) {
+            // Reuse a partial delimiter only at an exact token boundary. The suffix must
+            // decode to the remaining bytes, including any template-specific newlines.
+            auto remaining = std::string_view(close_).substr(matched);
+            auto i         = tokens_.size();
+            while (i && !remaining.empty()) {
+                const auto& piece = pieces[tokens_[--i]];
+                if (!remaining.ends_with(piece)) break;
+                remaining.remove_suffix(piece.size());
+            }
+            if (remaining.empty()) current_.index = i;
+            matched = 0;
+        }
+    }
+
+    void confirm() noexcept { committed_ = current_; }
+
+    void discard() noexcept { current_ = committed_; }
+
+    bool complete() const noexcept { return !current_.reasoning; }
+
+private:
+    struct Cursor {
+        bool reasoning      = true;
+        std::uint32_t count = 0;
+        std::size_t matched = 0;
+        std::size_t index   = 0;
+    } current_, committed_;
+
+    std::uint32_t limit_;
+    std::string close_;
+    std::vector<int> failure_;
+    std::vector<TokenId> tokens_;
+};
+
+} // namespace
+
 class GrammarSession::Impl {
 public:
-    Impl(const xgrammar::CompiledGrammar& grammar, int vocab)
-        : matcher(grammar), vocabulary(vocab), words((vocab + 31) / 32) {}
+    explicit Impl(std::shared_ptr<const GrammarVocabulary> bytes)
+        : vocabulary(static_cast<int>(bytes->pieces().size())), words((vocabulary + 31) / 32),
+          token_bytes(std::move(bytes)) {}
 
-    xgrammar::GrammarMatcher matcher;
+    std::optional<xgrammar::GrammarMatcher> matcher;
     int vocabulary;
     std::size_t words;
     int tentative = 0;
     ConstraintObservation observed;
     std::shared_ptr<const GrammarVocabulary> token_bytes;
     std::unique_ptr<GrammarStateConstraint> state;
+    std::unique_ptr<ThinkingBudget> budget;
+
+    bool terminated() const noexcept { return matcher && matcher->IsTerminated(); }
+
+    void allow_all(std::span<std::uint32_t> target) const {
+        std::fill(target.begin(), target.end(), ~0u);
+        if (vocabulary % 32) target.back() &= (1u << (vocabulary % 32)) - 1u;
+    }
 
     bool fill(std::span<std::uint32_t> target) {
-        if (matcher.IsTerminated()) {
-            std::fill(target.begin(), target.end(), 0);
-            return true;
+        bool restricted = false;
+        if (matcher) {
+            std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
+            DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
+            restricted = matcher->FillNextTokenBitmask(&tensor);
+            if (!restricted)
+                allow_all(target);
+            else if (vocabulary % 32)
+                target.back() &= (1u << (vocabulary % 32)) - 1u;
+            if (state) {
+                state->filter(target);
+                restricted = true;
+            }
         }
-        std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
-        DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
-        const bool restricted = matcher.FillNextTokenBitmask(&tensor);
-        if (!restricted) {
-            std::fill(target.begin(), target.end(), ~0u);
-        }
-        if (vocabulary % 32) { target.back() &= (1u << (vocabulary % 32)) - 1u; }
-        if (state) {
-            state->filter(target);
-            return true;
+        if (budget) {
+            if (const auto id = budget->forced_token()) {
+                const auto bit     = 1u << (*id % 32);
+                const bool allowed = !restricted || (target[*id / 32] & bit);
+                std::fill(target.begin(), target.end(), 0);
+                if (allowed) target[*id / 32] = bit;
+                return true;
+            }
         }
         return restricted;
+    }
+
+    GrammarAcceptStatus advance(TokenId token) {
+        if (terminated()) return GrammarAcceptStatus::Terminated;
+        if (budget) {
+            if (const auto forced = budget->forced_token(); forced && *forced != token)
+                return GrammarAcceptStatus::StateViolation;
+        }
+        if (token < 0 || token >= vocabulary || (matcher && !matcher->AcceptToken(token)))
+            return GrammarAcceptStatus::GrammarViolation;
+        ++tentative;
+        if (state && !state->accept(token_bytes->pieces()[token]))
+            return GrammarAcceptStatus::StateViolation;
+        if (budget) budget->advance(token, token_bytes->pieces());
+        return GrammarAcceptStatus::Ok;
+    }
+
+    void rollback() {
+        if (matcher && tentative) matcher->Rollback(tentative);
+        tentative = 0;
+        if (state) state->discard();
+        if (budget) budget->discard();
     }
 };
 
@@ -299,13 +409,12 @@ GrammarCompiler::compile_model(std::string_view identity,
                                  : xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
         },
         &access);
-    auto session =
-        std::make_unique<GrammarSession::Impl>(compiled, static_cast<int>(impl_->vocab.size()));
+    auto session = std::make_unique<GrammarSession::Impl>(impl_->vocabulary);
+    session->matcher.emplace(compiled);
     session->observed.cache = cache_access(access);
-    session->token_bytes    = impl_->vocabulary;
     session->state          = std::move(state);
     if (!continuation.empty()) {
-        if (!session->matcher.AcceptString(std::string(continuation)) ||
+        if (!session->matcher->AcceptString(std::string(continuation)) ||
             (session->state && !session->state->accept(continuation)))
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "assistant continuation is not a prefix of the tool constraint");
@@ -389,10 +498,10 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
                 return grammar;
             },
             &access);
-        auto session =
-            std::make_unique<GrammarSession::Impl>(compiled, static_cast<int>(impl_->vocab.size()));
+        auto session = std::make_unique<GrammarSession::Impl>(impl_->vocabulary);
+        session->matcher.emplace(compiled);
         session->observed.cache = cache_access(access);
-        if (!continuation.empty() && !session->matcher.AcceptString(std::string(continuation))) {
+        if (!continuation.empty() && !session->matcher->AcceptString(std::string(continuation))) {
             throw std::invalid_argument("assistant continuation is not a prefix of the grammar");
         }
         return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
@@ -428,13 +537,12 @@ MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
         throw std::logic_error("invalid grammar lookahead transaction");
     }
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.mask_seconds);
-    int advanced = 0;
     bool reachable = true;
     MaskFillResult result{};
     try {
         for (std::size_t position = 0; position <= drafts.size(); ++position) {
             auto mask = words.subspan(position * impl_->words, impl_->words);
-            if (reachable && !impl_->matcher.IsTerminated()) {
+            if (reachable && !impl_->terminated()) {
                 const bool restricted = impl_->fill(mask);
                 ++impl_->observed.mask_positions;
                 if (restricted) {
@@ -446,7 +554,7 @@ MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
                     }
                 }
             } else {
-                if (position == 0 && impl_->matcher.IsTerminated()) {
+                if (position == 0 && impl_->terminated()) {
                     result.terminated_base = true;
                     result.dead_mask |= 1u;
                 }
@@ -456,27 +564,35 @@ MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
             }
             if (position == drafts.size()) { break; }
             const auto draft = drafts[position];
-            if (reachable && !impl_->matcher.IsTerminated() && draft >= 0 &&
-                draft < impl_->vocabulary && (mask[draft / 32] & (1u << (draft % 32))) != 0 &&
-                impl_->matcher.AcceptToken(draft)) {
-                ++advanced;
-                if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[draft])) {
-                    result.state_violated = true;
-                    result.dead_mask |= (1u << position);
-                    reachable = false;
-                }
-            } else {
+            if (!reachable) continue;
+            // An ordinary draft mismatch (including a forced close) shortens verification.
+            // Only a state rejection after passing the mask is a constraint failure.
+            if ((result.active_mask & (1u << position)) &&
+                (draft < 0 || draft >= impl_->vocabulary ||
+                 !(mask[draft / 32] & (1u << (draft % 32))))) {
                 reachable = false;
+                continue;
+            }
+            const auto status = impl_->advance(draft);
+            reachable         = status == GrammarAcceptStatus::Ok;
+            if (status == GrammarAcceptStatus::StateViolation) {
+                result.state_violated = true;
+                result.dead_mask |= (1u << position);
             }
         }
     } catch (...) {
-        if (advanced) { impl_->matcher.Rollback(advanced); }
-        if (impl_->state) impl_->state->discard();
+        impl_->rollback();
         throw;
     }
-    if (advanced) { impl_->matcher.Rollback(advanced); }
-    if (impl_->state) impl_->state->discard();
-    std::uint32_t eff_drafts = static_cast<std::uint32_t>(advanced);
+    std::uint32_t eff_drafts = static_cast<std::uint32_t>(impl_->tentative);
+    impl_->rollback();
+    // Verification uploads all positions together when any position is restricted.
+    // Leave a fully inactive standalone batch untouched.
+    if (!impl_->matcher && result.active_mask) {
+        for (std::size_t p = 0; p <= drafts.size(); ++p)
+            if (!(result.active_mask & (1u << p)))
+                impl_->allow_all(words.subspan(p * impl_->words, impl_->words));
+    }
     for (std::uint32_t d = 1; d <= eff_drafts; ++d) {
         if ((result.dead_mask & (1u << d)) != 0u) {
             eff_drafts = d - 1;
@@ -489,7 +605,12 @@ MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
 
 std::uint32_t GrammarSession::masks(std::span<const TokenId> drafts,
                                     std::span<std::uint32_t> words) {
-    return fill_masks_ex(drafts, words).dead_mask;
+    const auto result = fill_masks_ex(drafts, words);
+    // This interface has no active_mask, so materialize unrestricted positions too.
+    if (!impl_->matcher && !result.active_mask)
+        for (std::size_t p = 0; p <= drafts.size(); ++p)
+            impl_->allow_all(words.subspan(p * impl_->words, impl_->words));
+    return result.dead_mask;
 }
 
 std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatchItem> items,
@@ -550,7 +671,7 @@ std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatc
     return out;
 }
 
-bool GrammarSession::is_terminated() const noexcept { return impl_->matcher.IsTerminated(); }
+bool GrammarSession::is_terminated() const noexcept { return impl_->terminated(); }
 
 GrammarAcceptStatus GrammarSession::try_accept(std::int32_t token) noexcept {
     return try_accept(std::span(&token, 1));
@@ -560,18 +681,10 @@ GrammarAcceptStatus GrammarSession::try_accept(std::span<const std::int32_t> tok
     try {
         WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
         for (const auto token : tokens) {
-            if (impl_->matcher.IsTerminated()) {
+            const auto status = impl_->advance(token);
+            if (status != GrammarAcceptStatus::Ok) {
                 discard();
-                return GrammarAcceptStatus::Terminated;
-            }
-            if (token < 0 || token >= impl_->vocabulary || !impl_->matcher.AcceptToken(token)) {
-                discard();
-                return GrammarAcceptStatus::GrammarViolation;
-            }
-            ++impl_->tentative;
-            if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[token])) {
-                discard();
-                return GrammarAcceptStatus::StateViolation;
+                return status;
             }
         }
         return GrammarAcceptStatus::Ok;
@@ -605,36 +718,42 @@ void GrammarSession::uploaded(std::size_t bytes) noexcept {
 ConstraintObservation GrammarSession::observation() const {
     if (impl_->tentative) throw std::logic_error("cannot publish tentative grammar state");
     auto result       = impl_->observed;
-    result.terminated = impl_->matcher.IsTerminated();
-    result.complete   = result.terminated || impl_->matcher.IsCompleted();
+    result.terminated = impl_->terminated();
+    result.complete   = impl_->matcher ? result.terminated || impl_->matcher->IsCompleted()
+                                       : impl_->budget->complete();
     return result;
 }
 
 void GrammarSession::confirm() noexcept {
     impl_->tentative = 0;
     if (impl_->state) impl_->state->confirm();
+    if (impl_->budget) impl_->budget->confirm();
 }
 
 void GrammarSession::discard() {
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
-    if (impl_->tentative) { impl_->matcher.Rollback(impl_->tentative); }
-    impl_->tentative = 0;
-    if (impl_->state) impl_->state->discard();
+    impl_->rollback();
 }
 
-void GrammarSession::attach_thinking_budget(std::uint32_t /*budget*/,
-                                            std::string_view /*reasoning_close*/,
-                                            std::vector<TokenId> /*close_tokens*/) {
-    throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
-                       "thinking_budget enforcement not yet initialized");
+void GrammarSession::attach_thinking_budget(std::uint32_t budget, std::string_view reasoning_close,
+                                            std::vector<TokenId> close_tokens) {
+    if (!budget || reasoning_close.empty() || close_tokens.empty() ||
+        std::ranges::any_of(close_tokens,
+                            [&](TokenId id) { return id < 0 || id >= impl_->vocabulary; }))
+        throw RequestError(
+            RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+            "thinking budget requires a positive limit and valid reasoning close tokens");
+    impl_->budget =
+        std::make_unique<ThinkingBudget>(budget, reasoning_close, std::move(close_tokens));
 }
 
 std::unique_ptr<GrammarSession>
-GrammarCompiler::compile_thinking_budget(std::uint32_t /*budget*/,
-                                         std::string_view /*reasoning_close*/,
-                                         std::vector<TokenId> /*close_tokens*/) {
-    throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
-                       "thinking_budget enforcement not yet initialized");
+GrammarCompiler::compile_thinking_budget(std::uint32_t budget, std::string_view reasoning_close,
+                                         std::vector<TokenId> close_tokens) {
+    auto session = std::unique_ptr<GrammarSession>(
+        new GrammarSession(std::make_unique<GrammarSession::Impl>(impl_->vocabulary)));
+    session->attach_thinking_budget(budget, reasoning_close, std::move(close_tokens));
+    return session;
 }
 
 struct CompiledGrammarSpecBridge {

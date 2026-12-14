@@ -211,6 +211,134 @@ TEST_CASE("JSON formatting bounds count bytes across token boundaries and exclud
     CHECK_FALSE(allowed(0));
 }
 
+TEST_CASE("Thinking budgets require a positive limit and a usable close sequence") {
+    auto compiler = byte_compiler();
+
+    struct Invalid {
+        std::uint32_t limit;
+        std::string_view close;
+        std::vector<ninfer::TokenId> tokens;
+    };
+
+    for (const auto& invalid : {Invalid{0, "!", {'!'}},
+                                {1, "", {'!'}},
+                                {1, "!", {}},
+                                {1, "!", {-1}},
+                                {1, "!", {'!', byte_eos + 1}}}) {
+        try {
+            (void)compiler.compile_thinking_budget(invalid.limit, invalid.close, invalid.tokens);
+            FAIL("invalid thinking budget accepted");
+        } catch (const RequestError& error) {
+            CHECK(error.kind() == RequestErrorKind::ThinkingBudgetCapacityInsufficient);
+        }
+    }
+}
+
+TEST_CASE("Thinking budget lookahead shares the accept transaction with optional JSON grammar") {
+    constexpr std::string_view close = "\n</think>\n\n";
+    GrammarCompiler compiler({"plan", "\n", "</think>", "\n\n", "{}", "x", "end\n", "\n\n{}", "",
+                              "more\n</think>\n\n{}"},
+                             {8}, 4 * 1024 * 1024);
+    for (bool json : {false, true}) {
+        CAPTURE(json);
+        const auto start = [&](std::uint32_t budget) {
+            if (!json) return compiler.compile_thinking_budget(budget, close, {1, 2, 3});
+            auto session = compiler.compile(OutputConstraint::json_object(), close, {});
+            session->attach_thinking_budget(budget, close, {1, 2, 3});
+            return session;
+        };
+        auto session = start(2);
+        REQUIRE(session->mask_words() == 1);
+        std::array<std::uint32_t, 1> mask{};
+        const auto check_free = [&] {
+            const auto result = session->fill_masks_ex({}, mask);
+            CHECK(result.dead_mask == 0);
+            if (!json)
+                CHECK(result.active_mask == 0);
+            else
+                CHECK((mask[0] & (1u << 5)) != 0);
+        };
+        check_free();
+
+        // A wrong token in the middle of a forced sequence shortens the draft prefix.
+        std::array<std::uint32_t, 5> masks{};
+        const auto rejected = session->fill_masks_ex(std::array{0, 0, 1, 5}, masks);
+        CHECK(rejected.valid_drafts == 3);
+        CHECK_FALSE(rejected.state_violated);
+        CHECK(rejected.dead_mask == 0);
+        CHECK(masks[2] == (1u << 1));
+        CHECK(masks[3] == (1u << 2));
+        CHECK(session->try_accept(std::array{0, 0, 1, 5}) == GrammarAcceptStatus::StateViolation);
+        check_free();
+        CHECK_FALSE(session->observation().complete);
+
+        // The second draft ends in a newline. Only the rest of the close is forced.
+        const auto accepted = session->fill_masks_ex(std::array{0, 6, 2, 3}, masks);
+        REQUIRE(accepted.valid_drafts == 4);
+        CHECK(accepted.dead_mask == 0);
+        CHECK(masks[2] == (1u << 2));
+        CHECK(masks[3] == (1u << 3));
+        CHECK((masks[4] & (1u << 4)) != 0);
+        if (!json) {
+            CHECK(accepted.active_mask == 0b01100);
+            CHECK((masks[0] & 1u) != 0);
+            CHECK((masks[1] & (1u << 6)) != 0);
+        }
+        check_free();
+        session->accept(std::array{0, 6});
+        session->confirm();
+        session->accept(2);
+        session->discard();
+        CHECK(session->fill_masks_ex({}, mask).active_mask == 1);
+        CHECK(mask[0] == (1u << 2));
+        session->accept(2);
+        session->confirm();
+        CHECK(session->try_accept(5) == GrammarAcceptStatus::StateViolation);
+        CHECK(session->fill_masks_ex({}, mask).active_mask == 1);
+        CHECK(mask[0] == (1u << 3));
+        session->accept(3);
+        session->confirm();
+        const auto after = session->fill_masks_ex({}, mask);
+        CHECK(after.dead_mask == 0);
+        if (json) {
+            CHECK(after.active_mask == 1);
+            CHECK(session->try_accept(5) == GrammarAcceptStatus::GrammarViolation);
+        } else {
+            CHECK(after.active_mask == 0);
+            session->accept(5);
+        }
+        session->accept(4);
+        session->confirm();
+        CHECK(session->observation().complete);
+
+        // A natural delimiter may span multiple pieces or share one with the JSON body.
+        for (const auto& natural : {std::vector<int>{0, 6, 2, 7}, std::vector<int>{9}}) {
+            auto early = start(5);
+            early->accept(natural);
+            early->discard();
+            early->accept(natural);
+            early->confirm();
+            CHECK(early->observation().complete);
+            if (json) {
+                early->accept(8);
+                early->confirm();
+                CHECK(early->is_terminated());
+            } else {
+                early->accept(std::array{0, 0, 0, 0, 0, 0});
+                early->confirm();
+                CHECK(early->fill_masks_ex({}, mask).active_mask == 0);
+            }
+        }
+    }
+
+    auto narrow = compiler.compile(OutputConstraint::choice({"xx"}), {}, {});
+    narrow->attach_thinking_budget(1, "\n", {1});
+    std::array<std::uint32_t, 2> words{};
+    const auto dead = narrow->fill_masks_ex(std::array{5}, words);
+    CHECK(dead.dead_mask == 2);
+    CHECK(dead.valid_drafts == 0);
+}
+
 TEST_CASE("Grammar cache and speculative sessions expose committed state") {
     const auto constraint = OutputConstraint::choice({"ab", "ac"});
     const std::vector<std::string> vocab{"a", "b", "c", "d", ""};

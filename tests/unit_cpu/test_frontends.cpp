@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -307,6 +309,107 @@ TextFrontendConfig qwen4_config() {
     return cfg;
 }
 
+TEST_CASE("Responses instructions render before durable turns without changing message indices") {
+    const auto req = parse_openai_responses_request(R"({
+        "instructions":"temporary",
+        "input":[{"role":"system","content":"durable"},{"role":"user","content":[
+            {"type":"input_text","text":"question"},
+            {"type":"input_image","image_url":"test.jpg"}]}]})");
+    auto generic   = make_generic_text_frontend({});
+    auto legacy    = make_qwen_text_frontend({});
+    auto tight     = make_qwen_text_frontend(qwen4_config());
+    for (const auto* fe : {generic.get(), legacy.get(), tight.get()}) {
+        const auto pp    = fe->prepare_prompt(req);
+        const auto& text = pp.rendered_prompt;
+        REQUIRE(text.find("question") != text.npos);
+        CHECK(text.find("temporary") < text.find("durable"));
+        CHECK(text.find("durable") < text.find("question"));
+        CHECK(pp.mm_tags.size() == 1);
+        const auto capped = fe->prepare_prompt(req, {.max_prompt_tokens = 3});
+        CHECK(capped.truncated_prompt_budget);
+        CHECK(capped.mm_tags.empty());
+        CHECK(capped.semantic_boundaries.empty());
+        CHECK(capped.token_ids ==
+              std::vector<ninfer::TokenId>(pp.token_ids.begin(), pp.token_ids.begin() + 3));
+        CHECK(fe->prepare_prompt(req, {.max_prompt_tokens = pp.token_ids.size()})
+                  .truncated_prompt_budget);
+        CHECK_FALSE(fe->prepare_prompt(req, {.max_prompt_tokens = pp.token_ids.size() + 1})
+                        .truncated_prompt_budget);
+        for (const auto& raw : {parse_openai_completions_request(R"({"prompt":"abcd"})"),
+                                parse_openai_completions_request(R"({"prompt":[97,98,99,100]})")}) {
+            const auto limited = fe->prepare_prompt(raw, {.max_prompt_tokens = 2});
+            CHECK(limited.token_ids == std::vector<ninfer::TokenId>{97, 98});
+            CHECK(limited.truncated_prompt_budget);
+            CHECK(fe->prepare_prompt(raw).token_ids.size() == 4);
+        }
+    }
+    REQUIRE(req.messages.size() == 2);
+    CHECK(req.messages.front().content == "durable");
+    const auto continuation = parse_openai_responses_request(R"({
+        "instructions":"temporary","continue_final_message":true,
+        "input":[{"role":"user","content":"begin"},{"role":"assistant","content":"prefix"}]})");
+    CHECK(tight->prepare_prompt(continuation).continuation == "prefix");
+}
+
+TEST_CASE("Qwen prepares close tokens only for prompts starting in reasoning") {
+    auto req = parse_openai_responses_request(R"({"input":"think","thinking_budget":3})");
+    for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
+        const auto fe       = make_qwen_text_frontend(cfg);
+        req.enable_thinking = true;
+        const auto pp       = fe->prepare_prompt(req);
+        REQUIRE(pp.starts_in_reasoning);
+        CHECK(pp.thinking_budget == 3);
+        const std::string expected =
+            cfg.tokenizer_config_json.empty() ? "\n</think>\n\n" : "</think>";
+        CHECK(pp.reasoning_close_tokens ==
+              std::vector<ninfer::TokenId>(expected.begin(), expected.end()));
+        req.enable_thinking = false;
+        const auto disabled = fe->prepare_prompt(req);
+        CHECK_FALSE(disabled.starts_in_reasoning);
+        CHECK_FALSE(disabled.thinking_budget);
+        CHECK(disabled.reasoning_close_tokens.empty());
+    }
+    req.enable_thinking.reset();
+    try {
+        (void)make_generic_text_frontend({})->prepare_prompt(req);
+        FAIL("unsupported budget accepted");
+    } catch (const ninfer::RequestError& e) {
+        CHECK(e.kind() == ninfer::RequestErrorKind::ThinkingBudgetCapacityInsufficient);
+    }
+}
+
+TEST_CASE("Three-level templates receive native reasoning effort values") {
+    const auto root =
+        std::filesystem::path(NINFER_TEST_FIXTURES_DIR).parent_path().parent_path().parent_path();
+    for (const auto* name : {"qwen3_8.jinja", "qwen3_8_flash_next.jinja"}) {
+        CAPTURE(name);
+        std::ifstream input(root / "tools" / "chat_templates" / name);
+        REQUIRE(input);
+        TextFrontendConfig cfg;
+        cfg.chat_template_source.assign(std::istreambuf_iterator<char>(input), {});
+        const auto fe = make_qwen_text_frontend(std::move(cfg));
+        auto req      = parse_openai_responses_request(R"({"input":"question"})");
+        for (const auto& [effort, expected] : {std::pair{"minimal", "low"},
+                                               {"low", "low"},
+                                               {"high", "xhigh"},
+                                               {"xhigh", "xhigh"},
+                                               {"max", "xhigh"},
+                                               {"medium", ""},
+                                               {"none", ""}}) {
+            CAPTURE(effort);
+            req.reasoning_effort = effort;
+            const auto pp        = fe->prepare_prompt(req);
+            CHECK(pp.starts_in_reasoning == (req.reasoning_effort != "none"));
+            if (*expected) {
+                CHECK(pp.rendered_prompt.find(std::string("effort is set to ") + expected + ".") !=
+                      std::string::npos);
+            } else {
+                CHECK(pp.rendered_prompt.find("effort is set to") == std::string::npos);
+            }
+        }
+    }
+}
+
 TEST_CASE("Qwen protocol detection requires native class or all three special framing markers") {
     constexpr std::string_view compat = R"({
         "tokenizer_class":"TokenizersBackend",
@@ -468,6 +571,11 @@ TEST_CASE("Qwen4 HTTP native reasoning_effort='off' and server default override 
     const auto off_pp = fe->prepare_prompt(off_req);
     CHECK_FALSE(off_pp.starts_in_reasoning);
     CHECK(off_pp.rendered_prompt.find("effort is set to off.") != std::string::npos);
+
+    const auto aliases = parse_openai_chat_request(R"({
+        "reasoning_effort":"none","chat_template_kwargs":{"reasoning_effort":"off"},
+        "messages":[{"role":"user","content":"hi"}]})");
+    CHECK(fe->prepare_prompt(aliases).rendered_prompt == off_pp.rendered_prompt);
 
     // Explicit request reasoning_effort overrides opposite-axis server default enable_thinking=false.
     const auto hi_req = parse_openai_chat_request(R"({

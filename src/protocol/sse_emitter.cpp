@@ -18,17 +18,17 @@ void write_part_position(Writer& w, std::string_view id) {
     w.val_u64(0);
 }
 
-void append_openai_chat_usage_chunk(std::string& out, std::string_view response_id,
-                                    std::string_view model, std::int64_t created_ts,
-                                    const UsageStats& usage,
-                                    const std::optional<obs::RequestTelemetry>& metrics) {
+void append_openai_usage_chunk(std::string& out, ApiFormat api, std::string_view response_id,
+                               std::string_view model, std::int64_t created_ts,
+                               const UsageStats& usage,
+                               const std::optional<obs::RequestTelemetry>& metrics) {
     out.append("data: ");
     Writer w(out);
     w.begin_obj();
     w.key("id");
     w.val_str(response_id);
     w.key("object");
-    w.val_str("chat.completion.chunk");
+    w.val_str(api == ApiFormat::OpenAiChat ? "chat.completion.chunk" : "text_completion");
     w.key("created");
     w.val_i64(created_ts);
     w.key("model");
@@ -77,10 +77,16 @@ void SseStreamEmitter::emit_start(std::string& out, std::uint32_t prompt_tokens,
     if (started_) return;
     started_ = true;
     switch (api_) {
-    case ApiFormat::OpenAiResponses:
-        append_openai_responses_sse_created(out, response_id_, model_, created_ts_);
-        ++resp_seq_no_;
+    case ApiFormat::OpenAiResponses: {
+        CanonicalCompletion comp;
+        comp.response_id = response_id_;
+        comp.model       = model_;
+        comp.created_ts  = created_ts_;
+        const detail::ResponseEnvelope start{comp, {}, response_context(), true};
+        start.append_sse(out, resp_seq_no_++, true);
+        start.append_sse(out, resp_seq_no_++);
         break;
+    }
     case ApiFormat::AnthropicMessages:
         append_anthropic_sse_start(out, response_id_, model_, prompt_tokens, cached_tokens);
         break;
@@ -92,6 +98,8 @@ void SseStreamEmitter::emit_start(std::string& out, std::uint32_t prompt_tokens,
 
 void SseStreamEmitter::close_anthropic_block(std::string& out) {
     if (active_block_ != BlockKind::None) {
+        if (active_block_ == BlockKind::Thinking)
+            append_anthropic_sse_signature_delta(out, cur_block_idx_, response_id_);
         append_anthropic_sse_block_stop(out, cur_block_idx_);
         active_block_ = BlockKind::None;
     }
@@ -160,7 +168,7 @@ void SseStreamEmitter::emit_response_text(std::string& out, ItemKind kind, std::
         });
     }
     if (delta.empty()) return;
-    resp_text_.append(delta);
+    (reasoning ? resp_reasoning_ : resp_text_).append(delta);
     const auto type = reasoning ? "response.reasoning_text.delta" : "response.output_text.delta";
     emit_response_event(out, type, resp_output_.size() - 1, [&](Writer& w) {
         write_part_position(w, resp_output_.back().id);
@@ -178,7 +186,8 @@ void SseStreamEmitter::close_response_text(std::string& out, bool completed) {
 
     item.completed   = completed;
     const auto index = resp_output_.size() - 1;
-    const detail::ResponseText text{item.kind, item.id, resp_text_};
+    const detail::ResponseText text{
+        item.kind, item.id, item.kind == ItemKind::Reasoning ? resp_reasoning_ : resp_text_};
     const auto type = item.kind == ItemKind::Reasoning ? "response.reasoning_text.done"
                                                        : "response.output_text.done";
     emit_response_event(out, type, index, [&](Writer& w) {
@@ -195,7 +204,6 @@ void SseStreamEmitter::close_response_text(std::string& out, bool completed) {
         w.key("item");
         text.write_item(w, completed ? "completed" : "incomplete");
     });
-    resp_text_.clear();
 }
 
 void SseStreamEmitter::emit_response_tool(std::string& out, const ToolCallDelta& delta) {
@@ -315,8 +323,8 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
         append_openai_chat_sse_chunk(out, response_id_, model_, created_ts_, fin);
         // Emit dedicated usage/metrics chunk with empty choices[] when requested.
         if (include_usage_ || comp.metrics.has_value()) {
-            append_openai_chat_usage_chunk(out, response_id_, model_, created_ts_, comp.usage,
-                                           comp.metrics);
+            append_openai_usage_chunk(out, api_, response_id_, model_, created_ts_, comp.usage,
+                                      comp.metrics);
         }
         append_openai_sse_done(out);
         break;
@@ -324,9 +332,11 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
     case ApiFormat::OpenAiCompletions: {
         CanonicalStreamDelta fin;
         fin.finish_reason = eff_finish;
-        if (include_usage_) fin.usage = comp.usage;
-        if (comp.metrics.has_value()) fin.metrics = comp.metrics;
+        if (!include_usage_) fin.metrics = comp.metrics;
         append_openai_completions_sse_chunk(out, response_id_, model_, created_ts_, fin);
+        if (include_usage_)
+            append_openai_usage_chunk(out, api_, response_id_, model_, created_ts_, comp.usage,
+                                      comp.metrics);
         append_openai_sse_done(out);
         break;
     }
@@ -338,7 +348,10 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
                 emit_response_text(out, ItemKind::Message, comp.content);
         }
         close_response_text(out, eff_finish != "length");
-        append_openai_responses_sse_completed(out, comp, resp_output_, resp_seq_no_++);
+        detail::ResponseEnvelope{comp, resp_output_,
+                                 resp_context_set_ ? response_context()
+                                                   : detail::ResponseContext::from(comp)}
+            .append_sse(out, resp_seq_no_++);
         break;
     case ApiFormat::AnthropicMessages:
         close_anthropic_block(out);
@@ -351,7 +364,14 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
     }
 }
 
+detail::ResponseContext SseStreamEmitter::response_context() const {
+    return {resp_instructions_,  resp_previous_id_,      resp_store_response_,
+            resp_metadata_json_, resp_reasoning_effort_, resp_tools_,
+            resp_tool_choice_,   resp_max_output_tokens_};
+}
+
 void SseStreamEmitter::set_response_context(const CanonicalRequest& request) {
+    resp_context_set_       = true;
     resp_instructions_      = request.instructions;
     resp_previous_id_       = request.previous_response_id;
     resp_store_response_    = request.store_response;
@@ -375,42 +395,14 @@ void SseStreamEmitter::emit_error(std::string& out, const ApiErrorResponse& err,
         break;
     case ApiFormat::OpenAiResponses: {
         close_response_text(out, false);
-        out.append("event: response.failed\ndata: ");
-        json::Writer w(out);
-        w.begin_obj();
-        w.key("type");
-        w.val_str("response.failed");
-        w.key("sequence_number");
-        w.val_u64(resp_seq_no_++);
-        w.key("response");
-        w.begin_obj();
-        w.key("id");
-        w.val_str(response_id_);
-        w.key("object");
-        w.val_str("response");
-        w.key("created_at");
-        w.val_i64(created_ts_);
-        w.key("status");
-        w.val_str("failed");
-        w.key("model");
-        w.val_str(model_);
-        w.key("output");
-        w.begin_arr();
-        w.end_arr();
-        w.key("error");
-        w.begin_obj();
-        w.key("code");
-        if (err.code.empty()) {
-            w.val_null();
-        } else {
-            w.val_str(err.code);
-        }
-        w.key("message");
-        w.val_str(err.message);
-        w.end_obj();
-        w.end_obj();
-        w.end_obj();
-        out.append("\n\n");
+        CanonicalCompletion snapshot;
+        snapshot.response_id = response_id_;
+        snapshot.model       = model_;
+        snapshot.created_ts  = created_ts_;
+        snapshot.reasoning   = std::move(resp_reasoning_);
+        snapshot.content     = std::move(resp_text_);
+        detail::ResponseEnvelope{snapshot, resp_output_, response_context(), false, &err}
+            .append_sse(out, resp_seq_no_++);
         break;
     }
     case ApiFormat::AnthropicMessages:

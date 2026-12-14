@@ -38,7 +38,8 @@ struct ToolChoice {
     ToolChoiceMode mode = ToolChoiceMode::Auto;
     // When set, restricts callable tools to this subset (Specific=[name], allowed_tools=[...]).
     std::optional<std::vector<std::string>> allowed_names{};
-    // False when parallel_tool_calls=false, Anthropic disable_parallel_tool_use=true, or specific tool.
+    // False when parallel_tool_calls=false, Anthropic disable_parallel_tool_use=true, or specific
+    // OpenAI tool.
     bool parallel = true;
 
     [[nodiscard]] bool operator==(const ToolChoice&) const = default;
@@ -129,6 +130,15 @@ struct ResponseInputItem {
     std::string id;
     std::string json_utf8;
 };
+
+namespace detail {
+
+// Only template kwargs accept the model-native spelling. Public effort fields stay strict.
+constexpr std::string_view canonical_effort(std::string_view value) noexcept {
+    return value == "off" ? "none" : value;
+}
+
+} // namespace detail
 
 struct CanonicalRequest {
     ApiFormat api = ApiFormat::OpenAiChat;

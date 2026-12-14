@@ -1,5 +1,7 @@
 #include "ninfer/protocol/types.h"
 
+#include "ninfer/error.h"
+
 #include <chrono>
 #include <list>
 #include <mutex>
@@ -11,12 +13,16 @@ namespace {
 
 std::size_t estimate_record_bytes(const StoredResponseRecord& r) noexcept {
     std::size_t bytes = r.response_id.size() + r.model.size() + r.compact_json_utf8.size() + 64;
+    if (r.reasoning_effort) bytes += r.reasoning_effort->size();
     bytes += r.input_items.size() * sizeof(ResponseInputItem);
     for (const auto& item : r.input_items) bytes += item.id.size() + item.json_utf8.size();
     for (const auto& m : r.conversation_history) {
         bytes += m.role.size() + m.content.size() + m.tool_call_id.size() + m.name.size() + 32;
+        bytes += m.reasoning_content.size();
+        for (const auto& part : m.parts) bytes += sizeof(ContentPart) + part.text.size();
         for (const auto& med : m.media) { bytes += med.kind.size() + med.uri.size() + 24; }
         for (const auto& tc : m.tool_calls) {
+            bytes += tc.wire_namespace.size() + tc.wire_name.size();
             bytes += tc.id.size() + tc.name.size() + tc.arguments_json.size() + 32;
         }
     }
@@ -81,7 +87,11 @@ InMemoryResponseStore::~InMemoryResponseStore() = default;
 
 void InMemoryResponseStore::put(StoredResponseRecord record) {
     const std::size_t bytes = estimate_record_bytes(record);
-    const auto now          = Impl::Clock::now();
+    if (bytes > impl_->max_bytes)
+        throw RequestError(RequestErrorKind::PayloadTooLarge,
+                           "response exceeds configured state store memory budget", "store",
+                           RequestErrorSource::Request);
+    const auto now = Impl::Clock::now();
     std::lock_guard lk(impl_->mu);
     const auto it = impl_->index.find(record.response_id);
     if (it != impl_->index.end()) { impl_->erase_iter_locked(it); }

@@ -507,7 +507,15 @@ struct DistributedExecutionDriver::Impl {
     std::vector<RankMaskPlan> rank_mask_plans;
     std::uint32_t full_mask_words = 0;
 
+    struct PendingDrain {
+        std::unordered_set<std::uint32_t> pending_ranks;
+        bool drained = true;
+    };
+    std::unordered_map<std::uint64_t, PendingDrain> pending_drains;
+    std::vector<model::PdTransferResult> failed_pulls;
+    std::vector<engine::ArenaTransferResult> arena_results;
     struct PendingArenaTx {
+        bool structured = false;
         bool local_done = false;
         std::unordered_set<std::uint32_t> pending_ranks;
     };
@@ -1117,6 +1125,15 @@ struct DistributedExecutionDriver::Impl {
     void record_fatal(std::string msg) {
         if (fatal_error.empty()) {
             fatal_error = std::move(msg);
+            for (const auto& [id, tx] : pending_pd_txs) {
+                failed_pulls.push_back({id, false, false, tx.bytes, tx.max_ms, tx.backend,
+                                        fatal_error});
+            }
+            pending_pd_txs.clear();
+            for (const auto& [id, tx] : pending_arena_txs) {
+                arena_results.push_back({id, false, false, fatal_error});
+            }
+            pending_arena_txs.clear();
             if (coordinator) { coordinator->abort_all(); }
         }
     }
@@ -1148,8 +1165,35 @@ struct DistributedExecutionDriver::Impl {
         }
     }
 
+    std::vector<std::uint64_t> arena_success_ids;
+
+    void poll_arena_locked() {
+        drain_bus_acks();
+        check_liveness_if_due();
+        if (pending_arena_txs.empty()) return;
+        for (auto tid : local_backend->poll_arena_transfers()) {
+            auto it = pending_arena_txs.find(tid);
+            if (it != pending_arena_txs.end()) it->second.local_done = true;
+        }
+        for (auto it = pending_arena_txs.begin(); it != pending_arena_txs.end();) {
+            if (!it->second.local_done || !it->second.pending_ranks.empty()) {
+                ++it;
+                continue;
+            }
+            if (it->second.structured) arena_results.push_back({it->first, true, true, {}});
+            else arena_success_ids.push_back(it->first);
+            it = pending_arena_txs.erase(it);
+        }
+    }
+
     void drain_bus_acks() {
-        const auto acks = bus->poll_acks();
+        std::vector<engine::WorkerAck> acks;
+        try {
+            acks = bus->poll_acks();
+        } catch (const std::exception& ex) {
+            record_fatal(std::string("DistributedExecutionDriver polling workers failed: ") + ex.what());
+            return;
+        }
         for (const auto& ack : acks) {
             if (ack.payload.empty()) { continue; }
             const auto op   = static_cast<WorkerAckOp>(static_cast<std::uint8_t>(ack.payload[0]));
@@ -1174,9 +1218,16 @@ struct DistributedExecutionDriver::Impl {
                         }
                         break;
                     }
-                    case WorkerAckOp::StepOutcome:
-                        remote_outcomes.emplace_back(ack.rank, engine::decode_step_outcome(body));
+                    case WorkerAckOp::StepOutcome: {
+                        auto outcome = engine::decode_step_outcome(body);
+                        if (!outcome.ok()) {
+                            outcome.error = "worker rank " + std::to_string(ack.rank) +
+                                            " error: " + outcome.error;
+                            record_fatal(outcome.error);
+                        }
+                        remote_outcomes.emplace_back(ack.rank, std::move(outcome));
                         break;
+                    }
                     case WorkerAckOp::DecisionNeeded:
                         remote_decisions.push_back(engine::decode_decision_needed(body));
                         break;
@@ -1191,6 +1242,16 @@ struct DistributedExecutionDriver::Impl {
                         const std::uint64_t tid = read_u64(body, pos);
                         if (auto it = pending_arena_txs.find(tid); it != pending_arena_txs.end()) {
                             it->second.pending_ranks.erase(ack.rank);
+                        }
+                        break;
+                    }
+                    case WorkerAckOp::InboundDrain: {
+                        std::size_t pos = 0;
+                        const auto rpc = read_u64(body, pos);
+                        const auto status = static_cast<model::InboundDrainStatus>(read_u8(body, pos));
+                        auto it = pending_drains.find(rpc);
+                        if (it != pending_drains.end() && it->second.pending_ranks.erase(ack.rank)) {
+                            it->second.drained &= status == model::InboundDrainStatus::Drained;
                         }
                         break;
                     }
@@ -1283,6 +1344,7 @@ struct DistributedExecutionDriver::Impl {
     void process_outcome(std::uint32_t rank, model::StepOutcome&& o,
                          std::vector<model::StepOutcome>& emit) {
         if (!o.ok()) {
+            std::lock_guard lk(bus_mu);
             record_fatal(o.error);
             fatal_emitted = true;
             emit.push_back(std::move(o));
@@ -1530,6 +1592,7 @@ std::vector<model::StepOutcome> DistributedExecutionDriver::poll_outcomes(std::u
         impl_->fatal_emitted = true;
     }
 
+    std::lock_guard lk(impl_->bus_mu);
     if (!impl_->fatal_error.empty()) {
         if (!impl_->pending_retires.empty()) {
             for (const auto& [k, pr] : impl_->pending_retires) {
@@ -1591,68 +1654,73 @@ void DistributedExecutionDriver::on_release_sequence(std::uint32_t replica_id,
 bool DistributedExecutionDriver::submit_arena_transfer(
     std::uint64_t transfer_id, std::span<const context::TransferCopy> copies,
     std::uint32_t replica_id) {
-    const bool rank0_in_replica = (impl_->topo.rank(0U).dp.rank == replica_id);
-    if (rank0_in_replica) {
-        if (!impl_->local_backend->submit_arena_transfer(transfer_id, copies, replica_id)) {
-            return false;
+    return submit_arena_shards(transfer_id, copies, {}, replica_id);
+}
+
+bool DistributedExecutionDriver::submit_arena_shards(
+    std::uint64_t transfer_id, std::span<const context::TransferCopy> copies,
+    std::span<const std::uint32_t> cp_ends, std::uint32_t replica_id) {
+    auto local_copies = [&](std::uint32_t rank) -> std::span<const context::TransferCopy> {
+        const auto& coord = impl_->topo.rank(rank);
+        if (coord.dp.rank != replica_id) return {};
+        if (cp_ends.empty()) return copies;
+        const auto c = coord.kv_cp.rank;
+        const auto begin = c ? cp_ends[c - 1] : 0U;
+        return copies.subspan(begin, cp_ends[c] - begin);
+    };
+
+    Impl::PendingArenaTx tx{};
+    tx.structured = !cp_ends.empty();
+    std::vector<engine::RankDelta> deltas;
+    for (const auto r : impl_->worker_ranks) {
+        const auto shard = local_copies(r);
+        if (shard.empty()) continue;
+        tx.pending_ranks.insert(r);
+        auto& frame = deltas.emplace_back(r, std::vector<std::byte>{}).payload;
+        frame.reserve(16U + shard.size() * 30U);
+        append_u64(frame, transfer_id);
+        append_u32(frame, replica_id);
+        append_u32(frame, static_cast<std::uint32_t>(shard.size()));
+        for (const auto& c : shard) {
+            append_u8(frame, static_cast<std::uint8_t>(c.src_tier));
+            append_u8(frame, static_cast<std::uint8_t>(c.dst_tier));
+            append_u32(frame, c.track_id);
+            append_u64(frame, c.src_offset);
+            append_u64(frame, c.dst_offset);
+            append_u64(frame, static_cast<std::uint64_t>(c.bytes));
         }
-    }
-
-    std::unordered_set<std::uint32_t> target_workers;
-    for (std::uint32_t r : impl_->worker_ranks) {
-        if (impl_->topo.rank(r).dp.rank == replica_id) { target_workers.insert(r); }
-    }
-
-    std::vector<std::byte> frame;
-    frame.reserve(17U + copies.size() * 30U);
-    append_u8(frame, static_cast<std::uint8_t>(ControlOp::ArenaTransfer));
-    append_u64(frame, transfer_id);
-    append_u32(frame, replica_id);
-    append_u32(frame, static_cast<std::uint32_t>(copies.size()));
-    for (const auto& c : copies) {
-        append_u8(frame, static_cast<std::uint8_t>(c.src_tier));
-        append_u8(frame, static_cast<std::uint8_t>(c.dst_tier));
-        append_u32(frame, c.track_id);
-        append_u64(frame, c.src_offset);
-        append_u64(frame, c.dst_offset);
-        append_u64(frame, static_cast<std::uint64_t>(c.bytes));
     }
 
     std::lock_guard lk(impl_->bus_mu);
-    Impl::PendingArenaTx tx{};
-    tx.local_done    = !rank0_in_replica;
-    tx.pending_ranks = std::move(target_workers);
-    impl_->pending_arena_txs[transfer_id] = std::move(tx);
-    if (!impl_->pending_arena_txs[transfer_id].pending_ranks.empty()) {
-        if (!impl_->try_broadcast_control_locked(frame)) {
-            impl_->pending_arena_txs.erase(transfer_id);
-            return false;
-        }
+    if (!impl_->fatal_error.empty()) return false;
+    const auto local = local_copies(0);
+    tx.local_done = local.empty();
+    if (!local.empty() &&
+        !impl_->local_backend->submit_arena_transfer(transfer_id, local, replica_id)) return false;
+    impl_->pending_arena_txs.emplace(transfer_id, std::move(tx));
+    if (!deltas.empty()) {
+        const std::byte op{static_cast<std::uint8_t>(ControlOp::ArenaTransfer)};
+        // A partial broadcast may already have posted DMA. Fatal settlement owns the result.
+        (void)impl_->try_broadcast_control_locked({&op, 1}, deltas);
     }
     return true;
 }
 
 std::vector<std::uint64_t> DistributedExecutionDriver::poll_arena_transfers() {
-    auto local_done = impl_->local_backend->poll_arena_transfers();
     std::vector<std::uint64_t> completed;
     std::lock_guard lk(impl_->bus_mu);
-    impl_->drain_bus_acks();
-    for (std::uint64_t tid : local_done) {
-        if (auto it = impl_->pending_arena_txs.find(tid); it != impl_->pending_arena_txs.end()) {
-            it->second.local_done = true;
-        }
-    }
-    for (auto it = impl_->pending_arena_txs.begin(); it != impl_->pending_arena_txs.end();) {
-        if (it->second.local_done && it->second.pending_ranks.empty()) {
-            completed.push_back(it->first);
-            it = impl_->pending_arena_txs.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    impl_->poll_arena_locked();
+    completed.swap(impl_->arena_success_ids);
     return completed;
 }
 
+std::vector<engine::ArenaTransferResult> DistributedExecutionDriver::poll_arena_transfer_results() {
+    std::vector<engine::ArenaTransferResult> completed;
+    std::lock_guard lk(impl_->bus_mu);
+    impl_->poll_arena_locked();
+    completed.swap(impl_->arena_results);
+    return completed;
+}
 
 std::optional<model::PdInstanceLayout> DistributedExecutionDriver::pd_instance_layout() const {
     if (impl_->full_pd_layout.has_value()) { return impl_->full_pd_layout; }
@@ -1826,6 +1894,8 @@ bool DistributedExecutionDriver::submit_pd_transfer(
     std::map<std::uint32_t, std::vector<model::PdRankTransferJob>> by_rank;
     for (const auto& j : jobs) { by_rank[j.dst_rank].push_back(j); }
 
+    std::lock_guard lk(impl_->bus_mu);
+    if (!impl_->fatal_error.empty()) return false;
     bool has_rank0 = false;
     if (auto it = by_rank.find(0U); it != by_rank.end()) {
         has_rank0 = true;
@@ -1858,7 +1928,6 @@ bool DistributedExecutionDriver::submit_pd_transfer(
         deltas.push_back(engine::RankDelta{r, std::move(d)});
     }
 
-    std::lock_guard lk(impl_->bus_mu);
     Impl::PendingPdTx tx{};
     tx.local_done                   = !has_rank0;
     tx.pending_ranks                = std::move(pending_remote);
@@ -1866,10 +1935,8 @@ bool DistributedExecutionDriver::submit_pd_transfer(
     if (!deltas.empty()) {
         std::vector<std::byte> shared;
         append_u8(shared, static_cast<std::uint8_t>(ControlOp::PdSubmitTransfer));
-        if (!impl_->try_broadcast_control_locked(shared, deltas)) {
-            impl_->pending_pd_txs.erase(transfer_id);
-            return false;
-        }
+        // Rank zero or a subset of workers may already be reading. Settle via poll.
+        (void)impl_->try_broadcast_control_locked(shared, deltas);
     }
     return true;
 }
@@ -1879,6 +1946,8 @@ std::vector<model::PdTransferResult> DistributedExecutionDriver::poll_pd_transfe
     std::vector<model::PdTransferResult> completed;
     std::lock_guard lk(impl_->bus_mu);
     impl_->drain_bus_acks();
+    impl_->check_liveness_if_due();
+    completed.swap(impl_->failed_pulls);
     for (auto& c : local_done) {
         if (auto it = impl_->pending_pd_txs.find(c.transfer_id); it != impl_->pending_pd_txs.end()) {
             auto& pt = it->second;
@@ -1933,15 +2002,38 @@ void DistributedExecutionDriver::pd_disconnect_peer(const model::PdPeerHandle& r
 model::InboundDrainStatus
 DistributedExecutionDriver::pd_disconnect_inbound(std::uint64_t instance_id,
                                                   std::uint64_t incarnation_epoch) {
+    using Status = model::InboundDrainStatus;
+    std::unique_lock lock(impl_->bus_mu);
+    const auto rpc = impl_->next_pd_rpc_id++;
+    auto& drain = impl_->pending_drains[rpc];
+    drain.pending_ranks.insert(impl_->worker_ranks.begin(), impl_->worker_ranks.end());
     std::vector<std::byte> frame;
     append_u8(frame, static_cast<std::uint8_t>(ControlOp::PdDisconnectInbound));
     append_u64(frame, instance_id);
     append_u64(frame, incarnation_epoch);
-    const bool bcast_ok = impl_->try_broadcast_control(frame);
-    const auto local_st = impl_->local_backend->pd_disconnect_inbound(instance_id, incarnation_epoch);
-    return (bcast_ok && local_st == model::InboundDrainStatus::Drained)
-               ? model::InboundDrainStatus::Drained
-               : model::InboundDrainStatus::Pending;
+    append_u64(frame, rpc);
+    const bool sent = impl_->try_broadcast_control_locked(frame);
+    lock.unlock();
+    Status local = Status::Pending;
+    try {
+        local = impl_->local_backend->pd_disconnect_inbound(instance_id, incarnation_epoch);
+    } catch (const std::exception&) {
+        // A teardown exception does not prove retirement.
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    lock.lock();
+    while (sent && impl_->fatal_error.empty() && !drain.pending_ranks.empty()) {
+        impl_->drain_bus_acks();
+        impl_->check_liveness_if_due();
+        if (drain.pending_ranks.empty() || std::chrono::steady_clock::now() >= deadline) break;
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        lock.lock();
+    }
+    const bool drained = sent && impl_->fatal_error.empty() && local == Status::Drained &&
+                         drain.pending_ranks.empty() && drain.drained;
+    impl_->pending_drains.erase(rpc);
+    return drained ? Status::Drained : Status::Pending;
 }
 
 model::ModelInstance* DistributedExecutionDriver::local_instance() noexcept {
@@ -1990,6 +2082,7 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
     const std::uint32_t my_dp_rank =
         (descriptor != nullptr) ? descriptor->topology.rank(descriptor->rank).dp.rank : 0U;
 
+    const auto my_cp_rank = descriptor ? descriptor->topology.rank(my_global_rank).kv_cp.rank : 0U;
     auto dispatch_msg = [&](const engine::BroadcastMessage& msg) {
         const auto& payload = msg.shared_payload;
         if (payload.empty()) { return; }
@@ -2018,6 +2111,31 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                                 w.grammar_mask            = std::move(words);
                             }
                         }
+                    }
+                }
+                if (my_cp_rank) {
+                    for (auto& cmd : env.replica_commands) {
+                        if (cmd.replica_id != my_dp_rank || cmd.cp_context_patches.empty()) continue;
+                        auto& bindings = cmd.cp_context_patches[my_cp_rank].state_bindings;
+                        if (bindings.empty()) continue;
+                        auto capture = cmd.spec_capture_targets.begin();
+                        std::size_t next = 0;
+                        for (std::size_t i = 0; i < cmd.work.size(); ++i) {
+                            const auto sb = bindings.at(next++);
+                            auto& work = cmd.work[i];
+                            work.table_row = sb.table_row;
+                            work.src_state_offset = sb.src_byte_offset;
+                            work.dst_state_offset = sb.dst_byte_offset;
+                            work.zero_init_state = sb.zero_init_src;
+                            if (capture != cmd.spec_capture_targets.end() && capture->work_index == i) {
+                                capture->src_state_offset = sb.src_byte_offset;
+                                capture->live_state_offset = sb.dst_byte_offset;
+                                capture->dst_state_offset = bindings.at(next++).dst_byte_offset;
+                                ++capture;
+                            }
+                            bindings[i] = sb;
+                        }
+                        bindings.resize(cmd.work.size());
                     }
                 }
                 backend.submit_envelope(env);
@@ -2075,20 +2193,21 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 break;
             }
             case ControlOp::ArenaTransfer: {
+                if (msg.rank_delta.empty()) break;
                 std::size_t pos           = 0;
-                const std::uint64_t tid   = read_u64(body, pos);
-                const std::uint32_t rep   = read_u32(body, pos);
-                const std::uint32_t count = read_u32(body, pos);
+                const std::uint64_t tid   = read_u64(msg.rank_delta, pos);
+                const std::uint32_t rep   = read_u32(msg.rank_delta, pos);
+                const std::uint32_t count = read_u32(msg.rank_delta, pos);
                 std::vector<context::TransferCopy> copies;
                 copies.reserve(count);
                 for (std::uint32_t i = 0; i < count; ++i) {
                     context::TransferCopy c{};
-                    c.src_tier        = static_cast<context::StorageTier>(read_u8(body, pos));
-                    c.dst_tier        = static_cast<context::StorageTier>(read_u8(body, pos));
-                    c.track_id        = read_u32(body, pos);
-                    c.src_offset = read_u64(body, pos);
-                    c.dst_offset = read_u64(body, pos);
-                    c.bytes           = static_cast<std::size_t>(read_u64(body, pos));
+                    c.src_tier        = static_cast<context::StorageTier>(read_u8(msg.rank_delta, pos));
+                    c.dst_tier        = static_cast<context::StorageTier>(read_u8(msg.rank_delta, pos));
+                    c.track_id        = read_u32(msg.rank_delta, pos);
+                    c.src_offset = read_u64(msg.rank_delta, pos);
+                    c.dst_offset = read_u64(msg.rank_delta, pos);
+                    c.bytes           = static_cast<std::size_t>(read_u64(msg.rank_delta, pos));
                     copies.push_back(c);
                 }
                 if (descriptor == nullptr || my_dp_rank == rep) {
@@ -2231,7 +2350,18 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 std::size_t pos = 0;
                 const std::uint64_t iid = read_u64(body, pos);
                 const std::uint64_t ep  = read_u64(body, pos);
-                (void)backend.pd_disconnect_inbound(iid, ep);
+                const auto rpc = read_u64(body, pos);
+                auto status = model::InboundDrainStatus::Pending;
+                try {
+                    status = backend.pd_disconnect_inbound(iid, ep);
+                } catch (const std::exception&) {
+                    // Keep the peer quarantined and allow a subsequent drain attempt.
+                }
+                std::vector<std::byte> ack;
+                append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::InboundDrain));
+                append_u64(ack, rpc);
+                append_u8(ack, static_cast<std::uint8_t>(status));
+                shm_worker.send_ack(rpc, 0, ack);
                 break;
             }
             case ControlOp::Shutdown:

@@ -10,23 +10,49 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::engine {
 
-// Deterministic, zero-lock L4 real-time engine core for one coupled ExecutionDomain.
-// Owns one ContextStore per replica in the domain, request registry, scheduler, domain planner,
-// FlightWindow, and StallWatchdog. Driven via tick(now_ns) from either tests or EngineRuntime.
+// A distributed arena transfer owns one ordered copy range per CP shard. The driver
+// reports failures separately from the success-only ExecutionBackend ID stream.
+struct ArenaTransferResult {
+    std::uint64_t transfer_id;
+    bool ok;
+    bool remote_retired;
+    std::string error;
+};
+
+class DistributedArenaPort {
+public:
+    virtual ~DistributedArenaPort() = default;
+    virtual bool submit_arena_shards(std::uint64_t transfer_id,
+                                     std::span<const context::TransferCopy> copies,
+                                     std::span<const std::uint32_t> cp_ends,
+                                     std::uint32_t replica_id) = 0;
+    virtual std::vector<ArenaTransferResult> poll_arena_transfer_results() = 0;
+};
+
+using ShardMigration = std::pair<std::uint32_t, context::MigrationId>;
+
 struct PendingHostTransfer {
-    std::uint64_t transfer_id    = 0;
-    bool is_promote              = false; // true = H2D Promote (high prio); false = D2H Demote
-    std::uint32_t replica_idx    = 0;
-    std::vector<context::MigrationId> migration_ids{};
+    std::uint64_t transfer_id = 0;
+    bool is_promote = false;
+    std::uint32_t replica_idx = 0;
+    std::vector<ShardMigration> migration_ids{};
     std::vector<context::TransferCopy> copies{};
-    std::size_t total_bytes      = 0;
+    // Exclusive end of each shard's range in copies, in kv_cp.rank order.
+    std::vector<std::uint32_t> cp_ends{};
+    std::size_t total_bytes = 0;
     bool drop_device_on_complete = false;
 };
 
+// Deterministic, zero-lock L4 real-time engine core for one coupled ExecutionDomain.
+// Owns one ContextStore per CP shard per replica, request registry, scheduler, domain planner,
+// FlightWindow, and StallWatchdog. Driven via tick(now_ns) from either tests or EngineRuntime.
 class EngineCore {
 public:
     EngineCore(EngineConfig config, model::ExecutionBackend& backend,
@@ -58,6 +84,14 @@ public:
     [[nodiscard]] model::RequestId adopt_imported_sequence(RequestSpec spec,
                                                            AdoptedPdSequence adopted,
                                                            std::uint64_t now_ns = 0);
+    // Primary handles for the longest device-resident path available on every CP owner.
+    [[nodiscard]] context::PrefixMatch match_export_prefix(
+        std::uint32_t replica_idx, std::span<const context::PrefixKey> keys) const;
+    // Import allocation never owns live-page relocations. Retry only after the
+    // selected maintenance flight (or preceding compute) has retired.
+    [[nodiscard]] context::RetirementFence replica_retirement_fence(std::uint32_t replica_idx) const;
+    [[nodiscard]] bool compact_for_pd_import(std::uint32_t replica_idx, std::uint32_t cp_rank,
+                                              context::PdImportShortfall need, std::uint64_t now_ns);
     bool cancel(model::RequestId request_id, std::uint64_t now_ns = 0);
     [[nodiscard]] std::vector<RequestDeltaEvent> poll_events();
 

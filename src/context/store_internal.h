@@ -263,7 +263,8 @@ struct ContextStore::Impl {
 
     void record_delta(PrefixDeltaKind kind, StorageTier tier, PrefixKey key);
     void register_slot_owner(SlotRef slot, SlotOwner owner);
-    void unregister_slot_owner(SlotRef slot);
+    std::uint64_t unregister_slot_owner(SlotRef slot);
+    void free_unowned_slot(SlotRef slot);
     void free_slot_immediately(SlotRef slot);
     void retire_slot(SlotRef slot, RetirementFence fence);
     void retire_table_row(TableRow row, RetirementFence fence);

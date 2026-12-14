@@ -2,6 +2,7 @@
 
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/engine/control_bus.h"
+#include "ninfer/engine/engine.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/registry.h"
 #include "ninfer/model/topology.h"
@@ -42,6 +43,7 @@ enum class WorkerAckOp : std::uint8_t {
     TransferDone   = 0x05,
     PdReply        = 0x06,
     PdTransferDone = 0x07,
+    InboundDrain   = 0x08,
 };
 
 struct ExternalNodeProxySpec {
@@ -86,7 +88,7 @@ build_worker_model_args(const model::ModelLoadOptions& options, const std::strin
 //   - Rank 0 executes in-process
 //   - Local Node 0 sibling ranks execute over ShmControlBus (memfd + SPSC + eventfd)
 //   - Remote nodes connect via 1 persistent 12B MuxSession per node -> NodeProxy -> local SHM
-class DistributedExecutionDriver final : public model::ExecutionBackend {
+class DistributedExecutionDriver final : public model::ExecutionBackend, public engine::DistributedArenaPort {
 public:
     // Production constructor supporting Mode A (single-node SHM), Mode B (--deployment TOML),
     // and Mode C (--node-proxy external daemons).
@@ -116,6 +118,11 @@ public:
                                              std::span<const context::TransferCopy> copies,
                                              std::uint32_t replica_id = 0) override;
     [[nodiscard]] std::vector<std::uint64_t> poll_arena_transfers() override;
+    bool submit_arena_shards(std::uint64_t transfer_id,
+                             std::span<const context::TransferCopy> copies,
+                             std::span<const std::uint32_t> cp_ends,
+                             std::uint32_t replica_id) override;
+    std::vector<engine::ArenaTransferResult> poll_arena_transfer_results() override;
 
     [[nodiscard]] std::optional<model::PdInstanceLayout> pd_instance_layout() const override;
     [[nodiscard]] std::vector<std::byte>

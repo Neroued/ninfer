@@ -19,6 +19,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -335,6 +337,86 @@ TEST_CASE("ProcessLauncher + ShmControlBus + NodeProxy SIGKILL fault injection &
     CHECK(shm_leftovers == 0);
 }
 
+TEST_CASE("Distributed CP workers apply their own state bindings and arena ranges") {
+    struct Backend final : model::ExecutionBackend {
+        std::promise<model::StepCommand> command;
+        std::promise<std::vector<context::TransferCopy>> copied;
+        std::vector<std::uint64_t> completed;
+        void submit_envelope(const model::CollectiveEnvelope& env) override {
+            command.set_value(env.replica_commands.front());
+        }
+        std::vector<model::StepOutcome> poll_outcomes(std::uint64_t) override { return {}; }
+        bool submit_arena_transfer(std::uint64_t id, std::span<const context::TransferCopy> copies,
+                                   std::uint32_t) override {
+            copied.set_value({copies.begin(), copies.end()});
+            completed.push_back(id);
+            return true;
+        }
+        std::vector<std::uint64_t> poll_arena_transfers() override {
+            return std::exchange(completed, {});
+        }
+    };
+    Backend primary, secondary;
+    auto command = secondary.command.get_future();
+    auto local_copy = primary.copied.get_future();
+    auto remote_copy = secondary.copied.get_future();
+    model::ParallelConfig pc;
+    pc.pcp_size = 2;
+    model::ModelRuntimeDescriptor desc;
+    desc.topology = model::build_topology(pc);
+    desc.rank = 1;
+    engine::ShmControlBus shm(engine::ShmControlConfig{});
+    engine::HierarchicalControlBus bus(2, &shm, {1}, nullptr, {});
+    auto fds = shm.take_worker_fds(0);
+    std::atomic<bool> stop{false};
+    std::jthread worker([&](std::stop_token token) {
+        std::stop_callback finished(token, [&] { stop = true; });
+        engine::ShmControlWorker rank(fds);
+        (void)run_rank_worker_loop(rank, secondary, stop, &desc);
+    });
+    DistributedExecutionDriver driver(desc.topology, primary, bus, {1});
+    model::CollectiveEnvelope env;
+    env.step_id = 22;
+    auto& cmd = env.replica_commands.emplace_back();
+    cmd.step_id = 22;
+    cmd.mode = model::StepMode::SpeculativeVerify;
+    auto& work = cmd.work.emplace_back();
+    work.seq_id = 5;
+    work.src_state_offset = 1024;
+    work.dst_state_offset = 2048;
+    cmd.spec_capture_targets.push_back({0, 1, 1024, 2048, 4096, 1});
+    cmd.cp_context_patches.resize(2);
+    cmd.cp_context_patches[1].state_bindings = {{7, 3, 8192, 12288}, {7, 3, 8192, 16384}};
+    driver.submit_envelope(env);
+    REQUIRE(command.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    auto local = command.get();
+    REQUIRE(local.work.size() == 1);
+    CHECK(local.work[0].src_state_offset == 8192);
+    CHECK(local.work[0].dst_state_offset == 12288);
+    CHECK(local.work[0].table_row == 3);
+    REQUIRE(local.spec_capture_targets.size() == 1);
+    CHECK(local.spec_capture_targets[0].src_state_offset == 8192);
+    CHECK(local.spec_capture_targets[0].live_state_offset == 12288);
+    CHECK(local.spec_capture_targets[0].dst_state_offset == 16384);
+
+    std::vector<context::TransferCopy> copies{
+        {context::StorageTier::Host, context::StorageTier::Device, 0, 4096, 16384, 256},
+        {context::StorageTier::Host, context::StorageTier::Device, 0, 8192, 32768, 512}};
+    const std::uint32_t ends[] = {1, 2};
+    REQUIRE(driver.submit_arena_shards(44, copies, ends, 0));
+    REQUIRE(remote_copy.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(local_copy.get() == std::vector<context::TransferCopy>{copies[0]});
+    CHECK(remote_copy.get() == std::vector<context::TransferCopy>{copies[1]});
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::vector<engine::ArenaTransferResult> done;
+    while (done.empty() && std::chrono::steady_clock::now() < deadline)
+        done = driver.poll_arena_transfer_results();
+    REQUIRE(done.size() == 1);
+    CHECK(done.front().transfer_id == 44);
+    CHECK(done.front().ok);
+    CHECK(done.front().remote_retired);
+}
+
 TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, remote decisions, and failure") {
     // PP2 topology: Rank 0 (stage 0, local in-process) + Rank 1 (stage 1, token authority over remote NodeProxy -> SHM!)
     model::ParallelConfig pcfg{};
@@ -430,6 +512,14 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
             std::vector<std::uint64_t> out;
             if (!hold_transfers) { out.swap(pending_transfers); }
             return out;
+        }
+
+        std::atomic<model::InboundDrainStatus> inbound{model::InboundDrainStatus::Drained};
+        model::InboundDrainStatus pd_disconnect_inbound(std::uint64_t, std::uint64_t) override {
+            return inbound.load();
+        }
+        bool submit_pd_transfer(std::uint64_t, std::span<const model::PdRankTransferJob>) override {
+            return true; // Hold pending until peer death.
         }
 
         std::mutex tx_mu;
@@ -557,6 +647,28 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
     CHECK(saw_tx_done);
     CHECK(rank1_backend.last_transfer_copies == 1U);
 
+    // A local success must not hide a worker that still has inbound readers.
+    using Drain = model::InboundDrainStatus;
+    rank1_backend.inbound = Drain::Pending;
+    CHECK(driver.pd_disconnect_inbound(7, 1) == Drain::Pending);
+    rank1_backend.inbound = Drain::Drained;
+    CHECK(driver.pd_disconnect_inbound(7, 1) == Drain::Drained);
+    rank0_backend.inbound = Drain::Pending;
+    CHECK(driver.pd_disconnect_inbound(7, 1) == Drain::Pending);
+    rank0_backend.inbound = Drain::Drained;
+
+    // A live but silent rank times out, leaving the reader quarantined.
+    {
+        engine::ShmControlBus silent(scfg);
+        auto fds = silent.take_worker_fds(0);
+        engine::ShmControlWorker idle(fds);
+        engine::HierarchicalControlBus bus(2, &silent, {1}, nullptr, {});
+        DistributedExecutionDriver waiting(topo, rank0_backend, bus, {1});
+        const auto begin = std::chrono::steady_clock::now();
+        CHECK(waiting.pd_disconnect_inbound(7, 1) == Drain::Pending);
+        CHECK(std::chrono::steady_clock::now() - begin < std::chrono::seconds(2));
+    }
+
     // Control broadcast forwarding
     driver.on_refit_weights(77U);
     driver.on_release_sequence(0U, 999U);
@@ -567,6 +679,19 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
     }
     CHECK(rank1_backend.last_refit_epoch == 77U);
     CHECK(rank1_backend.last_released_seq == 999U);
+
+    {
+        std::lock_guard lk(rank1_backend.tx_mu);
+        rank1_backend.hold_transfers = true;
+    }
+    const model::PdRankTransferJob pull{1U, {17, 1, 0}, context::StorageTier::Device,
+                                        {{0, 0, 4096}}};
+    for (std::uint64_t id : {701U, 702U}) {
+        REQUIRE(driver.submit_pd_transfer(id, std::span(&pull, 1)));
+        REQUIRE(driver.submit_arena_transfer(id, std::span(&tx_copy, 1), 0U));
+    }
+    CHECK(driver.poll_pd_transfers().empty());
+    CHECK(driver.poll_arena_transfers().empty());
 
     // Failure propagation: kill remote worker -> Leader surfaces error outcome < 500ms!
     const auto t_fail = std::chrono::steady_clock::now();
@@ -586,6 +711,26 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
                              std::chrono::steady_clock::now() - t_fail)
                              .count();
     CHECK(fail_ms < 500);
+    auto pulls = driver.poll_pd_transfers();
+    auto arenas = driver.poll_arena_transfer_results();
+    REQUIRE(pulls.size() == 2);
+    REQUIRE(arenas.size() == 2);
+    for (std::uint64_t id : {701U, 702U}) {
+        auto p = std::ranges::find(pulls, id, &model::PdTransferResult::transfer_id);
+        auto a = std::ranges::find(arenas, id, &engine::ArenaTransferResult::transfer_id);
+        REQUIRE(p != pulls.end());
+        REQUIRE(a != arenas.end());
+        CHECK_FALSE(p->ok);
+        CHECK_FALSE(p->remote_retired);
+        CHECK_FALSE(a->ok);
+        CHECK_FALSE(a->remote_retired);
+        CHECK(p->error.find("rank 1") != std::string::npos);
+        CHECK(p->error == a->error);
+    }
+    CHECK(driver.poll_pd_transfers().empty());
+    CHECK(driver.poll_arena_transfer_results().empty());
+    CHECK(driver.poll_arena_transfers().empty());
+    CHECK(driver.pd_disconnect_inbound(7, 1) == Drain::Pending);
 
     cli_sess->close();
     if (srv_sess) srv_sess->close();

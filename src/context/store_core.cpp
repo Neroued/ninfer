@@ -92,16 +92,24 @@ void ContextStore::Impl::register_slot_owner(SlotRef slot, SlotOwner owner) {
     entry            = owner;
 }
 
-void ContextStore::Impl::unregister_slot_owner(SlotRef slot) {
-    if (!slot.valid() || slot.track_id == kStateTrackId) return;
-    auto& tp = tier_pools(slot.tier);
-    tp.slot_owners[slot.track_id].erase(slot_loc_key(slot.slab_id, slot.slot_index));
+std::uint64_t ContextStore::Impl::unregister_slot_owner(SlotRef slot) {
+    if (slot.track_id == kStateTrackId) return 0;
+    auto& owners = tier_pools(slot.tier).slot_owners[slot.track_id];
+    const auto it = owners.find(slot_loc_key(slot.slab_id, slot.slot_index));
+    if (it == owners.end()) return 0;
+    const auto epoch = it->second.copy_epoch;
+    owners.erase(it);
+    return epoch;
 }
 
 void ContextStore::Impl::free_slot_immediately(SlotRef slot) {
     if (!slot.valid()) return;
-    ++allocation_epoch;
     unregister_slot_owner(slot);
+    free_unowned_slot(slot);
+}
+
+void ContextStore::Impl::free_unowned_slot(SlotRef slot) {
+    ++allocation_epoch;
     auto& tp = tier_pools(slot.tier);
     if (slot.track_id == kStateTrackId) {
         if (tp.state_pool) tp.state_pool->free(slot);
@@ -112,15 +120,9 @@ void ContextStore::Impl::free_slot_immediately(SlotRef slot) {
 
 void ContextStore::Impl::retire_slot(SlotRef slot, RetirementFence fence) {
     if (!slot.valid()) return;
-    if (slot.track_id != kStateTrackId && seal_delay(slot.track_id)) {
-        auto& owners  = tier_pools(slot.tier).slot_owners[slot.track_id];
-        const auto it = owners.find(slot_loc_key(slot.slab_id, slot.slot_index));
-        if (it != owners.end())
-            fence.compute_epoch = std::max(fence.compute_epoch, it->second.copy_epoch);
-    }
-    unregister_slot_owner(slot);
+    fence.compute_epoch = std::max(fence.compute_epoch, unregister_slot_owner(slot));
     if (completed_epochs.satisfies(fence)) {
-        free_slot_immediately(slot);
+        free_unowned_slot(slot);
     } else {
         retirement.enqueue(slot, fence);
     }
@@ -792,7 +794,10 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
             count_promote(t);
             if (impl_->seal_delay(t)) count_promote(impl_->template_slot[t]);
         }
-        if (block_needs_promote) ++out.host_only_blocks;
+        if (block_needs_promote) {
+            ++out.host_only_blocks;
+            out.promote_kv_nodes.push_back(n.id);
+        }
     }
 
     if (out.checkpoint_node.has_value() && out.checkpoint_tier == StorageTier::Host) {
@@ -1133,11 +1138,10 @@ bool ContextStore::prepare_step(SequenceId seq_id,
                     if (seq.borrowed_checkpoint_node != kInvalidId) {
                         step_pin.primary = seq.borrowed_checkpoint_node;
                     }
-                    if (speculative_state_cow) {
-                        step_pin.rollback_src             = seq.state_slot;
-                        step_pin.rollback_dst             = *dst;
-                        step_pin.restore_shared_immutable = true;
-                    }
+                    // A later CP owner may still reject this reservation.
+                    step_pin.rollback_src             = seq.state_slot;
+                    step_pin.rollback_dst             = *dst;
+                    step_pin.restore_shared_immutable = true;
                 } else if (state_action == StateStepAction::CowFreezeSource) {
                     // Preserve old private slot for step-k publish (and allow safe rollback!).
                     step_pin.rollback_src = seq.state_slot;
@@ -1820,7 +1824,9 @@ ImportKvMatch ContextStore::match_kv_prefix_for_import(
 
 std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
     const ImportKvMatch& match, std::span<const std::uint32_t> target_track_blocks,
-    bool allocate_private_state, ContextStepPatch* patch, RetirementFence evict_fence) {
+    bool allocate_private_state, ContextStepPatch* patch, RetirementFence evict_fence,
+    PdImportShortfall* shortfall) {
+    if (shortfall) *shortfall = {};
     const std::uint32_t tc = impl_->schema.track_count();
     if (target_track_blocks.size() != tc) {
         throw std::invalid_argument(
@@ -1900,11 +1906,29 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
         }
     }
 
-    auto rollback_and_fail = [&]() -> std::optional<PdImportAllocation> {
+    // No DMA has been posted. Only these provisional slots and pins may be undone
+    // here. Live-page relocation belongs to a separate engine maintenance flight.
+    auto rollback_and_fail = [&](StorageTier tier, std::size_t bytes)
+        -> std::optional<PdImportAllocation> {
+        if (shortfall) *shortfall = {tier, bytes};
         seq.importing = false;
-        release_sequence(seq_id, evict_fence);
+        release_sequence(seq_id);
         return std::nullopt;
     };
+
+    if (allocate_private_state && impl_->schema.has_state_image()) {
+        const std::size_t st_b = impl_->schema.state_image->slab_bytes;
+        auto st                = impl_->alloc_state_slot_raw(StorageTier::Device);
+        if (!st.has_value()) {
+            (void)impl_->evict_impl(StorageTier::Device, std::max(st_b, kChunkBytes * 2U),
+                                    match.node_ids, evict_fence);
+            st = impl_->alloc_state_slot_raw(StorageTier::Device);
+        }
+        if (!st) return rollback_and_fail(StorageTier::Device, st_b);
+        seq.state_slot             = *st;
+        seq.state_shared_immutable = false;
+        out.state_slot             = *st;
+    }
 
     for (std::uint32_t t = 0; t < tc; ++t) {
         const StorageTier native = impl_->native_tier_for_track(t);
@@ -1923,31 +1947,9 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
                                         match.node_ids, evict_fence);
                 slot = allocate_tail_block(seq_id, t, &local_patch);
             }
-            if (!slot.has_value()) {
-                (void)impl_->retract_waterline_impl(native, slab_b, local_patch, evict_fence);
-                slot = allocate_tail_block(seq_id, t, &local_patch);
-            }
-            if (!slot.has_value()) return rollback_and_fail();
+            if (!slot) return rollback_and_fail(native, slab_b);
             out.tracks[t].blocks.push_back(*slot);
         }
-    }
-
-    if (allocate_private_state && impl_->schema.has_state_image()) {
-        const std::size_t st_b = impl_->schema.state_image->slab_bytes;
-        auto st                = impl_->alloc_state_slot_raw(StorageTier::Device);
-        if (!st.has_value()) {
-            (void)impl_->evict_impl(StorageTier::Device, std::max(st_b, kChunkBytes * 2U),
-                                    match.node_ids, evict_fence);
-            st = impl_->alloc_state_slot_raw(StorageTier::Device);
-        }
-        if (!st.has_value()) {
-            (void)impl_->retract_waterline_impl(StorageTier::Device, st_b, local_patch, evict_fence);
-            st = impl_->alloc_state_slot_raw(StorageTier::Device);
-        }
-        if (!st.has_value()) return rollback_and_fail();
-        seq.state_slot             = *st;
-        seq.state_shared_immutable = false;
-        out.state_slot             = *st;
     }
 
     if (patch) append_patch(*patch, local_patch);

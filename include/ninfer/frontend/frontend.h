@@ -130,6 +130,7 @@ public:
     [[nodiscard]] virtual std::string_view matched_stop_string() const noexcept     = 0;
     [[nodiscard]] virtual const std::string& accumulated_content() const noexcept   = 0;
     [[nodiscard]] virtual const std::string& accumulated_reasoning() const noexcept = 0;
+    [[nodiscard]] virtual std::uint32_t reasoning_tokens() const noexcept { return 0U; }
     [[nodiscard]] virtual const std::vector<protocol::ToolCallRecord>&
     completed_tool_calls() const noexcept = 0;
 

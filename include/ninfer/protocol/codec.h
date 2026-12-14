@@ -166,8 +166,13 @@ struct PrometheusMetricsSnapshot {
     std::uint64_t requests_total             = 0;
     std::uint64_t requests_active            = 0;
     std::uint64_t requests_queued            = 0;
+    std::uint64_t requests_prefilling        = 0;
+    std::uint64_t requests_decoding          = 0;
+    std::uint64_t requests_promoting         = 0;
     std::uint64_t queued_prefill_tokens      = 0;
     std::uint64_t tokens_generated_total     = 0;
+    std::uint64_t committed_decode_tokens    = 0;
+    std::uint64_t decode_rounds              = 0;
     std::uint64_t prompt_tokens_computed     = 0;
     std::uint64_t prompt_tokens_reused       = 0;
     std::uint64_t preemptions_total          = 0;
@@ -188,6 +193,7 @@ struct PrometheusMetricsSnapshot {
     double pd_pull_duration_seconds_total    = 0.0;
     double peak_kv_utilization               = 0.0;
     PrometheusHistogramSnapshot ttft_seconds{};
+    PrometheusHistogramSnapshot tpot_seconds{};
     PrometheusHistogramSnapshot e2e_latency_seconds{};
     std::vector<InstanceMetricRow> instances{};
 };

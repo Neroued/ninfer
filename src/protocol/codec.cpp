@@ -1216,6 +1216,10 @@ void append_openai_chat_sse_chunk(std::string& out, std::string_view response_id
         w.key("usage");
         write_usage_object(w, *delta.usage);
     }
+    if (delta.metrics.has_value()) {
+        w.key("ninfer_metrics");
+        obs::write_request_telemetry_json(w, *delta.metrics);
+    }
     w.end_obj();
     out.append("\n\n");
 }
@@ -1255,6 +1259,10 @@ void append_openai_completions_sse_chunk(std::string& out, std::string_view resp
     if (delta.usage.has_value()) {
         w.key("usage");
         write_usage_object(w, *delta.usage);
+    }
+    if (delta.metrics.has_value()) {
+        w.key("ninfer_metrics");
+        obs::write_request_telemetry_json(w, *delta.metrics);
     }
     w.end_obj();
     out.append("\n\n");
@@ -1554,6 +1562,10 @@ std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
     w.end_arr();
     w.key("usage");
     write_usage_object(w, comp.usage);
+    if (comp.metrics.has_value()) {
+        w.key("ninfer_metrics");
+        obs::write_request_telemetry_json(w, *comp.metrics);
+    }
     w.end_obj();
     return out;
 }
@@ -1589,6 +1601,10 @@ std::string encode_openai_completions_response(const CanonicalCompletion& comp) 
     w.end_arr();
     w.key("usage");
     write_usage_object(w, comp.usage);
+    if (comp.metrics.has_value()) {
+        w.key("ninfer_metrics");
+        obs::write_request_telemetry_json(w, *comp.metrics);
+    }
     w.end_obj();
     return out;
 }
@@ -1726,6 +1742,10 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp,
     w.key("total_tokens");
     w.val_u64(static_cast<std::uint64_t>(comp.usage.prompt_tokens) + comp.usage.completion_tokens);
     w.end_obj();
+    if (comp.metrics.has_value()) {
+        w.key("ninfer_metrics");
+        obs::write_request_telemetry_json(w, *comp.metrics);
+    }
     w.end_obj();
     return out;
 }
@@ -1785,6 +1805,10 @@ std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) 
     }
     w.key("usage");
     write_usage_object(w, comp.usage, /*anthropic_style=*/true);
+    if (comp.metrics.has_value()) {
+        w.key("ninfer_metrics");
+        obs::write_request_telemetry_json(w, *comp.metrics);
+    }
     w.end_obj();
     return out;
 }
@@ -2118,8 +2142,18 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
     out.append("ninfer_kv_peak_utilization ").append(format_f64(snap.peak_kv_utilization)).push_back('\n');
 
     if (snap.has_engine_metrics) {
+        add_metric_u64("ninfer_requests_prefilling", "gauge", "Currently prefilling requests",
+                       snap.requests_prefilling);
+        add_metric_u64("ninfer_requests_decoding", "gauge", "Currently decoding requests",
+                       snap.requests_decoding);
+        add_metric_u64("ninfer_requests_promoting", "gauge", "Currently promoting requests from host tier",
+                       snap.requests_promoting);
         add_metric_u64("ninfer_queued_prefill_tokens", "gauge", "Uncomputed prompt tokens across queued/active requests",
                        snap.queued_prefill_tokens);
+        add_metric_u64("ninfer_committed_decode_tokens_total", "counter", "Total committed decode tokens (excluding prefill first token)",
+                       snap.committed_decode_tokens);
+        add_metric_u64("ninfer_decode_rounds_total", "counter", "Total decode and speculative verify rounds",
+                       snap.decode_rounds);
         add_metric_u64("ninfer_kv_device_used_bytes", "gauge", "Live device bytes used in unified KV/State context store",
                        snap.kv_device_used_bytes);
         add_metric_u64("ninfer_kv_device_usable_bytes", "gauge", "Total usable device bytes in unified KV/State context store",
@@ -2156,6 +2190,10 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
     }
 
     add_histogram("ninfer_ttft_seconds", "Time to first output token in seconds", snap.ttft_seconds);
+    if (snap.has_engine_metrics) {
+        add_histogram("ninfer_tpot_seconds", "Time per output token during decode in seconds",
+                      snap.tpot_seconds);
+    }
     add_histogram("ninfer_e2e_request_latency_seconds", "End-to-end request latency in seconds",
                   snap.e2e_latency_seconds);
 

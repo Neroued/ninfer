@@ -20,7 +20,8 @@ void write_part_position(Writer& w, std::string_view id) {
 
 void append_openai_chat_usage_chunk(std::string& out, std::string_view response_id,
                                     std::string_view model, std::int64_t created_ts,
-                                    const UsageStats& usage) {
+                                    const UsageStats& usage,
+                                    const std::optional<obs::RequestTelemetry>& metrics) {
     out.append("data: ");
     Writer w(out);
     w.begin_obj();
@@ -56,6 +57,10 @@ void append_openai_chat_usage_chunk(std::string& out, std::string_view response_
         w.end_obj();
     }
     w.end_obj();
+    if (metrics.has_value()) {
+        w.key("ninfer_metrics");
+        obs::write_request_telemetry_json(w, *metrics);
+    }
     w.end_obj();
     out.append("\n\n");
 }
@@ -306,9 +311,10 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
         }
         fin.finish_reason = eff_finish;
         append_openai_chat_sse_chunk(out, response_id_, model_, created_ts_, fin);
-        // D31: Emit dedicated usage chunk with empty choices[] when stream_options.include_usage=true!
-        if (include_usage_) {
-            append_openai_chat_usage_chunk(out, response_id_, model_, created_ts_, comp.usage);
+        // Emit dedicated usage/metrics chunk with empty choices[] when requested.
+        if (include_usage_ || comp.metrics.has_value()) {
+            append_openai_chat_usage_chunk(out, response_id_, model_, created_ts_, comp.usage,
+                                           comp.metrics);
         }
         append_openai_sse_done(out);
         break;
@@ -317,6 +323,7 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
         CanonicalStreamDelta fin;
         fin.finish_reason = eff_finish;
         if (include_usage_) fin.usage = comp.usage;
+        if (comp.metrics.has_value()) fin.metrics = comp.metrics;
         append_openai_completions_sse_chunk(out, response_id_, model_, created_ts_, fin);
         append_openai_sse_done(out);
         break;

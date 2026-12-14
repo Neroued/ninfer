@@ -266,22 +266,55 @@ public:
     std::vector<protocol::CanonicalStreamDelta>
     feed_tokens(std::span<const TokenId> tokens) override {
         if (matcher_.stopped() || tokens.empty()) return {};
-        std::string piece;
-        if (tok_) {
-            for (TokenId id : tokens) {
-                if (is_eos(id, eos_ids_)) break;
-                piece.append(utf8_dec_.feed_token(*tok_, id, /*skip_special_tokens=*/false));
-            }
-        } else {
-            for (TokenId id : tokens) {
-                if (is_eos(id, eos_ids_)) break;
-                if (id >= 0 && id <= 255) {
-                    const char ch = static_cast<char>(id);
-                    piece.append(utf8_dec_.feed_bytes(std::string_view(&ch, 1)));
+        if (!in_reasoning_) {
+            std::string piece;
+            if (tok_) {
+                for (TokenId id : tokens) {
+                    if (is_eos(id, eos_ids_)) break;
+                    piece.append(utf8_dec_.feed_token(*tok_, id, /*skip_special_tokens=*/false));
+                }
+            } else {
+                for (TokenId id : tokens) {
+                    if (is_eos(id, eos_ids_)) break;
+                    if (id >= 0 && id <= 255) {
+                        const char ch = static_cast<char>(id);
+                        piece.append(utf8_dec_.feed_bytes(std::string_view(&ch, 1)));
+                    }
                 }
             }
+            return feed_text(piece);
         }
-        return feed_text(piece);
+        std::vector<protocol::CanonicalStreamDelta> all_deltas;
+        for (TokenId id : tokens) {
+            if (matcher_.stopped() || is_eos(id, eos_ids_)) break;
+            const bool was_reasoning       = in_reasoning_;
+            const std::size_t prev_r_bytes = reasoning_.size();
+            std::string tok_piece;
+            if (tok_) {
+                tok_piece = utf8_dec_.feed_token(*tok_, id, /*skip_special_tokens=*/false);
+            } else if (id >= 0 && id <= 255) {
+                const char ch = static_cast<char>(id);
+                tok_piece     = utf8_dec_.feed_bytes(std::string_view(&ch, 1));
+            }
+            auto deltas = feed_text(tok_piece);
+            if (was_reasoning) {
+                if (in_reasoning_) {
+                    if (reasoning_.size() > prev_r_bytes) {
+                        reasoning_tokens_ += 1U + pending_think_tokens_;
+                        pending_think_tokens_ = 0U;
+                    } else {
+                        ++pending_think_tokens_;
+                    }
+                } else {
+                    if (reasoning_.size() > prev_r_bytes) {
+                        reasoning_tokens_ += pending_think_tokens_ > 0U ? pending_think_tokens_ : 1U;
+                    }
+                    pending_think_tokens_ = 0U;
+                }
+            }
+            for (auto& d : deltas) { all_deltas.push_back(std::move(d)); }
+        }
+        return all_deltas;
     }
 
     std::vector<protocol::CanonicalStreamDelta> feed_text(std::string_view text) override {
@@ -304,6 +337,8 @@ public:
             if (!think_pending_.empty()) {
                 emit_reasoning(std::exchange(think_pending_, {}));
             }
+            reasoning_tokens_ += pending_think_tokens_;
+            pending_think_tokens_ = 0U;
             return drain_deltas();
         }
 
@@ -355,6 +390,7 @@ public:
     }
     const std::string& accumulated_content() const noexcept override { return content_; }
     const std::string& accumulated_reasoning() const noexcept override { return reasoning_; }
+    std::uint32_t reasoning_tokens() const noexcept override { return reasoning_tokens_; }
     const std::vector<protocol::ToolCallRecord>& completed_tool_calls() const noexcept override {
         return completed_calls_;
     }
@@ -925,8 +961,10 @@ private:
     StopStringMatcher matcher_;
 
     QwenChatProtocol protocol_;
-    bool in_reasoning_             = false;
-    int strip_post_think_newlines_ = 0;
+    bool in_reasoning_                 = false;
+    std::uint32_t reasoning_tokens_    = 0;
+    std::uint32_t pending_think_tokens_ = 0;
+    int strip_post_think_newlines_     = 0;
     std::string think_pending_;
 
     std::shared_ptr<const Contract> contract_;

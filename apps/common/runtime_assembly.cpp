@@ -572,18 +572,21 @@ protocol::ToolStrictLevel parse_tool_strict_str(std::string_view lvl) {
 
 void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir) {
-    constexpr std::array<std::string_view, 21> kAllowedRoot = {
-        "topology_file", "log_level",           "family",     "instance_id",
-        "numeric_instance_id", "model_id",      "frontend_threads", "artifact",
-        "role",          "server",              "http",       "model",
-        "memory",        "engine",              "frontend",   "parallel",
-        "cluster",       "node_defaults",       "nodes",      "comm_backend",
-        "pd",
+    constexpr std::array<std::string_view, 23> kAllowedRoot = {
+        "topology_file", "log_level",           "log_format", "family",
+        "instance_id",   "numeric_instance_id", "model_id",   "frontend_threads",
+        "artifact",      "role",                "server",     "http",
+        "model",         "memory",              "engine",     "frontend",
+        "parallel",      "cluster",             "node_defaults", "nodes",
+        "comm_backend",  "pd",                  "observability",
     };
     root.reject_unknown_keys(kAllowedRoot);
 
     // Optional flat root keys (kept for concise single-node configs)
     if (root.contains("log_level")) { out.log_level = root.string_or("log_level", out.log_level); }
+    if (root.contains("log_format")) {
+        out.log_format = root.string_or("log_format", out.log_format);
+    }
     if (root.contains("family")) {
         out.family_override = root.string_or("family", out.family_override);
     }
@@ -807,6 +810,32 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         if (et.contains("spec_max_shrink")) {
             out.engine_overrides.spec_max_accept_to_shrink =
                 et.f64_or("spec_max_shrink", out.engine_overrides.spec_max_accept_to_shrink);
+        }
+    }
+
+    // [observability]
+    if (const auto obs_tbl = root.table("observability"); obs_tbl.valid()) {
+        constexpr std::array<std::string_view, 5> kAllowedObs = {
+            "log_level", "log_format", "status_interval", "log_requests", "always_return_metrics",
+        };
+        obs_tbl.reject_unknown_keys(kAllowedObs);
+        if (obs_tbl.contains("log_level")) {
+            out.log_level = obs_tbl.string_or("log_level", out.log_level);
+        }
+        if (obs_tbl.contains("log_format")) {
+            out.log_format = obs_tbl.string_or("log_format", out.log_format);
+        }
+        if (obs_tbl.contains("status_interval")) {
+            out.serving.status_log_interval_sec =
+                obs_tbl.u32_or("status_interval", out.serving.status_log_interval_sec);
+        }
+        if (obs_tbl.contains("log_requests")) {
+            out.serving.log_requests =
+                obs_tbl.bool_or("log_requests", out.serving.log_requests);
+        }
+        if (obs_tbl.contains("always_return_metrics")) {
+            out.serving.always_return_metrics =
+                obs_tbl.bool_or("always_return_metrics", out.serving.always_return_metrics);
         }
     }
 

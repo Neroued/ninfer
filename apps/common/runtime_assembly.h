@@ -75,8 +75,9 @@ struct ServeLaunchConfig {
     EngineRuntimeOverrides engine_overrides{};
     FrontendRuntimeOptions frontend_options{};
     std::string family_override;
-    std::string log_level = "info";
-    bool dry_run          = false;
+    std::string log_level  = "info";
+    std::string log_format = "pretty";
+    bool dry_run           = false;
 };
 
 // Parses unified serve.toml ([server]/[http], [model], [engine], [frontend], [parallel],

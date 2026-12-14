@@ -152,97 +152,34 @@ private:
     std::vector<std::uint64_t> loopback_done_;
 };
 
+bool header_requests_metrics(const net::HttpRequest& req) noexcept {
+    if (const auto v = req.header("x-ninfer-metrics"); v.has_value()) {
+        return *v == "1" || *v == "true" || *v == "TRUE" || *v == "yes";
+    }
+    return false;
+}
+
+std::string role_name(ServingRole r) {
+    switch (r) {
+    case ServingRole::PrefillOnly: return "prefill";
+    case ServingRole::DecodeOnly: return "decode";
+    case ServingRole::Unified: return "unified";
+    }
+    return "unified";
+}
+
 } // namespace
 
-
-struct StepTimingBucket {
-    std::uint64_t units               = 0;
-    std::uint64_t rows                = 0;
-    std::uint64_t input_tokens        = 0;
-    std::uint64_t scheduled_positions = 0;
-    std::uint64_t total_ns            = 0;
-    std::uint64_t busy_ns             = 0;
-    std::uint64_t last_done_ns        = 0;
-    std::uint64_t min_ns              = UINT64_MAX;
-    std::uint64_t max_ns              = 0;
-};
-
 struct ServeStepObserver final : public engine::StepObserver {
-    mutable std::mutex mu;
-    std::unordered_map<model::StepId, std::tuple<model::StepMode, std::uint32_t, std::uint32_t,
-                                                 std::uint32_t, std::uint64_t>>
-        in_flight;
-    StepTimingBucket prefill{};
-    StepTimingBucket decode{};
-    StepTimingBucket spec_verify{};
-    std::unordered_map<std::uint32_t, StepTimingBucket> decode_by_batch;
+    explicit ServeStepObserver(std::uint32_t max_batch_capacity) : table(max_batch_capacity) {}
 
-    static std::uint64_t now_ns() noexcept {
-        return static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
+    obs::StepMetricsTable table;
+
+    void on_step_committed(const obs::StepCommitRecord& record) override {
+        table.record_commit(record);
     }
 
-    void on_step_submitted(const model::CollectiveEnvelope& env) override {
-        model::StepMode mode = model::StepMode::Idle;
-        std::uint32_t rows   = 0;
-        std::uint32_t toks   = 0;
-        std::uint32_t pos    = 0;
-        for (const auto& cmd : env.replica_commands) {
-            if (cmd.mode == model::StepMode::Idle || cmd.mode == model::StepMode::ZeroSource) {
-                continue;
-            }
-            mode = cmd.mode;
-            rows += static_cast<std::uint32_t>(cmd.work.size());
-            for (const auto& w : cmd.work) {
-                if (w.kind == model::SequenceWorkKind::Prefill) {
-                    toks += w.token_count;
-                    pos += w.token_count;
-                } else {
-                    const std::uint32_t width =
-                        (cmd.mode == model::StepMode::SpeculativeVerify) ? cmd.verify_width : 1U;
-                    toks += width;
-                    pos += width;
-                }
-            }
-        }
-        std::lock_guard lk(mu);
-        in_flight[env.step_id] = {mode, rows, toks, pos, now_ns()};
-    }
-
-    void on_step_completed(const model::StepOutcome& outcome) override {
-        if (!outcome.tokens_ready) { return; }
-        std::lock_guard lk(mu);
-        const auto it = in_flight.find(outcome.step_id);
-        if (it == in_flight.end()) { return; }
-        const auto [mode, rows, toks, pos, start_ns] = it->second;
-        in_flight.erase(it);
-        const std::uint64_t done    = now_ns();
-        const std::uint64_t elapsed = (done >= start_ns) ? (done - start_ns) : 0ULL;
-        auto record = [&](StepTimingBucket& b) {
-            const std::uint64_t eff_start = std::max(start_ns, b.last_done_ns);
-            const std::uint64_t delta     = (done >= eff_start) ? (done - eff_start) : 0ULL;
-            b.last_done_ns                = std::max(b.last_done_ns, done);
-            b.units += 1;
-            b.rows += rows;
-            b.input_tokens += toks;
-            b.scheduled_positions += pos;
-            b.total_ns += elapsed;
-            b.busy_ns += delta;
-            b.min_ns = std::min(b.min_ns, elapsed);
-            b.max_ns = std::max(b.max_ns, elapsed);
-        };
-        if (mode == model::StepMode::Prefill) {
-            record(prefill);
-        } else if (mode == model::StepMode::SpeculativeVerify) {
-            record(spec_verify);
-            record(decode_by_batch[rows]);
-        } else if (mode == model::StepMode::Decode) {
-            record(decode);
-            record(decode_by_batch[rows]);
-        }
-    }
+    void on_preempt(model::RequestId, std::uint32_t) override { table.notify_preemption(); }
 };
 
 struct ServingRuntime::Impl {
@@ -264,14 +201,19 @@ struct ServingRuntime::Impl {
         std::deque<std::string> pending_writes;
         std::size_t pending_bytes          = 0;
         std::uint64_t backpressure_since_ns = 0;
-        std::uint64_t started_ns           = 0;
-        bool recorded_ttft                 = false;
-        bool headers_written               = false;
-        bool finish_pending                = false;
-        bool engine_done                   = false;
+        std::uint64_t received_ns           = 0;
+        std::uint64_t started_ns            = 0;
+        std::uint64_t first_token_ns        = 0;
+        std::string trace_id{};
+        bool return_metrics                 = false;
+        bool recorded_ttft                  = false;
+        bool headers_written                = false;
+        bool finish_pending                 = false;
+        bool engine_done                    = false;
 
         DirectRequestSession(model::RequestId id, protocol::CanonicalRequest req, std::string rid,
-                             std::int64_t ts, std::uint32_t pt, std::uint64_t start_ns,
+                             std::int64_t ts, std::uint32_t pt, std::uint64_t recv_ns,
+                             std::uint64_t submit_ns, std::string tid, bool want_metrics,
                              std::shared_ptr<net::ResponseStream> st,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
                              std::vector<net::HttpHeader> hdrs)
@@ -284,7 +226,10 @@ struct ServingRuntime::Impl {
               decoder(std::move(dec)),
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
               thdrs(std::move(hdrs)),
-              started_ns(start_ns) {}
+              received_ns(recv_ns),
+              started_ns(submit_ns),
+              trace_id(std::move(tid)),
+              return_metrics(want_metrics) {}
     };
 
     // Mux worker request session driven strictly on delivery_thread.
@@ -350,7 +295,19 @@ struct ServingRuntime::Impl {
     std::atomic<std::uint64_t> next_resp_id{1};
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
+    std::atomic<std::uint64_t> requests_completed{0};
+    std::atomic<std::uint64_t> requests_cancelled{0};
+    std::atomic<std::uint64_t> requests_failed{0};
     std::atomic<std::uint64_t> mux_requests_active{0};
+    std::atomic<double> lifetime_peak_kv_utilization{0.0};
+    std::uint64_t started_monotonic_ns{0};
+    mutable std::mutex boot_mu;
+    std::optional<obs::BootReport> boot_report;
+    mutable std::mutex window_mu;
+    obs::RollingWindow rolling_window{64};
+    std::uint64_t last_window_sample_ns    = 0;
+    std::uint64_t last_status_log_ns       = 0;
+    std::uint64_t last_status_completed    = 0;
     mutable std::mutex mux_drain_mu;
     std::condition_variable mux_drain_cv;
     mutable std::mutex step_ewma_mu;
@@ -359,6 +316,7 @@ struct ServingRuntime::Impl {
     mutable double observed_step_ms              = 5.0;
     std::atomic<std::uint64_t> tokens_generated{0};
     protocol::AtomicLatencyHistogram ttft_hist;
+    protocol::AtomicLatencyHistogram tpot_hist;
     protocol::AtomicLatencyHistogram e2e_hist;
     std::atomic<std::uint64_t> disconnect_rx{0};
 
@@ -538,12 +496,29 @@ struct ServingRuntime::Impl {
         return err;
     }
 
+    void observe_peak_kv(double util) noexcept {
+        double prev = lifetime_peak_kv_utilization.load(std::memory_order_relaxed);
+        while (util > prev && !lifetime_peak_kv_utilization.compare_exchange_weak(
+                                  prev, util, std::memory_order_relaxed)) {}
+    }
+
+    static std::uint32_t step_table_capacity(const ServingConfig& cfg) noexcept {
+        const std::uint32_t per_rep =
+            std::max<std::uint32_t>(1U, std::max(cfg.engine.scheduler.max_batch_size,
+                                                 cfg.engine.model_spec.max_batch_size));
+        const std::uint32_t reps = std::max<std::uint32_t>(
+            1U, static_cast<std::uint32_t>(cfg.engine.topology.config.dp_size) *
+                    std::max<std::uint32_t>(1U, cfg.engine.topology.config.adp_size));
+        return std::min<std::uint32_t>(4096U, std::max<std::uint32_t>(256U, per_rep * reps));
+    }
+
     Impl(ServingConfig cfg, model::ExecutionBackend& backend,
          std::unique_ptr<frontend::TextFrontend> fe, text::GrammarCompiler* gc,
          engine::TransferSubmitter* transfer)
         : config(std::move(cfg)),
           backend_ref(backend),
           default_transfer(transfer ? nullptr : std::make_unique<BackendTransferAdapter>(backend)),
+          step_observer(step_table_capacity(config)),
           engine_rt(make_rt_config(config), backend, gc,
                     transfer ? transfer : default_transfer.get(), &step_observer),
           frontend(std::move(fe)),
@@ -551,7 +526,8 @@ struct ServingRuntime::Impl {
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
                                         {},
-                                        {}}) {
+                                        {}}),
+          boot_report(config.boot_report) {
         engine_rt.set_event_callback([this](std::vector<engine::RequestDeltaEvent> evs) {
             if (evs.empty()) return;
             DeliveryItem item;
@@ -623,12 +599,11 @@ struct ServingRuntime::Impl {
                                          : snap.kv_pressure.total_host_avail_bytes;
         tel.peak_kv_utilization    = snap.kv_pressure.peak_utilization;
         {
-            std::uint64_t dec_units = 0, dec_busy_ns = 0;
-            {
-                std::lock_guard slk(step_observer.mu);
-                dec_units   = step_observer.decode.units + step_observer.spec_verify.units;
-                dec_busy_ns = step_observer.decode.busy_ns + step_observer.spec_verify.busy_ns;
-            }
+            const auto ssnap            = step_observer.table.snapshot();
+            const std::uint64_t dec_units =
+                ssnap.decode.steps + ssnap.speculative_verify.steps;
+            const std::uint64_t dec_busy_ns =
+                ssnap.decode.busy_cadence_ns + ssnap.speculative_verify.busy_cadence_ns;
             std::lock_guard lk(step_ewma_mu);
             if (dec_units > last_step_count_sample && dec_busy_ns >= last_step_sample_ns) {
                 const std::uint64_t du   = dec_units - last_step_count_sample;
@@ -763,14 +738,16 @@ struct ServingRuntime::Impl {
         }
         if (sess->stream->is_cancelled()) {
             if (!ev.finished) engine_rt.cancel(sess->req_id);
+            requests_cancelled.fetch_add(1, std::memory_order_relaxed);
             finish_direct_session(sess->req_id);
             return;
         }
 
         if (!ev.new_tokens.empty()) {
             if (!sess->recorded_ttft) {
-                sess->recorded_ttft = true;
-                if (now_ns >= sess->started_ns) { ttft_hist.observe_ns(now_ns - sess->started_ns); }
+                sess->recorded_ttft  = true;
+                sess->first_token_ns = now_ns;
+                if (now_ns >= sess->received_ns) { ttft_hist.observe_ns(now_ns - sess->received_ns); }
             }
             sess->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
             std::vector<protocol::CanonicalStreamDelta> deltas;
@@ -778,6 +755,9 @@ struct ServingRuntime::Impl {
                 deltas = sess->decoder->feed_tokens(ev.new_tokens);
             } catch (const std::exception& ex) {
                 if (!ev.finished) engine_rt.cancel(sess->req_id);
+                requests_failed.fetch_add(1, std::memory_order_relaxed);
+                log::warn("serve", std::string("decode_error during stream: ") + ex.what(),
+                          log::Context{{}, sess->req_id, -1});
                 if (!sess->headers_written) {
                     sess->stream->send_response(net::HttpResponse{
                         500, "application/json", sess->thdrs,
@@ -829,6 +809,11 @@ struct ServingRuntime::Impl {
 
         // Error finish MUST return HTTP 500 (never 200)!
         if (ev.finish_reason == engine::FinishReason::Error) {
+            requests_failed.fetch_add(1, std::memory_order_relaxed);
+            log::warn("serve",
+                      "engine_error: " + (ev.error.empty() ? std::string("unknown") : ev.error) +
+                          " (completion_tokens=" + std::to_string(sess->completion_toks) + ")",
+                      log::Context{{}, sess->req_id, -1});
             if (!sess->headers_written) {
                 sess->stream->send_response(net::HttpResponse{
                     500, "application/json", sess->thdrs,
@@ -848,6 +833,9 @@ struct ServingRuntime::Impl {
                 ev.finish_reason == engine::FinishReason::Length ||
                 ev.finish_reason == engine::FinishReason::Cancelled);
         } catch (const std::exception& ex) {
+            requests_failed.fetch_add(1, std::memory_order_relaxed);
+            log::warn("serve", std::string("decode_error during finish: ") + ex.what(),
+                      log::Context{{}, sess->req_id, -1});
             if (!sess->headers_written) {
                 sess->stream->send_response(net::HttpResponse{
                     500, "application/json", sess->thdrs,
@@ -898,13 +886,105 @@ struct ServingRuntime::Impl {
         if (sess->decoder->stopped_by_stop_string()) {
             comp.stop_sequence = sess->decoder->matched_stop_string();
         }
-        comp.usage = {sess->prompt_tokens, sess->completion_toks, 0, sess->cached_prompt_tokens};
+        const std::uint32_t reasoning_toks = sess->decoder->reasoning_tokens();
+        comp.usage = {sess->prompt_tokens, sess->completion_toks, reasoning_toks,
+                      sess->cached_prompt_tokens};
+
+        if (ev.finish_reason == engine::FinishReason::Cancelled) {
+            requests_cancelled.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            requests_completed.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        obs::RequestTelemetry req_metrics{};
+        req_metrics.request_id              = sess->req_id;
+        req_metrics.trace_id                = sess->trace_id;
+        req_metrics.model                   = sess->creq.model;
+        req_metrics.stream                  = sess->creq.stream;
+        req_metrics.http_status             = 200;
+        req_metrics.finish_reason           = comp.finish_reason;
+        req_metrics.prompt_tokens           = sess->prompt_tokens;
+        req_metrics.cached_prompt_tokens    = sess->cached_prompt_tokens;
+        req_metrics.completion_tokens       = sess->completion_toks;
+        req_metrics.reasoning_tokens        = reasoning_toks;
+        req_metrics.committed_decode_tokens =
+            sess->completion_toks > 1U ? (sess->completion_toks - 1U) : 0U;
+        req_metrics.preprocess_ns =
+            sess->started_ns >= sess->received_ns ? (sess->started_ns - sess->received_ns) : 0ULL;
+        req_metrics.e2e_ns =
+            now_ns >= sess->received_ns ? (now_ns - sess->received_ns) : 0ULL;
+
+        if (ev.metrics.has_value()) {
+            const auto& em                      = *ev.metrics;
+            req_metrics.replica_id              = em.replica_id;
+            req_metrics.computed_prefill_tokens = em.computed_prefill_tokens;
+            req_metrics.decode_rounds           = em.decode_rounds;
+            req_metrics.speculative_rounds      = em.speculative_rounds;
+            req_metrics.drafted_tokens          = em.drafted_tokens;
+            req_metrics.accepted_tokens         = em.accepted_tokens;
+            req_metrics.fallback_steps          = em.fallback_steps;
+            req_metrics.preemptions             = em.preemptions;
+            req_metrics.host_restores           = em.host_restores;
+            if (em.first_scheduled_ns >= em.arrival_ns && em.arrival_ns > 0U) {
+                req_metrics.queue_ns = em.first_scheduled_ns - em.arrival_ns;
+            }
+            if (em.prefill_done_ns >= em.first_scheduled_ns && em.first_scheduled_ns > 0U) {
+                req_metrics.prefill_ns = em.prefill_done_ns - em.first_scheduled_ns;
+            } else if (em.first_token_ns >= em.first_scheduled_ns && em.first_scheduled_ns > 0U) {
+                req_metrics.prefill_ns = em.first_token_ns - em.first_scheduled_ns;
+            }
+            const std::uint64_t ft_ns =
+                sess->first_token_ns > 0U ? sess->first_token_ns : em.first_token_ns;
+            if (ft_ns >= sess->received_ns && ft_ns > 0U) {
+                req_metrics.ttft_ns = ft_ns - sess->received_ns;
+            } else {
+                req_metrics.ttft_ns = req_metrics.e2e_ns;
+            }
+            if (req_metrics.committed_decode_tokens > 0U) {
+                const std::uint64_t end_ns = em.finished_ns > 0U ? em.finished_ns : now_ns;
+                const std::uint64_t base_ns =
+                    em.first_token_ns > 0U ? em.first_token_ns : sess->first_token_ns;
+                if (end_ns >= base_ns && base_ns > 0U) {
+                    req_metrics.decode_ns = end_ns - base_ns;
+                }
+            }
+        } else {
+            req_metrics.computed_prefill_tokens =
+                sess->prompt_tokens >= sess->cached_prompt_tokens
+                    ? (sess->prompt_tokens - sess->cached_prompt_tokens)
+                    : 0U;
+            req_metrics.ttft_ns =
+                (sess->first_token_ns >= sess->received_ns && sess->first_token_ns > 0U)
+                    ? (sess->first_token_ns - sess->received_ns)
+                    : req_metrics.e2e_ns;
+            if (req_metrics.committed_decode_tokens > 0U && sess->first_token_ns > 0U &&
+                now_ns >= sess->first_token_ns) {
+                req_metrics.decode_ns = now_ns - sess->first_token_ns;
+            }
+        }
+
+        if (ev.finish_reason != engine::FinishReason::Cancelled) {
+            e2e_hist.observe_ns(req_metrics.e2e_ns);
+            if (req_metrics.committed_decode_tokens > 0U && req_metrics.decode_ns > 0U) {
+                tpot_hist.observe_ns(req_metrics.decode_ns / req_metrics.committed_decode_tokens);
+            }
+        }
+
+        if (sess->return_metrics || config.always_return_metrics) {
+            comp.metrics = req_metrics;
+        }
+
+        if (config.log_requests || log::level() <= log::Level::Debug) {
+            const log::Level lvl = config.log_requests ? log::Level::Info : log::Level::Debug;
+            const std::string_view log_trace =
+                (log::format() == log::Format::Json || log::level() <= log::Level::Debug)
+                    ? std::string_view(req_metrics.trace_id)
+                    : std::string_view{};
+            log::emit(lvl, "serve", obs::format_request_log_pretty(req_metrics),
+                      log::Context{log_trace, req_metrics.request_id, -1});
+        }
 
         protocol::store_response(response_store, sess->creq, comp, sess->emitter.response_output());
-
-        if (ev.finish_reason != engine::FinishReason::Cancelled && now_ns >= sess->started_ns) {
-            e2e_hist.observe_ns(now_ns - sess->started_ns);
-        }
 
         if (sess->creq.stream) {
             std::string fin_buf;
@@ -1248,6 +1328,73 @@ struct ServingRuntime::Impl {
                     broadcast_mux_control(net::MuxTag::TelemetryDelta, wire);
                 }
             }
+
+            // 1-second rolling window sampling + active-traffic periodic status heartbeat.
+            constexpr std::uint64_t kWindowSampleNs = 1'000'000'000ULL;
+            if (now_ns - last_window_sample_ns >= kWindowSampleNs) {
+                last_window_sample_ns = now_ns;
+                const auto esnap      = engine_rt.snapshot();
+                const auto ssnap      = step_observer.table.snapshot();
+                const auto& es        = esnap.engine_stats;
+                obs::WindowSample ws{};
+                ws.monotonic_ns            = now_ns;
+                ws.computed_prefill_tokens = es.computed_prefill_tokens;
+                ws.reused_prompt_tokens    = es.reused_prompt_tokens;
+                ws.committed_decode_tokens = es.committed_decode_tokens;
+                ws.decode_steps            = ssnap.decode.steps + ssnap.speculative_verify.steps;
+                ws.decode_rows             = ssnap.decode.rows + ssnap.speculative_verify.rows;
+                ws.decode_busy_ns =
+                    ssnap.decode.busy_cadence_ns + ssnap.speculative_verify.busy_cadence_ns;
+                ws.spec_drafts_proposed = es.speculative_drafts_proposed;
+                ws.spec_drafts_accepted = es.speculative_drafts_accepted;
+                ws.spec_rounds          = ssnap.speculative_verify.rows;
+                obs::WindowRates rates{};
+                {
+                    std::lock_guard wlk(window_mu);
+                    rolling_window.record(ws);
+                    rates = rolling_window.rates(
+                        std::max<std::uint32_t>(1U, config.status_log_interval_sec));
+                }
+
+                const double sample_kv_util =
+                    esnap.kv_pressure.total_usable_bytes > 0U
+                        ? (static_cast<double>(esnap.kv_pressure.total_live_bytes) /
+                           static_cast<double>(esnap.kv_pressure.total_usable_bytes))
+                        : 0.0;
+                observe_peak_kv(std::max(sample_kv_util, esnap.kv_pressure.peak_utilization));
+
+                if (config.status_log_interval_sec > 0U) {
+                    const std::uint64_t hb_iv_ns =
+                        static_cast<std::uint64_t>(config.status_log_interval_sec) *
+                        1'000'000'000ULL;
+                    if (now_ns - last_status_log_ns >= hb_iv_ns) {
+                        last_status_log_ns = now_ns;
+                        const std::uint64_t cmp =
+                            requests_completed.load(std::memory_order_relaxed);
+                        const bool has_activity =
+                            es.active_requests > 0U || es.queued_requests > 0U ||
+                            cmp != last_status_completed;
+                        last_status_completed = cmp;
+                        if (has_activity) {
+                            obs::HeartbeatSnapshot hb{};
+                            hb.running_requests    = es.active_requests;
+                            hb.prefilling_requests = es.prefilling_requests;
+                            hb.decoding_requests   = es.decoding_requests;
+                            hb.queued_requests     = es.queued_requests;
+                            hb.window              = rates;
+                            hb.arena_live_bytes    = esnap.kv_pressure.total_live_bytes;
+                            hb.arena_usable_bytes  = esnap.kv_pressure.total_usable_bytes;
+                            hb.kv_utilization      = esnap.kv_pressure.total_usable_bytes > 0U
+                                                         ? (static_cast<double>(esnap.kv_pressure.total_live_bytes) /
+                                                            static_cast<double>(esnap.kv_pressure.total_usable_bytes))
+                                                         : 0.0;
+                            hb.speculative_enabled = config.engine.scheduler.speculative.enabled &&
+                                                     config.engine.model_spec.max_draft_tokens > 0U;
+                            log::info("engine", obs::format_heartbeat_pretty(hb));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1271,9 +1418,40 @@ struct ServingRuntime::Impl {
         if (req.method == "GET" && req.path == "/ready") {
             const auto snap     = engine_rt.snapshot();
             const bool is_ready = snap.healthy && !draining.load(std::memory_order_acquire);
-            stream->send_response(net::HttpResponse{
-                is_ready ? 200 : 503, "application/json", trace_headers(req),
-                is_ready ? R"({"ready":true})" : R"({"ready":false})"});
+            std::string body;
+            json::Writer w(body);
+            w.begin_obj();
+            w.key("ready");
+            w.val_bool(is_ready);
+            w.key("role");
+            w.val_str(role_name(snap.role));
+            w.key("draining");
+            w.val_bool(draining.load(std::memory_order_acquire));
+            w.end_obj();
+            stream->send_response(
+                net::HttpResponse{is_ready ? 200 : 503, "application/json", trace_headers(req),
+                                  std::move(body)});
+            return;
+        }
+        if (req.method == "GET" && req.path == "/v1/system/info") {
+            std::optional<obs::BootReport> br;
+            {
+                std::lock_guard lk(boot_mu);
+                br = boot_report;
+            }
+            if (!br.has_value()) {
+                obs::BootReport fallback{};
+                fallback.instance_id        = config.instance_id;
+                fallback.model_id           = config.model_id;
+                fallback.role               = role_name(engine_rt.snapshot().role);
+                fallback.listen_host        = config.http.bind_host;
+                fallback.listen_port        = http ? http->port() : config.http.port;
+                fallback.max_batch_size     = config.engine.scheduler.max_batch_size;
+                fallback.max_context_tokens = config.engine.model_spec.max_context_tokens;
+                br                          = std::move(fallback);
+            }
+            stream->send_response(net::HttpResponse{200, "application/json", trace_headers(req),
+                                                    obs::encode_boot_report_json(*br)});
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
@@ -1291,8 +1469,13 @@ struct ServingRuntime::Impl {
             snap.requests_total             = requests_total.load(std::memory_order_relaxed);
             snap.requests_active            = requests_active.load(std::memory_order_relaxed);
             snap.requests_queued            = esnap.engine_stats.queued_requests;
+            snap.requests_prefilling        = esnap.engine_stats.prefilling_requests;
+            snap.requests_decoding          = esnap.engine_stats.decoding_requests;
+            snap.requests_promoting         = esnap.engine_stats.promoting_requests;
             snap.queued_prefill_tokens      = esnap.engine_stats.queued_prefill_tokens;
             snap.tokens_generated_total     = tokens_generated.load(std::memory_order_relaxed);
+            snap.committed_decode_tokens    = esnap.engine_stats.committed_decode_tokens;
+            snap.decode_rounds              = esnap.engine_stats.decode_rounds;
             snap.prompt_tokens_computed     = esnap.engine_stats.computed_prefill_tokens;
             snap.prompt_tokens_reused       = esnap.engine_stats.reused_prompt_tokens;
             snap.preemptions_total          = esnap.engine_stats.preemptions;
@@ -1312,112 +1495,213 @@ struct ServingRuntime::Impl {
             snap.pd_bytes_imported              = esnap.pd_stats.bytes_imported;
             snap.pd_pull_duration_seconds_total = esnap.pd_stats.pull_duration_ms_total * 1e-3;
             snap.ttft_seconds               = ttft_hist.snapshot();
+            snap.tpot_seconds               = tpot_hist.snapshot();
             snap.e2e_latency_seconds        = e2e_hist.snapshot();
             stream->send_response(net::HttpResponse{
                 200, "text/plain; version=0.0.4", trace_headers(req),
                 protocol::render_prometheus_metrics(snap)});
             return;
         }
-        if (req.method == "GET" && (req.path == "/stats" || req.path == "/monitor/snapshot")) {
-            const auto esnap = engine_rt.snapshot();
-            const auto& es   = esnap.engine_stats;
-            const auto& kvp  = esnap.kv_pressure;
-            StepTimingBucket pf{}, dc{}, sv{};
-            std::vector<std::pair<std::uint32_t, StepTimingBucket>> by_b;
-            std::size_t in_flight_n = 0;
+        if (req.method == "GET" && req.path == "/stats") {
+            const std::uint64_t now_ns = steady_now_ns();
+            const auto esnap           = engine_rt.snapshot();
+            const auto ssnap           = step_observer.table.snapshot();
+            const auto& es             = esnap.engine_stats;
+            const auto& kvp            = esnap.kv_pressure;
+            const auto& pds            = esnap.pd_stats;
+            obs::WindowRates w10{};
             {
-                std::lock_guard lk(step_observer.mu);
-                pf          = step_observer.prefill;
-                dc          = step_observer.decode;
-                sv          = step_observer.spec_verify;
-                in_flight_n = step_observer.in_flight.size();
-                for (const auto& [b, tb] : step_observer.decode_by_batch) {
-                    by_b.push_back({b, tb});
-                }
+                std::lock_guard wlk(window_mu);
+                w10 = rolling_window.rates(10U);
             }
-            std::sort(by_b.begin(), by_b.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            auto bucket_json = [](const StepTimingBucket& b) -> std::string {
-                const double mean_ms =
-                    b.units > 0 ? (static_cast<double>(b.total_ns) / 1.0e6 / b.units) : 0.0;
-                const std::uint64_t mn = b.units > 0 ? b.min_ns : 0;
-                return std::string("{\"units\":") + std::to_string(b.units) +
-                       ",\"rows\":" + std::to_string(b.rows) +
-                       ",\"input_tokens\":" + std::to_string(b.input_tokens) +
-                       ",\"scheduled_positions\":" + std::to_string(b.scheduled_positions) +
-                       ",\"latency_bins\":[0],\"result\":{\"total_ns\":" +
-                       std::to_string(b.total_ns) +
-                       "},\"resolution\":{\"total_ns\":0},\"retirement\":{\"total_ns\":0},"
-                       "\"total\":{\"total_ns\":" +
-                       std::to_string(b.total_ns) + ",\"min_ns\":" + std::to_string(mn) +
-                       ",\"max_ns\":" + std::to_string(b.max_ns) +
-                       "},\"mean_ms\":" + std::to_string(mean_ms) + "}";
-            };
-            const std::uint64_t req_tot = requests_total.load(std::memory_order_relaxed);
-            const std::uint64_t req_act = requests_active.load(std::memory_order_relaxed);
-            const std::uint64_t req_cmp = req_tot >= req_act ? (req_tot - req_act) : 0ULL;
-            const double prefill_ms     = static_cast<double>(pf.busy_ns) / 1.0e6;
-            const double decode_ms      = static_cast<double>(dc.busy_ns + sv.busy_ns) / 1.0e6;
-            const double spec_acc_rate =
-                es.speculative_drafts_proposed > 0
-                    ? static_cast<double>(es.speculative_drafts_accepted) /
-                          static_cast<double>(es.speculative_drafts_proposed)
+            std::optional<obs::BootReport> br;
+            {
+                std::lock_guard blk(boot_mu);
+                br = boot_report;
+            }
+            const double uptime_s =
+                (started_monotonic_ns > 0U && now_ns >= started_monotonic_ns)
+                    ? (static_cast<double>(now_ns - started_monotonic_ns) / 1.0e9)
                     : 0.0;
-            std::string by_b_json = "[";
-            for (std::size_t i = 0; i < by_b.size(); ++i) {
-                if (i > 0) by_b_json += ",";
-                auto bj = bucket_json(by_b[i].second);
-                by_b_json += "{\"batch\":" + std::to_string(by_b[i].first) + "," + bj.substr(1);
+            const double kv_util =
+                kvp.total_usable_bytes > 0U
+                    ? (static_cast<double>(kvp.total_live_bytes) /
+                       static_cast<double>(kvp.total_usable_bytes))
+                    : 0.0;
+            observe_peak_kv(std::max(kv_util, kvp.peak_utilization));
+            const double lifetime_peak_kv =
+                lifetime_peak_kv_utilization.load(std::memory_order_relaxed);
+            const double spec_acc =
+                es.speculative_drafts_proposed > 0U
+                    ? (static_cast<double>(es.speculative_drafts_accepted) /
+                       static_cast<double>(es.speculative_drafts_proposed))
+                    : 0.0;
+
+            std::string out;
+            out.reserve(2048);
+            json::Writer w(out);
+            w.begin_obj();
+            w.key("schema_version");
+            w.val_u64(2);
+            w.key("monotonic_ns");
+            w.val_u64(now_ns);
+            w.key("uptime_seconds");
+            w.val_f64(uptime_s);
+
+            w.key("instance");
+            w.begin_obj();
+            w.key("id");
+            w.val_str(config.instance_id);
+            w.key("model");
+            w.val_str(config.model_id);
+            w.key("role");
+            w.val_str(role_name(esnap.role));
+            w.key("healthy");
+            w.val_bool(esnap.healthy);
+            w.key("draining");
+            w.val_bool(draining.load(std::memory_order_acquire));
+            w.end_obj();
+
+            w.key("memory");
+            w.begin_obj();
+            if (br.has_value()) {
+                w.key("device_total_bytes");
+                w.val_u64(br->device_total_bytes);
+                w.key("device_free_post_boot_bytes");
+                w.val_u64(br->device_free_post_boot_bytes);
+                w.key("kv_capacity_tokens_peak");
+                w.val_u64(br->kv_capacity_tokens_peak);
+                w.key("kv_capacity_tokens_at_max_batch");
+                w.val_u64(br->kv_capacity_tokens_at_max_batch);
             }
-            by_b_json += "]";
-            std::string out =
-                std::string("{\"server_instance_id\":\"") + config.instance_id +
-                "\",\"model_id\":\"" + config.model_id +
-                "\",\"prefill_tokens\":" + std::to_string(es.computed_prefill_tokens) +
-                ",\"prefill_ms\":" + std::to_string(prefill_ms) +
-                ",\"decode_tokens\":" + std::to_string(es.committed_decode_tokens) +
-                ",\"decode_ms\":" + std::to_string(decode_ms) +
-                ",\"reused_prompt_tokens\":" + std::to_string(es.reused_prompt_tokens) +
-                ",\"spec_proposed\":" + std::to_string(es.speculative_drafts_proposed) +
-                ",\"spec_accepted\":" + std::to_string(es.speculative_drafts_accepted) +
-                ",\"spec_accept_rate\":" + std::to_string(spec_acc_rate) +
-                ",\"kv_utilization\":" + std::to_string(kvp.peak_utilization) +
-                ",\"requests_total\":" + std::to_string(req_tot) +
-                ",\"requests_active\":" + std::to_string(req_act) +
-                ",\"requests_completed\":" + std::to_string(req_cmp) +
-                ",\"engine\":{\"execution_latency_bounds_ns\":[1000000000],"
-                "\"in_flight\":" + std::string(in_flight_n > 0 ? "[{}]" : "[]") +
-                ",\"requests\":" + std::string(req_act > 0 ? "[{}]" : "[]") +
-                ",\"runtime\":{\"requests\":{\"total\":" + std::to_string(req_tot) +
-                ",\"active\":" + std::to_string(req_act) +
-                ",\"completed\":" + std::to_string(req_cmp) +
-                "},\"computed_prefill_tokens\":" + std::to_string(es.computed_prefill_tokens) +
-                ",\"committed_decode_tokens\":" + std::to_string(es.committed_decode_tokens) +
-                ",\"decode_rounds\":" + std::to_string(es.decode_rounds) +
-                ",\"decode_row_rounds\":" + std::to_string(dc.rows + sv.rows) +
-                ",\"reused_prompt_tokens\":" + std::to_string(es.reused_prompt_tokens) +
-                ",\"preemptions\":" + std::to_string(es.preemptions) +
-                ",\"hybrid_domain_steps\":" + std::to_string(es.hybrid_domain_steps) +
-                ",\"zero_source_commands\":" + std::to_string(es.zero_source_commands) +
-                ",\"checkpoints_published\":" + std::to_string(es.checkpoints_published) +
-                ",\"overlap_checkpoints_captured\":" + std::to_string(es.overlap_checkpoints_captured) +
-                ",\"spec_checkpoints_captured\":" + std::to_string(es.spec_checkpoints_captured) +
-                ",\"rolling_tail_captures\":" + std::to_string(es.rolling_tail_captures) +
-                ",\"host_demotions_started\":" + std::to_string(es.host_demotions_started) +
-                ",\"host_demotions_completed\":" + std::to_string(es.host_demotions_completed) +
-                ",\"host_promotions_started\":" + std::to_string(es.host_promotions_started) +
-                ",\"host_promotions_completed\":" + std::to_string(es.host_promotions_completed) +
-                ",\"host_promotions_coalesced\":" + std::to_string(es.host_promotions_coalesced) +
-                ",\"host_promotions_skipped_cost\":" + std::to_string(es.host_promotions_skipped_cost) +
-                ",\"snapshot_restores\":0,\"replay_restores\":0},"
-                "\"executions\":{\"prefill\":" + bucket_json(pf) +
-                ",\"decode\":" + bucket_json(dc) +
-                ",\"spec_verify\":" + bucket_json(sv) +
-                "},\"decode_by_batch\":" + by_b_json +
-                ",\"ranks\":[{\"rank\":0,\"gpu_intervals\":{\"total_ns\":0},"
-                "\"attention_work\":{\"total_ns\":0},"
-                "\"communication_eager\":{\"total_ns\":0},"
-                "\"communication_graph\":{\"total_ns\":0}}]}}";
+            w.key("arena_usable_bytes");
+            w.val_u64(kvp.total_usable_bytes);
+            w.key("arena_live_bytes");
+            w.val_u64(kvp.total_live_bytes);
+            w.key("arena_available_bytes");
+            w.val_u64(kvp.total_avail_bytes);
+            w.key("arena_evictable_bytes");
+            w.val_u64(kvp.total_evictable_bytes);
+            w.key("host_available_bytes");
+            w.val_u64(kvp.total_host_avail_bytes);
+            w.key("kv_utilization");
+            w.val_f64(kv_util);
+            w.key("peak_kv_utilization");
+            w.val_f64(lifetime_peak_kv);
+            w.key("bottleneck_replica_id");
+            w.val_u64(kvp.bottleneck_replica_id);
+            w.end_obj();
+
+            w.key("requests");
+            w.begin_obj();
+            w.key("active");
+            w.val_u64(es.active_requests);
+            w.key("queued");
+            w.val_u64(es.queued_requests);
+            w.key("prefilling");
+            w.val_u64(es.prefilling_requests);
+            w.key("decoding");
+            w.val_u64(es.decoding_requests);
+            w.key("promoting");
+            w.val_u64(es.promoting_requests);
+            w.key("queued_prefill_tokens");
+            w.val_u64(es.queued_prefill_tokens);
+            w.key("total");
+            w.val_u64(requests_total.load(std::memory_order_relaxed));
+            w.key("completed");
+            w.val_u64(requests_completed.load(std::memory_order_relaxed));
+            w.key("cancelled");
+            w.val_u64(requests_cancelled.load(std::memory_order_relaxed));
+            w.key("failed");
+            w.val_u64(requests_failed.load(std::memory_order_relaxed));
+            w.end_obj();
+
+            w.key("totals");
+            w.begin_obj();
+            w.key("computed_prefill_tokens");
+            w.val_u64(es.computed_prefill_tokens);
+            w.key("reused_prompt_tokens");
+            w.val_u64(es.reused_prompt_tokens);
+            w.key("committed_decode_tokens");
+            w.val_u64(es.committed_decode_tokens);
+            w.key("decode_rounds");
+            w.val_u64(es.decode_rounds);
+            w.key("decode_row_rounds");
+            w.val_u64(ssnap.decode.rows + ssnap.speculative_verify.rows);
+            w.key("speculative_drafts_proposed");
+            w.val_u64(es.speculative_drafts_proposed);
+            w.key("speculative_drafts_accepted");
+            w.val_u64(es.speculative_drafts_accepted);
+            w.key("speculative_acceptance_rate");
+            w.val_f64(spec_acc);
+            w.key("preemptions");
+            w.val_u64(es.preemptions);
+            w.key("optimistic_rollbacks");
+            w.val_u64(es.optimistic_rollbacks);
+            w.key("hybrid_domain_steps");
+            w.val_u64(es.hybrid_domain_steps);
+            w.key("zero_source_commands");
+            w.val_u64(es.zero_source_commands);
+            w.end_obj();
+
+            w.key("window_10s");
+            w.begin_obj();
+            w.key("window_seconds");
+            w.val_f64(w10.window_seconds);
+            w.key("prefill_tokens_per_second");
+            w.val_f64(w10.prefill_tokens_per_second);
+            w.key("decode_tokens_per_second");
+            w.val_f64(w10.decode_tokens_per_second);
+            w.key("average_batch");
+            w.val_f64(w10.average_batch);
+            w.key("step_cadence_ms");
+            w.val_f64(w10.step_cadence_ms);
+            w.key("speculative_acceptance");
+            w.val_f64(w10.speculative_acceptance);
+            w.key("tokens_per_round");
+            w.val_f64(w10.tokens_per_round);
+            w.key("prefix_cache_hit_rate");
+            w.val_f64(w10.prefix_cache_hit_rate);
+            w.end_obj();
+
+            w.key("steps");
+            obs::write_step_metrics_json(w, ssnap);
+
+            w.key("host_cache");
+            w.begin_obj();
+            w.key("demotions_started");
+            w.val_u64(es.host_demotions_started);
+            w.key("demotions_completed");
+            w.val_u64(es.host_demotions_completed);
+            w.key("promotions_started");
+            w.val_u64(es.host_promotions_started);
+            w.key("promotions_completed");
+            w.val_u64(es.host_promotions_completed);
+            w.key("promotions_coalesced");
+            w.val_u64(es.host_promotions_coalesced);
+            w.key("promotions_skipped_cost");
+            w.val_u64(es.host_promotions_skipped_cost);
+            w.end_obj();
+
+            w.key("pd");
+            w.begin_obj();
+            w.key("active_export_leases");
+            w.val_u64(pds.active_export_leases);
+            w.key("active_imports");
+            w.val_u64(pds.active_imports);
+            w.key("expired_export_leases");
+            w.val_u64(pds.expired_export_leases);
+            w.key("quarantined_peers");
+            w.val_u64(pds.quarantined_peers);
+            w.key("imports_completed");
+            w.val_u64(pds.imports_completed);
+            w.key("transfer_timeouts");
+            w.val_u64(pds.transfer_timeouts);
+            w.key("bytes_imported");
+            w.val_u64(pds.bytes_imported);
+            w.end_obj();
+
+            w.end_obj();
             stream->send_response(
                 net::HttpResponse{200, "application/json", trace_headers(req), std::move(out)});
             return;
@@ -1528,7 +1812,10 @@ struct ServingRuntime::Impl {
 
     void prepare_and_submit_direct(net::HttpRequest http_req,
                                    std::shared_ptr<net::ResponseStream> stream) {
-        const auto thdrs = trace_headers(http_req);
+        const std::uint64_t received_ns = steady_now_ns();
+        const bool want_metrics         = header_requests_metrics(http_req);
+        const std::string trace_id      = http_req.trace.traceparent;
+        const auto thdrs                = trace_headers(http_req);
         const bool count_only = protocol::is_input_count_path(http_req.path);
         protocol::CanonicalRequest creq;
         try {
@@ -1634,8 +1921,8 @@ struct ServingRuntime::Impl {
         rspec.arrival_ns               = arrival_ns;
 
         auto sess = std::make_shared<DirectRequestSession>(
-            eng_id, std::move(creq), resp_id, now_ts, prompt_n, arrival_ns, stream,
-            std::move(decoder), thdrs);
+            eng_id, std::move(creq), resp_id, now_ts, prompt_n, received_ns, arrival_ns, trace_id,
+            want_metrics, stream, std::move(decoder), thdrs);
 
         // Register session on delivery_thread BEFORE submitting to EngineRuntime!
         DeliveryItem reg;
@@ -2418,7 +2705,10 @@ ServingRuntime::~ServingRuntime() { stop(); }
 
 void ServingRuntime::start() {
     impl_->stop_flag.store(false, std::memory_order_release);
-    impl_->delivery_thread = std::thread([this]() { impl_->delivery_loop(); });
+    impl_->started_monotonic_ns  = steady_now_ns();
+    impl_->last_window_sample_ns = impl_->started_monotonic_ns;
+    impl_->last_status_log_ns    = impl_->started_monotonic_ns;
+    impl_->delivery_thread       = std::thread([this]() { impl_->delivery_loop(); });
     impl_->engine_rt.start();
     impl_->http->start();
 }
@@ -2492,6 +2782,33 @@ engine::PdStats ServingRuntime::pd_stats() const noexcept {
 
 engine::EngineStats ServingRuntime::engine_stats() const noexcept {
     return impl_->engine_rt.snapshot().engine_stats;
+}
+
+obs::ShutdownSummary ServingRuntime::shutdown_summary() const {
+    const std::uint64_t now_ns = steady_now_ns();
+    const auto esnap           = impl_->engine_rt.snapshot();
+    obs::ShutdownSummary out{};
+    if (impl_->started_monotonic_ns > 0U && now_ns >= impl_->started_monotonic_ns) {
+        out.uptime_seconds =
+            static_cast<double>(now_ns - impl_->started_monotonic_ns) / 1.0e9;
+    }
+    out.completed_requests      = impl_->requests_completed.load(std::memory_order_relaxed);
+    out.cancelled_requests      = impl_->requests_cancelled.load(std::memory_order_relaxed);
+    out.failed_requests         = impl_->requests_failed.load(std::memory_order_relaxed);
+    out.computed_prefill_tokens = esnap.engine_stats.computed_prefill_tokens;
+    out.committed_decode_tokens = esnap.engine_stats.committed_decode_tokens;
+    out.spec_drafts_proposed    = esnap.engine_stats.speculative_drafts_proposed;
+    out.spec_drafts_accepted    = esnap.engine_stats.speculative_drafts_accepted;
+    out.peak_kv_utilization =
+        std::max(impl_->lifetime_peak_kv_utilization.load(std::memory_order_relaxed),
+                 esnap.kv_pressure.peak_utilization);
+    out.preemptions             = esnap.engine_stats.preemptions;
+    return out;
+}
+
+void ServingRuntime::set_boot_report(obs::BootReport report) {
+    std::lock_guard lk(impl_->boot_mu);
+    impl_->boot_report = std::move(report);
 }
 
 } // namespace ninfer::serve

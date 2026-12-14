@@ -68,6 +68,7 @@ void print_usage() {
                  "  --mux-conns <n>                Mux TCP connections per worker (default: 2)\n"
                  "  --standby                      Start in Standby HA role\n"
                  "  --log-level <lvl>              trace | debug | info | warn | error\n"
+                 "  --log-format <fmt>             pretty | json (default: pretty)\n"
                  "  --dry-run                      Validate config and print summary\n"
                  "  --help                         Show this help message\n");
 }
@@ -82,8 +83,9 @@ int main(int argc, char** argv) {
     cfg.http.port      = 8080;
     std::string family = "qwen";
     std::string config_path;
-    std::string log_level = "info";
-    bool dry_run          = false;
+    std::string log_level  = "info";
+    std::string log_format = "pretty";
+    bool dry_run           = false;
     std::vector<ninfer::router::DiscoveredEndpoint> workers;
 
     for (int i = 1; i < argc; ++i) {
@@ -98,8 +100,9 @@ int main(int argc, char** argv) {
     try {
         if (!config_path.empty()) {
             const auto root = ninfer::config::ConfigNode::load_file(config_path);
-            constexpr std::array<std::string_view, 15> kAllowedRoot = {
+            constexpr std::array<std::string_view, 16> kAllowedRoot = {
                 "log_level",
+                "log_format",
                 "family",
                 "model_id",
                 "frontend_threads",
@@ -117,6 +120,7 @@ int main(int argc, char** argv) {
             };
             root.reject_unknown_keys(kAllowedRoot);
             log_level            = root.string_or("log_level", log_level);
+            log_format           = root.string_or("log_format", log_format);
             family               = root.string_or("family", family);
             cfg.model_id         = root.string_or("model_id", cfg.model_id);
             cfg.frontend_threads = root.u32_or("frontend_threads", cfg.frontend_threads);
@@ -193,6 +197,8 @@ int main(int argc, char** argv) {
                 cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
             } else if (arg == "--log-level" && i + 1 < argc) {
                 log_level = argv[++i];
+            } else if (arg == "--log-format" && i + 1 < argc) {
+                log_format = argv[++i];
             } else if (arg == "--dry-run") {
                 dry_run = true;
             } else if (arg == "--worker" && i + 1 < argc) {
@@ -204,6 +210,7 @@ int main(int argc, char** argv) {
         }
 
         ninfer::log::set_level(ninfer::log::parse_level(log_level));
+        ninfer::log::set_format(ninfer::log::parse_format(log_format));
         if (dry_run) {
             std::fprintf(stdout,
                          "=== Effective ninfer-router Configuration ===\n"
@@ -244,14 +251,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    ninfer::log::info("ninfer-router", "listening on " + cfg.http.bind_host + ":" +
-                                           std::to_string(router.port()) +
-                                           " (model=" + cfg.model_id + ", pure-CPU)");
+    ninfer::log::info("router", "Ready — listening on http://" + cfg.http.bind_host + ":" +
+                                    std::to_string(router.port()) +
+                                    " (model=" + cfg.model_id + ", pure-CPU)");
 
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    ninfer::log::info("ninfer-router", "shutdown signal received; draining active requests");
+    ninfer::log::info("router", "Shutdown signal received; draining active requests...");
     router.begin_drain();
     (void)router.wait_drained(std::chrono::seconds(5));
     router.stop();
+    ninfer::log::info("router", "Shutdown completed");
     return 0;
 }

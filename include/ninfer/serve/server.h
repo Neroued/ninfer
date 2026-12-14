@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/telemetry.h"
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/engine.h"
 #include "ninfer/frontend/frontend.h"
@@ -25,6 +26,10 @@ struct ServingConfig {
     std::size_t frontend_queue_capacity   = 1024;
     std::uint32_t stream_write_timeout_ms = 10000;
     std::uint32_t telemetry_interval_ms   = 200;
+    std::uint32_t status_log_interval_sec = 10; // 0 disables periodic active-traffic heartbeat
+    bool log_requests                     = false;
+    bool always_return_metrics            = false;
+    std::optional<obs::BootReport> boot_report{};
     net::HttpServerConfig http{};
     engine::EngineConfig engine{};
     engine::HostTransferPacerConfig pacer{};
@@ -69,6 +74,8 @@ public:
     [[nodiscard]] std::string last_mux_traceparent() const;
     [[nodiscard]] engine::PdStats pd_stats() const noexcept;
     [[nodiscard]] engine::EngineStats engine_stats() const noexcept;
+    [[nodiscard]] obs::ShutdownSummary shutdown_summary() const;
+    void set_boot_report(obs::BootReport report);
 
 private:
     struct Impl;

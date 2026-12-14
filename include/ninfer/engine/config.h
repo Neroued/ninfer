@@ -1,11 +1,12 @@
 #pragma once
 
 #include "ninfer/context/store.h"
+#include "ninfer/core/small_vector.h"
+#include "ninfer/core/telemetry.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/text/constraint.h"
 #include "ninfer/text/grammar.h"
-#include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
 
 #include <cstdint>
@@ -172,6 +173,23 @@ struct ExportedPrefillContext {
     std::optional<model::TokenLogprob> first_token_logprob{};
 };
 
+struct RequestExecutionMetrics {
+    std::uint32_t replica_id              = 0;
+    std::uint32_t computed_prefill_tokens = 0;
+    std::uint32_t decode_rounds           = 0;
+    std::uint32_t speculative_rounds      = 0;
+    std::uint32_t drafted_tokens          = 0;
+    std::uint32_t accepted_tokens         = 0;
+    std::uint32_t fallback_steps          = 0;
+    std::uint32_t preemptions             = 0;
+    std::uint32_t host_restores           = 0;
+    std::uint64_t arrival_ns              = 0;
+    std::uint64_t first_scheduled_ns      = 0;
+    std::uint64_t prefill_done_ns         = 0;
+    std::uint64_t first_token_ns          = 0;
+    std::uint64_t finished_ns             = 0;
+};
+
 struct RequestDeltaEvent {
     model::RequestId request_id        = 0;
     SmallVector<TokenId, 8> new_tokens{};
@@ -181,6 +199,8 @@ struct RequestDeltaEvent {
     FinishReason finish_reason         = FinishReason::None;
     std::string error{};
     std::optional<ExportedPrefillContext> exported_prefill{};
+    // Populated exclusively when finished == true.
+    std::optional<RequestExecutionMetrics> metrics{};
 };
 
 struct RequestStatusView {
@@ -236,6 +256,10 @@ struct EngineStats {
     std::uint64_t host_promotions_skipped_cost  = 0;
     std::uint64_t queued_requests               = 0;
     std::uint64_t queued_prefill_tokens         = 0;
+    std::uint64_t active_requests               = 0;
+    std::uint64_t prefilling_requests           = 0;
+    std::uint64_t decoding_requests             = 0;
+    std::uint64_t promoting_requests            = 0;
     bool healthy                                = true;
 };
 
@@ -246,6 +270,8 @@ public:
     virtual void on_step_submitted(const model::CollectiveEnvelope& envelope) { (void)envelope; }
 
     virtual void on_step_completed(const model::StepOutcome& outcome) { (void)outcome; }
+
+    virtual void on_step_committed(const obs::StepCommitRecord& record) { (void)record; }
 
     virtual void on_preempt(model::RequestId request_id, std::uint32_t replica_id) {
         (void)request_id;

@@ -4863,3 +4863,73 @@ TEST_CASE("Prefill relinquishes staging and keeps replay registrations until fin
     for (unsigned i = 3; i < 10 && !registered.expired(); ++i) (void)core.tick(i);
     CHECK(registered.expired());
 }
+
+TEST_CASE("Multi-chunk hybrid arena with checkpoints completes without spurious preemptions or deadlock") {
+    ContextSchema raw;
+    raw.model_id = "hybrid_multichunk_no_deadlock";
+    raw.paged_tracks = {
+        {"main_kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 660992},
+        {"mtp_kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 66304, 1},
+    };
+    raw.state_image =
+        StateImageSpec{"rec_state", StatePersistence::Durable, 0, 256, {}, 32940032};
+    const auto compiled = compile_schema(raw);
+
+    EngineConfig cfg{};
+    cfg.model_spec.context_schema         = compiled;
+    cfg.model_spec.max_batch_size         = 64;
+    cfg.model_spec.max_context_tokens     = 262144;
+    cfg.model_spec.max_draft_tokens       = 3;
+    cfg.model_spec.vocab_size             = 248320;
+    cfg.model_spec.graph_buckets          = {1, 2, 4, 8, 16, 32, 64};
+    cfg.enable_prefix_cache               = true;
+    cfg.context_config.device_arena_bytes = 4340ULL * 1024 * 1024;
+    cfg.context_config.max_active_seqs    = 128;
+    cfg.scheduler.max_batch_size          = 64;
+    cfg.scheduler.max_prefill_tokens_per_step = 8192;
+    cfg.scheduler.batch_shape             = BatchShapePolicy::GraphBucketFirst;
+    cfg.scheduler.speculative.enabled     = true;
+    cfg.scheduler.speculative.max_draft_tokens = 3;
+
+    MockExecutionBackend backend;
+    backend.sample_final_prefill   = true;
+    backend.completion_delay_polls = 1;
+    EngineCore core(cfg, backend);
+
+    std::uint64_t wave_seed = 1;
+    std::uint64_t now_ns    = 1000;
+    auto run_wave           = [&](std::uint32_t plen, std::uint32_t batch) {
+        for (std::uint32_t b = 0; b < batch; ++b) {
+            RequestSpec spec{};
+            spec.prompt_tokens.resize(plen);
+            for (std::uint32_t i = 0; i < plen; ++i) {
+                spec.prompt_tokens[i] =
+                    static_cast<TokenId>(((wave_seed * 131 + b * 997 + i) % 100000) + 10);
+            }
+            spec.max_output_tokens   = 128;
+            spec.sampling.ignore_eos = true;
+            (void)core.submit(std::move(spec));
+        }
+        ++wave_seed;
+        std::size_t done        = 0;
+        std::uint64_t idle_tick = 0;
+        while (done < batch && idle_tick < 200) {
+            const bool progressed = core.tick(now_ns);
+            now_ns += 1000000;
+            for (const auto& ev : core.poll_events()) {
+                if (ev.finished) ++done;
+            }
+            if (progressed || core.has_in_flight()) idle_tick = 0;
+            else ++idle_tick;
+        }
+        REQUIRE(done == batch);
+    };
+
+    for (const auto plen : {2048U, 8192U}) {
+        for (const auto batch : {1U, 4U, 8U, 16U}) {
+            for (int r = 0; r < 3; ++r) { run_wave(plen, batch); }
+        }
+    }
+    CHECK(core.stats().preemptions == 0U);
+    CHECK(core.context_store(0).capacity().device.retiring_bytes == 0U);
+}

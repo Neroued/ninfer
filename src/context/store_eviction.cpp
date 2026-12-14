@@ -89,7 +89,8 @@ std::size_t ContextStore::Impl::drop_node_aux(NodeId id, RetirementFence fence) 
 
 std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_bytes,
                                            std::span<const NodeId> excluded_nodes,
-                                           RetirementFence fence, bool for_allocation) {
+                                           RetirementFence fence, bool for_allocation,
+                                           bool prefer_state_slot) {
     if (target_bytes == 0) return 0;
     FlatSet<NodeId> excluded;
     if (!for_allocation) {
@@ -163,6 +164,24 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
             drain_zero_loss();
         }
         if (enough()) return freed;
+
+        // State-slot allocation fast path: releasing one evictable StateImage checkpoint directly
+        // feeds StatePool::free_slots() in O(1) without fragmenting or evicting unrelated KV cache.
+        if (prefer_state_slot && states && states->free_slots() == free_states &&
+            !retirement.pending_state_slots(tier)) {
+            for (const LruKind k :
+                 {LruKind::DevStateCold, LruKind::DevStateWarm, LruKind::DevStateAnchor}) {
+                const NodeId id = peek_eligible(k);
+                if (id != kInvalidId) {
+                    const std::size_t f = drop_dev_state(id);
+                    if (f > 0) {
+                        freed += f;
+                        drain_zero_loss();
+                        return freed;
+                    }
+                }
+            }
+        }
 
         // Pass 2: Soft State-cache guardrail — if *evictable cached* Device State exceeds the
         // soft ratio of Device Arena, trim cold un-hit State checkpoints first (and immediately
@@ -322,7 +341,8 @@ void ContextStore::Impl::notify_sequences_of_relocation(NodeId node_id, std::uin
 
 std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::size_t min_gap_bytes,
                                                        ContextStepPatch& patch,
-                                                       RetirementFence fence) {
+                                                       RetirementFence fence,
+                                                       std::optional<RetirementFence> evict_fence) {
     auto& tp                      = tier_pools(tier);
     const std::size_t initial_gap = tp.arena.waterline_gap_bytes();
     if (initial_gap >= min_gap_bytes) return 0;
@@ -339,12 +359,17 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
     }
 
     // Level 2 & 3: target ONLY the highest-address active Paged slab(s) touching the waterline.
-    constexpr std::uint32_t kMaxSlabsPerRetract = 4;
-    std::uint32_t search_below                  = std::numeric_limits<std::uint32_t>::max();
-    std::size_t pending_reclaimed_bytes         = 0;
-    const std::size_t kv_slot                   = (tier == StorageTier::Device) ? 0U : 1U;
+    // Zero-copy cold drops (Level 2) use cold_fence (already-submitted in-flight fence) and are
+    // not bounded by the D2D copy cap so cold waterline slabs never strand slots behind an
+    // unsubmitted step or force premature preemption.
+    constexpr std::uint32_t kMaxRelocatedSlabsPerRetract = 4;
+    std::uint32_t search_below                           = std::numeric_limits<std::uint32_t>::max();
+    std::size_t pending_reclaimed_bytes                  = 0;
+    const std::size_t kv_slot                            = (tier == StorageTier::Device) ? 0U : 1U;
+    const RetirementFence cold_fence                     = evict_fence.value_or(fence);
+    std::uint32_t relocated_slabs                        = 0;
 
-    for (std::uint32_t iter = 0; iter < kMaxSlabsPerRetract; ++iter) {
+    while (relocated_slabs < kMaxRelocatedSlabsPerRetract) {
         if (tp.arena.waterline_gap_bytes() + pending_reclaimed_bytes >= min_gap_bytes) break;
 
         std::uint32_t best_track = kInvalidIndex;
@@ -363,13 +388,54 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
 
         auto& pool                   = *tp.track_pools[best_track];
         const std::size_t gap_before = tp.arena.waterline_gap_bytes();
-        const auto live              = pool.live_slots_in_slab(best_slab.slab_id);
         bool any_moved               = false;
+        bool any_relocated           = false;
         bool blocked_pin             = false;
 
+        // Level 2 fixed-point pass: drop all cold/evictable leaves in this slab before any
+        // Level-3 D2D relocation. Reverse slot order collapses intra-slab prefix chains
+        // (allocated root->leaf in ascending slot order) in a single pass with zero copies.
+        FlatSet<std::uint64_t> level2_dropped;
+        for (;;) {
+            bool dropped_any    = false;
+            const auto cur_live = pool.live_slots_in_slab(best_slab.slab_id);
+            for (auto it = cur_live.rbegin(); it != cur_live.rend(); ++it) {
+                const SlotRef old_slot    = *it;
+                const std::uint64_t lkey  = slot_loc_key(old_slot.slab_id, old_slot.slot_index);
+                if (level2_dropped.contains(lkey)) continue;
+                const auto oit = tp.slot_owners[best_track].find(lkey);
+                if (oit == tp.slot_owners[best_track].end()) continue;
+                const SlotOwner owner = oit->second;
+                if (owner.kind != SlotOwner::Kind::NodeBlock) continue;
+                auto nit = nodes.find(owner.id);
+                if (nit == nodes.end()) continue;
+                const PrefixNode& n  = nit->second;
+                const std::size_t ti = tier_idx(tier);
+                if (n.remote_readers[ti] > 0 || n.quarantined_readers[ti] > 0 ||
+                    n.migrating_kv_to_host || n.migrating_kv_to_device) {
+                    continue;
+                }
+                if (n.lru[kv_slot].in_list) {
+                    (void)drop_node_kv_tier(owner.id, tier, cold_fence, /*emit_delta=*/true);
+                    level2_dropped.insert(lkey);
+                    any_moved   = true;
+                    dropped_any = true;
+                } else if (tier == StorageTier::Device && reclaimable_aux(n, owner.index)) {
+                    (void)drop_node_aux(owner.id, cold_fence);
+                    level2_dropped.insert(lkey);
+                    any_moved   = true;
+                    dropped_any = true;
+                }
+            }
+            if (!dropped_any) break;
+        }
+
+        // Level 3: relocate only genuinely live/pinned slots remaining in this slab.
+        const auto live = pool.live_slots_in_slab(best_slab.slab_id);
         for (const SlotRef old_slot : live) {
-            const auto oit = tp.slot_owners[best_track].find(
-                slot_loc_key(old_slot.slab_id, old_slot.slot_index));
+            const std::uint64_t lkey = slot_loc_key(old_slot.slab_id, old_slot.slot_index);
+            if (level2_dropped.contains(lkey)) continue;
+            const auto oit = tp.slot_owners[best_track].find(lkey);
             if (oit == tp.slot_owners[best_track].end()) {
                 blocked_pin = true;
                 continue;
@@ -392,18 +458,6 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                 if (n.remote_readers[ti] > 0 || n.quarantined_readers[ti] > 0 ||
                     n.migrating_kv_to_host || n.migrating_kv_to_device) {
                     blocked_pin = true;
-                    continue;
-                }
-
-                // Level 2: if this tail node is cold & evictable (DeviceKv or DeadTailKv), drop 0-copy.
-                if (n.lru[kv_slot].in_list) {
-                    (void)drop_node_kv_tier(owner.id, tier, fence, /*emit_delta=*/true);
-                    any_moved = true;
-                    continue;
-                }
-                if (tier == StorageTier::Device && reclaimable_aux(n, owner.index)) {
-                    (void)drop_node_aux(owner.id, fence);
-                    any_moved = true;
                     continue;
                 }
 
@@ -440,7 +494,8 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                     notify_sequences_of_relocation(owner.id, best_track, n.depth, *dst, patch);
                 }
                 retire_slot(old_slot, fence);
-                any_moved = true;
+                any_moved     = true;
+                any_relocated = true;
             } else {
                 auto sit = sequences.find(owner.id);
                 if (sit == sequences.end()) {
@@ -480,10 +535,12 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
                 });
                 emit_page_write(&patch, seq.row, best_track, owner.index, *dst);
                 retire_slot(old_slot, fence);
-                any_moved = true;
+                any_moved     = true;
+                any_relocated = true;
             }
         }
 
+        if (any_relocated) ++relocated_slabs;
         if (any_moved && !blocked_pin) {
             if (tp.arena.waterline_gap_bytes() == gap_before) {
                 pending_reclaimed_bytes += best_slab.chunks.bytes();
@@ -497,16 +554,18 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
 }
 
 std::size_t ContextStore::retract_waterline(StorageTier tier, std::size_t min_gap_bytes,
-                                            ContextStepPatch& patch, RetirementFence fence) {
-    return impl_->retract_waterline_impl(tier, min_gap_bytes, patch, fence);
+                                            ContextStepPatch& patch, RetirementFence fence,
+                                            std::optional<RetirementFence> evict_fence) {
+    return impl_->retract_waterline_impl(tier, min_gap_bytes, patch, fence, evict_fence);
 }
 
 ReclaimResult ContextStore::reclaim_for_allocation(StorageTier tier, std::size_t target_bytes,
                                                    std::span<const NodeId> protected_path,
-                                                   RetirementFence fence) {
+                                                   RetirementFence fence,
+                                                   bool prefer_state_slot) {
     if (impl_->retirement.pending_bytes(tier)) return ReclaimResult::PendingRetirement;
     const auto removed = impl_->evict_impl(tier, target_bytes, protected_path, fence,
-                                           /*for_allocation=*/true);
+                                           /*for_allocation=*/true, prefer_state_slot);
     if (removed > impl_->retirement.pending_bytes(tier)) return ReclaimResult::Retry;
     return removed ? ReclaimResult::PendingRetirement : ReclaimResult::Exhausted;
 }

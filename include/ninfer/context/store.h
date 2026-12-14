@@ -162,10 +162,11 @@ public:
     [[nodiscard]] bool prepare_step(SequenceId seq,
                                     std::span<const std::uint32_t> target_track_blocks,
                                     StateStepAction state_action, ContextStepPatch& patch,
-                                    RetirementFence relocate_fence = {},
-                                    std::uint64_t step_id          = 0,
-                                    bool speculative_state_cow     = false,
-                                    bool* out_froze_source         = nullptr);
+                                    RetirementFence relocate_fence             = {},
+                                    std::uint64_t step_id                      = 0,
+                                    bool speculative_state_cow                 = false,
+                                    bool* out_froze_source                     = nullptr,
+                                    std::optional<RetirementFence> evict_fence = std::nullopt);
 
     // Commits a prepared step: releases its borrowed checkpoint / PromoteH2D pin and retires
     // any saved speculative CoW source slot (matched by step_id when non-zero, or FIFO when 0).
@@ -212,7 +213,8 @@ public:
     // Returns nullopt silently when HBM cannot supply a slot (never triggers preemption).
     [[nodiscard]] std::optional<std::uint64_t>
     allocate_spec_checkpoint_slot(SequenceId seq, std::uint64_t step_id, ContextStepPatch& patch,
-                                  RetirementFence relocate_fence = {});
+                                  RetirementFence relocate_fence             = {},
+                                  std::optional<RetirementFence> evict_fence = std::nullopt);
 
     bool commit_spec_checkpoint_slot(SequenceId seq, std::uint64_t step_id, NodeId node_id,
                                      RetirementFence replace_fence = {},
@@ -250,7 +252,8 @@ public:
     // 3-level waterline retraction (trim high free -> evict tail cold -> bounded tail relocation).
     // Returns total bytes reclaimed into the shared waterline gap.
     std::size_t retract_waterline(StorageTier tier, std::size_t min_gap_bytes,
-                                  ContextStepPatch& patch, RetirementFence fence = {});
+                                  ContextStepPatch& patch, RetirementFence fence = {},
+                                  std::optional<RetirementFence> evict_fence = std::nullopt);
 
     [[nodiscard]] std::uint32_t sequence_published_blocks(SequenceId seq,
                                                           std::uint32_t track_id = 0) const;
@@ -295,7 +298,8 @@ public:
     // protected_path is an ordered root-to-tip PrefixMatch::node_ids or empty.
     [[nodiscard]] ReclaimResult reclaim_for_allocation(StorageTier tier, std::size_t target_bytes,
                                                        std::span<const NodeId> protected_path,
-                                                       RetirementFence fence);
+                                                       RetirementFence fence,
+                                                       bool prefer_state_slot = false);
     // Changes when retirement, resource release or migration can unblock admission.
     [[nodiscard]] std::uint64_t allocation_epoch() const noexcept;
 

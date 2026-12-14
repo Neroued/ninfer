@@ -1773,16 +1773,22 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                         }
                     }
 
+                    const auto evict_fence =
+                        current_compute_fence(safe_fence_for_replica(rep.replica_id));
                     if (store_schema.has_state_image()) {
                         bool defer = spec_state_cow && !state_available();
-                        const auto reclaim_fence = current_compute_fence(safe_fence_for_replica(rep.replica_id));
                         for (std::size_t c = 0; !defer && c < rep.cp_stores.size(); ++c) {
                             auto& store = *rep.cp_stores[c];
-                            const auto deficit = store.step_state_reclaim_bytes(
-                                req_it->second.sequence(c), state_action, spec_state_cow);
-                            if (deficit) {
-                                defer = store.reclaim_for_allocation(context::StorageTier::Device,
-                                    deficit, {}, reclaim_fence) == context::ReclaimResult::PendingRetirement;
+                            while (const auto deficit = store.step_state_reclaim_bytes(
+                                       req_it->second.sequence(c), state_action, spec_state_cow)) {
+                                const auto res = store.reclaim_for_allocation(
+                                    context::StorageTier::Device, deficit, {}, evict_fence,
+                                    /*prefer_state_slot=*/true);
+                                if (res == context::ReclaimResult::PendingRetirement) {
+                                    defer = true;
+                                    break;
+                                }
+                                if (res == context::ReclaimResult::Exhausted) break;
                             }
                         }
                         if (defer) {
@@ -1802,7 +1808,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                             bool frozen = false;
                             if (!rep.cp_stores[c]->prepare_step(req.sequence(c), target_blocks,
                                     state_action, shard_patch(c), step_fence, env.step_id,
-                                    spec_state_cow, &frozen)) {
+                                    spec_state_cow, &frozen, evict_fence)) {
                                 // Only tentative state bindings are local to this row.
                                 // Relocations are owned by the envelope and must still run.
                                 for (std::size_t j = 0; j < c; ++j) {
@@ -1877,7 +1883,8 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                                 SmallVector<std::uint64_t, 4> capture_offsets;
                                 for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
                                     auto dst = rep.cp_stores[c]->allocate_spec_checkpoint_slot(
-                                        req_ok.sequence(c), env.step_id, shard_patch(c), step_fence);
+                                        req_ok.sequence(c), env.step_id, shard_patch(c), step_fence,
+                                        evict_fence);
                                     if (!dst) break;
                                     capture_offsets.push_back(*dst);
                                 }
@@ -2734,7 +2741,8 @@ bool EngineCore::compact_for_pd_import(std::uint32_t replica_idx, std::uint32_t 
     };
     const auto retiring = capacity();
     const auto freed = rep.cp_stores.at(cp_rank)->retract_waterline(
-        need.tier, need.slab_bytes, patch, impl_->current_compute_fence(impl_->next_step_id));
+        need.tier, need.slab_bytes, patch, impl_->current_compute_fence(impl_->next_step_id),
+        impl_->current_compute_fence(impl_->safe_fence_for_replica(rep.replica_id)));
     if (patch.record_ops.size() == before && capacity() == retiring) return freed != 0;
     impl_->drain_for_import = true;
     return impl_->launch_maintenance(now_ns);

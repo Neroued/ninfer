@@ -1011,7 +1011,8 @@ bool ContextStore::prepare_step(SequenceId seq_id,
                                 std::span<const std::uint32_t> target_track_blocks,
                                 StateStepAction state_action, ContextStepPatch& patch,
                                 RetirementFence relocate_fence, std::uint64_t step_id,
-                                bool speculative_state_cow, bool* out_froze_source) {
+                                bool speculative_state_cow, bool* out_froze_source,
+                                std::optional<RetirementFence> evict_fence) {
     if (out_froze_source) *out_froze_source = false;
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) {
@@ -1048,7 +1049,8 @@ bool ContextStore::prepare_step(SequenceId seq_id,
             if (!s.has_value()) {
                 const StorageTier tier = impl_->native_tier_for_track(t);
                 (void)impl_->retract_waterline_impl(
-                    tier, impl_->schema.paged_tracks[t].slab_bytes, reloc_patch, relocate_fence);
+                    tier, impl_->schema.paged_tracks[t].slab_bytes, reloc_patch, relocate_fence,
+                    evict_fence);
                 s = allocate_tail_block(seq_id, t, &seq_patch);
                 if (!s.has_value()) {
                     rollback();
@@ -1071,7 +1073,7 @@ bool ContextStore::prepare_step(SequenceId seq_id,
             if (!fresh.has_value()) {
                 (void)impl_->retract_waterline_impl(
                     StorageTier::Device, impl_->schema.state_image->slab_bytes, reloc_patch,
-                    relocate_fence);
+                    relocate_fence, evict_fence);
                 fresh = impl_->alloc_state_slot_raw(StorageTier::Device);
                 if (!fresh.has_value()) {
                     rollback();
@@ -1104,7 +1106,7 @@ bool ContextStore::prepare_step(SequenceId seq_id,
             if (!dst.has_value() && demand == SequenceRecord::StateDemand::Required) {
                 (void)impl_->retract_waterline_impl(
                     StorageTier::Device, impl_->schema.state_image->slab_bytes, reloc_patch,
-                    relocate_fence);
+                    relocate_fence, evict_fence);
                 dst = impl_->alloc_state_slot_raw(StorageTier::Device);
             }
             if (!dst.has_value()) {
@@ -1561,7 +1563,8 @@ void ContextStore::discard_frozen_checkpoint(SequenceId seq_id, std::uint64_t fr
 std::optional<std::uint64_t>
 ContextStore::allocate_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t step_id,
                                             ContextStepPatch& patch,
-                                            RetirementFence relocate_fence) {
+                                            RetirementFence relocate_fence,
+                                            std::optional<RetirementFence> evict_fence) {
     if (!impl_->schema.has_state_image()) return std::nullopt;
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) return std::nullopt;
@@ -1572,7 +1575,7 @@ ContextStore::allocate_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t ste
         // Only Level-1/2 zero-copy trim or bounded retract; never preempt for optional checkpoint.
         (void)impl_->retract_waterline_impl(StorageTier::Device,
                                             impl_->schema.state_image->slab_bytes, patch,
-                                            relocate_fence);
+                                            relocate_fence, evict_fence);
         fresh = impl_->alloc_state_slot_raw(StorageTier::Device);
         if (!fresh.has_value()) return std::nullopt;
     }
@@ -1921,7 +1924,8 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
         auto st                = impl_->alloc_state_slot_raw(StorageTier::Device);
         if (!st.has_value()) {
             (void)impl_->evict_impl(StorageTier::Device, std::max(st_b, kChunkBytes * 2U),
-                                    match.node_ids, evict_fence);
+                                    match.node_ids, evict_fence, /*for_allocation=*/true,
+                                    /*prefer_state_slot=*/true);
             st = impl_->alloc_state_slot_raw(StorageTier::Device);
         }
         if (!st) return rollback_and_fail(StorageTier::Device, st_b);
@@ -2033,15 +2037,20 @@ std::size_t ContextStore::step_state_reclaim_bytes(SequenceId seq_id, StateStepA
     const auto& seq = impl_->sequences.at(seq_id);
     if (seq.state_demand(action, speculative_state_cow) != SequenceRecord::StateDemand::Required)
         return 0;
-    const auto bytes = tp.state_pool->layout().slab_bytes;
-    return bytes - std::min(bytes, tp.arena.free_bytes());
+    const auto& layout = tp.state_pool->layout();
+    if (tp.arena.waterline_gap_chunks() >= layout.slab_chunks ||
+        tp.arena.largest_contiguous_chunks() >= layout.slab_chunks) {
+        return 0;
+    }
+    return layout.slab_bytes;
 }
 
 DeviceStepCapacity ContextStore::device_step_capacity() const noexcept {
     const auto& tp = *impl_->device_tier;
     const auto& pool = tp.state_pool;
     const bool available = pool && (pool->free_slots() != 0 ||
-                                    tp.arena.waterline_gap_bytes() >= pool->layout().slab_bytes);
+                                    tp.arena.waterline_gap_chunks() >= pool->layout().slab_chunks ||
+                                    tp.arena.largest_contiguous_chunks() >= pool->layout().slab_chunks);
     return {available, impl_->stats[tier_idx(StorageTier::Device)].evictable_bytes,
             impl_->retirement.pending_bytes(StorageTier::Device)};
 }

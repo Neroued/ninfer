@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "ninfer/ops/linear_attention/gdn.h"
+#include "../common/poison_arena.cuh"
 #include "test_helpers.cuh"
 
 #include <cmath>
@@ -101,11 +102,13 @@ TEST_CASE("GDN direct: recurrent & L2-windowed chunked (FP32 & BF16 state, alias
 
         const std::size_t ws_bytes = gdn_workspace_capacity_bytes(tc.g, 1, tc.T, tc.st_dtype);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+        test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
 
         CanaryDeviceBuffer out_c(dev.device_id(),
                                  static_cast<std::size_t>(128) * tc.g.value_heads * tc.T *
                                      sizeof(std::uint16_t));
+        test_poison::poison_bf16_qnan(out_c.span(), cuda_stream_of(exec));
         Tensor dout(out_c.span(), DType::BF16, {128, tc.g.value_heads, tc.T});
 
         gated_delta_net(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, tc.g, dsi.tensor,
@@ -134,50 +137,65 @@ TEST_CASE("GDN batched L3 StateImage: decode & verify, FP32/BF16, CoW/alias/zero
     DeviceContext dev(0);
     auto exec = dev.compute_view();
 
-    for (DType st_dt : {DType::FP32, DType::BF16}) {
+    for (const auto& [st_dt, W, valid, masked] : masked_batches()) {
+        INFO("masked=" << masked << " W=" << W << " valid[1]=" << valid[1] << " BF16=" << (st_dt == DType::BF16));
         const LinearAttentionGeometry g{128, 128, 4, 12};
-        const std::int32_t W = 4, B = 6;
-        const std::vector<std::int32_t> valid = {0, 1, 2, 4, 3, 4};
-        const std::vector<std::int32_t> src_s = {0, 1, 2, -1, 4, -1};
-        const std::vector<std::int32_t> dst_s = {0, 6, 7, 8, 4, 9};
-        auto arena = make_state_arena(dev, 10, 2, 0, g, st_dt, src_s, dst_s);
-
+        const int B = static_cast<int>(valid.size());
+        const std::vector<std::int32_t> src_s = {-1, 1, -1, 3};
+        const std::vector<std::int32_t> dst_s = {0, 1, 2, 4};
+        auto arena = make_state_arena(dev, 5, 2, 0, g, st_dt, src_s, dst_s);
+        const auto init_f64 = seed_recurrent_sources(arena, 1, src_s, 7000, 0.3F);
         const std::size_t st_n = static_cast<std::size_t>(128) * 128 * g.value_heads;
-        std::vector<std::vector<double>> init_f64(10);
-        for (int s = 0; s < 10; ++s) {
-            if (st_dt == DType::FP32) {
-                auto hs    = make_host_f32(st_n, 7000 + s, 0.3F);
-                init_f64[s] = f32_to_f64_vec(hs);
-                h2d_sync(arena.slot_rec_ptr(s, 1), hs.data(), st_n * sizeof(float));
-            } else {
-                auto hs    = make_host_bf16(st_n, 7000 + s, 0.3F);
-                init_f64[s] = bf16_to_f64_vec(hs);
-                h2d_sync(arena.slot_rec_ptr(s, 1), hs.data(), st_n * sizeof(std::uint16_t));
-            }
-        }
 
-        const auto hq = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * W * B, 7100, 0.6F);
-        const auto hk = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * W * B, 7200, 0.6F);
-        const auto hv = make_host_bf16(static_cast<std::size_t>(128) * g.value_heads * W * B, 7300, 0.6F);
-        const auto hg = make_gdn_g(static_cast<std::size_t>(g.value_heads) * W * B, 7400);
-        const auto hb = make_gdn_beta(static_cast<std::size_t>(g.value_heads) * W * B, 7500);
+        auto hq = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * W * B, 7100, 0.6F);
+        auto hk = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * W * B, 7200, 0.6F);
+        auto hv = make_host_bf16(static_cast<std::size_t>(128) * g.value_heads * W * B, 7300, 0.6F);
+        auto hg = make_gdn_g(static_cast<std::size_t>(g.value_heads) * W * B, 7400);
+        auto hb = make_gdn_beta(static_cast<std::size_t>(g.value_heads) * W * B, 7500);
+
+        poison_padding(hq, W, valid);
+        poison_padding(hk, W, valid);
+        poison_padding(hv, W, valid);
+        poison_padding(hg, W, valid);
+        poison_padding(hb, W, valid);
 
         auto dq   = upload_bf16(dev, {128, g.qk_heads, W, B}, hq);
         auto dk   = upload_bf16(dev, {128, g.qk_heads, W, B}, hk);
         auto dv   = upload_bf16(dev, {128, g.value_heads, W, B}, hv);
         auto dg   = upload_f32(dev, {g.value_heads, W, B}, hg);
         auto db   = upload_f32(dev, {g.value_heads, W, B}, hb);
-        auto dval = upload_i32(dev, {B}, valid);
+        auto dval = masked ? upload_i32(dev, {B}, valid) : OwnedTensor{};
         auto dout = alloc_tensor(dev, DType::BF16, {128, g.value_heads, W, B});
 
         DeviceBuffer ws_buf(dev.device_id(), 256);
+        test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
         auto view = arena.rec_view(1, B);
+
+        const auto layout = plan_linear_replay_records(
+            {LinearReplayKind::Gdn, 1, B, W, 0, g, true});
+        DeviceBuffer backing(dev.device_id(), layout.total_bytes);
+        test_poison::poison_u8_ff(backing, cuda_stream_of(exec));
+        auto records = bind_linear_replay_records(backing.span(), layout);
+        auto record_out = alloc_tensor(dev, DType::BF16, {128, g.value_heads, W, B});
+        const auto before = download_vec<std::byte>(arena.arena.data(), arena.arena.size());
+        gated_delta_net_replay_record(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor,
+                                      dval.tensor, g, view, records.layer(0, B).recurrence,
+                                      record_out.tensor, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CHECK(download_vec<std::byte>(arena.arena.data(), arena.arena.size()) == before);
+        const auto recorded = download_vec<std::uint16_t>(record_out.tensor.data, hv.size());
 
         capture_and_replay_graph(cuda_stream_of(exec), [&] {
             gated_delta_net(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, dval.tensor, g,
                             view, ws, dout.tensor, exec);
         });
+
+        // An inactive row with a real destination must leave the whole image untouched.
+        if (valid[0] == 0) {
+            const auto inactive = download_vec<std::byte>(arena.arena.data(), arena.image_bytes);
+            CHECK(std::equal(inactive.begin(), inactive.end(), before.begin()));
+        }
 
         auto got_out = download_vec<std::uint16_t>(dout.tensor.data, hv.size());
         const float scale = 1.0F / std::sqrt(128.0F);
@@ -206,6 +224,9 @@ TEST_CASE("GDN batched L3 StateImage: decode & verify, FP32/BF16, CoW/alias/zero
                     got_out.begin() + v_b,
                     got_out.begin() + v_b + static_cast<std::size_t>(vlen) * g.value_heads * 128);
                 CHECK(compare_bf16_vs_f64(got_b, ref_o).rel_l2 < 6.0e-3);
+                const std::vector<std::uint16_t> record_b(recorded.begin() + v_b,
+                                                          recorded.begin() + v_b + got_b.size());
+                CHECK(compare_bf16_vs_f64(record_b, ref_o).rel_l2 < 6.0e-3);
                 if (st_dt == DType::FP32) {
                     auto gs = download_vec<float>(arena.slot_rec_ptr(dst_s[b], 1), st_n);
                     CHECK(compare_f32_vs_f64(gs, ref_so).rel_l2 < 1.0e-3);
@@ -216,7 +237,9 @@ TEST_CASE("GDN batched L3 StateImage: decode & verify, FP32/BF16, CoW/alias/zero
             }
             for (int t = vlen; t < W; ++t) {
                 for (int e = 0; e < g.value_heads * 128; ++e) {
-                    CHECK(got_out[v_b + static_cast<std::size_t>(t) * g.value_heads * 128 + e] == 0x0000U);
+                    const auto idx = v_b + static_cast<std::size_t>(t) * g.value_heads * 128 + e;
+                    CHECK(got_out[idx] == 0x0000U);
+                    CHECK(recorded[idx] == 0x0000U);
                 }
             }
         }
@@ -254,7 +277,7 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
 
     // 2. Mixed empty + short + multi-window long segments (BF16 ping-pong carry + FP32)
     for (DType st_dt : {DType::FP32, DType::BF16}) {
-        const std::vector<std::int32_t> lens = {0, 1, 5, 16, 37, 1, 1600, 65};
+        const std::vector<std::int32_t> lens = {0, 1, 5, 16, 37, 0, 1600, 65};
         const std::int32_t S                 = static_cast<std::int32_t>(lens.size());
         std::vector<std::int32_t> cu(S + 1, 0);
         for (int s = 0; s < S; ++s) cu[s + 1] = cu[s] + lens[s];
@@ -265,19 +288,7 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
         auto arena = make_state_arena(dev, 13, 1, 0, g, st_dt, src_s, dst_s);
 
         const std::size_t st_n = static_cast<std::size_t>(128) * 128 * g.value_heads;
-        std::vector<std::vector<double>> init_f64(13);
-        for (int s = 0; s < 13; ++s) {
-            if (st_dt == DType::FP32) {
-                auto hs    = make_host_f32(st_n, 8100 + s, 0.25F);
-                init_f64[s] = f32_to_f64_vec(hs);
-                h2d_sync(arena.slot_rec_ptr(s, 0), hs.data(), st_n * sizeof(float));
-            } else {
-                auto hs    = make_host_bf16(st_n, 8100 + s, 0.25F);
-                init_f64[s] = bf16_to_f64_vec(hs);
-                h2d_sync(arena.slot_rec_ptr(s, 0), hs.data(), st_n * sizeof(std::uint16_t));
-            }
-        }
-
+        const auto init_f64 = seed_recurrent_sources(arena, 0, src_s, 8100, 0.25F);
         const auto hq = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * N, 8200, 0.6F);
         const auto hk = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * N, 8300, 0.6F);
         const auto hv = make_host_bf16(static_cast<std::size_t>(128) * g.value_heads * N, 8400, 0.6F);
@@ -294,6 +305,7 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
 
         const std::size_t ws_bytes = gdn_ragged_workspace_capacity_bytes(g, 1, N, 1, S, st_dt);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+        test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
         RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = S, .total_tokens = N, .max_seqlen = 1600};
 
@@ -307,14 +319,11 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
         const float scale = 1.0F / std::sqrt(128.0F);
         for (int s = 0; s < S; ++s) {
             if (lens[s] == 0) {
-                // Empty segment CoW 0->8: dst matches src
-                if (st_dt == DType::FP32) {
-                    auto gs = download_vec<float>(arena.slot_rec_ptr(dst_s[s], 0), st_n);
-                    CHECK(compare_f32_vs_f64(gs, init_f64[src_s[s]]).max_abs == 0.0);
-                } else {
-                    auto gs = download_vec<std::uint16_t>(arena.slot_rec_ptr(dst_s[s], 0), st_n);
-                    CHECK(compare_bf16_vs_f64(gs, init_f64[src_s[s]]).max_abs == 0.0);
-                }
+                // Empty segments transfer the history unchanged, including cold-start zeros.
+                const auto bytes = arena.rec_field.per_layer_bytes;
+                const auto expected = src_s[s] < 0 ? std::vector<std::byte>(bytes)
+                    : download_vec<std::byte>(arena.slot_rec_ptr(src_s[s], 0), bytes);
+                CHECK(download_vec<std::byte>(arena.slot_rec_ptr(dst_s[s], 0), bytes) == expected);
                 continue;
             }
             std::vector<double> empty_si;
@@ -381,6 +390,8 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
         const std::vector<std::int32_t> dst_s = {4, 1, 5, 6};
 
         auto arena = make_state_arena(dev, 8, L, cfg.conv_c, g, cfg.st_dt, src_s, dst_s);
+        test_poison::poison_u8_ff(arena.arena);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
         const std::size_t st_n = static_cast<std::size_t>(128) * 128 * g.value_heads;
 
         LinearReplayRecordSpec spec{
@@ -394,6 +405,7 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
         };
         const auto layout = plan_linear_replay_records(spec);
         DeviceBuffer rec_buf(dev.device_id(), layout.total_bytes);
+        test_poison::poison_u8_ff(rec_buf, cuda_stream_of(exec));
         auto rec_view = bind_linear_replay_records(rec_buf.span(), layout);
 
         // Prepare per-layer inputs & initial states
@@ -406,7 +418,8 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
                                          make_host_bf16(static_cast<std::size_t>(std::max(1, cfg.conv_c)) * 4, 9000, 0.3F));
 
         for (int l = 0; l < L; ++l) {
-            for (int s = 0; s < 8; ++s) {
+            for (int s : src_s) {
+                if (s < 0) { continue; }
                 if (cfg.st_dt == DType::FP32) {
                     auto hs = make_host_f32(st_n, 9100 + ci * 100 + l * 10 + s, 0.25F);
                     init_rec[l][s] = f32_to_f64_vec(hs);
@@ -431,6 +444,12 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
                           : make_gdn_g(static_cast<std::size_t>(g.value_heads) * cfg.W * B, 9600 + l);
             l_hb[l] = make_gdn_beta(static_cast<std::size_t>(g.value_heads) * cfg.W * B, 9700 + l);
 
+            poison_padding(l_hq[l], cfg.W, valid);
+            poison_padding(l_hk[l], cfg.W, valid);
+            poison_padding(l_hv[l], cfg.W, valid);
+            poison_padding(l_hg[l], cfg.W, valid);
+            poison_padding(l_hb[l], cfg.W, valid);
+
             auto dq = upload_bf16(dev, {128, g.qk_heads, cfg.W, B}, l_hq[l]);
             auto dk = upload_bf16(dev, {128, g.qk_heads, cfg.W, B}, l_hk[l]);
             auto dv = upload_bf16(dev, {128, g.value_heads, cfg.W, B}, l_hv[l]);
@@ -447,6 +466,7 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
 
             if (cfg.conv_c > 0) {
                 l_hx[l] = make_host_bf16(static_cast<std::size_t>(cfg.conv_c) * cfg.W * B, 9800 + l, 0.5F);
+                poison_padding(l_hx[l], cfg.W, valid);
                 auto dx = upload_bf16(dev, {cfg.conv_c, cfg.W, B}, l_hx[l]);
                 auto dco = alloc_tensor(dev, DType::BF16, {cfg.conv_c, cfg.W, B});
                 Tensor conv_rec_slice = layer_full.conv.slice(2, row_begin, B);
@@ -489,6 +509,10 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
         }
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
+        const auto inactive = download_vec<std::uint8_t>(
+            arena.arena.span().data + dst_s[0] * arena.image_bytes, arena.image_bytes);
+        CHECK(std::all_of(inactive.begin(), inactive.end(),
+                          [](auto v) { return v == test_poison::kU8AllOnes; }));
         const float scale = 1.0F / std::sqrt(128.0F);
         for (int l = 0; l < L; ++l) {
             for (int b = 0; b < B; ++b) {

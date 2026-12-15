@@ -1,5 +1,6 @@
 #include "cuda_bridge.h"
 #include "ninfer/ops/linear_attention/causal_conv.h"
+#include "../common/poison_arena.cuh"
 #include "test_helpers.cuh"
 
 #include <doctest.h>
@@ -72,6 +73,7 @@ TEST_CASE("causal_conv1d_silu direct: aligned & odd C, BF16/FP32 weight, silu on
         if (!tc.split) {
             CanaryDeviceBuffer out_c(dev.device_id(),
                                      static_cast<std::size_t>(tc.C) * tc.T * sizeof(std::uint16_t));
+            test_poison::poison_bf16_qnan(out_c.span(), cuda_stream_of(exec));
             Tensor dout(out_c.span(), DType::BF16, {tc.C, tc.T});
             causal_conv1d_silu(dx.tensor, dw.tensor, state_in_arg, state_out_arg, dout, exec, opts);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
@@ -115,85 +117,107 @@ TEST_CASE("causal_conv1d_silu batched & record: valid_columns, CoW, zero-init, r
     DeviceContext dev(0);
     auto exec = dev.compute_view();
 
-    const std::int32_t C = 256, W = 5, B = 6;
-    const std::vector<std::int32_t> valid = {0, 1, 2, 3, 5, 4};
-    // Mix of in-place (0->0), CoW (1->6, 2->7), zero-init (-1->8, -1->9), in-place (5->5)
-    const std::vector<std::int32_t> src_slots = {0, 1, 2, -1, -1, 5};
-    const std::vector<std::int32_t> dst_slots = {0, 6, 7, 8, 9, 5};
-    auto arena = make_state_arena(dev, 10, 2, C, {128, 128, 1, 1}, DType::FP32, src_slots, dst_slots);
-
-    const auto hx = make_host_bf16(static_cast<std::size_t>(C) * W * B, 401, 0.7F);
-    const auto hw = make_host_bf16(static_cast<std::size_t>(C) * 4, 402, 0.4F);
-    std::vector<double> w_ref(static_cast<std::size_t>(C) * 4);
-    for (std::size_t i = 0; i < w_ref.size(); ++i) w_ref[i] = common::bf16_bits_to_float(hw[i]);
-
-    std::vector<std::vector<std::uint16_t>> init_states(10);
-    for (int s = 0; s < 10; ++s) {
-        init_states[s] = make_host_bf16(static_cast<std::size_t>(C) * 3, 500 + s, 0.5F);
-        h2d_sync(arena.slot_conv_ptr(s, 1), init_states[s].data(),
-                 init_states[s].size() * sizeof(std::uint16_t));
-    }
-
-    auto dx = upload_bf16(dev, {C, W, B}, hx);
-    auto dw = upload_bf16(dev, {C, 4}, hw);
-    auto dv = upload_i32(dev, {B}, valid);
-
-    // 1. Test Record first (must keep source slots bit-identical!)
-    auto drec = alloc_tensor(dev, DType::BF16, {C, W, B});
-    auto dro  = alloc_tensor(dev, DType::BF16, {C, W, B});
-    causal_conv1d_silu_record(dx.tensor, dw.tensor, arena.conv_view(1, B), dv.tensor, drec.tensor,
-                              dro.tensor, exec);
-    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-
-    auto got_rec = download_vec<std::uint16_t>(drec.tensor.data, static_cast<std::size_t>(C) * W * B);
-    auto got_ro  = download_vec<std::uint16_t>(dro.tensor.data, static_cast<std::size_t>(C) * W * B);
-    for (int s : {0, 1, 2, 5}) {
-        auto after = download_vec<std::uint16_t>(arena.slot_conv_ptr(s, 1), static_cast<std::size_t>(C) * 3);
-        CHECK(after == init_states[s]); // strictly read-only!
-    }
-
-    // 2. Test Batched update via CUDA Graph capture & replay
-    auto dout = alloc_tensor(dev, DType::BF16, {C, W, B});
-    auto view = arena.conv_view(1, B);
-    capture_and_replay_graph(cuda_stream_of(exec), [&] {
-        causal_conv1d_silu(dx.tensor, dw.tensor, view, dv.tensor, dout.tensor, exec);
-    });
-
-    auto got_out = download_vec<std::uint16_t>(dout.tensor.data, static_cast<std::size_t>(C) * W * B);
-    CHECK(got_out == got_ro); // record output bit-identical to update output!
-
-    for (int b = 0; b < B; ++b) {
-        const int vlen = valid[b];
-        std::vector<std::uint16_t> empty_si;
-        const std::span<const std::uint16_t> si_span =
-            src_slots[b] < 0 ? std::span<const std::uint16_t>(empty_si)
-                             : std::span<const std::uint16_t>(init_states[src_slots[b]]);
-        std::vector<std::uint16_t> ref_so;
-        std::vector<double> ref_o;
-        if (vlen > 0) {
-            std::span<const std::uint16_t> xb(
-                hx.data() + static_cast<std::size_t>(b) * W * C,
-                static_cast<std::size_t>(vlen) * C);
-            common::reference_causal_conv1d_f64(xb, w_ref, si_span, C, vlen, 4, true, ref_so, ref_o);
-            std::vector<std::uint16_t> got_b(
-                got_out.begin() + static_cast<std::size_t>(b) * W * C,
-                got_out.begin() + static_cast<std::size_t>(b) * W * C + static_cast<std::size_t>(vlen) * C);
-            auto st = compare_bf16_vs_f64(got_b, ref_o);
-            CHECK(st.rel_l2 < 5.0e-3);
-            // Verify conv_record holds exact x for valid columns
-            for (std::size_t i = 0; i < static_cast<std::size_t>(vlen) * C; ++i) {
-                CHECK(got_rec[static_cast<std::size_t>(b) * W * C + i] == xb[i]);
-            }
-            auto got_so = download_vec<std::uint16_t>(arena.slot_conv_ptr(dst_slots[b], 1),
-                                                      static_cast<std::size_t>(C) * 3);
-            CHECK(got_so == ref_so);
+    auto run = [&](int C, int W, const std::vector<int>& valid, bool split) {
+        INFO("C=" << C << " W=" << W << " split=" << split);
+        const int B = static_cast<int>(valid.size());
+        std::vector<int> src(B), dst(B);
+        for (int b = 0; b < B; ++b) {
+            src[b] = b % 2 ? b : -1;
+            dst[b] = b == 1 ? b : B + b;
         }
-        // Tail columns [vlen, W) must be exact BF16 +0
-        for (int t = vlen; t < W; ++t) {
-            for (int c = 0; c < C; ++c) {
-                CHECK(got_out[(static_cast<std::size_t>(b) * W + t) * C + c] == 0x0000U);
+        auto arena = make_state_arena(dev, 2 * B, 2, C, {128, 128, 1, 1}, DType::FP32, src, dst);
+        test_poison::poison_bf16_qnan(arena.arena);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        std::vector<std::vector<std::uint16_t>> history(B);
+        for (int b = 0; b < B; ++b) {
+            if (src[b] < 0) { continue; }
+            history[b] = make_host_bf16(C * 3, 500 + b, 0.5F);
+            h2d_sync(arena.slot_conv_ptr(src[b], 1), history[b].data(), C * 3 * sizeof(std::uint16_t));
+        }
+
+        auto hx = make_host_bf16(C * W * B, 401, 0.7F);
+        poison_padding(hx, W, valid);
+        const auto hw = make_host_bf16(C * 4, 402, 0.4F);
+        const auto weights = bf16_to_f64_vec(hw);
+        auto dx = upload_bf16(dev, {C, W, B}, hx);
+        auto dw = upload_bf16(dev, {C, 4}, hw);
+        auto dv = upload_i32(dev, {B}, valid);
+        auto view = arena.conv_view(1, B);
+        const auto before = download_vec<std::byte>(arena.arena.data(), arena.arena.size());
+
+        // Record first, then update from the same history. Re-poison every output.
+        for (bool record : {true, false}) {
+            CAPTURE(record);
+            auto rec = alloc_tensor(dev, DType::BF16, {C, W, B});
+            std::vector<OwnedTensor> parts;
+            const int n = C / 4;
+            const auto sizes = split ? std::vector<int>{n, n, C - 2 * n} : std::vector<int>{C};
+            for (int count : sizes) {
+                parts.push_back(alloc_tensor(dev, DType::BF16, {count, W, B}));
+            }
+            capture_and_replay_graph(cuda_stream_of(exec), [&] {
+                auto launch = [&](auto& out) {
+                    if (record) {
+                        causal_conv1d_silu_record(dx.tensor, dw.tensor, view, dv.tensor, rec.tensor,
+                                                  out, exec);
+                    } else {
+                        causal_conv1d_silu(dx.tensor, dw.tensor, view, dv.tensor, out, exec);
+                    }
+                };
+                if (split) {
+                    CausalConvSplitOutputs out{parts[0].tensor, parts[1].tensor, parts[2].tensor};
+                    launch(out);
+                } else {
+                    launch(parts[0].tensor);
+                }
+            });
+            const auto after = download_vec<std::byte>(arena.arena.data(), arena.arena.size());
+            if (record) { CHECK(after == before); }
+            std::vector<std::uint16_t> got(hx.size());
+            int channel = 0;
+            for (const auto& part : parts) {
+                const int count = part.tensor.ne[0];
+                auto values = download_vec<std::uint16_t>(part.tensor.data, count * W * B);
+                for (int col = 0; col < W * B; ++col) {
+                    std::copy_n(values.begin() + col * count, count, got.begin() + col * C + channel);
+                }
+                channel += count;
+            }
+
+            const auto saved = download_vec<std::uint16_t>(rec.tensor.data, hx.size());
+            for (int b = 0; b < B; ++b) {
+                CAPTURE(b);
+                const int first = b * W * C;
+                const int end = first + valid[b] * C;
+                CHECK(std::all_of(got.begin() + end, got.begin() + first + W * C,
+                                  [](auto x) { return x == 0x0000U; }));
+                if (!valid[b]) {
+                    const auto offset = dst[b] * arena.image_bytes;
+                    CHECK(std::equal(before.begin() + offset, before.begin() + offset + arena.image_bytes,
+                                     after.begin() + offset));
+                    continue;
+                }
+                const auto input = std::span(hx).subspan(first, end - first);
+                std::vector<std::uint16_t> tail;
+                std::vector<double> ref;
+                common::reference_causal_conv1d_f64(input, weights, history[b], C, valid[b], 4,
+                                                     true, tail, ref);
+                const std::vector<std::uint16_t> live(got.begin() + first, got.begin() + end);
+                CHECK(compare_bf16_vs_f64(live, ref).rel_l2 < 5.0e-3);
+                if (record) {
+                    CHECK(std::equal(input.begin(), input.end(), saved.begin() + first));
+                } else {
+                    CHECK(download_vec<std::uint16_t>(arena.slot_conv_ptr(dst[b], 1), C * 3) == tail);
+                }
             }
         }
+    };
+    for (bool split : {false, true}) {
+        for (int channels : {256, 259}) {
+            run(channels, 4, {0, 1, 2, 4}, split);
+            run(channels, 1, {0, 1}, split);
+        }
+        run(256, 5, {0, 1, 2, 3, 5, 4}, split);
     }
 }
 
@@ -201,74 +225,85 @@ TEST_CASE("causal_conv1d_silu ragged: empty + short + long segments, split, CoW,
     DeviceContext dev(0);
     auto exec = dev.compute_view();
 
-    const std::int32_t C = 512;
-    const std::vector<std::int32_t> lens = {0, 1, 2, 3, 17, 130};
-    const std::int32_t S                 = static_cast<std::int32_t>(lens.size());
-    std::vector<std::int32_t> cu(S + 1, 0);
-    for (int s = 0; s < S; ++s) cu[s + 1] = cu[s] + lens[s];
-    const std::int32_t N = cu.back();
+    auto run = [&](int C, const std::vector<int>& lens) {
+        const std::int32_t S                 = static_cast<std::int32_t>(lens.size());
+        std::vector<std::int32_t> cu(S + 1, 0);
+        for (int s = 0; s < S; ++s) cu[s + 1] = cu[s] + lens[s];
+        const std::int32_t N = cu.back();
 
-    const std::vector<std::int32_t> src_slots = {0, -1, 2, 3, 4, -1};
-    const std::vector<std::int32_t> dst_slots = {6, 7, 2, 8, 9, 5};
-    auto arena = make_state_arena(dev, 10, 1, C, {128, 128, 1, 1}, DType::FP32, src_slots, dst_slots);
+        const std::vector<std::int32_t> src_slots = {0, -1, 2, 3, 4, -1};
+        const std::vector<std::int32_t> dst_slots = {6, 7, 2, 8, 9, 5};
+        auto arena = make_state_arena(dev, 10, 1, C, {128, 128, 1, 1}, DType::FP32, src_slots, dst_slots);
 
-    std::vector<std::vector<std::uint16_t>> init_s(10);
-    for (int s = 0; s < 10; ++s) {
-        init_s[s] = make_host_bf16(static_cast<std::size_t>(C) * 3, 600 + s, 0.5F);
-        h2d_sync(arena.slot_conv_ptr(s, 0), init_s[s].data(), init_s[s].size() * sizeof(std::uint16_t));
-    }
-    const auto hx = make_host_bf16(static_cast<std::size_t>(C) * N, 650, 0.7F);
-    const auto hw = make_host_bf16(static_cast<std::size_t>(C) * 4, 651, 0.4F);
-    std::vector<double> w_ref(static_cast<std::size_t>(C) * 4);
-    for (std::size_t i = 0; i < w_ref.size(); ++i) w_ref[i] = common::bf16_bits_to_float(hw[i]);
+        std::vector<std::vector<std::uint16_t>> init_s(10);
+        test_poison::poison_u8_ff(arena.arena);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        for (int s : src_slots) {
+            if (s < 0) { continue; }
+            init_s[s] = make_host_bf16(static_cast<std::size_t>(C) * 3, 600 + s, 0.5F);
+            h2d_sync(arena.slot_conv_ptr(s, 0), init_s[s].data(), init_s[s].size() * sizeof(std::uint16_t));
+        }
+        const auto hx = make_host_bf16(static_cast<std::size_t>(C) * N, 650, 0.7F);
+        const auto hw = make_host_bf16(static_cast<std::size_t>(C) * 4, 651, 0.4F);
+        std::vector<double> w_ref(static_cast<std::size_t>(C) * 4);
+        for (std::size_t i = 0; i < w_ref.size(); ++i) w_ref[i] = common::bf16_bits_to_float(hw[i]);
 
-    auto dx  = upload_bf16(dev, {C, N}, hx);
-    auto dw  = upload_bf16(dev, {C, 4}, hw);
-    auto dcu = upload_i32(dev, {S + 1}, cu);
-    auto o0  = alloc_tensor(dev, DType::BF16, {128, N});
-    auto o1  = alloc_tensor(dev, DType::BF16, {128, N});
-    auto o2  = alloc_tensor(dev, DType::BF16, {256, N});
+        auto dx  = upload_bf16(dev, {C, N}, hx);
+        auto dw  = upload_bf16(dev, {C, 4}, hw);
+        auto dcu = upload_i32(dev, {S + 1}, cu);
+        auto o0  = alloc_tensor(dev, DType::BF16, {128, N});
+        auto o1  = alloc_tensor(dev, DType::BF16, {128, N});
+        auto o2  = alloc_tensor(dev, DType::BF16, {C - 256, N});
 
-    RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = S, .total_tokens = N, .max_seqlen = 130};
-    causal_conv1d_silu(dx.tensor, dw.tensor, rb, arena.conv_view(0, S),
-                       CausalConvSplitOutputs{o0.tensor, o1.tensor, o2.tensor}, exec);
-    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        RaggedBatchView rb{dcu.tensor, {}, {}, S, N, *std::max_element(lens.begin(), lens.end())};
+        causal_conv1d_silu(dx.tensor, dw.tensor, rb, arena.conv_view(0, S),
+                           CausalConvSplitOutputs{o0.tensor, o1.tensor, o2.tensor}, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
-    auto g0 = download_vec<std::uint16_t>(o0.tensor.data, static_cast<std::size_t>(128) * N);
-    auto g1 = download_vec<std::uint16_t>(o1.tensor.data, static_cast<std::size_t>(128) * N);
-    auto g2 = download_vec<std::uint16_t>(o2.tensor.data, static_cast<std::size_t>(256) * N);
+        auto g0 = download_vec<std::uint16_t>(o0.tensor.data, static_cast<std::size_t>(128) * N);
+        auto g1 = download_vec<std::uint16_t>(o1.tensor.data, static_cast<std::size_t>(128) * N);
+        auto g2 = download_vec<std::uint16_t>(o2.tensor.data, static_cast<std::size_t>(C - 256) * N);
 
-    for (int s = 0; s < S; ++s) {
-        if (lens[s] == 0) {
-            // Segment 0 is empty CoW (0->6): state_out should match state_in (slot 0)
+        for (int s = 0; s < S; ++s) {
+            if (lens[s] == 0) {
+                // A compact empty segment transfers its history to the destination.
+                auto got_so = download_vec<std::uint16_t>(arena.slot_conv_ptr(dst_slots[s], 0),
+                                                          static_cast<std::size_t>(C) * 3);
+                if (src_slots[s] < 0) {
+                    CHECK(std::all_of(got_so.begin(), got_so.end(), [](auto x) { return x == 0; }));
+                } else {
+                    CHECK(got_so == init_s[src_slots[s]]);
+                }
+                continue;
+            }
+            std::vector<std::uint16_t> empty_si;
+            const std::span<const std::uint16_t> si =
+                src_slots[s] < 0 ? std::span<const std::uint16_t>(empty_si)
+                                 : std::span<const std::uint16_t>(init_s[src_slots[s]]);
+            std::span<const std::uint16_t> xs(hx.data() + static_cast<std::size_t>(cu[s]) * C,
+                                              static_cast<std::size_t>(lens[s]) * C);
+            std::vector<std::uint16_t> ref_so;
+            std::vector<double> ref_o;
+            common::reference_causal_conv1d_f64(xs, w_ref, si, C, lens[s], 4, true, ref_so, ref_o);
+
+            std::vector<std::uint16_t> got_seg(static_cast<std::size_t>(lens[s]) * C);
+            for (int t = 0; t < lens[s]; ++t) {
+                const int gt = cu[s] + t;
+                for (int c = 0; c < 128; ++c) got_seg[t * C + c] = g0[gt * 128 + c];
+                for (int c = 0; c < 128; ++c) got_seg[t * C + 128 + c] = g1[gt * 128 + c];
+                std::copy_n(g2.begin() + gt * (C - 256), C - 256, got_seg.begin() + t * C + 256);
+            }
+            auto st = compare_bf16_vs_f64(got_seg, ref_o);
+            CHECK(st.rel_l2 < 5.0e-3);
+
             auto got_so = download_vec<std::uint16_t>(arena.slot_conv_ptr(dst_slots[s], 0),
                                                       static_cast<std::size_t>(C) * 3);
-            CHECK(got_so == init_s[src_slots[s]]);
-            continue;
+            CHECK(got_so == ref_so);
         }
-        std::vector<std::uint16_t> empty_si;
-        const std::span<const std::uint16_t> si =
-            src_slots[s] < 0 ? std::span<const std::uint16_t>(empty_si)
-                             : std::span<const std::uint16_t>(init_s[src_slots[s]]);
-        std::span<const std::uint16_t> xs(hx.data() + static_cast<std::size_t>(cu[s]) * C,
-                                          static_cast<std::size_t>(lens[s]) * C);
-        std::vector<std::uint16_t> ref_so;
-        std::vector<double> ref_o;
-        common::reference_causal_conv1d_f64(xs, w_ref, si, C, lens[s], 4, true, ref_so, ref_o);
-
-        std::vector<std::uint16_t> got_seg(static_cast<std::size_t>(lens[s]) * C);
-        for (int t = 0; t < lens[s]; ++t) {
-            const int gt = cu[s] + t;
-            for (int c = 0; c < 128; ++c) got_seg[t * C + c] = g0[gt * 128 + c];
-            for (int c = 0; c < 128; ++c) got_seg[t * C + 128 + c] = g1[gt * 128 + c];
-            for (int c = 0; c < 256; ++c) got_seg[t * C + 256 + c] = g2[gt * 256 + c];
-        }
-        auto st = compare_bf16_vs_f64(got_seg, ref_o);
-        CHECK(st.rel_l2 < 5.0e-3);
-
-        auto got_so = download_vec<std::uint16_t>(arena.slot_conv_ptr(dst_slots[s], 0),
-                                                  static_cast<std::size_t>(C) * 3);
-        CHECK(got_so == ref_so);
+    };
+    for (int channels : {512, 513}) {
+        run(channels, {0, 1, 2, 0, 17, 130});
+        run(channels, {0, 1, 2, 0, 1, 0});
     }
 }
 

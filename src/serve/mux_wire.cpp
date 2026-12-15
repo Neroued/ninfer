@@ -831,6 +831,7 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.u32(m.vocab_size);
     w.str(m.default_chat_template_kwargs_json);
     w.u8(static_cast<std::uint8_t>(m.tool_strict_level));
+    w.h128(m.logical_abi_fingerprint);
     return w.take();
 }
 
@@ -878,6 +879,7 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
             throw std::invalid_argument("mux_wire: invalid tool strictness");
         m.tool_strict_level = static_cast<protocol::ToolStrictLevel>(level);
     }
+    if (r.has_more()) { m.logical_abi_fingerprint = r.h128(); }
     return m;
 }
 

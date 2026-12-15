@@ -66,6 +66,7 @@ struct DiscoveredEndpoint {
     Locality locality{};
     std::uint32_t coupled_ep_domain_id = 0;
     std::string length_pool_tag;
+    Hash128 logical_abi_fingerprint{};
 };
 
 // Thin pluggable discovery seam (default StaticDiscoveryProvider; zero mandatory external daemon).
@@ -172,6 +173,7 @@ struct RouteRequest {
     std::size_t bytes_per_kv_block = 0;
     std::size_t estimated_kv_bytes = 0;
     std::span<const Hash128> prefix_keys{};
+    std::span<const Hash128> alt_prefix_keys{};
     std::span<const Hash128> media_hashes{};
     std::string required_length_pool;
     // Stage 5 Late-Bind & failover controls:

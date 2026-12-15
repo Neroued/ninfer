@@ -228,6 +228,7 @@ struct MuxHello {
     std::uint32_t vocab_size = 0;
     std::string default_chat_template_kwargs_json{};
     protocol::ToolStrictLevel tool_strict_level = protocol::ToolStrictLevel::Auto;
+    Hash128 logical_abi_fingerprint{};
 };
 
 struct MuxTelemetryDelta {

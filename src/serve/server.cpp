@@ -645,7 +645,8 @@ struct ServingRuntime::Impl {
         h.model_id             = config.model_id;
         h.sampling_defaults    = config.engine.model_spec.sampling_defaults;
         h.vocab_size            = config.engine.model_spec.vocab_size;
-        h.kv_abi_fingerprint   = engine_rt.context_schema().kv_abi_fingerprint;
+        h.kv_abi_fingerprint      = engine_rt.context_schema().kv_abi_fingerprint;
+        h.logical_abi_fingerprint = engine_rt.context_schema().logical_abi_fingerprint;
         h.locality             = config.locality;
         h.coupled_ep_domain_id  = config.coupled_ep_domain_id;
         h.block_tokens          = engine_rt.context_schema().block_tokens;

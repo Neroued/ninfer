@@ -317,4 +317,44 @@ TEST_CASE("ReplicaRouter monotonic PrefixDelta seq_no dedup & P-D KV ABI isolati
     CHECK(r.prefix_index().total_entries() == 0);
 }
 
+TEST_CASE("ReplicaRouter pairs P and D on logical_abi_fingerprint across shifted draft kv_abi_fingerprint") {
+    ReplicaRouter r;
+    ReplicaTelemetry healthy;
+    healthy.healthy            = true;
+    healthy.device_avail_bytes = 512ULL * 1024 * 1024;
+
+    const Hash128 logical_abi{0x11112222ULL, 0x33334444ULL};
+    const Hash128 shifted_kv_abi{0x55556666ULL, 0x77778888ULL};
+
+    DiscoveredEndpoint p_ep{"p-unshifted", 1, "127.0.0.1", 32100, ServingRole::PrefillOnly,
+                            "m", logical_abi, {}, 0, "", logical_abi};
+    DiscoveredEndpoint d_ep{"d-shifted-mtp", 1, "127.0.0.1", 32101, ServingRole::DecodeOnly,
+                            "m", shifted_kv_abi, {}, 0, "", logical_abi};
+    (void)r.register_instance(p_ep, healthy);
+    (void)r.register_instance(d_ep, healthy);
+
+    const Hash128 p_key{0xA1A1ULL, 0xB2B2ULL};
+    const Hash128 d_key{0xC3C3ULL, 0xD4D4ULL};
+    ninfer::context::PrefixDelta dp{1, ninfer::context::PrefixDeltaKind::Add, ninfer::context::StorageTier::Device, p_key};
+    ninfer::context::PrefixDelta dd{1, ninfer::context::PrefixDeltaKind::Add, ninfer::context::StorageTier::Device, d_key};
+    r.apply_prefix_deltas("p-unshifted", std::span(&dp, 1));
+    r.apply_prefix_deltas("d-shifted-mtp", std::span(&dd, 1));
+
+    const std::array<Hash128, 1> p_keys{p_key};
+    const std::array<Hash128, 1> d_keys{d_key};
+    RouteRequest req;
+    req.model_id           = "m";
+    req.prompt_tokens      = 64;
+    req.block_tokens       = 64;
+    req.estimated_kv_bytes = 1024 * 1024;
+    req.prefix_keys        = p_keys;
+    req.alt_prefix_keys    = d_keys;
+    const auto dec         = r.route(req);
+    CHECK(dec.mode == RouteMode::DisaggregatedPd);
+    CHECK(dec.prefill_instance_id == "p-unshifted");
+    CHECK(dec.decode_instance_id == "d-shifted-mtp");
+    CHECK(dec.prefill_cached_blocks == 1U);
+    CHECK(dec.decode_cached_blocks == 1U);
+}
+
 } // namespace

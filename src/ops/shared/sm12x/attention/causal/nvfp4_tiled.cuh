@@ -9,7 +9,7 @@
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
-#include "shared/sm12x/attention/causal/launch.h"
+#include "shared/sm12x/attention/causal/common_dev.cuh"
 #include "shared/sm12x/attention/core/hadamard.cuh"
 #include "shared/sm12x/attention/core/kv_codec.cuh"
 #include "shared/sm12x/attention/core/page_accessor.cuh"
@@ -134,19 +134,9 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
     if (args.k_in != nullptr) { ninfer::pdl::wait_for_dependencies(); }
 
     const int tile_rows = min(Br, max(0, live - q0));
+    clear_tiled_query_tail<D, Br>(args, q0, live, q_head, split);
     if (tile_rows <= 0) {
-        if constexpr (DirectOut) {
-            const int end_tok = min(width, q0 + Br);
-            for (int tok = q0 + warp; tok < end_tok; tok += (ProducerWarps + ConsumerWarps)) {
-                const std::int64_t roff = static_cast<std::int64_t>(tok) * q_heads + q_head;
-                common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
-                if (lane == 0 && args.mod.lse_out != nullptr) {
-                    args.mod.lse_out[roff] = -CUDART_INF_F;
-                }
-            }
-        } else {
-            ninfer::pdl::trigger_dependents();
-        }
+        if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
         return;
     }
 
@@ -501,13 +491,6 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
                                          common::pack_bf16x2(vals[2], vals[3]),
                                          common::pack_bf16x2(vals[4], vals[5]),
                                          common::pack_bf16x2(vals[6], vals[7])));
-        }
-        if (args.ragged_long == nullptr && live < min(width, q0 + Br)) {
-            const int end_tok = min(width, q0 + Br);
-            for (int tok = live + consumer_warp; tok < end_tok; tok += ConsumerWarps) {
-                const std::int64_t roff = static_cast<std::int64_t>(tok) * q_heads + q_head;
-                common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
-            }
         }
         if (lid == 0 && args.mod.lse_out != nullptr) {
             if (qtok0 < live) {

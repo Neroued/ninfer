@@ -4,7 +4,6 @@
 #include "common/attention/partition.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/math.cuh"
-#include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 #include "shared/sm12x/attention/causal/launch.h"
 #include "shared/sm12x/attention/core/kv_codec.cuh"
@@ -61,6 +60,23 @@ __device__ __forceinline__ int causal_seq_visible_tiles(const CausalBatchedLaunc
 __device__ __forceinline__ std::int64_t causal_partial_row(int slot, int tok, int q_head, int width,
                                                            int q_heads) {
     return (static_cast<std::int64_t>(slot) * width + tok) * q_heads + q_head;
+}
+
+// Split zero owns the entire inactive suffix of a batched query tile, even when
+// live rows go through partials. Compact ragged tiles never carry a validity mask.
+template <int D, int Br>
+__device__ __forceinline__ void clear_tiled_query_tail(const CausalBatchedLaunchArgs& args,
+                                                       int q0, int live, int q_head, int split) {
+    if (!args.valid || split || q0 + Br <= live) { return; }
+    const int stop = min(args.width, q0 + Br);
+    for (int tok = max(live, q0) + (threadIdx.x >> 5); tok < stop; tok += blockDim.x >> 5) {
+        const auto row = static_cast<std::int64_t>(tok) * args.geom.query_heads + q_head;
+        const int lane = threadIdx.x & 31;
+        for (int d = lane * 8; d < D; d += 32 * 8) {
+            common::store_vec(args.out + row * D + d, make_uint4(0, 0, 0, 0));
+        }
+        if (lane == 0 && args.mod.lse_out) { args.mod.lse_out[row] = -CUDART_INF_F; }
+    }
 }
 
 } // namespace ninfer::ops::sm12x_attn

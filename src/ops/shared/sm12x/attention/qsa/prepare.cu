@@ -335,7 +335,22 @@ __global__ __launch_bounds__(Warps * 32) void qsa_prepare_role_kernel(
         seg       = q / a.tokens;
         t         = q - seg * a.tokens;
         seq_start = seg * a.tokens;
-        if (a.valid_cols != nullptr && t >= a.valid_cols[seg]) { return; }
+        if (a.valid_cols != nullptr && t >= a.valid_cols[seg]) {
+            if constexpr (HasQueries) {
+                if (task < a.query_heads) {
+                    const auto h = static_cast<std::int64_t>(q) * a.query_heads + task;
+                    const float zeros[8]{};
+                    store_vector_head<256, Vec16>(
+                        zeros, static_cast<__nv_bfloat16*>(a.out_query) + h * 256, lane);
+                } else if (task < key_task) {
+                    const auto h = static_cast<std::int64_t>(q) * kQsaIndexHeads + task - a.query_heads;
+                    const float zeros[4]{};
+                    store_vector_head<128, Vec16>(
+                        zeros, static_cast<__nv_bfloat16*>(a.out_index_query) + h * 128, lane);
+                }
+            }
+            return;
+        }
     } else {
         seg       = locate_ragged_seq_prep(a.cu_seqlens, a.num_seqs, q);
         seq_start = a.cu_seqlens[seg];

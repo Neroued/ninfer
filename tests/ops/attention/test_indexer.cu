@@ -1,3 +1,4 @@
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 #include "cuda_bridge.h"
 #include "decode_graph.h"
@@ -70,7 +71,13 @@ OwnedIndexTrack make_index_track(const DeviceContext& dev, SparseBlockIndexerGeo
     const std::uint32_t total_pages = static_cast<std::uint32_t>(num_rows) * max_pages;
 
     DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(total_pages) * page_bytes);
-    memset_sync(arena.data(), 0, arena.span().bytes);
+    const auto stream = cuda_stream_of(dev.execution_view());
+    if (is_fp8) {
+        test_poison::poison_u8_ff(arena, stream);
+    } else {
+        test_poison::poison_bf16_qnan(arena, stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 
     std::vector<std::int32_t> h_pt(total_pages);
     std::vector<std::uint64_t> phys_offs(total_pages);
@@ -772,6 +779,8 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
                        {4, 128, 512, false, false, Random, 16, 1, Skew},
                        {32, 128, 512, true, false, Ties, 16, 1, Skew},
                        {4, 128, 512, false, false, Descending, 64, 1, Skew},
+                       {4, 128, 512, false, false, Ascending, 4, 4, Padded},
+                       {32, 128, 512, true, false, Ties, 4, 4, Padded},
                        {4, 128, 512, false, false, Ascending, 256, 1, Padded},
                        {32, 128, 512, true, false, Random, 256, 1, Padded},
                        {4, 128, 512, false, false, Random, 16, 1024, Ragged},
@@ -836,6 +845,14 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
             }
             if (c.fp8) std::fill_n(page + tr.s_off + (g % 16) * (c.dim / 128), c.dim / 128, 127);
         }
+        // The last page contains just one initialized block. Leave both unused
+        // key codes and UE8M0 scales poisoned even in the host-direct fixture.
+        const int key_bytes = c.dim * (c.fp8 ? 1 : 2);
+        std::fill_n(keys.data() + key_bytes, 15 * key_bytes, test_poison::kU8AllOnes);
+        if (c.fp8) {
+            std::fill_n(keys.data() + tr.s_off + c.dim / 128, 15 * (c.dim / 128),
+                        test_poison::kU8AllOnes);
+        }
         if (c.host)
             std::memcpy(pinned.data() + pinned.size() - keys.size(), keys.data(), keys.size());
         else
@@ -848,7 +865,10 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         std::vector<int> rows(b), cu(b + 1), pos(n), valid(b, 1), ids(n * k), cnt(n);
         for (int i = 0; i < b; ++i) {
             cu[i + 1] = cu[i] + (i ? 1 : t);
-            if (c.layout == Padded) valid[i] = (i % 16 == 3);
+            if (c.layout == Padded) {
+                constexpr int live[] = {0, 1, 3, 4};
+                valid[i] = t == 1 ? (i % 16 == 3) : live[i];
+            }
         }
         DeviceBuffer qb(0, q.size() * 2), wb(0, w.size() * 2), pb(0, n * 4), rb(0, b * 4),
             vb(0, b * 4), cb(0, (b + 1) * 4), ib(0, n * k * 4), nb(0, n * 4);
@@ -905,6 +925,9 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
                 std::iota(pos.begin(), pos.begin() + t, 32768);
                 std::fill(pos.begin() + t, pos.end(), 4095);
             }
+            test_poison::poison_u8_ff(scratch, stream);
+            test_poison::poison_u8_ff(ib, stream);
+            test_poison::poison_u8_ff(nb, stream);
             h2d_sync(pb.data(), pos.data(), n * 4);
             CUDA_CHECK(cudaGraphLaunch(instance, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -912,7 +935,7 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
             d2h_sync(cnt.data(), nb.data(), nb.span().bytes);
             for (int i = 0; i < n; ++i) {
                 CAPTURE(i);
-                int v = c.layout == Padded && !valid[i] ? 0 : (pos[i] + 1) / 4;
+                int v = c.layout == Padded && i % t >= valid[i / t] ? 0 : (pos[i] + 1) / 4;
                 REQUIRE(cnt[i] == std::min(v, k));
                 if (!expected.count(v)) {
                     auto& ref = expected[v];

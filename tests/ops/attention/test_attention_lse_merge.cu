@@ -1,3 +1,4 @@
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
 #include "decode_graph.h"
@@ -50,7 +51,9 @@ void verify_lse_merge_case(DeviceContext& ctx, std::int32_t D, std::int32_t Hq, 
         const bool all_empty = (row == total_rows - 1U && total_rows > 1U);
         for (std::int32_t r = 0; r < R; ++r) {
             if (all_empty || (R >= 2 && ((row + r) % 3U == 0U) && r != 0)) {
-                h_pl[std::size_t(r) * total_rows + row] = -std::numeric_limits<float>::infinity();
+                const auto slot = std::size_t(r) * total_rows + row;
+                h_pl[slot] = -std::numeric_limits<float>::infinity();
+                std::fill_n(h_po.begin() + slot * D, D, test_poison::kBf16QuietNaN);
             } else {
                 h_pl[std::size_t(r) * total_rows + row] =
                     uniform_f32(seq++, seed + 99U, -6.0F, 6.0F);
@@ -73,6 +76,8 @@ void verify_lse_merge_case(DeviceContext& ctx, std::int32_t D, std::int32_t Hq, 
     Tensor t_out(d_out.span(), DType::BF16, {D, Hq, T});
     Tensor t_lse(d_lse.span(), DType::FP32, {Hq, T});
 
+    test_poison::poison_bf16_qnan(d_out, cuda_stream_of(exec));
+    test_poison::poison_f32_qnan(d_lse, cuda_stream_of(exec));
     auto launch = [&]() {
         attention_lse_merge(t_po, t_pl, t_out, exec, with_gate ? &t_gate : nullptr,
                             with_lse_out ? &t_lse : nullptr);

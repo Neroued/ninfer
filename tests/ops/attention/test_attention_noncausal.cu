@@ -1,3 +1,4 @@
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
@@ -106,6 +107,8 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
         rmods.gate       = hgate;
     }
 
+    test_poison::poison_bf16_qnan(out_canary.span(), cuda_stream_of(exec));
+    test_poison::poison_f32_qnan(dlse_buf, cuda_stream_of(exec));
     if (S == 1 && !uniform) {
         dense_attention(dq.tensor, dk.tensor, dv.tensor, g, dout, exec, opts, causal);
     } else if (uniform) {
@@ -114,6 +117,7 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
         const std::size_t ws_bytes =
             packed_attention_workspace_capacity_bytes(g, 1, T, 1, S, causal);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+        test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
         auto dcu = upload_i32(dev, {S + 1}, cu);
         packed_attention(dq.tensor, dk.tensor, dv.tensor, dcu.tensor, g, ws, dout, exec, opts,
@@ -130,6 +134,7 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
 
     std::vector<std::uint16_t> got(q_el);
     d2h_sync(got.data(), dout.data, q_el * 2);
+    CHECK(std::all_of(got.begin(), got.end(), [](auto x) { return std::isfinite(bf16_bits_to_float(x)); }));
     const auto err = compare_bf16_vs_f64(got, ref_out);
     CHECK(err.max_abs < 8e-3);
     CHECK(err.rel_l2 < 4e-3);
@@ -137,6 +142,7 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
     if (with_lse) {
         std::vector<float> got_lse(static_cast<std::size_t>(g.query_heads) * T);
         d2h_sync(got_lse.data(), dlse.data, got_lse.size() * sizeof(float));
+        CHECK(std::all_of(got_lse.begin(), got_lse.end(), [](float x) { return std::isfinite(x); }));
         const auto lerr = compare_f32_vs_f64(got_lse, ref_lse);
         CHECK(lerr.max_abs < 3e-3);
     }

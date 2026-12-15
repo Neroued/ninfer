@@ -55,6 +55,7 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     const int warp_dv_base = tile * kBlockDv + warp * (2 * RowsPerSub);
     const int dv_row       = warp_dv_base + sub * RowsPerSub;
 
+    auto* out_p = static_cast<__nv_bfloat16*>(args.out);
     int seq_id           = 0;
     std::int64_t tok_col = 0;
     int valid_tokens     = 0;
@@ -66,6 +67,14 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     } else if constexpr (Mode == KdaRecMode::Decode) {
         seq_id       = item_idx;
         tok_col      = seq_id;
+        // A live decode row always has one token, including device-masked graph batches.
+        if (args.valid_columns && args.valid_columns[seq_id] == 0) {
+            if (slane < RowsPerSub) {
+                const std::int64_t vo      = (tok_col * args.value_heads + head) * 128;
+                out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
+            }
+            return;
+        }
         valid_tokens = 1;
     } else if constexpr (Mode == KdaRecMode::Batched) {
         seq_id       = item_idx;
@@ -82,7 +91,6 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
         valid_tokens = cu_seqlens[seq_id + 1] - static_cast<int>(tok_col);
     }
 
-    auto* out_p = static_cast<__nv_bfloat16*>(args.out);
     const auto zero_tail = [&] {
         if (slane < RowsPerSub) {
             for (int t = valid_tokens; t < args.width; ++t) {
@@ -313,8 +321,7 @@ void launch_kda_recurrent_direct(const KdaKernelArgs& args, const TargetPolicy& 
 
 void launch_kda_recurrent_batched(const KdaKernelArgs& args, const TargetPolicy& policy,
                                   cudaStream_t stream) {
-    // For full single-token decode the offset loads need no dependency on a device mask.
-    if (args.width == 1 && !args.valid_columns) {
+    if (args.width == 1) {
         dispatch_kda_recurrent<KdaRecMode::Decode>(args, args.batch, nullptr, nullptr, nullptr,
                                                    policy, stream);
     } else {

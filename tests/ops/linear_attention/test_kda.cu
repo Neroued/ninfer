@@ -136,7 +136,11 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
     auto batches = masked_batches();
     // Large state images exercise streaming loads and stores with shared CoW sources.
     for (auto dt : {DType::FP32, DType::BF16}) {
-        batches.push_back({dt, 1, std::vector<int>(256, 1), false});
+        std::vector<int> valid(256, 1);
+        batches.push_back({dt, 1, valid, false});
+        valid.front() = 0;
+        valid.back() = 0;
+        batches.push_back({dt, 1, valid, true});
     }
     for (const auto& [st_dt, W, valid, masked] : batches) {
         INFO("masked=" << masked << " W=" << W << " valid[1]=" << valid[1] << " BF16=" << (st_dt == DType::BF16));
@@ -188,9 +192,12 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
         });
 
         // An inactive row with a real destination must leave the whole image untouched.
-        if (valid[0] == 0) {
-            const auto inactive = download_vec<std::byte>(arena.arena.data(), arena.image_bytes);
-            CHECK(std::equal(inactive.begin(), inactive.end(), before.begin()));
+        for (int b = 0; b < B; ++b) {
+            if (valid[b] != 0) { continue; }
+            const auto offset = dst_s[b] * arena.image_bytes;
+            const auto inactive = download_vec<std::byte>(arena.arena.span().data + offset,
+                                                          arena.image_bytes);
+            CHECK(std::equal(inactive.begin(), inactive.end(), before.begin() + offset));
         }
 
         auto got_out      = download_vec<std::uint16_t>(dout.tensor.data, hv.size());

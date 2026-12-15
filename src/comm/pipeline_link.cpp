@@ -57,7 +57,7 @@ struct PpStageLink::Impl {
             device_id = device->device_id();
             // On unified-memory targets (e.g. DGX Spark GB10), HostPinned mapped buffers reside in
             // coherent LPDDR5X at full GPU bandwidth AND support zero-bounce direct ibv_reg_mr!
-            use_host_pinned = device->properties().shared_physical_memory;
+            use_host_pinned = device->properties().memory_profile.shared_physical_memory;
             if (use_host_pinned) {
                 pinned_send_buf = PinnedHostBuffer(total);
                 pinned_recv_buf = PinnedHostBuffer(total);

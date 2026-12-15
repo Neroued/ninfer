@@ -168,7 +168,6 @@ struct ContextStore::Impl {
 
     std::size_t effective_device_bytes = 0;
     std::size_t effective_host_bytes   = 0;
-    std::size_t waterline_cushion      = 0;
 
     std::unique_ptr<TierPools> device_tier;
     std::unique_ptr<TierPools> host_tier;

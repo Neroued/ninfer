@@ -851,7 +851,6 @@ TEST_CASE("Randomized 8000-step hybrid fuzz preserves exact accounting, SWA, Hos
     cfg.device_arena_bytes        = 24 * kMiB;
     cfg.host_arena_bytes          = 32 * kMiB;
     cfg.max_active_seqs           = 16;
-    cfg.waterline_cushion_bytes   = 2 * kMiB;
     cfg.fork_checkpoint_threshold = 2;
     ContextStore store(schema, cfg);
 

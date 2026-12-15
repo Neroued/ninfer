@@ -347,6 +347,7 @@ struct RouterRuntime::Impl {
     std::mutex handshake_mu;
     mutable std::mutex peers_mu;
     FlatMap<std::string, Binding> models;
+    FlatMap<std::string, SmallVector<Hash128, 2>> model_prefix_abis;
     FlatMap<std::string, std::shared_ptr<WorkerPeer>> peers;
     FlatMap<std::string, ConfiguredWorker> configured_workers;
     std::shared_ptr<router::DiscoveryProvider> discovery;
@@ -671,7 +672,16 @@ struct RouterRuntime::Impl {
         peer->pd_layout_blob     = h.pd_layout_blob;
         auto endpoint            = peer->ep;
         endpoint.model_id        = model_id;
-        if (h.kv_abi_fingerprint != Hash128{}) endpoint.kv_abi_fingerprint = h.kv_abi_fingerprint;
+        if (h.kv_abi_fingerprint != Hash128{}) {
+            endpoint.kv_abi_fingerprint = h.kv_abi_fingerprint;
+            auto& abis                  = model_prefix_abis[model_id];
+            if (std::find(abis.begin(), abis.end(), h.kv_abi_fingerprint) == abis.end()) {
+                abis.push_back(h.kv_abi_fingerprint);
+            }
+        }
+        if (h.logical_abi_fingerprint != Hash128{}) {
+            endpoint.logical_abi_fingerprint = h.logical_abi_fingerprint;
+        }
         endpoint.locality             = h.locality;
         endpoint.coupled_ep_domain_id = h.coupled_ep_domain_id;
         models[model_id]              = binding;
@@ -2244,6 +2254,7 @@ struct RouterRuntime::Impl {
         Binding binding;
         std::uint32_t context          = 0;
         std::uint32_t effective_output = 0;
+        SmallVector<Hash128, 2> prefix_abis;
         bool known                     = creq.model.empty();
         {
             std::lock_guard lk(peers_mu);
@@ -2255,6 +2266,9 @@ struct RouterRuntime::Impl {
             if (auto it = models.find(creq.model); it != models.end()) {
                 binding = it->second;
                 context = context_limit_locked(binding);
+                if (auto ait = model_prefix_abis.find(creq.model); ait != model_prefix_abis.end()) {
+                    prefix_abis = ait->second;
+                }
             } else {
                 known = known || std::ranges::any_of(configured_workers, [&](const auto& entry) {
                             return entry.second.ep.model_id == creq.model;
@@ -2298,10 +2312,17 @@ struct RouterRuntime::Impl {
         if (stream->is_cancelled()) return;
 
         // Stateless prefix key computation for true prefix-cache affinity routing!
-        const auto block_toks = binding->block_tokens;
+        const auto block_toks     = binding->block_tokens;
+        const Hash128 primary_abi = !prefix_abis.empty() ? prefix_abis[0] : binding->kv_abi;
         const auto prefix_keys =
-            ninfer::context::compute_prefix_keys(prepared.namespace_id, binding->kv_abi, block_toks,
+            ninfer::context::compute_prefix_keys(prepared.namespace_id, primary_abi, block_toks,
                                                  prepared.token_ids, prepared.mm_tags);
+        std::vector<Hash128> alt_prefix_keys;
+        if (prefix_abis.size() > 1U) {
+            alt_prefix_keys = ninfer::context::compute_prefix_keys(
+                prepared.namespace_id, prefix_abis[1], block_toks, prepared.token_ids,
+                prepared.mm_tags);
+        }
 
         std::vector<Hash128> mm_hashes;
         mm_hashes.reserve(prepared.mm_tags.size());
@@ -2316,6 +2337,7 @@ struct RouterRuntime::Impl {
         rreq.block_tokens       = block_toks;
         rreq.estimated_kv_bytes = est_kv_bytes;
         rreq.prefix_keys        = prefix_keys;
+        rreq.alt_prefix_keys    = alt_prefix_keys;
         rreq.media_hashes       = mm_hashes;
 
         const auto decision = replica_router.route(rreq);

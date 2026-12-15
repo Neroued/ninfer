@@ -2499,16 +2499,21 @@ TEST_CASE("Mux trailing policy, dispatch and TTL fields preserve older frames") 
     serve::MuxHello hello;
     hello.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
     hello.tool_strict_level                 = protocol::ToolStrictLevel::Parameter;
+    hello.logical_abi_fingerprint           = Hash128{0x12345678ULL, 0x9ABCDEF0ULL};
     auto wire                               = serve::encode_mux_hello(hello);
     const auto decoded                      = serve::decode_mux_hello(wire);
     CHECK(decoded.default_chat_template_kwargs_json == hello.default_chat_template_kwargs_json);
     CHECK(decoded.tool_strict_level == hello.tool_strict_level);
+    CHECK(decoded.logical_abi_fingerprint == hello.logical_abi_fingerprint);
+    wire.resize(wire.size() - 16); // Previous version ended at tool_strict_level.
+    CHECK(serve::decode_mux_hello(wire).logical_abi_fingerprint == Hash128{});
     wire.back() = std::byte{99};
     CHECK_THROWS((void)serve::decode_mux_hello(wire));
     wire.resize(wire.size() - 5 - hello.default_chat_template_kwargs_json.size());
     const auto legacy = serve::decode_mux_hello(wire);
     CHECK(legacy.default_chat_template_kwargs_json.empty());
     CHECK(legacy.tool_strict_level == protocol::ToolStrictLevel::Auto);
+    CHECK(legacy.logical_abi_fingerprint == Hash128{});
     serve::MuxDecodeRequest request;
     request.lease_expires_in_ms = 1ULL << 33;
     wire                        = serve::encode_mux_decode_req(request);

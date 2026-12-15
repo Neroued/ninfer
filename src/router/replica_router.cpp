@@ -1218,6 +1218,9 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     if (!req.prefix_keys.empty()) {
         impl_->prefix_index.score_prefix_keys(req.prefix_keys, sc.dev_hits, sc.host_hits);
     }
+    if (!req.alt_prefix_keys.empty()) {
+        impl_->prefix_index.score_prefix_keys(req.alt_prefix_keys, sc.dev_hits, sc.host_hits);
+    }
     if (!req.media_hashes.empty()) {
         impl_->prefix_index.score_keys(req.media_hashes, sc.mm_hits, sc.mm_host_dummy);
     }
@@ -1256,9 +1259,16 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             r.endpoint.model_id != req.model_id) {
             return false;
         }
-        if (req.required_kv_abi.has_value() && r.endpoint.kv_abi_fingerprint != Hash128{} &&
-            r.endpoint.kv_abi_fingerprint != *req.required_kv_abi) {
-            return false;
+        const auto effective_abi = [](const DiscoveredEndpoint& ep) noexcept {
+            return (ep.logical_abi_fingerprint != Hash128{}) ? ep.logical_abi_fingerprint
+                                                             : ep.kv_abi_fingerprint;
+        };
+        if (req.required_kv_abi.has_value()) {
+            const Hash128 ep_abi = effective_abi(r.endpoint);
+            if (ep_abi != Hash128{} && ep_abi != *req.required_kv_abi &&
+                r.endpoint.kv_abi_fingerprint != *req.required_kv_abi) {
+                return false;
+            }
         }
         if (!req.required_length_pool.empty() && !r.endpoint.length_pool_tag.empty() &&
             r.endpoint.length_pool_tag != req.required_length_pool) {
@@ -1484,9 +1494,13 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         const auto& p = *pc.entry;
         for (const auto& dc : sc.decode_cands) {
             const auto& d = *dc.entry;
-            if (p.endpoint.kv_abi_fingerprint != Hash128{} &&
-                d.endpoint.kv_abi_fingerprint != Hash128{} &&
-                p.endpoint.kv_abi_fingerprint != d.endpoint.kv_abi_fingerprint) {
+            const Hash128 p_abi = (p.endpoint.logical_abi_fingerprint != Hash128{})
+                                      ? p.endpoint.logical_abi_fingerprint
+                                      : p.endpoint.kv_abi_fingerprint;
+            const Hash128 d_abi = (d.endpoint.logical_abi_fingerprint != Hash128{})
+                                      ? d.endpoint.logical_abi_fingerprint
+                                      : d.endpoint.kv_abi_fingerprint;
+            if (p_abi != Hash128{} && d_abi != Hash128{} && p_abi != d_abi) {
                 continue;
             }
             const std::uint32_t transfer_blocks =

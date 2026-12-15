@@ -1734,7 +1734,7 @@ __global__ __launch_bounds__(128) void qsa_sparse_gqa_dim_merge_kernel(
     }
 }
 
-template <bool IsUnionSplit>
+template <bool IsUnionSplit, bool Masked = false>
 __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
     const __grid_constant__ QsaSparseGqaLaunchArgs a) {
     constexpr int kD = 256;
@@ -1757,7 +1757,7 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
     }
     const int eff_splits = row.count;
     if (eff_splits <= 1) {
-        if (!IsUnionSplit && !eff_splits && !qsa_valid(a, q)) {
+        if (Masked && !eff_splits && !qsa_valid(a, q)) {
             auto* dst = static_cast<__nv_bfloat16*>(a.out) + static_cast<std::int64_t>(qh_idx) * kD;
             common::store_vec(dst + lane * 8, make_uint4(0, 0, 0, 0));
         }
@@ -2907,8 +2907,10 @@ void launch_qsa_fast_impl(const QsaSparseGqaLaunchArgs& args,
                                                  : qsa_sparse_gqa_dim_merge_kernel<false, had_v>),
                                          args));
     } else {
-        CUDA_CHECK(pdl::launch_dependent({dim3(heads), dim3(32), 0, stream},
-                                         qsa_sparse_gqa_merge_kernel<false>, args));
+        // Keep the unmasked one-warp reduction independent of the padded-row store.
+        const auto merge = args.valid_cols ? qsa_sparse_gqa_merge_kernel<false, true>
+                                           : qsa_sparse_gqa_merge_kernel<false>;
+        CUDA_CHECK(pdl::launch_dependent({dim3(heads), dim3(32), 0, stream}, merge, args));
     }
 }
 

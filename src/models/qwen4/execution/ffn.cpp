@@ -50,7 +50,7 @@ void dense_ffn(const DenseMlpWeights& w, const Tensor& x, Tensor out, WorkspaceA
 }
 
 void moe_ffn(const TextConfig& c, const MoeFfnWeights& w, const FfnDispatch& d, const Tensor& x,
-             ops::MoeTokenValidity valid, Tensor out, WorkspaceArena& ws,
+             ops::TokenValidity valid, Tensor out, WorkspaceArena& ws,
              const ExecutionView& exec) {
     const ops::MoeRoutingInputs routing{w.control, {}};
     const ops::SharedExpertWeights shared{w.shared_gate_up.weight, w.shared_down.weight};
@@ -188,7 +188,7 @@ std::size_t ffn_workspace_bytes(const TextConfig& c, const DenseMlpWeights& dens
 }
 
 void run_ffn(const TextConfig& c, const DenseMlpWeights& dense, const MoeFfnWeights& moe,
-             const FfnDispatch& dispatch, const Tensor& input, ops::MoeTokenValidity valid,
+             const FfnDispatch& dispatch, const Tensor& input, ops::TokenValidity valid,
              Tensor output, WorkspaceArena& ws, const ExecutionView& exec) {
     auto scope      = ws.scope();
     auto d          = dispatch;

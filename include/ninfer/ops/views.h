@@ -15,7 +15,11 @@ namespace ninfer::ops {
 
 inline constexpr std::size_t kMaxPagedTrackPlanes = 6;
 
-// Ragged multi-sequence batch descriptor (Device-resident index vectors).
+// Compact Ragged multi-sequence batch descriptor (Device-resident index vectors).
+// L1 Compact Ragged Invariant:
+//   - cu_seqlens is contiguous Device I32 [num_seqs + 1]
+//   - cu_seqlens[0] == 0, cu_seqlens[s] <= cu_seqlens[s + 1], cu_seqlens[num_seqs] == total_tokens
+//   - All columns in [0, total_tokens) are live (zero inert tail columns); max_seqlen > 0 is exact.
 struct RaggedBatchView {
     Tensor cu_seqlens;             // Device I32 [num_seqs + 1], cumulative token counts
     Tensor table_rows;             // Device I32 [num_seqs], L3 context::TableRow per sequence
@@ -23,6 +27,25 @@ struct RaggedBatchView {
     std::int32_t num_seqs     = 0;
     std::int32_t total_tokens = 0;
     std::int32_t max_seqlen   = 0;
+};
+
+// Unified L1 token validity descriptor for masked batches, dynamic device-side active prefixes
+// (e.g. Graph-captured EP VarlenA2A recv buffers), and zero-copy chunk/rank slices.
+// Effective liveness for local token t in [0, T):
+//   - live_tokens(T) = (active_limit == null) ? T
+//                    : (*active_limit <= 0 || uint32(*active_limit) <= active_offset) ? 0
+//                    : min(T, uint32(*active_limit) - active_offset)
+//   - is_valid(t, T) = (t < live_tokens(T)) &&
+//                      (valid_columns == null || (t % stride_per_row) < valid_columns[t / stride_per_row])
+struct TokenValidity {
+    Tensor valid_columns{};          // Optional contiguous Device I32 [P], per-row valid counts in [0, stride_per_row]
+    std::int32_t stride_per_row = 1; // Flattened row stride W (T must be a multiple of stride_per_row)
+    Tensor active_limit{};           // Optional contiguous 1-element Device I32 scalar upper bound
+    std::uint32_t active_offset = 0; // Zero-copy slice offset into active_limit domain
+
+    [[nodiscard]] bool empty() const noexcept {
+        return valid_columns.data == nullptr && active_limit.data == nullptr;
+    }
 };
 
 // One inline plane packed inside a compound L3 PagedTrack physical page.

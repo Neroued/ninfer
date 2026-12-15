@@ -70,7 +70,7 @@ void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int
         CUDA_CHECK(cudaMemcpy(d_valid.data(), h_valid.data(), h_valid.size() * 4, cudaMemcpyHostToDevice));
         opts.validity.valid_columns =
             make_dev_tensor(d_valid, DType::I32, {P});
-        opts.validity.tokens_per_row = w_per_row;
+        opts.validity.stride_per_row = w_per_row;
     }
 
     ExpertRoutes routes{t_ids, t_wts};

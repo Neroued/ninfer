@@ -1021,7 +1021,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
 }
 
 // ---------------------------------------------------------------------------
-// Suite 5: Multi-GPU EP / active_tokens_dev / BucketMask32 / HitCounter / TokenPacket
+// Suite 5: Multi-GPU EP / TokenValidity / BucketMask32 / HitCounter / TokenPacket
 // ---------------------------------------------------------------------------
 void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Options& opt,
                   std::size_t flush_bytes, std::uint64_t* flush_buf) {
@@ -1145,10 +1145,10 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
     }
 
     for (int active : {51, 256, 512}) {
-        const std::uint32_t act_u = static_cast<std::uint32_t>(active);
-        CUDA_CHECK(cudaMemcpy(d_active.data(), &act_u, 4, cudaMemcpyHostToDevice));
+        const std::int32_t act_i = static_cast<std::int32_t>(active);
+        CUDA_CHECK(cudaMemcpy(d_active.data(), &act_i, 4, cudaMemcpyHostToDevice));
         MoeExecOptions ex{};
-        ex.active_tokens_dev = reinterpret_cast<const std::uint32_t*>(d_active.data());
+        ex.validity.active_limit = Tensor(d_active.span(), DType::I32, {1});
         ExpertSubset s_all{ExpertSubsetKind::All, {}};
         const auto st = measure_op_body(
             dev, opt.use_graph, true, opt.warmup, opt.repeat, flush_bytes, flush_buf, [&]() {

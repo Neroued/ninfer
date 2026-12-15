@@ -178,10 +178,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
     const std::int32_t adp_mult = std::max<std::int32_t>(1, static_cast<std::int32_t>(rid.adp.size));
     max_graph_batch             = max_b * adp_mult;
-    max_ragged_graph_tokens =
-        (config.enable_graph && !offload_moe && rid.adp.size == 1U)
-            ? std::min<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens), 1024)
-            : 0;
     const std::int32_t max_tok =
         std::max<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens),
                                max_graph_batch * max_w);
@@ -260,16 +256,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const std::uint32_t max_graph_execs = dev_ctx.properties().max_graph_executables;
     graph_suite.set_max_entries(max_graph_execs);
     const bool has_vis = (config.enable_vision && model_cfg.vision.has_value());
-    const auto ragged_buckets =
-        common::make_ragged_token_buckets(static_cast<std::uint32_t>(max_ragged_graph_tokens));
     const auto decode_buckets = common::select_qwen35_graph_buckets(
-        config, topo, static_cast<std::uint32_t>(weights.layers.size()), max_graph_execs,
-        ragged_buckets, has_vis);
+        config, topo, static_cast<std::uint32_t>(weights.layers.size()), max_graph_execs);
     const auto graph_spec =
         common::plan_qwen35_graphs(
             {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-             decode_buckets, max_graph_execs},
-            ragged_buckets, has_vis)
+             decode_buckets, max_graph_execs})
             .memory;
 
     // 4. Allocate deterministic Zone 2 fixed metadata & auxiliary buffers (fully tracked in planner).
@@ -381,15 +373,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const bool has_dflash_weights = (enable_dflash && weights.dflash.loaded);
     const std::size_t gscratch_bytes = Qwen35StepExecutor::required_graph_scratch_bytes(
         model_cfg, max_graph_batch, max_b, max_w, has_mtp_weights, has_dflash_weights,
-        rid.pp.size > 1U, rid.adp.size > 1U, max_ragged_graph_tokens);
+        rid.pp.size > 1U, rid.adp.size > 1U);
     graph_scratch_dev = DeviceBuffer(config.device_id, gscratch_bytes);
     zero_device_bytes_kernel_async(graph_scratch_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, graph_scratch_dev.size());
 
-    ragged_graph_layout =
-        RaggedGraphMetaLayout::build(std::max<std::int32_t>(1, max_ragged_graph_tokens), max_b);
     const std::size_t rmeta_bytes =
-        ragged_graph_layout.total_bytes +
         align_up(static_cast<std::size_t>(max_tok) * (8U + has_mtp_weights) * sizeof(std::int32_t) +
                      static_cast<std::size_t>(max_seqs + 2U) * 19U * sizeof(std::int32_t) + 4096U,
                  256U);

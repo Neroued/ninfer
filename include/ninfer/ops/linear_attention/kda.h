@@ -58,7 +58,8 @@ void kimi_delta_attention(const Tensor& q, const Tensor& k, const Tensor& v, con
                           Tensor& state_out, WorkspaceArena& workspace, Tensor& out,
                           const ExecutionView& exec, KdaOptions opts = {});
 
-// Batched L3 StateImage update form (Decode W=1 or multi-step W>=1; zero workspace for W<=11):
+// Batched L3 StateImage update form (Decode W=1 or multi-step W>=1; zero workspace for W<=11).
+// Zero-length rows skip state reads/writes; invalid tail columns j >= valid_columns[b] write exact BF16 +0.
 void kimi_delta_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                           const Tensor& beta, const Tensor& a_log, const Tensor& dt_bias,
                           const Tensor& valid_columns, LinearAttentionGeometry geometry,

@@ -4,6 +4,7 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/views.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -147,14 +148,6 @@ struct ExpertRoutes {
     Tensor coefficients; // Contiguous FP32 [K, T]; consumed directly without renormalization
 };
 
-// Valid token prefix descriptor in flattened [W, P] order (T = P * tokens_per_row).
-// Empty valid_columns means all T tokens are active.
-// Inactive tokens publish route ids = -1, coefficients = 0, and write 0 (Write) or preserve residual (AddResidual).
-struct MoeTokenValidity {
-    Tensor valid_columns; // Empty or contiguous Device I32 [P]
-    std::int32_t tokens_per_row = 1;
-};
-
 // Expert subset filter supporting resident single-GPU, host offload (MaskOnes/MaskZeros),
 // EP disjoint sharding (MaskOnes), and EPLB replicated hot-expert bucket routing (BucketMask32).
 enum class ExpertSubsetKind : std::uint8_t {
@@ -186,9 +179,10 @@ enum class MoeEpilogue : std::uint8_t {
 
 // Unified execution options shared across routing, routed_moe, and fused_moe.
 struct MoeExecOptions {
-    MoeTokenValidity validity{};
-    // Optional device-side live token count (clamped to <= T) for Graph-captured EP VarlenA2A recv buffers.
-    const std::uint32_t* active_tokens_dev = nullptr;
+    // Unified token validity (per-row valid_columns and/or device-side active_limit + active_offset).
+    // Inactive tokens publish route ids = -1, weights = 0, shared_coeff = 0, skip EPLB hits,
+    // and write exact 0 (Write) or preserve residual (AddResidual).
+    TokenValidity validity{};
     // Global token base offset for BucketMask32 hashing (ensures cross-rank / chunked-batch consistency).
     std::uint32_t global_token_offset      = 0;
     // Optional out-of-place residual input for MoeEpilogue::AddResidual (Class III fusion).

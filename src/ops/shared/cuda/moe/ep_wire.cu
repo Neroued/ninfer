@@ -1,6 +1,7 @@
 #include "cuda_bridge.h"
 #include "ninfer/ops/moe/ep_wire.h"
 #include "common/moe/bucket_hash.h"
+#include "common/moe/operands.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 
@@ -48,7 +49,7 @@ __global__ void init_dispatch_meta_kernel(EpDispatchMetaView meta) {
         meta.peer_route_cursor[p]   = 0U;
     }
     if (p == 0U) {
-        *meta.live_recv_tokens = 0U;
+        *meta.live_recv_tokens = 0;
         *meta.overflow_flag    = 0U;
     }
 }
@@ -69,7 +70,7 @@ __global__ void dispatch_count_and_meta_small_kernel(
         meta.peer_route_cursor[tid]   = 0U;
     }
     if (tid == 0U) {
-        *meta.live_recv_tokens = 0U;
+        *meta.live_recv_tokens = 0;
         *meta.overflow_flag    = 0U;
     }
     __syncthreads();
@@ -360,7 +361,7 @@ __global__ void finalize_recv_meta_kernel(const std::byte* recv_buf, std::size_t
         const std::uint32_t live    = total_u <= recv_cap ? total_u : recv_cap;
         meta.unique_offsets[ep_size] = live;
         meta.route_offsets[ep_size]  = total_r;
-        *meta.live_recv_tokens       = live;
+        *meta.live_recv_tokens       = static_cast<std::int32_t>(live);
         *meta.overflow_flag          = (total_u > recv_cap) ? 1U : 0U;
     }
 }
@@ -391,7 +392,8 @@ __global__ void unpack_routed_tokens_device_kernel(
     float* recv_route_weights) {
     const std::uint32_t g_u = blockIdx.x;
     if (g_u >= recv_cap) { return; }
-    const std::uint32_t live = *meta.live_recv_tokens;
+    const std::int32_t live_i = *meta.live_recv_tokens;
+    const std::uint32_t live  = (live_i > 0) ? static_cast<std::uint32_t>(live_i) : 0U;
     for (std::uint32_t k = threadIdx.x; k < top_k; k += blockDim.x) {
         recv_route_ids[std::size_t(g_u) * top_k + k]     = -1;
         recv_route_weights[std::size_t(g_u) * top_k + k] = 0.0F;
@@ -422,7 +424,8 @@ __global__ void scatter_recv_routes_device_kernel(
     std::size_t tok_wire, std::uint32_t top_k, std::uint32_t* token_route_cursor,
     std::int32_t* recv_route_ids, float* recv_route_weights) {
     const std::uint32_t total_routes = meta.route_offsets[meta.ep_size];
-    const std::uint32_t live         = *meta.live_recv_tokens;
+    const std::int32_t live_i        = *meta.live_recv_tokens;
+    const std::uint32_t live         = (live_i > 0) ? static_cast<std::uint32_t>(live_i) : 0U;
     const std::uint32_t stride       = gridDim.x * blockDim.x;
     for (std::uint32_t g = blockIdx.x * blockDim.x + threadIdx.x; g < total_routes; g += stride) {
         const std::uint32_t p = find_offset_peer(meta.route_offsets, meta.ep_size, g);
@@ -443,41 +446,57 @@ __global__ void scatter_recv_routes_device_kernel(
     }
 }
 
+__device__ __forceinline__ bool is_token_valid_ep(std::uint32_t t,
+                                                  const std::int32_t* valid_columns,
+                                                  std::uint32_t stride_per_row,
+                                                  const std::int32_t* active_limit,
+                                                  std::uint32_t active_offset) noexcept {
+    if (active_limit != nullptr) {
+        const std::int32_t lim = *active_limit;
+        if (lim <= 0 || static_cast<std::uint32_t>(lim) <= active_offset) { return false; }
+        if (t >= static_cast<std::uint32_t>(lim) - active_offset) { return false; }
+    }
+    if (valid_columns != nullptr && stride_per_row > 0U) {
+        const std::uint32_t row = t / stride_per_row;
+        const std::uint32_t col = t % stride_per_row;
+        if (static_cast<std::int32_t>(col) >= valid_columns[row]) { return false; }
+    }
+    return true;
+}
+
 __global__ void combine_outputs_bf16_device_kernel(
     const __nv_bfloat16* shared_out, const __nv_bfloat16* local_partial_bf16,
     EpDispatchMetaView meta, const std::byte* recv_buf, std::size_t peer_stride,
     const std::int32_t* peer_token_index, __nv_bfloat16* output,
     const __nv_bfloat16* aux_residual, std::uint32_t hidden, std::uint32_t local_tokens,
     std::uint32_t owned_begin, std::uint32_t owned_count, std::uint32_t ep_rank, bool add_residual,
-    const std::int32_t* valid_columns, std::uint32_t tokens_per_row) {
+    const std::int32_t* valid_columns, std::uint32_t stride_per_row,
+    const std::int32_t* active_limit, std::uint32_t active_offset) {
     const std::uint32_t t = blockIdx.x;
     if (t >= local_tokens) { return; }
     const std::size_t base = std::size_t(t) * hidden;
     const __nv_bfloat16* res_src = aux_residual != nullptr ? aux_residual : output;
 
-    if (valid_columns != nullptr && tokens_per_row > 0U) {
-        const std::uint32_t row = t / tokens_per_row;
-        const std::uint32_t col = t % tokens_per_row;
-        if (static_cast<std::int32_t>(col) >= valid_columns[row]) {
-            if (!add_residual) {
-                const __nv_bfloat16 zero = __float2bfloat16_rn(0.0F);
-                for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-                    output[base + h] = zero;
-                }
-            } else if (aux_residual != nullptr) {
-                for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-                    output[base + h] = aux_residual[base + h];
-                }
+    if (!is_token_valid_ep(t, valid_columns, stride_per_row, active_limit, active_offset)) {
+        if (!add_residual) {
+            const __nv_bfloat16 zero = __float2bfloat16_rn(0.0F);
+            for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+                output[base + h] = zero;
             }
-            return;
+        } else if (aux_residual != nullptr) {
+            for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+                output[base + h] = aux_residual[base + h];
+            }
         }
+        return;
     }
 
     const bool is_owned          = (owned_count > 0U && t >= owned_begin && t < owned_begin + owned_count);
     const std::uint32_t idx      = is_owned ? (t - owned_begin) : 0U;
     const std::uint32_t ep_size  = meta.ep_size;
     const std::uint32_t loc_base = meta.unique_offsets[ep_rank];
-    const std::uint32_t live     = *meta.live_recv_tokens;
+    const std::int32_t live_i    = *meta.live_recv_tokens;
+    const std::uint32_t live     = (live_i > 0) ? static_cast<std::uint32_t>(live_i) : 0U;
 
     const std::uint32_t vecs = hidden / 8U;
     for (std::uint32_t v = threadIdx.x; v < vecs; v += blockDim.x) {
@@ -525,28 +544,25 @@ __global__ void combine_outputs_bf16_device_kernel(
 __global__ void add_shared_and_epilogue_bf16_kernel(
     const __nv_bfloat16* routed, const __nv_bfloat16* shared_out, __nv_bfloat16* output,
     const __nv_bfloat16* aux_residual, std::uint32_t hidden, std::uint32_t local_tokens,
-    bool add_residual, const std::int32_t* valid_columns, std::uint32_t tokens_per_row) {
+    bool add_residual, const std::int32_t* valid_columns, std::uint32_t stride_per_row,
+    const std::int32_t* active_limit, std::uint32_t active_offset) {
     const std::uint32_t t = blockIdx.x;
     if (t >= local_tokens) { return; }
     const std::size_t base       = std::size_t(t) * hidden;
     const __nv_bfloat16* res_src = aux_residual != nullptr ? aux_residual : output;
 
-    if (valid_columns != nullptr && tokens_per_row > 0U) {
-        const std::uint32_t row = t / tokens_per_row;
-        const std::uint32_t col = t % tokens_per_row;
-        if (static_cast<std::int32_t>(col) >= valid_columns[row]) {
-            if (!add_residual) {
-                const __nv_bfloat16 zero = __float2bfloat16_rn(0.0F);
-                for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-                    output[base + h] = zero;
-                }
-            } else if (aux_residual != nullptr) {
-                for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-                    output[base + h] = aux_residual[base + h];
-                }
+    if (!is_token_valid_ep(t, valid_columns, stride_per_row, active_limit, active_offset)) {
+        if (!add_residual) {
+            const __nv_bfloat16 zero = __float2bfloat16_rn(0.0F);
+            for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+                output[base + h] = zero;
             }
-            return;
+        } else if (aux_residual != nullptr) {
+            for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+                output[base + h] = aux_residual[base + h];
+            }
         }
+        return;
     }
 
     const std::uint32_t vecs = hidden / 8U;
@@ -692,7 +708,7 @@ void ep_combine_outputs(const void* shared_out_bf16, const void* local_partial_b
                         void* output_bf16, std::uint32_t hidden, std::uint32_t local_tokens,
                         std::uint32_t owned_begin, std::uint32_t owned_count,
                         std::uint32_t ep_rank, MoeEpilogue epilogue, const ExecutionView& exec,
-                        MoeTokenValidity validity, const void* aux_residual_bf16) {
+                        TokenValidity validity, const void* aux_residual_bf16) {
     if (!exec.valid()) { throw std::invalid_argument("ep_combine_outputs: invalid ExecutionView"); }
     if (!meta.valid() || ep_rank >= meta.ep_size) {
         throw std::invalid_argument("ep_combine_outputs: invalid meta or ep_rank");
@@ -704,30 +720,33 @@ void ep_combine_outputs(const void* shared_out_bf16, const void* local_partial_b
     if (owned_count > 0U && peer_token_index == nullptr) {
         throw std::invalid_argument("ep_combine_outputs: null peer_token_index for owned_count > 0");
     }
-    const std::int32_t* valid_columns = nullptr;
-    std::uint32_t tokens_per_row      = 0U;
-    if (validity.valid_columns.data != nullptr) {
-        if (validity.tokens_per_row <= 0 || local_tokens % validity.tokens_per_row != 0U) {
-            throw std::invalid_argument(
-                "ep_combine_outputs: token validity differs from flattened input");
-        }
-        valid_columns  = static_cast<const std::int32_t*>(validity.valid_columns.data);
-        tokens_per_row = static_cast<std::uint32_t>(validity.tokens_per_row);
-    }
+    common::validate_token_validity(validity, static_cast<std::int32_t>(local_tokens), true,
+                                    exec.device_id());
+    const auto* valid_columns =
+        validity.valid_columns.data != nullptr
+            ? static_cast<const std::int32_t*>(validity.valid_columns.data)
+            : nullptr;
+    const std::uint32_t stride_per_row =
+        valid_columns != nullptr ? static_cast<std::uint32_t>(validity.stride_per_row) : 0U;
+    const auto* active_limit =
+        validity.active_limit.data != nullptr
+            ? static_cast<const std::int32_t*>(validity.active_limit.data)
+            : nullptr;
     combine_outputs_bf16_device_kernel<<<local_tokens, 256U, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(shared_out_bf16),
         static_cast<const __nv_bfloat16*>(local_partial_bf16), meta,
         static_cast<const std::byte*>(recv_buf), peer_stride, peer_token_index,
         static_cast<__nv_bfloat16*>(output_bf16),
         static_cast<const __nv_bfloat16*>(aux_residual_bf16), hidden, local_tokens, owned_begin,
-        owned_count, ep_rank, epilogue == MoeEpilogue::AddResidual, valid_columns, tokens_per_row);
+        owned_count, ep_rank, epilogue == MoeEpilogue::AddResidual, valid_columns, stride_per_row,
+        active_limit, validity.active_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void ep_add_shared_and_epilogue(const void* routed_bf16, const void* shared_out_bf16,
                                 void* output_bf16, std::uint32_t hidden,
                                 std::uint32_t local_tokens, MoeEpilogue epilogue,
-                                const ExecutionView& exec, MoeTokenValidity validity,
+                                const ExecutionView& exec, TokenValidity validity,
                                 const void* aux_residual_bf16) {
     if (!exec.valid()) {
         throw std::invalid_argument("ep_add_shared_and_epilogue: invalid ExecutionView");
@@ -736,22 +755,25 @@ void ep_add_shared_and_epilogue(const void* routed_bf16, const void* shared_out_
     if (output_bf16 == nullptr || hidden == 0U) {
         throw std::invalid_argument("ep_add_shared_and_epilogue: null output or zero hidden");
     }
-    const std::int32_t* valid_columns = nullptr;
-    std::uint32_t tokens_per_row      = 0U;
-    if (validity.valid_columns.data != nullptr) {
-        if (validity.tokens_per_row <= 0 || local_tokens % validity.tokens_per_row != 0U) {
-            throw std::invalid_argument(
-                "ep_add_shared_and_epilogue: token validity differs from flattened input");
-        }
-        valid_columns  = static_cast<const std::int32_t*>(validity.valid_columns.data);
-        tokens_per_row = static_cast<std::uint32_t>(validity.tokens_per_row);
-    }
+    common::validate_token_validity(validity, static_cast<std::int32_t>(local_tokens), true,
+                                    exec.device_id());
+    const auto* valid_columns =
+        validity.valid_columns.data != nullptr
+            ? static_cast<const std::int32_t*>(validity.valid_columns.data)
+            : nullptr;
+    const std::uint32_t stride_per_row =
+        valid_columns != nullptr ? static_cast<std::uint32_t>(validity.stride_per_row) : 0U;
+    const auto* active_limit =
+        validity.active_limit.data != nullptr
+            ? static_cast<const std::int32_t*>(validity.active_limit.data)
+            : nullptr;
     add_shared_and_epilogue_bf16_kernel<<<local_tokens, 256U, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(routed_bf16),
         static_cast<const __nv_bfloat16*>(shared_out_bf16),
         static_cast<__nv_bfloat16*>(output_bf16),
         static_cast<const __nv_bfloat16*>(aux_residual_bf16), hidden, local_tokens,
-        epilogue == MoeEpilogue::AddResidual, valid_columns, tokens_per_row);
+        epilogue == MoeEpilogue::AddResidual, valid_columns, stride_per_row, active_limit,
+        validity.active_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 

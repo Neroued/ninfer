@@ -55,7 +55,8 @@ plan_moe_token_packet(const MoeRoutingSpec& routing, const RoutedMoeSpec& consum
                       std::int32_t min_tokens, std::int32_t max_tokens);
 
 // Fuses token routing with target-optimal activation quantization into a compact per-token packet.
-// Inactive tokens (per opts.validity / opts.active_tokens_dev) emit expert IDs = -1 and weight = 0.
+// Inactive tokens (per opts.validity) or all-NaN router logits emit expert IDs = -1, weight = 0,
+// and shared_coefficients = 0 (guaranteeing output domain {-1} U [0, E)).
 void route_and_pack_tokens(const Tensor& x, const MoeRoutingSpec& routing,
                            const MoeRoutingInputs& weights, const MoeTokenPacketPlan& plan,
                            MoeTokenPacket& out_packet, Tensor* shared_coefficients,

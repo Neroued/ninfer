@@ -71,41 +71,32 @@ struct GraphCapturePlan {
         bool masked_fold;
     };
 
-    struct Ragged {
-        std::uint32_t tokens;
-        bool mrope;
-    };
-
     // One command can capture multiple keys (shared body, several heads), or replay
     // a shared prefix to capture the next upload slot. Charge each retained key once.
     GraphCaptureMemorySpec memory;
     std::vector<Batch> batches;
-    std::vector<Ragged> ragged;
     bool warmup_extra_heads = true;
 };
 
-// Pure-CPU decode & ragged graph bucket builders.
+// Pure-CPU batched decode graph bucket builders.
 [[nodiscard]] std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch);
 [[nodiscard]] std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch);
-[[nodiscard]] std::vector<std::uint32_t> make_ragged_token_buckets(std::uint32_t max_prefill_tokens);
-[[nodiscard]] std::uint32_t select_ragged_token_bucket(std::uint32_t tokens,
-                                                       std::uint32_t max_prefill_tokens) noexcept;
 
-// Selects rank-invariant decode graph buckets honoring a device graph-executable budget.
-// When max_graph_executables == 0 or fine buckets fit in budget, returns fine buckets;
-// otherwise steps down to power-of-two buckets so hot working sets stay resident.
+// Selects rank-invariant batched decode graph buckets honoring a device graph-executable budget
+// via a 4-tier monotonic ladder (evaluated on worst-case owns_lm_head=true rank):
+//   Tier 1: fine buckets + extra_heads=true  (if budget == 0 or total <= budget)
+//   Tier 2: fine buckets + extra_heads=false (preserves fine Decode buckets under tight budgets)
+//   Tier 3: power-of-two buckets + extra_heads=true
+//   Tier 4: power-of-two buckets + extra_heads=false (+ memory spec cap)
 [[nodiscard]] std::vector<std::uint32_t> select_qwen35_graph_buckets(
     const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
-    std::uint32_t local_layers, std::uint32_t max_graph_executables,
-    std::span<const std::uint32_t> ragged_buckets, bool has_vision);
+    std::uint32_t local_layers, std::uint32_t max_graph_executables);
 [[nodiscard]] std::vector<std::uint32_t> select_qwen4_graph_buckets(
     const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
     std::uint32_t local_layers, std::uint32_t max_graph_executables,
     model::PlePlacement placement, bool has_ple, std::uint32_t upload_slots);
 
-[[nodiscard]] GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& inputs,
-                                                  std::span<const std::uint32_t> ragged_buckets,
-                                                  bool has_vision);
+[[nodiscard]] GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& inputs);
 [[nodiscard]] GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& inputs,
                                                  model::PlePlacement placement, bool owns_ple,
                                                  std::uint32_t upload_slots);

@@ -103,27 +103,6 @@ bool full_sp(const model::RankIdentity& rank) {
     return rank.sp.size > 1 && rank.sp.size == rank.tp.size && rank.sp.size == rank.attn_tp.size;
 }
 
-ops::MoeTokenValidity slice_local_validity(ops::MoeTokenValidity validity, int col_begin,
-                                           int local_tokens, WorkspaceArena& ws,
-                                           const ExecutionView& exec) {
-    if (validity.valid_columns.data == nullptr || local_tokens <= 0) { return {}; }
-    const int tpr = validity.tokens_per_row;
-    if (tpr <= 0) {
-        throw std::invalid_argument("Qwen35: invalid MoeTokenValidity tokens_per_row");
-    }
-    if (col_begin % tpr == 0 && local_tokens % tpr == 0) {
-        const int row_begin = col_begin / tpr;
-        const int row_count = local_tokens / tpr;
-        Tensor sub(validity.valid_columns.memory_span().subspan(
-                       static_cast<std::size_t>(row_begin) * sizeof(std::int32_t),
-                       static_cast<std::size_t>(row_count) * sizeof(std::int32_t)),
-                   DType::I32, {row_count});
-        return ops::MoeTokenValidity{sub, tpr};
-    }
-    Tensor local_mask = ws.alloc_tensor(DType::I32, {local_tokens});
-    ops::slice_token_validity(validity.valid_columns, tpr, col_begin, local_mask, exec);
-    return ops::MoeTokenValidity{local_mask, 1};
-}
 } // namespace
 
 MoeTokenLayout::MoeTokenLayout(const model::RankIdentity& rank, const ParallelCommBindings& comm)
@@ -173,10 +152,9 @@ std::size_t MoeTokenLayout::workspace_bytes(int hidden, int max_tokens,
 void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, const Tensor& norm,
                              float epsilon, comm::MoeBackend& backend, std::size_t backend_bytes,
                              Tensor residual, int tokens, int slot_tokens,
-                             ops::MoeTokenValidity validity, bool sp_active, bool replicated,
+                             ops::TokenValidity validity, bool sp_active, bool replicated,
                              bool graph_capture, WorkspaceArena& ws,
-                             const ExecutionView& exec,
-                             const std::uint32_t* active_tokens_dev) const {
+                             const ExecutionView& exec) const {
     if (!tokens && !gather_adp_ && rank_.ep.size == 1) return;
     auto scope       = ws.scope();
     const int hidden = norm.ne[0];
@@ -194,7 +172,7 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     // columns enter the router as zeros and never replace a local residual.
     const auto copy_local = [&](Tensor src, Tensor dst) {
         if (rows.data) {
-            const int width = validity.tokens_per_row;
+            const int width = validity.stride_per_row;
             auto target     = dst.view({hidden, width, rows.ne[0]});
             ops::scatter_batch(src.view({hidden, width, rows.ne[0]}), rows, validity.valid_columns,
                                target, exec);
@@ -240,12 +218,12 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     din.calibration = weights.calibration;
     din.epilogue    = ops::MoeEpilogue::AddResidual;
     if (active && !gather_adp_) {
-        if (!gather_sp_ && sp_active && validity.valid_columns.data != nullptr) {
-            din.exec_options.validity = slice_local_validity(
-                validity, tokens * static_cast<int>(rank_.sp.rank), tokens, ws, exec);
+        if (!gather_sp_ && sp_active && !validity.empty()) {
+            din.exec_options.validity = ops::slice_token_validity(
+                validity, static_cast<std::uint32_t>(tokens * static_cast<int>(rank_.sp.rank)),
+                static_cast<std::uint32_t>(tokens), ws, exec);
         } else {
-            din.exec_options.validity          = validity;
-            din.exec_options.active_tokens_dev = (gather_sp_ && sp_active) ? nullptr : active_tokens_dev;
+            din.exec_options.validity = validity;
         }
     }
     din.active_tokens       = static_cast<std::uint32_t>(active);
@@ -1133,11 +1111,10 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
 }
 
 void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, std::int32_t tokens,
-                                       std::int32_t slot_tokens, const Tensor& valid_columns,
-                                       std::int32_t tokens_per_row, bool sp_active,
-                                       bool graph_capture, bool zero_source, comm::MoeRegime regime,
-                                       WorkspaceArena& ws, const ExecutionView& exec,
-                                       const std::uint32_t* active_tokens_dev) const {
+                                       std::int32_t slot_tokens, ops::TokenValidity validity,
+                                       bool sp_active, bool graph_capture, bool zero_source,
+                                       comm::MoeRegime regime, WorkspaceArena& ws,
+                                       const ExecutionView& exec) const {
     const auto& tc       = cfg_.text;
     const auto& lw       = w_.layers[local_idx];
     const std::int32_t H = static_cast<std::int32_t>(tc.hidden_size);
@@ -1256,9 +1233,10 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                                                                    lw.moe.shared_down.weight};
                 din.calibration         = lw.moe.calibration;
                 din.epilogue            = ops::MoeEpilogue::Write;
-                if (valid_columns.data != nullptr) {
-                    din.exec_options.validity = slice_local_validity(
-                        {valid_columns, tokens_per_row}, slice_begin, slice_len, ws, exec);
+                if (!validity.empty()) {
+                    din.exec_options.validity = ops::slice_token_validity(
+                        validity, static_cast<std::uint32_t>(slice_begin),
+                        static_cast<std::uint32_t>(slice_len), ws, exec);
                 }
                 din.active_tokens       = static_cast<std::uint32_t>(slice_len);
                 din.host_experts        = lw.moe.host_experts;
@@ -1304,8 +1282,8 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
         MoeTokenLayout(topo_.rank(rank_), comm_)
             .forward(lw.moe, lw.moe.offload_bank, lw.post_attention_norm, tc.rms_norm_eps, *mb,
                      moe_ws_bytes_, residual, zero_source ? 0 : T_loc, T_slot_eff,
-                     {valid_columns, tokens_per_row}, sp_active, ep_sharing_.fully_replicated,
-                     graph_capture, ws, exec, zero_source ? nullptr : active_tokens_dev);
+                     zero_source ? ops::TokenValidity{} : validity, sp_active,
+                     ep_sharing_.fully_replicated, graph_capture, ws, exec);
     }
 }
 
@@ -1333,7 +1311,7 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
         }
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
-            run_layer_ffn(i, dummy_res, 0, pad, Tensor{}, 1, false, in.graph_capture_mode, true,
+            run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, false, true,
                           in.moe_regime, workspace, exec);
         }
         return;
@@ -1352,12 +1330,8 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
                           ? *raw_hidden_out
                           : workspace.alloc_tensor(DType::BF16, {H, N});
 
-    // Stage 0: Embedding (+ VTP + optional Vision feature column scatter) or Pre-Graph external embed
-    if (in.external_embed_in.data != nullptr) {
-        copy_bytes_async(residual.memory_span(),
-                         in.external_embed_in.const_memory_span().subspan(0, residual.bytes()),
-                         exec);
-    } else if (w_.owns_embedding) {
+    // Stage 0: Embedding (+ VTP + optional Vision feature column scatter) or PP recv
+    if (w_.owns_embedding) {
         auto embedding          = workspace.scope();
         const bool distinct_vtp = (vtp_replicas_ > 1U || adp_size_ > 1U);
         if (distinct_vtp && vtp_size_ > 1U && comm_.vtp_group != nullptr && T_slot > N) {
@@ -1383,11 +1357,7 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
             in.vision_dst_cols.ne[0] > 0) {
             ops::scatter(in.vision_features, in.vision_dst_cols, residual, exec);
         }
-    } else if (in.external_pp_io && in.external_hidden_in.data != nullptr) {
-        copy_bytes_async(residual.memory_span(),
-                         in.external_hidden_in.const_memory_span().subspan(0, residual.bytes()),
-                         exec);
-    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
+    } else if (comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
         if (in.positions.data != nullptr && in.positions.ne[1] == 3) {
             const std::array<MemorySpan, 3> fields{
@@ -1427,25 +1397,15 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
                                   pcp_split_active, n_pad, workspace, exec);
         }
         const std::int32_t ffn_toks = (pcp_split_active || sp_active) ? n_loc : N;
-        const std::uint32_t* ragged_active_dev =
-            (in.graph_capture_mode && !pcp_split_active && !sp_active &&
-             in.batch.cu_seqlens.data != nullptr)
-                ? reinterpret_cast<const std::uint32_t*>(
-                      static_cast<const std::int32_t*>(in.batch.cu_seqlens.data) + in.batch.num_seqs)
-                : nullptr;
-        run_layer_ffn(i, active_res, ffn_toks, T_slot, Tensor{}, 1, sp_active,
-                      in.graph_capture_mode, false, in.moe_regime, workspace, exec,
-                      ragged_active_dev);
+        run_layer_ffn(i, active_res, ffn_toks, T_slot, ops::TokenValidity{}, sp_active, false,
+                      false, in.moe_regime, workspace, exec);
         auto* partition =
             pcp_split_active ? comm_.pcp_group : (sp_active ? comm_.sp_group : nullptr);
         finish_layer(i, active_res, residual, in.dflash_captures, n_pad, partition, workspace,
                      exec);
     }
 
-    if (in.external_pp_io && in.external_hidden_out.data != nullptr) {
-        copy_bytes_async(in.external_hidden_out.memory_span().subspan(0, residual.bytes()),
-                         residual.const_memory_span(), exec);
-    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
+    if (comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
         if (in.positions.data != nullptr && in.positions.ne[1] == 3) {
             const std::array<ConstMemorySpan, 3> fields{
@@ -1496,8 +1456,8 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
         }
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
-            run_layer_ffn(i, dummy_res, 0, pad, Tensor{}, 1, false, in.graph_capture_mode, true,
-                          in.moe_regime, workspace, exec);
+            run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, in.graph_capture_mode,
+                          true, in.moe_regime, workspace, exec);
         }
         return;
     }
@@ -1561,9 +1521,9 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
             run_layer_attn_batched(i, local_full_ordinals_[i], active_res, W, B, in, sp_active,
                                    workspace, exec);
         }
-        run_layer_ffn(i, active_res, sp_active ? active_res.ne[1] : T, T_slot, in.valid_columns, W,
-                      sp_active, in.graph_capture_mode, false, in.moe_regime, workspace,
-                      exec);
+        run_layer_ffn(i, active_res, sp_active ? active_res.ne[1] : T, T_slot,
+                      ops::TokenValidity{in.valid_columns, W}, sp_active, in.graph_capture_mode,
+                      false, in.moe_regime, workspace, exec);
         finish_layer(i, active_res, residual, in.dflash_captures, T,
                      sp_active ? comm_.sp_group : nullptr, workspace, exec);
     }
@@ -1634,7 +1594,7 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
         din.epilogue    = ops::MoeEpilogue::AddResidual;
         if (in.valid_columns.data != nullptr) {
             din.exec_options.validity.valid_columns  = in.valid_columns;
-            din.exec_options.validity.tokens_per_row = W;
+            din.exec_options.validity.stride_per_row = W;
         }
         din.active_tokens       = static_cast<std::uint32_t>(T);
         din.host_experts        = lw.moe.host_experts;

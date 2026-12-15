@@ -373,7 +373,7 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         w_.owns_ple_layer ? c.ple->layer - w_.stage_layer_begin : w_.layers.size();
     const std::size_t first = range == Range::Suffix ? split : 0;
     const std::size_t end   = range == Range::Prefix ? split : w_.layers.size();
-    auto ffn = [&](std::size_t i, Tensor x, Tensor out, ops::MoeTokenValidity valid) {
+    auto ffn = [&](std::size_t i, Tensor x, Tensor out, ops::TokenValidity valid) {
         const auto& l = w_.layers[i];
         const FfnDispatch d{rank_,
                             comm_,

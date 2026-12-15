@@ -79,9 +79,10 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                             WorkspaceArena& workspace, Tensor& out, const ExecutionView& exec,
                             AttentionMathOptions opts = {});
 
-// Ragged continuous-batching form (mixed chunked prefill + verify + decode):
+// Compact Ragged continuous-batching form (mixed chunked prefill + verify + decode):
 // - q, out: contiguous BF16 [D, Hq, N]; k, v: BF16 [D, Hkv, N] or both empty for read-only
-// - batch: L3 RaggedBatchView (cu_seqlens [S+1], table_rows [S], positions [N])
+// - batch: compact L3 RaggedBatchView (cu_seqlens[num_seqs] == N, zero inert tail columns, exact max_seqlen > 0)
+// - Partial/boundary KV pages and scales are masked/zero-filled so unwritten KV slots never contaminate outputs.
 void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                             const RaggedBatchView& batch, AttentionHeadGeometry geometry,
                             const PagedKvTrackView& track, std::uint32_t layer_idx,

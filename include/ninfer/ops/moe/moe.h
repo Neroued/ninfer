@@ -17,7 +17,8 @@ namespace ninfer::ops {
 // Computes y[:, t] = sum_{j: selected(ids[j,t], t)} coeff[j, t] * F_{ids[j,t]}(x[:, t])
 //                    [+ shared_term(x[:, t])] [+ residual[:, t]].
 // Supports BF16/FP32 output, Write/AddResidual epilogue, ExpertSubset (All/None/MaskOnes/
-// MaskZeros/BucketMask32), active_tokens_dev, MoeHitCounter, and CUDA Graph capture/replay.
+// MaskZeros/BucketMask32), TokenValidity (valid_columns + active_limit/active_offset),
+// MoeHitCounter, and CUDA Graph capture/replay.
 [[nodiscard]] std::size_t
 routed_moe_workspace_capacity_bytes(const RoutedMoeSpec& spec, const SharedExpertSpec& shared,
                                     ExpertSubsetKind subset, DType output_dtype,

@@ -333,17 +333,29 @@ void validate_moe_subset_kind(ExpertSubsetKind kind) {
     throw std::invalid_argument("moe: unsupported ExpertSubsetKind");
 }
 
-void validate_moe_validity(const MoeTokenValidity& validity, std::int32_t tokens,
-                           bool require_device, std::int32_t device_id) {
-    if (validity.valid_columns.data == nullptr) { return; }
-    if (validity.tokens_per_row <= 0 || (tokens % validity.tokens_per_row) != 0) {
-        throw std::invalid_argument("moe validity: tokens must be a multiple of tokens_per_row > 0");
+void validate_token_validity(const TokenValidity& validity, std::int32_t tokens,
+                             bool require_device, std::int32_t device_id) {
+    if (validity.valid_columns.data != nullptr) {
+        if (validity.stride_per_row <= 0 || (tokens % validity.stride_per_row) != 0) {
+            throw std::invalid_argument(
+                "token validity: tokens must be a multiple of stride_per_row > 0");
+        }
+        const std::int32_t rows = tokens / validity.stride_per_row;
+        if (!is_contiguous_1d(validity.valid_columns, rows, DType::I32)) {
+            throw std::invalid_argument(
+                "token validity: valid_columns must be contiguous I32 [P]");
+        }
+        check_tensor_mem(validity.valid_columns, require_device, device_id,
+                         "token validity valid_columns");
     }
-    const std::int32_t rows = tokens / validity.tokens_per_row;
-    if (!is_contiguous_1d(validity.valid_columns, rows, DType::I32)) {
-        throw std::invalid_argument("moe validity: valid_columns must be contiguous I32 [P]");
+    if (validity.active_limit.data != nullptr) {
+        if (!is_contiguous_1d(validity.active_limit, 1, DType::I32)) {
+            throw std::invalid_argument(
+                "token validity: active_limit must be contiguous 1-element I32");
+        }
+        check_tensor_mem(validity.active_limit, require_device, device_id,
+                         "token validity active_limit");
     }
-    check_tensor_mem(validity.valid_columns, require_device, device_id, "moe validity");
 }
 
 void validate_moe_subset(const ExpertSubset& subset, std::int32_t experts,
@@ -403,7 +415,7 @@ void validate_routing_tensors(const Tensor& x, const MoeRoutingSpec& spec,
     }
 
     const std::int32_t tokens = x.ne[1];
-    validate_moe_validity(opts.validity, tokens, true, device_id);
+    validate_token_validity(opts.validity, tokens, true, device_id);
     if (routes) {
         validate_moe_routes(*routes, spec.top_k, tokens, true, device_id);
     }
@@ -492,6 +504,11 @@ void validate_shared_expert_term(const SharedExpertTerm& term, const SharedExper
         throw std::invalid_argument("moe: SharedExpertTerm kind disagrees with SharedExpertSpec");
     }
     if (term.kind == SharedExpertKind::None) { return; }
+    if (term.gate_up_policy != spec.ffn.gate_up_policy ||
+        term.down_policy != spec.ffn.down_policy) {
+        throw std::invalid_argument(
+            "moe: SharedExpertTerm activation policy disagrees with SharedExpertSpec");
+    }
     check_weight_matches_spec(term.weights.gate_up, spec.ffn.gate_up_qtype, spec.ffn.gate_up_layout,
                               2 * spec.ffn.intermediate, spec.ffn.hidden, device_id,
                               "shared_expert gate_up");
@@ -534,7 +551,7 @@ void validate_moe_io_tensors(const Tensor* x_bf16, std::int32_t hidden, std::int
         }
         check_tensor_mem(*opts.aux_residual, require_device, device_id, "moe aux_residual");
     }
-    validate_moe_validity(opts.validity, tokens, require_device, device_id);
+    validate_token_validity(opts.validity, tokens, require_device, device_id);
 }
 
 } // namespace ninfer::ops::common

@@ -68,7 +68,7 @@ std::size_t VisionItemStore::size() const {
 VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
     const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
-    bool any_mrope, bool adp_zero_local, bool use_adp, std::int32_t graph_vision_capacity) {
+    bool any_mrope, bool adp_zero_local, bool use_adp) {
     const auto& cmd  = ctx.command;
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;
@@ -265,12 +265,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         if (reservations) reservations->commit();
 
         // Broadcast the same extent on every TP/PCP rank, including lanes with no rows.
-        // After the temporary encoder scope, reserve a fixed extent for every replay of
-        // this graph key, including M-RoPE chunks with no intersecting image columns.
         Tensor features{};
         const auto count = st.weights.owns_embedding ? total : static_cast<int>(h_vis_cols.size());
-        if (count || graph_vision_capacity) {
-            features = ws.alloc_tensor(DType::BF16, {H, std::max(count, graph_vision_capacity)});
+        if (count > 0) {
+            features = ws.alloc_tensor(DType::BF16, {H, count});
         }
         if (st.weights.owns_embedding && total > 0) {
             Tensor all_vis_feats = features.slice(1, 0, total);

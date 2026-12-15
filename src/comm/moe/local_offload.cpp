@@ -279,12 +279,7 @@ public:
             target_out = arena.alloc_tensor(output.dtype, {output.ne[0], output.ne[1]});
         }
 
-        ops::SharedExpertTerm sh{};
-        sh.kind           = spec_.shared.kind;
-        sh.gate_up_policy = spec_.shared.ffn.gate_up_policy;
-        sh.down_policy    = spec_.shared.ffn.down_policy;
-        if (input.shared_weights.has_value()) { sh.weights = *input.shared_weights; }
-        if (shared_coeff.data != nullptr) { sh.coefficients = shared_coeff; }
+        const ops::SharedExpertTerm sh = make_shared_expert_term(spec_, input, shared_coeff);
 
         if (hybrid_cpu) {
             // 3A. Hybrid GPU-resident + concurrent CPU-miss fallback + async PCIe prefetch.
@@ -347,7 +342,7 @@ public:
                 const Tensor contribs[1] = {d_cpu_fp32};
                 ops::sum_contributions(contribs, &target_out, target_out,
                                        input.exec_options.validity.valid_columns,
-                                       input.exec_options.validity.tokens_per_row, exec);
+                                       input.exec_options.validity.stride_per_row, exec);
             }
 
             if (use.has_value()) { spec_.expert_cache->release(*use, exec); }

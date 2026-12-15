@@ -60,8 +60,8 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const LinearState
                         const Tensor& valid_columns, const CausalConvSplitOutputs& outputs,
                         const ExecutionView& exec, CausalConvOptions opts = {});
 
-// 3. Ragged varlen L3 StateImage update form (pure Device RaggedBatchView):
-//    x, out: BF16 [C, N]; batch.cu_seqlens: Device I32 [S + 1].
+// 3. Compact Ragged varlen L3 StateImage update form (pure Device RaggedBatchView):
+//    x, out: BF16 [C, N]; batch.cu_seqlens: Device I32 [S + 1] with cu_seqlens[S] == N (no trailing padding).
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const RaggedBatchView& batch,
                         const LinearStateView& state, Tensor& out, const ExecutionView& exec,
                         CausalConvOptions opts = {});
@@ -74,6 +74,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const RaggedBatch
 //    x, out, conv_record: BF16 [C, W, B]; valid_columns: empty or Device I32 [B] in [0, W].
 //    Writes exact represented input columns x[:, j, b] (for j < valid_columns[b]) into
 //    conv_record[:, j, b] for O(1) tail_3 restoration during replay fold.
+//    Zero-length rows and invalid tail columns j >= valid_columns[b] write exact BF16 +0 to out.
 //    Source state is strictly read-only.
 void causal_conv1d_silu_record(const Tensor& x, const Tensor& weight, const LinearStateView& state,
                                const Tensor& valid_columns, Tensor& conv_record, Tensor& out,

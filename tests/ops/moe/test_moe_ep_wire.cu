@@ -334,10 +334,10 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
     for (std::uint32_t r = 0; r < ep_size; ++r) {
         auto& rs = ranks[r];
         if (rs.T == 0U) { continue; }
-        MoeTokenValidity val{};
+        TokenValidity val{};
         if (rs.d_valid.size() > 0) {
             val.valid_columns  = Tensor(rs.d_valid.span(), DType::I32, {static_cast<std::int32_t>(rs.h_valid.size())});
-            val.tokens_per_row = 2;
+            val.stride_per_row = 2;
         }
         const void* sh_ptr  = use_shared ? rs.d_shared.data() : nullptr;
         const void* aux_ptr = (add_residual && use_aux_residual) ? rs.d_res.data() : nullptr;
@@ -500,7 +500,7 @@ TEST_CASE("ep_wire: trap-free recv_cap overflow clamping and ep_add_shared_and_e
     h2d(d_aux.data(), h_aux.data(), d_aux.size());
     h2d(d_vc.data(), h_vc.data(), d_vc.size());
 
-    MoeTokenValidity val{Tensor(d_vc.span(), DType::I32, {2}), 2};
+    TokenValidity val{Tensor(d_vc.span(), DType::I32, {2}), 2};
     ep_add_shared_and_epilogue(d_routed.data(), d_shared.data(), d_out.data(), hidden, 4,
                                MoeEpilogue::AddResidual, exec, val, d_aux.data());
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));

@@ -121,7 +121,8 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
     CUDA_CHECK(cudaMemcpy(d_wts.data(), h_wts.data(), h_wts.size() * 4, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_shc.data(), h_sh_coeff.data(), h_sh_coeff.size() * 4, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_mask.data(), h_mask.data(), h_mask.size() * 4, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_active.data(), &live_t, sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+    const std::int32_t live_t_i32 = static_cast<std::int32_t>(live_t);
+    CUDA_CHECK(cudaMemcpy(d_active.data(), &live_t_i32, sizeof(std::int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_hits.data(), 0, d_hits.size()));
     const std::uint32_t hit_bank = 1U;
     CUDA_CHECK(cudaMemcpy(d_bank_dev.data(), &hit_bank, sizeof(std::uint32_t), cudaMemcpyHostToDevice));
@@ -170,7 +171,7 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
     }
 
     MoeExecOptions opts{};
-    if (use_active_dev) { opts.active_tokens_dev = reinterpret_cast<const std::uint32_t*>(d_active.data()); }
+    if (use_active_dev) { opts.validity.active_limit = make_dev_tensor(d_active, DType::I32, {1}); }
     opts.global_token_offset = 17U;
     if (subset_kind != ExpertSubsetKind::None && !test_graph) {
         opts.hit_counter = {reinterpret_cast<std::uint32_t*>(d_hits.data()),
@@ -246,7 +247,7 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
 
 } // namespace
 
-TEST_CASE("GPU BF16 routed_moe covers all activations, subsets, BucketMask32, active_tokens_dev, HitCounter, Shared, Graph") {
+TEST_CASE("GPU BF16 routed_moe covers all activations, subsets, BucketMask32, TokenValidity, HitCounter, Shared, Graph") {
     DeviceContext ctx(0);
     // Small-T direct-route (T=1, 4) & Medium-T grouped deterministic (T=20) & Large-T atomic (T=72)
     run_bf16_routed_case(ctx, 128, 64, 16, 4, 1, {MoeActivationKind::SwiGlu},

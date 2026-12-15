@@ -38,7 +38,7 @@ struct FfnDispatch {
                                               int tokens, std::size_t backend_bytes);
 
 void run_ffn(const TextConfig&, const DenseMlpWeights&, const MoeFfnWeights&, const FfnDispatch&,
-             const Tensor& input, ops::MoeTokenValidity, Tensor output, WorkspaceArena&,
+             const Tensor& input, ops::TokenValidity, Tensor output, WorkspaceArena&,
              const ExecutionView&);
 
 } // namespace ninfer::models::qwen4

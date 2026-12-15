@@ -50,8 +50,8 @@ void validate_moe_token_interval(std::int32_t min_tokens, std::int32_t max_token
 void validate_moe_output_epilogue(DType output_dtype, MoeEpilogue epilogue);
 void validate_moe_subset_kind(ExpertSubsetKind kind);
 
-void validate_moe_validity(const MoeTokenValidity& validity, std::int32_t tokens,
-                           bool require_device, std::int32_t device_id);
+void validate_token_validity(const TokenValidity& validity, std::int32_t tokens,
+                             bool require_device, std::int32_t device_id);
 void validate_moe_subset(const ExpertSubset& subset, std::int32_t experts,
                          bool require_device, std::int32_t device_id);
 void validate_moe_routes(const ExpertRoutes& routes, std::int32_t top_k, std::int32_t tokens,

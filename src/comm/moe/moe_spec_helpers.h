@@ -50,6 +50,19 @@ inline ops::FusedMoeSpec make_fused_spec(const MoeTopologySpec& spec) {
     return f;
 }
 
+inline ops::SharedExpertTerm make_shared_expert_term(const MoeTopologySpec& spec,
+                                                     const MoeDispatchInput& input,
+                                                     const Tensor& shared_coeff = {}) {
+    ops::SharedExpertTerm sh{};
+    sh.kind = spec.shared.kind;
+    if (sh.kind == ops::SharedExpertKind::None) { return sh; }
+    sh.gate_up_policy = spec.shared.ffn.gate_up_policy;
+    sh.down_policy    = spec.shared.ffn.down_policy;
+    if (input.shared_weights.has_value()) { sh.weights = *input.shared_weights; }
+    if (shared_coeff.data != nullptr) { sh.coefficients = shared_coeff; }
+    return sh;
+}
+
 inline std::pair<std::int32_t, std::int32_t> token_range(const MoeTopologySpec& spec) {
     const std::int32_t min_t = static_cast<std::int32_t>(std::max<std::uint32_t>(1U, spec.min_tokens_per_step));
     const std::int32_t max_t =

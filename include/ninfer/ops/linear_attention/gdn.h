@@ -62,6 +62,7 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
 // Batched L3 StateImage update form (Decode W=1 or multi-step W>=1; zero workspace for W<=15):
 //   q, k: BF16 [Dk, Hqk, W, B]; v, out: BF16 [Dv, Hv, W, B]; g, beta: FP32 [Hv, W, B];
 //   valid_columns: empty (all W live) or Device I32 [B] in [0, W];
+//   Zero-length rows skip state reads/writes; invalid tail columns j >= valid_columns[b] write exact BF16 +0.
 //   state: LinearStateView selecting matching FP32 or BF16 [Dk, Dv, Hv] per sequence.
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                      const Tensor& beta, const Tensor& valid_columns,

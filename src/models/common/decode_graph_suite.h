@@ -27,12 +27,11 @@ enum class GraphPhaseKind : std::uint8_t {
     SpecProposal = 2, // Light stage 1: MTP / DFlash draft proposal
     SpecTarget   = 3, // Heavy stage 2: Target layers + ReplayRecord, shared across sampling modes
     SpecDecision = 4, // Light stage 3+4: Verify/Accept + ReplayFold + Commit + Align
-    RaggedBody   = 5, // Heavy trunk: fixed-token-bucket Ragged Prefill / MixedPacked layers
 };
 
 struct DecodeGraphKey {
-    std::uint32_t batch_bucket     = 1; // RaggedBody: token_bucket (64..1024); ADP: per-lane B_slot
-    std::uint32_t verify_width     = 1; // RaggedBody: 1=1D RoPE, 3=3D M-RoPE
+    std::uint32_t batch_bucket     = 1; // Batched decode/verify bucket (ADP: per-lane B_slot)
+    std::uint32_t verify_width     = 1;
     SamplingPathKind sampling_path = SamplingPathKind::FastGreedy;
     GraphPhaseKind phase           = GraphPhaseKind::SplitBody;
     bool adp_enabled               = false;
@@ -62,14 +61,7 @@ struct DecodeGraphKeyHash {
 // graphs so startup graph count, warmup time, and driver memory stay bounded (~3x smaller).
 [[nodiscard]] std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch);
 
-// Fixed token buckets {64, 128, 256, 512, 1024} capped at max_prefill_tokens for RaggedBodyGraph.
-[[nodiscard]] std::vector<std::uint32_t> make_ragged_token_buckets(std::uint32_t max_prefill_tokens);
-
-// Returns smallest ragged token bucket >= tokens (and <= max_prefill_tokens), or 0 for Eager.
-[[nodiscard]] std::uint32_t select_ragged_token_bucket(std::uint32_t tokens,
-                                                       std::uint32_t max_prefill_tokens) noexcept;
-
-// Manages shared heavy trunk graphs (SplitBody, SpecTarget, RaggedBody), lightweight head/decision
+// Manages shared heavy trunk graphs (SplitBody, SpecTarget), lightweight head/decision
 // graphs (SplitHead, SpecProposal, SpecDecision), and per-layer offload segmented graphs.
 class DecodeGraphSuite {
 public:
@@ -101,8 +93,7 @@ private:
     };
 
     static bool is_body_phase(GraphPhaseKind phase) noexcept {
-        return phase == GraphPhaseKind::SplitBody || phase == GraphPhaseKind::SpecTarget ||
-               phase == GraphPhaseKind::RaggedBody;
+        return phase == GraphPhaseKind::SplitBody || phase == GraphPhaseKind::SpecTarget;
     }
 
     std::unordered_map<DecodeGraphKey, CacheEntry, DecodeGraphKeyHash> graphs_;

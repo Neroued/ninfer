@@ -39,12 +39,9 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;
     runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph) {
-        const bool has_vis = (config.enable_vision && model_cfg.vision.has_value());
-        const auto ragged_buckets =
-            common::make_ragged_token_buckets(static_cast<std::uint32_t>(max_ragged_graph_tokens));
         runtime_desc.model_spec.graph_buckets = common::select_qwen35_graph_buckets(
             config, topo, static_cast<std::uint32_t>(weights.layers.size()),
-            dev_ctx.properties().max_graph_executables, ragged_buckets, has_vis);
+            dev_ctx.properties().max_graph_executables);
     }
 
     runtime_desc.weight_arena_bytes     = weights.device_weight_bytes();
@@ -121,10 +118,10 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
     const std::uint32_t warm_seqs  = std::max<std::uint32_t>(1U, rid.adp.size);
     const std::size_t state_stride = align_up(ctx_layout.compiled.device_state_bytes, 256U);
     const std::uint32_t blk_toks   = std::max<std::uint32_t>(1U, ctx_layout.compiled.block_tokens);
-    // Cover up to 1024 tokens so RaggedBodyGraph {64, 128, 256, 512, 1024} can be fully pre-captured.
+    // Cover eager prefill warmup lengths (4 / 64 / 256) so device modules initialize outside capture.
     const std::uint32_t max_warm_prefill =
         std::min<std::uint32_t>(config.max_prefill_tokens,
-                                std::min<std::uint32_t>(effective_max_context_tokens, 1024U));
+                                std::min<std::uint32_t>(effective_max_context_tokens, 256U));
     const std::uint32_t warm_pages =
         std::max<std::uint32_t>(1U, (max_warm_prefill + blk_toks - 1U) / blk_toks);
 
@@ -201,11 +198,9 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
 
     const auto graphs = common::plan_qwen35_graphs(
         {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-         runtime_desc.model_spec.graph_buckets, dev_ctx.properties().max_graph_executables},
-        common::make_ragged_token_buckets(static_cast<std::uint32_t>(max_ragged_graph_tokens)),
-        runtime_desc.vision_enabled);
+         runtime_desc.model_spec.graph_buckets, dev_ctx.properties().max_graph_executables});
 
-    // 1. Text Prefill warmup and ragged graph pre-capture.
+    // 1. Text Prefill warmup (compact eager).
     if (opts.prefill) {
         const auto t0 = Clock::now();
         auto run_prefill_len = [&](std::uint32_t tok_n, bool enable_mrope) {
@@ -230,31 +225,15 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
             run_step(std::move(cmd));
         };
         const bool has_vis = (config.enable_vision && model_cfg.vision.has_value());
-        // Always run 1 eager prefill first so cuBLASLt & CUDA modules finish lazy init outside capture.
-        step_executor->suppress_ragged_graph = true;
         run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
-        if (graphs.ragged.empty()) {
-            if (max_warm_prefill >= 256U) { run_prefill_len(256U, false); }
-            if (max_warm_prefill >= 64U) { run_prefill_len(64U, has_vis); }
-            run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
-        } else {
-            step_executor->suppress_ragged_graph = false;
-            for (const auto& variant : graphs.ragged) {
-                // A short context may reach larger buckets only via multi-row packed
-                // prefill. Those keys remain reserved even when one warmup row cannot fill them.
-                const auto tokens = std::min(variant.tokens, max_warm_prefill);
-                if (common::select_ragged_token_bucket(tokens, variant.tokens) == variant.tokens) {
-                    run_prefill_len(tokens, variant.mrope);
-                }
-            }
-            // Finish on tok_n=4 so subsequent Decode warmup at token_offset=4 has valid state.
-            run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
-        }
-        step_executor->suppress_ragged_graph = false;
-        report.prefill_ms                    = ms_since(t0);
+        if (max_warm_prefill >= 256U) { run_prefill_len(256U, false); }
+        if (max_warm_prefill >= 64U) { run_prefill_len(64U, has_vis); }
+        // Finish on tok_n=4 so subsequent Decode warmup at token_offset=4 has valid state.
+        run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
+        report.prefill_ms = ms_since(t0);
     }
 
-    // 2. Decode & SpecVerify warmup + full fine-bucket CUDA/CoreX Graph pre-capture.
+    // 2. Decode & SpecVerify warmup + full fine-bucket device Graph pre-capture.
     if (opts.decode_graphs) {
         const auto t0     = Clock::now();
         auto make_batched = [&](std::uint32_t width, std::uint32_t bucket, bool stochastic) {

@@ -1765,11 +1765,14 @@ __global__ __launch_bounds__(32) void qsa_sparse_gqa_merge_kernel(
     }
     const std::int64_t slot0 = static_cast<std::int64_t>(row.offset) * a.geom.query_heads + h;
 
+    // Compact decode can contribute a full warp of splits or more. Distribute
+    // their (maximum, sum) pairs across lanes before the vector accumulation.
     float m_all = -CUDART_INF_F;
-    for (int sp = 0; sp < eff_splits; ++sp) {
+    for (int sp = IsUnionSplit ? 0 : lane; sp < eff_splits; sp += IsUnionSplit ? 1 : 32) {
         const std::int64_t slot = slot0 + static_cast<std::int64_t>(sp) * a.geom.query_heads;
         if (a.ws_ml[slot * 2 + 1] > 0.0F) { m_all = fmaxf(m_all, a.ws_ml[slot * 2 + 0]); }
     }
+    if constexpr (!IsUnionSplit) { m_all = common::warp_max(m_all); }
 
     float vals[8]{};
     float l_all  = 0.0F;

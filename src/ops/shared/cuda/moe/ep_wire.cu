@@ -456,7 +456,7 @@ __device__ __forceinline__ bool is_token_valid_ep(std::uint32_t t,
         if (lim <= 0 || static_cast<std::uint32_t>(lim) <= active_offset) { return false; }
         if (t >= static_cast<std::uint32_t>(lim) - active_offset) { return false; }
     }
-    if (valid_columns != nullptr && stride_per_row > 0U) {
+    if (valid_columns != nullptr) {
         const std::uint32_t row = t / stride_per_row;
         const std::uint32_t col = t % stride_per_row;
         if (static_cast<std::int32_t>(col) >= valid_columns[row]) { return false; }

@@ -35,6 +35,30 @@ __device__ __forceinline__ void load_f32x16(const float* src, float (&xv)[16]) {
     }
 }
 
+// Identity epilogue for masked tokens. Avoid floating point conversion of the
+// residual (including signed zero and NaN payloads), and leave in-place sums alone.
+__device__ __forceinline__ void store_inactive(std::int64_t idx, const void* residual, void* out,
+                                               DType dtype, MoeEpilogue epilogue) {
+    const bool add = epilogue == MoeEpilogue::AddResidual;
+    if (add && (!residual || residual == out)) { return; }
+    if (dtype == DType::BF16) {
+        static_cast<__nv_bfloat16*>(out)[idx] =
+            add ? static_cast<const __nv_bfloat16*>(residual)[idx] : __float2bfloat16_rn(0.0F);
+    } else {
+        static_cast<float*>(out)[idx] = add ? static_cast<const float*>(residual)[idx] : 0.0F;
+    }
+}
+
+template <int Rows>
+__device__ __forceinline__ void store_inactive_tile(std::int32_t t, std::int32_t hidden,
+                                                    const void* residual, void* out,
+                                                    DType dtype, MoeEpilogue epilogue) {
+    const std::int32_t h = static_cast<std::int32_t>(blockIdx.x) * Rows + threadIdx.x;
+    if (threadIdx.x < Rows && h < hidden) {
+        store_inactive(static_cast<std::int64_t>(t) * hidden + h, residual, out, dtype, epilogue);
+    }
+}
+
 __device__ __forceinline__ void store_epilogue_elem(std::int64_t idx, float val,
                                                     const __nv_bfloat16* shared_out,
                                                     const float* shared_coeff, std::int32_t t,

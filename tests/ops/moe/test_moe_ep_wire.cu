@@ -2,6 +2,7 @@
 #include "ninfer/core/buffer.h"
 #include "decode_graph.h"
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "ninfer/ops/moe/ep_wire.h"
 #include "common/moe/bucket_hash.h"
 #include "common/numeric/math.h"
@@ -129,14 +130,14 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
         auto& rs = ranks[r];
         rs.T     = tokens_per_rank[r];
         rs.d_meta = DeviceBuffer(ctx.device_id(), layout.total_bytes);
-        CUDA_CHECK(cudaMemset(rs.d_meta.data(), 0, layout.total_bytes));
+        test_poison::poison_u8_ff(rs.d_meta, cuda_stream_of(exec));
         rs.meta = bind_ep_dispatch_meta(rs.d_meta.data(), layout);
         REQUIRE(rs.meta.valid());
 
         rs.d_send = DeviceBuffer(ctx.device_id(), std::size_t(ep_size) * peer_stride);
         rs.d_recv = DeviceBuffer(ctx.device_id(), std::size_t(ep_size) * peer_stride);
-        CUDA_CHECK(cudaMemset(rs.d_send.data(), 0, rs.d_send.size()));
-        CUDA_CHECK(cudaMemset(rs.d_recv.data(), 0, rs.d_recv.size()));
+        test_poison::poison_u8_ff(rs.d_send, cuda_stream_of(exec));
+        test_poison::poison_u8_ff(rs.d_recv, cuda_stream_of(exec));
 
         rs.d_cursor        = DeviceBuffer(ctx.device_id(), std::size_t(recv_cap) * 4U);
         rs.d_x_recv        = DeviceBuffer(ctx.device_id(), std::size_t(recv_cap) * hidden * 2U);
@@ -144,6 +145,10 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
         rs.d_r_wts         = DeviceBuffer(ctx.device_id(), std::size_t(recv_cap) * top_k * 4U);
         rs.d_local_partial = DeviceBuffer(ctx.device_id(), std::size_t(recv_cap) * hidden * 2U);
 
+        test_poison::poison_u8_ff(rs.d_cursor, cuda_stream_of(exec));
+        test_poison::poison_bf16_qnan(rs.d_x_recv, cuda_stream_of(exec));
+        test_poison::poison_f32_qnan(rs.d_r_ids, cuda_stream_of(exec));
+        test_poison::poison_f32_qnan(rs.d_r_wts, cuda_stream_of(exec));
         if (rs.T > 0U) {
             rs.h_x.resize(std::size_t(rs.T) * hidden);
             for (auto& v : rs.h_x) {
@@ -231,6 +236,9 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
         }
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
+        std::int32_t initial_live = -1;
+        d2h(&initial_live, rs.meta.live_recv_tokens, sizeof(initial_live));
+        CHECK(initial_live == 0);
         rs.host_send_bytes.resize(ep_size);
         d2h(rs.host_send_bytes.data(), rs.meta.dispatch_send_bytes, ep_size * sizeof(std::uint64_t));
         rs.host_send.resize(std::size_t(ep_size) * peer_stride);
@@ -273,11 +281,14 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
         }
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
-        std::uint32_t live = 0U, overflow = 99U;
-        d2h(&live, rs.meta.live_recv_tokens, sizeof(std::uint32_t));
+        std::int32_t live_i = -1;
+        std::uint32_t overflow = 99U;
+        d2h(&live_i, rs.meta.live_recv_tokens, sizeof(live_i));
+        REQUIRE(live_i >= 0);
+        const auto live = static_cast<std::uint32_t>(live_i);
         d2h(&overflow, rs.meta.overflow_flag, sizeof(std::uint32_t));
         CHECK(overflow == 0U);
-        CHECK(live <= recv_cap);
+        REQUIRE(live <= recv_cap);
 
         std::vector<std::uint16_t> h_x_recv(std::size_t(live) * hidden);
         std::vector<std::int32_t> h_r_ids(std::size_t(recv_cap) * top_k);
@@ -290,6 +301,7 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
         for (std::uint32_t u = live; u < recv_cap; ++u) {
             for (std::uint32_t k = 0; k < top_k; ++k) {
                 CHECK(h_r_ids[std::size_t(u) * top_k + k] == -1);
+                CHECK(h_r_wts[std::size_t(u) * top_k + k] == 0.0F);
             }
         }
 
@@ -341,8 +353,8 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
         }
         const void* sh_ptr  = use_shared ? rs.d_shared.data() : nullptr;
         const void* aux_ptr = (add_residual && use_aux_residual) ? rs.d_res.data() : nullptr;
-        if (add_residual && use_aux_residual) {
-            CUDA_CHECK(cudaMemset(rs.d_out.data(), 0x55, rs.d_out.size()));
+        if (!add_residual || use_aux_residual) {
+            test_poison::poison_bf16_qnan(rs.d_out, cuda_stream_of(exec));
         }
         ep_combine_outputs(sh_ptr, rs.d_local_partial.data(), rs.meta, rs.d_recv.data(),
                            peer_stride, reinterpret_cast<const std::int32_t*>(rs.d_pti.data()),
@@ -424,6 +436,9 @@ TEST_CASE("ep_wire: BF16 & FP8-g128 roundtrip across ep_size=2,4,40,64 (no kEpMa
     for (std::uint32_t r = 0; r < 64; r += 4) { tok64[r] = 2U; }
     verify_ep_roundtrip(ctx, 64, 256, 128, 4, tok64, EpWireFormat::Fp8E4m3, false, true, true, true,
                         false, false, 404);
+    // Multi-block count and header finalization with absent routes and a zero source.
+    verify_ep_roundtrip(ctx, 2, 128, 8, 2, {258, 0}, EpWireFormat::Bf16, false, false, false,
+                        true, true, false, 505);
 }
 
 TEST_CASE("ep_wire: trap-free recv_cap overflow clamping and ep_add_shared_and_epilogue") {
@@ -479,10 +494,11 @@ TEST_CASE("ep_wire: trap-free recv_cap overflow clamping and ep_add_shared_and_e
                    reinterpret_cast<float*>(d_r_wts.data()), exec, EpWireFormat::Bf16);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
-    std::uint32_t live = 0U, overflow = 0U;
+    std::int32_t live = -1;
+    std::uint32_t overflow = 0U;
     d2h(&live, meta.live_recv_tokens, 4);
     d2h(&overflow, meta.overflow_flag, 4);
-    CHECK(live == recv_cap);
+    CHECK(live == static_cast<std::int32_t>(recv_cap));
     CHECK(overflow == 1U);
 
     // Verify ep_add_shared_and_epilogue with aux_residual and validity mask.
@@ -510,4 +526,81 @@ TEST_CASE("ep_wire: trap-free recv_cap overflow clamping and ep_add_shared_and_e
     CHECK(bf16_bits_to_float(h_out[1 * hidden]) == doctest::Approx(2.00F).epsilon(0.01)); // masked -> aux_residual
     CHECK(bf16_bits_to_float(h_out[2 * hidden]) == doctest::Approx(3.75F).epsilon(0.01));
     CHECK(bf16_bits_to_float(h_out[3 * hidden]) == doctest::Approx(3.75F).epsilon(0.01));
+}
+
+TEST_CASE("ep_wire poisoned combined validity slices and exact inactive epilogues") {
+    using namespace ninfer::test_poison;
+    DeviceContext ctx(0);
+    const auto exec = ctx.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    constexpr int H = 128, T = 4;
+    const std::int32_t columns[] = {2, 1, 2};
+    DeviceBuffer vc(0, sizeof(columns)), limit(0, 4), scratch(0, 512);
+    h2d(vc.data(), columns, vc.size());
+    TokenValidity full{Tensor(vc.span(), DType::I32, {3}), 2, Tensor(limit.span(), DType::I32, {1}), 5};
+    WorkspaceArena ws(scratch.span());
+    poison_u8_ff(scratch, stream);
+    const auto aligned = slice_token_validity(full, 2, 4, ws, exec);
+    CHECK(aligned.valid_columns.data == static_cast<std::byte*>(vc.data()) + 4);
+    CHECK(aligned.stride_per_row == 2);
+    CHECK(aligned.active_limit.data == limit.data());
+    CHECK(aligned.active_offset == 7U);
+    const auto val = slice_token_validity(full, 1, T, ws, exec);
+    CHECK(val.active_limit.data == limit.data());
+    CHECK(val.active_offset == 6U);
+    CHECK(val.stride_per_row == 1);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<int> mask(T);
+    d2h(mask.data(), val.valid_columns.data, T * 4);
+    CHECK(mask == std::vector<int>{1, 1, 0, 1});
+
+    const auto layout = plan_ep_dispatch_meta(1);
+    DeviceBuffer buf(0, layout.total_bytes), index(0, T * 4);
+    auto meta = bind_ep_dispatch_meta(buf.data(), layout);
+    poison_u8_ff(buf, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Single local peer, identity mapping. Rows 2 and 3 contain poison.
+    const std::int32_t map[] = {0, 1, 2, 3}, zero = 0, cap = T;
+    h2d(index.data(), map, sizeof(map));
+    h2d(meta.live_recv_tokens, &cap, 4);
+    h2d(meta.unique_offsets, &zero, 4);
+    DeviceBuffer routed(0, T * H * 2), shared(0, routed.size()), aux(0, routed.size()), out(0, routed.size());
+    std::vector<std::uint16_t> res(T * H, 0x4000U), got(T * H);
+    res[2 * H] = 0xffc1U;
+    res[3 * H] = 0x8000U;
+    h2d(aux.data(), res.data(), aux.size());
+    for (int end : {9, 6, 4}) {
+        h2d(limit.data(), &end, 4);
+        std::vector<std::uint16_t> data(T * H, kBf16QuietNaN);
+        if (end == 9) { std::fill_n(data.begin(), 2 * H, 0x3f80U); }
+        h2d(routed.data(), data.data(), routed.size());
+        h2d(shared.data(), data.data(), shared.size());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (bool combine : {false, true}) {
+            for (int mode : {0, 1, 2}) {
+                const auto ep = mode ? MoeEpilogue::AddResidual : MoeEpilogue::Write;
+                const void* residual = mode == 1 ? aux.data() : nullptr;
+                if (mode == 2) {
+                    CUDA_CHECK(cudaMemcpyAsync(out.data(), aux.data(), aux.size(), cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    poison_bf16_qnan(out, stream);
+                }
+                if (combine) {
+                    ep_combine_outputs(shared.data(), routed.data(), meta, nullptr, 0,
+                                       reinterpret_cast<const std::int32_t*>(index.data()), out.data(),
+                                       H, T, 0, T, 0, ep, exec, val, residual);
+                } else {
+                    ep_add_shared_and_epilogue(routed.data(), shared.data(), out.data(), H, T,
+                                               ep, exec, val, residual);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                d2h(got.data(), out.data(), out.size());
+                for (int i = 0; i < T * H; ++i) {
+                    const auto want = (end == 9 && i < 2 * H) ? (mode ? 0x4080U : 0x4000U)
+                                                               : (mode ? res[i] : 0U);
+                    REQUIRE(got[i] == want);
+                }
+            }
+        }
+    }
 }

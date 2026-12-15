@@ -165,12 +165,13 @@ __global__ __launch_bounds__(128, 10) void fp8_direct_gate_up_direct_kernel(
 
     const std::int32_t a = t * top_k + j;
     const std::int32_t e = route_ids[a];
-    if (hit_counter.base && blockIdx.x == 0 && threadIdx.x == 0 && e >= 0) {
+    if (!subset.valid_route(e)) { return; }
+    if (hit_counter.base && blockIdx.x == 0 && threadIdx.x == 0) {
         const std::uint32_t off =
             hit_counter.bank_dev ? ((*hit_counter.bank_dev & 1U) * hit_counter.bank_stride) : 0U;
         atomicAdd(hit_counter.base + off + e, 1U);
     }
-    if (!subset.selects(e, t)) { return; }
+    if (!subset.selects_valid(e, t)) { return; }
     const auto mat = resolve_expert_matrix(gu_bank, e);
     if (!mat.valid) {
         if (lane == 0) { mid_fp32[static_cast<std::int64_t>(a) * intermediate + i] = 0.0F; }
@@ -234,24 +235,7 @@ __global__ __launch_bounds__(kWarps * 32, (kWarps > 8) ? 2 : 4) void fp8_direct_
     }
 
     if (!validity.is_valid(t, tokens)) {
-        if (threadIdx.x < Rows) {
-            const std::int32_t hr = row0 + threadIdx.x;
-            if (hr < hidden) {
-                const std::int64_t idx = static_cast<std::int64_t>(t) * hidden + hr;
-                float val              = 0.0F;
-                if (epilogue == MoeEpilogue::AddResidual) {
-                    const void* rptr = residual ? residual : out;
-                    val              = (out_dtype == DType::BF16)
-                                           ? __bfloat162float(static_cast<const __nv_bfloat16*>(rptr)[idx])
-                                           : static_cast<const float*>(rptr)[idx];
-                }
-                if (out_dtype == DType::BF16) {
-                    static_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16_rn(val);
-                } else {
-                    static_cast<float*>(out)[idx] = val;
-                }
-            }
-        }
+        store_inactive_tile<Rows>(t, hidden, residual, out, out_dtype, epilogue);
         return;
     }
 

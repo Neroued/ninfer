@@ -195,7 +195,15 @@ __global__ void combine_packed_bf16_kernel(const __nv_bfloat16* __restrict__ pac
     __shared__ float s_wt[kMaxCachedK];
 
     const std::int32_t t = static_cast<std::int32_t>(blockIdx.y);
-    if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
+    const std::int32_t h0 = (static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (!validity.is_valid(t, tokens)) {
+        for (int i = 0; i < 8 && h0 + i < hidden; ++i) {
+            store_inactive(static_cast<std::int64_t>(t) * hidden + h0 + i, residual, out,
+                           OutFp32 ? DType::FP32 : DType::BF16,
+                           AddResidual ? MoeEpilogue::AddResidual : MoeEpilogue::Write);
+        }
+        return;
+    }
 
     const int cached_k = (top_k <= kMaxCachedK) ? top_k : 0;
     if (cached_k > 0) {
@@ -207,7 +215,6 @@ __global__ void combine_packed_bf16_kernel(const __nv_bfloat16* __restrict__ pac
         __syncthreads();
     }
 
-    const std::int32_t h0 = (static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
     if (h0 >= hidden) { return; }
 
     if (h0 + 8 <= hidden) {

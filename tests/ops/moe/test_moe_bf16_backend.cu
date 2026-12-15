@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "common/target_hardware.h"
 #include "moe_test_helpers.cuh"
 #include "ninfer/comm/collective.h"
@@ -400,6 +401,47 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
         CHECK(mn.rel_l2 < 1.5e-2);
         CHECK(mn.cosine > 0.9998);
     }
+
+    // Route, pack and unpack with a masked hole and a truncated final row.
+    const std::int32_t columns[] = {2, 4, 4}, limit = 14;
+    DeviceBuffer vc(ctx.device_id(), sizeof(columns)), end(ctx.device_id(), 4);
+    CUDA_CHECK(cudaMemcpy(vc.data(), columns, vc.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(end.data(), &limit, 4, cudaMemcpyHostToDevice));
+    MoeExecOptions opts{};
+    opts.validity = {make_dev_tensor(vc, DType::I32, {3}), 4, make_dev_tensor(end, DType::I32, {1}), 5};
+    const auto stream = cuda_stream_of(exec);
+    for (int t : {2, 3, 9, 10, 11}) {
+        test_poison::poison_bf16_qnan(d_x.span().subspan(t * H * 2, H * 2), stream);
+        std::fill_n(ref_out.data() + t * H, H, 0.0);
+    }
+    for (bool pack : {true, false}) {
+        test_poison::poison_bf16_qnan(d_out, stream);
+        test_poison::poison_u8_ff(d_ws, stream);
+        if (pack) {
+            test_poison::poison_u8_ff(d_pkt, stream);
+            test_poison::poison_f32_qnan(d_shc, stream);
+            route_and_pack_tokens(t_x, fspec.routing, *din.routing_weights, pkt_plan, pkt, &t_shc,
+                                  arena, exec, opts);
+            test_poison::poison_f32_qnan(d_ws, stream);
+            routed_moe(pkt, fspec.routed, {bank, {}}, {}, sh_term, MoeEpilogue::Write,
+                       t_out, arena, exec, opts);
+        } else {
+            FusedMoeWeights fw{};
+            fw.routing = *din.routing_weights;
+            fw.routed = {bank, {}};
+            fw.shared = *din.shared_weights;
+            fused_moe(t_x, fspec, fw, {}, MoeEpilogue::Write, t_out, arena, exec, opts);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
+        const auto masked = compare_f64_vs_bf16(ref_out, got);
+        CHECK(masked.nonfinite == 0);
+        CHECK(masked.rel_l2 < 1.5e-2);
+        for (int t : {2, 3, 9, 10, 11}) {
+            CHECK(std::all_of(got.begin() + t * H, got.begin() + (t + 1) * H,
+                              [](auto bits) { return bits == 0; }));
+        }
+    }
 }
 
 namespace {
@@ -506,7 +548,9 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
             QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4)) {
         return;
     }
-    DeviceContext ctx(0);
+    // Keep each simulated rank's producer and programmatic dependent adjacent
+    // on its own compute stream, just as on independent EP devices.
+    DeviceContext ctx(0), peer_ctx(0);
     constexpr std::int32_t H = 256, I = 256, E = 2, K = 1, T = 2;
     constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
 
@@ -634,15 +678,16 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
             din.calibration.down_scalar = 1.0F;
 
             auto run_rank = [&](comm::MoeBackend& backend, DeviceBuffer& ws_buf,
-                                DeviceBuffer& out_buf) {
-                auto exec = ctx.compute_view();
+                                DeviceBuffer& out_buf, const ExecutionView& exec) {
                 Tensor to = make_dev_tensor(out_buf, DType::BF16, {H, T});
                 const auto r = backend.dispatch_and_compute(din, bank, to, ws_buf.span(), exec);
                 REQUIRE(!r.overflowed);
                 CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             };
-            auto f1 = std::async(std::launch::async, [&] { run_rank(*b1, ws1, out1); });
-            run_rank(*b0, ws0, out0);
+            auto f1 = std::async(std::launch::async, [&] {
+                run_rank(*b1, ws1, out1, peer_ctx.compute_view());
+            });
+            run_rank(*b0, ws0, out0, ctx.compute_view());
             f1.get();
 
             for (auto* ob : {&out0, &out1}) {
@@ -685,4 +730,10 @@ TEST_CASE("slice_token_validity maps mid-row slices accurately") {
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), sizeof(got), cudaMemcpyDeviceToHost));
     CHECK(got == std::array<std::int32_t, 3>{1, 1, 0});
+}
+
+TEST_CASE("MoE poisoned validity and route domain - bf16_backend") {
+    DeviceContext ctx(0);
+    const MoeFfnSpec ffn{128, 128};
+    for (int t : {4, 28, 128}) { check_poisoned_routes(ctx, ffn, ffn, t, t - 1); }
 }

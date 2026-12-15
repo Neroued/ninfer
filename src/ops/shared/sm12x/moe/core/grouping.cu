@@ -24,7 +24,7 @@ __global__ void clear_counts_and_meta_kernel(std::int32_t* counts, std::int32_t*
 }
 
 __global__ void count_routes_kernel(const std::int32_t* __restrict__ route_ids,
-                                    std::int32_t tokens, std::int32_t experts, std::int32_t top_k,
+                                    std::int32_t tokens, std::int32_t top_k,
                                     DeviceSubset subset, DeviceValidity validity,
                                     MoeHitCounter hit_counter, std::int32_t* __restrict__ counts) {
     const std::int32_t live = validity.live_tokens(tokens);
@@ -36,11 +36,11 @@ __global__ void count_routes_kernel(const std::int32_t* __restrict__ route_ids,
     }
     for (int a = blockIdx.x * blockDim.x + threadIdx.x; a < total; a += gridDim.x * blockDim.x) {
         const std::int32_t t = a / top_k;
-        if (!validity.is_valid(t, tokens)) { continue; }
+        if (!validity.column_valid(t)) { continue; }
         const std::int32_t e = route_ids[a];
-        if (e < 0 || e >= experts) { continue; }
+        if (!subset.valid_route(e)) { continue; }
         if (hits) { atomicAdd(&hits[e], 1U); }
-        if (!subset.selects(e, t)) { continue; }
+        if (!subset.selects_valid(e, t)) { continue; }
         atomicAdd(&counts[e], 1);
     }
 }
@@ -160,7 +160,7 @@ __global__ void scan_and_build_jobs_kernel(const std::int32_t* __restrict__ coun
 
 __global__ void scatter_routes_kernel(const std::int32_t* __restrict__ route_ids,
                                       const float* __restrict__ route_weights,
-                                      std::int32_t tokens, std::int32_t experts, std::int32_t top_k,
+                                      std::int32_t tokens, std::int32_t top_k,
                                       DeviceSubset subset, DeviceValidity validity,
                                       const std::int32_t* __restrict__ offsets,
                                       std::int32_t* __restrict__ cursors,
@@ -172,12 +172,12 @@ __global__ void scatter_routes_kernel(const std::int32_t* __restrict__ route_ids
     const std::int32_t total = live * top_k;
     for (int a = blockIdx.x * blockDim.x + threadIdx.x; a < total; a += gridDim.x * blockDim.x) {
         const std::int32_t t = a / top_k;
-        if (!validity.is_valid(t, tokens)) {
+        if (!validity.column_valid(t)) {
             if (assign_to_packed) { assign_to_packed[a] = -1; }
             continue;
         }
         const std::int32_t e = route_ids[a];
-        if (e < 0 || e >= experts || !subset.selects(e, t)) {
+        if (!subset.selects(e, t)) {
             if (assign_to_packed) { assign_to_packed[a] = -1; }
             continue;
         }
@@ -242,11 +242,11 @@ __global__ void moe_group_single_block_kernel(
     for (int a = tid; a < total; a += kThreads) {
         const std::int32_t t = a / top_k;
         std::int32_t rk      = -1;
-        if (validity.is_valid(t, tokens)) {
+        if (validity.column_valid(t)) {
             const std::int32_t e = route_ids[a];
-            if (e >= 0 && e < experts) {
+            if (subset.valid_route(e)) {
                 if (hits) { atomicAdd(&hits[e], 1U); }
-                if (subset.selects(e, t)) { rk = atomicAdd(&s_counts[e], 1); }
+                if (subset.selects_valid(e, t)) { rk = atomicAdd(&s_counts[e], 1); }
             }
         }
         s_ranks[a] = rk;
@@ -386,7 +386,7 @@ bool launch_moe_grouping(const std::int32_t* route_ids, const float* route_weigh
     const int route_blocks = (total_a + kThr - 1) / kThr;
     if (route_blocks > 0) {
         count_routes_kernel<<<route_blocks, kThr, 0, stream>>>(
-            route_ids, tokens, experts, top_k, subset, validity, hit_counter, buf.counts);
+            route_ids, tokens, top_k, subset, validity, hit_counter, buf.counts);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -397,7 +397,7 @@ bool launch_moe_grouping(const std::int32_t* route_ids, const float* route_weigh
 
     if (route_blocks > 0) {
         scatter_routes_kernel<<<route_blocks, kThr, 0, stream>>>(
-            route_ids, route_weights, tokens, experts, top_k, subset, validity, buf.offsets,
+            route_ids, route_weights, tokens, top_k, subset, validity, buf.offsets,
             buf.cursors, buf.sorted_assign, buf.sorted_tokens, buf.sorted_weights,
             buf.assign_to_packed);
         CUDA_CHECK(cudaGetLastError());

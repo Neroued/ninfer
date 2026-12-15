@@ -9,13 +9,18 @@
 #include "common/testing/linear/reference.h"
 #include "common/linear_attention/operands.h"
 #include "common/testing/linear_attention/reference.h"
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 
 #include <cuda_runtime.h>
 #include <doctest.h>
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <type_traits>
 #include <vector>
 
 namespace ninfer::ops::la_test {
@@ -67,9 +72,47 @@ inline OwnedTensor alloc_tensor(const DeviceContext& dev, DType dtype,
     for (auto d : shape) { numel *= static_cast<std::size_t>(d); }
     const std::size_t bytes = numel * dtype_size(dtype);
     DeviceBuffer buf(dev.device_id(), std::max<std::size_t>(bytes, 16));
-    memset_sync(buf.data(), 0x5A, std::max<std::size_t>(bytes, 16));
+    if (dtype == DType::BF16) {
+        test_poison::poison_bf16_qnan(buf);
+    } else if (dtype == DType::FP32) {
+        test_poison::poison_f32_qnan(buf);
+    } else {
+        test_poison::poison_u8_ff(buf);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
     Tensor t(buf.span().subspan(0, bytes), dtype, shape);
     return {std::move(buf), t};
+}
+
+struct MaskedBatch {
+    DType state_dtype;
+    int width;
+    std::vector<int> valid;
+    bool masked = true;
+};
+
+inline std::vector<MaskedBatch> masked_batches() {
+    return {{DType::FP32, 4, {0, 1, 3, 4}}, {DType::BF16, 4, {0, 1, 3, 4}},
+            {DType::FP32, 4, {0, 2, 4, 3}}, {DType::BF16, 4, {0, 2, 4, 3}},
+            {DType::FP32, 1, {0, 1, 1, 1}}, {DType::BF16, 1, {0, 1, 1, 1}},
+            {DType::FP32, 1, {1, 1, 1, 1}, false}, {DType::BF16, 1, {1, 1, 1, 1}, false}};
+}
+
+// Poison only the padding in the last two dimensions [width, batch].
+template <class T>
+inline void poison_padding(std::vector<T>& data, int width, std::span<const int> valid) {
+    const std::size_t stride = data.size() / (width * valid.size());
+    const T poison = [] {
+        if constexpr (std::is_same_v<T, float>) {
+            return std::bit_cast<float>(test_poison::kF32QuietNaN);
+        } else {
+            return test_poison::kBf16QuietNaN;
+        }
+    }();
+    for (std::size_t b = 0; b < valid.size(); ++b) {
+        std::fill(data.begin() + (b * width + valid[b]) * stride,
+                  data.begin() + (b + 1) * width * stride, poison);
+    }
 }
 
 template <class T>
@@ -173,6 +216,35 @@ inline OwnedStateArena make_state_arena(const DeviceContext& dev, std::int32_t n
     return {std::move(arena), std::move(src_t), std::move(dst_t),
             conv_f,           rec_f,            image_bytes,
             num_slots};
+}
+
+// Only source slots contain live data. All other images, layers and padding stay poisoned.
+inline std::vector<std::vector<double>>
+seed_recurrent_sources(OwnedStateArena& arena, int layer, std::span<const int> sources,
+                       std::uint64_t seed, float scale) {
+    const bool fp32 = arena.rec_field.dtype == DType::FP32;
+    const auto count = arena.rec_field.per_layer_bytes / dtype_size(arena.rec_field.dtype);
+    if (fp32) {
+        test_poison::poison_f32_qnan(arena.arena);
+    } else {
+        test_poison::poison_bf16_qnan(arena.arena);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    std::vector<std::vector<double>> initial(arena.num_slots);
+    for (int slot : sources) {
+        if (slot < 0 || !initial[slot].empty()) { continue; }
+        auto* dst = arena.slot_rec_ptr(slot, layer);
+        if (fp32) {
+            const auto data = make_host_f32(count, seed + slot, scale);
+            initial[slot] = f32_to_f64_vec(data);
+            h2d_sync(dst, data.data(), arena.rec_field.per_layer_bytes);
+        } else {
+            const auto data = make_host_bf16(count, seed + slot, scale);
+            initial[slot] = bf16_to_f64_vec(data);
+            h2d_sync(dst, data.data(), arena.rec_field.per_layer_bytes);
+        }
+    }
+    return initial;
 }
 
 } // namespace ninfer::ops::la_test

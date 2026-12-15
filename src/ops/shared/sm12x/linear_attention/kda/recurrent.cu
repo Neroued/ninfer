@@ -21,6 +21,7 @@ enum class KdaRecMode : int {
     Direct      = 0,
     Batched     = 1,
     RaggedShort = 2,
+    Decode      = 3,
 };
 
 template <int Warps, int RowsPerSub, bool Normalize, bool Streaming, KdaRecMode Mode, class StateT>
@@ -43,9 +44,13 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     const int slane = lane & 15;
     const int col   = slane * 8;
 
-    const int head         = static_cast<int>(blockIdx.x);
+    // Stream contiguous state tiles of each head together to reuse token inputs.
+    constexpr bool kAdjacent = Mode == KdaRecMode::Decode && Streaming;
+    constexpr int kTiles     = 128 / kBlockDv;
+    const int head         = static_cast<int>(blockIdx.x) / (kAdjacent ? kTiles : 1);
     const int item_idx     = batch_begin + static_cast<int>(blockIdx.y);
-    const int tile         = static_cast<int>(blockIdx.z);
+    const int tile         = kAdjacent ? static_cast<int>(blockIdx.x) % kTiles
+                                       : static_cast<int>(blockIdx.z);
     const int qh           = static_cast<int>(group_div.divide(static_cast<std::uint32_t>(head)));
     const int warp_dv_base = tile * kBlockDv + warp * (2 * RowsPerSub);
     const int dv_row       = warp_dv_base + sub * RowsPerSub;
@@ -53,18 +58,19 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     int seq_id           = 0;
     std::int64_t tok_col = 0;
     int valid_tokens     = 0;
-    int total_width      = 0;
 
     if constexpr (Mode == KdaRecMode::Direct) {
         seq_id       = 0;
         tok_col      = 0;
         valid_tokens = args.width;
-        total_width  = args.width;
+    } else if constexpr (Mode == KdaRecMode::Decode) {
+        seq_id       = item_idx;
+        tok_col      = seq_id;
+        valid_tokens = 1;
     } else if constexpr (Mode == KdaRecMode::Batched) {
         seq_id       = item_idx;
         tok_col      = static_cast<std::int64_t>(seq_id) * args.width;
         valid_tokens = args.valid_columns ? args.valid_columns[seq_id] : args.width;
-        total_width  = args.width;
     } else {
         if (ragged_header != nullptr) {
             if (item_idx >= ragged_header->num_short) { return; }
@@ -74,65 +80,61 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
         }
         tok_col      = cu_seqlens[seq_id];
         valid_tokens = cu_seqlens[seq_id + 1] - static_cast<int>(tok_col);
-        total_width  = valid_tokens;
+    }
+
+    auto* out_p = static_cast<__nv_bfloat16*>(args.out);
+    const auto zero_tail = [&] {
+        if (slane < RowsPerSub) {
+            for (int t = valid_tokens; t < args.width; ++t) {
+                const std::int64_t vo      = ((tok_col + t) * args.value_heads + head) * 128;
+                out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
+            }
+        }
+    };
+    if constexpr (Mode == KdaRecMode::Batched) {
+        // Inactive rows have no state binding, even when a destination slot exists.
+        if (valid_tokens == 0) {
+            zero_tail();
+            return;
+        }
     }
 
     const std::int64_t head_elems = static_cast<std::int64_t>(head) * 128 * 128;
     const StateT* src_ptr         = nullptr;
     StateT* dst_ptr               = nullptr;
     bool valid_src                = false;
-    bool same_slot                = false;
 
     if constexpr (Mode == KdaRecMode::Direct) {
         valid_src = (args.state_in != nullptr);
         src_ptr   = valid_src ? (static_cast<const StateT*>(args.state_in) + head_elems) : nullptr;
         dst_ptr   = static_cast<StateT*>(args.state_out) + head_elems;
-        same_slot = (args.state_in == args.state_out);
     } else {
         const std::int64_t soff = args.src_offsets[seq_id];
         const std::int64_t doff = args.dst_offsets[seq_id];
-        if (!is_valid_state_offset(doff)) {
-            if constexpr (Mode == KdaRecMode::Batched) {
-                auto* out_p = static_cast<__nv_bfloat16*>(args.out);
-                if (slane < RowsPerSub) {
-                    for (int t = 0; t < total_width; ++t) {
-                        const std::int64_t vo      = ((tok_col + t) * args.value_heads + head) * 128;
-                        out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
-                    }
-                }
-            }
-            return;
+        if constexpr (Mode == KdaRecMode::RaggedShort) {
+            if (!is_valid_state_offset(doff)) { return; }
         }
-        valid_src               = is_valid_state_offset(soff);
+        valid_src = is_valid_state_offset(soff);
         src_ptr = valid_src ? (reinterpret_cast<const StateT*>(
                                    static_cast<const std::byte*>(args.state_in) + soff) +
                                head_elems)
                             : nullptr;
         dst_ptr = reinterpret_cast<StateT*>(static_cast<std::byte*>(args.state_out) + doff) +
                   head_elems;
-        same_slot = valid_src && (args.state_in == args.state_out) && (soff == doff);
-    }
-
-    auto* out_p = static_cast<__nv_bfloat16*>(args.out);
-    if (valid_tokens <= 0) {
-        if (!same_slot) {
-            float st[8]{};
-            for (int r = 0; r < RowsPerSub; ++r) {
-                constexpr StateLoadPolicy kLP =
-                    Streaming ? StateLoadPolicy::L2Retained : StateLoadPolicy::Cached;
-                if (valid_src) { load_state_8_pol<kLP>(st, src_ptr + (dv_row + r) * 128 + col); }
-                store_state_8<Streaming>(dst_ptr + (dv_row + r) * 128 + col, st);
-            }
-        }
-        if constexpr (Mode == KdaRecMode::Batched) {
-            if (slane < RowsPerSub) {
-                for (int t = 0; t < total_width; ++t) {
-                    const std::int64_t vo     = ((tok_col + t) * args.value_heads + head) * 128;
-                    out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
+        if constexpr (Mode == KdaRecMode::RaggedShort) {
+            // Empty compact segments still publish the unchanged history on CoW.
+            if (valid_tokens <= 0) {
+                if (valid_src && args.state_in == args.state_out && soff == doff) { return; }
+                float st[8]{};
+                for (int r = 0; r < RowsPerSub; ++r) {
+                    constexpr StateLoadPolicy kLP =
+                        Streaming ? StateLoadPolicy::L2Retained : StateLoadPolicy::Cached;
+                    if (valid_src) { load_state_8_pol<kLP>(st, src_ptr + (dv_row + r) * 128 + col); }
+                    store_state_8<Streaming>(dst_ptr + (dv_row + r) * 128 + col, st);
                 }
+                return;
             }
         }
-        return;
     }
 
     float state[RowsPerSub][8];
@@ -229,14 +231,7 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
         }
     }
 
-    if constexpr (Mode == KdaRecMode::Batched) {
-        if (slane < RowsPerSub) {
-            for (int t = valid_tokens; t < total_width; ++t) {
-                const std::int64_t vo     = ((tok_col + t) * args.value_heads + head) * 128;
-                out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
-            }
-        }
-    }
+    if constexpr (Mode == KdaRecMode::Batched) { zero_tail(); }
 
 #pragma unroll
     for (int r = 0; r < RowsPerSub; ++r) {
@@ -253,12 +248,13 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
     if (max_items <= 0) { return; }
     const std::int64_t total_heads = static_cast<std::int64_t>(args.value_heads) * max_items;
     const std::int64_t sm          = policy.hw.sm_count;
-    const int rows_per_sub         = (total_heads * 8 < sm * 3) ? 1 : 2;
 
     const std::size_t state_bytes = static_cast<std::size_t>(total_heads) * 128ULL * 128ULL *
                                     dtype_size(args.state_dtype);
     const bool streaming = (state_bytes * 2 >
                             static_cast<std::size_t>(static_cast<double>(policy.hw.l2_bytes) * 0.85));
+    // For L2-resident decode use smaller tiles to expose more independent state rows.
+    const bool narrow = (Mode == KdaRecMode::Decode && !streaming) || total_heads * 8 < sm * 3;
     const int group      = args.value_heads / args.qk_heads;
     const auto group_div = common::FastDivisorU31::make(static_cast<std::uint32_t>(group));
 
@@ -268,8 +264,9 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
         constexpr int kTiles   = 128 / kBlockDv;
         for (int b0 = 0; b0 < max_items; b0 += 65535) {
             const int nb = std::min(65535, max_items - b0);
-            const dim3 grid(static_cast<unsigned>(args.value_heads), static_cast<unsigned>(nb),
-                            static_cast<unsigned>(kTiles));
+            constexpr bool kAdjacent = Mode == KdaRecMode::Decode && Stream;
+            const dim3 grid(static_cast<unsigned>(args.value_heads) * (kAdjacent ? kTiles : 1),
+                            static_cast<unsigned>(nb), kAdjacent ? 1 : kTiles);
             if constexpr (Mode == KdaRecMode::RaggedShort) {
                 if (header != nullptr) {
                     CUDA_CHECK(pdl::launch_dependent(
@@ -303,7 +300,7 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
         if (args.normalize_qk) d_state.template operator()<R, true>();
         else d_state.template operator()<R, false>();
     };
-    if (rows_per_sub == 1) d_norm.template operator()<1>();
+    if (narrow) d_norm.template operator()<1>();
     else d_norm.template operator()<2>();
 }
 
@@ -316,8 +313,14 @@ void launch_kda_recurrent_direct(const KdaKernelArgs& args, const TargetPolicy& 
 
 void launch_kda_recurrent_batched(const KdaKernelArgs& args, const TargetPolicy& policy,
                                   cudaStream_t stream) {
-    dispatch_kda_recurrent<KdaRecMode::Batched>(args, args.batch, nullptr, nullptr, nullptr, policy,
-                                                stream);
+    // For full single-token decode the offset loads need no dependency on a device mask.
+    if (args.width == 1 && !args.valid_columns) {
+        dispatch_kda_recurrent<KdaRecMode::Decode>(args, args.batch, nullptr, nullptr, nullptr,
+                                                   policy, stream);
+    } else {
+        dispatch_kda_recurrent<KdaRecMode::Batched>(args, args.batch, nullptr, nullptr, nullptr,
+                                                    policy, stream);
+    }
 }
 
 void launch_kda_recurrent_ragged_short(const KdaKernelArgs& args, const std::int32_t* cu_seqlens,

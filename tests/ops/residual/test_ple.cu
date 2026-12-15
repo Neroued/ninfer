@@ -10,6 +10,7 @@
 #include "ninfer/core/weight_view.h"
 #include "common/testing/residual/reference.h"
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 
 #include <cuda_fp16.h>
@@ -236,18 +237,22 @@ TEST_CASE("ngram_embedding_lookup all 3 formats (NF4 / Q8 RowSplit & RowPagedG32
         const int B = 4;
         const int T = 6;
         std::vector<std::int32_t> h_ids(B * T);
-        std::vector<std::int32_t> h_valid{6, 3, 1, 5};
+        std::vector<std::int32_t> h_valid{6, 0, 1, 5};
         std::vector<std::int32_t> h_tails(B * 2);
         for (int b = 0; b < B; ++b) {
             h_tails[b * 2 + 0] = (b == 1) ? eos : (100 + b * 7);
             h_tails[b * 2 + 1] = (b == 2) ? eos : (200 + b * 11);
             for (int t = 0; t < T; ++t) {
-                h_ids[b * T + t] = ((b + t) % 5 == 0) ? eos : (300 + b * 19 + t * 23);
+                h_ids[b * T + t] = t >= h_valid[b] ? -1
+                                   : ((b + t) % 5 == 0) ? eos : (300 + b * 19 + t * 23);
             }
         }
 
         auto st_tail = make_state_arena(dev, B, DType::I32, 2 * sizeof(std::int32_t), h_tails.data());
         invalidate_offset(st_tail.src_offs, 3);
+        test_poison::poison_u8_ff(st_tail.arena.span().subspan(3 * st_tail.view.image_bytes,
+                                                               st_tail.view.image_bytes),
+                                  cuda_stream_of(exec));
         h_tails[6] = h_tails[7] = eos;
         PleTokenTailView before_view{st_tail.view, st_tail.field, 0};
 
@@ -258,6 +263,7 @@ TEST_CASE("ngram_embedding_lookup all 3 formats (NF4 / Q8 RowSplit & RowPagedG32
             auto d_ids   = upload_i32(dev, {T, B}, h_ids);
             auto d_valid = upload_i32(dev, {B}, h_valid);
             auto d_emb   = alloc_tensor(dev, DType::BF16, {H, T, B});
+            test_poison::poison_bf16_qnan(d_emb.buf, cuda_stream_of(exec));
 
             if (use_graph) {
                 cudaGraph_t graph{};
@@ -303,6 +309,7 @@ TEST_CASE("ngram_embedding_lookup all 3 formats (NF4 / Q8 RowSplit & RowPagedG32
             auto d_cu  = upload_i32(dev, {B + 1}, cu);
             auto d_ids = upload_i32(dev, {N}, r_ids);
             auto d_emb = alloc_tensor(dev, DType::BF16, {H, N});
+            test_poison::poison_bf16_qnan(d_emb.buf, cuda_stream_of(exec));
             RaggedBatchView rb{};
             rb.cu_seqlens   = d_cu.tensor;
             rb.num_seqs     = B;
@@ -341,10 +348,10 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
                   << " state alias=" << inplace_state << " residual alias=" << inplace_res);
         const int D = H * 4;
         const std::uint64_t seed = static_cast<std::uint64_t>(H) * 17 + T * 31 + B * 7;
-        const auto hkey  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 1, 0.7F);
+        auto hkey  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 1, 0.7F);
         // Near epsilon the normalized gate retains sensitivity to the gate
         // score, including wrong residuals read at internal time boundaries.
-        const auto hval  = make_host_bf16(static_cast<std::size_t>(H) * T * B, seed + 2,
+        auto hval  = make_host_bf16(static_cast<std::size_t>(H) * T * B, seed + 2,
                                           T >= 256 ? 0.003F : 0.7F);
         const auto hres  = make_host_bf16(static_cast<std::size_t>(D) * T * B, seed + 3, 0.8F);
         const auto hnk   = make_host_bf16(static_cast<std::size_t>(D), seed + 4, 0.3F);
@@ -359,6 +366,12 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
             REQUIRE(counts.size() == hvalid.size());
             hvalid = counts;
         }
+        for (int b = 0; b < B; ++b) {
+            const int first = b * T + hvalid[b];
+            const int tail = T - hvalid[b];
+            std::fill_n(hkey.begin() + first * D, tail * D, test_poison::kBf16QuietNaN);
+            std::fill_n(hval.begin() + first * H, tail * H, test_poison::kBf16QuietNaN);
+        }
         if (B > 1) { hlive[B - 1] = 0; }
         if (record_padding) {
             for (int b = 0; b < B; ++b) { hoffs[b] = b + 1; }
@@ -370,6 +383,9 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         if (cold) {
             invalidate_offset(st.src_offs, 1);
             invalidate_offset(st.dst_offs, 2);
+            test_poison::poison_bf16_qnan(st.arena.span().subspan(st.view.image_bytes,
+                                                                 st.view.image_bytes),
+                                          cuda_stream_of(exec));
             std::fill_n(ref_hist.begin() + D * 9, D * 9, 0);
         }
         std::vector<std::uint16_t> ref_gated, ref_rec, ref_upd, ref_after;
@@ -397,11 +413,13 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         auto dlive = upload_i32(dev, {B}, hlive);
         auto doffs = upload_i32(dev, {B}, hoffs);
         auto dupd  = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
+        test_poison::poison_bf16_qnan(dupd.buf, cuda_stream_of(exec));
         auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, T, B});
+        test_poison::poison_bf16_qnan(dnorm.buf, cuda_stream_of(exec));
         const int record_cols = T + (record_padding ? B : 0);
         const int record_stride = record_cols + record_padding;
         auto drec = alloc_tensor(dev, DType::BF16, {D, record_stride, B});
-        if (!update_state) { memset_sync(drec.tensor.data, 0, drec.tensor.bytes()); }
+        test_poison::poison_bf16_qnan(drec.buf, cuda_stream_of(exec));
         drec.tensor.ne[1] = record_cols;
 
         // Pre-copy before into dst slot too so live[b]==0 verification is deterministic
@@ -429,6 +447,7 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         const std::size_t ws_bytes =
             ple_gate_conv_add_workspace_capacity_bytes(H, T, B, update_state);
         DeviceBuffer ws_buf(dev.device_id(), ws_bytes);
+        test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
 
         PleProjectionView proj{dkey.tensor, dval.tensor};
@@ -492,6 +511,13 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
             for (int t = 0; t < T; ++t) {
                 INFO("b=" << b << " count=" << hvalid[b] << " t=" << t);
                 const auto start = (b * T + t) * D;
+                if (t >= hvalid[b]) {
+                    const auto zero = [](auto v) { return v == 0x0000U; };
+                    CHECK(std::all_of(got_upd.begin() + start, got_upd.begin() + start + D, zero));
+                    if (with_norm) {
+                        CHECK(std::all_of(got_norm.begin() + start, got_norm.begin() + start + D, zero));
+                    }
+                }
                 std::copy_n(got_upd.begin() + start, D, column.begin());
                 std::transform(ref_upd.begin() + start, ref_upd.begin() + start + D,
                                expected.begin(), bf16_bits_to_float);
@@ -513,9 +539,9 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
         if (record_padding) {
             for (int b = 0; b < B; ++b) {
                 auto row = got_rec.begin() + b * record_stride * D;
-                const auto zero = [](auto v) { return v == 0; };
-                CHECK(std::all_of(row, row + hoffs[b] * D, zero));
-                CHECK(std::all_of(row + (hoffs[b] + T) * D, row + record_stride * D, zero));
+                const auto untouched = [](auto v) { return v == test_poison::kBf16QuietNaN; };
+                CHECK(std::all_of(row, row + hoffs[b] * D, untouched));
+                CHECK(std::all_of(row + (hoffs[b] + T) * D, row + record_stride * D, untouched));
             }
         }
         if (update_state) {
@@ -700,6 +726,7 @@ TEST_CASE("PLE cold convolution and exact extraction with independently absent d
     const auto two = float_to_bf16_bits_rn(2.0F);
     const auto warm = float_to_bf16_bits_rn(2.0F / (1.0F + std::exp(-2.0F)));
     std::vector<std::uint16_t> history(B * words, two);
+    std::fill_n(history.begin() + words, 2 * words, test_poison::kBf16QuietNaN);
     // Only t-9 contributes, so all five outputs directly distinguish cold and warm.
     std::vector<std::uint16_t> kernel(D * kPleConvTaps);
     std::fill_n(kernel.begin(), D, one);
@@ -727,6 +754,7 @@ TEST_CASE("PLE cold convolution and exact extraction with independently absent d
         auto zero = upload_bf16(dev, {H, 4, tokens, rows}, std::vector<std::uint16_t>(D * T * B));
         auto gated = upload_bf16(dev, {H, 4, tokens, rows}, std::vector<std::uint16_t>(D * T * B));
         auto updated = alloc_tensor(dev, DType::BF16, {H, 4, tokens, rows});
+        test_poison::poison_bf16_qnan(updated.buf, cuda_stream_of(exec));
         auto rec = upload_bf16(dev, {D, tokens, rows}, std::vector<std::uint16_t>(D * T * B, one));
         if (ragged) {
             ple_conv_add(zero.tensor, gated.tensor, dkern.tensor, batch, state, rec.tensor,
@@ -789,9 +817,13 @@ TEST_CASE("ple_gate + ple_conv_add + ple_state_extract (Ragged Prefill & Batched
     auto dkern = upload_bf16(dev, {D, 4}, hkern);
     auto dhcw  = upload_bf16(dev, {H, 4}, hhcw);
     auto drec  = alloc_tensor(dev, DType::BF16, {D, N});
+    test_poison::poison_bf16_qnan(drec.buf, cuda_stream_of(exec));
     auto dgat  = alloc_tensor(dev, DType::BF16, {H, 4, N});
+    test_poison::poison_bf16_qnan(dgat.buf, cuda_stream_of(exec));
     auto dupd  = alloc_tensor(dev, DType::BF16, {H, 4, N});
+    test_poison::poison_bf16_qnan(dupd.buf, cuda_stream_of(exec));
     auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, N});
+    test_poison::poison_bf16_qnan(dnorm.buf, cuda_stream_of(exec));
 
     auto st = make_state_arena(dev, B, DType::BF16, static_cast<std::size_t>(D) * 9 * 2U,
                                hhist.data());

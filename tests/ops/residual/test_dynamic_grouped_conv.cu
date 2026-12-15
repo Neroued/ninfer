@@ -5,6 +5,7 @@
 #include "ninfer/core/tensor.h"
 #include "common/testing/residual/reference.h"
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 
 #include <cuda_runtime.h>
@@ -63,7 +64,14 @@ TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_column
         auto hdel  = make_host_bf16(static_cast<std::size_t>(d_rows) * W * B, seed + 3, 0.3F);
         auto hres  = make_host_bf16(static_cast<std::size_t>(H) * W * B, seed + 4, 0.5F);
         std::vector<std::int32_t> hvalid(static_cast<std::size_t>(B));
-        for (int b = 0; b < B; ++b) { hvalid[static_cast<std::size_t>(b)] = std::max(1, W - (b % W)); }
+        for (int b = 0; b < B; ++b) {
+            const int count = with_valid ? b % (W + 1) : W;
+            hvalid[b] = count;
+            const int first = b * W + count;
+            std::fill_n(hx.begin() + first * H, (W - count) * H, test_poison::kBf16QuietNaN);
+            std::fill_n(hdel.begin() + first * d_rows, (W - count) * d_rows,
+                        test_poison::kBf16QuietNaN);
+        }
 
         std::vector<double> ref;
         reference_dynamic_grouped_conv_f64(
@@ -92,6 +100,7 @@ TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_column
                  static_cast<std::size_t>(B) * sizeof(std::int32_t));
 
         Tensor& out_ref = (with_res && inplace_res) ? dres.tensor : dout.tensor;
+        if (!inplace_res) { test_poison::poison_bf16_qnan(dout.buf, cuda_stream_of(exec)); }
         DynamicGroupedConvOptions opts{};
         opts.group_size    = group_size;
         opts.side          = side;
@@ -119,12 +128,21 @@ TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_column
         CUDA_CHECK(cudaMemcpy(got.data(), out_ref.data, got.size() * 2ULL, cudaMemcpyDeviceToHost));
         const auto err = compare_bf16_vs_f64(got, ref);
         CHECK(err.rel_l2 < 5.0e-3);
+        for (int b = 0; b < B; ++b) {
+            for (int i = (b * W + hvalid[b]) * H; i < (b + 1) * W * H; ++i) {
+                CHECK(got[i] == (with_res ? hres[i] : 0x0000U));
+            }
+        }
     };
 
     run_case(5120, 8, 4, 16, 0, true, false, false, false, false, false);
     run_case(5120, 8, 4, 16, 1, true, true, false, false, true, false);
     run_case(5120, 8, 4, 16, 1, false, true, true, true, true, true);
-    run_case(60, 4, 3, 4, 0, true, false, false, true, false, false);
+    for (bool residual : {false, true}) {
+        run_case(60, 4, 5, 4, 0, true, residual, false, true, false, false);
+        run_case(64, 4, 5, 4, 1, false, residual, false, true, true, true);
+        run_case(5120, 4, 5, 16, 1, true, residual, false, true, false, false);
+    }
     run_case(64, 5, 2, 4, 1, false, true, true, false, false, false);
 }
 

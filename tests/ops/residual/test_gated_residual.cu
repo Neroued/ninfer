@@ -9,6 +9,7 @@
 #include "common/testing/residual/reference.h"
 #include "common/testing/linear/weight_factory.h"
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 
 #include <cuda_fp8.h>
@@ -144,6 +145,14 @@ OwnedWeight make_fp8_row_weight(const DeviceContext& dev, std::int32_t N, std::i
     return ow;
 }
 
+void poison_mix(DeviceBuffer& scratch, OwnedTensor& output, OwnedTensor& injection,
+                const ExecutionView& exec) {
+    const auto stream = cuda_stream_of(exec);
+    test_poison::poison_u8_ff(scratch, stream);
+    test_poison::poison_bf16_qnan(output.buf, stream);
+    test_poison::poison_f32_qnan(injection.buf, stream);
+}
+
 double rel_l2_f32_vs_f64(const std::vector<float>& got, const std::vector<double>& ref) {
     REQUIRE(got.size() == ref.size());
     double num = 0.0, den = 0.0;
@@ -182,6 +191,8 @@ TEST_CASE("hc_expand_norm, grouped_rmsnorm, combine, stream_mean, combine_norm (
             auto dnw   = upload_bf16(dev, {H, 4}, hnw);
             auto dres  = alloc_tensor(dev, DType::BF16, {H, 4, M});
             auto dnorm = alloc_tensor(dev, DType::BF16, {H, 4, M});
+            test_poison::poison_bf16_qnan(dres.buf, cuda_stream_of(exec));
+            test_poison::poison_bf16_qnan(dnorm.buf, cuda_stream_of(exec));
             hc_expand_norm(demb.tensor, dnw.tensor, kEps, dres.tensor, dnorm.tensor, exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
@@ -196,6 +207,7 @@ TEST_CASE("hc_expand_norm, grouped_rmsnorm, combine, stream_mean, combine_norm (
             const auto hres2 = make_host_bf16(static_cast<std::size_t>(H) * 4 * M, seed + 5, 1.0F);
             reference_hc_grouped_rmsnorm_f64(hres2, hnw, H, M, kEps, ref_norm);
             auto dres2 = upload_bf16(dev, {H, 4, M}, hres2);
+            test_poison::poison_bf16_qnan(dnorm.buf, cuda_stream_of(exec));
             hc_grouped_rmsnorm(dres2.tensor, dnw.tensor, kEps, dnorm.tensor, exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CUDA_CHECK(cudaMemcpy(got_norm.data(), dnorm.tensor.data, got_norm.size() * 2U, cudaMemcpyDeviceToHost));
@@ -206,6 +218,7 @@ TEST_CASE("hc_expand_norm, grouped_rmsnorm, combine, stream_mean, combine_norm (
             auto dblk = upload_bf16(dev, {H, M}, hblk);
             auto dinj = upload_f32(dev, {4, M}, hinj);
             auto dupd = alloc_tensor(dev, DType::BF16, {H, 4, M});
+            test_poison::poison_bf16_qnan(dupd.buf, cuda_stream_of(exec));
             hc_combine(dres2.tensor, dblk.tensor, dinj.tensor, dupd.tensor, exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CUDA_CHECK(cudaMemcpy(got_res.data(), dupd.tensor.data, got_res.size() * 2U, cudaMemcpyDeviceToHost));
@@ -215,6 +228,7 @@ TEST_CASE("hc_expand_norm, grouped_rmsnorm, combine, stream_mean, combine_norm (
             std::vector<double> ref_mean;
             reference_hc_stream_mean_f64(ref_res, H, M, ref_mean);
             auto dmean = alloc_tensor(dev, DType::BF16, {H, M});
+            test_poison::poison_bf16_qnan(dmean.buf, cuda_stream_of(exec));
             hc_stream_mean(dupd.tensor, dmean.tensor, exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             std::vector<std::uint16_t> got_mean(ref_mean.size());
@@ -223,6 +237,7 @@ TEST_CASE("hc_expand_norm, grouped_rmsnorm, combine, stream_mean, combine_norm (
 
             // 5. combine_norm (weighted in-place & unit out-of-place)
             reference_hc_grouped_rmsnorm_f64(ref_res, hnw, H, M, kEps, ref_norm);
+            test_poison::poison_bf16_qnan(dnorm.buf, cuda_stream_of(exec));
             hc_combine_norm(dres2.tensor, dblk.tensor, dinj.tensor, dnw.tensor, kEps, dres2.tensor,
                             dnorm.tensor, exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
@@ -279,6 +294,7 @@ TEST_CASE("hc_mix & hc_combine_mix FP8 (Qwen4-35B H=2048 R=256 & 27B H=5120 R=64
                 auto dx    = alloc_tensor(dev, DType::BF16, {H, M});
                 auto dnext = alloc_tensor(dev, DType::FP32, {4, M});
 
+                poison_mix(ws_buf, dx, dnext, exec);
                 const bool use_graph = (M == 1 || M == 16 || M == 64);
                 if (use_graph) {
                     // Run eager once for warmup (sets dynamic SMEM attributes before capture!)
@@ -287,6 +303,7 @@ TEST_CASE("hc_mix & hc_combine_mix FP8 (Qwen4-35B H=2048 R=256 & 27B H=5120 R=64
                                    ws, dres_w.tensor, dx.tensor, dnext.tensor, exec, opts_a8);
                     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
+                    poison_mix(ws_buf, dx, dnext, exec);
                     cudaGraph_t graph{};
                     cudaGraphExec_t ge{};
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeGlobal));
@@ -328,6 +345,8 @@ TEST_CASE("hc_mix & hc_combine_mix FP8 (Qwen4-35B H=2048 R=256 & 27B H=5120 R=64
                 auto dupd  = alloc_tensor(dev, DType::BF16, {H, 4, M});
                 auto dx    = alloc_tensor(dev, DType::BF16, {H, M});
                 auto dnext = alloc_tensor(dev, DType::FP32, {4, M});
+                poison_mix(ws_buf, dx, dnext, exec);
+                test_poison::poison_bf16_qnan(dupd.buf, cuda_stream_of(exec));
                 Tensor empty_inj{};
                 hc_combine_mix(dres.tensor, dblk.tensor, empty_inj, dnw.tensor, 1e-6F, w, ws,
                                dupd.tensor, dx.tensor, dnext.tensor, exec, opts_a16);
@@ -351,6 +370,7 @@ TEST_CASE("hc_mix & hc_combine_mix FP8 (Qwen4-35B H=2048 R=256 & 27B H=5120 R=64
                 auto dz    = upload_bf16(dev, {H, 4, M}, hres);
                 auto dx    = alloc_tensor(dev, DType::BF16, {H, M});
                 auto dnext = alloc_tensor(dev, DType::FP32, {4, M});
+                poison_mix(ws_buf, dx, dnext, exec);
                 hc_mix(dz.tensor, w, ws, dx.tensor, dnext.tensor, exec, opts_a8);
                 CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 std::vector<std::uint16_t> got_x(ref_x.size());
@@ -411,6 +431,7 @@ TEST_CASE("hc_mix & hc_combine_mix BF16 (Flash-Next H=2560 R=320) & Generic Regi
             auto dinj  = upload_f32(dev, {4, M}, hinj);
             auto dx    = alloc_tensor(dev, DType::BF16, {H, M});
             auto dnext = alloc_tensor(dev, DType::FP32, {4, M});
+            poison_mix(ws_buf, dx, dnext, exec);
             hc_combine_mix(dres.tensor, dblk.tensor, dinj.tensor, dnw.tensor, 1e-6F, w, ws,
                            dres.tensor, dx.tensor, dnext.tensor, exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
@@ -429,6 +450,7 @@ TEST_CASE("hc_mix & hc_combine_mix BF16 (Flash-Next H=2560 R=320) & Generic Regi
             std::vector<double> ref_x2, ref_next2;
             reference_hc_mix_f64(hres, wd.host_w, wu.host_w, wi.host_w, H, M, ref_x2, ref_next2);
             auto dz = upload_bf16(dev, {H, 4, M}, hres);
+            poison_mix(ws_buf, dx, dnext, exec);
             hc_mix(dz.tensor, w, ws, dx.tensor, dnext.tensor, exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CUDA_CHECK(cudaMemcpy(got_x.data(), dx.tensor.data, got_x.size() * 2U, cudaMemcpyDeviceToHost));
@@ -493,6 +515,9 @@ TEST_CASE("Final HC mix uses down/up only, standalone and fused with weighted or
                 ? hc_combine_mix_workspace_capacity_bytes(weights, H, 1, M, opts)
                 : hc_mix_workspace_capacity_bytes(weights, H, 1, M, opts);
             CanaryDeviceBuffer scratch(dev.device_id(), capacity);
+            test_poison::poison_u8_ff(scratch.span(), cuda_stream_of(exec));
+            test_poison::poison_bf16_qnan(dx.buf, cuda_stream_of(exec));
+            if (combine && unit) { test_poison::poison_bf16_qnan(du.buf, cuda_stream_of(exec)); }
             WorkspaceArena ws(scratch.span());
             std::vector<double> ref;
             std::vector<std::uint16_t> updated;

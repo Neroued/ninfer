@@ -90,9 +90,15 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     CHECK(snap_before.available_bytes() > 0);
     CHECK(snap_before.total_bytes > 0);
 
+    const auto& profile = ctx.properties().memory_profile;
+    const auto& fabric = ninfer::probe_device_fabric(0);
+    CHECK(profile.device_uuid == fabric.gpu_uuid);
+    CHECK(profile.host_node_id == ninfer::derive_host_node_id(fabric.host.boot_id));
+    CHECK(profile.shared_physical_memory == snap_before.shared_physical_memory);
+
     // StartupMemoryPlanner integrates directly with live GPU snapshot.
     ninfer::MemoryPolicyConfig mem_pol{};
-    ninfer::StartupMemoryPlanner planner(snap_before, mem_pol, ctx.properties().memory_profile);
+    ninfer::StartupMemoryPlanner planner(snap_before, mem_pol, profile);
     planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone1Weights, std::size_t{64} << 20);
     planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone2Workspace, std::size_t{32} << 20);
     planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone2AuxAndMeta, std::size_t{16} << 20);

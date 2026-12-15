@@ -154,141 +154,324 @@ TEST_CASE("FixedAuxPool lays out DevicePageTable, HostPageTable, and named row/g
     CHECK_THROWS_AS((void)pool.row_aux_slice("dflash_draft", 8), std::out_of_range);
 }
 
-TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fairness, fail-fast, and warmup audit") {
-    constexpr std::size_t kMiB = std::size_t{1} << 20;
-    constexpr std::size_t kGiB = std::size_t{1} << 30;
+namespace {
+constexpr std::size_t MiB = std::size_t{1} << 20;
+constexpr std::size_t GiB = std::size_t{1} << 30;
 
-    // 1. Policy orthogonality validation
-    {
-        MemoryPolicyConfig bad{};
-        bad.host_cache_auto   = true;
-        bad.host_cache_budget = 24 * kGiB;
-        CHECK_THROWS_AS(bad.validate(), std::invalid_argument);
+DeviceMemorySnapshot memory_snapshot(bool unified = false) {
+    return {31 * GiB, 32 * GiB, 56 * GiB, 64 * GiB, unified};
+}
+} // namespace
 
-        MemoryPolicyConfig bad_u{};
-        bad_u.expert_cache_auto   = true;
-        bad_u.expert_cache_budget = kGiB;
-        CHECK_THROWS_AS(bad_u.validate(), std::invalid_argument);
+TEST_CASE("Memory profiles resolve defaults, media ownership and explicit zero independently") {
+    struct Case {
+        DeviceMemoryProfile profile;
+        bool unified;
+        std::size_t device, host, runtime;
+        std::uint32_t ppm;
+        std::size_t graph;
+    };
+
+    const Case cases[] = {
+        {DeviceMemoryProfile::dedicated_discrete(), false, 256 * MiB, 4 * GiB, 0, 0, 14 * MiB},
+        {DeviceMemoryProfile::wsl2_wddm_discrete(), false, 2 * GiB, 4 * GiB, 0, 0, 14 * MiB},
+        {DeviceMemoryProfile::unified_soc(), true, 0, 2 * GiB, 512 * MiB, 11'000, 48 * MiB},
+    };
+    const GraphCaptureMemorySpec spec{true, 32, 4, 3, 4, 8};
+    for (const auto& c : cases) {
+        CAPTURE(c.device);
+        const auto& profile = c.profile;
+        CHECK(profile.shared_physical_memory == c.unified);
+        CHECK(profile.alloc_granularity_bytes == 2 * MiB);
+        CHECK(profile.default_device_headroom == c.device);
+        CHECK(profile.default_host_headroom == c.host);
+        CHECK(profile.runtime_init_reserve_bytes == c.runtime);
+        CHECK(profile.zone3_page_table_overhead_ppm == c.ppm);
+        CHECK(estimate_graph_driver_reserve(spec, profile.graph_model) == c.graph);
+        const auto snapshot = memory_snapshot(c.unified);
+        StartupMemoryPlanner planner(snapshot, {}, profile);
+        CHECK(planner.report().device_headroom_bytes == (c.unified ? c.host : c.device));
+        CHECK(planner.report().host_headroom_bytes == c.host);
+        CHECK(planner.report().node_media_cache_bytes == 512 * MiB);
+        CHECK(planner.report().runtime_init_reserve_bytes == c.runtime);
+        MemoryPolicyConfig policy{};
+        policy.device_headroom   = 0;
+        policy.host_headroom     = 0;
+        policy.media_cache_bytes = 0;
+        StartupMemoryPlanner disabled(snapshot, policy, profile);
+        CHECK(disabled.report().device_headroom_bytes == 0U);
+        CHECK(disabled.report().host_headroom_bytes == 0U);
+        CHECK(disabled.report().node_media_cache_bytes == 0U);
+        policy.media_cache_bytes = 127 * MiB;
+        StartupMemoryPlanner owner(snapshot, policy, profile);
+        StartupMemoryPlanner other(snapshot, policy, profile, 1, false);
+        CHECK(owner.report().node_media_cache_bytes == 127 * MiB);
+        CHECK(other.report().node_media_cache_bytes == 0U);
     }
+    GraphMemoryModel model{};
+    model.exec_base_bytes = MiB;
+    CHECK(estimate_graph_driver_reserve(spec, model) == 34 * MiB);
+    CHECK(estimate_graph_driver_reserve({}, model) == 0U);
+    auto small               = memory_snapshot();
+    small.system_total_bytes = small.system_available_bytes = 6 * GiB;
+    CHECK(StartupMemoryPlanner(small, {}).report().host_headroom_bytes == 1536 * MiB);
+    CHECK_THROWS_AS(StartupMemoryPlanner(small, {}, {}, 0), std::invalid_argument);
+    CHECK_THROWS_AS(StartupMemoryPlanner(small, {}, DeviceMemoryProfile::unified_soc()),
+                    std::invalid_argument);
 
-    // Discrete host headroom does not consume device memory.
-    {
-        DeviceMemorySnapshot init{};
-        init.total_bytes            = 32 * kGiB;
-        init.cuda_free_bytes        = 31 * kGiB;
-        init.system_total_bytes     = 64 * kGiB;
-        init.system_available_bytes = 56 * kGiB;
-        init.shared_physical_memory = false;
+    MemoryPolicyConfig conflict{};
+    conflict.host_cache_auto   = true;
+    conflict.host_cache_budget = GiB;
+    CHECK_THROWS_AS(conflict.validate(), std::invalid_argument);
+    conflict                     = {};
+    conflict.expert_cache_auto   = true;
+    conflict.expert_cache_budget = GiB;
+    CHECK_THROWS_AS(conflict.validate(), std::invalid_argument);
+}
 
-        MemoryPolicyConfig pol{}; // auto
-        StartupMemoryPlanner planner(init, pol);
-        CHECK(planner.report().host_headroom_bytes == 4 * kGiB);
-        CHECK(planner.report().device_headroom_bytes == 256 * kMiB);
-        CHECK(planner.report().device_ceiling_bytes == 31 * kGiB);
+TEST_CASE("Headroom shortfalls warn at initialization and warmup while only owned bytes enforce "
+          "the cap") {
+    const auto initial = memory_snapshot();
+    const auto profile = DeviceMemoryProfile::wsl2_wddm_discrete();
+    MemoryPolicyConfig policy{};
+    policy.gpu_memory_budget = 24 * GiB;
+    StartupMemoryPlanner planner(initial, policy, profile);
+    planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, 10 * GiB);
+    auto before = initial;
+    before.cuda_free_bytes -= 10 * GiB + 128 * MiB;
+    Zone3PlanRequest request{};
+    request.pending_backend_staging_device = 64 * MiB;
+    request.graph_spec                     = {true, 1, 1};
+    const auto plan                        = planner.plan_zone3(before, request);
+    CHECK(plan.comm_and_retained_device == 128 * MiB);
+    CHECK(plan.graph_driver_reserve_bytes == 2 * MiB);
+    CHECK(plan.device_bytes == 14 * GiB - 194 * MiB);
+    planner.record_device_alloc(MemoryAllocCategory::Zone2BackendStaging, 64 * MiB);
 
-        planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, 20 * kGiB);
-        planner.record_device_alloc(MemoryAllocCategory::Zone2Workspace, 256 * kMiB);
-        planner.record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, 256 * kMiB);
-        DeviceMemorySnapshot pre_z3 = init;
-        pre_z3.cuda_free_bytes      = init.cuda_free_bytes - (20 * kGiB + 640 * kMiB); // +128 MiB comm/retained
-
-        Zone3PlanRequest req{};
-        req.graph_spec.enabled           = true;
-        req.graph_spec.local_layers      = 40U;
-        req.graph_spec.full_trunk_graphs = 16U;
-        req.min_zone3_device_bytes       = 256 * kMiB;
-
-        const auto z3 = planner.plan_zone3(pre_z3, req);
-        CHECK(z3.comm_and_retained_device == 128 * kMiB);
-        CHECK((z3.device_bytes % context::kChunkBytes) == 0U);
-        CHECK(z3.device_bytes > 9 * kGiB);
-
-        DeviceMemorySnapshot post_z3 = pre_z3;
-        post_z3.cuda_free_bytes -= z3.device_bytes;
-        DeviceMemorySnapshot post_warm = post_z3;
-        post_warm.cuda_free_bytes -= 90 * kMiB;
-        planner.reconcile_post_warmup(post_z3, post_warm);
-        CHECK(planner.report().post_warmup_reconciled);
-        CHECK(planner.report().warmup_driver_growth_dev == static_cast<std::int64_t>(90 * kMiB));
-        CHECK(planner.report().device_budget_overage == 0U);
-        CHECK(planner.report().host_headroom_shortfall == 0U);
+    for (const auto available : {std::size_t{0}, 300 * MiB}) {
+        CAPTURE(available);
+        auto final            = initial;
+        final.cuda_free_bytes = final.system_available_bytes = available;
+        CHECK_NOTHROW(planner.audit_post_init(final));
+        const auto& ledger = planner.report();
+        CHECK(ledger.post_warmup_reconciled);
+        CHECK(ledger.physical_device_growth == static_cast<std::int64_t>(31 * GiB - available));
+        CHECK(ledger.process_device_usage == 24 * GiB - 2 * MiB);
+        CHECK(ledger.warmup_driver_growth_dev == 0);
+        CHECK(ledger.device_headroom_shortfall == 2 * GiB - available);
+        CHECK(ledger.host_headroom_shortfall == 4 * GiB - available);
+        auto post = final;
+        post.cuda_free_bytes += 2 * MiB;
+        CHECK_NOTHROW(planner.reconcile_post_warmup(post, final));
+        CHECK(ledger.device_headroom_shortfall == 2 * GiB - available);
+        CHECK(ledger.host_headroom_shortfall == 4 * GiB - available);
+        CHECK(ledger.process_device_usage == 24 * GiB);
+        CHECK(ledger.device_budget_overage == 0U);
+        post.cuda_free_bytes += 17;
+        CHECK_THROWS_AS(planner.reconcile_post_warmup(post, final), std::runtime_error);
+        CHECK(ledger.device_budget_overage == 17U);
     }
+    CHECK_NOTHROW(planner.audit_post_init(initial));
+    CHECK(planner.report().device_budget_overage == 0U);
+    CHECK(planner.report().device_headroom_shortfall == 0U);
+    CHECK(planner.report().host_headroom_shortfall == 0U);
+    planner.record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, 3 * MiB);
+    CHECK_THROWS_AS(planner.audit_post_init(initial), std::runtime_error);
+    CHECK(planner.report().device_budget_overage == MiB);
 
-    // Unified memory uses system availability and has no separate host tier.
-    {
-        DeviceMemorySnapshot uma{};
-        uma.total_bytes            = 128 * kGiB;
-        uma.cuda_free_bytes        = 16 * kGiB; // intentionally low cuda_free (page cache)
-        uma.system_total_bytes     = 128 * kGiB;
-        uma.system_available_bytes = 120 * kGiB;
-        uma.shared_physical_memory = true;
-        CHECK(uma.available_bytes() == 120 * kGiB);
+    StartupMemoryPlanner automatic(initial, {}, profile);
+    const auto arena = automatic.plan_zone3(initial, request);
+    CHECK(arena.device_bytes == 29 * GiB - 66 * MiB);
+    auto drained            = initial;
+    drained.cuda_free_bytes = 0;
+    CHECK_NOTHROW(automatic.reconcile_post_warmup(initial, drained));
+    CHECK(automatic.report().device_headroom_shortfall == 2 * GiB);
+    CHECK(automatic.report().device_budget_overage == 0U);
+}
 
-        MemoryPolicyConfig pol{};
-        StartupMemoryPlanner planner(uma, pol, DeviceMemoryProfile::unified_soc());
-        CHECK(planner.report().host_headroom_bytes == 2 * kGiB);
-        CHECK(planner.report().device_headroom_bytes == 2 * kGiB);
+TEST_CASE("A unified pool charges node reserves once, fixed allocations per rank and page tables") {
+    auto initial                   = memory_snapshot(true);
+    initial.system_available_bytes = 20 * GiB + 128 * MiB;
+    initial.cuda_free_bytes        = MiB;
+    auto current                   = initial;
+    current.system_available_bytes = 16 * GiB;
+    auto profile                   = DeviceMemoryProfile::unified_soc();
+    StartupMemoryPlanner planner(initial, {}, profile, 2);
+    planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, GiB);
+    planner.record_host_alloc(MemoryAllocCategory::Zone1Weights, 512 * MiB);
+    planner.record_shared_node_host_alloc(GiB);
+    Zone3PlanRequest request{};
+    request.pending_backend_staging_device = 64 * MiB;
+    request.pending_backend_staging_host   = 32 * MiB;
+    request.graph_spec                     = {true, 32, 4};
+    const auto local                       = planner.propose_zone3(current, request);
+    auto peer                              = local;
+    peer.device_pool_id ^= 1U;
+    peer.host_available += 64 * MiB;
+    const std::array ranks{local, peer};
+    const auto plan = planner.plan_zone3(ranks, 0);
+    CHECK(plan.graph_driver_reserve_bytes == 32 * MiB);
+    CHECK(plan.comm_and_retained_device == 64 * MiB);
+    // 12,544 MiB of physical space fits two 6,202 MiB arenas plus 1.1% page tables.
+    CHECK(plan.device_bytes == 6202 * MiB);
+    CHECK(plan.host_bytes == 0U);
+    CHECK(planner.report().page_table_overhead_bytes == 71535952U);
+    CHECK(solve_node_pool_budgets(ranks)[1].device_bytes == plan.device_bytes);
+    auto after = current;
+    after.system_available_bytes -= 80 * MiB;
+    planner.reconcile_post_warmup(current, after);
+    CHECK(planner.report().process_device_usage == GiB + (6202 + 64 + 40) * MiB);
+    MemoryPolicyConfig policy{};
+    policy.host_cache_budget = GiB;
+    StartupMemoryPlanner invalid(initial, policy, profile);
+    CHECK_THROWS_AS((void)invalid.plan_zone3(current, request), std::invalid_argument);
+}
 
-        // Reject host_cache_budget on UMA
-        MemoryPolicyConfig bad_uma{};
-        bad_uma.host_cache_budget = 4 * kGiB;
-        StartupMemoryPlanner bad_planner(uma, bad_uma, DeviceMemoryProfile::unified_soc());
-        Zone3PlanRequest req{};
-        req.min_zone3_device_bytes = 64 * kMiB;
-        CHECK_THROWS_AS((void)bad_planner.plan_zone3(uma, req), std::invalid_argument);
+TEST_CASE(
+    "Shared device UUIDs share capacity and redistribute after explicit KV and process limits") {
+    const auto initial = memory_snapshot();
+    DeviceMemoryProfile profile{};
+    profile.device_uuid = "device-a";
+    MemoryPolicyConfig policy{};
+    policy.device_headroom = GiB;
+    StartupMemoryPlanner planner(initial, policy, profile, 4);
+    const auto local    = planner.propose_zone3(initial, {});
+    profile.device_uuid = "device-b";
+    StartupMemoryPlanner other(initial, policy, profile, 4);
+    std::array ranks{local, local, local, other.propose_zone3(initial, {})};
+    ranks[0].kv_cache_budget   = 16 * GiB;
+    ranks[1].gpu_memory_budget = 4 * GiB;
+    ranks[2].device_available -= GiB;
+    const auto plans = solve_node_pool_budgets(ranks);
+    REQUIRE(plans.size() == 4);
+    CHECK(plans[0].device_bytes == 16 * GiB);
+    CHECK(plans[1].device_bytes == 4 * GiB);
+    CHECK(plans[2].device_bytes == 9 * GiB);
+    CHECK(plans[3].device_bytes == 30 * GiB);
+    ranks[1].gpu_memory_budget = 0;
+    CHECK(solve_node_pool_budgets(ranks)[1].device_bytes == 6656 * MiB);
+    ranks[1].min_zone3_device_bytes = 7 * GiB;
+    CHECK_THROWS_AS((void)solve_node_pool_budgets(ranks), std::runtime_error);
+    ranks[1].min_zone3_device_bytes = 0;
+    ranks[0].kv_cache_budget        = 30 * GiB;
+    CHECK_THROWS_AS((void)solve_node_pool_budgets(ranks), std::runtime_error);
+}
+
+TEST_CASE(
+    "Node host budgets account for shared tables, pending bytes, explicit and automatic caches") {
+    const auto initial = memory_snapshot();
+    StartupMemoryPlanner planner(initial, {}, {}, 8);
+    CHECK(planner.available_node_host(initial.system_available_bytes) == 52736 * MiB);
+    CHECK_NOTHROW(planner.validate_shared_node_host_alloc("shared table", 12 * GiB));
+    planner.record_shared_node_host_alloc(12 * GiB);
+    CHECK(planner.report().tracked_host_total() == 0U);
+    CHECK(planner.report().per_rank_host_budget_bytes == 5056 * MiB);
+    CHECK_NOTHROW(planner.validate_host_alloc("private", 5056 * MiB));
+    CHECK_THROWS_AS(planner.validate_host_alloc("private", 5056 * MiB + 1), std::runtime_error);
+    planner.record_host_alloc(MemoryAllocCategory::Zone1Weights, GiB);
+    CHECK_THROWS_AS(planner.validate_shared_node_host_alloc("extra table", 32 * GiB),
+                    std::runtime_error);
+    auto current = initial;
+    current.system_available_bytes -= 20 * GiB;
+    Zone3PlanRequest request{};
+    request.pending_backend_staging_host = 64 * MiB;
+    std::array<NodeRankMemoryProposal, 8> ranks{};
+    for (std::size_t i = 0; i < ranks.size(); ++i) {
+        ranks[i]                   = planner.propose_zone3(current, request);
+        ranks[i].device_pool_id    = i;
+        ranks[i].host_cache_budget = 4 * GiB;
     }
-
-    // Explicit per-rank host budgets must fit together on the same node.
-    {
-        DeviceMemorySnapshot node8{};
-        node8.total_bytes            = 72 * kGiB;
-        node8.cuda_free_bytes        = 70 * kGiB;
-        node8.system_total_bytes     = 256 * kGiB;
-        node8.system_available_bytes = 200 * kGiB;
-        node8.shared_physical_memory = false;
-
-        MemoryPolicyConfig oversub{};
-        oversub.host_cache_budget = 32 * kGiB;
-        StartupMemoryPlanner p_over(node8, oversub, {}, 8U, true);
-        Zone3PlanRequest req{};
-        req.min_zone3_device_bytes = 64 * kMiB;
-        std::array<NodeRankMemoryProposal, 8> ranks{};
-        ranks.fill(p_over.propose_zone3(node8, req));
-        CHECK_THROWS_AS((void)p_over.plan_zone3(ranks, 0U), std::runtime_error);
-
-        MemoryPolicyConfig ok{};
-        ok.host_cache_budget = 16 * kGiB;
-        StartupMemoryPlanner p_ok(node8, ok, {}, 8U, true);
-        ranks.fill(p_ok.propose_zone3(node8, req));
-        const auto z3 = p_ok.plan_zone3(ranks, 0U);
-        CHECK(z3.host_bytes == 16 * kGiB);
+    CHECK_THROWS_AS((void)solve_node_pool_budgets(ranks), std::runtime_error);
+    for (auto& rank : ranks) {
+        rank.host_cache_budget = 0;
+        rank.host_cache_auto   = true;
     }
+    for (const auto& plan : solve_node_pool_budgets(ranks)) CHECK(plan.host_bytes == 1984 * MiB);
+    ranks[0].host_cache_auto   = false;
+    ranks[0].host_cache_budget = 3 * GiB;
+    ranks[1].kv_cache_budget   = 512 * MiB;
+    const auto plans           = solve_node_pool_budgets(ranks);
+    CHECK(plans[0].host_bytes == 3 * GiB);
+    CHECK(plans[1].host_bytes == GiB);
+    CHECK(plans[2].host_bytes == 2 * GiB);
+    ranks[0].host_cache_budget = 31 * GiB - 28 * MiB;
+    CHECK(solve_node_pool_budgets(ranks)[1].host_bytes == 0U);
+    ranks[1].requires_host_direct = true;
+    CHECK_THROWS_AS((void)solve_node_pool_budgets(ranks), std::runtime_error);
+}
 
-    // 5. Explicit --kv-cache-budget exceeding available budget MUST fail fast (never silently clamp)
-    {
-        DeviceMemorySnapshot small{};
-        small.total_bytes            = 16 * kGiB;
-        small.cuda_free_bytes        = 15 * kGiB;
-        small.system_total_bytes     = 64 * kGiB;
-        small.system_available_bytes = 48 * kGiB;
-        small.shared_physical_memory = false;
+TEST_CASE(
+    "Node proposals use little endian fields and sample only after every local rank is ready") {
+    using namespace models::common;
+    const NodeRankMemoryProposal proposal{
+        .device_pool_id          = 0x0123456789abcdefULL,
+        .shared_physical_memory  = true,
+        .page_table_overhead_ppm = 11000,
+        .device_available        = 17 * GiB,
+        .host_available          = 18 * GiB,
+        .device_headroom         = 19 * MiB,
+        .host_headroom           = 20 * MiB,
+        .runtime_init_reserve    = 21 * MiB,
+        .node_media_cache        = 22 * MiB,
+        .pending_device          = 23 * MiB,
+        .pending_host            = 24 * MiB,
+        .graph_reserve           = 25 * MiB,
+        .measured_growth         = 26 * MiB,
+        .tracked_device          = 27 * MiB,
+        .tracked_host            = 28 * MiB,
+        .shared_node_host        = 29 * MiB,
+        .gpu_memory_budget       = 30 * GiB,
+        .kv_cache_budget         = 31 * MiB,
+        .min_zone3_device_bytes  = 32 * MiB,
+        .host_cache_budget       = 33 * MiB,
+        .host_cache_auto         = false,
+        .requires_host_direct    = true,
+    };
+    auto bytes = encode_node_memory_proposal(proposal);
+    REQUIRE(bytes.size() == 151U);
+    CHECK(bytes.front() == std::byte{0xef});
+    CHECK(bytes[7] == std::byte{0x01});
+    CHECK(decode_node_memory_proposal(bytes) == proposal);
+    bytes.pop_back();
+    CHECK_THROWS_AS((void)decode_node_memory_proposal(bytes), std::runtime_error);
 
-        MemoryPolicyConfig pol{};
-        pol.kv_cache_budget = 20 * kGiB;
-        StartupMemoryPlanner planner(small, pol);
-        Zone3PlanRequest req{};
-        req.min_zone3_device_bytes = 64 * kMiB;
-        CHECK_THROWS_AS((void)planner.plan_zone3(small, req), std::runtime_error);
-    }
-
-    // 6. Graph driver reserve scales monotonically with local layer count (PP=8 vs full model vs 80-layer)
-    {
-        GraphCaptureMemorySpec g8{.enabled = true, .local_layers = 8U, .full_trunk_graphs = 16U};
-        GraphCaptureMemorySpec g40{.enabled = true, .local_layers = 40U, .full_trunk_graphs = 16U};
-        GraphCaptureMemorySpec g80{.enabled = true, .local_layers = 80U, .full_trunk_graphs = 16U};
-        CHECK(estimate_graph_driver_reserve(g8) < estimate_graph_driver_reserve(g40));
-        CHECK(estimate_graph_driver_reserve(g40) < estimate_graph_driver_reserve(g80));
-    }
+    model::ParallelConfig config{};
+    config.tp_size         = 4;
+    config.rank_localities = {Locality{71}, Locality{3}, Locality{71}, Locality{3}};
+    const auto topology    = model::build_topology(config);
+    const auto local       = compute_local_node_rank_info(topology, 3);
+    CHECK(local.node_ordinal == 1U);
+    CHECK(local.local_rank_index == 1U);
+    CHECK_FALSE(local.node_contains_rank0);
+    REQUIRE(local.local_ranks_on_node == 2U);
+    const auto initial = memory_snapshot();
+    StartupMemoryPlanner planner(initial, {}, {}, 2, false);
+    bool ready          = false;
+    bool sampled        = false;
+    const auto exchange = [&](auto group, auto count, auto index,
+                              std::span<const std::byte> payload, int) {
+        CHECK(count == 2U);
+        CHECK(index == 1U);
+        std::vector<std::vector<std::byte>> replies(count, {payload.begin(), payload.end()});
+        if (group == 0x73000001U) {
+            CHECK(payload.size() == 1U);
+            CHECK_FALSE(sampled);
+            ready = true;
+        } else {
+            CHECK(group == 0x74000001U);
+            CHECK(sampled);
+            auto peer            = decode_node_memory_proposal(payload);
+            peer.kv_cache_budget = GiB;
+            replies[0]           = encode_node_memory_proposal(peer);
+        }
+        return replies;
+    };
+    const auto plan = sync_node_pool_budgets(exchange, local, planner, {}, [&] {
+        CHECK(ready);
+        sampled = true;
+        return initial;
+    });
+    CHECK(plan.device_bytes == 30 * GiB - 256 * MiB);
 }
 
 TEST_CASE("memory_setup resolves unified pool capacity, --min-kv-tokens, --max-context auto/explicit, and node rank count") {
@@ -357,7 +540,6 @@ TEST_CASE("memory_setup resolves unified pool capacity, --min-kv-tokens, --max-c
 
 TEST_CASE("Zone 3 capacity and explicit token promises use complete track slabs") {
     using namespace models::common;
-    constexpr std::size_t MiB = std::size_t{1} << 20;
 
     struct Case {
         std::size_t arena_mib, record_bytes, state_mib;
@@ -399,7 +581,6 @@ TEST_CASE("Zone 3 capacity and explicit token promises use complete track slabs"
 
 TEST_CASE("Zone 3 stripes each resident track after applying its logical window") {
     using namespace models::common;
-    constexpr std::size_t MiB = std::size_t{1} << 20;
     context::ContextSchema raw{};
     raw.paged_tracks.push_back({.name = "full", .explicit_record_bytes = 2162688U});
     raw.paged_tracks.push_back(
@@ -412,6 +593,8 @@ TEST_CASE("Zone 3 stripes each resident track after applying its logical window"
     // pages need up to 3 local slots (two 2 MiB slabs), even on an odd boundary.
     CHECK(zone3_bytes_for_blocks(schema, 12U, 2U, 0U) == 20U * MiB);
     CHECK(zone3_bytes_for_blocks(schema, 13U, 2U, 0U) == 28U * MiB);
+    CHECK(zone3_bytes_for_blocks(schema, 12U, 4U, 0U) == 10U * MiB);
+    CHECK(zone3_bytes_for_blocks(schema, 13U, 4U, 0U) == 18U * MiB);
     CHECK(max_feasible_blocks(20U * MiB - 1U, schema, 2U, 0U) == 6U);
     const auto cap = resolve_context_capacity_and_validate(schema, 20U * MiB, 64U * MiB, 2U, 1U, 0U,
                                                            4096U, 768U);
@@ -422,7 +605,6 @@ TEST_CASE("Zone 3 stripes each resident track after applying its logical window"
 
 TEST_CASE("Graph plans reserve each reachable batched decode/verify variant before sizing Zone 3") {
     using namespace models::common;
-    constexpr std::size_t MiB = std::size_t{1} << 20;
     model::ModelLoadOptions cfg{};
     cfg.speculative  = model::SpeculativeKind::Mtp;
     cfg.draft_tokens = 3U;

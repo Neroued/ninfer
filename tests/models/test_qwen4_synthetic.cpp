@@ -3181,8 +3181,9 @@ TEST_CASE("Qwen4 PP graph replay counts all licensed tokens only on counted comm
     opt.parallel.pp_size  = 2;
     opt.rank              = 1;
     opt.comm_backend      = plugin->name();
-    opt.endpoint_exchange = [](auto, auto size, auto, auto, auto) {
-        return std::vector<std::vector<std::byte>>(size);
+    opt.endpoint_exchange = [](auto, auto size, auto, auto payload, auto) {
+        return std::vector<std::vector<std::byte>>(
+            size, std::vector<std::byte>(payload.begin(), payload.end()));
     };
     normalize_qwen4_parallel_config(opt.artifact_path, opt.parallel);
     for (bool counted_first : {false, true}) {
@@ -3479,6 +3480,10 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         wopt.speculative = false;
         const auto wrep  = inst->warmup(wopt);
         CHECK(wrep.graphs_captured > 0U);
+        const auto& ledger = inst->descriptor().memory_report;
+        CHECK(ledger.post_warmup_reconciled);
+        CHECK(ledger.node_media_cache_bytes == 0U);
+        CHECK((ledger.shared_node_host_bytes > 0U) == (ple_mode == model::PlePlacement::Host));
 
         const std::size_t st_stride =
             ((desc.model_spec.context_schema.device_state_bytes + 255U) / 256U) * 256U;

@@ -357,4 +357,63 @@ TEST_CASE("ReplicaRouter pairs P and D on logical_abi_fingerprint across shifted
     CHECK(dec.decode_cached_blocks == 1U);
 }
 
+
+TEST_CASE("ReplicaRouter balances multi-D bursts via decode_active reservations, ITL penalty, and cold-EWMA guard") {
+    ReplicaRouter router;
+
+    ReplicaTelemetry p_tel;
+    p_tel.device_avail_bytes = 32ULL * 1024 * 1024 * 1024;
+    const auto p0 = router.register_instance(
+        DiscoveredEndpoint{"p0", 1, "127.0.0.1", 33000, ServingRole::PrefillOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
+        p_tel);
+
+    ReplicaTelemetry d_tel;
+    d_tel.device_avail_bytes = 32ULL * 1024 * 1024 * 1024;
+    d_tel.decode_step_ms     = 15.0;
+    const auto d0 = router.register_instance(
+        DiscoveredEndpoint{"d0", 1, "127.0.0.1", 33001, ServingRole::DecodeOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
+        d_tel);
+    const auto d1 = router.register_instance(
+        DiscoveredEndpoint{"d1", 1, "127.0.0.1", 33002, ServingRole::DecodeOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
+        d_tel);
+
+    // 1. Cold tiny handshake probe on (p0, d0) must NOT poison bw_table and starve d0.
+    router.observe_transfer(p0, d0, 256ULL * 1024, 80.0);
+
+    // 2. Burst of 32 dispatches before telemetry polls must split 16 / 16 across d0 and d1!
+    RouteRequest req;
+    req.model_id           = "m";
+    req.prompt_tokens      = 8192;
+    req.block_tokens       = 64;
+    req.bytes_per_kv_block = 2ULL * 1024 * 1024;
+    req.estimated_kv_bytes = 256ULL * 1024 * 1024;
+
+    int cnt_d0 = 0, cnt_d1 = 0;
+    std::vector<std::uint32_t> picked;
+    for (int i = 0; i < 32; ++i) {
+        const auto dec = router.route(req);
+        REQUIRE(dec.mode == RouteMode::DisaggregatedPd);
+        router.reserve_decode(dec.decode_slot, req.estimated_kv_bytes, req.estimated_kv_bytes);
+        router.finish_decode_import(dec.decode_slot, req.estimated_kv_bytes);
+        picked.push_back(dec.decode_slot);
+        if (dec.decode_slot == d0) ++cnt_d0;
+        if (dec.decode_slot == d1) ++cnt_d1;
+    }
+    CHECK(cnt_d0 == 16);
+    CHECK(cnt_d1 == 16);
+    for (auto slot : picked) router.release_decode(slot, req.estimated_kv_bytes);
+
+    // 3. Even after a slow large transfer sample on (p0, d0), an overloaded d1 (decode_step_ms=180ms
+    //    >> 40ms SLO) must NOT starve healthy d0 (decode_step_ms=15ms).
+    router.observe_transfer(p0, d0, 64ULL * 1024 * 1024, 200.0);
+    ReplicaTelemetry d1_hot = d_tel;
+    d1_hot.active_requests  = 20;
+    d1_hot.decode_step_ms   = 180.0;
+    router.update_telemetry("d1", d1_hot);
+
+    const auto dec_hot = router.route(req);
+    REQUIRE(dec_hot.mode == RouteMode::DisaggregatedPd);
+    CHECK(dec_hot.decode_slot == d0);
+}
+
 } // namespace

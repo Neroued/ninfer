@@ -158,6 +158,7 @@ struct InlineAtomicBitmap {
 struct alignas(64) SlotReservation {
     std::atomic<std::uint32_t> prefill_active{0};
     std::atomic<std::uint64_t> prefill_tokens{0};
+    std::atomic<std::uint32_t> decode_active{0};
     std::atomic<std::size_t> decode_reserved_bytes{0};
     std::atomic<std::size_t> importing_bytes{0};
     std::atomic<std::uint32_t> export_leases{0};
@@ -209,6 +210,7 @@ struct alignas(64) SlotReservation {
         acked_export_seq = 0;
         prefill_active.store(0, std::memory_order_relaxed);
         prefill_tokens.store(0, std::memory_order_relaxed);
+        decode_active.store(0, std::memory_order_relaxed);
         decode_reserved_bytes.store(0, std::memory_order_relaxed);
         importing_bytes.store(0, std::memory_order_relaxed);
         export_leases.store(0, std::memory_order_relaxed);
@@ -258,13 +260,15 @@ struct FlatBwTable {
         return bits == 0 ? 0.0 : u2d(bits);
     }
 
-    void observe(std::uint32_t src, std::uint32_t dst, double sample, double alpha) const noexcept {
+    void observe(std::uint32_t src, std::uint32_t dst, double sample, double alpha,
+                 double prior = 0.0) const noexcept {
         if (src >= stride || dst >= stride) return;
         auto& cell        = cells[static_cast<std::size_t>(src) * stride + dst];
         std::uint64_t cur = cell.load(std::memory_order_relaxed);
         for (;;) {
             const double prev      = cur == 0 ? 0.0 : u2d(cur);
-            const double next      = prev <= 0.0 ? sample : (alpha * sample + (1.0 - alpha) * prev);
+            const double base      = prev > 0.0 ? prev : prior;
+            const double next      = base <= 0.0 ? sample : (alpha * sample + (1.0 - alpha) * base);
             const std::uint64_t nb = d2u(next);
             if (cell.compare_exchange_weak(cur, nb, std::memory_order_relaxed,
                                            std::memory_order_relaxed)) {
@@ -1146,6 +1150,7 @@ void ReplicaRouter::release_prefill(std::uint32_t slot_id, std::uint32_t tokens,
 void ReplicaRouter::reserve_decode(std::uint32_t slot_id, std::size_t kv_bytes,
                                    std::size_t importing_bytes) {
     if (auto* sr = impl_->slot_res(slot_id)) {
+        sr->decode_active.fetch_add(1U, std::memory_order_relaxed);
         sr->decode_reserved_bytes.fetch_add(kv_bytes, std::memory_order_relaxed);
         sr->importing_bytes.fetch_add(importing_bytes, std::memory_order_relaxed);
     }
@@ -1159,6 +1164,7 @@ void ReplicaRouter::finish_decode_import(std::uint32_t slot_id, std::size_t impo
 
 void ReplicaRouter::release_decode(std::uint32_t slot_id, std::size_t kv_bytes) {
     if (auto* sr = impl_->slot_res(slot_id)) {
+        saturating_sub_atomic(sr->decode_active, 1U);
         saturating_sub_atomic(sr->decode_reserved_bytes, kv_bytes);
     }
 }
@@ -1190,11 +1196,31 @@ void ReplicaRouter::release_export_lease(std::uint32_t prefill_slot, std::uint64
 
 void ReplicaRouter::observe_transfer(std::uint32_t src_slot, std::uint32_t dst_slot,
                                      std::size_t bytes, double elapsed_ms) {
-    if (bytes == 0 || elapsed_ms <= 0.0) return;
+    // Small transfers are dominated by fixed control/IPC-handle setup latency rather than link
+    // bandwidth; feeding them into the link-bandwidth EWMA causes cold-start peer starvation.
+    if (bytes < impl_->config.min_bw_sample_bytes || elapsed_ms <= 0.0) return;
     impl_->ensure_bw_capacity(std::max(src_slot, dst_slot));
-    const double sample = static_cast<double>(bytes) / elapsed_ms;
+    double prior = impl_->config.default_intra_clique_bw_bpms;
+    if (const auto* snap = impl_->load_snapshot_tls()) {
+        const ReplicaSnapshotEntry* src_e = nullptr;
+        const ReplicaSnapshotEntry* dst_e = nullptr;
+        for (const auto& r : snap->replicas) {
+            if (r.slot_id == src_slot) src_e = &r;
+            if (r.slot_id == dst_slot) dst_e = &r;
+        }
+        if (src_e && dst_e) {
+            const bool same_clique =
+                (src_e->endpoint.locality.node_id == dst_e->endpoint.locality.node_id) &&
+                (src_e->endpoint.locality.clique_id == dst_e->endpoint.locality.clique_id);
+            prior = same_clique ? impl_->config.default_intra_clique_bw_bpms
+                                : impl_->config.default_inter_node_bw_bpms;
+        }
+    }
+    const double raw_sample = static_cast<double>(bytes) / elapsed_ms;
+    const double floor_bw   = prior * std::clamp(impl_->config.min_bw_prior_ratio, 0.01, 1.0);
+    const double sample     = std::clamp(raw_sample, floor_bw, prior * 4.0);
     if (auto bw = impl_->bw_table.load(std::memory_order_acquire)) {
-        bw->observe(src_slot, dst_slot, sample, impl_->config.ewma_bw_alpha);
+        bw->observe(src_slot, dst_slot, sample, impl_->config.ewma_bw_alpha, prior);
     }
 }
 
@@ -1229,6 +1255,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         struct ResSnap {
             std::uint32_t prefill_active      = 0;
             std::uint64_t prefill_tokens      = 0;
+            std::uint32_t decode_active       = 0;
             std::size_t decode_reserved_bytes = 0;
             std::size_t importing_bytes       = 0;
             std::uint32_t export_leases       = 0;
@@ -1236,6 +1263,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         if (const auto* sr = impl_->slot_res(slot)) {
             out.prefill_active        = sr->prefill_active.load(std::memory_order_relaxed);
             out.prefill_tokens        = sr->prefill_tokens.load(std::memory_order_relaxed);
+            out.decode_active         = sr->decode_active.load(std::memory_order_relaxed);
             out.decode_reserved_bytes = sr->decode_reserved_bytes.load(std::memory_order_relaxed);
             out.importing_bytes       = sr->importing_bytes.load(std::memory_order_relaxed);
             out.export_leases         = sr->export_leases.load(std::memory_order_relaxed);
@@ -1427,10 +1455,12 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             const auto rs                = load_res(r.slot_id);
             const std::uint32_t d_cached = sc.dev_hits[r.slot_id] + sc.host_hits[r.slot_id];
             const std::size_t imp_bytes  = r.telemetry.importing_bytes + rs.importing_bytes;
+            const std::uint32_t d_active = std::max(r.telemetry.active_requests, rs.decode_active);
+            const double d_itl_excess =
+                std::max(0.0, r.telemetry.decode_step_ms - impl_->config.decode_itl_slo_ms);
             const double d_base =
-                static_cast<double>(r.telemetry.active_requests) *
-                    impl_->config.decode_active_load_weight_ms +
-                ep_skew_penalty(r) +
+                static_cast<double>(d_active) * impl_->config.decode_active_load_weight_ms +
+                d_itl_excess + ep_skew_penalty(r) +
                 static_cast<double>(imp_bytes) / impl_->config.default_intra_clique_bw_bpms;
             sc.decode_cands.push_back(RouteScratch::DecodeCand{&r, d_cached, imp_bytes, d_base});
         }
@@ -1518,12 +1548,16 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                 (p.endpoint.locality.node_id == d.endpoint.locality.node_id) &&
                 (p.endpoint.locality.clique_id == d.endpoint.locality.clique_id);
 
+            const auto d_rs              = load_res(d.slot_id);
+            const std::uint32_t d_active = std::max(d.telemetry.active_requests, d_rs.decode_active);
+            const double d_itl_excess =
+                std::max(0.0, d.telemetry.decode_step_ms - impl_->config.decode_itl_slo_ms);
             const double total_cost = pc.base_cost_ms + impl_->config.pd_handoff_overhead_ms +
                                       transfer_ms +
                                       (same_clique ? 0.0 : impl_->config.cross_clique_penalty_ms) +
-                                      static_cast<double>(d.telemetry.active_requests) *
+                                      static_cast<double>(d_active) *
                                           impl_->config.decode_active_load_weight_ms +
-                                      ep_skew_penalty(d);
+                                      d_itl_excess + ep_skew_penalty(d);
 
             RouteDecision dec;
             dec.mode                  = RouteMode::DisaggregatedPd;
@@ -1617,6 +1651,7 @@ std::shared_ptr<const ClusterSnapshot> ReplicaRouter::snapshot() const {
         if (const auto* sr = impl_->slot_res(e.slot_id)) {
             e.router_prefill_active        = sr->prefill_active.load(std::memory_order_relaxed);
             e.router_prefill_tokens        = sr->prefill_tokens.load(std::memory_order_relaxed);
+            e.router_decode_active         = sr->decode_active.load(std::memory_order_relaxed);
             e.router_decode_reserved_bytes = sr->decode_reserved_bytes.load(std::memory_order_relaxed);
             e.router_importing_bytes       = sr->importing_bytes.load(std::memory_order_relaxed);
             e.router_leases                = sr->export_leases.load(std::memory_order_relaxed);

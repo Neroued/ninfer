@@ -32,27 +32,6 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
 }
 
 #if NINFER_HAS_GPU
-[[nodiscard]] ops::MoeTokenValidity slice_chunk_validity(const ops::MoeTokenValidity& val,
-                                                         std::uint32_t offset, std::uint32_t take,
-                                                         WorkspaceArena& arena,
-                                                         const ExecutionView& exec) {
-    if (val.valid_columns.data == nullptr || val.tokens_per_row <= 0 || take == 0U) { return {}; }
-    const auto tpr = static_cast<std::uint32_t>(val.tokens_per_row);
-    if (offset % tpr == 0U && take % tpr == 0U) {
-        const std::uint32_t row_off = offset / tpr;
-        const std::uint32_t row_cnt = take / tpr;
-        const std::size_t off_bytes = static_cast<std::size_t>(row_off) * sizeof(std::int32_t);
-        const std::size_t cnt_bytes = static_cast<std::size_t>(row_cnt) * sizeof(std::int32_t);
-        Tensor sub(val.valid_columns.memory_span().subspan(off_bytes, cnt_bytes), DType::I32,
-                   {static_cast<std::int32_t>(row_cnt)});
-        return ops::MoeTokenValidity{sub, val.tokens_per_row};
-    }
-    Tensor local_mask = arena.alloc_tensor(DType::I32, {static_cast<std::int32_t>(take)});
-    ops::slice_token_validity(val.valid_columns, val.tokens_per_row,
-                              static_cast<std::int32_t>(offset), local_mask, exec);
-    return ops::MoeTokenValidity{local_mask, 1};
-}
-
 [[nodiscard]] ops::MoeTokenPacketPlan plan_ep_packet(const MoeTopologySpec& spec,
                                                      const ops::MoeRoutingSpec& routing,
                                                      ops::RoutedMoeSpec consumer,
@@ -184,6 +163,10 @@ public:
         d_zero_vcol_ = DeviceBuffer(dev_id, align_up(zero_vcol_bytes, 256U));
         d_zero_vcol_.fill(0);
 
+        std::vector<std::int32_t> ones_vcol(chunk_cap_, 1);
+        d_ones_vcol_ = DeviceBuffer(dev_id, align_up(zero_vcol_bytes, 256U));
+        d_ones_vcol_.copy_from_host(ones_vcol.data(), zero_vcol_bytes);
+
         const std::size_t neg1_ids_elems =
             static_cast<std::size_t>(chunk_cap_) * spec_.top_k;
         std::vector<std::int32_t> neg1_host(neg1_ids_elems, -1);
@@ -195,10 +178,10 @@ public:
         d_zero_wts_ = DeviceBuffer(dev_id, align_up(zero_wts_bytes, 256U));
         d_zero_wts_.fill(0);
 
-        std::vector<std::uint32_t> counts(chunk_cap_ + 1U);
-        std::iota(counts.begin(), counts.end(), 0U);
-        d_count_table_ = DeviceBuffer(dev_id, align_up(counts.size() * sizeof(std::uint32_t), 256U));
-        d_count_table_.copy_from_host(counts.data(), counts.size() * sizeof(std::uint32_t));
+        std::vector<std::int32_t> counts(chunk_cap_ + 1U);
+        std::iota(counts.begin(), counts.end(), 0);
+        d_count_table_ = DeviceBuffer(dev_id, align_up(counts.size() * sizeof(std::int32_t), 256U));
+        d_count_table_.copy_from_host(counts.data(), counts.size() * sizeof(std::int32_t));
 
         shared_ws_bytes_ = 0U;
         if (spec_.shared.kind != ops::SharedExpertKind::None) {
@@ -346,30 +329,31 @@ private:
             }
         }
 
-        const ops::MoeTokenValidity live_val =
+        const ops::TokenValidity live_val =
             (take_local > 0U)
-                ? slice_chunk_validity(input.exec_options.validity, off, take_local, arena, exec)
-                : ops::MoeTokenValidity{};
+                ? ops::slice_token_validity(input.exec_options.validity, off, take_local, arena, exec)
+                : ops::TokenValidity{};
 
         // Build slot-sized input x_slot [H, chunk_slot] & routing options with exact inactive masking.
         Tensor x_slot{};
         ops::MoeExecOptions route_opts{};
         route_opts.global_token_offset = input.exec_options.global_token_offset + off;
         route_opts.hit_counter         = input.exec_options.hit_counter;
-        const auto* count_table_dev =
-            reinterpret_cast<const std::uint32_t*>(d_count_table_.data());
+        auto count_limit_tensor = [&](std::uint32_t count) {
+            return Tensor(d_count_table_.span().subspan(
+                              static_cast<std::size_t>(count) * sizeof(std::int32_t),
+                              sizeof(std::int32_t)),
+                          DType::I32, {1});
+        };
 
         if (take_local == 0U) {
             x_slot = make_2d_tensor(d_zero_x_.data(), DType::BF16, spec_.hidden_size, chunk_slot,
                                     MemoryKind::Device, exec.device_id());
-            route_opts.active_tokens_dev = &count_table_dev[0];
+            route_opts.validity.active_limit  = count_limit_tensor(0U);
+            route_opts.validity.active_offset = 0U;
         } else if (take_local == chunk_slot) {
             x_slot              = x_live;
             route_opts.validity = live_val;
-            if (off == 0U && take_local == static_cast<std::uint32_t>(input.hidden.ne[1]) &&
-                input.exec_options.active_tokens_dev != nullptr) {
-                route_opts.active_tokens_dev = input.exec_options.active_tokens_dev;
-            }
         } else {
             x_slot = alloc_2d(arena, DType::BF16, spec_.hidden_size, chunk_slot);
             const auto slot = x_slot.memory_span();
@@ -377,17 +361,23 @@ private:
             const auto tail = slot.subspan(live.bytes, slot.bytes - live.bytes);
             copy_bytes_async(slot.subspan(0U, live.bytes), live, exec);
             if (input.routing_weights) {
-                // Router GEMM reads every column before TopK applies active_tokens_dev.
+                // Router GEMM reads every column before TopK applies TokenValidity.
                 // Clear only the missing columns without reading a second buffer.
                 zero_device_bytes_kernel_async(tail, exec);
             } else {
                 copy_bytes_async(tail, d_zero_x_.span().subspan(0U, tail.bytes), exec);
             }
-            route_opts.active_tokens_dev = &count_table_dev[take_local];
-            if (live_val.valid_columns.data != nullptr && live_val.tokens_per_row > 0) {
-                const auto tpr = static_cast<std::uint32_t>(live_val.tokens_per_row);
-                if (chunk_slot % tpr == 0U) {
-                    const std::uint32_t pad_rows = chunk_slot / tpr;
+            if (live_val.active_limit.data != nullptr) {
+                route_opts.validity.active_limit  = live_val.active_limit;
+                route_opts.validity.active_offset = live_val.active_offset;
+            } else {
+                route_opts.validity.active_limit  = count_limit_tensor(take_local);
+                route_opts.validity.active_offset = 0U;
+            }
+            if (live_val.valid_columns.data != nullptr && live_val.stride_per_row > 0) {
+                const auto spr = static_cast<std::uint32_t>(live_val.stride_per_row);
+                if (chunk_slot % spr == 0U) {
+                    const std::uint32_t pad_rows = chunk_slot / spr;
                     Tensor pad_vcol              = alloc_1d(arena, DType::I32, pad_rows);
                     copy_bytes_async(
                         pad_vcol.memory_span().subspan(0U, live_val.valid_columns.bytes()),
@@ -400,14 +390,15 @@ private:
                                             exec.device_id()},
                             exec);
                     }
-                    route_opts.validity = ops::MoeTokenValidity{pad_vcol, live_val.tokens_per_row};
+                    route_opts.validity.valid_columns  = pad_vcol;
+                    route_opts.validity.stride_per_row = live_val.stride_per_row;
                 } else {
                     Tensor pad_vcol = alloc_1d(arena, DType::I32, chunk_slot);
                     const std::size_t live_b =
                         static_cast<std::size_t>(take_local) * sizeof(std::int32_t);
                     Tensor pad_live(pad_vcol.memory_span().subspan(0U, live_b), DType::I32,
                                     {static_cast<std::int32_t>(take_local)});
-                    ops::slice_token_validity(live_val.valid_columns, live_val.tokens_per_row, 0,
+                    ops::slice_token_validity(live_val.valid_columns, live_val.stride_per_row, 0,
                                               pad_live, exec);
                     const std::size_t tail_b = pad_vcol.bytes() - live_b;
                     if (tail_b > 0U) {
@@ -417,8 +408,28 @@ private:
                                             exec.device_id()},
                             exec);
                     }
-                    route_opts.validity = ops::MoeTokenValidity{pad_vcol, 1};
+                    route_opts.validity.valid_columns  = pad_vcol;
+                    route_opts.validity.stride_per_row = 1;
                 }
+            } else if (live_val.active_limit.data != nullptr) {
+                // Caller supplied an active_limit AND chunk is tail-padded: intersect active_limit
+                // with [0, take_local) via pre-filled ones/zeros valid_columns (zero extra kernel).
+                Tensor pad_vcol = alloc_1d(arena, DType::I32, chunk_slot);
+                const std::size_t live_b =
+                    static_cast<std::size_t>(take_local) * sizeof(std::int32_t);
+                const std::size_t tail_b = pad_vcol.bytes() - live_b;
+                copy_bytes_async(pad_vcol.memory_span().subspan(0U, live_b),
+                                 ConstMemorySpan{d_ones_vcol_.data(), live_b, MemoryKind::Device,
+                                                 exec.device_id()},
+                                 exec);
+                if (tail_b > 0U) {
+                    copy_bytes_async(pad_vcol.memory_span().subspan(live_b, tail_b),
+                                     ConstMemorySpan{d_zero_vcol_.data(), tail_b, MemoryKind::Device,
+                                                     exec.device_id()},
+                                     exec);
+                }
+                route_opts.validity.valid_columns  = pad_vcol;
+                route_opts.validity.stride_per_row = 1;
             }
         }
 
@@ -461,12 +472,8 @@ private:
         SharedExpertJoin shared_join(exec, shared_join_ev_);
         auto launch_shared_expert = [&]() {
             if (!need_shared) { return; }
-            ops::SharedExpertTerm sh{};
-            sh.kind           = spec_.shared.kind;
-            sh.weights        = *input.shared_weights;
-            sh.gate_up_policy = spec_.shared.ffn.gate_up_policy;
-            sh.down_policy    = spec_.shared.ffn.down_policy;
-            if (shared_coeff_live.data != nullptr) { sh.coefficients = shared_coeff_live; }
+            const ops::SharedExpertTerm sh =
+                make_shared_expert_term(spec_, input, shared_coeff_live);
             ops::MoeExecOptions sh_opts{};
             sh_opts.validity = live_val;
             WorkspaceArena sh_arena(sh_ws_span);
@@ -706,6 +713,7 @@ private:
     PinnedHostBuffer h_mask_stage_;
     DeviceBuffer d_zero_x_;
     DeviceBuffer d_zero_vcol_;
+    DeviceBuffer d_ones_vcol_;
     DeviceBuffer d_neg1_ids_;
     DeviceBuffer d_zero_wts_;
     DeviceBuffer d_count_table_;

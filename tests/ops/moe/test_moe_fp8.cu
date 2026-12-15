@@ -140,6 +140,8 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
         sh_term.weights.gate_up = sh_gu.dev_single_weight;
         sh_term.weights.down    = sh_dn.dev_single_weight;
         sh_term.coefficients    = make_dev_tensor(d_shc, DType::FP32, {T});
+        sh_term.gate_up_policy  = sh_spec.ffn.gate_up_policy;
+        sh_term.down_policy     = sh_spec.ffn.down_policy;
     }
 
     ExpertBankDeviceView bank{};
@@ -226,8 +228,8 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
     if (test_graph) {
         DeviceBuffer active;
         if (single_expert_replay) {
-            active = DeviceBuffer(ctx.device_id(), sizeof(std::uint32_t));
-            opts.active_tokens_dev = reinterpret_cast<const std::uint32_t*>(active.data());
+            active = DeviceBuffer(ctx.device_id(), sizeof(std::int32_t));
+            opts.validity.active_limit = make_dev_tensor(active, DType::I32, {1});
         }
         cudaGraph_t graph     = nullptr;
         cudaGraphExec_t gexec = nullptr;
@@ -237,7 +239,8 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
         CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
         auto replay = [&](std::uint32_t live) {
             if (single_expert_replay) {
-                active.copy_from_host(&live, sizeof(live));
+                const std::int32_t live_i = static_cast<std::int32_t>(live);
+                active.copy_from_host(&live_i, sizeof(live_i));
                 CUDA_CHECK(cudaMemsetAsync(d_hits.data(), 0, d_hits.size(), cuda_stream_of(exec)));
             }
             CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));

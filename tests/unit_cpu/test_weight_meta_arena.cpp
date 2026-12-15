@@ -424,7 +424,7 @@ TEST_CASE("Zone 3 stripes each resident track after applying its logical window"
     CHECK(max_feasible_blocks(22U * MiB, schema, 1U, 0U) == 6U);
 }
 
-TEST_CASE("Graph plans reserve each reachable decode and ragged variant before sizing Zone 3") {
+TEST_CASE("Graph plans reserve each reachable batched decode/verify variant before sizing Zone 3") {
     using namespace models::common;
     constexpr std::size_t MiB = std::size_t{1} << 20;
     model::ModelLoadOptions cfg{};
@@ -432,9 +432,8 @@ TEST_CASE("Graph plans reserve each reachable decode and ragged variant before s
     cfg.draft_tokens = 3U;
     const auto topo  = model::build_topology(cfg.parallel);
     constexpr std::array buckets{1U, 10U};
-    constexpr std::array ragged{64U, 128U, 256U, 512U, 1024U};
     const GraphCaptureInputs in{cfg, topo, 64U, true, buckets};
-    const auto hybrid   = plan_qwen35_graphs(in, ragged, true);
+    const auto hybrid   = plan_qwen35_graphs(in);
     const auto resident = plan_qwen4_graphs(in, model::PlePlacement::Device, false, 2U);
     for (const auto* plan : {&hybrid, &resident}) {
         REQUIRE(plan->batches.size() == 8U);
@@ -445,26 +444,18 @@ TEST_CASE("Graph plans reserve each reachable decode and ragged variant before s
                       }) == 1);
             }
         }
-        CHECK(plan->memory.full_trunk_graphs == plan->batches.size() + plan->ragged.size());
+        CHECK(plan->memory.full_trunk_graphs == plan->batches.size());
         // Three decode heads and three sets of proposal plus three decision heads per bucket.
         CHECK(plan->memory.lightweight_head_graphs == 30U);
     }
-    REQUIRE(hybrid.ragged.size() == 10U);
-    for (const auto tokens : ragged) {
-        for (const bool mrope : {false, true}) {
-            CHECK(std::ranges::count_if(hybrid.ragged, [&](const auto& r) {
-                      return r.tokens == tokens && r.mrope == mrope;
-                  }) == 1);
-        }
-    }
-    CHECK(estimate_graph_driver_reserve(hybrid.memory) == 168U * MiB);
+    CHECK(estimate_graph_driver_reserve(hybrid.memory) == 84U * MiB);
     CHECK(estimate_graph_driver_reserve(resident.memory) == 84U * MiB);
 
     DeviceMemorySnapshot snapshot{};
     snapshot.total_bytes = snapshot.cuda_free_bytes = 32U * 1024U * MiB;
     snapshot.system_total_bytes = snapshot.system_available_bytes = 64U * 1024U * MiB;
     MemoryPolicyConfig policy{};
-    policy.gpu_memory_budget = (1024U + 512U + 168U) * MiB;
+    policy.gpu_memory_budget = (1024U + 512U + 84U) * MiB;
     Zone3PlanRequest request{};
     request.graph_spec = hybrid.memory;
     StartupMemoryPlanner automatic(snapshot, policy);
@@ -489,7 +480,7 @@ TEST_CASE("Graph plans distinguish padded drafts, per-slot PLE bodies and segmen
     const GraphCaptureInputs in{cfg, topo, 32U, true, buckets};
     cfg.speculative  = model::SpeculativeKind::DFlash;
     cfg.draft_tokens = 3U;
-    CHECK(plan_qwen35_graphs(in, {}, false).memory.full_trunk_graphs == 4U);
+    CHECK(plan_qwen35_graphs(in).memory.full_trunk_graphs == 4U);
     const auto disk = plan_qwen4_graphs(in, model::PlePlacement::Disk, true, 2U);
     REQUIRE(disk.batches.size() == 4U);
     CHECK(std::ranges::count_if(disk.batches, [](const auto& b) { return b.verify_width == 4U; }) ==
@@ -503,18 +494,17 @@ TEST_CASE("Graph plans distinguish padded drafts, per-slot PLE bodies and segmen
 
     cfg.memory.expert_cache_auto = true;
     cfg.speculative              = model::SpeculativeKind::Mtp;
-    const auto offload           = plan_qwen35_graphs(in, {}, false);
+    const auto offload           = plan_qwen35_graphs(in);
     CHECK(offload.memory.segmented_layer_graphs == 128U);
     CHECK(offload.memory.lightweight_head_graphs == 12U); // eager offloaded MTP proposal
     CHECK(plan_qwen4_graphs(in, model::PlePlacement::Device, false, 2U).batches.empty());
     cfg.enable_graph = false;
-    CHECK(estimate_graph_driver_reserve(plan_qwen35_graphs(in, {}, false).memory) == 0U);
+    CHECK(estimate_graph_driver_reserve(plan_qwen35_graphs(in).memory) == 0U);
 }
 
 TEST_CASE("Graph reservations follow replica domains and pipeline stage ownership") {
     using namespace models::common;
     constexpr std::array buckets{1U};
-    constexpr std::array ragged{64U, 128U, 256U, 512U, 1024U};
     model::ModelLoadOptions cfg{};
     cfg.speculative        = model::SpeculativeKind::Mtp;
     cfg.draft_tokens       = 1U;
@@ -522,15 +512,14 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     cfg.max_batch_size     = 1U;
     cfg.parallel.tp_size   = 2U;
     const auto tp          = model::build_topology(cfg.parallel);
-    const auto local       = plan_qwen35_graphs({cfg, tp, 32U, true, buckets}, ragged, false);
+    const auto local       = plan_qwen35_graphs({cfg, tp, 32U, true, buckets});
     CHECK(local.memory.zero_source_trunk_graphs == 0U);
-    CHECK(local.ragged.size() == 4U); // 300 tokens can still select the padded 512 bucket
+    CHECK(local.memory.full_trunk_graphs == 2U);
 
     cfg.parallel         = {};
     cfg.parallel.dp_size = cfg.parallel.ep_size = cfg.parallel.vocab_tp_size = 2U;
     const auto coupled = model::build_topology(cfg.parallel);
-    const auto dp      = plan_qwen35_graphs({cfg, coupled, 32U, true, buckets}, ragged, false);
-    CHECK(dp.ragged.empty());
+    const auto dp      = plan_qwen35_graphs({cfg, coupled, 32U, true, buckets});
     CHECK(dp.memory.full_trunk_graphs == 2U);
     CHECK(dp.memory.zero_source_trunk_graphs == 2U);
     CHECK(dp.memory.lightweight_head_graphs == 14U);
@@ -551,9 +540,13 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     CHECK(std::ranges::count_if(head.batches, [](const auto& b) { return b.masked_fold; }) == 1);
 }
 
-TEST_CASE("Graph bucket selection and planning respect device executable budgets across ranks") {
+TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks") {
     using namespace models::common;
-    constexpr std::array ragged{64U, 128U, 256U, 512U, 1024U};
+    auto total_graphs = [](const GraphCapturePlan& p) -> std::uint64_t {
+        return static_cast<std::uint64_t>(p.memory.full_trunk_graphs) +
+               p.memory.segmented_layer_graphs + p.memory.lightweight_head_graphs +
+               p.memory.zero_source_trunk_graphs;
+    };
 
     // Unbounded budget (0) keeps fine buckets and full warmup extra heads.
     model::ModelLoadOptions cfg{};
@@ -562,44 +555,46 @@ TEST_CASE("Graph bucket selection and planning respect device executable budgets
     cfg.draft_tokens   = 3U;
     const auto single  = model::build_topology(cfg.parallel);
     const auto fine    = make_fine_graph_buckets(64U);
-    CHECK(select_qwen35_graph_buckets(cfg, single, 40U, 0U, ragged, false) == fine);
+    CHECK(select_qwen35_graph_buckets(cfg, single, 40U, 0U) == fine);
 
-    // Non-speculative B=64 fits 85 graphs <= 120, so fine buckets and extra heads are retained.
+    // Tier 1: Non-speculative B=64 fits 80 graphs <= 120 -> fine buckets + extra_heads=true.
     model::ModelLoadOptions no_spec = cfg;
     no_spec.speculative             = model::SpeculativeKind::None;
-    const auto no_spec_buckets = select_qwen35_graph_buckets(no_spec, single, 40U, 120U, ragged, false);
+    const auto no_spec_buckets      = select_qwen35_graph_buckets(no_spec, single, 40U, 120U);
     CHECK(no_spec_buckets == fine);
-    const auto no_spec_plan = plan_qwen35_graphs({no_spec, single, 40U, true, no_spec_buckets, 120U},
-                                                 ragged, false);
+    const auto no_spec_plan = plan_qwen35_graphs({no_spec, single, 40U, true, no_spec_buckets, 120U});
     CHECK(no_spec_plan.warmup_extra_heads);
+    CHECK(total_graphs(no_spec_plan) == 80U);
 
-    // Speculative MTP B=64 under 120-handle budget steps down to power-of-two buckets and
-    // skips extra warmup head variants so the hot working set stays comfortably under budget.
-    const auto bounded_buckets = select_qwen35_graph_buckets(cfg, single, 40U, 120U, ragged, false);
+    // Tier 2: MTP=1 B=64 needs 180 with extra_heads=true (> 120) but only 100 with extra_heads=false.
+    // Must preserve all 20 fine decode buckets and drop only extra warmup heads!
+    model::ModelLoadOptions mtp1 = cfg;
+    mtp1.draft_tokens            = 1U;
+    const auto mtp1_buckets      = select_qwen35_graph_buckets(mtp1, single, 40U, 120U);
+    CHECK(mtp1_buckets == fine);
+    const auto mtp1_plan = plan_qwen35_graphs({mtp1, single, 40U, true, mtp1_buckets, 120U});
+    CHECK_FALSE(mtp1_plan.warmup_extra_heads);
+    CHECK(total_graphs(mtp1_plan) == 100U);
+
+    // Tier 4: MTP=3 B=64 exceeds 120 even at fine+extra_heads=false (220 > 120) and pow2+true (133 > 120),
+    // stepping down to power-of-two buckets + extra_heads=false (77 <= 120).
+    const auto bounded_buckets = select_qwen35_graph_buckets(cfg, single, 40U, 120U);
     CHECK(bounded_buckets == make_offload_graph_buckets(64U));
-    const auto bounded_plan = plan_qwen35_graphs({cfg, single, 40U, true, bounded_buckets, 120U},
-                                                 ragged, false);
+    const auto bounded_plan = plan_qwen35_graphs({cfg, single, 40U, true, bounded_buckets, 120U});
     CHECK_FALSE(bounded_plan.warmup_extra_heads);
-    const std::uint64_t total_bounded =
-        bounded_plan.memory.full_trunk_graphs + bounded_plan.memory.segmented_layer_graphs +
-        bounded_plan.memory.lightweight_head_graphs + bounded_plan.memory.zero_source_trunk_graphs;
-    CHECK(total_bounded <= 120U);
+    CHECK(total_graphs(bounded_plan) <= 120U);
 
     // PP stages must deterministically select identical decode buckets despite differing lm_head ownership.
     model::ModelLoadOptions pp_cfg = cfg;
     pp_cfg.parallel.pp_size        = 2U;
     const auto pp_topo             = model::build_topology(pp_cfg.parallel);
     pp_cfg.rank                    = 0U;
-    const auto stage0_buckets = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, 120U, ragged, false);
-    pp_cfg.rank               = 1U;
-    const auto stage1_buckets = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, 120U, ragged, false);
+    const auto stage0_buckets      = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, 120U);
+    pp_cfg.rank                    = 1U;
+    const auto stage1_buckets      = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, 120U);
     CHECK(stage0_buckets == stage1_buckets);
-    const auto stage1_plan = plan_qwen35_graphs({pp_cfg, pp_topo, 20U, true, stage1_buckets, 120U},
-                                                ragged, false);
-    const std::uint64_t total_pp =
-        stage1_plan.memory.full_trunk_graphs + stage1_plan.memory.segmented_layer_graphs +
-        stage1_plan.memory.lightweight_head_graphs + stage1_plan.memory.zero_source_trunk_graphs;
-    CHECK(total_pp <= 120U);
+    const auto stage1_plan = plan_qwen35_graphs({pp_cfg, pp_topo, 20U, true, stage1_buckets, 120U});
+    CHECK(total_graphs(stage1_plan) <= 120U);
 }
 
 TEST_CASE("Vision preparation charges shared live bytes and stops before acquiring the next item") {

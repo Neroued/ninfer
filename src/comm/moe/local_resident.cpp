@@ -89,14 +89,8 @@ public:
             }
             const auto rspec = make_routed_spec(spec_);
             ops::ExpertRoutes routes{*input.topk_ids, *input.topk_weights};
-            ops::SharedExpertTerm sh{};
-            sh.kind           = spec_.shared.kind;
-            sh.gate_up_policy = spec_.shared.ffn.gate_up_policy;
-            sh.down_policy    = spec_.shared.ffn.down_policy;
-            if (input.shared_weights.has_value()) { sh.weights = *input.shared_weights; }
-            if (input.shared_coefficients.has_value()) {
-                sh.coefficients = *input.shared_coefficients;
-            }
+            const ops::SharedExpertTerm sh = make_shared_expert_term(
+                spec_, input, input.shared_coefficients.value_or(Tensor{}));
             ops::routed_moe(input.hidden, rspec, exp_view, routes, input.subset, sh, inner_ep,
                             target_out, arena, exec, inner_opts);
         }

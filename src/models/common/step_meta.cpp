@@ -59,30 +59,6 @@ StepMetaLayout StepMetaLayout::build(std::int32_t max_b, std::int32_t max_width,
     return l;
 }
 
-RaggedGraphMetaLayout RaggedGraphMetaLayout::build(std::int32_t max_graph_tokens,
-                                                   std::int32_t max_b) {
-    RaggedGraphMetaLayout l{};
-    l.max_tokens    = std::max<std::int32_t>(1, max_graph_tokens);
-    l.max_seqs      = std::max<std::int32_t>(2, max_b);
-    std::size_t cur = 0;
-    auto alloc      = [&](std::size_t bytes) {
-        cur             = align_up(cur, 64);
-        std::size_t off = cur;
-        cur += bytes;
-        return off;
-    };
-    const auto nt = static_cast<std::size_t>(l.max_tokens);
-    const auto ns = static_cast<std::size_t>(l.max_seqs);
-    l.p1d_off     = alloc(nt * sizeof(std::int32_t));
-    l.p3d_off     = alloc(nt * 3U * sizeof(std::int32_t));
-    l.cu_off      = alloc((ns + 1U) * sizeof(std::int32_t));
-    l.row_off     = alloc(ns * sizeof(std::int32_t));
-    l.sst_off     = alloc(ns * sizeof(std::int64_t));
-    l.dst_off     = alloc(ns * sizeof(std::int64_t));
-    l.total_bytes = align_up(cur, 256);
-    return l;
-}
-
 OutputStagingLayout OutputStagingLayout::compute(std::int32_t rows, std::int32_t width,
                                                  bool has_counts, bool has_logprobs,
                                                  std::int32_t top_lp_k) noexcept {

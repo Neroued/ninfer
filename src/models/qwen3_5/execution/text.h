@@ -225,18 +225,11 @@ struct RaggedTextStepInput {
     // Optional multimodal vision feature injection (scattered after embedding):
     Tensor vision_features; // Empty or Device BF16 [H, V_feat]
     Tensor vision_dst_cols; // Empty or Device I32 [V_feat]
-    // Optional pre-computed embeddings (Device BF16 [H, N]) for RaggedBodyGraph (Embed+Vision Pre-Graph):
-    Tensor external_embed_in;
-    // Optional PP > 1 Graph-boundary I/O buffers (PpStageLink stays outside CUDA Graph capture):
-    Tensor external_hidden_in;
-    Tensor external_hidden_out;
-    bool external_pp_io = false;
     // Optional DFlash target-layer feature capture (Device BF16 [NT * H, N]):
     Tensor dflash_captures;
     std::uint64_t microbatch_id = 0;
     std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2/ADP2 collectives (0 = N)
     comm::MoeRegime moe_regime  = comm::MoeRegime::Prefill;
-    bool graph_capture_mode     = false;
     bool zero_source            = false;
 };
 
@@ -330,11 +323,9 @@ private:
                                 bool sp_active, WorkspaceArena& ws,
                                 const ExecutionView& exec) const;
     void run_layer_ffn(std::size_t local_idx, Tensor& residual, std::int32_t tokens,
-                       std::int32_t slot_tokens, const Tensor& valid_columns,
-                       std::int32_t tokens_per_row, bool sp_active, bool graph_capture,
-                       bool zero_source, comm::MoeRegime regime, WorkspaceArena& ws,
-                       const ExecutionView& exec,
-                       const std::uint32_t* active_tokens_dev = nullptr) const;
+                       std::int32_t slot_tokens, ops::TokenValidity validity, bool sp_active,
+                       bool graph_capture, bool zero_source, comm::MoeRegime regime,
+                       WorkspaceArena& ws, const ExecutionView& exec) const;
     void finish_layer(std::size_t local_idx, const Tensor& active, Tensor& residual,
                       const Tensor& captures, std::int32_t padded_tokens,
                       comm::CollectiveGroup* partition, WorkspaceArena& workspace,

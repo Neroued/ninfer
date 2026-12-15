@@ -2773,12 +2773,12 @@ TEST_CASE(
             }
         }
     };
-    prefill({0}, -1); // Capture bucket 64 with a single sequence.
+    prefill({0}, -1); // Compact ragged prefill runs eager (no ragged body graph).
     prefill({1}, -1);
     prefill({0, 1}, -1);
     prefill({0, 1}, 1);
     prefill({1, 0}, 0);
-    CHECK(state.graph_suite.body_hits() >= 4);
+    CHECK(state.graph_suite.body_hits() == 0);
 }
 
 TEST_CASE("Qwen3.5 shifted visual embeddings distinguish identical pads in cold and resumed rows") {
@@ -2845,7 +2845,7 @@ TEST_CASE("Qwen3.5 shifted visual embeddings distinguish identical pads in cold 
                 check_key(state, track, 1, i, coords[1][i], i == 0 ? -1 : 1);
             }
         }
-        if (graph) CHECK(state.graph_suite.body_hits() >= 2);
+        if (graph) CHECK(state.graph_suite.body_hits() == 0);
     }
 }
 

@@ -236,35 +236,48 @@ GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in, GraphFamily f
     return plan;
 }
 
-} // namespace
+std::vector<std::uint32_t> select_batched_graph_buckets(
+    const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
+    std::uint32_t local_layers, std::uint32_t max_graph_executables, GraphFamily family,
+    model::PlePlacement placement, bool has_ple, std::uint32_t upload_slots) {
+    if (family == GraphFamily::Qwen35 && config.memory.offload_moe_requested()) {
+        return make_offload_graph_buckets(config.max_batch_size);
+    }
+    auto fine = make_fine_graph_buckets(config.max_batch_size);
+    if (max_graph_executables == 0U || !config.enable_graph ||
+        config.memory.offload_moe_requested()) {
+        return fine;
+    }
+    // Evaluate worst-case rank (owns_lm_head = true) so all PP/TP/DP ranks pick identical buckets.
+    // Tier 1: fine buckets + extra_heads=true; Tier 2: fine buckets + extra_heads=false.
+    const GraphCaptureInputs probe_in{config, topology, local_layers, true, fine, 0U};
+    if (total_planned_graphs(
+            plan_batched_graphs(probe_in, family, placement, has_ple, upload_slots, true).memory) <=
+        max_graph_executables) {
+        return fine;
+    }
+    if (total_planned_graphs(
+            plan_batched_graphs(probe_in, family, placement, has_ple, upload_slots, false).memory) <=
+        max_graph_executables) {
+        return fine;
+    }
+    // Tier 3/4: fall back to power-of-two buckets (extra_heads chosen in plan_*_graphs).
+    return make_offload_graph_buckets(config.max_batch_size);
+}
 
-GraphCapturePlan plan_qwen35_graphs_impl(const GraphCaptureInputs& in,
-                                         std::span<const std::uint32_t> ragged_buckets,
-                                         bool has_vision, bool extra_heads) {
-    auto plan = plan_batched_graphs(in, GraphFamily::Qwen35, model::PlePlacement::Device, false, 0U,
-                                    extra_heads);
-    const auto& domain = in.topology.domain(in.topology.domain_of_rank(in.config.rank));
-    if (plan.memory.enabled && !in.config.memory.offload_moe_requested() &&
-        in.topology.rank(in.config.rank).adp.size == 1U && !domain.coupled_ep &&
-        !domain.coupled_vocab) {
-        // Prefill buckets round up the total across all packed rows. Keep the first
-        // bucket large enough for the explicit batch limit, even if only partly filled.
-        if (in.config.max_context_tokens) {
-            const auto max_tokens =
-                std::uint64_t{in.config.max_context_tokens} * in.config.max_batch_size;
-            const auto last = std::ranges::lower_bound(ragged_buckets, max_tokens);
-            if (last != ragged_buckets.end()) {
-                ragged_buckets = ragged_buckets.first(last - ragged_buckets.begin() + 1U);
-            }
-        }
-        for (auto it = ragged_buckets.rbegin(); it != ragged_buckets.rend(); ++it) {
-            plan.ragged.push_back({*it, false});
-            if (has_vision) plan.ragged.push_back({*it, true});
-        }
-        plan.memory.full_trunk_graphs += static_cast<std::uint32_t>(plan.ragged.size());
+GraphCapturePlan plan_batched_with_budget(const GraphCaptureInputs& in, GraphFamily family,
+                                          model::PlePlacement placement, bool owns_ple,
+                                          std::uint32_t upload_slots) {
+    auto plan = plan_batched_graphs(in, family, placement, owns_ple, upload_slots, true);
+    if (in.max_graph_executables > 0U &&
+        total_planned_graphs(plan.memory) > in.max_graph_executables) {
+        plan = plan_batched_graphs(in, family, placement, owns_ple, upload_slots, false);
+        cap_memory_spec_to_budget(plan.memory, in.max_graph_executables);
     }
     return plan;
 }
+
+} // namespace
 
 std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch) {
     std::vector<std::uint32_t> buckets;
@@ -301,79 +314,30 @@ std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch) {
     return buckets;
 }
 
-std::vector<std::uint32_t> make_ragged_token_buckets(std::uint32_t max_prefill_tokens) {
-    constexpr std::array<std::uint32_t, 5> kBase{64U, 128U, 256U, 512U, 1024U};
-    std::vector<std::uint32_t> out;
-    for (const std::uint32_t b : kBase) {
-        if (b <= max_prefill_tokens) { out.push_back(b); }
-    }
-    return out;
-}
-
-std::uint32_t select_ragged_token_bucket(std::uint32_t tokens,
-                                         std::uint32_t max_prefill_tokens) noexcept {
-    if (tokens == 0U || tokens > 1024U) { return 0U; }
-    constexpr std::array<std::uint32_t, 5> kBase{64U, 128U, 256U, 512U, 1024U};
-    for (const std::uint32_t b : kBase) {
-        if (b >= tokens && b <= max_prefill_tokens) { return b; }
-    }
-    return 0U;
-}
-
 std::vector<std::uint32_t> select_qwen35_graph_buckets(
     const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
-    std::uint32_t local_layers, std::uint32_t max_graph_executables,
-    std::span<const std::uint32_t> ragged_buckets, bool has_vision) {
-    if (config.memory.offload_moe_requested()) {
-        return make_offload_graph_buckets(config.max_batch_size);
-    }
-    auto fine = make_fine_graph_buckets(config.max_batch_size);
-    if (max_graph_executables == 0U || !config.enable_graph) { return fine; }
-    // Evaluate worst-case rank (owns_lm_head = true) so all PP/TP/DP ranks pick identical buckets.
-    const auto probe = plan_qwen35_graphs_impl(
-        {config, topology, local_layers, true, fine, 0U}, ragged_buckets, has_vision, true);
-    if (total_planned_graphs(probe.memory) <= max_graph_executables) { return fine; }
-    return make_offload_graph_buckets(config.max_batch_size);
+    std::uint32_t local_layers, std::uint32_t max_graph_executables) {
+    return select_batched_graph_buckets(config, topology, local_layers, max_graph_executables,
+                                        GraphFamily::Qwen35, model::PlePlacement::Device, false,
+                                        0U);
 }
 
 std::vector<std::uint32_t> select_qwen4_graph_buckets(
     const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
     std::uint32_t local_layers, std::uint32_t max_graph_executables,
     model::PlePlacement placement, bool has_ple, std::uint32_t upload_slots) {
-    auto fine = make_fine_graph_buckets(config.max_batch_size);
-    if (max_graph_executables == 0U || !config.enable_graph ||
-        config.memory.offload_moe_requested()) {
-        return fine;
-    }
-    const auto probe = plan_batched_graphs(
-        {config, topology, local_layers, true, fine, 0U}, GraphFamily::Qwen4, placement, has_ple,
-        upload_slots, true);
-    if (total_planned_graphs(probe.memory) <= max_graph_executables) { return fine; }
-    return make_offload_graph_buckets(config.max_batch_size);
+    return select_batched_graph_buckets(config, topology, local_layers, max_graph_executables,
+                                        GraphFamily::Qwen4, placement, has_ple, upload_slots);
 }
 
-GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& in,
-                                    std::span<const std::uint32_t> ragged_buckets,
-                                    bool has_vision) {
-    auto plan = plan_qwen35_graphs_impl(in, ragged_buckets, has_vision, true);
-    if (in.max_graph_executables > 0U &&
-        total_planned_graphs(plan.memory) > in.max_graph_executables) {
-        plan = plan_qwen35_graphs_impl(in, ragged_buckets, has_vision, false);
-        cap_memory_spec_to_budget(plan.memory, in.max_graph_executables);
-    }
-    return plan;
+GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& in) {
+    return plan_batched_with_budget(in, GraphFamily::Qwen35, model::PlePlacement::Device, false,
+                                    0U);
 }
 
 GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& in, model::PlePlacement placement,
                                    bool owns_ple, std::uint32_t upload_slots) {
-    auto plan = plan_batched_graphs(in, GraphFamily::Qwen4, placement, owns_ple, upload_slots, true);
-    if (in.max_graph_executables > 0U &&
-        total_planned_graphs(plan.memory) > in.max_graph_executables) {
-        plan =
-            plan_batched_graphs(in, GraphFamily::Qwen4, placement, owns_ple, upload_slots, false);
-        cap_memory_spec_to_budget(plan.memory, in.max_graph_executables);
-    }
-    return plan;
+    return plan_batched_with_budget(in, GraphFamily::Qwen4, placement, owns_ple, upload_slots);
 }
 
 std::string ContextCapacitySummary::format_capacity() const {

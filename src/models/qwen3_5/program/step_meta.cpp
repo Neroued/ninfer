@@ -78,8 +78,7 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
 
 std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
     const Qwen35Config& cfg, std::int32_t max_graph_b, std::int32_t max_local_b,
-    std::int32_t max_w, bool enable_mtp, bool enable_dflash, bool enable_pp, bool enable_adp,
-    std::int32_t max_ragged_graph_tokens) {
+    std::int32_t max_w, bool enable_mtp, bool enable_dflash, bool enable_pp, bool enable_adp) {
     const std::int32_t H = static_cast<std::int32_t>(cfg.text.hidden_size);
     const std::int32_t T = max_graph_b * max_w;
     SizingArena s;
@@ -132,22 +131,6 @@ std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
             (void)s.alloc_tensor(DType::I32, {topk, K, max_graph_b});
             (void)s.alloc_tensor(DType::FP32, {topk, K, max_graph_b});
             (void)s.alloc_tensor(DType::FP32, {K, max_graph_b});
-        }
-    }
-    if (max_ragged_graph_tokens > 0) {
-        const std::int32_t nr = max_ragged_graph_tokens;
-        (void)s.alloc_tensor(DType::BF16, {H, nr}); // ragged_embed
-        (void)s.alloc_tensor(DType::BF16, {H, nr}); // ragged_norm
-        if (enable_mtp) {
-            (void)s.alloc_tensor(DType::BF16, {H, nr}); // ragged_raw
-        }
-        if (enable_dflash && cfg.dflash.present) {
-            const std::int32_t nt = static_cast<std::int32_t>(cfg.dflash.target_layer_ids.size());
-            (void)s.alloc_tensor(DType::BF16, {nt * H, nr}); // ragged_dflash_cap
-        }
-        if (enable_pp) {
-            (void)s.alloc_tensor(DType::BF16, {H, nr}); // ragged_pp_in
-            (void)s.alloc_tensor(DType::BF16, {H, nr}); // ragged_pp_out
         }
     }
     return s.peak_bytes(256) + 4096U;
@@ -216,21 +199,6 @@ void Qwen35StepExecutor::bind_graph_scratch() {
             g_df2_cids           = a.alloc_tensor(DType::I32, {topk, K, max_graph_b});
             g_df2_pq             = a.alloc_tensor(DType::FP32, {topk, K, max_graph_b});
             g_df2_conf           = a.alloc_tensor(DType::FP32, {K, max_graph_b});
-        }
-    }
-    if (st.max_ragged_graph_tokens > 0) {
-        const std::int32_t nr = st.max_ragged_graph_tokens;
-        g_ragged_embed        = a.alloc_tensor(DType::BF16, {H, nr});
-        g_ragged_norm         = a.alloc_tensor(DType::BF16, {H, nr});
-        if (st.mtp_exec != nullptr) { g_ragged_raw = a.alloc_tensor(DType::BF16, {H, nr}); }
-        if (st.dflash_exec != nullptr && st.model_cfg.dflash.present) {
-            const std::int32_t nt =
-                static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
-            g_ragged_dflash_cap = a.alloc_tensor(DType::BF16, {nt * H, nr});
-        }
-        if (enable_pp) {
-            g_ragged_pp_in  = a.alloc_tensor(DType::BF16, {H, nr});
-            g_ragged_pp_out = a.alloc_tensor(DType::BF16, {H, nr});
         }
     }
 }

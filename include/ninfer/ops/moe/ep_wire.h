@@ -1,9 +1,11 @@
 #pragma once
 
+#include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/moe/types.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer {
 class ExecutionView;
@@ -72,7 +74,7 @@ struct EpDispatchMetaLayout {
     std::size_t combine_send_bytes_off   = 0; // u64[ep_size]
     std::size_t combine_send_offsets_off = 0; // u64[ep_size]
     std::size_t combine_recv_bytes_off   = 0; // u64[ep_size]
-    std::size_t live_recv_tokens_off     = 0; // u32[1]
+    std::size_t live_recv_tokens_off     = 0; // i32[1]
     std::size_t overflow_flag_off        = 0; // u32[1]
     std::size_t total_bytes              = 0; // 256B-aligned
 };
@@ -103,7 +105,7 @@ plan_ep_dispatch_meta(std::uint32_t ep_size) noexcept {
     l.combine_send_bytes_off   = alloc(p_u64);
     l.combine_send_offsets_off = alloc(p_u64);
     l.combine_recv_bytes_off   = alloc(p_u64);
-    l.live_recv_tokens_off     = alloc(sizeof(std::uint32_t));
+    l.live_recv_tokens_off     = alloc(sizeof(std::int32_t));
     l.overflow_flag_off        = alloc(sizeof(std::uint32_t));
     l.total_bytes              = ep_align256(off);
     return l;
@@ -124,12 +126,18 @@ struct EpDispatchMetaView {
     std::uint64_t* combine_send_bytes    = nullptr;
     std::uint64_t* combine_send_offsets  = nullptr;
     std::uint64_t* combine_recv_bytes    = nullptr;
-    std::uint32_t* live_recv_tokens      = nullptr; // Pass directly to MoeExecOptions::active_tokens_dev
+    std::int32_t* live_recv_tokens       = nullptr; // Bind into TokenValidity::active_limit via live_recv_tokens_tensor()
     std::uint32_t* overflow_flag         = nullptr;
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return ep_size > 0 && send_unique != nullptr && dispatch_send_bytes != nullptr &&
                live_recv_tokens != nullptr;
+    }
+
+    [[nodiscard]] Tensor live_recv_tokens_tensor(std::int32_t device_id) const noexcept {
+        return live_recv_tokens != nullptr
+                   ? Tensor(live_recv_tokens, MemoryKind::Device, device_id, DType::I32, {1})
+                   : Tensor{};
     }
 };
 
@@ -151,7 +159,7 @@ bind_ep_dispatch_meta(void* device_slab, const EpDispatchMetaLayout& layout) noe
     v.combine_send_bytes     = reinterpret_cast<std::uint64_t*>(base + layout.combine_send_bytes_off);
     v.combine_send_offsets   = reinterpret_cast<std::uint64_t*>(base + layout.combine_send_offsets_off);
     v.combine_recv_bytes     = reinterpret_cast<std::uint64_t*>(base + layout.combine_recv_bytes_off);
-    v.live_recv_tokens       = reinterpret_cast<std::uint32_t*>(base + layout.live_recv_tokens_off);
+    v.live_recv_tokens       = reinterpret_cast<std::int32_t*>(base + layout.live_recv_tokens_off);
     v.overflow_flag          = reinterpret_cast<std::uint32_t*>(base + layout.overflow_flag_off);
     return v;
 }
@@ -200,21 +208,58 @@ void ep_combine_outputs(const void* shared_out_bf16, const void* local_partial_b
                         void* output_bf16, std::uint32_t hidden, std::uint32_t local_tokens,
                         std::uint32_t owned_begin, std::uint32_t owned_count,
                         std::uint32_t ep_rank, MoeEpilogue epilogue, const ExecutionView& exec,
-                        MoeTokenValidity validity = {}, const void* aux_residual_bf16 = nullptr);
+                        TokenValidity validity = {}, const void* aux_residual_bf16 = nullptr);
 
 // 4. Vectorized post-allreduce/local epilogue combining routed_bf16 + optional shared_out_bf16
 //    into output_bf16 with optional AddResidual / aux_residual and token validity masking.
 void ep_add_shared_and_epilogue(const void* routed_bf16, const void* shared_out_bf16,
                                 void* output_bf16, std::uint32_t hidden,
                                 std::uint32_t local_tokens, MoeEpilogue epilogue,
-                                const ExecutionView& exec, MoeTokenValidity validity = {},
+                                const ExecutionView& exec, TokenValidity validity = {},
                                 const void* aux_residual_bf16 = nullptr);
 
 // 5. Materializes a per-token [0/1] validity mask for a contiguous slice
-//    [col_begin, col_begin + local_valid.ne[0]) of a row-major [tokens_per_row, rows] batch
+//    [col_begin, col_begin + local_valid.ne[0]) of a row-major [stride_per_row, rows] batch
 //    whose per-row valid column counts live in `valid_columns`.
-void slice_token_validity(const Tensor& valid_columns, std::int32_t tokens_per_row,
+void slice_token_validity(const Tensor& valid_columns, std::int32_t stride_per_row,
                           std::int32_t col_begin, Tensor& local_valid,
                           const ExecutionView& exec);
+
+// 6. Single-source TokenValidity slicer for chunked EP, SP/PCP, and DPxTPxEP slices.
+//    `active_limit` slices with O(1) zero-copy via `active_offset += offset`;
+//    `valid_columns` uses zero-copy row subspan when aligned, else materializes a per-token mask.
+[[nodiscard]] inline TokenValidity slice_token_validity(const TokenValidity& src,
+                                                        std::uint32_t offset, std::uint32_t len,
+                                                        WorkspaceArena& workspace,
+                                                        const ExecutionView& exec) {
+    if (src.empty() || len == 0U) { return {}; }
+    TokenValidity dst{};
+    if (src.active_limit.data != nullptr) {
+        dst.active_limit  = src.active_limit;
+        dst.active_offset = src.active_offset + offset;
+    }
+    if (src.valid_columns.data != nullptr) {
+        if (src.stride_per_row <= 0) {
+            throw std::invalid_argument("slice_token_validity: invalid stride_per_row");
+        }
+        const auto spr = static_cast<std::uint32_t>(src.stride_per_row);
+        if (offset % spr == 0U && len % spr == 0U) {
+            const std::uint32_t row_off = offset / spr;
+            const std::uint32_t row_cnt = len / spr;
+            const std::size_t off_bytes = static_cast<std::size_t>(row_off) * sizeof(std::int32_t);
+            const std::size_t cnt_bytes = static_cast<std::size_t>(row_cnt) * sizeof(std::int32_t);
+            dst.valid_columns = Tensor(src.valid_columns.memory_span().subspan(off_bytes, cnt_bytes),
+                                       DType::I32, {static_cast<std::int32_t>(row_cnt)});
+            dst.stride_per_row = src.stride_per_row;
+        } else {
+            Tensor local_mask = workspace.alloc_tensor(DType::I32, {static_cast<std::int32_t>(len)});
+            slice_token_validity(src.valid_columns, src.stride_per_row,
+                                 static_cast<std::int32_t>(offset), local_mask, exec);
+            dst.valid_columns  = local_mask;
+            dst.stride_per_row = 1;
+        }
+    }
+    return dst;
+}
 
 } // namespace ninfer::ops

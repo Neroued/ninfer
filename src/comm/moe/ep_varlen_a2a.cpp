@@ -239,13 +239,8 @@ public:
         SharedExpertJoin shared_join(exec, shared_join_ev_);
         if (need_shared) {
             shared_out = alloc_2d(arena, DType::BF16, spec_.hidden_size, local_tokens);
-            ops::SharedExpertTerm sh{};
-            sh.kind           = spec_.shared.kind;
-            sh.weights        = *input.shared_weights;
-            sh.gate_up_policy = spec_.shared.ffn.gate_up_policy;
-            sh.down_policy    = spec_.shared.ffn.down_policy;
-            if (shared_coeff.data != nullptr) { sh.coefficients = shared_coeff; }
-            auto sh_opts         = input.exec_options;
+            const ops::SharedExpertTerm sh = make_shared_expert_term(spec_, input, shared_coeff);
+            auto sh_opts                   = input.exec_options;
             sh_opts.aux_residual = nullptr;
 
             MemorySpan sh_ws_span = arena.alloc_bytes(shared_ws_bytes_);
@@ -322,9 +317,9 @@ public:
                                               spec_.hidden_size, recv_cap_, MemoryKind::Device,
                                               exec.device_id());
         ops::MoeExecOptions routed_opts{};
-        routed_opts.active_tokens_dev   = meta_view_.live_recv_tokens;
-        routed_opts.global_token_offset = input.exec_options.global_token_offset;
-        routed_opts.hit_counter         = input.exec_options.hit_counter;
+        routed_opts.validity.active_limit = meta_view_.live_recv_tokens_tensor(exec.device_id());
+        routed_opts.global_token_offset   = input.exec_options.global_token_offset;
+        routed_opts.hit_counter           = input.exec_options.hit_counter;
 
         ops::routed_moe(x_recv, rspec, exp_view, ops::ExpertRoutes{recv_ids, recv_wts},
                         ops::ExpertSubset{ops::ExpertSubsetKind::All, {}}, ops::SharedExpertTerm{},
@@ -509,19 +504,20 @@ public:
                             sizeof(std::uint32_t), MemoryKind::Device, exec.device_id()},
             exec);
         copy_bytes_async(
-            MemorySpan{h_overflow_host_.data() + sizeof(std::uint32_t), sizeof(std::uint32_t),
+            MemorySpan{h_overflow_host_.data() + sizeof(std::uint32_t), sizeof(std::int32_t),
                        MemoryKind::HostPinned, -1},
             ConstMemorySpan{reinterpret_cast<const std::byte*>(meta_view_.live_recv_tokens),
-                            sizeof(std::uint32_t), MemoryKind::Device, exec.device_id()},
+                            sizeof(std::int32_t), MemoryKind::Device, exec.device_id()},
             exec);
         overflow_event_.record(exec);
         overflow_event_.synchronize();
 
         std::uint32_t flag = 0U;
-        std::uint32_t live = 0U;
+        std::int32_t live  = 0;
         std::memcpy(&flag, h_overflow_host_.data(), sizeof(flag));
         std::memcpy(&live, h_overflow_host_.data() + sizeof(flag), sizeof(live));
-        return MoeOverflowResult{flag != 0U, flag != 0U ? live : 0U};
+        const std::uint32_t live_u = (live > 0) ? static_cast<std::uint32_t>(live) : 0U;
+        return MoeOverflowResult{flag != 0U, flag != 0U ? live_u : 0U};
 #else
         (void)exec;
         return {};

@@ -55,7 +55,6 @@ using common::is_ragged_step;
 using common::kMaxGraphWidth;
 using common::kMaxTopLogprobs;
 using common::OutputStagingLayout;
-using common::RaggedGraphMetaLayout;
 using common::StepMetaLayout;
 
 // Local token partitions must agree on the column order before an expert reduction.
@@ -68,9 +67,8 @@ struct MoeTokenLayout {
                                               std::size_t backend_bytes) const;
     void forward(const MoeFfnWeights& weights, ExpertBankId bank, const Tensor& norm, float epsilon,
                  comm::MoeBackend& backend, std::size_t backend_bytes, Tensor residual, int tokens,
-                 int slot_tokens, ops::MoeTokenValidity validity, bool sp_active, bool replicated,
-                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec,
-                 const std::uint32_t* active_tokens_dev = nullptr) const;
+                 int slot_tokens, ops::TokenValidity validity, bool sp_active, bool replicated,
+                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec) const;
 
 private:
     const model::RankIdentity& rank_;
@@ -233,14 +231,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     Tensor g_df2_pq;
     Tensor g_df2_conf;
 
-    // RaggedBodyGraph fixed device tensors (only allocated when max_ragged_graph_tokens > 0)
-    Tensor g_ragged_embed;
-    Tensor g_ragged_norm;
-    Tensor g_ragged_raw;
-    Tensor g_ragged_dflash_cap;
-    Tensor g_ragged_pp_in;
-    Tensor g_ragged_pp_out;
-
     std::uint32_t local_cp_rank  = 0;
     std::uint32_t local_cp_size  = 1;
     std::uint32_t vtp_replicas   = 1;
@@ -256,7 +246,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
                        common::DecodeGraphKeyHash>
         offload_stages;
-    bool suppress_ragged_graph       = false;
     bool warmup_capture_extra_heads  = false;
     std::uint32_t forced_adp_b_slot  = 0U;
 
@@ -301,8 +290,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] static std::size_t
     required_graph_scratch_bytes(const Qwen35Config& cfg, std::int32_t max_graph_b,
                                  std::int32_t max_local_b, std::int32_t max_w, bool enable_mtp,
-                                 bool enable_dflash, bool enable_pp, bool enable_adp,
-                                 std::int32_t max_ragged_graph_tokens);
+                                 bool enable_dflash, bool enable_pp, bool enable_adp);
 
     void bind_graph_scratch();
     [[nodiscard]] MemorySpan arena_span(const ArenaBacking& a) const noexcept;
@@ -342,7 +330,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] VisionPrefillArtifacts prepare_vision_and_mrope(
         const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
         const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
-        bool any_mrope, bool adp_zero_local, bool use_adp, std::int32_t graph_vision_capacity);
+        bool any_mrope, bool adp_zero_local, bool use_adp);
     StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
 
     [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
@@ -410,7 +398,6 @@ struct Qwen35InstanceState {
     bool offload_moe                      = false;
     std::int32_t max_active_seqs          = 0;
     std::int32_t max_graph_batch          = 1;
-    std::int32_t max_ragged_graph_tokens  = 0;
     Qwen35Config model_cfg;
     model::ExecutionTopology topo;
     DeviceContext dev_ctx;
@@ -454,7 +441,6 @@ struct Qwen35InstanceState {
     std::vector<DeviceBuffer> slot_penalty_seed_dev;
     std::vector<bool> row_penalties_zeroed;
     StepMetaLayout meta_layout{};
-    RaggedGraphMetaLayout ragged_graph_layout{};
     std::vector<PinnedHostBuffer> slot_meta_pinned;
     std::vector<PinnedHostBuffer> slot_decision_pinned;
     std::vector<PinnedHostBuffer> slot_draft_readback_pinned;

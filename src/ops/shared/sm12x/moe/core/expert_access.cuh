@@ -18,21 +18,24 @@ inline bool per_assignment_input(const ExpertActivationCalibration& cal) noexcep
 
 struct DeviceValidity {
     const std::int32_t* valid_columns = nullptr;
-    std::int32_t tokens_per_row       = 1;
-    const std::uint32_t* active_dev   = nullptr;
+    std::int32_t stride_per_row       = 1;
+    const std::int32_t* active_limit  = nullptr;
+    std::uint32_t active_offset       = 0;
 
 #if defined(__CUDACC__)
     __device__ __forceinline__ std::int32_t live_tokens(std::int32_t cap) const noexcept {
-        if (!active_dev) { return cap; }
-        const std::uint32_t a = *active_dev;
-        return a < static_cast<std::uint32_t>(cap) ? static_cast<std::int32_t>(a) : cap;
+        if (!active_limit) { return cap; }
+        const std::int32_t lim = *active_limit;
+        if (lim <= 0 || static_cast<std::uint32_t>(lim) <= active_offset) { return 0; }
+        const std::uint32_t rel = static_cast<std::uint32_t>(lim) - active_offset;
+        return rel < static_cast<std::uint32_t>(cap) ? static_cast<std::int32_t>(rel) : cap;
     }
 
     __device__ __forceinline__ bool is_valid(std::int32_t t, std::int32_t cap) const noexcept {
-        if (t >= live_tokens(cap)) { return false; }
+        if (t < 0 || t >= live_tokens(cap)) { return false; }
         if (!valid_columns) { return true; }
-        const std::int32_t row = t / tokens_per_row;
-        const std::int32_t col = t % tokens_per_row;
+        const std::int32_t row = t / stride_per_row;
+        const std::int32_t col = t % stride_per_row;
         return col < valid_columns[row];
     }
 #endif
@@ -43,8 +46,11 @@ inline DeviceValidity make_device_validity(const MoeExecOptions& opts) noexcept 
         opts.validity.valid_columns.data
             ? static_cast<const std::int32_t*>(opts.validity.valid_columns.data)
             : nullptr,
-        opts.validity.tokens_per_row,
-        opts.active_tokens_dev,
+        opts.validity.stride_per_row,
+        opts.validity.active_limit.data
+            ? static_cast<const std::int32_t*>(opts.validity.active_limit.data)
+            : nullptr,
+        opts.validity.active_offset,
     };
 }
 

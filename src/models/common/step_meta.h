@@ -55,22 +55,6 @@ struct StepMetaLayout {
                                               std::int32_t vocab_shard_rows);
 };
 
-// Fixed-offset region at offset 0 of `ragged_meta_dev` for RaggedBodyGraph captures.
-struct RaggedGraphMetaLayout {
-    std::int32_t max_tokens = 0;
-    std::int32_t max_seqs   = 2; // Always >= 2 so causal_paged_attention enters general ragged path
-    std::size_t p1d_off     = 0;
-    std::size_t p3d_off     = 0;
-    std::size_t cu_off      = 0;
-    std::size_t row_off     = 0;
-    std::size_t sst_off     = 0;
-    std::size_t dst_off     = 0;
-    std::size_t total_bytes = 0;
-
-    [[nodiscard]] static RaggedGraphMetaLayout build(std::int32_t max_graph_tokens,
-                                                     std::int32_t max_b);
-};
-
 // Deterministic byte offsets inside GpuStepContext::output_staging for tokens, counts, and logprobs.
 struct OutputStagingLayout {
     std::int32_t rows   = 0;

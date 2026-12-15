@@ -422,7 +422,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             dev_avail_for_ple =
                 (dev_ceil > dev_needed_without_ple) ? (dev_ceil - dev_needed_without_ple) : 0U;
 
-            const std::size_t host_reserve = config.memory.host_memory_reserve;
+            const std::size_t host_reserve = mem_planner->report().host_os_reserve_bytes;
             const std::size_t host_non_ple_node =
                 non_ple_host_bytes * std::max<std::uint32_t>(1U, node_info.local_ranks_on_node);
             host_avail_node =

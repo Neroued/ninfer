@@ -41,6 +41,11 @@ void append_u64(std::vector<std::byte>& buf, std::uint64_t v) {
     std::memcpy(buf.data() + off, &v, 8U);
 }
 
+void append_optional_size(std::vector<std::byte>& buf, std::optional<std::size_t> bytes) {
+    append_u8(buf, bytes.has_value() ? 1U : 0U);
+    append_u64(buf, bytes.value_or(0U));
+}
+
 void append_f64(std::vector<std::byte>& buf, double v) {
     std::uint64_t bits = 0;
     std::memcpy(&bits, &v, sizeof(bits));
@@ -72,6 +77,13 @@ std::uint64_t read_u64(std::span<const std::byte> b, std::size_t& pos) {
     std::memcpy(&v, b.data() + pos, 8U);
     pos += 8U;
     return v;
+}
+
+std::optional<std::size_t> read_optional_size(std::span<const std::byte> b, std::size_t& pos) {
+    const auto present = read_u8(b, pos);
+    if (present > 1U) throw std::runtime_error("invalid optional memory size flag");
+    const auto value = static_cast<std::size_t>(read_u64(b, pos));
+    return present ? std::optional{value} : std::nullopt;
 }
 
 double read_f64(std::span<const std::byte> b, std::size_t& pos) {
@@ -171,7 +183,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 4U;
+constexpr std::uint32_t kWorkerSpecVersion = 5U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -197,17 +209,17 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u8(buf, o.enable_warmup ? 1U : 0U);
     append_u8(buf, o.enable_prefix_cache ? 1U : 0U);
     append_u8(buf, o.enable_decode_overlap ? 1U : 0U);
-    append_f64(buf, o.memory.gpu_memory_utilization);
+    append_optional_size(buf, o.memory.device_headroom);
     append_u64(buf, static_cast<std::uint64_t>(o.memory.gpu_memory_budget));
     append_u64(buf, static_cast<std::uint64_t>(o.memory.kv_cache_budget));
     append_u32(buf, o.memory.min_kv_tokens);
     append_u8(buf, o.memory.host_cache_auto ? 1U : 0U);
     append_u64(buf, static_cast<std::uint64_t>(o.memory.host_cache_budget));
-    append_u64(buf, static_cast<std::uint64_t>(o.memory.host_memory_reserve));
+    append_optional_size(buf, o.memory.host_headroom);
     append_u8(buf, o.memory.expert_cache_auto ? 1U : 0U);
     append_u64(buf, static_cast<std::uint64_t>(o.memory.expert_cache_budget));
     append_u64(buf, static_cast<std::uint64_t>(o.memory.vision_memory_budget));
-    append_u64(buf, static_cast<std::uint64_t>(o.memory.media_cache_bytes));
+    append_optional_size(buf, o.memory.media_cache_bytes);
     append_str(buf, o.comm_backend);
     append_str(buf, o.moe_backend);
     append_str(buf, o.moe_decode_backend);
@@ -293,17 +305,17 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.enable_warmup               = (read_u8(bytes, pos) != 0U);
     o.enable_prefix_cache         = (read_u8(bytes, pos) != 0U);
     o.enable_decode_overlap       = (read_u8(bytes, pos) != 0U);
-    o.memory.gpu_memory_utilization = read_f64(bytes, pos);
+    o.memory.device_headroom      = read_optional_size(bytes, pos);
     o.memory.gpu_memory_budget    = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.kv_cache_budget      = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.min_kv_tokens        = read_u32(bytes, pos);
     o.memory.host_cache_auto      = (read_u8(bytes, pos) != 0U);
     o.memory.host_cache_budget    = static_cast<std::size_t>(read_u64(bytes, pos));
-    o.memory.host_memory_reserve  = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.host_headroom        = read_optional_size(bytes, pos);
     o.memory.expert_cache_auto    = (read_u8(bytes, pos) != 0U);
     o.memory.expert_cache_budget  = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.vision_memory_budget = static_cast<std::size_t>(read_u64(bytes, pos));
-    o.memory.media_cache_bytes    = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.media_cache_bytes    = read_optional_size(bytes, pos);
     o.comm_backend             = read_str(bytes, pos);
     o.moe_backend              = read_str(bytes, pos);
     o.moe_decode_backend       = read_str(bytes, pos);
@@ -383,8 +395,8 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--warmup", opt.enable_warmup ? "1" : "0");
     push("--prefix-reuse", opt.enable_prefix_cache ? "1" : "0");
     push("--overlap", opt.enable_decode_overlap ? "1" : "0");
-    if (opt.memory.gpu_memory_utilization > 0.0) {
-        push("--gpu-memory-utilization", std::to_string(opt.memory.gpu_memory_utilization));
+    if (opt.memory.device_headroom.has_value()) {
+        push("--device-headroom", std::to_string(*opt.memory.device_headroom));
     }
     if (opt.memory.gpu_memory_budget > 0U) {
         push("--gpu-memory-budget", std::to_string(opt.memory.gpu_memory_budget));
@@ -400,8 +412,8 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     } else if (opt.memory.host_cache_budget > 0U) {
         push("--host-cache-budget", std::to_string(opt.memory.host_cache_budget));
     }
-    if (opt.memory.host_memory_reserve > 0U) {
-        push("--host-memory-reserve", std::to_string(opt.memory.host_memory_reserve));
+    if (opt.memory.host_headroom.has_value()) {
+        push("--host-headroom", std::to_string(*opt.memory.host_headroom));
     }
     if (opt.memory.expert_cache_auto) {
         push("--expert-cache", "auto");
@@ -411,7 +423,9 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     if (opt.memory.vision_memory_budget > 0U) {
         push("--vision-memory-budget", std::to_string(opt.memory.vision_memory_budget));
     }
-    push("--media-cache", std::to_string(opt.memory.media_cache_bytes));
+    if (opt.memory.media_cache_bytes.has_value()) {
+        push("--media-cache", std::to_string(*opt.memory.media_cache_bytes));
+    }
     if (!opt.comm_backend.empty()) { push("--comm-backend", opt.comm_backend); }
     if (!opt.moe_backend.empty()) { push("--moe-backend", opt.moe_backend); }
     if (!opt.moe_decode_backend.empty() && opt.moe_decode_backend != "inherit") {

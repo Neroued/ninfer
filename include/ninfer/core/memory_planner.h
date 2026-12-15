@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -21,8 +22,9 @@ enum class MemoryAllocCategory : std::uint8_t {
 
 // Orthogonal user-facing memory policy (maps 1:1 to CLI flags and TOML [memory] table).
 struct MemoryPolicyConfig {
-    // Total process GPU memory ceiling (mutually exclusive; both 0 = auto).
-    double gpu_memory_utilization    = 0.0; // 0 = auto; otherwise in (0.0, 1.0]
+    // Absent uses the device profile. An explicit zero disables the target.
+    std::optional<std::size_t> device_headroom{};
+    std::optional<std::size_t> host_headroom{};
     std::size_t gpu_memory_budget    = 0;   // 0 = auto/unbounded; explicit total process GPU cap
 
     // L3 Unified Context Arena (Zone 3 Device) explicit cap (0 = auto fill remaining budget).
@@ -35,10 +37,6 @@ struct MemoryPolicyConfig {
     bool host_cache_auto             = false;
     std::size_t host_cache_budget    = 0;
 
-    // Minimum free /proc/meminfo MemAvailable preserved on host (0 = auto: clamp(3% * MemTotal, 2GiB, 6GiB)).
-    // Strictly protects Host RAM on discrete GPUs (0 bytes deducted from VRAM), and OS headroom on unified SoCs.
-    std::size_t host_memory_reserve  = 0;
-
     // Local MoE host-offload GPU ExpertCache (default 0 = off).
     bool expert_cache_auto           = false;
     std::size_t expert_cache_budget  = 0;
@@ -47,7 +45,7 @@ struct MemoryPolicyConfig {
     std::size_t vision_memory_budget = 0;
 
     // Rank-0 CPU media preprocess LRU cache (default 512 MiB; 0 = off).
-    std::size_t media_cache_bytes    = std::size_t{512} << 20;
+    std::optional<std::size_t> media_cache_bytes{};
 
     // Validates orthogonality & range invariants; throws std::invalid_argument on conflict.
     void validate() const;
@@ -57,7 +55,7 @@ struct MemoryPolicyConfig {
     }
 };
 
-// Physics-derived specification of CUDA/CoreX graphs to be pre-captured during startup warmup.
+// Specification of execution graphs to be pre-captured during startup warmup.
 struct GraphCaptureMemorySpec {
     bool enabled                           = false;
     std::uint32_t local_layers             = 0;

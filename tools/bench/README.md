@@ -20,7 +20,7 @@ python3 -m tools.bench.serve \
   --artifact /home/neroued/ninfer/out/qwen4_35b_a3b.ninfer \
   --kv-quant fp8 --gdn-state-dtype fp32 \
   --speculative dflash --draft-tokens 7 --proposal-head full \
-  --prefill-chunk 4096 --gpu-memory-utilization 0.85
+  --prefill-chunk 4096 --device-headroom 4G
 ```
 
 Full milestone release campaign (`release`, 4 suites: `context`, `agentic`, `batch`, `saturation`):
@@ -32,7 +32,7 @@ python3 -m tools.bench.serve \
   --artifact /home/neroued/ninfer/out/qwen4_35b_a3b.ninfer \
   --kv-quant fp8 --gdn-state-dtype fp32 \
   --speculative dflash --draft-tokens 7 --proposal-head full \
-  --prefill-chunk 4096 --gpu-memory-utilization 0.85
+  --prefill-chunk 4096 --device-headroom 4G
 ```
 
 ### External Endpoint Mode (`--url`)

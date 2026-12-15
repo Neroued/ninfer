@@ -49,16 +49,6 @@ std::string fmt_signed_mib(std::int64_t bytes) {
 } // namespace
 
 void MemoryPolicyConfig::validate() const {
-    if (gpu_memory_utilization < 0.0 || gpu_memory_utilization > 1.0 ||
-        !std::isfinite(gpu_memory_utilization)) {
-        throw std::invalid_argument(
-            "MemoryPolicyConfig: gpu_memory_utilization must be 0 (auto) or in (0, 1]");
-    }
-    if (gpu_memory_utilization > 0.0 && gpu_memory_budget > 0U) {
-        throw std::invalid_argument(
-            "MemoryPolicyConfig: --gpu-memory-utilization and --gpu-memory-budget are mutually "
-            "exclusive");
-    }
     if (host_cache_auto && host_cache_budget > 0U) {
         throw std::invalid_argument(
             "MemoryPolicyConfig: host_cache_auto and explicit host_cache_budget are mutually "
@@ -170,10 +160,10 @@ StartupMemoryPlanner::StartupMemoryPlanner(DeviceMemorySnapshot initial_snapshot
     report_.physical_host_total      = initial_.system_total_bytes;
     report_.initial_device_available = initial_.available_bytes();
     report_.initial_host_available   = initial_.system_available_bytes;
-    report_.host_os_reserve_bytes    = (policy_.host_memory_reserve > 0U)
-                                           ? policy_.host_memory_reserve
-                                           : auto_host_os_reserve(initial_.system_total_bytes);
-    report_.node_media_cache_bytes   = owns_node_media_cache ? policy_.media_cache_bytes : 0U;
+    report_.host_os_reserve_bytes = policy_.host_headroom.value_or(
+        auto_host_os_reserve(initial_.system_total_bytes));
+    report_.node_media_cache_bytes =
+        owns_node_media_cache ? policy_.media_cache_bytes.value_or(512U * kMiB) : 0U;
 
     // Node-wide Host RAM budget divided fairly across local ranks on this host.
     const std::size_t node_host_reserved =
@@ -192,10 +182,6 @@ StartupMemoryPlanner::StartupMemoryPlanner(DeviceMemorySnapshot initial_snapshot
     std::size_t req_ceiling = phys_dev_cap;
     if (policy_.gpu_memory_budget > 0U) {
         req_ceiling = policy_.gpu_memory_budget;
-    } else if (policy_.gpu_memory_utilization > 0.0) {
-        req_ceiling = static_cast<std::size_t>(
-            std::floor(static_cast<double>(report_.physical_device_total) *
-                       policy_.gpu_memory_utilization));
     }
     report_.requested_device_ceiling = req_ceiling;
     if (req_ceiling > phys_dev_cap) {
@@ -206,7 +192,8 @@ StartupMemoryPlanner::StartupMemoryPlanner(DeviceMemorySnapshot initial_snapshot
         report_.ceiling_clamped_by_available = false;
     }
 
-    report_.safety_margin_bytes = auto_device_safety_margin(report_.physical_device_total, initial_.shared_physical_memory);
+    report_.safety_margin_bytes = policy_.device_headroom.value_or(
+        auto_device_safety_margin(report_.physical_device_total, initial_.shared_physical_memory));
 }
 
 void StartupMemoryPlanner::record_device_alloc(MemoryAllocCategory cat, std::size_t bytes) noexcept {
@@ -350,7 +337,7 @@ Zone3PlanResult StartupMemoryPlanner::plan_zone3(DeviceMemorySnapshot pre_zone3,
                 << ", graph_reserve=" << fmt_mib(graph_res)
                 << ", deficit=" << policy_.kv_cache_budget - raw_zone3_dev
                 << " bytes); reduce --kv-cache-budget or raise "
-                   "--gpu-memory-utilization/--gpu-memory-budget";
+                   "--gpu-memory-budget";
             throw std::runtime_error(oss.str());
         }
         target_zone3_dev = policy_.kv_cache_budget;

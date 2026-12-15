@@ -104,7 +104,7 @@ def check_vram_headroom(
         raise RuntimeError(
             f"Pre-flight VRAM guard triggered: discrete GPU has only {free_mib:.1f} MiB free "
             f"after warmup (< 512 MiB threshold), risking WDDM/driver sysmem fallback and half-speed "
-            f"results. Pass --gpu-memory-utilization 0.85 (or --allow-low-vram-headroom to override)."
+            f"results. Pass --device-headroom 4G (or --allow-low-vram-headroom to override)."
         )
     return status
 

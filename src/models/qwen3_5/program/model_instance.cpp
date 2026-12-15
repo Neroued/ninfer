@@ -99,7 +99,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
 
     if (config.enable_vision && model_cfg.vision.has_value()) {
         mm_preprocessor = make_qwen35_multimodal_preprocessor(
-            model_cfg, ctx_layout, tok, vision_store, config.memory.media_cache_bytes,
+            model_cfg, ctx_layout, tok, vision_store, mem_planner->report().node_media_cache_bytes,
             vision_pool_plan.max_unit_features);
     }
 }

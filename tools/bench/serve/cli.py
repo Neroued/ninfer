@@ -131,10 +131,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--graph", type=int, choices=(0, 1), default=1, help="Enable CUDA Graph (default: 1)")
     p.add_argument("--overlap", type=int, choices=(0, 1), default=1, help="Enable decode overlap (default: 1)")
+    p.add_argument("--gpu-memory-budget", help="Explicit process GPU memory ceiling")
     p.add_argument(
-        "--gpu-memory-utilization",
+        "--device-headroom",
         default="auto",
-        help="GPU memory ceiling ratio in (0,1] or auto (default: auto; use 0.85 on desktop 5090)",
+        help="Target free device memory (default auto, 0 disables)",
     )
     p.add_argument(
         "--allow-low-vram-headroom",
@@ -259,13 +260,15 @@ def _build_serve_cmd(
         str(args.graph),
         "--overlap",
         str(args.overlap),
-        "--gpu-memory-utilization",
-        str(args.gpu_memory_utilization),
+        "--device-headroom",
+        str(args.device_headroom),
         "--vision",
         "0",
         "--status-interval",
         "0",
     ]
+    if args.gpu_memory_budget is not None:
+        cmd.extend(["--gpu-memory-budget", args.gpu_memory_budget])
     if args.model:
         cmd.extend(["--model", str(args.model)])
     if speculative != "none":

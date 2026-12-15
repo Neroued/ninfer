@@ -1,3 +1,4 @@
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
 #include "decode_graph.h"
@@ -57,6 +58,27 @@ void d2h_sync(void* dst, const void* src, std::size_t bytes) {
     CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
 }
 
+void check_columns(const std::vector<std::uint16_t>& got, const DeviceBuffer& lse,
+                   AttentionHeadGeometry g, int width, const std::vector<int>& valid) {
+    std::vector<float> logs(lse.size() / sizeof(float));
+    if (!logs.empty()) { d2h_sync(logs.data(), lse.data(), lse.size()); }
+    for (std::size_t b = 0; b < valid.size(); ++b) {
+        const auto row = b * width * g.query_heads;
+        const auto end = row + valid[b] * g.query_heads;
+        const auto stop = row + width * g.query_heads;
+        CHECK(std::all_of(got.begin() + row * g.head_dim, got.begin() + end * g.head_dim,
+                          [](auto x) { return std::isfinite(bf16_bits_to_float(x)); }));
+        CHECK(std::all_of(got.begin() + end * g.head_dim, got.begin() + stop * g.head_dim,
+                          [](auto x) { return x == 0; }));
+        if (!logs.empty()) {
+            CHECK(std::all_of(logs.begin() + row, logs.begin() + end,
+                              [](float x) { return std::isfinite(x); }));
+            CHECK(std::all_of(logs.begin() + end, logs.begin() + stop,
+                              [](float x) { return x == -INFINITY; }));
+        }
+    }
+}
+
 void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std::uint32_t window,
                          std::uint32_t cap, CyclicWindowMode mode, bool v_is_f16,
                          std::int32_t T, const std::vector<std::int32_t>& ctx_lens,
@@ -80,7 +102,7 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
         static_cast<std::size_t>(g.head_dim) * padded_cap * g.kv_heads;
     const std::size_t field_bytes = ((field_elems * 2 + 255U) / 256U) * 256U;
     const std::size_t img_bytes   = field_bytes * 4;
-    std::vector<std::uint8_t> h_arena(static_cast<std::size_t>(B) * img_bytes, 0);
+    std::vector<std::uint8_t> h_arena(static_cast<std::size_t>(B) * img_bytes, test_poison::kU8AllOnes);
     std::vector<std::int64_t> h_src_offs(static_cast<std::size_t>(B));
     std::vector<std::vector<std::uint16_t>> h_rk(static_cast<std::size_t>(B)),
         h_rv(static_cast<std::size_t>(B));
@@ -93,7 +115,17 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
         h_src_offs[static_cast<std::size_t>(b)] = static_cast<std::int64_t>(slot_idx) * img_bytes;
         h_rk[static_cast<std::size_t>(b)].resize(field_elems);
         h_rv[static_cast<std::size_t>(b)].resize(field_elems);
+        for (int t = valids[b]; t < T; ++t) {
+            const auto off = (b * T + t) * g.kv_heads * g.head_dim;
+            std::fill_n(hqk.begin() + off, g.kv_heads * g.head_dim, test_poison::kBf16QuietNaN);
+            std::fill_n(hqv.begin() + off, g.kv_heads * g.head_dim, test_poison::kBf16QuietNaN);
+        }
         for (std::size_t i = 0; i < field_elems; ++i) {
+            const auto slot = (i / g.head_dim) % padded_cap;
+            if (!valids[b] || slot >= cap || slot >= static_cast<unsigned>(ctx_lens[b])) {
+                h_rk[b][i] = h_rv[b][i] = test_poison::kBf16QuietNaN;
+                continue;
+            }
             h_rk[static_cast<std::size_t>(b)][i] = float_to_bf16_bits_rn(
                 uniform_f32(i, seed + 10 + static_cast<std::uint64_t>(b), -0.7F, 0.7F));
             const float vf = uniform_f32(i, seed + 100 + static_cast<std::uint64_t>(b), -0.7F, 0.7F);
@@ -109,6 +141,9 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
 
     DeviceBuffer d_arena(dev.device_id(), h_arena.size());
     h2d_sync(d_arena.data(), h_arena.data(), h_arena.size());
+    for (int b = 0; b < B; ++b) {
+        if (!valids[b]) { h_src_offs[b] = -1; }
+    }
     auto d_src_offs = upload_i64(dev, {B}, h_src_offs);
 
     CyclicKvRingView ring{
@@ -173,6 +208,9 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
         opts.lse_out = &dlse;
     }
 
+    test_poison::poison_bf16_qnan(out_canary.span(), cuda_stream_of(exec));
+    test_poison::poison_f32_qnan(dlse_buf, cuda_stream_of(exec));
+    test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
     cyclic_sliding_window_attention(dq.tensor, dqk.tensor, dqv.tensor, anchor, dval.tensor, g,
                                     window, mode, ring, ws, dout, exec, opts);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
@@ -180,6 +218,7 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
 
     std::vector<std::uint16_t> got(q_el);
     d2h_sync(got.data(), dout.data, q_el * 2);
+    check_columns(got, dlse_buf, g, T, valids);
 
     const std::size_t q_per_b  = static_cast<std::size_t>(g.head_dim) * g.query_heads * T;
     const std::size_t kv_per_b = static_cast<std::size_t>(g.head_dim) * g.kv_heads * T;
@@ -201,13 +240,6 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
         CHECK(err.max_abs < 8e-3);
         CHECK(err.rel_l2 < 4e-3);
 
-        const std::int32_t V = valids[static_cast<std::size_t>(b)];
-        std::uint16_t tail_or = 0;
-        for (std::size_t i = static_cast<std::size_t>(V) * g.query_heads * g.head_dim; i < q_per_b;
-             ++i) {
-            tail_or |= got_b[i];
-        }
-        CHECK(tail_or == 0);
     }
 }
 
@@ -215,6 +247,10 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
 
 TEST_CASE("cyclic_sliding_window_attention matches FP64 across Symmetric, Causal, BlockWide, wrap-around, and Tier 2") {
     DeviceContext dev(0);
+    for (auto mode : {CyclicWindowMode::Symmetric, CyclicWindowMode::Causal, CyclicWindowMode::BlockWide}) {
+        run_cyclic_swa_case(dev, {128, 16, 4}, 129, 129, mode, false, 4,
+                            {0, 0, 65, 131}, {0, 1, 3, 4}, true, 200);
+    }
     run_cyclic_swa_case(dev, {128, 32, 8}, 2048, 2048, CyclicWindowMode::Symmetric, true, 8,
                         {0, 65, 2048, 3500}, {4, 8, 0, 5}, true, 201);
     run_cyclic_swa_case(dev, {128, 16, 4}, 2048, 2048, CyclicWindowMode::Symmetric, false, 4,
@@ -251,7 +287,7 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
     const std::size_t page_bytes  = plane_bytes * 2;
     const std::uint32_t total_phys_pages = static_cast<std::uint32_t>(B) * max_pages;
 
-    std::vector<std::uint8_t> h_arena(static_cast<std::size_t>(total_phys_pages) * page_bytes, 0);
+    std::vector<std::uint8_t> h_arena(static_cast<std::size_t>(total_phys_pages) * page_bytes, test_poison::kU8AllOnes);
     std::vector<std::int32_t> h_pt(static_cast<std::size_t>(B) * max_pages, 0);
     std::vector<std::vector<std::uint16_t>> logical_k(B), logical_v(B);
 
@@ -326,12 +362,17 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
     DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
     WorkspaceArena ws(ws_buf.span());
 
+    DeviceBuffer logs(dev.device_id(), B * T * g.query_heads * sizeof(float));
+    Tensor lse(logs.span(), DType::FP32, {g.query_heads, T, B});
+    AttentionMathOptions opts{};
+    opts.lse_out = &lse;
+
     // Capture ONE single CUDA Graph 鈥?replay across wildly varying context lengths (0 -> 4096)
     // with ZERO graph patching and ZERO recapture!
     DecodeGraphDefinition def;
     def.capture(cuda_stream_of(exec), [&] {
         context_query_attention(dq.tensor, dqk.tensor, dqv.tensor, dlens.tensor, dval.tensor,
-                                dtbl.tensor, g, track, 0, ws, dout, exec, {}, false);
+                                dtbl.tensor, g, track, 0, ws, dout, exec, opts, false);
     });
     DecodeGraphExecutable graph_exec;
     graph_exec.instantiate(def);
@@ -352,12 +393,33 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
     for (std::size_t step = 0; step < len_steps.size(); ++step) {
         h2d_sync(dlens.tensor.data, len_steps[step].data(), B * sizeof(std::int32_t));
         h2d_sync(dval.tensor.data, val_steps[step].data(), B * sizeof(std::int32_t));
-        graph_exec.launch(cuda_stream_of(exec));
+        const auto stream = cuda_stream_of(exec);
+        test_poison::poison_bf16_qnan(out_canary.span(), stream);
+        test_poison::poison_f32_qnan(logs, stream);
+        test_poison::poison_u8_ff(ws_buf, stream);
+        auto pages = h_pt;
+        h2d_sync(d_arena.data(), h_arena.data(), h_arena.size());
+        for (int b = 0; b < B; ++b) {
+            const unsigned length = val_steps[step][b] ? len_steps[step][b] : 0;
+            const auto page = b * max_pages + length / block_tokens;
+            const unsigned tail = length % block_tokens;
+            if (tail) {
+                auto* base = d_arena.data() + static_cast<std::size_t>(pages[page]) * 256;
+                for (int h = 0; h < 2 * g.kv_heads; ++h) {
+                    const auto offset = (h * block_tokens + tail) * g.head_dim * 2;
+                    test_poison::poison_bf16_qnan(base + offset, (block_tokens - tail) * g.head_dim * 2, stream);
+                }
+            }
+            std::fill(pages.begin() + page + (tail != 0), pages.begin() + (b + 1) * max_pages, -1);
+        }
+        h2d_sync(d_pt.tensor.data, pages.data(), d_pt.buf.size());
+        graph_exec.launch(stream);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(out_canary.verify_guards());
 
         std::vector<std::uint16_t> got(q_el);
         d2h_sync(got.data(), dout.data, q_el * 2);
+        check_columns(got, logs, g, T, val_steps[step]);
         for (std::int32_t b = 0; b < B; ++b) {
             std::vector<double> ref_out;
             reference_context_query_sequence_f64(
@@ -494,6 +556,7 @@ TEST_CASE("Large ContextQ and cyclic graphs redistribute skew and clear padded s
             val.buf.copy_from_host(valid.data(), B * sizeof(int));
             memset_sync(out.data, 0xff, got.size() * 2);
             memset_sync(lb.data(), 0xff, n * sizeof(float));
+            test_poison::poison_u8_ff(tmp.span(), cuda_stream_of(exec));
             graph.launch(cuda_stream_of(exec));
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d2h_sync(got.data(), out.data, got.size() * 2);

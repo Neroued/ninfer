@@ -46,7 +46,7 @@ __device__ void sort_long_work(Item* work, int count, Key key) {
 
 __global__ void build_ragged_plan_kernel(
     const std::int32_t* __restrict__ cu_seqlens, const std::int32_t* __restrict__ table_rows,
-    const std::int32_t* __restrict__ positions, int num_seqs, int total_tokens, int br, int window,
+    const std::int32_t* __restrict__ positions, int num_seqs, bool unit_short, int br, int window,
     int extra, int cap, std::int32_t* __restrict__ hdr, RaggedShortSegDesc* __restrict__ short_segs,
     RaggedLongTileDesc* __restrict__ tiles, RaggedLongWorkItem* __restrict__ work) {
     constexpr int bc = 64;
@@ -61,11 +61,16 @@ __global__ void build_ragged_plan_kernel(
     for (int s = tid; s < num_seqs; s += blockDim.x) {
         const int begin = cu_seqlens[s];
         const int end   = cu_seqlens[s + 1];
-        if (begin < 0 || end <= begin || end > total_tokens) { continue; }
+        if (end == begin) { continue; }
         const int len = end - begin;
         const int tr  = table_rows[s];
         if (len <= kRaggedShortCap) {
-            short_segs[atomicAdd(&n_short, 1)] = {begin, len, tr, 0};
+            if (unit_short) {
+                const int base = atomicAdd(&n_short, len);
+                for (int i = 0; i < len; ++i) { short_segs[base + i] = {begin + i, 1, tr, 0}; }
+            } else {
+                short_segs[atomicAdd(&n_short, 1)] = {begin, len, tr, 0};
+            }
         } else {
             const int nt   = common::div_up(len, br);
             const int base = atomicAdd(&n_long, nt);
@@ -141,7 +146,6 @@ __global__ void causal_ragged_general_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     if (tidx >= hdr[1] || qh >= q_heads) { return; }
     const auto desc = tiles[tidx];
-    if (desc.q_start < 0) { return; }
 
     const int grp     = q_heads / kv_heads;
     const int kv_head = qh / grp;
@@ -447,29 +451,22 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     auto* work         = reinterpret_cast<RaggedLongWorkItem*>(ws_raw + layout.work_offset);
     auto* p_raw        = ws_raw + layout.partial_offset;
     const auto p_avail = ws_bytes - layout.partial_offset;
+
+    const bool has_long = batch.max_seqlen > kRaggedShortCap;
+    // Segments can be empty. If the remaining tokens fit one per descriptor,
+    // use the decode schedule and let the plan split any multi-token segment.
+    const int short_tokens = has_long ? batch.total_tokens - batch.max_seqlen : batch.total_tokens;
+    const int eff_short_b = std::min(batch.num_seqs - static_cast<int>(has_long), short_tokens);
+    const bool unit_short = has_long && short_tokens == eff_short_b;
     build_ragged_plan_kernel<<<1, 256, 0, stream>>>(
-        cu_p, tbl_p, pos_p, batch.num_seqs, batch.total_tokens, long_tile_r, mod.sliding_window,
+        cu_p, tbl_p, pos_p, batch.num_seqs, unit_short, long_tile_r, mod.sliding_window,
         layout.extra, policy.tiled_max_splits, hdr, short_segs, long_tiles, work);
     CUDA_CHECK(cudaGetLastError());
 
-    const bool has_long  = (batch.max_seqlen == 0 || batch.max_seqlen > kRaggedShortCap);
-    const bool has_short = !has_long || batch.max_seqlen == 0 ||
-                           (batch.num_seqs > 1 && batch.total_tokens > batch.max_seqlen);
-    const int max_other_seq =
-        (has_long && batch.max_seqlen > 0 && batch.num_seqs >= 2)
-            ? ((batch.total_tokens - batch.max_seqlen) - (batch.num_seqs - 2))
-            : kRaggedShortCap;
-
-    if (has_short) {
-        int max_short_w = std::min(kRaggedShortCap, batch.total_tokens);
-        if (!has_long && batch.max_seqlen > 0) {
-            max_short_w = batch.max_seqlen;
-        } else if (has_long && batch.max_seqlen > 0 && batch.num_seqs >= 2) {
-            max_short_w = std::clamp(max_other_seq, 1, kRaggedShortCap);
-        }
-        const int eff_short_b = (has_long && batch.max_seqlen > 0)
-                                    ? std::max(1, std::min(batch.num_seqs - 1, max_short))
-                                    : std::max(1, max_short);
+    if (short_tokens > 0) {
+        const int max_short_w = !has_long ? batch.max_seqlen
+                              : unit_short ? 1
+                                           : std::min(short_tokens, kRaggedShortCap);
         const auto schedule =
             tier1_ok ? common::plan_causal_grouped_schedule : common::plan_causal_general_schedule;
         const auto plan  = schedule(policy, geom, v_ops.kv.codec, eff_short_b, max_short_w, sms);

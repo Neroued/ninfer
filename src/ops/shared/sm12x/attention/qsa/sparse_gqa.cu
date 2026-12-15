@@ -260,8 +260,13 @@ __device__ __forceinline__ void qsa_stage_kv_async(
                     static_cast<std::size_t>(hkv) * bt + static_cast<std::uint32_t>(tok0_arr[tid]);
                 sp = page_ptrs[tid] + scale_off + sr0 * 2U;
             }
+            // Union masks contain one byte per token. Selected blocks and tails
+            // are prefixes, so the highest nonzero byte gives the live length.
+            const int rows = is_union_mask
+                                 ? 4 - (__clz(reinterpret_cast<const unsigned*>(row_mask_or_len)[tid]) >> 3)
+                                 : row_mask_or_len[tid];
             common::cp_async_zfill<8, Cache::ca>(
-                static_cast<std::uint8_t*>(sm_sc) + tid * 8, sp, ok ? 8 : 0);
+                static_cast<std::uint8_t*>(sm_sc) + tid * 8, sp, ok ? 2 * rows : 0);
         }
     } else if constexpr (kPlaneIsNvfp4<Codec, IsValue>()) {
         constexpr int kVecs = N * (kD / 32); // N * 8
@@ -343,27 +348,8 @@ __device__ __forceinline__ void qsa_expand_kv_from_raw(
         const auto* sc_u8    = static_cast<const std::uint8_t*>(sm_sc);
 #pragma unroll
         for (int row = warp; row < N; row += kWarps) {
-            const int sc_i = static_cast<int>(sc_u8[row * 2 + half]);
-            int4 dec;
-            if (sc_i >= 103 && sc_i <= 142) {
-                const __half mult =
-                    __float2half_rn(__uint_as_float(static_cast<unsigned>(sc_i) << 23));
-                dec = common::fp8_dequant_f16x8_scaled(kv_raw_src + row * kD + col8, mult);
-            } else {
-                const int primary = min(142, max(113, sc_i));
-                const __half first =
-                    __ushort_as_half(static_cast<unsigned short>((primary - 112) << 10));
-                dec = common::fp8_dequant_f16x8_scaled(kv_raw_src + row * kD + col8, first);
-                if (sc_i != primary) {
-                    const int residual = min(15, max(-24, sc_i - primary));
-                    const __half sec =
-                        __float2half_rn(__uint_as_float(static_cast<unsigned>(residual + 127) << 23));
-                    const __half2 res_mul = __halves2half2(sec, sec);
-                    auto* pairs           = reinterpret_cast<__half2*>(&dec);
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) { pairs[p] = __hmul2(pairs[p], res_mul); }
-                }
-            }
+            const int4 dec = common::fp8_dequant_f16x8(kv_raw_src + row * kD + col8,
+                                                        sc_u8[row * 2 + half]);
             common::store_vec(kv_dec_dst + row * kD + common::swizzle_xor_64(row, col8), dec);
         }
     } else if constexpr (kPlaneIsNvfp4<Codec, IsValue>()) {
@@ -645,8 +631,7 @@ __global__ void qsa_build_split_pool_kernel(const __grid_constant__ QsaSparseGqa
     int first = 0;
     int sum   = 0;
     for (int q = tid; q < Q; q += blockDim.x) {
-        const int b      = qsa_blocks(a, q);
-        const int blocks = qsa_valid(a, q) ? b : -1;
+        const int blocks = qsa_valid(a, q) ? qsa_blocks(a, q) : -1;
         if (q == tid) {
             first = blocks;
         } else {
@@ -767,8 +752,22 @@ __device__ __forceinline__ void qsa_visit_workers(const QsaSparseGqaLaunchArgs& 
             __syncthreads();
         }
     } else {
+        // Invalid queries have no split workers. The pool reserves at least Q slots,
+        // so the first Q CTAs per KV head also own the masked output columns.
+        const int hkv = blockIdx.x % a.geom.kv_heads;
+        if (a.valid_cols) {
+            const int q = blockIdx.x / a.geom.kv_heads;
+            if (q < a.batch * a.tokens && !qsa_valid(a, q)) {
+                const int group = a.geom.query_heads / a.geom.kv_heads;
+                const auto h = static_cast<std::int64_t>(q) * a.geom.query_heads + hkv * group;
+                auto* dst = static_cast<__nv_bfloat16*>(a.out) + h * kQsaHeadDim;
+                for (int i = threadIdx.x; i < group * (kQsaHeadDim / 8); i += blockDim.x) {
+                    common::store_vec(dst + i * 8, make_uint4(0, 0, 0, 0));
+                }
+            }
+        }
         const auto w = qsa_pool_worker(a);
-        if (w.batch >= 0) { body(w, blockIdx.x % a.geom.kv_heads); }
+        if (w.batch >= 0) { body(w, hkv); }
     }
     if (!threadIdx.x) { pdl::trigger_dependents(); }
 }
@@ -1894,8 +1893,16 @@ __global__ __launch_bounds__(256) void qsa_classify_union_tiles_kernel(
         q_start = seg * a.tokens + t0;
         q_count = max(0, min(8, lim - t0));
         if (!tid) { tile.table_row = q_count ? a.table_rows[seg] : 0; }
-        if (a.union_counts && tid >= q_count && tid < min(8, a.tokens - t0)) {
-            a.union_counts[q_start + tid] = 0;
+        // Each classifier warp owns one column, including padding excluded from
+        // both the union tile and its compact fallback list.
+        if (m >= q_count && m < min(8, a.tokens - t0)) {
+            const int q = q_start + m;
+            if (!lane && a.union_counts) { a.union_counts[q] = 0; }
+            auto* dst = static_cast<__nv_bfloat16*>(a.out) +
+                        static_cast<std::int64_t>(q) * a.geom.query_heads * kQsaHeadDim;
+            for (int h = 0; h < a.geom.query_heads; ++h) {
+                common::store_vec(dst + h * kQsaHeadDim + lane * 8, make_uint4(0, 0, 0, 0));
+            }
         }
     }
     if (!tid) {

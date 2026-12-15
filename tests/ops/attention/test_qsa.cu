@@ -1,3 +1,4 @@
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/buffer.h"
@@ -95,7 +96,11 @@ OwnedPagedMain make_main_track(const DeviceContext& dev, std::int32_t Hkv,
     const std::uint32_t tot  = static_cast<std::uint32_t>(num_rows) * max_pages;
 
     DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(tot) * pb);
-    memset_sync(arena.data(), 0, arena.span().bytes);
+    if (has_sc) {
+        test_poison::poison_u8_ff(arena, cuda_stream_of(dev.execution_view()));
+    } else {
+        test_poison::poison_bf16_qnan(arena, cuda_stream_of(dev.execution_view()));
+    }
 
     std::vector<std::int32_t> h_pt(tot);
     std::vector<std::uint64_t> phys_offs(tot);
@@ -163,7 +168,7 @@ OwnedIndexBf16 make_qsa_index_track(const DeviceContext& dev, std::int32_t num_r
     const std::size_t pb    = align256(16U * 128U * 2U);
     const std::uint32_t tot = static_cast<std::uint32_t>(num_rows) * max_pages;
     DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(tot) * pb);
-    memset_sync(arena.data(), 0, arena.span().bytes);
+    test_poison::poison_bf16_qnan(arena, cuda_stream_of(dev.execution_view()));
 
     std::vector<std::int32_t> h_pt(tot);
     std::vector<std::uint64_t> phys_offs(tot);
@@ -203,7 +208,7 @@ OwnedTailState make_tail_state(const DeviceContext& dev, std::int32_t num_seqs,
     const std::size_t rope_b = align256(3U * 4U);
     const std::size_t img_b  = raw_b + rope_b;
     DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(num_seqs) * img_b);
-    memset_sync(arena.data(), 0, arena.span().bytes);
+    test_poison::poison_bf16_qnan(arena, cuda_stream_of(dev.execution_view()));
 
     std::vector<std::int64_t> src(num_seqs), dst(num_seqs);
     for (int s = 0; s < num_seqs; ++s) {
@@ -392,15 +397,45 @@ TEST_CASE("qsa_prepare + qsa_tail_extract: multi-step block boundary, 3D M-RoPE,
                                 Tensor(rec_r_b.span(), DType::I32, {3, T, B}),
                                 Tensor(roff_b.span(), DType::I32, {B})};
 
-    qsa_prepare(proj, params, Tensor(pos_b.span(), DType::I32, {T, B}),
-                Tensor(val_b.span(), DType::I32, {B}), Tensor(tr_b.span(), DType::I32, {B}),
-                Tensor(rope_b.span(), DType::I32, {T, 3, B}), tail_a.view, main_tr.track,
-                index_tr.track, 0, rec_w, q_t, iq_t, exec);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    test_poison::poison_bf16_qnan(rec_k_b, stream);
+    test_poison::poison_u8_ff(rec_r_b, stream);
+    const int live = T + h_valid[1];
+    auto prepare = [&] {
+        qsa_prepare(proj, params, Tensor(pos_b.span(), DType::I32, {T, B}),
+                    Tensor(val_b.span(), DType::I32, {B}), Tensor(tr_b.span(), DType::I32, {B}),
+                    Tensor(rope_b.span(), DType::I32, {T, 3, B}), tail_a.view, main_tr.track,
+                    index_tr.track, 0, rec_w, q_t, iq_t, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    };
+    // No active queries. Raw records and both paged tracks are state, while Q/IQ
+    // are dense outputs even in the exact-alias mode.
+    CUDA_CHECK(cudaMemsetAsync(val_b.data(), 0, val_b.size(), stream));
+    test_poison::poison_bf16_qnan(pq_b, stream);
+    test_poison::poison_bf16_qnan(piq_b, stream);
+    prepare();
+    auto check_words = [](const DeviceBuffer& buf, std::uint16_t expected) {
+        std::vector<std::uint16_t> data(buf.size() / 2);
+        d2h_sync(data.data(), buf.data(), buf.size());
+        CHECK(std::all_of(data.begin(), data.end(), [=](auto x) { return x == expected; }));
+    };
+    check_words(pq_b, 0);
+    check_words(piq_b, 0);
+    check_words(main_tr.arena, test_poison::kBf16QuietNaN);
+    check_words(index_tr.arena, test_poison::kBf16QuietNaN);
+    check_words(rec_k_b, test_poison::kBf16QuietNaN);
+    check_words(rec_r_b, 0xFFFF);
+    h2d_sync(val_b.data(), h_valid.data(), val_b.size());
+    h2d_sync(pq_b.data(), h_pq.data(), live * Hq * 512);
+    h2d_sync(piq_b.data(), h_piq.data(), live * 1024);
+    test_poison::poison_bf16_qnan(pq_b.data() + live * Hq * 512, (T * B - live) * Hq * 512, stream);
+    test_poison::poison_bf16_qnan(piq_b.data() + live * 1024, (T * B - live) * 1024, stream);
+    prepare();
 
     std::vector<std::uint16_t> got_q(h_pq.size()), got_iq(h_piq.size());
     d2h_sync(got_q.data(), pq_b.data(), pq_b.span().bytes);
     d2h_sync(got_iq.data(), piq_b.data(), piq_b.span().bytes);
+    CHECK(std::all_of(got_q.begin() + live * Hq * 256, got_q.end(), [](auto x) { return x == 0; }));
+    CHECK(std::all_of(got_iq.begin() + live * 512, got_iq.end(), [](auto x) { return x == 0; }));
     std::vector<std::uint8_t> h_idx_arena(index_tr.arena.span().bytes);
     d2h_sync(h_idx_arena.data(), index_tr.arena.data(), h_idx_arena.size());
 
@@ -472,6 +507,9 @@ TEST_CASE("qsa_prepare + qsa_tail_extract: multi-step block boundary, 3D M-RoPE,
     std::vector<std::int32_t> h_rec_r(B * T * 3);
     d2h_sync(h_rec_k.data(), rec_k_b.data(), rec_k_b.span().bytes);
     d2h_sync(h_rec_r.data(), rec_r_b.data(), rec_r_b.span().bytes);
+    CHECK(std::all_of(h_rec_k.begin() + live * 128, h_rec_k.end(),
+                      [](auto x) { return x == test_poison::kBf16QuietNaN; }));
+    CHECK(std::all_of(h_rec_r.begin() + live * 3, h_rec_r.end(), [](auto x) { return x == -1; }));
 
     for (int b = 0; b < B; ++b) {
         std::vector<std::uint16_t> ref_raw;
@@ -488,6 +526,33 @@ TEST_CASE("qsa_prepare + qsa_tail_extract: multi-step block boundary, 3D M-RoPE,
         for (std::size_t i = 0; i < ref_raw.size(); ++i) { CHECK(got_raw[i] == ref_raw[i]); }
         for (int ax = 0; ax < 3; ++ax) { CHECK(got_rp[ax] == ref_rp[ax]); }
     }
+
+    // A compact batch with an empty first segment. Tail extraction must retain
+    // its prior image, and the second segment starts at column zero.
+    constexpr int N = 3;
+    const int cu[] = {0, 0, N};
+    const int pos[] = {0, 1, 2};
+    DeviceBuffer cu_b(dev.device_id(), sizeof(cu));
+    h2d_sync(cu_b.data(), cu, sizeof(cu));
+    h2d_sync(pos_b.data(), pos, sizeof(pos));
+    RaggedBatchView rb{Tensor(cu_b.span(), DType::I32, {B + 1}),
+                       Tensor(tr_b.span(), DType::I32, {B}), Tensor(pos_b.span(), DType::I32, {N}),
+                       B, N, N};
+    QsaKvProjectionView kv{Tensor(pk_b.span(), DType::BF16, {256, Hkv, N}),
+                           Tensor(pv_b.span(), DType::BF16, {256, Hkv, N}),
+                           Tensor(pik_b.span(), DType::BF16, {128, N})};
+    QsaRawRecordWriteView records{Tensor(rec_k_b.span(), DType::BF16, {128, N}),
+                                  Tensor(rec_r_b.span(), DType::I32, {3, N}), {}};
+    test_poison::poison_bf16_qnan(rec_k_b, stream);
+    test_poison::poison_u8_ff(rec_r_b, stream);
+    test_poison::poison_bf16_qnan(tail_b.arena, stream);
+    qsa_prepare_kv(kv, params.kv, rb, rb.positions, tail_a.view, main_tr.track, index_tr.track,
+                   0, records, exec);
+    qsa_tail_extract(tail_a.view, records.raw_keys, records.rope_positions, rb, tail_b.view, exec);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    d2h_sync(h_tb.data(), tail_b.arena.data(), h_tb.size());
+    CHECK(std::equal(h_ta.begin(), h_ta.begin() + tail_a.img_bytes, h_tb.begin()));
+    CHECK(std::memcmp(h_tb.data() + tail_b.img_bytes, h_pik.data(), N * 128 * 2) == 0);
 }
 
 namespace {
@@ -495,16 +560,16 @@ namespace {
 void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
                            const PagedKvTrackView& track, const AttentionKvFormat& fmt,
                            const std::vector<double>& k, const std::vector<double>& v, int ratio,
-                           int batch, const std::vector<int>& lengths) {
+                           int batch, const std::vector<int>& lengths, int width = 1) {
     const bool ragged = !lengths.empty();
     const int S       = ragged ? static_cast<int>(lengths.size()) : batch;
     std::vector<int> cu(S + 1), rows(S);
     for (int s = 0; s < S; ++s) {
-        cu[s + 1] = cu[s] + (ragged ? lengths[s] : 1);
+        cu[s + 1] = cu[s] + (ragged ? lengths[s] : width);
         rows[s]   = s % 2;
     }
     const int Q = cu.back();
-    const int T = ragged ? Q : 1;
+    const int T = ragged ? Q : width;
     const int B = ragged ? 1 : batch;
     const AttentionHeadGeometry g{256, ratio * 2, 2};
     const int stride    = g.query_heads * 256;
@@ -521,7 +586,7 @@ void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
     }
     const auto capacity =
         ragged ? qsa_sparse_gqa_ragged_workspace_capacity_bytes(g, fmt, 1, Q, 1, S, sms)
-               : qsa_sparse_gqa_workspace_capacity_bytes(g, fmt, B, 1, 1, sms);
+               : qsa_sparse_gqa_workspace_capacity_bytes(g, fmt, B, T, T, sms);
     DeviceBuffer backing(device, std::max<std::size_t>(256, capacity));
     WorkspaceArena workspace(backing.span());
     DeviceBuffer qb(device, query.size() * 2), gb(device, gate.size() * 2),
@@ -561,7 +626,7 @@ void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
     }
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
-    for (int step = 0; step < (ragged ? 1 : 5); ++step) {
+    for (int step = 0; step < (ragged || width > 1 ? 1 : 5); ++step) {
         INFO("ratio=", ratio, " Q=", Q, " step=", step);
         std::fill(valid.begin(), valid.end(), 1);
         for (int s = 0; s < S; ++s) {
@@ -569,6 +634,12 @@ void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
                 positions[q] = 65536 - cu[s + 1] + q;
                 counts[q]    = 512;
                 if (ragged) { continue; }
+                if (width > 1) {
+                    const int active[] = {0, 1, 3, width};
+                    valid[s] = active[s % 4];
+                    counts[q] = 16;
+                    continue;
+                }
                 if (step < 2 && q >= (B == 16 ? 2 : 16)) {
                     counts[q] = step == 0 ? 16 : 0;
                     valid[q]  = step == 0;
@@ -587,7 +658,8 @@ void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
         upload(pb, positions);
         upload(cb, counts);
         upload(vb, valid);
-        CUDA_CHECK(cudaMemsetAsync(ob.data(), 0x42, ob.span().bytes, stream));
+        test_poison::poison_bf16_qnan(ob, stream);
+        test_poison::poison_u8_ff(backing, stream);
         CUDA_CHECK(cudaGraphLaunch(replay, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         d2h_sync(got.data(), ob.data(), ob.span().bytes);
@@ -595,9 +667,9 @@ void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
             for (int q = cu[s]; q < cu[s + 1]; ++q) {
                 CAPTURE(q);
                 const auto actual = std::span(got).subspan(q * stride, stride);
-                if (!ragged && !valid[q]) {
+                if (!ragged && q - cu[s] >= valid[s]) {
                     CHECK(std::all_of(actual.begin(), actual.end(),
-                                      [](auto x) { return x == 0x4242; }));
+                                      [](auto x) { return x == 0; }));
                     continue;
                 }
                 if (positions[q] < 0 || (!counts[q] && (positions[q] + 1) % 4 == 0)) {
@@ -723,6 +795,8 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=2/3,
 
         const std::size_t ws_b = qsa_sparse_gqa_workspace_capacity_bytes(geom, fmt, 1, 1, 1, sms);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+        test_poison::poison_u8_ff(ws_buf, stream);
+        test_poison::poison_bf16_qnan(o_b, stream);
         WorkspaceArena ws(ws_buf.span());
         SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, 1, 1}),
                                  Tensor(cnt_b.span(), DType::I32, {1, 1})};
@@ -766,7 +840,10 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=2/3,
             std::vector<int> mixed(16, 1);
             mixed[0] = 1024;
             exercise_qsa_schedule(dev, exec, track, fmt, hist_k, hist_v, 8, 1, mixed);
-            for (int b : {16, 128, 256, 273}) {
+            for (int ratio : {3, 4, 8}) {
+                exercise_qsa_schedule(dev, exec, track, fmt, hist_k, hist_v, ratio, 4, {}, 4);
+            }
+            for (int b : {1, 16, 128, 256, 273}) {
                 exercise_qsa_schedule(dev, exec, track, fmt, hist_k, hist_v, 8, b, {});
             }
         }
@@ -781,7 +858,7 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=2/3,
     for (const auto [G, T, L, k8v4] :
          {Shape{3, 16, 129}, Shape{4, 16, 129}, Shape{6, 16, 129}, Shape{8, 16, 129, true},
           Shape{12, 16, 129}, Shape{3, 64, 128}, Shape{4, 64, 128}, Shape{6, 64, 128},
-          Shape{8, 64, 128}, Shape{8, 64, 128, true}, Shape{12, 64, 128}}) {
+          Shape{8, 16, 129}, Shape{8, 64, 129}, Shape{8, 64, 129, true}, Shape{12, 64, 128}}) {
         const AttentionHeadGeometry geom{.head_dim = 256, .query_heads = G * 2, .kv_heads = 2};
         const AttentionKvFormat fmt = k8v4 ? fmt_k8v4() : fmt_fp8();
         auto main_tr  = make_main_track(dev, geom.kv_heads, fmt, 1, 4);
@@ -847,6 +924,8 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=2/3,
 
         const std::size_t ws_b = qsa_sparse_gqa_workspace_capacity_bytes(geom, fmt, 1, 1, T, sms);
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+        test_poison::poison_u8_ff(ws_buf, stream);
+        test_poison::poison_bf16_qnan(o_b, stream);
         WorkspaceArena ws(ws_buf.span());
         SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, T, 1}),
                                  Tensor(cnt_b.span(), DType::I32, {T, 1})};
@@ -959,6 +1038,8 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
 
             const std::size_t ws_b = qsa_sparse_gqa_workspace_capacity_bytes(geom, fmt, 1, 1, 1, sms);
             DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+            test_poison::poison_u8_ff(ws_buf, stream);
+            test_poison::poison_bf16_qnan(o_b, stream);
             WorkspaceArena ws(ws_buf.span());
             SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, 1, 1}),
                                      Tensor(cnt_b.span(), DType::I32, {1, 1})};
@@ -1001,6 +1082,8 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
 
             const std::size_t ws_b = qsa_sparse_gqa_workspace_capacity_bytes(geom, fmt, 1, 1, T, sms);
             DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+            test_poison::poison_u8_ff(ws_buf, stream);
+            test_poison::poison_bf16_qnan(o_b, stream);
             WorkspaceArena ws(ws_buf.span());
             SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, T, 1}),
                                      Tensor(cnt_b.span(), DType::I32, {T, 1})};
@@ -1063,6 +1146,8 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             const std::size_t ws_b =
                 qsa_sparse_gqa_ragged_workspace_capacity_bytes(geom, fmt, 1, N, 1, S, sms);
             DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+            test_poison::poison_u8_ff(ws_buf, stream);
+            test_poison::poison_bf16_qnan(o_b, stream);
             WorkspaceArena ws(ws_buf.span());
             SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, N}),
                                      Tensor(cnt_b.span(), DType::I32, {N})};
@@ -1124,6 +1209,8 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             const std::size_t ws_b =
                 qsa_sparse_gqa_ragged_workspace_capacity_bytes(geom, fmt, 1, 1024, 1, S, sms);
             DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+            test_poison::poison_u8_ff(ws_buf, stream);
+            test_poison::poison_bf16_qnan(o_b, stream);
             WorkspaceArena ws(ws_buf.span());
             SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, N}),
                                      Tensor(cnt_b.span(), DType::I32, {N})};
@@ -1165,7 +1252,7 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
                 qp2_b(dev.device_id(), Q_bt * 4), vc_b(dev.device_id(), B * 4),
                 tr2_b(dev.device_id(), B * 4), ids2_b(dev.device_id(), Q_bt * 512 * 4),
                 cnt2_b(dev.device_id(), Q_bt * 4);
-            CUDA_CHECK(cudaMemset(o2_b.data(), 0, o2_b.span().bytes));
+            test_poison::poison_bf16_qnan(o2_b, stream);
             h2d_sync(q2_b.data(), h_q2.data(), q2_b.span().bytes);
             h2d_sync(g2_b.data(), h_g2.data(), g2_b.span().bytes);
             h2d_sync(qp2_b.data(), h_qp2.data(), qp2_b.span().bytes);
@@ -1177,6 +1264,7 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             const std::size_t ws_bt =
                 qsa_sparse_gqa_workspace_capacity_bytes(geom, fmt, B, 1, T, sms);
             DeviceBuffer ws_bt_buf(dev.device_id(), std::max<std::size_t>(ws_bt, 256));
+            test_poison::poison_u8_ff(ws_bt_buf, stream);
             WorkspaceArena ws_bt_a(ws_bt_buf.span());
             SparseBlockSelection sel2{Tensor(ids2_b.span(), DType::I32, {512, T, B}),
                                       Tensor(cnt2_b.span(), DType::I32, {T, B})};
@@ -1190,6 +1278,9 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             CUDA_CHECK(cudaStreamSynchronize(stream));
             std::vector<std::uint16_t> got_o2(h_q2.size());
             d2h_sync(got_o2.data(), o2_b.data(), o2_b.span().bytes);
+            const auto tail = got_o2.begin() + h_vc[0] * geom.query_heads * 256;
+            CHECK(std::all_of(got_o2.begin(), tail, [](auto x) { return std::isfinite(bf16_bits_to_float(x)); }));
+            CHECK(std::all_of(tail, got_o2.end(), [](auto x) { return x == 0; }));
             for (int q : {0, 63, 65}) {
                 std::vector<double> ref_o;
                 reference_qsa_sparse_gqa_query_f64(

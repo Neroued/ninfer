@@ -10,7 +10,7 @@
 #include "shared/cuda/primitives/quant/fp8.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
-#include "shared/sm12x/attention/causal/launch.h"
+#include "shared/sm12x/attention/causal/common_dev.cuh"
 #include "shared/sm12x/attention/core/hadamard.cuh"
 #include "shared/sm12x/attention/core/kv_codec.cuh"
 #include "shared/sm12x/attention/core/page_accessor.cuh"
@@ -98,19 +98,9 @@ __global__ __launch_bounds__(256, 1) void causal_mxfp8_tiled_mma_kernel(
     if (args.k_in != nullptr) { ninfer::pdl::wait_for_dependencies(); }
 
     const int tile_rows = min(Br, max(0, live - q0));
+    clear_tiled_query_tail<D, Br>(args, q0, live, q_head, split);
     if (tile_rows <= 0) {
-        if constexpr (DirectOut) {
-            const int end_tok = min(width, q0 + Br);
-            for (int tok = q0 + warp; tok < end_tok; tok += Warps) {
-                const std::int64_t roff = static_cast<std::int64_t>(tok) * q_heads + q_head;
-                common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
-                if (lane == 0 && args.mod.lse_out != nullptr) {
-                    args.mod.lse_out[roff] = -CUDART_INF_F;
-                }
-            }
-        } else {
-            ninfer::pdl::trigger_dependents();
-        }
+        if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
         return;
     }
 
@@ -266,30 +256,20 @@ __global__ __launch_bounds__(256, 1) void causal_mxfp8_tiled_mma_kernel(
             const int kl     = chunk / (D / 16);
             const int dc     = chunk - kl * (D / 16);
             std::uint8_t* kd = k_fp8 + kl * D + ((dc ^ (kl & 7)) << 4);
-            if (k0 + kl <= max_query_abs) {
-                common::cp_async<16, Cache::cg>(kd, kp + kl * D + dc * 16);
-                if constexpr (!VIsNvfp4) {
-                    common::cp_async<16, Cache::cg>(v_raw + kl * D + dc * 16,
-                                                    vp + kl * D + dc * 16);
-                }
-            } else {
-                common::store_vec(kd, make_int4(0, 0, 0, 0));
-                if constexpr (!VIsNvfp4) {
-                    common::store_vec(v_raw + kl * D + dc * 16, make_int4(0, 0, 0, 0));
-                }
+            const int bytes = k0 + kl <= max_query_abs ? 16 : 0;
+            common::cp_async_zfill<16, Cache::cg>(kd, kp + kl * D + dc * 16, bytes);
+            if constexpr (!VIsNvfp4) {
+                common::cp_async_zfill<16, Cache::cg>(v_raw + kl * D + dc * 16,
+                                                       vp + kl * D + dc * 16, bytes);
             }
         }
         if constexpr (VIsNvfp4) {
 #pragma unroll 1
             for (int chunk = tid; chunk < Bc * (kVRawRowBytes / 16); chunk += Threads) {
                 const int kl = chunk / (kVRawRowBytes / 16);
-                const int dc = chunk - kl * (kVRawRowBytes / 16);
-                if (k0 + kl <= max_query_abs) {
-                    common::cp_async<16, Cache::cg>(v_raw + kl * kVRawRowBytes + dc * 16,
-                                                    vp + kl * kVRawRowBytes + dc * 16);
-                } else {
-                    common::store_vec(v_raw + kl * kVRawRowBytes + dc * 16, make_int4(0, 0, 0, 0));
-                }
+                const int offset = chunk * 16;
+                common::cp_async_zfill<16, Cache::cg>(v_raw + offset, vp + offset,
+                                                       k0 + kl <= max_query_abs ? 16 : 0);
             }
         }
         common::cp_commit();
@@ -603,12 +583,8 @@ __global__ __launch_bounds__(256, 1) void causal_mxfp8_tiled_mma_kernel(
                 __syncthreads();
                 for (int r = 0; r < 8; ++r) {
                     const int qtok = q0 + warp * 16 + half * 8 + r;
-                    if (qtok >= width || (args.ragged_long != nullptr && qtok >= live)) { continue; }
+                    if (qtok >= live) { continue; }
                     const std::int64_t roff = static_cast<std::int64_t>(qtok) * q_heads + q_head;
-                    if (qtok >= live) {
-                        common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
-                        continue;
-                    }
                     float vals[8];
 #pragma unroll
                     for (int i = 0; i < 8; ++i) { vals[i] = out_s[(warp * 8 + r) * D + lane * 8 + i]; }
@@ -664,13 +640,6 @@ __global__ __launch_bounds__(256, 1) void causal_mxfp8_tiled_mma_kernel(
                     }
                     *reinterpret_cast<unsigned*>(args.out + roff * D + d0) =
                         common::pack_bf16x2(v0, v1);
-                }
-            }
-            if (args.ragged_long == nullptr && live < min(width, q0 + Br)) {
-                const int end_tok = min(width, q0 + Br);
-                for (int tok = live + warp; tok < end_tok; tok += Warps) {
-                    const std::int64_t roff = static_cast<std::int64_t>(tok) * q_heads + q_head;
-                    common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
                 }
             }
         }

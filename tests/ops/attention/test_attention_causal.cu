@@ -1,3 +1,4 @@
+#include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
 #include "decode_graph.h"
@@ -92,7 +93,11 @@ OwnedPagedKv make_paged_kv(const DeviceContext& dev, AttentionHeadGeometry g,
 
     const std::uint32_t total_pages = static_cast<std::uint32_t>(num_rows) * max_pages;
     DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(total_pages) * page_bytes);
-    memset_sync(arena.data(), 0, arena.size());
+    if (has_sc) {
+        test_poison::poison_u8_ff(arena, cuda_stream_of(dev.compute_view()));
+    } else {
+        test_poison::poison_bf16_qnan(arena, cuda_stream_of(dev.compute_view()));
+    }
 
     // Deterministic bijective page scramble (gcd(stride, total_pages) == 1 via odd/prime step or reverse)
     std::vector<std::int32_t> h_pt(total_pages);
@@ -242,6 +247,18 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
         swa_blocks > 0U ? swa_blocks : static_cast<std::uint32_t>((max_end + fmt.block_tokens - 1) / fmt.block_tokens + 2);
     auto kv = make_paged_kv(dev, g, fmt, B, max_pages, swa_blocks);
 
+    // Unused page-table entries are unmapped. Even an empty row must be safe.
+    if (masked && !swa_blocks) {
+        std::vector<std::int32_t> pages(B * max_pages);
+        d2h_sync(pages.data(), kv.pt_buf.data(), kv.pt_buf.size());
+        for (int b = 0; b < B; ++b) {
+            const int end = hist_lens[b] + valids[b];
+            const auto used = (end + fmt.block_tokens - 1) / fmt.block_tokens;
+            std::fill(pages.begin() + b * max_pages + used, pages.begin() + (b + 1) * max_pages, -1);
+        }
+        h2d_sync(kv.pt_buf.data(), pages.data(), kv.pt_buf.size());
+    }
+
     std::vector<std::vector<double>> dk_ref, dv_ref;
     populate_history_via_kv_append(dev, kv.track, g, fmt, hist_lens, dk_ref, dv_ref, seed);
 
@@ -263,7 +280,7 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
         const std::int32_t L = hist_lens[static_cast<std::size_t>(b)];
         const std::int32_t V = masked ? valids[static_cast<std::size_t>(b)] : W;
         for (std::int32_t i = 0; i < W; ++i) {
-            hpos[static_cast<std::size_t>(b) * W + i] = i < V ? (L + i) : (V > 0 ? (L + V - 1) : 0);
+            hpos[static_cast<std::size_t>(b) * W + i] = L + i;
         }
         // Extend FP64 decoded history with the V newly appended rows
         const std::size_t new_len = static_cast<std::size_t>(L + V);
@@ -337,6 +354,9 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
         opts.output_gate = &dgate.tensor;
     }
 
+    test_poison::poison_bf16_qnan(out_canary.span(), cuda_stream_of(exec));
+    test_poison::poison_f32_qnan(dlse_buf, cuda_stream_of(exec));
+    test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
     const Tensor empty_t{};
     causal_paged_attention(dq.tensor, fused_append ? dk.tensor : empty_t,
                            fused_append ? dv.tensor : empty_t, dpos.tensor,
@@ -348,6 +368,40 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
     std::vector<std::uint16_t> got(q_el);
     d2h_sync(got.data(), dout.data, q_el * 2);
     const std::size_t q_per_b = static_cast<std::size_t>(g.head_dim) * g.query_heads * W;
+    CHECK(std::all_of(got.begin(), got.end(), [](auto x) { return std::isfinite(bf16_bits_to_float(x)); }));
+    if (with_lse) {
+        std::vector<float> logs(B * W * g.query_heads);
+        d2h_sync(logs.data(), dlse.data, dlse_buf.size());
+        for (int b = 0; b < B; ++b) {
+            const auto begin = logs.begin() + b * W * g.query_heads;
+            const auto end = begin + (masked ? valids[b] : W) * g.query_heads;
+            CHECK(std::all_of(begin, end, [](float x) { return std::isfinite(x); }));
+            CHECK(std::all_of(end, begin + W * g.query_heads, [](float x) { return x == -INFINITY; }));
+        }
+    }
+    // An invalid append can stay inside the last allocated page. Check every
+    // unused code and scale byte, including whole pages belonging to empty rows.
+    if (masked && !swa_blocks) {
+        std::vector<std::uint16_t> arena(kv.arena.size() / 2);
+        d2h_sync(arena.data(), kv.arena.data(), kv.arena.size());
+        const auto poison = kv.track.num_planes == 2 ? test_poison::kBf16QuietNaN : 0xFFFFU;
+        for (int b = 0; b < B; ++b) {
+            const auto end = hist_lens[b] + valids[b];
+            for (unsigned lp = end / fmt.block_tokens; lp < max_pages; ++lp) {
+                const auto phys = (B - b) * max_pages - lp - 1;
+                const int live = std::max(0, end - static_cast<int>(lp * fmt.block_tokens));
+                for (unsigned i = 0; i < kv.track.num_planes; ++i) {
+                    const auto& plane = kv.track.planes[i];
+                    auto head = arena.begin() + (phys * kv.track.record_bytes + plane.offset_bytes) / 2;
+                    const auto stride = plane.layer_stride_bytes / (2 * g.kv_heads);
+                    for (int h = 0; h < g.kv_heads; ++h, head += stride) {
+                        CHECK(std::all_of(head + live * stride / fmt.block_tokens, head + stride,
+                                          [=](auto x) { return x == poison; }));
+                    }
+                }
+            }
+        }
+    }
 
     for (std::int32_t b = 0; b < B; ++b) {
         const std::int32_t L = hist_lens[static_cast<std::size_t>(b)];
@@ -406,6 +460,42 @@ TEST_CASE("causal_paged_attention Decode and Verify match FP64 across ALL 5 KV f
     fp8_d128.hadamard_k = false;
     run_causal_batched_case(dev, {128, 32, 8}, make_kv_format_bf16(), 4, {128, 512}, {4, 2}, true, true, 0, 0, true, 511, 1e-2, 5e-3);
     run_causal_batched_case(dev, {128, 32, 8}, fp8_d128, 1, {128, 512}, {1, 1}, false, true, 0, 0, false, 512, 1.5e-2, 8e-3);
+}
+
+TEST_CASE("causal_paged_attention poisoned pages, scales, split workspace and masked columns") {
+    DeviceContext dev(0);
+    const AttentionHeadGeometry g{256, 8, 2};
+    auto bf16 = make_kv_format_bf16();
+    bf16.v_unquantized_dtype = DType::BF16;
+    for (const auto fmt : {bf16, make_kv_format_bf16(), make_kv_format_int8_g64(),
+                           make_kv_format_fp8_g128(), make_kv_format_nvfp4_g16(), make_kv_format_k8v4()}) {
+        CAPTURE(static_cast<int>(fmt.k_quant));
+        CAPTURE(static_cast<int>(fmt.v_quant));
+        for (const int width : {1, 4, 8}) {
+            CAPTURE(width);
+            std::vector<int> history{0}, valid{0};
+            for (const int length : {1, 7, 15, 17, 31, 33, 63, 65, 129}) {
+                const int live = std::min(length, length == 7 ? std::min(3, width) : width);
+                valid.push_back(live);
+                history.push_back(length - live);
+            }
+            for (const bool fused : {true, false}) {
+                CAPTURE(fused);
+                run_causal_batched_case(dev, g, fmt, width, history, valid, true, fused,
+                                        0, 0, true, 1101, 0.05, 0.025, true);
+            }
+        }
+        run_causal_batched_case(dev, g, fmt, 4, {0, 0, 62, 125}, {0, 1, 3, 4}, true, true,
+                                128, 4, true, 1103, 0.05, 0.025);
+        // Force a live split merge and leave later tiles completely inactive.
+        run_causal_batched_case(dev, g, fmt, 320, {2048}, {1}, true, false,
+                                0, 0, true, 1104, 0.05, 0.025);
+        // One partially live tile followed by a completely inactive tile.
+        for (const int live : {0, 33}) {
+            run_causal_batched_case(dev, g, fmt, 320, {0}, {live}, true, true,
+                                    0, 0, true, 1102, 0.05, 0.025);
+        }
+    }
 }
 
 TEST_CASE("causal_paged_attention Prefill TiledMMA (incl. SM12x MXFP8) matches FP64 across all 5 KV formats") {
@@ -653,26 +743,24 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         }
     }
 
-    // 3b. Heterogeneous Multi-Split Ragged Short-Only Batch (exercises causal_stateless_merge_kernel
-    //     in ragged mode with seq_len < max_seqlen and num_splits > 1 across all 5 KV formats!)
-    {
+    // Short-only split merge, mixed prefill, and a short segment next to an empty one.
+    auto run_ragged = [&](const std::vector<int>& h_lens, const std::vector<int>& q_lens) {
         const AttentionHeadGeometry g{256, 24, 4};
         const std::vector<AttentionKvFormat> fmts{
             make_kv_format_bf16(),      make_kv_format_int8_g64(),
             make_kv_format_fp8_g128(),  make_kv_format_nvfp4_g16(),
             make_kv_format_k8v4(),
         };
-        const std::vector<std::int32_t> h_lens{1024, 512, 2048, 1024};
-        const std::vector<std::int32_t> q_lens{8, 4, 1, 1};
-        const std::int32_t S = 4;
+        const int S = static_cast<int>(q_lens.size());
         for (const auto& fmt : fmts) {
             auto kv = make_paged_kv(dev, g, fmt, S, 36);
             std::vector<std::vector<double>> dk_ref, dv_ref;
             populate_history_via_kv_append(dev, kv.track, g, fmt, h_lens, dk_ref, dv_ref, 951);
 
-            std::vector<std::int32_t> cu{0}, tbl{0, 1, 2, 3}, pos;
+            std::vector<std::int32_t> cu{0}, tbl, pos;
             std::int32_t max_q = 0;
             for (std::int32_t s = 0; s < S; ++s) {
+                tbl.push_back(s);
                 cu.push_back(cu.back() + q_lens[s]);
                 max_q = std::max(max_q, q_lens[s]);
                 for (std::int32_t i = 0; i < q_lens[s]; ++i) { pos.push_back(h_lens[s] + i); }
@@ -704,6 +792,12 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             AttentionMathOptions opts{};
             opts.hadamard_k = fmt.hadamard_k;
             opts.hadamard_v = fmt.hadamard_v;
+            DeviceBuffer logs(dev.device_id(), N * g.query_heads * sizeof(float));
+            Tensor lse(logs.span(), DType::FP32, {g.query_heads, N});
+            opts.lse_out = &lse;
+            test_poison::poison_bf16_qnan(out_canary.span(), cuda_stream_of(exec));
+            test_poison::poison_f32_qnan(logs, cuda_stream_of(exec));
+            test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
             causal_paged_attention(dq.tensor, dk.tensor, dv.tensor, rb, g, kv.track, 0, ws, dout,
                                    exec, opts);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
@@ -711,9 +805,14 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
 
             std::vector<std::uint16_t> got(hq.size());
             d2h_sync(got.data(), dout.data, got.size() * 2);
+            std::vector<float> lse_values(N * g.query_heads);
+            d2h_sync(lse_values.data(), logs.data(), logs.size());
+            CHECK(std::all_of(lse_values.begin(), lse_values.end(), [](float x) { return std::isfinite(x); }));
+            CHECK(std::all_of(got.begin(), got.end(), [](auto x) { return std::isfinite(bf16_bits_to_float(x)); }));
             std::vector<double> tmp;
             for (std::int32_t s = 0; s < S; ++s) {
                 const std::int32_t L = h_lens[s], Q = q_lens[s], base = cu[s];
+                if (Q == 0) { continue; }
                 dk_ref[s].resize(static_cast<std::size_t>(L + Q) * g.kv_heads * g.head_dim);
                 dv_ref[s].resize(static_cast<std::size_t>(L + Q) * g.kv_heads * g.head_dim);
                 for (std::int32_t i = 0; i < Q; ++i) {
@@ -751,7 +850,11 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
                 CHECK(err.rel_l2 < 1.2e-2);
             }
         }
-    }
+    };
+    run_ragged({1024, 512, 2048, 1024}, {8, 4, 1, 1});
+    run_ragged(std::vector<int>(9), {1, 7, 15, 17, 31, 33, 63, 65, 129});
+    run_ragged({0, 0, 0}, {129, 0, 8});
+    run_ragged({0, 0, 0, 0}, {0, 17, 3, 0});
 
     // 4. Single-Graph Context-Length Invariance: ONE captured CUDA Graph replays across
     //    L = {16, 16, 16, 16} -> {4096, 64, 0(empty), 2048} -> {128, 4096, 1024, 512}
@@ -1047,7 +1150,7 @@ TEST_CASE("Large dynamic decode and ragged worklists replay against FP64 page su
             auto dval = upload_i32(dev, {B}, valid);
             auto dtbl = upload_i32(dev, {B}, rows);
             auto dcu  = upload_i32(dev, {B + 1}, cu);
-            RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, B, N, 0};
+            RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, B, N, width};
             CanaryDeviceBuffer ob(dev.device_id(), got.size() * 2);
             Tensor out(ob.span(), DType::BF16,
                        {g.head_dim, g.query_heads, ragged ? N : 1, ragged ? 1 : B});
@@ -1093,6 +1196,7 @@ TEST_CASE("Large dynamic decode and ragged worklists replay against FP64 page su
                 dval.buf.copy_from_host(valid.data(), B * sizeof(int));
                 memset_sync(out.data, 0xff, got.size() * 2);
                 memset_sync(lb.data(), 0xff, logs.size() * sizeof(float));
+                test_poison::poison_u8_ff(tmp.span(), cuda_stream_of(exec));
                 graph.launch(cuda_stream_of(exec));
                 CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 d2h_sync(got.data(), out.data, got.size() * 2);

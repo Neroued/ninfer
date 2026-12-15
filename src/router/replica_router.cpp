@@ -1615,6 +1615,47 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     }
 
     if (sc.candidates.empty()) {
+        bool transient = false;
+        const auto effective_abi = [](const DiscoveredEndpoint& ep) noexcept {
+            return (ep.logical_abi_fingerprint != Hash128{}) ? ep.logical_abi_fingerprint
+                                                             : ep.kv_abi_fingerprint;
+        };
+        if (!req.fixed_prefill_slot.has_value()) {
+            for (const auto& u : snap->replicas) {
+                if (u.endpoint.role != ServingRole::Unified) continue;
+                if (is_excluded(req.excluded_prefill_slots, u.slot_id) ||
+                    is_excluded(req.excluded_decode_slots, u.slot_id)) {
+                    continue;
+                }
+                if (matches_basics(u)) {
+                    transient = true;
+                    break;
+                }
+            }
+        }
+        if (!transient) {
+            for (const auto& p : snap->replicas) {
+                const bool is_fixed =
+                    req.fixed_prefill_slot.has_value() && p.slot_id == *req.fixed_prefill_slot;
+                if (!is_fixed) {
+                    if (req.fixed_prefill_slot.has_value()) continue;
+                    if (p.endpoint.role != ServingRole::PrefillOnly) continue;
+                    if (is_excluded(req.excluded_prefill_slots, p.slot_id)) continue;
+                    if (!matches_basics(p)) continue;
+                }
+                const Hash128 p_abi = effective_abi(p.endpoint);
+                for (const auto& d : snap->replicas) {
+                    if (d.endpoint.role != ServingRole::DecodeOnly) continue;
+                    if (is_excluded(req.excluded_decode_slots, d.slot_id)) continue;
+                    if (!matches_basics(d)) continue;
+                    const Hash128 d_abi = effective_abi(d.endpoint);
+                    if (p_abi != Hash128{} && d_abi != Hash128{} && p_abi != d_abi) continue;
+                    transient = true;
+                    break;
+                }
+                if (transient) break;
+            }
+        }
         return RouteDecision{RouteMode::Rejected,
                              0,
                              0,
@@ -1623,7 +1664,8 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                              0,
                              0,
                              0.0,
-                             "no single feasible replica satisfies KV/concurrency/model gates"};
+                             "no single feasible replica satisfies KV/concurrency/model gates",
+                             transient};
     }
 
     std::ranges::sort(sc.candidates,

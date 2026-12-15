@@ -237,7 +237,9 @@ struct RouterRuntime::Impl {
         std::size_t import_bytes   = 0;
         std::optional<Hash128> warming_key{};
         std::vector<Hash128> prefix_keys{};
+        std::vector<Hash128> alt_prefix_keys{};
         std::vector<Hash128> mm_hashes{};
+        HttpApi api{""};
         std::vector<std::uint32_t> excluded_prefill_slots{};
         std::vector<std::uint32_t> excluded_decode_slots{};
         std::uint32_t prefill_retries        = 0;
@@ -282,10 +284,11 @@ struct RouterRuntime::Impl {
                              frontend::PreparedPrompt pp,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
                              Binding model_binding, std::shared_ptr<net::ResponseStream> st,
-                             std::vector<net::HttpHeader> hdrs, std::string tp, std::string rid,
-                             std::int64_t ts, router::RouteDecision rdec, std::uint32_t btoks,
-                             std::size_t kv_b, std::optional<Hash128> wk,
-                             std::vector<Hash128> pkeys, std::vector<Hash128> mmh)
+                             HttpApi http_api, std::vector<net::HttpHeader> hdrs, std::string tp,
+                             std::string rid, std::int64_t ts, router::RouteDecision rdec,
+                             std::uint32_t btoks, std::size_t kv_b, std::optional<Hash128> wk,
+                             std::vector<Hash128> pkeys, std::vector<Hash128> alt_pkeys,
+                             std::vector<Hash128> mmh)
             : req_seq(seq), creq(std::move(req)), prepared(std::move(pp)), decoder(std::move(dec)),
               stream(std::move(st)), thdrs(std::move(hdrs)), traceparent(std::move(tp)),
               resp_id(std::move(rid)), created_ts(ts),
@@ -293,7 +296,8 @@ struct RouterRuntime::Impl {
               decision(std::move(rdec)),
               prompt_tok_n(static_cast<std::uint32_t>(prepared.token_ids.size())),
               block_tokens(btoks), est_kv_bytes(kv_b), warming_key(wk),
-              prefix_keys(std::move(pkeys)), mm_hashes(std::move(mmh)),
+              prefix_keys(std::move(pkeys)), alt_prefix_keys(std::move(alt_pkeys)),
+              mm_hashes(std::move(mmh)), api(std::move(http_api)),
               binding(std::move(model_binding)) {
             emitter.set_response_context(creq);
         }
@@ -358,9 +362,15 @@ struct RouterRuntime::Impl {
     // Single-owner async orchestration & delivery thread!
     std::mutex delivery_mu;
     std::condition_variable delivery_cv;
+    bool admission_wakeup = false;
     std::vector<DeliveryEvent> delivery_queue;
     std::vector<DeliveryEvent> delivery_drain_buf;
     std::thread delivery_thread;
+
+    struct PendingAdmission {
+        std::shared_ptr<RoutedRequestSession> sess;
+        std::uint64_t enqueued_ns = 0;
+    };
 
     struct PendingLeaseRelease {
         std::shared_ptr<WorkerPeer> prefill_peer;
@@ -372,7 +382,18 @@ struct RouterRuntime::Impl {
     // Confined strictly to delivery_thread (ZERO locks needed!).
     FlatMap<std::uint64_t, std::shared_ptr<RoutedRequestSession>> active_sessions;
     FlatMap<SessionStreamKey, std::uint64_t, SessionStreamKeyHash> stream_to_req;
+    std::deque<PendingAdmission> pending_admissions;
+    std::atomic<std::size_t> pending_admissions_count{0};
     std::vector<PendingLeaseRelease> pending_lease_releases;
+
+    void wake_delivery_for_admission() {
+        if (pending_admissions_count.load(std::memory_order_relaxed) == 0) return;
+        {
+            std::lock_guard lk(delivery_mu);
+            admission_wakeup = true;
+        }
+        delivery_cv.notify_one();
+    }
 
     struct Import {
         std::shared_ptr<WorkerPeer> exporter;
@@ -700,6 +721,7 @@ struct RouterRuntime::Impl {
             if (peer->rejected) return;
             try {
                 accept_hello(peer, serve::decode_mux_hello(frame.payload));
+                wake_delivery_for_admission();
             } catch (const std::exception& ex) {
                 std::lock_guard lk(peers_mu);
                 if (!current_peer_locked(peer)) return;
@@ -716,10 +738,16 @@ struct RouterRuntime::Impl {
         if (frame.header.tag == net::MuxTag::TelemetryDelta) {
             try {
                 const auto td = serve::decode_mux_telemetry(frame.payload);
-                std::lock_guard lk(peers_mu);
-                if (current_peer_locked(peer) && peer->hello_received)
-                    replica_router.update_telemetry(peer->ep.instance_id, td.telemetry,
-                                                    td.acked_prefill_dispatches);
+                bool updated = false;
+                {
+                    std::lock_guard lk(peers_mu);
+                    if (current_peer_locked(peer) && peer->hello_received) {
+                        replica_router.update_telemetry(peer->ep.instance_id, td.telemetry,
+                                                        td.acked_prefill_dispatches);
+                        updated = true;
+                    }
+                }
+                if (updated) wake_delivery_for_admission();
             } catch (...) {}
             return;
         }
@@ -1224,6 +1252,7 @@ struct RouterRuntime::Impl {
         rreq.block_tokens           = s.block_tokens;
         rreq.estimated_kv_bytes     = s.est_kv_bytes;
         rreq.prefix_keys            = s.prefix_keys;
+        rreq.alt_prefix_keys        = s.alt_prefix_keys;
         rreq.media_hashes           = s.mm_hashes;
         rreq.fixed_prefill_slot     = fixed_prefill;
         rreq.excluded_prefill_slots = s.excluded_prefill_slots;
@@ -1522,6 +1551,87 @@ struct RouterRuntime::Impl {
         s->lease_deadline_ns  = 0;
         dispatch_phase1(s, now_ns);
         return true;
+    }
+
+    std::uint64_t effective_admission_timeout_ns() const noexcept {
+        std::uint32_t ms = config.admission_queue_timeout_ms;
+        if (config.upstream_timeout_ms > 0) {
+            ms = (ms > 0) ? std::min(ms, config.upstream_timeout_ms) : config.upstream_timeout_ms;
+        }
+        return static_cast<std::uint64_t>(ms) * 1'000'000ULL;
+    }
+
+    void admit_routed_session(const std::shared_ptr<RoutedRequestSession>& s,
+                              router::RouteDecision dec, std::uint64_t now_ns) {
+        s->decision = std::move(dec);
+        requests_total.fetch_add(1, std::memory_order_relaxed);
+        requests_active.fetch_add(1, std::memory_order_relaxed);
+        start_routed_session(s, now_ns);
+    }
+
+    void handle_start_session(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns) {
+        if (!s || s->stream->is_cancelled()) return;
+        if (pending_admissions.empty()) {
+            const auto dec = replica_router.route(make_route_request(*s, std::nullopt));
+            if (dec.mode != router::RouteMode::Rejected) {
+                admit_routed_session(s, dec, now_ns);
+                return;
+            }
+            if (!dec.transient_overload || config.max_pending_admissions == 0) {
+                s->stream->send_response(
+                    s->api.error({503, "overloaded", "overloaded", dec.reject_reason}));
+                return;
+            }
+        }
+        if (pending_admissions.size() >= config.max_pending_admissions) {
+            s->stream->send_response(s->api.error(
+                {503, "overloaded", "overloaded", "router admission queue full"}));
+            return;
+        }
+        s->stream->set_on_cancel([this]() { wake_delivery_for_admission(); });
+        pending_admissions.push_back(PendingAdmission{s, now_ns});
+        pending_admissions_count.store(pending_admissions.size(), std::memory_order_relaxed);
+    }
+
+    void pump_pending_admissions(std::uint64_t now_ns) {
+        if (pending_admissions.empty()) return;
+        const std::uint64_t to_ns = effective_admission_timeout_ns();
+        for (auto it = pending_admissions.begin(); it != pending_admissions.end();) {
+            if (!it->sess || it->sess->stream->is_cancelled()) {
+                it = pending_admissions.erase(it);
+                continue;
+            }
+            if (to_ns > 0 && now_ns > it->enqueued_ns && (now_ns - it->enqueued_ns) >= to_ns) {
+                it->sess->stream->send_response(it->sess->api.error(
+                    {504, "queue_timeout", "queue_timeout", "router admission queue timeout"}));
+                it = pending_admissions.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        while (!pending_admissions.empty()) {
+            auto& front = pending_admissions.front();
+            if (!front.sess || front.sess->stream->is_cancelled()) {
+                pending_admissions.pop_front();
+                continue;
+            }
+            const auto dec = replica_router.route(make_route_request(*front.sess, std::nullopt));
+            if (dec.mode != router::RouteMode::Rejected) {
+                auto s = std::move(front.sess);
+                pending_admissions.pop_front();
+                admit_routed_session(s, dec, now_ns);
+                continue;
+            }
+            if (!dec.transient_overload) {
+                auto s = std::move(front.sess);
+                pending_admissions.pop_front();
+                s->stream->send_response(
+                    s->api.error({503, "overloaded", "overloaded", dec.reject_reason}));
+                continue;
+            }
+            break;
+        }
+        pending_admissions_count.store(pending_admissions.size(), std::memory_order_relaxed);
     }
 
     void start_routed_session(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns) {
@@ -1877,8 +1987,10 @@ struct RouterRuntime::Impl {
             {
                 std::unique_lock lk(delivery_mu);
                 delivery_cv.wait_for(lk, std::chrono::milliseconds(15), [this]() {
-                    return stop_flag.load(std::memory_order_acquire) || !delivery_queue.empty();
+                    return stop_flag.load(std::memory_order_acquire) || !delivery_queue.empty() ||
+                           admission_wakeup;
                 });
+                admission_wakeup = false;
                 delivery_drain_buf.swap(delivery_queue);
             }
             if (stop_flag.load(std::memory_order_acquire)) break;
@@ -1888,7 +2000,7 @@ struct RouterRuntime::Impl {
             for (auto& ev : delivery_drain_buf) {
                 switch (ev.kind) {
                 case DeliveryEvent::Kind::StartSession:
-                    if (ev.sess) start_routed_session(ev.sess, now_ns);
+                    if (ev.sess) handle_start_session(ev.sess, now_ns);
                     break;
                 case DeliveryEvent::Kind::WorkerFrame:
                     handle_worker_frame_delivery(ev.session_id, ev.frame, now_ns, ev.received_ns);
@@ -1955,6 +2067,7 @@ struct RouterRuntime::Impl {
             }
 
             pump_pending_lease_releases(now_ns);
+            pump_pending_admissions(now_ns);
 
             // Sweep phase-specific timeouts (Prefill / Import / Inter-Token) and slow-client write timeout.
             const std::uint64_t prefill_to_ns =
@@ -2028,6 +2141,14 @@ struct RouterRuntime::Impl {
         for (auto& s : rem) {
             fail_session(s, 503, "unavailable", "router stopped", false);
         }
+        for (auto& item : pending_admissions) {
+            if (item.sess && !item.sess->stream->is_cancelled()) {
+                item.sess->stream->send_response(
+                    item.sess->api.error({503, "unavailable", "unavailable", "router stopped"}));
+            }
+        }
+        pending_admissions.clear();
+        pending_admissions_count.store(0, std::memory_order_relaxed);
         stream_to_req.clear();
     }
 
@@ -2328,27 +2449,7 @@ struct RouterRuntime::Impl {
         mm_hashes.reserve(prepared.mm_tags.size());
         for (const auto& t : prepared.mm_tags) mm_hashes.push_back(t.mm_hash);
 
-        const std::uint32_t prompt_tok_n = static_cast<std::uint32_t>(prepared.token_ids.size());
         const std::size_t est_kv_bytes   = std::max<std::size_t>(4096, prepared.token_ids.size() * 1024);
-
-        router::RouteRequest rreq;
-        rreq.model_id           = creq.model;
-        rreq.prompt_tokens      = prompt_tok_n;
-        rreq.block_tokens       = block_toks;
-        rreq.estimated_kv_bytes = est_kv_bytes;
-        rreq.prefix_keys        = prefix_keys;
-        rreq.alt_prefix_keys    = alt_prefix_keys;
-        rreq.media_hashes       = mm_hashes;
-
-        const auto decision = replica_router.route(rreq);
-        if (decision.mode == router::RouteMode::Rejected) {
-            stream->send_response(
-                api.error({503, "overloaded", "overloaded", decision.reject_reason}));
-            return;
-        }
-
-        requests_total.fetch_add(1, std::memory_order_relaxed);
-        requests_active.fetch_add(1, std::memory_order_relaxed);
 
         const std::uint64_t rseq = next_req_seq.fetch_add(1, std::memory_order_relaxed);
         const std::string resp_id =
@@ -2361,8 +2462,9 @@ struct RouterRuntime::Impl {
 
         auto sess = std::make_shared<RoutedRequestSession>(
             rseq, std::move(creq), std::move(prepared), std::move(decoder), binding,
-            std::move(stream), thdrs, http_req.trace.traceparent, resp_id, now_ts, decision,
-            block_toks, est_kv_bytes, warming_key, std::move(prefix_keys), std::move(mm_hashes));
+            std::move(stream), api, thdrs, http_req.trace.traceparent, resp_id, now_ts,
+            router::RouteDecision{}, block_toks, est_kv_bytes, warming_key, std::move(prefix_keys),
+            std::move(alt_prefix_keys), std::move(mm_hashes));
 
         sess->max_context      = context;
         sess->effective_output = effective_output;

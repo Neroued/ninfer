@@ -95,7 +95,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
 
-    if (config.enable_vision && model_cfg.vision.has_value() && rid.dp.size > 1U) {
+    const bool vision_active = config.enable_vision && model_cfg.vision.has_value();
+    if (vision_active && rid.dp.size > 1U) {
         throw std::invalid_argument(
             "Qwen35Instance: --vision is unsupported with coupled DP > 1 (process-local media handles)");
     }
@@ -158,8 +159,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // Phase 0: Anchor initial Device + Host snapshot BEFORE any comm, weight, or arena allocations.
     const auto initial_snap = device_memory_snapshot(config.device_id);
     const auto node_info    = common::compute_local_node_rank_info(topo, config.rank);
-    mem_planner.emplace(initial_snap, config.memory, node_info.local_ranks_on_node,
-                        node_info.node_contains_rank0);
+    mem_planner.emplace(initial_snap, config.memory, dev_ctx.properties().memory_profile,
+                        node_info.local_ranks_on_node, node_info.node_contains_rank0 && vision_active);
     if (mem_planner->report().ceiling_clamped_by_available) {
         log::warn("qwen3_5",
                   "requested GPU memory ceiling (" +
@@ -187,7 +188,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     // 2. Load Zone 1 weights via ParallelWeightLoader.
     Qwen35LoadOptions lopts{};
-    lopts.load_vision         = config.enable_vision && model_cfg.vision.has_value();
+    lopts.load_vision         = vision_active;
     lopts.load_mtp            = enable_mtp;
     lopts.load_dflash         = enable_dflash;
     lopts.load_proposal       = optimized;
@@ -255,7 +256,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     const std::uint32_t max_graph_execs = dev_ctx.properties().max_graph_executables;
     graph_suite.set_max_entries(max_graph_execs);
-    const bool has_vis = (config.enable_vision && model_cfg.vision.has_value());
     const auto decode_buckets = common::select_qwen35_graph_buckets(
         config, topo, static_cast<std::uint32_t>(weights.layers.size()), max_graph_execs);
     const auto graph_spec =
@@ -397,7 +397,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         has_dflash_weights ? static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size())
                            : 0;
     SizingArena plan;
-    if (has_vis && (weights.owns_embedding || enable_mtp)) {
+    if (vision_active && (weights.owns_embedding || enable_mtp)) {
         (void)plan.alloc_tensor(DType::BF16, {hidden, max_tok}); // gathered visual features
     }
     if (has_mtp_weights) {
@@ -503,7 +503,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     std::size_t ws_bytes = llm_ws_bytes;
     const bool is_vis_producer =
         (weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
-         vision_encoder != nullptr && config.enable_vision && model_cfg.vision.has_value());
+         vision_encoder != nullptr && vision_active);
     if (is_vis_producer) {
         const auto mem_snap_pre = device_memory_snapshot(config.device_id);
         const std::size_t avail_for_vision = mem_planner->available_device_for_optional(
@@ -570,8 +570,9 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     z3_req.min_zone3_device_bytes         = provisional_min_zone3;
     z3_req.requires_host_direct           = ctx_layout.compiled.has_host_direct_tracks;
 
-    const auto pre_zone3_snap = device_memory_snapshot(config.device_id);
-    const auto z3_plan        = mem_planner->plan_zone3(pre_zone3_snap, z3_req);
+    const auto z3_plan = common::sync_node_pool_budgets(
+        config.endpoint_exchange, node_info, *mem_planner, z3_req,
+        [&] { return device_memory_snapshot(config.device_id); });
 
     std::size_t synced_dev_bytes  = z3_plan.device_bytes;
     std::size_t synced_host_bytes = z3_plan.host_bytes;
@@ -598,10 +599,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     zone3_device_arena = ArenaBacking(MemoryKind::Device, config.device_id, synced_dev_bytes,
                                       ArenaBackingKind::DirectMalloc);
-    const auto after_z3_alloc_snap = device_memory_snapshot(config.device_id);
     zero_device_bytes_kernel_async(zone3_device_arena.span(), upload_exec);
     dev_ctx.synchronize(StreamDomain::Compute);
-    const auto after_z3_zero_snap = device_memory_snapshot(config.device_id);
 
     if (synced_host_bytes >= context::kChunkBytes * 2U) {
         zone3_host_arena.emplace(MemoryKind::HostPinned, config.device_id, synced_host_bytes,
@@ -635,13 +634,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                                    backend_staging_host_bytes);
     dev_ctx.synchronize(StreamDomain::Compute);
     post_zone3_snap = device_memory_snapshot(config.device_id);
-    log::debug("qwen3_5",
-               "zone3 alloc trace: pre_z3=" + std::to_string(pre_zone3_snap.available_bytes() >> 20) +
-                   " MiB -> after_alloc=" + std::to_string(after_z3_alloc_snap.available_bytes() >> 20) +
-                   " MiB (req=" + std::to_string(synced_dev_bytes >> 20) +
-                   " MiB) -> after_zero=" + std::to_string(after_z3_zero_snap.available_bytes() >> 20) +
-                   " MiB -> after_backend=" + std::to_string(post_zone3_snap.available_bytes() >> 20) +
-                   " MiB");
+    if (config.enable_warmup) {
+        log::debug("memory", "pre-warmup ledger: " + mem_planner->report().format_summary());
+    } else {
+        mem_planner->audit_post_init(post_zone3_snap);
+        log::debug("memory", "post-init ledger: " + mem_planner->report().format_summary());
+    }
 
     // 9. Populate ModelRuntimeDescriptor for L4 EngineCore / ServingRuntime.
     build_runtime_descriptor(max_seqs);
@@ -656,7 +654,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                    " graph=" + (config.enable_graph ? "on" : "off") +
                    " overlap=" + (runtime_desc.enable_decode_overlap ? "on" : "off") +
                    " offload_moe=" + (offload_moe ? "on" : "off"));
-    log::debug("memory", "pre-warmup ledger: " + mem_planner->report().format_summary());
 }
 
 Qwen35InstanceState::~Qwen35InstanceState() {

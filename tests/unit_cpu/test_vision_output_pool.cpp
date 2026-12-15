@@ -29,7 +29,7 @@ TEST_CASE("StartupMemoryPlanner constrains VisionOutputPool within GPU ceiling a
 
     MemoryPolicyConfig pol{};
     pol.gpu_memory_budget = std::size_t{24} << 30;
-    StartupMemoryPlanner planner(init, pol, 1U, true);
+    StartupMemoryPlanner planner(init, pol);
     CHECK(planner.report().device_ceiling_bytes == (std::size_t{24} << 30));
 
     // Weights (16 GiB) + Aux (256 MiB) allocated; snapshot reflects 16.5 GiB growth (256 MiB retained).
@@ -47,10 +47,10 @@ TEST_CASE("StartupMemoryPlanner constrains VisionOutputPool within GPU ceiling a
 
     const std::size_t avail_vis = planner.available_device_for_optional(
         mid, std::size_t{256} << 20, gspec, std::size_t{1} << 30);
-    // Remaining inside 24 GiB ceiling = 7.5 GiB; minus 256M ws + graph_res + 512M safety + 1G min_z3.
+    // Optional pools charge the tracked 16.25 GiB against the process ceiling.
     const std::size_t expected_vis_room =
-        (std::size_t{24} << 30) - ((std::size_t{16} << 30) + (std::size_t{512} << 20)) -
-        (std::size_t{256} << 20) - graph_res - auto_device_safety_margin(init.total_bytes) -
+        (std::size_t{24} << 30) - ((std::size_t{16} << 30) + (std::size_t{256} << 20)) -
+        (std::size_t{256} << 20) - graph_res -
         (std::size_t{1} << 30);
     CHECK(avail_vis == expected_vis_room);
 

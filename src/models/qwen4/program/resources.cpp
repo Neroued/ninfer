@@ -260,11 +260,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument(
             "Qwen4Instance: cross-replica VTP (DP x VTP) is unsupported with DFlash2");
     }
-    if (config.enable_vision && model_cfg.vision.has_value() && rid.dp.size > 1U) {
+    const bool vision_active = config.enable_vision && model_cfg.vision.has_value();
+    if (vision_active && rid.dp.size > 1U) {
         throw std::invalid_argument(
             "Qwen4Instance: --vision is unsupported with coupled DP > 1 (process-local media handles)");
     }
-    if (config.enable_vision && model_cfg.vision.has_value() && enable_mtp && rid.pp.size > 1U) {
+    if (vision_active && enable_mtp && rid.pp.size > 1U) {
         throw std::invalid_argument(
             "Qwen4Instance: --vision with --spec mtp is unsupported across PP > 1");
     }
@@ -303,8 +304,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // Phase 0: Anchor initial Device + Host snapshot BEFORE any comm, weight, or arena allocations.
     const auto initial_snap = device_memory_snapshot(config.device_id);
     const auto node_info    = common::compute_local_node_rank_info(topo, config.rank);
-    mem_planner.emplace(initial_snap, config.memory, node_info.local_ranks_on_node,
-                        node_info.node_contains_rank0);
+    mem_planner.emplace(initial_snap, config.memory, dev_ctx.properties().memory_profile,
+                        node_info.local_ranks_on_node, node_info.node_contains_rank0 && vision_active);
     if (mem_planner->report().ceiling_clamped_by_available) {
         log::warn("qwen4",
                   "requested GPU memory ceiling (" +
@@ -361,7 +362,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         model::PlePlacement::Device, has_ple, ple::kUploadSlotCount);
 
     Qwen4LoadOptions lopts{};
-    lopts.load_vision           = config.enable_vision && model_cfg.vision.has_value();
+    lopts.load_vision           = vision_active;
     lopts.load_mtp              = enable_mtp;
     lopts.load_dflash           = enable_dflash;
     lopts.load_proposal       = (enable_mtp || enable_dflash) &&
@@ -387,11 +388,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             const auto [non_ple_dev_bytes, non_ple_host_bytes] = estimate_non_ple_weight_bytes(
                 reader, model_cfg, topo, config.rank, config.device_id, lopts);
             const auto pre_w_snap = device_memory_snapshot(config.device_id);
-            const std::size_t dev_ceil = mem_planner->report().device_ceiling_bytes;
-            const std::size_t dev_used =
-                (initial_snap.available_bytes() > pre_w_snap.available_bytes())
-                    ? (initial_snap.available_bytes() - pre_w_snap.available_bytes())
-                    : 0U;
             // Evaluate the device placement candidate with its own graph keys.
             const auto device_graphs = common::plan_qwen4_graphs(
                 {config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
@@ -415,20 +411,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                     std::max<std::uint32_t>(config.max_batch_size * 2U, 16U) * sizeof(std::int32_t) +
                 (std::size_t{192} << 20);
             const std::size_t est_zone2 = est_ws + est_aux;
-            const std::size_t dev_needed_without_ple =
-                dev_used + non_ple_dev_bytes + est_zone2 + kv_floor +
-                estimate_graph_driver_reserve(device_graphs.memory) +
-                mem_planner->report().safety_margin_bytes;
-            dev_avail_for_ple =
-                (dev_ceil > dev_needed_without_ple) ? (dev_ceil - dev_needed_without_ple) : 0U;
-
-            const std::size_t host_reserve = mem_planner->report().host_os_reserve_bytes;
-            const std::size_t host_non_ple_node =
-                non_ple_host_bytes * std::max<std::uint32_t>(1U, node_info.local_ranks_on_node);
-            host_avail_node =
-                (pre_w_snap.system_available_bytes > host_reserve + host_non_ple_node)
-                    ? (pre_w_snap.system_available_bytes - host_reserve - host_non_ple_node)
-                    : 0U;
+            dev_avail_for_ple = mem_planner->available_device_for_optional(
+                pre_w_snap, non_ple_dev_bytes + est_zone2, device_graphs.memory, kv_floor);
+            const auto host_available =
+                mem_planner->available_node_host(pre_w_snap.system_available_bytes);
+            const auto pending_host = non_ple_host_bytes * node_info.local_ranks_on_node;
+            host_avail_node = host_available > pending_host ? host_available - pending_host : 0U;
 
             b_in.requested                 = config.ple_placement;
             b_in.shared_physical_memory    = dev_ctx.properties().memory_profile.shared_physical_memory;
@@ -436,7 +424,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             b_in.device_available_for_ple  = dev_avail_for_ple;
             b_in.node_host_available_bytes = host_avail_node;
             b_in.per_rank_host_staging_budget =
-                host_avail_node / std::max<std::uint32_t>(1U, node_info.local_ranks_on_node);
+                host_avail_node / node_info.local_ranks_on_node;
             b_in.max_step_tokens  = static_cast<std::uint32_t>(max_tok);
             b_in.disk_cache_bytes = ple::kDefaultDiskCacheBytes;
 
@@ -503,18 +491,13 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         } else if (ple_placement == ple::ResolvedPlacement::Host) {
             const std::string shared_key = sync_node_ple_shared_key(
                 config.endpoint_exchange, topo, config.rank, ple_node_sharing);
-            if (ple_node_sharing.is_node_ple_loader && ple_decision.node_shared_host_bytes > 0U) {
-                mem_planner->validate_host_alloc("node-shared Host PLE table",
-                                                 ple_decision.node_shared_host_bytes);
-            }
+            mem_planner->validate_shared_node_host_alloc("node-shared Host PLE table",
+                                                         ple_decision.node_shared_host_bytes);
             ple_host_table = std::make_unique<ple::HostTable>(reader, *ple_params, ple_node_sharing,
                                                               shared_key);
             ple_driver     = std::make_unique<ple::PleDriver>(
                 dev_ctx, *ple_host_table, model_cfg.text.eos, static_cast<std::uint32_t>(max_tok));
-            if (ple_node_sharing.is_node_ple_loader && ple_decision.node_shared_host_bytes > 0U) {
-                mem_planner->record_host_alloc(MemoryAllocCategory::Zone1Weights,
-                                               ple_decision.node_shared_host_bytes);
-            }
+            mem_planner->record_shared_node_host_alloc(ple_decision.node_shared_host_bytes);
             mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                              ple_decision.device_staging_bytes);
             mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
@@ -691,7 +674,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     {
         const std::int32_t H = static_cast<std::int32_t>(model_cfg.text.hidden_size);
         const std::int32_t D = static_cast<std::int32_t>(model_cfg.text.residual_width());
-        const bool has_vis_b = (weights.owns_embedding && config.enable_vision && model_cfg.vision.has_value());
+        const bool has_vis_b = (weights.owns_embedding && vision_active);
         SizingArena sa;
         if (has_vis_b) {
             (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
@@ -747,7 +730,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                        256U)
             : 0U;
     const bool split_ple_vis =
-        (split_ple && weights.owns_embedding && config.enable_vision && model_cfg.vision.has_value());
+        (split_ple && weights.owns_embedding && vision_active);
     const std::size_t ple_vis_dev_bytes =
         split_ple_vis
             ? align_up(static_cast<std::size_t>(max_tok) *
@@ -775,7 +758,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // Stage-0 VisionOutputPool + Qwen4VisionRunner
     std::size_t ws_bytes = llm_ws_bytes;
     const bool has_vis_stage =
-        (weights.owns_embedding && config.enable_vision && model_cfg.vision.has_value());
+        (weights.owns_embedding && vision_active);
     const bool is_vis_producer =
         (has_vis_stage && rid.tp.rank == 0U && rid.pcp.rank == 0U && weights.vision.has_value());
     if (is_vis_producer) {
@@ -864,8 +847,9 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     z3_req.min_zone3_device_bytes         = provisional_min_zone3;
     z3_req.requires_host_direct           = ctx_layout.compiled.has_host_direct_tracks;
 
-    const auto pre_zone3_snap = device_memory_snapshot(config.device_id);
-    const auto z3_plan        = mem_planner->plan_zone3(pre_zone3_snap, z3_req);
+    const auto z3_plan = common::sync_node_pool_budgets(
+        config.endpoint_exchange, node_info, *mem_planner, z3_req,
+        [&] { return device_memory_snapshot(config.device_id); });
 
     std::size_t synced_dev_bytes  = z3_plan.device_bytes;
     std::size_t synced_host_bytes = z3_plan.host_bytes;
@@ -926,6 +910,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                                    backend_staging_host_bytes);
     dev_ctx.synchronize(StreamDomain::Compute);
     post_zone3_snap = device_memory_snapshot(config.device_id);
+    if (config.enable_warmup) {
+        log::debug("memory", "pre-warmup ledger: " + mem_planner->report().format_summary());
+    } else {
+        mem_planner->audit_post_init(post_zone3_snap);
+        log::debug("memory", "post-init ledger: " + mem_planner->report().format_summary());
+    }
 
     // 10. Populate ModelRuntimeDescriptor for L4 EngineCore / ServingRuntime.
     build_runtime_descriptor(max_seqs);
@@ -940,7 +930,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                    " graph=" + (config.enable_graph ? "on" : "off") +
                    " overlap=" + (runtime_desc.enable_decode_overlap ? "on" : "off") +
                    " offload_moe=" + (offload_moe ? "on" : "off"));
-    log::debug("memory", "pre-warmup ledger: " + mem_planner->report().format_summary());
 }
 
 Qwen4InstanceState::~Qwen4InstanceState() {

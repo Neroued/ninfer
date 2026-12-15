@@ -1,17 +1,18 @@
 #include "ninfer/core/memory_planner.h"
 
 #include "ninfer/context/types.h"
+#include "ninfer/core/log.h"
+#include "ninfer/hash.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
 namespace ninfer {
 namespace {
 
-constexpr std::size_t kKiB = std::size_t{1} << 10;
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 constexpr std::size_t kGiB = std::size_t{1} << 30;
 
@@ -32,13 +33,9 @@ std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
                : (a + b);
 }
 
-std::size_t saturating_sub(std::size_t a, std::size_t b) noexcept {
-    return a > b ? (a - b) : 0U;
-}
+std::size_t saturating_sub(std::size_t a, std::size_t b) noexcept { return a > b ? (a - b) : 0U; }
 
-std::string fmt_mib(std::size_t bytes) {
-    return std::to_string(bytes / kMiB) + " MiB";
-}
+std::string fmt_mib(std::size_t bytes) { return std::to_string(bytes / kMiB) + " MiB"; }
 
 std::string fmt_signed_mib(std::int64_t bytes) {
     const bool neg     = bytes < 0;
@@ -61,42 +58,172 @@ void MemoryPolicyConfig::validate() const {
     }
 }
 
-std::size_t estimate_graph_driver_reserve(const GraphCaptureMemorySpec& spec) noexcept {
-    if (!spec.enabled) { return 0U; }
-    const std::size_t layers = std::max<std::size_t>(1U, spec.local_layers);
-    const std::size_t per_full =
-        align_up_sz(512U * kKiB + layers * (128U * kKiB), 256U * kKiB);
-    const std::size_t per_zero_source =
-        align_up_sz(256U * kKiB + layers * (64U * kKiB), 256U * kKiB);
-    const std::size_t per_seg  = 256U * kKiB;
-    const std::size_t per_head = 512U * kKiB;
-
-    std::size_t total = 0U;
-    total = saturating_add(total, static_cast<std::size_t>(spec.full_trunk_graphs) * per_full);
-    total = saturating_add(
-        total, static_cast<std::size_t>(spec.zero_source_trunk_graphs) * per_zero_source);
-    total = saturating_add(total, static_cast<std::size_t>(spec.segmented_layer_graphs) * per_seg);
-    total = saturating_add(total, static_cast<std::size_t>(spec.lightweight_head_graphs) * per_head);
+std::size_t estimate_graph_driver_reserve(const GraphCaptureMemorySpec& spec,
+                                          const GraphMemoryModel& model) noexcept {
+    if (!spec.enabled) return 0U;
+    const auto trunk = model.exec_base_bytes + spec.local_layers * model.heavy_bytes_per_layer;
+    const auto zero  = model.exec_base_bytes + spec.local_layers * model.zero_source_per_layer;
+    const auto total =
+        spec.full_trunk_graphs * trunk + spec.zero_source_trunk_graphs * zero +
+        spec.segmented_layer_graphs * (model.exec_base_bytes + model.segmented_layer_bytes) +
+        spec.lightweight_head_graphs * (model.exec_base_bytes + model.light_head_bytes);
     return align_up_sz(total, context::kChunkBytes);
 }
 
-std::size_t auto_device_safety_margin(std::size_t physical_device_bytes,
-                                      bool shared_physical_memory) noexcept {
-    const std::size_t raw     = physical_device_bytes / 64U;
-    const std::size_t base    = std::clamp<std::size_t>(raw, 384U * kMiB, 768U * kMiB);
-    // On unified-memory SoCs (e.g. DGX Spark GB10), host-side CUDA module/JIT mirrors, cuBLASLt
-    // host caches, and SMMU/GPU page tables share the exact same physical DRAM as VRAM.
-    const std::size_t total = shared_physical_memory ? saturating_add(base, 1280U * kMiB) : base;
-    return align_up_sz(total, context::kChunkBytes);
+namespace {
+
+constexpr std::size_t kPartsPerMillion = 1'000'000;
+
+std::size_t page_table_bytes(std::size_t bytes, std::uint32_t ppm) noexcept {
+    return static_cast<std::size_t>((__uint128_t{bytes} * ppm + kPartsPerMillion - 1U) /
+                                    kPartsPerMillion);
 }
 
-std::size_t auto_host_os_reserve(std::size_t system_total_bytes) noexcept {
-    if (system_total_bytes == 0U) { return 0U; }
-    const std::size_t pct     = static_cast<std::size_t>(static_cast<double>(system_total_bytes) * 0.03);
-    const std::size_t clamped = std::clamp<std::size_t>(pct, 2U * kGiB, 6U * kGiB);
-    // Keep synthetic tiny-RAM environments (<8 GiB) viable without underflow.
-    const std::size_t capped = std::min<std::size_t>(clamped, system_total_bytes / 4U);
-    return align_up_sz(capped, context::kChunkBytes);
+struct DevicePool {
+    std::vector<std::size_t> members;
+    std::size_t available = std::numeric_limits<std::size_t>::max();
+    std::size_t headroom  = 0;
+    std::size_t pending   = 0;
+    std::size_t tracked   = 0;
+    std::size_t growth    = 0;
+    std::uint32_t ppm     = 0;
+};
+
+std::size_t pending_device_bytes(const NodeRankMemoryProposal& r) noexcept {
+    return r.pending_device + r.graph_reserve + r.runtime_init_reserve;
+}
+
+void solve_device_pool(const DevicePool& pool, std::span<const NodeRankMemoryProposal> ranks,
+                       std::span<Zone3PlanResult> plans) {
+    const auto usable = saturating_sub(saturating_sub(pool.available, pool.headroom), pool.pending);
+    auto remaining    = static_cast<std::size_t>(__uint128_t{usable} * kPartsPerMillion /
+                                                 (kPartsPerMillion + pool.ppm));
+    // Growth is a pool-wide observation. Charge only the residual after all local owners.
+    const auto retained = saturating_sub(pool.growth, pool.tracked) / pool.members.size();
+
+    struct Claim {
+        std::size_t rank;
+        std::size_t limit;
+    };
+
+    std::vector<Claim> automatic;
+    for (const auto i : pool.members) {
+        const auto& r                   = ranks[i];
+        auto& plan                      = plans[i];
+        plan.device_pool_ranks          = static_cast<std::uint32_t>(pool.members.size());
+        plan.graph_driver_reserve_bytes = r.graph_reserve;
+        plan.comm_and_retained_device   = retained;
+        const auto owned                = r.tracked_device + retained + pending_device_bytes(r);
+        const auto limit = r.gpu_memory_budget ? saturating_sub(r.gpu_memory_budget, owned)
+                                               : std::numeric_limits<std::size_t>::max();
+        if (!r.kv_cache_budget) {
+            automatic.push_back({i, limit});
+            continue;
+        }
+        if (r.kv_cache_budget > std::min(remaining, limit)) {
+            throw std::runtime_error(
+                "--kv-cache-budget exceeds available Zone 3 device budget for local rank " +
+                std::to_string(i) + ", deficit=" +
+                std::to_string(r.kv_cache_budget - std::min(remaining, limit)) + " bytes");
+        }
+        plan.device_bytes = align_down_chunk(r.kv_cache_budget);
+        remaining -= plan.device_bytes;
+    }
+
+    // Settle capped ranks first so the unconstrained ranks split the released space.
+    std::ranges::sort(automatic, {}, &Claim::limit);
+    auto count = automatic.size();
+    for (const auto& [i, limit] : automatic) {
+        const auto share      = std::min(remaining / count, limit);
+        plans[i].device_bytes = align_down_chunk(share);
+        remaining -= share;
+        --count;
+    }
+    for (const auto i : pool.members) {
+        const auto floor = std::max(context::kChunkBytes, ranks[i].min_zone3_device_bytes);
+        if (plans[i].device_bytes < floor) {
+            throw std::runtime_error(
+                "insufficient GPU memory for Zone 3 on local rank " + std::to_string(i) +
+                ", planned=" + fmt_mib(plans[i].device_bytes) + ", minimum=" + fmt_mib(floor) +
+                ", deficit=" + std::to_string(floor - plans[i].device_bytes) + " bytes");
+        }
+    }
+}
+
+} // namespace
+
+std::vector<Zone3PlanResult>
+solve_node_pool_budgets(std::span<const NodeRankMemoryProposal> ranks) {
+    if (ranks.empty())
+        throw std::invalid_argument("node memory planning requires at least one rank");
+    const bool unified = ranks.front().shared_physical_memory;
+    std::vector<Zone3PlanResult> plans(ranks.size());
+    std::map<std::uint64_t, DevicePool> pools;
+    std::size_t host_available = ranks.front().host_available;
+    std::size_t host_headroom = 0, media = 0, shared_host = 0, pending_host = 0;
+    std::size_t auto_host_ranks = 0;
+    for (std::size_t i = 0; i < ranks.size(); ++i) {
+        const auto& r = ranks[i];
+        if (r.shared_physical_memory != unified) {
+            throw std::invalid_argument("inconsistent physical memory profiles on one node");
+        }
+        if (unified && (r.host_cache_auto || r.host_cache_budget)) {
+            throw std::invalid_argument("--host-cache-budget is unsupported on unified memory");
+        }
+        host_available = std::min(host_available, r.host_available);
+        host_headroom  = std::max(host_headroom, r.host_headroom);
+        media          = std::max(media, r.node_media_cache);
+        shared_host    = std::max(shared_host, r.shared_node_host);
+        pending_host += r.pending_host;
+        if (r.host_cache_auto) ++auto_host_ranks;
+
+        auto& pool = pools[unified ? 0U : r.device_pool_id];
+        pool.members.push_back(i);
+        pool.available = std::min(pool.available, unified ? r.host_available : r.device_available);
+        pool.headroom  = std::max(pool.headroom, r.device_headroom);
+        pool.ppm       = std::max(pool.ppm, r.page_table_overhead_ppm);
+        pool.pending += pending_device_bytes(r);
+        pool.tracked += r.tracked_device;
+        pool.growth = std::max(pool.growth, r.measured_growth);
+        if (unified) pool.tracked += r.tracked_host;
+    }
+    if (unified) {
+        auto& pool    = pools.at(0);
+        pool.headroom = std::max(pool.headroom, host_headroom);
+        pool.pending  = saturating_add(pool.pending + pending_host, media);
+        pool.tracked += shared_host;
+    }
+    for (const auto& entry : pools) solve_device_pool(entry.second, ranks, plans);
+
+    // The live host sample already includes private allocations and the shared table.
+    auto remaining = saturating_sub(saturating_sub(host_available, host_headroom), media);
+    remaining      = saturating_sub(remaining, pending_host);
+    for (std::size_t i = 0; i < ranks.size(); ++i) {
+        const auto bytes = ranks[i].host_cache_budget;
+        if (!bytes) continue;
+        if (bytes < 2U * context::kChunkBytes) {
+            throw std::invalid_argument("--host-cache-budget must be zero or at least 4 MiB");
+        }
+        if (bytes > remaining) {
+            throw std::runtime_error(
+                "combined --host-cache-budget exceeds available node host memory, "
+                "remaining=" +
+                fmt_mib(remaining) + ", requested=" + fmt_mib(bytes));
+        }
+        plans[i].host_bytes = align_down_chunk(bytes);
+        remaining -= bytes;
+    }
+    for (std::size_t i = 0; i < ranks.size(); ++i) {
+        auto& plan = plans[i];
+        if (ranks[i].host_cache_auto) {
+            const auto share = std::min(remaining / auto_host_ranks / 2U, 2U * plan.device_bytes);
+            if (share >= 2U * context::kChunkBytes) plan.host_bytes = align_down_chunk(share);
+        }
+        if (ranks[i].requires_host_direct && !plan.host_bytes) {
+            throw std::runtime_error("HostDirect tracks require a nonzero --host-cache-budget");
+        }
+    }
+    return plans;
 }
 
 std::size_t MemoryBudgetReport::tracked_device_total() const noexcept {
@@ -111,118 +238,131 @@ std::size_t MemoryBudgetReport::tracked_host_total() const noexcept {
 }
 
 std::string MemoryBudgetReport::format_summary() const {
-    std::ostringstream oss;
-    oss << (shared_physical_memory ? "UMA" : "discrete")
-        << " dev_total=" << fmt_mib(physical_device_total)
-        << " ceiling=" << fmt_mib(device_ceiling_bytes)
-        << " (init_avail=" << fmt_mib(initial_device_available) << ")"
-        << " | Z1_w=" << fmt_mib(zone1_weights_device);
-    if (zone1_expert_cache_device > 0U) {
-        oss << " Z1_ec=" << fmt_mib(zone1_expert_cache_device);
-    }
-    oss << " Z2_ws=" << fmt_mib(zone2_workspace_device)
-        << " Z2_aux=" << fmt_mib(zone2_aux_and_meta_device + zone2_backend_staging_dev);
-    if (zone2_vision_output_device > 0U) {
-        oss << " Z2_vis=" << fmt_mib(zone2_vision_output_device);
-    }
-    oss << " comm_retained=" << fmt_mib(comm_and_retained_device)
-        << " Z3_dev=" << fmt_mib(zone3_device_bytes)
-        << " | reserve(graph=" << fmt_mib(graph_driver_reserve_bytes)
-        << ", safety=" << fmt_mib(safety_margin_bytes) << ")";
+    std::ostringstream out;
+    out << (shared_physical_memory ? "unified" : "discrete")
+        << " device_total=" << fmt_mib(physical_device_total)
+        << " device_ceiling=" << fmt_mib(device_ceiling_bytes)
+        << " initial_device_available=" << fmt_mib(initial_device_available)
+        << " weights=" << fmt_mib(zone1_weights_device)
+        << " expert_cache=" << fmt_mib(zone1_expert_cache_device)
+        << " workspace=" << fmt_mib(zone2_workspace_device)
+        << " auxiliary=" << fmt_mib(zone2_aux_and_meta_device + zone2_backend_staging_dev)
+        << " vision_output=" << fmt_mib(zone2_vision_output_device)
+        << " communication_and_retained=" << fmt_mib(comm_and_retained_device)
+        << " zone3_device=" << fmt_mib(zone3_device_bytes)
+        << " graph_reserve=" << fmt_mib(graph_driver_reserve_bytes)
+        << " runtime_init_reserve=" << fmt_mib(runtime_init_reserve_bytes)
+        << " page_table_overhead=" << fmt_mib(page_table_overhead_bytes)
+        << " device_headroom=" << fmt_mib(device_headroom_bytes)
+        << " host_headroom=" << fmt_mib(host_headroom_bytes)
+        << " local_ranks=" << local_ranks_on_node
+        << " media_cache=" << fmt_mib(node_media_cache_bytes)
+        << " zone3_host=" << fmt_mib(zone3_host_bytes)
+        << " private_host=" << fmt_mib(tracked_host_total() - zone3_host_bytes)
+        << " shared_host=" << fmt_mib(shared_node_host_bytes);
     if (post_warmup_reconciled) {
-        oss << " | warmup_growth=" << fmt_signed_mib(warmup_driver_growth_dev)
-            << " total_consumed=" << fmt_signed_mib(total_consumed_device)
-            << " final_dev_avail=" << fmt_mib(final_device_available);
+        out << " warmup_growth=" << fmt_signed_mib(warmup_driver_growth_dev)
+            << " physical_device_growth=" << fmt_signed_mib(physical_device_growth)
+            << " process_device_usage=" << fmt_mib(process_device_usage)
+            << " final_device_available=" << fmt_mib(final_device_available)
+            << " final_host_available=" << fmt_mib(final_host_available);
     }
-    oss << " | host(local_ranks=" << local_ranks_on_node
-        << ", os_res=" << fmt_mib(host_os_reserve_bytes)
-        << ", media=" << fmt_mib(node_media_cache_bytes)
-        << ", z3_host=" << fmt_mib(zone3_host_bytes)
-        << ", pinned=" << fmt_mib(tracked_host_total()) << ")";
-    return oss.str();
+    return out.str();
 }
 
 StartupMemoryPlanner::StartupMemoryPlanner(DeviceMemorySnapshot initial_snapshot,
                                            const MemoryPolicyConfig& policy,
+                                           const DeviceMemoryProfile& profile,
                                            std::uint32_t local_ranks_on_node,
                                            bool owns_node_media_cache)
-    : initial_(initial_snapshot), policy_(policy) {
+    : profile_(profile), initial_(initial_snapshot), policy_(policy) {
     policy_.validate();
-    const std::uint32_t n_local = std::max<std::uint32_t>(1U, local_ranks_on_node);
+    if (!local_ranks_on_node) throw std::invalid_argument("local_ranks_on_node must be positive");
+    if (initial_.shared_physical_memory != profile.shared_physical_memory) {
+        throw std::invalid_argument("device memory profile disagrees with the initial snapshot");
+    }
 
-    report_.shared_physical_memory   = initial_.shared_physical_memory;
-    report_.local_ranks_on_node      = n_local;
-    report_.physical_device_total    = initial_.shared_physical_memory
-                                           ? (initial_.system_total_bytes > 0U
-                                                  ? initial_.system_total_bytes
-                                                  : initial_.total_bytes)
+    report_.shared_physical_memory   = profile.shared_physical_memory;
+    report_.local_ranks_on_node      = local_ranks_on_node;
+    report_.physical_device_total    = profile.shared_physical_memory && initial_.system_total_bytes
+                                           ? initial_.system_total_bytes
                                            : initial_.total_bytes;
     report_.physical_host_total      = initial_.system_total_bytes;
     report_.initial_device_available = initial_.available_bytes();
     report_.initial_host_available   = initial_.system_available_bytes;
-    report_.host_os_reserve_bytes = policy_.host_headroom.value_or(
-        auto_host_os_reserve(initial_.system_total_bytes));
+    const auto default_host =
+        initial_.system_total_bytes && initial_.system_total_bytes < 8U * kGiB
+            ? std::min(profile.default_host_headroom, initial_.system_total_bytes / 4U)
+            : profile.default_host_headroom;
+    report_.host_headroom_bytes = policy.host_headroom.value_or(default_host);
+    report_.device_headroom_bytes =
+        policy.device_headroom.value_or(profile.default_device_headroom);
+    if (profile.shared_physical_memory) {
+        report_.device_headroom_bytes =
+            std::max(report_.host_headroom_bytes, report_.device_headroom_bytes);
+    }
+    report_.runtime_init_reserve_bytes = profile.runtime_init_reserve_bytes;
     report_.node_media_cache_bytes =
-        owns_node_media_cache ? policy_.media_cache_bytes.value_or(512U * kMiB) : 0U;
-
-    // Node-wide Host RAM budget divided fairly across local ranks on this host.
-    const std::size_t node_host_reserved =
-        saturating_add(report_.host_os_reserve_bytes, report_.node_media_cache_bytes);
-    const std::size_t node_host_usable =
-        saturating_sub(initial_.system_available_bytes, node_host_reserved);
-    report_.per_rank_host_budget_bytes = node_host_usable / n_local;
-
-    // Physical upper bound for this rank's Device memory consumption.
-    const std::size_t phys_dev_cap =
-        initial_.shared_physical_memory
-            ? (saturating_sub(initial_.available_bytes(), node_host_reserved) / n_local)
+        owns_node_media_cache ? policy.media_cache_bytes.value_or(512U * kMiB) : 0U;
+    report_.per_rank_host_budget_bytes = host_share(0U);
+    const auto available =
+        profile.shared_physical_memory
+            ? saturating_sub(initial_.system_available_bytes, report_.node_media_cache_bytes) /
+                  local_ranks_on_node
             : initial_.available_bytes();
-
-    // Requested process Device ceiling.
-    std::size_t req_ceiling = phys_dev_cap;
-    if (policy_.gpu_memory_budget > 0U) {
-        req_ceiling = policy_.gpu_memory_budget;
-    }
-    report_.requested_device_ceiling = req_ceiling;
-    if (req_ceiling > phys_dev_cap) {
-        report_.device_ceiling_bytes       = phys_dev_cap;
-        report_.ceiling_clamped_by_available = true;
-    } else {
-        report_.device_ceiling_bytes       = req_ceiling;
-        report_.ceiling_clamped_by_available = false;
-    }
-
-    report_.safety_margin_bytes = policy_.device_headroom.value_or(
-        auto_device_safety_margin(report_.physical_device_total, initial_.shared_physical_memory));
+    report_.requested_device_ceiling =
+        policy.gpu_memory_budget ? policy.gpu_memory_budget : available;
+    report_.device_ceiling_bytes         = std::min(available, report_.requested_device_ceiling);
+    report_.ceiling_clamped_by_available = report_.requested_device_ceiling > available;
 }
 
-void StartupMemoryPlanner::record_device_alloc(MemoryAllocCategory cat, std::size_t bytes) noexcept {
+void StartupMemoryPlanner::record_device_alloc(MemoryAllocCategory cat,
+                                               std::size_t bytes) noexcept {
     switch (cat) {
-        case MemoryAllocCategory::Zone1Weights: report_.zone1_weights_device += bytes; break;
-        case MemoryAllocCategory::Zone1ExpertCache: report_.zone1_expert_cache_device += bytes; break;
-        case MemoryAllocCategory::Zone2Workspace: report_.zone2_workspace_device += bytes; break;
-        case MemoryAllocCategory::Zone2AuxAndMeta: report_.zone2_aux_and_meta_device += bytes; break;
-        case MemoryAllocCategory::Zone2VisionOutput:
-            report_.zone2_vision_output_device += bytes;
-            break;
-        case MemoryAllocCategory::Zone2BackendStaging:
-            report_.zone2_backend_staging_dev += bytes;
-            break;
-        case MemoryAllocCategory::Zone3ContextArena: report_.zone3_device_bytes = bytes; break;
+    case MemoryAllocCategory::Zone1Weights:
+        report_.zone1_weights_device += bytes;
+        break;
+    case MemoryAllocCategory::Zone1ExpertCache:
+        report_.zone1_expert_cache_device += bytes;
+        break;
+    case MemoryAllocCategory::Zone2Workspace:
+        report_.zone2_workspace_device += bytes;
+        break;
+    case MemoryAllocCategory::Zone2AuxAndMeta:
+        report_.zone2_aux_and_meta_device += bytes;
+        break;
+    case MemoryAllocCategory::Zone2VisionOutput:
+        report_.zone2_vision_output_device += bytes;
+        break;
+    case MemoryAllocCategory::Zone2BackendStaging:
+        report_.zone2_backend_staging_dev += bytes;
+        break;
+    case MemoryAllocCategory::Zone3ContextArena:
+        report_.zone3_device_bytes = bytes;
+        break;
     }
 }
 
 void StartupMemoryPlanner::record_host_alloc(MemoryAllocCategory cat, std::size_t bytes) noexcept {
     switch (cat) {
-        case MemoryAllocCategory::Zone1Weights: report_.zone1_weights_host += bytes; break;
-        case MemoryAllocCategory::Zone1ExpertCache: report_.zone1_expert_cache_host += bytes; break;
-        case MemoryAllocCategory::Zone2AuxAndMeta: report_.zone2_aux_and_meta_host += bytes; break;
-        case MemoryAllocCategory::Zone2BackendStaging:
-            report_.zone2_backend_staging_host += bytes;
-            break;
-        case MemoryAllocCategory::Zone3ContextArena: report_.zone3_host_bytes = bytes; break;
-        case MemoryAllocCategory::Zone2Workspace:
-        case MemoryAllocCategory::Zone2VisionOutput: break;
+    case MemoryAllocCategory::Zone1Weights:
+        report_.zone1_weights_host += bytes;
+        break;
+    case MemoryAllocCategory::Zone1ExpertCache:
+        report_.zone1_expert_cache_host += bytes;
+        break;
+    case MemoryAllocCategory::Zone2AuxAndMeta:
+        report_.zone2_aux_and_meta_host += bytes;
+        break;
+    case MemoryAllocCategory::Zone2BackendStaging:
+        report_.zone2_backend_staging_host += bytes;
+        break;
+    case MemoryAllocCategory::Zone3ContextArena:
+        report_.zone3_host_bytes = bytes;
+        break;
+    case MemoryAllocCategory::Zone2Workspace:
+    case MemoryAllocCategory::Zone2VisionOutput:
+        break;
     }
 }
 
@@ -231,193 +371,132 @@ void StartupMemoryPlanner::validate_host_alloc(std::string_view label,
     const std::size_t projected = saturating_add(report_.tracked_host_total(), additional_bytes);
     if (projected > report_.per_rank_host_budget_bytes) {
         std::ostringstream oss;
-        oss << "Host RAM budget exceeded for " << label << ": rank projected "
-            << fmt_mib(projected) << " (tracked=" << fmt_mib(report_.tracked_host_total())
+        oss << "Host RAM budget exceeded for " << label << ": rank projected " << fmt_mib(projected)
+            << " (tracked=" << fmt_mib(report_.tracked_host_total())
             << " + requested=" << fmt_mib(additional_bytes) << ") > per-rank fair share "
             << fmt_mib(report_.per_rank_host_budget_bytes)
             << " (local_ranks_on_node=" << report_.local_ranks_on_node
-            << ", init_host_avail=" << fmt_mib(report_.initial_host_available)
-            << ", host_os_reserve=" << fmt_mib(report_.host_os_reserve_bytes)
+            << ", initial_host_available=" << fmt_mib(report_.initial_host_available)
+            << ", host_headroom=" << fmt_mib(report_.host_headroom_bytes)
             << ", media_cache=" << fmt_mib(report_.node_media_cache_bytes) << ")";
         throw std::runtime_error(oss.str());
     }
 }
 
-std::size_t StartupMemoryPlanner::remaining_device_budget(
-    DeviceMemorySnapshot current) const noexcept {
-    const std::size_t consumed = static_cast<std::size_t>(
-        std::max<std::int64_t>(0, device_memory_growth(initial_, current)));
-    const std::size_t rem_ceiling = saturating_sub(report_.device_ceiling_bytes, consumed);
+std::size_t StartupMemoryPlanner::available_node_host(std::size_t available) const noexcept {
+    return saturating_sub(saturating_sub(available, report_.host_headroom_bytes),
+                          report_.node_media_cache_bytes);
+}
 
-    std::size_t phys_avail = current.available_bytes();
-    if (initial_.shared_physical_memory) {
-        const std::size_t node_res =
-            saturating_add(report_.host_os_reserve_bytes, report_.node_media_cache_bytes);
-        phys_avail = saturating_sub(phys_avail, node_res);
+std::size_t StartupMemoryPlanner::host_share(std::size_t shared) const noexcept {
+    return saturating_sub(available_node_host(initial_.system_available_bytes), shared) /
+           report_.local_ranks_on_node;
+}
+
+void StartupMemoryPlanner::validate_shared_node_host_alloc(std::string_view label,
+                                                           std::size_t bytes) const {
+    const auto shared = saturating_add(report_.shared_node_host_bytes, bytes);
+    if (shared > available_node_host(initial_.system_available_bytes) ||
+        report_.tracked_host_total() > host_share(shared)) {
+        throw std::runtime_error("insufficient node host memory for " + std::string(label) +
+                                 ", shared=" + fmt_mib(shared) +
+                                 ", private per rank=" + fmt_mib(report_.tracked_host_total()));
     }
-    return std::min(rem_ceiling, phys_avail);
+}
+
+void StartupMemoryPlanner::record_shared_node_host_alloc(std::size_t bytes) noexcept {
+    report_.shared_node_host_bytes += bytes;
+    report_.per_rank_host_budget_bytes = host_share(report_.shared_node_host_bytes);
 }
 
 std::size_t StartupMemoryPlanner::available_device_for_optional(
     DeviceMemorySnapshot current, std::size_t pending_fixed_device,
     const GraphCaptureMemorySpec& graph_spec, std::size_t min_zone3_device_bytes) const noexcept {
-    const std::size_t rem        = remaining_device_budget(current);
-    const std::size_t graph_res  = estimate_graph_driver_reserve(graph_spec);
-    const std::size_t reserved   = saturating_add(
-        saturating_add(pending_fixed_device, graph_res),
-        saturating_add(report_.safety_margin_bytes, min_zone3_device_bytes));
-    return saturating_sub(rem, reserved);
+    auto physical = saturating_sub(current.available_bytes(), report_.device_headroom_bytes);
+    if (profile_.shared_physical_memory) {
+        physical =
+            saturating_sub(physical, report_.node_media_cache_bytes) / report_.local_ranks_on_node;
+    }
+    const auto fixed = pending_fixed_device + report_.runtime_init_reserve_bytes +
+                       estimate_graph_driver_reserve(graph_spec, profile_.graph_model);
+    auto room = saturating_sub(saturating_sub(physical, fixed), min_zone3_device_bytes);
+    room      = saturating_sub(
+        room, page_table_bytes(min_zone3_device_bytes, profile_.zone3_page_table_overhead_ppm));
+    if (!policy_.gpu_memory_budget) return room;
+    const auto remaining_cap = saturating_sub(policy_.gpu_memory_budget, report_.tracked_device_total());
+    return std::min(room, saturating_sub(saturating_sub(remaining_cap, fixed), min_zone3_device_bytes));
 }
 
-std::size_t StartupMemoryPlanner::plan_auto_expert_cache(
-    DeviceMemorySnapshot current, std::size_t total_expert_payload_bytes,
-    std::size_t pending_fixed_device, const GraphCaptureMemorySpec& graph_spec,
-    std::size_t min_zone3_device_bytes) const {
-    const std::size_t rem       = remaining_device_budget(current);
-    const std::size_t graph_res = estimate_graph_driver_reserve(graph_spec);
-    const std::size_t base_res =
-        saturating_add(pending_fixed_device, saturating_add(graph_res, report_.safety_margin_bytes));
-    if (rem <= saturating_add(base_res, min_zone3_device_bytes)) {
-        throw std::runtime_error(
-            "insufficient GPU memory for --expert-cache auto after weights, Zone 2, reserves, "
-            "and minimum Zone 3 floor");
+std::size_t StartupMemoryPlanner::plan_auto_expert_cache(DeviceMemorySnapshot current,
+                                                         std::size_t total_expert_payload_bytes,
+                                                         std::size_t pending_fixed_device,
+                                                         const GraphCaptureMemorySpec& graph_spec,
+                                                         std::size_t min_zone3_device_bytes) const {
+    auto keep = std::max(min_zone3_device_bytes, policy_.kv_cache_budget);
+    if (!policy_.kv_cache_budget) {
+        const auto pool =
+            available_device_for_optional(current, pending_fixed_device, graph_spec, 0U);
+        keep = std::max(keep, align_up_sz(pool / 4U, context::kChunkBytes));
     }
-    const std::size_t pool_after_base = rem - base_res;
-    std::size_t z3_keep               = min_zone3_device_bytes;
-    if (policy_.kv_cache_budget > 0U) {
-        z3_keep = std::max(z3_keep, policy_.kv_cache_budget);
-    } else {
-        // Reserve at least 25% of remaining post-fixed VRAM for Zone 3 KV+State so context stays healthy.
-        z3_keep = std::max(z3_keep, align_up_sz(pool_after_base / 4U, context::kChunkBytes));
-    }
-    if (pool_after_base <= z3_keep) {
+    const auto room =
+        available_device_for_optional(current, pending_fixed_device, graph_spec, keep);
+    if (!room) {
         throw std::runtime_error(
             "insufficient GPU memory for --expert-cache auto while preserving Zone 3 budget (" +
-            fmt_mib(z3_keep) + ")");
+            fmt_mib(keep) + ")");
     }
-    const std::size_t max_ec = pool_after_base - z3_keep;
-    const std::size_t chosen = std::min(max_ec, total_expert_payload_bytes);
-    return (chosen / 256U) * 256U;
+    return std::min(room, total_expert_payload_bytes) / 256U * 256U;
 }
 
-Zone3PlanResult StartupMemoryPlanner::plan_zone3(DeviceMemorySnapshot pre_zone3,
+NodeRankMemoryProposal
+StartupMemoryPlanner::propose_zone3(DeviceMemorySnapshot snapshot,
+                                    const Zone3PlanRequest& req) const noexcept {
+    return {
+        .device_pool_id          = hash64(profile_.device_uuid),
+        .shared_physical_memory  = profile_.shared_physical_memory,
+        .page_table_overhead_ppm = profile_.zone3_page_table_overhead_ppm,
+        .device_available        = snapshot.available_bytes(),
+        .host_available          = snapshot.system_available_bytes,
+        .device_headroom         = report_.device_headroom_bytes,
+        .host_headroom           = report_.host_headroom_bytes,
+        .runtime_init_reserve    = profile_.runtime_init_reserve_bytes,
+        .node_media_cache        = report_.node_media_cache_bytes,
+        .pending_device          = req.pending_backend_staging_device,
+        .pending_host            = req.pending_backend_staging_host,
+        .graph_reserve   = estimate_graph_driver_reserve(req.graph_spec, profile_.graph_model),
+        .measured_growth = static_cast<std::size_t>(
+            std::max<std::int64_t>(0, device_memory_growth(initial_, snapshot))),
+        .tracked_device         = report_.tracked_device_total() - report_.zone3_device_bytes,
+        .tracked_host           = report_.tracked_host_total() - report_.zone3_host_bytes,
+        .shared_node_host       = report_.shared_node_host_bytes,
+        .gpu_memory_budget      = policy_.gpu_memory_budget,
+        .kv_cache_budget        = policy_.kv_cache_budget,
+        .min_zone3_device_bytes = req.min_zone3_device_bytes,
+        .host_cache_budget      = policy_.host_cache_budget,
+        .host_cache_auto        = policy_.host_cache_auto,
+        .requires_host_direct   = req.requires_host_direct,
+    };
+}
+
+Zone3PlanResult StartupMemoryPlanner::plan_zone3(DeviceMemorySnapshot snapshot,
                                                  const Zone3PlanRequest& req) {
-    const std::size_t consumed = static_cast<std::size_t>(
-        std::max<std::int64_t>(0, device_memory_growth(initial_, pre_zone3)));
-    const std::size_t tracked_before = report_.tracked_device_total() - report_.zone3_device_bytes;
-    const std::size_t retained       = saturating_sub(consumed, tracked_before);
+    const auto proposal = propose_zone3(snapshot, req);
+    return plan_zone3(std::span{&proposal, 1U}, 0U);
+}
 
-    const std::size_t graph_res = estimate_graph_driver_reserve(req.graph_spec);
-    const std::size_t safety    = report_.safety_margin_bytes;
-    const std::size_t rem_dev   = remaining_device_budget(pre_zone3);
-    const std::size_t post_req  = saturating_add(
-        req.pending_backend_staging_device, saturating_add(graph_res, safety));
-
-    const auto min_floor = std::max(req.min_zone3_device_bytes, context::kChunkBytes);
-    if (post_req >= rem_dev) {
-        const auto required =
-            saturating_add(post_req, std::max(min_floor, policy_.kv_cache_budget));
-        std::ostringstream oss;
-        oss << "insufficient GPU memory for Zone 3 Context Arena: remaining_within_ceiling="
-            << fmt_mib(rem_dev) << " <= post_zone3_required=" << fmt_mib(post_req)
-            << " (backend_staging=" << fmt_mib(req.pending_backend_staging_device)
-            << ", graph_reserve=" << fmt_mib(graph_res) << ", safety_margin=" << fmt_mib(safety)
-            << ", deficit=" << required - rem_dev << " bytes including Zone 3); "
-            << report_.format_summary();
-        throw std::runtime_error(oss.str());
+Zone3PlanResult StartupMemoryPlanner::plan_zone3(std::span<const NodeRankMemoryProposal> ranks,
+                                                 std::uint32_t local_rank_index) {
+    if (ranks.size() != report_.local_ranks_on_node || local_rank_index >= ranks.size()) {
+        throw std::invalid_argument("inconsistent local ranks in node memory plan");
     }
-
-    const std::size_t raw_zone3_dev = rem_dev - post_req;
-    std::size_t target_zone3_dev    = raw_zone3_dev;
-    if (policy_.kv_cache_budget > 0U) {
-        if (policy_.kv_cache_budget > raw_zone3_dev) {
-            std::ostringstream oss;
-            oss << "--kv-cache-budget (" << fmt_mib(policy_.kv_cache_budget)
-                << ") exceeds available Zone 3 GPU budget (" << fmt_mib(raw_zone3_dev)
-                << ", graph_reserve=" << fmt_mib(graph_res)
-                << ", deficit=" << policy_.kv_cache_budget - raw_zone3_dev
-                << " bytes); reduce --kv-cache-budget or raise "
-                   "--gpu-memory-budget";
-            throw std::runtime_error(oss.str());
-        }
-        target_zone3_dev = policy_.kv_cache_budget;
-    }
-
-    const std::size_t aligned_dev = align_down_chunk(target_zone3_dev);
-    if (aligned_dev < min_floor) {
-        std::ostringstream oss;
-        oss << "insufficient GPU memory for Zone 3 Context Arena: planned=" << fmt_mib(aligned_dev)
-            << " < minimum_viable=" << fmt_mib(min_floor)
-            << " (device_ceiling=" << fmt_mib(report_.device_ceiling_bytes)
-            << ", fixed_consumed=" << fmt_mib(consumed) << ", graph_reserve=" << fmt_mib(graph_res)
-            << ", safety_margin=" << fmt_mib(safety) << ", deficit=" << min_floor - aligned_dev
-            << " bytes)";
-        throw std::runtime_error(oss.str());
-    }
-
-    // Plan Zone 3 Host Tier-2 arena.
-    std::size_t aligned_host = 0U;
-    if (policy_.host_cache_auto || policy_.host_cache_budget > 0U) {
-        if (initial_.shared_physical_memory) {
-            throw std::invalid_argument(
-                "--host-cache-budget is unsupported on unified-memory devices "
-                "(shared_physical_memory=true); GPU and Host share physical DRAM");
-        }
-        const std::size_t used_host = saturating_add(
-            report_.tracked_host_total() - report_.zone3_host_bytes,
-            req.pending_backend_staging_host);
-        const std::size_t rank_host_rem = saturating_sub(report_.per_rank_host_budget_bytes, used_host);
-        const std::size_t node_res =
-            saturating_add(report_.host_os_reserve_bytes, report_.node_media_cache_bytes);
-        const std::size_t live_host_rem =
-            saturating_sub(pre_zone3.system_available_bytes, node_res);
-        const std::size_t max_safe_host = std::min(rank_host_rem, live_host_rem);
-
-        if (policy_.host_cache_budget > 0U) {
-            if (policy_.host_cache_budget < context::kChunkBytes * 2U) {
-                throw std::invalid_argument(
-                    "--host-cache-budget must be 0 (disabled) or at least 4 MiB");
-            }
-            if (policy_.host_cache_budget > max_safe_host) {
-                std::ostringstream oss;
-                oss << "--host-cache-budget (" << fmt_mib(policy_.host_cache_budget)
-                    << "/rank x " << report_.local_ranks_on_node
-                    << " local ranks) exceeds safe per-rank Host RAM budget ("
-                    << fmt_mib(max_safe_host)
-                    << "; host_os_reserve=" << fmt_mib(report_.host_os_reserve_bytes)
-                    << ", host_fixed=" << fmt_mib(used_host) << ")";
-                throw std::runtime_error(oss.str());
-            }
-            aligned_host = align_down_chunk(policy_.host_cache_budget);
-        } else {
-            // host_cache_auto: conservatively take min(50% safe per-rank host RAM, 2x Zone 3 Device).
-            const std::size_t desired =
-                std::min<std::size_t>(max_safe_host / 2U, saturating_add(aligned_dev, aligned_dev));
-            aligned_host = align_down_chunk(desired);
-            if (aligned_host < context::kChunkBytes * 2U) { aligned_host = 0U; }
-        }
-    }
-    if (req.requires_host_direct && aligned_host < context::kChunkBytes * 2U) {
-        throw std::runtime_error(
-            "model ContextSchema contains HostDirect tracks but resolved Zone 3 host arena is 0 "
-            "(enable --host-cache-budget <SZ|auto>)");
-    }
-
-    report_.pre_zone3_consumed_device  = consumed;
-    report_.comm_and_retained_device   = retained;
-    report_.graph_driver_reserve_bytes = graph_res;
-    report_.zone3_device_bytes         = aligned_dev;
-    report_.zone3_host_bytes           = aligned_host;
-
-    Zone3PlanResult out{};
-    out.device_bytes               = aligned_dev;
-    out.host_bytes                 = aligned_host;
-    out.graph_driver_reserve_bytes = graph_res;
-    out.safety_margin_bytes        = safety;
-    out.pre_zone3_consumed_device  = consumed;
-    out.comm_and_retained_device   = retained;
-    out.unallocated_tail_device    = saturating_sub(raw_zone3_dev, aligned_dev);
-    return out;
+    const auto plan                    = solve_node_pool_budgets(ranks)[local_rank_index];
+    device_pool_ranks_                 = plan.device_pool_ranks;
+    report_.pre_zone3_consumed_device  = ranks[local_rank_index].measured_growth;
+    report_.comm_and_retained_device   = plan.comm_and_retained_device;
+    report_.graph_driver_reserve_bytes = plan.graph_driver_reserve_bytes;
+    finalize_zone3(plan.device_bytes, plan.host_bytes,
+                   ranks[local_rank_index].min_zone3_device_bytes);
+    return plan;
 }
 
 void StartupMemoryPlanner::finalize_zone3(std::size_t synced_device_bytes,
@@ -426,39 +505,55 @@ void StartupMemoryPlanner::finalize_zone3(std::size_t synced_device_bytes,
     const std::size_t min_floor =
         std::max<std::size_t>(min_zone3_device_bytes, context::kChunkBytes);
     if (synced_device_bytes < min_floor) {
-        throw std::runtime_error(
-            "multi-rank synced Zone 3 GPU arena (" + fmt_mib(synced_device_bytes) +
-            ") is below minimum viable floor (" + fmt_mib(min_floor) + ")");
+        throw std::runtime_error("multi-rank synced Zone 3 GPU arena (" +
+                                 fmt_mib(synced_device_bytes) +
+                                 ") is below minimum viable floor (" + fmt_mib(min_floor) + ")");
     }
+    report_.page_table_overhead_bytes =
+        page_table_bytes(synced_device_bytes, profile_.zone3_page_table_overhead_ppm);
     report_.zone3_device_bytes = synced_device_bytes;
     report_.zone3_host_bytes   = synced_host_bytes;
 }
 
+void StartupMemoryPlanner::audit_post_init(DeviceMemorySnapshot post_zone3) {
+    report_.warmup_driver_growth_dev = 0;
+    audit(post_zone3);
+}
+
 void StartupMemoryPlanner::reconcile_post_warmup(DeviceMemorySnapshot post_zone3,
                                                  DeviceMemorySnapshot post_warmup) {
-    report_.post_warmup_reconciled   = true;
     report_.warmup_driver_growth_dev = device_memory_growth(post_zone3, post_warmup);
-    report_.total_consumed_device    = device_memory_growth(initial_, post_warmup);
-    report_.final_device_available   = post_warmup.available_bytes();
-    report_.final_host_available     = post_warmup.system_available_bytes;
+    audit(post_warmup);
+}
 
-    if (report_.total_consumed_device > 0 &&
-        static_cast<std::size_t>(report_.total_consumed_device) > report_.device_ceiling_bytes) {
-        report_.device_budget_overage =
-            static_cast<std::size_t>(report_.total_consumed_device) - report_.device_ceiling_bytes;
-    } else {
-        report_.device_budget_overage = 0U;
-    }
+void StartupMemoryPlanner::audit(DeviceMemorySnapshot snapshot) {
+    report_.post_warmup_reconciled = true;
+    report_.physical_device_growth = device_memory_growth(initial_, snapshot);
+    report_.final_device_available = snapshot.available_bytes();
+    report_.final_host_available   = snapshot.system_available_bytes;
+    report_.device_headroom_shortfall =
+        saturating_sub(report_.device_headroom_bytes, report_.final_device_available);
+    report_.host_headroom_shortfall =
+        saturating_sub(report_.host_headroom_bytes, report_.final_host_available);
 
-    if (post_warmup.system_available_bytes < report_.host_os_reserve_bytes) {
-        report_.host_os_reserve_shortfall =
-            report_.host_os_reserve_bytes - post_warmup.system_available_bytes;
-    } else {
-        report_.host_os_reserve_shortfall = 0U;
+    const auto growth =
+        static_cast<std::size_t>(std::max<std::int64_t>(0, report_.warmup_driver_growth_dev));
+    const auto owned = report_.tracked_device_total() + report_.comm_and_retained_device +
+                       growth / device_pool_ranks_;
+    report_.process_device_usage = owned;
+    report_.device_budget_overage =
+        policy_.gpu_memory_budget ? saturating_sub(owned, policy_.gpu_memory_budget) : 0U;
+    if (report_.device_headroom_shortfall) {
+        log::warn("memory", "device_headroom_shortfall=" +
+                                std::to_string(report_.device_headroom_shortfall) + " bytes");
     }
-    if (report_.graph_driver_reserve_bytes && report_.device_budget_overage) {
-        throw std::runtime_error("post-warmup GPU budget exceeded after graph capture, deficit=" +
-                                 std::to_string(report_.device_budget_overage) + " bytes; " +
+    if (report_.host_headroom_shortfall) {
+        log::warn("memory", "host_headroom_shortfall=" +
+                                std::to_string(report_.host_headroom_shortfall) + " bytes");
+    }
+    if (report_.device_budget_overage) {
+        throw std::runtime_error("process GPU memory exceeds --gpu-memory-budget by " +
+                                 std::to_string(report_.device_budget_overage) + " bytes, " +
                                  report_.format_summary());
     }
 }

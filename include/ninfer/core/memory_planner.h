@@ -5,8 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ninfer {
 
@@ -25,21 +27,21 @@ struct MemoryPolicyConfig {
     // Absent uses the device profile. An explicit zero disables the target.
     std::optional<std::size_t> device_headroom{};
     std::optional<std::size_t> host_headroom{};
-    std::size_t gpu_memory_budget    = 0;   // 0 = auto/unbounded; explicit total process GPU cap
+    std::size_t gpu_memory_budget = 0; // 0 = auto/unbounded; explicit total process GPU cap
 
     // L3 Unified Context Arena (Zone 3 Device) explicit cap (0 = auto fill remaining budget).
-    std::size_t kv_cache_budget      = 0;
+    std::size_t kv_cache_budget = 0;
 
     // Startup fail-fast SLA guardrail: minimum KV token capacity required in Zone 3 (0 = disabled).
-    std::uint32_t min_kv_tokens      = 0;
+    std::uint32_t min_kv_tokens = 0;
 
     // L3 Host Tier-2 Context Arena per-rank (default 0 = off).
-    bool host_cache_auto             = false;
-    std::size_t host_cache_budget    = 0;
+    bool host_cache_auto          = false;
+    std::size_t host_cache_budget = 0;
 
     // Local MoE host-offload GPU ExpertCache (default 0 = off).
-    bool expert_cache_auto           = false;
-    std::size_t expert_cache_budget  = 0;
+    bool expert_cache_auto          = false;
+    std::size_t expert_cache_budget = 0;
 
     // Stage-0 Vision GPU budget (0 = physical auto-sizing within remaining GPU budget).
     std::size_t vision_memory_budget = 0;
@@ -65,29 +67,57 @@ struct GraphCaptureMemorySpec {
     std::uint32_t lightweight_head_graphs  = 0;
 };
 
-// Smooth, cliff-free physical reserve derivations.
-[[nodiscard]] std::size_t estimate_graph_driver_reserve(const GraphCaptureMemorySpec& spec) noexcept;
-[[nodiscard]] std::size_t auto_device_safety_margin(std::size_t physical_device_bytes,
-                                                    bool shared_physical_memory = false) noexcept;
-[[nodiscard]] std::size_t auto_host_os_reserve(std::size_t system_total_bytes) noexcept;
+[[nodiscard]] std::size_t
+estimate_graph_driver_reserve(const GraphCaptureMemorySpec& spec,
+                              const GraphMemoryModel& model = {}) noexcept;
 
 struct Zone3PlanRequest {
     std::size_t pending_backend_staging_device = 0;
     std::size_t pending_backend_staging_host   = 0;
     GraphCaptureMemorySpec graph_spec{};
-    std::size_t min_zone3_device_bytes         = 0;
-    bool requires_host_direct                  = false;
+    std::size_t min_zone3_device_bytes = 0;
+    bool requires_host_direct          = false;
+};
+
+// Snapshot availability already reflects tracked allocations. Pending bytes still need backing.
+struct NodeRankMemoryProposal {
+    std::uint64_t device_pool_id          = 0;
+    bool shared_physical_memory           = false;
+    std::uint32_t page_table_overhead_ppm = 0;
+    std::size_t device_available          = 0;
+    std::size_t host_available            = 0;
+    std::size_t device_headroom           = 0;
+    std::size_t host_headroom             = 0;
+    std::size_t runtime_init_reserve      = 0;
+    std::size_t node_media_cache          = 0;
+    std::size_t pending_device            = 0;
+    std::size_t pending_host              = 0;
+    std::size_t graph_reserve             = 0;
+    std::size_t measured_growth           = 0;
+    std::size_t tracked_device            = 0;
+    std::size_t tracked_host              = 0;
+    std::size_t shared_node_host          = 0;
+    std::size_t gpu_memory_budget         = 0;
+    std::size_t kv_cache_budget           = 0;
+    std::size_t min_zone3_device_bytes    = 0;
+    std::size_t host_cache_budget         = 0;
+    bool host_cache_auto                  = false;
+    bool requires_host_direct             = false;
+
+    bool operator==(const NodeRankMemoryProposal&) const = default;
 };
 
 struct Zone3PlanResult {
-    std::size_t device_bytes               = 0; // Always a multiple of context::kChunkBytes (2 MiB)
-    std::size_t host_bytes                 = 0; // Always a multiple of context::kChunkBytes (2 MiB)
+    std::size_t device_bytes               = 0;
+    std::size_t host_bytes                 = 0;
     std::size_t graph_driver_reserve_bytes = 0;
-    std::size_t safety_margin_bytes        = 0;
-    std::size_t pre_zone3_consumed_device  = 0;
     std::size_t comm_and_retained_device   = 0;
-    std::size_t unallocated_tail_device    = 0;
+    std::uint32_t device_pool_ranks        = 1;
 };
+
+// Results follow the node-local rank order of the proposals.
+[[nodiscard]] std::vector<Zone3PlanResult>
+solve_node_pool_budgets(std::span<const NodeRankMemoryProposal> ranks);
 
 struct MemoryBudgetReport {
     bool shared_physical_memory            = false;
@@ -96,7 +126,11 @@ struct MemoryBudgetReport {
     std::size_t physical_host_total        = 0;
     std::size_t initial_device_available   = 0;
     std::size_t initial_host_available     = 0;
-    std::size_t host_os_reserve_bytes      = 0;
+    std::size_t device_headroom_bytes      = 0;
+    std::size_t host_headroom_bytes        = 0;
+    std::size_t runtime_init_reserve_bytes = 0;
+    std::size_t page_table_overhead_bytes  = 0;
+    std::size_t shared_node_host_bytes     = 0;
     std::size_t node_media_cache_bytes     = 0;
     std::size_t requested_device_ceiling   = 0;
     std::size_t device_ceiling_bytes       = 0;
@@ -123,16 +157,17 @@ struct MemoryBudgetReport {
     std::size_t pre_zone3_consumed_device  = 0;
     std::size_t comm_and_retained_device   = 0;
     std::size_t graph_driver_reserve_bytes = 0;
-    std::size_t safety_margin_bytes        = 0;
 
-    // Post-warmup reconciliation
-    bool post_warmup_reconciled            = false;
-    std::int64_t warmup_driver_growth_dev  = 0;
-    std::int64_t total_consumed_device     = 0;
-    std::size_t final_device_available     = 0;
-    std::size_t final_host_available       = 0;
-    std::size_t device_budget_overage      = 0;
-    std::size_t host_os_reserve_shortfall  = 0;
+    // Post-initialization or post-warmup audit
+    bool post_warmup_reconciled           = false;
+    std::int64_t warmup_driver_growth_dev = 0;
+    std::int64_t physical_device_growth   = 0;
+    std::size_t process_device_usage      = 0;
+    std::size_t final_device_available    = 0;
+    std::size_t final_host_available      = 0;
+    std::size_t device_budget_overage     = 0;
+    std::size_t device_headroom_shortfall = 0;
+    std::size_t host_headroom_shortfall   = 0;
 
     [[nodiscard]] std::size_t tracked_device_total() const noexcept;
     [[nodiscard]] std::size_t tracked_host_total() const noexcept;
@@ -143,33 +178,35 @@ struct MemoryBudgetReport {
 // and Unified Memory (UMA) SoCs with multi-rank same-host fairness and post-warmup auditing.
 class StartupMemoryPlanner {
 public:
-    StartupMemoryPlanner(DeviceMemorySnapshot initial_snapshot, const MemoryPolicyConfig& policy,
-                         std::uint32_t local_ranks_on_node = 1,
-                         bool owns_node_media_cache        = true);
+    StartupMemoryPlanner(
+        DeviceMemorySnapshot initial_snapshot, const MemoryPolicyConfig& policy,
+        const DeviceMemoryProfile& profile = DeviceMemoryProfile::dedicated_discrete(),
+        std::uint32_t local_ranks_on_node = 1, bool owns_node_media_cache = true);
 
     void record_device_alloc(MemoryAllocCategory cat, std::size_t bytes) noexcept;
     void record_host_alloc(MemoryAllocCategory cat, std::size_t bytes) noexcept;
 
-    // Validates that tracked host allocations + additional_bytes stay within this rank's
-    // fair share of node Host RAM (protecting host_os_reserve across concurrent local ranks).
     void validate_host_alloc(std::string_view label, std::size_t additional_bytes) const;
+    [[nodiscard]] std::size_t available_node_host(std::size_t available) const noexcept;
+    void validate_shared_node_host_alloc(std::string_view label, std::size_t bytes) const;
+    void record_shared_node_host_alloc(std::size_t bytes) noexcept;
 
-    // Remaining Device budget inside device_ceiling available for optional pools (e.g. VisionOutputPool),
-    // strictly preserving pending_fixed_device + graph_reserve + safety_margin + min_zone3_device_bytes.
     [[nodiscard]] std::size_t
     available_device_for_optional(DeviceMemorySnapshot current, std::size_t pending_fixed_device,
                                   const GraphCaptureMemorySpec& graph_spec,
                                   std::size_t min_zone3_device_bytes) const noexcept;
 
-    // Auto-sizes MoE offload GPU ExpertCache inside device_ceiling while keeping Zone 3 viable
-    // (preserving max(min_zone3_device_bytes, kv_cache_budget) + 25% headroom when kv_cache_budget==0).
+    // Preserve the explicit Zone 3 budget, or at least a quarter of the available pool.
     [[nodiscard]] std::size_t plan_auto_expert_cache(DeviceMemorySnapshot current,
                                                      std::size_t total_expert_payload_bytes,
                                                      std::size_t pending_fixed_device,
                                                      const GraphCaptureMemorySpec& graph_spec,
                                                      std::size_t min_zone3_device_bytes) const;
 
-    // Phase 2: Computes Zone 3 Device and Host arena sizes from real pre-Zone-3 snapshot.
+    [[nodiscard]] NodeRankMemoryProposal propose_zone3(DeviceMemorySnapshot snapshot,
+                                                       const Zone3PlanRequest& req) const noexcept;
+    [[nodiscard]] Zone3PlanResult plan_zone3(std::span<const NodeRankMemoryProposal> ranks,
+                                             std::uint32_t local_rank_index);
     [[nodiscard]] Zone3PlanResult plan_zone3(DeviceMemorySnapshot pre_zone3,
                                              const Zone3PlanRequest& req);
 
@@ -177,16 +214,19 @@ public:
     void finalize_zone3(std::size_t synced_device_bytes, std::size_t synced_host_bytes,
                         std::size_t min_zone3_device_bytes);
 
-    // Measure driver growth and OS headroom. A graph capture that exceeds the device
-    // ceiling fails startup with the measured deficit, preserving the agreed Zone 3 size.
+    void audit_post_init(DeviceMemorySnapshot post_zone3);
     void reconcile_post_warmup(DeviceMemorySnapshot post_zone3, DeviceMemorySnapshot post_warmup);
 
     [[nodiscard]] const MemoryBudgetReport& report() const noexcept { return report_; }
+
     [[nodiscard]] const MemoryPolicyConfig& policy() const noexcept { return policy_; }
 
 private:
-    [[nodiscard]] std::size_t remaining_device_budget(DeviceMemorySnapshot current) const noexcept;
+    void audit(DeviceMemorySnapshot snapshot);
+    [[nodiscard]] std::size_t host_share(std::size_t shared) const noexcept;
 
+    DeviceMemoryProfile profile_;
+    std::uint32_t device_pool_ranks_ = 1;
     DeviceMemorySnapshot initial_{};
     MemoryPolicyConfig policy_{};
     MemoryBudgetReport report_{};

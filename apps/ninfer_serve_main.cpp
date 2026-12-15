@@ -107,15 +107,15 @@ void print_usage() {
                  "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
                  "  --spec-min-expand <f>        Adaptive spec expand EWMA threshold (default: 0.45)\n"
                  "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
-                 "  --gpu-memory-utilization <auto|f>  Process GPU memory ceiling ratio in (0,1] (default: auto)\n"
-                 "  --gpu-memory-budget <SZ>     Explicit total process GPU memory ceiling (mutually exclusive w/ util)\n"
+                 "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
+                 "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
+                 "  --gpu-memory-budget <SZ>     Explicit process GPU memory ceiling\n"
+                 "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB with vision, 0 disables)\n"
                  "  --kv-cache-budget <auto|SZ>  Zone 3 Unified Context Arena GPU cap (default: auto)\n"
                  "  --min-kv-tokens <N>          Fail-fast minimum KV token SLA guarantee (default: 0)\n"
                  "  --host-cache-budget <0|auto|SZ>  Per-rank Host Tier-2 pinned cache (default: 0=off)\n"
-                 "  --host-memory-reserve <auto|SZ>  Minimum host MemAvailable OS reserve (default: auto)\n"
                  "  --expert-cache <0|auto|SZ>   MoE host offload GPU expert cache (default: 0=off)\n"
                  "  --vision-memory-budget <auto|SZ>  Stage-0 Vision GPU budget (default: auto)\n"
-                 "  --media-cache <SZ>           Rank-0 CPU media preprocess LRU cache (default: 512MiB, 0=off)\n"
                  "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
                  "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
                  "  --ep-wire <bf16|fp8>         EP dispatch wire format (default: bf16)\n"
@@ -377,6 +377,11 @@ int main(int argc, char** argv) {
         }
         ninfer::log::set_level(ninfer::log::parse_level(launch.log_level));
         ninfer::log::set_format(ninfer::log::parse_format(launch.log_format));
+        if (eng_overrides.initial_role == ninfer::ServingRole::DecodeOnly) {
+            dcfg.rank0_options.enable_vision               = false;
+            dcfg.rank0_options.memory.vision_memory_budget = 0U;
+            dcfg.rank0_options.memory.media_cache_bytes    = 0U;
+        }
         dcfg.log_level = launch.log_level;
         const auto boot_start = std::chrono::steady_clock::now();
         auto ms_since = [](std::chrono::steady_clock::time_point t0) -> double {

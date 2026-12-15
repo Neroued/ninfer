@@ -28,7 +28,7 @@ TEST_CASE("StartupMemoryPlanner constrains VisionOutputPool within GPU ceiling a
     init.shared_physical_memory = false;
 
     MemoryPolicyConfig pol{};
-    pol.gpu_memory_utilization = 0.75; // 24 GiB process GPU ceiling
+    pol.gpu_memory_budget = std::size_t{24} << 30;
     StartupMemoryPlanner planner(init, pol, 1U, true);
     CHECK(planner.report().device_ceiling_bytes == (std::size_t{24} << 30));
 

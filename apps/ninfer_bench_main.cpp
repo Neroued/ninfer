@@ -278,6 +278,10 @@ void print_usage() {
                  "  --temperature <f> / --top-p <f> / --top-k <N> / --presence-penalty <f> / --seed <u64>\n"
                  "  --json-out <path>                         Write structured JSON report\n"
                  "  --csv-out <path>                          Write summary CSV\n"
+                 "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
+                 "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
+                 "  --gpu-memory-budget <SZ>     Explicit process GPU memory ceiling\n"
+                 "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB with vision, 0 disables)\n"
                  "  (All standard ninfer-serve model/kv/speculative/graph/memory/parallel flags are supported.)\n");
 }
 

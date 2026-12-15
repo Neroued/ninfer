@@ -847,7 +847,7 @@ numa_nodes = [0, 0, 0, 0, 1, 1, 1, 1]
     CHECK(ext_topo.ranks[12].device_id == 6U);
 }
 
-TEST_CASE("WorkerRuntimeSpec v4 and worker CLI preserve proposal head and PLE placement") {
+TEST_CASE("WorkerRuntimeSpec v5 and worker CLI preserve proposal head and PLE placement") {
     using model::PlePlacement;
     using model::ProposalHeadMode;
     WorkerRuntimeSpec spec{};
@@ -877,8 +877,8 @@ TEST_CASE("WorkerRuntimeSpec v4 and worker CLI preserve proposal head and PLE pl
     std::uint32_t version = 0;
     REQUIRE(bytes.size() >= 2 * sizeof(version));
     std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 4U);
-    version = 3U;
+    REQUIRE(version == 5U);
+    version = 4U;
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 
@@ -891,6 +891,38 @@ TEST_CASE("WorkerRuntimeSpec v4 and worker CLI preserve proposal head and PLE pl
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
 }
 
+TEST_CASE("Worker memory sizes preserve automatic, disabled and explicit values in wire and argv") {
+    using Size = std::optional<std::size_t>;
+    const std::array<Size, 3> values{std::nullopt, 0U, (std::size_t{5} << 30) + 17U};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        WorkerRuntimeSpec spec{};
+        auto& policy = spec.model_options.memory;
+        policy.device_headroom   = values[i];
+        policy.host_headroom     = values[(i + 1) % values.size()];
+        policy.media_cache_bytes = values[(i + 2) % values.size()];
+        const auto decoded = decode_worker_runtime_spec(encode_worker_runtime_spec(spec));
+        const auto& memory = decoded.model_options.memory;
+        CHECK(memory.device_headroom == policy.device_headroom);
+        CHECK(memory.host_headroom == policy.host_headroom);
+        CHECK(memory.media_cache_bytes == policy.media_cache_bytes);
+
+        const auto args = build_worker_model_args(decoded.model_options, "127.0.0.1", 1234, 5000);
+        const auto check = [&](std::string_view flag, Size expected) {
+            const auto it = std::find(args.begin(), args.end(), flag);
+            if (expected) {
+                REQUIRE(it != args.end());
+                REQUIRE(it + 1 != args.end());
+                CHECK(*(it + 1) == std::to_string(*expected));
+            } else {
+                CHECK(it == args.end());
+            }
+        };
+        check("--device-headroom", policy.device_headroom);
+        check("--host-headroom", policy.host_headroom);
+        check("--media-cache", policy.media_cache_bytes);
+    }
+}
+
 TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & FetchRuntimeSpec") {
     WorkerRuntimeSpec spec{};
     spec.log_level                              = "debug";
@@ -901,11 +933,11 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     spec.model_options.max_batch_size           = 32;
     spec.model_options.speculative              = model::SpeculativeKind::Mtp;
     spec.model_options.draft_tokens             = 3;
-    spec.model_options.memory.gpu_memory_utilization = 0.88;
+    spec.model_options.memory.device_headroom        = std::size_t{2} << 30U;
     spec.model_options.memory.kv_cache_budget        = std::size_t{16} << 30U;
     spec.model_options.memory.min_kv_tokens          = 32768U;
     spec.model_options.memory.host_cache_budget      = std::size_t{8} << 30U;
-    spec.model_options.memory.host_memory_reserve    = std::size_t{4} << 30U;
+    spec.model_options.memory.host_headroom          = std::size_t{4} << 30U;
     spec.model_options.memory.expert_cache_budget    = std::size_t{6} << 30U;
     spec.model_options.memory.vision_memory_budget   = std::size_t{512} << 20U;
     spec.model_options.parallel.pp_size         = 2;
@@ -921,11 +953,11 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     CHECK(decoded.model_options.max_batch_size == 32U);
     CHECK(decoded.model_options.speculative == model::SpeculativeKind::Mtp);
     CHECK(decoded.model_options.draft_tokens == 3U);
-    CHECK(decoded.model_options.memory.gpu_memory_utilization == doctest::Approx(0.88));
+    CHECK(decoded.model_options.memory.device_headroom == (std::size_t{2} << 30U));
     CHECK(decoded.model_options.memory.kv_cache_budget == (std::size_t{16} << 30U));
     CHECK(decoded.model_options.memory.min_kv_tokens == 32768U);
     CHECK(decoded.model_options.memory.host_cache_budget == (std::size_t{8} << 30U));
-    CHECK(decoded.model_options.memory.host_memory_reserve == (std::size_t{4} << 30U));
+    CHECK(decoded.model_options.memory.host_headroom == (std::size_t{4} << 30U));
     CHECK(decoded.model_options.memory.expert_cache_budget == (std::size_t{6} << 30U));
     CHECK(decoded.model_options.memory.vision_memory_budget == (std::size_t{512} << 20U));
     REQUIRE(decoded.model_options.parallel.stage_layers.size() == 2U);

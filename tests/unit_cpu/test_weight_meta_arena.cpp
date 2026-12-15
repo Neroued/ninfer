@@ -161,12 +161,13 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
     // 1. Policy orthogonality validation
     {
         MemoryPolicyConfig bad{};
-        bad.gpu_memory_utilization = 0.85;
-        bad.gpu_memory_budget      = 24 * kGiB;
+        bad.host_cache_auto   = true;
+        bad.host_cache_budget = 24 * kGiB;
         CHECK_THROWS_AS(bad.validate(), std::invalid_argument);
 
         MemoryPolicyConfig bad_u{};
-        bad_u.gpu_memory_utilization = 1.2;
+        bad_u.expert_cache_auto   = true;
+        bad_u.expert_cache_budget = kGiB;
         CHECK_THROWS_AS(bad_u.validate(), std::invalid_argument);
     }
 

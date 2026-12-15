@@ -404,8 +404,18 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     if (arg == "--gpu-memory-utilization") {
+        throw std::invalid_argument(
+            "--gpu-memory-utilization was removed; use --device-headroom or --gpu-memory-budget");
+    }
+    if (arg == "--host-memory-reserve") {
+        throw std::invalid_argument("--host-memory-reserve was removed; use --host-headroom");
+    }
+    if (arg == "--device-headroom" || arg == "--host-headroom" || arg == "--media-cache") {
         const auto v = next();
-        opt.memory.gpu_memory_utilization = is_auto_tok(v) ? 0.0 : std::stod(std::string(v));
+        auto& target = arg == "--device-headroom" ? opt.memory.device_headroom
+                     : arg == "--host-headroom"   ? opt.memory.host_headroom
+                                                  : opt.memory.media_cache_bytes;
+        target = is_auto_tok(v) ? std::nullopt : std::optional{config::parse_byte_size(v)};
         return true;
     }
     if (arg == "--gpu-memory-budget") {
@@ -431,10 +441,6 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         }
         return true;
     }
-    if (arg == "--host-memory-reserve") {
-        opt.memory.host_memory_reserve = config::parse_byte_size(next());
-        return true;
-    }
     if (arg == "--expert-cache") {
         const auto v = next();
         if (is_auto_tok(v)) {
@@ -448,10 +454,6 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--vision-memory-budget") {
         opt.memory.vision_memory_budget = config::parse_byte_size(next());
-        return true;
-    }
-    if (arg == "--media-cache") {
-        opt.memory.media_cache_bytes = config::parse_byte_size(next());
         return true;
     }
     if (arg == "--comm-backend") {
@@ -755,16 +757,20 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
     // [memory]
     if (const auto mem = root.table("memory"); mem.valid()) {
         constexpr std::array<std::string_view, 9> kAllowedMemory = {
-            "gpu_utilization", "gpu_budget",   "kv_cache_budget", "min_kv_tokens",
-            "host_cache_budget", "host_reserve", "expert_cache",  "vision_budget",
+            "device_headroom", "gpu_budget",   "kv_cache_budget", "min_kv_tokens",
+            "host_cache_budget", "host_headroom", "expert_cache",  "vision_budget",
             "media_cache",
         };
         mem.reject_unknown_keys(kAllowedMemory);
         auto& m = out.driver.rank0_options.memory;
-        if (mem.contains("gpu_utilization")) {
-            m.gpu_memory_utilization =
-                mem.is_auto("gpu_utilization") ? 0.0 : mem.f64_or("gpu_utilization", m.gpu_memory_utilization);
-        }
+        const auto read_optional = [&](std::string_view key, std::optional<std::size_t>& value) {
+            if (mem.contains(key)) {
+                value = mem.is_auto(key) ? std::nullopt : std::optional{mem.bytes_or(key, 0U)};
+            }
+        };
+        read_optional("device_headroom", m.device_headroom);
+        read_optional("host_headroom", m.host_headroom);
+        read_optional("media_cache", m.media_cache_bytes);
         if (mem.contains("gpu_budget")) {
             m.gpu_memory_budget = mem.bytes_or("gpu_budget", m.gpu_memory_budget);
         }
@@ -783,9 +789,6 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                 m.host_cache_budget = mem.bytes_or("host_cache_budget", m.host_cache_budget);
             }
         }
-        if (mem.contains("host_reserve")) {
-            m.host_memory_reserve = mem.bytes_or("host_reserve", m.host_memory_reserve);
-        }
         if (mem.contains("expert_cache")) {
             if (mem.is_auto("expert_cache")) {
                 m.expert_cache_auto   = true;
@@ -797,9 +800,6 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         if (mem.contains("vision_budget")) {
             m.vision_memory_budget = mem.bytes_or("vision_budget", m.vision_memory_budget);
-        }
-        if (mem.contains("media_cache")) {
-            m.media_cache_bytes = mem.bytes_or("media_cache", m.media_cache_bytes);
         }
     }
 
@@ -1018,24 +1018,28 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << "  overlap=" << (o.enable_decode_overlap ? "on" : "off")
         << "  prefix_cache=" << (o.enable_prefix_cache ? "on" : "off") << "\n";
     const auto& m = o.memory;
-    oss << "  memory:   gpu_util="
-        << (m.gpu_memory_utilization > 0.0 ? std::to_string(m.gpu_memory_utilization) : std::string("auto"))
+    const auto format_optional = [](std::optional<std::size_t> bytes) {
+        if (!bytes) return std::string("auto");
+        if (*bytes % (1U << 20)) return std::to_string(*bytes) + "B";
+        return std::to_string(*bytes >> 20) + "MiB";
+    };
+    oss << "  memory:   device_headroom=" << format_optional(m.device_headroom)
+        << "  host_headroom=" << format_optional(m.host_headroom)
         << "  gpu_budget="
         << (m.gpu_memory_budget > 0U ? (std::to_string(m.gpu_memory_budget >> 20) + "MiB") : std::string("auto"))
-        << "  kv_budget="
+        << "  kv_cache_budget="
         << (m.kv_cache_budget > 0U ? (std::to_string(m.kv_cache_budget >> 20) + "MiB") : std::string("auto"))
-        << "  min_kv=" << m.min_kv_tokens
-        << "  host_cache="
+        << "  min_kv_tokens=" << m.min_kv_tokens
+        << "  host_cache_budget="
         << (m.host_cache_auto ? std::string("auto")
                               : (m.host_cache_budget > 0U ? (std::to_string(m.host_cache_budget >> 20) + "MiB")
                                                           : std::string("off")))
-        << "  host_reserve="
-        << (m.host_memory_reserve > 0U ? (std::to_string(m.host_memory_reserve >> 20) + "MiB") : std::string("auto"))
         << "  expert_cache="
         << (m.expert_cache_auto ? std::string("auto")
                                 : (m.expert_cache_budget > 0U ? (std::to_string(m.expert_cache_budget >> 20) + "MiB")
                                                               : std::string("off")))
-        << "  media_cache=" << (m.media_cache_bytes >> 20) << "MiB\n";
+        << "  vision_budget=" << format_optional(m.vision_memory_budget)
+        << "  media_cache=" << format_optional(m.media_cache_bytes) << "\n";
     if (topo.world_size() == 1) oss << "  device:   " << topo.rank(0).device_id << "\n";
     oss << "  parallel: world=" << topo.world_size() << "  dp=" << p.dp_size
         << " pp=" << p.pp_size << " pcp=" << p.pcp_size << " tp=" << p.tp_size

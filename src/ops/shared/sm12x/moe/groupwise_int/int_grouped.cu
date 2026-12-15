@@ -1126,10 +1126,20 @@ __global__ __launch_bounds__(128, 3) void int_shared_gate_up_mma_kernel(
     const std::int32_t stride_groups = ((hidden + 127) & ~127) / T::kGroupK;
     const int sr_row_bytes           = ((stride_groups * 2 + 15) / 16) * 16;
 
-    bool load_x[kStageIters];
+    const std::int32_t live_cap = validity.live_tokens(tokens);
+    std::uint32_t load_x_mask   = 0U;
+    if (!validity.valid_columns) {
 #pragma unroll
-    for (int it = 0; it < kStageIters; ++it) {
-        load_x[it] = validity.is_valid(token0 + ((tid + it * kThreads) >> 3), tokens);
+        for (int it = 0; it < kStageIters; ++it) {
+            const int tt = token0 + ((tid + it * kThreads) >> 3);
+            if (tt < live_cap) { load_x_mask |= (1U << it); }
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < kStageIters; ++it) {
+            const int tt = token0 + ((tid + it * kThreads) >> 3);
+            if (tt < live_cap && validity.column_valid(tt)) { load_x_mask |= (1U << it); }
+        }
     }
 
     auto stage_inputs = [&](int st, int kt) {
@@ -1143,7 +1153,7 @@ __global__ __launch_bounds__(128, 3) void int_shared_gate_up_mma_kernel(
             common::cp_async_zfill<16, Cache::cg>(
                 &Bs[st][col * kBK + common::swizzle_xor_64(col, k8 * 8)],
                 x + static_cast<std::int64_t>(tt < tokens ? tt : 0) * hidden + k0 + k8 * 8,
-                load_x[it] ? 16 : 0);
+                (load_x_mask & (1U << it)) ? 16 : 0);
         }
         std::uint8_t* h_dst =
             (T::kHighBytesBK > 0) ? (sH_wrap.data + st * kBM * T::kHighBytesBK) : nullptr;

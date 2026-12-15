@@ -131,6 +131,7 @@ struct ReplicaSnapshotEntry {
     // Router-local optimistic reservations (populated on snapshot() view; hot path reads atomics).
     std::uint32_t router_prefill_active      = 0;
     std::uint64_t router_prefill_tokens      = 0;
+    std::uint32_t router_decode_active       = 0;
     std::size_t router_decode_reserved_bytes = 0;
     std::size_t router_importing_bytes       = 0;
     std::uint32_t router_leases              = 0;
@@ -150,13 +151,15 @@ struct ReplicaRouterConfig {
     double default_inter_node_bw_bpms        = 4.0 * 1024.0 * 1024.0;
     double pd_handoff_overhead_ms            = 1.5;
     double cross_clique_penalty_ms           = 2.0;
-    double decode_active_load_weight_ms      = 0.5;
+    double decode_active_load_weight_ms      = 4.0;
     double ep_skew_penalty_ms                = 3.0;
     double mm_hash_affinity_bonus_ms         = 4.0;
     double decode_itl_slo_ms                 = 40.0;
     double unified_bypass_bonus_ms           = 2.5;
     double optimistic_budget_scale           = 0.90;
     double ewma_bw_alpha                     = 0.25;
+    std::size_t min_bw_sample_bytes          = 4ULL * 1024 * 1024;
+    double min_bw_prior_ratio                = 0.25;
     bool top2_random_tiebreak                = false;
     std::size_t max_prefix_entries_per_shard = 16384;
     std::uint32_t max_slots                  = kDefaultMaxRouterSlots;

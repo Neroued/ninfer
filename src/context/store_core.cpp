@@ -1922,11 +1922,13 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
     if (allocate_private_state && impl_->schema.has_state_image()) {
         const std::size_t st_b = impl_->schema.state_image->slab_bytes;
         auto st                = impl_->alloc_state_slot_raw(StorageTier::Device);
-        if (!st.has_value()) {
-            (void)impl_->evict_impl(StorageTier::Device, std::max(st_b, kChunkBytes * 2U),
-                                    match.node_ids, evict_fence, /*for_allocation=*/true,
-                                    /*prefer_state_slot=*/true);
+        while (!st.has_value() && impl_->retirement.pending_bytes(StorageTier::Device) == 0U) {
+            const std::size_t freed =
+                impl_->evict_impl(StorageTier::Device, std::max(st_b, kChunkBytes * 2U),
+                                  match.node_ids, evict_fence, /*for_allocation=*/true,
+                                  /*prefer_state_slot=*/true);
             st = impl_->alloc_state_slot_raw(StorageTier::Device);
+            if (freed == 0U) break;
         }
         if (!st) return rollback_and_fail(StorageTier::Device, st_b);
         seq.state_slot             = *st;
@@ -1946,10 +1948,13 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
                 continue;
             }
             auto slot = allocate_tail_block(seq_id, t, &local_patch);
-            if (!slot.has_value()) {
-                (void)impl_->evict_impl(native, std::max(slab_b, kChunkBytes * 2U),
-                                        match.node_ids, evict_fence);
+            while (!slot.has_value() && impl_->retirement.pending_bytes(native) == 0U) {
+                const std::size_t freed =
+                    impl_->evict_impl(native, std::max(slab_b, kChunkBytes * 2U), match.node_ids,
+                                      evict_fence, /*for_allocation=*/true,
+                                      /*prefer_state_slot=*/false);
                 slot = allocate_tail_block(seq_id, t, &local_patch);
+                if (freed == 0U) break;
             }
             if (!slot) return rollback_and_fail(native, slab_b);
             out.tracks[t].blocks.push_back(*slot);

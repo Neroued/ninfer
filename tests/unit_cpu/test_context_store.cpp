@@ -1598,3 +1598,63 @@ TEST_CASE("retract_waterline Level-2 cold drops use evict_fence and are not capp
     store.release_sequence(s_state);
     check_capacity_invariant(store.capacity().device);
 }
+
+TEST_CASE("ContextStore begin_pd_import_sequence loops eviction across warm multi-track slabs") {
+    constexpr std::size_t kMiB = 1024ULL * 1024ULL;
+    ContextSchema raw;
+    raw.model_id = "pd-import-multi-evict";
+    PagedTrackSpec main_t;
+    main_t.name         = "main_kv";
+    main_t.residency    = TrackResidency::DeviceResident;
+    main_t.block_tokens = 16;
+    main_t.planes.push_back(PlaneDesc{"kv", ninfer::DType::BF16, KvQuantFormat::None, 128, 1, 1, 1, 256,
+                                      512ULL * 1024ULL});
+    raw.paged_tracks.push_back(main_t);
+
+    PagedTrackSpec aux_t;
+    aux_t.name         = "aux_kv";
+    aux_t.residency    = TrackResidency::DeviceResident;
+    aux_t.block_tokens = 16;
+    aux_t.planes.push_back(PlaneDesc{"kv", ninfer::DType::BF16, KvQuantFormat::None, 128, 1, 1, 1, 256,
+                                     128ULL * 1024ULL});
+    raw.paged_tracks.push_back(aux_t);
+
+    StateImageSpec st;
+    st.name        = "state";
+    st.persistence = StatePersistence::Durable;
+    st.fields.push_back(StateFieldDesc{"gdn", ninfer::DType::FP32, 1, 4ULL * kMiB, 256});
+    raw.state_image = st;
+
+    // 16 MiB arena: fill completely with warm evictable multi-track prefix nodes so a single
+    // evict_impl() call cannot immediately free a full 4 MiB state slab or main_kv slab.
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 16ULL * kMiB;
+    cfg.max_active_seqs    = 16;
+    ContextStore store(compile_schema(raw, cfg.device_arena_bytes), cfg);
+
+    ContextStepPatch patch;
+    for (int s = 0; s < 3; ++s) {
+        const auto sid = store.create_sequence();
+        const auto toks = make_tokens(8 * 16, 1000 + s * 500);
+        const auto keys = store.compute_prefix_keys(1, toks);
+        for (std::uint32_t b = 0; b < 8U; ++b) {
+            if (!store.allocate_tail_block(sid, 0, &patch).has_value()) break;
+            if (!store.allocate_tail_block(sid, 1, &patch).has_value()) break;
+            (void)store.publish_full_block(sid, b, keys[b]);
+        }
+        store.release_sequence(sid);
+    }
+    REQUIRE(store.capacity().device.evictable_bytes > 8ULL * kMiB);
+
+    const std::uint32_t target[] = {4U, 4U};
+    PdImportShortfall need{};
+    auto alloc = store.begin_pd_import_sequence({}, target, /*allocate_private_state=*/true, &patch,
+                                                RetirementFence{0, 0, 0}, &need);
+    REQUIRE(alloc.has_value());
+    REQUIRE(alloc->state_slot.has_value());
+    CHECK(alloc->tracks[0].blocks.size() == 4U);
+    CHECK(alloc->tracks[1].blocks.size() == 4U);
+    store.set_sequence_importing(alloc->seq_id, false);
+    store.release_sequence(alloc->seq_id);
+    check_capacity_invariant(store.capacity().device);
+}

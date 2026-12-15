@@ -61,14 +61,6 @@ ContextStore::Impl::Impl(CompiledContextSchema s, ContextStoreConfig cfg)
 
     free_table_rows.reserve(config.max_active_seqs);
     for (std::uint32_t r = config.max_active_seqs; r-- > 0;) { free_table_rows.push_back(r); }
-
-    if (config.waterline_cushion_bytes > 0) {
-        waterline_cushion = config.waterline_cushion_bytes;
-    } else if (schema.state_image.has_value()) {
-        const std::size_t two_states = schema.state_image->slab_bytes * 2;
-        const std::size_t cap10      = effective_device_bytes / 10;
-        waterline_cushion            = std::min(two_states, cap10);
-    }
 }
 
 void ContextStore::Impl::record_delta(PrefixDeltaKind kind, StorageTier tier, PrefixKey key) {

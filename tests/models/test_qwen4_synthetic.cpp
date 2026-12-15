@@ -3439,7 +3439,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
     }
 
-    const bool is_uma = DeviceContext(0).properties().shared_physical_memory;
+    const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
     std::vector<TokenId> ref_tokens;
     float ref_lp0 = 0.0F;
     const std::vector<TokenId> prompt{3, 17, 42, 7, 19, 101, 5, 88};
@@ -3635,7 +3635,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                               ("synth_qwen4_spec_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(f_spec.path, true, true, true, true);
 
-    const bool is_uma = DeviceContext(0).properties().shared_physical_memory;
+    const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
     const std::array<model::PlePlacement, 2> spec_ple_modes =
         is_uma ? std::array{model::PlePlacement::Device, model::PlePlacement::Disk}
                : std::array{model::PlePlacement::Device, model::PlePlacement::Host};

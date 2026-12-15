@@ -315,7 +315,6 @@ struct ContextStoreConfig {
     std::uint32_t cp_rank                   = 0;
     std::uint32_t cp_size                   = 1;
     std::size_t delta_ring_capacity         = 4096;
-    std::size_t waterline_cushion_bytes     = 0; // 0 = automatic cushion based on state/arena size
     std::uint32_t fork_checkpoint_threshold = 2;
     // Soft guardrail limiting *evictable cached* Device StateImage bytes vs effective Device Arena.
     // Never caps active running sequences.

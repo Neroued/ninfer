@@ -21,13 +21,7 @@ void read_system_memory(DeviceMemorySnapshot& snapshot) {
     throw std::runtime_error("cannot read system memory availability from /proc/meminfo");
 }
 
-} // namespace
-
-DeviceMemorySnapshot device_memory_snapshot(std::int32_t device_id) {
-    DeviceScope scope(device_id);
-    DeviceMemorySnapshot snapshot;
-    CUDA_CHECK(cudaMemGetInfo(&snapshot.cuda_free_bytes, &snapshot.total_bytes));
-    read_system_memory(snapshot);
+bool shares_host_memory(std::int32_t device_id) {
     int integrated = 0;
     if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_id) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -37,9 +31,28 @@ DeviceMemorySnapshot device_memory_snapshot(std::int32_t device_id) {
 #if defined(NINFER_TARGET_SPARK)
     shared_mem = true;
 #endif
-    snapshot.shared_physical_memory = shared_mem;
+    return shared_mem;
+}
+
+} // namespace
+
+DeviceMemorySnapshot device_memory_snapshot(std::int32_t device_id) {
+    DeviceScope scope(device_id);
+    DeviceMemorySnapshot snapshot;
+    CUDA_CHECK(cudaMemGetInfo(&snapshot.cuda_free_bytes, &snapshot.total_bytes));
+    read_system_memory(snapshot);
+    snapshot.shared_physical_memory = shares_host_memory(device_id);
     return snapshot;
 }
 
+DeviceMemoryProfile probe_device_memory_profile(std::int32_t device_id) {
+    const auto& fabric = probe_device_fabric(device_id);
+    auto profile = shares_host_memory(device_id) ? DeviceMemoryProfile::unified_soc()
+                 : fabric.wsl2_wddm ? DeviceMemoryProfile::wsl2_wddm_discrete()
+                                    : DeviceMemoryProfile::dedicated_discrete();
+    profile.host_node_id = derive_host_node_id(fabric.host.boot_id);
+    profile.device_uuid  = fabric.gpu_uuid;
+    return profile;
+}
 
 } // namespace ninfer

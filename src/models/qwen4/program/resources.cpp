@@ -431,7 +431,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                     : 0U;
 
             b_in.requested                 = config.ple_placement;
-            b_in.shared_physical_memory    = dev_ctx.properties().shared_physical_memory;
+            b_in.shared_physical_memory    = dev_ctx.properties().memory_profile.shared_physical_memory;
             b_in.offload_moe_experts       = offload_moe;
             b_in.device_available_for_ple  = dev_avail_for_ple;
             b_in.node_host_available_bytes = host_avail_node;

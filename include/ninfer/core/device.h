@@ -80,6 +80,46 @@ void profiler_start() noexcept;
 void profiler_stop() noexcept;
 void device_synchronize(std::int32_t device_id) noexcept;
 
+struct GraphMemoryModel {
+    std::size_t exec_base_bytes       = 0;
+    std::size_t heavy_bytes_per_layer = std::size_t{65} << 10;
+    std::size_t zero_source_per_layer = std::size_t{33} << 10;
+    std::size_t segmented_layer_bytes = std::size_t{256} << 10;
+    std::size_t light_head_bytes      = std::size_t{150} << 10;
+};
+
+struct DeviceMemoryProfile {
+    std::uint64_t host_node_id                  = 0;
+    std::string device_uuid;
+    bool shared_physical_memory                 = false;
+    std::size_t alloc_granularity_bytes         = std::size_t{2} << 20;
+    std::size_t default_device_headroom         = std::size_t{256} << 20;
+    std::size_t default_host_headroom           = std::size_t{4} << 30;
+    std::size_t runtime_init_reserve_bytes      = 0;
+    std::uint32_t zone3_page_table_overhead_ppm = 0;
+    GraphMemoryModel graph_model{};
+
+    [[nodiscard]] static DeviceMemoryProfile dedicated_discrete() noexcept { return {}; }
+    [[nodiscard]] static DeviceMemoryProfile wsl2_wddm_discrete() noexcept {
+        DeviceMemoryProfile profile{};
+        profile.default_device_headroom = std::size_t{2} << 30;
+        return profile;
+    }
+    [[nodiscard]] static DeviceMemoryProfile unified_soc() noexcept {
+        DeviceMemoryProfile profile{};
+        profile.shared_physical_memory        = true;
+        profile.default_device_headroom       = 0;
+        profile.default_host_headroom         = std::size_t{2} << 30;
+        profile.runtime_init_reserve_bytes    = std::size_t{512} << 20;
+        profile.zone3_page_table_overhead_ppm = 11'000;
+        profile.graph_model = {0, std::size_t{245} << 10, std::size_t{128} << 10,
+                               std::size_t{384} << 10, std::size_t{256} << 10};
+        return profile;
+    }
+};
+
+[[nodiscard]] DeviceMemoryProfile probe_device_memory_profile(std::int32_t device_id);
+
 struct DeviceProperties {
     std::int32_t device_id       = 0;
     std::string name;
@@ -89,7 +129,7 @@ struct DeviceProperties {
     int multiprocessor_count     = 0;
     int warp_size                = 32;
     std::size_t total_global_mem = 0;
-    bool shared_physical_memory  = false;
+    DeviceMemoryProfile memory_profile{};
     // Maximum concurrently instantiated execution graphs per process (0 = unbounded).
     std::uint32_t max_graph_executables = 0;
 };

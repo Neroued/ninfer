@@ -304,6 +304,7 @@ RepeatStats compute_repeat_stats(std::uint32_t prompt_len, std::uint32_t decode_
 
     std::uint64_t prefill_ns        = 0;
     std::uint64_t prefill_toks_step = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> prefill_intervals;
     std::vector<double> decode_lat_ms;
     std::uint32_t last_pure_batch   = 0;
     std::uint64_t last_pure_ns      = 0;
@@ -316,7 +317,9 @@ RepeatStats compute_repeat_stats(std::uint32_t prompt_len, std::uint32_t decode_
             (rec.committed_ns >= rec.submitted_ns) ? (rec.committed_ns - rec.submitted_ns) : 0ULL;
         if (rec.kind == ninfer::obs::StepKind::Prefill) {
             ++st.prefill_steps;
-            prefill_ns += elapsed_ns;
+            if (rec.committed_ns > rec.submitted_ns) {
+                prefill_intervals.emplace_back(rec.submitted_ns, rec.committed_ns);
+            }
             prefill_toks_step += rec.input_tokens;
             last_pure_batch = 0;
             last_pure_ns    = 0;
@@ -343,6 +346,22 @@ RepeatStats compute_repeat_stats(std::uint32_t prompt_len, std::uint32_t decode_
                 last_pure_ns    = 0;
             }
         }
+    }
+
+    if (!prefill_intervals.empty()) {
+        std::sort(prefill_intervals.begin(), prefill_intervals.end());
+        std::uint64_t cur_s = prefill_intervals[0].first;
+        std::uint64_t cur_e = prefill_intervals[0].second;
+        for (std::size_t i = 1; i < prefill_intervals.size(); ++i) {
+            if (prefill_intervals[i].first <= cur_e) {
+                cur_e = std::max(cur_e, prefill_intervals[i].second);
+            } else {
+                prefill_ns += (cur_e - cur_s);
+                cur_s = prefill_intervals[i].first;
+                cur_e = prefill_intervals[i].second;
+            }
+        }
+        prefill_ns += (cur_e - cur_s);
     }
 
     if (st.computed_prefill_tokens == 0U) { st.computed_prefill_tokens = prefill_toks_step; }

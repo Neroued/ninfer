@@ -2169,6 +2169,49 @@ TEST_CASE("PD import compaction runs a retirement-tracked maintenance flight") {
     CHECK(store.capacity().device.live_bytes == 0);
 }
 
+TEST_CASE("PD import compaction evicts warm lower slabs that block waterline relocation") {
+    EngineConfig cfg;
+    cfg.model_spec.context_schema         = make_hybrid_schema(16, 512 * 1024, 4 * 1024 * 1024);
+    cfg.context_config.device_arena_bytes = 16 * 1024 * 1024;
+    MockExecutionBackend backend;
+    EngineCore engine(cfg, backend);
+    auto& store = engine.context_store(0);
+
+    // Fill lower slabs with warm evictable published prefix blocks, then pin the top slab with
+    // one live sequence so retract_waterline alone cannot allocate_below() until warm lower
+    // slabs are evicted.
+    std::vector<SequenceId> warm;
+    for (int s = 0; s < 7; ++s) {
+        const auto sid = store.create_sequence();
+        std::vector<TokenId> toks(4 * 16);
+        for (std::size_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<TokenId>(100 + s * 100 + i);
+        const auto keys = store.compute_prefix_keys(1, toks);
+        for (std::uint32_t b = 0; b < 4U; ++b) {
+            REQUIRE(store.allocate_tail_block(sid, 0).has_value());
+            (void)store.publish_full_block(sid, b, keys[b]);
+        }
+        warm.push_back(sid);
+    }
+    const auto pinned = store.create_sequence();
+    for (std::uint32_t b = 0; b < 4U; ++b) REQUIRE(store.allocate_tail_block(pinned, 0).has_value());
+    for (auto sid : warm) store.release_sequence(sid);
+    REQUIRE(store.capacity().device.waterline_gap_bytes == 0U);
+    REQUIRE(store.capacity().device.evictable_bytes > 0U);
+
+    const PdImportShortfall need{ninfer::context::StorageTier::Device, 4ULL * 1024ULL * 1024ULL};
+    REQUIRE(engine.compact_for_pd_import(0, 0, need, 100));
+    if (engine.has_in_flight()) {
+        REQUIRE(engine.tick(200));
+        REQUIRE(engine.is_drained());
+    }
+    const std::uint32_t target[] = {1U};
+    auto imported = store.begin_pd_import_sequence({}, target, true);
+    REQUIRE(imported.has_value());
+    store.set_sequence_importing(imported->seq_id, false);
+    store.release_sequence(imported->seq_id);
+    store.release_sequence(pinned);
+}
+
 TEST_CASE("DP host promotions with colliding store IDs settle only their owning replica") {
     EngineConfig cfg;
     ParallelConfig pc;

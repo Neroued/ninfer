@@ -2731,19 +2731,42 @@ bool EngineCore::compact_for_pd_import(std::uint32_t replica_idx, std::uint32_t 
         impl_->drain_for_import = true;
         return true;
     }
-    auto& rep = impl_->replicas.at(replica_idx);
+    auto& rep   = impl_->replicas.at(replica_idx);
+    auto& store = *rep.cp_stores.at(cp_rank);
     auto& patch = rep.patch(cp_rank);
     const auto before = patch.record_ops.size();
-    const auto capacity = [&] {
-        const auto cap = rep.cp_stores.at(cp_rank)->capacity();
-        return need.tier == context::StorageTier::Device ? cap.device.retiring_bytes
-                                                        : cap.host.retiring_bytes;
+    const auto tier_cap = [&] {
+        const auto cap = store.capacity();
+        return need.tier == context::StorageTier::Device ? cap.device : cap.host;
     };
-    const auto retiring = capacity();
-    const auto freed = rep.cp_stores.at(cp_rank)->retract_waterline(
-        need.tier, need.slab_bytes, patch, impl_->current_compute_fence(impl_->next_step_id),
-        impl_->current_compute_fence(impl_->safe_fence_for_replica(rep.replica_id)));
-    if (patch.record_ops.size() == before && capacity() == retiring) return freed != 0;
+    const auto retiring     = tier_cap().retiring_bytes;
+    const auto reloc_fence  = impl_->current_compute_fence(impl_->next_step_id);
+    const auto safe_fence   = impl_->current_compute_fence(impl_->safe_fence_for_replica(rep.replica_id));
+    std::size_t freed       = store.retract_waterline(need.tier, need.slab_bytes, patch,
+                                                      reloc_fence, safe_fence);
+    // Warm evictable blocks in lower slabs can block Level-3 allocate_below() even when
+    // plenty of evictable capacity exists. Evict lower warm blocks and retry retraction.
+    bool reclaimed_cold = false;
+    while (freed == 0U && patch.record_ops.size() == before &&
+           tier_cap().retiring_bytes == retiring && tier_cap().evictable_bytes > 0U) {
+        const auto rc = store.reclaim_for_allocation(
+            need.tier, std::max(need.slab_bytes, context::kChunkBytes * 2U), {}, safe_fence,
+            /*prefer_state_slot=*/false);
+        if (rc == context::ReclaimResult::Retry) {
+            reclaimed_cold = true;
+            freed = store.retract_waterline(need.tier, need.slab_bytes, patch, reloc_fence,
+                                            safe_fence);
+            if (freed != 0U || patch.record_ops.size() != before ||
+                tier_cap().retiring_bytes != retiring) {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    if (patch.record_ops.size() == before && tier_cap().retiring_bytes == retiring) {
+        return freed != 0U || reclaimed_cold;
+    }
     impl_->drain_for_import = true;
     return impl_->launch_maintenance(now_ns);
 }

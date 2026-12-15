@@ -1084,7 +1084,8 @@ TEST_CASE("Qwen3.5 host experts are ready in local banks on a late pipeline stag
     REQUIRE(stage.layers.size() == 2);
     REQUIRE(stage.layers[0].global_layer_idx == 20);
     REQUIRE(stage.layers[1].global_layer_idx == 21);
-    StartupMemoryPlanner planner(device_memory_snapshot(0), MemoryPolicyConfig{});
+    StartupMemoryPlanner planner(device_memory_snapshot(0), MemoryPolicyConfig{},
+                                 probe_device_memory_profile(0));
     constexpr std::size_t entry_bytes = 3 * 512 * 256 * sizeof(std::uint16_t);
     CHECK_THROWS_AS(StageExpertCache(stage, device, planner, entry_bytes - 1),
                     std::invalid_argument);

@@ -153,7 +153,8 @@ struct ModelWarmupReport {
     std::uint32_t graphs_captured                = 0;
     std::int64_t warmup_driver_growth_bytes      = 0;
     std::size_t device_budget_overage_bytes      = 0;
-    std::size_t host_os_reserve_shortfall_bytes  = 0;
+    std::size_t device_headroom_shortfall_bytes  = 0;
+    std::size_t host_headroom_shortfall_bytes    = 0;
 };
 
 // Pure-L2 model instance abstraction hiding model-specific implementation from L4/L5/apps.

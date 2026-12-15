@@ -92,7 +92,7 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
 
     // StartupMemoryPlanner integrates directly with live GPU snapshot.
     ninfer::MemoryPolicyConfig mem_pol{};
-    ninfer::StartupMemoryPlanner planner(snap_before, mem_pol, 1U, true);
+    ninfer::StartupMemoryPlanner planner(snap_before, mem_pol, ctx.properties().memory_profile);
     planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone1Weights, std::size_t{64} << 20);
     planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone2Workspace, std::size_t{32} << 20);
     planner.record_device_alloc(ninfer::MemoryAllocCategory::Zone2AuxAndMeta, std::size_t{16} << 20);

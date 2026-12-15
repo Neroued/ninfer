@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstring>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -33,17 +32,18 @@ LocalNodeRankInfo compute_local_node_rank_info(const model::ExecutionTopology& t
     const std::uint32_t world = topo.world_size();
     if (world <= 1U || rank >= world) { return out; }
 
-    const std::uint32_t my_node = topo.rank(rank).locality.node_id;
-    std::uint32_t count         = 0U;
-    bool has_rank0              = false;
-    for (std::uint32_t r = 0U; r < world; ++r) {
-        if (topo.rank(r).locality.node_id == my_node) {
-            ++count;
-            if (r == 0U) { has_rank0 = true; }
+    const auto& self        = topo.rank(rank);
+    out.local_rank_index    = self.local_rank;
+    out.node_contains_rank0 = topo.rank(0).locality.node_id == self.locality.node_id;
+    out.local_ranks_on_node = 0;
+    // Count node leaders in first-appearance order. Physical node IDs need not be dense.
+    for (const auto& peer : topo.ranks) {
+        if (peer.locality.node_id == self.locality.node_id) {
+            ++out.local_ranks_on_node;
+        } else if (!out.local_ranks_on_node && peer.local_rank == 0U) {
+            ++out.node_ordinal;
         }
     }
-    out.local_ranks_on_node = std::max<std::uint32_t>(1U, count);
-    out.node_contains_rank0 = has_rank0;
     return out;
 }
 
@@ -98,34 +98,134 @@ std::size_t requested_zone3_bytes(const context::CompiledContextSchema& schema,
                                   kSingleSequenceStateSlabs);
 }
 
+namespace {
+
+constexpr model::GroupId kNodePreSnapBarrierBase = 0x73000000U;
+constexpr model::GroupId kNodeProposalBase       = 0x74000000U;
+
+void append_le(std::vector<std::byte>& bytes, std::uint64_t value, unsigned width = 8U) {
+    for (unsigned i = 0; i < width; ++i) {
+        bytes.push_back(static_cast<std::byte>((value >> (8U * i)) & 0xffU));
+    }
+}
+
+std::uint64_t take_le(std::span<const std::byte>& bytes, unsigned width = 8U) {
+    if (bytes.size() < width) throw std::runtime_error("truncated memory planning message");
+    std::uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        value |= std::to_integer<std::uint64_t>(bytes[i]) << (8U * i);
+    }
+    bytes = bytes.subspan(width);
+    return value;
+}
+
+bool take_flag(std::span<const std::byte>& bytes) {
+    const auto value = take_le(bytes, 1U);
+    if (value > 1U) throw std::runtime_error("invalid memory proposal flag");
+    return value != 0U;
+}
+
+} // namespace
+
+std::vector<std::byte> encode_node_memory_proposal(const NodeRankMemoryProposal& p) {
+    std::vector<std::byte> bytes;
+    bytes.reserve(18U * 8U + 4U + 3U);
+    append_le(bytes, p.device_pool_id);
+    append_le(bytes, p.shared_physical_memory, 1U);
+    append_le(bytes, p.page_table_overhead_ppm, 4U);
+    append_le(bytes, p.device_available);
+    append_le(bytes, p.host_available);
+    append_le(bytes, p.device_headroom);
+    append_le(bytes, p.host_headroom);
+    append_le(bytes, p.runtime_init_reserve);
+    append_le(bytes, p.node_media_cache);
+    append_le(bytes, p.pending_device);
+    append_le(bytes, p.pending_host);
+    append_le(bytes, p.graph_reserve);
+    append_le(bytes, p.measured_growth);
+    append_le(bytes, p.tracked_device);
+    append_le(bytes, p.tracked_host);
+    append_le(bytes, p.shared_node_host);
+    append_le(bytes, p.gpu_memory_budget);
+    append_le(bytes, p.kv_cache_budget);
+    append_le(bytes, p.min_zone3_device_bytes);
+    append_le(bytes, p.host_cache_budget);
+    append_le(bytes, p.host_cache_auto, 1U);
+    append_le(bytes, p.requires_host_direct, 1U);
+    return bytes;
+}
+
+NodeRankMemoryProposal decode_node_memory_proposal(std::span<const std::byte> bytes) {
+    NodeRankMemoryProposal p{};
+    p.device_pool_id          = take_le(bytes);
+    p.shared_physical_memory  = take_flag(bytes);
+    p.page_table_overhead_ppm = static_cast<std::uint32_t>(take_le(bytes, 4U));
+    p.device_available        = take_le(bytes);
+    p.host_available          = take_le(bytes);
+    p.device_headroom         = take_le(bytes);
+    p.host_headroom           = take_le(bytes);
+    p.runtime_init_reserve    = take_le(bytes);
+    p.node_media_cache        = take_le(bytes);
+    p.pending_device          = take_le(bytes);
+    p.pending_host            = take_le(bytes);
+    p.graph_reserve           = take_le(bytes);
+    p.measured_growth         = take_le(bytes);
+    p.tracked_device          = take_le(bytes);
+    p.tracked_host            = take_le(bytes);
+    p.shared_node_host        = take_le(bytes);
+    p.gpu_memory_budget       = take_le(bytes);
+    p.kv_cache_budget         = take_le(bytes);
+    p.min_zone3_device_bytes  = take_le(bytes);
+    p.host_cache_budget       = take_le(bytes);
+    p.host_cache_auto         = take_flag(bytes);
+    p.requires_host_direct    = take_flag(bytes);
+    if (!bytes.empty()) throw std::runtime_error("trailing bytes in memory proposal");
+    return p;
+}
+
+Zone3PlanResult sync_node_pool_budgets(const model::ModelLoadOptions::EndpointExchangeFn& exchange,
+                                       const LocalNodeRankInfo& local,
+                                       StartupMemoryPlanner& planner,
+                                       const Zone3PlanRequest& request,
+                                       const std::function<DeviceMemorySnapshot()>& sample) {
+    if (local.local_ranks_on_node == 1U) return planner.plan_zone3(sample(), request);
+    if (!exchange) throw std::invalid_argument("node memory planning requires endpoint exchange");
+    const auto gather = [&](model::GroupId base, std::span<const std::byte> payload) {
+        auto peers = exchange(base + local.node_ordinal, local.local_ranks_on_node,
+                              local.local_rank_index, payload, 120000);
+        if (peers.size() != local.local_ranks_on_node) {
+            throw std::runtime_error("incomplete node memory exchange");
+        }
+        return peers;
+    };
+    const std::array<std::byte, 1> ready{std::byte{1}};
+    gather(kNodePreSnapBarrierBase, ready);
+    const auto proposal = planner.propose_zone3(sample(), request);
+    const auto peers    = gather(kNodeProposalBase, encode_node_memory_proposal(proposal));
+    std::vector<NodeRankMemoryProposal> ranks;
+    ranks.reserve(peers.size());
+    for (const auto& bytes : peers) ranks.push_back(decode_node_memory_proposal(bytes));
+    return planner.plan_zone3(ranks, local.local_rank_index);
+}
+
 void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExchangeFn& exchange,
                                      const model::ExecutionTopology& topo, model::RankId rank,
                                      std::size_t& zone3_device_bytes,
                                      std::size_t& zone3_host_bytes) {
-    if (topo.world_size() <= 1U || !static_cast<bool>(exchange)) { return; }
-
-    std::array<std::uint64_t, 2> local_vals{
-        static_cast<std::uint64_t>(zone3_device_bytes),
-        static_cast<std::uint64_t>(zone3_host_bytes),
-    };
-    std::vector<std::byte> payload(sizeof(local_vals));
-    std::memcpy(payload.data(), local_vals.data(), sizeof(local_vals));
+    if (topo.world_size() <= 1U) return;
+    if (!exchange) throw std::invalid_argument("Zone 3 synchronization requires endpoint exchange");
+    std::vector<std::byte> payload;
+    append_le(payload, zone3_device_bytes);
+    append_le(payload, zone3_host_bytes);
 
     constexpr model::GroupId kZone3SyncGroupId = 0xFFFFFFFEU;
     const auto all = exchange(kZone3SyncGroupId, topo.world_size(), rank, payload, 120000);
-
-    std::uint64_t min_dev  = local_vals[0];
-    std::uint64_t min_host = local_vals[1];
-    for (const auto& b : all) {
-        if (b.size() >= sizeof(local_vals)) {
-            std::array<std::uint64_t, 2> peer{};
-            std::memcpy(peer.data(), b.data(), sizeof(peer));
-            min_dev  = std::min(min_dev, peer[0]);
-            min_host = std::min(min_host, peer[1]);
-        }
+    if (all.size() != topo.world_size()) throw std::runtime_error("incomplete Zone 3 exchange");
+    for (const auto& peer : all) {
+        std::span<const std::byte> bytes{peer};
+        zone3_device_bytes = std::min<std::size_t>(zone3_device_bytes, take_le(bytes));
+        zone3_host_bytes   = std::min<std::size_t>(zone3_host_bytes, take_le(bytes));
     }
-    zone3_device_bytes = static_cast<std::size_t>(min_dev);
-    zone3_host_bytes   = static_cast<std::size_t>(min_host);
 }
 
 namespace {

@@ -104,7 +104,7 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.text_resources.chat_template_jinja   = weights.resources.chat_template_jinja;
     runtime_desc.text_resources.eos_token_ids         = model_cfg.eos_token_ids;
 
-    if (config.enable_vision && model_cfg.vision.has_value()) {
+    if (runtime_desc.vision_enabled) {
         mm_preprocessor = make_qwen4_multimodal_preprocessor(
             model_cfg, ctx_layout, tok, vision_store, mem_planner->report().node_media_cache_bytes,
             vision_pool_plan.max_unit_features);
@@ -233,7 +233,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
             }
             run_step(std::move(cmd));
         };
-        const bool has_vis = (config.enable_vision && model_cfg.vision.has_value());
+        const bool has_vis = runtime_desc.vision_enabled;
         run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
         if (max_warm_prefill >= 64U) { run_prefill_len(64U, has_vis); }
         run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
@@ -382,20 +382,9 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         runtime_desc.memory_report             = mrep;
         report.warmup_driver_growth_bytes      = mrep.warmup_driver_growth_dev;
         report.device_budget_overage_bytes     = mrep.device_budget_overage;
-        report.host_os_reserve_shortfall_bytes = mrep.host_os_reserve_shortfall;
+        report.device_headroom_shortfall_bytes = mrep.device_headroom_shortfall;
+        report.host_headroom_shortfall_bytes   = mrep.host_headroom_shortfall;
         log::debug("memory", "post-warmup ledger: " + mrep.format_summary());
-        if (mrep.device_budget_overage > 0U) {
-            log::warn("memory",
-                      "post-warmup device consumption exceeded configured GPU ceiling by " +
-                          std::to_string((mrep.device_budget_overage + (1U << 20) - 1U) >> 20) +
-                          " MiB");
-        }
-        if (mrep.host_os_reserve_shortfall > 0U) {
-            log::warn("memory",
-                      "post-warmup host memory fell below operating system reserve by " +
-                          std::to_string((mrep.host_os_reserve_shortfall + (1U << 20) - 1U) >> 20) +
-                          " MiB");
-        }
     }
 
     report.total_ms = ms_since(t_all0);

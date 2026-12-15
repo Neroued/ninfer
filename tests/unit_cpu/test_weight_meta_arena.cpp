@@ -171,7 +171,7 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
         CHECK_THROWS_AS(bad_u.validate(), std::invalid_argument);
     }
 
-    // 2. Discrete RTX 5090 (32 GiB VRAM, 64 GiB Host RAM): R_os does NOT deduct from VRAM; R_safety = 512 MiB
+    // Discrete host headroom does not consume device memory.
     {
         DeviceMemorySnapshot init{};
         init.total_bytes            = 32 * kGiB;
@@ -181,9 +181,9 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
         init.shared_physical_memory = false;
 
         MemoryPolicyConfig pol{}; // auto
-        StartupMemoryPlanner planner(init, pol, 1U, true);
-        CHECK(planner.report().host_os_reserve_bytes == 2 * kGiB);
-        CHECK(planner.report().safety_margin_bytes == 512 * kMiB);
+        StartupMemoryPlanner planner(init, pol);
+        CHECK(planner.report().host_headroom_bytes == 4 * kGiB);
+        CHECK(planner.report().device_headroom_bytes == 256 * kMiB);
         CHECK(planner.report().device_ceiling_bytes == 31 * kGiB);
 
         planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, 20 * kGiB);
@@ -200,12 +200,9 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
 
         const auto z3 = planner.plan_zone3(pre_z3, req);
         CHECK(z3.comm_and_retained_device == 128 * kMiB);
-        CHECK(z3.safety_margin_bytes == 512 * kMiB);
         CHECK((z3.device_bytes % context::kChunkBytes) == 0U);
-        // Should be ~9.8 GiB (NOT penalized by 2 GiB Host OS reserve or 1536 MiB old cliff!).
         CHECK(z3.device_bytes > 9 * kGiB);
 
-        // Post-warmup reconciliation: 90 MiB real graph growth stays well inside ceiling & reserve.
         DeviceMemorySnapshot post_z3 = pre_z3;
         post_z3.cuda_free_bytes -= z3.device_bytes;
         DeviceMemorySnapshot post_warm = post_z3;
@@ -214,11 +211,10 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
         CHECK(planner.report().post_warmup_reconciled);
         CHECK(planner.report().warmup_driver_growth_dev == static_cast<std::int64_t>(90 * kMiB));
         CHECK(planner.report().device_budget_overage == 0U);
-        CHECK(planner.report().host_os_reserve_shortfall == 0U);
+        CHECK(planner.report().host_headroom_shortfall == 0U);
     }
 
-    // 3. Unified Memory DGX Spark (128 GiB UMA): R_os (~3.84 GiB) + media_cache (512 MiB) deducted before cudaMalloc;
-    //    explicit --host-cache-budget > 0 must fail-fast.
+    // Unified memory uses system availability and has no separate host tier.
     {
         DeviceMemorySnapshot uma{};
         uma.total_bytes            = 128 * kGiB;
@@ -229,24 +225,20 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
         CHECK(uma.available_bytes() == 120 * kGiB);
 
         MemoryPolicyConfig pol{};
-        StartupMemoryPlanner planner(uma, pol, 1U, true);
-        const std::size_t expected_os = auto_host_os_reserve(128 * kGiB);
-        CHECK(expected_os >= 3 * kGiB);
-        CHECK(expected_os <= 4 * kGiB);
-        CHECK(planner.report().safety_margin_bytes == (768 + 1280) * kMiB);
-        CHECK(planner.report().device_ceiling_bytes == 120 * kGiB - expected_os - 512 * kMiB);
+        StartupMemoryPlanner planner(uma, pol, DeviceMemoryProfile::unified_soc());
+        CHECK(planner.report().host_headroom_bytes == 2 * kGiB);
+        CHECK(planner.report().device_headroom_bytes == 2 * kGiB);
 
         // Reject host_cache_budget on UMA
         MemoryPolicyConfig bad_uma{};
         bad_uma.host_cache_budget = 4 * kGiB;
-        StartupMemoryPlanner bad_planner(uma, bad_uma, 1U, true);
+        StartupMemoryPlanner bad_planner(uma, bad_uma, DeviceMemoryProfile::unified_soc());
         Zone3PlanRequest req{};
         req.min_zone3_device_bytes = 64 * kMiB;
         CHECK_THROWS_AS((void)bad_planner.plan_zone3(uma, req), std::invalid_argument);
     }
 
-    // 4. 8-GPU same-host Host RAM fairness: 8 ranks on 256 GiB host (200 GiB avail, 6 GiB OS reserve, 0.5 GiB media)
-    //    -> ~24.18 GiB/rank fair share; requesting 32 GiB/rank fails fast, requesting 16 GiB/rank succeeds!
+    // Explicit per-rank host budgets must fit together on the same node.
     {
         DeviceMemorySnapshot node8{};
         node8.total_bytes            = 72 * kGiB;
@@ -257,15 +249,18 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
 
         MemoryPolicyConfig oversub{};
         oversub.host_cache_budget = 32 * kGiB;
-        StartupMemoryPlanner p_over(node8, oversub, 8U, true);
+        StartupMemoryPlanner p_over(node8, oversub, {}, 8U, true);
         Zone3PlanRequest req{};
         req.min_zone3_device_bytes = 64 * kMiB;
-        CHECK_THROWS_AS((void)p_over.plan_zone3(node8, req), std::runtime_error);
+        std::array<NodeRankMemoryProposal, 8> ranks{};
+        ranks.fill(p_over.propose_zone3(node8, req));
+        CHECK_THROWS_AS((void)p_over.plan_zone3(ranks, 0U), std::runtime_error);
 
         MemoryPolicyConfig ok{};
         ok.host_cache_budget = 16 * kGiB;
-        StartupMemoryPlanner p_ok(node8, ok, 8U, true);
-        const auto z3 = p_ok.plan_zone3(node8, req);
+        StartupMemoryPlanner p_ok(node8, ok, {}, 8U, true);
+        ranks.fill(p_ok.propose_zone3(node8, req));
+        const auto z3 = p_ok.plan_zone3(ranks, 0U);
         CHECK(z3.host_bytes == 16 * kGiB);
     }
 
@@ -280,7 +275,7 @@ TEST_CASE("StartupMemoryPlanner enforces discrete/UMA ceilings, 8-rank host fair
 
         MemoryPolicyConfig pol{};
         pol.kv_cache_budget = 20 * kGiB;
-        StartupMemoryPlanner planner(small, pol, 1U, true);
+        StartupMemoryPlanner planner(small, pol);
         Zone3PlanRequest req{};
         req.min_zone3_device_bytes = 64 * kMiB;
         CHECK_THROWS_AS((void)planner.plan_zone3(small, req), std::runtime_error);
@@ -449,14 +444,14 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
         // Three decode heads and three sets of proposal plus three decision heads per bucket.
         CHECK(plan->memory.lightweight_head_graphs == 30U);
     }
-    CHECK(estimate_graph_driver_reserve(hybrid.memory) == 84U * MiB);
-    CHECK(estimate_graph_driver_reserve(resident.memory) == 84U * MiB);
+    CHECK(estimate_graph_driver_reserve(hybrid.memory) == 38U * MiB);
+    CHECK(estimate_graph_driver_reserve(resident.memory) == 38U * MiB);
 
     DeviceMemorySnapshot snapshot{};
     snapshot.total_bytes = snapshot.cuda_free_bytes = 32U * 1024U * MiB;
     snapshot.system_total_bytes = snapshot.system_available_bytes = 64U * 1024U * MiB;
     MemoryPolicyConfig policy{};
-    policy.gpu_memory_budget = (1024U + 512U + 84U) * MiB;
+    policy.gpu_memory_budget = (1024U + 38U) * MiB;
     Zone3PlanRequest request{};
     request.graph_spec = hybrid.memory;
     StartupMemoryPlanner automatic(snapshot, policy);
@@ -465,7 +460,7 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
     StartupMemoryPlanner fixed(snapshot, policy);
     CHECK(fixed.plan_zone3(snapshot, request).device_bytes == policy.kv_cache_budget);
     auto after = snapshot;
-    after.cuda_free_bytes -= policy.gpu_memory_budget + 1U;
+    after.cuda_free_bytes -= 38U * MiB + 1U;
     CHECK_THROWS_AS(fixed.reconcile_post_warmup(snapshot, after), std::runtime_error);
     CHECK(fixed.report().device_budget_overage == 1U);
     --policy.gpu_memory_budget;

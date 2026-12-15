@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -15,6 +16,8 @@ namespace ninfer::models::common {
 
 struct LocalNodeRankInfo {
     std::uint32_t local_ranks_on_node = 1;
+    std::uint32_t node_ordinal        = 0;
+    std::uint32_t local_rank_index    = 0;
     bool node_contains_rank0          = true;
 };
 
@@ -46,6 +49,15 @@ compute_min_viable_zone3_bytes(const context::CompiledContextSchema& schema,
 [[nodiscard]] std::size_t requested_zone3_bytes(const context::CompiledContextSchema& schema,
                                                 std::uint32_t cp_size,
                                                 const model::ModelLoadOptions& config) noexcept;
+
+[[nodiscard]] std::vector<std::byte> encode_node_memory_proposal(const NodeRankMemoryProposal& proposal);
+[[nodiscard]] NodeRankMemoryProposal decode_node_memory_proposal(std::span<const std::byte> bytes);
+
+// Sample after all local ranks have finished their fixed allocations.
+[[nodiscard]] Zone3PlanResult sync_node_pool_budgets(
+    const model::ModelLoadOptions::EndpointExchangeFn& exchange, const LocalNodeRankInfo& local,
+    StartupMemoryPlanner& planner, const Zone3PlanRequest& request,
+    const std::function<DeviceMemorySnapshot()>& sample);
 
 // Synchronizes Zone 3 Device & Host arena sizes across all ranks in a single rendezvous exchange
 // (min across world_size so rank 0's EngineCore ContextStore stays within every rank's backing).

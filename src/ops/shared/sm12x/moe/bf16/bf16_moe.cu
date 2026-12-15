@@ -258,12 +258,22 @@ __global__ __launch_bounds__(128, 2) void bf16_shared_gate_up_mma_kernel(
     float u_acc[kNT][4] = {};
 
     const int k_tiles = hidden / BK;
-    // Compute the per-column load predicates once, outside the K pipeline.
-    constexpr int kLoads = BN * (BK / 8) / kThreads;
-    bool live[kLoads];
+    // Pack per-column load predicates into one register once, outside the K pipeline.
+    constexpr int kLoads        = BN * (BK / 8) / kThreads;
+    const std::int32_t live_cap = validity.live_tokens(tokens);
+    std::uint32_t live_mask     = 0U;
+    if (!validity.valid_columns) {
 #pragma unroll
-    for (int i = 0; i < kLoads; ++i) {
-        live[i] = validity.is_valid(token0 + ((tid + i * kThreads) >> 3), tokens);
+        for (int i = 0; i < kLoads; ++i) {
+            const int tt = token0 + ((tid + i * kThreads) >> 3);
+            if (tt < live_cap) { live_mask |= (1U << i); }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i) {
+            const int tt = token0 + ((tid + i * kThreads) >> 3);
+            if (tt < live_cap && validity.column_valid(tt)) { live_mask |= (1U << i); }
+        }
     }
     auto stage_inputs = [&](int stage, int kt) {
         const int k0 = kt * BK;
@@ -292,7 +302,7 @@ __global__ __launch_bounds__(128, 2) void bf16_shared_gate_up_mma_kernel(
             common::cp_async_zfill<16, Cache::cg>(
                 &sX[stage][c * BK + sw],
                 x + static_cast<std::int64_t>(tt < tokens ? tt : 0) * hidden + k0 + k8 * 8,
-                live[i] ? 16 : 0);
+                (live_mask & (1U << i)) ? 16 : 0);
         }
     };
 

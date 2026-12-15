@@ -925,6 +925,25 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
 
 } // namespace
 
+TEST_CASE("Text-only startup audits the ledger with and without warmup") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
+    for (const bool warmup : {false, true}) {
+        CAPTURE(warmup);
+        auto options = load_options(file);
+        options.enable_warmup = warmup;
+        options.enable_vision = true;
+        options.memory.media_cache_bytes = std::size_t{64} << 20;
+        auto instance = create_qwen3_5_instance(options);
+        if (warmup) (void)instance->warmup(model::ModelWarmupOptions{});
+        const auto& descriptor = instance->descriptor();
+        CHECK_FALSE(descriptor.vision_enabled);
+        CHECK(descriptor.memory_report.node_media_cache_bytes == 0U);
+        CHECK(descriptor.memory_report.post_warmup_reconciled);
+        CHECK(descriptor.memory_report.zone3_device_bytes == options.memory.kv_cache_budget);
+        if (!warmup) CHECK(descriptor.memory_report.warmup_driver_growth_dev == 0);
+    }
+}
+
 TEST_CASE("Synthetic Qwen3.5 Dense + FP8 KV + MTP + DFlash2 full-stack") {
     run_fullstack_exercise(/*is_moe=*/false, /*dflash_v2=*/true, KvQuantMode::Fp8G128);
 }

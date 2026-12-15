@@ -69,6 +69,19 @@ TEST_CASE("StartupMemoryPlanner constrains VisionOutputPool within GPU ceiling a
     CHECK(planner.report().zone2_vision_output_device == (std::size_t{64} << 20));
 }
 
+TEST_CASE("Optional pools on unified memory preserve runtime initialization and page tables") {
+    constexpr std::size_t MiB = std::size_t{1} << 20;
+    const DeviceMemorySnapshot snapshot{0, 16384 * MiB, 8192 * MiB, 16384 * MiB, true};
+    MemoryPolicyConfig policy{};
+    policy.kv_cache_budget = 1000 * MiB;
+    StartupMemoryPlanner planner(snapshot, policy, DeviceMemoryProfile::unified_soc());
+    const GraphCaptureMemorySpec graphs{true, 32, 4};
+    // 8192 MiB less 2048 headroom, 512 media, 512 runtime, 128 fixed, 32 graphs and 1011 for KV.
+    const auto available = planner.available_device_for_optional(snapshot, 128 * MiB, graphs, 1000 * MiB);
+    CHECK(available == 3949 * MiB);
+    CHECK(planner.plan_auto_expert_cache(snapshot, 8192 * MiB, 128 * MiB, graphs, 4 * MiB) == available);
+}
+
 TEST_CASE("plan_vision_pool_capacity physical auto-sizing, tight VRAM shrink, and explicit budget") {
     // Synthetic linear encoder workspace: 64 KiB per feature
     auto query_ws = [](std::uint32_t f) -> std::size_t {

@@ -323,7 +323,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     }
     const auto& pol     = sm12x::moe::target_moe_policy();
     const auto validity = sm12x::moe::make_device_validity(opts);
-    const auto dsubset  = sm12x::moe::make_device_subset(subset, opts.global_token_offset);
+    const auto dsubset  = sm12x::moe::make_device_subset(subset, opts.global_token_offset, spec.experts);
     const bool fuse_int_q8_shared =
         can_fuse_int_q8_shared(spec, shared_spec, shared, x_bf16, tokens, subset.kind);
     SharedJoinGuard local_shared_guard{};

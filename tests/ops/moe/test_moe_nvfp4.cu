@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "moe_test_helpers.cuh"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/moe.h"
@@ -241,7 +242,7 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
         const bool tiny_t = (T == 2);
         CHECK(m.nonfinite == 0);
         CHECK(m.cosine > (is_a4 ? (tiny_t ? 0.970 : 0.980) : 0.9995));
-        CHECK(m.rel_l2 < (is_a4 ? (tiny_t ? 0.22 : 0.20) : 0.015));
+        CHECK(m.rel_l2 < (is_a4 ? nvfp4_a4_l2_limit(T) : 0.015));
 
         if (subset_kind != ExpertSubsetKind::None) {
             std::vector<std::uint32_t> got_hits(E);
@@ -1031,5 +1032,33 @@ TEST_CASE("NVFP4 fused_moe CUDA Graph replay matches eager without PDL workspace
         }
         CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
         CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+}
+
+TEST_CASE("MoE poisoned validity and route domain - nvfp4") {
+    DeviceContext ctx(0);
+    for (auto layout : {QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::Csf32}) {
+        const auto q = layout == QuantLayout::Csf32 ? QType::NVFP4_MUL : QType::NVFP4;
+        MoeFfnSpec ffn{128, 128, q, q, layout, layout, ActivationPolicy::AllowA4,
+                       ActivationPolicy::AllowA4};
+        auto shared = ffn;
+        if (layout != QuantLayout::Csf32) {
+            shared.gate_up_layout = shared.down_layout = QuantLayout::BlockScaleK16M128x4;
+        }
+        for (int t : {2, 4, 28, 128}) { check_poisoned_routes(ctx, ffn, shared, t, t - 1); }
+        if (layout == QuantLayout::Csf32) { continue; }
+        // At the same small batch, a logical calibration table requires
+        // assignment-wise A4 quantization even when A16 decode is available.
+        const float divisors[] = {1.0F, 1.25F, 1.5F, 2.0F};
+        DeviceBuffer table(ctx.device_id(), sizeof(divisors));
+        CUDA_CHECK(cudaMemcpy(table.data(), divisors, table.size(), cudaMemcpyHostToDevice));
+        check_poisoned_routes(ctx, ffn, shared, 2, 1,
+                              {.gate_up_scales = reinterpret_cast<const float*>(table.data()),
+                               .gate_up_count = 4});
+        ffn.hidden = 512;
+        const MoeFfnSpec row{512, 128, QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_BF16,
+                             QuantLayout::RowScale, QuantLayout::RowScale,
+                             ActivationPolicy::AllowA8, ActivationPolicy::AllowA8};
+        check_poisoned_routes(ctx, ffn, row, 260, 35);
     }
 }

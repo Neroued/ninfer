@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "moe_test_helpers.cuh"
 #include "ninfer/core/task_pool.h"
 #include "ninfer/ops/moe/moe.h"
@@ -26,7 +27,7 @@ void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::i
                       std::int32_t K, std::int32_t T, QType gu_q, QType dn_q,
                       MoeActivationSpec act, ExpertSubsetKind subset_kind, MoeEpilogue epilogue,
                       DType out_dtype, bool with_shared, bool with_indexed_absent, bool test_graph,
-                      bool check_cpu_match, std::uint64_t seed) {
+                      bool check_cpu_match, std::uint64_t seed, bool shared_q8 = false) {
     const std::int32_t phys_e = with_indexed_absent ? (E - 2) : E;
     auto gu_bank = DeviceSyntheticBank::create(ctx, gu_q, QuantLayout::RowSplit, phys_e, 2 * I, H,
                                                seed + 1, 0.25F);
@@ -50,9 +51,11 @@ void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::i
     }
 
     DeviceSyntheticBank sh_gu, sh_dn;
+    const auto sh_gu_q = shared_q8 ? QType::Q8_G32_FP16 : gu_q;
+    const auto sh_dn_q = shared_q8 ? QType::Q8_G32_FP16 : dn_q;
     if (with_shared) {
-        sh_gu = DeviceSyntheticBank::create(ctx, gu_q, QuantLayout::RowSplit, 1, 2 * I, H, seed + 10, 0.2F);
-        sh_dn = DeviceSyntheticBank::create(ctx, dn_q, QuantLayout::RowSplit, 1, H, I, seed + 11, 0.2F);
+        sh_gu = DeviceSyntheticBank::create(ctx, sh_gu_q, QuantLayout::RowSplit, 1, 2 * I, H, seed + 10, 0.2F);
+        sh_dn = DeviceSyntheticBank::create(ctx, sh_dn_q, QuantLayout::RowSplit, 1, H, I, seed + 11, 0.2F);
     }
 
     std::uint64_t seq = 0;
@@ -131,6 +134,8 @@ void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::i
     if (with_shared) {
         sh_spec.kind            = SharedExpertKind::Scaled;
         sh_spec.ffn             = spec.ffn;
+        sh_spec.ffn.gate_up_qtype = sh_gu_q;
+        sh_spec.ffn.down_qtype    = sh_dn_q;
         sh_term.kind            = SharedExpertKind::Scaled;
         sh_term.weights.gate_up = sh_gu.dev_single_weight;
         sh_term.weights.down    = sh_dn.dev_single_weight;
@@ -274,6 +279,12 @@ TEST_CASE("GPU Groupwise-Int (Q4/Q5/Q6/Q8 & Mixed) MoE and GPU-vs-CPU Offload cr
     if (!common::target_capabilities().supports_moe_qtype(QType::Q4_G64_FP16)) { return; }
     DeviceContext ctx(0);
 
+    // Cover eight routed experts and a fused Q8 shared expert with and without PDL.
+    for (int t : {1, 4}) {
+        run_int_gpu_case(ctx, 256, 128, 16, 8, t, QType::Q4_G64_FP16, QType::Q5_G64_FP16,
+                         {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::Write,
+                         DType::BF16, true, false, true, false, 107, true);
+    }
     // 1. Q4 + Q4: Decode T=1 + Grouped T=20 + Atomic T=72 + Shared + Graph
     run_int_gpu_case(ctx, 256, 128, 8, 2, 1, QType::Q4_G64_FP16, QType::Q4_G64_FP16,
                      {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::Write,
@@ -415,4 +426,19 @@ TEST_CASE("fused integer MoE concurrent stream submission and simultaneous graph
             CHECK(m.cosine > 0.9995);
         }
     }
+}
+
+TEST_CASE("MoE poisoned validity and route domain - int_and_cpu") {
+    DeviceContext ctx(0);
+    const MoeFfnSpec ffn{128, 128, QType::Q4_G64_FP16, QType::Q5_G64_FP16,
+                         QuantLayout::RowSplit, QuantLayout::RowSplit};
+    const MoeFfnSpec q8{128, 128, QType::Q8_G32_FP16, QType::Q8_G32_FP16,
+                        QuantLayout::RowSplit, QuantLayout::RowSplit};
+    for (int t : {4, 28, 128}) { check_poisoned_routes(ctx, ffn, q8, t, t - 1); }
+    check_poisoned_routes(ctx, ffn, ffn, 4, 3);
+    // Capacity crosses the 48 MiB FP32 sum boundary on RTX 5090. Keep a
+    // short active prefix so the padded tail dominates the packed combine.
+    auto wide = ffn;
+    wide.hidden = 1024;
+    check_poisoned_routes(ctx, wide, {}, 12292, 7);
 }

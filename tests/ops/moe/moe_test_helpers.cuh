@@ -12,6 +12,11 @@
 #include "common/testing/prng.h"
 
 #include <cuda_runtime.h>
+#include <doctest.h>
+
+#include <algorithm>
+#include <bit>
+#include <limits>
 
 #include <cmath>
 #include <cstdint>
@@ -137,6 +142,188 @@ inline CompareMetrics compare_f64_vs_fp32(const std::vector<double>& ref,
     m.rel_l2 = (ref2 > 1e-18) ? std::sqrt(err2 / ref2) : std::sqrt(err2);
     m.cosine = (ref2 > 1e-18 && got2 > 1e-18) ? (dot / (std::sqrt(ref2) * std::sqrt(got2))) : 1.0;
     return m;
+}
+
+// A4 quantization error is measured over the live sample, excluding padding.
+inline double nvfp4_a4_l2_limit(int live_tokens) {
+    return live_tokens <= 2 ? 0.22 : 0.20;
+}
+
+// Exercise the public routed API with valid-looking routes on poisoned inactive
+// rows, and a bad route paired with a good one on live rows. The independent
+// FP64 oracle receives the canonical -1 representation of missing experts.
+inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn,
+                                  const ops::MoeFfnSpec& shared, int tokens, int live_prefix,
+                                  ops::ExpertActivationCalibration calibration = {}) {
+    using namespace ops;
+    using namespace ops::common;
+    using namespace test_poison;
+    constexpr int E = 4, K = 2, offset = 7;
+    const int H = ffn.hidden, I = ffn.intermediate;
+    const int dev = ctx.device_id();
+    const auto exec = ctx.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    const RoutedMoeSpec spec{ffn, E, K};
+    auto gu = DeviceSyntheticBank::create(ctx, ffn.gate_up_qtype, ffn.gate_up_layout, E, 2 * I, H, 521);
+    auto dn = DeviceSyntheticBank::create(ctx, ffn.down_qtype, ffn.down_layout, E, H, I, 522);
+    DeviceSyntheticBank sg, sd;
+    if (shared.hidden) {
+        sg = DeviceSyntheticBank::create(ctx, shared.gate_up_qtype, shared.gate_up_layout, 1,
+                                         2 * shared.intermediate, H, 523);
+        sd = DeviceSyntheticBank::create(ctx, shared.down_qtype, shared.down_layout, 1,
+                                         H, shared.intermediate, 524);
+    }
+    MoeExpertsView experts{};
+    experts.bank = {gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, dev};
+    experts.calibration = calibration;
+    const HostMoeBankRef hbank{&gu.host.parent, &dn.host.parent, nullptr, E};
+    const std::size_t n = static_cast<std::size_t>(tokens) * H;
+    const float nan = std::bit_cast<float>(kF32QuietNaN);
+    std::vector<std::int32_t> columns(tokens / 2, 2), ids(tokens * K);
+    std::vector<float> weights(tokens * K, nan), coeff(tokens, nan);
+    std::vector<std::uint16_t> x(n, kBf16QuietNaN);
+    int active_rows = 0;
+    for (int t = 0; t < tokens; ++t) {
+        if (t % 4 == 0) { columns[t / 2] = 1; }
+        ids[t * K] = t % E;
+        ids[t * K + 1] = t % 4 == 0 ? -1 : (t % 4 == 2 ? E : (t + 1) % E);
+        if (t % 4 == 1 || t >= live_prefix) { continue; }
+        ++active_rows;
+        coeff[t] = 0.625F;
+        weights[t * K] = 0.75F;
+        if (t % 4 == 3) { weights[t * K + 1] = 0.25F; }
+        for (int h = 0; h < H; ++h) {
+            x[t * H + h] = float_to_bf16_bits_rn(test_util::uniform_f32(t * H + h, 525, -0.75F, 0.75F));
+        }
+    }
+    auto upload = [&](const auto& v) {
+        DeviceBuffer buf(dev, v.size() * sizeof(v[0]));
+        CUDA_CHECK(cudaMemcpy(buf.data(), v.data(), buf.size(), cudaMemcpyHostToDevice));
+        return buf;
+    };
+    const double tolerance = ffn.gate_up_policy == ActivationPolicy::AllowA4
+                                 ? nvfp4_a4_l2_limit(active_rows)
+                                 : (ffn.gate_up_policy == ActivationPolicy::AllowA8 ? 0.08 : 0.015);
+    DeviceBuffer dx(dev, n * 2);
+    auto di = upload(ids), dw = upload(weights), dc = upload(coeff), dv = upload(columns);
+    std::replace(ids.begin(), ids.end(), E, -1);
+    auto tx = make_dev_tensor(dx, DType::BF16, {H, tokens});
+    ExpertRoutes routes{make_dev_tensor(di, DType::I32, {K, tokens}),
+                        make_dev_tensor(dw, DType::FP32, {K, tokens})};
+    DeviceBuffer hits(dev, 2 * E * sizeof(std::uint32_t)), bank(dev, 4), limit(dev, 4);
+    MoeExecOptions opts{};
+    opts.validity = {make_dev_tensor(dv, DType::I32, {tokens / 2}), 2,
+                     make_dev_tensor(limit, DType::I32, {1}), offset};
+    opts.hit_counter = {reinterpret_cast<std::uint32_t*>(hits.data()),
+                        reinterpret_cast<const std::uint32_t*>(bank.data()), E};
+    const std::uint32_t selected_bank = 1;
+    CUDA_CHECK(cudaMemcpy(bank.data(), &selected_bank, 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    for (auto dtype : {DType::BF16, DType::FP32}) {
+        const bool bf16 = dtype == DType::BF16;
+        const auto kind = !shared.hidden ? SharedExpertKind::None :
+                          bf16 ? SharedExpertKind::Scaled : SharedExpertKind::Unscaled;
+        SharedExpertTerm term{kind, {sg.dev_single_weight, sd.dev_single_weight},
+                              kind == SharedExpertKind::Scaled
+                                  ? make_dev_tensor(dc, DType::FP32, {tokens}) : Tensor{},
+                              shared.gate_up_policy, shared.down_policy};
+        const HostSharedExpertRef href{kind, &sg.host.parent, &sd.host.parent, coeff.data(), {}};
+        std::vector<double> ref;
+        std::vector<std::uint32_t> expected;
+        reference_routed_moe_f64(x.data(), live_prefix, spec, hbank, ids.data(), weights.data(),
+                                 ExpertSubsetKind::All, nullptr, href, MoeEpilogue::Write, nullptr,
+                                 columns.data(), 2, live_prefix, 0, ref, &expected);
+        DeviceBuffer out(dev, n * dtype_size(dtype)), aux(dev, out.size());
+        auto y = make_dev_tensor(out, dtype, {H, tokens});
+        auto residual = make_dev_tensor(aux, dtype, {H, tokens});
+        for (auto ep : {MoeEpilogue::Write, MoeEpilogue::AddResidual}) {
+            const bool add = ep == MoeEpilogue::AddResidual;
+            opts.aux_residual = add ? &residual : nullptr;
+            DeviceBuffer arena(dev, routed_moe_workspace_capacity_bytes(
+                spec, {kind, shared}, ExpertSubsetKind::All, dtype, ep, 1, tokens));
+            for (int live : {live_prefix, 0}) {
+                INFO("T=" << tokens << " active=" << live << " bf16=" << bf16 << " add=" << add
+                          << " format=" << static_cast<int>(ffn.gate_up_qtype));
+                const int end = live ? offset + live : offset - static_cast<int>(add);
+                CUDA_CHECK(cudaMemcpyAsync(limit.data(), &end, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemsetAsync(hits.data(), 0, hits.size(), stream));
+                if (!live) { poison_bf16_qnan(dx, stream); }
+                else {
+                    CUDA_CHECK(cudaMemcpyAsync(dx.data(), x.data(), dx.size(), cudaMemcpyHostToDevice, stream));
+                }
+                if (bf16) { poison_bf16_qnan(out, stream); }
+                else { poison_f32_qnan(out, stream); }
+                if (add) {
+                    // 0x3f3f... is finite. The NaN payload on
+                    // the first inactive row must survive as raw storage, even for BF16.
+                    CUDA_CHECK(cudaMemsetAsync(aux.data(), 0x3f, aux.size(), stream));
+                    CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(aux.data()) + H * dtype_size(dtype),
+                                               0xff, dtype_size(dtype), stream));
+                }
+                if (!live || !bf16) { poison_u8_ff(arena, stream); }
+                else if (add) { poison_f32_qnan(arena, stream); }
+                else { poison_bf16_qnan(arena, stream); }
+                WorkspaceArena ws(arena.span());
+                routed_moe(tx, spec, experts, routes, {}, term, ep, y, ws, exec, opts);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<std::uint32_t> got_hits(2 * E);
+                CUDA_CHECK(cudaMemcpy(got_hits.data(), hits.data(), hits.size(), cudaMemcpyDeviceToHost));
+                for (int e = 0; e < E; ++e) {
+                    CHECK(got_hits[e] == 0U);
+                    CHECK(got_hits[E + e] == (live ? expected[e] : 0U));
+                }
+                auto check = [&]<class Bits>() {
+                    std::vector<Bits> got(n);
+                    CUDA_CHECK(cudaMemcpy(got.data(), out.data(), out.size(), cudaMemcpyDeviceToHost));
+                    // Isolate workspace dependence from the quantization error
+                    // against the FP64 model. Compare only the active prefix.
+                    std::vector<Bits> clean(static_cast<std::size_t>(live) * H);
+                    if (live) {
+                        CUDA_CHECK(cudaMemsetAsync(arena.data(), 0, arena.size(), stream));
+                        CUDA_CHECK(cudaMemsetAsync(out.data(), 0, out.size(), stream));
+                        auto clean_opts = opts;
+                        clean_opts.hit_counter = {};
+                        routed_moe(tx, spec, experts, routes, {}, term, ep, y, ws, exec, clean_opts);
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        CUDA_CHECK(cudaMemcpy(clean.data(), out.data(), clean.size() * sizeof(Bits),
+                                              cudaMemcpyDeviceToHost));
+                    }
+                    auto as_float = [](Bits bits) {
+                        if constexpr (sizeof(Bits) == 2) { return bf16_bits_to_float(bits); }
+                        else { return std::bit_cast<float>(bits); }
+                    };
+                    const Bits residual_bits = static_cast<Bits>(0x3f3f3f3fU);
+                    const float r = bf16 ? bf16_bits_to_float(0x3f3fU) : std::bit_cast<float>(0x3f3f3f3fU);
+                    double err2 = 0.0, ref2 = 0.0, arena_err2 = 0.0;
+                    int invalid_mismatches = 0;
+                    for (int t = 0; t < tokens; ++t) {
+                        for (int h = 0; h < H; ++h) {
+                            const int i = t * H + h;
+                            if (t >= live || t % 4 == 1) {
+                                const Bits bits = i == H ? std::numeric_limits<Bits>::max() : residual_bits;
+                                if (got[i] != (add ? bits : 0U)) { ++invalid_mismatches; }
+                                continue;
+                            }
+                            const float v = as_float(got[i]);
+                            const double drift = v - as_float(clean[i]);
+                            arena_err2 += drift * drift;
+                            const double d = v - ref[i] - (add ? r : 0.0F);
+                            err2 += d * d;
+                            ref2 += ref[i] * ref[i];
+                        }
+                    }
+                    CHECK(invalid_mismatches == 0);
+                    CHECK(std::isfinite(err2));
+                    const double arena_limit = bf16 ? 0.015 : 1e-5;
+                    CHECK(arena_err2 <= arena_limit * arena_limit * ref2);
+                    CHECK(err2 <= tolerance * tolerance * ref2);
+                };
+                if (bf16) { check.template operator()<std::uint16_t>(); }
+                else { check.template operator()<std::uint32_t>(); }
+            }
+        }
+    }
 }
 
 } // namespace ninfer::test::moe_util

@@ -199,12 +199,13 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     }
     const std::int32_t a = t * top_k + j;
     const std::int32_t e = route_ids[a];
-    if (blockIdx.x == 0 && threadIdx.x == 0 && hit_counter.base && e >= 0) {
+    if (!subset.valid_route(e)) { return; }
+    if (blockIdx.x == 0 && threadIdx.x == 0 && hit_counter.base) {
         const std::uint32_t off =
             hit_counter.bank_dev ? ((*hit_counter.bank_dev & 1U) * hit_counter.bank_stride) : 0U;
         atomicAdd(hit_counter.base + off + e, 1U);
     }
-    if (!subset.selects(e, t)) { return; }
+    if (!subset.selects_valid(e, t)) { return; }
 
     const auto mat = resolve_expert_matrix(gu_bank, e);
     if (!mat.valid) { return; }
@@ -306,12 +307,13 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
     }
     const std::int32_t a = t * top_k + j;
     const std::int32_t e = route_ids[a];
-    if (blockIdx.x == 0 && threadIdx.x == 0 && hit_counter.base && e >= 0) {
+    if (!subset.valid_route(e)) { return; }
+    if (blockIdx.x == 0 && threadIdx.x == 0 && hit_counter.base) {
         const std::uint32_t off =
             hit_counter.bank_dev ? ((*hit_counter.bank_dev & 1U) * hit_counter.bank_stride) : 0U;
         atomicAdd(hit_counter.base + off + e, 1U);
     }
-    if (!subset.selects(e, t)) { return; }
+    if (!subset.selects_valid(e, t)) { return; }
 
     const auto mat = resolve_expert_matrix(gu_bank, e);
     if (!mat.valid) { return; }
@@ -405,7 +407,11 @@ nvfp4_swizzled_direct_down_fused_kernel(
     __shared__ float s_partial[kWarps][Rows];
 
     const std::int32_t t = blockIdx.y;
-    if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
+    if (t >= tokens) { return; }
+    if (!validity.is_valid(t, tokens)) {
+        store_inactive_tile<Rows>(t, hidden, residual, out, out_dtype, epilogue);
+        return;
+    }
 
     const std::int32_t row0 = static_cast<std::int32_t>(blockIdx.x) * Rows;
     const int warp          = threadIdx.x >> 5;
@@ -542,7 +548,11 @@ __global__ __launch_bounds__(kWarps * 32, 2) void nvfp4_csf32_direct_down_fused_
     __shared__ float s_partial[kWarps][32];
 
     const std::int32_t t = blockIdx.y;
-    if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
+    if (t >= tokens) { return; }
+    if (!validity.is_valid(t, tokens)) {
+        store_inactive_tile<32>(t, hidden, residual, out, out_dtype, epilogue);
+        return;
+    }
 
     const int warp          = threadIdx.x >> 5;
     const int lane          = threadIdx.x & 31;

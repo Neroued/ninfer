@@ -19,8 +19,8 @@ inline bool per_assignment_input(const ExpertActivationCalibration& cal) noexcep
 struct DeviceValidity {
     const std::int32_t* valid_columns = nullptr;
     std::int32_t stride_per_row       = 1;
-    const std::int32_t* active_limit  = nullptr;
     std::uint32_t active_offset       = 0;
+    const std::int32_t* active_limit  = nullptr;
 
 #if defined(__CUDACC__)
     __device__ __forceinline__ std::int32_t live_tokens(std::int32_t cap) const noexcept {
@@ -32,7 +32,12 @@ struct DeviceValidity {
     }
 
     __device__ __forceinline__ bool is_valid(std::int32_t t, std::int32_t cap) const noexcept {
-        if (t < 0 || t >= live_tokens(cap)) { return false; }
+        return static_cast<std::uint32_t>(t) < static_cast<std::uint32_t>(live_tokens(cap)) &&
+               column_valid(t);
+    }
+
+    // Grouping bounds the assignment loop by live_tokens(cap) once per thread.
+    __device__ __forceinline__ bool column_valid(std::int32_t t) const noexcept {
         if (!valid_columns) { return true; }
         const std::int32_t row = t / stride_per_row;
         const std::int32_t col = t % stride_per_row;
@@ -47,10 +52,10 @@ inline DeviceValidity make_device_validity(const MoeExecOptions& opts) noexcept 
             ? static_cast<const std::int32_t*>(opts.validity.valid_columns.data)
             : nullptr,
         opts.validity.stride_per_row,
+        opts.validity.active_offset,
         opts.validity.active_limit.data
             ? static_cast<const std::int32_t*>(opts.validity.active_limit.data)
             : nullptr,
-        opts.validity.active_offset,
     };
 }
 
@@ -58,11 +63,22 @@ struct DeviceSubset {
     ExpertSubsetKind kind       = ExpertSubsetKind::All;
     const std::uint32_t* mask   = nullptr;
     std::uint32_t token_offset  = 0;
+    std::uint32_t experts       = 0;
 
 #if defined(__CUDACC__)
+    // Only consumers of raw route IDs need the logical domain check. Grouped tiles
+    // receive validated jobs, and physical presence is a separate bank property.
+    __device__ __forceinline__ bool valid_route(std::int32_t expert_id) const noexcept {
+        return static_cast<std::uint32_t>(expert_id) < experts;
+    }
+
     __device__ __forceinline__ bool selects(std::int32_t expert_id,
                                             std::int32_t token_idx) const noexcept {
-        if (expert_id < 0) { return false; }
+        return valid_route(expert_id) && selects_valid(expert_id, token_idx);
+    }
+
+    __device__ __forceinline__ bool selects_valid(std::int32_t expert_id,
+                                                  std::int32_t token_idx) const noexcept {
         switch (kind) {
         case ExpertSubsetKind::All:
             return true;
@@ -85,11 +101,12 @@ struct DeviceSubset {
 };
 
 inline DeviceSubset make_device_subset(const ExpertSubset& subset,
-                                                std::uint32_t global_token_offset) noexcept {
+                                       std::uint32_t global_token_offset, std::int32_t experts) noexcept {
     return DeviceSubset{
         subset.kind,
         subset.mask.data ? static_cast<const std::uint32_t*>(subset.mask.data) : nullptr,
         global_token_offset,
+        static_cast<std::uint32_t>(experts),
     };
 }
 
@@ -112,7 +129,7 @@ struct ResolvedExpertMatrix {
 __device__ __forceinline__ ResolvedExpertMatrix
 resolve_expert_matrix(const ExpertMatrixDeviceView& view, std::int32_t logical_expert) noexcept {
     ResolvedExpertMatrix out;
-    if (logical_expert < 0) { return out; }
+    // Direct routes have passed valid_route and grouped jobs contain only logical IDs.
     std::uint64_t phys   = static_cast<std::uint64_t>(logical_expert);
     std::uint64_t offset = 0;
     const bool indexed   = (view.offsets != nullptr);

@@ -8,6 +8,7 @@
 #include "shared/cuda/primitives/quant/integer.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 #include "shared/sm12x/moe/core/activation.cuh"
+#include "shared/sm12x/moe/core/epilogue.cuh"
 
 #include <cuda_fp16.h>
 
@@ -166,13 +167,14 @@ __global__ __launch_bounds__(Paths * 32, (Paths >= 9) ? 5 : ((Paths >= 8) ? 6 : 
     if (wait_route_pdl) { pdl::wait_for_dependencies(); }
     const std::int32_t a = t * top_k + j;
     const std::int32_t e = route_ids[a];
-    if (hit_counter.base && blockIdx.x == 0 && lane == 0 && e >= 0) {
+    if (!subset.valid_route(e)) { return; }
+    if (hit_counter.base && blockIdx.x == 0 && lane == 0) {
         const std::uint32_t bank_idx = hit_counter.bank_dev ? (*hit_counter.bank_dev & 1U) : 0U;
         atomicAdd(
             hit_counter.base + static_cast<std::size_t>(bank_idx) * hit_counter.bank_stride + e,
             1U);
     }
-    if (!subset.selects(e, t)) { return; }
+    if (!subset.selects_valid(e, t)) { return; }
     const auto mat = resolve_expert_matrix(gate_up_bank, e);
     if (!mat.valid) {
         if (lane == 0) { mid_fp32[mid_slot * intermediate + i] = 0.0F; }
@@ -251,24 +253,7 @@ __global__ __launch_bounds__(kWarps * 32, (kWarps > 8) ? 3 : 4) void int_direct_
     if (t >= tokens) { return; }
 
     if (!validity.is_valid(t, tokens)) {
-        if (threadIdx.x < Rows) {
-            const std::int32_t h = row0 + threadIdx.x;
-            if (h < hidden) {
-                const std::size_t idx = static_cast<std::size_t>(t) * hidden + h;
-                float val             = 0.0F;
-                if (epilogue == MoeEpilogue::AddResidual) {
-                    const void* rsrc = residual ? residual : out;
-                    val = (out_dtype == DType::BF16)
-                              ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(rsrc)[idx])
-                              : reinterpret_cast<const float*>(rsrc)[idx];
-                }
-                if (out_dtype == DType::BF16) {
-                    reinterpret_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16_rn(val);
-                } else {
-                    reinterpret_cast<float*>(out)[idx] = val;
-                }
-            }
-        }
+        store_inactive_tile<Rows>(t, hidden, residual, out, out_dtype, epilogue);
         return;
     }
 

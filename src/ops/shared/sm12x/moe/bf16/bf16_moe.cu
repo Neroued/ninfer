@@ -59,13 +59,13 @@ __global__ void bf16_direct_gate_up_kernel(const __nv_bfloat16* __restrict__ x,
 
     const std::int32_t a = t * top_k + j;
     const std::int32_t e = route_ids[a];
-    if (e < 0) { return; }
+    if (!subset.valid_route(e)) { return; }
     if (hit_counter.base && blockIdx.x == 0 && threadIdx.x == 0) {
         const std::uint32_t bank_idx = hit_counter.bank_dev ? (*hit_counter.bank_dev & 1U) : 0U;
         atomicAdd(hit_counter.base + static_cast<std::size_t>(bank_idx) * hit_counter.bank_stride + e,
                   1U);
     }
-    if (!subset.selects(e, t)) { return; }
+    if (!subset.selects_valid(e, t)) { return; }
 
     const auto mat = resolve_expert_matrix(gate_up_bank, e);
     if (!mat.valid) { return; }
@@ -143,24 +143,7 @@ __global__ void bf16_direct_down_fused_kernel(
     if (t >= tokens) { return; }
 
     if (!validity.is_valid(t, tokens)) {
-        if (threadIdx.x < Rows) {
-            const std::int32_t r = row0 + threadIdx.x;
-            if (r < hidden) {
-                const std::size_t idx = static_cast<std::size_t>(t) * hidden + r;
-                float val             = 0.0F;
-                if (epilogue == MoeEpilogue::AddResidual) {
-                    const void* res_src = residual ? residual : out;
-                    val = (out_dtype == DType::BF16)
-                              ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(res_src)[idx])
-                              : reinterpret_cast<const float*>(res_src)[idx];
-                }
-                if (out_dtype == DType::BF16) {
-                    reinterpret_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16_rn(val);
-                } else {
-                    reinterpret_cast<float*>(out)[idx] = val;
-                }
-            }
-        }
+        store_inactive_tile<Rows>(t, hidden, residual, out, out_dtype, epilogue);
         return;
     }
 
@@ -275,6 +258,13 @@ __global__ __launch_bounds__(128, 2) void bf16_shared_gate_up_mma_kernel(
     float u_acc[kNT][4] = {};
 
     const int k_tiles = hidden / BK;
+    // Compute the per-column load predicates once, outside the K pipeline.
+    constexpr int kLoads = BN * (BK / 8) / kThreads;
+    bool live[kLoads];
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+        live[i] = validity.is_valid(token0 + ((tid + i * kThreads) >> 3), tokens);
+    }
     auto stage_inputs = [&](int stage, int kt) {
         const int k0 = kt * BK;
         for (int item = tid; item < BM_HALF * (BK / 8); item += kThreads) {
@@ -292,7 +282,9 @@ __global__ __launch_bounds__(128, 2) void bf16_shared_gate_up_mma_kernel(
                 w_gu + static_cast<std::int64_t>(gr < intermediate ? ur : 0) * hidden + k0 + k8 * 8,
                 (gr < intermediate) ? 16 : 0);
         }
-        for (int item = tid; item < BN * (BK / 8); item += kThreads) {
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i) {
+            const int item = tid + i * kThreads;
             const int c  = item >> 3;
             const int k8 = item & 7;
             const int tt = token0 + c;
@@ -300,7 +292,7 @@ __global__ __launch_bounds__(128, 2) void bf16_shared_gate_up_mma_kernel(
             common::cp_async_zfill<16, Cache::cg>(
                 &sX[stage][c * BK + sw],
                 x + static_cast<std::int64_t>(tt < tokens ? tt : 0) * hidden + k0 + k8 * 8,
-                (tt < tokens) ? 16 : 0);
+                live[i] ? 16 : 0);
         }
     };
 

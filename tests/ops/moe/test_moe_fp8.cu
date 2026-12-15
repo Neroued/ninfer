@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "../common/poison_arena.cuh"
 #include "moe_test_helpers.cuh"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/moe.h"
@@ -567,5 +568,16 @@ TEST_CASE("FP8 and MXFP8 MoE direct ActivationPacket and MoeTokenPacket consumpt
         CHECK(mp.nonfinite == 0);
         CHECK(mp.cosine > (is_mx ? 0.99999 : 0.998));
         CHECK(mp.rel_l2 < (is_mx ? 1e-4 : 0.06));
+    }
+}
+
+TEST_CASE("MoE poisoned validity and route domain - fp8") {
+    DeviceContext ctx(0);
+    for (auto [q, layout] : {std::pair{QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale},
+                             std::pair{QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128},
+                             std::pair{QType::MXFP8, QuantLayout::RowGroupScale}}) {
+        const MoeFfnSpec ffn{128, 128, q, q, layout, layout, ActivationPolicy::AllowA8,
+                             ActivationPolicy::AllowA8};
+        for (int t : {2, 4, 28, 128}) { check_poisoned_routes(ctx, ffn, ffn, t, t - 1); }
     }
 }

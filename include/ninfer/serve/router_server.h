@@ -42,6 +42,11 @@ struct RouterServerConfig {
     std::size_t max_tracked_imports = 262144;
     // Periodic SSE comment heartbeat while admitted prefill awaits first token (0 = disabled).
     std::uint32_t sse_heartbeat_interval_ms = 15000;
+    // Bounded admission queue for transient worker saturation (e.g. 1P4D where total D capacity
+    // exceeds P max_prefill_concurrency). 0 disables queueing and returns HTTP 503 immediately.
+    std::size_t max_pending_admissions       = 1024;
+    // Max wait in the router admission queue before returning HTTP 504 (0 = no queue timeout).
+    std::uint32_t admission_queue_timeout_ms = 120000;
 };
 
 // 100% pure-CPU cluster orchestrator (ninfer-router, zero GPU, zero src/media/):

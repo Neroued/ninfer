@@ -416,4 +416,48 @@ TEST_CASE("ReplicaRouter balances multi-D bursts via decode_active reservations,
     CHECK(dec_hot.decode_slot == d0);
 }
 
+TEST_CASE("ReplicaRouter classifies transient saturation vs permanent model/topology rejection") {
+    ReplicaRouter router;
+    ReplicaTelemetry p_tel;
+    p_tel.healthy                 = true;
+    p_tel.max_prefill_concurrency = 1;
+    p_tel.max_export_leases       = 4;
+    p_tel.device_avail_bytes      = 4ULL << 30;
+    ReplicaTelemetry d_tel;
+    d_tel.healthy                 = true;
+    d_tel.max_concurrent_imports  = 4;
+    d_tel.device_avail_bytes      = 4ULL << 30;
+
+    const auto p0 = router.register_instance(
+        DiscoveredEndpoint{"p0", 1, "127.0.0.1", 33100, ServingRole::PrefillOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
+        p_tel);
+    (void)router.register_instance(
+        DiscoveredEndpoint{"d0", 1, "127.0.0.1", 33101, ServingRole::DecodeOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
+        d_tel);
+
+    RouteRequest req;
+    req.model_id           = "m";
+    req.prompt_tokens      = 128;
+    req.block_tokens       = 16;
+    req.estimated_kv_bytes = 64ULL << 10;
+
+    // Wrong model => structural rejection (transient_overload == false).
+    RouteRequest bad_model = req;
+    bad_model.model_id     = "missing-model";
+    const auto d_bad       = router.route(bad_model);
+    CHECK(d_bad.mode == RouteMode::Rejected);
+    CHECK_FALSE(d_bad.transient_overload);
+
+    // Saturate p0's prefill concurrency => transient rejection (transient_overload == true).
+    router.reserve_prefill(p0, 128, std::nullopt);
+    const auto d_busy = router.route(req);
+    CHECK(d_busy.mode == RouteMode::Rejected);
+    CHECK(d_busy.transient_overload);
+
+    // Once prefill slot releases, routing immediately succeeds.
+    router.release_prefill(p0, 128, std::nullopt);
+    const auto d_ok = router.route(req);
+    CHECK(d_ok.mode == RouteMode::DisaggregatedPd);
+}
+
 } // namespace

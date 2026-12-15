@@ -202,6 +202,7 @@ struct RouteDecision {
     std::uint32_t decode_cached_blocks  = 0;
     double estimated_cost_ms            = 0.0;
     std::string reject_reason;
+    bool transient_overload             = false;
 };
 
 // Unique shared joint-cost router used by both single-node coupled multi-DP and ninfer-router.

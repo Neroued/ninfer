@@ -2594,6 +2594,7 @@ TEST_CASE("Prefill acknowledgements distinguish router connections, retries and 
 TEST_CASE("A fresh worker sample with one active prefill leaves the second slot available") {
     auto cfg                     = test_router_config();
     cfg.mux_connections_per_peer = 2;
+    cfg.max_pending_admissions   = 0;
     ScriptedCpuBackend p_backend("", 0, true, true), d_backend("D");
     auto pcfg                            = make_serve_cfg("p", 11, ServingRole::PrefillOnly);
     pcfg.engine.scheduler.max_batch_size = 2;
@@ -3311,4 +3312,93 @@ TEST_CASE("Thinking budget forces reasoning closure across direct, unified, and 
         if (route == Route::Split) dec.stop();
         worker.stop();
     }
+}
+
+TEST_CASE("Router admission queue absorbs 1P2D prefill burst without 503 and enforces cap/timeout") {
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen3-q";
+
+    ScriptedCpuBackend p_be("A");
+    p_be.set_stall(true);
+    ScriptedCpuBackend d0_be("ok0");
+    ScriptedCpuBackend d1_be("ok1");
+
+    auto pcfg = make_serve_cfg("p0-q", 920, ServingRole::PrefillOnly, "qwen3-q");
+    pcfg.engine.scheduler.max_batch_size = 1;
+    pcfg.telemetry_interval_ms           = 20;
+    auto d0cfg = make_serve_cfg("d0-q", 921, ServingRole::DecodeOnly, "qwen3-q");
+    d0cfg.engine.scheduler.max_batch_size = 4;
+    d0cfg.telemetry_interval_ms           = 20;
+    auto d1cfg = make_serve_cfg("d1-q", 922, ServingRole::DecodeOnly, "qwen3-q");
+    d1cfg.engine.scheduler.max_batch_size = 4;
+    d1cfg.telemetry_interval_ms           = 20;
+
+    serve::ServingRuntime p_w(pcfg, p_be, frontend::make_qwen_text_frontend(fcfg));
+    serve::ServingRuntime d0_w(d0cfg, d0_be, frontend::make_qwen_text_frontend(fcfg));
+    serve::ServingRuntime d1_w(d1cfg, d1_be, frontend::make_qwen_text_frontend(fcfg));
+    p_w.start();
+    d0_w.start();
+    d1_w.start();
+
+    auto rcfg = test_router_config();
+    rcfg.model_id                   = "qwen3-q";
+    rcfg.upstream_timeout_ms        = 5000;
+    rcfg.max_pending_admissions     = 2;
+    rcfg.admission_queue_timeout_ms = 5000;
+    router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+    router.start();
+    add_worker(router, "p0-q", p_w.port(), ServingRole::PrefillOnly, "qwen3-q");
+    add_worker(router, "d0-q", d0_w.port(), ServingRole::DecodeOnly, "qwen3-q");
+    add_worker(router, "d1-q", d1_w.port(), ServingRole::DecodeOnly, "qwen3-q");
+    REQUIRE(wait_until([&] { return router.ready(); }));
+
+    const std::string body = R"({"model":"qwen3-q","prompt":"hi","max_tokens":2})";
+    const auto send = [&] { return http_call(router.port(), "POST", "/v1/completions", body); };
+
+    // 1st request occupies p0's single prefill slot and stalls on p_be.
+    auto r1 = std::async(std::launch::async, send);
+    REQUIRE(wait_until([&] { return !p_be.prefill_ends().empty(); }));
+
+    // 2nd and 3rd requests fit in max_pending_admissions=2 and wait cleanly.
+    auto r2 = std::async(std::launch::async, send);
+    auto r3 = std::async(std::launch::async, send);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // 4th request overflows max_pending_admissions=2 -> immediate HTTP 503.
+    const auto r4 = send();
+    CHECK(r4.status == 503);
+    CHECK(r4.body.find("overloaded") != std::string::npos);
+
+    // Release p_be stall -> r1, r2, r3 all drain cleanly with HTTP 200 and zero 503s!
+    p_be.set_stall(false);
+    CHECK(r1.get().status == 200);
+    CHECK(r2.get().status == 200);
+    CHECK(r3.get().status == 200);
+
+    router.stop();
+
+    // Also verify admission_queue_timeout_ms returns HTTP 504 queue_timeout.
+    p_be.set_stall(true);
+    rcfg.max_pending_admissions     = 2;
+    rcfg.admission_queue_timeout_ms = 150;
+    router_service::RouterRuntime router2(rcfg, frontend::make_qwen_text_frontend(fcfg));
+    router2.start();
+    add_worker(router2, "p0-q", p_w.port(), ServingRole::PrefillOnly, "qwen3-q");
+    add_worker(router2, "d0-q", d0_w.port(), ServingRole::DecodeOnly, "qwen3-q");
+    REQUIRE(wait_until([&] { return router2.ready(); }));
+
+    const auto send2 = [&] { return http_call(router2.port(), "POST", "/v1/completions", body); };
+    auto t1 = std::async(std::launch::async, send2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    auto t2 = send2();
+    CHECK(t2.status == 504);
+    CHECK(t2.body.find("queue_timeout") != std::string::npos);
+
+    p_be.set_stall(false);
+    CHECK(t1.get().status == 200);
+
+    router2.stop();
+    d1_w.stop();
+    d0_w.stop();
+    p_w.stop();
 }

@@ -81,10 +81,10 @@ void device_synchronize(std::int32_t device_id) noexcept;
 
 struct GraphMemoryModel {
     std::size_t exec_base_bytes       = 0;
-    std::size_t heavy_bytes_per_layer = std::size_t{65} << 10;
+    std::size_t heavy_bytes_per_layer = std::size_t{51} << 10;
     std::size_t zero_source_per_layer = std::size_t{33} << 10;
     std::size_t segmented_layer_bytes = std::size_t{256} << 10;
-    std::size_t light_head_bytes      = std::size_t{150} << 10;
+    std::size_t light_head_bytes      = std::size_t{410} << 10;
 };
 
 struct DeviceMemoryProfile {

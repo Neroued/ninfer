@@ -11,6 +11,7 @@
 namespace ninfer::models::common {
 namespace {
 
+constexpr model::GroupId kZone3SyncGroupId = 0xFFFFFFFEU;
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 
 std::size_t align_up_chunk(std::size_t bytes) noexcept {
@@ -218,7 +219,6 @@ void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExch
     append_le(payload, zone3_device_bytes);
     append_le(payload, zone3_host_bytes);
 
-    constexpr model::GroupId kZone3SyncGroupId = 0xFFFFFFFEU;
     const auto all = exchange(kZone3SyncGroupId, topo.world_size(), rank, payload, 120000);
     if (all.size() != topo.world_size()) throw std::runtime_error("incomplete Zone 3 exchange");
     for (const auto& peer : all) {
@@ -228,14 +228,48 @@ void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExch
     }
 }
 
-namespace {
+std::size_t calibrated_zone3_bytes(const model::ModelLoadOptions& config,
+                                   const model::ExecutionTopology& topology, std::size_t current,
+                                   std::size_t minimum, std::size_t deficit, bool rebalanced) {
+    if (config.memory.kv_cache_budget || rebalanced) return current;
+    // Every auto-sized rank participates, even when it has no local deficit.
+    const auto world = topology.world_size();
+    if (world > 1U) {
+        std::vector<std::byte> payload;
+        append_le(payload, deficit);
+        append_le(payload, minimum);
+        const auto peers =
+            config.endpoint_exchange(kZone3SyncGroupId, world, config.rank, payload, 120000);
+        if (peers.size() != world)
+            throw std::runtime_error("incomplete Zone 3 calibration exchange");
+        for (const auto& peer : peers) {
+            std::span<const std::byte> bytes{peer};
+            deficit = std::max<std::size_t>(deficit, take_le(bytes));
+            minimum = std::max<std::size_t>(minimum, take_le(bytes));
+        }
+    }
 
-enum class GraphFamily { Qwen35, Qwen4 };
+    constexpr std::size_t margin = 64U * kMiB;
+    if (deficit <= margin) return current;
+    const auto size = current > deficit + margin ? (current - deficit - margin) /
+                                                       context::kChunkBytes * context::kChunkBytes
+                                                 : 0U;
+    if (size < minimum) {
+        throw std::runtime_error("warmup headroom deficit of " + std::to_string(deficit) +
+                                 " bytes would shrink Zone 3 to " + std::to_string(size) +
+                                 " bytes, below minimum " + std::to_string(minimum));
+    }
+    return size;
+}
 
 std::uint64_t total_planned_graphs(const GraphCaptureMemorySpec& spec) noexcept {
     return static_cast<std::uint64_t>(spec.full_trunk_graphs) + spec.segmented_layer_graphs +
            spec.lightweight_head_graphs + spec.zero_source_trunk_graphs;
 }
+
+namespace {
+
+enum class GraphFamily { Qwen35, Qwen4 };
 
 void cap_memory_spec_to_budget(GraphCaptureMemorySpec& spec, std::uint32_t budget) noexcept {
     if (budget == 0U) { return; }

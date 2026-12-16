@@ -329,6 +329,8 @@ struct Qwen4InstanceState {
     std::optional<ArenaBacking> zone3_host_arena;
     std::optional<StartupMemoryPlanner> mem_planner;
     DeviceMemorySnapshot post_zone3_snap{};
+    std::size_t warmup_scratch_bytes = 0;
+    std::uint32_t model_max_pos      = 0;
     common::ContextCapacitySummary capacity_summary{};
     std::uint32_t effective_max_context_tokens = 0;
 
@@ -346,6 +348,8 @@ struct Qwen4InstanceState {
     void init_expert_cache(std::size_t capacity_bytes);
     void init_moe_backends(std::int32_t max_tok, bool offload_moe_flag);
     void build_runtime_descriptor(std::uint32_t max_seqs);
+    [[nodiscard]] model::ModelWarmupReport warmup_once(const model::ModelWarmupOptions& opts,
+                                                       const common::GraphCapturePlan& graphs);
     [[nodiscard]] model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts);
 };
 

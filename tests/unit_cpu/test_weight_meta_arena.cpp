@@ -612,7 +612,7 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
     constexpr std::array buckets{1U, 10U};
     const GraphCaptureInputs in{cfg, topo, 64U, true, buckets};
     const auto hybrid   = plan_qwen35_graphs(in);
-    const auto resident = plan_qwen4_graphs(in, model::PlePlacement::Device, false, 2U);
+    const auto resident = plan_qwen4_graphs(in, model::PlePlacement::Device, false);
     for (const auto* plan : {&hybrid, &resident}) {
         REQUIRE(plan->batches.size() == 5U);
         for (const auto& [bucket, width] :
@@ -649,7 +649,7 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
     CHECK_THROWS_AS((void)shortfall.plan_zone3(snapshot, request), std::runtime_error);
 }
 
-TEST_CASE("Graph plans distinguish padded drafts, per-slot PLE bodies and segmented offload") {
+TEST_CASE("Graph plans distinguish padded drafts, fixed-address PLE bodies and segmented offload") {
     using namespace models::common;
     model::ModelLoadOptions cfg{};
     const auto topo = model::build_topology(cfg.parallel);
@@ -658,23 +658,23 @@ TEST_CASE("Graph plans distinguish padded drafts, per-slot PLE bodies and segmen
     cfg.speculative  = model::SpeculativeKind::DFlash;
     cfg.draft_tokens = 3U;
     CHECK(plan_qwen35_graphs(in).memory.full_trunk_graphs == 3U);
-    const auto disk = plan_qwen4_graphs(in, model::PlePlacement::Disk, true, 2U);
-    REQUIRE(disk.batches.size() == 6U);
+    const auto disk = plan_qwen4_graphs(in, model::PlePlacement::Disk, true);
+    REQUIRE(disk.batches.size() == 3U);
     CHECK(std::ranges::count_if(disk.batches, [](const auto& b) { return b.verify_width == 4U; }) ==
-          2);
-    CHECK(disk.memory.full_trunk_graphs == 9U);
+          1);
+    CHECK(disk.memory.full_trunk_graphs == 6U);
     CHECK(disk.memory.lightweight_head_graphs == 8U);
-    const auto host = plan_qwen4_graphs(in, model::PlePlacement::Host, true, 2U);
-    CHECK(host.memory.full_trunk_graphs == 15U); // two unified + four fused decode bodies
-    CHECK(host.memory.lightweight_head_graphs == 8U);
-    CHECK(std::ranges::count_if(host.batches, [](const auto& b) { return b.split_ple; }) == 2);
+    const auto host = plan_qwen4_graphs(in, model::PlePlacement::Host, true);
+    CHECK(host.memory.full_trunk_graphs == 7U);
+    CHECK(host.memory.lightweight_head_graphs == 6U);
+    CHECK(std::ranges::count_if(host.batches, [](const auto& b) { return b.fused_masked; }) == 1);
 
     cfg.memory.expert_cache_auto = true;
     cfg.speculative              = model::SpeculativeKind::Mtp;
     const auto offload           = plan_qwen35_graphs(in);
     CHECK(offload.memory.segmented_layer_graphs == 96U);
     CHECK(offload.memory.lightweight_head_graphs == 6U); // eager offloaded MTP proposal
-    CHECK(plan_qwen4_graphs(in, model::PlePlacement::Device, false, 2U).batches.empty());
+    CHECK(plan_qwen4_graphs(in, model::PlePlacement::Device, false).batches.empty());
     cfg.enable_graph = false;
     CHECK(estimate_graph_driver_reserve(plan_qwen35_graphs(in).memory) == 0U);
 }
@@ -704,13 +704,13 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     cfg.parallel         = {};
     cfg.parallel.pp_size = 2U;
     const auto pipeline  = model::build_topology(cfg.parallel);
-    const auto prefix    = plan_qwen4_graphs({cfg, pipeline, 16U, false, buckets},
-                                             model::PlePlacement::Disk, true, 2U);
+    const auto prefix =
+        plan_qwen4_graphs({cfg, pipeline, 16U, false, buckets}, model::PlePlacement::Disk, true);
     cfg.rank             = 1U;
-    const auto head      = plan_qwen4_graphs({cfg, pipeline, 16U, true, buckets},
-                                             model::PlePlacement::Disk, false, 2U);
+    const auto head =
+        plan_qwen4_graphs({cfg, pipeline, 16U, true, buckets}, model::PlePlacement::Disk, false);
     CHECK(prefix.batches.size() == head.batches.size());
-    CHECK(prefix.memory.full_trunk_graphs == 6U);
+    CHECK(prefix.memory.full_trunk_graphs == 4U);
     CHECK(head.memory.full_trunk_graphs == 2U);
     CHECK(prefix.memory.lightweight_head_graphs == 2U); // anchor and one fold
     CHECK(head.memory.lightweight_head_graphs == 6U);

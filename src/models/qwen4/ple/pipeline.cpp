@@ -1,4 +1,5 @@
 #include "qwen4/ple/pipeline.h"
+#include "common/memory_setup.h"
 
 #include "ninfer/comm/collective.h"
 #include "ninfer/core/context_bridge.h"
@@ -228,8 +229,8 @@ struct PleDriver::Handoff {
     void submit(Flight& f, ExecutionView inline_upload_stream = {}) {
         // Small Host RAM batches (MTP0 B<=64, DFlash2 B=1..8) decode in ~4-50 us in RAM;
         // running inline avoids double TaskPool wakeup and poll-loop bubbles.
-        constexpr std::size_t kInlineHostMaxTokens = 64U;
-        if (prepare.is_host() && !f.lookahead_offset && f.ids().size() <= kInlineHostMaxTokens) {
+        if (prepare.is_host() && !f.lookahead_offset &&
+            f.ids().size() <= common::kInlineHostMaxTokens) {
             prepare.decode_inline(f, uploads.host_output(f.slot, f.ids().size()));
             if (f.error) {
                 f.state = State::Failed;
@@ -509,11 +510,8 @@ void PleDriver::mark_consumed(std::uint32_t key, ExecutionView compute) {
     if (auto* next = handoff_->lookahead()) handoff_->advance_noexcept(*next);
 }
 
-void PleDriver::mark_consumed_external(std::uint32_t key) {
-    auto* f = handoff_ ? handoff_->find(key) : nullptr;
-    if (!f || f->state != State::Borrowed) throw std::logic_error("no borrowed PLE embedding");
-    handoff_->uploads.mark_consumed_external(f->slot);
-    f->state = State::Retiring;
+Tensor PleDriver::stage_for_compute(const DeviceEmbeddingView& view, ExecutionView compute) {
+    return handoff_->uploads.stage_for_compute(view, compute);
 }
 
 void PleDriver::cancel(std::uint32_t key) noexcept {

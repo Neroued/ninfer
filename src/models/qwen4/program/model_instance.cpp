@@ -42,7 +42,7 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     if (config.enable_graph && !offload_moe) {
         runtime_desc.model_spec.graph_buckets = common::select_qwen4_graph_buckets(
             config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
-            config.ple_placement, model_cfg.text.ple.has_value(), ple::kUploadSlotCount);
+            config.ple_placement, model_cfg.text.ple.has_value());
     }
 
     runtime_desc.weight_arena_bytes              = weights.device_weight_bytes();
@@ -205,7 +205,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
     const auto graphs = common::plan_qwen4_graphs(
         {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
          runtime_desc.model_spec.graph_buckets, dev_ctx.properties()},
-        config.ple_placement, weights.owns_ple_layer, ple::kUploadSlotCount);
+        config.ple_placement, weights.owns_ple_layer);
 
     // 1. Text Prefill warmup.
     if (opts.prefill) {
@@ -291,14 +291,11 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         const bool warm_spec = opts.speculative && runtime_desc.speculative_enabled;
         if (warm_spec) warm_eager(config.draft_tokens + 1U);
 
-        step_executor->warmup_capture_extra_heads = graphs.warmup_extra_heads;
         for (const auto& batch : graphs.batches) {
             if (batch.verify_width > 1U && !warm_spec) continue;
-            auto cmd = make_batched(batch.verify_width, batch.bucket, false);
-            if (batch.split_ple) {
-                // A GPU anchor forces a handoff even when host lookup could finish inline.
-                for (auto& w : cmd.work) w.use_gpu_prev_token = true;
-            }
+            step_executor->warmup_capture_extra_heads =
+                graphs.warmup_extra_heads || batch.fused_masked;
+            auto cmd = make_batched(batch.verify_width, batch.bucket, batch.fused_masked);
             if (batch.zero_source) {
                 cmd.mode = model::StepMode::ZeroSource;
                 cmd.work.clear();

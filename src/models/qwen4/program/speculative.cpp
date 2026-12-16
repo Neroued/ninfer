@@ -283,8 +283,7 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
 
 void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
                                                const BatchedStepBinding& b,
-                                               ResidualContinuation& cont,
-                                               const ple::DeviceEmbeddingView& ple_v,
+                                               ResidualContinuation& cont, const Tensor& embedding,
                                                WorkspaceArena& ws, const ExecutionView& exec) {
     const auto& rid         = st.topo.rank(st.config.rank);
     const std::int32_t B    = b.B;
@@ -319,14 +318,11 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
         common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecTarget,
         false,
-        static_cast<std::int32_t>(1U + ple_v.upload_slot),
+        1,
         false,
     };
     auto suf_fn = [&]() {
         auto sc = ws.scope();
-        if (use_trunk_graph && ple_v.ready_event != nullptr) {
-            ple_v.ready_event->wait_external(exec);
-        }
         BatchedTextStepInput bin{};
         bin.token_ids            = v_ids;
         bin.positions            = v_pos;
@@ -345,8 +341,7 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
         bin.moe_regime           = b.moe_regime;
         bin.graph_capture_mode   = use_trunk_graph;
         bin.zero_source          = false;
-        st.text_exec->forward_batched_suffix(bin, cont, ple_v.embedding, norm_wb, ws, exec);
-        if (use_trunk_graph) { ple_v.consumed_event->record_external(exec); }
+        st.text_exec->forward_batched_suffix(bin, cont, embedding, norm_wb, ws, exec);
     };
     if (use_trunk_graph) {
         (void)st.graph_suite.run_phase(suf_key, exec, suf_fn);

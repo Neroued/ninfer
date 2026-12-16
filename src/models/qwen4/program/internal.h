@@ -235,7 +235,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
                                 ResidualContinuation& cont, WorkspaceArena& ws,
                                 const ExecutionView& exec);
     void run_spec_target_suffix(const model::StepCommand& cmd, const BatchedStepBinding& b,
-                                ResidualContinuation& cont, const ple::DeviceEmbeddingView& ple_v,
+                                ResidualContinuation& cont, const Tensor& embedding,
                                 WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
                                  const ExecutionView& exec, bool capture_verify_head_only = false);

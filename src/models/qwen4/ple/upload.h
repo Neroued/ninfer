@@ -27,7 +27,8 @@ public:
     [[nodiscard]] DeviceEmbeddingView upload_on_stream(std::uint32_t slot, std::uint32_t tokens,
                                                        std::uint32_t rows, ExecutionView stream);
     void mark_consumed(std::uint32_t slot, ExecutionView compute);
-    void mark_consumed_external(std::uint32_t slot);
+    // Stage asynchronous uploads at the same address as inline compute-stream uploads.
+    [[nodiscard]] Tensor stage_for_compute(const DeviceEmbeddingView&, ExecutionView);
     // Poll during normal retirement, wait only during teardown.
     [[nodiscard]] bool release(std::uint32_t slot, bool blocking);
 
@@ -42,6 +43,7 @@ private:
     const DeviceContext& context_;
     std::size_t width_;
     std::array<Slot, kUploadSlotCount> slots_;
+    DeviceBuffer compute_device_;
 };
 
 } // namespace ninfer::models::qwen4::ple

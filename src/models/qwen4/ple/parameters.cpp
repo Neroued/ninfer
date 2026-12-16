@@ -49,16 +49,16 @@ bool is_supported_ple_format(QType fmt, QuantLayout lay, std::uint32_t width) no
     return false;
 }
 
-std::size_t upload_slots_device_bytes(const LookupParameters& params,
-                                      std::uint32_t max_step_tokens) noexcept {
+std::size_t upload_slot_bytes(const LookupParameters& params,
+                              std::uint32_t max_step_tokens) noexcept {
     const std::size_t per_slot =
         align256(static_cast<std::size_t>(std::max<std::uint32_t>(1U, max_step_tokens)) *
                  params.embedding_bytes());
-    return kUploadSlotCount * per_slot;
+    return per_slot;
 }
 
 std::size_t host_aux_bytes(const LookupParameters& params, std::uint32_t max_step_tokens) noexcept {
-    const std::size_t pinned_slots = upload_slots_device_bytes(params, max_step_tokens);
+    const std::size_t pinned_slots = kUploadSlotCount * upload_slot_bytes(params, max_step_tokens);
     // Handoff token staging + decoder scratch + shard metadata overhead (~4 MiB cushion).
     const std::size_t handoff =
         align256(static_cast<std::size_t>(std::max<std::uint32_t>(1U, max_step_tokens)) *
@@ -285,7 +285,8 @@ PlePlacementDecision resolve_ple_placement(const LookupParameters& params,
             : 0U;
     const std::size_t dev_total_bytes = dev_shards_bytes + dev_lut_bytes;
 
-    const std::size_t staging_dev_bytes = upload_slots_device_bytes(params, budget.max_step_tokens);
+    const std::size_t staging_dev_bytes =
+        (kUploadSlotCount + 1U) * upload_slot_bytes(params, budget.max_step_tokens);
     const std::size_t host_table_bytes =
         params.total_table_bytes() +
         ((params.format == QType::NF4_G16_E4M3FN)

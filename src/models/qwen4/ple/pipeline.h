@@ -88,7 +88,7 @@ public:
     // view abandoned via cancel is fenced on the context's default compute stream.
     [[nodiscard]] std::optional<DeviceEmbeddingView> try_consume(std::uint32_t flight_slot);
     void mark_consumed(std::uint32_t flight_slot, ExecutionView compute_exec);
-    void mark_consumed_external(std::uint32_t flight_slot);
+    [[nodiscard]] Tensor stage_for_compute(const DeviceEmbeddingView&, ExecutionView);
     void cancel(std::uint32_t flight_slot) noexcept;
     void cancel_all() noexcept;
     [[nodiscard]] bool is_retired(std::uint32_t flight_slot) const noexcept;

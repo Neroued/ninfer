@@ -13,9 +13,6 @@
 
 namespace ninfer::models::qwen4 {
 
-[[nodiscard]] std::shared_ptr<const text::Tokenizer>
-make_qwen4_tokenizer(const Qwen4Config& cfg, const EmbeddedResources& resources);
-
 using qwen::vision::VisionHostEntry;
 using qwen::vision::VisionItemStore;
 

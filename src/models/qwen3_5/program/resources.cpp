@@ -17,17 +17,6 @@ namespace ninfer::models::qwen3_5 {
 
 namespace {
 
-KvQuantMode to_qwen_kv_quant(model::KvQuantKind k) noexcept {
-    switch (k) {
-        case model::KvQuantKind::Bf16: return KvQuantMode::Bf16;
-        case model::KvQuantKind::Int8G64: return KvQuantMode::Int8G64;
-        case model::KvQuantKind::Fp8G128: return KvQuantMode::Fp8G128;
-        case model::KvQuantKind::Nvfp4G16: return KvQuantMode::Nvfp4G16;
-        case model::KvQuantKind::K8V4: return KvQuantMode::K8V4;
-    }
-    return KvQuantMode::Int8G64;
-}
-
 ops::EpWireFormat to_ep_wire(std::string_view s) {
     if (s == "fp8" || s == "FP8") return ops::EpWireFormat::Fp8E4m3;
     if (s.empty() || s == "bf16" || s == "BF16") return ops::EpWireFormat::Bf16;
@@ -60,7 +49,6 @@ std::size_t compute_warmup_scratch_bytes(const Qwen35ContextLayout& ctx_layout,
 
 Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     : config(std::move(opt)),
-      kv_quant(to_qwen_kv_quant(config.kv_quant)),
       comm_policy((config.comm_backend.empty() || config.comm_backend == "auto")
                       ? comm::CommSelectionPolicy::auto_select()
                       : comm::CommSelectionPolicy::explicit_backend(config.comm_backend)),
@@ -234,7 +222,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // 3. Build provisional L3 ContextSchema (re-compiled with actual Zone 3 size after sync).
     ContextBuildOptions copts{};
     copts.model_id        = config.model_id;
-    copts.kv_quant        = kv_quant;
+    copts.kv_quant        = config.kv_quant;
     copts.block_tokens    = 64U;
     copts.linear_state_dtype = config.linear_state_dtype;
     copts.enable_mtp      = enable_mtp;

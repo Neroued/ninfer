@@ -5,6 +5,7 @@
 #include "ninfer/core/log.h"
 #include "ninfer/core/transfer.h"
 #include "qwen4/expert_priority.h"
+#include "qwen4/weights.h"
 
 #include <algorithm>
 #include <array>
@@ -178,7 +179,6 @@ bind_dflash(const Qwen4Config& config, const Qwen4ContextLayout& layout,
 
 Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     : config(std::move(opt)),
-      kv_quant(config.kv_quant),
       comm_policy((config.comm_backend.empty() || config.comm_backend == "auto")
                       ? comm::CommSelectionPolicy::auto_select()
                       : comm::CommSelectionPolicy::explicit_backend(config.comm_backend)),
@@ -335,7 +335,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // 2. Build provisional L3 ContextSchema + inspect embedded PLE hash controls & resolve placement.
     ContextBuildOptions copts{};
     copts.model_id        = config.model_id;
-    copts.kv_quant        = kv_quant;
+    copts.kv_quant        = config.kv_quant;
     copts.block_tokens    = 64U;
     copts.linear_state_dtype = config.linear_state_dtype;
     copts.enable_mtp      = enable_mtp;
@@ -486,10 +486,11 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
     // 4. Construct PLE runtime table & async PleDriver BEFORE Zone 3 snapshot!
     if (weights.owns_ple_layer && ple_params.has_value()) {
+        const auto ple_eos = model_cfg.text.ple->eos_token_id;
         if (ple_placement == ple::ResolvedPlacement::Device) {
             comm_bindings.ple_hash = ple_params->hash.to_ops();
             ple_driver             = std::make_unique<ple::PleDriver>(
-                weights.ple, *ple_params, model_cfg.text.eos, ple_device_assignment,
+                weights.ple, *ple_params, ple_eos, ple_device_assignment,
                 comm_bindings.ple_group);
         } else if (ple_placement == ple::ResolvedPlacement::Host) {
             const std::string shared_key = sync_node_ple_shared_key(
@@ -499,7 +500,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             ple_host_table = std::make_unique<ple::HostTable>(reader, *ple_params, ple_node_sharing,
                                                               shared_key);
             ple_driver     = std::make_unique<ple::PleDriver>(
-                dev_ctx, *ple_host_table, model_cfg.text.eos, static_cast<std::uint32_t>(max_tok));
+                dev_ctx, *ple_host_table, ple_eos, static_cast<std::uint32_t>(max_tok));
             mem_planner->record_shared_node_host_alloc(ple_decision.node_shared_host_bytes);
             mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                              ple_decision.device_staging_bytes);
@@ -512,7 +513,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             dopts.host_offload_busy = config.host_offload_busy;
             ple_disk_table = std::make_unique<ple::DiskTable>(reader, *ple_params, dopts);
             ple_driver     = std::make_unique<ple::PleDriver>(
-                dev_ctx, *ple_disk_table, model_cfg.text.eos, static_cast<std::uint32_t>(max_tok));
+                dev_ctx, *ple_disk_table, ple_eos, static_cast<std::uint32_t>(max_tok));
             mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                              ple_decision.device_staging_bytes);
             mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,

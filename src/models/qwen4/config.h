@@ -69,6 +69,7 @@ struct QsaConfig {
 };
 
 struct PleConfig {
+    TokenId eos_token_id          = 0; // Sentinel for n-gram hashing and token history.
     std::uint32_t layer           = 0;
     std::uint32_t shards          = 0;
     std::uint32_t rows_per_shard  = 0;
@@ -96,7 +97,7 @@ struct TextConfig {
     std::uint32_t max_position_embeddings = 1048576;
     bool tie_word_embeddings              = false;
     float rms_norm_eps                    = 1.0e-6F;
-    std::int32_t eos                      = 0;
+    std::optional<TokenId> config_eos_token_id; // First text-config EOS, before generation overrides.
 
     HcConfig hc{};
     GdnConfig gdn{};

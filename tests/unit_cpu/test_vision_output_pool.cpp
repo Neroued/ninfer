@@ -239,7 +239,7 @@ TEST_CASE("Video sampling pads short tails and expands time, frame guards and by
         REQUIRE(item.feature_count == per_frame * ((frame_count + 1) / 2));
         constexpr std::string_view source = "a<|video_pad|>xy";
         const auto end                    = source.size() - 2;
-        const std::array pads{model::MediaPlaceholder{1, end, 0, true}};
+        const std::array pads{MediaPlaceholder{1, end, 0, true}};
         const std::array spans{text::ByteSpan{end, end + 2}};
         const std::array<std::size_t, 3> marks{1, end, end + 2};
         const std::array cuts{end + 1};

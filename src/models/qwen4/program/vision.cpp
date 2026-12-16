@@ -1,4 +1,3 @@
-#include "common/qwen/tokenizer.h"
 #include "qwen4/program/vision.h"
 
 #include "common/qwen/vision/executor.h"
@@ -7,7 +6,6 @@
 #include "ninfer/core/transfer.h"
 #include "ninfer/error.h"
 #include "ninfer/hash.h"
-#include "ninfer/json/json.h"
 #include "ninfer/ops/indexing.h"
 
 #include <algorithm>
@@ -17,15 +15,6 @@
 #include <unordered_map>
 
 namespace ninfer::models::qwen4 {
-
-std::shared_ptr<const text::Tokenizer> make_qwen4_tokenizer(const Qwen4Config& cfg,
-                                                            const EmbeddedResources& resources) {
-    const auto& config = resources.tokenizer_config_json;
-    text::TokenizerResources input{resources.tokenizer_json, config};
-    if (!cfg.text.is_exp_family || qwen::is_qwen4_protocol(config))
-        input.visible_added_tokens = qwen::kVisibleMarkers;
-    return std::make_shared<const text::Tokenizer>(input);
-}
 
 std::shared_ptr<model::MultimodalPreprocessor>
 make_qwen4_multimodal_preprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,

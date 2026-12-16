@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/context/types.h"
+#include "ninfer/media_placeholder.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/text/byte_span.h"
 #include "ninfer/types.h"
@@ -20,13 +21,6 @@ struct MediaInput {
     std::string kind; // "image" | "video"
     std::string uri;
     Hash128 content_hash{};
-};
-
-struct MediaPlaceholder {
-    std::size_t byte_begin  = 0; // Start of <|image_pad|> or <|video_pad|> inside rendered_prompt
-    std::size_t byte_end    = 0; // End of <|image_pad|> or <|video_pad|> inside rendered_prompt
-    std::size_t media_index = 0; // Index into MediaInput span
-    bool is_video           = false;
 };
 
 struct MultimodalExpandInput {

@@ -6,6 +6,7 @@
 #include "ninfer/context/store.h"
 #include "qwen4/program/internal.h"
 #include "ninfer/artifact/schema.h"
+#include "ninfer/json/json.h"
 #include "ninfer/model/sharding.h"
 #include "ninfer/model/topology.h"
 #include "qwen4/config.h"
@@ -460,7 +461,7 @@ TEST_CASE("Qwen4 foundation parses Dense, MoE 6-way, and Exp 2+4 schemas and sha
         REQUIRE(is_qwen4_artifact(reader));
         const auto cfg = parse_config(reader);
         CHECK(cfg.text.is_moe == is_moe);
-        CHECK(cfg.text.ple.has_value());
+        REQUIRE(cfg.text.ple.has_value());
         CHECK(cfg.text.ple->layer == 1U);
         CHECK(cfg.text.gdn.output_gate_kind == ops::NormGateKind::Sigmoid);
 
@@ -523,6 +524,45 @@ TEST_CASE("Qwen4 foundation parses Dense, MoE 6-way, and Exp 2+4 schemas and sha
             CHECK(ctx.pd_layout.tracks.size() == 2U);
             CHECK(ctx.pd_layout.state_fields.size() == 7U);
         }
+    }
+}
+
+TEST_CASE("Qwen4 uses text EOS for PLE independently of generation stop tokens") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_eos_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_minimal_qwen4_artifact(file.path, false, true);
+    auto text = json::MutDoc::from(artifact::Reader(file.path).directory().component("text").config);
+    const auto parse = [&](std::string_view generation) {
+        Qwen4SynthBuilder builder;
+        builder.bind_bf16("text/token_embedding", {1, 1});
+        if (!generation.empty()) {
+            builder.add_resource("generation_config.json", std::as_bytes(std::span(generation)));
+        }
+        builder.write_to(file.path, text.dump());
+        return parse_config(artifact::Reader(file.path));
+    };
+
+    SUBCASE("generation overrides termination but leaves the PLE sentinel intact") {
+        const auto cfg = parse(R"({"eos_token_id":[2,3]})");
+        REQUIRE(cfg.text.ple.has_value());
+        CHECK(cfg.text.ple->eos_token_id == 1);
+        CHECK(cfg.eos_token_ids == std::vector<TokenId>{2, 3});
+    }
+    SUBCASE("PLE requires a text EOS even when generation specifies one") {
+        text.obj_remove(text.root(), "eos_token_id");
+        CHECK_THROWS_AS((void)parse(R"({"eos_token_id":2})"), artifact::ArtifactError);
+    }
+    SUBCASE("without PLE, a missing generation EOS falls back to the first text token") {
+        text.obj_remove(text.root(), "ple_layer_ids");
+        text.obj_put(text.root(), "eos_token_id", text.raw("[0,7]"));
+        const auto cfg = parse("{}");
+        CHECK_FALSE(cfg.text.ple.has_value());
+        CHECK(cfg.eos_token_ids == std::vector<TokenId>{0});
+    }
+    SUBCASE("without PLE or configured EOS, the original default pair applies") {
+        text.obj_remove(text.root(), "ple_layer_ids");
+        text.obj_remove(text.root(), "eos_token_id");
+        CHECK(parse("").eos_token_ids == std::vector<TokenId>{248046, 248044});
     }
 }
 
@@ -1481,8 +1521,8 @@ void exercise_text(bool moe, bool fused6, bool offload) {
         in.mtp_conditioning_out = split.conditioning;
         in.dflash_features_out  = split.features;
         auto emb                = io.alloc_tensor(DType::BF16, {e, n});
-        ops::ngram_embedding_lookup(in.token_ids, in.batch, tail(in), hash, cfg.text.eos, shards,
-                                    emb, exec);
+        ops::ngram_embedding_lookup(in.token_ids, in.batch, tail(in), hash,
+                                    cfg.text.ple->eos_token_id, shards, emb, exec);
         WorkspaceArena slot(saved.span());
         auto continuation = ResidualContinuation::allocate(slot, exec_h, n);
         model.forward_ragged_prefix(in, continuation, ws, exec);
@@ -1510,7 +1550,7 @@ void exercise_text(bool moe, bool fused6, bool offload) {
         bat.dflash_features_out  = split.features;
         auto emb                 = io.alloc_tensor(DType::BF16, {e, 1, exec_rows});
         ops::ngram_embedding_lookup(bat.token_ids, upload(io, {1, 1}, exec), tail(bat), hash,
-                                    cfg.text.eos, shards, emb, exec);
+                                    cfg.text.ple->eos_token_id, shards, emb, exec);
         WorkspaceArena slot(saved.span());
         auto continuation = ResidualContinuation::allocate(slot, exec_h, exec_rows);
         model.forward_batched_prefix(bat, continuation, ws, exec);

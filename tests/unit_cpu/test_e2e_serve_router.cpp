@@ -1572,12 +1572,13 @@ TEST_CASE("Video expansion and history anchors agree for direct, routed and spli
     }
 }
 
-TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") {
+TEST_CASE("Mux prefill and decode preserve 64-bit segment boundaries and media placeholders") {
     const auto round_trip = [](auto request, auto encode, auto decode) {
         for (const auto replica : {std::optional<std::uint32_t>{}, std::optional{7U}}) {
             request.target_replica_id         = replica;
             request.rewrite_recovery_frontier = 4;
             request.semantic_byte_boundaries        = {15, 1ULL << 33};
+            request.media_placeholders              = {{1ULL << 33, (1ULL << 33) + 13, 1ULL << 32, true}};
             request.semantic_boundary_roles         = {"system", "user"};
             request.rewrite_recovery_boundary_index = 1;
             for (const auto& cuts : {std::vector<std::uint64_t>{}, {1, 8, 1ULL << 33}}) {
@@ -1604,6 +1605,12 @@ TEST_CASE("Mux prefill and decode preserve optional 64-bit segment boundaries") 
                 CHECK(result.thinking_budget == request.thinking_budget);
                 CHECK(result.reasoning_close_tokens == request.reasoning_close_tokens);
                 CHECK(result.segment_boundaries == cuts);
+                REQUIRE(result.media_placeholders.size() == 1);
+                const auto& pad = result.media_placeholders.front();
+                CHECK(pad.byte_begin == 1ULL << 33);
+                CHECK(pad.byte_end == (1ULL << 33) + 13);
+                CHECK(pad.media_index == 1ULL << 32);
+                CHECK(pad.is_video);
                 CHECK(result.semantic_byte_boundaries == request.semantic_byte_boundaries);
                 CHECK(result.semantic_boundary_roles == request.semantic_boundary_roles);
                 CHECK(result.rewrite_recovery_boundary_index == 1);

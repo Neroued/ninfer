@@ -114,7 +114,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                                "chat template media placeholders do not match input media items");
         }
         result.media_placeholders.push_back(
-            MediaPlaceholderSpan{pad, pad + token.size(), index, is_video});
+            MediaPlaceholder{pad, pad + token.size(), index, is_video});
         pos = pad + token.size();
     }
     if (result.media_placeholders.size() != media_is_video.size()) {

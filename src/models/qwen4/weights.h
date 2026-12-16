@@ -21,9 +21,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace ninfer::text {
+class Tokenizer;
+} // namespace ninfer::text
 
 namespace ninfer::models::qwen4 {
 
@@ -184,6 +189,9 @@ struct Qwen4Weights {
 };
 
 [[nodiscard]] EmbeddedResources load_embedded_resources(const artifact::Reader& reader);
+
+[[nodiscard]] std::shared_ptr<const text::Tokenizer>
+make_qwen4_tokenizer(const Qwen4Config& cfg, const EmbeddedResources& resources);
 
 [[nodiscard]] Qwen4Weights
 load_weights(const artifact::Reader& reader, const Qwen4Config& cfg,

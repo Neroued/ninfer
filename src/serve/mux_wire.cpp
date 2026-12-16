@@ -118,7 +118,7 @@ public:
             u64(static_cast<std::uint64_t>(sp.end));
         }
     }
-    void media_placeholders(std::span<const MuxMediaPlaceholder> phs) {
+    void media_placeholders(std::span<const MediaPlaceholder> phs) {
         u32(static_cast<std::uint32_t>(phs.size()));
         for (const auto& ph : phs) {
             u64(ph.byte_begin);
@@ -279,13 +279,13 @@ public:
         }
         return out;
     }
-    std::vector<MuxMediaPlaceholder> media_placeholders() {
+    std::vector<MediaPlaceholder> media_placeholders() {
         const std::uint32_t n = u32();
         require_array(n, 25);
-        std::vector<MuxMediaPlaceholder> out;
+        std::vector<MediaPlaceholder> out;
         out.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) {
-            MuxMediaPlaceholder ph;
+            MediaPlaceholder ph;
             ph.byte_begin  = u64();
             ph.byte_end    = u64();
             ph.media_index = u64();

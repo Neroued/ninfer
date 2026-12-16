@@ -243,7 +243,7 @@ struct BgEvent {
 };
 
 // Pure-value async transfer lane communicating with the RT plane strictly via lock-free SPSC rings.
-// Never mutates ContextStore metadata directly 鈥?eliminates all RT/BG data races by construction.
+// Never mutates ContextStore metadata directly — eliminates all RT/BG data races by construction.
 class AsyncBackgroundPlane {
 public:
     explicit AsyncBackgroundPlane(HostTransferPacerConfig pacer_cfg = {},

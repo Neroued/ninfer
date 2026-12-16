@@ -444,10 +444,10 @@ std::vector<VisionEncoderBatch> build_encoder_batches(std::span<const PreparedVi
     return batches;
 }
 
-std::vector<model::MediaPlaceholder> locate_media(const model::MultimodalExpandInput& input) {
+std::vector<MediaPlaceholder> locate_media(const model::MultimodalExpandInput& input) {
     constexpr std::string_view image_pad = "<|image_pad|>";
     constexpr std::string_view video_pad = "<|video_pad|>";
-    std::vector<model::MediaPlaceholder> pads;
+    std::vector<MediaPlaceholder> pads;
     const auto text = input.rendered_prompt;
     if (input.placeholders.empty()) {
         std::size_t pos = 0;
@@ -464,7 +464,7 @@ std::vector<model::MediaPlaceholder> locate_media(const model::MultimodalExpandI
         for (const auto& ph : input.placeholders)
             if (!text::overlaps(input.literal_spans, ph.byte_begin, ph.byte_end))
                 pads.push_back(ph);
-        std::ranges::sort(pads, {}, &model::MediaPlaceholder::byte_begin);
+        std::ranges::sort(pads, {}, &MediaPlaceholder::byte_begin);
     }
     if (pads.size() != input.media.size())
         throw std::invalid_argument("Qwen media and placeholder counts differ");
@@ -484,7 +484,7 @@ std::vector<model::MediaPlaceholder> locate_media(const model::MultimodalExpandI
 }
 
 VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
-                                  std::span<const model::MediaPlaceholder> pads,
+                                  std::span<const MediaPlaceholder> pads,
                                   std::span<const PreparedVisionItem> items) {
     VisionPrompt out;
     std::vector<std::size_t> ends;
@@ -518,7 +518,7 @@ VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
 
     const auto map = [&](std::size_t pos) {
         const auto next =
-            std::ranges::upper_bound(pads, pos, {}, &model::MediaPlaceholder::byte_end);
+            std::ranges::upper_bound(pads, pos, {}, &MediaPlaceholder::byte_end);
         if (pos > input.rendered_prompt.size() || (next != pads.end() && next->byte_begin < pos)) {
             throw std::invalid_argument("invalid prompt boundary inside or beyond media");
         }

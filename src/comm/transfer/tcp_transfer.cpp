@@ -1,9 +1,11 @@
 #include "comm/internal_plugins.h"
+#include "comm/transfer/staging_pool.h"
+#include <sys/eventfd.h>
 #include "ninfer/comm/transfer.h"
 #include "ninfer/core/log.h"
 
 #if NINFER_HAS_GPU
-#include <cuda_runtime_api.h>
+#    include <cuda_runtime_api.h>
 #endif
 
 #include <arpa/inet.h>
@@ -41,69 +43,47 @@ constexpr std::uint32_t kTcpEndpointMagic = 0x54435045U; // "TCPE"
 constexpr std::uint32_t kTcpPullMagic     = 0x54435050U; // "TCPP"
 constexpr std::uint32_t kTcpRespMagic     = 0x54435052U; // "TCPR"
 constexpr std::uint32_t kTcpWireVersion   = 1U;
-constexpr std::size_t kDefaultChunkBytes  = 4U << 20;    // 4 MiB staging chunks
 
-struct StagingBuffer {
-    std::byte* ptr    = nullptr;
-    std::size_t bytes = 0;
-    bool pinned       = false;
+struct Stage {
+    PdStagingPool* pool;
+    PdStagingPool::Slot ids[2]{};
+    std::size_t count{};
 
-    StagingBuffer() = default;
-    StagingBuffer(std::size_t n, bool want_pinned) : bytes(n) {
-        if (n == 0U) { return; }
+    struct Buffer {
+        std::byte* ptr{};
+        std::size_t bytes{};
+    } buffers[2]{};
+
+    PdStagingPool::Lane lane{nullptr, {nullptr}};
+
+    Buffer& operator[](int i) { return buffers[i]; }
+
+    bool borrow(PdStagingPool::Direction dir, bool device, PdStagingPool::Deadline deadline) {
+        auto n = device ? 2U : 1U;
+        count  = pool->acquire_slots(dir, n, {ids, n}, deadline);
+        if (!count) return false;
+        for (unsigned i = 0; i < count; ++i)
+            buffers[i] = {pool->address(ids[i]), pool->slot_bytes()};
+        if (device) lane = pool->acquire_lane(deadline);
+        return !device || lane;
+    }
+
+    bool drain() {
 #if NINFER_HAS_GPU
-        if (want_pinned) {
-            void* p = nullptr;
-            if (cudaHostAlloc(&p, n, cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
-                ptr    = static_cast<std::byte*>(p);
-                pinned = true;
-                return;
-            }
+        if (lane && cudaStreamSynchronize(lane->stream) != cudaSuccess) {
+            // Do not lend unfenced DMA resources to another worker.
+            lane.release();
+            count = 0;
+            return false;
         }
-#else
-        (void)want_pinned;
 #endif
-        ptr    = new std::byte[n];
-        pinned = false;
+        lane.reset();
+        return true;
     }
 
-    ~StagingBuffer() { release(); }
-
-    StagingBuffer(const StagingBuffer&)            = delete;
-    StagingBuffer& operator=(const StagingBuffer&) = delete;
-    StagingBuffer(StagingBuffer&& o) noexcept
-        : ptr(o.ptr), bytes(o.bytes), pinned(o.pinned) {
-        o.ptr    = nullptr;
-        o.bytes  = 0;
-        o.pinned = false;
-    }
-    StagingBuffer& operator=(StagingBuffer&& o) noexcept {
-        if (this != &o) {
-            release();
-            ptr      = o.ptr;
-            bytes    = o.bytes;
-            pinned   = o.pinned;
-            o.ptr    = nullptr;
-            o.bytes  = 0;
-            o.pinned = false;
-        }
-        return *this;
-    }
-
-    void release() noexcept {
-        if (ptr == nullptr) { return; }
-#if NINFER_HAS_GPU
-        if (pinned) {
-            (void)cudaFreeHost(ptr);
-        } else {
-            delete[] ptr;
-        }
-#else
-        delete[] ptr;
-#endif
-        ptr    = nullptr;
-        bytes  = 0;
-        pinned = false;
+    ~Stage() {
+        drain();
+        for (std::size_t i = 0; i < count; ++i) pool->release_slot(ids[i]);
     }
 };
 
@@ -123,8 +103,8 @@ bool wait_fd_ready(int fd, short events, std::chrono::steady_clock::time_point d
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         const int poll_ms = static_cast<int>(std::min<long long>(rem_ms, 200LL));
         pollfd pfd{};
-        pfd.fd     = fd;
-        pfd.events = events;
+        pfd.fd       = fd;
+        pfd.events   = events;
         const int rc = ::poll(&pfd, 1, std::max(1, poll_ms));
         if (rc > 0) { return (pfd.revents & (events | POLLERR | POLLHUP | POLLNVAL)) != 0; }
         if (rc < 0 && errno != EINTR) { return false; }
@@ -134,7 +114,7 @@ bool wait_fd_ready(int fd, short events, std::chrono::steady_clock::time_point d
 bool send_all_bounded(int fd, const void* data, std::size_t n,
                       std::chrono::steady_clock::time_point deadline,
                       const std::atomic<bool>& abort_flag) {
-    const auto* p = static_cast<const std::byte*>(data);
+    const auto* p    = static_cast<const std::byte*>(data);
     std::size_t sent = 0;
     while (sent < n) {
         if (abort_flag.load(std::memory_order_acquire)) { return false; }
@@ -157,7 +137,7 @@ bool send_all_bounded(int fd, const void* data, std::size_t n,
 bool recv_all_bounded(int fd, void* data, std::size_t n,
                       std::chrono::steady_clock::time_point deadline,
                       const std::atomic<bool>& abort_flag) {
-    auto* p = static_cast<std::byte*>(data);
+    auto* p         = static_cast<std::byte*>(data);
     std::size_t got = 0;
     while (got < n) {
         if (abort_flag.load(std::memory_order_acquire)) { return false; }
@@ -182,8 +162,7 @@ std::vector<std::string> discover_local_ipv4_addrs(const std::string& preferred_
                                                    const std::string& preferred_b) {
     std::vector<std::string> out;
     auto push_unique = [&](const std::string& s) {
-        if (!s.empty() && s != "0.0.0.0" &&
-            std::find(out.begin(), out.end(), s) == out.end()) {
+        if (!s.empty() && s != "0.0.0.0" && std::find(out.begin(), out.end(), s) == out.end()) {
             out.push_back(s);
         }
     };
@@ -209,9 +188,9 @@ std::vector<std::string> discover_local_ipv4_addrs(const std::string& preferred_
 
 int connect_tcp_bounded(const std::string& host, std::uint16_t port, int timeout_ms) {
     addrinfo hints{};
-    hints.ai_family   = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res     = nullptr;
+    hints.ai_family          = AF_INET;
+    hints.ai_socktype        = SOCK_STREAM;
+    addrinfo* res            = nullptr;
     const std::string port_s = std::to_string(port);
     if (::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res) != 0 || res == nullptr) {
         return -1;
@@ -228,8 +207,8 @@ int connect_tcp_bounded(const std::string& host, std::uint16_t port, int timeout
         }
         if (errno == EINPROGRESS) {
             pollfd pfd{};
-            pfd.fd     = fd;
-            pfd.events = POLLOUT;
+            pfd.fd        = fd;
+            pfd.events    = POLLOUT;
             const int prc = ::poll(&pfd, 1, timeout_ms);
             int so_err    = 0;
             socklen_t len = sizeof(so_err);
@@ -253,8 +232,9 @@ struct WireOp {
     std::uint64_t height;
 };
 
-// Pack [slice_begin, slice_begin + slice_len) from arbitrary 1D/2D WireOps into contiguous dst_flat.
-// For GPU arenas, enqueues async D2H copies onto `stream` without synchronizing (caller records event).
+// Pack [slice_begin, slice_begin + slice_len) from arbitrary 1D/2D WireOps into contiguous
+// dst_flat. For GPU arenas, enqueues async D2H copies onto `stream` without synchronizing (caller
+// records event).
 bool pack_tcp_ops_slice(const MemorySpan& src_arena, std::span<const WireOp> ops,
                         const std::vector<std::uint64_t>& prefix, std::uint64_t slice_begin,
                         std::size_t slice_len, std::byte* dst_flat
@@ -354,7 +334,8 @@ bool pack_tcp_ops_slice(const MemorySpan& src_arena, std::span<const WireOp> ops
 }
 
 // Unpack [slice_begin, slice_begin + slice_len) from contiguous src_flat into dst_arena.
-// For GPU arenas, enqueues async H2D copies onto `stream` without synchronizing (caller records event).
+// For GPU arenas, enqueues async H2D copies onto `stream` without synchronizing (caller records
+// event).
 bool unpack_tcp_ops_slice(const MemorySpan& dst_arena, std::span<const TransferOp> ops,
                           const std::vector<std::uint64_t>& prefix, std::uint64_t slice_begin,
                           std::size_t slice_len, const std::byte* src_flat
@@ -419,8 +400,8 @@ bool unpack_tcp_ops_slice(const MemorySpan& dst_arena, std::span<const TransferO
 #endif
                     } else {
                         for (std::size_t r = 0; r < full_rows; ++r) {
-                            std::memcpy(base + (row + r) * pitch,
-                                        src_flat + consumed + r * row_b, row_b);
+                            std::memcpy(base + (row + r) * pitch, src_flat + consumed + r * row_b,
+                                        row_b);
                         }
                     }
                     const std::size_t done = full_rows * row_b;
@@ -499,6 +480,17 @@ public:
         cfg_ = cfg;
     }
 
+    void prepare_pools(int device, PdStagingPool* pool) override {
+        device_ = device;
+        pool_   = pool;
+        wake_   = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (wake_ < 0) throw std::runtime_error("tcp_transfer: eventfd failed");
+        for (std::size_t i = 0; i < pool_->lane_count(); ++i) {
+            client_threads_.emplace_back([this] { client_loop(); });
+            server_threads_.emplace_back([this] { server_loop(); });
+        }
+    }
+
     TransferWindowHandle register_arena(MemorySpan span, Hash128 kv_abi_fingerprint) override {
         validate_memory_span(span);
         std::lock_guard<std::mutex> lock(mu_);
@@ -556,10 +548,9 @@ public:
     }
 
     void connect_peer(const TransferPeerKey& local, const TransferPeerKey& remote,
-                      std::span<const std::byte> remote_endpoint,
-                      TransferQoS /*qos*/) override {
+                      std::span<const std::byte> remote_endpoint, TransferQoS /*qos*/) override {
         std::size_t pos = 0;
-        auto need = [&](std::size_t n) {
+        auto need       = [&](std::size_t n) {
             if (n > remote_endpoint.size() - pos) {
                 throw std::invalid_argument("tcp_transfer::connect_peer: endpoint truncated");
             }
@@ -620,7 +611,6 @@ public:
         state->remote_window_id = remote_wid;
         state->remote_abi       = rem_abi;
         state->sock_fd          = test_fd;
-        state->worker           = std::thread([this, state] { client_worker_loop(state); });
 
         std::shared_ptr<ClientPeerState> old_state;
         {
@@ -650,9 +640,8 @@ public:
             const int fd = c->fd.load(std::memory_order_acquire);
             if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); }
         }
-        while (std::any_of(inbound_conns_.begin(), inbound_conns_.end(), [&](const auto& c) {
-            return c->peer == peer && !c->exited;
-        })) {
+        while (std::any_of(inbound_conns_.begin(), inbound_conns_.end(),
+                           [&](const auto& c) { return c->peer == peer && !c->exited; })) {
             if (std::chrono::steady_clock::now() >= deadline ||
                 inbound_cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
                 return model::InboundDrainStatus::Pending;
@@ -716,10 +705,15 @@ public:
         job.local_span = local_span;
         job.ops.assign(ops.begin(), ops.end());
         {
-            std::lock_guard<std::mutex> qlock(peer->q_mu);
+            std::lock_guard qlock(client_mu_);
+            if (peer->stop) throw std::runtime_error("tcp_transfer: peer disconnected");
             peer->queue.push_back(std::move(job));
+            if (!peer->busy) {
+                peer->busy = true;
+                clients_.push_back(peer);
+                client_cv_.notify_one();
+            }
         }
-        peer->q_cv.notify_one();
         return ticket;
     }
 
@@ -744,6 +738,7 @@ private:
     };
 
     using ClientId = std::pair<std::uint64_t, std::uint64_t>;
+
     struct InboundConn {
         std::atomic<int> fd{-1};
         std::atomic<bool> abort{false};
@@ -752,7 +747,7 @@ private:
         // fence keeps this connection visible on every disconnect retry.
         bool exited  = false;
         bool drained = false;
-        std::thread thread;
+        bool busy    = false;
     };
 
     struct ClientJob {
@@ -768,13 +763,15 @@ private:
         std::uint16_t port             = 0;
         std::uint64_t remote_window_id = 0;
         Hash128 remote_abi{};
-        int sock_fd                    = -1;
+        int sock_fd = -1;
         std::atomic<bool> stop{false};
         std::atomic<bool> dead{false};
-        std::mutex q_mu;
-        std::condition_variable q_cv;
+        bool busy = false;
         std::deque<ClientJob> queue;
-        std::thread worker;
+
+        ~ClientPeerState() {
+            if (sock_fd >= 0) ::close(sock_fd);
+        }
     };
 
     void ensure_listener_locked() {
@@ -810,95 +807,84 @@ private:
         accept_thread_ = std::thread([this] { accept_loop(); });
     }
 
+    void wake_reactor() {
+        std::uint64_t one = 1;
+        while (::write(wake_, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    }
+
     void accept_loop() {
-        while (!stop_accept_.load(std::memory_order_acquire)) {
-            pollfd pfd{};
-            pfd.fd     = listen_fd_;
-            pfd.events = POLLIN;
-            const int rc = ::poll(&pfd, 1, 50);
-            if (rc <= 0) {
-                reap_finished_inbound();
-                continue;
+        std::vector<pollfd> fds;
+        std::vector<std::shared_ptr<InboundConn>> idle;
+        while (!stop_accept_) {
+            fds = {{listen_fd_, POLLIN, 0}, {wake_, POLLIN, 0}};
+            idle.clear();
+            {
+                std::lock_guard lock(inbound_mu_);
+                std::erase_if(inbound_conns_, [](auto& c) { return c->drained; });
+                for (auto& c : inbound_conns_)
+                    if (!c->busy && !c->exited) {
+                        fds.push_back({c->fd, POLLIN, 0});
+                        idle.push_back(c);
+                    }
             }
-            while (!stop_accept_.load(std::memory_order_acquire)) {
-                const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-                if (cfd < 0) { break; }
-                tune_tcp_socket(cfd);
-                auto conn = std::make_shared<InboundConn>();
-                conn->fd.store(cfd, std::memory_order_release);
-                std::lock_guard<std::mutex> lock(inbound_mu_);
-                conn->thread = std::thread([this, conn] {
-                    bool drained = false;
-                    try { drained = server_conn_loop(conn); } catch (...) {}
-                    std::lock_guard guard(inbound_mu_);
-                    const int fd = conn->fd.exchange(-1, std::memory_order_acq_rel);
-                    if (fd >= 0) { ::close(fd); }
-                    conn->drained = drained;
-                    conn->exited = true;
-                    inbound_cv_.notify_all();
-                });
-                inbound_conns_.push_back(std::move(conn));
+            if (::poll(fds.data(), fds.size(), -1) < 0) continue;
+            if (fds[1].revents) {
+                std::uint64_t value;
+                while (::read(wake_, &value, sizeof(value)) < 0 && errno == EINTR) {}
             }
-            reap_finished_inbound();
-        }
-    }
-
-    void reap_finished_inbound() {
-        std::vector<std::shared_ptr<InboundConn>> done;
-        {
-            std::lock_guard<std::mutex> lock(inbound_mu_);
-            for (auto it = inbound_conns_.begin(); it != inbound_conns_.end();) {
-                if ((*it)->drained) {
-                    done.push_back(std::move(*it));
-                    it = inbound_conns_.erase(it);
-                } else {
-                    ++it;
+            std::lock_guard lock(inbound_mu_);
+            if (stop_accept_) break;
+            if (fds[0].revents) {
+                while (true) {
+                    int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (fd < 0) break;
+                    tune_tcp_socket(fd);
+                    auto c = std::make_shared<InboundConn>();
+                    c->fd  = fd;
+                    inbound_conns_.push_back(std::move(c));
                 }
             }
-        }
-        for (auto& c : done) {
-            if (c->thread.joinable()) { c->thread.join(); }
+            for (std::size_t i = 0; i < idle.size(); ++i)
+                if (fds[i + 2].revents) {
+                    idle[i]->busy = true;
+                    servers_.push_back(idle[i]);
+                    server_cv_.notify_one();
+                }
         }
     }
 
-    bool server_conn_loop(const std::shared_ptr<InboundConn>& conn) {
-        const int fd = conn->fd.load(std::memory_order_acquire);
-        StagingBuffer stage[2];
-        const std::size_t stage_cap = kDefaultChunkBytes;
+    void server_loop() {
 #if NINFER_HAS_GPU
-        struct SourceStream {
-            cudaStream_t stream = nullptr;
-            cudaEvent_t events[2]{};
-            bool reset() noexcept {
-                if (!stream) { return true; }
-                const auto status = cudaStreamSynchronize(stream);
-                for (auto& event : events) {
-                    if (event) { (void)cudaEventDestroy(event); }
-                    event = nullptr;
-                }
-                (void)cudaStreamDestroy(stream);
-                stream = nullptr;
-                return status == cudaSuccess;
-            }
-            ~SourceStream() { reset(); }
-        } source;
-        int cur_cuda_dev = -1;
-        auto& cstream = source.stream;
-        auto& ev = source.events;
+        (void)cudaSetDevice(device_);
 #endif
-
-        while (!stop_accept_.load(std::memory_order_acquire) &&
-               !conn->abort.load(std::memory_order_acquire)) {
-            pollfd pfd{};
-            pfd.fd     = fd;
-            pfd.events = POLLIN;
-            const int prc = ::poll(&pfd, 1, 100);
-            if (prc == 0) { continue; }
-            if (prc < 0) {
-                if (errno == EINTR) { continue; }
-                break;
+        while (true) {
+            std::unique_lock lock(inbound_mu_);
+            server_cv_.wait(lock, [&] { return stop_accept_ || !servers_.empty(); });
+            if (stop_accept_) return;
+            auto conn = servers_.front();
+            servers_.pop_front();
+            lock.unlock();
+            bool keep = false, drained = false;
+            try {
+                drained = serve_one(conn, keep);
+            } catch (...) {}
+            lock.lock();
+            conn->busy = false;
+            if (!keep || !drained || conn->abort) {
+                ::close(conn->fd.exchange(-1));
+                conn->drained = drained;
+                conn->exited  = true;
+                inbound_cv_.notify_all();
             }
+            wake_reactor();
+        }
+    }
 
+    bool serve_one(const std::shared_ptr<InboundConn>& conn, bool& keep) {
+        const int fd = conn->fd;
+        Stage stage{pool_};
+        do {
+            if (conn->abort) break;
             const auto deadline = std::chrono::steady_clock::now() +
                                   std::chrono::milliseconds(cfg_.transfer_timeout_ms);
             PullHeader hdr{};
@@ -914,9 +900,8 @@ private:
             }
 
             std::vector<WireOp> wops(hdr.num_ops);
-            if (hdr.num_ops > 0U &&
-                !recv_all_bounded(fd, wops.data(), wops.size() * sizeof(WireOp), deadline,
-                                  conn->abort)) {
+            if (hdr.num_ops > 0U && !recv_all_bounded(fd, wops.data(), wops.size() * sizeof(WireOp),
+                                                      deadline, conn->abort)) {
                 break;
             }
 
@@ -937,8 +922,7 @@ private:
             if (ok) {
                 for (std::size_t i = 0; i < wops.size(); ++i) {
                     const auto& op = wops[i];
-                    if (!validate_op_bounds(span, op.src_offset,
-                                            static_cast<std::size_t>(op.bytes),
+                    if (!validate_op_bounds(span, op.src_offset, static_cast<std::size_t>(op.bytes),
                                             static_cast<std::size_t>(op.src_pitch),
                                             static_cast<std::size_t>(op.height))) {
                         ok = false;
@@ -951,23 +935,24 @@ private:
 
             RespHeader rh{kTcpRespMagic, ok ? 0U : 1U, total_bytes};
             if (!send_all_bounded(fd, &rh, sizeof(rh), deadline, conn->abort)) { break; }
-            if (!ok) { continue; }
-            if (total_bytes == 0U) { continue; }
+            if (!ok || !total_bytes) {
+                keep = true;
+                break;
+            }
 
             const bool is_dev = is_device_memory(span.kind);
             bool send_ok      = true;
 
             if (!is_dev) {
                 const bool single_flat =
-                    (wops.size() == 1U) &&
-                    (wops[0].height == 1U || wops[0].src_pitch == 0U ||
-                     wops[0].src_pitch == wops[0].bytes);
+                    (wops.size() == 1U) && (wops[0].height == 1U || wops[0].src_pitch == 0U ||
+                                            wops[0].src_pitch == wops[0].bytes);
                 if (single_flat) {
                     send_ok = send_all_bounded(fd, span.data + wops[0].src_offset,
                                                static_cast<std::size_t>(total_bytes), deadline,
                                                conn->abort);
                 } else {
-                    if (stage[0].ptr == nullptr) { stage[0] = StagingBuffer(stage_cap, false); }
+                    if (!stage.borrow(PdStagingPool::Direction::Tx, false, deadline)) break;
                     std::uint64_t off = 0;
                     while (off < total_bytes && send_ok) {
                         const std::size_t clen = static_cast<std::size_t>(
@@ -977,36 +962,21 @@ private:
                                                      ,
                                                      nullptr
 #endif
-                                  ) &&
+                                                     ) &&
                                   send_all_bounded(fd, stage[0].ptr, clen, deadline, conn->abort);
                         off += clen;
                     }
                 }
             } else {
 #if NINFER_HAS_GPU
-                if (cur_cuda_dev != span.device_id) {
-                    if (!source.reset()) { return false; }
-                    if (cudaSetDevice(span.device_id) != cudaSuccess ||
-                        cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking) != cudaSuccess ||
-                        cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
-                        cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
-                        send_ok = false;
-                    } else {
-                        cur_cuda_dev = span.device_id;
-                    }
-                }
-                if (send_ok) {
-                    if (stage[0].ptr == nullptr || !stage[0].pinned) {
-                        stage[0] = StagingBuffer(stage_cap, true);
-                    }
-                    if (stage[1].ptr == nullptr || !stage[1].pinned) {
-                        stage[1] = StagingBuffer(stage_cap, true);
-                    }
-                }
-                if (send_ok) {
-                    // Double-buffered GPU D2H <-> TCP send pipeline: overlap chunk k+1 D2H with chunk k send!
-                    std::uint64_t cur_off  = 0;
-                    std::size_t cur_len    = static_cast<std::size_t>(
+                if (!stage.borrow(PdStagingPool::Direction::Tx, true, deadline)) break;
+                auto cstream = stage.lane->stream;
+                auto& ev     = stage.lane->ev;
+                {
+                    // Double-buffered GPU D2H <-> TCP send pipeline: overlap chunk k+1 D2H with
+                    // chunk k send!
+                    std::uint64_t cur_off = 0;
+                    std::size_t cur_len   = static_cast<std::size_t>(
                         std::min<std::uint64_t>(total_bytes, stage[0].bytes));
                     int cur_slot = 0;
                     if (!pack_tcp_ops_slice(span, wops, prefix, cur_off, cur_len,
@@ -1048,248 +1018,189 @@ private:
                 send_ok = false;
 #endif
             }
-            if (!send_ok) { break; }
-        }
-
-#if NINFER_HAS_GPU
-        return source.reset();
-#else
-        return true;
-#endif
+            keep = send_ok;
+        } while (false);
+        return stage.drain();
     }
 
-    void client_worker_loop(const std::shared_ptr<ClientPeerState>& st) {
-        StagingBuffer stage[2];
+    void client_loop() {
 #if NINFER_HAS_GPU
-        int cur_cuda_dev     = -1;
-        cudaStream_t cstream = nullptr;
-        cudaEvent_t ev[2]{nullptr, nullptr};
-        auto cleanup_cuda    = [&]() {
-            if (cstream != nullptr) { (void)cudaStreamSynchronize(cstream); }
-            for (auto& e : ev) {
-                if (e != nullptr) {
-                    (void)cudaEventDestroy(e);
-                    e = nullptr;
-                }
-            }
-            if (cstream != nullptr) {
-                (void)cudaStreamDestroy(cstream);
-                cstream = nullptr;
-            }
-        };
+        (void)cudaSetDevice(device_);
 #endif
-
         while (true) {
-            ClientJob job;
-            {
-                std::unique_lock<std::mutex> lock(st->q_mu);
-                st->q_cv.wait(lock, [&] {
-                    return st->stop.load(std::memory_order_acquire) || !st->queue.empty();
-                });
-                if (st->queue.empty()) { break; }
-                job = std::move(st->queue.front());
-                st->queue.pop_front();
-            }
-
-            const auto t0       = std::chrono::steady_clock::now();
-            const auto deadline = t0 + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
-            CompletedTransfer comp{};
-            comp.ticket  = job.ticket;
-            comp.backend = "tcp";
-
-            if (st->stop.load(std::memory_order_acquire) ||
-                st->dead.load(std::memory_order_acquire)) {
-                comp.ok             = false;
-                comp.remote_retired = true;
-                comp.error          = "tcp_transfer: peer disconnected";
-                push_completion(std::move(comp));
-                continue;
-            }
-
-            if (st->sock_fd < 0) {
-                st->sock_fd = connect_tcp_bounded(st->host, st->port, 2500);
-                if (st->sock_fd < 0) {
-                    st->dead.store(true, std::memory_order_release);
-                    comp.ok             = false;
-                    comp.remote_retired = true;
-                    comp.error          = "tcp_transfer: reconnect failed";
-                    push_completion(std::move(comp));
-                    continue;
-                }
-            }
-
-            PullHeader hdr{};
-            hdr.magic                    = kTcpPullMagic;
-            hdr.version                  = kTcpWireVersion;
-            hdr.client_instance_id       = st->local_peer.instance_id;
-            hdr.client_incarnation_epoch = st->local_peer.incarnation_epoch;
-            hdr.window_id                = st->remote_window_id;
-            hdr.kv_abi_lo                = st->remote_abi.lo;
-            hdr.kv_abi_hi                = st->remote_abi.hi;
-            hdr.num_ops                  = static_cast<std::uint32_t>(job.ops.size());
-
-            std::vector<WireOp> wops;
-            wops.reserve(job.ops.size());
-            std::vector<std::uint64_t> prefix(job.ops.size() + 1U, 0U);
-            for (std::size_t i = 0; i < job.ops.size(); ++i) {
-                const auto& op = job.ops[i];
-                wops.push_back(WireOp{op.src_offset, op.bytes, op.src_pitch, op.height});
-                prefix[i + 1U] = prefix[i] + op.bytes * op.height;
-            }
-            const std::uint64_t expected_bytes = prefix.back();
-
-            bool ok = send_all_bounded(st->sock_fd, &hdr, sizeof(hdr), deadline, st->stop);
-            if (ok && !wops.empty()) {
-                ok = send_all_bounded(st->sock_fd, wops.data(), wops.size() * sizeof(WireOp),
-                                      deadline, st->stop);
-            }
-            RespHeader rh{};
-            if (ok) { ok = recv_all_bounded(st->sock_fd, &rh, sizeof(rh), deadline, st->stop); }
-            if (!ok || rh.magic != kTcpRespMagic || rh.status != 0U ||
-                rh.total_bytes != expected_bytes) {
-                if (st->sock_fd >= 0) {
-                    ::close(st->sock_fd);
-                    st->sock_fd = -1;
-                }
-                st->dead.store(true, std::memory_order_release);
-                comp.ok             = false;
-                // Only an explicit rejection proves no source reader started. A lost
-                // response can leave the server's D2H copy in flight.
-                comp.remote_retired = ok && rh.magic == kTcpRespMagic && rh.status != 0U;
-                comp.error = !ok ? "tcp_transfer: socket I/O error or timeout"
-                                 : "tcp_transfer: remote rejected pull request";
-                push_completion(std::move(comp));
-                continue;
-            }
-
-            const bool is_dev = is_device_memory(job.local_span.kind);
-            if (expected_bytes > 0U) {
-                if (!is_dev) {
-                    const bool single_flat =
-                        (job.ops.size() == 1U) &&
-                        (job.ops[0].height == 1U || job.ops[0].dst_pitch == 0U ||
-                         job.ops[0].dst_pitch == job.ops[0].bytes);
-                    if (single_flat) {
-                        ok = recv_all_bounded(st->sock_fd, job.local_span.data + job.ops[0].dst_offset,
-                                              static_cast<std::size_t>(expected_bytes), deadline,
-                                              st->stop);
-                    } else {
-                        if (stage[0].ptr == nullptr) {
-                            stage[0] = StagingBuffer(kDefaultChunkBytes, false);
-                        }
-                        std::uint64_t off = 0;
-                        while (off < expected_bytes && ok) {
-                            const std::size_t clen = static_cast<std::size_t>(
-                                std::min<std::uint64_t>(expected_bytes - off, stage[0].bytes));
-                            ok = recv_all_bounded(st->sock_fd, stage[0].ptr, clen, deadline,
-                                                  st->stop) &&
-                                 unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
-                                                      stage[0].ptr
-#if NINFER_HAS_GPU
-                                                      ,
-                                                      nullptr
-#endif
-                                 );
-                            off += clen;
-                        }
-                    }
-                } else {
-#if NINFER_HAS_GPU
-                    if (cur_cuda_dev != job.local_span.device_id) {
-                        cleanup_cuda();
-                        if (cudaSetDevice(job.local_span.device_id) != cudaSuccess ||
-                            cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking) != cudaSuccess ||
-                            cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
-                            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
-                            ok = false;
-                        } else {
-                            cur_cuda_dev = job.local_span.device_id;
-                        }
-                    }
-                    if (ok) {
-                        if (stage[0].ptr == nullptr || !stage[0].pinned) {
-                            stage[0] = StagingBuffer(kDefaultChunkBytes, true);
-                        }
-                        if (stage[1].ptr == nullptr || !stage[1].pinned) {
-                            stage[1] = StagingBuffer(kDefaultChunkBytes, true);
-                        }
-                    }
-                    if (ok) {
-                        // Double-buffered TCP recv <-> GPU H2D pipeline: overlap chunk k H2D with chunk k+1 recv!
-                        bool slot_busy[2]{false, false};
-                        std::uint64_t off  = 0;
-                        std::size_t chunks = 0;
-                        while (off < expected_bytes && ok) {
-                            const int slot = static_cast<int>(chunks & 1U);
-                            if (slot_busy[slot]) {
-                                if (cudaEventSynchronize(ev[slot]) != cudaSuccess) {
-                                    ok = false;
-                                    break;
-                                }
-                                slot_busy[slot] = false;
-                            }
-                            const std::size_t clen = static_cast<std::size_t>(
-                                std::min<std::uint64_t>(expected_bytes - off, stage[slot].bytes));
-                            if (!recv_all_bounded(st->sock_fd, stage[slot].ptr, clen, deadline,
-                                                  st->stop)) {
-                                ok = false;
-                                break;
-                            }
-                            if (!unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
-                                                      stage[slot].ptr, cstream) ||
-                                cudaEventRecord(ev[slot], cstream) != cudaSuccess) {
-                                ok = false;
-                                break;
-                            }
-                            slot_busy[slot] = true;
-                            off += clen;
-                            ++chunks;
-                        }
-                        if (cstream != nullptr) {
-                            if (cudaStreamSynchronize(cstream) != cudaSuccess) { ok = false; }
-                        }
-                    }
-#else
-                    ok = false;
-#endif
-                }
-            }
-
-            if (!ok) {
-                if (st->sock_fd >= 0) {
-                    ::close(st->sock_fd);
-                    st->sock_fd = -1;
-                }
-                st->dead.store(true, std::memory_order_release);
-                comp.ok             = false;
-                comp.remote_retired = false;
-                comp.error          = "tcp_transfer: payload receive or H2D copy failed";
+            std::unique_lock lock(client_mu_);
+            client_cv_.wait(lock, [&] { return stop_accept_ || !clients_.empty(); });
+            if (clients_.empty()) return;
+            auto st = clients_.front();
+            clients_.pop_front();
+            auto job = std::move(st->queue.front());
+            st->queue.pop_front();
+            lock.unlock();
+            run_job(st, job);
+            lock.lock();
+            if (!st->queue.empty()) {
+                clients_.push_back(st);
+                client_cv_.notify_one();
             } else {
-                comp.ok             = true;
-                comp.remote_retired = true;
-                comp.bytes          = static_cast<std::size_t>(expected_bytes);
-                comp.duration_ms =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-                        .count();
+                st->busy = false;
+                drained_cv_.notify_all();
             }
+        }
+    }
+
+    void run_job(const std::shared_ptr<ClientPeerState>& st, const ClientJob& job) {
+        Stage stage{pool_};
+        const auto t0       = std::chrono::steady_clock::now();
+        const auto deadline = t0 + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
+        CompletedTransfer comp{};
+        comp.ticket  = job.ticket;
+        comp.backend = "tcp";
+
+        if (st->stop.load(std::memory_order_acquire) || st->dead.load(std::memory_order_acquire)) {
+            comp.ok             = false;
+            comp.remote_retired = true;
+            comp.error          = "tcp_transfer: peer disconnected";
             push_completion(std::move(comp));
+            return;
         }
 
-#if NINFER_HAS_GPU
-        cleanup_cuda();
-#endif
-        if (st->sock_fd >= 0) {
-            ::close(st->sock_fd);
-            st->sock_fd = -1;
+        PullHeader hdr{};
+        hdr.magic                    = kTcpPullMagic;
+        hdr.version                  = kTcpWireVersion;
+        hdr.client_instance_id       = st->local_peer.instance_id;
+        hdr.client_incarnation_epoch = st->local_peer.incarnation_epoch;
+        hdr.window_id                = st->remote_window_id;
+        hdr.kv_abi_lo                = st->remote_abi.lo;
+        hdr.kv_abi_hi                = st->remote_abi.hi;
+        hdr.num_ops                  = static_cast<std::uint32_t>(job.ops.size());
+
+        std::vector<WireOp> wops;
+        wops.reserve(job.ops.size());
+        std::vector<std::uint64_t> prefix(job.ops.size() + 1U, 0U);
+        for (std::size_t i = 0; i < job.ops.size(); ++i) {
+            const auto& op = job.ops[i];
+            wops.push_back(WireOp{op.src_offset, op.bytes, op.src_pitch, op.height});
+            prefix[i + 1U] = prefix[i] + op.bytes * op.height;
         }
+        const std::uint64_t expected_bytes = prefix.back();
+
+        bool ok = send_all_bounded(st->sock_fd, &hdr, sizeof(hdr), deadline, st->stop);
+        if (ok && !wops.empty()) {
+            ok = send_all_bounded(st->sock_fd, wops.data(), wops.size() * sizeof(WireOp), deadline,
+                                  st->stop);
+        }
+        RespHeader rh{};
+        if (ok) { ok = recv_all_bounded(st->sock_fd, &rh, sizeof(rh), deadline, st->stop); }
+        if (!ok || rh.magic != kTcpRespMagic || rh.status != 0U ||
+            rh.total_bytes != expected_bytes) {
+            ::shutdown(st->sock_fd, SHUT_RDWR);
+            st->dead.store(true, std::memory_order_release);
+            comp.ok = false;
+            // Only an explicit rejection proves no source reader started. A lost
+            // response can leave the server's D2H copy in flight.
+            comp.remote_retired = ok && rh.magic == kTcpRespMagic && rh.status != 0U;
+            comp.error          = !ok ? "tcp_transfer: socket I/O error or timeout"
+                                      : "tcp_transfer: remote rejected pull request";
+            push_completion(std::move(comp));
+            return;
+        }
+
+        const bool is_dev = is_device_memory(job.local_span.kind);
+        if (expected_bytes > 0U) {
+            if (!is_dev) {
+                const bool single_flat = (job.ops.size() == 1U) &&
+                                         (job.ops[0].height == 1U || job.ops[0].dst_pitch == 0U ||
+                                          job.ops[0].dst_pitch == job.ops[0].bytes);
+                if (single_flat) {
+                    ok = recv_all_bounded(st->sock_fd, job.local_span.data + job.ops[0].dst_offset,
+                                          static_cast<std::size_t>(expected_bytes), deadline,
+                                          st->stop);
+                } else {
+                    ok                = stage.borrow(PdStagingPool::Direction::Rx, false, deadline);
+                    std::uint64_t off = 0;
+                    while (off < expected_bytes && ok) {
+                        const std::size_t clen = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(expected_bytes - off, stage[0].bytes));
+                        ok =
+                            recv_all_bounded(st->sock_fd, stage[0].ptr, clen, deadline, st->stop) &&
+                            unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
+                                                 stage[0].ptr
+#if NINFER_HAS_GPU
+                                                 ,
+                                                 nullptr
+#endif
+                            );
+                        off += clen;
+                    }
+                }
+            } else {
+#if NINFER_HAS_GPU
+                ok = stage.borrow(PdStagingPool::Direction::Rx, true, deadline);
+                if (ok) {
+                    auto cstream = stage.lane->stream;
+                    auto& ev     = stage.lane->ev;
+                    // Double-buffered TCP recv <-> GPU H2D pipeline: overlap chunk k H2D with chunk
+                    // k+1 recv!
+                    bool slot_busy[2]{false, false};
+                    std::uint64_t off  = 0;
+                    std::size_t chunks = 0;
+                    while (off < expected_bytes && ok) {
+                        const int slot = static_cast<int>(chunks & 1U);
+                        if (slot_busy[slot]) {
+                            if (cudaEventSynchronize(ev[slot]) != cudaSuccess) {
+                                ok = false;
+                                break;
+                            }
+                            slot_busy[slot] = false;
+                        }
+                        const std::size_t clen = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(expected_bytes - off, stage[slot].bytes));
+                        if (!recv_all_bounded(st->sock_fd, stage[slot].ptr, clen, deadline,
+                                              st->stop)) {
+                            ok = false;
+                            break;
+                        }
+                        if (!unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
+                                                  stage[slot].ptr, cstream) ||
+                            cudaEventRecord(ev[slot], cstream) != cudaSuccess) {
+                            ok = false;
+                            break;
+                        }
+                        slot_busy[slot] = true;
+                        off += clen;
+                        ++chunks;
+                    }
+                    if (!stage.drain()) ok = false;
+                }
+#else
+                ok = false;
+#endif
+            }
+        }
+
+        if (!ok) {
+            ::shutdown(st->sock_fd, SHUT_RDWR);
+            st->dead.store(true, std::memory_order_release);
+            comp.ok             = false;
+            comp.remote_retired = false;
+            comp.error          = "tcp_transfer: payload receive or H2D copy failed";
+        } else {
+            comp.ok             = true;
+            comp.remote_retired = true;
+            comp.bytes          = static_cast<std::size_t>(expected_bytes);
+            comp.duration_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                    .count();
+        }
+        push_completion(std::move(comp));
     }
 
     void stop_client_peer(const std::shared_ptr<ClientPeerState>& st,
-                          std::chrono::steady_clock::time_point /*deadline*/) {
-        st->stop.store(true, std::memory_order_release);
-        if (st->sock_fd >= 0) { ::shutdown(st->sock_fd, SHUT_RDWR); }
-        st->q_cv.notify_all();
-        if (st->worker.joinable()) { st->worker.join(); }
+                          std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock lock(client_mu_);
+        st->stop = true;
+        ::shutdown(st->sock_fd, SHUT_RDWR);
+        drained_cv_.wait_until(lock, deadline, [&] { return !st->busy; });
     }
 
     void push_completion(CompletedTransfer c) {
@@ -1298,47 +1209,45 @@ private:
     }
 
     void shutdown() noexcept {
-        stop_accept_.store(true, std::memory_order_release);
-        if (listen_fd_ >= 0) {
-            ::shutdown(listen_fd_, SHUT_RDWR);
-            ::close(listen_fd_);
-            listen_fd_ = -1;
-        }
-        if (accept_thread_.joinable()) { accept_thread_.join(); }
-
-        std::vector<std::shared_ptr<ClientPeerState>> all_peers;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            for (auto& [_, p] : peers_) { all_peers.push_back(std::move(p)); }
-            peers_.clear();
+            std::scoped_lock lock(client_mu_, inbound_mu_);
+            stop_accept_ = true;
+            for (auto& [_, p] : peers_) {
+                p->stop = true;
+                ::shutdown(p->sock_fd, SHUT_RDWR);
+            }
+            for (auto& c : inbound_conns_) {
+                c->abort = true;
+                if (c->fd >= 0) ::shutdown(c->fd, SHUT_RDWR);
+            }
         }
-        for (auto& p : all_peers) {
-            stop_client_peer(p, std::chrono::steady_clock::now() + std::chrono::seconds(1));
-        }
-
-        std::vector<std::shared_ptr<InboundConn>> all_in;
-        {
-            std::lock_guard<std::mutex> lock(inbound_mu_);
-            all_in.swap(inbound_conns_);
-        }
-        for (auto& c : all_in) {
-            c->abort.store(true, std::memory_order_release);
-            const int fd = c->fd.load(std::memory_order_acquire);
-            if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); }
-        }
-        for (auto& c : all_in) {
-            if (c->thread.joinable()) { c->thread.join(); }
-        }
+        client_cv_.notify_all();
+        server_cv_.notify_all();
+        if (wake_ >= 0) wake_reactor();
+        if (accept_thread_.joinable()) accept_thread_.join();
+        for (auto& t : client_threads_) t.join();
+        for (auto& t : server_threads_) t.join();
+        for (auto& c : inbound_conns_)
+            if (c->fd >= 0) ::close(c->fd);
+        if (listen_fd_ >= 0) ::close(listen_fd_);
+        if (wake_ >= 0) ::close(wake_);
     }
 
+    int device_ = 0, wake_ = -1;
+    PdStagingPool* pool_{};
+    std::mutex client_mu_;
+    std::condition_variable client_cv_, drained_cv_, server_cv_;
+    std::deque<std::shared_ptr<ClientPeerState>> clients_;
+    std::deque<std::shared_ptr<InboundConn>> servers_;
+    std::vector<std::thread> client_threads_, server_threads_;
     mutable std::mutex mu_;
     PdTransferConfig cfg_{};
     std::uint64_t next_window_id_ = 1;
     std::map<std::uint64_t, WindowRec> windows_;
     std::map<TransferPeerKey, std::shared_ptr<ClientPeerState>> peers_;
 
-    int listen_fd_              = -1;
-    std::uint16_t listen_port_  = 0;
+    int listen_fd_             = -1;
+    std::uint16_t listen_port_ = 0;
     std::atomic<bool> stop_accept_{false};
     std::thread accept_thread_;
 
@@ -1357,10 +1266,12 @@ private:
 class TcpTransferPlugin final : public TransferBackendPlugin {
 public:
     std::string_view name() const noexcept override { return "tcp"; }
+
     int priority_for(const RankWindowDescriptor& /*local*/,
                      const RankWindowDescriptor& /*remote*/) const noexcept override {
         return 10;
     }
+
     std::unique_ptr<TransferBackend> create() const override {
         return std::make_unique<TcpTransferBackend>();
     }

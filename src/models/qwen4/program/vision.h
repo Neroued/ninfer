@@ -23,7 +23,8 @@ using qwen::vision::VisionItemStore;
 make_qwen4_multimodal_preprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
                                    std::shared_ptr<const text::Tokenizer> tokenizer,
                                    VisionItemStore store, std::size_t media_cache_bytes,
-                                   std::uint32_t max_vision_unit_tokens);
+                                   std::uint32_t max_vision_unit_tokens,
+                                   const vision::VisionOutputPool* pool = nullptr);
 
 struct VisionEmbeddings {
     Tensor features; // BF16 [H, count]

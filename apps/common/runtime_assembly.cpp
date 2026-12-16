@@ -164,9 +164,11 @@ std::unique_ptr<model::ModelInstance> load_model_instance(const model::ModelLoad
     return factory->create(options);
 }
 
-engine::EngineConfig build_engine_config(const model::ModelRuntimeDescriptor& desc,
+engine::EngineConfig build_engine_config(model::ModelInstance& instance,
                                          const EngineRuntimeOverrides& overrides) {
+    const auto& desc = instance.descriptor();
     engine::EngineConfig eng{};
+    eng.vision_materializer = instance.multimodal_preprocessor();
     eng.topology              = desc.topology;
     eng.domain_id             = 0;
     eng.initial_role          = overrides.initial_role;

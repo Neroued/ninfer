@@ -344,12 +344,40 @@ VisionPreprocessor::VisionPreprocessor(const VisionConfig& config,
                                        std::uint32_t block_tokens,
                                        std::shared_ptr<const text::Tokenizer> tok,
                                        VisionItemStore store, std::size_t cache_bytes,
-                                       std::uint32_t max_unit, std::string_view domain)
+                                       std::uint32_t max_unit, std::string_view domain,
+                                       const models::vision::VisionOutputPool* pool)
     : config_(config), options_(options), block_tokens_(block_tokens), tok_(std::move(tok)),
       store_(std::move(store)), cache_(std::make_shared<MediaPreprocessCache>(cache_bytes)),
       options_hash_(hash_vision_options(config, options)), max_unit_(max_unit),
-      key_domain_(domain) {
+      key_domain_(domain), pool_(pool) {
     if (!tok_ || !block_tokens_) throw std::invalid_argument("Missing tokenizer or block size");
+}
+
+bool VisionPreprocessor::is_slice_ready(const model::MultimodalSliceRef& slice,
+                                         std::uint32_t offset, std::uint32_t count) const {
+    if (pool_ && pool_->has_fragment(slice.unit_key(), offset, count)) return true;
+    const auto entry = store_.find(slice.media_handle);
+    return entry && entry->ready(slice.temporal_index);
+}
+
+void VisionPreprocessor::materialize_slices(std::span<const model::MultimodalSliceRef> slices,
+                                            const std::function<bool()>& cancelled) {
+    while (!slices.empty() && !cancelled()) {
+        const auto& first = slices.front();
+        const auto entry = store_.find(first.media_handle);
+        if (!entry) throw std::runtime_error("Expired vision handle");
+        std::size_t count = 1;
+        while (count < slices.size() && slices[count].media_handle == first.media_handle &&
+               slices[count].temporal_index == first.temporal_index + count)
+            ++count;
+        entry->materialize(first.temporal_index, first.temporal_index + count, cancelled);
+        slices = slices.subspan(count);
+    }
+}
+
+void VisionPreprocessor::release_slices(std::span<const model::MultimodalSliceRef> slices) {
+    for (const auto& slice : slices)
+        if (auto entry = store_.find(slice.media_handle)) entry->release_unit(slice.temporal_index);
 }
 
 model::MultimodalExpandResult

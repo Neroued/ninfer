@@ -778,7 +778,7 @@ int main(int argc, char** argv) {
 
         const auto& desc = local_inst->descriptor();
         ninfer::engine::EngineRuntimeConfig rcfg{};
-        rcfg.engine = ninfer::runtime::build_engine_config(desc, eng_overrides);
+        rcfg.engine = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
 
         ninfer::obs::BootReport boot{};
         boot.binary        = "ninfer-bench";

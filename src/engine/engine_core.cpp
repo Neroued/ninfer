@@ -604,6 +604,7 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
             std::max(release_fence_step, safe_fence_for_replica(rep.replica_id));
         req.deferred_release_fence = std::max(req.deferred_release_fence, safe_fence);
 
+        drop_vision(req);
         remove_active_id(rep, req.id);
         remove_promoting_id(rep, req.id);
         for (const auto& mid : req.waiting_migrations) {
@@ -2122,7 +2123,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
 
             for (model::RequestId id : rep.active_ids) {
                 const auto& req = requests.at(id);
-                if (req.cancel_requested) continue;
+                if (req.cancel_requested || req.phase == RequestPhase::PreparingVision) continue;
                 const bool is_prefill_phase = (req.phase == RequestPhase::Prefilling);
                 const bool has_unscheduled_prefill =
                     is_prefill_phase && (req.kv_scheduled_tokens < req.prefill_end());
@@ -2549,6 +2550,9 @@ bool EngineCore::cancel(model::RequestId request_id, std::uint64_t now_ns) {
     }
 
     req.cancel_requested = true;
+    if (const auto window = impl_->vision_windows.find(request_id);
+        window != impl_->vision_windows.end())
+        window->second.cancel();
     auto& rep            = impl_->replicas[req.local_replica_idx];
 
     if (req.in_flight_count == 0) {
@@ -2695,6 +2699,7 @@ bool EngineCore::tick(std::uint64_t now_ns) {
     }
     impl_->maybe_complete_role_switch();
     impl_->admit_requests();
+    if (!impl_->vision_windows.empty()) impl_->advance_vision();
 
     const std::uint32_t max_submits =
         (impl_->flight_window.mode() == FlightMode::PipelineMicroBatch)
@@ -2704,6 +2709,7 @@ bool EngineCore::tick(std::uint64_t now_ns) {
         bool pure_prefill = false;
         if (!impl_->try_submit_next_step(now_ns, &pure_prefill)) break;
         progressed = true;
+        if (!impl_->vision_windows.empty()) impl_->advance_vision();
         if (!pure_prefill) break;
     }
     impl_->maybe_schedule_host_demotions();
@@ -2791,7 +2797,7 @@ EngineStats EngineCore::stats() const noexcept {
             r.phase == RequestPhase::Failed) {
             continue;
         }
-        if (r.phase == RequestPhase::Prefilling) {
+        if (r.phase == RequestPhase::Prefilling || r.phase == RequestPhase::PreparingVision) {
             ++active_rq;
             ++prefilling_rq;
         } else if (r.phase == RequestPhase::Decoding) {

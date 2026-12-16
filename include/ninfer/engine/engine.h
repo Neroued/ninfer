@@ -8,6 +8,7 @@
 #include "ninfer/text/grammar.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -64,6 +65,10 @@ public:
     EngineCore& operator=(const EngineCore&) = delete;
     EngineCore(EngineCore&&) noexcept;
     EngineCore& operator=(EngineCore&&) noexcept;
+
+    // Runtime binds its dedicated worker pool and idle-loop notification before starting.
+    void bind_media_pool(TaskPool& pool, std::function<void()> wake);
+    void cancel_media_jobs();
 
     // Request lifecycle.
     struct AdoptedPdSequence {

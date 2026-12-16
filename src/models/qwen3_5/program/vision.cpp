@@ -175,11 +175,12 @@ make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     std::shared_ptr<const text::Tokenizer> tok,
                                     VisionItemStore& vision_store,
                                     std::size_t media_cache_bytes,
-                                    std::uint32_t max_vision_unit_tokens) {
+                                    std::uint32_t max_vision_unit_tokens,
+                                    const vision::VisionOutputPool* pool) {
     return std::make_unique<qwen::vision::VisionPreprocessor>(
         model_cfg.vision.value(), model_cfg.vision_preprocessor,
         std::max(1U, ctx_layout.compiled.block_tokens), std::move(tok), vision_store,
-        media_cache_bytes, max_vision_unit_tokens, "qwen35.vis.unit.v1");
+        media_cache_bytes, max_vision_unit_tokens, "qwen35.vis.unit.v1", pool);
 }
 
 } // namespace ninfer::models::qwen3_5

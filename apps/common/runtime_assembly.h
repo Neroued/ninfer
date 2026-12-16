@@ -44,7 +44,7 @@ struct EngineRuntimeOverrides {
 
 // Translates pure-L2 ModelRuntimeDescriptor into L4 engine::EngineConfig.
 [[nodiscard]] engine::EngineConfig
-build_engine_config(const model::ModelRuntimeDescriptor& desc,
+build_engine_config(model::ModelInstance& instance,
                     const EngineRuntimeOverrides& overrides = {});
 
 struct FrontendRuntimeOptions {

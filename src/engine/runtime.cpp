@@ -290,6 +290,8 @@ struct EngineRuntime::Impl {
 
     std::thread rt_thread;
     std::vector<RequestDeltaEvent> command_events;
+    bool media_ready = false;
+    std::unique_ptr<TaskPool> media_pool;
 
     Impl(EngineRuntimeConfig cfg, model::ExecutionBackend& backend, text::GrammarCompiler* gc,
          TransferSubmitter* pd_submitter, StepObserver* observer)
@@ -311,6 +313,17 @@ struct EngineRuntime::Impl {
           cached_schema(core.context_store(0).schema()),
           cached_replica_count(core.replica_count()),
           last_prefix_delta_seq(core.replica_count(), 0) {
+        if (config.engine.vision_materializer) {
+            media_pool = std::make_unique<TaskPool>(TaskPoolOptions{
+                std::clamp(std::thread::hardware_concurrency() / 4U, 2U, 4U), 64, {}, {}});
+            core.bind_media_pool(*media_pool, [this] {
+                {
+                    std::lock_guard lock(cmd_mu);
+                    media_ready = true;
+                }
+                cmd_cv.notify_one();
+            });
+        }
         if (config.engine.context_config.host_arena_bytes > 0 && !bg_submitter_view &&
             !config.allow_mock_host_transfers) {
             throw std::invalid_argument("EngineRuntime host arena requires a TransferSubmitter");
@@ -1210,6 +1223,7 @@ struct EngineRuntime::Impl {
             {
                 std::lock_guard lk(cmd_mu);
                 cmd_drain_buf.swap(cmd_queue);
+                media_ready = false;
             }
             // Timestamp after dequeue so even submit + cancel in one cycle finish after arrival.
             const std::uint64_t now_ns = steady_now_ns();
@@ -1419,12 +1433,13 @@ struct EngineRuntime::Impl {
                 } else {
                     std::unique_lock lk(cmd_mu);
                     cmd_cv.wait_for(lk, config.idle_wait, [this]() {
-                        return stop_flag.load(std::memory_order_acquire) || !cmd_queue.empty();
+                        return stop_flag.load(std::memory_order_acquire) || media_ready || !cmd_queue.empty();
                     });
                 }
             }
         }
 
+        core.cancel_media_jobs();
         // R7: Atomically close ingress & settle all queued promises on shutdown!
         std::vector<Command> leftover;
         {

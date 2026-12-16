@@ -89,6 +89,24 @@ struct ActiveHostTransfer {
 };
 
 struct EngineCore::Impl {
+    struct VisionJob {
+        std::atomic<bool> cancelled{false};
+        std::atomic<bool> done{false};
+        std::string error;
+        std::size_t end = 0;
+    };
+
+    struct VisionWindow {
+        // Jobs own disjoint, contiguous ranges of this request's immutable slices.
+        std::unordered_map<std::size_t, std::shared_ptr<VisionJob>> jobs;
+        std::optional<std::uint32_t> checked_frontier;
+        bool awaiting_retirement = false;
+
+        void cancel() {
+            for (auto& [index, job] : jobs) job->cancelled.store(true);
+        }
+    };
+
     struct RequestRecord {
         model::RequestId id                 = 0;
         std::uint32_t replica_id            = 0;
@@ -241,6 +259,10 @@ struct EngineCore::Impl {
     StepObserver* observer                  = nullptr;
     TaskPool* grammar_pool                  = nullptr;
 
+    TaskPool* media_pool = nullptr;
+    std::function<void()> wake_media;
+    std::unordered_map<model::RequestId, VisionWindow> vision_windows;
+
     StepScheduler scheduler;
     DomainPlanner domain_planner;
     FlightWindow flight_window;
@@ -359,6 +381,9 @@ struct EngineCore::Impl {
     bool finish_if_import_terminated(RequestRecord& req);
     bool admit_one_from_queue(ReplicaState& rep, std::deque<model::RequestId>& q);
     void admit_requests();
+    void advance_vision();
+    void drop_vision(RequestRecord& req);
+    void prepare_vision(RequestRecord& req, VisionWindow& window);
 
     // Hybrid cache policy, 4-path exact capture & Host Tier controller (engine_cache_policy.cpp):
     [[nodiscard]] std::uint32_t effective_sparse_stride_blocks(const ReplicaState& rep) const noexcept;

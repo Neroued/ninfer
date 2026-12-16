@@ -1,3 +1,4 @@
+#include "common/bench_stats.h"
 #include "common/runtime_assembly.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/log.h"
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,6 +33,9 @@
 #include <vector>
 
 namespace {
+
+using ninfer::bench::PointAggregate;
+using ninfer::bench::RepeatStats;
 
 class LocalTransferSubmitter final : public ninfer::engine::TransferSubmitter {
 public:
@@ -114,17 +119,6 @@ std::vector<ninfer::TokenId> make_synthetic_tokens(std::uint32_t count, std::uin
     return tokens;
 }
 
-double percentile(std::vector<double> vals, double pct) {
-    if (vals.empty()) { return 0.0; }
-    std::sort(vals.begin(), vals.end());
-    if (vals.size() == 1U) { return vals[0]; }
-    const double pos  = static_cast<double>(vals.size() - 1U) * (pct / 100.0);
-    const auto lo     = static_cast<std::size_t>(std::floor(pos));
-    const auto hi     = std::min(vals.size() - 1U, lo + 1U);
-    const double frac = pos - static_cast<double>(lo);
-    return vals[lo] * (1.0 - frac) + vals[hi] * frac;
-}
-
 class BenchStepObserver final : public ninfer::engine::StepObserver {
 public:
     BenchStepObserver() { records_.reserve(65536U); }
@@ -192,50 +186,6 @@ struct BatchWaiter {
     }
 };
 
-struct RepeatStats {
-    std::uint32_t prompt_tokens           = 0;
-    std::uint32_t decode_tokens           = 0;
-    std::uint32_t batch_size              = 1;
-    std::uint32_t repeat_index            = 0;
-    double wall_time_ms                   = 0.0;
-    std::uint64_t prefill_steps           = 0;
-    std::uint64_t computed_prefill_tokens = 0;
-    std::uint64_t cached_prompt_tokens    = 0;
-    double prefill_time_ms                = 0.0;
-    double prefill_tok_s                  = 0.0;
-    std::uint64_t decode_steps            = 0;
-    std::uint64_t committed_decode_tokens = 0;
-    double step_latency_mean_ms           = 0.0;
-    double step_latency_p50_ms            = 0.0;
-    double step_latency_p95_ms            = 0.0;
-    double step_latency_p99_ms            = 0.0;
-    double step_latency_min_ms            = 0.0;
-    double step_latency_max_ms            = 0.0;
-    std::uint64_t steady_steps            = 0;
-    double steady_decode_tok_s            = 0.0;
-    double steady_step_cadence_ms         = 0.0;
-    std::uint64_t drafted_tokens          = 0;
-    std::uint64_t accepted_tokens         = 0;
-    double spec_acceptance                = 0.0;
-    double tokens_per_round               = 1.0;
-    double peak_kv_utilization            = 0.0;
-    std::uint64_t preemptions             = 0;
-};
-
-struct PointAggregate {
-    std::uint32_t prompt_tokens = 0;
-    std::uint32_t decode_tokens = 0;
-    std::uint32_t batch_size    = 1;
-    std::vector<RepeatStats> repeats;
-
-    [[nodiscard]] double mean_field(double RepeatStats::*field) const {
-        if (repeats.empty()) { return 0.0; }
-        double s = 0.0;
-        for (const auto& r : repeats) { s += r.*field; }
-        return s / static_cast<double>(repeats.size());
-    }
-};
-
 enum class InputMode { Synthetic, Prompt, Messages };
 
 struct BenchCliOptions {
@@ -292,124 +242,6 @@ void print_usage() {
                  "  (All standard ninfer-serve model/kv/speculative/graph/memory/parallel flags are supported.)\n");
 }
 
-RepeatStats compute_repeat_stats(std::uint32_t prompt_len, std::uint32_t decode_len,
-                                 std::uint32_t batch_size, std::uint32_t repeat_idx,
-                                 double wall_ms, const BenchStepObserver& obs,
-                                 const BatchWaiter& waiter, double peak_kv_util) {
-    RepeatStats st{};
-    st.prompt_tokens       = prompt_len;
-    st.decode_tokens       = decode_len;
-    st.batch_size          = batch_size;
-    st.repeat_index        = repeat_idx;
-    st.wall_time_ms        = wall_ms;
-    st.preemptions         = obs.preemptions();
-    st.peak_kv_utilization = peak_kv_util;
-
-    for (const auto& [rid, ev] : waiter.done_events) {
-        auto it = waiter.cached_tokens.find(rid);
-        if (it != waiter.cached_tokens.end()) { st.cached_prompt_tokens += it->second; }
-        if (ev.metrics.has_value()) {
-            st.computed_prefill_tokens += ev.metrics->computed_prefill_tokens;
-        }
-    }
-
-    std::uint64_t prefill_ns        = 0;
-    std::uint64_t prefill_toks_step = 0;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> prefill_intervals;
-    std::vector<double> decode_lat_ms;
-    std::uint32_t last_pure_batch   = 0;
-    std::uint64_t last_pure_ns      = 0;
-    std::uint64_t steady_tokens     = 0;
-    std::uint64_t steady_ns         = 0;
-    std::uint64_t spec_rounds       = 0;
-
-    for (const auto& rec : obs.records()) {
-        const std::uint64_t elapsed_ns =
-            (rec.committed_ns >= rec.submitted_ns) ? (rec.committed_ns - rec.submitted_ns) : 0ULL;
-        if (rec.kind == ninfer::obs::StepKind::Prefill) {
-            ++st.prefill_steps;
-            if (rec.committed_ns > rec.submitted_ns) {
-                prefill_intervals.emplace_back(rec.submitted_ns, rec.committed_ns);
-            }
-            prefill_toks_step += rec.input_tokens;
-            last_pure_batch = 0;
-            last_pure_ns    = 0;
-        } else {
-            ++st.decode_steps;
-            st.committed_decode_tokens += rec.committed_decode_tokens;
-            st.drafted_tokens += rec.drafted_tokens;
-            st.accepted_tokens += rec.accepted_tokens;
-            if (rec.kind == ninfer::obs::StepKind::SpeculativeVerify) {
-                spec_rounds += rec.active_rows;
-            }
-            decode_lat_ms.push_back(static_cast<double>(elapsed_ns) / 1.0e6);
-
-            if (rec.pure_decode && !rec.preemption_occurred && rec.active_rows == batch_size) {
-                if (last_pure_batch == batch_size && rec.committed_ns > last_pure_ns) {
-                    ++st.steady_steps;
-                    steady_tokens += rec.committed_decode_tokens;
-                    steady_ns += (rec.committed_ns - last_pure_ns);
-                }
-                last_pure_batch = rec.active_rows;
-                last_pure_ns    = rec.committed_ns;
-            } else {
-                last_pure_batch = 0;
-                last_pure_ns    = 0;
-            }
-        }
-    }
-
-    if (!prefill_intervals.empty()) {
-        std::sort(prefill_intervals.begin(), prefill_intervals.end());
-        std::uint64_t cur_s = prefill_intervals[0].first;
-        std::uint64_t cur_e = prefill_intervals[0].second;
-        for (std::size_t i = 1; i < prefill_intervals.size(); ++i) {
-            if (prefill_intervals[i].first <= cur_e) {
-                cur_e = std::max(cur_e, prefill_intervals[i].second);
-            } else {
-                prefill_ns += (cur_e - cur_s);
-                cur_s = prefill_intervals[i].first;
-                cur_e = prefill_intervals[i].second;
-            }
-        }
-        prefill_ns += (cur_e - cur_s);
-    }
-
-    if (st.computed_prefill_tokens == 0U) { st.computed_prefill_tokens = prefill_toks_step; }
-    st.prefill_time_ms = static_cast<double>(prefill_ns) / 1.0e6;
-    if (prefill_ns > 0U) {
-        st.prefill_tok_s =
-            static_cast<double>(st.computed_prefill_tokens) * 1.0e9 / static_cast<double>(prefill_ns);
-    }
-    if (!decode_lat_ms.empty()) {
-        double sum = 0.0;
-        for (double v : decode_lat_ms) { sum += v; }
-        st.step_latency_mean_ms = sum / static_cast<double>(decode_lat_ms.size());
-        st.step_latency_min_ms  = *std::min_element(decode_lat_ms.begin(), decode_lat_ms.end());
-        st.step_latency_max_ms  = *std::max_element(decode_lat_ms.begin(), decode_lat_ms.end());
-        st.step_latency_p50_ms  = percentile(decode_lat_ms, 50.0);
-        st.step_latency_p95_ms  = percentile(decode_lat_ms, 95.0);
-        st.step_latency_p99_ms  = percentile(decode_lat_ms, 99.0);
-    }
-    if (steady_ns > 0U && st.steady_steps > 0U) {
-        st.steady_decode_tok_s =
-            static_cast<double>(steady_tokens) * 1.0e9 / static_cast<double>(steady_ns);
-        st.steady_step_cadence_ms =
-            static_cast<double>(steady_ns) / 1.0e6 / static_cast<double>(st.steady_steps);
-    }
-    if (st.drafted_tokens > 0U) {
-        st.spec_acceptance =
-            static_cast<double>(st.accepted_tokens) / static_cast<double>(st.drafted_tokens);
-    }
-    if (spec_rounds > 0U) {
-        st.tokens_per_round =
-            1.0 + static_cast<double>(st.accepted_tokens) / static_cast<double>(spec_rounds);
-    } else if (st.decode_steps > 0U) {
-        st.tokens_per_round = 1.0;
-    }
-    return st;
-}
-
 void write_json_report(const std::string& path, const ninfer::obs::BootReport& boot,
                        const BenchCliOptions& bopt, const std::vector<PointAggregate>& points) {
     std::string out;
@@ -417,7 +249,7 @@ void write_json_report(const std::string& path, const ninfer::obs::BootReport& b
     ninfer::json::Writer w(out);
     w.begin_obj();
     w.key("schema_version");
-    w.val_u64(1);
+    w.val_u64(2);
     w.key("input_mode");
     w.val_str(bopt.input_mode == InputMode::Synthetic
                   ? "synthetic"
@@ -433,101 +265,7 @@ void write_json_report(const std::string& path, const ninfer::obs::BootReport& b
     w.key("boot");
     ninfer::obs::write_boot_report_json(w, boot);
     w.key("points");
-    w.begin_arr();
-    for (const auto& pt : points) {
-        w.begin_obj();
-        w.key("prompt_tokens");
-        w.val_u64(pt.prompt_tokens);
-        w.key("decode_tokens");
-        w.val_u64(pt.decode_tokens);
-        w.key("batch");
-        w.val_u64(pt.batch_size);
-        w.key("summary");
-        w.begin_obj();
-        w.key("wall_time_ms");
-        w.val_f64(pt.mean_field(&RepeatStats::wall_time_ms));
-        w.key("prefill_time_ms");
-        w.val_f64(pt.mean_field(&RepeatStats::prefill_time_ms));
-        w.key("prefill_tok_s");
-        w.val_f64(pt.mean_field(&RepeatStats::prefill_tok_s));
-        w.key("step_latency_mean_ms");
-        w.val_f64(pt.mean_field(&RepeatStats::step_latency_mean_ms));
-        w.key("step_latency_p50_ms");
-        w.val_f64(pt.mean_field(&RepeatStats::step_latency_p50_ms));
-        w.key("step_latency_p95_ms");
-        w.val_f64(pt.mean_field(&RepeatStats::step_latency_p95_ms));
-        w.key("step_latency_p99_ms");
-        w.val_f64(pt.mean_field(&RepeatStats::step_latency_p99_ms));
-        w.key("steady_decode_tok_s");
-        w.val_f64(pt.mean_field(&RepeatStats::steady_decode_tok_s));
-        w.key("steady_step_cadence_ms");
-        w.val_f64(pt.mean_field(&RepeatStats::steady_step_cadence_ms));
-        w.key("spec_acceptance");
-        w.val_f64(pt.mean_field(&RepeatStats::spec_acceptance));
-        w.key("tokens_per_round");
-        w.val_f64(pt.mean_field(&RepeatStats::tokens_per_round));
-        w.key("peak_kv_utilization");
-        w.val_f64(pt.mean_field(&RepeatStats::peak_kv_utilization));
-        w.end_obj();
-
-        w.key("repeats");
-        w.begin_arr();
-        for (const auto& r : pt.repeats) {
-            w.begin_obj();
-            w.key("repeat");
-            w.val_u64(r.repeat_index);
-            w.key("wall_time_ms");
-            w.val_f64(r.wall_time_ms);
-            w.key("prefill_steps");
-            w.val_u64(r.prefill_steps);
-            w.key("computed_prefill_tokens");
-            w.val_u64(r.computed_prefill_tokens);
-            w.key("cached_prompt_tokens");
-            w.val_u64(r.cached_prompt_tokens);
-            w.key("prefill_time_ms");
-            w.val_f64(r.prefill_time_ms);
-            w.key("prefill_tok_s");
-            w.val_f64(r.prefill_tok_s);
-            w.key("decode_steps");
-            w.val_u64(r.decode_steps);
-            w.key("committed_decode_tokens");
-            w.val_u64(r.committed_decode_tokens);
-            w.key("step_latency_mean_ms");
-            w.val_f64(r.step_latency_mean_ms);
-            w.key("step_latency_p50_ms");
-            w.val_f64(r.step_latency_p50_ms);
-            w.key("step_latency_p95_ms");
-            w.val_f64(r.step_latency_p95_ms);
-            w.key("step_latency_p99_ms");
-            w.val_f64(r.step_latency_p99_ms);
-            w.key("step_latency_min_ms");
-            w.val_f64(r.step_latency_min_ms);
-            w.key("step_latency_max_ms");
-            w.val_f64(r.step_latency_max_ms);
-            w.key("steady_steps");
-            w.val_u64(r.steady_steps);
-            w.key("steady_decode_tok_s");
-            w.val_f64(r.steady_decode_tok_s);
-            w.key("steady_step_cadence_ms");
-            w.val_f64(r.steady_step_cadence_ms);
-            w.key("drafted_tokens");
-            w.val_u64(r.drafted_tokens);
-            w.key("accepted_tokens");
-            w.val_u64(r.accepted_tokens);
-            w.key("spec_acceptance");
-            w.val_f64(r.spec_acceptance);
-            w.key("tokens_per_round");
-            w.val_f64(r.tokens_per_round);
-            w.key("peak_kv_utilization");
-            w.val_f64(r.peak_kv_utilization);
-            w.key("preemptions");
-            w.val_u64(r.preemptions);
-            w.end_obj();
-        }
-        w.end_arr();
-        w.end_obj();
-    }
-    w.end_arr();
+    ninfer::bench::write_points_json(w, points);
     w.end_obj();
     out.push_back('\n');
 
@@ -539,38 +277,14 @@ void write_json_report(const std::string& path, const ninfer::obs::BootReport& b
 void write_csv_report(const std::string& path, const std::vector<PointAggregate>& points) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) { throw std::runtime_error("failed to write --csv-out: " + path); }
-    f << "prompt_tokens,decode_tokens,batch,repeats,cached_prompt_tokens,computed_prefill_tokens,"
-         "prefill_ms,prefill_tok_s,decode_step_p50_ms,decode_step_p95_ms,steady_cadence_ms,"
-         "steady_decode_tok_s,spec_acceptance,tokens_per_round,wall_ms,peak_kv_util,preemptions\n";
-    for (const auto& pt : points) {
-        std::uint64_t cached_sum   = 0;
-        std::uint64_t computed_sum = 0;
-        std::uint64_t preempt_sum  = 0;
-        for (const auto& r : pt.repeats) {
-            cached_sum += r.cached_prompt_tokens;
-            computed_sum += r.computed_prefill_tokens;
-            preempt_sum += r.preemptions;
-        }
-        const auto n = std::max<std::size_t>(1U, pt.repeats.size());
-        char buf[512];
-        std::snprintf(buf, sizeof(buf),
-                      "%u,%u,%u,%zu,%llu,%llu,%.3f,%.2f,%.3f,%.3f,%.3f,%.2f,%.4f,%.3f,%.3f,%.4f,%llu\n",
-                      pt.prompt_tokens, pt.decode_tokens, pt.batch_size, pt.repeats.size(),
-                      static_cast<unsigned long long>(cached_sum / n),
-                      static_cast<unsigned long long>(computed_sum / n),
-                      pt.mean_field(&RepeatStats::prefill_time_ms),
-                      pt.mean_field(&RepeatStats::prefill_tok_s),
-                      pt.mean_field(&RepeatStats::step_latency_p50_ms),
-                      pt.mean_field(&RepeatStats::step_latency_p95_ms),
-                      pt.mean_field(&RepeatStats::steady_step_cadence_ms),
-                      pt.mean_field(&RepeatStats::steady_decode_tok_s),
-                      pt.mean_field(&RepeatStats::spec_acceptance),
-                      pt.mean_field(&RepeatStats::tokens_per_round),
-                      pt.mean_field(&RepeatStats::wall_time_ms),
-                      pt.mean_field(&RepeatStats::peak_kv_utilization),
-                      static_cast<unsigned long long>(preempt_sum));
-        f << buf;
-    }
+    ninfer::bench::write_points_csv(f, points);
+}
+
+std::string display_value(std::optional<double> value, int digits, double scale = 1.0) {
+    if (!value) return "-";
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(digits) << (*value * scale);
+    return out.str();
 }
 
 } // namespace
@@ -762,24 +476,22 @@ int main(int argc, char** argv) {
         std::unique_ptr<ninfer::distributed::DistributedExecutionDriver> dist_driver;
         ninfer::model::ExecutionBackend* exec_backend = nullptr;
         ninfer::model::ModelInstance* local_inst      = nullptr;
-        ninfer::model::ModelWarmupReport warmup_rep{};
-        double model_load_ms = 0.0;
+        ninfer::distributed::Rank0StartupReport startup;
 
         if (topo.world_size() > 1U) {
-            const auto t_load0 = SteadyClock::now();
             dist_driver        = std::make_unique<ninfer::distributed::DistributedExecutionDriver>(
                 dcfg, [](const ninfer::model::ModelLoadOptions& opt) {
                     return ninfer::runtime::load_model_instance(opt);
                 });
-            model_load_ms = ms_since(t_load0);
+            startup       = dist_driver->rank0_startup();
             exec_backend  = dist_driver.get();
             local_inst    = dist_driver->local_instance();
         } else {
             const auto t_load0 = SteadyClock::now();
             single_instance    = ninfer::runtime::load_model_instance(dcfg.rank0_options);
-            model_load_ms      = ms_since(t_load0);
+            startup.model_load_ms = ms_since(t_load0);
             if (dcfg.rank0_options.enable_warmup) {
-                warmup_rep =
+                startup.warmup =
                     single_instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
             }
             exec_backend = &single_instance->execution_backend();
@@ -814,35 +526,11 @@ int main(int argc, char** argv) {
         boot.architecture               = desc.architecture;
         boot.artifact_path              = artifact;
         boot.artifact_bytes             = static_cast<std::size_t>(std::filesystem::file_size(artifact));
-        boot.kv_quant                   = desc.kv_quant_name;
-        boot.linear_state_dtype         = desc.linear_state_dtype_name;
-        boot.ple_placement              = desc.ngram_placement_name;
-        boot.speculative_mode           = desc.speculative_mode_name;
-        boot.draft_tokens               = desc.draft_tokens;
-        boot.proposal_head              = desc.proposal_head_name;
-        boot.speculative_adaptive       = eng_overrides.spec_adaptive;
-        boot.graph_enabled              = desc.graph_enabled;
-        boot.graph_buckets              = desc.model_spec.graph_buckets;
-        boot.overlap_enabled            = desc.enable_decode_overlap;
-        boot.prefix_reuse_enabled       = desc.enable_prefix_cache;
-        boot.vision_enabled             = desc.vision_enabled;
-        boot.max_batch_size             = rcfg.engine.scheduler.max_batch_size;
-        boot.max_context_tokens         = desc.effective_max_context_tokens;
-        boot.prefill_chunk_tokens       = desc.max_prefill_tokens;
-        const auto& mrep                = desc.memory_report;
-        boot.device_total_bytes         = mrep.physical_device_total;
-        boot.device_weights_bytes       = mrep.zone1_weights_device;
-        boot.device_workspace_bytes     = mrep.zone2_workspace_device;
-        boot.device_vision_pool_bytes   = mrep.zone2_vision_output_device;
-        boot.device_arena_bytes         = mrep.zone3_device_bytes;
-        boot.device_free_post_boot_bytes =
-            mrep.post_warmup_reconciled ? mrep.final_device_available : mrep.initial_device_available;
-        boot.kv_capacity_tokens_peak         = desc.kv_capacity_tokens_peak;
-        boot.kv_capacity_tokens_at_max_batch = desc.kv_capacity_tokens_at_max_batch;
-        boot.fabric_probe_ms                 = fabric_ms;
-        boot.model_load_ms                   = model_load_ms;
-        boot.warmup_total_ms                 = warmup_rep.total_ms;
-        boot.total_boot_ms                   = ms_since(boot_t0);
+        ninfer::runtime::populate_model_boot_report(boot, desc, startup);
+        boot.speculative_adaptive = eng_overrides.spec_adaptive;
+        boot.max_batch_size       = rcfg.engine.scheduler.max_batch_size;
+        boot.fabric_probe_ms      = fabric_ms;
+        boot.total_boot_ms        = ms_since(boot_t0);
 
         std::vector<ninfer::TokenId> fixed_real_prompt;
         if (bopt.input_mode != InputMode::Synthetic) {
@@ -973,10 +661,22 @@ int main(int argc, char** argv) {
                 ninfer::device_synchronize(rank0_dev);
                 ninfer::profiler_stop();
             }
-            if (measured) { observer.stop(); }
-            const auto snap = runtime.snapshot();
-            return compute_repeat_stats(prompt_len, bopt.decode_tokens, batch_size, rep_idx,
-                                        wall_ms, observer, waiter, snap.kv_pressure.peak_utilization);
+            if (!measured) return {};
+            observer.stop();
+            std::uint64_t computed = 0;
+            std::uint64_t cached = 0;
+            for (const auto& [rid, ev] : waiter.done_events) {
+                const auto it = waiter.cached_tokens.find(rid);
+                if (it != waiter.cached_tokens.end()) cached += it->second;
+                if (ev.metrics) computed += ev.metrics->computed_prefill_tokens;
+            }
+            auto stats = ninfer::bench::summarize_steps(observer.records(), batch_size, computed);
+            stats.repeat_index = rep_idx;
+            stats.wall_time_ms = wall_ms;
+            stats.cached_prompt_tokens = cached;
+            stats.preemptions = observer.preemptions();
+            stats.peak_kv_utilization = runtime.snapshot().kv_pressure.peak_utilization;
+            return stats;
         };
 
         std::fprintf(stdout,
@@ -987,7 +687,7 @@ int main(int argc, char** argv) {
         std::fprintf(stdout,
                      "%-8s %-6s %-6s %-8s %-11s %-10s %-11s %-10s %-8s %-8s %-9s\n",
                      "Prompt", "Decode", "Batch", "Cached", "Prefill(t/s)", "StepP50ms",
-                     "Steady(t/s)", "CadenceMs", "Acc(%)", "Tok/Rnd", "Wall(ms)");
+                     "Steady(t/s)", "CadenceMs", "MeanAcc%", "Tok/Rnd", "Wall(ms)");
 
         const auto free_before = ninfer::device_memory_snapshot(rank0_dev).cuda_free_bytes;
         std::vector<PointAggregate> results;
@@ -1004,20 +704,17 @@ int main(int argc, char** argv) {
                     pt.repeats.push_back(
                         run_wave(plen, bsz, /*measured=*/true, bopt.profile_measured, r));
                 }
-                std::uint64_t avg_cached = 0;
-                for (const auto& r : pt.repeats) { avg_cached += r.cached_prompt_tokens; }
-                avg_cached /= std::max<std::size_t>(1U, pt.repeats.size());
                 std::fprintf(stdout,
-                             "%-8u %-6u %-6u %-8llu %-11.1f %-10.2f %-11.1f %-10.2f %-8.1f %-8.2f %-9.1f\n",
+                             "%-8u %-6u %-6u %-8s %-11s %-10s %-11s %-10s %-8s %-8s %-9s\n",
                              plen, bopt.decode_tokens, bsz,
-                             static_cast<unsigned long long>(avg_cached),
-                             pt.mean_field(&RepeatStats::prefill_tok_s),
-                             pt.mean_field(&RepeatStats::step_latency_p50_ms),
-                             pt.mean_field(&RepeatStats::steady_decode_tok_s),
-                             pt.mean_field(&RepeatStats::steady_step_cadence_ms),
-                             pt.mean_field(&RepeatStats::spec_acceptance) * 100.0,
-                             pt.mean_field(&RepeatStats::tokens_per_round),
-                             pt.mean_field(&RepeatStats::wall_time_ms));
+                             display_value(pt.mean(&RepeatStats::cached_prompt_tokens), 0).c_str(),
+                             display_value(pt.mean(&RepeatStats::prefill_tokens_per_second), 1).c_str(),
+                             display_value(pt.mean(&RepeatStats::step_latency_p50_ms), 2).c_str(),
+                             display_value(pt.mean(&RepeatStats::steady_decode_tokens_per_second), 1).c_str(),
+                             display_value(pt.mean(&RepeatStats::steady_cadence_ms), 2).c_str(),
+                             display_value(pt.mean(&RepeatStats::speculative_acceptance_rate), 1, 100).c_str(),
+                             display_value(pt.mean(&RepeatStats::tokens_per_round), 2).c_str(),
+                             display_value(pt.mean(&RepeatStats::wall_time_ms), 1).c_str());
                 std::fflush(stdout);
                 results.push_back(std::move(pt));
             }

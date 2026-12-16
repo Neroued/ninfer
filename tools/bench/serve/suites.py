@@ -30,8 +30,13 @@ def _mean(values: list[float]) -> float | None:
     return statistics.fmean(values) if values else None
 
 
-def _stdev(values: list[float]) -> float:
-    return statistics.stdev(values) if len(values) >= 2 else 0.0
+def _stddev(values: list[float]) -> float | None:
+    """Sample standard deviation requires at least two observations."""
+    return statistics.stdev(values) if len(values) >= 2 else None
+
+
+def _display(value: float | None, fmt: str = ".1f") -> str:
+    return format(value, fmt) if value is not None else "-"
 
 
 def _percentile(values: list[float], pct: float) -> float | None:
@@ -101,19 +106,21 @@ def _build_record(
 
     prefill_ms = float(timings.get("prefill", 0.0))
     decode_ms = float(timings.get("decode", 0.0))
-    prefill_tok_s = float(
+    prefill_tokens_per_second = float(
         rates.get(
             "prefill_tokens_per_second",
             (computed_prefill * 1000.0 / prefill_ms) if prefill_ms > 0.0 else 0.0,
         )
     )
-    decode_tok_s = float(
+    decode_tokens_per_second = float(
         rates.get(
             "decode_tokens_per_second",
             (committed_decode * 1000.0 / decode_ms) if decode_ms > 0.0 else 0.0,
         )
     )
 
+    drafted = int(spec.get("drafted_tokens", 0))
+    accepted = int(spec.get("accepted_tokens", 0))
     rec: dict[str, Any] = {
         "suite": suite,
         "sample_id": sample_id,
@@ -149,16 +156,16 @@ def _build_record(
             "committed_decode": committed_decode,
         },
         "rates": {
-            "prefill_tokens_per_second": prefill_tok_s,
-            "decode_tokens_per_second": decode_tok_s,
+            "prefill_tokens_per_second": prefill_tokens_per_second,
+            "decode_tokens_per_second": decode_tokens_per_second,
         },
         "speculative": {
             "decode_rounds": int(spec.get("decode_rounds", 0)),
             "speculative_rounds": int(spec.get("speculative_rounds", 0)),
-            "drafted_tokens": int(spec.get("drafted_tokens", 0)),
-            "accepted_tokens": int(spec.get("accepted_tokens", 0)),
+            "drafted_tokens": drafted,
+            "accepted_tokens": accepted,
             "fallback_steps": int(spec.get("fallback_steps", 0)),
-            "acceptance_rate": float(spec.get("acceptance_rate", 0.0)),
+            "acceptance_rate": accepted / drafted if drafted else None,
             "tokens_per_round": float(spec.get("tokens_per_round", 1.0)),
         },
         "scheduling": {
@@ -186,7 +193,7 @@ async def run_context_suite(
     sampling_mode: str,
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
-    """Suite A: Long-context sweep (MTP0 ignore_eos=true, or Spec ignore_eos=false + needle)."""
+    """Suite A: Long-context sweep (`none` ignore_eos=true, or Spec ignore_eos=false + needle)."""
     max_ctx, kv_peak, _ = _capacity_limits(boot_info)
     positive_caps = [c for c in (max_ctx, kv_peak) if c > 0]
     effective_cap = min(positive_caps) if positive_caps else 0
@@ -274,18 +281,18 @@ async def run_context_suite(
             "valid_samples": len(valid),
             "calibration_method": cal_method,
             "prompt_tokens_mean": _mean(prompts),
-            "prefill_tok_s_mean": _mean(pf_rates),
-            "prefill_tok_s_sd": _stdev(pf_rates),
+            "prefill_tokens_per_second_mean": _mean(pf_rates),
+            "prefill_tokens_per_second_stddev": _stddev(pf_rates),
             "server_ttft_ms_mean": _mean(s_ttft),
-            "server_ttft_ms_sd": _stdev(s_ttft),
+            "server_ttft_ms_stddev": _stddev(s_ttft),
             "client_ttft_ms_mean": _mean(c_ttft),
-            "client_ttft_ms_sd": _stdev(c_ttft),
-            "decode_tok_s_mean": _mean(dec_rates),
-            "decode_tok_s_sd": _stdev(dec_rates),
+            "client_ttft_ms_stddev": _stddev(c_ttft),
+            "decode_tokens_per_second_mean": _mean(dec_rates),
+            "decode_tokens_per_second_stddev": _stddev(dec_rates),
             "tpot_ms_mean": _mean(tpots),
             "tpot_ms_p50": _percentile(tpots, 50.0),
             "tpot_ms_p95": _percentile(tpots, 95.0),
-            "spec_acceptance_mean": _mean(accs),
+            "speculative_acceptance_rate_mean": _mean(accs),
             "tokens_per_round_mean": _mean(tprs),
             "needle_hits": needle_hits,
             "all_cold_prefill": all_cold,
@@ -300,8 +307,8 @@ async def run_context_suite(
             }
         )
         _log(
-            f"context[{mode_label}] {target_len}: prefill={summary['prefill_tok_s_mean'] or 0:.1f} tok/s, "
-            f"decode={summary['decode_tok_s_mean'] or 0:.1f} tok/s, ttft={summary['server_ttft_ms_mean'] or 0:.1f} ms"
+            f"context[{mode_label}] {target_len}: prefill={_display(summary['prefill_tokens_per_second_mean'])} tok/s, "
+            f"decode={_display(summary['decode_tokens_per_second_mean'])} tok/s, ttft={_display(summary['server_ttft_ms_mean'])} ms"
         )
 
     return {
@@ -339,15 +346,16 @@ def _summarize_records_group(recs: list[dict[str, Any]]) -> dict[str, Any]:
         "valid_requests": len(valid),
         "prompt_tokens_mean": _mean(prompts),
         "prefix_cache_hit_rate": (tot_cached / tot_prompt) if tot_prompt > 0 else 0.0,
-        "prefill_tok_s_mean": _mean(pf_rates),
-        "prefill_tok_s_sd": _stdev(pf_rates),
+        "prefill_tokens_per_second_mean": _mean(pf_rates),
+        "prefill_tokens_per_second_stddev": _stddev(pf_rates),
         "server_ttft_ms_mean": _mean(s_ttft),
-        "server_ttft_ms_sd": _stdev(s_ttft),
+        "server_ttft_ms_stddev": _stddev(s_ttft),
         "client_ttft_ms_mean": _mean(c_ttft),
-        "decode_tok_s_mean": _mean(dec_rates),
-        "decode_tok_s_sd": _stdev(dec_rates),
+        "client_ttft_ms_stddev": _stddev(c_ttft),
+        "decode_tokens_per_second_mean": _mean(dec_rates),
+        "decode_tokens_per_second_stddev": _stddev(dec_rates),
         "tpot_ms_mean": _mean(tpots),
-        "spec_acceptance_mean": _mean(accs),
+        "speculative_acceptance_rate_mean": _mean(accs),
         "tokens_per_round_mean": _mean(tprs),
         "reasoning_share": (tot_reas / tot_comp) if tot_comp > 0 else 0.0,
     }
@@ -375,7 +383,8 @@ async def run_agentic_suite(
         if profile == "dev"
         else list(all_scenarios)
     )
-    prefix_reuse_enabled = bool((boot_info.get("model") or {}).get("prefix_reuse_enabled", False))
+    # External routers may not publish a BootReport. Preserve an unknown cache policy.
+    prefix_cache = (boot_info.get("model") or {}).get("prefix_cache")
     _, _, max_batch = _capacity_limits(boot_info)
 
     # Fixed shuffle order across all concurrency points for fair comparison.
@@ -451,7 +460,7 @@ async def run_agentic_suite(
                     turn_index=1,
                     check_kind=check_kind,
                     expect_reasoning=thinking,
-                    expect_cold_prefill=(not prefix_reuse_enabled),
+                    expect_cold_prefill=(prefix_cache is False),
                 )
                 async with rec_lock:
                     wave_records.append(rec)
@@ -503,8 +512,8 @@ async def run_agentic_suite(
                     turn_index=t_idx + 1,
                     check_kind=check_kind,
                     expect_reasoning=thinking,
-                    expect_cache_hit=(True if (t_idx > 0 and prefix_reuse_enabled) else None),
-                    expect_cold_prefill=(t_idx == 0 and not prefix_reuse_enabled),
+                    expect_cache_hit=(True if (t_idx > 0 and prefix_cache) else None),
+                    expect_cold_prefill=(t_idx == 0 and prefix_cache is False),
                 )
                 async with rec_lock:
                     wave_records.append(rec)
@@ -592,7 +601,7 @@ async def run_agentic_suite(
             "requests": len(wave_records),
             "valid_requests": len(valid),
             "makespan_s": makespan_s,
-            "aggregate_decode_tok_s": tot_committed / makespan_s,
+            "aggregate_decode_tokens_per_second": tot_committed / makespan_s if valid else None,
             "requests_per_second": len(valid) / makespan_s,
             "committed_decode_tokens": tot_committed,
             "client_ttft_ms_p50": _percentile(c_ttfts, 50.0),
@@ -608,15 +617,15 @@ async def run_agentic_suite(
             "tpot_ms_p50": _percentile(tpots, 50.0),
             "tpot_ms_p95": _percentile(tpots, 95.0),
             "prefix_cache_hit_rate": (tot_cached / tot_prompt) if tot_prompt > 0 else 0.0,
-            "wave_spec_acceptance": (tot_accepted / tot_drafted) if tot_drafted > 0 else 0.0,
-            "tokens_per_round": (1.0 + tot_accepted / tot_spec_rounds) if tot_spec_rounds > 0 else 1.0,
+            "wave_speculative_acceptance_rate": (tot_accepted / tot_drafted) if tot_drafted > 0 else None,
+            "tokens_per_round": (1.0 + tot_accepted / tot_spec_rounds) if tot_spec_rounds > 0 else None,
             "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
             "preemptions": stats_delta["totals"]["preemptions"],
         }
         concurrency_runs.append(
             {
                 "concurrency": conc,
-                "status": "ok",
+                "status": "ok" if valid else "failed",
                 "summary": summary,
                 "stats_delta": stats_delta,
                 "samples": wave_records,
@@ -625,9 +634,9 @@ async def run_agentic_suite(
         if conc == 1:
             c1_records = wave_records
         _log(
-            f"agentic C={conc}: makespan={makespan_s:.2f}s, agg_decode={summary['aggregate_decode_tok_s']:.1f} tok/s, "
-            f"ttft_p50={summary['client_ttft_ms_p50'] or 0:.1f}ms, hit={summary['prefix_cache_hit_rate']*100:.1f}%, "
-            f"acc={summary['wave_spec_acceptance']*100:.1f}%"
+            f"agentic C={conc}: makespan={makespan_s:.2f}s, agg_decode={_display(summary['aggregate_decode_tokens_per_second'])} tok/s, "
+            f"ttft_p50={_display(summary['client_ttft_ms_p50'])}ms, hit={summary['prefix_cache_hit_rate']*100:.1f}%, "
+            f"acc={_display(summary['wave_speculative_acceptance_rate'], '.1%')}"
         )
 
     # C=1 category breakdown and multi-turn cache split.
@@ -673,7 +682,7 @@ async def run_agentic_suite(
 
     return {
         "profile": profile,
-        "prefix_reuse_enabled": prefix_reuse_enabled,
+        "prefix_cache": prefix_cache,
         "c1_by_category": c1_by_category,
         "c1_multiturn_cache": c1_multiturn_cache,
         "concurrency_runs": concurrency_runs,
@@ -692,7 +701,8 @@ async def run_batch_suite(
     sampling_mode: str = "common",
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
-    """Suite C: Pure MTP0 simultaneous batch-scaling waves with exact /stats steady deltas."""
+    """Suite C: Simultaneous batch-scaling waves with exact /stats steady deltas."""
+    mode = (boot_info.get("model") or {}).get("speculative_mode", "unknown")
     max_ctx, kv_peak, max_batch = _capacity_limits(boot_info)
     calibrator = ContextPromptCalibrator(client, model_id)
     waves: list[dict[str, Any]] = []
@@ -730,7 +740,7 @@ async def run_batch_suite(
             )
             continue
 
-        _log(f"batch[mtp0] B={b} (prompt={prompt_tokens_target}, decode={decode_tokens})...")
+        _log(f"batch[{mode}] B={b} (prompt={prompt_tokens_target}, decode={decode_tokens})...")
         lane_payloads: list[dict[str, Any]] = []
         for lane in range(b):
             nonce = f"{run_id}-batch-B{b}-lane{lane}"
@@ -781,10 +791,10 @@ async def run_batch_suite(
             "requests": len(samples),
             "valid_requests": len(valid),
             "makespan_s": makespan_s,
-            "aggregate_decode_tok_s": tot_committed / makespan_s,
-            "steady_decode_tok_s": b_bucket.get("steady_decode_tokens_per_second", 0.0),
-            "steady_cadence_ms": b_bucket.get("steady_cadence_ms", 0.0),
-            "step_latency_mean_ms": b_bucket.get("step_latency_mean_ms", 0.0),
+            "aggregate_decode_tokens_per_second": tot_committed / makespan_s if valid else None,
+            "steady_decode_tokens_per_second": b_bucket.get("steady_decode_tokens_per_second"),
+            "steady_cadence_ms": b_bucket.get("steady_cadence_ms"),
+            "step_latency_mean_ms": b_bucket.get("step_latency_mean_ms"),
             "steady_steps": b_bucket.get("steady_steps", 0),
             "steady_seconds": b_bucket.get("steady_seconds", 0.0),
             "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
@@ -800,12 +810,13 @@ async def run_batch_suite(
             }
         )
         _log(
-            f"batch[mtp0] B={b}: steady={summary['steady_decode_tok_s']:.1f} tok/s "
-            f"(cadence={summary['steady_cadence_ms']:.2f}ms, {summary['steady_steps']} steps), "
-            f"agg={summary['aggregate_decode_tok_s']:.1f} tok/s"
+            f"batch[{mode}] B={b}: steady={_display(summary['steady_decode_tokens_per_second'])} tok/s "
+            f"(cadence={_display(summary['steady_cadence_ms'], '.2f')}ms, {summary['steady_steps']} steps), "
+            f"agg={_display(summary['aggregate_decode_tokens_per_second'])} tok/s"
         )
 
     return {
+        "mode": mode,
         "prompt_tokens_target": prompt_tokens_target,
         "decode_tokens": decode_tokens,
         "waves": waves,
@@ -823,6 +834,7 @@ async def run_saturation_suite(
     timeout_s: float = 900.0,
 ) -> dict[str, Any]:
     """Suite D: Peak speculative ceiling reference via deterministic JSONL->TOML transcoding."""
+    mode = (boot_info.get("model") or {}).get("speculative_mode", "unknown")
     max_ctx, kv_peak, max_batch = _capacity_limits(boot_info)
     jsonl_blob = load_config_transcode_jsonl()
     probe_msgs = build_saturation_transcode_messages(jsonl_blob, nonce=f"{run_id}-probe")
@@ -868,7 +880,7 @@ async def run_saturation_suite(
             continue
 
         _log(
-            f"saturation[spec] B={b} (config_transcode, prompt~{est_prompt}, max_tokens={max_tokens})..."
+            f"saturation[{mode}] B={b} (config_transcode, prompt~{est_prompt}, max_tokens={max_tokens})..."
         )
         lane_payloads: list[dict[str, Any]] = []
         for lane in range(b):
@@ -932,14 +944,14 @@ async def run_saturation_suite(
             "requests": len(samples),
             "valid_requests": len(valid),
             "makespan_s": makespan_s,
-            "aggregate_decode_tok_s": tot_committed / makespan_s,
-            "steady_decode_tok_s": b_bucket.get("steady_decode_tokens_per_second", 0.0),
-            "steady_cadence_ms": b_bucket.get("steady_cadence_ms", 0.0),
-            "step_latency_mean_ms": b_bucket.get("step_latency_mean_ms", 0.0),
+            "aggregate_decode_tokens_per_second": tot_committed / makespan_s if valid else None,
+            "steady_decode_tokens_per_second": b_bucket.get("steady_decode_tokens_per_second"),
+            "steady_cadence_ms": b_bucket.get("steady_cadence_ms"),
+            "step_latency_mean_ms": b_bucket.get("step_latency_mean_ms"),
             "steady_steps": b_bucket.get("steady_steps", 0),
             "steady_seconds": b_bucket.get("steady_seconds", 0.0),
-            "wave_spec_acceptance": (tot_accepted / tot_drafted) if tot_drafted > 0 else 0.0,
-            "tokens_per_round": (1.0 + tot_accepted / tot_spec_rounds) if tot_spec_rounds > 0 else 1.0,
+            "wave_speculative_acceptance_rate": (tot_accepted / tot_drafted) if tot_drafted > 0 else None,
+            "tokens_per_round": (1.0 + tot_accepted / tot_spec_rounds) if tot_spec_rounds > 0 else None,
             "early_stop_count": early_stops,
             "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
             "preemptions": stats_delta["totals"]["preemptions"],
@@ -954,12 +966,13 @@ async def run_saturation_suite(
             }
         )
         _log(
-            f"saturation[spec] B={b}: steady={summary['steady_decode_tok_s']:.1f} tok/s "
-            f"(acc={summary['wave_spec_acceptance']*100:.1f}%, tpr={summary['tokens_per_round']:.2f}, "
+            f"saturation[{mode}] B={b}: steady={_display(summary['steady_decode_tokens_per_second'])} tok/s "
+            f"(acc={_display(summary['wave_speculative_acceptance_rate'], '.1%')}, tpr={_display(summary['tokens_per_round'], '.2f')}, "
             f"early_stops={early_stops}/{b})"
         )
 
     return {
+        "mode": mode,
         "fixture": "config_transcode",
         "prompt_tokens_measured": est_prompt,
         "max_tokens": max_tokens,

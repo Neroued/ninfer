@@ -51,9 +51,9 @@ python3 -m unittest tools/bench/serve/test_serve_bench.py
 
 ## Suites
 
-- **`context`**: Cold long-context sweep (`8K..256K`) calibrated via `POST /v1/responses/input_tokens` (±16 tokens). Runs MTP0 (`ignore_eos=true`) and optional Spec (`ignore_eos=false` + 60%-depth `AUDIT_TOKEN` recall). Automatically marks over-capacity lengths as `skipped_capacity`.
+- **`context`**: Cold long-context sweep (`8K..256K`) calibrated via `POST /v1/responses/input_tokens` (±16 tokens). Runs `none` (`ignore_eos=true`) and optional Spec (`ignore_eos=false` + 60%-depth `AUDIT_TOKEN` recall). Automatically marks over-capacity lengths as `skipped_capacity`.
 - **`agentic`**: 4 modern categories (4-turn coding agent with tool schemas + Radix prefix reuse, code generation/bugfix, deep reasoning with `thinking=true`, structured JSON/JSONL) run in a fixed-shuffle closed-loop worker pool across concurrencies `C=1..8`.
-- **`batch`**: Pure MTP0 simultaneous waves (`C=1..16`, `prompt=2048`, `ignore_eos=true`) using `GET /stats` monotonic deltas on `decode_by_batch[B]` for exact full-batch steady throughput and cadence.
+- **`batch`**: Pure `none` simultaneous waves (`C=1..16`, `prompt=2048`, `ignore_eos=true`) using `GET /stats` monotonic deltas on `decode_by_batch[B]` for exact full-batch steady throughput and cadence.
 - **`saturation`**: Peak ceiling reference using `fixtures/config_transcode_jsonl.txt` (deterministic 90-record JSONL → TOML conversion, `ignore_eos=false`, `presence_penalty=0.0`). Reported separately from realistic `agentic` throughput.
 
 ## Artifacts
@@ -61,6 +61,16 @@ python3 -m unittest tools/bench/serve/test_serve_bench.py
 Every run writes a self-contained directory under `--out-dir` (or `--run-dir`):
 
 - `manifest.json`: Full CLI, git commit/dirty state, `nvidia-smi` snapshot, server commands, VRAM guard checks, and raw `GET /v1/system/info` BootReports.
-- `results.json` (`schema_version: 1`): Suite summaries, `/stats` deltas, quality audit totals, and per-request raw records.
+- `results.json` (`schema_version: 2`): Suite summaries, `/stats` deltas, quality audit totals, and per-request raw records.
 - `report.md`: Structured Markdown report with hardware summary, per-suite tables, and completion/quality audit outcomes.
 - `server_<group>.log`: Raw `ninfer-serve` stdout/stderr logs in managed mode.
+
+## Measurement and report conventions
+
+`ninfer-bench` uses `--warmup 0|1|true|false` for startup and `--warmup-rounds N` for unmeasured rounds per point. A positive `--prefix-hit-ratio` requires prefix caching. The direct JSON and CSV reports share the same point summaries. JSON schema 2 also includes raw repeats and the boot report.
+
+* `prefill_tokens_per_second` in the direct benchmark uses computed tokens and the union of prefill time intervals. Each `step_latency_*` sample measures submit-to-commit time for one pure, unpreempted decode or verify step with exactly B active rows. `step_latency_samples` counts these observations.
+* `steady_decode_tokens_per_second` and `steady_cadence_ms` use commit-to-commit intervals between consecutive qualifying steps at B. One such step provides a latency sample but no interval. Serving `aggregate_decode_tokens_per_second` divides committed decode tokens by the entire wave duration, including prefill. Serving step latency uses the full `/stats` batch bucket, and serving `peak_kv_utilization` is the server lifetime peak at the end of the wave.
+* Direct point summaries average available repeat values, including per-repeat percentiles. Preemptions are summed. `speculative_acceptance_rate_mean` weights each repeat (direct) or request (serving) with drafts equally. `overall_speculative_acceptance_rate` (direct point) and `wave_speculative_acceptance_rate` (serving wave) divide total accepted drafts by total drafted tokens.
+* Serving `*_stddev` is the sample standard deviation (denominator N − 1), available for two or more observations. A measured zero remains zero. Missing means, percentiles, standard deviations, steady rates, cadence and acceptance ratios use JSON `null`, empty CSV cells and a dash in tables. Raw counters remain numeric.
+* The schema 3 boot report uses `model.ngram_placement` and `model.prefix_cache`. Model load and warmup describe rank 0, with graph count in `warmup_graphs_captured` and milliseconds in `startup_timings_ms`. The loader timer excludes the distributed barrier and warmup. `total_boot` includes distributed coordination.

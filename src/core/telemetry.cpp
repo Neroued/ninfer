@@ -149,12 +149,12 @@ std::string format_boot_summary_pretty(const BootReport& r) {
     rows.push_back(std::move(device_line));
 
     std::string rt1 = "Runtime     KV: " + r.kv_quant + "  |  LinearState: " + r.linear_state_dtype +
-                      "  |  PLE: " + r.ple_placement + "  |  Graph: " + (r.graph_enabled ? "on" : "off") +
+                      "  |  Ngram: " + r.ngram_placement + "  |  Graph: " + (r.graph_enabled ? "on" : "off") +
                       "  |  Overlap: " + (r.overlap_enabled ? "on" : "off");
     rows.push_back(std::move(rt1));
 
     std::string rt2 = "            Speculative: " + format_speculative(r) +
-                      "  |  PrefixReuse: " + (r.prefix_reuse_enabled ? "on" : "off") +
+                      "  |  PrefixCache: " + (r.prefix_cache ? "on" : "off") +
                       "  |  Vision: " + (r.vision_enabled ? "on" : "off");
     if (r.offload_moe_enabled) rt2 += "  |  OffloadMoE: on";
     rows.push_back(std::move(rt2));
@@ -225,7 +225,7 @@ std::string format_boot_summary_pretty(const BootReport& r) {
 void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.begin_obj();
     w.key("schema_version");
-    w.val_u64(2);
+    w.val_u64(3);
     w.key("version");
     w.val_str(r.version);
     w.key("binary");
@@ -291,8 +291,8 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.val_str(r.kv_quant);
     w.key("linear_state_dtype");
     w.val_str(r.linear_state_dtype);
-    w.key("ple_placement");
-    w.val_str(r.ple_placement);
+    w.key("ngram_placement");
+    w.val_str(r.ngram_placement);
     w.key("speculative_mode");
     w.val_str(r.speculative_mode);
     w.key("draft_tokens");
@@ -309,8 +309,8 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.end_arr();
     w.key("overlap_enabled");
     w.val_bool(r.overlap_enabled);
-    w.key("prefix_reuse_enabled");
-    w.val_bool(r.prefix_reuse_enabled);
+    w.key("prefix_cache");
+    w.val_bool(r.prefix_cache);
     w.key("vision_enabled");
     w.val_bool(r.vision_enabled);
     w.key("offload_moe_enabled");
@@ -363,6 +363,10 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.val_u64(r.max_state_slots_peak);
     w.end_obj();
 
+    w.key("model_startup_scope");
+    w.val_str("rank0");
+    w.key("warmup_graphs_captured");
+    w.val_u64(r.warmup_graphs_captured);
     w.key("startup_timings_ms");
     w.begin_obj();
     w.key("fabric_probe");
@@ -377,8 +381,6 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.val_f64(r.warmup_graph_ms);
     w.key("warmup_vision");
     w.val_f64(r.warmup_vision_ms);
-    w.key("warmup_graphs_captured");
-    w.val_u64(r.warmup_graphs_captured);
     w.key("total_boot");
     w.val_f64(r.total_boot_ms);
     w.end_obj();
@@ -754,7 +756,7 @@ WindowRates RollingWindow::rates(std::uint32_t horizon_seconds) const noexcept {
         out.step_cadence_ms = (static_cast<double>(d_busy_ns) / 1.0e6) / static_cast<double>(d_steps);
     }
     if (d_prop > 0U) {
-        out.speculative_acceptance = static_cast<double>(d_acc) / static_cast<double>(d_prop);
+        out.speculative_acceptance_rate = static_cast<double>(d_acc) / static_cast<double>(d_prop);
     }
     if (d_srounds > 0U) {
         out.tokens_per_round = 1.0 + static_cast<double>(d_acc) / static_cast<double>(d_srounds);
@@ -784,7 +786,7 @@ std::string format_heartbeat_pretty(const HeartbeatSnapshot& hb) {
                format_fixed(hb.window.step_cadence_ms, 2) + "ms/step)";
     }
     if (hb.speculative_enabled && hb.window.tokens_per_round > 0.0) {
-        out += " | speculative: " + format_fixed(hb.window.speculative_acceptance * 100.0, 1) +
+        out += " | speculative: " + format_fixed(hb.window.speculative_acceptance_rate * 100.0, 1) +
                "% (" + format_fixed(hb.window.tokens_per_round, 2) + " tok/round)";
     }
     out += " | kv: " + format_fixed(hb.kv_utilization * 100.0, 1) + "% (" +

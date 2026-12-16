@@ -24,6 +24,7 @@ class _MockNInferServer:
     """Minimal asyncio HTTP/1.1 mock implementing ninfer-serve's native observability APIs."""
 
     def __init__(self, *, max_context: int = 65536, kv_peak: int = 65536) -> None:
+        self.speculative_mode = "dflash"
         self.max_context = max_context
         self.kv_peak = kv_peak
         self._server: asyncio.AbstractServer | None = None
@@ -139,7 +140,7 @@ class _MockNInferServer:
 
     def _boot_report(self) -> dict[str, Any]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "version": "2.0.0-test",
             "binary": "ninfer-serve",
             "instance_id": "mock-0",
@@ -169,19 +170,22 @@ class _MockNInferServer:
                 "architecture": "qwen4",
                 "kv_quant": "fp8",
                 "linear_state_dtype": "fp32",
-                "ple_placement": "device",
-                "speculative_mode": "dflash",
-                "draft_tokens": 7,
+                "ngram_placement": "device",
+                "speculative_mode": self.speculative_mode,
+                "draft_tokens": 7 if self.speculative_mode != "none" else 0,
                 "proposal_head": "main",
                 "speculative_adaptive": True,
                 "graph_enabled": True,
                 "graph_buckets": [1, 2, 4, 8],
                 "overlap_enabled": True,
-                "prefix_reuse_enabled": True,
+                "prefix_cache": True,
                 "max_batch_size": 8,
                 "max_context_tokens": self.max_context,
                 "prefill_chunk_tokens": 4096,
             },
+            "model_startup_scope": "rank0",
+            "startup_timings_ms": {"model_load": 10.0, "warmup_total": 8.0},
+            "warmup_graphs_captured": 4,
             "memory": {
                 "device_total_bytes": 32 * 1024**3,
                 "device_weights_bytes": 20 * 1024**3,
@@ -217,7 +221,7 @@ class _MockNInferServer:
                 }
             )
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "requests": {"active": self._active, "queued": 0, "completed": self.request_count},
             "memory": {"peak_kv_utilization": 0.25},
             "totals": dict(self.totals),
@@ -293,17 +297,21 @@ class _MockNInferServer:
             comp_toks = min(max_tokens, max(16, len(content.split()) + len(reasoning.split()) + 8))
             committed = max(1, comp_toks - 1)
             reas_toks = 12 if thinking else 0
-            drafted = 28
-            accepted = 26
-            spec_rounds = 4
+            if self.speculative_mode == "none":
+                drafted, accepted, spec_rounds = 0, 0, 0
+            else:
+                drafted, accepted = (28, 26) if self.request_count % 2 == 0 else (14, 7)
+                spec_rounds = 4
 
+            # A single decode step has latency but no consecutive commit interval.
+            rounds = spec_rounds or 1
             # Update aggregate counters & batch bucket.
             self.request_count += 1
             self.totals["computed_prefill_tokens"] += computed_toks
             self.totals["reused_prompt_tokens"] += cached_toks
             self.totals["committed_decode_tokens"] += committed
-            self.totals["decode_rounds"] += spec_rounds
-            self.totals["decode_row_rounds"] += spec_rounds * batch_now
+            self.totals["decode_rounds"] += rounds
+            self.totals["decode_row_rounds"] += rounds * batch_now
             self.totals["speculative_drafts_proposed"] += drafted
             self.totals["speculative_drafts_accepted"] += accepted
 
@@ -322,16 +330,16 @@ class _MockNInferServer:
                     "steady_ns": 0,
                 },
             )
-            b_entry["steps"] += spec_rounds
-            b_entry["rows"] += spec_rounds * batch_now
+            b_entry["steps"] += rounds
+            b_entry["rows"] += rounds * batch_now
             b_entry["committed_tokens"] += committed
             b_entry["drafted_tokens"] += drafted
             b_entry["accepted_tokens"] += accepted
-            b_entry["total_latency_ns"] += spec_rounds * 4_000_000
-            b_entry["busy_cadence_ns"] += spec_rounds * 4_200_000
-            b_entry["steady_steps"] += spec_rounds
-            b_entry["steady_tokens"] += committed
-            b_entry["steady_ns"] += spec_rounds * 4_200_000
+            b_entry["total_latency_ns"] += rounds * 4_000_000
+            b_entry["busy_cadence_ns"] += rounds * 4_200_000
+            b_entry["steady_steps"] += rounds - 1
+            b_entry["steady_tokens"] += committed if rounds > 1 else 0
+            b_entry["steady_ns"] += (rounds - 1) * 4_200_000
 
             # Stream SSE chunks using chunked transfer encoding.
             hdr = (
@@ -394,13 +402,13 @@ class _MockNInferServer:
                         "decode_tokens_per_second": committed * 1000.0 / 25.0,
                     },
                     "speculative": {
-                        "decode_rounds": spec_rounds,
+                        "decode_rounds": rounds,
                         "speculative_rounds": spec_rounds,
                         "drafted_tokens": drafted,
                         "accepted_tokens": accepted,
                         "fallback_steps": 0,
-                        "acceptance_rate": accepted / drafted,
-                        "tokens_per_round": 1.0 + accepted / spec_rounds,
+                        "acceptance_rate": accepted / drafted if drafted else 0.0,
+                        "tokens_per_round": 1.0 + accepted / spec_rounds if spec_rounds else 1.0,
                     },
                     "scheduling": {"preemptions": 0, "host_restores": 0},
                 }
@@ -540,6 +548,31 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
         audit_p = audit_stream_result(sr_preempt)
         self.assertTrue(audit_p["ok"])
 
+    async def test_no_drafts_or_steady_samples(self) -> None:
+        srv = _MockNInferServer()
+        srv.speculative_mode = "none"
+        await srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                rc = await run_cli_async([
+                    "--url", f"http://127.0.0.1:{srv.port}", "--suite", "context,batch,saturation",
+                    "--context-lengths", "1024", "--batch-sizes", "1", "--run-dir", tmp,
+                ])
+                self.assertEqual(rc, 0)
+                suites = json.loads((Path(tmp) / "results.json").read_text())["suites"]
+                point = suites["context"]["none"]["points"][0]
+                self.assertEqual(point["summary"]["valid_samples"], 1)
+                self.assertIsNone(point["summary"]["prefill_tokens_per_second_stddev"])
+                self.assertIsNone(point["summary"]["speculative_acceptance_rate_mean"])
+                self.assertEqual(suites["batch"]["mode"], "none")
+                wave = suites["saturation"]["waves"][0]
+                self.assertIsNone(wave["summary"]["wave_speculative_acceptance_rate"])
+                self.assertIsNone(wave["summary"]["steady_decode_tokens_per_second"])
+                self.assertAlmostEqual(wave["summary"]["step_latency_mean_ms"], 4.0)
+                self.assertGreater(wave["summary"]["aggregate_decode_tokens_per_second"], 0)
+        finally:
+            await srv.stop()
+
     async def test_full_end_to_end_external_cli_against_mock_server(self) -> None:
         srv = _MockNInferServer(max_context=32768, kv_peak=32768)
         await srv.start()
@@ -554,6 +587,8 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                         f"http://127.0.0.1:{srv.port}",
                         "--context-lengths",
                         "1024,65536",
+                        "--seeds",
+                        "2",
                         "--concurrency",
                         "1,2",
                         "--batch-sizes",
@@ -567,17 +602,27 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                 results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
                 report = (run_dir / "report.md").read_text(encoding="utf-8")
 
-                self.assertEqual(results["schema_version"], 1)
+                self.assertEqual(results["schema_version"], 2)
                 self.assertEqual(manifest["model_id"], "mock-qwen4")
 
                 # Context: 1024 ran cleanly, 65536 cleanly marked skipped_capacity.
                 ctx_pts = results["suites"]["context"]["spec"]["points"]
                 self.assertEqual(ctx_pts[0]["status"], "ok")
+                summary = ctx_pts[0]["summary"]
+                self.assertAlmostEqual(summary["speculative_acceptance_rate_mean"], (26 / 28 + 7 / 14) / 2)
+                self.assertGreater(summary["prefill_tokens_per_second_mean"], 0)
+                self.assertEqual(summary["server_ttft_ms_stddev"], 0.0)
+                self.assertIn("ngram_placement=`device`", report)
+                self.assertIn("graphs captured 4", report)
+                self.assertIn("prefix_cache=`True`", report)
                 self.assertEqual(ctx_pts[1]["status"], "skipped_capacity")
 
                 # Agentic: all 4 dev categories populated, multi-turn cache hit > 0.
                 ag = results["suites"]["agentic"]
+                self.assertTrue(ag["prefix_cache"])
                 self.assertEqual(len(ag["c1_by_category"]), 4)
+                run = ag["concurrency_runs"][0]
+                self.assertAlmostEqual(run["summary"]["wave_speculative_acceptance_rate"], 33 / 42)
                 self.assertGreater(ag["c1_multiturn_cache"]["followup_hit_rate"], 0.5)
                 self.assertEqual(len(ag["concurrency_runs"]), 2)
 

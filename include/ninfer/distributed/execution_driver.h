@@ -63,6 +63,12 @@ struct WorkerRuntimeSpec {
 [[nodiscard]] std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec);
 [[nodiscard]] WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes);
 
+// Local model loader duration excludes bootstrap, the world barrier and warmup.
+struct Rank0StartupReport {
+    double model_load_ms = 0.0;
+    model::ModelWarmupReport warmup{};
+};
+
 struct DistributedDriverConfig {
     model::ModelLoadOptions rank0_options{};
     std::string log_level           = "info";
@@ -155,6 +161,7 @@ public:
     [[nodiscard]] model::InboundDrainStatus
     pd_disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override;
 
+    [[nodiscard]] const Rank0StartupReport& rank0_startup() const noexcept;
     [[nodiscard]] model::ModelInstance* local_instance() noexcept;
     [[nodiscard]] const model::ModelInstance* local_instance() const noexcept;
     [[nodiscard]] const model::ExecutionTopology& topology() const noexcept;

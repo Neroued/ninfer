@@ -296,6 +296,52 @@ build_multimodal_hook(model::ModelInstance& instance) {
     };
 }
 
+void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntimeDescriptor& desc,
+                                const distributed::Rank0StartupReport& startup) {
+    boot.kv_quant             = desc.kv_quant_name;
+    boot.linear_state_dtype   = desc.linear_state_dtype_name;
+    boot.ngram_placement      = desc.ngram_placement_name;
+    boot.speculative_mode     = desc.speculative_mode_name;
+    boot.draft_tokens         = desc.draft_tokens;
+    boot.proposal_head        = desc.proposal_head_name;
+    boot.graph_enabled        = desc.graph_enabled;
+    boot.graph_buckets        = desc.model_spec.graph_buckets;
+    boot.overlap_enabled      = desc.enable_decode_overlap;
+    boot.prefix_cache         = desc.enable_prefix_cache;
+    boot.vision_enabled       = desc.vision_enabled;
+    boot.offload_moe_enabled  = desc.offload_moe_enabled;
+    boot.max_context_tokens   = desc.effective_max_context_tokens;
+    boot.prefill_chunk_tokens = desc.max_prefill_tokens;
+
+    const auto& mrep                = desc.memory_report;
+    boot.device_total_bytes         = mrep.physical_device_total;
+    boot.device_ceiling_bytes       = mrep.device_ceiling_bytes;
+    boot.device_weights_bytes       = mrep.zone1_weights_device;
+    boot.device_expert_cache_bytes  = mrep.zone1_expert_cache_device;
+    boot.device_workspace_bytes     = mrep.zone2_workspace_device;
+    boot.device_aux_bytes           = mrep.zone2_aux_and_meta_device + mrep.zone2_backend_staging_dev;
+    boot.device_vision_pool_bytes   = mrep.zone2_vision_output_device;
+    boot.device_comm_retained_bytes = mrep.comm_and_retained_device;
+    boot.device_arena_bytes         = mrep.zone3_device_bytes;
+    boot.device_warmup_growth_bytes = mrep.warmup_driver_growth_dev;
+    boot.device_free_post_boot_bytes =
+        mrep.post_warmup_reconciled ? mrep.final_device_available : mrep.initial_device_available;
+    boot.host_total_bytes           = mrep.physical_host_total;
+    boot.host_arena_bytes           = mrep.zone3_host_bytes;
+    boot.host_pinned_bytes          = mrep.tracked_host_total();
+    boot.host_free_post_boot_bytes  =
+        mrep.post_warmup_reconciled ? mrep.final_host_available : mrep.initial_host_available;
+    boot.kv_capacity_tokens_peak         = desc.kv_capacity_tokens_peak;
+    boot.kv_capacity_tokens_at_max_batch = desc.kv_capacity_tokens_at_max_batch;
+    boot.max_state_slots_peak            = desc.max_state_slots_peak;
+    boot.model_load_ms                   = startup.model_load_ms;
+    boot.warmup_total_ms                 = startup.warmup.total_ms;
+    boot.warmup_prefill_ms               = startup.warmup.prefill_ms;
+    boot.warmup_graph_ms                 = startup.warmup.decode_graph_ms;
+    boot.warmup_vision_ms                = startup.warmup.vision_ms;
+    boot.warmup_graphs_captured          = startup.warmup.graphs_captured;
+}
+
 bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOptions& opt,
                               distributed::DeploymentConfig* deployment) {
     const std::string_view arg = argv[i];

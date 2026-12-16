@@ -1654,7 +1654,7 @@ struct ServingRuntime::Impl {
             json::Writer w(out);
             w.begin_obj();
             w.key("schema_version");
-            w.val_u64(2);
+            w.val_u64(3);
             w.key("monotonic_ns");
             w.val_u64(now_ns);
             w.key("uptime_seconds");
@@ -1768,8 +1768,8 @@ struct ServingRuntime::Impl {
             w.val_f64(w10.average_batch);
             w.key("step_cadence_ms");
             w.val_f64(w10.step_cadence_ms);
-            w.key("speculative_acceptance");
-            w.val_f64(w10.speculative_acceptance);
+            w.key("speculative_acceptance_rate");
+            w.val_f64(w10.speculative_acceptance_rate);
             w.key("tokens_per_round");
             w.val_f64(w10.tokens_per_round);
             w.key("prefix_cache_hit_rate");

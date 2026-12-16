@@ -22,13 +22,18 @@ if(TARGET ninfer_qwen4)
 endif()
 ninfer_apply_warnings(ninfer_runtime)
 
+add_library(ninfer_bench_stats STATIC common/bench_stats.cpp)
+target_include_directories(ninfer_bench_stats PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ninfer_bench_stats PUBLIC ninfer_base)
+ninfer_apply_warnings(ninfer_bench_stats)
+
 if(TARGET ninfer_device)
   add_executable(ninfer-serve ninfer_serve_main.cpp)
   target_link_libraries(ninfer-serve PRIVATE ninfer_runtime ninfer_device)
   ninfer_apply_warnings(ninfer-serve)
 
   add_executable(ninfer-bench ninfer_bench_main.cpp)
-  target_link_libraries(ninfer-bench PRIVATE ninfer_runtime ninfer_device)
+  target_link_libraries(ninfer-bench PRIVATE ninfer_bench_stats ninfer_runtime ninfer_device)
   ninfer_apply_warnings(ninfer-bench)
 endif()
 

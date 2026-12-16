@@ -152,16 +152,16 @@ def _bucket_delta(before: dict[str, Any] | None, after: dict[str, Any] | None) -
         "accepted_tokens": accepted_tokens,
         "total_latency_ns": total_latency_ns,
         "busy_cadence_ns": busy_cadence_ns,
-        "step_latency_mean_ms": (total_latency_ns / 1e6 / steps) if steps > 0 else 0.0,
-        "step_cadence_ms": (busy_cadence_ns / 1e6 / steps) if steps > 0 else 0.0,
+        "step_latency_mean_ms": (total_latency_ns / 1e6 / steps) if steps > 0 else None,
+        "step_cadence_ms": (busy_cadence_ns / 1e6 / steps) if steps > 0 else None,
         "steady_steps": steady_steps,
         "steady_tokens": steady_tokens,
         "steady_seconds": steady_ns / 1e9,
-        "steady_cadence_ms": (steady_ns / 1e6 / steady_steps) if steady_steps > 0 else 0.0,
+        "steady_cadence_ms": (steady_ns / 1e6 / steady_steps) if steady_steps > 0 else None,
         "steady_decode_tokens_per_second": (
-            (steady_tokens * 1e9 / steady_ns) if steady_ns > 0 else 0.0
+            (steady_tokens * 1e9 / steady_ns) if steady_ns > 0 else None
         ),
-        "acceptance_rate": (accepted_tokens / drafted_tokens) if drafted_tokens > 0 else 0.0,
+        "speculative_acceptance_rate": (accepted_tokens / drafted_tokens) if drafted_tokens > 0 else None,
     }
 
 
@@ -206,10 +206,10 @@ def compute_stats_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[s
             "decode_row_rounds": decode_row_rounds,
             "speculative_drafts_proposed": drafted,
             "speculative_drafts_accepted": accepted,
-            "speculative_acceptance_rate": (accepted / drafted) if drafted > 0 else 0.0,
+            "speculative_acceptance_rate": (accepted / drafted) if drafted > 0 else None,
             "preemptions": _dt("preemptions"),
             "optimistic_rollbacks": _dt("optimistic_rollbacks"),
-            "average_batch": (decode_row_rounds / decode_rounds) if decode_rounds > 0 else 0.0,
+            "average_batch": (decode_row_rounds / decode_rounds) if decode_rounds > 0 else None,
         },
         "steps": {
             "prefill": _bucket_delta(bs.get("prefill"), as_.get("prefill")),

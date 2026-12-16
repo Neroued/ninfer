@@ -2297,7 +2297,7 @@ TEST_CASE("E2E: v2 Observability API (/stats, /v1/system/info, X-NInfer-Metrics,
     const auto info_r = http_call(port, "GET", "/v1/system/info");
     REQUIRE(info_r.status == 200);
     const auto info_doc = json::Doc::parse(info_r.body);
-    CHECK(info_doc.root().at("schema_version").as_u64() == 2U);
+    CHECK(info_doc.root().at("schema_version").as_u64() == 3U);
     CHECK(info_doc.root().ptr("/model/architecture").as_string() == "qwen4");
 
     // 2. Default OpenAI response omits ninfer_metrics and reports real reasoning_tokens!
@@ -2332,11 +2332,12 @@ TEST_CASE("E2E: v2 Observability API (/stats, /v1/system/info, X-NInfer-Metrics,
     CHECK(sse_metrics.body.find("\"ninfer_metrics\"") != std::string::npos);
     CHECK(sse_metrics.body.find("data: [DONE]") != std::string::npos);
 
-    // 4. GET /stats returns clean schema_version 2 with step cadence & steady decode buckets.
+    // 4. GET /stats returns step cadence & steady decode buckets.
     const auto stats_r = http_call(port, "GET", "/stats");
     REQUIRE(stats_r.status == 200);
     const auto sdoc = json::Doc::parse(stats_r.body);
-    CHECK(sdoc.root().at("schema_version").as_u64() == 2U);
+    CHECK(sdoc.root().at("schema_version").as_u64() == 3U);
+    CHECK(sdoc.root().ptr("/window_10s/speculative_acceptance_rate").is_number());
     CHECK(sdoc.root().ptr("/requests/completed").as_u64() == 3U);
     CHECK(sdoc.root().ptr("/steps/decode/steps").as_u64() > 0U);
     CHECK(sdoc.root().ptr("/steps/decode_by_batch").size() >= 1U);

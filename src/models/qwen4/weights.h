@@ -172,6 +172,7 @@ struct Qwen4Weights {
 
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept {
         auto bytes = static_cast<std::size_t>(device_loader.stats().device_capacity_bytes) +
+                     device_loader.aux_device_bytes() +
                      ple.nf4_luts_dev.size();
         for (const auto& buffer : expert_scales) bytes += buffer.size();
         return bytes;

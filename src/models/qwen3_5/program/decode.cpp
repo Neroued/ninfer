@@ -66,7 +66,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     auto* h_scfg    = reinterpret_cast<ops::SamplingConfig*>(pin + st.meta_layout.sampling_cfgs_off);
     auto* h_gmask   = reinterpret_cast<std::uint32_t*>(pin + st.meta_layout.grammar_masks_off);
 
-    if (!is_zero_src) { prepare_penalty_rows(cmd.work, cmd.flight_slot, exec); }
+    if (!is_zero_src) { prepare_penalty_rows(cmd.work, ctx.workspace, exec); }
 
     bool any_pen = false, any_ms = false, any_lp = false;
     std::int32_t max_top_lp_k = 0;

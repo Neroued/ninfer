@@ -118,7 +118,7 @@ Qwen4StepExecutor::Qwen4StepExecutor(Qwen4InstanceState& state)
             ple_dflash_cap_dev =
                 DeviceBuffer(st.config.device_id, std::max<std::size_t>(256U, df_bytes));
         }
-        if (st.weights.owns_embedding && st.config.enable_vision && st.model_cfg.vision.has_value()) {
+        if (st.vision_runner != nullptr) {
             const std::size_t vf_bytes =
                 static_cast<std::size_t>(st.max_step_tokens) * st.model_cfg.text.hidden_size * 2U;
             const std::size_t vc_bytes =
@@ -226,69 +226,10 @@ void Qwen4StepExecutor::pp_ctrl_broadcast_backward(Tensor& t, const ExecutionVie
 }
 
 void Qwen4StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                                             std::uint32_t flight_slot, const ExecutionView& exec) {
-    if (st.token_counts_dev.size() == 0U) { return; }
-    const auto phys_vocab_size = st.model_cfg.text.vocab_size;
-    const auto row_bytes       = std::size_t{phys_vocab_size} * sizeof(std::int32_t);
-    const auto in_vocab        = [&](TokenId tok) {
-        return tok >= 0 && static_cast<std::uint32_t>(tok) < st.public_vocab_size;
-    };
-    rebuilds_.clear();
-    std::size_t total_seed_tokens = 0U;
-
-    for (std::size_t idx = 0; idx < rows.size(); ++idx) {
-        const auto& w = rows[idx];
-        if (w.table_row >= static_cast<std::uint32_t>(max_active_seqs)) { continue; }
-        if (w.reset_penalties) { st.row_penalties_zeroed[w.table_row] = false; }
-        const bool has_pen = (w.sampling.presence_penalty != 0.0F ||
-                              w.sampling.frequency_penalty != 0.0F ||
-                              w.sampling.repetition_penalty != 1.0F);
-        if (!has_pen || st.row_penalties_zeroed[w.table_row]) { continue; }
-        const auto valid_cnt =
-            static_cast<std::size_t>(std::ranges::count_if(w.generated_tokens, in_vocab));
-        rebuilds_.push_back(common::PenaltyRowRebuild{
-            .table_row   = w.table_row,
-            .work_index  = idx,
-            .seed_offset = total_seed_tokens,
-            .seed_count  = valid_cnt,
-        });
-        total_seed_tokens += valid_cnt;
-        st.row_penalties_zeroed[w.table_row] = true;
-    }
-    if (rebuilds_.empty()) { return; }
-
-    DeviceBuffer* seed_dev = nullptr;
-    if (total_seed_tokens > 0U) {
-        const std::size_t slot =
-            flight_slot < st.slot_penalty_seed_pinned.size() ? flight_slot : 0U;
-        auto& pin              = st.slot_penalty_seed_pinned[slot];
-        auto& dev              = st.slot_penalty_seed_dev[slot];
-        const std::size_t need = total_seed_tokens * sizeof(std::int32_t);
-        if (pin.size() < need) { pin = PinnedHostBuffer(std::max(need, pin.size() * 2U)); }
-        if (dev.size() < need) {
-            dev = DeviceBuffer(st.config.device_id, std::max(need, dev.size() * 2U));
-        }
-        auto* dst = reinterpret_cast<std::int32_t*>(pin.data());
-        for (const auto& r : rebuilds_) {
-            if (r.seed_count == 0U) { continue; }
-            std::ranges::copy_if(rows[r.work_index].generated_tokens, dst + r.seed_offset,
-                                 in_vocab);
-        }
-        copy_bytes_async(dev.span().subspan(0, need), pin.span().subspan(0, need), exec);
-        seed_dev = &dev;
-    }
-
-    for (const auto& r : rebuilds_) {
-        const std::size_t row_off = static_cast<std::size_t>(r.table_row) * row_bytes;
-        zero_device_bytes_kernel_async(st.token_counts_dev.span().subspan(row_off, row_bytes), exec);
-        if (r.seed_count > 0U) {
-            Tensor ids_t(seed_dev->span().subspan(r.seed_offset * sizeof(std::int32_t),
-                                                  r.seed_count * sizeof(std::int32_t)),
-                         DType::I32, {static_cast<std::int32_t>(r.seed_count)});
-            Tensor row_t(st.token_counts_dev.span().subspan(row_off, row_bytes), DType::I32,
-                         {static_cast<std::int32_t>(phys_vocab_size)});
-            ops::increment_token_counts(ids_t, row_t, exec);
-        }
+                                             WorkspaceArena& ws, const ExecutionView& exec) {
+    if (st.penalty_seeds) {
+        st.penalty_seeds->prepare_penalty_rows(rows, st.token_counts_dev.span(),
+                                               st.row_penalties_zeroed, ws, exec);
     }
 }
 
@@ -389,7 +330,7 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
         }
     }
 
-    if (!is_zero_src) { prepare_penalty_rows(cmd.work, cmd.flight_slot, exec); }
+    if (!is_zero_src) { prepare_penalty_rows(cmd.work, ctx.workspace, exec); }
 
     Tensor tcnt_full(st.token_counts_dev.span(), DType::I32,
                      {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs});

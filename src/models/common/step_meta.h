@@ -1,9 +1,12 @@
 #pragma once
 
 #include "ninfer/core/buffer.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/ops/sampling.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -80,11 +83,32 @@ struct OutputStagingLayout {
                                                      std::int32_t top_lp_k) noexcept;
 };
 
-struct PenaltyRowRebuild {
-    std::uint32_t table_row = 0;
-    std::size_t work_index  = 0;
-    std::size_t seed_offset = 0;
-    std::size_t seed_count  = 0;
+class PenaltySeedStaging {
+public:
+    static constexpr std::size_t kChunkTokens = 16384;
+    static constexpr std::size_t kSlots = 2;
+    static constexpr std::size_t kChunkBytes = kChunkTokens * sizeof(std::int32_t);
+
+    PenaltySeedStaging(const DeviceContext& ctx, std::size_t max_rows,
+                       std::uint32_t token_domain, std::uint32_t row_width);
+
+    void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows, MemorySpan counts,
+                              std::vector<bool>& row_penalties_zeroed, WorkspaceArena& ws,
+                              const ExecutionView& exec);
+
+private:
+    struct Rebuild {
+        std::uint32_t table_row;
+        std::span<const TokenId> history;
+        std::size_t seed_count;
+    };
+    std::uint32_t token_domain_;
+    std::uint32_t row_width_;
+    std::vector<Rebuild> rebuilds_;
+    std::array<PinnedHostBuffer, kSlots> pinned_;
+    std::array<CompletionEvent, kSlots> events_;
+    std::array<bool, kSlots> slot_in_use_{};
+    std::size_t next_slot_ = 0;
 };
 
 struct AdpSlotPlan {

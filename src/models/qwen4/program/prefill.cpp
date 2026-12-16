@@ -82,7 +82,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         return StepSubmitStatus::Completed;
     }
 
-    prepare_penalty_rows(cmd.work, cmd.flight_slot, exec);
+    prepare_penalty_rows(cmd.work, ctx.workspace, exec);
 
     const bool use_adp = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
     std::vector<model::SequenceStepWork> active_work;
@@ -200,10 +200,10 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
                 const std::size_t fbytes = vis_chunk.history.features.bytes();
                 const std::size_t cbytes = vis_chunk.history.columns.bytes();
                 if (ple_vis_hist_dev.size() < fbytes) {
-                    ple_vis_hist_dev = DeviceBuffer(st.config.device_id, fbytes);
+                    throw std::logic_error("ple_vis_hist_dev exceeds planned capacity");
                 }
                 if (ple_vis_cols_dev.size() < cbytes) {
-                    ple_vis_cols_dev = DeviceBuffer(st.config.device_id, cbytes);
+                    throw std::logic_error("ple_vis_cols_dev exceeds planned capacity");
                 }
                 copy_bytes_async(ple_vis_hist_dev.span().subspan(0, fbytes),
                                  vis_chunk.history.features.const_memory_span(), exec);
@@ -235,10 +235,10 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
                     const std::size_t fbytes = vis_chunk.main.features.bytes();
                     const std::size_t cbytes = vis_chunk.main.columns.bytes();
                     if (ple_vis_main_dev.size() < fbytes) {
-                        ple_vis_main_dev = DeviceBuffer(st.config.device_id, fbytes);
+                        throw std::logic_error("ple_vis_main_dev exceeds planned capacity");
                     }
                     if (ple_vis_main_cols_dev.size() < cbytes) {
-                        ple_vis_main_cols_dev = DeviceBuffer(st.config.device_id, cbytes);
+                        throw std::logic_error("ple_vis_main_cols_dev exceeds planned capacity");
                     }
                     copy_bytes_async(ple_vis_main_dev.span().subspan(0, fbytes),
                                      vis_chunk.main.features.const_memory_span(), exec);
@@ -417,7 +417,9 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     const std::size_t vec_bytes = static_cast<std::size_t>(B_eff) * sizeof(std::int32_t);
     const std::size_t pack_bytes = 4U * vec_bytes;
     auto& samp_pin              = slot_ragged_samp_pinned[cmd.flight_slot];
-    if (samp_pin.size() < pack_bytes) { samp_pin = PinnedHostBuffer(pack_bytes); }
+    if (samp_pin.size() < pack_bytes) {
+        throw std::logic_error("ragged sampling metadata exceeds planned capacity");
+    }
     auto* p_base = reinterpret_cast<std::int32_t*>(samp_pin.data());
     std::memcpy(p_base + 0 * B_eff, h_samp_cols.data(), vec_bytes);
     std::memcpy(p_base + 1 * B_eff, h_samp_rows.data(), vec_bytes);

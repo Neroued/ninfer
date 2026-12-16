@@ -13,50 +13,6 @@
 
 namespace ninfer::models::qwen3_5 {
 
-VisionItemStore::VisionItemStore() : state_(std::make_shared<State>()) {}
-
-std::shared_ptr<void> VisionItemStore::insert_batch(std::vector<VisionHostEntry> entries,
-                                                    std::vector<std::uint64_t>& out_handles) {
-    out_handles.clear();
-    if (entries.empty()) { return {}; }
-    out_handles.reserve(entries.size());
-    {
-        std::lock_guard lk(state_->mu);
-        for (auto& ent : entries) {
-            const std::uint64_t h = state_->next_handle++;
-            state_->entries.emplace(h, std::make_shared<const VisionHostEntry>(std::move(ent)));
-            out_handles.push_back(h);
-        }
-    }
-    struct Guard {
-        std::weak_ptr<State> weak_state;
-        std::vector<std::uint64_t> handles;
-        Guard(std::weak_ptr<State> st, std::vector<std::uint64_t> hs)
-            : weak_state(std::move(st)), handles(std::move(hs)) {}
-        Guard(const Guard&)            = delete;
-        Guard& operator=(const Guard&) = delete;
-        ~Guard() {
-            if (auto st = weak_state.lock()) {
-                std::lock_guard lk(st->mu);
-                for (const std::uint64_t h : handles) { st->entries.erase(h); }
-            }
-        }
-    };
-    return std::make_shared<Guard>(state_, out_handles);
-}
-
-std::shared_ptr<const VisionHostEntry> VisionItemStore::find(std::uint64_t handle) const {
-    if (handle == 0U) { return {}; }
-    std::lock_guard lk(state_->mu);
-    auto it = state_->entries.find(handle);
-    return it == state_->entries.end() ? std::shared_ptr<const VisionHostEntry>{} : it->second;
-}
-
-std::size_t VisionItemStore::size() const {
-    std::lock_guard lk(state_->mu);
-    return state_->entries.size();
-}
-
 VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
     const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
@@ -213,150 +169,6 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     return out;
 }
 
-namespace {
-
-class Qwen35MultimodalPreprocessor final : public model::MultimodalPreprocessor {
-public:
-    Qwen35MultimodalPreprocessor(const Qwen35Config& model_cfg,
-                                 const Qwen35ContextLayout& ctx_layout,
-                                 std::shared_ptr<const text::Tokenizer> tok,
-                                 VisionItemStore& vision_store,
-                                 std::size_t media_cache_bytes,
-                                 std::uint32_t max_vision_unit_tokens)
-        : model_cfg_(model_cfg),
-          ctx_layout_(ctx_layout),
-          tok_(std::move(tok)),
-          vision_store_(vision_store),
-          media_cache_(media_cache_bytes),
-          options_hash_(model_cfg.vision.has_value()
-                            ? qwen::vision::hash_vision_options(*model_cfg.vision,
-                                                                model_cfg.vision_preprocessor)
-                            : Hash128{}),
-          max_unit_tokens_(max_vision_unit_tokens) {}
-
-    model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
-        model::MultimodalExpandResult result{};
-        const auto placeholders = qwen::vision::locate_media(input);
-        if (input.media.empty()) { return result; }
-        if (!model_cfg_.vision) { throw std::invalid_argument("Qwen35: missing vision config"); }
-        const auto& vcfg  = *model_cfg_.vision;
-        const auto& vopts = model_cfg_.vision_preprocessor;
-        const std::uint32_t m2 = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
-
-        auto [prompt, encoded, content_hashes, items, grid_meta] =
-            qwen::vision::prepare_media_prompt(input, placeholders, *tok_, media_cache_, vcfg,
-                                               vopts, options_hash_, max_unit_tokens_);
-        const auto semantic_count = input.semantic_byte_boundaries.size();
-        const std::uint32_t bt = std::max(1U, ctx_layout_.compiled.block_tokens);
-        std::vector<TokenId> expanded;
-        std::vector<context::MultimodalTag> tags;
-        std::vector<model::MultimodalSliceRef> slices;
-        std::vector<qwen::vision::MediaTokenRun> runs;
-        std::vector<std::size_t> expanded_ends;
-        expanded_ends.reserve(prompt.units.size());
-        std::size_t cursor = 0;
-        for (std::size_t i = 0; i < prompt.units.size(); ++i) {
-            const auto& ph   = prompt.units[i];
-            const auto t     = ph.temporal_index;
-            const auto begin = encoded.boundaries[semantic_count + 2 * i].exact_frontier;
-            const auto end   = encoded.boundaries[semantic_count + 2 * i + 1].exact_frontier;
-            if (!begin || !end || *end != *begin + 1) {
-                throw std::invalid_argument("Qwen3.5 media pad must encode as one token");
-            }
-            expanded.insert(expanded.end(), encoded.input_ids.begin() + cursor,
-                            encoded.input_ids.begin() + *begin);
-            cursor = *end;
-
-            const auto& item                   = grid_meta[ph.media_index];
-            const std::uint32_t frame_features = item.grid.patches_per_frame() / m2;
-            const std::uint32_t unit_beg       = static_cast<std::uint32_t>(expanded.size());
-            const Hash128 content              = content_hashes[ph.media_index];
-            if (t == 0U) { tags.push_back(context::MultimodalTag{unit_beg / bt, content}); }
-            expanded.insert(expanded.end(), frame_features, encoded.input_ids[*begin]);
-            expanded_ends.push_back(expanded.size());
-
-            Hasher128 kh;
-            kh.update(std::string_view("qwen35.vis.unit.v1"));
-            kh.update_value(content.lo);
-            kh.update_value(content.hi);
-            kh.update_value(static_cast<std::uint32_t>(item.modality));
-            kh.update_value(options_hash_.lo);
-            kh.update_value(options_hash_.hi);
-            kh.update_value(t);
-            const Hash128 unit_key = kh.finish();
-
-            runs.push_back({unit_beg, frame_features,
-                            static_cast<std::uint32_t>(ph.media_index), t});
-            slices.push_back(model::MultimodalSliceRef{
-                .media_handle   = 0,
-                .cache_key      = unit_key,
-                .temporal_index = t,
-                .token_position = unit_beg,
-                .token_count    = frame_features,
-                .grid_t         = 1U,
-                .grid_h         = static_cast<std::uint32_t>(item.grid.height),
-                .grid_w         = static_cast<std::uint32_t>(item.grid.width),
-            });
-        }
-        expanded.insert(expanded.end(), encoded.input_ids.begin() + cursor, encoded.input_ids.end());
-
-        result.semantic_token_boundaries.reserve(semantic_count);
-        for (std::size_t i = 0; i < semantic_count; ++i) {
-            const auto& b       = encoded.boundaries[i];
-            const auto frontier = b.exact_frontier.value_or(b.stable_frontier);
-            auto mapped         = frontier;
-            for (std::size_t j = 0; j < prompt.units.size(); ++j) {
-                const auto end = *encoded.boundaries[semantic_count + 2 * j + 1].exact_frontier;
-                if (end > frontier) break;
-                mapped = expanded_ends[j] + (frontier - end);
-            }
-            result.semantic_token_boundaries.push_back(static_cast<std::uint32_t>(mapped));
-        }
-
-        // 4. Compute 3D M-RoPE positions & attach zero-copy shared_ptr items to VisionItemStore.
-        const auto mrope = qwen::vision::compute_mrope_positions(
-            static_cast<std::uint32_t>(expanded.size()), grid_meta, runs, vcfg);
-
-        std::vector<VisionHostEntry> host_entries;
-        host_entries.reserve(slices.size() + 1U);
-        for (std::size_t i = 0; i < slices.size(); ++i) {
-            VisionHostEntry ent{};
-            ent.item = items[runs[i].item_index];
-            host_entries.push_back(std::move(ent));
-        }
-        {
-            VisionHostEntry mrope_ent{};
-            mrope_ent.mrope_positions = std::move(mrope.positions);
-            mrope_ent.seq_len         = static_cast<std::uint32_t>(expanded.size());
-            host_entries.push_back(std::move(mrope_ent));
-        }
-        std::vector<std::uint64_t> handles;
-        result.host_guard = vision_store_.insert_batch(std::move(host_entries), handles);
-        for (std::size_t i = 0; i < slices.size(); ++i) {
-            slices[i].media_handle = handles[i];
-        }
-        const std::uint64_t mrope_handle = handles.back();
-
-        result.expanded_tokens = std::move(expanded);
-        result.mm_tags         = std::move(tags);
-        result.slices          = std::move(slices);
-        result.mrope           = model::MRopeDelta{
-            mrope.rope_delta, mrope.rope_delta, mrope.rope_delta, true, mrope_handle};
-        return result;
-    }
-
-private:
-    const Qwen35Config& model_cfg_;
-    const Qwen35ContextLayout& ctx_layout_;
-    std::shared_ptr<const text::Tokenizer> tok_;
-    VisionItemStore& vision_store_;
-    qwen::vision::MediaPreprocessCache media_cache_;
-    Hash128 options_hash_{};
-    std::uint32_t max_unit_tokens_ = 0U;
-};
-
-} // namespace
-
 std::unique_ptr<model::MultimodalPreprocessor>
 make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     const Qwen35ContextLayout& ctx_layout,
@@ -364,9 +176,10 @@ make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     VisionItemStore& vision_store,
                                     std::size_t media_cache_bytes,
                                     std::uint32_t max_vision_unit_tokens) {
-    return std::make_unique<Qwen35MultimodalPreprocessor>(model_cfg, ctx_layout, std::move(tok),
-                                                          vision_store, media_cache_bytes,
-                                                          max_vision_unit_tokens);
+    return std::make_unique<qwen::vision::VisionPreprocessor>(
+        model_cfg.vision.value(), model_cfg.vision_preprocessor,
+        std::max(1U, ctx_layout.compiled.block_tokens), std::move(tok), vision_store,
+        media_cache_bytes, max_vision_unit_tokens, "qwen35.vis.unit.v1");
 }
 
 } // namespace ninfer::models::qwen3_5

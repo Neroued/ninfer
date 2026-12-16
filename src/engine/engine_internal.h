@@ -107,7 +107,6 @@ struct EngineCore::Impl {
         std::optional<std::uint32_t> rewrite_recovery_frontier;
         model::MRopeDelta mrope{};
         std::shared_ptr<void> multimodal_host_guard{};
-        std::shared_ptr<void> vision_replay_guard{};
         bool penalties_reset_pending        = true;
         std::uint32_t max_output_tokens     = 0;
         model::SamplingConfig sampling{};

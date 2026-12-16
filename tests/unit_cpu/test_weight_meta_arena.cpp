@@ -888,9 +888,9 @@ TEST_CASE("Vision preparation charges shared live bytes and stops before acquiri
     const VisionConfig config;
     const VisionPreprocessorOptions options;
     const auto ref   = preprocess_image_bytes(decode_media_uri(png), config, options);
-    const auto bytes = ref.patches_bf16.size() * sizeof(std::uint16_t);
+    const auto bytes = decode_media_uri(png).size();
     REQUIRE(bytes > 0);
-    MediaPreprocessCache cache(bytes * 2);
+    MediaMetaCache cache;
     const std::array inputs{model::MediaInput{"image", png},
                             model::MediaInput{"image", "data:;base64,!"}};
     const model::MultimodalExpandInput request{"aa<|image_pad|><|image_pad|>", inputs};

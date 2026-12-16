@@ -27,6 +27,7 @@ struct VisionGrid {
     [[nodiscard]] std::uint32_t patches_per_frame() const noexcept {
         return static_cast<std::uint32_t>(height * width);
     }
+
     [[nodiscard]] std::uint32_t total_patches() const noexcept {
         return static_cast<std::uint32_t>(temporal) * patches_per_frame();
     }
@@ -66,7 +67,8 @@ locate_media(const model::MultimodalExpandInput& input);
                                                 std::span<const PreparedVisionItem> items);
 
 struct VisionEncoderBatch {
-    // Non-owning views into PreparedVisionItem::patches_bf16 (caller keeps items alive during encode).
+    // Non-owning views into PreparedVisionItem::patches_bf16 (caller keeps items alive during
+    // encode).
     std::vector<ConstMemorySpan> patch_spans;
     std::vector<std::int32_t> positions;        // Axis-major [patches, 2]: all y then all x
     std::vector<std::int32_t> position_indices; // [4, patches] (4 corners per patch)
@@ -92,44 +94,51 @@ struct MropePositions {
 [[nodiscard]] std::vector<std::uint8_t>
 decode_media_uri(std::string_view uri, const media::MediaAcquirePolicy& policy = {});
 
-[[nodiscard]] PreparedVisionItem
-preprocess_image_bytes(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
-                       const VisionPreprocessorOptions& opts = {},
-                       const media::decode::Policy& policy   = {});
+[[nodiscard]] PreparedVisionItem preprocess_image_bytes(std::span<const std::uint8_t> bytes,
+                                                        const VisionConfig& cfg,
+                                                        const VisionPreprocessorOptions& opts = {},
+                                                        const media::decode::Policy& policy   = {});
 
-[[nodiscard]] PreparedVisionItem
-preprocess_video_bytes(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
-                       const VisionPreprocessorOptions& opts = {},
-                       const media::decode::Policy& policy   = {});
+[[nodiscard]] PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
+                                                        const VisionConfig& cfg,
+                                                        const VisionPreprocessorOptions& opts = {},
+                                                        const media::decode::Policy& policy   = {});
 
 struct InspectedMediaMeta {
     PreparedVisionItem layout; // Geometry and timestamps only
     media::decode::VideoInfo video;
 };
 
-[[nodiscard]] InspectedMediaMeta
-inspect_video_meta(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
-                   const VisionPreprocessorOptions& opts = {},
-                   const media::decode::Policy& policy = {});
+[[nodiscard]] InspectedMediaMeta inspect_image_meta(std::span<const std::uint8_t> bytes,
+                                                    const VisionConfig& cfg,
+                                                    const VisionPreprocessorOptions& opts = {},
+                                                    const media::decode::Policy& policy   = {});
 
-[[nodiscard]] PreparedVisionItem
-preprocess_video_units(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
-                       const InspectedMediaMeta& meta, std::size_t begin, std::size_t end,
-                       const media::decode::Policy& policy = {});
+[[nodiscard]] InspectedMediaMeta inspect_video_meta(std::span<const std::uint8_t> bytes,
+                                                    const VisionConfig& cfg,
+                                                    const VisionPreprocessorOptions& opts = {},
+                                                    const media::decode::Policy& policy   = {});
+
+void stream_video_units(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
+                        const InspectedMediaMeta& meta, std::size_t begin, std::size_t end,
+                        const media::decode::Policy& policy,
+                        const std::function<void(PreparedVisionItem)>& consume);
 
 // Builds a zero-copy VisionEncoderBatch for one temporal unit (frame-pair) of `item`.
-[[nodiscard]] VisionEncoderBatch
-build_unit_encoder_batch(const PreparedVisionItem& item, std::uint32_t temporal_index,
-                         const VisionConfig& cfg);
+[[nodiscard]] VisionEncoderBatch build_unit_encoder_batch(const PreparedVisionItem& item,
+                                                          std::uint32_t temporal_index,
+                                                          const VisionConfig& cfg);
 
-// Builds one or more bounded zero-copy VisionEncoderBatches whose feature counts each fit <= max_features_per_batch.
+// Builds one or more bounded zero-copy VisionEncoderBatches whose feature counts each fit <=
+// max_features_per_batch.
 [[nodiscard]] std::vector<VisionEncoderBatch>
 build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionConfig& cfg,
                       std::uint32_t max_features_per_batch = 16384);
 
 // Computes exact Qwen3.5 3D M-RoPE positions [3, seq_len] and rope_delta.
-[[nodiscard]] MropePositions
-compute_mrope_positions(std::uint32_t seq_len, std::span<const PreparedVisionItem> items,
-                        std::span<const MediaTokenRun> runs, const VisionConfig& cfg);
+[[nodiscard]] MropePositions compute_mrope_positions(std::uint32_t seq_len,
+                                                     std::span<const PreparedVisionItem> items,
+                                                     std::span<const MediaTokenRun> runs,
+                                                     const VisionConfig& cfg);
 
 } // namespace ninfer::models::qwen::vision

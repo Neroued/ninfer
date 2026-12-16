@@ -241,11 +241,11 @@ TEST_CASE("Vision cache identity follows file bytes and preprocessing options") 
     const auto changed = read_media_snapshot(path.string());
     std::filesystem::remove(path);
     const auto alias = read_media_snapshot("data:;base64,YWJj");
-    CHECK(file.content_hash == alias.content_hash);
-    CHECK(changed.content_hash != file.content_hash);
+    CHECK(file == alias);
+    CHECK(changed->content_hash != file->content_hash);
     MediaPreprocessCache cache;
-    const auto get = [&](const MediaSnapshot& snapshot, VisionPreprocessorOptions opts = {}) {
-        return cache.get_or_build({snapshot.content_hash, MediaModality::Image,
+    const auto get = [&](const auto& snapshot, VisionPreprocessorOptions opts = {}) {
+        return cache.get_or_build({snapshot->content_hash, MediaModality::Image,
                                    hash_vision_options(VisionConfig{}, opts)},
                                   [] { return PreparedVisionItem{}; });
     };

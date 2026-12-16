@@ -288,6 +288,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
             placeholders.push_back(model::MediaPlaceholder{
                 mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
         }
+        auto* prep = media::VisionPreparation::current();
         model::MultimodalExpandInput exp_in{
             .rendered_prompt          = prepared.rendered_prompt,
             .media                    = inputs,
@@ -295,6 +296,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
             .placeholders             = placeholders,
             .semantic_byte_boundaries = prepared.semantic_byte_boundaries,
             .segment_boundaries       = prepared.segment_boundaries,
+            .count_only               = prep && prep->count_only,
         };
         auto res                = mm->expand(exp_in);
         prepared.token_ids      = std::move(res.expanded_tokens);
@@ -311,10 +313,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
         }
         rspec.multimodal_slices     = std::move(res.slices);
         rspec.mrope                 = res.mrope;
-        if (auto* prep = media::VisionPreparation::current())
-            rspec.multimodal_host_guard = prep->bind(std::move(res.host_guard));
-        else
-            rspec.multimodal_host_guard = std::move(res.host_guard);
+        rspec.multimodal_host_guard = std::move(res.host_guard);
     };
 }
 

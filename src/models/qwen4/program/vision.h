@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/qwen/vision/media_cache.h"
 #include "common/vision/output_pool.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/model/multimodal.h"
@@ -15,23 +16,8 @@ namespace ninfer::models::qwen4 {
 [[nodiscard]] std::shared_ptr<const text::Tokenizer>
 make_qwen4_tokenizer(const Qwen4Config& cfg, const EmbeddedResources& resources);
 
-struct VisionHostEntry {
-    std::shared_ptr<const qwen::vision::PreparedVisionItem> item;
-    std::vector<std::int32_t> mrope_positions; // Three contiguous axes over the full prompt
-};
-
-// Copies share the handle registry. A request owns its entries through the expansion guard.
-class VisionItemStore {
-public:
-    VisionItemStore();
-    [[nodiscard]] std::shared_ptr<void> insert_batch(std::vector<VisionHostEntry> entries,
-                                                     std::vector<std::uint64_t>& handles);
-    [[nodiscard]] std::shared_ptr<const VisionHostEntry> find(std::uint64_t handle) const;
-
-private:
-    struct State;
-    std::shared_ptr<State> state_;
-};
+using qwen::vision::VisionHostEntry;
+using qwen::vision::VisionItemStore;
 
 [[nodiscard]] std::shared_ptr<model::MultimodalPreprocessor>
 make_qwen4_multimodal_preprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,

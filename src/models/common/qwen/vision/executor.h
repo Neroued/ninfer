@@ -25,13 +25,17 @@ void encode_slices(std::span<const VisionSlice> slices, Tensor& features, const 
         const auto& sl = *slice.ref;
         const auto key =
             sl.cache_key == Hash128{} ? Hash128{sl.media_handle, sl.temporal_index} : sl.cache_key;
-        const bool whole = slice.count == sl.token_count;
-        auto target      = features.slice(1, dest, slice.count);
+        auto entry          = store.find(sl.media_handle);
+        const bool whole    = slice.count == sl.token_count;
+        const auto consumed = slice.start + slice.count;
+        bool release        = consumed == sl.token_count;
+        auto target         = features.slice(1, dest, slice.count);
         if (auto it = complete.find(key); it != complete.end()) {
             copy_bytes_async(
                 target.memory_span(),
                 features.slice(1, it->second + slice.start, slice.count).const_memory_span(), exec);
         } else if (auto hit = pool.lookup(key, slice.start, slice.count); !hit.blocks.empty()) {
+            release          = true;
             const auto block = pool.block_features();
             const auto bytes = pool.bytes_per_feature();
             for (std::uint32_t col = 0; col < slice.count;) {
@@ -44,10 +48,9 @@ void encode_slices(std::span<const VisionSlice> slices, Tensor& features, const 
                 col += n;
             }
         } else {
-            auto entry = store.find(sl.media_handle);
-            if (!entry || !entry->item) throw std::runtime_error("Expired vision handle");
-            const auto batch =
-                build_unit_encoder_batch(*entry->item, sl.temporal_index, encoder.config());
+            if (!entry) throw std::runtime_error("Expired vision handle");
+            auto unit        = entry->materialize_unit(sl.temporal_index);
+            const auto batch = build_unit_encoder_batch(*unit, 0, encoder.config());
             if (batch.features != sl.token_count)
                 throw std::invalid_argument("Feature count differs from media slice");
             auto scope = ws.scope();
@@ -59,13 +62,15 @@ void encode_slices(std::span<const VisionSlice> slices, Tensor& features, const 
                 copy_bytes_async(target.memory_span(),
                                  out.slice(1, slice.start, slice.count).const_memory_span(), exec);
             if (pool.total_blocks()) {
-                pool.store(key, sl.token_count, slice.start + slice.count,
-                           [&](MemorySpan dst, std::uint32_t start, std::uint32_t count) {
-                               copy_bytes_async(dst, out.slice(1, start, count).const_memory_span(),
-                                                exec);
-                           });
+                const bool stored = pool.store(
+                    key, sl.token_count, consumed,
+                    [&](MemorySpan dst, std::uint32_t start, std::uint32_t count) {
+                        copy_bytes_async(dst, out.slice(1, start, count).const_memory_span(), exec);
+                    });
+                release |= stored;
             }
         }
+        if (entry && release) entry->release_unit(sl.temporal_index);
         if (whole) complete.emplace(key, dest);
         dest += slice.count;
     }

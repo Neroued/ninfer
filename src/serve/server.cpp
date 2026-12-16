@@ -1880,8 +1880,8 @@ struct ServingRuntime::Impl {
     void expand_media(const protocol::CanonicalRequest& request, frontend::PreparedPrompt& prompt,
                       engine::RequestSpec& spec, bool count_only, std::function<bool()> cancelled) {
         media::VisionPreparation prep(
-            vision_budget, count_only ? 0 : config.engine.model_spec.max_context_tokens,
-            {.allow_local_files = false, .is_cancelled = std::move(cancelled)});
+            vision_budget, config.engine.model_spec.max_context_tokens,
+            {.allow_local_files = false, .is_cancelled = std::move(cancelled)}, count_only);
         config.multimodal_hook(request, prompt, spec);
         // The template identifies the last intact turn by ordinal. Its token offset
         // is meaningful only after the preprocessor has inserted all visual units.

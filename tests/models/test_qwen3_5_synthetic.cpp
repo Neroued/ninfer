@@ -2650,8 +2650,12 @@ struct SignedVision {
                 item->patches_bf16[4 * j * item->features_per_patch] =
                     f32_to_bf16(row == j ? 1 : -1);
             }
-            auto& entry = entries.emplace_back(positions_entry(coords[row]));
-            entry.item  = std::move(item);
+            auto& entry = entries.emplace_back(1, [item](auto, auto, const auto&) {
+                return std::vector<VisionHostEntry::Unit>{item};
+            });
+            auto positions = positions_entry(coords[row]);
+            entry.mrope_positions = std::move(positions.mrope_positions);
+            entry.seq_len = positions.seq_len;
         }
         guard = a.vision_store.insert_batch(std::move(entries), handles);
     }
@@ -2934,7 +2938,8 @@ TEST_CASE("Vision encoder preserves signed features across packed and chunked mu
         std::size_t offset = 0;
         for (int i = 0; i < 6; ++i) {
             const auto entry = state.vision_store.find(fixture.handles[i % 2]);
-            auto batch = qwen::vision::build_unit_encoder_batch(*entry->item, 0, encoder.config());
+            const auto unit = entry->materialize_unit(0);
+            auto batch = qwen::vision::build_unit_encoder_batch(*unit, 0, encoder.config());
             const auto patches = batch.patch_spans.front();
             batch.patch_spans = {patches.subspan(0, 514), patches.subspan(514, patches.bytes - 514)};
             const auto n = static_cast<std::int32_t>(batch.features);

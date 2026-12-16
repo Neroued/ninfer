@@ -914,3 +914,153 @@ def test_qwen4_dflash2_causal_and_q8_recipe(qwen4_checkpoint, tmp_path):
         }
         assert proposal_inputs == {"mtp/final_hidden", "dflash2/final_hidden"}
 
+
+def test_qwen4_ngram_table_override_q8_and_bf16(qwen4_checkpoint, tmp_path):
+    from tools.artifact.codecs.q8_paged import dequantize_q8_paged
+
+    source_tensors = load_file(qwen4_checkpoint / "model.safetensors")
+    q8_path = tmp_path / "ngram_q8.ninfer"
+    bf16_path = tmp_path / "ngram_bf16.ninfer"
+    base_path = tmp_path / "base.ninfer"
+
+    main(
+        [
+            "--model",
+            str(qwen4_checkpoint),
+            "--recipe",
+            "qwen4_35b_a3b_a16",
+            "--components",
+            "text",
+            "--device",
+            "cpu",
+            "--out",
+            str(base_path),
+        ]
+    )
+    main(
+        [
+            "--model",
+            str(qwen4_checkpoint),
+            "--recipe",
+            "qwen4_ngram_q8",
+            "--components",
+            "ngram_table",
+            "--device",
+            "cpu",
+            "--out",
+            str(q8_path),
+        ]
+    )
+    main(
+        [
+            "--model",
+            str(qwen4_checkpoint),
+            "--recipe",
+            "qwen4_ngram_bf16",
+            "--components",
+            "ngram_table",
+            "--device",
+            "cpu",
+            "--out",
+            str(bf16_path),
+        ]
+    )
+
+    with Artifact(base_path) as base_art:
+        base_controls = base_art.read_object(
+            base_art.directory.components["text"]["resources"]["ple_hash_controls"]
+        )
+
+    for path, expected_fmt, expected_layout in (
+        (q8_path, "q8_g32_fp16", "row_paged_g32_4k_v1"),
+        (bf16_path, "bf16", "contiguous_le_v1"),
+    ):
+        with Artifact(path) as art:
+            directory = art.directory
+            assert set(directory.components) == {"text"}
+            cfg = directory.components["text"]["config"]
+            assert cfg["architectures"] == ["NInferTableOverride"]
+            assert cfg["model_type"] == "ninfer_table_override"
+            assert cfg["override_kind"] == "ngram_table"
+            assert cfg["target_architecture"] == "Qwen4MoeForCausalLM"
+            assert cfg["target_model_type"] == "qwen4_moe_text"
+            assert cfg["ple_layer_ids"] == [1]
+            assert cfg["ple_shard_shape"] == [54, 128]
+            assert set(directory.bindings) == {"text/layers/1/ple/table"}
+            controls = art.read_object(
+                directory.components["text"]["resources"]["ple_hash_controls"]
+            )
+            assert controls == base_controls
+
+            objects = {o.id: o for o in directory.objects}
+            parts = binding_parts(directory.bindings["text/layers/1/ple/table"], objects)
+            assert len(parts) == 2
+            for shard_idx, (obj_id, _begin, _end) in enumerate(parts):
+                obj = objects[obj_id]
+                assert obj.format == expected_fmt
+                assert obj.layout == expected_layout
+                assert tuple(obj.shape) == (54, 128)
+                src = source_tensors[
+                    f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard_idx}.weight"
+                ]
+                raw = art.read_object(obj_id)
+                if expected_fmt == "bf16":
+                    decoded = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(54, 128)
+                    assert torch.equal(decoded, src)
+                else:
+                    decoded = dequantize_q8_paged(raw, (54, 128))
+                    src_f32 = src.float()
+                    snr_db = 10.0 * torch.log10(
+                        src_f32.pow(2).sum() / (src_f32 - decoded).pow(2).sum()
+                    ).item()
+                    assert snr_db > 44.0
+
+    # Guard rails: ngram_table cannot combine with other components or --proposal,
+    # and rejects dense Qwen4 without PLE.
+    with pytest.raises(ValueError, match="standalone override component"):
+        main(
+            [
+                "--model",
+                str(qwen4_checkpoint),
+                "--recipe",
+                "qwen4_ngram_q8",
+                "--components",
+                "text,ngram_table",
+                "--device",
+                "cpu",
+                "--out",
+                str(tmp_path / "bad1.ninfer"),
+            ]
+        )
+    with pytest.raises(ValueError, match="do not accept"):
+        main(
+            [
+                "--model",
+                str(qwen4_checkpoint),
+                "--recipe",
+                "qwen4_ngram_q8",
+                "--components",
+                "ngram_table",
+                "--proposal",
+                "--device",
+                "cpu",
+                "--out",
+                str(tmp_path / "bad2.ninfer"),
+            ]
+        )
+    make_dense_checkpoint(qwen4_checkpoint, "Qwen4ForCausalLM")
+    with pytest.raises(ValueError, match="requires exactly one PLE layer"):
+        main(
+            [
+                "--model",
+                str(qwen4_checkpoint),
+                "--recipe",
+                "qwen4_ngram_q8",
+                "--components",
+                "ngram_table",
+                "--device",
+                "cpu",
+                "--out",
+                str(tmp_path / "bad3.ninfer"),
+            ]
+        )

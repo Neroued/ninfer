@@ -157,12 +157,13 @@ struct ObservabilityOptions {
     bool gpu_timing = false;
 };
 
-enum class PlePlacement : std::uint8_t { Auto, Host, Disk };
+enum class PlePlacement : std::uint8_t { Auto, Device, Host, Disk };
 
 struct EngineOptions {
     ObservabilityOptions observability;
     std::optional<DeploymentOptions> deployment;
     std::filesystem::path artifact_path;
+    std::filesystem::path ngram_table_path;
     std::filesystem::path chat_template_path;
     std::size_t grammar_cache_bytes = 256ULL * 1024 * 1024;
     EnginePurpose purpose           = EnginePurpose::Generation;

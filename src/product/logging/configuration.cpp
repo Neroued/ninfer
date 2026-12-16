@@ -136,8 +136,22 @@ const char* resolved_ple_placement_name(ResolvedPlePlacement placement) {
 
 void log_ple_placement(spdlog::logger& logger, const LoadSummary& load) {
     if (!load.ple) return;
-    logger.info("PLE placement: {} ({})", resolved_ple_placement_name(load.ple->placement),
-                format_pretty_bytes(load.ple->table_bytes));
+    const auto& ple = *load.ple;
+    if (!ple.format.empty() && !ple.source.empty()) {
+        if (!ple.fallback_reason.empty()) {
+            logger.info("PLE placement: {} ({}, format={}, source={}, fallback={})",
+                        resolved_ple_placement_name(ple.placement),
+                        format_pretty_bytes(ple.table_bytes), ple.format, ple.source,
+                        ple.fallback_reason);
+        } else {
+            logger.info("PLE placement: {} ({}, format={}, source={})",
+                        resolved_ple_placement_name(ple.placement),
+                        format_pretty_bytes(ple.table_bytes), ple.format, ple.source);
+        }
+        return;
+    }
+    logger.info("PLE placement: {} ({})", resolved_ple_placement_name(ple.placement),
+                format_pretty_bytes(ple.table_bytes));
 }
 
 void log_resolved_configuration(spdlog::logger& logger, const EngineDescription& description) {

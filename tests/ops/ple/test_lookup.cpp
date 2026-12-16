@@ -3,10 +3,12 @@
 #include "cuda_fixture.h"
 #include "core/decode_graph.h"
 #include "core/nf4.h"
+#include "core/q8_row.h"
 #include "ninfer/ops/ple.h"
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <memory>
 #include <set>
 
@@ -382,6 +384,206 @@ int invalid_ragged() {
     local.back().decode.data = result.data;
     return failures + rejects(f.eos, f.before, f.hash);
 }
+
+struct MultiFormatShard {
+    std::uint32_t first, rows;
+    int width;
+    QType format;
+    QuantLayout layout;
+    std::vector<std::byte> bytes;
+    std::vector<std::uint16_t> expected_rows; // rows * width BF16 words
+    GuardedDeviceBuffer pages;
+
+    MultiFormatShard(std::uint32_t begin, std::uint32_t count, int number, int w, QType fmt,
+                     QuantLayout lay)
+        : first(begin), rows(count), width(w), format(fmt), layout(lay),
+          expected_rows(std::size_t(count) * w), pages(payload_size(count, w, fmt)) {
+        bytes.assign(payload_size(count, w, fmt), std::byte{0});
+        if (fmt == QType::Q8_G32_FP16) {
+            const int row_bytes     = w + (w / 32) * 2;
+            const int rows_per_page = 4096 / row_bytes;
+            const std::array<std::uint16_t, 8> scales{0x3c00, 0xbc00, 0x3555, 0x0001,
+                                                      0x0000, 0x8000, 0x4567, 0x2c00};
+            for (std::uint32_t r = 0; r < count; ++r) {
+                auto* dst =
+                    bytes.data() + (r / rows_per_page) * 4096 + (r % rows_per_page) * row_bytes;
+                for (int c = 0; c < w; ++c) {
+                    const auto code = static_cast<std::int8_t>(
+                        static_cast<int>((r * 73 + c * 29 + number * 17) % 256) - 128);
+                    dst[c] = static_cast<std::byte>(code);
+                }
+                for (int g = 0; g < w / 32; ++g) {
+                    const auto s = scales[(r + g + number) % scales.size()];
+                    std::memcpy(dst + w + g * 2, &s, 2);
+                }
+                // Make row element 0 negative zero when scale is 0x8000 or code==0 to test sign.
+                decode_q8_g32_row({dst, std::size_t(row_bytes)},
+                                  std::span(expected_rows).subspan(std::size_t(r) * w, w));
+            }
+        } else {
+            for (std::uint32_t r = 0; r < count; ++r) {
+                for (int c = 0; c < w; ++c) {
+                    std::uint16_t word =
+                        static_cast<std::uint16_t>(((r * 131 + c * 17 + number * 7) & 0x7eff) |
+                                                   (((r + c) & 1) ? 0x8000 : 0));
+                    if ((word & 0x7f80) == 0x7f80) word &= 0x7eff;
+                    expected_rows[std::size_t(r) * w + c] = word;
+                }
+            }
+            std::memcpy(bytes.data(), expected_rows.data(), bytes.size());
+        }
+        pages.copy_from_host(bytes.data(), bytes.size());
+    }
+
+    static std::size_t payload_size(std::uint32_t count, int w, QType fmt) {
+        if (fmt == QType::Q8_G32_FP16) {
+            const int row_bytes     = w + (w / 32) * 2;
+            const int rows_per_page = 4096 / row_bytes;
+            return ((std::size_t(count) + rows_per_page - 1) / rows_per_page) * 4096;
+        }
+        return std::size_t(count) * w * sizeof(std::uint16_t);
+    }
+
+    ops::PleEmbeddingShard view() const {
+        return {pages.span(), Tensor{}, first, rows, format, layout};
+    }
+
+    std::uint16_t at(std::uint32_t row, int feature) const {
+        return expected_rows[std::size_t(row - first) * width + feature];
+    }
+};
+
+int run_multiformat(int tokens, int batch, int partition, int width, QType fmt, QuantLayout lay,
+                    bool ragged_mode) {
+    Fixture f(tokens, batch, true, false, width);
+    std::vector<std::unique_ptr<MultiFormatShard>> table;
+    for (int i = 0; i < 128; ++i)
+        table.push_back(std::make_unique<MultiFormatShard>(i * 93, 93, i, width, fmt, lay));
+    std::vector<ops::PleEmbeddingShard> local;
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        const bool take = partition == 0 || (partition == 1 && i < table.size() / 2) ||
+                          (partition == 3 && i % 2 == 0);
+        if (take) local.push_back(table[i]->view());
+    }
+    const auto reference = [&]() {
+        std::vector<std::uint16_t> out(std::size_t(f.embedding) * f.t * f.b);
+        for (int row = 0; row < f.b; ++row)
+            for (int col = 0; col < f.valid[row]; ++col)
+                for (int h = 0; h < 16; ++h) {
+                    const auto index               = f.hash_for(h, col, row);
+                    const MultiFormatShard* owner  = nullptr;
+                    for (const auto& shard : local)
+                        if (std::uint64_t(index) >= shard.row_begin &&
+                            std::uint64_t(index) < std::uint64_t(shard.row_begin) + shard.rows) {
+                            for (const auto& candidate : table)
+                                if (candidate->first == shard.row_begin) owner = candidate.get();
+                            break;
+                        }
+                    if (owner)
+                        for (int c = 0; c < width; ++c)
+                            out[(std::size_t(row) * f.t + col) * f.embedding + h * width + c] =
+                                owner->at(index, c);
+                }
+        return out;
+    };
+    auto& device = cuda_environment().context;
+    int failures = 0;
+    if (!ragged_mode) {
+        DecodeGraphDefinition definition;
+        definition.capture(device.stream(), [&] {
+            ops::ngram_embedding_lookup(f.input, f.counts, f.before, f.hash, f.eos, local,
+                                        f.result, device.execution_view());
+        });
+        DecodeGraphExecutable graph;
+        graph.instantiate(definition);
+        for (int phase = 0; phase < 2; ++phase) {
+            f.reset(phase);
+            graph.launch(device.stream());
+            device.synchronize();
+            failures += verify_exact(
+                "multiformat lookup",
+                from_device<std::uint16_t>(f.output.data(), std::size_t(f.embedding) * f.t * f.b),
+                reference());
+        }
+    } else {
+        RaggedFixture ragged({1, 5, 37});
+        const int n = ragged.tokens(), rows = ragged.segments();
+        Fixture rf(37, rows, true, false, width);
+        GuardedDeviceBuffer ids(n * sizeof(int));
+        GuardedDeviceBuffer output(std::size_t(rf.embedding) * n * 2ULL);
+        Tensor input(ids.span(), DType::I32, {n});
+        Tensor result(output.span(), DType::BF16, {rf.embedding, n});
+        rf.reset(0);
+        rf.valid = ragged.lengths;
+        for (int s = 0; s < rows; ++s) {
+            rf.selected[s] = (rows - 1 - s) % rf.slots;
+            for (int t = 0; t < rf.valid[s]; ++t)
+                rf.ids[s * rf.stride + t] = t % 4 == 1 ? rf.eos : (t * 97 + s * 31) % 251;
+        }
+        const auto offsets    = rf.selected_offsets();
+        const auto packed_ids = ragged.pack(rf.ids, rf.stride, 1);
+        rf.d_selected.copy_from_host(offsets.data(), offsets.size() * sizeof(std::int64_t));
+        ids.copy_from_host(packed_ids.data(), packed_ids.size() * sizeof(int));
+        CUDA_CHECK(cudaMemset(output.data(), 0xa5, output.bytes()));
+        cuda_synchronize();
+        ops::ngram_embedding_lookup(input, ragged.view, rf.before, rf.hash, rf.eos, local, result,
+                                    device.execution_view());
+        device.synchronize();
+        std::vector<std::uint16_t> expected_dense(std::size_t(rf.embedding) * rf.t * rf.b);
+        for (int row = 0; row < rf.b; ++row)
+            for (int col = 0; col < rf.valid[row]; ++col)
+                for (int h = 0; h < 16; ++h) {
+                    const auto index              = rf.hash_for(h, col, row);
+                    const MultiFormatShard* owner = nullptr;
+                    for (const auto& shard : local)
+                        if (std::uint64_t(index) >= shard.row_begin &&
+                            std::uint64_t(index) < std::uint64_t(shard.row_begin) + shard.rows) {
+                            for (const auto& candidate : table)
+                                if (candidate->first == shard.row_begin) owner = candidate.get();
+                            break;
+                        }
+                    if (owner)
+                        for (int c = 0; c < width; ++c)
+                            expected_dense[(std::size_t(row) * rf.t + col) * rf.embedding +
+                                           h * width + c] = owner->at(index, c);
+                }
+        const auto expected = ragged.pack(expected_dense, rf.t, rf.embedding);
+        failures += verify_exact("multiformat ragged lookup",
+                                 from_device<std::uint16_t>(output.data(), expected.size()),
+                                 expected);
+    }
+    for (const auto& shard : table) failures += shard->pages.verify_guards("multiformat pages");
+    return failures + f.output.verify_guards("multiformat output");
+}
+
+int invalid_multiformat() {
+    Fixture f(1, 1, false, false, 128);
+    MultiFormatShard q8(0, 93, 0, 128, QType::Q8_G32_FP16, QuantLayout::RowPagedG32_4K);
+    MultiFormatShard bf16(93, 93, 1, 128, QType::BF16, QuantLayout::Contiguous);
+    const auto cuda    = cuda_environment().context.execution_view();
+    const auto rejects = [&](std::vector<ops::PleEmbeddingShard> views) {
+        try {
+            ops::ngram_embedding_lookup(f.input, f.counts, f.before, f.hash, f.eos, views, f.result,
+                                        cuda);
+        } catch (const std::invalid_argument&) { return 0; }
+        cuda_synchronize();
+        return 1;
+    };
+    int failures = rejects({q8.view(), bf16.view()}); // mixed formats
+    auto bad_q8  = q8.view();
+    bad_q8.decode = f.table[0]->decode_view; // non-empty decode on Q8
+    failures += rejects({bad_q8});
+    auto trunc_q8        = q8.view();
+    trunc_q8.pages.bytes = 4096; // 93 rows needs 4 pages (30/page)
+    failures += rejects({trunc_q8});
+    auto unaligned_q8 = q8.view();
+    unaligned_q8.pages = q8.pages.span().subspan(1);
+    failures += rejects({unaligned_q8});
+    auto bad_bf16         = bf16.view();
+    bad_bf16.pages.bytes -= 2; // truncated BF16
+    failures += rejects({bad_bf16});
+    return failures;
+}
 } // namespace
 
 void add_ple_lookup_cases(ninfer::test::OpSuite& suite) {
@@ -390,6 +592,45 @@ void add_ple_lookup_cases(ninfer::test::OpSuite& suite) {
               [] { return run(257, 1, 0, false, false, 128); });
     suite.add("ngram_embedding_lookup/w128/ragged",
               [] { return ragged_lookup({1, 5, 137}, true, false, 128); });
+    for (int width : {128, 160}) {
+        suite.add("ngram_embedding_lookup/q8/w" + std::to_string(width) + "/dense",
+                  [=] {
+                      return run_multiformat(6, 4, 0, width, QType::Q8_G32_FP16,
+                                             QuantLayout::RowPagedG32_4K, false);
+                  },
+                  {{"format", "q8"}, {"execution", "graph"}});
+        suite.add("ngram_embedding_lookup/q8/w" + std::to_string(width) + "/partial",
+                  [=] {
+                      return run_multiformat(17, 4, 3, width, QType::Q8_G32_FP16,
+                                             QuantLayout::RowPagedG32_4K, false);
+                  },
+                  {{"format", "q8"}, {"execution", "graph"}});
+        suite.add("ngram_embedding_lookup/q8/w" + std::to_string(width) + "/ragged",
+                  [=] {
+                      return run_multiformat(37, 3, 3, width, QType::Q8_G32_FP16,
+                                             QuantLayout::RowPagedG32_4K, true);
+                  },
+                  {{"format", "q8"}});
+        suite.add("ngram_embedding_lookup/bf16/w" + std::to_string(width) + "/dense",
+                  [=] {
+                      return run_multiformat(6, 4, 0, width, QType::BF16, QuantLayout::Contiguous,
+                                             false);
+                  },
+                  {{"format", "bf16"}, {"execution", "graph"}});
+        suite.add("ngram_embedding_lookup/bf16/w" + std::to_string(width) + "/partial",
+                  [=] {
+                      return run_multiformat(17, 4, 3, width, QType::BF16, QuantLayout::Contiguous,
+                                             false);
+                  },
+                  {{"format", "bf16"}, {"execution", "graph"}});
+        suite.add("ngram_embedding_lookup/bf16/w" + std::to_string(width) + "/ragged",
+                  [=] {
+                      return run_multiformat(37, 3, 3, width, QType::BF16, QuantLayout::Contiguous,
+                                             true);
+                  },
+                  {{"format", "bf16"}});
+    }
+    suite.add("ngram_embedding_lookup/multiformat/contract", invalid_multiformat);
     for (auto [t, b] :
          {std::pair{1, 1}, {1, 8}, {6, 4}, {7, 1}, {8, 1}, {9, 1}, {17, 8}, {128, 1}, {4096, 1}})
         for (int partition : {0, 1, 3, 4})

@@ -1,4 +1,5 @@
 #include "models/qwen4/startup.h"
+#include "artifact/formats.h"
 #include "core/nf4.h"
 #include "core/platform.h"
 #include "models/qwen4/ple/placement.h"
@@ -6,14 +7,37 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <set>
+
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "models/qwen4/parallel/startup.h"
 #endif
 
 namespace ninfer::models::qwen4 {
+namespace {
+
+std::optional<artifact::Reader> open_ple_override(const EngineOptions& options) {
+    if (options.ngram_table_path.empty()) return std::nullopt;
+    return artifact::Reader(options.ngram_table_path);
+}
+
+void merge_weight_format(std::vector<std::string>& formats, QType format) {
+    std::set<std::string> unique(formats.begin(), formats.end());
+    unique.emplace(artifact::format_name(format));
+    formats.assign(unique.begin(), unique.end());
+}
+
+} // namespace
+
 Startup::Startup(const artifact::Reader& definition_source, const artifact::Reader& rank_source,
                  const EngineOptions& options, Device device)
-    : reader_(rank_source), definition_(read_definition(definition_source, load_options(options))) {
+    : reader_(rank_source), ple_override_reader_(open_ple_override(options)),
+      definition_(read_definition(
+          definition_source, load_options(options),
+          ple_override_reader_ ? &*ple_override_reader_ : nullptr,
+          options.ngram_table_path.empty() ? std::string{}
+                                           : options.ngram_table_path.filename().string())) {
     if (options.deployment) {
         const auto parallel = plan_parallel(*definition_, *options.deployment);
         if (parallel.ranks.size() != 1)
@@ -23,7 +47,8 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
     disk_profile_ = execution::describe_model(*definition_);
-    auto resident = resolve_load(reader_, definition_, device);
+    auto resident =
+        resolve_load(reader_, definition_, device, {}, ple::Placement::Disk, {}, &ple_reader());
     if (definition_->config().text.ple) {
         auto with_placement = [&](ple::Placement placement) {
             auto profile           = std::make_shared<execution::ModelProfile>(*disk_profile_);
@@ -35,17 +60,20 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             host_table_bytes_ = ple::host::Table::memory_bytes(definition_->ple_parameters());
         }
         device_profile_  = with_placement(ple::Placement::Device);
-        auto device_plan = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
-        device_table_bytes_ = device_plan.materialization().device_capacity_bytes -
-                              resident.materialization().device_capacity_bytes +
-                              definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
+        auto device_plan = resolve_load(reader_, definition_, device, {}, ple::Placement::Device,
+                                        {}, &ple_reader());
+        device_table_bytes_ =
+            device_plan.device_capacity_bytes() - resident.device_capacity_bytes() +
+            definition_->ple_parameters().device_lut_bytes(
+                definition_->ple_parameters().shards.size());
     }
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
                            resident.materialization().host_capacity_bytes});
     offload_ = describe_moe_plan(*disk_profile_, options.moe);
     if (offload_) {
-        const auto host = resolve_load(reader_, definition_, device, Device::cpu());
+        const auto host = resolve_load(reader_, definition_, device, Device::cpu(),
+                                       ple::Placement::Disk, {}, &ple_reader());
         placements_.push_back({WeightPlacement::HostExperts,
                                host.materialization().device_capacity_bytes,
                                host.materialization().host_capacity_bytes});
@@ -68,8 +96,8 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
         const bool on_device = ple_placement == ple::Placement::Device;
         const bool on_disk   = ple_placement == ple::Placement::Disk;
         if (on_disk && !disk_table_)
-            disk_table_ =
-                std::make_shared<const ple::disk::Table>(reader_, definition_->ple_parameters());
+            disk_table_ = std::make_shared<const ple::disk::Table>(ple_reader(),
+                                                                   definition_->ple_parameters());
         const auto charge = on_device && !materialized ? device_table_bytes_ : 0;
         if (charge > available) return {};
         auto planned =
@@ -88,7 +116,10 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
 
     if (!definition_->config().text.ple) return try_plan(std::nullopt);
     if (materialized) return try_plan(materialized->ple_placement);
+    ple_fallback_reason_.clear();
     switch (options.ple_placement) {
+    case PlePlacement::Device:
+        return try_plan(ple::Placement::Device);
     case PlePlacement::Host:
         return try_plan(ple::Placement::Host);
     case PlePlacement::Disk:
@@ -99,7 +130,9 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
         if constexpr (NINFER_SHARED_PHYSICAL_MEMORY == 0) {
             try {
                 if (auto host = try_plan(ple::Placement::Host)) return host;
-            } catch (const ple::HostRamBudgetError&) {}
+            } catch (const ple::HostRamBudgetError& e) {
+                ple_fallback_reason_ = std::string("host->disk: ") + e.what();
+            }
         }
         return try_plan(ple::Placement::Disk);
     }
@@ -112,7 +145,7 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, const Ex
     auto resolved        = resolve_load(
         reader_, definition_, device.device(),
         plan.placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(), placement,
-        placement == ple::Placement::Disk ? disk_table_ : nullptr);
+        placement == ple::Placement::Disk ? disk_table_ : nullptr, &ple_reader());
     auto model = materialize_model(std::move(resolved), device, &observer);
     profile    = plan.sequence.profile;
     return model;
@@ -128,18 +161,25 @@ void Startup::check_host_weight_budget(const EngineOptions& options, std::size_t
 
 void Startup::describe_load(LoadSummary& summary, const ModelShard& model) const {
     const auto& table = model.ple_table();
+    if (std::holds_alternative<std::monostate>(table)) return;
+    const auto& params = model.definition().ple_parameters();
+    const auto fmt     = std::string(artifact::format_name(params.row.format));
+    const auto src     = std::string(model.definition().ple_source_name());
+    merge_weight_format(summary.weight_formats, params.row.format);
     if (const auto* host = std::get_if<ple::host::Table>(&table)) {
-        summary.ple = PleLoadSummary{ResolvedPlePlacement::Host, host->memory_bytes()};
+        summary.ple = PleLoadSummary{ResolvedPlePlacement::Host, host->memory_bytes(), fmt, src,
+                                     {}};
         summary.artifact_bytes_read += host->read_bytes();
-        summary.host_object_count += model.definition().ple_parameters().shards.size();
+        summary.host_object_count += params.shards.size();
     } else if (const auto* disk = std::get_if<std::shared_ptr<const ple::disk::Table>>(&table)) {
         std::uint64_t bytes = 0;
         for (const auto& shard : (*disk)->parameters().shards) bytes += shard.geometry.bytes;
-        summary.ple = PleLoadSummary{ResolvedPlePlacement::Disk, bytes};
+        summary.ple =
+            PleLoadSummary{ResolvedPlePlacement::Disk, bytes, fmt, src, ple_fallback_reason_};
     } else if (const auto* device = std::get_if<DevicePleTable>(&table)) {
         std::uint64_t bytes = device->decode.size();
         for (const auto& shard : device->shards) bytes += shard.pages.bytes;
-        summary.ple = PleLoadSummary{ResolvedPlePlacement::Device, bytes};
+        summary.ple = PleLoadSummary{ResolvedPlePlacement::Device, bytes, fmt, src, {}};
     }
 }
 
@@ -147,10 +187,13 @@ void Startup::describe_load(LoadSummary& summary, const ModelShard& model) const
 void describe_load(LoadSummary& summary, const ParallelStartup& startup) {
     if (!startup.definition()->config().text.ple) return;
     // All successfully prepared Qwen4 ranks jointly own disjoint Device PLE shards.
-    std::uint64_t bytes = 0;
-    for (const auto& shard : startup.definition()->ple_parameters().shards)
-        bytes += shard.geometry.matrix_scale_offset + sizeof(Nf4Bf16Lut);
-    summary.ple = PleLoadSummary{ResolvedPlePlacement::Device, bytes};
+    const auto& params  = startup.definition()->ple_parameters();
+    std::uint64_t bytes = params.device_lut_bytes(params.shards.size());
+    for (const auto& shard : params.shards) bytes += params.device_shard_bytes(shard);
+    merge_weight_format(summary.weight_formats, params.row.format);
+    summary.ple = PleLoadSummary{ResolvedPlePlacement::Device, bytes,
+                                 std::string(artifact::format_name(params.row.format)),
+                                 std::string(startup.definition()->ple_source_name()), {}};
 }
 #endif
 
@@ -192,9 +235,15 @@ Startup::Calibration Startup::calibrate(const execution::Parameters& parameters,
 }
 
 std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe,
-                              std::uint32_t chunk) {
+                              std::uint32_t chunk, std::optional<ple::Placement> ple_placement) {
     using Json    = nlohmann::json;
     const auto& c = model.config().text;
+    Json ple_json = nullptr;
+    if (c.ple) {
+        const auto& row = model.ple_parameters().row;
+        ple_json = Json{c.ple->layer,   c.ple->shards,   c.ple->rows_per_shard, c.ple->embedding,
+                        c.ple->row_width, row.format,    row.layout};
+    }
     Json facts{
         {"implementation", "qwen4-eager-2"},
         {"chunk", chunk},
@@ -207,9 +256,8 @@ std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe
           c.qsa.block_budget}},
         {"ffn", c.is_moe() ? "moe" : "dense"},
         {"output_gate_type", c.gdn.output_gate_type == GdnOutputGate::Sigmoid ? "sigmoid" : "silu"},
-        {"ple", c.ple ? Json{c.ple->layer, c.ple->shards, c.ple->rows_per_shard, c.ple->embedding,
-                             c.ple->row_width}
-                      : Json(nullptr)}};
+        {"ple", std::move(ple_json)}};
+    if (ple_placement) facts["ple_placement"] = static_cast<int>(*ple_placement);
     if (const auto& draft = model.config().draft)
         facts["draft_context"] = {draft->num_hidden_layers, draft->sliding_window.value(),
                                   draft->target_layer_ids, draft->is_causal};
@@ -244,7 +292,8 @@ std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe
 
 std::string Startup::prefill_signature(const ExecutionPreparation& preparation,
                                        std::uint32_t chunk) const {
-    return qwen4::prefill_signature(*definition_, preparation.experts.get(), chunk);
+    return qwen4::prefill_signature(*definition_, preparation.experts.get(), chunk,
+                                    preparation.ple_placement);
 }
 
 } // namespace ninfer::models::qwen4

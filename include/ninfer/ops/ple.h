@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/record_view.h"
+#include "core/weight.h"
 
 #include <array>
 #include <span>
@@ -22,30 +23,35 @@ struct NgramTokenTailView {
     ConstStateFieldView token_ids; // I32 [2] per record, oldest first; missing history is EOS.
 };
 
-struct Nf4EmbeddingShard {
+struct PleEmbeddingShard {
     ConstMemorySpan pages;
-    Tensor decode; // Contiguous BF16 [16,128], indexed by code then E4M3 scale byte.
+    Tensor decode; // Contiguous BF16 [16,128] for NF4; empty for Q8_G32_FP16 and BF16.
     std::uint32_t row_begin = 0, rows = 0;
+    QType format       = QType::NF4_G16_E4M3FN;
+    QuantLayout layout = QuantLayout::RowPagedG16_4K;
 };
+using Nf4EmbeddingShard = PleEmbeddingShard;
 
 /**
- * Concatenate sixteen exact NF4 row lookups into BF16 embedding [H,T,B].
+ * Concatenate sixteen exact n-gram row lookups into BF16 embedding [H,T,B].
  * For each live (t,b), x=token_ids[t,b], p is the preceding ID and o the ID before p;
  * IDs before t=0 come from before.token_ids[b][:]. If p==eos, replace o by eos.
  * All products/XOR use U64 wrap. Let u=x*m[0] XOR p*m[1], extended by XOR o*m[2] for heads
  * 8..15. Head h selects offsets[h] + positive_mod(signed_I64_bits(u), vocab_sizes[h]).
  * Each head contributes W=128 or W=160 features in head order, giving H=16*W. A row absent
  * from all shards contributes exact +0 words. Shards are a Host descriptor list of up to 128
- * disjoint, sorted global row ranges; they may cover only part of the table. Each positive
- * vocabulary and its offset fit the U32 row domain. eos and the consumed token IDs are nonnegative
- * I32.
+ * disjoint, sorted global row ranges sharing one format/layout; they may cover only part of the
+ * table. Each positive vocabulary and its offset fit the U32 row domain. eos and the consumed
+ * token IDs are nonnegative I32.
  *
- * Shard pages retain RowPagedG16_4K encoding. Each row holds W/2 low-even NF4 code bytes
- * followed by W/16 nonnegative E4M3 scale bytes (0..126). Each 4096-byte page holds
- * floor(4096/(9*W/16)) whole rows, with padding after the last row.
- * decode supplies the exact BF16 words for that shard, as prepared by make_nf4_bf16_lut().
- * The Op indexes these supplied words without floating-point arithmetic, preserving signed
- * zero. Exclusive row ownership permits combining partial outputs as packed I32/U32 words;
+ * Supported shard encodings:
+ * - NF4_G16_E4M3FN / RowPagedG16_4K: 4096-byte pages of floor(4096/(9*W/16)) rows (W/2 low-even
+ *   NF4 code bytes + W/16 nonnegative E4M3 scales); decode supplies the BF16 [16,128] LUT from
+ *   make_nf4_bf16_lut().
+ * - Q8_G32_FP16 / RowPagedG32_4K: 4096-byte pages of floor(4096/(W+W/16)) rows (W int8 codes +
+ *   W/32 finite FP16 scales), 4-byte aligned; decode is empty. Dequantizes via RNE to BF16.
+ * - BF16 / Contiguous: packed row-major BF16 rows of W words, 8-byte aligned; decode is empty.
+ * Exclusive row ownership permits combining partial outputs as packed I32/U32 words;
  * the Op itself performs no communication.
  *
  * T>0, B>=1. token_ids is Device I32 [T,B] with contiguous dimension zero and a
@@ -54,15 +60,15 @@ struct Nf4EmbeddingShard {
  * For n=valid_columns[b], 0<=n<=T; live rows select valid, naturally aligned records. Output is
  * contiguous, 16-byte-aligned BF16 [H,T,B]. Columns t>=n are exact +0 and read no token IDs or
  * tail. All storage belongs to execution.device(). The page span must cover all shard rows in
- * whole pages and decode is naturally aligned. Output overlaps no addressed input, page span or
- * decode table. Inputs are preserved. No state, frontier or count is changed. No workspace, hidden
- * allocation or Host readback is required. CUDA Graph replay consumes current Device IDs, tails and
- * metadata; descriptor and hash values are captured by value, and their referenced storage outlives
- * every consumer.
+ * whole pages (or full row bytes for Contiguous) and decode (if NF4) is naturally aligned. Output
+ * overlaps no addressed input, page span or decode table. Inputs are preserved. No state, frontier
+ * or count is changed. No workspace, hidden allocation or Host readback is required. CUDA Graph
+ * replay consumes current Device IDs, tails and metadata; descriptor and hash values are captured
+ * by value, and their referenced storage outlives every consumer.
  */
 void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
-                            std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
+                            std::int32_t eos, std::span<const PleEmbeddingShard> shards,
                             Tensor& embedding, CudaExecutionView execution);
 
 /**
@@ -291,7 +297,7 @@ void ple_state_extract(const ConstPleConvStateView& before, const PleConvRecordR
 // with a flat N-column token axis. Extraction publishes the complete segment's final history.
 void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
-                            std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
+                            std::int32_t eos, std::span<const PleEmbeddingShard> shards,
                             Tensor& embedding, CudaExecutionView execution);
 void ple_conv_add(const Tensor& residual, const Tensor& gated_value, const Tensor& kernel,
                   const RaggedSequenceView& ragged, const ConstPleConvStateView& before,

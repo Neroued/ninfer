@@ -2,6 +2,7 @@
 
 #include "core/buffer.h"
 #include "core/io/read_queue.h"
+#include "core/q8_row.h"
 
 #include <algorithm>
 #include <bit>
@@ -72,15 +73,35 @@ private:
     std::vector<std::uint32_t> slots_;
 };
 
-struct CacheEntry {
-    std::uint32_t row = none;
-    std::array<std::byte, kMaxRowBytes> bytes;
-};
-
-struct alignas(128) CacheSet {
-    std::array<CacheEntry, 4> ways;
+struct CacheSet {
+    std::array<std::uint32_t, 4> rows{none, none, none, none};
     std::uint32_t next = 0;
 };
+
+constexpr std::size_t align_up_16(std::size_t bytes) noexcept { return (bytes + 15) / 16 * 16; }
+
+void decode_row_bytes(RowGeometry geometry, std::span<const std::byte> encoded,
+                      const Nf4Bf16Lut* lut, std::span<std::uint16_t> output, bool validated) {
+    switch (geometry.format) {
+    case QType::NF4_G16_E4M3FN:
+        if (validated)
+            decode_nf4_row_validated(encoded, *lut, output);
+        else
+            decode_nf4_row(encoded, *lut, output);
+        break;
+    case QType::Q8_G32_FP16:
+        if (validated)
+            decode_q8_g32_row_validated(encoded, output);
+        else
+            decode_q8_g32_row(encoded, output);
+        break;
+    case QType::BF16:
+        std::memcpy(output.data(), encoded.data(), encoded.size());
+        break;
+    default:
+        throw std::logic_error("unsupported PLE Disk row format");
+    }
+}
 
 } // namespace
 
@@ -93,7 +114,6 @@ struct RowReader::Impl {
     struct Row {
         std::uint32_t id = 0, head = none, parts = 0, active = 0;
         const Nf4Bf16Lut* lut = nullptr;
-        std::array<std::byte, kMaxRowBytes> bytes;
         std::exception_ptr error;
         bool ready = false, abandoned = false, indexed = false;
     };
@@ -118,6 +138,8 @@ struct RowReader::Impl {
     };
 
     const Table& table;
+    RowGeometry row_geometry;
+    std::size_t encoded_row_bytes = 0, row_stride = 0;
     std::uint32_t owner_rows, part_capacity, read_bytes = 4096;
     std::vector<Owner> owners;
     std::vector<Target> targets;
@@ -129,6 +151,7 @@ struct RowReader::Impl {
     std::array<std::uint32_t, 2> queue_head{none, none}, queue_tail{none, none};
     Index row_index, page_index;
     std::vector<CacheSet> cache;
+    HostBuffer row_data, cache_data;
     std::vector<artifact::ReadSegment> segments;
     HostBuffer slab;
     std::vector<MemorySpan> buffers;
@@ -137,17 +160,20 @@ struct RowReader::Impl {
     std::unique_ptr<io::DirectReadQueue> queue;
 
     struct Layout {
+        RowGeometry row_geometry;
         std::uint32_t owners, owner_rows, rows, fragments, parts, depth;
-        std::size_t cache_sets, segments, alignment = 4096, read_bytes = 4096;
+        std::size_t encoded_row_bytes, row_stride, cache_sets, segments, alignment = 4096,
+                                                                         read_bytes = 4096;
 
         [[nodiscard]] std::size_t bytes() const {
             return sizeof(Impl) + owners * sizeof(Owner) +
-                   rows * (sizeof(Target) + sizeof(Row) + 3 * sizeof(std::uint32_t)) +
+                   rows * (sizeof(Target) + sizeof(Row) + 3 * sizeof(std::uint32_t) + row_stride) +
                    fragments * (sizeof(Fragment) + sizeof(Page) + sizeof(std::uint32_t)) +
                    (std::bit_ceil(std::size_t(rows) * 2) +
                     std::bit_ceil(std::size_t(fragments) * 2)) *
                        sizeof(std::uint32_t) +
-                   cache_sets * sizeof(CacheSet) + segments * sizeof(artifact::ReadSegment) +
+                   cache_sets * (sizeof(CacheSet) + 4 * row_stride) +
+                   segments * sizeof(artifact::ReadSegment) +
                    depth * (read_bytes + sizeof(MemorySpan) + sizeof(io::ReadCompletion) +
                             sizeof(std::uint32_t));
         }
@@ -156,18 +182,26 @@ struct RowReader::Impl {
     static Layout describe(TableGeometry table, std::uint32_t count, std::uint32_t per_owner,
                            std::uint32_t depth, std::size_t cache_bytes) {
         if (!table.row.supported() || !depth || depth > 65535 || !table.max_row_segments ||
-            !count || !per_owner || (cache_bytes && cache_bytes < sizeof(CacheSet)))
+            !count || !per_owner)
+            throw std::invalid_argument("invalid PLE row reader resources");
+        const auto encoded        = table.row.bytes();
+        const auto stride         = align_up_16(encoded);
+        const auto cache_set_size = sizeof(CacheSet) + 4 * stride;
+        if (cache_bytes && cache_bytes < cache_set_size)
             throw std::invalid_argument("invalid PLE row reader resources");
         // Later segments start at a V3 file's 4 KiB-aligned payload prefix. Only the
         // first segment can straddle a read page; each later segment is at most kMaxRowBytes.
         Layout out{
+            table.row,
             count,
             per_owner,
             capacity(std::uint64_t(count) * per_owner),
             0,
-            static_cast<std::uint32_t>(std::min(table.row.bytes(), table.max_row_segments + 1)),
+            static_cast<std::uint32_t>(std::min(encoded, table.max_row_segments + 1)),
             depth,
-            cache_bytes / sizeof(CacheSet),
+            encoded,
+            stride,
+            cache_bytes / cache_set_size,
             table.max_row_segments};
         out.fragments  = capacity(std::uint64_t(out.rows) * out.parts);
         out.alignment  = table.memory_alignment;
@@ -180,12 +214,17 @@ struct RowReader::Impl {
         : Impl(table, describe(table.geometry(), count, per_owner, depth, cache_bytes)) {}
 
     Impl(const Table& table, const Layout& layout)
-        : table(table), owner_rows(layout.owner_rows), part_capacity(layout.parts),
+        : table(table), row_geometry(layout.row_geometry),
+          encoded_row_bytes(layout.encoded_row_bytes), row_stride(layout.row_stride),
+          owner_rows(layout.owner_rows), part_capacity(layout.parts),
           read_bytes(layout.read_bytes), owners(layout.owners), targets(layout.rows),
           rows(layout.rows), fragments(layout.fragments), pages(layout.fragments),
           inflight(layout.depth, none), ready_rows(layout.rows), row_index(layout.rows),
-          page_index(layout.fragments), cache(layout.cache_sets), segments(layout.segments),
+          page_index(layout.fragments), cache(layout.cache_sets),
+          row_data(std::size_t(layout.rows) * layout.row_stride, 64), segments(layout.segments),
           completions(layout.depth) {
+        if (layout.cache_sets)
+            cache_data = HostBuffer(layout.cache_sets * 4 * layout.row_stride, 64);
         for (auto& owner : owners) owner.targets.reserve(owner_rows);
         free_rows.resize(rows.size());
         free_pages.resize(pages.size());
@@ -196,6 +235,23 @@ struct RowReader::Impl {
         for (std::uint32_t i = 0; i < layout.depth; ++i)
             buffers.push_back(slab.span().subspan(std::size_t(i) * read_bytes, read_bytes));
         queue = std::make_unique<io::DirectReadQueue>(table.files(), buffers, layout.depth);
+    }
+
+    std::byte* row_storage(std::uint32_t id) noexcept {
+        return static_cast<std::byte*>(row_data.data()) + std::size_t(id) * row_stride;
+    }
+
+    const std::byte* row_storage(std::uint32_t id) const noexcept {
+        return static_cast<const std::byte*>(row_data.data()) + std::size_t(id) * row_stride;
+    }
+
+    std::byte* cache_storage(std::size_t set_index, std::size_t way) noexcept {
+        return static_cast<std::byte*>(cache_data.data()) + (set_index * 4 + way) * row_stride;
+    }
+
+    const std::byte* cache_storage(std::size_t set_index, std::size_t way) const noexcept {
+        return static_cast<const std::byte*>(cache_data.data()) +
+               (set_index * 4 + way) * row_stride;
     }
 
     Owner& owner(std::uint32_t id) {
@@ -251,21 +307,25 @@ struct RowReader::Impl {
         return false;
     }
 
-    const CacheEntry* cached(std::uint32_t row) const {
+    const std::byte* cached(std::uint32_t row) const {
         if (cache.empty()) return nullptr;
-        for (const auto& entry : cache[mix(row) % cache.size()].ways)
-            if (entry.row == row) return &entry;
+        const auto set_index = mix(row) % cache.size();
+        const auto& set      = cache[set_index];
+        for (std::size_t w = 0; w < set.rows.size(); ++w)
+            if (set.rows[w] == row) return cache_storage(set_index, w);
         return nullptr;
     }
 
-    void cache_row(const Row& row) {
+    void cache_row(std::uint32_t id) {
         if (cache.empty()) return;
-        auto& set = cache[mix(row.id) % cache.size()];
-        for (auto& entry : set.ways)
-            if (entry.row == row.id) return;
-        auto& entry = set.ways[set.next++ % set.ways.size()];
-        entry.row   = row.id;
-        entry.bytes = row.bytes;
+        const auto row_id    = rows[id].id;
+        const auto set_index = mix(row_id) % cache.size();
+        auto& set            = cache[set_index];
+        for (auto existing : set.rows)
+            if (existing == row_id) return;
+        const auto way = set.next++ % set.rows.size();
+        set.rows[way]  = row_id;
+        std::memcpy(cache_storage(set_index, way), row_storage(id), encoded_row_bytes);
     }
 
     void unindex(std::uint32_t id) {
@@ -290,7 +350,7 @@ struct RowReader::Impl {
                                       : std::make_exception_ptr(std::runtime_error(
                                             "PLE read ended before required row bytes"));
             } else {
-                std::memcpy(row.bytes.data() + f.row_offset, data + f.page_offset, f.bytes);
+                std::memcpy(row_storage(f.row) + f.row_offset, data + f.page_offset, f.bytes);
             }
             if (--row.parts == 0) ready_rows[ready_end++ % ready_rows.size()] = f.row;
             f.page = none;
@@ -307,9 +367,9 @@ struct RowReader::Impl {
         const auto decoded = std::span(scratch).first(table.parameters().row.elements);
         if (!row.abandoned && !row.error) {
             try {
-                decode_nf4_row(std::span(row.bytes).first(table.parameters().row.bytes()), *row.lut,
-                               decoded);
-                cache_row(row);
+                decode_row_bytes(row_geometry, {row_storage(id), encoded_row_bytes}, row.lut,
+                                 decoded, false);
+                cache_row(id);
             } catch (...) { row.error = std::current_exception(); }
         }
         if (row.error || row.abandoned) unindex(id);
@@ -414,7 +474,7 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
         row.indexed       = true;
         p.row_index.insert(mix(row_id), id);
         if (const auto* hit = p.cached(row_id)) {
-            row.bytes = hit->bytes;
+            std::memcpy(p.row_storage(id), hit, p.encoded_row_bytes);
             row.ready = true;
             ++p.stats.cache_hits;
         } else {
@@ -477,8 +537,8 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
     row.head = target_id;
     owner.targets.push_back(target_id);
     if (row.ready) {
-        decode_nf4_row(std::span(row.bytes).first(p.table.parameters().row.bytes()), *row.lut,
-                       owner.output.subspan(std::size_t(destination) * width, width));
+        decode_row_bytes(p.row_geometry, {p.row_storage(id), p.encoded_row_bytes}, row.lut,
+                         owner.output.subspan(std::size_t(destination) * width, width), true);
     } else {
         ++row.active;
         ++owner.pending;
@@ -572,10 +632,10 @@ std::size_t RowReader::memory_bytes() const noexcept {
     const auto& p = *impl_;
     return sizeof(Impl) + p.owners.size() * sizeof(Impl::Owner) +
            p.targets.size() * (sizeof(Impl::Target) + sizeof(std::uint32_t)) +
-           p.rows.size() * (sizeof(Impl::Row) + 2 * sizeof(std::uint32_t)) +
+           p.rows.size() * (sizeof(Impl::Row) + 2 * sizeof(std::uint32_t)) + p.row_data.size() +
            p.fragments.size() * sizeof(Impl::Fragment) +
            p.pages.size() * (sizeof(Impl::Page) + sizeof(std::uint32_t)) + p.row_index.bytes() +
-           p.page_index.bytes() + p.cache.size() * sizeof(CacheSet) +
+           p.page_index.bytes() + p.cache.size() * sizeof(CacheSet) + p.cache_data.size() +
            p.segments.size() * sizeof(artifact::ReadSegment) + p.slab.size() +
            p.buffers.size() *
                (sizeof(MemorySpan) + sizeof(io::ReadCompletion) + sizeof(std::uint32_t));

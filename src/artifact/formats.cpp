@@ -30,6 +30,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::RowSplit, std::string_view{"row_split_k128_v1"}},
     std::pair{QuantLayout::RowScale, std::string_view{"row_scale_v1"}},
     std::pair{QuantLayout::RowPagedG16_4K, std::string_view{"row_paged_g16_4k_v1"}},
+    std::pair{QuantLayout::RowPagedG32_4K, std::string_view{"row_paged_g32_4k_v1"}},
     std::pair{QuantLayout::BlockScaleK16M128x4, std::string_view{"block_scale_k16_m128x4_v1"}},
     std::pair{QuantLayout::BatchedBlockScaleK16M128x4,
               std::string_view{"batched_block_scale_k16_m128x4_v1"}},

@@ -54,6 +54,8 @@ ninfer_add_test(ninfer_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_me
 
 ninfer_add_test(ninfer_nf4_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_nf4.cpp"
   LIBRARIES ninfer_core)
+ninfer_add_test(ninfer_q8_row_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_q8_row.cpp"
+  LIBRARIES ninfer_core)
 add_test(NAME ninfer_nf4_exact_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_nf4_exact.py"
     $<TARGET_FILE:ninfer_nf4_test>)

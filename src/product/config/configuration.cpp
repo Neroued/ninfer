@@ -97,6 +97,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::ModelPath:
             value = e.artifact_path.string();
             break;
+        case Field::NgramTable:
+            value = e.ngram_table_path.string();
+            break;
         case Field::ChatTemplate:
             value = e.chat_template_path.string();
             break;
@@ -122,7 +125,8 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             value = std::string(linear_state_dtype_name(e.linear_state_dtype));
             break;
         case Field::PlePlacement:
-            value = std::string(e.ple_placement == PlePlacement::Host   ? "host"
+            value = std::string(e.ple_placement == PlePlacement::Device ? "device"
+                                : e.ple_placement == PlePlacement::Host ? "host"
                                 : e.ple_placement == PlePlacement::Disk ? "disk"
                                                                         : "auto");
             break;

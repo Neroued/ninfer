@@ -327,6 +327,13 @@ int main() {
         rejects<std::invalid_argument>(
             [] { (void)models::resolve_architecture("Qwen4MoeForCausalLM", "qwen4_exp_text"); },
             "mismatched Qwen4 architecture/model_type admitted");
+        try {
+            (void)models::resolve_architecture("NInferTableOverride", "ninfer_table_override");
+            throw std::runtime_error("standalone table override admitted as base model");
+        } catch (const std::invalid_argument& e) {
+            require(std::string_view(e.what()).find("--ngram-table") != std::string_view::npos,
+                    "override-as-base diagnostic omitted --ngram-table guidance");
+        }
         std::cout << "PASS\n";
         return 0;
     } catch (const std::exception& e) {

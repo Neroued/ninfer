@@ -50,13 +50,19 @@ public:
 
     std::shared_ptr<const execution::ModelProfile> profile;
 private:
+    [[nodiscard]] const artifact::Reader& ple_reader() const noexcept {
+        return ple_override_reader_ ? *ple_override_reader_ : reader_;
+    }
+
     std::shared_ptr<const BatchExecutionPlan> batches_;
     std::vector<WeightCandidate> placements_;
     std::shared_ptr<const moe::Plan> offload_;
     const artifact::Reader& reader_;
+    std::optional<artifact::Reader> ple_override_reader_;
     std::shared_ptr<const ModelDefinition> definition_;
     std::shared_ptr<const execution::ModelProfile> disk_profile_, host_profile_, device_profile_;
     mutable std::shared_ptr<const ple::disk::Table> disk_table_;
+    mutable std::string ple_fallback_reason_;
     std::size_t host_table_bytes_ = 0, device_table_bytes_ = 0;
 };
 
@@ -68,7 +74,8 @@ void describe_load(LoadSummary&, const ParallelStartup&);
 [[nodiscard]] std::unique_ptr<RankProgram>
 create_rank_program(const execution::Parameters&, ExecutionPlan&&, DeviceContext&,
                     const StartupObserver&, GraphPreparationMode = GraphPreparationMode::Complete);
-[[nodiscard]] std::string prefill_signature(const ModelDefinition&, const moe::Plan*,
-                                            std::uint32_t chunk);
+[[nodiscard]] std::string
+prefill_signature(const ModelDefinition&, const moe::Plan*, std::uint32_t chunk,
+                  std::optional<ple::Placement> ple_placement = {});
 
 } // namespace ninfer::models::qwen4

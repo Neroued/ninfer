@@ -139,6 +139,9 @@ enum class ResolvedPlePlacement : std::uint8_t { Host, Disk, Device };
 struct PleLoadSummary {
     ResolvedPlePlacement placement;
     std::uint64_t table_bytes;
+    std::string format;
+    std::string source;
+    std::string fallback_reason;
 };
 
 struct LoadSummary {

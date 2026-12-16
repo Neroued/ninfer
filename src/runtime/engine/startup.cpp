@@ -26,6 +26,9 @@ void validate_options(const EngineOptions& options) {
     if (options.artifact_path.extension() != ".ninfer") {
         throw std::invalid_argument("NInfer accepts only .ninfer artifacts");
     }
+    if (!options.ngram_table_path.empty() && options.ngram_table_path.extension() != ".ninfer") {
+        throw std::invalid_argument("NInfer --ngram-table accepts only .ninfer artifacts");
+    }
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
@@ -86,7 +89,13 @@ ConstructedModel construct_model(EngineOptions& options) {
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
-    switch (models::resolve_architecture(reader.directory())) {
+    const auto architecture = models::resolve_architecture(reader.directory());
+    if (!options.ngram_table_path.empty() && architecture != models::Architecture::Qwen4) {
+        throw std::invalid_argument(
+            "--ngram-table is not supported by architecture " +
+            std::string(models::architecture_name(architecture)));
+    }
+    switch (architecture) {
     case models::Architecture::Glm5Next: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
@@ -108,8 +117,13 @@ ConstructedModel construct_model(EngineOptions& options) {
     case models::Architecture::Qwen4: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
-            if (options.ple_placement != PlePlacement::Auto)
-                throw std::invalid_argument("distributed Qwen4 requires Auto PLE placement");
+            if (options.ple_placement != PlePlacement::Auto &&
+                options.ple_placement != PlePlacement::Device)
+                throw std::invalid_argument(
+                    "distributed Qwen4 requires Auto or Device PLE placement");
+            if (!options.ngram_table_path.empty())
+                throw std::invalid_argument(
+                    "distributed Qwen4 --ngram-table override is not yet implemented");
             auto built = detail::build_distributed_model<models::qwen4::ParallelStartup>(
                 reader, options, start);
             return {std::move(built.instance), std::move(built.load),

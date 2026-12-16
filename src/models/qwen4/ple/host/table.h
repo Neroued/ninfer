@@ -42,12 +42,11 @@ private:
         };
 
         std::unique_ptr<std::byte, Free> rows;
-        Nf4Bf16Lut lut;
         std::uint64_t end;
     };
 
     struct Row {
-        const Shard* shard;
+        std::size_t shard_index;
         const std::byte* encoded;
     };
 
@@ -57,6 +56,7 @@ private:
     RowGeometry row_;
     HashControls hash_;
     std::vector<Shard> shards_;
+    std::vector<Nf4Bf16Lut> luts_;
     std::uint64_t rows_, uniform_shard_rows_, read_bytes_ = 0;
     std::size_t bytes_;
 };

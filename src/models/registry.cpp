@@ -17,6 +17,11 @@ Architecture resolve_architecture(const artifact::Directory& directory) {
 }
 
 Architecture resolve_architecture(std::string_view architecture, std::string_view model_type) {
+    if (architecture == "NInferTableOverride" && model_type == "ninfer_table_override") {
+        throw std::invalid_argument(
+            "artifact is a standalone table override (NInferTableOverride); pass it via "
+            "--ngram-table alongside a base model artifact");
+    }
     if (architecture == "Glm5NextForCausalLM" && model_type == "glm5next_text")
         return Architecture::Glm5Next;
     if (architecture == "Inkling2ForCausalLM" && model_type == "inkling2_text")

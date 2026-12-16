@@ -9,6 +9,7 @@ namespace ninfer::product::config_detail {
 
 enum class Field {
     ModelPath,
+    NgramTable,
     ChatTemplate,
     Vision,
     VisionMemoryBudget,

@@ -7,12 +7,15 @@
 namespace ninfer::models::qwen4 {
 
 ResolvedLoadPlan::ResolvedLoadPlan(const artifact::Reader& reader,
+                                   const artifact::Reader& ple_reader,
                                    std::shared_ptr<const ModelDefinition> definition,
                                    artifact::MaterializationPlan materialization,
+                                   std::optional<artifact::MaterializationPlan> ple_materialization,
                                    std::vector<Device> devices, std::vector<Device> bank_devices,
                                    std::shared_ptr<const ple::disk::Table> ple)
-    : reader_(&reader), definition_(std::move(definition)),
-      materialization_(std::move(materialization)), devices_(std::move(devices)),
+    : reader_(&reader), ple_reader_(&ple_reader), definition_(std::move(definition)),
+      materialization_(std::move(materialization)),
+      ple_materialization_(std::move(ple_materialization)), devices_(std::move(devices)),
       bank_devices_(std::move(bank_devices)), disk_ple_(std::move(ple)),
       rank_(plan_single_rank(*definition_)) {}
 
@@ -21,7 +24,7 @@ const ple::disk::Table& ResolvedLoadPlan::disk_ple_table() {
         throw std::logic_error("load plan does not use Disk PLE");
     if (!disk_ple_)
         disk_ple_ =
-            std::make_shared<const ple::disk::Table>(*reader_, definition_->ple_parameters());
+            std::make_shared<const ple::disk::Table>(*ple_reader_, definition_->ple_parameters());
     return *disk_ple_;
 }
 
@@ -29,9 +32,14 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
                               std::shared_ptr<const ModelDefinition> definition, Device cuda,
                               std::optional<Device> main_experts,
                               std::optional<ple::Placement> placement,
-                              std::shared_ptr<const ple::disk::Table> table) {
+                              std::shared_ptr<const ple::disk::Table> table,
+                              const artifact::Reader* ple_reader) {
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("model definition belongs to another artifact");
+    const auto& active_ple_reader = ple_reader ? *ple_reader : reader;
+    if (definition->config().text.ple &&
+        definition->ple_artifact_id() != active_ple_reader.artifact_id())
+        throw artifact::ArtifactError("PLE table definition belongs to another artifact");
     if (!definition->config().text.ple)
         placement.reset();
     else if (!placement)
@@ -56,15 +64,27 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
                                 devices[i] == Device::cpu() ? artifact::HostAccess::CudaTransfer
                                                             : artifact::HostAccess::CpuOnly});
     std::vector<std::size_t> device_ple;
+    std::optional<artifact::MaterializationPlan> ple_storage;
     if (placement == ple::Placement::Device) {
-        for (const auto& shard : definition->ple_parameters().shards) {
-            device_ple.push_back(requests.size());
-            requests.push_back({shard.object, cuda, artifact::HostAccess::CpuOnly});
+        if (&active_ple_reader == &reader) {
+            for (const auto& shard : definition->ple_parameters().shards) {
+                device_ple.push_back(requests.size());
+                requests.push_back({shard.object, cuda, artifact::HostAccess::CpuOnly});
+            }
+        } else {
+            std::vector<artifact::PlacementRequest> ple_requests;
+            ple_requests.reserve(definition->ple_parameters().shards.size());
+            for (const auto& shard : definition->ple_parameters().shards) {
+                device_ple.push_back(ple_requests.size());
+                ple_requests.push_back({shard.object, cuda, artifact::HostAccess::CpuOnly});
+            }
+            ple_storage = artifact::plan_materialization(active_ple_reader, ple_requests);
         }
     }
     auto storage = artifact::plan_materialization(reader, requests);
-    ResolvedLoadPlan out(reader, std::move(definition), std::move(storage), std::move(devices),
-                         std::move(banks), std::move(table));
+    ResolvedLoadPlan out(reader, active_ple_reader, std::move(definition), std::move(storage),
+                         std::move(ple_storage), std::move(devices), std::move(banks),
+                         std::move(table));
     out.rank_.ple_placement  = placement;
     out.device_ple_requests_ = std::move(device_ple);
     return out;
@@ -83,7 +103,7 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
         throw artifact::ArtifactError("distributed Qwen4 requires Device PLE placement");
     auto selection = select_weights(reader, *definition, rank, device);
     auto storage   = artifact::plan_materialization(reader, selection.weights.requests);
-    ResolvedLoadPlan out(reader, std::move(definition), std::move(storage), {}, {}, {});
+    ResolvedLoadPlan out(reader, reader, std::move(definition), std::move(storage), {}, {}, {}, {});
     out.rank_      = std::move(rank);
     out.selection_ = std::move(selection);
     out.parents_.reserve(out.materialization_.tensors.size());
@@ -108,30 +128,53 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     if (plan.rank_.ple_placement) {
         switch (*plan.rank_.ple_placement) {
         case ple::Placement::Host:
-            table.emplace<ple::host::Table>(*plan.reader_, definition->ple_parameters());
+            table.emplace<ple::host::Table>(*plan.ple_reader_, definition->ple_parameters());
             break;
         case ple::Placement::Disk:
             table = std::move(plan.disk_ple_);
             break;
         case ple::Placement::Device: {
+            const auto& ple_params = definition->ple_parameters();
+            const bool nf4         = ple_params.row.format == QType::NF4_G16_E4M3FN;
             const auto& indices =
                 plan.selection_ ? plan.selection_->ple : plan.device_ple_requests_;
             DevicePleTable device_table;
-            device_table.decode =
-                DeviceBuffer(device.device(), indices.size() * sizeof(Nf4Bf16Lut));
+            device_table.format = ple_params.row.format;
+            device_table.layout = ple_params.row.layout;
+            std::vector<artifact::StorageId> ple_requests;
+            if (plan.ple_materialization_) {
+                ple_requests = std::move(plan.ple_materialization_->requests);
+                device_table.backing.emplace(
+                    artifact::materialize(*plan.ple_reader_, std::move(*plan.ple_materialization_),
+                                          device.transfer_view(), observer));
+            }
+            const auto& ple_backing = device_table.backing ? *device_table.backing : backing;
+            const auto& ple_handles = device_table.backing ? ple_requests : requests;
+            if (nf4) {
+                device_table.decode =
+                    DeviceBuffer(device.device(), indices.size() * sizeof(Nf4Bf16Lut));
+            }
+            device_table.shards.reserve(indices.size());
             for (std::size_t i = 0; i < indices.size(); ++i) {
                 const auto shard_id = plan.rank_.ple_shards.begin + i;
-                const auto& shard   = definition->ple_parameters().shards.at(shard_id);
-                const auto& p       = backing.parent(requests.at(indices[i]), device.device());
-                const auto lut      = make_nf4_bf16_lut(shard.divisor);
-                const auto offset   = i * sizeof(lut);
-                device_table.decode.copy_from_host(&lut, sizeof(lut), offset);
+                const auto& shard   = ple_params.shards.at(shard_id);
+                const auto& p =
+                    ple_backing.parent(ple_handles.at(indices[i]), device.device());
+                Tensor decode_tensor;
+                if (nf4) {
+                    const auto lut    = make_nf4_bf16_lut(shard.divisor);
+                    const auto offset = i * sizeof(lut);
+                    device_table.decode.copy_from_host(&lut, sizeof(lut), offset);
+                    decode_tensor = Tensor(device_table.decode.span().subspan(offset, sizeof(lut)),
+                                           DType::BF16, {16, 128});
+                }
                 device_table.shards.push_back(
-                    {{p.data, p.geometry.matrix_scale_offset, device.device()},
-                     Tensor(device_table.decode.span().subspan(offset, sizeof(lut)), DType::BF16,
-                            {16, 128}),
+                    {{p.data, ple_params.device_shard_bytes(shard), device.device()},
+                     std::move(decode_tensor),
                      static_cast<std::uint32_t>(shard.row_end - shard.geometry.shape[0]),
-                     static_cast<std::uint32_t>(shard.geometry.shape[0])});
+                     static_cast<std::uint32_t>(shard.geometry.shape[0]),
+                     ple_params.row.format,
+                     ple_params.row.layout});
             }
             table = std::move(device_table);
             break;

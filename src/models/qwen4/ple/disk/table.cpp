@@ -5,30 +5,31 @@
 namespace ninfer::models::qwen4::ple::disk {
 
 struct Table::Impl {
-    struct Shard {
-        artifact::FileObjectView object;
-        Nf4Bf16Lut lut;
-    };
-
     LookupParameters parameters;
     artifact::FileBacking backing;
-    std::vector<Shard> shards;
+    std::vector<artifact::FileObjectView> objects;
+    std::vector<Nf4Bf16Lut> luts;
     std::size_t max_segments = 0;
 
     Impl(const artifact::Reader& reader, LookupParameters params) : parameters(std::move(params)) {
-        std::vector<artifact::ObjectHandle> objects;
-        objects.reserve(parameters.shards.size());
-        for (const auto& shard : parameters.shards) objects.push_back(shard.object);
-        backing = artifact::prepare_file_backing(reader, objects);
-        shards.reserve(objects.size());
+        std::vector<artifact::ObjectHandle> handles;
+        handles.reserve(parameters.shards.size());
+        for (const auto& shard : parameters.shards) handles.push_back(shard.object);
+        backing = artifact::prepare_file_backing(reader, handles);
+        objects.reserve(handles.size());
+        const bool nf4 = parameters.row.format == QType::NF4_G16_E4M3FN;
+        if (nf4) luts.reserve(handles.size());
         for (const auto& shard : parameters.shards) {
             const auto view = backing.object(shard.object);
             max_segments    = std::max(max_segments, view.segments.size());
-            try {
-                shards.push_back({view, make_nf4_bf16_lut(shard.divisor)});
-            } catch (const std::invalid_argument& e) {
-                throw artifact::ArtifactError(reader.directory().tensor(shard.object).id + ": " +
-                                              e.what());
+            objects.push_back(view);
+            if (nf4) {
+                try {
+                    luts.push_back(make_nf4_bf16_lut(shard.divisor));
+                } catch (const std::invalid_argument& e) {
+                    throw artifact::ArtifactError(reader.directory().tensor(shard.object).id +
+                                                  ": " + e.what());
+                }
             }
         }
     }
@@ -46,8 +47,8 @@ RowSource Table::row(std::uint32_t global_row) const {
     const auto index       = parameters.shard_index(global_row);
     const auto& shard      = parameters.shards[index];
     const auto local       = global_row - (shard.row_end - shard.geometry.shape[0]);
-    const auto& source     = impl_->shards[index];
-    return {source.object, weight_paged_row_offset(shard.geometry, local), &source.lut};
+    return {impl_->objects[index], parameters.row_byte_offset(shard, local),
+            impl_->luts.empty() ? nullptr : &impl_->luts[index]};
 }
 
 const LookupParameters& Table::parameters() const noexcept { return impl_->parameters; }

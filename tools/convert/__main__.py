@@ -19,7 +19,10 @@ from .proposal import DEFAULT_RANKING, add_official_proposal
 from .glm5next import build_model as build_glm5next
 from .inkling2 import build_model as build_inkling2
 from .qwen3_5 import build_model as build_qwen3_5
-from .qwen4 import build_model as build_qwen4
+from .qwen4 import (
+    build_model as build_qwen4,
+    build_ngram_table_model as build_qwen4_ngram_table,
+)
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
 
@@ -127,7 +130,7 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2,dspark",
+        help="comma-separated text,vision,mtp,dflash,dflash2,dspark or standalone ngram_table",
     )
     parser.add_argument(
         "--resource",
@@ -166,7 +169,12 @@ def main(argv=None):
         default=SOURCE_CACHE_BYTES // (1024 * 1024),
         help="maximum cached FP32 source for multi-pass methods; 0 streams both passes (default: %(default)s)",
     )
-    parser.add_argument("--max-file-bytes", type=int, default=32_000_000_000)
+    parser.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=None,
+        help="maximum bytes per container file (default: 32GB; 50GB for ngram_table)",
+    )
     args = parser.parse_args(argv)
     if args.cpu_threads <= 0:
         parser.error("--cpu-threads must be positive")
@@ -199,33 +207,66 @@ def main(argv=None):
                     )
                 companions["dspark"] = stack.enter_context(SafetensorsSource(mtp_path))
         architectures = base.config.get("architectures", [])
-        adapters = {
-            "Glm5NextForCausalLM": build_glm5next,
-            "Glm5NextForConditionalGeneration": build_glm5next,
-            "Inkling2ForCausalLM": build_inkling2,
-            "Inkling2ForConditionalGeneration": build_inkling2,
-            "Inkling2LoopForCausalLM": build_inkling2,
-            "Inkling2LoopForConditionalGeneration": build_inkling2,
-            "Qwen3_5ForCausalLM": build_qwen3_5,
-            "Qwen3_5ForConditionalGeneration": build_qwen3_5,
-            "Qwen3_5MoeForCausalLM": build_qwen3_5,
-            "Qwen3_5MoeForConditionalGeneration": build_qwen3_5,
-            "Qwen4ForCausalLM": build_qwen4,
-            "Qwen4ForConditionalGeneration": build_qwen4,
-            "Qwen4MoeForCausalLM": build_qwen4,
-            "Qwen4MoeForConditionalGeneration": build_qwen4,
-            "Qwen4ExpForCausalLM": build_qwen4,
-            "Qwen4ExpForConditionalGeneration": build_qwen4,
-        }
-        if len(architectures) != 1 or architectures[0] not in adapters:
-            raise ValueError(f"unsupported source architectures: {architectures!r}")
-        build_model = adapters[architectures[0]]
-        model = build_model(
-            base,
-            components=components,
-            companions=companions,
-            resource_overrides=overrides,
-        )
+        if "ngram_table" in components:
+            if components != ("ngram_table",):
+                raise ValueError(
+                    "ngram_table is a standalone override component and cannot be combined with others"
+                )
+            if args.proposal or overrides:
+                raise ValueError(
+                    "ngram_table overrides do not accept --proposal, --chat-template, or --resource"
+                )
+            ngram_adapters = {
+                "Qwen4ForCausalLM": build_qwen4_ngram_table,
+                "Qwen4ForConditionalGeneration": build_qwen4_ngram_table,
+                "Qwen4MoeForCausalLM": build_qwen4_ngram_table,
+                "Qwen4MoeForConditionalGeneration": build_qwen4_ngram_table,
+                "Qwen4ExpForCausalLM": build_qwen4_ngram_table,
+                "Qwen4ExpForConditionalGeneration": build_qwen4_ngram_table,
+            }
+            if len(architectures) != 1 or architectures[0] not in ngram_adapters:
+                raise ValueError(
+                    f"unsupported source architecture for ngram_table override: {architectures!r}"
+                )
+            model = ngram_adapters[architectures[0]](base)
+            max_file_bytes = (
+                args.max_file_bytes
+                if args.max_file_bytes is not None
+                else 50_000_000_000
+            )
+        else:
+            adapters = {
+                "Glm5NextForCausalLM": build_glm5next,
+                "Glm5NextForConditionalGeneration": build_glm5next,
+                "Inkling2ForCausalLM": build_inkling2,
+                "Inkling2ForConditionalGeneration": build_inkling2,
+                "Inkling2LoopForCausalLM": build_inkling2,
+                "Inkling2LoopForConditionalGeneration": build_inkling2,
+                "Qwen3_5ForCausalLM": build_qwen3_5,
+                "Qwen3_5ForConditionalGeneration": build_qwen3_5,
+                "Qwen3_5MoeForCausalLM": build_qwen3_5,
+                "Qwen3_5MoeForConditionalGeneration": build_qwen3_5,
+                "Qwen4ForCausalLM": build_qwen4,
+                "Qwen4ForConditionalGeneration": build_qwen4,
+                "Qwen4MoeForCausalLM": build_qwen4,
+                "Qwen4MoeForConditionalGeneration": build_qwen4,
+                "Qwen4ExpForCausalLM": build_qwen4,
+                "Qwen4ExpForConditionalGeneration": build_qwen4,
+            }
+            if len(architectures) != 1 or architectures[0] not in adapters:
+                raise ValueError(f"unsupported source architectures: {architectures!r}")
+            build_model = adapters[architectures[0]]
+            model = build_model(
+                base,
+                components=components,
+                companions=companions,
+                resource_overrides=overrides,
+            )
+            max_file_bytes = (
+                args.max_file_bytes
+                if args.max_file_bytes is not None
+                else 32_000_000_000
+            )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
         if args.proposal and "proposal" not in model.components["text"]:
@@ -267,7 +308,7 @@ def main(argv=None):
             device=args.device,
             rows_per_chunk=args.rows_per_chunk,
             source_cache_bytes=args.source_cache_mib * 1024 * 1024,
-            max_file_bytes=args.max_file_bytes,
+            max_file_bytes=max_file_bytes,
             progress=progress,
         )
         print(

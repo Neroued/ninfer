@@ -236,6 +236,9 @@ def grouped_mse(request: PrepareRequest) -> PreparedMethod:
         raise ValueError("grouped_mse requires a grouped-integer matrix target")
     _preflight(request)
     n, k = request.target.shape
+    paged_q8 = request.target.layout == "row_paged_g32_4k_v1"
+    if paged_q8 and (request.target.format != "q8_g32_fp16" or k % 32 != 0):
+        raise ValueError("row_paged_g32_4k_v1 requires q8_g32_fp16 with K divisible by 32")
     chunk = request.chunk_rows(k * 4)
 
     def produce(output):
@@ -246,7 +249,10 @@ def grouped_mse(request: PrepareRequest) -> PreparedMethod:
                     "grouped_mse source must provide floating-point values"
                 )
             encoded = quantize_matrix(
-                values, request.target.format, device=request.device
+                values,
+                request.target.format,
+                device=request.device,
+                k_alignment=32 if paged_q8 else None,
             )
             output.write_codes(begin // k, encoded.codes, encoded.scales)
 

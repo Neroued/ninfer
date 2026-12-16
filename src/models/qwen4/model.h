@@ -11,8 +11,11 @@ namespace ninfer::models::qwen4 {
 class ResolvedLoadPlan;
 
 struct DevicePleTable {
+    std::optional<artifact::MaterializedArtifact> backing;
     DeviceBuffer decode;
-    std::vector<ops::Nf4EmbeddingShard> shards;
+    std::vector<ops::PleEmbeddingShard> shards;
+    QType format       = QType::NF4_G16_E4M3FN;
+    QuantLayout layout = QuantLayout::RowPagedG16_4K;
 };
 
 using PleTable = std::variant<std::monostate, std::shared_ptr<const ple::disk::Table>,
@@ -40,7 +43,7 @@ public:
     }
 
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const {
-        return backing_.stats();
+        return storage_stats_;
     }
 
     [[nodiscard]] const PleTable& ple_table() const { return ple_; }
@@ -64,6 +67,7 @@ private:
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializedArtifact backing_;
     PleTable ple_;
+    artifact::MaterializationStats storage_stats_;
     std::vector<BoundWeight> bound_;
     std::vector<ExpertBankSource> banks_;
     RankPlan rank_;

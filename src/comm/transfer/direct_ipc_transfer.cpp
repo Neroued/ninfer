@@ -6,7 +6,7 @@
 #include "ninfer/core/log.h"
 
 #if NINFER_HAS_GPU
-#include <cuda_runtime_api.h>
+#    include <cuda_runtime_api.h>
 #endif
 
 #include <unistd.h>
@@ -16,7 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <deque>
+#include <thread>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -172,6 +172,15 @@ public:
         return direct_ipc_priority(local, remote);
     }
 
+    void configure(const PdTransferConfig& cfg) override {
+        capacity_ = cfg.max_inflight_ipc_transfers;
+    }
+
+    void prepare_pools(int device, PdStagingPool*) override {
+        std::lock_guard lock(mu_);
+        ensure_streams_locked(device);
+    }
+
     TransferWindowHandle register_arena(MemorySpan span, Hash128 kv_abi_fingerprint) override {
         validate_memory_span(span);
         if (!is_device_memory(span.kind)) {
@@ -238,7 +247,7 @@ public:
                                        std::span<const std::byte> client_offer,
                                        TransferQoS /*qos*/) override {
         std::size_t pos = 0;
-        auto need = [&](std::size_t n) {
+        auto need       = [&](std::size_t n) {
             if (n > client_offer.size() - pos) {
                 throw std::invalid_argument("direct_ipc::accept_peer: offer truncated");
             }
@@ -351,10 +360,9 @@ public:
     }
 
     void connect_peer(const TransferPeerKey& /*local*/, const TransferPeerKey& remote,
-                      std::span<const std::byte> remote_endpoint,
-                      TransferQoS /*qos*/) override {
+                      std::span<const std::byte> remote_endpoint, TransferQoS /*qos*/) override {
         std::size_t pos = 0;
-        auto read_pod = [&](auto& v) {
+        auto read_pod   = [&](auto& v) {
             if (sizeof(v) > remote_endpoint.size() - pos) {
                 throw std::invalid_argument("direct_ipc::connect_peer: endpoint truncated");
             }
@@ -391,6 +399,7 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         auto old_it = peers_.find(remote);
         if (old_it != peers_.end()) {
+            if (busy(remote)) throw std::runtime_error("direct_ipc: previous mapping still in use");
             close_remote_mapping_locked(old_it->second);
             peers_.erase(old_it);
         }
@@ -400,9 +409,8 @@ public:
         check_cuda(cudaSetDevice(local_dev), "cudaSetDevice(connect)");
         if (!peer_res.same_physical_gpu) {
             if (peer_res.peer_local_dev < 0) {
-                throw std::runtime_error(
-                    "direct_ipc::connect_peer: remote GPU " + remote_uuid + " (" + remote_pci +
-                    ") is not visible in this process");
+                throw std::runtime_error("direct_ipc::connect_peer: remote GPU " + remote_uuid +
+                                         " (" + remote_pci + ") is not visible in this process");
             }
             if (!peer_res.bidirectional_p2p) {
                 throw std::runtime_error(
@@ -436,23 +444,35 @@ public:
     }
 
     void disconnect_peer(const TransferPeerKey& remote,
-                         std::chrono::steady_clock::time_point /*deadline*/) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        // Wait for any in-flight IPC events targeting this peer before closing its handle.
-        for (auto it = inflight_.begin(); it != inflight_.end();) {
-            if (it->remote == remote) {
-                (void)cudaEventSynchronize(it->event);
-                free_events_.push_back(it->event);
-                it = inflight_.erase(it);
-            } else {
-                ++it;
+                         std::chrono::steady_clock::time_point deadline) override {
+        std::unique_lock lock(mu_);
+        auto it = peers_.find(remote);
+        if (it == peers_.end()) return;
+        it->second.closing = true;
+        while (busy(remote)) {
+            for (auto job = inflight_.begin(); job != inflight_.end();) {
+                if (job->remote != remote) {
+                    ++job;
+                    continue;
+                }
+                auto err = cudaEventQuery(job->event);
+                if (err == cudaErrorNotReady) {
+                    ++job;
+                    continue;
+                }
+                complete(*job, err, completed_);
+                job = inflight_.erase(job);
             }
+            if (!busy(remote)) break;
+            if (std::chrono::steady_clock::now() >= deadline) return;
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            lock.lock();
+            it = peers_.find(remote);
+            if (it == peers_.end() || !it->second.closing) return;
         }
-        auto pit = peers_.find(remote);
-        if (pit != peers_.end()) {
-            close_remote_mapping_locked(pit->second);
-            peers_.erase(pit);
-        }
+        close_remote_mapping_locked(it->second);
+        peers_.erase(it);
     }
 
     TransferTicket submit_batch(const TransferPeerKey& remote, TransferWindowHandle local_window,
@@ -464,7 +484,7 @@ public:
             throw std::invalid_argument("direct_ipc::submit_batch: unknown local window");
         }
         auto pit = peers_.find(remote);
-        if (pit == peers_.end()) {
+        if (pit == peers_.end() || pit->second.closing) {
             throw std::runtime_error("direct_ipc::submit_batch: peer not connected");
         }
         const auto& local_w = wit->second;
@@ -474,11 +494,10 @@ public:
         }
 
         check_cuda(cudaSetDevice(local_w.span.device_id), "cudaSetDevice(submit)");
-        ensure_streams_locked(local_w.span.device_id);
-        cudaStream_t stream =
-            (stream_handle != nullptr)
-                ? static_cast<cudaStream_t>(stream_handle)
-                : streams_[(stream_rr_++) % kTransferStreams];
+
+        cudaStream_t stream = (stream_handle != nullptr)
+                                  ? static_cast<cudaStream_t>(stream_handle)
+                                  : streams_[(stream_rr_++) % kTransferStreams];
 
         const auto t0           = std::chrono::steady_clock::now();
         std::size_t total_bytes = 0;
@@ -519,6 +538,8 @@ public:
 
     void poll_completions(std::vector<CompletedTransfer>& out) override {
         std::lock_guard<std::mutex> lock(mu_);
+        for (auto& c : completed_) out.push_back(std::move(c));
+        completed_.clear();
         if (inflight_.empty()) { return; }
         if (stream_device_ >= 0) { (void)cudaSetDevice(stream_device_); }
         for (auto it = inflight_.begin(); it != inflight_.end();) {
@@ -527,26 +548,15 @@ public:
                 ++it;
                 continue;
             }
-            CompletedTransfer comp{};
-            comp.ticket  = it->ticket;
-            comp.backend = "direct_ipc";
-            comp.bytes   = it->bytes;
-            comp.duration_ms =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                          it->start)
-                    .count();
-            if (err == cudaSuccess) {
-                comp.ok             = true;
-                comp.remote_retired = true;
-            } else {
-                (void)cudaGetLastError();
-                comp.ok             = false;
-                comp.remote_retired = false;
-                comp.error          = cudaGetErrorString(err);
-            }
-            out.push_back(std::move(comp));
-            free_events_.push_back(it->event);
+            complete(*it, err, out);
             it = inflight_.erase(it);
+        }
+        for (auto it = peers_.begin(); it != peers_.end();) {
+            if (it->second.closing && !busy(it->first)) {
+                close_remote_mapping_locked(it->second);
+                it = peers_.erase(it);
+            } else
+                ++it;
         }
     }
 
@@ -565,7 +575,8 @@ private:
         std::byte* base_ptr        = nullptr;
         std::size_t bytes          = 0;
         Hash128 kv_abi{};
-        bool opened_ipc            = false;
+        bool opened_ipc = false;
+        bool closing    = false;
     };
 
     struct InflightJob {
@@ -576,10 +587,46 @@ private:
         std::chrono::steady_clock::time_point start{};
     };
 
+    bool busy(const TransferPeerKey& remote) const {
+        return std::any_of(inflight_.begin(), inflight_.end(),
+                           [&](auto& job) { return job.remote == remote; });
+    }
+
+    void complete(const InflightJob& job, cudaError_t err, std::vector<CompletedTransfer>& out) {
+        CompletedTransfer comp{};
+        comp.ticket  = job.ticket;
+        comp.backend = "direct_ipc";
+        comp.bytes   = job.bytes;
+        comp.duration_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job.start)
+                .count();
+        if (err == cudaSuccess) {
+            comp.ok             = true;
+            comp.remote_retired = true;
+        } else {
+            (void)cudaGetLastError();
+            comp.ok             = false;
+            comp.remote_retired = false;
+            comp.error          = cudaGetErrorString(err);
+        }
+        out.push_back(std::move(comp));
+        free_events_.push_back(job.event);
+    }
+
     void ensure_streams_locked(int dev) {
         if (stream_device_ == dev && streams_[0] != nullptr) { return; }
         if (streams_[0] != nullptr) { return; }
         stream_device_ = dev;
+        check_cuda(cudaSetDevice(dev), "cudaSetDevice");
+        inflight_.reserve(capacity_);
+        free_events_.reserve(capacity_);
+        completed_.reserve(capacity_);
+        for (std::size_t i = 0; i < capacity_; ++i) {
+            cudaEvent_t ev{};
+            check_cuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
+                       "cudaEventCreateWithFlags");
+            free_events_.push_back(ev);
+        }
         for (auto& s : streams_) {
             check_cuda(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking),
                        "cudaStreamCreateWithFlags");
@@ -587,14 +634,13 @@ private:
     }
 
     cudaEvent_t acquire_event_locked() {
-        if (!free_events_.empty()) {
-            cudaEvent_t ev = free_events_.back();
-            free_events_.pop_back();
-            return ev;
+        if (free_events_.empty()) {
+            auto& oldest = inflight_.front();
+            complete(oldest, cudaEventSynchronize(oldest.event), completed_);
+            inflight_.erase(inflight_.begin());
         }
-        cudaEvent_t ev = nullptr;
-        check_cuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
-                   "cudaEventCreateWithFlags");
+        auto ev = free_events_.back();
+        free_events_.pop_back();
         return ev;
     }
 
@@ -634,7 +680,9 @@ private:
     std::array<cudaStream_t, kTransferStreams> streams_{};
     std::size_t stream_rr_ = 0;
     std::vector<cudaEvent_t> free_events_;
-    std::deque<InflightJob> inflight_;
+    std::size_t capacity_ = 256;
+    std::vector<CompletedTransfer> completed_;
+    std::vector<InflightJob> inflight_;
     std::uint64_t next_window_id_ = 1;
     std::uint64_t next_ticket_id_ = 1;
     std::map<std::uint64_t, LocalWindow> windows_;
@@ -644,10 +692,12 @@ private:
 class DirectIpcTransferPlugin final : public TransferBackendPlugin {
 public:
     std::string_view name() const noexcept override { return "direct_ipc"; }
+
     int priority_for(const RankWindowDescriptor& local,
                      const RankWindowDescriptor& remote) const noexcept override {
         return direct_ipc_priority(local, remote);
     }
+
     std::unique_ptr<TransferBackend> create() const override {
         return std::make_unique<DirectIpcTransferBackend>();
     }

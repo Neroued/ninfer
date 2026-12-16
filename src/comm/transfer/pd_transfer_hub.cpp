@@ -139,6 +139,7 @@ struct PdTransferHub::Impl {
     mutable std::mutex mu;
     std::unique_ptr<PdStagingPool> pool;
     bool prepared = false;
+    // Published once at startup. Window teardown requires quiesced users.
     std::vector<BackendSlot> slots;
     std::map<PeerTierKey, std::size_t> peer_backend_idx;
     std::map<PeerTierKey, std::vector<std::size_t>> pending_offer_backends;
@@ -351,7 +352,6 @@ std::vector<std::byte> PdTransferHub::prepare_connect_offer(const TransferPeerKe
                                                             const TransferPeerKey& remote,
                                                             context::StorageTier tier,
                                                             TransferQoS qos) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
     BinW w;
     w.u32(kHubOfferMagic);
     w.u32(kHubWireVersion);
@@ -385,6 +385,7 @@ std::vector<std::byte> PdTransferHub::prepare_connect_offer(const TransferPeerKe
         w.str(name);
         w.blob(blob);
     }
+    std::lock_guard lock(impl_->mu);
     impl_->pending_offer_backends[Impl::PeerTierKey{remote, tier}] = std::move(offered_indices);
     return std::move(w.buf);
 }
@@ -413,7 +414,6 @@ std::vector<std::byte> PdTransferHub::accept_peer(const TransferPeerKey& local,
         offered.emplace(std::move(name), std::move(blob));
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mu);
     if (impl_->registered_abi != Hash128{} && remote_abi != Hash128{} &&
         impl_->registered_abi != remote_abi) {
         throw std::runtime_error("PdTransferHub::accept_peer: logical ABI mismatch between P and D");
@@ -474,7 +474,6 @@ std::string PdTransferHub::connect_peer(const TransferPeerKey& local, const Tran
     const std::string chosen_name = r.str();
     const auto answer_blob        = r.blob();
 
-    std::lock_guard<std::mutex> lock(impl_->mu);
     const std::size_t chosen_idx = impl_->find_slot_by_name_locked(chosen_name);
     if (chosen_idx >= impl_->slots.size()) {
         throw std::runtime_error("PdTransferHub::connect_peer: server selected unknown backend '" +
@@ -483,20 +482,29 @@ std::string PdTransferHub::connect_peer(const TransferPeerKey& local, const Tran
 
     const Impl::PeerTierKey ptk{remote, tier};
     const auto cleanup_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    auto pit                    = impl_->pending_offer_backends.find(ptk);
-    if (pit != impl_->pending_offer_backends.end()) {
-        for (const std::size_t idx : pit->second) {
-            if (idx != chosen_idx && idx < impl_->slots.size()) {
-                try {
-                    impl_->slots[idx].backend->disconnect_peer(remote, cleanup_deadline);
-                } catch (...) {}
-            }
-        }
-        impl_->pending_offer_backends.erase(pit);
+    std::vector<std::size_t> pending;
+    {
+        std::lock_guard lock(impl_->mu);
+        auto node = impl_->pending_offer_backends.extract(ptk);
+        if (node) pending = std::move(node.mapped());
     }
-
-    impl_->slots[chosen_idx].backend->connect_peer(local, remote, answer_blob, qos);
-    impl_->peer_backend_idx[ptk] = chosen_idx;
+    for (auto idx : pending) {
+        if (idx != chosen_idx) {
+            try { impl_->slots[idx].backend->disconnect_peer(remote, cleanup_deadline); }
+            catch (...) {}
+        }
+    }
+    try {
+        impl_->slots[chosen_idx].backend->connect_peer(local, remote, answer_blob, qos);
+    } catch (...) {
+        try { impl_->slots[chosen_idx].backend->disconnect_peer(remote, cleanup_deadline); }
+        catch (...) {}
+        throw;
+    }
+    {
+        std::lock_guard lock(impl_->mu);
+        impl_->peer_backend_idx[ptk] = chosen_idx;
+    }
     log::info("pd_hub", "connected to PD peer instance=" + std::to_string(remote.instance_id) +
                             " rank=" + std::to_string(remote.global_rank) +
                             " backend=" + chosen_name);
@@ -505,15 +513,17 @@ std::string PdTransferHub::connect_peer(const TransferPeerKey& local, const Tran
 
 bool PdTransferHub::is_peer_connected(const TransferPeerKey& remote,
                                       context::StorageTier tier) const noexcept {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::unique_lock lock(impl_->mu);
     auto it = impl_->peer_backend_idx.find(Impl::PeerTierKey{remote, tier});
     if (it == impl_->peer_backend_idx.end()) { return false; }
-    return !impl_->slots[it->second].backend->needs_reconnect(remote);
+    auto& slot = impl_->slots[it->second];
+    lock.unlock();
+    return !slot.backend->needs_reconnect(remote);
 }
 
 std::string PdTransferHub::peer_backend_name(const TransferPeerKey& remote,
                                              context::StorageTier tier) const {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::unique_lock lock(impl_->mu);
     auto it = impl_->peer_backend_idx.find(Impl::PeerTierKey{remote, tier});
     if (it == impl_->peer_backend_idx.end()) { return {}; }
     return impl_->slots[it->second].name;
@@ -522,7 +532,7 @@ std::string PdTransferHub::peer_backend_name(const TransferPeerKey& remote,
 TransferTicket PdTransferHub::submit_batch(const TransferPeerKey& remote, context::StorageTier tier,
                                            TransferDirection dir, std::span<const TransferOp> ops,
                                            TransferQoS qos, void* stream_handle) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::unique_lock lock(impl_->mu);
     auto it = impl_->peer_backend_idx.find(Impl::PeerTierKey{remote, tier});
     if (it == impl_->peer_backend_idx.end()) {
         throw std::runtime_error("PdTransferHub::submit_batch: peer is not connected");
@@ -533,12 +543,12 @@ TransferTicket PdTransferHub::submit_batch(const TransferPeerKey& remote, contex
     if (!win) {
         throw std::runtime_error("PdTransferHub::submit_batch: local arena window not registered");
     }
+    lock.unlock();
     const TransferTicket raw = slot.backend->submit_batch(remote, win, dir, ops, qos, stream_handle);
     return pack_hub_ticket(bidx, raw);
 }
 
 void PdTransferHub::poll_completions(std::vector<CompletedTransfer>& out) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
     std::vector<CompletedTransfer> tmp;
     for (std::size_t i = 0; i < impl_->slots.size(); ++i) {
         tmp.clear();
@@ -552,14 +562,13 @@ void PdTransferHub::poll_completions(std::vector<CompletedTransfer>& out) {
 }
 
 void PdTransferHub::abort_ticket(TransferTicket ticket) noexcept {
-    std::lock_guard<std::mutex> lock(impl_->mu);
     const auto [bidx, raw] = unpack_hub_ticket(ticket);
     if (bidx < impl_->slots.size()) { impl_->slots[bidx].backend->abort_ticket(raw); }
 }
 
 void PdTransferHub::disconnect_peer(const TransferPeerKey& remote,
                                     std::chrono::steady_clock::time_point deadline) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
+    std::unique_lock lock(impl_->mu);
     for (auto it = impl_->peer_backend_idx.begin(); it != impl_->peer_backend_idx.end();) {
         if (it->first.peer == remote) {
             it = impl_->peer_backend_idx.erase(it);
@@ -575,6 +584,7 @@ void PdTransferHub::disconnect_peer(const TransferPeerKey& remote,
             ++it;
         }
     }
+    lock.unlock();
     for (auto& s : impl_->slots) {
         try {
             s.backend->disconnect_peer(remote, deadline);
@@ -584,7 +594,6 @@ void PdTransferHub::disconnect_peer(const TransferPeerKey& remote,
 
 model::InboundDrainStatus PdTransferHub::disconnect_inbound(std::uint64_t instance_id,
                                                             std::uint64_t incarnation_epoch) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
     auto status = model::InboundDrainStatus::Drained;
     for (auto& s : impl_->slots) {
         try {

@@ -203,7 +203,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u8(buf, static_cast<std::uint8_t>(o.speculative));
     append_u32(buf, o.draft_tokens);
     append_u8(buf, static_cast<std::uint8_t>(o.proposal_head));
-    append_u8(buf, static_cast<std::uint8_t>(o.ple_placement));
+    append_u8(buf, static_cast<std::uint8_t>(o.ngram_placement));
     append_u8(buf, o.enable_vision ? 1U : 0U);
     append_u8(buf, o.enable_graph ? 1U : 0U);
     append_u8(buf, o.enable_warmup ? 1U : 0U);
@@ -302,12 +302,12 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     if (proposal_head > static_cast<std::uint8_t>(model::ProposalHeadMode::Full)) {
         throw std::invalid_argument("WorkerRuntimeSpec: invalid proposal_head");
     }
-    const auto ple_placement = read_u8(bytes, pos);
-    if (ple_placement > static_cast<std::uint8_t>(model::PlePlacement::Disk)) {
-        throw std::invalid_argument("WorkerRuntimeSpec: invalid ple_placement");
+    const auto ngram_placement = read_u8(bytes, pos);
+    if (ngram_placement > static_cast<std::uint8_t>(model::NgramPlacement::Disk)) {
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid ngram_placement");
     }
     o.proposal_head               = static_cast<model::ProposalHeadMode>(proposal_head);
-    o.ple_placement               = static_cast<model::PlePlacement>(ple_placement);
+    o.ngram_placement               = static_cast<model::NgramPlacement>(ngram_placement);
     o.enable_vision               = (read_u8(bytes, pos) != 0U);
     o.enable_graph                = (read_u8(bytes, pos) != 0U);
     o.enable_warmup               = (read_u8(bytes, pos) != 0U);
@@ -405,7 +405,7 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--speculative", std::string(model::speculative_kind_name(opt.speculative)));
     if (opt.draft_tokens > 0U) { push("--draft-tokens", std::to_string(opt.draft_tokens)); }
     push("--proposal-head", std::string(model::proposal_head_mode_name(opt.proposal_head)));
-    push("--ple-placement", std::string(model::ple_placement_name(opt.ple_placement)));
+    push("--ple-placement", std::string(model::ngram_placement_name(opt.ngram_placement)));
     push("--vision", opt.enable_vision ? "1" : "0");
     push("--graph", opt.enable_graph ? "1" : "0");
     push("--warmup", opt.enable_warmup ? "1" : "0");

@@ -126,12 +126,12 @@ select_qwen35_graph_buckets(const model::ModelLoadOptions& config,
 [[nodiscard]] std::vector<std::uint32_t>
 select_qwen4_graph_buckets(const model::ModelLoadOptions& config,
                            const model::ExecutionTopology& topology, std::uint32_t local_layers,
-                           const DeviceProperties& device, model::PlePlacement placement,
+                           const DeviceProperties& device, model::NgramPlacement placement,
                            bool has_ple);
 
 [[nodiscard]] GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& inputs);
 [[nodiscard]] GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& inputs,
-                                                 model::PlePlacement placement, bool owns_ple);
+                                                 model::NgramPlacement placement, bool owns_ple);
 
 struct ContextCapacitySummary {
     std::size_t zone3_device_bytes                = 0;

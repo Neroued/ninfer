@@ -20,21 +20,21 @@ using namespace ninfer::context;
 
 TEST_CASE("ModelLoadOptions uses canonical lowercase PLE placements and proposal head modes") {
     const ModelLoadOptions defaults;
-    CHECK(defaults.ple_placement == PlePlacement::Auto);
+    CHECK(defaults.ngram_placement == NgramPlacement::Auto);
     CHECK(defaults.proposal_head == ProposalHeadMode::Optimized);
 
-    constexpr std::pair<std::string_view, PlePlacement> placements[] = {
-        {"auto", PlePlacement::Auto},
-        {"device", PlePlacement::Device},
-        {"host", PlePlacement::Host},
-        {"disk", PlePlacement::Disk},
+    constexpr std::pair<std::string_view, NgramPlacement> placements[] = {
+        {"auto", NgramPlacement::Auto},
+        {"device", NgramPlacement::Device},
+        {"host", NgramPlacement::Host},
+        {"disk", NgramPlacement::Disk},
     };
     for (const auto& [name, value] : placements) {
-        CHECK(parse_ple_placement(name) == value);
-        CHECK(ple_placement_name(value) == name);
+        CHECK(parse_ngram_placement(name) == value);
+        CHECK(ngram_placement_name(value) == name);
     }
     for (const auto* name : {"", "Auto", "DEVICE", "host ", " disk", "gpu"}) {
-        CHECK_THROWS_AS((void)parse_ple_placement(name), std::invalid_argument);
+        CHECK_THROWS_AS((void)parse_ngram_placement(name), std::invalid_argument);
     }
 
     constexpr std::pair<std::string_view, ProposalHeadMode> modes[] = {

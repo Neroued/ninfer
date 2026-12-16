@@ -113,11 +113,6 @@ bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, Stag
     case StageRole::Mtp:
         if (topo.config.mtp_expert_policy == MtpExpertPolicy::ReplicatedAcrossDomain) return true;
         return pp_rank + 1 == pp_size;
-    case StageRole::Ple: {
-        const auto& rep = topo.replica(id.dp.rank);
-        if (rep.stage_layers.empty()) return pp_rank == 0 || pp_size == 1;
-        return rep.stage_layers.at(pp_rank).contains(layer_idx);
-    }
     case StageRole::Layer: {
         const auto& rep = topo.replica(id.dp.rank);
         if (rep.stage_layers.empty()) {

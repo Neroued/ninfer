@@ -306,10 +306,10 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
         i64(l.state_src_off)[r] =
             row.zero_init_state ? -1 : static_cast<std::int64_t>(row.src_state_offset);
         i64(l.state_dst_off)[r] = static_cast<std::int64_t>(row.dst_state_offset);
-        if (!row.ple_token_ids.empty()) {
-            if (row.ple_token_ids.size() != 2)
+        if (!row.ngram_history_ids.empty()) {
+            if (row.ngram_history_ids.size() != 2)
                 throw std::invalid_argument("Invalid Qwen4 PLE tail");
-            std::copy(row.ple_token_ids.begin(), row.ple_token_ids.end(), i32(p.ple) + 2 * r);
+            std::copy(row.ngram_history_ids.begin(), row.ngram_history_ids.end(), i32(p.ple) + 2 * r);
         }
 
         const auto& delta = row.mrope;

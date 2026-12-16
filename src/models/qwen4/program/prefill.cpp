@@ -182,8 +182,8 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
             flat_ids.reserve(static_cast<std::size_t>(N));
             seg_offsets.push_back(0U);
             for (const auto& w : work_span) {
-                if (w.ple_token_ids.size() == 2U) {
-                    ple_tails.push_back({w.ple_token_ids[0], w.ple_token_ids[1]});
+                if (w.ngram_history_ids.size() == 2U) {
+                    ple_tails.push_back({w.ngram_history_ids[0], w.ngram_history_ids[1]});
                 } else {
                     ple_tails.push_back({-1, -1});
                 }

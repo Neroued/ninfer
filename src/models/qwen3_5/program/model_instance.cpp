@@ -65,7 +65,6 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
         (rid.pp.size == 1U);
     runtime_desc.kv_quant_name           = std::string(model::kv_quant_kind_name(config.kv_quant));
     runtime_desc.linear_state_dtype_name = (config.gdn_state_dtype == DType::BF16) ? "bf16" : "fp32";
-    runtime_desc.ple_placement_name      = "none";
     runtime_desc.speculative_mode_name =
         runtime_desc.speculative_enabled
             ? std::string(model::speculative_kind_name(config.speculative))

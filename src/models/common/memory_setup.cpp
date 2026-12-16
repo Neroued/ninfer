@@ -288,7 +288,7 @@ void cap_memory_spec_to_budget(GraphCaptureMemorySpec& spec, std::uint32_t budge
 }
 
 GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in, GraphFamily family,
-                                     model::PlePlacement placement, bool owns_ple,
+                                     model::NgramPlacement placement, bool owns_ple,
                                      bool extra_heads = true) {
     GraphCapturePlan plan{};
     plan.warmup_extra_heads         = extra_heads && !in.device.prefer_eager_light_heads;
@@ -307,8 +307,8 @@ GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in, GraphFamily f
     const bool coupled  = domain.coupled_ep || domain.coupled_vocab;
     const bool mtp      = cfg.speculative == model::SpeculativeKind::Mtp;
     const bool handoff =
-        placement == model::PlePlacement::Host || placement == model::PlePlacement::Disk;
-    const bool host = placement == model::PlePlacement::Host;
+        placement == model::NgramPlacement::Host || placement == model::NgramPlacement::Disk;
+    const bool host = placement == model::NgramPlacement::Host;
     const std::uint32_t sampling_paths =
         in.device.prefer_eager_light_heads ? 0U : (extra_heads ? 2U : 1U);
 
@@ -364,7 +364,7 @@ std::vector<std::uint32_t>
 select_batched_graph_buckets(const model::ModelLoadOptions& config,
                              const model::ExecutionTopology& topology, std::uint32_t local_layers,
                              const DeviceProperties& device, GraphFamily family,
-                             model::PlePlacement placement, bool has_ple) {
+                             model::NgramPlacement placement, bool has_ple) {
     if (family == GraphFamily::Qwen35 && config.memory.offload_moe_requested()) {
         return make_offload_graph_buckets(config.max_batch_size);
     }
@@ -391,7 +391,7 @@ select_batched_graph_buckets(const model::ModelLoadOptions& config,
 }
 
 GraphCapturePlan plan_batched_with_budget(const GraphCaptureInputs& in, GraphFamily family,
-                                          model::PlePlacement placement, bool owns_ple) {
+                                          model::NgramPlacement placement, bool owns_ple) {
     auto plan = plan_batched_graphs(in, family, placement, owns_ple, true);
     if (in.device.max_graph_executables > 0U &&
         total_planned_graphs(plan.memory) > in.device.max_graph_executables) {
@@ -451,23 +451,23 @@ std::vector<std::uint32_t> select_qwen35_graph_buckets(const model::ModelLoadOpt
                                                        std::uint32_t local_layers,
                                                        const DeviceProperties& device) {
     return select_batched_graph_buckets(config, topology, local_layers, device, GraphFamily::Qwen35,
-                                        model::PlePlacement::Device, false);
+                                        model::NgramPlacement::Device, false);
 }
 
 std::vector<std::uint32_t> select_qwen4_graph_buckets(const model::ModelLoadOptions& config,
                                                       const model::ExecutionTopology& topology,
                                                       std::uint32_t local_layers,
                                                       const DeviceProperties& device,
-                                                      model::PlePlacement placement, bool has_ple) {
+                                                      model::NgramPlacement placement, bool has_ple) {
     return select_batched_graph_buckets(config, topology, local_layers, device, GraphFamily::Qwen4,
                                         placement, has_ple);
 }
 
 GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& in) {
-    return plan_batched_with_budget(in, GraphFamily::Qwen35, model::PlePlacement::Device, false);
+    return plan_batched_with_budget(in, GraphFamily::Qwen35, model::NgramPlacement::Device, false);
 }
 
-GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& in, model::PlePlacement placement,
+GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& in, model::NgramPlacement placement,
                                    bool owns_ple) {
     return plan_batched_with_budget(in, GraphFamily::Qwen4, placement, owns_ple);
 }

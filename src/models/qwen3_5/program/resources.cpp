@@ -120,7 +120,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
 
     // Fail-fast if --ple-placement was explicitly requested on Qwen3.5 (no PLE tables).
-    if (config.ple_placement != model::PlePlacement::Auto) {
+    if (config.ngram_placement != model::NgramPlacement::Auto) {
         throw std::invalid_argument(
             "Qwen35Instance: --ple-placement is not supported on Qwen3.5 (model has no PLE tables)");
     }

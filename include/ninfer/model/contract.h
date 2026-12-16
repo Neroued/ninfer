@@ -97,16 +97,16 @@ struct ModelSpec {
     std::vector<std::uint32_t> graph_buckets;
     // Single-unit activation limit (0 = text-only / unbounded).
     std::uint32_t max_vision_unit_tokens = 0;
-    bool needs_ple_tokens                = false;
+    std::uint32_t ngram_history_tokens   = 0;
     ModelSamplingDefaults sampling_defaults{};
 };
 
-struct PleLookaheadRange {
+struct NgramLookaheadRange {
     std::uint32_t token_offset = 0; // Start position of the predicted next prefill/replay window
     std::uint32_t token_count  = 0; // 0 = no lookahead hint
-    // Raw IDs at token_offset - 2 and token_offset - 1 (-1 when missing), followed by
+    // The same left-padded history as a work row at token_offset, followed by
     // token_count predicted tokens [token_offset .. token_offset + token_count).
-    std::vector<TokenId> ple_token_ids{};
+    std::vector<TokenId> token_ids{};
 };
 
 struct SequenceStepWork {
@@ -133,10 +133,10 @@ struct SequenceStepWork {
     std::vector<std::uint32_t> grammar_mask;    // Optional packed bitmask for K+1 positions
     std::vector<MultimodalSliceRef> multimodal_slices;
     MRopeDelta mrope{};
-    // When requested, raw IDs at token_offset - 2 and token_offset - 1, with -1 for missing history.
-    std::vector<TokenId> ple_token_ids;
-    // Optional next-window PLE prefetch hint (non-empty when token_count > 0).
-    PleLookaheadRange ple_lookahead{};
+    // H = ModelSpec::ngram_history_tokens raw IDs before token_offset, padded left with -1.
+    std::vector<TokenId> ngram_history_ids;
+    // Optional next-window ngram prefetch hint (non-empty when token_count > 0).
+    NgramLookaheadRange ngram_lookahead{};
     // On reset_penalties, rebuild the row from all committed output tokens (including
     // a PD first token). Empty means clear only. Prompt/replay tokens never count.
     std::span<const TokenId> generated_tokens{};

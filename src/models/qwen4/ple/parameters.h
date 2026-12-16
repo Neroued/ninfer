@@ -104,7 +104,7 @@ struct PleNodeSharingInfo {
                                                            model::RankId rank);
 
 struct PlePlacementBudgetInput {
-    model::PlePlacement requested         = model::PlePlacement::Auto;
+    model::NgramPlacement requested         = model::NgramPlacement::Auto;
     bool shared_physical_memory           = false;
     bool offload_moe_experts              = false;
     std::size_t device_available_for_ple  = 0; // Headroom above non-PLE weights + min_zone3 + KV floor
@@ -132,7 +132,7 @@ resolve_ple_placement(const LookupParameters& params,
                       const PleNodeSharingInfo& node_sharing,
                       const PlePlacementBudgetInput& budget);
 
-// Multi-rank startup consensus for PlePlacement::Auto across all ranks in the PLE PP stage:
+// Multi-rank startup consensus for NgramPlacement::Auto across all ranks in the PLE PP stage:
 // selects max(local_decision) ordered Device(1) < Host(2) < Disk(3) so every rank agrees cleanly.
 [[nodiscard]] ResolvedPlacement
 sync_ple_placement_across_stage(const model::ModelLoadOptions::EndpointExchangeFn& exchange,

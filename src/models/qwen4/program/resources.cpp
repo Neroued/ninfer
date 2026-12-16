@@ -38,13 +38,13 @@ const char* placement_name(ple::ResolvedPlacement p) noexcept {
     return "device";
 }
 
-model::PlePlacement to_explicit_ple_placement(ple::ResolvedPlacement p) noexcept {
+model::NgramPlacement to_explicit_ple_placement(ple::ResolvedPlacement p) noexcept {
     switch (p) {
-        case ple::ResolvedPlacement::Device: return model::PlePlacement::Device;
-        case ple::ResolvedPlacement::Host: return model::PlePlacement::Host;
-        case ple::ResolvedPlacement::Disk: return model::PlePlacement::Disk;
+        case ple::ResolvedPlacement::Device: return model::NgramPlacement::Device;
+        case ple::ResolvedPlacement::Host: return model::NgramPlacement::Host;
+        case ple::ResolvedPlacement::Disk: return model::NgramPlacement::Disk;
     }
-    return model::PlePlacement::Device;
+    return model::NgramPlacement::Device;
 }
 
 std::size_t compute_warmup_scratch_bytes(const Qwen4ContextLayout& ctx_layout,
@@ -271,7 +271,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             "Qwen4Instance: --vision with --spec mtp is unsupported across PP > 1");
     }
 
-    if (!has_ple && config.ple_placement != model::PlePlacement::Auto) {
+    if (!has_ple && config.ngram_placement != model::NgramPlacement::Auto) {
         throw std::invalid_argument(
             "Qwen4Instance: --ple-placement is not valid on a model without PLE tables");
     }
@@ -361,7 +361,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
     const auto device_decode_buckets = common::select_qwen4_graph_buckets(
         config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
-        dev_ctx.properties(), model::PlePlacement::Device, has_ple);
+        dev_ctx.properties(), model::NgramPlacement::Device, has_ple);
 
     Qwen4LoadOptions lopts{};
     lopts.load_vision           = vision_active;
@@ -394,7 +394,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             const auto device_graphs = common::plan_qwen4_graphs(
                 {config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
                  rid.pp.rank + 1U == rid.pp.size, device_decode_buckets, dev_ctx.properties()},
-                model::PlePlacement::Device, true);
+                model::NgramPlacement::Device, true);
             // Keep the existing 256-token-per-row target for automatic KV sizing.
             const auto batch_blocks = config.max_batch_size * 256U / copts.block_tokens;
             const auto kv_floor =
@@ -420,7 +420,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             const auto pending_host = non_ple_host_bytes * node_info.local_ranks_on_node;
             host_avail_node = host_available > pending_host ? host_available - pending_host : 0U;
 
-            b_in.requested                 = config.ple_placement;
+            b_in.requested                 = config.ngram_placement;
             b_in.shared_physical_memory    = dev_ctx.properties().memory_profile.shared_physical_memory;
             b_in.offload_moe_experts       = offload_moe;
             b_in.device_available_for_ple  = dev_avail_for_ple;
@@ -437,10 +437,10 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             ple_placement = ple::ResolvedPlacement::Device;
         }
         // All world ranks MUST participate in Auto PLE placement consensus (non-owners vote 0).
-        if (config.ple_placement == model::PlePlacement::Auto && topo.world_size() > 1U) {
+        if (config.ngram_placement == model::NgramPlacement::Auto && topo.world_size() > 1U) {
             const auto synced = ple::sync_ple_placement_across_stage(
                 config.endpoint_exchange, topo, config.rank, model_cfg.text, ple_placement);
-            config.ple_placement = to_explicit_ple_placement(synced);
+            config.ngram_placement = to_explicit_ple_placement(synced);
             if (ple_device_assignment.owns_ple_layer && synced != ple_placement) {
                 b_in.requested = to_explicit_ple_placement(synced);
                 ple_decision   = ple::resolve_ple_placement(*ple_params, ple_device_assignment,
@@ -449,8 +449,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             }
         }
         // Preserve the agreed placement on every stage so all ranks run the same warmup waves.
-        if (config.ple_placement == model::PlePlacement::Auto) {
-            config.ple_placement = to_explicit_ple_placement(ple_placement);
+        if (config.ngram_placement == model::NgramPlacement::Auto) {
+            config.ngram_placement = to_explicit_ple_placement(ple_placement);
         }
         if (ple_device_assignment.owns_ple_layer) {
             lopts.load_device_ple   = (ple_placement == ple::ResolvedPlacement::Device);
@@ -542,11 +542,11 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     const bool split_ple = (ple_driver != nullptr && ple_driver->requires_handoff());
     const auto decode_buckets = common::select_qwen4_graph_buckets(
         config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
-        config.ple_placement, has_ple);
+        config.ngram_placement, has_ple);
     const auto graph_spec =
         common::plan_qwen4_graphs({config, topo, static_cast<std::uint32_t>(weights.layers.size()),
                                    weights.owns_lm_head, decode_buckets, dev_ctx.properties()},
-                                  config.ple_placement, weights.owns_ple_layer)
+                                  config.ngram_placement, weights.owns_ple_layer)
             .memory;
 
     // 5. Allocate Zone 2 fixed metadata & auxiliary buffers.

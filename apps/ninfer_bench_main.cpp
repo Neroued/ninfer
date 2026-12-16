@@ -806,7 +806,7 @@ int main(int argc, char** argv) {
         boot.artifact_bytes             = static_cast<std::size_t>(std::filesystem::file_size(artifact));
         boot.kv_quant                   = desc.kv_quant_name;
         boot.linear_state_dtype         = desc.linear_state_dtype_name;
-        boot.ple_placement              = desc.ple_placement_name;
+        boot.ple_placement              = desc.ngram_placement_name;
         boot.speculative_mode           = desc.speculative_mode_name;
         boot.draft_tokens               = desc.draft_tokens;
         boot.proposal_head              = desc.proposal_head_name;

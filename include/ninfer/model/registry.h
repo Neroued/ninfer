@@ -36,7 +36,7 @@ enum class SpeculativeKind : std::uint8_t {
     DFlash = 2,
 };
 
-enum class PlePlacement : std::uint8_t { Auto = 0, Device = 1, Host = 2, Disk = 3 };
+enum class NgramPlacement : std::uint8_t { Auto = 0, Device = 1, Host = 2, Disk = 3 };
 enum class ProposalHeadMode : std::uint8_t { Optimized = 0, Full = 1 };
 
 [[nodiscard]] KvQuantKind parse_kv_quant_kind(std::string_view s);
@@ -44,8 +44,8 @@ enum class ProposalHeadMode : std::uint8_t { Optimized = 0, Full = 1 };
 [[nodiscard]] std::string_view kv_quant_kind_name(KvQuantKind kind) noexcept;
 [[nodiscard]] std::string_view speculative_kind_name(SpeculativeKind kind) noexcept;
 
-[[nodiscard]] PlePlacement parse_ple_placement(std::string_view text);
-[[nodiscard]] std::string_view ple_placement_name(PlePlacement placement) noexcept;
+[[nodiscard]] NgramPlacement parse_ngram_placement(std::string_view text);
+[[nodiscard]] std::string_view ngram_placement_name(NgramPlacement placement) noexcept;
 [[nodiscard]] ProposalHeadMode parse_proposal_head_mode(std::string_view text);
 [[nodiscard]] std::string_view proposal_head_mode_name(ProposalHeadMode mode) noexcept;
 
@@ -65,7 +65,7 @@ struct ModelLoadOptions {
     SpeculativeKind speculative        = SpeculativeKind::None;
     std::uint32_t draft_tokens         = 0;
     ProposalHeadMode proposal_head     = ProposalHeadMode::Optimized;
-    PlePlacement ple_placement         = PlePlacement::Auto;
+    NgramPlacement ngram_placement         = NgramPlacement::Auto;
     bool enable_vision                 = true;
     bool enable_graph                  = true;
     bool enable_warmup                 = true;
@@ -127,7 +127,7 @@ struct ModelRuntimeDescriptor {
     bool enable_decode_overlap          = false;
     std::string kv_quant_name           = "int8";
     std::string linear_state_dtype_name = "fp32";
-    std::string ple_placement_name      = "none";
+    std::string ngram_placement_name      = "none";
     std::string speculative_mode_name   = "none";
     std::string proposal_head_name      = "none";
     bool offload_moe_enabled            = false;
@@ -135,6 +135,12 @@ struct ModelRuntimeDescriptor {
     std::string device_name{};
     std::string compute_capability{};
     ModelTextResources text_resources;
+
+    // All pipeline stages publish the agreed placement, including ranks without a local table.
+    void bind_ngram(std::uint32_t history_tokens, NgramPlacement placement) {
+        model_spec.ngram_history_tokens = history_tokens;
+        ngram_placement_name = history_tokens ? model::ngram_placement_name(placement) : "none";
+    }
 };
 
 struct ModelWarmupOptions {

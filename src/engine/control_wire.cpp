@@ -171,12 +171,12 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.i32(sw.mrope.h_delta);
             w.i32(sw.mrope.w_delta);
             w.u64(sw.mrope.host_positions_handle);
-            w.u32(static_cast<std::uint32_t>(sw.ple_token_ids.size()));
-            for (TokenId pt : sw.ple_token_ids) w.i32(pt);
-            w.u32(sw.ple_lookahead.token_offset);
-            w.u32(sw.ple_lookahead.token_count);
-            w.u32(static_cast<std::uint32_t>(sw.ple_lookahead.ple_token_ids.size()));
-            for (TokenId pt : sw.ple_lookahead.ple_token_ids) w.i32(pt);
+            w.u32(static_cast<std::uint32_t>(sw.ngram_history_ids.size()));
+            for (TokenId pt : sw.ngram_history_ids) w.i32(pt);
+            w.u32(sw.ngram_lookahead.token_offset);
+            w.u32(sw.ngram_lookahead.token_count);
+            w.u32(static_cast<std::uint32_t>(sw.ngram_lookahead.token_ids.size()));
+            for (TokenId pt : sw.ngram_lookahead.token_ids) w.i32(pt);
             w.u32(static_cast<std::uint32_t>(sw.generated_tokens.size()));
             for (TokenId t : sw.generated_tokens) w.i32(t);
         }
@@ -335,16 +335,16 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             sw.mrope.h_delta               = r.i32();
             sw.mrope.w_delta               = r.i32();
             sw.mrope.host_positions_handle = r.u64();
-            const std::uint32_t nple = r.u32();
-            r.require(static_cast<std::size_t>(nple) * 4U);
-            sw.ple_token_ids.resize(nple);
-            for (std::uint32_t k = 0; k < nple; ++k) sw.ple_token_ids[k] = r.i32();
-            sw.ple_lookahead.token_offset = r.u32();
-            sw.ple_lookahead.token_count  = r.u32();
+            const std::uint32_t nhistory = r.u32();
+            r.require(static_cast<std::size_t>(nhistory) * 4U);
+            sw.ngram_history_ids.resize(nhistory);
+            for (std::uint32_t k = 0; k < nhistory; ++k) sw.ngram_history_ids[k] = r.i32();
+            sw.ngram_lookahead.token_offset = r.u32();
+            sw.ngram_lookahead.token_count  = r.u32();
             const std::uint32_t nlook     = r.u32();
             r.require(static_cast<std::size_t>(nlook) * 4U);
-            sw.ple_lookahead.ple_token_ids.resize(nlook);
-            for (std::uint32_t k = 0; k < nlook; ++k) sw.ple_lookahead.ple_token_ids[k] = r.i32();
+            sw.ngram_lookahead.token_ids.resize(nlook);
+            for (std::uint32_t k = 0; k < nlook; ++k) sw.ngram_lookahead.token_ids[k] = r.i32();
             if (const auto n = r.u32(); n != 0) {
                 r.require(std::size_t{n} * sizeof(TokenId));
                 std::vector<TokenId> history(n);

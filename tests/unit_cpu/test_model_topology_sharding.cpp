@@ -559,6 +559,8 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     CHECK(p1.assignments[2].axis_slices ==
           std::vector<SliceRange>{{256, 512}, {1024, 1152}, {1280, 1408}});
     CHECK(p0.assignments[4].ownership == WeightOwnership::Whole);
+    CHECK(p1.assignments[4].ownership == WeightOwnership::Omitted);
+    CHECK(plan_rank_weights(params, topo, 4).assignments[4].ownership == WeightOwnership::Whole);
     CHECK(p0.assignments[5].ownership == WeightOwnership::Omitted);
 
     // PP1 rank 8 (pp=1, dp=0, tp=0, ep=0) owns tied embed_lm, hot expert 0 with 2D TP slice, and MTP!

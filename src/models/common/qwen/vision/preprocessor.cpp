@@ -167,10 +167,9 @@ PreparedVisionItem preprocess_image_bytes(std::span<const std::uint8_t> bytes,
     return item;
 }
 
-PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
-                                          const VisionConfig& cfg,
-                                          const VisionPreprocessorOptions& opts,
-                                          const media::decode::Policy& policy) {
+InspectedMediaMeta inspect_video_meta(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
+                                      const VisionPreprocessorOptions& opts,
+                                      const media::decode::Policy& policy) {
     const media::decode::VideoSource src = media::decode::probe_video(bytes, policy);
     const int tpatch                     = static_cast<int>(cfg.temporal_patch_size);
     const int patch                      = static_cast<int>(cfg.patch_size);
@@ -197,43 +196,59 @@ PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
                                                (target_frames - 1)));
     }
 
-    media::decode::Video video = media::decode::decode_video(bytes, policy, sel);
-    if (video.frames.empty()) { throw std::runtime_error("decoded video contains zero frames"); }
-    const ResizedDims dims = smart_resize_video(
-        static_cast<int>(video.frames.size()), video.frames[0].height, video.frames[0].width,
-        factor, tpatch, opts.video_min_pixels, opts.video_max_pixels);
-    // Pad temporal tail to a multiple of temporal_patch_size by duplicating the last frame.
-    while (static_cast<int>(video.frames.size()) % tpatch != 0) {
-        video.frames.push_back(video.frames.back());
-        video.indices.push_back(video.indices.back());
-    }
-    const int num_frames = static_cast<int>(video.frames.size());
-    for (auto& fr : video.frames) { media::resize_bicubic(fr, dims.h, dims.w, policy.checkpoint); }
-
-    const int gt = num_frames / tpatch;
-    const int gh = dims.h / patch;
-    const int gw = dims.w / patch;
+    auto video      = media::decode::inspect_video(bytes, policy, sel);
+    const auto dims = smart_resize_video(video.sampled_frames, video.height, video.width, factor,
+                                         tpatch, opts.video_min_pixels, opts.video_max_pixels);
+    const int gt    = (video.sampled_frames + tpatch - 1) / tpatch;
+    const int gh    = dims.h / patch;
+    const int gw    = dims.w / patch;
     PreparedVisionItem item{};
-    item.modality           = MediaModality::Video;
-    item.grid               = {gt, gh, gw};
+    item.modality = MediaModality::Video;
+    item.grid     = {gt, gh, gw};
     item.timestamps.reserve(static_cast<std::size_t>(gt));
     for (int t = 0; t < gt; ++t) {
         const auto first = static_cast<std::size_t>(t * tpatch);
         const auto last  = static_cast<std::size_t>((t + 1) * tpatch - 1);
-        item.timestamps.push_back((video.indices[first] + video.indices[last]) / (2.0 * video.fps));
+        item.timestamps.push_back(
+            (video.indices[first] + video.indices[std::min(last, video.indices.size() - 1)]) /
+            (2.0 * video.fps));
     }
     item.patch_count        = static_cast<std::uint32_t>(gt * gh * gw);
     item.feature_count      = item.patch_count / static_cast<std::uint32_t>(merge * merge);
     item.features_per_patch = static_cast<std::uint32_t>(cfg.patch_width());
-    item.patches_bf16.resize(static_cast<std::size_t>(item.patch_count) * item.features_per_patch);
+    return {std::move(item), std::move(video)};
+}
 
+PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
+                                          const VisionConfig& cfg,
+                                          const VisionPreprocessorOptions& opts,
+                                          const media::decode::Policy& policy) {
+    const auto meta = inspect_video_meta(bytes, cfg, opts, policy);
+    return preprocess_video_units(bytes, cfg, meta, 0, meta.layout.grid.temporal, policy);
+}
+
+PreparedVisionItem preprocess_video_units(std::span<const std::uint8_t> bytes,
+                                          const VisionConfig& cfg, const InspectedMediaMeta& meta,
+                                          std::size_t begin, std::size_t end,
+                                          const media::decode::Policy& policy) {
+    if (begin >= end || end > static_cast<std::size_t>(meta.layout.grid.temporal))
+        throw std::invalid_argument("invalid temporal interval");
+    auto item          = meta.layout;
+    item.grid.temporal = static_cast<int>(end - begin);
+    item.timestamps.assign(meta.layout.timestamps.begin() + begin,
+                           meta.layout.timestamps.begin() + end);
+    const int gh = item.grid.height, gw = item.grid.width;
+    const int patch = cfg.patch_size, merge = cfg.spatial_merge_size;
+    const std::size_t tpatch = cfg.temporal_patch_size;
+    item.patch_count         = item.grid.total_patches();
+    item.feature_count       = item.patch_count / (merge * merge);
+    item.patches_bf16.resize(static_cast<std::size_t>(item.patch_count) * item.features_per_patch);
     std::size_t cursor = 0;
-    std::vector<const media::decode::Image*> group(static_cast<std::size_t>(tpatch));
-    for (int t = 0; t < gt; ++t) {
-        for (int k = 0; k < tpatch; ++k) {
-            group[static_cast<std::size_t>(k)] =
-                &video.frames[static_cast<std::size_t>(t * tpatch + k)];
-        }
+    std::vector<media::decode::Image> frames;
+    frames.reserve(tpatch);
+    std::vector<const media::decode::Image*> group(tpatch);
+    auto pack = [&] {
+        for (std::size_t k = 0; k < tpatch; ++k) group[k] = &frames[std::min(k, frames.size() - 1)];
         for (int by = 0; by < gh / merge; ++by) {
             for (int bx = 0; bx < gw / merge; ++bx) {
                 for (int my = 0; my < merge; ++my) {
@@ -244,7 +259,15 @@ PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
                 }
             }
         }
-    }
+        frames.clear();
+    };
+    media::decode::decode_video_frames(bytes, policy, meta.video, begin * tpatch,
+        std::min(end * tpatch,meta.video.indices.size()), [&](media::decode::Image frame) {
+            media::resize_bicubic(frame, gh * patch, gw * patch, policy.checkpoint);
+            frames.emplace_back(std::move(frame));
+            if (frames.size()==tpatch) pack();
+        });
+    if (!frames.empty()) pack();
     return item;
 }
 

@@ -102,8 +102,9 @@ bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, Stag
     const auto pp_size = id.pp.size;
     switch (role) {
     case StageRole::Embedding:
-    case StageRole::Vision:
         return pp_rank == 0;
+    case StageRole::Vision:
+        return pp_rank == 0 && id.tp.rank == 0 && id.pcp.rank == 0;
     case StageRole::LmHead:
     case StageRole::Draft:
         return pp_rank + 1 == pp_size;

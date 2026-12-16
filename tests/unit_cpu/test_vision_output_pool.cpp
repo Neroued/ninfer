@@ -76,9 +76,9 @@ TEST_CASE("Optional pools on unified memory preserve runtime initialization and 
     policy.kv_cache_budget = 1000 * MiB;
     StartupMemoryPlanner planner(snapshot, policy, DeviceMemoryProfile::unified_soc());
     const GraphCaptureMemorySpec graphs{true, 32, 4};
-    // 8192 MiB less 2048 headroom, 512 media, 512 runtime, 128 fixed, 32 graphs and 1011 for KV.
+    // 8192 MiB less 2048 headroom, 512 runtime, 128 fixed, 32 graphs and 1011 for KV.
     const auto available = planner.available_device_for_optional(snapshot, 128 * MiB, graphs, 1000 * MiB);
-    CHECK(available == 3949 * MiB);
+    CHECK(available == 4461 * MiB);
     CHECK(planner.plan_auto_expert_cache(snapshot, 8192 * MiB, 128 * MiB, graphs, 4 * MiB) == available);
 }
 

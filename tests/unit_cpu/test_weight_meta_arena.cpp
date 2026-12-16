@@ -192,7 +192,7 @@ TEST_CASE("Memory profiles resolve defaults, media ownership and explicit zero i
         StartupMemoryPlanner planner(snapshot, {}, profile);
         CHECK(planner.report().device_headroom_bytes == (c.unified ? c.host : c.device));
         CHECK(planner.report().host_headroom_bytes == c.host);
-        CHECK(planner.report().node_media_cache_bytes == 512 * MiB);
+        CHECK(planner.report().node_media_cache_bytes == (c.unified ? 0U : 512 * MiB));
         CHECK(planner.report().runtime_init_reserve_bytes == c.runtime);
         MemoryPolicyConfig policy{};
         policy.device_headroom   = 0;
@@ -312,15 +312,15 @@ TEST_CASE("A unified pool charges node reserves once, fixed allocations per rank
     const auto plan = planner.plan_zone3(ranks, 0);
     CHECK(plan.graph_driver_reserve_bytes == 32 * MiB);
     CHECK(plan.comm_and_retained_device == 64 * MiB);
-    // 12,544 MiB of physical space fits two 6,202 MiB arenas plus 1.1% page tables.
-    CHECK(plan.device_bytes == 6202 * MiB);
+    // 13,056 MiB of physical space fits two 6,456 MiB arenas plus 1.1% page tables.
+    CHECK(plan.device_bytes == 6456 * MiB);
     CHECK(plan.host_bytes == 0U);
-    CHECK(planner.report().page_table_overhead_bytes == 71535952U);
+    CHECK(planner.report().page_table_overhead_bytes == 74465674U);
     CHECK(solve_node_pool_budgets(ranks)[1].device_bytes == plan.device_bytes);
     auto after = current;
     after.system_available_bytes -= 80 * MiB;
     planner.reconcile_post_warmup(current, after);
-    CHECK(planner.report().process_device_usage == GiB + (6202 + 64 + 40) * MiB);
+    CHECK(planner.report().process_device_usage == GiB + (6456 + 64 + 40) * MiB);
     MemoryPolicyConfig policy{};
     policy.host_cache_budget = GiB;
     StartupMemoryPlanner invalid(initial, policy, profile);

@@ -59,16 +59,6 @@ struct ImageDecodeOptions {
     bool repair_jpeg_eoi        = false;
 };
 
-struct Video {
-    int width        = 0;
-    int height       = 0;
-    int total_frames = 0;
-    double fps       = 0.0;
-    double duration  = 0.0;
-    std::vector<int> indices;
-    std::vector<Image> frames;
-};
-
 struct VideoInfo {
     int width          = 0;
     int height         = 0;
@@ -101,7 +91,9 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
                         const VideoSelection& selection);
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy,
                    const ImageDecodeOptions& options = {});
-Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                   const VideoSelection& selection);
+// Convert only the requested range of inspected samples to RGB, one frame at a time.
+void decode_video_frames(std::span<const std::uint8_t> bytes, const Policy& policy,
+                         const VideoInfo& video, std::size_t begin, std::size_t end,
+                         const std::function<void(Image)>& consume);
 
 } // namespace ninfer::media::decode

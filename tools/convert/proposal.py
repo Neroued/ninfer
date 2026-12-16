@@ -11,11 +11,6 @@ from .model import Parameter
 from .recipe import Recipe
 from .sources.logical import array_source, gather_source
 
-DEFAULT_RANKING = (
-    Path(__file__).resolve().parents[1]
-    / "freq_corpus/fixtures/ranking/ranking.train.counts.i64"
-)
-
 
 def select_shortlist(total: np.ndarray, n: int, force_include=()) -> np.ndarray:
     counts = np.asarray(total, dtype=np.int64)
@@ -45,12 +40,12 @@ def select_shortlist(total: np.ndarray, n: int, force_include=()) -> np.ndarray:
 def add_proposal(
     recipe: Recipe,
     *,
-    ranking: str | Path = DEFAULT_RANKING,
+    ranking: str | Path | None = None,
     rows: int | None = 131072,
     source=None,
     format="q4_g64_fp16",
 ) -> None:
-    """Keep every physical vocabulary row when rows is None; otherwise select a shortlist."""
+    """Use all rows when rows is None, or select a shortlist from explicit counts."""
     model = recipe.model
     if "proposal/head" in model.parameters:
         raise ValueError("proposal head already configured")
@@ -70,9 +65,14 @@ def add_proposal(
         source = selections[0].source
     ids = None
     if rows is not None:
-        vocab = model.config["vocab_size"]
+        if ranking is None:
+            raise ValueError("indexed proposal requires --ranking PATH with int64 vocabulary counts")
         ranking = Path(ranking)
-        if ranking.stat().st_size == 0 or ranking.stat().st_size % (vocab * 8):
+        if not ranking.is_file():
+            raise ValueError(f"indexed proposal requires an existing --ranking file: {ranking}")
+        vocab = model.config["vocab_size"]
+        size = ranking.stat().st_size
+        if size == 0 or size % (vocab * 8):
             raise ValueError("ranking must contain complete int64 vocabulary rows")
         total = np.fromfile(ranking, dtype="<i8", count=vocab)
         selected = select_shortlist(
@@ -109,11 +109,14 @@ def add_proposal(
 
 
 def add_official_proposal(
-    recipe: Recipe, *, ranking=DEFAULT_RANKING, rows: int | None = 131072
+    recipe: Recipe, *, ranking: str | Path | None = None, rows: int | None = 131072
 ) -> None:
     if recipe.model.proposal_domain == "full":
         rows = None
-    elif recipe.model.proposal_domain != "indexed":
+    elif recipe.model.proposal_domain == "indexed":
+        if rows is None:
+            raise ValueError("indexed proposal requires a shortlist size")
+    else:
         raise ValueError("unknown architecture proposal domain")
     add_proposal(
         recipe,

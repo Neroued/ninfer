@@ -33,10 +33,10 @@ targets:
 
 suites:
   # Daily-config high-concurrency quick check:
-  # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
-  # --ple-placement auto --max-context 262144 --context-capacity auto --memory-headroom 1GiB
-  # --prefill-chunk 4096 --cuda-graph --spec dflash2 --draft-tokens 7 --proposal-head main
-  # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
+  # --vision 1 --vision-memory-budget 1GiB --kv-quant fp8 --linear-state-dtype fp32
+  # --ngram-placement auto --max-context 262144 --device-headroom 1GiB
+  # --prefill-chunk 4096 --graph 1 --speculative dflash --draft-tokens 7 --proposal-head main
+  # --max-batch 16
   gpqa_quick:
     jobs:
       - id: gpqa_diamond_quick
@@ -61,11 +61,11 @@ suites:
           dataset_hub: modelscope
 
   # Stage A (text reasoning + instruction):
-  # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
-  # --max-context 262144 --context-capacity auto --memory-headroom 1GiB
-  # --prefill-chunk 4096 --cuda-graph --thinking-budget 131072
-  # --spec dflash2 --draft-tokens 7 --proposal-head main
-  # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
+  # --vision 0 --kv-quant fp8 --linear-state-dtype fp32 --ngram-placement auto
+  # --max-context 262144 --device-headroom 1GiB
+  # --prefill-chunk 4096 --graph 1
+  # --speculative dflash --draft-tokens 7 --proposal-head main
+  # --max-batch 16
   text_full:
     jobs:
       - id: gpqa_diamond
@@ -112,11 +112,11 @@ suites:
         backend_args: *backend
 
   # Stage B (multimodal vision):
-  # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
-  # --ple-placement auto --max-context 163840 --context-capacity auto --memory-headroom 1GiB
-  # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --host-cache-capacity 0
-  # --thinking-budget 98304 --spec dflash2 --draft-tokens 7 --proposal-head main
-  # --max-concurrency 24 --max-pending-requests 24 --pending-timeout 86400s
+  # --vision 1 --vision-memory-budget 1GiB --kv-quant fp8 --linear-state-dtype fp32
+  # --ngram-placement auto --max-context 163840 --device-headroom 1GiB
+  # --prefill-chunk 4096 --graph 1 --prefix-cache 0 --host-cache-budget 0
+  # --speculative dflash --draft-tokens 7 --proposal-head main
+  # --max-batch 24
   mmmu_pro:
     jobs:
       - &mmmu_pro_job
@@ -155,11 +155,11 @@ suites:
         backend_args: *backend
 
   # Stage C (long-context 262K-524K):
-  # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
-  # --max-context 589824 --context-capacity auto --memory-headroom 1GiB
-  # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --thinking-budget 49152
-  # --spec dflash2 --draft-tokens 7 --proposal-head main
-  # --max-concurrency 1 --max-pending-requests 4 --pending-timeout 86400s
+  # --vision 0 --kv-quant fp8 --linear-state-dtype fp32 --ngram-placement auto
+  # --max-context 589824 --device-headroom 1GiB
+  # --prefill-chunk 4096 --graph 1 --prefix-cache 0
+  # --speculative dflash --draft-tokens 7 --proposal-head main
+  # --max-batch 1
   long_context:
     jobs:
       - id: openai_mrcr

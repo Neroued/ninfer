@@ -332,6 +332,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
         bool any_mrope, bool adp_zero_local, bool use_adp);
     StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
 
+    void pack_draft_valid(std::byte* pin, const std::int32_t* extents, int rows, int width) const;
     [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
                                                        const EnvelopeSyncInfo& si, bool is_spec);
     void run_decode_split_body(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,

@@ -32,12 +32,16 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     const auto& exec       = ctx.compute_stream;
     const auto& rid        = st.topo.rank(st.config.rank);
     const std::int32_t H   = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
-    const std::int32_t W =
+    std::int32_t W =
         is_spec ? std::max(static_cast<std::int32_t>(cmd.verify_width), si.verify_w) : 1;
     const auto& plan             = plan_adp_step(cmd, si);
     const std::int32_t B_all     = static_cast<std::int32_t>(cmd.work.size());
     const std::int32_t B_slot    = plan.B_slot;
     const std::int32_t B_all_pad = static_cast<std::int32_t>(rid.adp.size) * B_slot;
+    if (is_spec && plan.use_graph) {
+        W = static_cast<std::int32_t>(
+            common::select_graph_verify_width(W, B_slot, st.config.draft_tokens));
+    }
     const std::int32_t T_all     = W * B_all_pad;
 
     const bool split_head_decision = (!is_spec && cmd.split_head_decision);
@@ -135,6 +139,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     }
 
     // Single async H2D (ZERO host-sync copies, ZERO per-step heap allocs!)
+    if (is_spec && st.mtp_exec) pack_draft_valid(pin, h_ext, B_all_pad, W);
     const std::size_t copy_sz =
         split_head_decision
             ? st.meta_layout.sampling_cfgs_off
@@ -467,7 +472,11 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const BatchedStepBinding& b, Work
                     min.positions      = pos_step_loc.view({1, Bs});
                     min.rope_positions = rpos_step_loc.view({1, Bs});
                 }
-                min.valid_columns      = b.d_llive;
+                auto valid =
+                    meta_tensor(st.meta_layout.draft_valid_off + d * Ball * sizeof(std::int32_t),
+                                DType::I32, {Ball});
+                min.valid_columns = Tensor(valid.memory_span().subspan(lane_slot_off * 4U, Bs * 4U),
+                                           DType::I32, {Bs});
                 min.table_rows         = b.d_lrows;
                 min.mtp_kv             = b.mtp_kv;
                 min.slot_tokens        = Bs;
@@ -478,7 +487,7 @@ void Qwen35StepExecutor::run_adp_spec_proposal(const BatchedStepBinding& b, Work
                 Tensor& next_raw = (d % 2 == 0) ? raw_a : raw_b;
                 st.mtp_exec->forward_batched(min, mnorm_loc, &next_raw, ws, exec);
                 group_all_gather(st.comm_bindings.adp_group, mnorm_loc, mnorm_all, exec);
-                st.mtp_exec->propose_top1(mnorm_all, (*st.vocab_exec), b.d_pos, b.d_live,
+                st.mtp_exec->propose_top1(mnorm_all, (*st.vocab_exec), b.d_pos, valid,
                                           st.config.proposal_head, step_tok_all, ws, exec);
 
                 copy_rows_async(
@@ -772,8 +781,14 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
         Tensor commit_col_all(g_commit_col.memory_span(), DType::I32, {Ball});
         Tensor accept_cnt_all(g_accept_cnt.memory_span(), DType::I32, {Ball});
         Tensor ltok_mut = b.ltok_t;
-        ops::commit_row_tokens(lic_tok_all, lic_cnt_all, b.d_rows, b.d_live, ltok_mut, b.tcnt_t,
-                               commit_col_all, accept_cnt_all, exec);
+        const Tensor fold_counts =
+            rid.pp.size > 1U
+                ? Tensor(st.token_counts_dev.span(), DType::I32,
+                         {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs})
+                : b.tcnt_t;
+        ops::commit_row_tokens(lic_tok_all, lic_cnt_all, b.d_rows, b.d_live, ltok_mut, fold_counts,
+                               commit_col_all, accept_cnt_all, exec,
+                               rid.pp.size > 1U ? b.d_scfg : nullptr);
 
         if (st.mtp_exec != nullptr) {
             Tensor commit_col_loc(
@@ -875,8 +890,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
     const common::DecodeGraphKey fc_key{
         static_cast<std::uint32_t>(Bs),
         static_cast<std::uint32_t>(W),
-        b.tcnt_t.data ? common::SamplingPathKind::CandidateMasked
-                      : common::SamplingPathKind::FastGreedy,
+        common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecDecision,
         true,
         1,

@@ -1,5 +1,6 @@
 #include "cuda_bridge.h"
 #include "ninfer/ops/sequence.h"
+#include "ninfer/ops/sampling.h"
 #include "common/base/operands.h"
 #include "common/numeric/math.h"
 #include "shared/cuda/primitives/launch.h"
@@ -785,16 +786,14 @@ __global__ void resolve_prev_tokens_kernel(const std::int32_t* __restrict__ host
     }
 }
 
-__global__ void commit_row_tokens_kernel(const std::int32_t* __restrict__ licensed_tokens,
-                                         const std::int32_t* __restrict__ licensed_counts,
-                                         const std::int32_t* __restrict__ table_rows,
-                                         const std::int32_t* __restrict__ live_rows,
-                                         std::int32_t* __restrict__ last_tokens_by_row,
-                                         std::int32_t* __restrict__ token_counts,
-                                         std::int32_t* __restrict__ commit_col_out,
-                                         std::int32_t* __restrict__ accept_count_out,
-                                         std::int32_t w, std::int32_t batch,
-                                         std::int32_t max_rows, std::int32_t vocab_size) {
+template <bool PerRow>
+__global__ void commit_row_tokens_kernel(
+    const std::int32_t* __restrict__ licensed_tokens,
+    const std::int32_t* __restrict__ licensed_counts, const std::int32_t* __restrict__ table_rows,
+    const std::int32_t* __restrict__ live_rows, std::int32_t* __restrict__ last_tokens_by_row,
+    std::int32_t* __restrict__ token_counts, std::int32_t* __restrict__ commit_col_out,
+    std::int32_t* __restrict__ accept_count_out, std::int32_t w, std::int32_t batch,
+    std::int32_t max_rows, std::int32_t vocab_size, const SamplingConfig* count_rows) {
     const int b = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                   static_cast<int>(threadIdx.x);
     if (b >= batch) { return; }
@@ -812,7 +811,7 @@ __global__ void commit_row_tokens_kernel(const std::int32_t* __restrict__ licens
     const int base     = b * w;
     if (r >= 0 && r < max_rows) {
         last_tokens_by_row[r] = licensed_tokens[base + last_col];
-        if (token_counts != nullptr && vocab_size > 0) {
+        if (token_counts && (!PerRow || count_rows[b].token_counts)) {
             std::int32_t* row_cnts = token_counts + static_cast<std::int64_t>(r) * vocab_size;
             for (int j = 0; j < cnt; ++j) {
                 const int tok = licensed_tokens[base + j];
@@ -844,7 +843,8 @@ void resolve_prev_tokens(const Tensor& host_tokens, const Tensor& last_tokens_by
 void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_counts,
                        const Tensor& table_rows, const Tensor& live_rows,
                        Tensor& last_tokens_by_row, Tensor token_counts, Tensor commit_col_out,
-                       Tensor accept_count_out, const ExecutionView& exec) {
+                       Tensor accept_count_out, const ExecutionView& exec,
+                       const SamplingConfig* count_rows) {
     if (!exec.valid()) { throw std::invalid_argument("commit_row_tokens: invalid exec"); }
     const std::int32_t w = (licensed_tokens.ne[1] > 1 || licensed_counts.data != nullptr)
                                ? licensed_tokens.ne[0]
@@ -856,15 +856,22 @@ void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_cou
     const std::int32_t max_rows   = last_tokens_by_row.ne[0];
     const std::int32_t vocab_size = token_counts.data != nullptr ? token_counts.ne[0] : 0;
     const unsigned blocks         = static_cast<unsigned>((batch + 63) / 64);
-    commit_row_tokens_kernel<<<blocks, 64, 0, cuda_stream_of(exec)>>>(
-        static_cast<const std::int32_t*>(licensed_tokens.data),
-        static_cast<const std::int32_t*>(licensed_counts.data),
-        static_cast<const std::int32_t*>(table_rows.data),
-        static_cast<const std::int32_t*>(live_rows.data),
-        static_cast<std::int32_t*>(last_tokens_by_row.data),
-        static_cast<std::int32_t*>(token_counts.data),
-        static_cast<std::int32_t*>(commit_col_out.data),
-        static_cast<std::int32_t*>(accept_count_out.data), w, batch, max_rows, vocab_size);
+    auto launch                   = [&]<bool PerRow>() {
+        commit_row_tokens_kernel<PerRow><<<blocks, 64, 0, cuda_stream_of(exec)>>>(
+            static_cast<const std::int32_t*>(licensed_tokens.data),
+            static_cast<const std::int32_t*>(licensed_counts.data),
+            static_cast<const std::int32_t*>(table_rows.data),
+            static_cast<const std::int32_t*>(live_rows.data),
+            static_cast<std::int32_t*>(last_tokens_by_row.data),
+            static_cast<std::int32_t*>(token_counts.data),
+            static_cast<std::int32_t*>(commit_col_out.data),
+            static_cast<std::int32_t*>(accept_count_out.data), w, batch, max_rows, vocab_size,
+            count_rows);
+    };
+    if (count_rows)
+        launch.operator()<true>();
+    else
+        launch.operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
 

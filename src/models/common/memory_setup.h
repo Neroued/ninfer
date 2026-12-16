@@ -72,7 +72,7 @@ struct GraphCaptureInputs {
     std::uint32_t local_layers;
     bool owns_lm_head;
     std::span<const std::uint32_t> decode_buckets;
-    std::uint32_t max_graph_executables = 0U;
+    const DeviceProperties& device = {};
 };
 
 struct GraphCapturePlan {
@@ -80,7 +80,7 @@ struct GraphCapturePlan {
         std::uint32_t bucket;
         std::uint32_t verify_width;
         bool split_ple;
-        bool masked_fold;
+        bool zero_source;
     };
 
     // One command can capture multiple keys (shared body, several heads), or replay
@@ -89,6 +89,11 @@ struct GraphCapturePlan {
     std::vector<Batch> batches;
     bool warmup_extra_heads = true;
 };
+
+[[nodiscard]] std::vector<std::uint32_t> planned_spec_verify_widths(std::uint32_t bucket,
+                                                                    std::uint32_t max_draft_tokens);
+[[nodiscard]] std::uint32_t select_graph_verify_width(std::uint32_t req_width, std::uint32_t bucket,
+                                                      std::uint32_t max_draft_tokens) noexcept;
 
 // Pure-CPU batched decode graph bucket builders.
 [[nodiscard]] std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch);
@@ -100,13 +105,15 @@ struct GraphCapturePlan {
 //   Tier 2: fine buckets + extra_heads=false (preserves fine Decode buckets under tight budgets)
 //   Tier 3: power-of-two buckets + extra_heads=true
 //   Tier 4: power-of-two buckets + extra_heads=false (+ memory spec cap)
-[[nodiscard]] std::vector<std::uint32_t> select_qwen35_graph_buckets(
-    const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
-    std::uint32_t local_layers, std::uint32_t max_graph_executables);
-[[nodiscard]] std::vector<std::uint32_t> select_qwen4_graph_buckets(
-    const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
-    std::uint32_t local_layers, std::uint32_t max_graph_executables,
-    model::PlePlacement placement, bool has_ple, std::uint32_t upload_slots);
+[[nodiscard]] std::vector<std::uint32_t>
+select_qwen35_graph_buckets(const model::ModelLoadOptions& config,
+                            const model::ExecutionTopology& topology, std::uint32_t local_layers,
+                            const DeviceProperties& device);
+[[nodiscard]] std::vector<std::uint32_t>
+select_qwen4_graph_buckets(const model::ModelLoadOptions& config,
+                           const model::ExecutionTopology& topology, std::uint32_t local_layers,
+                           const DeviceProperties& device, model::PlePlacement placement,
+                           bool has_ple, std::uint32_t upload_slots);
 
 [[nodiscard]] GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& inputs);
 [[nodiscard]] GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& inputs,

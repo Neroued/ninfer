@@ -292,19 +292,9 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     const auto& cmd        = ctx.command;
     const auto& exec       = ctx.compute_stream;
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
-    const std::int32_t max_w =
-        std::max<std::int32_t>(1, static_cast<std::int32_t>(st.config.draft_tokens + 1U));
     std::int32_t W =
         is_spec ? std::max<std::int32_t>(static_cast<std::int32_t>(cmd.verify_width), si.verify_w)
                 : 1;
-    // DFlash2 runs a single parallel block pass and masks per-row extents via valid_columns,
-    // so snapping graphed verify width to max_w reuses the warmed graph without eager fallback
-    // or extra width captures when adaptive draft_budget shrinks or requests approach max_tokens.
-    if (is_spec && cmd.use_graph && st.config.enable_graph &&
-        !(si.coupled && si.domain_any_ragged) &&
-        st.config.speculative == model::SpeculativeKind::DFlash && W < max_w) {
-        W = max_w;
-    }
     const std::int32_t B_act = is_zero_src ? 0 : static_cast<std::int32_t>(cmd.work.size());
     std::int32_t B           = B_act;
     if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U) {
@@ -312,6 +302,10 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     }
     if (si.coupled && si.max_batch > 0) { B = std::max(B, si.max_batch); }
     if (B <= 0) { B = 1; }
+    if (is_spec && cmd.use_graph && st.config.enable_graph && !si.domain_any_ragged) {
+        W = static_cast<std::int32_t>(
+            common::select_graph_verify_width(W, B, st.config.draft_tokens));
+    }
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t T = W * B;
 
@@ -529,8 +523,8 @@ StepSubmitStatus Qwen4StepExecutor::finish_decode_after_body(const GpuStepContex
     }
 
     run_decode_split_head(si, b, ws, exec);
-    if (warmup_capture_extra_heads && b.use_graph && st.weights.owns_lm_head && !b.is_zero_src &&
-        b.B_act > 0) {
+    if (warmup_capture_extra_heads && b.use_graph && st.weights.owns_lm_head &&
+        (!b.is_zero_src || vtp_replicas > 1U)) {
         BatchedStepBinding extra = b;
         extra.tcnt_t             = Tensor(st.token_counts_dev.span(), DType::I32,
                                           {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
@@ -538,9 +532,6 @@ StepSubmitStatus Qwen4StepExecutor::finish_decode_after_body(const GpuStepContex
         extra.any_ms             = true;
         extra.any_lp             = false;
         extra.spath              = common::SamplingPathKind::CandidateMasked;
-        run_decode_split_head(si, extra, ws, exec);
-        extra.any_lp = true;
-        extra.spath  = common::SamplingPathKind::CandidateLogprob;
         run_decode_split_head(si, extra, ws, exec);
     }
     slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);

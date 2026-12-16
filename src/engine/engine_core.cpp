@@ -1172,15 +1172,20 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     req.accepted_tokens += so.accepted_drafts;
                     step_drafted_tokens += so.proposed_drafts;
                     step_accepted_tokens += so.accepted_drafts;
-                    req.spec_state.observe(so.proposed_drafts, so.accepted_drafts,
-                                           config.scheduler.speculative);
+                    if (cmd_ptr->work.size() <= kAdaptiveSpecBatchLimit) {
+                        req.spec_state.observe(so.proposed_drafts, so.accepted_drafts,
+                                               config.scheduler.speculative);
+                    }
                 } else {
                     if (cmd_ptr->mode == model::StepMode::SpeculativeVerify) {
                         step_any_spec_verify = true;
                     } else {
                         step_any_decode = true;
                     }
-                    if (config.scheduler.speculative.enabled) { ++req.fallback_steps; }
+                    if (config.scheduler.speculative.enabled) {
+                        ++req.fallback_steps;
+                        req.spec_state.observe_non_spec_step(config.scheduler.speculative);
+                    }
                 }
 
                 // Tokens whose KV was ACTUALLY written on GPU by this forward pass:
@@ -2254,6 +2259,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 s.table_row              = req.table_row;
                 s.has_grammar            = (req.grammar != nullptr);
                 s.draft_budget           = req.spec_state.current_budget;
+                s.max_draft_budget       = req.spec_state.max_budget;
                 s.high_priority_recovery = req.high_priority_recovery;
                 candidates.push_back(s);
             }
@@ -2620,7 +2626,8 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
     rec.admitted = true;
     rec.grammar = request_grammar(spec, impl_->grammar_compiler);
     if (impl_->config.model_spec.max_draft_tokens > 0U && adopted.has_draft_context) {
-        rec.spec_state.reset(impl_->config.model_spec.max_draft_tokens);
+        rec.spec_state.reset(std::min(impl_->config.scheduler.speculative.max_draft_tokens,
+                                      impl_->config.model_spec.max_draft_tokens));
     } else {
         rec.spec_state.reset(0U);
     }

@@ -10,11 +10,16 @@
 
 namespace ninfer::engine {
 
+inline constexpr std::uint32_t kAdaptiveSpecBatchLimit = 4U;
+
 struct AdaptiveSpecState {
     double ewma_accept_rate      = 0.70;
     std::uint32_t current_budget = 0;
     std::uint32_t max_budget     = 0;
 
+    std::uint32_t non_spec_steps = 0;
+
+    void observe_non_spec_step(const SpeculativePolicy& policy) noexcept;
     void reset(std::uint32_t max_draft_tokens) noexcept;
     void observe(std::uint32_t proposed, std::uint32_t accepted,
                  const SpeculativePolicy& policy) noexcept;
@@ -30,6 +35,7 @@ struct SchedulableSeq {
     std::uint32_t generated_tokens  = 0;
     context::TableRow table_row     = context::kInvalidIndex;
     std::uint32_t draft_budget      = 0;
+    std::uint32_t max_draft_budget  = 0; // Zero for imports without draft context.
     bool high_priority_recovery     = false;
     bool has_grammar                = false;
     // Explicit decode-readiness separated from physical 0-based KV frontier (computed_tokens).

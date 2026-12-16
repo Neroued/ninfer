@@ -10,6 +10,15 @@
 
 namespace ninfer::models::qwen3_5 {
 
+void Qwen35StepExecutor::pack_draft_valid(std::byte* pin, const std::int32_t* extents, int rows,
+                                          int width) const {
+    // Inactive rows have zero extent. Each proposal step consumes one contiguous mask.
+    auto* valid = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.draft_valid_off);
+    for (int step = 0; step < width - 1; ++step) {
+        for (int row = 0; row < rows; ++row) { valid[step * rows + row] = step < extents[row]; }
+    }
+}
+
 BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& ctx,
                                                          const EnvelopeSyncInfo& si,
                                                          bool is_spec) {
@@ -17,7 +26,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     const auto& exec       = ctx.compute_stream;
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
 
-    const std::int32_t W =
+    std::int32_t W =
         is_spec ? std::max(static_cast<std::int32_t>(cmd.verify_width), si.verify_w) : 1;
     const std::int32_t B_act = is_zero_src ? 0 : static_cast<std::int32_t>(cmd.work.size());
     const auto* zero_adp =
@@ -30,6 +39,10 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     }
     if (si.coupled && si.max_batch > 0) { B = std::max(B, si.max_batch); }
     if (B <= 0) { B = 1; }
+    if (is_spec && cmd.use_graph && st.config.enable_graph && !si.domain_any_ragged) {
+        W = static_cast<std::int32_t>(
+            common::select_graph_verify_width(W, B, st.config.draft_tokens));
+    }
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t T = W * B;
 
@@ -133,6 +146,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     }
 
     // G-02 / G-03: SplitHead copies only body metadata; normal/masked copies header + compact shard masks!
+    if (is_spec && st.mtp_exec) pack_draft_valid(pin, h_ext, B, W);
     const std::size_t copy_sz =
         split_head_decision
             ? st.meta_layout.sampling_cfgs_off
@@ -533,7 +547,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
 
     auto run_extra_warmup_heads = [&](auto&& run_head_fn) {
         if (!warmup_capture_extra_heads || !b.use_graph || !st.weights.owns_lm_head ||
-            b.is_zero_src || b.B_act <= 0) {
+            (b.is_zero_src && vtp_replicas <= 1U)) {
             return;
         }
         BatchedStepBinding extra = b;
@@ -543,9 +557,6 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
         extra.any_ms             = true;
         extra.any_lp             = false;
         extra.spath              = common::SamplingPathKind::CandidateMasked;
-        run_head_fn(extra);
-        extra.any_lp = true;
-        extra.spath  = common::SamplingPathKind::CandidateLogprob;
         run_head_fn(extra);
     };
 

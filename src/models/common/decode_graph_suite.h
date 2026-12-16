@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
-#include <vector>
 
 namespace ninfer {
 class ExecutionView;
@@ -54,14 +53,6 @@ struct DecodeGraphKeyHash {
     }
 };
 
-// Fine-grained decode batch buckets: 1..8 step 1, then 25%-octave steps (10,12,14,16, 20,24,28,32,
-// ...) + max_batch.
-[[nodiscard]] std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch);
-
-// Concise power-of-2 buckets {1, 2, 4, 8, 16, 32, 64, ...} for per-layer segmented Offload MoE
-// graphs so startup graph count, warmup time, and driver memory stay bounded (~3x smaller).
-[[nodiscard]] std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch);
-
 // Manages shared heavy trunk graphs (SplitBody, SpecTarget), lightweight head/decision
 // graphs (SplitHead, SpecProposal, SpecDecision), and per-layer offload segmented graphs.
 class DecodeGraphSuite {
@@ -73,6 +64,8 @@ public:
                    const std::function<void()>& fn);
 
     [[nodiscard]] bool has_phase(const DecodeGraphKey& key) const noexcept;
+
+    void set_eager_light_heads(bool eager) noexcept { eager_light_heads_ = eager; }
 
     void freeze() noexcept { frozen_ = true; }
 
@@ -109,6 +102,7 @@ private:
     }
 
     std::unordered_map<DecodeGraphKey, ExecutionGraph, DecodeGraphKeyHash> graphs_;
+    bool eager_light_heads_             = false;
     bool frozen_                        = false;
     std::size_t max_entries_            = 0;
     std::uint64_t cold_eager_fallbacks_ = 0;

@@ -355,11 +355,11 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         std::max(provisional_min_zone3,
                  common::requested_zone3_bytes(ctx_layout.compiled, rid.kv_cp.size, config));
 
-    const std::uint32_t max_graph_execs = dev_ctx.properties().max_graph_executables;
-    graph_suite.set_max_entries(max_graph_execs);
+    graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
+    graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
     const auto device_decode_buckets = common::select_qwen4_graph_buckets(
-        config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers, max_graph_execs,
-        model::PlePlacement::Device, has_ple, ple::kUploadSlotCount);
+        config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
+        dev_ctx.properties(), model::PlePlacement::Device, has_ple, ple::kUploadSlotCount);
 
     Qwen4LoadOptions lopts{};
     lopts.load_vision           = vision_active;
@@ -391,7 +391,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             // Evaluate the device placement candidate with its own graph keys.
             const auto device_graphs = common::plan_qwen4_graphs(
                 {config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
-                 rid.pp.rank + 1U == rid.pp.size, device_decode_buckets, max_graph_execs},
+                 rid.pp.rank + 1U == rid.pp.size, device_decode_buckets, dev_ctx.properties()},
                 model::PlePlacement::Device, true, ple::kUploadSlotCount);
             // Keep the existing 256-token-per-row target for automatic KV sizing.
             const auto batch_blocks = config.max_batch_size * 256U / copts.block_tokens;
@@ -539,11 +539,11 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
     const bool split_ple = (ple_driver != nullptr && ple_driver->requires_handoff());
     const auto decode_buckets = common::select_qwen4_graph_buckets(
-        config, topo, static_cast<std::uint32_t>(weights.layers.size()), max_graph_execs,
+        config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
         config.ple_placement, has_ple, ple::kUploadSlotCount);
     const auto graph_spec = common::plan_qwen4_graphs(
                                 {config, topo, static_cast<std::uint32_t>(weights.layers.size()),
-                                 weights.owns_lm_head, decode_buckets, max_graph_execs},
+                                 weights.owns_lm_head, decode_buckets, dev_ctx.properties()},
                                 config.ple_placement, weights.owns_ple_layer, ple::kUploadSlotCount)
                                 .memory;
 

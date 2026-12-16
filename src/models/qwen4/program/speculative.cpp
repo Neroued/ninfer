@@ -485,8 +485,14 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
         Tensor ltok_mut = b.ltok_t;
+        const Tensor fold_counts =
+            rid.pp.size > 1U
+                ? Tensor(st.token_counts_dev.span(), DType::I32,
+                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
+                : b.tcnt_t;
         ops::commit_row_tokens(lic_tok, lic_cnt, b.view.table_rows, b.view.live_rows, ltok_mut,
-                               b.tcnt_t, commit_col, accept_cnt, exec);
+                               fold_counts, commit_col, accept_cnt, exec,
+                               rid.pp.size > 1U ? b.view.sampling_configs : nullptr);
         if (b.ctx_views.sample_hidden.layers > 0U && norm_wb.data != nullptr) {
             ops::scatter_state_batch_columns(norm_wb.view({H, W, B}), commit_col,
                                              b.view.state(b.ctx_views), b.ctx_views.sample_hidden,
@@ -564,8 +570,7 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            b.tcnt_t.data != nullptr ? common::SamplingPathKind::CandidateMasked
-                                     : common::SamplingPathKind::FastGreedy,
+            common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             false,
             1,
@@ -608,9 +613,6 @@ StepSubmitStatus Qwen4StepExecutor::finish_spec_after_target(const GpuStepContex
         extra.any_ms             = true;
         extra.any_lp             = false;
         extra.spath              = common::SamplingPathKind::CandidateMasked;
-        run_spec_decision_stage(extra, ws, exec, true);
-        extra.any_lp = true;
-        extra.spath  = common::SamplingPathKind::CandidateLogprob;
         run_spec_decision_stage(extra, ws, exec, true);
     }
     slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);

@@ -12,6 +12,8 @@ class ExecutionView;
 
 namespace ninfer::ops {
 
+struct SamplingConfig;
+
 struct CausalPairInputs {
     Tensor hidden;          // BF16 [D, W, B], 16B-aligned columns, D % 8 == 0
     Tensor previous_hidden; // BF16 [D, B]
@@ -122,9 +124,11 @@ void resolve_prev_tokens(const Tensor& host_tokens, const Tensor& last_tokens_by
 //     optional commit_col_out[b]   = cnt - 1 (inactive => -1)
 //     optional accept_count_out[b] = max(0, cnt - 1) (inactive => 0)
 //     optional token_counts[tok, table_rows[b]] += 1 for j in [0, cnt)
+// When count_rows is supplied, update only rows with a bound penalty histogram.
 void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_counts,
                        const Tensor& table_rows, const Tensor& live_rows,
                        Tensor& last_tokens_by_row, Tensor token_counts, Tensor commit_col_out,
-                       Tensor accept_count_out, const ExecutionView& exec);
+                       Tensor accept_count_out, const ExecutionView& exec,
+                       const SamplingConfig* count_rows = nullptr);
 
 } // namespace ninfer::ops

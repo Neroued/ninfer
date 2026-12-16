@@ -36,6 +36,7 @@ struct StepMetaLayout {
     std::size_t state_src_off       = 0;
     std::size_t state_dst_off       = 0;
     std::size_t emb_enabled_off     = 0;
+    std::size_t draft_valid_off     = 0;
     std::size_t decision_begin_off  = 0;
     std::size_t live_rows_off       = 0;
     std::size_t extents_off         = 0;

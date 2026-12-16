@@ -716,6 +716,7 @@ struct EngineRuntime::Impl {
 
             const bool include_draft =
                 mf.has_draft_context && (dst_inst.draft_abi_hash != Hash128{}) &&
+                (src_inst.draft_abi_hash == dst_inst.draft_abi_hash) &&
                 (mf.draft_abi_hash == dst_inst.draft_abi_hash);
 
             // Compute target_blocks & publish_blocks per local track from manifest!
@@ -742,17 +743,25 @@ struct EngineRuntime::Impl {
                     target_blocks[t]  = default_total;
                     publish_blocks[t] = default_pub;
                 }
-                if (tname == "mtp_kv" && !include_draft) {
-                    target_blocks[t]  = 0U;
-                    publish_blocks[t] = 0U;
+            }
+            // Match the remapper's destination contract, including auxiliary draft tracks.
+            if (!include_draft) {
+                for (const auto& track : dst_inst.rank_layouts.front().tracks) {
+                    if (!track.optional_on_prefill) continue;
+                    target_blocks[track.track_id]  = 0U;
+                    publish_blocks[track.track_id] = 0U;
                 }
             }
 
+            SmallVector<std::uint32_t, 4> required_tracks;
+            for (std::uint32_t t = 0; t < tc; ++t) {
+                if (target_blocks[t]) required_tracks.push_back(t);
+            }
             std::vector<context::ImportKvMatch> matches;
             auto common = full_keys.size();
             for (std::uint32_t c = 0; c < kv_cp; ++c) {
                 matches.push_back(core.context_store(ridx, c).match_kv_prefix_for_import(
-                    std::span(full_keys).first(common)));
+                    std::span(full_keys).first(common), required_tracks));
                 common = matches.back().matched_blocks;
             }
             pull.replica_idx = ridx;

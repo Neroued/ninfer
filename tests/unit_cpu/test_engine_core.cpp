@@ -101,6 +101,7 @@ public:
     std::atomic<std::uint64_t> last_drain_peer{0};
     std::atomic<std::uint64_t> submitted_pull{0};
     std::atomic<bool> fail_pull{false};
+    std::atomic<bool> complete_pull{false};
     std::optional<PdInstanceLayout> pd_layout;
     InboundDrainStatus pd_disconnect_inbound(std::uint64_t instance, std::uint64_t) override {
         last_drain_peer = instance;
@@ -113,6 +114,7 @@ public:
         return true;
     }
     std::vector<PdTransferResult> poll_pd_transfers() override {
+        if (complete_pull.exchange(false)) return {{submitted_pull.load(), true, true, 0, 0, {}, {}}};
         if (!fail_pull.exchange(false)) return {};
         return {{submitted_pull.load(), false, false, 0, 0, {}, "rank 1 disconnected"}};
     }
@@ -1667,6 +1669,89 @@ TEST_CASE("PD lease identity spans replicas and prefix exports, with drain-gated
     REQUIRE(await_runtime([&] { return rt.snapshot().export_leases_released == 5; }));
     CHECK(rt.snapshot().pd_stats.active_export_leases == 0);
     rt.stop();
+}
+
+TEST_CASE("Heterogeneous PD imports allocate and publish only transferred tracks") {
+    for (bool mismatched : {false, true}) {
+        CAPTURE(mismatched);
+        ContextSchema raw;
+        raw.model_id = "hybrid";
+        PdInstanceLayout dst;
+        dst.topology = build_topology(ParallelConfig{});
+        dst.block_tokens = 16;
+        dst.rank_layouts.resize(1);
+        dst.draft_abi_hash = {1, 0};
+        auto& tracks = dst.rank_layouts.front().tracks;
+        for (const auto* name : {"kv", "mtp_kv", "mtp_qsa_index"}) {
+            raw.paged_tracks.push_back({name, TrackResidency::DeviceResident, 16, 0, 256, {}, 4096});
+            TrackPdPlacement track;
+            track.name = name;
+            track.track_id = static_cast<std::uint32_t>(tracks.size());
+            track.optional_on_prefill = !tracks.empty();
+            raw.paged_tracks.back().frontier_lag_tokens = track.optional_on_prefill ? 1U : 0U;
+            track.block_tokens = 16;
+            PlanePlacementDesc plane;
+            plane.name = "k";
+            plane.logical_layers = {0};
+            plane.row_bytes = 256;
+            plane.head_stride_bytes = plane.layer_stride_bytes = 4096;
+            track.planes.push_back(plane);
+            tracks.push_back(track);
+        }
+        auto src = dst;
+        src.draft_abi_hash = {mismatched ? 2U : 0U, 0};
+        if (!mismatched) src.rank_layouts.front().tracks.resize(1);
+
+        EngineRuntimeConfig cfg;
+        cfg.engine.initial_role = ServingRole::DecodeOnly;
+        cfg.engine.model_spec.context_schema = compile_schema(raw);
+        cfg.engine.model_spec.vocab_size = 257;
+        cfg.engine.context_config.device_arena_bytes = 8 * 1024 * 1024;
+        MockExecutionBackend backend;
+        backend.pd_layout = dst;
+        std::array<std::promise<RequestDeltaEvent>, 2> terminals;
+        EngineRuntime rt(cfg, backend);
+        rt.register_remote_pd_layout({4, 2}, src);
+        rt.set_event_callback([&](auto events) {
+            for (auto& ev : events)
+                if (ev.finished) terminals.at(ev.request_id - 1).set_value(std::move(ev));
+        });
+        rt.start();
+        // Extend the cold prefix by one block on the second pull.
+        for (std::uint32_t n : {1U, 2U}) {
+            PdContextManifest mf;
+            const auto blocks = n + 1;
+            mf.prompt_tokens_covered = blocks * 16;
+            mf.has_draft_context = mismatched;
+            mf.draft_abi_hash = src.draft_abi_hash;
+            for (const auto& tr : src.rank_layouts.front().tracks) {
+                auto& t = mf.tracks.emplace_back();
+                t.track_id = tr.track_id;
+                t.total_blocks = blocks;
+                t.published_blocks = tr.optional_on_prefill ? blocks - 1 : blocks;
+                for (std::uint32_t b = 0; b < blocks; ++b)
+                    t.page_offsets_256.push_back(16 * (tr.track_id * 3 + b));
+            }
+            RequestSpec spec;
+            spec.request_id = n;
+            spec.prompt_tokens.assign(mf.prompt_tokens_covered, 1);
+            spec.pd_first_token = 2;
+            spec.max_output_tokens = 1;
+            const auto prev = backend.submitted_pull.load();
+            (void)rt.start_pd_manifest_import(std::move(spec), {4, 2}, n, mf);
+            REQUIRE(await_runtime([&] { return backend.submitted_pull != prev &&
+                                               rt.snapshot().pd_stats.active_imports == 1; }));
+            CHECK(rt.snapshot().kv_pressure.total_live_bytes == blocks * 4096);
+            backend.complete_pull = true;
+            auto done = terminals[n - 1].get_future();
+            REQUIRE(done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            auto ev = done.get();
+            REQUIRE(ev.finish_reason == FinishReason::Length);
+            CHECK(ev.cached_prompt_tokens == (n == 1 ? 0 : 32));
+            CHECK(rt.snapshot().kv_pressure.total_live_bytes == blocks * 4096);
+        }
+        rt.stop();
+    }
 }
 
 TEST_CASE("Manifest pulls reject stale starts and settle cancelled unretired transfers") {

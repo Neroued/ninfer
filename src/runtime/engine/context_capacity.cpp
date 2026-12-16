@@ -1,5 +1,11 @@
 #include "runtime/engine/context_capacity.h"
 
+#include "core/math_util.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h> // _udiv128
+#endif
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -85,7 +91,33 @@ std::uint64_t token_capacity(const ContextCapacityReference& reference,
     };
     const auto groups =
         largest(0, usable / payload, [&](std::size_t count) { return packed(count) <= usable; });
-    const auto used             = packed(groups);
+    const auto used = packed(groups);
+#if defined(_MSC_VER)
+    // MSVC has no __int128. tokens_per_group fits uint64 for every real reference
+    // (tokens_per_request * request_count is bounded by the configured capacity); the
+    // token total runs in u128 limbs and the interpolation term divides its 128-bit
+    // numerator by the span with _udiv128, matching upstream arithmetic exactly.
+    const auto tokens_per_group =
+        std::uint64_t(reference.tokens_per_request) * reference.request_count;
+    std::uint64_t tokens_high = 0;
+    std::uint64_t tokens_low  = core::u128_mul(groups, tokens_per_group, &tokens_high);
+    if (usable > used) {
+        // Interpolate between adjacent packed workloads. At zero groups this retains the
+        // fractional estimate for a rank that fits its startup sets but not a balanced group.
+        const auto numerator_a = std::uint64_t(usable - used);
+        std::uint64_t numerator_high = 0;
+        const auto numerator_low =
+            core::u128_mul(numerator_a, tokens_per_group, &numerator_high);
+        const std::uint64_t denominator = std::uint64_t(packed(groups + 1)) - used;
+        if (denominator == 0) throw std::invalid_argument("context capacity span is zero");
+        if (numerator_high >= denominator) return UINT64_MAX; // fraction exceeds uint64
+        std::uint64_t remainder = 0;
+        const auto fraction    = _udiv128(numerator_high, numerator_low, denominator, &remainder);
+        tokens_low += fraction;
+        if (tokens_low < fraction) ++tokens_high;
+    }
+    return tokens_high ? UINT64_MAX : tokens_low;
+#else
     using Wide                  = unsigned __int128;
     const Wide tokens_per_group = Wide(reference.tokens_per_request) * reference.request_count;
     Wide tokens                 = groups * tokens_per_group;
@@ -96,6 +128,7 @@ std::uint64_t token_capacity(const ContextCapacityReference& reference,
         tokens += tokens_per_group * (usable - used) / (next - used);
     }
     return static_cast<std::uint64_t>(std::min<Wide>(tokens, UINT64_MAX));
+#endif
 }
 
 void validate_policy(const ContextCapacityPolicy& policy) {

@@ -118,8 +118,23 @@ void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView c
             prepare_causal_shared<bf16_kv_tiled_shared_bytes<Geometry, Schedule>, kernel, true>(
                 ragged...);
         const dim3 grid(tiles, Geometry::QHeads);
+#if defined(_MSC_VER)
+        // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+        // captured by this lambda (C2326), so reference the kernel templates directly.
+        if constexpr (Packed)
+            bf16_kv_ragged_tiled_mma_kernel<Geometry, Schedule>
+                <<<grid, Schedule::kThreads, bytes, stream>>>(p.q, cache.keys, cache.values,
+                                                              metadata, p.positions, p.scale,
+                                                              p.out, p.width);
+        else
+            bf16_kv_tiled_mma_kernel<Geometry, Schedule, Metadata>
+                <<<grid, Schedule::kThreads, bytes, stream>>>(p.q, cache.keys, cache.values,
+                                                              metadata, p.positions, p.scale,
+                                                              p.out, p.width);
+#else
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(p.q, cache.keys, cache.values, metadata,
                                                             p.positions, p.scale, p.out, p.width);
+#endif
         CUDA_CHECK(cudaGetLastError());
     };
     if constexpr (Packed) {

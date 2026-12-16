@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.28)
 
+# CMake 3.28+ enables C++20 module dependency scanning (CXX_SCAN/dyndep) by default.
+# With MSVC that scanner loses classic dependency tracking: edits to .inl headers do
+# not dirty the translation units that include them, and compile-definition changes
+# do not dirty any, so incremental builds link stale or mixed-version objects into
+# the static archives (observed as silently degraded binaries). The project uses no
+# C++20 modules, so restore the reliable /showIncludes-based tracking on Windows.
+if(WIN32)
+  set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+endif()
+
 include(cmake/NinferPlatform.cmake)
 
 project(ninfer LANGUAGES C CXX CUDA)
@@ -23,6 +33,21 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)        # clangd / IDE tooling
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
+endif()
+
+if(WIN32)
+  # windows.h defines min/max macros that corrupt std::min/std::max and the CUDA
+  # headers; NOMINMAX is required for every translation unit on Windows.
+  add_compile_definitions(NOMINMAX)
+  # CCCL (bundled with CUDA 13) hard-requires the conforming MSVC preprocessor,
+  # and spdlog/fmt requires UTF-8 source encoding.
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+  # The heavily templated engine and model translation units exceed the default
+  # number of COFF object-file sections on MSVC (C1128).
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 
 if(CMAKE_GENERATOR MATCHES "Ninja")

@@ -157,11 +157,12 @@ __device__ __forceinline__ float rms_inverse(float squares, float inv_d, float e
                                              float scale = 1.0f) {
     const float mean = fmaf(squares, inv_d, (eps * scale) * scale);
     // Keep subnormal epsilons representable without the library slow path.
-    const bool small  = mean < 0x1p-126f;
-    const float input = small ? mean * 0x1p24f : mean;
+    // (`small` would collide with rpcndr.h's macro on Windows.)
+    const bool tiny   = mean < 0x1p-126f;
+    const float input = tiny ? mean * 0x1p24f : mean;
     float inv;
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(input));
-    return small ? inv * 0x1p12f : inv;
+    return tiny ? inv * 0x1p12f : inv;
 }
 
 template <int Q>

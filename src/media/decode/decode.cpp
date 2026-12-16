@@ -658,25 +658,19 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy,
     return result;
 }
 
-Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                   const VideoSelection& plan) {
+void decode_video_frames(std::span<const std::uint8_t> bytes, const Policy& policy,
+                         const VideoInfo& video, std::size_t begin, std::size_t end,
+                         const std::function<void(Image)>& consume) {
     validate_input(bytes, policy);
-    if (policy.checkpoint) policy.checkpoint();
-    Video out;
-    out.total_frames = plan.source.total_frames;
-    out.fps          = plan.source.fps;
-    out.duration     = plan.source.duration > 0.0
-                           ? plan.source.duration
-                           : static_cast<double>(plan.source.total_frames) / plan.source.fps;
-    out.frames.reserve(plan.indices.size());
-    const VideoScan scan = scan_video(
-        bytes, policy, plan, [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-            out.frames.push_back(decoder.rgb(frame, orientation, AlphaComposite::White));
-        });
-    out.width  = scan.first_frame.width;
-    out.height = scan.first_frame.height;
-    out.indices.assign(plan.indices.begin(), plan.indices.begin() + out.frames.size());
-    return out;
+    if (begin >= end || end > video.indices.size())
+        throw std::invalid_argument("invalid video sample interval");
+    VideoSelection plan;
+    plan.source.total_frames = video.total_frames;
+    plan.indices.assign(video.indices.begin() + begin, video.indices.begin() + end);
+    plan.minimum_frames = static_cast<int>(plan.indices.size());
+    scan_video(bytes, policy, plan, [&](Decoder& decoder, const AVFrame* frame, int orientation) {
+        consume(decoder.rgb(frame, orientation, AlphaComposite::White));
+    });
 }
 
 } // namespace ninfer::media::decode

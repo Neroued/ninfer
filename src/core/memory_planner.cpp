@@ -305,7 +305,9 @@ StartupMemoryPlanner::StartupMemoryPlanner(DeviceMemorySnapshot initial_snapshot
     }
     report_.runtime_init_reserve_bytes = profile.runtime_init_reserve_bytes;
     report_.node_media_cache_bytes =
-        owns_node_media_cache ? policy.media_cache_bytes.value_or(512U * kMiB) : 0U;
+        owns_node_media_cache ? policy.media_cache_bytes.value_or(
+                                    profile_.shared_physical_memory ? 0U : 512U * kMiB)
+                              : 0U;
     report_.per_rank_host_budget_bytes = host_share(0U);
     const auto available =
         profile.shared_physical_memory

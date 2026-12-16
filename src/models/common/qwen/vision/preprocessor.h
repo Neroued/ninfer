@@ -102,6 +102,21 @@ preprocess_video_bytes(std::span<const std::uint8_t> bytes, const VisionConfig& 
                        const VisionPreprocessorOptions& opts = {},
                        const media::decode::Policy& policy   = {});
 
+struct InspectedMediaMeta {
+    PreparedVisionItem layout; // Geometry and timestamps only
+    media::decode::VideoInfo video;
+};
+
+[[nodiscard]] InspectedMediaMeta
+inspect_video_meta(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
+                   const VisionPreprocessorOptions& opts = {},
+                   const media::decode::Policy& policy = {});
+
+[[nodiscard]] PreparedVisionItem
+preprocess_video_units(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
+                       const InspectedMediaMeta& meta, std::size_t begin, std::size_t end,
+                       const media::decode::Policy& policy = {});
+
 // Builds a zero-copy VisionEncoderBatch for one temporal unit (frame-pair) of `item`.
 [[nodiscard]] VisionEncoderBatch
 build_unit_encoder_batch(const PreparedVisionItem& item, std::uint32_t temporal_index,

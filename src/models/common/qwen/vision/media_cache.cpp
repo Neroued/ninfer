@@ -86,10 +86,6 @@ MediaPreprocessCache::~MediaPreprocessCache() = default;
 
 std::shared_ptr<const PreparedVisionItem>
 MediaPreprocessCache::get_or_build(const MediaCacheKey& key, const Builder& builder) {
-    if (impl_->capacity_bytes == 0) {
-        return std::make_shared<const PreparedVisionItem>(builder());
-    }
-
     std::shared_ptr<Flight> wait_flight;
     std::shared_ptr<Flight> own_flight;
     {
@@ -127,7 +123,7 @@ MediaPreprocessCache::get_or_build(const MediaCacheKey& key, const Builder& buil
     {
         std::lock_guard lk(impl_->mu);
         impl_->inflight.erase(key);
-        if (!err && built) {
+        if (!err && built && impl_->capacity_bytes) {
             const std::size_t bytes = approx_item_bytes(*built);
             if (bytes > impl_->capacity_bytes) {
                 ++impl_->oversize_bypasses;

@@ -69,6 +69,10 @@ struct MultimodalSliceRef {
     std::uint32_t grid_h         = 0;
     std::uint32_t grid_w         = 0;
 
+    [[nodiscard]] Hash128 unit_key() const noexcept {
+        return cache_key == Hash128{} ? Hash128{media_handle, temporal_index} : cache_key;
+    }
+
     friend constexpr bool operator==(MultimodalSliceRef, MultimodalSliceRef) noexcept = default;
 };
 
@@ -91,10 +95,8 @@ struct ModelSpec {
     std::uint32_t max_draft_tokens   = 0;
     // Sorted ascending CUDA/CoreX graph batch buckets (empty = eager only).
     std::vector<std::uint32_t> graph_buckets;
-    // Stage-0 multimodal execution window contract (0 = text-only / unbounded).
+    // Single-unit activation limit (0 = text-only / unbounded).
     std::uint32_t max_vision_unit_tokens = 0;
-    std::uint32_t vision_window_tokens   = 0;
-    std::uint32_t vision_block_tokens    = 64;
     bool needs_ple_tokens                = false;
     ModelSamplingDefaults sampling_defaults{};
 };
@@ -192,8 +194,6 @@ struct StepCommand {
     std::vector<SpecCaptureTarget> spec_capture_targets{};
     // Per-CP-rank ContextStepPatch when cp_size > 1 (empty for cp_size == 1; index 0 mirrors context_patch).
     std::vector<context::ContextStepPatch> cp_context_patches{};
-    // Multimodal unit cache keys unpinned by EngineCore (refcount 1->0); processed before step work.
-    std::vector<Hash128> released_vision_keys{};
 };
 
 // Synchronized collective step payload for one ExecutionDomain (1..M coupled replicas).

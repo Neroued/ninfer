@@ -227,11 +227,6 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
         }
         w.u32(static_cast<std::uint32_t>(cmd.cp_context_patches.size()));
         for (const auto& ccp : cmd.cp_context_patches) write_patch(ccp);
-        w.u32(static_cast<std::uint32_t>(cmd.released_vision_keys.size()));
-        for (const auto& vk : cmd.released_vision_keys) {
-            w.u64(vk.lo);
-            w.u64(vk.hi);
-        }
     }
     return std::move(w.buf);
 }
@@ -423,13 +418,6 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
         r.require(static_cast<std::size_t>(nccp) * 16U);
         cmd.cp_context_patches.resize(nccp);
         for (std::uint32_t k = 0; k < nccp; ++k) read_patch(cmd.cp_context_patches[k]);
-        const std::uint32_t nrvk = r.u32();
-        r.require(static_cast<std::size_t>(nrvk) * 16U);
-        cmd.released_vision_keys.resize(nrvk);
-        for (std::uint32_t k = 0; k < nrvk; ++k) {
-            cmd.released_vision_keys[k].lo = r.u64();
-            cmd.released_vision_keys[k].hi = r.u64();
-        }
         env.replica_commands.push_back(std::move(cmd));
     }
     return env;

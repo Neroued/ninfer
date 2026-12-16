@@ -1129,7 +1129,6 @@ struct AsyncStepExecutor final : GpuStepExecutor {
     const model::CollectiveEnvelope* first_envelope = nullptr;
     std::vector<model::StepId> dispatched;
     std::vector<std::uint32_t> cancelled;
-    std::size_t released_keys     = 0;
     unsigned decision_polls       = 0;
     bool hold_first_reader        = false;
     bool throw_on_progress        = false;
@@ -1187,10 +1186,6 @@ struct AsyncStepExecutor final : GpuStepExecutor {
         return decision;
     }
 
-    void on_release_vision_keys(std::span<const Hash128> keys) override {
-        released_keys += keys.size();
-    }
-
     void on_cancel_step(std::uint32_t slot) noexcept override {
         cancelled.push_back(slot);
         saw_cancel.store(true, std::memory_order_release);
@@ -1237,7 +1232,6 @@ TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and read
 
     auto second = decode_envelope(11, 0);
     auto& cmd   = second.replica_commands.front();
-    cmd.released_vision_keys.emplace_back();
     auto& clear           = cmd.context_patch.record_ops.emplace_back();
     clear.kind            = context::RecordOp::Kind::ClearState;
     clear.dst_tier        = context::StorageTier::Device;
@@ -1277,14 +1271,12 @@ TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and read
     CHECK(executor.decision_polls == polls);
     CHECK(backend.poll_outcomes(5).empty());
     CHECK(executor.dispatched == std::vector<model::StepId>{10});
-    CHECK(executor.released_keys == 0);
     CHECK(backend.patch_stats().clear_state_ops == 0);
 
     executor.hold_first_reader = true;
     executor.progress          = terminal;
     auto tokens                = backend.poll_outcomes(6);
     CHECK(executor.dispatched == std::vector<model::StepId>{10, 11});
-    CHECK(executor.released_keys == 1);
     CHECK(backend.patch_stats().clear_state_ops == 1);
     h.ctx.synchronize();
     for (auto& out : backend.poll_outcomes(7)) { tokens.push_back(std::move(out)); }

@@ -605,7 +605,6 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
             std::max(release_fence_step, safe_fence_for_replica(rep.replica_id));
         req.deferred_release_fence = std::max(req.deferred_release_fence, safe_fence);
 
-        release_all_req_vision_pins(rep, req, /*emit_release=*/true);
         remove_active_id(rep, req.id);
         remove_promoting_id(rep, req.id);
         for (const auto& mid : req.waiting_migrations) {
@@ -1047,7 +1046,6 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     step_input_tokens += w.token_count;
                     stats.computed_prefill_tokens += w.token_count;
                     req.computed_prefill_tokens += w.token_count;
-                    release_consumed_req_vision_pins(rep, req, w.token_offset + w.token_count);
                     if (req.replay_tokens_pending > 0) {
                         // E6: ExactBoundedReplay suffix step reconstructs state against bound KV.
                         req.replay_tokens_pending =
@@ -1447,24 +1445,6 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     const std::uint32_t end =
                         std::min<std::uint32_t>(begin + w_cur.token_count, req_cur.total_tokens());
 
-                    // The offer has already reserved the aligned footprint. Pin only the
-                    // slices actually selected by the domain planner.
-                    if (config.model_spec.vision_window_tokens > 0U) {
-                        for (std::size_t si = 0; si < req_cur.multimodal_slices.size(); ++si) {
-                            const auto& sl = req_cur.multimodal_slices[si];
-                            if (sl.token_position + sl.token_count <= begin) continue;
-                            if (sl.token_position >= end) break;
-                            const auto key = slice_vision_key(sl);
-                            if (!req_cur.pinned_vision_slices.emplace(si, key).second) continue;
-                            auto& pin = rep.active_vision_pins[key];
-                            if (pin.refcount++ == 0) {
-                                pin.aligned_tokens = align_vision_tokens(
-                                    sl.token_count, config.model_spec.vision_block_tokens);
-                                rep.active_vision_tokens += pin.aligned_tokens;
-                            }
-                        }
-                    }
-
                     w_cur.input_tokens.assign(req_cur.tokens.begin() + begin,
                                               req_cur.tokens.begin() + end);
                     w_cur.multimodal_slices.clear();
@@ -1671,10 +1651,6 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
 
         for (auto& cmd : env.replica_commands) {
             auto& rep = replicas[replica_id_to_local.at(cmd.replica_id)];
-            if (!rep.pending_vision_releases.empty()) {
-                cmd.released_vision_keys = std::move(rep.pending_vision_releases);
-                rep.pending_vision_releases.clear();
-            }
             if (!rep.pending_patch.empty()) {
                 cmd.context_patch = std::move(rep.pending_patch);
                 rep.pending_patch.clear();
@@ -1951,7 +1927,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
             if (config.model_spec.needs_ple_tokens && cmd.work.size() == 1 &&
                 cmd.work.front().kind == model::SequenceWorkKind::Prefill) {
                 auto& work = cmd.work.front();
-                populate_ple_lookahead(rep, requests.at(work.request_id), work);
+                populate_ple_lookahead(requests.at(work.request_id), work);
             }
             if (rep.cp_stores.size() > 1 && !cmd.cp_context_patches.empty()) {
                 cmd.cp_context_patches[0] = cmd.context_patch;
@@ -1989,7 +1965,6 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                         append_step_patch(rep.pending_patch, cmd.context_patch);
                         for (std::size_t c = 1; c < cmd.cp_context_patches.size(); ++c)
                             append_step_patch(rep.patch(c), cmd.cp_context_patches[c]);
-                        rep.pending_vision_releases = std::move(cmd.released_vision_keys);
                     }
                     return false;
                 }
@@ -2046,63 +2021,6 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         const model::CollectiveEnvelope& env) const noexcept {
         return count_envelope_pending_decisions(env) > 0U;
     }
-
-    std::uint32_t EngineCore::Impl::limit_vision_window(
-        const RequestRecord& req, std::uint32_t begin, std::uint32_t end,
-        const FlatMap<Hash128, ReplicaState::ActiveVisionPin>& pins, FlatSet<Hash128>& reserved,
-        std::uint32_t& available) const {
-        for (const auto& slice : req.multimodal_slices) {
-            if (slice.token_position + slice.token_count <= begin) continue;
-            if (slice.token_position >= end) break;
-            const auto key = slice_vision_key(slice);
-            if (pins.contains(key) || reserved.contains(key)) continue;
-            const auto cost =
-                align_vision_tokens(slice.token_count, config.model_spec.vision_block_tokens);
-            if (cost > available) return std::max(begin, slice.token_position);
-            available -= cost;
-            reserved.insert(key);
-        }
-        return end;
-    }
-
-// Bound the sorted offer before the planner spends the prefill budget. Pure and
-// mixed prefill can then use every token left by a truncated or blocked row.
-void EngineCore::Impl::fit_vision_window(const ReplicaState& rep, ReplicaOffer& offer) const {
-    auto& rows = offer.prefill_candidates;
-    if (!rep.active_vision_pins.empty()) {
-        std::stable_partition(rows.begin(), rows.end(), [&](const auto& row) {
-            return !requests.at(row.request_id).pinned_vision_slices.empty();
-        });
-    }
-
-    FlatSet<Hash128> reserved;
-    auto available = config.model_spec.vision_window_tokens - rep.active_vision_tokens;
-    auto budget = offer.prefill_budget;
-    auto out = rows.begin();
-    for (auto& row : rows) {
-        if (budget == 0) break;
-        const auto begin = row.computed_tokens - row.replay_tokens;
-        auto end = begin + std::min(budget, row.remaining_prefill());
-        if (!row.replay_tokens && row.next_capture_token > begin) {
-            end = std::min(end, row.next_capture_token);
-        }
-        const auto fitted = limit_vision_window(requests.at(row.request_id), begin, end,
-                                                rep.active_vision_pins, reserved, available);
-        if (fitted < end) {
-            end = fitted;
-            if (row.replay_tokens) {
-                row.computed_tokens = end;
-                row.replay_tokens   = end - begin;
-            } else {
-                row.next_capture_token = end;
-            }
-        }
-        if (end == begin) continue;
-        budget -= end - begin;
-        *out++ = row;
-    }
-    rows.erase(out, rows.end());
-}
 
 bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill) {
         if (out_pure_prefill) *out_pure_prefill = false;
@@ -2211,7 +2129,6 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
             auto& rep = replicas[ri];
             std::vector<SchedulableSeq> candidates;
             candidates.reserve(rep.active_ids.size());
-            bool has_vision_prefill = false;
 
             for (model::RequestId id : rep.active_ids) {
                 const auto& req = requests.at(id);
@@ -2246,7 +2163,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                     s.computed_tokens    = frontier;
                     s.total_tokens       = req.prefill_end();
                     s.next_capture_token = next_prefill_capture_token(req, frontier);
-                    has_vision_prefill |= !req.multimodal_slices.empty();
+                    s.multimodal_slices = req.multimodal_slices;
                 } else {
                     // E1: computed_tokens is the TRUE 0-based KV write offset for the next token!
                     s.is_decode_ready    = true;
@@ -2268,10 +2185,6 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 rep.replica_id, free_slots, role, is_overlap_second || !pp_prefill_allowed,
                 config.enable_decode_overlap, candidates, config.model_spec, now_ns, pp_size,
                 block_tokens, rep_in_flight_prefill_toks[ri]);
-            if (has_vision_prefill && config.model_spec.vision_window_tokens &&
-                offer.can_accept_prefill) {
-                fit_vision_window(rep, offer);
-            }
             offer.has_waiting_prefill = (rep_waiting_prefill[ri] != 0U);
             offers.push_back(std::move(offer));
         }
@@ -2523,8 +2436,6 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.tokens            = std::move(spec.prompt_tokens);
     if (!spec.multimodal_slices.empty()) {
         const std::uint32_t max_u = impl_->config.model_spec.max_vision_unit_tokens;
-        const std::uint32_t win_c = impl_->config.model_spec.vision_window_tokens;
-        const std::uint32_t blk_t = impl_->config.model_spec.vision_block_tokens;
         for (const auto& sl : spec.multimodal_slices) {
             if (max_u > 0U && sl.token_count > max_u) {
                 throw RequestError(
@@ -2532,14 +2443,6 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
                     "MediaBudgetExceeded: multimodal unit requires " +
                         std::to_string(sl.token_count) +
                         " tokens, exceeding max_vision_unit_tokens=" + std::to_string(max_u),
-                    {}, RequestErrorSource::Engine);
-            }
-            if (win_c > 0U && align_vision_tokens(sl.token_count, blk_t) > win_c) {
-                throw RequestError(
-                    RequestErrorKind::MediaBudgetExceeded,
-                    "MediaBudgetExceeded: multimodal unit requires " +
-                        std::to_string(align_vision_tokens(sl.token_count, blk_t)) +
-                        " aligned tokens, exceeding vision_window_tokens=" + std::to_string(win_c),
                     {}, RequestErrorSource::Engine);
             }
         }

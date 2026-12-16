@@ -2,51 +2,6 @@
 
 namespace ninfer::engine {
 
-void EngineCore::Impl::release_req_vision_slice(ReplicaState& rep, RequestRecord& req,
-                                                std::size_t slice_idx, bool emit_release) {
-    const auto it = req.pinned_vision_slices.find(slice_idx);
-    if (it == req.pinned_vision_slices.end()) return;
-    const Hash128 key = it->second;
-    req.pinned_vision_slices.erase(it);
-    const auto pit = rep.active_vision_pins.find(key);
-    if (pit == rep.active_vision_pins.end()) return;
-    if (pit->second.refcount > 1U) {
-        --pit->second.refcount;
-        return;
-    }
-    rep.active_vision_tokens = rep.active_vision_tokens >= pit->second.aligned_tokens
-                                   ? (rep.active_vision_tokens - pit->second.aligned_tokens)
-                                   : 0U;
-    rep.active_vision_pins.erase(pit);
-    if (emit_release) { rep.pending_vision_releases.push_back(key); }
-}
-
-void EngineCore::Impl::release_all_req_vision_pins(ReplicaState& rep, RequestRecord& req,
-                                                   bool emit_release) {
-    if (req.pinned_vision_slices.empty()) return;
-    std::vector<std::size_t> idxs;
-    idxs.reserve(req.pinned_vision_slices.size());
-    for (const auto& [si, key] : req.pinned_vision_slices) {
-        (void)key;
-        idxs.push_back(si);
-    }
-    for (std::size_t si : idxs) { release_req_vision_slice(rep, req, si, emit_release); }
-}
-
-void EngineCore::Impl::release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req,
-                                                        std::uint32_t through) {
-    if (req.pinned_vision_slices.empty()) return;
-    std::vector<std::size_t> done;
-    for (const auto& [si, key] : req.pinned_vision_slices) {
-        (void)key;
-        if (si < req.multimodal_slices.size()) {
-            const auto& sl = req.multimodal_slices[si];
-            if (sl.token_position + sl.token_count <= through) { done.push_back(si); }
-        }
-    }
-    for (std::size_t si : done) { release_req_vision_slice(rep, req, si, /*emit_release=*/true); }
-}
-
 void EngineCore::Impl::rollback_growth(ReplicaState& rep, RequestRecord& req,
                                         model::StepCommand* cmd) {
     if (req.growth_base.empty()) return;
@@ -158,7 +113,6 @@ void EngineCore::Impl::detach_for_recovery(ReplicaState& rep, RequestRecord& req
                                             model::StepId fence_step) {
     remove_active_id(rep, req.id);
     const auto rel_fence = current_compute_fence(fence_step);
-    release_all_req_vision_pins(rep, req, /*emit_release=*/true);
     clear_rolling_tail_on_release(rep, req, /*preserve_as_durable=*/true, rel_fence);
     release_sequences(rep, req, rel_fence);
     // Release the imported KV binding but keep tokens[prompt_len:] for exact recovery.

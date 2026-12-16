@@ -197,7 +197,6 @@ public:
     virtual void on_refit_weights(std::uint64_t /*new_weight_epoch*/) {}
     virtual void on_eplb_update(std::uint64_t /*new_eplb_epoch*/,
                                 std::span<const std::vector<std::uint32_t>> /*expert_to_ranks*/) {}
-    virtual void on_release_vision_keys(std::span<const Hash128> /*keys*/) {}
     virtual void on_release_sequence(std::uint32_t /*replica_id*/, context::SequenceId /*seq_id*/) {}
 
 protected:

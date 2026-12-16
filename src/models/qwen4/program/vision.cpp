@@ -1,5 +1,6 @@
 #include "qwen4/program/vision.h"
 
+#include "common/qwen/vision/executor.h"
 #include "common/qwen/vision/media_cache.h"
 #include "common/step_meta.h"
 #include "ninfer/core/transfer.h"
@@ -193,6 +194,13 @@ Qwen4VisionRunner::Qwen4VisionRunner(const Qwen4Config& cfg, const Qwen4Weights&
 
 std::size_t Qwen4VisionRunner::workspace_bytes(std::uint32_t max_unit_features,
                                                std::uint32_t max_tokens) const {
+    return workspace_bytes(hidden_, encoder_ ? &*encoder_ : nullptr, max_unit_features, max_tokens);
+}
+
+std::size_t Qwen4VisionRunner::workspace_bytes(std::int32_t hidden_,
+                                               const qwen::vision::QwenVisionEncoder* encoder_,
+                                               std::uint32_t max_unit_features,
+                                               std::uint32_t max_tokens) {
     SizingArena ws;
     const auto n = static_cast<std::int32_t>(max_tokens);
     (void)ws.alloc_tensor(DType::BF16, {hidden_, n});
@@ -209,12 +217,7 @@ std::size_t Qwen4VisionRunner::workspace_bytes(std::uint32_t max_unit_features,
 Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepWork> rows,
                                             MemorySpan column_staging, WorkspaceArena& ws,
                                             const ExecutionView& exec) {
-    struct Slice {
-        const model::MultimodalSliceRef* ref;
-        std::uint32_t start, count, skip;
-    };
-
-    std::vector<Slice> slices;
+    std::vector<qwen::vision::VisionSlice> slices;
     std::vector<std::int32_t> main_cols, hist_cols;
     std::int32_t base = 0, history_base = 0;
     for (const auto& row : rows) {
@@ -247,45 +250,7 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
     std::copy(hist_cols.begin(), hist_cols.end(), ptr + n);
 
     if (encoder_) {
-        const auto block   = pool_->block_features();
-        const auto bytes   = pool_->bytes_per_feature();
-        std::size_t dest = 0;
-        vision::VisionOutputPool::Batch reservation(*pool_);
-        for (const auto& slice : slices) {
-            const auto& sl = *slice.ref;
-            const auto key = sl.cache_key == Hash128{} ? Hash128{sl.media_handle, sl.temporal_index}
-                                                       : sl.cache_key;
-            auto unit      = reservation.acquire_or_lookup(key, sl.token_count);
-            if (unit.needs_encode) {
-                const auto entry = store_.find(sl.media_handle);
-                if (!entry || !entry->item) throw std::runtime_error("Expired Qwen4 media handle");
-                const auto batch = qwen::vision::build_unit_encoder_batch(
-                    *entry->item, sl.temporal_index, encoder_->config());
-                if (batch.features != sl.token_count)
-                    throw std::invalid_argument("Qwen4 feature count differs from media slice");
-                auto scope = ws.scope();
-                auto output =
-                    ws.alloc_tensor(DType::BF16, {hidden_, static_cast<int>(batch.features)});
-                encoder_->encode(batch, output, ws, *ring_, exec);
-                for (std::uint32_t i = 0; i < batch.features; i += block) {
-                    const auto len = bytes * std::min(block, batch.features - i);
-                    copy_bytes_async(pool_->block_span(unit.blocks[i / block]).subspan(0, len),
-                                     output.const_memory_span().subspan(i * bytes, len), exec);
-                }
-            }
-            // Gather now so later units in the same chunk can evict this one.
-            for (auto i = slice.start; i < slice.start + slice.count;) {
-                const auto len = std::min(block - i % block, slice.start + slice.count - i);
-                copy_bytes_async(features.memory_span().subspan(dest * bytes, len * bytes),
-                                 pool_->const_block_span(unit.blocks[i / block])
-                                     .subspan((i % block) * bytes, len * bytes),
-                                 exec);
-                i += len;
-                dest += len;
-            }
-            reservation.commit();
-            pool_->release_pin(key);
-        }
+        qwen::vision::encode_slices(slices, features, store_, *encoder_, *pool_, *ring_, ws, exec);
     }
     copy_bytes_async(cols.memory_span(), indices, exec);
     for (auto* group : {tp_, pcp_}) {

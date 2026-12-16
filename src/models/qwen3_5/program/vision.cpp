@@ -1,5 +1,6 @@
 #include "qwen3_5/program/internal.h"
 
+#include "common/qwen/vision/executor.h"
 #include "common/qwen/vision/media_cache.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/error.h"
@@ -11,15 +12,6 @@
 #include <utility>
 
 namespace ninfer::models::qwen3_5 {
-
-namespace {
-
-Hash128 resolve_slice_vision_key(const model::MultimodalSliceRef& sl) noexcept {
-    if (sl.cache_key.lo != 0U || sl.cache_key.hi != 0U) { return sl.cache_key; }
-    return Hash128{sl.media_handle, static_cast<std::uint64_t>(sl.temporal_index)};
-}
-
-} // namespace
 
 VisionItemStore::VisionItemStore() : state_(std::make_shared<State>()) {}
 
@@ -143,8 +135,6 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         }
     }
 
-    // Encode any Vision slices intersecting this Prefill chunk into Stage-0 VisionOutputPool.
-    // Under TP/PCP > 1, Stage-0 producer (tp.rank==0 && pcp.rank==0) encodes/gathers and broadcasts vis_feats_t.
     Tensor vis_feats_t{};
     std::vector<std::int32_t> h_vis_cols;
     const bool forward_vision =
@@ -152,21 +142,7 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     if ((st.weights.owns_embedding || forward_vision) && st.model_cfg.vision.has_value()) {
         std::int32_t total = 0;
         std::int32_t first = 0;
-        struct VisGatherCopy {
-            std::vector<std::uint32_t> blocks;
-            std::uint32_t src_col = 0;
-            std::uint32_t count   = 0;
-        };
-        struct VisEncodeMiss {
-            qwen::vision::VisionEncoderBatch batch;
-            std::vector<std::uint32_t> blocks;
-            std::uint32_t feature_count = 0;
-        };
-
-        std::optional<vision::VisionOutputPool::Batch> reservations;
-        std::vector<VisGatherCopy> vcopies;
-        std::vector<VisEncodeMiss> misses;
-
+        std::vector<qwen::vision::VisionSlice> slices;
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
             if (lane == local) { first = total; }
             for (std::size_t s = 0; s < rows[lane].size(); ++s) {
@@ -187,68 +163,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                                                  static_cast<std::int32_t>(ov_beg - c_beg + k));
                         }
                     }
-                    if (producer) {
-                        if (!st.vision_output_pool || !st.vision_encoder) {
-                            throw std::runtime_error("Qwen35: vision producer is unavailable");
-                        }
-                        const Hash128 key = resolve_slice_vision_key(sl);
-                        if (!reservations) reservations.emplace(*st.vision_output_pool);
-                        auto acq = reservations->acquire_or_lookup(key, sl.token_count);
-                        if (acq.needs_encode) {
-                            const auto ent = st.vision_store.find(sl.media_handle);
-                            if (ent == nullptr || ent->item == nullptr) {
-                                throw std::runtime_error("Qwen35 vision cache miss without "
-                                                         "resident host VisionHostEntry");
-                            }
-                            auto vb = qwen::vision::build_unit_encoder_batch(
-                                *ent->item, sl.temporal_index, *st.model_cfg.vision);
-                            if (vb.features != sl.token_count)
-                                throw std::invalid_argument(
-                                    "Qwen35 feature count differs from media slice");
-                            misses.push_back(VisEncodeMiss{
-                                .batch         = std::move(vb),
-                                .blocks        = acq.blocks,
-                                .feature_count = sl.token_count,
-                            });
-                        }
-                        vcopies.push_back(VisGatherCopy{
-                            .blocks  = std::move(acq.blocks),
-                            .src_col = ov_beg - sl.token_position,
-                            .count   = cnt,
-                        });
-                    }
+                    if (producer) slices.push_back({&sl, ov_beg - sl.token_position, cnt});
                 }
             }
         }
-
-        // Encode misses on the same stream that scatters their features into the pool.
-        if (!misses.empty()) {
-            const std::size_t feat_bytes = static_cast<std::size_t>(H) * 2U;
-            const std::uint32_t blk_f    = st.vision_output_pool->block_features();
-            auto enc_scope               = ws.scope();
-            for (const auto& m : misses) {
-                auto unit_scope = ws.scope();
-                Tensor unit_out =
-                    ws.alloc_tensor(DType::BF16, {H, static_cast<std::int32_t>(m.feature_count)});
-                st.vision_encoder->encode(m.batch, unit_out, ws, *st.vision_staging_ring, exec);
-
-                std::uint32_t rem   = m.feature_count;
-                std::uint32_t src_f = 0U;
-                for (std::uint32_t bi = 0U; bi < m.blocks.size() && rem > 0U; ++bi) {
-                    const std::uint32_t take = std::min(rem, blk_f);
-                    const std::size_t bytes  = static_cast<std::size_t>(take) * feat_bytes;
-                    copy_bytes_async(
-                        st.vision_output_pool->block_span(m.blocks[bi]).subspan(0U, bytes),
-                        unit_out.const_memory_span().subspan(
-                            static_cast<std::size_t>(src_f) * feat_bytes, bytes),
-                        exec);
-                    src_f += take;
-                    rem -= take;
-                }
-            }
-        }
-
-        if (reservations) reservations->commit();
 
         // Broadcast the same extent on every TP/PCP rank, including lanes with no rows.
         Tensor features{};
@@ -259,28 +177,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         if (st.weights.owns_embedding && total > 0) {
             Tensor all_vis_feats = features.slice(1, 0, total);
             if (producer) {
-                const std::size_t feat_bytes = static_cast<std::size_t>(H) * 2U;
-                const std::uint32_t blk_f    = st.vision_output_pool->block_features();
-                std::uint32_t dst_col        = 0U;
-                for (const auto& vc : vcopies) {
-                    std::uint32_t cur_src = vc.src_col;
-                    std::uint32_t rem     = vc.count;
-                    while (rem > 0U) {
-                        const std::uint32_t bi     = cur_src / blk_f;
-                        const std::uint32_t in_blk = cur_src % blk_f;
-                        const std::uint32_t take   = std::min(rem, blk_f - in_blk);
-                        const std::size_t bytes    = static_cast<std::size_t>(take) * feat_bytes;
-                        copy_bytes_async(
-                            all_vis_feats.memory_span().subspan(
-                                static_cast<std::size_t>(dst_col) * feat_bytes, bytes),
-                            st.vision_output_pool->const_block_span(vc.blocks[bi])
-                                .subspan(static_cast<std::size_t>(in_blk) * feat_bytes, bytes),
-                            exec);
-                        cur_src += take;
-                        dst_col += take;
-                        rem -= take;
-                    }
-                }
+                if (!st.vision_encoder) throw std::runtime_error("Vision producer unavailable");
+                qwen::vision::encode_slices(slices, all_vis_feats, st.vision_store,
+                                            *st.vision_encoder, *st.vision_output_pool,
+                                            *st.vision_staging_ring, ws, exec);
             }
             // Only the producer's PCP slice has a valid TP root. Populate all PCP roots first.
             if (rid.pcp.rank == 0U) {

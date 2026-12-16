@@ -37,8 +37,6 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.needs_ple_tokens              = model_cfg.text.ple.has_value();
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
     runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
-    runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;
-    runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph && !offload_moe) {
         runtime_desc.model_spec.graph_buckets = common::select_qwen4_graph_buckets(
             config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
@@ -314,7 +312,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
 
     // 3. Stage-0 producer Vision warmup.
     if (opts.vision && weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
-        weights.vision.has_value() && vision_output_pool.has_value() && model_cfg.vision.has_value()) {
+        weights.vision.has_value() && model_cfg.vision.has_value()) {
         const auto t0 = Clock::now();
         qwen::vision::QwenVisionEncoder warm_enc(*model_cfg.vision, *weights.vision);
         const auto& vcfg          = *model_cfg.vision;

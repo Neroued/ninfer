@@ -2976,14 +2976,14 @@ TEST_CASE("Qwen3.5 retries a failed vision batch and encodes duplicate keys once
                              {vision.handles[0], {1, 2}, 0, 1, 1},
                              {0, {3, 4}, 0, 2, 2}};
     CHECK_THROWS_AS(run_ragged(state, cmd), std::runtime_error);
-    CHECK(state.vision_output_pool->stats().free_blocks == 4);
+    CHECK(state.vision_output_pool->stats().free_blocks == 3);
     row.multimodal_slices.back().media_handle = vision.handles[1];
     run_ragged(state, cmd);
     for (int t = 0; t < 4; ++t) {
         check_key(state, state.ctx_layout.main_kv_track_id, 0, t, coords[0][t], t == 2 ? -1 : 1);
     }
-    CHECK(state.vision_output_pool->stats().misses == 4);
-    CHECK(state.vision_output_pool->stats().hits == 0);
+    CHECK(state.vision_output_pool->stats().misses == 3);
+    CHECK(state.vision_output_pool->stats().hits == 1);
 }
 
 namespace {

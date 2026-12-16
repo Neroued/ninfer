@@ -5,6 +5,33 @@
 #include <stdexcept>
 
 namespace ninfer::engine {
+
+std::uint32_t SchedulableSeq::vision_chunk(std::uint32_t begin, std::uint32_t end,
+                                            std::uint32_t budget) const noexcept {
+    // A few tail columns can bring an entire additional encoder invocation onto
+    // the stream. Only defer it if the step keeps at least 3/4 of its text work.
+    const auto length = end - begin;
+    const auto after = std::ranges::lower_bound(multimodal_slices, end, {},
+                                                &model::MultimodalSliceRef::token_position);
+    if (after == multimodal_slices.begin()) return length;
+    const auto tail = after - 1;
+    if (tail->token_position <= begin || tail->token_position + tail->token_count <= end ||
+        (tail->token_position - begin) * 4 < length * 3)
+        return length;
+
+    std::uint32_t vit_tokens = 0;
+    for (auto it = tail; it != multimodal_slices.begin();) {
+        --it;
+        if (it->token_position + it->token_count <= begin) break;
+        const auto key = it->unit_key();
+        if (key == tail->unit_key()) return length;
+        if (std::ranges::find(it + 1, tail, key, &model::MultimodalSliceRef::unit_key) == tail)
+            vit_tokens += it->token_count;
+    }
+    return vit_tokens && vit_tokens + tail->token_count > budget ? tail->token_position - begin
+                                                                  : length;
+}
+
 namespace {
 
 bool is_prefill_higher_priority(const SchedulableSeq& a, const SchedulableSeq& b,
@@ -107,11 +134,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         std::uint32_t budget = cap > limit ? cap - limit : 0;
         for (const auto& s : offer.prefill_candidates) {
             if (budget == 0 || cmd.work.size() >= max_batch) break;
-            std::uint32_t chunk = std::min(budget, s.remaining_prefill());
-            if (s.replay_tokens == 0 && s.next_capture_token > s.computed_tokens &&
-                s.next_capture_token < s.total_tokens) {
-                chunk = std::min(chunk, s.next_capture_token - s.computed_tokens);
-            }
+            const auto chunk = s.prefill_chunk(budget);
             if (chunk == 0) continue;
             model::SequenceStepWork w;
             w.request_id = s.request_id;
@@ -172,11 +195,7 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
     std::uint32_t budget = std::min(offer.prefill_budget, token_cap);
     for (const auto& s : offer.prefill_candidates) {
         if (budget == 0 || cmd.work.size() >= max_batch) break;
-        std::uint32_t chunk = std::min(budget, s.remaining_prefill());
-        if (s.replay_tokens == 0 && s.next_capture_token > s.computed_tokens &&
-            s.next_capture_token < s.total_tokens) {
-            chunk = std::min(chunk, s.next_capture_token - s.computed_tokens);
-        }
+        const auto chunk = s.prefill_chunk(budget);
         if (chunk == 0) continue;
         model::SequenceStepWork w;
         w.request_id = s.request_id;

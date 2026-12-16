@@ -1805,7 +1805,7 @@ TEST_CASE(
             }
             CHECK(pool.stats().misses == 2);
             CHECK(pool.stats().hits == 1);
-            CHECK(pool.stats().pinned_entries == 0);
+            CHECK(pool.stats().suffix_entries == 0);
         }
         result.host_guard.reset();
         CHECK_FALSE(store.find(result.slices[0].media_handle));

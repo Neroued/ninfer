@@ -1365,11 +1365,6 @@ Qwen4StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpan
     return out;
 }
 
-void Qwen4StepExecutor::on_release_vision_keys(std::span<const Hash128> keys) {
-    if (!st.vision_output_pool.has_value()) { return; }
-    for (const Hash128 key : keys) { st.vision_output_pool->release_pin(key); }
-}
-
 void Qwen4StepExecutor::on_release_sequence(std::uint32_t /*replica_id*/,
                                             context::SequenceId /*seq_id*/) {}
 

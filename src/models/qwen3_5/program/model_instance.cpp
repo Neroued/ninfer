@@ -36,8 +36,6 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
         common::qwen35_sampling_defaults(model_cfg.text.is_moe);
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
     runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
-    runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;
-    runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph) {
         runtime_desc.model_spec.graph_buckets = common::select_qwen35_graph_buckets(
             config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties());
@@ -306,8 +304,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
         graphs_after >= graphs_before ? static_cast<std::uint32_t>(graphs_after - graphs_before) : 0U;
 
     // 3. Stage-0 producer local Vision warmup across small/medium/large-TMA BF16 GEMM + packed-attn regimes.
-    if (opts.vision && vision_encoder != nullptr && vision_output_pool.has_value() &&
-        model_cfg.vision.has_value()) {
+    if (opts.vision && vision_encoder != nullptr) {
         const auto t0        = Clock::now();
         const auto& vcfg     = *model_cfg.vision;
         const std::int32_t m = static_cast<std::int32_t>(vcfg.spatial_merge_size);

@@ -503,9 +503,6 @@ void GpuExecutionBackend::dispatch_flight(FlightState& flight) {
                          host_arena_, aux_pool_, config_.state_image_bytes,
                          flight.resolved_states);
 
-    if (!cmd.released_vision_keys.empty()) {
-        executor_.on_release_vision_keys(cmd.released_vision_keys);
-    }
     if (cmd.mode == model::StepMode::ZeroSource) { ++stats_.zero_source_steps; }
     if (flight.is_empty_step) {
         handle_submit_status(flight, StepSubmitStatus::Completed);

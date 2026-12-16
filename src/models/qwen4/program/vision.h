@@ -63,6 +63,9 @@ public:
     [[nodiscard]] Qwen4VisionChunk prepare(std::span<const model::SequenceStepWork> rows,
                                            MemorySpan column_staging, WorkspaceArena& workspace,
                                            const ExecutionView& exec);
+    [[nodiscard]] static std::size_t workspace_bytes(
+        std::int32_t hidden, const qwen::vision::QwenVisionEncoder* encoder,
+        std::uint32_t max_unit_features, std::uint32_t max_tokens);
     [[nodiscard]] std::size_t workspace_bytes(std::uint32_t max_unit_features,
                                               std::uint32_t max_tokens) const;
 

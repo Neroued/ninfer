@@ -342,9 +342,17 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] virtual std::vector<std::byte> pd_transport_caps() const { return {}; }
+    [[nodiscard]] virtual std::string pd_select_preferred_backend(
+        context::StorageTier, std::span<const std::byte>, std::span<const std::string>) const {
+        return {};
+    }
+    virtual void pd_abort_pending_offer(std::uint32_t, const PdPeerHandle&, context::StorageTier) {}
+
     [[nodiscard]] virtual std::vector<std::byte>
     pd_prepare_connect_offer(std::uint32_t /*local_rank*/, const PdPeerHandle& /*local_peer*/,
-                             const PdPeerHandle& /*remote_peer*/, context::StorageTier /*tier*/) {
+                             const PdPeerHandle& /*remote_peer*/, context::StorageTier /*tier*/,
+                             std::string_view /*backend_filter*/ = {}) {
         throw std::runtime_error("ExecutionBackend does not support PD data plane");
     }
 
@@ -360,6 +368,19 @@ public:
                     const PdPeerHandle& /*remote_peer*/, context::StorageTier /*tier*/,
                     std::span<const std::byte> /*server_answer*/) {
         throw std::runtime_error("ExecutionBackend does not support PD data plane");
+    }
+
+    virtual void pd_prepare_connect_offers(std::span<PdHandshake> batch) {
+        for (auto& h : batch)
+            h.blob = pd_prepare_connect_offer(h.local_rank, h.local, h.remote, h.tier, h.backend_filter);
+    }
+    virtual void pd_accept_peers(std::span<PdHandshake> batch) {
+        for (auto& h : batch)
+            h.blob = pd_accept_peer(h.local_rank, h.local, h.remote, h.tier, h.blob);
+    }
+    virtual void pd_connect_peers(std::span<PdHandshake> batch) {
+        for (auto& h : batch)
+            h.backend_filter = pd_connect_peer(h.local_rank, h.local, h.remote, h.tier, h.blob);
     }
 
     [[nodiscard]] virtual bool pd_is_peer_connected(std::uint32_t /*local_rank*/,

@@ -599,6 +599,8 @@ int main(int argc, char** argv) {
 
         bool cli_device = false;
         auto& dcfg          = launch.driver;
+        // A shared serve configuration may contain an enabled data plane.
+        dcfg.rank0_options.pd_transfer.enabled = false;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
 

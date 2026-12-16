@@ -248,6 +248,15 @@ match_rails(const std::vector<std::size_t>& local_indices,
 // 1. rdma_gdr: True One-Sided GPUDirect RDMA (peermem / dma-buf) + HostPinned RDMA READ
 // =================================================================================================
 
+std::vector<std::byte> rail_summary(const std::vector<std::unique_ptr<RailDev>>& rails) {
+    BinW w;
+    for (const auto& r : rails) {
+        w.pod(static_cast<std::uint32_t>(r->port.link_layer));
+        w.pod(r->port.network);
+    }
+    return std::move(w.buf);
+}
+
 class RdmaGdrTransferBackend final : public TransferBackend {
 public:
     RdmaGdrTransferBackend() = default;
@@ -264,6 +273,15 @@ public:
     void configure(const PdTransferConfig& cfg) override {
         std::lock_guard<std::mutex> lock(mu_);
         cfg_ = cfg;
+    }
+
+    std::vector<std::byte> export_capability_summary() const override {
+        return rail_summary(rails_);
+    }
+
+    void abort_pending_offer(const TransferPeerKey& remote) override {
+        std::lock_guard lock(mu_);
+        pending_client_peers_.erase(remote);
     }
 
     void prepare_pools(int device_id, PdStagingPool*) override {
@@ -637,9 +655,9 @@ public:
         // Destroy any unmatched tentative QPs.
         for (auto& rq : peer->rail_qps) { rq.close(); }
         peer->rail_qps = std::move(active_rails);
-        std::lock_guard data(comp_mu_);
+        std::unique_lock data(comp_mu_);
         auto& previous = client_peers_[remote];
-        if (previous && !cancel_peer(*previous, "rdma_gdr: connection replaced")) {
+        if (previous && !cancel_peer(*previous, "rdma_gdr: connection replaced", &data)) {
             throw std::runtime_error("rdma_gdr: previous client QP still live");
         }
         previous = std::move(peer);
@@ -671,9 +689,11 @@ public:
                          std::chrono::steady_clock::time_point /*deadline*/) override {
         std::lock_guard<std::mutex> lock(mu_);
         pending_client_peers_.erase(remote);
-        std::lock_guard data(comp_mu_);
+        std::unique_lock data(comp_mu_);
         if (auto cit = client_peers_.find(remote); cit != client_peers_.end()) {
-            if (cancel_peer(*cit->second, "rdma_gdr: disconnected")) { client_peers_.erase(cit); }
+            if (cancel_peer(*cit->second, "rdma_gdr: disconnected", &data)) {
+                client_peers_.erase(cit);
+            }
         }
     }
 
@@ -961,14 +981,25 @@ private:
                               error});
     }
 
-    bool cancel_peer(PeerConn& peer, const char* reason) {
+    bool cancel_peer(PeerConn& peer, const char* reason,
+                     std::unique_lock<std::mutex>* control = nullptr) {
         if (peer.error.empty()) { peer.error = reason; }
         for (auto& rq : peer.rail_qps)
             for (auto* qp : rq.qps)
                 if (qp) routes_[rq.local_rail].erase(qp->qp_num);
-        if (!peer.teardown()) { return false; }
-        for (auto& rq : peer.rail_qps) rq.credits.release_fenced();
         active_.erase(&peer);
+        // The control lock keeps this peer alive. Polling no longer sees it in
+        // routes or active_, and submitters observe the failure before borrowing.
+        peer.closing = true;
+        if (control) control->unlock();
+        bool fenced = true;
+        for (auto& rq : peer.rail_qps) fenced &= rq.close();
+        if (control) control->lock();
+        if (!fenced) {
+            if (!peer.pending.empty()) active_.insert(&peer);
+            return false;
+        }
+        for (auto& rq : peer.rail_qps) rq.credits.release_fenced();
         for (const auto& [id, pt] : peer.pending) { complete(id, pt, peer.error); }
         peer.pending.clear();
         return true;
@@ -1379,8 +1410,9 @@ public:
         }
         if (dispatcher_.joinable()) dispatcher_.join();
         for (auto& t : workers_) t.join();
-        for (auto& [_, p] : clients_) close(*p);
-        for (auto& [_, p] : servers_) close(*p);
+        std::unique_lock lock(mu_);
+        for (auto& [_, p] : clients_) close(*p, lock);
+        for (auto& [_, p] : servers_) close(*p, lock);
         pending_.clear();
     }
 
@@ -1394,6 +1426,15 @@ public:
     void configure(const PdTransferConfig& cfg) override { cfg_ = cfg; }
 
     std::size_t reserved_host_bytes() const noexcept override { return tx_.bytes + rx_.bytes; }
+
+    std::vector<std::byte> export_capability_summary() const override {
+        return rail_summary(devices_);
+    }
+
+    void abort_pending_offer(const TransferPeerKey& remote) override {
+        std::lock_guard lock(mu_);
+        pending_.erase(remote);
+    }
 
     void prepare_pools(int device, PdStagingPool* pool) override {
         for (auto& port : select_rdma_ports(cfg_, device))
@@ -1516,7 +1557,7 @@ private:
         p.failed = true;
         p.error  = "disconnected";
         if (!ready_.wait_until(lock, deadline, [&] { return !p.busy; })) return;
-        close(p);
+        close(p, lock);
     }
 public:
     std::vector<std::byte> prepare_connect_offer(const TransferPeerKey&,
@@ -1723,20 +1764,32 @@ private:
         return ok;
     }
 
-    void close(Peer& p) {
+    void close(Peer& p, std::unique_lock<std::mutex>& lock) {
         if (p.closed) return;
-        p.closed = true;
+        p.busy = true;
         watch_.erase(&p);
         bool data_ok = true, ctrl_ok = true;
         for (auto& l : p.links) {
             auto& r = *rails_[l->rail];
             r.routes.erase(l->data->qp_num);
             r.routes.erase(l->ctrl->qp_num);
-            data_ok &= destroy(l->data);
-            bool ok = destroy(l->ctrl);
-            if (ok && l->rx) r.spare.push_back(*l->rx);
-            ctrl_ok &= ok;
         }
+        // Keep the peer busy but invisible to CQ dispatch during the hardware
+        // fence. No other peer has to wait for destroy_qp to return.
+        lock.unlock();
+        for (auto& l : p.links) {
+            data_ok &= destroy(l->data);
+            if (!destroy(l->ctrl)) {
+                l->rx.reset();
+                ctrl_ok = false;
+            }
+        }
+        lock.lock();
+        p.closed = true;
+        p.busy   = false;
+        ready_.notify_all();
+        for (auto& l : p.links)
+            if (l->rx) rails_[l->rail]->spare.push_back(*l->rx);
         if (ctrl_ok)
             for (auto i : p.messages) free_tx_.push_back(i);
         if (!p.server) {
@@ -2149,7 +2202,7 @@ private:
             auto p = std::move(queue_.front());
             queue_.pop_front();
             p->queued = false;
-            if (p->closed) continue;
+            if (p->closed || p->busy) continue;
             p->busy = true;
             try {
                 if (!p->failed) {
@@ -2161,7 +2214,7 @@ private:
             } catch (const std::exception& e) { fail(*p, e.what()); }
             p->busy = false;
             if (p->failed)
-                close(*p);
+                close(*p, lock);
             else if (p->server ? (!p->pulls.empty() || !p->credits.empty() || !p->req.slots.empty())
                                : (!p->jobs.empty() && (!p->req.hdr.req_id || !p->received.empty())))
                 schedule(*p);

@@ -264,10 +264,14 @@ public:
                         model::PdEndpointLayout rank_layout);
 
     [[nodiscard]] std::optional<model::PdInstanceLayout> pd_instance_layout() const override;
+    [[nodiscard]] std::vector<std::byte> pd_transport_caps() const override;
+    [[nodiscard]] std::string pd_select_preferred_backend(
+        context::StorageTier, std::span<const std::byte>, std::span<const std::string>) const override;
+    void pd_abort_pending_offer(std::uint32_t, const model::PdPeerHandle&, context::StorageTier) override;
     [[nodiscard]] std::vector<std::byte>
     pd_prepare_connect_offer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
                              const model::PdPeerHandle& remote_peer,
-                             context::StorageTier tier) override;
+                             context::StorageTier tier, std::string_view backend_filter = {}) override;
     [[nodiscard]] std::vector<std::byte>
     pd_accept_peer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
                    const model::PdPeerHandle& remote_peer, context::StorageTier tier,

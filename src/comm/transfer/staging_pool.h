@@ -6,9 +6,9 @@
 #include <mutex>
 #include <optional>
 #include <utility>
-#if NINFER_HAS_GPU
-#    include <cuda_runtime_api.h>
-#endif
+// Forward declarations keep this internal type identical in host-only consumers.
+struct CUstream_st;
+struct CUevent_st;
 
 namespace ninfer::comm {
 class PdStagingPool {
@@ -18,11 +18,9 @@ public:
     using Slot     = std::uint16_t;
 
     struct DmaLane {
-#if NINFER_HAS_GPU
-        cudaStream_t stream{};
-        cudaEvent_t ev[2]{};
+        CUstream_st* stream{};
+        CUevent_st* ev[2]{};
         ~DmaLane();
-#endif
     };
 
     struct ReturnLane {

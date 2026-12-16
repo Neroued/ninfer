@@ -381,13 +381,15 @@ struct ServingRuntime::Impl {
     std::atomic<std::uint64_t> next_pd_conn_req_id{1};
     std::unordered_map<std::uint64_t, std::shared_ptr<PendingPdConnect>> pending_pd_connects;
     std::map<context::PeerId, std::shared_ptr<SingleFlightConnect>> inflight_pd_handshakes;
+    std::map<context::PeerId, std::vector<std::byte>> prefill_caps;
 
     // Ensures all required (dst_rank, src_rank, tier) PD links between local D and remote P
     // are connected in 1 single RTT via Router Mux (Single-Flight deduped across concurrent requests).
     std::string ensure_pd_connected(const std::shared_ptr<net::MuxSession>& sess,
                                     context::PeerId prefill_peer,
                                     const model::PdInstanceLayout& src_layout,
-                                    const model::PdContextManifest& mf) {
+                                    const model::PdContextManifest& mf,
+                                    std::span<const std::byte> caps) {
         const auto dst_opt = backend_ref.pd_instance_layout();
         if (!dst_opt.has_value()) { return "local backend lacks PdInstanceLayout"; }
         const auto& dst_layout = *dst_opt;
@@ -455,32 +457,49 @@ struct ServingRuntime::Impl {
         std::string err;
         try {
             const auto missing = find_unconnected();
-            if (!missing.empty()) {
+            std::map<context::StorageTier, std::vector<std::string>> excluded;
+            for (unsigned attempt = 0; !missing.empty() && attempt < 2; ++attempt) {
                 MuxPdConnectReq creq{};
                 creq.connect_req_id      = next_pd_conn_req_id.fetch_add(1U, std::memory_order_relaxed);
                 creq.prefill_instance_id = prefill_peer.instance_id;
                 creq.prefill_epoch       = prefill_peer.incarnation_epoch;
                 creq.decode_instance_id  = config.numeric_instance_id;
                 creq.decode_epoch        = config.incarnation_epoch;
-                creq.entries.reserve(missing.size());
+                std::vector<model::PdHandshake> batch;
+                std::map<context::StorageTier, std::string> filters;
                 for (const auto& [dr, sr, tier] : missing) {
-                    const model::PdPeerHandle lp{config.numeric_instance_id,
-                                                 config.incarnation_epoch, dr};
-                    const model::PdPeerHandle rp{prefill_peer.instance_id,
-                                                 prefill_peer.incarnation_epoch, sr};
-                    auto offer = backend_ref.pd_prepare_connect_offer(dr, lp, rp, tier);
-                    creq.entries.push_back(
-                        MuxPdRankHandshakeEntry{dr, sr, tier, std::move(offer)});
+                    if (!caps.empty() && !filters.contains(tier)) {
+                        filters[tier] = backend_ref.pd_select_preferred_backend(tier, caps, excluded[tier]);
+                    }
+                    batch.push_back({dr, {config.numeric_instance_id, config.incarnation_epoch, dr},
+                                     {prefill_peer.instance_id, prefill_peer.incarnation_epoch, sr},
+                                     tier, filters[tier]});
+                }
+                struct Offers {
+                    model::ExecutionBackend& backend;
+                    std::span<model::PdHandshake> pending;
+                    ~Offers() {
+                        for (const auto& h : pending) {
+                            try { backend.pd_abort_pending_offer(h.local_rank, h.remote, h.tier); }
+                            catch (const std::exception& ex) {
+                                log::warn("serve_pd", std::string("offer cleanup failed: ") + ex.what());
+                            }
+                        }
+                    }
+                } offers{backend_ref, batch};
+                backend_ref.pd_prepare_connect_offers(batch);
+                for (auto& h : batch) {
+                    creq.entries.push_back({h.local_rank, h.remote.global_rank, h.tier, std::move(h.blob)});
                 }
 
+                auto frame = encode_mux_pd_connect_req(creq);
                 auto pending = std::make_shared<PendingPdConnect>();
                 auto rfut    = pending->resp_promise.get_future();
                 {
                     std::lock_guard lk(pd_conn_mu);
                     pending_pd_connects[creq.connect_req_id] = pending;
                 }
-                if (!sess->send_frame(0U, net::MuxTag::PdConnectReq,
-                                      encode_mux_pd_connect_req(creq))) {
+                if (!sess->send_frame(0U, net::MuxTag::PdConnectReq, frame)) {
                     std::lock_guard lk(pd_conn_mu);
                     pending_pd_connects.erase(creq.connect_req_id);
                     throw std::runtime_error("failed to send PdConnectReq over Mux");
@@ -490,23 +509,31 @@ struct ServingRuntime::Impl {
                     pending_pd_connects.erase(creq.connect_req_id);
                     throw std::runtime_error("PdConnectResp timed out after 15s");
                 }
-                const auto resp = rfut.get();
+                auto resp = rfut.get();
                 if (!resp.ok) {
+                    if (attempt == 0 && !caps.empty()) {
+                        for (auto& [tier, name] : filters) excluded[tier].push_back(name);
+                        log::warn("serve_pd", "peer rejected first PD offer: " + resp.error);
+                        continue;
+                    }
                     throw std::runtime_error("remote P rejected PdConnectReq: " + resp.error);
                 }
-                for (const auto& e : resp.entries) {
-                    const model::PdPeerHandle lp{config.numeric_instance_id,
-                                                 config.incarnation_epoch, e.dst_rank};
-                    const model::PdPeerHandle rp{prefill_peer.instance_id,
-                                                 prefill_peer.incarnation_epoch, e.src_rank};
-                    const std::string chosen =
-                        backend_ref.pd_connect_peer(e.dst_rank, lp, rp, e.tier, e.blob);
-                    ninfer::log::info("serve_pd",
-                                      "PD link established dst_rank=" + std::to_string(e.dst_rank) +
-                                          " <- P(" + std::to_string(prefill_peer.instance_id) +
-                                          ":r" + std::to_string(e.src_rank) +
-                                          ") backend=" + chosen);
+                if (resp.entries.size() != batch.size())
+                    throw std::runtime_error("incomplete PD connect response");
+                for (std::size_t i = 0; i < batch.size(); ++i) {
+                    auto& e = resp.entries[i];
+                    auto& h = batch[i];
+                    if (e.dst_rank != h.local_rank || e.src_rank != h.remote.global_rank || e.tier != h.tier)
+                        throw std::runtime_error("mismatched PD connect response");
+                    h.blob = std::move(e.blob);
                 }
+                backend_ref.pd_connect_peers(batch);
+                offers.pending = {};
+                for (const auto& h : batch)
+                    log::info("serve_pd", "PD link established dst_rank=" + std::to_string(h.local_rank) +
+                              " <- P(" + std::to_string(prefill_peer.instance_id) +
+                              ":r" + std::to_string(h.remote.global_rank) + ") backend=" + h.backend_filter);
+                break;
             }
         } catch (const std::exception& ex) {
             err = ex.what();
@@ -662,6 +689,7 @@ struct ServingRuntime::Impl {
         h.replica_count         = engine_rt.replica_count();
         if (const auto pdl = backend_ref.pd_instance_layout(); pdl.has_value()) {
             h.pd_layout_blob = model::encode_pd_instance_layout(*pdl);
+            h.pd_transport_caps_blob = backend_ref.pd_transport_caps();
         }
         return h;
     }
@@ -2283,6 +2311,10 @@ struct ServingRuntime::Impl {
                      dp.prefill_epoch != config.incarnation_epoch))
                     return;
                 disconnect_rx.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(pd_conn_mu);
+                    prefill_caps.erase(context::PeerId{dp.instance_id, dp.incarnation_epoch});
+                }
                 engine_rt.on_peer_disconnected(
                     context::PeerId{dp.instance_id, dp.incarnation_epoch}, dp.active_lease_ids);
             } catch (...) {}
@@ -2310,16 +2342,16 @@ struct ServingRuntime::Impl {
                     resp.decode_instance_id  = creq->decode_instance_id;
                     resp.decode_epoch        = creq->decode_epoch;
                     try {
-                        resp.entries.reserve(creq->entries.size());
-                        for (const auto& e : creq->entries) {
-                            const model::PdPeerHandle lp{config.numeric_instance_id,
-                                                         config.incarnation_epoch, e.src_rank};
-                            const model::PdPeerHandle rp{creq->decode_instance_id,
-                                                         creq->decode_epoch, e.dst_rank};
-                            auto ans = backend_ref.pd_accept_peer(e.src_rank, lp, rp, e.tier, e.blob);
-                            resp.entries.push_back(MuxPdRankHandshakeEntry{
-                                e.dst_rank, e.src_rank, e.tier, std::move(ans)});
+                        std::vector<model::PdHandshake> batch;
+                        for (auto& e : creq->entries) {
+                            batch.push_back({e.src_rank,
+                                {config.numeric_instance_id, config.incarnation_epoch, e.src_rank},
+                                {creq->decode_instance_id, creq->decode_epoch, e.dst_rank},
+                                e.tier, {}, std::move(e.blob)});
                         }
+                        backend_ref.pd_accept_peers(batch);
+                        for (auto& h : batch)
+                            resp.entries.push_back({h.remote.global_rank, h.local_rank, h.tier, std::move(h.blob)});
                         resp.ok = true;
                     } catch (const std::exception& ex) {
                         resp.ok    = false;
@@ -2550,6 +2582,14 @@ struct ServingRuntime::Impl {
                             engine_rt.register_remote_pd_layout(
                                 ppeer, model::decode_pd_instance_layout(dreq.prefill_layout_blob));
                         }
+                        {
+                            // The router omits confirmed layouts on subsequent imports.
+                            std::lock_guard lock(pd_conn_mu);
+                            if (!dreq.prefill_transport_caps_blob.empty())
+                                prefill_caps[ppeer] = dreq.prefill_transport_caps_blob;
+                            else if (auto it = prefill_caps.find(ppeer); it != prefill_caps.end())
+                                dreq.prefill_transport_caps_blob = it->second;
+                        }
                         auto src_mf = model::decode_pd_context_manifest(dreq.context_manifest_blob);
                         const auto src_layout_opt = engine_rt.remote_pd_layout(ppeer);
                         if (!src_layout_opt.has_value()) {
@@ -2563,6 +2603,7 @@ struct ServingRuntime::Impl {
                             engine::RequestSpec rspec;
                             model::PdContextManifest mf;
                             model::PdInstanceLayout sl;
+                            std::vector<std::byte> caps;
                             frontend::QwenChatProtocol chat_protocol =
                                 frontend::QwenChatProtocol::Legacy;
                             std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract;
@@ -2570,7 +2611,8 @@ struct ServingRuntime::Impl {
 
                         auto ictx           = std::make_shared<PdImportStartCtx>(PdImportStartCtx{
                             sess, ppeer, dreq.export_lease_id, std::move(rspec), std::move(src_mf),
-                            *src_layout_opt, dreq.chat_protocol, std::move(dreq.tool_contract)});
+                            *src_layout_opt, std::move(dreq.prefill_transport_caps_blob),
+                            dreq.chat_protocol, std::move(dreq.tool_contract)});
                         TaskPool::Task task = [this, ms, ictx, deadline_ns, reject]() {
                             const auto expired = [&] {
                                 if (ms->cancelled()) return true;
@@ -2580,7 +2622,7 @@ struct ServingRuntime::Impl {
                             };
                             if (expired()) return;
                             const auto err =
-                                ensure_pd_connected(ictx->sess, ictx->ppeer, ictx->sl, ictx->mf);
+                                ensure_pd_connected(ictx->sess, ictx->ppeer, ictx->sl, ictx->mf, ictx->caps);
                             if (expired()) return;
                             if (!err.empty()) {
                                 reject({503, "decode_import_busy", "PD connect failed: " + err});

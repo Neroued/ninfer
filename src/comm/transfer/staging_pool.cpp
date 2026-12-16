@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <limits>
 #include <new>
+#if NINFER_HAS_GPU
+#    include <cuda_runtime_api.h>
+#endif
 
 namespace ninfer::comm {
 #if NINFER_HAS_GPU
@@ -17,13 +20,16 @@ PdStagingPool::DmaLane::~DmaLane() {
         if (event) cudaEventDestroy(event);
     if (stream) cudaStreamDestroy(stream);
 }
+#else
+PdStagingPool::DmaLane::~DmaLane() = default;
 #endif
 
 PdStagingPool::PdStagingPool(const PdTransferConfig& cfg, [[maybe_unused]] int device_id,
-                             [[maybe_unused]] bool uma)
-    : lanes_(cfg.max_concurrent_staged_lanes ? cfg.max_concurrent_staged_lanes : 4) {
-    if (cfg.staging_chunk_kb < 256 || cfg.staging_chunk_kb > 8192 || lanes_.size() > 16)
+                             [[maybe_unused]] bool uma) {
+    if (cfg.staging_chunk_kb < 256 || cfg.staging_chunk_kb > 8192 ||
+        cfg.max_concurrent_staged_lanes > 16)
         throw std::invalid_argument("PD staging chunk must be 256..8192 KiB and lanes 1..16");
+    lanes_.resize(cfg.max_concurrent_staged_lanes ? cfg.max_concurrent_staged_lanes : 4);
 #if NINFER_HAS_GPU
     const unsigned default_mb = uma ? 64 : 128;
 #else

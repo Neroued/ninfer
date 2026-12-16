@@ -23,6 +23,12 @@
 
 using namespace ninfer;
 
+constexpr models::common::GraphCapturePolicy kSegmentedPolicy{
+    .segmented_offload        = true,
+    .zero_source_vocab_verify = true,
+    .zero_source_ep_mtp_head  = true,
+};
+
 TEST_CASE("Tensor view, slice, permute, and MemorySpan validation") {
     alignas(256) std::array<std::byte, 4096> storage{};
     MemorySpan span{storage.data(), storage.size(), MemoryKind::Cpu, -1};
@@ -651,11 +657,11 @@ TEST_CASE("Limited executable budgets retain the full grid with eager light head
         cfg.max_batch_size = batch;
         cfg.speculative    = drafts ? model::SpeculativeKind::Mtp : model::SpeculativeKind::None;
         cfg.draft_tokens   = drafts;
-        const auto buckets = select_qwen35_graph_buckets(cfg, topo, 40, device);
+        const auto buckets = select_graph_buckets(cfg, topo, 40, device, kSegmentedPolicy);
         CHECK(buckets == make_fine_graph_buckets(batch));
         const GraphCaptureInputs in{cfg, topo, 40, true, buckets, device};
         for (const auto& plan :
-             {plan_qwen35_graphs(in), plan_qwen4_graphs(in, model::NgramPlacement::Device, false)}) {
+             {plan_batched_graphs(in, kSegmentedPolicy), plan_batched_graphs(in, {})}) {
             CHECK(total_planned_graphs(plan.memory) == graphs);
             CHECK(estimate_graph_driver_reserve(plan.memory) ==
                   graphs * device.min_graph_executable_bytes);
@@ -686,9 +692,11 @@ TEST_CASE("Inline and asynchronous embedding graph costs match the execution pat
         cfg.speculative = c.drafts ? model::SpeculativeKind::DFlash : model::SpeculativeKind::None;
         DeviceProperties device{};
         device.prefer_eager_light_heads = c.eager;
-        const auto buckets = select_qwen4_graph_buckets(cfg, topo, 40, device, c.placement, true);
+        const auto buckets              = select_graph_buckets(
+            cfg, topo, 40, device, {.ngram_placement = c.placement, .has_ngram_table = true});
         const auto plan =
-            plan_qwen4_graphs({cfg, topo, 40, true, buckets, device}, c.placement, true);
+            plan_batched_graphs({cfg, topo, 40, true, buckets, device, true},
+                                {.ngram_placement = c.placement, .has_ngram_table = true});
         CHECK(plan.memory.full_trunk_graphs == c.heavy);
         CHECK(plan.memory.lightweight_head_graphs == c.light);
     }
@@ -727,8 +735,8 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
     const auto topo  = model::build_topology(cfg.parallel);
     constexpr std::array buckets{1U, 10U};
     const GraphCaptureInputs in{cfg, topo, 64U, true, buckets};
-    const auto hybrid   = plan_qwen35_graphs(in);
-    const auto resident = plan_qwen4_graphs(in, model::NgramPlacement::Device, false);
+    const auto hybrid   = plan_batched_graphs(in, kSegmentedPolicy);
+    const auto resident = plan_batched_graphs(in, {});
     for (const auto* plan : {&hybrid, &resident}) {
         REQUIRE(plan->batches.size() == 5U);
         for (const auto& [bucket, width] :
@@ -773,26 +781,30 @@ TEST_CASE("Graph plans distinguish padded drafts, fixed-address PLE bodies and s
     const GraphCaptureInputs in{cfg, topo, 32U, true, buckets};
     cfg.speculative  = model::SpeculativeKind::DFlash;
     cfg.draft_tokens = 3U;
-    CHECK(plan_qwen35_graphs(in).memory.full_trunk_graphs == 3U);
-    const auto disk = plan_qwen4_graphs(in, model::NgramPlacement::Disk, true);
+    CHECK(plan_batched_graphs(in, kSegmentedPolicy).memory.full_trunk_graphs == 3U);
+    auto table_input             = in;
+    table_input.owns_ngram_table = true;
+    const auto disk              = plan_batched_graphs(
+        table_input, {.ngram_placement = model::NgramPlacement::Disk, .has_ngram_table = true});
     REQUIRE(disk.batches.size() == 3U);
     CHECK(std::ranges::count_if(disk.batches, [](const auto& b) { return b.verify_width == 4U; }) ==
           1);
     CHECK(disk.memory.full_trunk_graphs == 6U);
     CHECK(disk.memory.lightweight_head_graphs == 8U);
-    const auto host = plan_qwen4_graphs(in, model::NgramPlacement::Host, true);
+    const auto host = plan_batched_graphs(
+        table_input, {.ngram_placement = model::NgramPlacement::Host, .has_ngram_table = true});
     CHECK(host.memory.full_trunk_graphs == 7U);
     CHECK(host.memory.lightweight_head_graphs == 6U);
     CHECK(std::ranges::count_if(host.batches, [](const auto& b) { return b.fused_masked; }) == 1);
 
     cfg.memory.expert_cache_auto = true;
     cfg.speculative              = model::SpeculativeKind::Mtp;
-    const auto offload           = plan_qwen35_graphs(in);
+    const auto offload           = plan_batched_graphs(in, kSegmentedPolicy);
     CHECK(offload.memory.segmented_layer_graphs == 96U);
     CHECK(offload.memory.lightweight_head_graphs == 6U); // eager offloaded MTP proposal
-    CHECK(plan_qwen4_graphs(in, model::NgramPlacement::Device, false).batches.empty());
+    CHECK(plan_batched_graphs(in, {}).batches.empty());
     cfg.enable_graph = false;
-    CHECK(estimate_graph_driver_reserve(plan_qwen35_graphs(in).memory) == 0U);
+    CHECK(estimate_graph_driver_reserve(plan_batched_graphs(in, kSegmentedPolicy).memory) == 0U);
 }
 
 TEST_CASE("Non-table pipeline ranks publish the agreed ngram placement") {
@@ -828,26 +840,33 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     cfg.max_batch_size     = 1U;
     cfg.parallel.tp_size   = 2U;
     const auto tp          = model::build_topology(cfg.parallel);
-    const auto local       = plan_qwen35_graphs({cfg, tp, 32U, true, buckets});
+    const auto local       = plan_batched_graphs({cfg, tp, 32U, true, buckets}, kSegmentedPolicy);
     CHECK(local.memory.zero_source_trunk_graphs == 0U);
     CHECK(local.memory.full_trunk_graphs == 2U);
 
     cfg.parallel         = {};
     cfg.parallel.dp_size = cfg.parallel.ep_size = cfg.parallel.vocab_tp_size = 2U;
     const auto coupled = model::build_topology(cfg.parallel);
-    const auto dp      = plan_qwen35_graphs({cfg, coupled, 32U, true, buckets});
+    const auto dp      = plan_batched_graphs({cfg, coupled, 32U, true, buckets}, kSegmentedPolicy);
     CHECK(dp.memory.full_trunk_graphs == 2U);
     CHECK(dp.memory.zero_source_trunk_graphs == 2U);
     CHECK(dp.memory.lightweight_head_graphs == 10U);
+    cfg.parallel.vocab_tp_size = 1;
+    const auto ep_only         = model::build_topology(cfg.parallel);
+    const GraphCaptureInputs ep_input{cfg, ep_only, 32U, true, buckets};
+    CHECK(plan_batched_graphs(ep_input, kSegmentedPolicy).memory.lightweight_head_graphs == 7U);
+    CHECK(plan_batched_graphs(ep_input, {}).memory.lightweight_head_graphs == 6U);
 
     cfg.parallel         = {};
     cfg.parallel.pp_size = 2U;
     const auto pipeline  = model::build_topology(cfg.parallel);
-    const auto prefix =
-        plan_qwen4_graphs({cfg, pipeline, 16U, false, buckets}, model::NgramPlacement::Disk, true);
+    const auto prefix    = plan_batched_graphs(
+        {cfg, pipeline, 16U, false, buckets, {}, true},
+        {.ngram_placement = model::NgramPlacement::Disk, .has_ngram_table = true});
     cfg.rank             = 1U;
-    const auto head =
-        plan_qwen4_graphs({cfg, pipeline, 16U, true, buckets}, model::NgramPlacement::Disk, false);
+    const auto head      = plan_batched_graphs(
+        {cfg, pipeline, 16U, true, buckets},
+        {.ngram_placement = model::NgramPlacement::Disk, .has_ngram_table = true});
     CHECK(prefix.batches.size() == head.batches.size());
     CHECK(prefix.memory.full_trunk_graphs == 4U);
     CHECK(head.memory.full_trunk_graphs == 2U);
@@ -872,11 +891,12 @@ TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks")
     const auto single  = model::build_topology(cfg.parallel);
     const auto fine    = make_fine_graph_buckets(64U);
     DeviceProperties device{};
-    CHECK(select_qwen35_graph_buckets(cfg, single, 40U, device) == fine);
+    CHECK(select_graph_buckets(cfg, single, 40U, device, kSegmentedPolicy) == fine);
     for (const auto limit : {120U, 80U, 50U, 32U}) {
         device.max_graph_executables = limit;
-        const auto buckets           = select_qwen35_graph_buckets(cfg, single, 40U, device);
-        const auto plan = plan_qwen35_graphs({cfg, single, 40U, true, buckets, device});
+        const auto buckets = select_graph_buckets(cfg, single, 40U, device, kSegmentedPolicy);
+        const auto plan =
+            plan_batched_graphs({cfg, single, 40U, true, buckets, device}, kSegmentedPolicy);
         CHECK(buckets == (limit >= 74U ? fine : make_offload_graph_buckets(64U)));
         CHECK(plan.warmup_extra_heads == (limit == 120U));
         CHECK(total_graphs(plan) <= limit);
@@ -888,13 +908,26 @@ TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks")
     pp_cfg.parallel.pp_size        = 2U;
     const auto pp_topo             = model::build_topology(pp_cfg.parallel);
     pp_cfg.rank                    = 0U;
-    const auto stage0_buckets      = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, device);
+    const auto stage0_buckets =
+        select_graph_buckets(pp_cfg, pp_topo, 20U, device, kSegmentedPolicy);
     pp_cfg.rank                    = 1U;
-    const auto stage1_buckets      = select_qwen35_graph_buckets(pp_cfg, pp_topo, 20U, device);
+    const auto stage1_buckets =
+        select_graph_buckets(pp_cfg, pp_topo, 20U, device, kSegmentedPolicy);
     CHECK(stage0_buckets == stage1_buckets);
     const auto stage1_plan =
-        plan_qwen35_graphs({pp_cfg, pp_topo, 20U, true, stage1_buckets, device});
+        plan_batched_graphs({pp_cfg, pp_topo, 20U, true, stage1_buckets, device}, kSegmentedPolicy);
     CHECK(total_graphs(stage1_plan) <= 80U);
+
+    // Budget fits the fine grid on the head stage alone, but not with a disk table.
+    device.max_graph_executables = 100U;
+    const GraphCapturePolicy disk{.ngram_placement = model::NgramPlacement::Disk,
+                                  .has_ngram_table = true};
+    for (auto rank : {0U, 1U}) {
+        pp_cfg.rank = rank;
+        CHECK(select_graph_buckets(pp_cfg, pp_topo, 20U, device, {}) == fine);
+        CHECK(select_graph_buckets(pp_cfg, pp_topo, 20U, device, disk) ==
+              make_offload_graph_buckets(64U));
+    }
 }
 
 TEST_CASE("Vision preparation charges shared live bytes and stops before acquiring the next item") {

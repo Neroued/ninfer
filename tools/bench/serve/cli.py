@@ -125,9 +125,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--draft-tokens", type=int, default=0, help="Draft tokens K (0 = model default)")
     p.add_argument(
         "--proposal-head",
-        default="optimized",
-        choices=("optimized", "full"),
-        help="Speculative proposal head (default: optimized)",
+        default="dedicated",
+        choices=("dedicated", "main"),
+        help="Speculative proposal head (default: dedicated)",
     )
     p.add_argument("--graph", type=int, choices=(0, 1), default=1, help="Enable CUDA Graph (default: 1)")
     p.add_argument("--overlap", type=int, choices=(0, 1), default=1, help="Enable decode overlap (default: 1)")

@@ -75,33 +75,24 @@ std::vector<TokenId> parse_eos_from_generation_config(const artifact::Reader& re
     return eos;
 }
 
-bool is_qwen4_model_type(std::string_view s) noexcept {
-    return s == "qwen4_text" || s == "qwen4" || s == "qwen4_moe_text" || s == "qwen4_moe" ||
-           s == "qwen4_exp_text" || s == "qwen4_exp";
-}
-
-bool is_qwen4_arch_name(std::string_view s) noexcept {
-    return s == "Qwen4ForCausalLM" || s == "Qwen4ForConditionalGeneration" ||
-           s == "Qwen4MoeForCausalLM" || s == "Qwen4MoeForConditionalGeneration" ||
-           s == "Qwen4ExpForCausalLM" || s == "Qwen4ExpForConditionalGeneration";
-}
-
 } // namespace
+
+model::ArtifactMatcher qwen4_artifact_matcher() noexcept {
+    static constexpr std::string_view types[] = {"qwen4_text", "qwen4",          "qwen4_moe_text",
+                                                 "qwen4_moe",  "qwen4_exp_text", "qwen4_exp"};
+    static constexpr std::string_view architectures[] = {
+        "Qwen4ForCausalLM",    "Qwen4ForConditionalGeneration",
+        "Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"};
+    return {types, architectures};
+}
 
 bool is_qwen4_artifact(const artifact::Reader& reader) noexcept {
     try {
         const auto& dir = reader.directory();
         auto it         = dir.components.find("text");
         if (it == dir.components.end()) { return false; }
-        const auto cfg = it->second.config;
-        if (auto mt = cfg.find("model_type"); mt.valid() && mt.is_string()) {
-            if (is_qwen4_model_type(mt.as_string())) { return true; }
-        }
-        if (auto archs = cfg.find("architectures"); archs.valid() && archs.is_array()) {
-            for (const auto a : archs.array()) {
-                if (a.is_string() && is_qwen4_arch_name(a.as_string())) { return true; }
-            }
-        }
+        return qwen4_artifact_matcher().match_priority(it->second.config).has_value();
     } catch (...) {
     }
     return false;

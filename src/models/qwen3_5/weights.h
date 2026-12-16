@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/dflash/weights.h"
+#include "common/proposal_head.h"
 #include "common/parallel_weights.h"
 #include "common/qwen/vision/encoder.h"
 #include "qwen3_5/config.h"
@@ -27,7 +28,7 @@ namespace ninfer::models::qwen3_5 {
 using common::ProjWeight;
 using common::DenseMlpWeights;
 using common::dflash::DFlashWeights;
-using common::dflash::ProposalHeadView;
+using common::ProposalHeadView;
 
 struct GdnLayerWeights {
     bool single_parent = true;

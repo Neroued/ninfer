@@ -31,7 +31,6 @@ enum class StageRole : std::uint8_t {
     TiedEmbeddingLmHead,
     Draft,
     Vision,
-    Mtp,
 };
 
 enum class WeightOwnership : std::uint8_t {

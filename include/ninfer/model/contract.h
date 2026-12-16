@@ -153,8 +153,6 @@ struct SequenceStepWork {
 struct CollectiveGeometry {
     std::uint32_t domain_max_tokens = 0;
     std::uint32_t verify_width      = 1;
-    std::uint32_t mtp_rounds        = 0;
-    std::uint32_t mtp_max_tokens    = 0;
     std::uint32_t vocab_slot_cols   = 0;
     VocabMode vocab_mode            = VocabMode::GreedyTop1;
 

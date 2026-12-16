@@ -108,8 +108,6 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
         w.u32(cmd.verify_width);
         w.u32(cmd.collective.domain_max_tokens);
         w.u32(cmd.collective.verify_width);
-        w.u32(cmd.collective.mtp_rounds);
-        w.u32(cmd.collective.mtp_max_tokens);
         w.u32(cmd.collective.vocab_slot_cols);
         w.u8(static_cast<std::uint8_t>(cmd.collective.vocab_mode));
         w.u64(cmd.eplb_epoch);
@@ -258,8 +256,6 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
         cmd.verify_width                 = r.u32();
         cmd.collective.domain_max_tokens = r.u32();
         cmd.collective.verify_width      = r.u32();
-        cmd.collective.mtp_rounds        = r.u32();
-        cmd.collective.mtp_max_tokens    = r.u32();
         cmd.collective.vocab_slot_cols   = r.u32();
         cmd.collective.vocab_mode        = static_cast<model::VocabMode>(r.u8());
         cmd.eplb_epoch                   = r.u64();

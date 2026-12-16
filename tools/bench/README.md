@@ -19,7 +19,7 @@ python3 -m tools.bench.serve \
   --serve-bin ./build/rtx5090-release/apps/ninfer-serve \
   --artifact /home/neroued/ninfer/out/qwen4_35b_a3b.ninfer \
   --kv-quant fp8 --gdn-state-dtype fp32 \
-  --speculative dflash --draft-tokens 7 --proposal-head full \
+  --speculative dflash --draft-tokens 7 --proposal-head main \
   --prefill-chunk 4096 --device-headroom 4G
 ```
 
@@ -31,7 +31,7 @@ python3 -m tools.bench.serve \
   --serve-bin ./build/rtx5090-release/apps/ninfer-serve \
   --artifact /home/neroued/ninfer/out/qwen4_35b_a3b.ninfer \
   --kv-quant fp8 --gdn-state-dtype fp32 \
-  --speculative dflash --draft-tokens 7 --proposal-head full \
+  --speculative dflash --draft-tokens 7 --proposal-head main \
   --prefill-chunk 4096 --device-headroom 4G
 ```
 

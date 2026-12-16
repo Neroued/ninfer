@@ -434,8 +434,6 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                     : seq_tokens;
             cmd.collective.domain_max_tokens = total_tokens;
             cmd.collective.verify_width      = cmd.verify_width;
-            cmd.collective.mtp_rounds        = cmd.verify_width > 1 ? (cmd.verify_width - 1U) : 0U;
-            cmd.collective.mtp_max_tokens    = cmd.collective.mtp_rounds;
             cmd.collective.vocab_slot_cols   = total_tokens;
             env.replica_commands.push_back(std::move(cmd));
             consecutive_prefill_steps_ = 0;
@@ -623,8 +621,6 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     model::CollectiveGeometry geom;
     geom.domain_max_tokens = domain_max_tokens;
     geom.verify_width      = collective_verify_width;
-    geom.mtp_rounds        = collective_verify_width > 1 ? (collective_verify_width - 1U) : 0U;
-    geom.mtp_max_tokens    = geom.mtp_rounds;
     geom.vocab_slot_cols   = domain_max_tokens;
 
     // Second pass: emit ZeroSource with aligned verify_width, shared CollectiveGeometry, and

@@ -173,7 +173,7 @@ std::vector<GroupId> ExecutionTopology::groups_for_rank(RankId rank) const {
 Hash128 ExecutionTopology::recompute_digest() const noexcept {
     Hasher128 h(0x4e494e4645525450ULL); // "NINFERTP"
     hash_u64(h, 3);                     // schema v3: two-tier 9-axis (PCP vs DCP, ADP, ETP)
-    hash_u64(h, static_cast<std::uint64_t>(config.mtp_expert_policy));
+    hash_u64(h, static_cast<std::uint64_t>(config.draft_expert_policy));
     hash_u64(h, ranks.size());
     for (const auto& r : ranks) {
         hash_u64(h, r.rank);

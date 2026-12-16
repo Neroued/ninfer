@@ -391,6 +391,15 @@ int main(int argc, char** argv) {
             };
             if (a == "--mode") {
                 mode = next();
+            } else if (a == "--draft-expert-policy") {
+                const auto policy = next();
+                using enum ninfer::model::DraftExpertPolicy;
+                if (policy == "replicated-across-domain")
+                    model_opts.parallel.draft_expert_policy = ReplicatedAcrossDomain;
+                else if (policy == "co-located-with-last-stage")
+                    model_opts.parallel.draft_expert_policy = CoLocatedWithLastStage;
+                else
+                    throw std::invalid_argument("unknown draft expert policy: " + policy);
             } else if (a == "--node-id") {
                 node_id = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (a == "--bind") {

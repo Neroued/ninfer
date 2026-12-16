@@ -847,11 +847,11 @@ numa_nodes = [0, 0, 0, 0, 1, 1, 1, 1]
     CHECK(ext_topo.ranks[12].device_id == 6U);
 }
 
-TEST_CASE("WorkerRuntimeSpec v6 and worker CLI preserve proposal head and PLE placement") {
+TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") {
     using model::NgramPlacement;
     using model::ProposalHeadMode;
     WorkerRuntimeSpec spec{};
-    for (const auto head : {ProposalHeadMode::Optimized, ProposalHeadMode::Full}) {
+    for (const auto head : {ProposalHeadMode::Dedicated, ProposalHeadMode::Main}) {
         for (const auto placement :
              {NgramPlacement::Auto, NgramPlacement::Device, NgramPlacement::Host, NgramPlacement::Disk}) {
             spec.model_options.proposal_head = head;
@@ -873,19 +873,31 @@ TEST_CASE("WorkerRuntimeSpec v6 and worker CLI preserve proposal head and PLE pl
         }
     }
 
+    using enum model::DraftExpertPolicy;
+    for (auto [policy, name] : {std::pair{CoLocatedWithLastStage, "co-located-with-last-stage"},
+                                std::pair{ReplicatedAcrossDomain, "replicated-across-domain"}}) {
+        spec.model_options.parallel.draft_expert_policy = policy;
+        const auto decoded = decode_worker_runtime_spec(encode_worker_runtime_spec(spec));
+        CHECK(decoded.model_options.parallel.draft_expert_policy == policy);
+        const auto args = build_worker_model_args(decoded.model_options, "127.0.0.1", 1234, 5000);
+        const auto it = std::find(args.begin(), args.end(), "--draft-expert-policy");
+        REQUIRE(it != args.end());
+        REQUIRE(it + 1 != args.end());
+        CHECK(*(it + 1) == name);
+    }
     auto bytes            = encode_worker_runtime_spec(spec);
     std::uint32_t version = 0;
     REQUIRE(bytes.size() >= 2 * sizeof(version));
     std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 6U);
-    version = 5U;
+    REQUIRE(version == 7U);
+    version = 6U;
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 
     spec.model_options.proposal_head = static_cast<ProposalHeadMode>(2);
     bytes                            = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
-    spec.model_options.proposal_head = ProposalHeadMode::Optimized;
+    spec.model_options.proposal_head = ProposalHeadMode::Dedicated;
     spec.model_options.ngram_placement = static_cast<NgramPlacement>(4);
     bytes                            = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
@@ -929,7 +941,7 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     spec.model_options.artifact_path            = "/global/model.ninfer";
     spec.model_options.model_id                 = "qwen3_6_27b";
     spec.model_options.kv_quant                 = model::KvQuantKind::Fp8G128;
-    spec.model_options.gdn_state_dtype          = DType::BF16;
+    spec.model_options.linear_state_dtype          = DType::BF16;
     spec.model_options.max_batch_size           = 32;
     spec.model_options.speculative              = model::SpeculativeKind::Mtp;
     spec.model_options.draft_tokens             = 3;
@@ -961,7 +973,7 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     CHECK(decoded.log_level == "debug");
     CHECK(decoded.model_options.artifact_path == "/global/model.ninfer");
     CHECK(decoded.model_options.kv_quant == model::KvQuantKind::Fp8G128);
-    CHECK(decoded.model_options.gdn_state_dtype == DType::BF16);
+    CHECK(decoded.model_options.linear_state_dtype == DType::BF16);
     CHECK(decoded.model_options.max_batch_size == 32U);
     CHECK(decoded.model_options.speculative == model::SpeculativeKind::Mtp);
     CHECK(decoded.model_options.draft_tokens == 3U);

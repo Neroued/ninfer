@@ -96,23 +96,22 @@ std::vector<SliceRange> build_scale_slices(std::span<const SliceRange> slices,
     return out;
 }
 
-bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, StageRole role,
-                     std::uint32_t layer_idx) {
+bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, const ShardingRule& rule) {
     const auto pp_rank = id.pp.rank;
     const auto pp_size = id.pp.size;
-    switch (role) {
+    switch (rule.stage_role) {
     case StageRole::Embedding:
         return pp_rank == 0;
     case StageRole::Vision:
         return pp_rank == 0 && id.tp.rank == 0 && id.pcp.rank == 0;
     case StageRole::LmHead:
-    case StageRole::Draft:
         return pp_rank + 1 == pp_size;
+    case StageRole::Draft:
+        return pp_rank + 1 == pp_size ||
+               (rule.inner_kind == ShardingKind::ExpertSharded &&
+                topo.config.draft_expert_policy == DraftExpertPolicy::ReplicatedAcrossDomain);
     case StageRole::TiedEmbeddingLmHead:
         return pp_rank == 0 || (pp_rank + 1 == pp_size);
-    case StageRole::Mtp:
-        if (topo.config.mtp_expert_policy == MtpExpertPolicy::ReplicatedAcrossDomain) return true;
-        return pp_rank + 1 == pp_size;
     case StageRole::Layer: {
         const auto& rep = topo.replica(id.dp.rank);
         if (rep.stage_layers.empty()) {
@@ -122,7 +121,7 @@ bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, Stag
             }
             return true;
         }
-        return rep.stage_layers.at(pp_rank).contains(layer_idx);
+        return rep.stage_layers.at(pp_rank).contains(rule.layer_idx);
     }
     }
     return false;
@@ -511,7 +510,7 @@ RankWeightPlan plan_rank_weights(std::span<const WeightParamSpec> params,
 
         RankWeightAssignment assigned;
         if (param.rule.kind == ShardingKind::StageOwned) {
-            if (!rank_owns_stage(topology, id, param.rule.stage_role, param.rule.layer_idx)) {
+            if (!rank_owns_stage(topology, id, param.rule)) {
                 assigned.param_id  = param.param_id;
                 assigned.name      = param.name;
                 assigned.ownership = WeightOwnership::Omitted;

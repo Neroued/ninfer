@@ -35,7 +35,7 @@ suites:
   # Daily-config high-concurrency quick check:
   # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
   # --ple-placement auto --max-context 262144 --context-capacity auto --memory-headroom 1GiB
-  # --prefill-chunk 4096 --cuda-graph --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --prefill-chunk 4096 --cuda-graph --spec dflash2 --draft-tokens 7 --proposal-head main
   # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
   gpqa_quick:
     jobs:
@@ -64,7 +64,7 @@ suites:
   # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
   # --max-context 262144 --context-capacity auto --memory-headroom 1GiB
   # --prefill-chunk 4096 --cuda-graph --thinking-budget 131072
-  # --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --spec dflash2 --draft-tokens 7 --proposal-head main
   # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
   text_full:
     jobs:
@@ -115,7 +115,7 @@ suites:
   # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
   # --ple-placement auto --max-context 163840 --context-capacity auto --memory-headroom 1GiB
   # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --host-cache-capacity 0
-  # --thinking-budget 98304 --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --thinking-budget 98304 --spec dflash2 --draft-tokens 7 --proposal-head main
   # --max-concurrency 24 --max-pending-requests 24 --pending-timeout 86400s
   mmmu_pro:
     jobs:
@@ -158,7 +158,7 @@ suites:
   # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
   # --max-context 589824 --context-capacity auto --memory-headroom 1GiB
   # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --thinking-budget 49152
-  # --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --spec dflash2 --draft-tokens 7 --proposal-head main
   # --max-concurrency 1 --max-pending-requests 4 --pending-timeout 86400s
   long_context:
     jobs:

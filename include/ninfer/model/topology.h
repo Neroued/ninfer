@@ -68,10 +68,9 @@ enum class GroupFabricProfile : std::uint8_t {
     HostSharedMemory,
 };
 
-enum class MtpExpertPolicy : std::uint8_t {
+enum class DraftExpertPolicy : std::uint8_t {
     CoLocatedWithLastStage,
-    ReplicatedAcrossDomain,
-    DedicatedStage,
+    ReplicatedAcrossDomain, // Repeat each routed EP/ETP shard across pipeline stages.
 };
 
 struct GroupDescription {
@@ -173,7 +172,7 @@ struct ParallelConfig {
     // Physical placement & stage layout
     std::uint32_t ranks_per_node      = 8;
     std::uint32_t ranks_per_clique    = 8;
-    MtpExpertPolicy mtp_expert_policy = MtpExpertPolicy::CoLocatedWithLastStage;
+    DraftExpertPolicy draft_expert_policy = DraftExpertPolicy::CoLocatedWithLastStage;
     std::vector<Locality> rank_localities;
     std::vector<std::uint32_t> rank_device_ids;
     std::vector<StageLayerRange> stage_layers;

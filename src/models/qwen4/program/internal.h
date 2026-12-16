@@ -339,6 +339,10 @@ struct Qwen4InstanceState {
     std::shared_ptr<model::MultimodalPreprocessor> mm_preprocessor;
     model::ModelRuntimeDescriptor runtime_desc{};
 
+    [[nodiscard]] common::GraphCapturePolicy graph_policy(model::NgramPlacement placement) const {
+        return {.ngram_placement = placement, .has_ngram_table = model_cfg.text.ple.has_value()};
+    }
+
     explicit Qwen4InstanceState(model::ModelLoadOptions opt);
     ~Qwen4InstanceState();
 

@@ -3,6 +3,7 @@
 #include "common/dflash/config.h"
 #include "common/qwen/vision/config.h"
 #include "ninfer/artifact/reader.h"
+#include "ninfer/model/registry.h"
 #include "ninfer/types.h"
 
 #include <array>
@@ -100,6 +101,7 @@ struct Qwen35Config {
     std::vector<TokenId> eos_token_ids;
 };
 
+[[nodiscard]] model::ArtifactMatcher qwen3_5_artifact_matcher() noexcept;
 [[nodiscard]] bool is_qwen3_5_artifact(const artifact::Reader& reader) noexcept;
 [[nodiscard]] Qwen35Config parse_config(const artifact::Reader& reader);
 

@@ -551,7 +551,7 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
                                      const Tensor& logical_positions, const Tensor& live_rows,
                                      model::ProposalHeadMode proposal_head, Tensor& out_tokens,
                                      WorkspaceArena& workspace, const ExecutionView& exec) const {
-    if (proposal_head == model::ProposalHeadMode::Full) {
+    if (proposal_head == model::ProposalHeadMode::Main) {
         auto cfg   = vocab.config();
         cfg.policy = w_.mtp_output_head.policy;
         common::CoupledVocabExecutor(cfg).propose_top1(norm_hidden, w_.mtp_output_head.weight,
@@ -561,7 +561,7 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
     }
 
     if (!w_.mtp_proposal.loaded) {
-        throw std::invalid_argument("Qwen35: optimized MTP proposal head is missing");
+        throw std::invalid_argument("Qwen35: dedicated MTP proposal head is missing");
     }
     const std::int32_t B = norm_hidden.ne[1];
     const std::int32_t H = norm_hidden.ne[0];

@@ -12,12 +12,15 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace ninfer {
 class ArenaBacking;
+namespace json { class Val; }
 } // namespace ninfer
 
 namespace ninfer::model {
@@ -37,7 +40,7 @@ enum class SpeculativeKind : std::uint8_t {
 };
 
 enum class NgramPlacement : std::uint8_t { Auto = 0, Device = 1, Host = 2, Disk = 3 };
-enum class ProposalHeadMode : std::uint8_t { Optimized = 0, Full = 1 };
+enum class ProposalHeadMode : std::uint8_t { Dedicated = 0, Main = 1 };
 
 [[nodiscard]] KvQuantKind parse_kv_quant_kind(std::string_view s);
 [[nodiscard]] SpeculativeKind parse_speculative_kind(std::string_view s);
@@ -57,14 +60,14 @@ struct ModelLoadOptions {
     ParallelConfig parallel{};
     RankId rank                        = 0;
     KvQuantKind kv_quant               = KvQuantKind::Int8G64;
-    DType gdn_state_dtype              = DType::FP32;
+    DType linear_state_dtype              = DType::FP32;
     // 0 = auto: min(model.max_position_embeddings, single-sequence physical Zone 3 capacity).
     std::uint32_t max_context_tokens   = 0;
     std::uint32_t max_batch_size       = 64;
     std::uint32_t max_prefill_tokens   = 1024;
     SpeculativeKind speculative        = SpeculativeKind::None;
     std::uint32_t draft_tokens         = 0;
-    ProposalHeadMode proposal_head     = ProposalHeadMode::Optimized;
+    ProposalHeadMode proposal_head     = ProposalHeadMode::Dedicated;
     NgramPlacement ngram_placement         = NgramPlacement::Auto;
     bool enable_vision                 = true;
     bool enable_graph                  = true;
@@ -189,11 +192,19 @@ public:
     [[nodiscard]] virtual std::uint64_t graph_body_misses() const noexcept { return 0; }
 };
 
+// Borrowed names have static lifetime. Model type precedes architectures in declaration order.
+struct ArtifactMatcher {
+    std::span<const std::string_view> model_types;
+    std::span<const std::string_view> architectures;
+    [[nodiscard]] std::optional<std::size_t> match_priority(json::Val config) const;
+};
+
 class ModelFactory {
 public:
     virtual ~ModelFactory() = default;
 
     [[nodiscard]] virtual std::string_view architecture() const noexcept = 0;
+    [[nodiscard]] virtual ArtifactMatcher artifact_matcher() const noexcept = 0;
 
     // Populates default balanced PP stage_layers or model-specific parallel constraints.
     virtual void normalize_parallel_config(const std::string& artifact_path,
@@ -210,6 +221,7 @@ public:
 
     void register_factory(std::unique_ptr<ModelFactory> factory);
     [[nodiscard]] const ModelFactory* find(std::string_view architecture) const noexcept;
+    [[nodiscard]] const ModelFactory* find_artifact(json::Val text_config) const;
     [[nodiscard]] std::vector<std::string> registered_architectures() const;
 
 private:

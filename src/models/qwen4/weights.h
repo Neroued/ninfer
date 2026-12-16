@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/dflash/weights.h"
+#include "common/proposal_head.h"
 #include "common/parallel_weights.h"
 #include "common/qwen/vision/encoder.h"
 #include "ninfer/artifact/materializer.h"
@@ -29,7 +30,7 @@ namespace ninfer::models::qwen4 {
 using common::DenseMlpWeights;
 using common::ProjWeight;
 using common::dflash::DFlashWeights;
-using common::dflash::ProposalHeadView;
+using common::ProposalHeadView;
 
 struct HcWeights {
     Tensor norm; // BF16 [4*H], unit-offset gain

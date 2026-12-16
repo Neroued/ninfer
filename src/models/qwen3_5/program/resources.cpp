@@ -110,13 +110,13 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     if (enable_dflash && rid.vocab_tp.size > rep_stage) {
         throw std::invalid_argument("Qwen35Instance: cross-replica VTP is unsupported with DFlash");
     }
-    const bool optimized =
-        (enable_mtp || enable_dflash) && config.proposal_head == model::ProposalHeadMode::Optimized;
-    if (optimized &&
+    const bool dedicated =
+        (enable_mtp || enable_dflash) && config.proposal_head == model::ProposalHeadMode::Dedicated;
+    if (dedicated &&
         (!model_cfg.text.proposal_rows || !reader.directory().bindings.contains("proposal/head") ||
          (model_cfg.text.has_indexed_proposal &&
           !reader.directory().bindings.contains("proposal/token_ids")))) {
-        throw std::invalid_argument("Qwen35Instance: requested optimized proposal head is missing");
+        throw std::invalid_argument("Qwen35Instance: requested dedicated proposal head is missing");
     }
 
     // Fail-fast if --ple-placement was explicitly requested on Qwen3.5 (no PLE tables).
@@ -192,7 +192,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     lopts.load_vision         = vision_active;
     lopts.load_mtp            = enable_mtp;
     lopts.load_dflash         = enable_dflash;
-    lopts.load_proposal       = optimized;
+    lopts.load_proposal       = dedicated;
     lopts.offload_moe_experts = offload_moe;
 
     auto upload_exec = dev_ctx.compute_view();
@@ -212,7 +212,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const auto token_domain = weights.token_domain();
     const auto& proposal    = enable_mtp ? weights.mtp_proposal : weights.dflash_proposal;
     if (weights.owns_lm_head &&
-        ((optimized && !proposal.loaded) || (enable_mtp && !weights.mtp.loaded) ||
+        ((dedicated && !proposal.loaded) || (enable_mtp && !weights.mtp.loaded) ||
          (enable_dflash && !weights.dflash.loaded))) {
         throw std::invalid_argument("Qwen35Instance: missing requested draft or proposal weights");
     }
@@ -236,7 +236,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     copts.model_id        = config.model_id;
     copts.kv_quant        = kv_quant;
     copts.block_tokens    = 64U;
-    copts.gdn_state_dtype = config.gdn_state_dtype;
+    copts.linear_state_dtype = config.linear_state_dtype;
     copts.enable_mtp      = enable_mtp;
     copts.enable_dflash   = enable_dflash;
     if (config.memory.kv_cache_budget) copts.reference_arena_bytes = config.memory.kv_cache_budget;
@@ -258,12 +258,14 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
-    const auto decode_buckets = common::select_qwen35_graph_buckets(
-        config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties());
-    const auto graph_spec =
-        common::plan_qwen35_graphs({config, topo, static_cast<std::uint32_t>(weights.layers.size()),
-                                    weights.owns_lm_head, decode_buckets, dev_ctx.properties()})
-            .memory;
+    const auto decode_buckets = common::select_graph_buckets(
+        config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
+        kGraphPolicy);
+    const auto graph_spec = common::plan_batched_graphs(
+                                {config, topo, static_cast<std::uint32_t>(weights.layers.size()),
+                                 weights.owns_lm_head, decode_buckets, dev_ctx.properties()},
+                                kGraphPolicy)
+                                .memory;
 
     // 4. Allocate deterministic Zone 2 fixed metadata & auxiliary buffers (fully tracked in planner).
     const std::uint32_t max_seqs =

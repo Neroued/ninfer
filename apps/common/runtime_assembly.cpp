@@ -69,6 +69,7 @@ std::string detect_artifact_architecture(const std::string& artifact_path) {
     if (artifact_path.empty()) {
         throw std::invalid_argument("detect_artifact_architecture: empty artifact_path");
     }
+    register_builtin_models();
     artifact::Reader reader(artifact_path);
     const auto& dir = reader.directory();
     const auto it   = dir.components.find("text");
@@ -76,26 +77,8 @@ std::string detect_artifact_architecture(const std::string& artifact_path) {
         throw std::invalid_argument("artifact missing 'text' component: " + artifact_path);
     }
     const auto cfg = it->second.config;
-    if (auto mt = cfg.find("model_type"); mt.valid() && mt.is_string()) {
-        const auto s = mt.as_string();
-        if (s == "qwen3_5_text" || s == "qwen3_5_moe_text") { return "qwen3_5"; }
-        if (s == "qwen4_text" || s == "qwen4" || s == "qwen4_moe_text" || s == "qwen4_moe" ||
-            s == "qwen4_exp_text" || s == "qwen4_exp") {
-            return "qwen4";
-        }
-    }
-    if (auto archs = cfg.find("architectures"); archs.valid() && archs.is_array()) {
-        for (const auto a : archs.array()) {
-            if (!a.is_string()) { continue; }
-            const auto s = a.as_string();
-            if (s == "Qwen3_5ForCausalLM" || s == "Qwen3_5MoeForCausalLM") { return "qwen3_5"; }
-            if (s == "Qwen4ForCausalLM" || s == "Qwen4ForConditionalGeneration" ||
-                s == "Qwen4MoeForCausalLM" || s == "Qwen4MoeForConditionalGeneration" ||
-                s == "Qwen4ExpForCausalLM" || s == "Qwen4ExpForConditionalGeneration") {
-                return "qwen4";
-            }
-        }
-    }
+    if (const auto* factory = model::ModelRegistry::instance().find_artifact(cfg))
+        return std::string(factory->architecture());
     if (auto mt = cfg.find("model_type"); mt.valid() && mt.is_string()) {
         return std::string(mt.as_string());
     }
@@ -110,7 +93,6 @@ std::string detect_artifact_architecture(const std::string& artifact_path) {
 
 void normalize_model_parallel_config(const std::string& artifact_path,
                                      model::ParallelConfig& parallel) {
-    register_builtin_models();
     if (artifact_path.empty()) { return; }
     const std::string arch = detect_artifact_architecture(artifact_path);
     const auto* factory    = model::ModelRegistry::instance().find(arch);
@@ -154,7 +136,6 @@ model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverC
 }
 
 std::unique_ptr<model::ModelInstance> load_model_instance(const model::ModelLoadOptions& options) {
-    register_builtin_models();
     const std::string arch = detect_artifact_architecture(options.artifact_path);
     const auto* factory    = model::ModelRegistry::instance().find(arch);
     if (factory == nullptr) {
@@ -332,7 +313,7 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--gdn-state-dtype") {
         const auto s        = next();
-        opt.gdn_state_dtype = (s == "bf16" || s == "BF16") ? DType::BF16 : DType::FP32;
+        opt.linear_state_dtype = (s == "bf16" || s == "BF16") ? DType::BF16 : DType::FP32;
         return true;
     }
     auto is_auto_tok = [](std::string_view v) {
@@ -707,7 +688,7 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         if (mt.contains("gdn_state_dtype")) {
             const auto ds     = mt.string_or("gdn_state_dtype", "fp32");
-            o.gdn_state_dtype = (ds == "bf16" || ds == "BF16") ? DType::BF16 : DType::FP32;
+            o.linear_state_dtype = (ds == "bf16" || ds == "BF16") ? DType::BF16 : DType::FP32;
         }
         if (mt.contains("speculative")) {
             o.speculative = model::parse_speculative_kind(mt.string_or("speculative", "none"));
@@ -717,7 +698,7 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         if (mt.contains("proposal_head")) {
             o.proposal_head =
-                model::parse_proposal_head_mode(mt.string_or("proposal_head", "optimized"));
+                model::parse_proposal_head_mode(mt.string_or("proposal_head", "dedicated"));
         }
         if (mt.contains("ple_placement")) {
             o.ngram_placement = model::parse_ngram_placement(mt.string_or("ple_placement", "auto"));
@@ -1000,7 +981,7 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << "  log_level=" << cfg.log_level << "\n";
     oss << "  model:    id=" << cfg.serving.model_id << "  artifact=" << o.artifact_path << "\n";
     oss << "  quant:    kv=" << model::kv_quant_kind_name(o.kv_quant)
-        << "  gdn_state=" << (o.gdn_state_dtype == DType::BF16 ? "bf16" : "fp32")
+        << "  gdn_state=" << (o.linear_state_dtype == DType::BF16 ? "bf16" : "fp32")
         << "  spec=" << model::speculative_kind_name(o.speculative) << "(K=" << o.draft_tokens
         << ")"
         << "  vision=" << (o.enable_vision ? "on" : "off") << "\n";

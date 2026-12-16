@@ -57,24 +57,19 @@ std::vector<TokenId> parse_eos(const artifact::Reader& reader, const artifact::C
 
 } // namespace
 
+model::ArtifactMatcher qwen3_5_artifact_matcher() noexcept {
+    static constexpr std::string_view types[]         = {"qwen3_5_text", "qwen3_5_moe_text"};
+    static constexpr std::string_view architectures[] = {"Qwen3_5ForCausalLM",
+                                                         "Qwen3_5MoeForCausalLM"};
+    return {types, architectures};
+}
+
 bool is_qwen3_5_artifact(const artifact::Reader& reader) noexcept {
     try {
         const auto& dir = reader.directory();
         auto it         = dir.components.find("text");
         if (it == dir.components.end()) { return false; }
-        const auto cfg = it->second.config;
-        if (auto mt = cfg.find("model_type"); mt.valid() && mt.is_string()) {
-            const auto s = mt.as_string();
-            if (s == "qwen3_5_text" || s == "qwen3_5_moe_text") { return true; }
-        }
-        if (auto archs = cfg.find("architectures"); archs.valid() && archs.is_array()) {
-            for (const auto a : archs.array()) {
-                if (a.is_string()) {
-                    const auto s = a.as_string();
-                    if (s == "Qwen3_5ForCausalLM" || s == "Qwen3_5MoeForCausalLM") { return true; }
-                }
-            }
-        }
+        return qwen3_5_artifact_matcher().match_priority(it->second.config).has_value();
     } catch (...) {
     }
     return false;

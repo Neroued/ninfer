@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from tools.bench.serve.cli import run_cli_async
+from tools.bench.serve.cli import build_arg_parser, run_cli_async
 from tools.bench.serve.http_client import AsyncHttpClient, ChatStreamResult
 from tools.bench.serve.quality import (
     audit_stream_result,
@@ -172,7 +172,7 @@ class _MockNInferServer:
                 "ple_placement": "device",
                 "speculative_mode": "dflash",
                 "draft_tokens": 7,
-                "proposal_head": "full",
+                "proposal_head": "main",
                 "speculative_adaptive": True,
                 "graph_enabled": True,
                 "graph_buckets": [1, 2, 4, 8],
@@ -413,6 +413,15 @@ class _MockNInferServer:
 
 
 class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
+    def test_proposal_head_modes(self) -> None:
+        parser = build_arg_parser()
+        self.assertEqual(parser.parse_args([]).proposal_head, "dedicated")
+        for mode in ("dedicated", "main"):
+            self.assertEqual(parser.parse_args(["--proposal-head", mode]).proposal_head, mode)
+        for mode in ("optimized", "full"):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--proposal-head", mode])
+
     async def test_quality_checks_and_vram_guard(self) -> None:
         self.assertTrue(detect_repetitive_suffix(("A" * 64) * 7))
         self.assertFalse(detect_repetitive_suffix("Normal non-repeating prose about GPU kernels."))

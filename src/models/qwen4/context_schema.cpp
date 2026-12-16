@@ -174,7 +174,7 @@ Hash128 compute_qwen4_logical_abi_hash(const Qwen4Config& cfg, const ContextBuil
     h.update_value(tc.gdn.value_heads);
     h.update_value(tc.gdn.value_dim);
     h.update_value(tc.gdn.conv_width);
-    h.update_value(static_cast<std::uint8_t>(opts.gdn_state_dtype));
+    h.update_value(static_cast<std::uint8_t>(opts.linear_state_dtype));
     h.update_value(static_cast<std::uint8_t>(tc.ple.has_value() ? 1U : 0U));
     if (tc.ple.has_value()) {
         h.update_value(tc.ple->layer);
@@ -441,13 +441,13 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
 
     // 1 & 2: gdn_recurrent + gdn_conv
     if (schema_gdn_layers > 0U) {
-        const std::size_t elem_b = (opts.gdn_state_dtype == DType::FP32) ? 4U : 2U;
+        const std::size_t elem_b = (opts.linear_state_dtype == DType::FP32) ? 4U : 2U;
         const std::size_t rec_layer_bytes = static_cast<std::size_t>(tc.gdn.key_dim) *
                                             tc.gdn.value_dim * out.local_gdn_value_heads * elem_b;
         out.gdn_recurrent_field_idx = static_cast<std::uint32_t>(st.fields.size());
         st.fields.push_back(context::StateFieldDesc{
             .name            = "gdn_recurrent",
-            .dtype           = opts.gdn_state_dtype,
+            .dtype           = opts.linear_state_dtype,
             .layers          = schema_gdn_layers,
             .per_layer_bytes = rec_layer_bytes,
             .alignment       = 256,
@@ -660,7 +660,7 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
     const std::uint32_t gdn_rank = (attn_tp > 1U) ? c.attn_tp.rank : c.pcp.rank;
     if (out.gdn_recurrent_field_idx != UINT32_MAX) {
         const auto& cf           = cst.fields.at(out.gdn_recurrent_field_idx);
-        const std::size_t elem_b = (opts.gdn_state_dtype == DType::FP32) ? 4U : 2U;
+        const std::size_t elem_b = (opts.linear_state_dtype == DType::FP32) ? 4U : 2U;
         model::StateFieldPdPlacement fp{};
         fp.field_idx           = out.gdn_recurrent_field_idx;
         fp.name                = cf.spec.name;

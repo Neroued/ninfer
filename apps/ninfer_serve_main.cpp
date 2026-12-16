@@ -93,7 +93,7 @@ void print_usage() {
                  "  --prefill-chunk <N>          Max prefill tokens per step (default: 1024)\n"
                  "  --speculative <mode>         none | mtp | dflash (default: none)\n"
                  "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
-                 "  --proposal-head <optimized|full>  Speculative proposal head (default: optimized)\n"
+                 "  --proposal-head <dedicated|main>  Speculative proposal head (default: dedicated)\n"
                  "  --ple-placement <auto|device|host|disk>  Per-layer embeddings (default: auto)\n"
                  "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
                  "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"

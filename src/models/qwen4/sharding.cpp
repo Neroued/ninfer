@@ -274,7 +274,7 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     gu_rule.kind       = model::ShardingKind::StageOwned;
     gu_rule.stage_role = role;
     gu_rule.layer_idx  = layer_idx;
-    if (use_ep || use_etp) {
+    if (use_ep || use_etp || role == model::StageRole::Draft) {
         gu_rule.inner_kind  = model::ShardingKind::ExpertSharded;
         gu_rule.axis        = model::ParallelAxis::Ep;
         gu_rule.num_experts = static_cast<std::uint32_t>(E);
@@ -291,7 +291,7 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     dn_rule.kind       = model::ShardingKind::StageOwned;
     dn_rule.stage_role = role;
     dn_rule.layer_idx  = layer_idx;
-    if (use_ep || use_etp) {
+    if (use_ep || use_etp || role == model::StageRole::Draft) {
         dn_rule.inner_kind  = model::ShardingKind::ExpertSharded;
         dn_rule.axis        = model::ParallelAxis::Ep;
         dn_rule.num_experts = static_cast<std::uint32_t>(E);
@@ -787,7 +787,7 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
 
     // 5. Optional MTP (4H conditioning + 1L QSA + Dense/MoE + final_hc)
     if (opts.load_mtp && cfg.mtp.present) {
-        const auto mrole      = model::StageRole::Mtp;
+        const auto mrole      = model::StageRole::Draft;
         const std::uint64_t W = tc.residual_width();
         add_spec(plan.device_specs, "mtp/pre_fc_embedding_norm", {H}, stage_replicated(mrole));
         add_spec(plan.device_specs, "mtp/pre_fc_hidden_norm", {W}, stage_replicated(mrole));

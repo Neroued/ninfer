@@ -289,10 +289,8 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
         for (int mt = 0; mt < MT; ++mt) {
             const int t0 = tok_base + mt * 16;
             const int t1 = t0 + 8;
-            x_sc0[mt] =
-                (Full || t0 < token_limit) ? common::load_ldg<float>(x_scale_col + t0) : 0.0F;
-            x_sc1[mt] =
-                (Full || t1 < token_limit) ? common::load_ldg<float>(x_scale_col + t1) : 0.0F;
+            x_sc0[mt] = (Full || t0 < token_limit) ? x_scale_col[t0] : 0.0F;
+            x_sc1[mt] = (Full || t1 < token_limit) ? x_scale_col[t1] : 0.0F;
         }
 
         common::cta_mbarrier_wait(full + stage, phase);

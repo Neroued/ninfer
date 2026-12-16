@@ -246,7 +246,7 @@ namespace {
 // PDL-Dependent Stage-2 Merge Kernels (Single-Pass Streaming Threshold-Pruned Top-K)
 // ============================================================================
 
-__global__ void candidates_stage2_top1_kernel(const std::int64_t* __restrict__ partials,
+__global__ void candidates_stage2_top1_kernel(const std::int64_t* partials,
                                               std::int64_t* __restrict__ out_keys,
                                               std::int32_t groups, std::int32_t tokens) {
     pdl::wait_for_dependencies();
@@ -267,7 +267,7 @@ __global__ void candidates_stage2_top1_kernel(const std::int64_t* __restrict__ p
     }
 }
 
-__global__ void candidates_stage2_top1_lse_kernel(const std::int64_t* __restrict__ partials,
+__global__ void candidates_stage2_top1_lse_kernel(const std::int64_t* partials,
                                                   std::int64_t* __restrict__ out_keys,
                                                   std::int32_t groups, std::int32_t tokens) {
     pdl::wait_for_dependencies();
@@ -332,7 +332,7 @@ __global__ void candidates_stage2_top1_lse_kernel(const std::int64_t* __restrict
 // Single-pass threshold-pruned streaming Top-K (1 <= k <= 32) using pure-register bitonic
 // networks + CTA-wide monotonic threshold s_tau + 32-slot warp queue.
 // Expected surviving elements across entire 248K vocab is ~k * ln(groups) -> <= 1-2 sorts/warp!
-__global__ void candidates_stage2_topk_kernel(const std::int64_t* __restrict__ partials,
+__global__ void candidates_stage2_topk_kernel(const std::int64_t* partials,
                                               std::int64_t* __restrict__ out_keys,
                                               std::int32_t total_partials, std::int32_t tokens,
                                               std::int32_t eff_k) {
@@ -392,11 +392,11 @@ __global__ void candidates_stage2_topk_kernel(const std::int64_t* __restrict__ p
         const int i1 = base + stride + lane;
         const int i2 = base + 2 * stride + lane;
         const int i3 = base + 3 * stride + lane;
-        const std::uint64_t c0 = static_cast<std::uint64_t>(__ldg(src + i0));
-        const std::uint64_t c1 = static_cast<std::uint64_t>(__ldg(src + i1));
-        const std::uint64_t c2 = static_cast<std::uint64_t>(__ldg(src + i2));
+        const std::uint64_t c0 = static_cast<std::uint64_t>(src[i0]);
+        const std::uint64_t c1 = static_cast<std::uint64_t>(src[i1]);
+        const std::uint64_t c2 = static_cast<std::uint64_t>(src[i2]);
         const std::uint64_t c3 =
-            (i3 < total_partials) ? static_cast<std::uint64_t>(__ldg(src + i3)) : 0ULL;
+            (i3 < total_partials) ? static_cast<std::uint64_t>(src[i3]) : 0ULL;
         const std::uint64_t shared_tau =
             static_cast<std::uint64_t>(*static_cast<const volatile unsigned long long*>(&s_tau));
         const std::uint64_t tau = (local_tau > shared_tau) ? local_tau : shared_tau;
@@ -412,7 +412,7 @@ __global__ void candidates_stage2_topk_kernel(const std::int64_t* __restrict__ p
     }
     for (; base < total_partials; base += stride) {
         const int idx         = base + lane;
-        const std::uint64_t c = (idx < total_partials) ? static_cast<std::uint64_t>(__ldg(src + idx))
+        const std::uint64_t c = (idx < total_partials) ? static_cast<std::uint64_t>(src[idx])
                                                        : 0ULL;
         consume(c);
     }

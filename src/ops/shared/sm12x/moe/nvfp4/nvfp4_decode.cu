@@ -185,7 +185,7 @@ __device__ __forceinline__ void load_bf16x16_f32(const __nv_bfloat16* src, float
 template <bool UsePdl, class Act>
 __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gu_bank,
-    const std::int32_t* __restrict__ route_ids, DeviceSubset subset, DeviceValidity validity,
+    const std::int32_t* route_ids, DeviceSubset subset, DeviceValidity validity,
     MoeHitCounter hit_counter, Act act, float* __restrict__ mid_fp32, std::int32_t hidden,
     std::int32_t intermediate, bool is_mul, std::int32_t tokens, std::int32_t top_k,
     bool wait_route_pdl) {
@@ -289,7 +289,7 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
 template <bool UsePdl, class Act>
 __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gu_bank,
-    const std::int32_t* __restrict__ route_ids, DeviceSubset subset, DeviceValidity validity,
+    const std::int32_t* route_ids, DeviceSubset subset, DeviceValidity validity,
     MoeHitCounter hit_counter, Act act, float* __restrict__ mid_fp32, std::int32_t hidden,
     std::int32_t intermediate, bool is_mul, std::int32_t tokens, std::int32_t top_k,
     bool wait_route_pdl) {
@@ -398,7 +398,7 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
 template <int kWarps, int Rows, bool UsePdl>
 __global__ __launch_bounds__(kWarps * 32, (kWarps >= 8) ? 2 : 4) void
 nvfp4_swizzled_direct_down_fused_kernel(
-    const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_bank,
+    const float* mid_fp32, ExpertMatrixDeviceView dn_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_coeff, const void* __restrict__ residual, void* __restrict__ out,
@@ -537,7 +537,7 @@ nvfp4_swizzled_direct_down_fused_kernel(
 // ============================================================================
 template <int kWarps, bool UsePdl>
 __global__ __launch_bounds__(kWarps * 32, 2) void nvfp4_csf32_direct_down_fused_kernel(
-    const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_bank,
+    const float* mid_fp32, ExpertMatrixDeviceView dn_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_coeff, const void* __restrict__ residual, void* __restrict__ out,
@@ -705,7 +705,7 @@ __global__ __launch_bounds__(128, (MaxT >= 8) ? 4 : 8) void nvfp4_shared_gate_up
 
 template <int MaxT>
 __global__ __launch_bounds__(128, 8) void nvfp4_shared_down_decode_kernel(
-    const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_view, DeviceValidity validity,
+    const float* mid_fp32, ExpertMatrixDeviceView dn_view, DeviceValidity validity,
     __nv_bfloat16* __restrict__ out_bf16, std::int32_t hidden, std::int32_t intermediate,
     float w_scale, bool is_mul, std::int32_t tokens) {
     const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;

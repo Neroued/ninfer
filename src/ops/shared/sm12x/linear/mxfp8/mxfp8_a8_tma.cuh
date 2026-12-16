@@ -378,7 +378,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
                     if constexpr (DirectLdg) {
                         const int src_tok = token_begin + token;
                         sx[ni][word]      = (Full || src_tok < p.tokens)
-                                                ? common::load_ldg<unsigned>(
+                                                ? common::load_vec<unsigned>(
                                                       p.x_scales +
                                                       static_cast<std::int64_t>(src_tok) * (k / 32) +
                                                       kt_global * Groups + word * 4)

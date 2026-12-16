@@ -154,8 +154,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         const int gt1   = gt0 + 8;
         const bool ok0  = FullTokens || (gt0 < operands.tokens);
         const bool ok1  = FullTokens || (gt1 < operands.tokens);
-        const float xs0 = ok0 ? __ldg(operands.x_scales + gt0) : 0.0F;
-        const float xs1 = ok1 ? __ldg(operands.x_scales + gt1) : 0.0F;
+        const float xs0 = ok0 ? operands.x_scales[gt0] : 0.0F;
+        const float xs1 = ok1 ? operands.x_scales[gt1] : 0.0F;
 #pragma unroll
         for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
             const int gr    = row_begin + warp_row_base + mr * 8 + lane_row;
@@ -259,8 +259,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
                 const int gt1   = token_begin + lt1;
                 const bool ok0  = FullTokens || (gt0 < operands.tokens);
                 const bool ok1  = FullTokens || (gt1 < operands.tokens);
-                const float xs0 = ok0 ? __ldg(operands.x_scales + gt0) : 0.0F;
-                const float xs1 = ok1 ? __ldg(operands.x_scales + gt1) : 0.0F;
+                const float xs0 = ok0 ? operands.x_scales[gt0] : 0.0F;
+                const float xs1 = ok1 ? operands.x_scales[gt1] : 0.0F;
 #pragma unroll
                 for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
                     const int lr    = warp_row_base + mr * 8 + lane_row;

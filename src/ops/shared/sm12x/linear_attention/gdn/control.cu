@@ -42,12 +42,12 @@ __global__ void gdn_control_kernel(const __nv_bfloat16* __restrict__ a,
 // ============================================================================
 template <bool UnitOffset, int Tile, int Threads, bool PdlWait = false>
 __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ nw,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ nw,
     const __nv_bfloat16* __restrict__ aw, const __nv_bfloat16* __restrict__ bw,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     __nv_bfloat16* __restrict__ h_out, float* __restrict__ g_out, float* __restrict__ beta_out,
     std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens, float eps,
-    const __nv_bfloat16* __restrict__ res = nullptr, __nv_bfloat16* __restrict__ res_out = nullptr) {
+    const __nv_bfloat16* res = nullptr, __nv_bfloat16* __restrict__ res_out = nullptr) {
     constexpr int kWarps = Threads / 32;
     const int tid        = static_cast<int>(threadIdx.x);
     const int lane       = tid & 31;
@@ -238,7 +238,7 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
 // ============================================================================
 template <int ColTile, int Threads, bool PdlWait = false>
 __global__ __launch_bounds__(Threads) void gdn_control_proj_gemv_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* __restrict__ g_out, float* __restrict__ beta_out,
     std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens) {
@@ -336,7 +336,7 @@ __global__ __launch_bounds__(Threads) void gdn_control_proj_gemv_kernel(
 // ============================================================================
 template <bool UnitOffset, bool ZeroCtrl, bool PdlWait = false>
 __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ nw,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ nw,
     __nv_bfloat16* __restrict__ h_out, float* __restrict__ g_out, float* __restrict__ beta_out,
     std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens, float eps,
     const __nv_bfloat16* residual = nullptr, __nv_bfloat16* residual_out = nullptr) {
@@ -560,7 +560,7 @@ struct PairedWskSmem {
 
 template <int BlockT, int KWarps, bool PdlWaitBeforeRead>
 __global__ __launch_bounds__(256, 1) void gdn_control_proj_paired_wsk_mma_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* __restrict__ g_out, float* __restrict__ beta_out,
     std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens) {
@@ -770,7 +770,7 @@ __global__ __launch_bounds__(256, 1) void gdn_control_proj_paired_wsk_mma_kernel
 // ============================================================================
 template <int BlockT, int Warps, bool IsSplitK, bool PdlWaitBeforeRead, bool PdlWaitBeforeStore>
 __global__ __launch_bounds__(Warps * 32, 2) void gdn_control_proj_splitk_mma_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* __restrict__ g_out, float* __restrict__ beta_out,
     std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens, std::int32_t split_k) {
@@ -954,7 +954,7 @@ __global__ __launch_bounds__(Warps * 32, 2) void gdn_control_proj_splitk_mma_ker
 // ============================================================================
 template <bool PdlWait = false>
 __global__ __launch_bounds__(128, 4) void gdn_control_proj_wmma_generic_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* __restrict__ g_out, float* __restrict__ beta_out,
     std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens) {

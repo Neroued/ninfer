@@ -97,7 +97,7 @@ __device__ __forceinline__ float dot8_scaled(const std::uint8_t* codes, const st
 template <QType Q, int Paths, bool UsePdl, bool HasFusedQ8, class Act>
 __global__ __launch_bounds__(Paths * 32, (Paths >= 9) ? 5 : ((Paths >= 8) ? 6 : 12)) void int_direct_gate_up_smemx_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gate_up_bank,
-    const std::int32_t* __restrict__ route_ids, DeviceSubset subset, DeviceValidity validity,
+    const std::int32_t* route_ids, DeviceSubset subset, DeviceValidity validity,
     MoeHitCounter hit_counter, Act act, float* __restrict__ mid_fp32, std::int32_t hidden,
     std::int32_t intermediate, std::int32_t tokens, std::int32_t top_k,
     const std::uint8_t* __restrict__ sh_codes, const std::uint8_t* __restrict__ sh_scales,
@@ -234,10 +234,10 @@ __global__ __launch_bounds__(Paths * 32, (Paths >= 9) ? 5 : ((Paths >= 8) ? 6 : 
 // Direct-Route Fused Down + Combine + Shared + Residual + Output (+ optional fused Q8 shared path)
 template <QType Q, int Rows, int kWarps, bool UsePdl, bool HasFusedQ8>
 __global__ __launch_bounds__(kWarps * 32, (kWarps > 8) ? 3 : 4) void int_direct_down_fused_kernel(
-    const float* __restrict__ mid_fp32, ExpertMatrixDeviceView down_bank,
-    const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
+    const float* mid_fp32, ExpertMatrixDeviceView down_bank,
+    const std::int32_t* route_ids, const float* route_weights,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
-    const float* __restrict__ shared_coeff, const void* __restrict__ residual,
+    const float* shared_coeff, const void* __restrict__ residual,
     void* __restrict__ out, DType out_dtype, MoeEpilogue epilogue, std::int32_t hidden,
     std::int32_t intermediate, std::int32_t tokens, std::int32_t top_k,
     const std::uint8_t* __restrict__ sh_codes, const std::uint8_t* __restrict__ sh_scales) {

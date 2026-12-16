@@ -14,6 +14,7 @@ UploadSlots::UploadSlots(const DeviceContext& ctx, std::uint32_t max_step_tokens
     if (width_ == 0 || width_ > max_dim || !max_step_tokens || max_step_tokens > max_dim)
         throw std::invalid_argument("invalid PLE upload geometry");
     const auto bytes = max_step_tokens * width_ * sizeof(std::uint16_t);
+    compute_device_  = DeviceBuffer(ctx.device_id(), bytes);
     for (auto& slot : slots_) {
         slot.host     = PinnedHostBuffer(bytes);
         slot.device   = DeviceBuffer(ctx.device_id(), bytes);
@@ -48,12 +49,12 @@ DeviceEmbeddingView UploadSlots::upload_on_stream(std::uint32_t index, std::uint
                                                   std::uint32_t rows, ExecutionView stream) {
     const auto bytes = host_output(index, std::size_t{tokens} * rows).size_bytes();
     auto& slot       = slots_[index];
-    Tensor tensor(slot.device.span(), DType::BF16,
+    Tensor tensor(compute_device_.span(), DType::BF16,
                   {static_cast<int>(width_), static_cast<int>(tokens), static_cast<int>(rows)});
     copy_bytes_async(tensor.memory_span(), slot.host.span().subspan(0, bytes), stream);
     slot.uploaded       = true;
     slot.ready_recorded = false;
-    return {tensor, index, nullptr, &slot.consumed};
+    return {tensor, 0U, nullptr, &slot.consumed};
 }
 
 void UploadSlots::mark_consumed(std::uint32_t index, ExecutionView compute) {
@@ -64,11 +65,13 @@ void UploadSlots::mark_consumed(std::uint32_t index, ExecutionView compute) {
     slot.consumed_recorded = true;
 }
 
-void UploadSlots::mark_consumed_external(std::uint32_t index) {
-    auto& slot = slots_.at(index);
-    if (!slot.uploaded || slot.consumed_recorded)
-        throw std::logic_error("PLE embedding has no outstanding consumer");
-    slot.consumed_recorded = true;
+Tensor UploadSlots::stage_for_compute(const DeviceEmbeddingView& view, ExecutionView compute) {
+    if (!view.ready_event) return view.embedding;
+    view.ready_event->wait(compute);
+    const auto& src = view.embedding;
+    Tensor dst(compute_device_.span(), DType::BF16, {src.ne[0], src.ne[1], src.ne[2]});
+    copy_bytes_async(dst.memory_span(), src.const_memory_span(), compute);
+    return dst;
 }
 
 bool UploadSlots::release(std::uint32_t index, bool blocking) {

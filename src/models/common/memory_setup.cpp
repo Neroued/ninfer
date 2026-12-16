@@ -255,7 +255,7 @@ void cap_memory_spec_to_budget(GraphCaptureMemorySpec& spec, std::uint32_t budge
 
 GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in, GraphFamily family,
                                      model::PlePlacement placement, bool owns_ple,
-                                     std::uint32_t upload_slots, bool extra_heads = true) {
+                                     bool extra_heads = true) {
     GraphCapturePlan plan{};
     plan.warmup_extra_heads         = extra_heads && !in.device.prefer_eager_light_heads;
     auto& spec              = plan.memory;
@@ -274,34 +274,26 @@ GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in, GraphFamily f
     const bool mtp      = cfg.speculative == model::SpeculativeKind::Mtp;
     const bool handoff =
         placement == model::PlePlacement::Host || placement == model::PlePlacement::Disk;
-    const bool host                   = placement == model::PlePlacement::Host;
-    const auto slots                  = handoff ? upload_slots : 1U;
+    const bool host = placement == model::PlePlacement::Host;
     const std::uint32_t sampling_paths =
         in.device.prefer_eager_light_heads ? 0U : (extra_heads ? 2U : 1U);
 
     auto add_batch = [&](std::uint32_t bucket, std::uint32_t width) {
         const bool verify = width > 1U;
-        // All PP stages must run the same passes. Only the PLE stage owns slot-specific keys.
-        // Host decode can consume immediately (unified body), or resume after an async upload.
-        if (host && !verify) {
-            for (std::uint32_t i = 0; i < slots; ++i) {
-                plan.batches.push_back({bucket, width, false, false});
-            }
-            if (owns_ple) {
-                spec.full_trunk_graphs += slots;
-                // Two fused-head bodies per upload slot, in addition to the shared body.
-                if (!pipeline && !coupled && in.owns_lm_head) spec.full_trunk_graphs += 2U * slots;
-            }
+        const bool inline_ple = host && owns_ple && !verify && bucket <= kInlineHostMaxTokens;
+        const bool fused =
+            inline_ple && fuse_inline_ple_head(pipeline, coupled, in.owns_lm_head, in.device);
+        plan.batches.push_back({bucket, width, false, false});
+        if (fused) {
+            plan.batches.push_back({bucket, width, true, false});
+            // The masked pass also captures a shared body for deferred decisions and logprobs.
+            spec.full_trunk_graphs += 3U;
+            return;
         }
-        for (std::uint32_t i = 0; i < slots; ++i) {
-            plan.batches.push_back({bucket, width, host && !verify, false});
-        }
-
         if (offload) {
             if (rank.sp.size == 1U) spec.segmented_layer_graphs += in.local_layers;
         } else {
-            // Handoff retains one prefix and one suffix per slot, sharing the proposal and heads.
-            spec.full_trunk_graphs += handoff && owns_ple ? 1U + slots : 1U;
+            spec.full_trunk_graphs += handoff && owns_ple && !inline_ple ? 2U : 1U;
         }
         if (in.owns_lm_head) spec.lightweight_head_graphs += sampling_paths;
         if (verify) {
@@ -334,10 +326,11 @@ GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in, GraphFamily f
     return plan;
 }
 
-std::vector<std::uint32_t> select_batched_graph_buckets(
-    const model::ModelLoadOptions& config, const model::ExecutionTopology& topology,
-    std::uint32_t local_layers, const DeviceProperties& device, GraphFamily family,
-    model::PlePlacement placement, bool has_ple, std::uint32_t upload_slots) {
+std::vector<std::uint32_t>
+select_batched_graph_buckets(const model::ModelLoadOptions& config,
+                             const model::ExecutionTopology& topology, std::uint32_t local_layers,
+                             const DeviceProperties& device, GraphFamily family,
+                             model::PlePlacement placement, bool has_ple) {
     if (family == GraphFamily::Qwen35 && config.memory.offload_moe_requested()) {
         return make_offload_graph_buckets(config.max_batch_size);
     }
@@ -350,13 +343,13 @@ std::vector<std::uint32_t> select_batched_graph_buckets(
     // Tier 1: fine buckets + extra_heads=true; Tier 2: fine buckets + extra_heads=false.
     const GraphCaptureInputs probe_in{config, topology, local_layers, true, fine, device};
     if (total_planned_graphs(
-            plan_batched_graphs(probe_in, family, placement, has_ple, upload_slots, true).memory) <=
+            plan_batched_graphs(probe_in, family, placement, has_ple, true).memory) <=
         device.max_graph_executables) {
         return fine;
     }
     if (total_planned_graphs(
-            plan_batched_graphs(probe_in, family, placement, has_ple, upload_slots, false)
-                .memory) <= device.max_graph_executables) {
+            plan_batched_graphs(probe_in, family, placement, has_ple, false).memory) <=
+        device.max_graph_executables) {
         return fine;
     }
     // Tier 3/4: fall back to power-of-two buckets (extra_heads chosen in plan_*_graphs).
@@ -364,12 +357,11 @@ std::vector<std::uint32_t> select_batched_graph_buckets(
 }
 
 GraphCapturePlan plan_batched_with_budget(const GraphCaptureInputs& in, GraphFamily family,
-                                          model::PlePlacement placement, bool owns_ple,
-                                          std::uint32_t upload_slots) {
-    auto plan = plan_batched_graphs(in, family, placement, owns_ple, upload_slots, true);
+                                          model::PlePlacement placement, bool owns_ple) {
+    auto plan = plan_batched_graphs(in, family, placement, owns_ple, true);
     if (in.device.max_graph_executables > 0U &&
         total_planned_graphs(plan.memory) > in.device.max_graph_executables) {
-        plan = plan_batched_graphs(in, family, placement, owns_ple, upload_slots, false);
+        plan = plan_batched_graphs(in, family, placement, owns_ple, false);
         cap_memory_spec_to_budget(plan.memory, in.device.max_graph_executables);
     }
     return plan;
@@ -425,27 +417,25 @@ std::vector<std::uint32_t> select_qwen35_graph_buckets(const model::ModelLoadOpt
                                                        std::uint32_t local_layers,
                                                        const DeviceProperties& device) {
     return select_batched_graph_buckets(config, topology, local_layers, device, GraphFamily::Qwen35,
-                                        model::PlePlacement::Device, false, 0U);
+                                        model::PlePlacement::Device, false);
 }
 
 std::vector<std::uint32_t> select_qwen4_graph_buckets(const model::ModelLoadOptions& config,
                                                       const model::ExecutionTopology& topology,
                                                       std::uint32_t local_layers,
                                                       const DeviceProperties& device,
-                                                      model::PlePlacement placement, bool has_ple,
-                                                      std::uint32_t upload_slots) {
+                                                      model::PlePlacement placement, bool has_ple) {
     return select_batched_graph_buckets(config, topology, local_layers, device, GraphFamily::Qwen4,
-                                        placement, has_ple, upload_slots);
+                                        placement, has_ple);
 }
 
 GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& in) {
-    return plan_batched_with_budget(in, GraphFamily::Qwen35, model::PlePlacement::Device, false,
-                                    0U);
+    return plan_batched_with_budget(in, GraphFamily::Qwen35, model::PlePlacement::Device, false);
 }
 
 GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& in, model::PlePlacement placement,
-                                   bool owns_ple, std::uint32_t upload_slots) {
-    return plan_batched_with_budget(in, GraphFamily::Qwen4, placement, owns_ple, upload_slots);
+                                   bool owns_ple) {
+    return plan_batched_with_budget(in, GraphFamily::Qwen4, placement, owns_ple);
 }
 
 std::string ContextCapacitySummary::format_capacity() const {

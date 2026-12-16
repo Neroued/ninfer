@@ -66,6 +66,13 @@ void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExch
                                      std::size_t& zone3_device_bytes,
                                      std::size_t& zone3_host_bytes);
 
+inline constexpr std::uint32_t kInlineHostMaxTokens = 64U;
+
+[[nodiscard]] inline bool fuse_inline_ple_head(bool pipeline, bool coupled, bool owns_lm_head,
+                                               const DeviceProperties& device) noexcept {
+    return !pipeline && !coupled && owns_lm_head && !device.prefer_eager_light_heads;
+}
+
 struct GraphCaptureInputs {
     const model::ModelLoadOptions& config;
     const model::ExecutionTopology& topology;
@@ -79,12 +86,11 @@ struct GraphCapturePlan {
     struct Batch {
         std::uint32_t bucket;
         std::uint32_t verify_width;
-        bool split_ple;
+        bool fused_masked;
         bool zero_source;
     };
 
-    // One command can capture multiple keys (shared body, several heads), or replay
-    // a shared prefix to capture the next upload slot. Charge each retained key once.
+    // One command can capture a shared body and several heads. Charge each key once.
     GraphCaptureMemorySpec memory;
     std::vector<Batch> batches;
     bool warmup_extra_heads = true;
@@ -113,12 +119,11 @@ select_qwen35_graph_buckets(const model::ModelLoadOptions& config,
 select_qwen4_graph_buckets(const model::ModelLoadOptions& config,
                            const model::ExecutionTopology& topology, std::uint32_t local_layers,
                            const DeviceProperties& device, model::PlePlacement placement,
-                           bool has_ple, std::uint32_t upload_slots);
+                           bool has_ple);
 
 [[nodiscard]] GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& inputs);
 [[nodiscard]] GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& inputs,
-                                                 model::PlePlacement placement, bool owns_ple,
-                                                 std::uint32_t upload_slots);
+                                                 model::PlePlacement placement, bool owns_ple);
 
 struct ContextCapacitySummary {
     std::size_t zone3_device_bytes                = 0;

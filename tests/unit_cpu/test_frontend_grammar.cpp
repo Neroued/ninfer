@@ -45,9 +45,10 @@ bool accepts_sequence(text::GrammarSession& sess, std::string_view bytes, bool c
 
 TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/parallel/duplicate/union)") {
     auto compiler = make_byte_compiler();
+    auto grammar = FrontendGrammarRegistry::instance().create("qwen", compiler, {});
     TextFrontendConfig cfg;
     cfg.model_id = "qwen3.5";
-    auto fe      = make_qwen_text_frontend(cfg);
+    auto fe      = FrontendRegistry::instance().get("qwen").create(cfg);
 
     // Auto tool choice constrains structure by default. Only explicit auto opts out.
     {
@@ -59,7 +60,7 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
         })");
         const auto pp = fe->prepare_prompt(req);
         const auto accepts = [&](const std::string& value) {
-            auto sess = compile_frontend_grammar(compiler, pp);
+            auto sess = grammar->compile(pp);
             REQUIRE(sess);
             return accepts_sequence(*sess, value);
         };
@@ -73,18 +74,18 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
         CHECK_FALSE(accepts(call("{" + std::string(33, ' ') + "}")));
         CHECK(accepts(call("{\n    \"x\": \"" + std::string(80, ' ') + "\"\n}")));
         req.tool_constraints = ToolStrictLevel::Auto;
-        CHECK_FALSE(compile_frontend_grammar(compiler, fe->prepare_prompt(req)));
+        CHECK_FALSE(grammar->compile(fe->prepare_prompt(req)));
         req.tool_choice.parallel = false;
-        CHECK(compile_frontend_grammar(compiler, fe->prepare_prompt(req)));
+        CHECK(grammar->compile(fe->prepare_prompt(req)));
         req.tool_choice.parallel = true;
         req.tool_choice.mode     = ToolChoiceMode::Required;
-        CHECK(compile_frontend_grammar(compiler, fe->prepare_prompt(req)));
+        CHECK(grammar->compile(fe->prepare_prompt(req)));
         req.tool_choice.mode = ToolChoiceMode::Auto;
         req.enable_thinking  = true;
         req.tool_constraints.reset();
         const auto thinking = fe->prepare_prompt(req);
-        CHECK_FALSE(accepts_sequence(*compile_frontend_grammar(compiler, thinking), call("{}")));
-        CHECK(accepts_sequence(*compile_frontend_grammar(compiler, thinking),
+        CHECK_FALSE(accepts_sequence(*grammar->compile(thinking), call("{}")));
+        CHECK(accepts_sequence(*grammar->compile(thinking),
                                "plan\n</think>\n\n" + call("{}")));
     }
 
@@ -96,11 +97,11 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
             "tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
         })");
         const auto pp = fe->prepare_prompt(req);
-        auto s1       = compile_frontend_grammar(compiler, pp);
+        auto s1       = grammar->compile(pp);
         REQUIRE(s1 != nullptr);
         CHECK(accepts_sequence(*s1, "Hello plain text"));
 
-        auto s2 = compile_frontend_grammar(compiler, pp);
+        auto s2 = grammar->compile(pp);
         REQUIRE(s2 != nullptr);
         CHECK_FALSE(accepts_sequence(*s2, "<tool_call>", /*check_eos=*/false));
     }
@@ -118,7 +119,7 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
         const auto pp = fe->prepare_prompt(req);
 
         // Plain text rejected under required.
-        auto s_plain = compile_frontend_grammar(compiler, pp);
+        auto s_plain = grammar->compile(pp);
         REQUIRE(s_plain != nullptr);
         CHECK_FALSE(accepts_sequence(*s_plain, "Hello", /*check_eos=*/false));
 
@@ -128,11 +129,11 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
             "<parameter=city>\nShanghai\n</parameter>\n"
             "<parameter=days>\n3\n</parameter>\n"
             "</function>\n</tool_call>";
-        auto s_ok = compile_frontend_grammar(compiler, pp);
+        auto s_ok = grammar->compile(pp);
         CHECK(accepts_sequence(*s_ok, valid_call));
 
         // Second parallel call rejected under parallel_tool_calls=false.
-        auto s_par = compile_frontend_grammar(compiler, pp);
+        auto s_par = grammar->compile(pp);
         CHECK_FALSE(accepts_sequence(*s_par, valid_call + "\n" + valid_call, /*check_eos=*/false));
 
         // Duplicate parameter name rejected by ToolNameStateConstraint bitmask!
@@ -141,11 +142,11 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
             "<parameter=city>\nSH\n</parameter>\n"
             "<parameter=city>\nBJ\n</parameter>\n"
             "</function>\n</tool_call>";
-        auto s_dup = compile_frontend_grammar(compiler, pp);
+        auto s_dup = grammar->compile(pp);
         CHECK_FALSE(accepts_sequence(*s_dup, dup_call, /*check_eos=*/false));
 
         // Transactional discard() restores duplicate-name state cleanly (speculative rollback!).
-        auto s_spec = compile_frontend_grammar(compiler, pp);
+        auto s_spec = grammar->compile(pp);
         const std::string prefix =
             "<tool_call>\n<function=weather>\n<parameter=city>\nSH\n</parameter>\n";
         CHECK(accepts_sequence(*s_spec, prefix, /*check_eos=*/false));
@@ -173,17 +174,17 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
             }}]
         })");
         const auto pp = fe->prepare_prompt(req);
-        auto s_good   = compile_frontend_grammar(compiler, pp);
+        auto s_good   = grammar->compile(pp);
         CHECK(accepts_sequence(*s_good,
                                "<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>\n"
                                "<parameter=b>\n2\n</parameter>\n</function>\n</tool_call>"));
 
-        auto s_missing = compile_frontend_grammar(compiler, pp);
+        auto s_missing = grammar->compile(pp);
         CHECK_FALSE(accepts_sequence(
             *s_missing,
             "<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>"));
 
-        auto s_badtype = compile_frontend_grammar(compiler, pp);
+        auto s_badtype = grammar->compile(pp);
         CHECK_FALSE(accepts_sequence(
             *s_badtype,
             "<tool_call>\n<function=add>\n<parameter=a>\nhello\n</parameter>\n",
@@ -212,10 +213,10 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
             "tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
         })");
         const auto pp_u = fe->prepare_prompt(req_union);
-        auto su1        = compile_frontend_grammar(compiler, pp_u);
+        auto su1        = grammar->compile(pp_u);
         REQUIRE(su1 != nullptr);
         CHECK(accepts_sequence(*su1, R"({"ok":true})"));
-        auto su2 = compile_frontend_grammar(compiler, pp_u);
+        auto su2 = grammar->compile(pp_u);
         CHECK(accepts_sequence(*su2, "<tool_call>\n<function=calc>\n</function>\n</tool_call>"));
     }
 
@@ -228,7 +229,7 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
             "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
         })");
         const auto pp = fe->prepare_prompt(req);
-        auto sess     = compile_frontend_grammar(compiler, pp);
+        auto sess     = grammar->compile(pp);
         REQUIRE(sess != nullptr);
 
         class DummyBackend final : public model::ExecutionBackend {
@@ -260,7 +261,8 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
 
 TEST_CASE("Strict tool schema composition shares one ordered object with the decoder") {
     auto compiler       = make_byte_compiler();
-    const auto frontend = make_qwen_text_frontend({});
+    auto grammar = FrontendGrammarRegistry::instance().create("qwen", compiler, {});
+    const auto frontend = FrontendRegistry::instance().get("qwen").create({});
 
     struct Example {
         std::string schema;
@@ -287,8 +289,8 @@ TEST_CASE("Strict tool schema composition shares one ordered object with the dec
         const auto prepared = frontend->prepare_prompt(req);
         const std::string call =
             "<tool_call>\n<function=run>\n" + example.parameters + "</function>\n</tool_call>";
-        REQUIRE(accepts_sequence(*compile_frontend_grammar(compiler, prepared), call));
-        CHECK_FALSE(accepts_sequence(*compile_frontend_grammar(compiler, prepared),
+        REQUIRE(accepts_sequence(*grammar->compile(prepared), call));
+        CHECK_FALSE(accepts_sequence(*grammar->compile(prepared),
                                      "<tool_call>\n<function=run>\n</function>\n</tool_call>"));
         auto decoder = frontend->create_output_decoder(req, &prepared);
         (void)decoder->feed_text(call);
@@ -338,14 +340,19 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
     cfg.tokenizer_config_json = R"({"tokenizer_class":"Qwen4Tokenizer"})";
     text::TokenizerResources resources{tokenizer_json, cfg.tokenizer_config_json};
     cfg.tokenizer = std::make_shared<text::Tokenizer>(resources);
-    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
-    resources.visible_added_tokens = qwen_visible_added_tokens(QwenChatProtocol::Qwen4);
+    CHECK_THROWS_AS((void)FrontendRegistry::instance().get("qwen").create(cfg), std::invalid_argument);
+    resources.visible_added_tokens = FrontendRegistry::instance().get("qwen").visible_added_tokens(cfg.tokenizer_config_json);
     cfg.tokenizer                  = std::make_shared<text::Tokenizer>(resources);
-    auto frontend                  = make_qwen_text_frontend(cfg);
+    auto frontend                  = FrontendRegistry::instance().get("qwen").create(cfg);
     std::vector<std::string> pieces;
     for (std::size_t i = 0; i < cfg.tokenizer->vocab_size(); ++i)
         pieces.emplace_back(cfg.tokenizer->decode_token_bytes(static_cast<TokenId>(i), true));
     text::GrammarCompiler compiler(std::move(pieces), {256}, std::size_t{16} << 20, 1U);
+    auto grammar = FrontendGrammarRegistry::instance().create("qwen", compiler, cfg.tokenizer_config_json);
+    auto qwen3_grammar = FrontendGrammarRegistry::instance().create("qwen", compiler, {});
+    auto generic_grammar = FrontendGrammarRegistry::instance().create("generic", compiler, {});
+    CHECK_THROWS_AS((void)FrontendGrammarRegistry::instance().create("unknown", compiler, {}),
+                    std::invalid_argument);
     auto req = parse_openai_chat_request(R"({
         "model":"q","messages":[{"role":"user","content":[
             {"type":"text","text":"a"},
@@ -380,7 +387,7 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
     const auto budgeted = frontend->prepare_prompt(req);
     REQUIRE(budgeted.thinking_budget == 1);
     CHECK(budgeted.reasoning_close_tokens == close);
-    auto constrained = compile_frontend_grammar(compiler, budgeted);
+    auto constrained = grammar->compile(budgeted);
     REQUIRE(constrained);
     constrained->attach_thinking_budget(*budgeted.thinking_budget, budgeted.reasoning_close,
                                         budgeted.reasoning_close_tokens);
@@ -400,7 +407,7 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
               std::vector<TokenId>(thinking.token_ids.begin(), thinking.token_ids.begin() + 5));
         CHECK(limited.semantic_boundaries.empty());
     }
-    const auto generic = make_generic_text_frontend(cfg);
+    const auto generic = FrontendRegistry::instance().get("generic").create(cfg);
     const auto raw     = parse_openai_completions_request(R"({"prompt":"ab</think>xyz"})");
     for (const auto* fe : {frontend.get(), generic.get()}) {
         const auto limited = fe->prepare_prompt(raw, {.max_prompt_tokens = 2});
@@ -409,7 +416,7 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
         CHECK(fe->prepare_prompt(raw).token_ids.size() == 5);
     }
 
-    auto started = compile_frontend_grammar(compiler, thinking);
+    auto started = grammar->compile(thinking);
     REQUIRE(started != nullptr);
     CHECK(accepts(*started, "Plan</think>" + call + call));
     auto decoder = frontend->create_output_decoder(req, &thinking);
@@ -420,14 +427,15 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
 
     // Both have exactly the same tools and an empty reasoning prefix.
     req.enable_thinking = false;
-    const auto legacy   = make_qwen_text_frontend({})->prepare_prompt(req);
+    const auto qwen3   = FrontendRegistry::instance().get("qwen").create({})->prepare_prompt(req);
     const auto qwen4    = frontend->prepare_prompt(req);
-    for (const auto* prompt : {&legacy, &qwen4}) {
-        auto tight = compile_frontend_grammar(compiler, *prompt);
+    for (const auto* prompt : {&qwen3, &qwen4}) {
+        const auto& dialect = prompt == &qwen4 ? grammar : qwen3_grammar;
+        auto tight = dialect->compile(*prompt);
         REQUIRE(tight != nullptr);
         CHECK(tight->observation().cache == ConstraintCacheAccess::Built);
         CHECK(accepts(*tight, call + call) == (prompt == &qwen4));
-        auto spaced = compile_frontend_grammar(compiler, *prompt);
+        auto spaced = dialect->compile(*prompt);
         REQUIRE(spaced != nullptr);
         CHECK(spaced->observation().cache == ConstraintCacheAccess::Hit);
         CHECK(accepts(*spaced, call + "\n" + call));
@@ -442,7 +450,11 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
         "guided_choice":["yes","no"]
     })");
     const auto choice_pp = frontend->prepare_prompt(choice_req);
-    auto choice_gram     = compile_frontend_grammar(compiler, choice_pp);
+    CHECK_THROWS_AS((void)generic_grammar->compile(choice_pp), RequestError);
+    auto generic_body = choice_pp;
+    generic_body.tool_contract.reset();
+    CHECK(accepts(*generic_grammar->compile(generic_body), "yes"));
+    auto choice_gram     = grammar->compile(choice_pp);
     REQUIRE(choice_gram != nullptr);
     CHECK(accepts(*choice_gram, "yes"));
     CHECK_FALSE(accepts(*choice_gram, "maybe"));

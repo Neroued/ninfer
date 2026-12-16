@@ -35,6 +35,7 @@ struct RouterServerConfig {
     std::uint32_t mux_heartbeat_interval_ms = 500;
     std::uint32_t mux_heartbeat_timeout_ms  = 2000;
     std::uint32_t default_block_tokens      = 16;
+    std::string required_frontend_family;
     bool require_frontend_bootstrap         = false;
     net::HttpServerConfig http{};
     router::ReplicaRouterConfig routing{};
@@ -56,7 +57,7 @@ struct RouterServerConfig {
 //   keyed by (session_id, stream_id) with offloaded non-blocking client delivery.
 class RouterRuntime {
 public:
-    RouterRuntime(RouterServerConfig config, std::unique_ptr<frontend::TextFrontend> frontend);
+    RouterRuntime(RouterServerConfig config, std::unique_ptr<frontend::TextFrontend> frontend = {});
     ~RouterRuntime();
 
     RouterRuntime(const RouterRuntime&)            = delete;

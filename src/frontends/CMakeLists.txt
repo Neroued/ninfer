@@ -1,5 +1,7 @@
 add_library(ninfer_frontends STATIC
   common/common.cpp
+  common/registry.cpp
+  common/tool_contract.cpp
   qwen/prompt_layout.cpp
   qwen/tool_contract.cpp
   qwen/tool_call_parser.cpp
@@ -19,6 +21,7 @@ target_include_directories(ninfer_frontends PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_BINARY_DIR}"
   "${PROJECT_SOURCE_DIR}/src/text"
+  "${PROJECT_SOURCE_DIR}/src/models"
 )
 target_link_libraries(ninfer_frontends PUBLIC
   ninfer_base
@@ -31,6 +34,7 @@ ninfer_apply_warnings(ninfer_frontends)
 
 # Serve-only companion library for model-native XGrammar tool constraints (never linked by ninfer-router).
 add_library(ninfer_frontend_grammar STATIC
+  common/grammar.cpp
   qwen/tool_name_constraint.cpp
   qwen/tool_grammar.cpp
 )
@@ -38,6 +42,7 @@ target_include_directories(ninfer_frontend_grammar
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/src/text"
+    "${PROJECT_SOURCE_DIR}/src/models"
 )
 target_include_directories(ninfer_frontend_grammar SYSTEM PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp"

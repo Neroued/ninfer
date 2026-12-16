@@ -326,7 +326,6 @@ struct RouterRuntime::Impl {
 
     RouterServerConfig config;
     const std::shared_ptr<const frontend::TextFrontend> fallback_frontend;
-    const bool qwen;
     router::ReplicaRouter replica_router;
     protocol::InMemoryResponseStore response_store;
     std::unique_ptr<net::MuxClient> mux_client;
@@ -458,7 +457,6 @@ struct RouterRuntime::Impl {
 
     Impl(RouterServerConfig cfg, std::unique_ptr<frontend::TextFrontend> fe)
         : config(std::move(cfg)), fallback_frontend(std::move(fe)),
-          qwen(!fallback_frontend || fallback_frontend->family_name() == "qwen"),
           replica_router(config.routing), mux_client(std::make_unique<net::MuxClient>(2)),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
@@ -600,7 +598,7 @@ struct RouterRuntime::Impl {
 
     static Hash128 frontend_fingerprint(const serve::MuxHello& h) {
         Hasher128 hash;
-        for (const auto* field : {&h.tokenizer_json, &h.tokenizer_config_json,
+        for (const auto* field : {&h.frontend_family, &h.tokenizer_json, &h.tokenizer_config_json,
                                   &h.chat_template_jinja, &h.default_chat_template_kwargs_json}) {
             hash.update_value(field->size());
             hash.update(*field);
@@ -613,16 +611,16 @@ struct RouterRuntime::Impl {
     std::shared_ptr<const frontend::TextFrontend> make_frontend(const serve::MuxHello& h,
                                                                 const std::string& model_id,
                                                                 std::uint32_t block_tokens) const {
+        const auto& factory = frontend::FrontendRegistry::instance().get(h.frontend_family);
         frontend::TextFrontendConfig cfg;
         if (!h.tokenizer_json.empty()) {
-            const auto proto = qwen ? frontend::detect_qwen_chat_protocol(h.tokenizer_config_json)
-                                    : frontend::QwenChatProtocol::Legacy;
             cfg.tokenizer    = std::make_shared<text::Tokenizer>(
                 text::TokenizerResources{h.tokenizer_json, h.tokenizer_config_json,
-                                         frontend::qwen_visible_added_tokens(proto)});
+                                         factory.visible_added_tokens(h.tokenizer_config_json)});
         } else if (config.require_frontend_bootstrap) {
             throw std::invalid_argument("missing tokenizer for " + model_id);
-        } else if (fallback_frontend && fallback_frontend->model_id() == model_id &&
+        } else if (fallback_frontend && fallback_frontend->family_name() == h.frontend_family &&
+                   fallback_frontend->model_id() == model_id &&
                    h.chat_template_jinja.empty() && h.tokenizer_config_json.empty() &&
                    h.eos_token_ids.empty() && h.default_chat_template_kwargs_json.empty() &&
                    h.tool_strict_level == protocol::ToolStrictLevel::Auto) {
@@ -635,8 +633,7 @@ struct RouterRuntime::Impl {
         cfg.tool_strict_level                 = h.tool_strict_level;
         cfg.block_tokens                      = block_tokens;
         cfg.eos_token_ids                     = h.eos_token_ids;
-        return qwen ? frontend::make_qwen_text_frontend(std::move(cfg))
-                    : frontend::make_generic_text_frontend(std::move(cfg));
+        return factory.create(std::move(cfg));
     }
 
     bool current_peer_locked(const std::shared_ptr<WorkerPeer>& peer) const {
@@ -661,6 +658,9 @@ struct RouterRuntime::Impl {
                                                           : config.model_id;
         if (!h.model_id.empty() && model_id != h.model_id)
             throw std::invalid_argument("worker model differs from registered model " + model_id);
+        if (!config.required_frontend_family.empty() &&
+            config.required_frontend_family != h.frontend_family)
+            throw std::invalid_argument("unexpected frontend family for " + model_id);
         const auto fingerprint = frontend_fingerprint(h);
         const auto blocks =
             h.block_tokens ? h.block_tokens : std::max(1U, config.default_block_tokens);
@@ -1395,7 +1395,6 @@ struct RouterRuntime::Impl {
         dreq.mm_tags             = expanded ? s->manifest.mm_tags : s->prepared.mm_tags;
         dreq.reasoning_close = s->prepared.reasoning_close;
         dreq.continuation    = s->prepared.continuation;
-        dreq.chat_protocol   = s->prepared.chat_protocol;
         dreq.tool_contract   = s->prepared.tool_contract;
         if (is_pd) {
             dreq.semantic_boundaries = s->manifest.semantic_boundaries;
@@ -1510,7 +1509,6 @@ struct RouterRuntime::Impl {
         preq.mm_tags           = s->prepared.mm_tags;
         preq.reasoning_close   = s->prepared.reasoning_close;
         preq.continuation      = s->prepared.continuation;
-        preq.chat_protocol     = s->prepared.chat_protocol;
         preq.tool_contract     = s->prepared.tool_contract;
         copy_prompt_metadata(preq, s->prepared);
         // Leave decode_instance_id = 0 for true Phase-2 Late-Bind (bound via BindLeasePeer).

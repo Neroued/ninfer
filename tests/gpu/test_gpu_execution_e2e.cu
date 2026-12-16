@@ -612,9 +612,9 @@ TEST_CASE("GPU Execution E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache 
     fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
     // Build an independent frontend instance for CPU oracle prompt tokenization.
-    auto oracle_fe = frontend::make_qwen_text_frontend(fcfg);
+    auto oracle_fe = frontend::FrontendRegistry::instance().get("qwen").create(fcfg);
 
-    serve::ServingRuntime server(scfg, h.backend, frontend::make_qwen_text_frontend(fcfg), nullptr,
+    serve::ServingRuntime server(scfg, h.backend, frontend::FrontendRegistry::instance().get("qwen").create(fcfg), nullptr,
                                  &h.transfer_submitter);
     server.start();
     const std::uint16_t port = server.port();

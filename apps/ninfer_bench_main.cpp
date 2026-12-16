@@ -836,8 +836,10 @@ int main(int argc, char** argv) {
 
         std::vector<ninfer::TokenId> fixed_real_prompt;
         if (bopt.input_mode != InputMode::Synthetic) {
-            auto fe = ninfer::runtime::build_text_frontend(desc, boot.model_id,
-                                                           launch.family_override, fe_opts);
+            const auto& factory = ninfer::frontend::FrontendRegistry::instance().get(
+                launch.family_override.empty() ? desc.frontend_family : launch.family_override);
+            auto fe = factory.create(
+                ninfer::runtime::build_frontend_config(desc, factory, boot.model_id, fe_opts));
             ninfer::protocol::CanonicalRequest creq{};
             if (bopt.input_mode == InputMode::Messages) {
                 if (bopt.messages_file.empty()) {

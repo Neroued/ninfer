@@ -16,8 +16,6 @@ namespace ninfer::frontend::qwen_detail {
 namespace {
 
 using Contract            = ToolCallOutputContract;
-using Codec               = Contract::Encoding;
-using NormalizationPolicy = Contract::NormalizationPolicy;
 using SchemaType          = text::SchemaType;
 
 bool is_eos(TokenId id, std::span<const TokenId> eos_ids) noexcept {
@@ -552,7 +550,7 @@ private:
                 think_pending_.clear();
                 in_reasoning_              = false;
                 strip_post_think_newlines_ =
-                    protocol_ == QwenChatProtocol::Legacy && reasoning_close_ == kThinkClose ? 2
+                    protocol_ == QwenChatProtocol::Qwen3 && reasoning_close_ == kThinkClose ? 2
                                                                                              : 0;
                 if (!rest.empty()) process_post_reasoning(rest);
             } else {
@@ -759,7 +757,7 @@ private:
                 std::string_view(active_call_->arguments_json).substr(value_offset_);
             JsonValueKind kind{};
             if (!classify_json_value(val, kind)) return fail_tool_call();
-            if (parameter_ && parameter_->policy == NormalizationPolicy::DeclaredTypes &&
+            if (parameter_ && parameter_->types.bits != 0 &&
                 !admits_value(parameter_->types, kind)) {
                 if (tool_->strict) return fail_tool_call();
                 ++mismatches_;
@@ -809,7 +807,7 @@ private:
                 return true;
             }
             std::size_t count = input.size() - suffix_prefix(input, kToolOpen);
-            if (protocol_ == QwenChatProtocol::Legacy) {
+            if (protocol_ == QwenChatProtocol::Qwen3) {
                 while (count > 0 && is_format_whitespace(input[count - 1])) --count;
             }
             std::size_t complete = 0;
@@ -904,7 +902,7 @@ private:
             buffered_json_ = false;
             nested_        = 0;
             state_         = State::Value;
-            begin_value(parameter_ ? parameter_->encoding : Codec::BufferedNormalize);
+            begin_value(parameter_ ? encoding(*parameter_) : Codec::BufferedNormalize);
             return true;
         }
         case State::Value: {

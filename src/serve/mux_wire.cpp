@@ -150,8 +150,6 @@ public:
             u32(static_cast<std::uint32_t>(t.parameters.size()));
             for (const auto& p : t.parameters) {
                 str(p.name);
-                u8(static_cast<std::uint8_t>(p.encoding));
-                u8(static_cast<std::uint8_t>(p.policy));
                 u8(p.types.bits);
             }
         }
@@ -309,13 +307,6 @@ public:
         }
         return out;
     }
-    frontend::QwenChatProtocol chat_protocol() {
-        const auto raw = u8();
-        if (raw > static_cast<std::uint8_t>(frontend::QwenChatProtocol::Qwen4)) {
-            throw std::invalid_argument("mux_wire: invalid chat_protocol");
-        }
-        return static_cast<frontend::QwenChatProtocol>(raw);
-    }
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract() {
         if (u8() == 0U) return nullptr;
         auto tc         = std::make_shared<frontend::ToolCallOutputContract>();
@@ -333,21 +324,11 @@ public:
             t.schema_json       = str();
             t.strict            = (u8() != 0U);
             const std::uint32_t np = u32();
-            require_array(np, 7);
+            require_array(np, 5);
             t.parameters.reserve(np);
             for (std::uint32_t j = 0; j < np; ++j) {
                 frontend::ToolCallOutputContract::Parameter p;
                 p.name          = str();
-                const auto enc  = u8();
-                const auto pol  = u8();
-                if (enc > static_cast<std::uint8_t>(
-                              frontend::ToolCallOutputContract::Encoding::JsonValue) ||
-                    pol > static_cast<std::uint8_t>(
-                              frontend::ToolCallOutputContract::NormalizationPolicy::DeclaredTypes)) {
-                    throw std::invalid_argument("mux_wire: invalid tool parameter policy");
-                }
-                p.encoding   = static_cast<frontend::ToolCallOutputContract::Encoding>(enc);
-                p.policy     = static_cast<frontend::ToolCallOutputContract::NormalizationPolicy>(pol);
                 p.types.bits = u8();
                 t.parameters.push_back(std::move(p));
             }
@@ -488,7 +469,6 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
     w.u64_vec(m.segment_boundaries);
-    w.u8(static_cast<std::uint8_t>(m.chat_protocol));
     w.tool_contract(m.tool_contract);
     w.u8(m.count_only ? 1U : 0U);
     w.u64(m.dispatch.source);
@@ -522,14 +502,11 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
     read_boundaries(r, m);
     if (r.u8() != 0) m.target_replica_id = r.u32();
     m.segment_boundaries = r.u64_vec();
-    m.chat_protocol      = r.chat_protocol();
     m.tool_contract      = r.tool_contract();
     m.count_only         = r.u8() != 0;
-    if (r.has_more()) m.dispatch = {r.u64(), r.u64()};
-    if (r.has_more()) {
-        if (r.u8()) m.thinking_budget = r.u32();
-        m.reasoning_close_tokens = r.tokens();
-    }
+    m.dispatch = {r.u64(), r.u64()};
+    if (r.u8()) m.thinking_budget = r.u32();
+    m.reasoning_close_tokens = r.tokens();
     return m;
 }
 
@@ -617,7 +594,6 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
     w.u64_vec(m.segment_boundaries);
-    w.u8(static_cast<std::uint8_t>(m.chat_protocol));
     w.tool_contract(m.tool_contract);
     w.u8(m.count_only ? 1U : 0U);
     w.u64(m.lease_expires_in_ms);
@@ -660,14 +636,11 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     m.has_draft_context     = r.u8() != 0;
     if (r.u8() != 0) m.target_replica_id = r.u32();
     m.segment_boundaries = r.u64_vec();
-    m.chat_protocol      = r.chat_protocol();
     m.tool_contract      = r.tool_contract();
     m.count_only         = r.u8() != 0;
-    if (r.has_more()) m.lease_expires_in_ms = r.u64();
-    if (r.has_more()) {
-        if (r.u8()) m.thinking_budget = r.u32();
-        m.reasoning_close_tokens = r.tokens();
-    }
+    m.lease_expires_in_ms = r.u64();
+    if (r.u8()) m.thinking_budget = r.u32();
+    m.reasoning_close_tokens = r.tokens();
     return m;
 }
 
@@ -797,8 +770,12 @@ model::SamplingConfig resolve_sampling(const protocol::SamplingParams& p,
     return s;
 }
 
+constexpr std::uint32_t kMuxHelloVersion = 2;
+
 std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     BinWriter w;
+    w.u32(kMuxHelloVersion);
+    w.str(m.frontend_family);
     w.str(m.instance_id);
     w.u64(m.numeric_instance_id);
     w.u64(m.incarnation_epoch);
@@ -840,7 +817,9 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
 
 MuxHello decode_mux_hello(std::span<const std::byte> data) {
     BinReader r(data);
+    if (r.u32() != kMuxHelloVersion) throw std::invalid_argument("mux_wire: incompatible hello");
     MuxHello m;
+    m.frontend_family = r.str();
     m.instance_id          = r.str();
     m.numeric_instance_id  = r.u64();
     m.incarnation_epoch    = r.u64();
@@ -876,14 +855,12 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
     m.sampling_defaults.thinking     = read_preset();
     m.sampling_defaults.non_thinking = read_preset();
     m.vocab_size                     = r.u32();
-    if (r.has_more()) {
-        m.default_chat_template_kwargs_json = r.str();
-        const auto level                    = r.u8();
-        if (level > static_cast<std::uint8_t>(protocol::ToolStrictLevel::Parameter))
-            throw std::invalid_argument("mux_wire: invalid tool strictness");
-        m.tool_strict_level = static_cast<protocol::ToolStrictLevel>(level);
-    }
-    if (r.has_more()) { m.logical_abi_fingerprint = r.h128(); }
+    m.default_chat_template_kwargs_json = r.str();
+    const auto level = r.u8();
+    if (level > static_cast<std::uint8_t>(protocol::ToolStrictLevel::Parameter))
+        throw std::invalid_argument("mux_wire: invalid tool strictness");
+    m.tool_strict_level = static_cast<protocol::ToolStrictLevel>(level);
+    m.logical_abi_fingerprint = r.h128();
     return m;
 }
 

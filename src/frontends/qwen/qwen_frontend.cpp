@@ -19,40 +19,6 @@
 
 namespace ninfer::frontend {
 
-std::span<const std::string_view> qwen_visible_added_tokens(QwenChatProtocol protocol) noexcept {
-    static constexpr std::array markers{qwen_detail::kThinkClose, qwen_detail::kToolOpen,
-                                        qwen_detail::kToolClose};
-    if (protocol == QwenChatProtocol::Qwen4) return markers;
-    return {};
-}
-
-QwenChatProtocol detect_qwen_chat_protocol(std::string_view tokenizer_config_json) {
-    if (tokenizer_config_json.empty()) return QwenChatProtocol::Legacy;
-    try {
-        const auto doc    = json::Doc::parse(tokenizer_config_json);
-        const auto config = doc.root();
-        if (config.find("tokenizer_class").try_string() == "Qwen4Tokenizer")
-            return QwenChatProtocol::Qwen4;
-        const auto added = config.find("added_tokens_decoder");
-        if (!added.is_object() ||
-            config.ptr("/response_template/fields/reasoning_content/close").try_string() !=
-                qwen_detail::kThinkClose)
-            return QwenChatProtocol::Legacy;
-        for (auto marker : qwen_visible_added_tokens(QwenChatProtocol::Qwen4)) {
-            bool found = false;
-            for (const auto& [id, token] : added.object()) {
-                if (token.find("content").try_string() == marker &&
-                    token.find("special").try_bool() == true) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return QwenChatProtocol::Legacy;
-        }
-        return QwenChatProtocol::Qwen4;
-    } catch (const json::JsonError&) { return QwenChatProtocol::Legacy; }
-}
-
 namespace {
 
 using namespace qwen_detail;
@@ -203,7 +169,7 @@ std::string_view qwen4_effort(std::string_view effort) {
 }
 
 void validate_qwen4_tokenizer(const text::Tokenizer& tokenizer) {
-    const auto visible = qwen_visible_added_tokens(QwenChatProtocol::Qwen4);
+    const auto visible = models::qwen::kVisibleMarkers;
     for (const auto marker : {std::string_view("<|im_start|>"), std::string_view("<|im_end|>"),
                               kThinkOpen, kThinkClose, kToolOpen, kToolClose}) {
         const auto ids = tokenizer.encode(marker);
@@ -272,7 +238,7 @@ void validate_protocol(const text::JinjaTemplate& tmpl, QwenChatProtocol protoco
                 standalone = true;
         }
     } catch (const std::invalid_argument& error) {
-        // Legacy custom templates may support only a subset of conversations.
+        // Qwen3 custom templates may support only a subset of conversations.
         if (protocol == QwenChatProtocol::Qwen4)
             throw std::invalid_argument(
                 std::string("Qwen4 chat template tool-turn probe failed: ") + error.what());
@@ -280,11 +246,11 @@ void validate_protocol(const text::JinjaTemplate& tmpl, QwenChatProtocol protoco
     if (protocol == QwenChatProtocol::Qwen4 && !(tight && standalone && control && data))
         throw std::invalid_argument("Qwen4 tokenizer requires tight thinking, standalone tool "
                                     "turns, and Qwen4 segment markers");
-    if (protocol == QwenChatProtocol::Legacy && (control || data || (tight && standalone)))
-        throw std::invalid_argument("legacy tokenizer cannot use a Qwen4 chat template");
+    if (protocol == QwenChatProtocol::Qwen3 && (control || data || (tight && standalone)))
+        throw std::invalid_argument("Qwen3 tokenizer cannot use a Qwen4 chat template");
 }
 
-// Legacy results carry no IDs on the model side. Keep protocol input items and
+// Qwen3 results carry no IDs on the model side. Keep protocol input items and
 // Qwen4 media indices in wire order (the Qwen4 template sorts by call ID itself).
 std::vector<std::size_t> prompt_order(const protocol::CanonicalRequest& request, bool qwen4) {
     const auto& messages = request.messages;
@@ -473,7 +439,6 @@ public:
                                   const PrepareOptions& options) const override {
         PreparedPrompt pp;
         const bool qwen4 = protocol_ == QwenChatProtocol::Qwen4;
-        pp.chat_protocol = protocol_;
         pp.namespace_id = cfg_.cache_namespace_id;
         pp.constraint   = request.constraint;
         const SamplingPreset fallback_thinking{
@@ -925,7 +890,7 @@ public:
 
         const auto& body       = prepared ? prepared->constraint : request.constraint;
         const bool combined    = combined_json_tools(body, contract);
-        const auto protocol    = prepared ? prepared->chat_protocol : protocol_;
+        const auto protocol    = protocol_;
         std::string_view close = kThinkClose;
         if (starts_in_reasoning && (body || (contract && contract->constrained))) {
             close = prepared ? std::string_view(prepared->reasoning_close)
@@ -944,8 +909,7 @@ private:
         const auto level =
             std::max(cfg_.tool_strict_level,
                      request.tool_constraints.value_or(protocol::ToolStrictLevel::Function));
-        return select_tool_call_contract(build_tool_call_output_contract(request.tools),
-                                         request.tool_choice, level);
+        return prepare_tools(request, level);
     }
 
     json::MutDoc template_parameters(const protocol::CanonicalRequest& request) const {
@@ -1062,8 +1026,20 @@ private:
 
 } // namespace
 
-std::unique_ptr<TextFrontend> make_qwen_text_frontend(TextFrontendConfig cfg) {
-    return std::make_unique<QwenTextFrontend>(std::move(cfg));
+class QwenFactory final : public FrontendFactory {
+public:
+    std::string_view family_name() const noexcept override { return "qwen"; }
+    std::span<const std::string_view> visible_added_tokens(std::string_view config) const override {
+        if (models::qwen::is_qwen4_protocol(config)) return models::qwen::kVisibleMarkers;
+        return {};
+    }
+    std::unique_ptr<TextFrontend> create(TextFrontendConfig cfg) const override {
+        return std::make_unique<QwenTextFrontend>(std::move(cfg));
+    }
+};
+
+std::unique_ptr<FrontendFactory> qwen_factory() {
+    return std::make_unique<QwenFactory>();
 }
 
 } // namespace ninfer::frontend

@@ -63,7 +63,7 @@ std::int32_t basic_arguments(xgrammar::GrammarBuilder& builder, const Contract::
                              xgrammar::StringDispatch& names, std::int32_t json_val) {
     std::vector<std::pair<std::string, std::int32_t>> cases;
     for (const auto& item : tool.parameters) {
-        if (valid_parameter_name(item.name) && item.encoding == Contract::Encoding::JsonValue) {
+        if (valid_parameter_name(item.name) && encoding(item) == Codec::JsonValue) {
             cases.emplace_back(item.name, json_val);
         }
     }
@@ -189,7 +189,7 @@ std::string build_cache_identity(const Contract& contract,
                 if (valid_parameter_name(param.name)) {
                     w.begin_arr();
                     w.val_str(param.name);
-                    w.val_i64(static_cast<std::int64_t>(param.encoding));
+                    w.val_i64(static_cast<std::int64_t>(encoding(param)));
                     w.end_arr();
                 }
             }
@@ -202,10 +202,17 @@ std::string build_cache_identity(const Contract& contract,
     return out;
 }
 
-} // namespace
+class QwenGrammar final : public FrontendGrammarCompiler {
+public:
+    QwenGrammar(text::GrammarCompiler& source, std::string_view config)
+        : FrontendGrammarCompiler(source), protocol_(detect_qwen_chat_protocol(config)) {}
+    std::unique_ptr<text::GrammarSession> compile(const PreparedPrompt& prepared) const override;
 
-std::unique_ptr<text::GrammarSession>
-compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& prepared) {
+private:
+    QwenChatProtocol protocol_;
+};
+
+std::unique_ptr<text::GrammarSession> QwenGrammar::compile(const PreparedPrompt& prepared) const {
     const auto& tc   = prepared.tool_contract;
     const auto& body = prepared.constraint;
 
@@ -236,7 +243,7 @@ compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& 
         }
     }
 
-    const std::string identity = build_cache_identity(*tc, body, prepared.chat_protocol);
+    const std::string identity = build_cache_identity(*tc, body, protocol_);
     const bool combined_body   = combined_json_tools(body, tc);
     auto state = tc->tools.empty()
                      ? nullptr
@@ -247,9 +254,16 @@ compile_frontend_grammar(text::GrammarCompiler& compiler, const PreparedPrompt& 
         identity,
         [&]() -> text::CompiledGrammarSpec {
             return text::detail::wrap_xgrammar(
-                build_qwen_tool_xgrammar(*tc, body, prepared.chat_protocol));
+                build_qwen_tool_xgrammar(*tc, body, protocol_));
         },
         prepared.reasoning_close, prepared.continuation, std::move(state));
+}
+
+} // namespace
+
+std::unique_ptr<FrontendGrammarCompiler> qwen_grammar(text::GrammarCompiler& compiler,
+                                                      std::string_view config) {
+    return std::make_unique<QwenGrammar>(compiler, config);
 }
 
 } // namespace ninfer::frontend

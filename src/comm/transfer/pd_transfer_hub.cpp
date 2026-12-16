@@ -1,4 +1,8 @@
 #include "ninfer/comm/transfer.h"
+#include "comm/transfer/staging_pool.h"
+#if NINFER_HAS_GPU
+#include "ninfer/core/device.h"
+#endif
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/log.h"
 
@@ -133,6 +137,8 @@ struct PdTransferHub::Impl {
     std::vector<std::string> inter_order;
 
     mutable std::mutex mu;
+    std::unique_ptr<PdStagingPool> pool;
+    bool prepared = false;
     std::vector<BackendSlot> slots;
     std::map<PeerTierKey, std::size_t> peer_backend_idx;
     std::map<PeerTierKey, std::vector<std::size_t>> pending_offer_backends;
@@ -226,9 +232,39 @@ PdTransferHub::PdTransferHub(PdTransferConfig config)
 
 PdTransferHub::~PdTransferHub() = default;
 
+void PdTransferHub::prepare_pools(int device_id) {
+    if (impl_->prepared) return;
+    const auto& cfg = impl_->cfg;
+    if (cfg.max_concurrent_staged_lanes > 16 || !cfg.max_inflight_ipc_transfers ||
+        !cfg.rdma_shared_cq_entries || !cfg.rdma_max_inflight_per_peer) {
+        throw std::invalid_argument("invalid PD concurrency or credit limit");
+    }
+    bool staging = false;
+    for (const auto& s : impl_->slots) {
+        staging |= s.name == "tcp" || s.name == "rdma_staged";
+    }
+    if (staging) {
+#if NINFER_HAS_GPU
+        const bool uma = device_memory_snapshot(device_id).shared_physical_memory;
+#else
+        constexpr bool uma = false;
+#endif
+        impl_->pool = std::make_unique<PdStagingPool>(cfg, device_id, uma);
+    }
+    for (const auto& s : impl_->slots) s.backend->prepare_pools(device_id, impl_->pool.get());
+    impl_->prepared = true;
+}
+
+std::size_t PdTransferHub::reserved_host_bytes() const noexcept {
+    std::size_t total = impl_->pool ? impl_->pool->bytes() : 0;
+    for (const auto& s : impl_->slots) total += s.backend->reserved_host_bytes();
+    return total;
+}
+
 void PdTransferHub::register_arenas(MemorySpan device_arena, MemorySpan host_arena,
                                     Hash128 logical_abi) {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    prepare_pools(std::max({0, device_arena.device_id, host_arena.device_id}));
     impl_->unregister_arenas_locked();
     impl_->registered_abi = logical_abi;
 

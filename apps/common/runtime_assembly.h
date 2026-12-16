@@ -74,6 +74,7 @@ build_multimodal_hook(model::ModelInstance& instance);
 
 // Unified serving configuration (single source of truth for TOML + CLI + --dry-run).
 struct ServeLaunchConfig {
+    bool pd_explicitly_disabled = false;
     serve::ServingConfig serving{};
     distributed::DistributedDriverConfig driver{};
     EngineRuntimeOverrides engine_overrides{};

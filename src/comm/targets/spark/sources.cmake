@@ -13,6 +13,7 @@ set(NINFER_COMM_TARGET_SOURCES
   pipeline_link.cpp
   local_dma_transfer.cpp
   transfer/pd_transfer_hub.cpp
+  transfer/staging_pool.cpp
   transfer/tcp_transfer.cpp
   transfer/direct_ipc_transfer.cpp
   transfer/rdma_transfer.cpp

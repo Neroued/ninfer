@@ -27,7 +27,7 @@ struct MemoryPolicyConfig {
     // Absent uses the device profile. An explicit zero disables the target.
     std::optional<std::size_t> device_headroom{};
     std::optional<std::size_t> host_headroom{};
-    std::size_t gpu_memory_budget = 0; // 0 = auto/unbounded; explicit total process GPU cap
+    std::size_t device_memory_budget = 0; // 0 = auto/unbounded; explicit total process GPU cap
 
     // L3 Unified Context Arena (Zone 3 Device) explicit cap (0 = auto fill remaining budget).
     std::size_t kv_cache_budget = 0;
@@ -98,7 +98,7 @@ struct NodeRankMemoryProposal {
     std::size_t tracked_device            = 0;
     std::size_t tracked_host              = 0;
     std::size_t shared_node_host          = 0;
-    std::size_t gpu_memory_budget         = 0;
+    std::size_t device_memory_budget         = 0;
     std::size_t kv_cache_budget           = 0;
     std::size_t min_zone3_device_bytes    = 0;
     std::size_t host_cache_budget         = 0;

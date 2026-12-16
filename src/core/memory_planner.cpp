@@ -116,7 +116,7 @@ void solve_device_pool(const DevicePool& pool, std::span<const NodeRankMemoryPro
         plan.graph_driver_reserve_bytes = r.graph_reserve;
         plan.comm_and_retained_device   = retained;
         const auto owned                = r.tracked_device + retained + pending_device_bytes(r);
-        const auto limit = r.gpu_memory_budget ? saturating_sub(r.gpu_memory_budget, owned)
+        const auto limit = r.device_memory_budget ? saturating_sub(r.device_memory_budget, owned)
                                                : std::numeric_limits<std::size_t>::max();
         if (!r.kv_cache_budget) {
             automatic.push_back({i, limit});
@@ -315,7 +315,7 @@ StartupMemoryPlanner::StartupMemoryPlanner(DeviceMemorySnapshot initial_snapshot
                   local_ranks_on_node
             : initial_.available_bytes();
     report_.requested_device_ceiling =
-        policy.gpu_memory_budget ? policy.gpu_memory_budget : available;
+        policy.device_memory_budget ? policy.device_memory_budget : available;
     report_.device_ceiling_bytes         = std::min(available, report_.requested_device_ceiling);
     report_.ceiling_clamped_by_available = report_.requested_device_ceiling > available;
 }
@@ -426,8 +426,8 @@ std::size_t StartupMemoryPlanner::available_device_for_optional(
     auto room = saturating_sub(saturating_sub(physical, fixed), min_zone3_device_bytes);
     room      = saturating_sub(
         room, page_table_bytes(min_zone3_device_bytes, profile_.zone3_page_table_overhead_ppm));
-    if (!policy_.gpu_memory_budget) return room;
-    const auto remaining_cap = saturating_sub(policy_.gpu_memory_budget, report_.tracked_device_total());
+    if (!policy_.device_memory_budget) return room;
+    const auto remaining_cap = saturating_sub(policy_.device_memory_budget, report_.tracked_device_total());
     return std::min(room, saturating_sub(saturating_sub(remaining_cap, fixed), min_zone3_device_bytes));
 }
 
@@ -473,7 +473,7 @@ StartupMemoryPlanner::propose_zone3(DeviceMemorySnapshot snapshot,
         .tracked_device         = report_.tracked_device_total() - report_.zone3_device_bytes,
         .tracked_host           = report_.tracked_host_total() - report_.zone3_host_bytes,
         .shared_node_host       = report_.shared_node_host_bytes,
-        .gpu_memory_budget      = policy_.gpu_memory_budget,
+        .device_memory_budget      = policy_.device_memory_budget,
         .kv_cache_budget        = policy_.kv_cache_budget,
         .min_zone3_device_bytes = req.min_zone3_device_bytes,
         .host_cache_budget      = policy_.host_cache_budget,
@@ -551,7 +551,7 @@ void StartupMemoryPlanner::audit(DeviceMemorySnapshot snapshot) {
                        growth / device_pool_ranks_;
     report_.process_device_usage = owned;
     report_.device_budget_overage =
-        policy_.gpu_memory_budget ? saturating_sub(owned, policy_.gpu_memory_budget) : 0U;
+        policy_.device_memory_budget ? saturating_sub(owned, policy_.device_memory_budget) : 0U;
     if (report_.device_headroom_shortfall) {
         log::warn("memory", "device_headroom_shortfall=" +
                                 std::to_string(report_.device_headroom_shortfall) + " bytes");
@@ -561,7 +561,7 @@ void StartupMemoryPlanner::audit(DeviceMemorySnapshot snapshot) {
                                 std::to_string(report_.host_headroom_shortfall) + " bytes");
     }
     if (report_.device_budget_overage) {
-        throw std::runtime_error("process GPU memory exceeds --gpu-memory-budget by " +
+        throw std::runtime_error("process GPU memory exceeds --device-memory-budget by " +
                                  std::to_string(report_.device_budget_overage) + " bytes, " +
                                  report_.format_summary());
     }

@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     try {
         if (!config_path.empty()) {
             const auto root = ninfer::config::ConfigNode::load_file(config_path);
-            constexpr std::array<std::string_view, 16> kAllowedRoot = {
+            constexpr std::array<std::string_view, 15> kAllowedRoot = {
                 "log_level",
                 "log_format",
                 "family",
@@ -114,7 +114,6 @@ int main(int argc, char** argv) {
                 "reconnect_base_ms",
                 "reconnect_max_ms",
                 "standby",
-                "http",
                 "server",
                 "workers",
             };
@@ -141,17 +140,14 @@ int main(int argc, char** argv) {
             if (root.bool_or("standby", false)) {
                 cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
             }
-            auto parse_http = [&](const ninfer::config::ConfigNode& tbl) {
-                constexpr std::array<std::string_view, 4> kAllowedHttp = {
-                    "host", "bind_host", "port", "io_threads"};
-                tbl.reject_unknown_keys(kAllowedHttp);
+            if (const auto tbl = root.table("server"); tbl.valid()) {
+                constexpr std::array<std::string_view, 3> kAllowedServer = {
+                    "host", "port", "io_threads"};
+                tbl.reject_unknown_keys(kAllowedServer);
                 cfg.http.bind_host = tbl.string_or("host", cfg.http.bind_host);
-                cfg.http.bind_host = tbl.string_or("bind_host", cfg.http.bind_host);
                 cfg.http.port      = static_cast<std::uint16_t>(tbl.u32_or("port", cfg.http.port));
                 cfg.http.io_threads = tbl.u32_or("io_threads", cfg.http.io_threads);
-            };
-            if (const auto http_tbl = root.table("http"); http_tbl.valid()) { parse_http(http_tbl); }
-            if (const auto srv_tbl = root.table("server"); srv_tbl.valid()) { parse_http(srv_tbl); }
+            }
             for (const auto& w : root.array_of_tables("workers")) {
                 constexpr std::array<std::string_view, 6> kAllowedWorker = {
                     "instance_id", "host", "port", "role", "model_id", "incarnation_epoch"};
@@ -203,6 +199,8 @@ int main(int argc, char** argv) {
                 dry_run = true;
             } else if (arg == "--worker" && i + 1 < argc) {
                 cli_worker_specs.push_back(argv[++i]);
+            } else {
+                throw std::invalid_argument("unknown or incomplete router argument: " + std::string(arg));
             }
         }
         for (const auto spec : cli_worker_specs) {
@@ -215,7 +213,7 @@ int main(int argc, char** argv) {
         if (dry_run) {
             std::fprintf(stdout,
                          "=== Effective ninfer-router Configuration ===\n"
-                         "  http:    %s:%u (io_threads=%u)\n"
+                         "  server:  %s:%u (io_threads=%u)\n"
                          "  model:   %s (family=%s, ha=%s, workers=%zu)\n",
                          cfg.http.bind_host.c_str(), cfg.http.port, cfg.http.io_threads,
                          cfg.model_id.c_str(), family.empty() ? "per-model" : family.c_str(),

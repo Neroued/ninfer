@@ -273,7 +273,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
     if (!has_ple && config.ngram_placement != model::NgramPlacement::Auto) {
         throw std::invalid_argument(
-            "Qwen4Instance: --ple-placement is not valid on a model without PLE tables");
+            "Qwen4Instance: --ngram-placement is not valid on a model without PLE tables");
     }
 
     if (config.memory.offload_moe_requested()) {

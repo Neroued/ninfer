@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -247,7 +248,7 @@ struct BenchCliOptions {
     std::vector<std::uint32_t> batches{1U};
     std::optional<bool> ignore_eos;
     double prefix_hit_ratio = 0.0;
-    std::uint32_t warmup    = 1U;
+    std::uint32_t warmup_rounds = 1U;
     std::uint32_t repeats   = 3U;
     bool profile_measured   = false;
     float temperature       = 0.0f;
@@ -272,8 +273,12 @@ void print_usage() {
                  "  --batch <csv>                             Batch sizes to sweep (default: 1)\n"
                  "  --ignore-eos <0|1>                        Default: 1 (synthetic), 0 (prompt/messages)\n"
                  "  --prefix-hit-ratio <f>                    Shared prefix ratio in [0.0, 1.0) (default: 0.0)\n"
-                 "  --warmup <N>                              Unmeasured warmup rounds per point (default: 1)\n"
-                 "  --model-warmup <0|1>                      Enable model graph/kernel startup warmup (default: 1)\n"
+                 "  --warmup-rounds <N>                       Unmeasured warmup rounds per point (default: 1)\n"
+                 "  --prefix-cache <0|1>                      Enable prefix caching (default: 1)\n"
+                 "  --linear-state-dtype <fp32|bf16>           Linear attention state precision (default: fp32)\n"
+                 "  --ngram-placement <auto|device|host|disk>  N-gram table placement (default: auto)\n"
+                 "  --rdma-hcas <csv>                         Comma-separated RDMA HCAs\n"
+                 "  --warmup <0|1|true|false>                 Enable model graph/kernel startup warmup (default: 1)\n"
                  "  --repeats <N>                             Measured rounds per point (default: 3)\n"
                  "  --profile-measured                        Gate cudaProfilerStart/Stop + NVTX on 1 single point\n"
                  "  --temperature <f> / --top-p <f> / --top-k <N> / --presence-penalty <f> / --seed <u64>\n"
@@ -282,7 +287,7 @@ void print_usage() {
                  "  --csv-out <path>                          Write summary CSV\n"
                  "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
                  "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
-                 "  --gpu-memory-budget <SZ>     Explicit process GPU memory ceiling\n"
+                 "  --device-memory-budget <SZ>  Explicit process device memory ceiling\n"
                  "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
                  "  (All standard ninfer-serve model/kv/speculative/graph/memory/parallel flags are supported.)\n");
 }
@@ -419,8 +424,8 @@ void write_json_report(const std::string& path, const ninfer::obs::BootReport& b
                   : (bopt.input_mode == InputMode::Prompt ? "prompt" : "messages"));
     w.key("prefix_hit_ratio");
     w.val_f64(bopt.prefix_hit_ratio);
-    w.key("warmup");
-    w.val_u64(bopt.warmup);
+    w.key("warmup_rounds");
+    w.val_u64(bopt.warmup_rounds);
     w.key("repeats");
     w.val_u64(bopt.repeats);
     w.key("profile_measured");
@@ -579,7 +584,7 @@ int main(int argc, char** argv) {
 
     std::string config_path;
     std::string deployment_path;
-    bool explicit_prefix_reuse = false;
+    bool cli_prefix_cache = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -618,16 +623,18 @@ int main(int argc, char** argv) {
                 }
                 return argv[++i];
             };
-            if (arg == "--warmup") {
-                bopt.warmup = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+            if (arg == "--warmup-rounds") {
+                const auto value = next();
+                const auto end = value.data() + value.size();
+                const auto [ptr, err] = std::from_chars(value.data(), end, bopt.warmup_rounds);
+                if (err != std::errc{} || ptr != end) {
+                    throw std::invalid_argument("--warmup-rounds expects a non-negative integer");
+                }
                 continue;
             }
-            if (arg == "--model-warmup") {
-                dcfg.rank0_options.enable_warmup = (std::stoi(std::string(next())) != 0);
-                continue;
-            }
-            if (arg == "--prefix-reuse") { explicit_prefix_reuse = true; }
-            if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
+            if (arg == "--prefix-cache") { cli_prefix_cache = true; }
+            if (ninfer::runtime::parse_model_load_cli_arg(
+                    i, argc, argv, dcfg.rank0_options, dcfg.deployment ? &*dcfg.deployment : nullptr)) {
                 if (arg == "--device") cli_device = true;
                 continue;
             }
@@ -655,10 +662,10 @@ int main(int argc, char** argv) {
             } else if (arg == "--batch") {
                 bopt.batches = parse_u32_csv(next());
             } else if (arg == "--ignore-eos") {
-                bopt.ignore_eos = (std::stoi(std::string(next())) != 0);
+                bopt.ignore_eos = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--prefix-hit-ratio") {
                 bopt.prefix_hit_ratio = std::stod(std::string(next()));
-                if (bopt.prefix_hit_ratio < 0.0 || bopt.prefix_hit_ratio >= 1.0) {
+                if (!(bopt.prefix_hit_ratio >= 0.0 && bopt.prefix_hit_ratio < 1.0)) {
                     throw std::invalid_argument("--prefix-hit-ratio must be in [0.0, 1.0)");
                 }
 
@@ -705,7 +712,7 @@ int main(int argc, char** argv) {
                 eng_overrides.min_pp_chunk_tokens =
                     static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--spec-adaptive") {
-                eng_overrides.spec_adaptive = (std::stoi(std::string(next())) != 0);
+                eng_overrides.spec_adaptive = ninfer::runtime::parse_bool_flag(arg, next());
             } else {
                 throw std::invalid_argument("unknown ninfer-bench argument: " + std::string(arg));
             }
@@ -721,8 +728,11 @@ int main(int argc, char** argv) {
                     "--profile-measured requires --repeats 1 and a single (prompt-tokens, batch) point");
             }
         }
-        if (bopt.prefix_hit_ratio > 0.0 && !explicit_prefix_reuse) {
-            dcfg.rank0_options.enable_prefix_cache = true;
+        // Cache defaults on. Only an explicit TOML or CLI setting can disable it.
+        if (bopt.prefix_hit_ratio > 0.0 && !dcfg.rank0_options.enable_prefix_cache) {
+            throw std::invalid_argument(
+                std::string("--prefix-hit-ratio > 0 conflicts with ") +
+                (cli_prefix_cache ? "--prefix-cache false" : "[engine] prefix_cache = false"));
         }
         if (!bopt.ignore_eos.has_value()) {
             bopt.ignore_eos = (bopt.input_mode == InputMode::Synthetic);
@@ -983,7 +993,7 @@ int main(int argc, char** argv) {
         std::vector<PointAggregate> results;
         for (std::uint32_t plen : bopt.prompt_tokens) {
             for (std::uint32_t bsz : bopt.batches) {
-                for (std::uint32_t w = 0; w < bopt.warmup; ++w) {
+                for (std::uint32_t w = 0; w < bopt.warmup_rounds; ++w) {
                     (void)run_wave(plen, bsz, /*measured=*/false, /*profile_this=*/false, w);
                 }
                 PointAggregate pt{};

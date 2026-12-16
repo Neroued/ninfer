@@ -55,7 +55,7 @@ void parse_node_fields(const config::ConfigNode& nt, NodeLaunchSpec& n, bool is_
         "node_id",       "domain_id",          "clique_id",  "host",
         "data_ip",       "control_port",       "ssh_user",   "ssh_port",
         "ssh_options",   "artifact",           "worker_binary", "env",
-        "roce_hcas",     "nccl_socket_ifname", "devices",    "gpus",
+        "rdma_hcas",     "nccl_socket_ifname", "devices",    "gpus",
         "numa_nodes",    "local",
     };
     nt.reject_unknown_keys(kAllowedNodeKeys);
@@ -88,7 +88,7 @@ void parse_node_fields(const config::ConfigNode& nt, NodeLaunchSpec& n, bool is_
     if (nt.contains("worker_binary")) {
         n.worker_binary = nt.string_or("worker_binary", n.worker_binary);
     }
-    if (nt.contains("roce_hcas")) { n.roce_hcas = nt.string_or("roce_hcas", n.roce_hcas); }
+    if (nt.contains("rdma_hcas")) { n.rdma_hcas = nt.string_or("rdma_hcas", n.rdma_hcas); }
     if (nt.contains("nccl_socket_ifname")) {
         n.nccl_socket_ifname = nt.string_or("nccl_socket_ifname", n.nccl_socket_ifname);
     }
@@ -241,7 +241,7 @@ std::string_view cluster_launcher_kind_name(ClusterLauncherKind kind) noexcept {
 
 std::vector<std::pair<std::string, std::string>> NodeLaunchSpec::effective_env() const {
     std::map<std::string, std::string> merged;
-    if (!roce_hcas.empty()) { merged["NINFER_ROCE_HCAS"] = roce_hcas; }
+    if (!rdma_hcas.empty()) { merged["NINFER_RDMA_HCAS"] = rdma_hcas; }
     if (!nccl_socket_ifname.empty()) { merged["NCCL_SOCKET_IFNAME"] = nccl_socket_ifname; }
     for (const auto& [k, v] : env) { merged[k] = v; }
     std::vector<std::pair<std::string, std::string>> out;

@@ -32,9 +32,9 @@ KvQuantKind parse_kv_quant_kind(std::string_view s) {
 }
 
 SpeculativeKind parse_speculative_kind(std::string_view s) {
-    if (s == "none" || s == "off" || s == "0" || s == "mtp0") return SpeculativeKind::None;
-    if (s == "mtp" || s == "mtp3") return SpeculativeKind::Mtp;
-    if (s == "dflash" || s == "dflash1" || s == "dflash2") return SpeculativeKind::DFlash;
+    if (s == "none") return SpeculativeKind::None;
+    if (s == "mtp") return SpeculativeKind::Mtp;
+    if (s == "dflash") return SpeculativeKind::DFlash;
     throw std::invalid_argument("unknown speculative mode: " + std::string(s));
 }
 

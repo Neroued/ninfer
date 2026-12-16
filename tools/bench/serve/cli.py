@@ -79,6 +79,7 @@ def _slugify(text: str) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python3 -m tools.bench.serve",
+        allow_abbrev=False,
         description="NInfer v2 native end-to-end serving benchmark suite (pure Python stdlib).",
     )
     p.add_argument("--profile", choices=("dev", "release"), default="dev")
@@ -102,8 +103,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="", help="Served model ID (auto-detected if omitted)")
     p.add_argument("--device", type=int, default=0, help="GPU device index (default: 0)")
     p.add_argument("--kv-quant", default="fp8", help="KV cache quantization (default: fp8)")
-    p.add_argument("--gdn-state-dtype", default="fp32", help="GDN recurrent state dtype (default: fp32)")
-    p.add_argument("--ple-placement", default="auto", help="PLE placement: auto|device|host|disk")
+    p.add_argument("--linear-state-dtype", default="fp32", choices=("fp32", "FP32", "bf16", "BF16"))
+    p.add_argument("--ngram-placement", default="auto", choices=("auto", "device", "host", "disk"))
     p.add_argument("--prefill-chunk", type=int, default=4096, help="Prefill chunk tokens (default: 4096)")
     p.add_argument("--max-batch", type=int, default=32, help="Server max-batch (default: 32)")
     p.add_argument(
@@ -129,9 +130,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("dedicated", "main"),
         help="Speculative proposal head (default: dedicated)",
     )
-    p.add_argument("--graph", type=int, choices=(0, 1), default=1, help="Enable CUDA Graph (default: 1)")
-    p.add_argument("--overlap", type=int, choices=(0, 1), default=1, help="Enable decode overlap (default: 1)")
-    p.add_argument("--gpu-memory-budget", help="Explicit process GPU memory ceiling")
+    bool_values = ("0", "1", "true", "false")
+    p.add_argument("--warmup", choices=bool_values, default="1")
+    p.add_argument("--graph", choices=bool_values, default="1", help="Enable CUDA Graph (default: 1)")
+    p.add_argument("--overlap", choices=bool_values, default="1", help="Enable decode overlap (default: 1)")
+    p.add_argument("--device-memory-budget", help="Explicit process device memory ceiling")
     p.add_argument(
         "--device-headroom",
         default="auto",
@@ -227,7 +230,7 @@ def _build_serve_cmd(
     *,
     port: int,
     speculative: str,
-    prefix_reuse: int,
+    prefix_cache: int,
     max_context: str,
 ) -> list[str]:
     cmd = [
@@ -242,10 +245,10 @@ def _build_serve_cmd(
         str(args.device),
         "--kv-quant",
         str(args.kv_quant),
-        "--gdn-state-dtype",
-        str(args.gdn_state_dtype),
-        "--ple-placement",
-        str(args.ple_placement),
+        "--linear-state-dtype",
+        str(args.linear_state_dtype),
+        "--ngram-placement",
+        str(args.ngram_placement),
         "--prefill-chunk",
         str(args.prefill_chunk),
         "--max-batch",
@@ -254,8 +257,10 @@ def _build_serve_cmd(
         str(max_context),
         "--speculative",
         str(speculative),
-        "--prefix-reuse",
-        str(prefix_reuse),
+        "--prefix-cache",
+        str(prefix_cache),
+        "--warmup",
+        args.warmup,
         "--graph",
         str(args.graph),
         "--overlap",
@@ -267,8 +272,8 @@ def _build_serve_cmd(
         "--status-interval",
         "0",
     ]
-    if args.gpu_memory_budget is not None:
-        cmd.extend(["--gpu-memory-budget", args.gpu_memory_budget])
+    if args.device_memory_budget is not None:
+        cmd.extend(["--device-memory-budget", args.device_memory_budget])
     if args.model:
         cmd.extend(["--model", str(args.model)])
     if speculative != "none":
@@ -379,14 +384,14 @@ async def _run_managed(
     need_group2 = "agentic" in suites_req
     need_group3 = run_ctx_spec or ("saturation" in suites_req)
 
-    # Group 1: MTP0 (speculative=none, prefix_reuse=0) -> context(mtp0) + batch(mtp0)
+    # Group 1: MTP0 (speculative=none, prefix_cache=0) -> context(mtp0) + batch(mtp0)
     if need_group1:
         port = pick_free_port()
         cmd = _build_serve_cmd(
             args,
             port=port,
             speculative="none",
-            prefix_reuse=0,
+            prefix_cache=0,
             max_context=args.max_context,
         )
         manifest["server_commands"]["mtp0"] = cmd
@@ -427,14 +432,14 @@ async def _run_managed(
                     timeout_s=args.request_timeout_s,
                 )
 
-    # Group 2: Speculative (or none) Agentic instance (prefix_reuse=1) -> agentic
+    # Group 2: Speculative (or none) Agentic instance (prefix_cache=1) -> agentic
     if need_group2:
         port = pick_free_port()
         cmd = _build_serve_cmd(
             args,
             port=port,
             speculative=args.speculative,
-            prefix_reuse=1,
+            prefix_cache=1,
             max_context=args.agentic_max_context,
         )
         manifest["server_commands"]["spec_agentic"] = cmd
@@ -463,14 +468,14 @@ async def _run_managed(
                 timeout_s=args.request_timeout_s,
             )
 
-    # Group 3: Speculative Peak & Long-Context instance (prefix_reuse=0) -> context(spec) + saturation
+    # Group 3: Speculative Peak & Long-Context instance (prefix_cache=0) -> context(spec) + saturation
     if need_group3:
         port = pick_free_port()
         cmd = _build_serve_cmd(
             args,
             port=port,
             speculative=args.speculative,
-            prefix_reuse=0,
+            prefix_cache=0,
             max_context=args.max_context,
         )
         manifest["server_commands"]["spec_peak"] = cmd

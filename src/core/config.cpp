@@ -229,7 +229,7 @@ std::optional<bool> ConfigNode::try_bool(std::string_view key) const {
     if (!impl_) return std::nullopt;
     const auto* n = impl_->find(key);
     if (!n) return std::nullopt;
-    if (const auto v = n->value<bool>()) return *v;
+    if (const auto v = n->value_exact<bool>()) return *v;
     throw ConfigError("expected boolean for key '" + impl_->full_key(key) + "'",
                       impl_->full_key(key));
 }

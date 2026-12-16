@@ -39,7 +39,7 @@ void publish_context_capacity(State& st) {
     auto& desc                           = st.runtime_desc;
     desc.model_spec.context_schema       = st.ctx_layout.compiled;
     desc.model_spec.max_context_tokens   = st.effective_max_context_tokens;
-    desc.zone3_device_bytes              = st.zone3_device_arena.size();
+    desc.context_device_bytes              = st.zone3_device_arena.size();
     desc.effective_max_context_tokens    = st.effective_max_context_tokens;
     desc.kv_capacity_tokens_peak         = st.capacity_summary.kv_capacity_tokens_peak;
     desc.kv_capacity_tokens_at_max_batch = st.capacity_summary.kv_capacity_tokens_at_max_batch;

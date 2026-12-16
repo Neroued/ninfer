@@ -68,7 +68,7 @@ node_id = 0
 clique_id = 0
 host = "192.168.1.50"
 data_ip = "192.168.100.50"
-roce_hcas = "rocep1s0f0,roceP2p1s0f0"
+rdma_hcas = "rocep1s0f0,roceP2p1s0f0"
 devices = ["0"]
 local = true
 
@@ -77,7 +77,7 @@ node_id = 1
 clique_id = 1
 host = "192.168.1.51"
 data_ip = "192.168.100.51"
-roce_hcas = "rocep1s0f0,roceP2p1s0f0"
+rdma_hcas = "rocep1s0f0,roceP2p1s0f0"
 devices = ["0"]
 local = false
 )";
@@ -86,7 +86,14 @@ local = false
     CHECK(cfg.master_host == "192.168.100.50");
     CHECK(cfg.comm_policy.mode == comm::CommSelectionMode::Explicit);
     CHECK(cfg.comm_policy.backend_name == "roce_verbs");
-    CHECK(cfg.nodes.size() == 2);
+    REQUIRE(cfg.nodes.size() == 2);
+    auto node = cfg.nodes[1];
+    const auto csv = node.effective_env();
+    const std::pair<std::string, std::string> expected{"NINFER_RDMA_HCAS", "rocep1s0f0,roceP2p1s0f0"};
+    CHECK(std::find(csv.begin(), csv.end(), expected) != csv.end());
+    node.env.emplace_back("NINFER_RDMA_HCAS", "override");
+    const auto overridden = node.effective_env();
+    CHECK(std::find(overridden.begin(), overridden.end(), expected) == overridden.end());
 
     const auto topo = build_deployment_topology(cfg);
     CHECK(topo.world_size() == 2);
@@ -851,6 +858,12 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     using model::NgramPlacement;
     using model::ProposalHeadMode;
     WorkerRuntimeSpec spec{};
+    spec.model_options.linear_state_dtype = DType::BF16;
+    spec.model_options.enable_prefix_cache = false;
+    spec.model_options.enable_warmup = false;
+    spec.model_options.memory.device_memory_budget = 1U << 30;
+    spec.model_options.memory.vision_memory_budget = 1U << 20;
+    spec.model_options.pd_transfer.rdma_hcas = {"hca0", "hca1"};
     for (const auto head : {ProposalHeadMode::Dedicated, ProposalHeadMode::Main}) {
         for (const auto placement :
              {NgramPlacement::Auto, NgramPlacement::Device, NgramPlacement::Host, NgramPlacement::Disk}) {
@@ -868,8 +881,14 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
                 REQUIRE(it + 1 != args.end());
                 CHECK(*(it + 1) == expected);
             };
+            check_flag("--linear-state-dtype", "bf16");
+            check_flag("--warmup", "0");
+            check_flag("--prefix-cache", "0");
+            check_flag("--device-memory-budget", "1073741824");
+            check_flag("--vision-memory-budget", "1048576");
+            check_flag("--rdma-hcas", "hca0,hca1");
             check_flag("--proposal-head", model::proposal_head_mode_name(head));
-            check_flag("--ple-placement", model::ngram_placement_name(placement));
+            check_flag("--ngram-placement", model::ngram_placement_name(placement));
         }
     }
 
@@ -894,6 +913,10 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 
+    spec.model_options.linear_state_dtype = DType::FP16;
+    bytes = encode_worker_runtime_spec(spec);
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
+    spec.model_options.linear_state_dtype = DType::BF16;
     spec.model_options.proposal_head = static_cast<ProposalHeadMode>(2);
     bytes                            = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);

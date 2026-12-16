@@ -82,7 +82,7 @@ struct ServeLaunchConfig {
     bool dry_run           = false;
 };
 
-// Parses unified serve.toml ([server]/[http], [model], [engine], [frontend], [parallel],
+// Parses unified serve.toml ([server], [model], [engine], [frontend], [parallel],
 // [cluster], [node_defaults], [[nodes]], optional topology_file) with strict unknown-key checks.
 void parse_serve_toml(std::string_view toml_text, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir = {});
@@ -92,9 +92,12 @@ void load_serve_toml(const std::filesystem::path& path, ServeLaunchConfig& out);
 [[nodiscard]] std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                                                           const model::ExecutionTopology& topo);
 
-// Shared CLI parser for model/parallel flags across ninfer-serve and ninfer-worker.
+[[nodiscard]] bool parse_bool_flag(std::string_view flag, std::string_view value);
+
+// Shared CLI parser for serve, bench and worker model/parallel flags.
 // Returns true if argv[i] (and its argument) was consumed.
 [[nodiscard]] bool parse_model_load_cli_arg(int& i, int argc, char** argv,
-                                            model::ModelLoadOptions& opt);
+                                            model::ModelLoadOptions& opt,
+                                            distributed::DeploymentConfig* deployment = nullptr);
 
 } // namespace ninfer::runtime

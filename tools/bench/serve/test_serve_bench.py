@@ -413,6 +413,20 @@ class _MockNInferServer:
 
 
 class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
+    def test_model_options(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args([
+            "--linear-state-dtype", "BF16", "--ngram-placement", "disk",
+            "--device-memory-budget", "10GiB", "--warmup", "false",
+        ])
+        self.assertEqual(args.linear_state_dtype, "BF16")
+        self.assertEqual(args.ngram_placement, "disk")
+        self.assertEqual(args.device_memory_budget, "10GiB")
+        self.assertEqual(args.warmup, "false")
+        for flag, value in (("--linear-state-dtype", "fp16"), ("--warmup", "2")):
+            with self.assertRaises(SystemExit):
+                parser.parse_args([flag, value])
+
     def test_proposal_head_modes(self) -> None:
         parser = build_arg_parser()
         self.assertEqual(parser.parse_args([]).proposal_head, "dedicated")

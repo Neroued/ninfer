@@ -147,7 +147,7 @@ std::vector<std::byte> encode_node_memory_proposal(const NodeRankMemoryProposal&
     append_le(bytes, p.tracked_device);
     append_le(bytes, p.tracked_host);
     append_le(bytes, p.shared_node_host);
-    append_le(bytes, p.gpu_memory_budget);
+    append_le(bytes, p.device_memory_budget);
     append_le(bytes, p.kv_cache_budget);
     append_le(bytes, p.min_zone3_device_bytes);
     append_le(bytes, p.host_cache_budget);
@@ -174,7 +174,7 @@ NodeRankMemoryProposal decode_node_memory_proposal(std::span<const std::byte> by
     p.tracked_device          = take_le(bytes);
     p.tracked_host            = take_le(bytes);
     p.shared_node_host        = take_le(bytes);
-    p.gpu_memory_budget       = take_le(bytes);
+    p.device_memory_budget       = take_le(bytes);
     p.kv_cache_budget         = take_le(bytes);
     p.min_zone3_device_bytes  = take_le(bytes);
     p.host_cache_budget       = take_le(bytes);

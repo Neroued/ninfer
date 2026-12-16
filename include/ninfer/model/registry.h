@@ -61,7 +61,7 @@ struct ModelLoadOptions {
     RankId rank                        = 0;
     KvQuantKind kv_quant               = KvQuantKind::Int8G64;
     DType linear_state_dtype              = DType::FP32;
-    // 0 = auto: min(model.max_position_embeddings, single-sequence physical Zone 3 capacity).
+    // 0 = auto: min(model.max_position_embeddings, single-sequence physical context capacity).
     std::uint32_t max_context_tokens   = 0;
     std::uint32_t max_batch_size       = 64;
     std::uint32_t max_prefill_tokens   = 1024;
@@ -108,13 +108,13 @@ struct ModelRuntimeDescriptor {
     std::size_t weight_arena_bytes      = 0;
     std::size_t workspace_arena_bytes   = 0;
     std::size_t vision_output_bytes     = 0;
-    std::size_t zone3_device_bytes      = 0;
-    std::size_t zone3_host_bytes        = 0;
+    std::size_t context_device_bytes    = 0;
+    std::size_t context_host_bytes      = 0;
     bool shared_physical_memory         = false;
     std::uint32_t max_active_seqs                 = 64;
     std::uint32_t max_prefill_tokens              = 1024;
     std::uint32_t effective_max_context_tokens    = 0;
-    // Honest Unified Pool capacity views (L3 shares Zone 3 dynamically between KV and State).
+    // Honest Unified Pool capacity views (L3 shares the context arena dynamically between KV and State).
     std::uint32_t kv_capacity_tokens_peak         = 0;
     std::uint32_t kv_capacity_tokens_at_max_batch = 0;
     std::uint32_t max_state_slots_peak            = 0;

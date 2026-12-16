@@ -25,10 +25,21 @@
 #include <vector>
 
 namespace ninfer::runtime {
+
+bool parse_bool_flag(std::string_view flag, std::string_view value) {
+    if (value == "1" || value == "true") return true;
+    if (value == "0" || value == "false") return false;
+    throw std::invalid_argument(std::string(flag) + " expects 0, 1, true or false, got '" +
+                                std::string(value) + "'");
+}
+
 namespace {
 
-bool parse_bool_flag(std::string_view v) {
-    return v == "1" || v == "true" || v == "on" || v == "yes";
+DType parse_linear_state_dtype(std::string_view value) {
+    if (value == "bf16" || value == "BF16") return DType::BF16;
+    if (value == "fp32" || value == "FP32") return DType::FP32;
+    throw std::invalid_argument("linear_state_dtype expects fp32 or bf16, got '" +
+                                std::string(value) + "'");
 }
 
 std::vector<model::StageLayerRange> parse_stage_layers(std::string_view s) {
@@ -159,8 +170,8 @@ engine::EngineConfig build_engine_config(model::ModelInstance& instance,
     eng.model_spec            = desc.model_spec;
 
     const auto& rid                           = desc.topology.rank(desc.rank);
-    eng.context_config.device_arena_bytes     = desc.zone3_device_bytes;
-    eng.context_config.host_arena_bytes       = desc.zone3_host_bytes;
+    eng.context_config.device_arena_bytes     = desc.context_device_bytes;
+    eng.context_config.host_arena_bytes       = desc.context_host_bytes;
     eng.context_config.shared_physical_memory = desc.shared_physical_memory;
     eng.context_config.max_active_seqs        = desc.max_active_seqs;
     eng.context_config.cp_rank                = rid.kv_cp.rank;
@@ -285,7 +296,8 @@ build_multimodal_hook(model::ModelInstance& instance) {
     };
 }
 
-bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOptions& opt) {
+bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOptions& opt,
+                              distributed::DeploymentConfig* deployment) {
     const std::string_view arg = argv[i];
     auto next                  = [&]() -> std::string_view {
         if (i + 1 >= argc) { throw std::invalid_argument("missing value for " + std::string(arg)); }
@@ -307,13 +319,12 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.device_id = std::stoi(std::string(next()));
         return true;
     }
-    if (arg == "--kv-quant" || arg == "--kv-dtype") {
+    if (arg == "--kv-quant") {
         opt.kv_quant = model::parse_kv_quant_kind(next());
         return true;
     }
-    if (arg == "--gdn-state-dtype") {
-        const auto s        = next();
-        opt.linear_state_dtype = (s == "bf16" || s == "BF16") ? DType::BF16 : DType::FP32;
+    if (arg == "--linear-state-dtype") {
+        opt.linear_state_dtype = parse_linear_state_dtype(next());
         return true;
     }
     auto is_auto_tok = [](std::string_view v) {
@@ -346,33 +357,33 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.proposal_head = model::parse_proposal_head_mode(next());
         return true;
     }
-    if (arg == "--ple-placement") {
+    if (arg == "--ngram-placement") {
         opt.ngram_placement = model::parse_ngram_placement(next());
         return true;
     }
     if (arg == "--vision") {
-        opt.enable_vision = parse_bool_flag(next());
+        opt.enable_vision = parse_bool_flag(arg, next());
         return true;
     }
-    if (arg == "--graph" || arg == "--cuda-graph") {
-        opt.enable_graph = parse_bool_flag(next());
+    if (arg == "--graph") {
+        opt.enable_graph = parse_bool_flag(arg, next());
         return true;
     }
     if (arg == "--warmup") {
-        opt.enable_warmup = parse_bool_flag(next());
+        opt.enable_warmup = parse_bool_flag(arg, next());
         return true;
     }
-    if (arg == "--prefix-reuse" || arg == "--prefix-cache") {
-        opt.enable_prefix_cache = parse_bool_flag(next());
+    if (arg == "--prefix-cache") {
+        opt.enable_prefix_cache = parse_bool_flag(arg, next());
         return true;
     }
     if (arg == "--overlap") {
-        opt.enable_decode_overlap = parse_bool_flag(next());
+        opt.enable_decode_overlap = parse_bool_flag(arg, next());
         return true;
     }
     if (arg == "--gpu-memory-utilization") {
         throw std::invalid_argument(
-            "--gpu-memory-utilization was removed; use --device-headroom or --gpu-memory-budget");
+            "--gpu-memory-utilization was removed; use --device-headroom or --device-memory-budget");
     }
     if (arg == "--host-memory-reserve") {
         throw std::invalid_argument("--host-memory-reserve was removed; use --host-headroom");
@@ -385,8 +396,8 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         target = is_auto_tok(v) ? std::nullopt : std::optional{config::parse_byte_size(v)};
         return true;
     }
-    if (arg == "--gpu-memory-budget") {
-        opt.memory.gpu_memory_budget = config::parse_byte_size(next());
+    if (arg == "--device-memory-budget") {
+        opt.memory.device_memory_budget = config::parse_byte_size(next());
         return true;
     }
     if (arg == "--kv-cache-budget") {
@@ -535,9 +546,23 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.parallel.stage_layers = parse_stage_layers(next());
         return true;
     }
-    if (arg == "--rdma-dev") {
-        const std::string devs(next());
-        ::setenv("NINFER_ROCE_HCAS", devs.c_str(), 1);
+    if (arg == "--rdma-hcas") {
+        const std::string csv(next());
+        auto& hcas = opt.pd_transfer.rdma_hcas;
+        hcas.clear();
+        for (std::size_t pos = 0;;) {
+            const auto end = csv.find(',', pos);
+            const auto name = csv.substr(pos, end - pos);
+            if (name.empty()) throw std::invalid_argument("--rdma-hcas expects a list of HCA names");
+            hcas.push_back(name);
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        ::setenv("NINFER_RDMA_HCAS", csv.c_str(), 1);
+        if (deployment) {
+            deployment->node_defaults.rdma_hcas = csv;
+            for (auto& node : deployment->nodes) node.rdma_hcas = csv;
+        }
         return true;
     }
     return false;
@@ -578,10 +603,10 @@ protocol::ToolStrictLevel parse_tool_strict_str(std::string_view lvl) {
 
 void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir) {
-    constexpr std::array<std::string_view, 23> kAllowedRoot = {
+    constexpr std::array<std::string_view, 22> kAllowedRoot = {
         "topology_file", "log_level",           "log_format", "family",
         "instance_id",   "numeric_instance_id", "model_id",   "frontend_threads",
-        "artifact",      "role",                "server",     "http",
+        "artifact",      "role",                "server",
         "model",         "memory",              "engine",     "frontend",
         "parallel",      "cluster",             "node_defaults", "nodes",
         "comm_backend",  "pd",                  "observability",
@@ -619,19 +644,15 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             parse_serving_role_str(root.string_or("role", "unified"));
     }
 
-    // [http] / [server]
-    auto parse_server_table = [&](const config::ConfigNode& tbl) {
-        constexpr std::array<std::string_view, 10> kAllowedServer = {
-            "host",        "bind_host",           "port",     "io_threads",
+    if (const auto tbl = root.table("server"); tbl.valid()) {
+        constexpr std::array<std::string_view, 9> kAllowedServer = {
+            "host",                               "port",     "io_threads",
             "frontend_threads", "role",           "instance_id", "numeric_instance_id",
             "log_level",   "family",
         };
         tbl.reject_unknown_keys(kAllowedServer);
         if (tbl.contains("host")) {
             out.serving.http.bind_host = tbl.string_or("host", out.serving.http.bind_host);
-        }
-        if (tbl.contains("bind_host")) {
-            out.serving.http.bind_host = tbl.string_or("bind_host", out.serving.http.bind_host);
         }
         if (tbl.contains("port")) {
             out.serving.http.port =
@@ -661,17 +682,15 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         if (tbl.contains("family")) {
             out.family_override = tbl.string_or("family", out.family_override);
         }
-    };
-    if (const auto ht = root.table("http"); ht.valid()) { parse_server_table(ht); }
-    if (const auto st = root.table("server"); st.valid()) { parse_server_table(st); }
+    }
 
     // [model]
     if (const auto mt = root.table("model"); mt.valid()) {
         constexpr std::array<std::string_view, 15> kAllowedModel = {
             "artifact",        "model_id",           "device",              "kv_quant",
-            "gdn_state_dtype", "speculative",        "draft_tokens",        "proposal_head",
+            "linear_state_dtype", "speculative",        "draft_tokens",        "proposal_head",
             "vision",          "comm_backend",       "moe_backend",         "moe_decode_backend",
-            "moe_prefill_backend", "ep_wire",        "ple_placement",
+            "moe_prefill_backend", "ep_wire",        "ngram_placement",
         };
         mt.reject_unknown_keys(kAllowedModel);
         auto& o = out.driver.rank0_options;
@@ -686,9 +705,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         if (mt.contains("kv_quant")) {
             o.kv_quant = model::parse_kv_quant_kind(mt.string_or("kv_quant", "int8"));
         }
-        if (mt.contains("gdn_state_dtype")) {
-            const auto ds     = mt.string_or("gdn_state_dtype", "fp32");
-            o.linear_state_dtype = (ds == "bf16" || ds == "BF16") ? DType::BF16 : DType::FP32;
+        if (mt.contains("linear_state_dtype")) {
+            o.linear_state_dtype = parse_linear_state_dtype(mt.string_or("linear_state_dtype", ""));
         }
         if (mt.contains("speculative")) {
             o.speculative = model::parse_speculative_kind(mt.string_or("speculative", "none"));
@@ -700,8 +718,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             o.proposal_head =
                 model::parse_proposal_head_mode(mt.string_or("proposal_head", "dedicated"));
         }
-        if (mt.contains("ple_placement")) {
-            o.ngram_placement = model::parse_ngram_placement(mt.string_or("ple_placement", "auto"));
+        if (mt.contains("ngram_placement")) {
+            o.ngram_placement = model::parse_ngram_placement(mt.string_or("ngram_placement", "auto"));
         }
         if (mt.contains("vision")) { o.enable_vision = mt.bool_or("vision", o.enable_vision); }
         if (mt.contains("comm_backend")) {
@@ -724,8 +742,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
     // [memory]
     if (const auto mem = root.table("memory"); mem.valid()) {
         constexpr std::array<std::string_view, 9> kAllowedMemory = {
-            "device_headroom", "gpu_budget",   "kv_cache_budget", "min_kv_tokens",
-            "host_cache_budget", "host_headroom", "expert_cache",  "vision_budget",
+            "device_headroom", "device_memory_budget",   "kv_cache_budget", "min_kv_tokens",
+            "host_cache_budget", "host_headroom", "expert_cache",  "vision_memory_budget",
             "media_cache",
         };
         mem.reject_unknown_keys(kAllowedMemory);
@@ -738,8 +756,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         read_optional("device_headroom", m.device_headroom);
         read_optional("host_headroom", m.host_headroom);
         read_optional("media_cache", m.media_cache_bytes);
-        if (mem.contains("gpu_budget")) {
-            m.gpu_memory_budget = mem.bytes_or("gpu_budget", m.gpu_memory_budget);
+        if (mem.contains("device_memory_budget")) {
+            m.device_memory_budget = mem.bytes_or("device_memory_budget", m.device_memory_budget);
         }
         if (mem.contains("kv_cache_budget")) {
             m.kv_cache_budget = mem.bytes_or("kv_cache_budget", m.kv_cache_budget);
@@ -765,8 +783,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                 m.expert_cache_budget = mem.bytes_or("expert_cache", m.expert_cache_budget);
             }
         }
-        if (mem.contains("vision_budget")) {
-            m.vision_memory_budget = mem.bytes_or("vision_budget", m.vision_memory_budget);
+        if (mem.contains("vision_memory_budget")) {
+            m.vision_memory_budget = mem.bytes_or("vision_memory_budget", m.vision_memory_budget);
         }
     }
 
@@ -980,13 +998,15 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                                     : "unified"))
         << "  log_level=" << cfg.log_level << "\n";
     oss << "  model:    id=" << cfg.serving.model_id << "  artifact=" << o.artifact_path << "\n";
-    oss << "  quant:    kv=" << model::kv_quant_kind_name(o.kv_quant)
-        << "  gdn_state=" << (o.linear_state_dtype == DType::BF16 ? "bf16" : "fp32")
-        << "  spec=" << model::speculative_kind_name(o.speculative) << "(K=" << o.draft_tokens
+    oss << "  quant:    kv_quant=" << model::kv_quant_kind_name(o.kv_quant)
+        << "  linear_state_dtype=" << (o.linear_state_dtype == DType::BF16 ? "bf16" : "fp32")
+        << "  ngram_placement=" << model::ngram_placement_name(o.ngram_placement)
+        << "  proposal_head=" << model::proposal_head_mode_name(o.proposal_head)
+        << "  speculative=" << model::speculative_kind_name(o.speculative) << "(K=" << o.draft_tokens
         << ")"
         << "  vision=" << (o.enable_vision ? "on" : "off") << "\n";
     oss << "  engine:   max_batch=" << o.max_batch_size
-        << "  max_ctx="
+        << "  max_context="
         << (o.max_context_tokens == 0U ? std::string("auto") : std::to_string(o.max_context_tokens))
         << "  prefill_chunk=" << o.max_prefill_tokens
         << "  min_pp_chunk=" << cfg.engine_overrides.min_pp_chunk_tokens
@@ -1002,8 +1022,8 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
     };
     oss << "  memory:   device_headroom=" << format_optional(m.device_headroom)
         << "  host_headroom=" << format_optional(m.host_headroom)
-        << "  gpu_budget="
-        << (m.gpu_memory_budget > 0U ? (std::to_string(m.gpu_memory_budget >> 20) + "MiB") : std::string("auto"))
+        << "  device_memory_budget="
+        << (m.device_memory_budget > 0U ? (std::to_string(m.device_memory_budget >> 20) + "MiB") : std::string("auto"))
         << "  kv_cache_budget="
         << (m.kv_cache_budget > 0U ? (std::to_string(m.kv_cache_budget >> 20) + "MiB") : std::string("auto"))
         << "  min_kv_tokens=" << m.min_kv_tokens
@@ -1015,7 +1035,7 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << (m.expert_cache_auto ? std::string("auto")
                                 : (m.expert_cache_budget > 0U ? (std::to_string(m.expert_cache_budget >> 20) + "MiB")
                                                               : std::string("off")))
-        << "  vision_budget=" << format_optional(m.vision_memory_budget)
+        << "  vision_memory_budget=" << format_optional(m.vision_memory_budget)
         << "  media_cache=" << format_optional(m.media_cache_bytes) << "\n";
     if (topo.world_size() == 1) oss << "  device:   " << topo.rank(0).device_id << "\n";
     oss << "  parallel: world=" << topo.world_size() << "  dp=" << p.dp_size
@@ -1023,6 +1043,14 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << " adp=" << p.adp_size << " dcp=" << p.dcp_size << " sp=" << p.sp_size
         << " ep=" << p.ep_size << " etp=" << p.etp_size << " vocab_tp=" << p.vocab_tp_size
         << "  comm=" << o.comm_backend << "  moe=" << o.moe_backend << "\n";
+    if (!o.pd_transfer.rdma_hcas.empty()) {
+        oss << "  pd:       rdma_hcas=";
+        for (std::size_t i = 0; i < o.pd_transfer.rdma_hcas.size(); ++i) {
+            if (i) oss << ",";
+            oss << o.pd_transfer.rdma_hcas[i];
+        }
+        oss << "\n";
+    }
     if (!p.stage_layers.empty()) {
         oss << "  stages:   ";
         for (std::size_t i = 0; i < p.stage_layers.size(); ++i) {

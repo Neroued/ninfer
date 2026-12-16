@@ -210,7 +210,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u8(buf, o.enable_prefix_cache ? 1U : 0U);
     append_u8(buf, o.enable_decode_overlap ? 1U : 0U);
     append_optional_size(buf, o.memory.device_headroom);
-    append_u64(buf, static_cast<std::uint64_t>(o.memory.gpu_memory_budget));
+    append_u64(buf, static_cast<std::uint64_t>(o.memory.device_memory_budget));
     append_u64(buf, static_cast<std::uint64_t>(o.memory.kv_cache_budget));
     append_u32(buf, o.memory.min_kv_tokens);
     append_u8(buf, o.memory.host_cache_auto ? 1U : 0U);
@@ -293,7 +293,10 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.artifact_path            = read_str(bytes, pos);
     o.model_id                 = read_str(bytes, pos);
     o.kv_quant                 = static_cast<model::KvQuantKind>(read_u8(bytes, pos));
-    o.linear_state_dtype          = static_cast<DType>(read_u8(bytes, pos));
+    o.linear_state_dtype       = static_cast<DType>(read_u8(bytes, pos));
+    if (o.linear_state_dtype != DType::FP32 && o.linear_state_dtype != DType::BF16) {
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid linear_state_dtype");
+    }
     o.max_context_tokens          = read_u32(bytes, pos);
     o.max_batch_size              = read_u32(bytes, pos);
     o.max_prefill_tokens          = read_u32(bytes, pos);
@@ -309,19 +312,24 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     }
     o.proposal_head               = static_cast<model::ProposalHeadMode>(proposal_head);
     o.ngram_placement               = static_cast<model::NgramPlacement>(ngram_placement);
-    o.enable_vision               = (read_u8(bytes, pos) != 0U);
-    o.enable_graph                = (read_u8(bytes, pos) != 0U);
-    o.enable_warmup               = (read_u8(bytes, pos) != 0U);
-    o.enable_prefix_cache         = (read_u8(bytes, pos) != 0U);
-    o.enable_decode_overlap       = (read_u8(bytes, pos) != 0U);
+    const auto read_flag = [&]() {
+        const auto value = read_u8(bytes, pos);
+        if (value > 1U) throw std::invalid_argument("WorkerRuntimeSpec: invalid boolean");
+        return value != 0U;
+    };
+    o.enable_vision               = read_flag();
+    o.enable_graph                = read_flag();
+    o.enable_warmup               = read_flag();
+    o.enable_prefix_cache         = read_flag();
+    o.enable_decode_overlap       = read_flag();
     o.memory.device_headroom      = read_optional_size(bytes, pos);
-    o.memory.gpu_memory_budget    = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.memory.device_memory_budget    = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.kv_cache_budget      = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.min_kv_tokens        = read_u32(bytes, pos);
-    o.memory.host_cache_auto      = (read_u8(bytes, pos) != 0U);
+    o.memory.host_cache_auto      = read_flag();
     o.memory.host_cache_budget    = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.host_headroom        = read_optional_size(bytes, pos);
-    o.memory.expert_cache_auto    = (read_u8(bytes, pos) != 0U);
+    o.memory.expert_cache_auto    = read_flag();
     o.memory.expert_cache_budget  = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.vision_memory_budget = static_cast<std::size_t>(read_u64(bytes, pos));
     o.memory.media_cache_bytes    = read_optional_size(bytes, pos);
@@ -366,7 +374,7 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
         q.stage_layers[i].end   = read_u32(bytes, pos);
     }
     auto& pt                  = o.pd_transfer;
-    pt.enabled = read_u8(bytes, pos) != 0;
+    pt.enabled = read_flag();
     pt.pool_role = static_cast<model::PdPoolRole>(read_u8(bytes, pos));
     pt.transfer_backends      = read_str_vec(bytes, pos);
     pt.intra_node_backends    = read_str_vec(bytes, pos);
@@ -402,7 +410,7 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--artifact", opt.artifact_path);
     if (!opt.model_id.empty()) { push("--model", opt.model_id); }
     push("--kv-quant", std::string(model::kv_quant_kind_name(opt.kv_quant)));
-    push("--gdn-state-dtype", opt.linear_state_dtype == DType::BF16 ? "bf16" : "fp32");
+    push("--linear-state-dtype", opt.linear_state_dtype == DType::BF16 ? "bf16" : "fp32");
     push("--max-context",
          opt.max_context_tokens == 0U ? std::string("auto") : std::to_string(opt.max_context_tokens));
     push("--max-batch", std::to_string(opt.max_batch_size));
@@ -410,17 +418,25 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--speculative", std::string(model::speculative_kind_name(opt.speculative)));
     if (opt.draft_tokens > 0U) { push("--draft-tokens", std::to_string(opt.draft_tokens)); }
     push("--proposal-head", std::string(model::proposal_head_mode_name(opt.proposal_head)));
-    push("--ple-placement", std::string(model::ngram_placement_name(opt.ngram_placement)));
+    push("--ngram-placement", std::string(model::ngram_placement_name(opt.ngram_placement)));
+    if (!opt.pd_transfer.rdma_hcas.empty()) {
+        std::string csv;
+        for (const auto& name : opt.pd_transfer.rdma_hcas) {
+            if (!csv.empty()) csv += ',';
+            csv += name;
+        }
+        push("--rdma-hcas", csv);
+    }
     push("--vision", opt.enable_vision ? "1" : "0");
     push("--graph", opt.enable_graph ? "1" : "0");
     push("--warmup", opt.enable_warmup ? "1" : "0");
-    push("--prefix-reuse", opt.enable_prefix_cache ? "1" : "0");
+    push("--prefix-cache", opt.enable_prefix_cache ? "1" : "0");
     push("--overlap", opt.enable_decode_overlap ? "1" : "0");
     if (opt.memory.device_headroom.has_value()) {
         push("--device-headroom", std::to_string(*opt.memory.device_headroom));
     }
-    if (opt.memory.gpu_memory_budget > 0U) {
-        push("--gpu-memory-budget", std::to_string(opt.memory.gpu_memory_budget));
+    if (opt.memory.device_memory_budget > 0U) {
+        push("--device-memory-budget", std::to_string(opt.memory.device_memory_budget));
     }
     if (opt.memory.kv_cache_budget > 0U) {
         push("--kv-cache-budget", std::to_string(opt.memory.kv_cache_budget));

@@ -216,7 +216,8 @@ public:
                         std::size_t min_zone3_device_bytes);
 
     void audit_post_init(DeviceMemorySnapshot post_zone3);
-    void reconcile_post_warmup(DeviceMemorySnapshot post_zone3, DeviceMemorySnapshot post_warmup);
+    void reconcile_post_warmup(DeviceMemorySnapshot post_zone3, DeviceMemorySnapshot post_warmup,
+                               std::size_t released_per_rank = 0);
 
     [[nodiscard]] const MemoryBudgetReport& report() const noexcept { return report_; }
 

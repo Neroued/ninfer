@@ -1,4 +1,5 @@
 #include "qwen4/program/internal.h"
+#include "common/graph_warmup.h"
 
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/log.h"
@@ -342,12 +343,13 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     if (config.memory.kv_cache_budget) copts.reference_arena_bytes = config.memory.kv_cache_budget;
     ctx_layout            = build_context_layout(model_cfg, topo, config.rank, copts);
 
-    const std::uint32_t model_max_pos =
-        model_cfg.text.max_position_embeddings > 0U ? model_cfg.text.max_position_embeddings : 262144U;
+    model_max_pos = model_cfg.text.max_position_embeddings > 0U
+                        ? model_cfg.text.max_position_embeddings
+                        : 262144U;
     const std::uint32_t provisional_max_ctx =
         config.max_context_tokens > 0U ? config.max_context_tokens : model_max_pos;
     const std::uint32_t warm_seqs = std::max<std::uint32_t>(1U, rid.adp.size);
-    const std::size_t warmup_scratch_bytes = compute_warmup_scratch_bytes(
+    warmup_scratch_bytes          = compute_warmup_scratch_bytes(
         ctx_layout, warm_seqs, config.max_prefill_tokens, provisional_max_ctx);
     const std::size_t provisional_min_zone3 =
         common::compute_min_viable_zone3_bytes(ctx_layout.compiled, warmup_scratch_bytes);
@@ -861,27 +863,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     common::sync_zone3_budgets_across_ranks(config.endpoint_exchange, topo, config.rank,
                                             synced_dev_bytes, synced_host_bytes);
 
-    ctx_layout.recompile_for_arena(synced_dev_bytes);
-    const std::size_t final_min_zone3 =
-        common::compute_min_viable_zone3_bytes(ctx_layout.compiled, warmup_scratch_bytes);
-    mem_planner->finalize_zone3(synced_dev_bytes, synced_host_bytes, final_min_zone3);
-
-    capacity_summary = common::resolve_context_capacity_and_validate(
-        ctx_layout.compiled, synced_dev_bytes, synced_host_bytes, rid.kv_cp.size,
-        config.max_batch_size, config.max_context_tokens, model_max_pos,
-        config.memory.min_kv_tokens);
-    effective_max_context_tokens = capacity_summary.effective_max_context_tokens;
-    if (capacity_summary.max_context_auto_clamped) {
-        log::warn("qwen4",
-                  "auto --max-context clamped from model limit " + std::to_string(model_max_pos) +
-                      " to physical Zone 3 single-sequence capacity " +
-                      std::to_string(effective_max_context_tokens) + " tokens");
-    }
-
-    zone3_device_arena = ArenaBacking(MemoryKind::Device, config.device_id, synced_dev_bytes,
-                                      ArenaBackingKind::DirectMalloc);
-    zero_device_bytes_kernel_async(zone3_device_arena.span(), upload_exec);
-    dev_ctx.synchronize(StreamDomain::Compute);
+    common::bind_device_arena(*this, synced_dev_bytes, synced_host_bytes);
 
     if (synced_host_bytes >= context::kChunkBytes * 2U) {
         zone3_host_arena.emplace(MemoryKind::HostPinned, config.device_id, synced_host_bytes,

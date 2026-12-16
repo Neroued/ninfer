@@ -66,6 +66,14 @@ void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExch
                                      std::size_t& zone3_device_bytes,
                                      std::size_t& zone3_host_bytes);
 
+// Returns the current size for explicit budgets, small deficits or a completed retry.
+[[nodiscard]] std::size_t calibrated_zone3_bytes(const model::ModelLoadOptions& config,
+                                                 const model::ExecutionTopology& topology,
+                                                 std::size_t current, std::size_t minimum,
+                                                 std::size_t deficit, bool rebalanced);
+
+[[nodiscard]] std::uint64_t total_planned_graphs(const GraphCaptureMemorySpec& spec) noexcept;
+
 inline constexpr std::uint32_t kInlineHostMaxTokens = 64U;
 
 [[nodiscard]] inline bool fuse_inline_ple_head(bool pipeline, bool coupled, bool owns_lm_head,

@@ -61,12 +61,14 @@ void MemoryPolicyConfig::validate() const {
 std::size_t estimate_graph_driver_reserve(const GraphCaptureMemorySpec& spec,
                                           const GraphMemoryModel& model) noexcept {
     if (!spec.enabled) return 0U;
-    const auto trunk = model.exec_base_bytes + spec.local_layers * model.heavy_bytes_per_layer;
-    const auto zero  = model.exec_base_bytes + spec.local_layers * model.zero_source_per_layer;
+    const auto per_graph = [&](std::size_t bytes) {
+        return std::max(spec.min_graph_executable_bytes, model.exec_base_bytes + bytes);
+    };
     const auto total =
-        spec.full_trunk_graphs * trunk + spec.zero_source_trunk_graphs * zero +
-        spec.segmented_layer_graphs * (model.exec_base_bytes + model.segmented_layer_bytes) +
-        spec.lightweight_head_graphs * (model.exec_base_bytes + model.light_head_bytes);
+        spec.full_trunk_graphs * per_graph(spec.local_layers * model.heavy_bytes_per_layer) +
+        spec.zero_source_trunk_graphs * per_graph(spec.local_layers * model.zero_source_per_layer) +
+        spec.segmented_layer_graphs * per_graph(model.segmented_layer_bytes) +
+        spec.lightweight_head_graphs * per_graph(model.light_head_bytes);
     return align_up_sz(total, context::kChunkBytes);
 }
 
@@ -521,8 +523,13 @@ void StartupMemoryPlanner::audit_post_init(DeviceMemorySnapshot post_zone3) {
 }
 
 void StartupMemoryPlanner::reconcile_post_warmup(DeviceMemorySnapshot post_zone3,
-                                                 DeviceMemorySnapshot post_warmup) {
-    report_.warmup_driver_growth_dev = device_memory_growth(post_zone3, post_warmup);
+                                                 DeviceMemorySnapshot post_warmup,
+                                                 std::size_t released_per_rank) {
+    // Keep pages retained by the driver after destroying the first set of graphs
+    // in the process ledger. Remove only the known change in arena size.
+    report_.warmup_driver_growth_dev =
+        device_memory_growth(post_zone3, post_warmup) +
+        static_cast<std::int64_t>(released_per_rank * device_pool_ranks_);
     audit(post_warmup);
 }
 

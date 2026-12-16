@@ -1,4 +1,5 @@
 #include "qwen4/program/internal.h"
+#include "common/graph_warmup.h"
 #include "common/sampling_defaults.h"
 #include "qwen4/program/register.h"
 
@@ -26,11 +27,10 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.topology        = topo;
     runtime_desc.rank            = config.rank;
 
-    runtime_desc.model_spec.context_schema                = ctx_layout.compiled;
+    common::publish_context_capacity(*this);
     runtime_desc.pd_layout                                = ctx_layout.pd_layout;
     runtime_desc.model_spec.vocab_size                    = public_vocab_size;
     runtime_desc.model_spec.eos_token_ids                 = model_cfg.eos_token_ids;
-    runtime_desc.model_spec.max_context_tokens            = effective_max_context_tokens;
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
     runtime_desc.model_spec.sampling_defaults = common::parse_qwen_sampling_defaults(
         weights.resources.generation_config_json, weights.resources.tokenizer_config_json);
@@ -48,16 +48,10 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.weight_arena_bytes              = weights.device_weight_bytes();
     runtime_desc.workspace_arena_bytes           = ws_dev.size();
     runtime_desc.vision_output_bytes             = vision_output_dev.size();
-    runtime_desc.zone3_device_bytes              = zone3_device_arena.size();
     runtime_desc.zone3_host_bytes                = zone3_host_arena ? zone3_host_arena->size() : 0U;
     runtime_desc.shared_physical_memory          = dev_ctx.properties().memory_profile.shared_physical_memory;
     runtime_desc.max_active_seqs                 = max_seqs;
     runtime_desc.max_prefill_tokens              = config.max_prefill_tokens;
-    runtime_desc.effective_max_context_tokens    = effective_max_context_tokens;
-    runtime_desc.kv_capacity_tokens_peak         = capacity_summary.kv_capacity_tokens_peak;
-    runtime_desc.kv_capacity_tokens_at_max_batch = capacity_summary.kv_capacity_tokens_at_max_batch;
-    runtime_desc.max_state_slots_peak            = capacity_summary.max_state_slots_peak;
-    runtime_desc.state_slab_bytes                = capacity_summary.state_slab_bytes;
     if (mem_planner.has_value()) { runtime_desc.memory_report = mem_planner->report(); }
     runtime_desc.owns_lm_head = weights.owns_lm_head;
     runtime_desc.local_mask_word_begin =
@@ -111,11 +105,19 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
 }
 
 model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOptions& opts) {
-    model::ModelWarmupReport report{};
-    if (!opts.enabled) { return report; }
+    if (!opts.enabled) return {};
+    const auto graphs = common::plan_qwen4_graphs(
+        {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
+         runtime_desc.model_spec.graph_buckets, dev_ctx.properties()},
+        config.ple_placement, weights.owns_ple_layer);
 
+    return common::run_graph_warmup(*this, opts, graphs);
+}
+
+model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmupOptions& opts,
+                                                         const common::GraphCapturePlan& graphs) {
+    model::ModelWarmupReport report{};
     using Clock       = std::chrono::steady_clock;
-    const auto t_all0 = Clock::now();
     auto ms_since     = [](Clock::time_point t0) -> double {
         return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     };
@@ -201,11 +203,6 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
 
     const std::size_t graphs_before = graph_suite.cached_entries();
     const bool has_ple              = model_cfg.text.ple.has_value();
-
-    const auto graphs = common::plan_qwen4_graphs(
-        {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-         runtime_desc.model_spec.graph_buckets, dev_ctx.properties()},
-        config.ple_placement, weights.owns_ple_layer);
 
     // 1. Text Prefill warmup.
     if (opts.prefill) {
@@ -369,19 +366,6 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         dev_ctx.synchronize(StreamDomain::Compute);
     }
 
-    if (mem_planner.has_value()) {
-        const auto post_warmup_snap = device_memory_snapshot(config.device_id);
-        mem_planner->reconcile_post_warmup(post_zone3_snap, post_warmup_snap);
-        const auto& mrep                       = mem_planner->report();
-        runtime_desc.memory_report             = mrep;
-        report.warmup_driver_growth_bytes      = mrep.warmup_driver_growth_dev;
-        report.device_budget_overage_bytes     = mrep.device_budget_overage;
-        report.device_headroom_shortfall_bytes = mrep.device_headroom_shortfall;
-        report.host_headroom_shortfall_bytes   = mrep.host_headroom_shortfall;
-        log::debug("memory", "post-warmup ledger: " + mrep.format_summary());
-    }
-
-    report.total_ms = ms_since(t_all0);
     return report;
 }
 

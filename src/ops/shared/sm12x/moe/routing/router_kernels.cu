@@ -315,7 +315,7 @@ __device__ __forceinline__ void warp_argmax_tiebreak(float& val, int& id) {
 // streaming fallback for E>512 or K>32) and all 3 policies.
 template <MoeRoutingKind Kind, int RegCap, int WarpsPerCta>
 __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
-    const float* __restrict__ scores, const float* __restrict__ correction_bias,
+    const float* scores, const float* __restrict__ correction_bias,
     std::int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate, std::int32_t experts, std::int32_t padded_rows,
     std::int32_t top_k, std::int32_t tokens, bool has_shared_gate, bool renormalize,

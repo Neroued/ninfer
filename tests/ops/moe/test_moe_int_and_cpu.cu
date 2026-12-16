@@ -442,3 +442,91 @@ TEST_CASE("MoE poisoned validity and route domain - int_and_cpu") {
     wide.hidden = 1024;
     check_poisoned_routes(ctx, wide, {}, 12292, 7);
 }
+
+TEST_CASE("fused integer MoE with fused Q8 shared matches eager under poisoned CUDA Graph replays") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::Q4_G64_FP16)) { return; }
+    DeviceContext ctx(0);
+    auto exec = ctx.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    constexpr int H = 2048, I = 512, E = 64, K = 8;
+    constexpr int kReplays = 10;
+    FusedMoeSpec spec{};
+    spec.routing = {H, E, K, MoeRoutingKind::TopKSoftmax, true};
+    spec.routed  = {{H, I, QType::Q4_G64_FP16, QType::Q5_G64_FP16, QuantLayout::RowSplit,
+                     QuantLayout::RowSplit},
+                    E,
+                    K};
+    spec.shared  = {SharedExpertKind::Scaled,
+                    {H, I, QType::Q8_G32_FP16, QType::Q8_G32_FP16, QuantLayout::RowSplit,
+                     QuantLayout::RowSplit}};
+
+    auto ctrl = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E + 1, H,
+                                            1101, 0.2F);
+    auto gu = DeviceSyntheticBank::create(ctx, QType::Q4_G64_FP16, QuantLayout::RowSplit, E, 2 * I,
+                                          H, 1102, 0.25F);
+    auto dn = DeviceSyntheticBank::create(ctx, QType::Q5_G64_FP16, QuantLayout::RowSplit, E, H, I,
+                                          1103, 0.25F);
+    auto sh_gu = DeviceSyntheticBank::create(ctx, QType::Q8_G32_FP16, QuantLayout::RowSplit, 1,
+                                             2 * I, H, 1104, 0.25F);
+    auto sh_dn = DeviceSyntheticBank::create(ctx, QType::Q8_G32_FP16, QuantLayout::RowSplit, 1, H,
+                                             I, 1105, 0.25F);
+
+    FusedMoeWeights weights{};
+    weights.routing.control = ctrl.dev_single_weight;
+    weights.routed.bank     = {gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, 0};
+    weights.shared          = {sh_gu.dev_single_weight, sh_dn.dev_single_weight};
+
+    const std::size_t ws_cap = fused_moe_workspace_capacity_bytes(
+        spec, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, 1, 4);
+    DeviceBuffer d_ws(ctx.device_id(), std::max<std::size_t>(ws_cap, 256));
+    WorkspaceArena ws(d_ws.span());
+
+    for (int T : {1, 2, 4}) {
+        const std::size_t elems = static_cast<std::size_t>(H) * T;
+        const std::size_t bytes = elems * sizeof(std::uint16_t);
+        std::vector<std::uint16_t> h_x(elems);
+        for (std::size_t i = 0; i < elems; ++i) {
+            h_x[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, 1200 + T, -0.7F, 0.7F));
+        }
+        DeviceBuffer d_x(ctx.device_id(), bytes);
+        DeviceBuffer d_eager(ctx.device_id(), bytes);
+        DeviceBuffer d_graph(ctx.device_id(), bytes);
+        CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), bytes, cudaMemcpyHostToDevice));
+        Tensor tx      = make_dev_tensor(d_x, DType::BF16, {H, T});
+        Tensor t_eager = make_dev_tensor(d_eager, DType::BF16, {H, T});
+        Tensor t_graph = make_dev_tensor(d_graph, DType::BF16, {H, T});
+
+        CUDA_CHECK(cudaMemsetAsync(d_ws.data(), 0x5A, d_ws.size(), stream));
+        fused_moe(tx, spec, weights, {}, MoeEpilogue::Write, t_eager, ws, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<std::uint16_t> eager_out(elems);
+        CUDA_CHECK(cudaMemcpy(eager_out.data(), d_eager.data(), bytes, cudaMemcpyDeviceToHost));
+        std::vector<double> eager_ref(elems);
+        for (std::size_t i = 0; i < elems; ++i) {
+            eager_ref[i] = static_cast<double>(common::bf16_bits_to_float(eager_out[i]));
+        }
+
+        cudaGraph_t graph{};
+        cudaGraphExec_t gexec{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        fused_moe(tx, spec, weights, {}, MoeEpilogue::Write, t_graph, ws, exec);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+
+        std::vector<std::uint16_t> got(elems);
+        for (int r = 0; r < kReplays; ++r) {
+            CUDA_CHECK(cudaMemsetAsync(d_ws.data(), 0x5A, d_ws.size(), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_graph.data(), 0x5A, bytes, stream));
+            CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(got.data(), d_graph.data(), bytes, cudaMemcpyDeviceToHost));
+            const auto m = compare_f64_vs_bf16(eager_ref, got);
+            INFO("T=" << T << " replay=" << r << " rel_l2=" << m.rel_l2);
+            CHECK(m.nonfinite == 0);
+            CHECK(m.rel_l2 < 1.0e-3);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(gexec));
+    }
+}

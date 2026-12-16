@@ -28,6 +28,21 @@ std::vector<float> make_gdn_beta(std::size_t n, std::uint64_t seed) {
     return v;
 }
 
+__global__ void pdl_delayed_copy_bf16_kernel(const std::uint16_t* src, std::uint16_t* dst,
+                                             std::size_t count) {
+    if (threadIdx.x == 0) {
+#if defined(NINFER_HAS_PDL) && NINFER_HAS_PDL && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
+    const unsigned long long start = clock64();
+    while (clock64() - start < 8000ULL) {}
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 } // namespace
 
 TEST_SUITE("ops_linear_attention_gdn") {
@@ -753,6 +768,137 @@ TEST_CASE("GDN norm_control_proj fused pre-residual (out-of-place, in-place, nul
                 }
             }
         }
+    }
+}
+
+TEST_CASE("GDN control_proj PDL CUDA Graph replay respects ACQBULK under poisoned producer") {
+    DeviceContext dev(0);
+    auto exec         = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    constexpr int H   = 16;
+    constexpr int kReplays = 8;
+
+    // 1. External PDL producer -> gdn_control_proj_gemv_kernel (both vec8 K=2048 and scalar K=2052)
+    for (int K : {2048, 2052}) {
+        for (int M : {1, 4}) {
+            const std::uint64_t seed = 95000ULL + K * 7ULL + M;
+            auto hx    = make_host_bf16(static_cast<std::size_t>(K) * M, seed + 1, 0.4F);
+            auto haw   = make_host_bf16(static_cast<std::size_t>(K) * H, seed + 2, 0.2F);
+            auto hbw   = make_host_bf16(static_cast<std::size_t>(K) * H, seed + 3, 0.2F);
+            auto halog = make_host_f32(H, seed + 4, 0.5F);
+            auto hdt   = make_host_f32(H, seed + 5, 0.5F);
+
+            auto dx_src = upload_bf16(dev, {K, M}, hx);
+            auto dx_dst = alloc_tensor(dev, DType::BF16, {K, M});
+            auto daw    = upload_bf16(dev, {K, H}, haw);
+            auto dbw    = upload_bf16(dev, {K, H}, hbw);
+            auto dal    = upload_f32(dev, {H}, halog);
+            auto ddt    = upload_f32(dev, {H}, hdt);
+            auto dg_ref = alloc_tensor(dev, DType::FP32, {H, M});
+            auto db_ref = alloc_tensor(dev, DType::FP32, {H, M});
+            auto dg     = alloc_tensor(dev, DType::FP32, {H, M});
+            auto db     = alloc_tensor(dev, DType::FP32, {H, M});
+            WorkspaceArena ws{};
+
+            gdn_control_proj(dx_src.tensor, daw.tensor, dbw.tensor, dal.tensor, ddt.tensor,
+                             {dg_ref.tensor, db_ref.tensor}, ws, exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const auto g_ref_f = download_vec<float>(dg_ref.tensor.data, static_cast<std::size_t>(H) * M);
+            const auto b_ref_f = download_vec<float>(db_ref.tensor.data, static_cast<std::size_t>(H) * M);
+            std::vector<double> g_ref(g_ref_f.begin(), g_ref_f.end());
+            std::vector<double> b_ref(b_ref_f.begin(), b_ref_f.end());
+
+            const std::size_t count = static_cast<std::size_t>(K) * M;
+            const unsigned grid     = static_cast<unsigned>((count + 255) / 256);
+            cudaGraph_t graph{};
+            cudaGraphExec_t gexec{};
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            pdl_delayed_copy_bf16_kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const std::uint16_t*>(dx_src.tensor.data),
+                static_cast<std::uint16_t*>(dx_dst.tensor.data), count);
+            gdn_control_proj(dx_dst.tensor, daw.tensor, dbw.tensor, dal.tensor, ddt.tensor,
+                             {dg.tensor, db.tensor}, ws, exec,
+                             GdnControlProjOptions{.pdl_dependent = true});
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+
+            for (int r = 0; r < kReplays; ++r) {
+                CUDA_CHECK(cudaMemsetAsync(dx_dst.tensor.data, 0x5A, count * 2U, stream));
+                CUDA_CHECK(cudaMemsetAsync(dg.tensor.data, 0x5A, static_cast<std::size_t>(H) * M * 4U, stream));
+                CUDA_CHECK(cudaMemsetAsync(db.tensor.data, 0x5A, static_cast<std::size_t>(H) * M * 4U, stream));
+                CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                INFO("K=" << K << " M=" << M << " replay=" << r);
+                CHECK(compare_f32_vs_f64(download_vec<float>(dg.tensor.data, H * M), g_ref).rel_l2 < 1.0e-5);
+                CHECK(compare_f32_vs_f64(download_vec<float>(db.tensor.data, H * M), b_ref).rel_l2 < 1.0e-5);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(gexec));
+        }
+    }
+
+    // 2. Internal PDL: gdn_norm_control_proj with in-place residual (launch_norm -> gemv_pdl=true)
+    for (int M : {1, 4}) {
+        constexpr int K = 2048;
+        constexpr float eps = 1.0e-6F;
+        const std::uint64_t seed = 96000ULL + M;
+        auto hx    = make_host_bf16(static_cast<std::size_t>(K) * M, seed + 1, 0.4F);
+        auto hres  = make_host_bf16(static_cast<std::size_t>(K) * M, seed + 2, 0.4F);
+        auto hnw   = make_host_bf16(K, seed + 3, 0.3F);
+        auto haw   = make_host_bf16(static_cast<std::size_t>(K) * H, seed + 4, 0.2F);
+        auto hbw   = make_host_bf16(static_cast<std::size_t>(K) * H, seed + 5, 0.2F);
+        auto halog = make_host_f32(H, seed + 6, 0.5F);
+        auto hdt   = make_host_f32(H, seed + 7, 0.5F);
+
+        auto dx     = upload_bf16(dev, {K, M}, hx);
+        auto dres0  = upload_bf16(dev, {K, M}, hres);
+        auto dres   = upload_bf16(dev, {K, M}, hres);
+        auto dnw    = upload_bf16(dev, {K}, hnw);
+        auto daw    = upload_bf16(dev, {K, H}, haw);
+        auto dbw    = upload_bf16(dev, {K, H}, hbw);
+        auto dal    = upload_f32(dev, {H}, halog);
+        auto ddt    = upload_f32(dev, {H}, hdt);
+        auto dno_r  = alloc_tensor(dev, DType::BF16, {K, M});
+        auto dg_r   = alloc_tensor(dev, DType::FP32, {H, M});
+        auto db_r   = alloc_tensor(dev, DType::FP32, {H, M});
+        auto dno    = alloc_tensor(dev, DType::BF16, {K, M});
+        auto dg     = alloc_tensor(dev, DType::FP32, {H, M});
+        auto db     = alloc_tensor(dev, DType::FP32, {H, M});
+        WorkspaceArena ws{};
+
+        gdn_norm_control_proj(dx.tensor, dnw.tensor, eps, daw.tensor, dbw.tensor, dal.tensor,
+                              ddt.tensor, dno_r.tensor, {dg_r.tensor, db_r.tensor}, ws, exec, true,
+                              &dres.tensor, &dres.tensor);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto g_ref_f = download_vec<float>(dg_r.tensor.data, static_cast<std::size_t>(H) * M);
+        const auto b_ref_f = download_vec<float>(db_r.tensor.data, static_cast<std::size_t>(H) * M);
+        std::vector<double> g_ref(g_ref_f.begin(), g_ref_f.end());
+        std::vector<double> b_ref(b_ref_f.begin(), b_ref_f.end());
+
+        cudaGraph_t graph{};
+        cudaGraphExec_t gexec{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        gdn_norm_control_proj(dx.tensor, dnw.tensor, eps, daw.tensor, dbw.tensor, dal.tensor,
+                              ddt.tensor, dno.tensor, {dg.tensor, db.tensor}, ws, exec, true,
+                              &dres.tensor, &dres.tensor);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+
+        for (int r = 0; r < kReplays; ++r) {
+            CUDA_CHECK(cudaMemcpyAsync(dres.tensor.data, dres0.tensor.data,
+                                       static_cast<std::size_t>(K) * M * 2U,
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemsetAsync(dno.tensor.data, 0x5A, static_cast<std::size_t>(K) * M * 2U, stream));
+            CUDA_CHECK(cudaMemsetAsync(dg.tensor.data, 0x5A, static_cast<std::size_t>(H) * M * 4U, stream));
+            CUDA_CHECK(cudaMemsetAsync(db.tensor.data, 0x5A, static_cast<std::size_t>(H) * M * 4U, stream));
+            CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            INFO("inplace M=" << M << " replay=" << r);
+            CHECK(compare_f32_vs_f64(download_vec<float>(dg.tensor.data, H * M), g_ref).rel_l2 < 1.0e-5);
+            CHECK(compare_f32_vs_f64(download_vec<float>(db.tensor.data, H * M), b_ref).rel_l2 < 1.0e-5);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(gexec));
     }
 }
 

@@ -34,6 +34,21 @@ struct OwnedTensor {
     Tensor tensor;
 };
 
+__global__ void pdl_delayed_copy_bf16_kernel(const std::uint16_t* src, std::uint16_t* dst,
+                                             std::size_t count) {
+    if (threadIdx.x == 0) {
+#if defined(NINFER_HAS_PDL) && NINFER_HAS_PDL && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
+    const unsigned long long start = clock64();
+    while (clock64() - start < 8000ULL) {}
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 OwnedTensor alloc_tensor(const DeviceContext& dev, DType dt,
                          std::initializer_list<std::int32_t> dims) {
     std::size_t elems = 1;
@@ -562,6 +577,82 @@ TEST_CASE("Final HC mix uses down/up only, standalone and fused with weighted or
             const double tol = qt == QType::NVFP4 ? 0.05 : (qt == fp8 && M >= 48 ? 0.025 : 0.008);
             CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < tol);
         }
+    }
+}
+
+TEST_CASE("FP8 HC combine_mix H=5120 PDL CUDA Graph replay respects ACQBULK under poisoned producer") {
+    if (!common::target_capabilities().has_hc_ple) { return; }
+    DeviceContext dev(0);
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    constexpr int H = 5120, R = 640, D = H * 4;
+    constexpr int kReplays = 8;
+    const float w_scale = 1.0F / std::sqrt(static_cast<float>(D));
+    auto wd = make_fp8_row_weight(dev, R, D, 11001, w_scale * 2.0F);
+    auto wu = make_fp8_row_weight(dev, D, R, 12002, 1.0F / std::sqrt(static_cast<float>(R)));
+    auto wi = make_fp8_row_weight(dev, 4, D, 13003, w_scale * 2.0F);
+    HcMixWeights w{wd.dev_w, wu.dev_w, wi.dev_w};
+
+    HcMixOptions opts_pdl{ActivationPolicy::AllowA8, true};
+    const std::size_t ws_bytes = hc_combine_mix_workspace_capacity_bytes(w, H, 1, 4, opts_pdl);
+    DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(4096, ws_bytes));
+    WorkspaceArena ws(ws_buf.span());
+    const auto hnw = make_host_bf16(static_cast<std::size_t>(D), 14004, 0.25F);
+    auto dnw       = upload_bf16(dev, {H, 4}, hnw);
+
+    for (int M : {1, 4}) {
+        const auto hres = make_host_bf16(static_cast<std::size_t>(D) * M, 15000 + M, 0.8F);
+        const auto hblk = make_host_bf16(static_cast<std::size_t>(H) * M, 16000 + M, 0.5F);
+        const auto hinj = make_host_f32(static_cast<std::size_t>(4) * M, 17000 + M, 1.0F);
+
+        std::vector<std::uint16_t> ref_upd;
+        std::vector<double> ref_x, ref_next;
+        reference_hc_combine_mix_f64(hres, hblk, hinj, hnw, 1e-6F, wd.host_w, wu.host_w, wi.host_w,
+                                     H, M, ref_upd, ref_x, ref_next);
+
+        auto dres0    = upload_bf16(dev, {H, 4, M}, hres);
+        auto dres     = upload_bf16(dev, {H, 4, M}, hres);
+        auto dblk_src = upload_bf16(dev, {H, M}, hblk);
+        auto dblk_dst = alloc_tensor(dev, DType::BF16, {H, M});
+        auto dinj     = upload_f32(dev, {4, M}, hinj);
+        auto dx       = alloc_tensor(dev, DType::BF16, {H, M});
+        auto dnext    = alloc_tensor(dev, DType::FP32, {4, M});
+
+        const std::size_t blk_elems = static_cast<std::size_t>(H) * M;
+        const unsigned grid         = static_cast<unsigned>((blk_elems + 255) / 256);
+
+        cudaGraph_t graph{};
+        cudaGraphExec_t gexec{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        pdl_delayed_copy_bf16_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const std::uint16_t*>(dblk_src.tensor.data),
+            static_cast<std::uint16_t*>(dblk_dst.tensor.data), blk_elems);
+        hc_combine_mix(dres.tensor, dblk_dst.tensor, dinj.tensor, dnw.tensor, 1e-6F, w, ws,
+                       dres.tensor, dx.tensor, dnext.tensor, exec, opts_pdl);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+
+        std::vector<std::uint16_t> got_upd(ref_upd.size());
+        std::vector<std::uint16_t> got_x(ref_x.size());
+        std::vector<float> got_next(ref_next.size());
+        for (int r = 0; r < kReplays; ++r) {
+            CUDA_CHECK(cudaMemcpyAsync(dres.tensor.data, dres0.tensor.data, ref_upd.size() * 2U,
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemsetAsync(dblk_dst.tensor.data, 0x5A, blk_elems * 2U, stream));
+            poison_mix(ws_buf, dx, dnext, exec);
+            CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(got_upd.data(), dres.tensor.data, got_upd.size() * 2U, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_x.data(), dx.tensor.data, got_x.size() * 2U, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_next.data(), dnext.tensor.data, got_next.size() * 4U, cudaMemcpyDeviceToHost));
+            INFO("H=5120 M=" << M << " replay=" << r);
+            CHECK(got_upd == ref_upd);
+            CHECK(compare_bf16_vs_f64(got_x, ref_x).rel_l2 < 8.0e-3);
+            CHECK(rel_l2_f32_vs_f64(got_next, ref_next) < 8.0e-3);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(gexec));
     }
 }
 

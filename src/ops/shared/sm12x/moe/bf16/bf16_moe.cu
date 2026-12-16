@@ -125,7 +125,7 @@ __global__ void bf16_direct_gate_up_kernel(const __nv_bfloat16* __restrict__ x,
 // 8 warps = 256 threads, Rows = 8 output rows per CTA. Each warp accumulates assigned routes.
 template <int Rows = 8>
 __global__ void bf16_direct_down_fused_kernel(
-    const __nv_bfloat16* __restrict__ mid_bf16, ExpertMatrixDeviceView down_bank,
+    const __nv_bfloat16* mid_bf16, ExpertMatrixDeviceView down_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_coeff, const void* __restrict__ residual,
@@ -957,7 +957,7 @@ __global__ __launch_bounds__(128, 6) void bf16_shared_gate_up_multi_kernel(
 
 template <int MaxT>
 __global__ __launch_bounds__(128, 6) void bf16_shared_down_multi_kernel(
-    const __nv_bfloat16* __restrict__ mid_bf16, const __nv_bfloat16* __restrict__ w_dn,
+    const __nv_bfloat16* mid_bf16, const __nv_bfloat16* __restrict__ w_dn,
     DeviceValidity validity, __nv_bfloat16* __restrict__ out_bf16, std::int32_t hidden,
     std::int32_t intermediate, std::int32_t tokens) {
     // 1 CTA = 2 output rows; 2 warps per row split K (64 threads * 8 = 512 elements/step),

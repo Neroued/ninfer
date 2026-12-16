@@ -302,8 +302,8 @@ __global__ __launch_bounds__(256) void hc_fp8_k1_down_vec(const __grid_constant_
 // Each thread holds 1 uint4 (8 BF16) in registers across reduction (H/8 = 640 threads for H=5120).
 template <int H, bool Unit, bool InPlace>
 __global__ __launch_bounds__(H / 8) void hc_fp8_small_norm_kernel(
-    const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ block_output,
-    const float* __restrict__ prev_injection, const __nv_bfloat16* __restrict__ norm_weight,
+    const __nv_bfloat16* input, const __nv_bfloat16* block_output,
+    const float* prev_injection, const __nv_bfloat16* __restrict__ norm_weight,
     __nv_bfloat16* __restrict__ updated, __nv_bfloat16* __restrict__ norm_buf, float epsilon,
     bool pdl_wait) {
     constexpr int kThreads = H / 8;
@@ -360,7 +360,7 @@ __global__ __launch_bounds__(H / 8) void hc_fp8_small_norm_kernel(
 // Zero-SMEM, 128-thread (4 rows/CTA), 644-CTA FP8 down_vec for H>=4096 M<=4!
 template <int H, int R, int MCap, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
-    const __nv_bfloat16* __restrict__ norm_buf, const std::uint8_t* __restrict__ down_codes,
+    const __nv_bfloat16* norm_buf, const std::uint8_t* __restrict__ down_codes,
     const void* __restrict__ inject_weight, float* __restrict__ partials, int M, bool pdl_wait) {
     constexpr int kK         = H * kStreams;
     constexpr int kStride    = R + (HasInject ? kStreams : 0);
@@ -422,8 +422,8 @@ __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
                 if (m < M) {
                     const __nv_bfloat16* zp =
                         norm_buf + (static_cast<std::int64_t>(m) * kStreams + s) * H + k0;
-                    const uint4 z0 = common::load_ldg<uint4>(zp);
-                    const uint4 z1 = common::load_ldg<uint4>(zp + 8);
+                    const uint4 z0 = common::load_vec<uint4>(zp);
+                    const uint4 z1 = common::load_vec<uint4>(zp + 8);
                     const auto zp0 = common::load_vec<common::Bf16x8Pack>(&z0);
                     const auto zp1 = common::load_vec<common::Bf16x8Pack>(&z1);
 #pragma unroll
@@ -461,8 +461,8 @@ __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
                     if (m < M) {
                         const __nv_bfloat16* zp =
                             norm_buf + (static_cast<std::int64_t>(m) * kStreams + s) * H + k0;
-                        const uint4 z0 = common::load_ldg<uint4>(zp);
-                        const uint4 z1 = common::load_ldg<uint4>(zp + 8);
+                        const uint4 z0 = common::load_vec<uint4>(zp);
+                        const uint4 z1 = common::load_vec<uint4>(zp + 8);
                         const auto zp0 = common::load_vec<common::Bf16x8Pack>(&z0);
                         const auto zp1 = common::load_vec<common::Bf16x8Pack>(&z1);
 #pragma unroll
@@ -496,7 +496,7 @@ __global__ __launch_bounds__(128, 4) void hc_fp8_k1_down_vec_nosmem(
                     if (m < M) {
                         const __nv_bfloat16* zp =
                             norm_buf + (static_cast<std::int64_t>(m) * kStreams + s) * H + k0;
-                        const uint4 zb = common::load_ldg<uint4>(zp);
+                        const uint4 zb = common::load_vec<uint4>(zp);
                         const auto zp0 = common::load_vec<common::Bf16x8Pack>(&zb);
 #pragma unroll
                         for (int p = 0; p < 4; ++p) {
@@ -797,7 +797,7 @@ __global__ __launch_bounds__(128, 3) void hc_fp8_down_a16_ondemand_kernel(
 
 template <int H, int R, int Parts, int MT, bool Combine, bool InjectFp8, bool HasInject>
 __global__ __launch_bounds__(128, 3) void hc_fp8_up_a16_folded_kernel(
-    const float* __restrict__ partials, const __nv_bfloat16* __restrict__ down_scales,
+    const float* partials, const __nv_bfloat16* __restrict__ down_scales,
     const __nv_bfloat16* __restrict__ inject_scales, const std::uint8_t* __restrict__ up_codes,
     const __nv_bfloat16* __restrict__ up_scales, const __nv_bfloat16* __restrict__ res_or_norm,
     const __nv_bfloat16* __restrict__ gain, const float* __restrict__ inverses,
@@ -1241,7 +1241,7 @@ __global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void hc_fp8_
 //   1 CTA per token, ZERO cluster sync, ~0.5-1.5 us in L2!
 template <int R>
 __global__ __launch_bounds__(256) void hc_fp8_k2b_reduce_silu_quant_kernel(
-    const float* __restrict__ partials, const float* __restrict__ x_scales,
+    const float* partials, const float* x_scales,
     const __nv_bfloat16* __restrict__ down_scales, std::uint8_t* __restrict__ out_codes,
     float* __restrict__ out_scales, int M, int sk) {
     constexpr int kPairs = R / 2;
@@ -1304,7 +1304,7 @@ template <int R, int BT, int BR, int WarpsT, int WarpsR, int Stages, int MinBloc
           bool UsePdl = true>
 __global__ __launch_bounds__((WarpsT * WarpsR + 1) * 32, MinBlocks) void
 hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8TmaDescriptors maps,
-                                         const float* __restrict__ x_scales,
+                                         const float* x_scales,
                                          const __nv_bfloat16* __restrict__ down_scales,
                                          std::uint8_t* __restrict__ out_codes,
                                          float* __restrict__ out_scales, int K, int M) {
@@ -1521,7 +1521,7 @@ hc_fp8_k2_down_tma_cluster_encode_kernel(const __grid_constant__ fp8_row::Fp8Tma
 template <int H, int R, int BT, int BR, int BK, int WarpsT, int WarpsR, bool Combine,
           int MinBlocks = 2, bool UsePdl = true, int GroupF = 8>
 __global__ __launch_bounds__(WarpsT * WarpsR * 32, MinBlocks) void hc_fp8_k3_up_tma_folded_kernel(
-    const __grid_constant__ fp8_row::Fp8TmaDescriptors maps, const float* __restrict__ u_scales,
+    const __grid_constant__ fp8_row::Fp8TmaDescriptors maps, const float* u_scales,
     const __nv_bfloat16* __restrict__ w_scales, const __nv_bfloat16* __restrict__ res_or_norm,
     const __nv_bfloat16* __restrict__ gain, const float* __restrict__ inverses,
     __nv_bfloat16* __restrict__ x_out, int M) {

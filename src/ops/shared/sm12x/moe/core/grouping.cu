@@ -194,7 +194,7 @@ __global__ void scatter_routes_kernel(const std::int32_t* __restrict__ route_ids
 // Replaces 4 serial kernel launches and eliminates all global count/cursor atomics.
 // Dynamic SMEM layout: [s_counts: experts] [s_offsets: experts] [s_ranks: total_a]
 __global__ void moe_group_single_block_kernel(
-    const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
+    const std::int32_t* route_ids, const float* route_weights,
     std::int32_t tokens, std::int32_t experts, std::int32_t top_k, std::int32_t tile_n,
     DeviceSubset subset, DeviceValidity validity, MoeHitCounter hit_counter,
     GroupedRoutingBuffers buf, bool pdl_wait, bool pdl_trigger) {

@@ -18,6 +18,15 @@ struct LaunchConfig {
 // kernel in the same stream when target PDL is enabled, or as a standard stream-ordered launch
 // otherwise. Every consumer control path that reads producer output must first call
 // wait_for_dependencies().
+//
+// Memory-qualification invariant for PDL consumer kernels:
+//   - Never qualify pointers to producer-written buffers with `__restrict__`, and never read them
+//     through `__ldg()` / `common::load_ldg()`. Those emit non-coherent `ld.global.nc`
+//     (`LDG.E.CONSTANT`), whose PTX ISA contract asserts grid-lifetime immutability; `ptxas`
+//     may legally hoist `LDG.E.CONSTANT` (and dependent pure arithmetic) ahead of `ACQBULK`
+//     (`griddepcontrol.wait`), reading stale producer buffers under CUDA Graph programmatic edges.
+//   - Truly static weights and inputs finalized before the PDL chain should keep `const __restrict__`
+//     / `load_ldg()` so prologue prefetching continues to overlap ahead of `wait_for_dependencies()`.
 template <class... KernelArgs, class... CallArgs>
 [[nodiscard]] inline cudaError_t
 launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...), CallArgs&&... args) {

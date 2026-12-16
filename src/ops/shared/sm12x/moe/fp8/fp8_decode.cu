@@ -192,7 +192,7 @@ __global__ __launch_bounds__(128, 10) void fp8_direct_gate_up_direct_kernel(
 // 128B warp coalesced loads (4 elems/lane), PDL weight prefetch, burst-loaded Rows=4, hoisted block scale!
 template <Fp8ScaleMode Mode, int Rows, int kWarps, bool UsePdl>
 __global__ __launch_bounds__(kWarps * 32, (kWarps > 8) ? 2 : 4) void fp8_direct_down_fused_kernel(
-    const float* __restrict__ mid_fp32, ExpertMatrixDeviceView down_bank,
+    const float* mid_fp32, ExpertMatrixDeviceView down_bank,
     const std::int32_t* __restrict__ route_ids, const float* __restrict__ route_weights,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_coeff, const void* __restrict__ residual,
@@ -515,7 +515,7 @@ __global__ __launch_bounds__(128, (MaxT >= 8) ? 4 : 8) void fp8_shared_decode_ga
 
 template <Fp8ScaleMode Mode, int MaxT>
 __global__ __launch_bounds__(128, (MaxT >= 8) ? 4 : 8) void fp8_shared_decode_down_kernel(
-    const float* __restrict__ mid_fp32, ExpertMatrixDeviceView dn_single, DeviceValidity validity,
+    const float* mid_fp32, ExpertMatrixDeviceView dn_single, DeviceValidity validity,
     __nv_bfloat16* __restrict__ out_bf16, std::int32_t hidden, std::int32_t intermediate,
     std::int32_t tokens) {
     const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * MaxT;

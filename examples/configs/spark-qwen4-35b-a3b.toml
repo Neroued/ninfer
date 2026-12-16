@@ -5,6 +5,8 @@
 
 [model]
 path = "/srv/models/qwen4_35b_a3b.ninfer"
+# Optional higher-precision n-gram table override (Q8 ~20.35 GiB UMA; BF16 ~38.15 GiB UMA).
+# ngram_table = "/srv/models/qwen4_35b_a3b.ngram-q8.ninfer"
 vision = true
 
 [engine]
@@ -12,7 +14,7 @@ max_context = 262144 # Per-request limit. Shared physical capacity is planned se
 max_concurrency = 8
 kv_dtype = "fp8"
 linear_state_dtype = "fp32"
-ple_placement = "auto" # Unified memory: Device when it fits, with Disk fallback (explicit "host" is rejected).
+ple_placement = "auto" # auto / device / disk; unified memory keeps Device when it fits with Disk fallback (explicit "host" is rejected).
 context_capacity = "auto"
 memory_headroom = "1GiB"
 prefill_chunk = 4096

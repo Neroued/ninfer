@@ -7,6 +7,7 @@
 
 [model]
 path = "out/qwen3_8_flash_next.ninfer"
+ngram_table = "" # Optional standalone n-gram table override artifact; empty uses the model's embedded table.
 chat_template = "" # Empty uses the artifact's template.
 vision = false
 
@@ -16,7 +17,7 @@ max_context = 8192
 kv_dtype = "bf16" # bf16 / int8 / fp8 / nvfp4 / k8v4
 swa_kv_dtype = "bf16" # bf16 / fp8; sliding-window attention KV representation (Inkling2).
 linear_state_dtype = "fp32" # fp32 / bf16
-ple_placement = "auto" # auto / host / disk; Qwen4 PLE placement (RTX 5090: Device -> Host RAM -> Disk; unified-memory Spark: Device -> Disk, rejects host).
+ple_placement = "auto" # auto / device / host / disk; Qwen4 PLE n-gram table placement (RTX 5090: Device -> Host RAM -> Disk; unified-memory Spark: Device -> Disk, rejects host).
 context_capacity = "auto" # Per-rank shared Device KV/State capacity; auto, "8GiB", or positive integer bytes.
 memory_headroom = "512MiB" # Per-rank planning allowance; startup may consume it. 0B adds no headroom.
 prefill_chunk = "default" # default or a positive multiple of 128; no hardware performance estimation.
@@ -123,6 +124,8 @@ kind = "none" # none / grammar / json_object / json_schema / regex / choice
 # id = 0
 # worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
 # artifact = "/srv/models/qwen3_8_flash_next.ninfer"
+# Optional per-node n-gram table override (absolute path); must be paired with model.ngram_table across all nodes.
+# ngram_table = "/srv/models/qwen3_8_flash_next.ngram-q8.ninfer"
 # Optional Native RDMA selection; use comma-separated local HCA names.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 # [[distributed.nodes]]
@@ -130,6 +133,7 @@ kind = "none" # none / grammar / json_object / json_schema / regex / choice
 # ssh = "user@192.0.2.11"
 # worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
 # artifact = "/srv/models/qwen3_8_flash_next.ninfer"
+# ngram_table = "/srv/models/qwen3_8_flash_next.ngram-q8.ninfer"
 # Optional Native RDMA selection; use comma-separated local HCA names.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 # [[distributed.ranks]]

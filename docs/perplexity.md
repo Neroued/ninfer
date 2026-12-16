@@ -7,8 +7,9 @@ Only Text weights and resources are loaded; Vision and speculative components ar
 
 For single-device and dual-Spark configuration files, see [deployment examples](../examples/configs/).
 The evaluator uses the [shared startup configuration](startup-configuration.md), including TOML,
-command-line overrides and distributed deployment. It consumes model path, device, context limit,
-KV format, SWA KV format, linear state format, Context capacity, prefill chunk, GPU timing and log level. Generation-only settings in
+command-line overrides and distributed deployment. It consumes model path, optional n-gram table override (`--ngram-table`), device, context limit,
+KV format, SWA KV format, linear state format, PLE placement (`--ple-placement`), Context capacity,
+prefill chunk, GPU timing and log level. Generation-only settings in
 the same file do not apply. The Engine owns causal-scoring execution: one request, fresh window
 state, no speculative decoding, CUDA Graph or cross-request prefix reuse.
 
@@ -31,6 +32,7 @@ KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, and `k8v4`.
 The PPL entry defaults to FP8 KV; explicit TOML or command-line settings override it.
 Linear-attention models also accept `--linear-state-dtype fp32|bf16` (default `fp32`).
 Inkling2 models also accept `--swa-kv-dtype bf16|fp8` (default `bf16`).
+Qwen4 models also accept `--ngram-table FILE` and `--ple-placement auto|device|host|disk`.
 
 `--context` defines the metric's scoring window. `--max-context` sets the Engine capacity limit:
 it defaults to the scoring window when absent from both TOML and the command line. An explicit

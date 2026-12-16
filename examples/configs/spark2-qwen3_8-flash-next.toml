@@ -4,6 +4,8 @@
 
 [model]
 path = "/srv/models/qwen3_8_flash_next.ninfer"
+# Optional companion n-gram table override (must match every node's ngram_table below).
+# ngram_table = "/srv/models/qwen3_8_flash_next.ngram-q8.ninfer"
 vision = true
 
 [engine]
@@ -45,6 +47,7 @@ adp = 1
 id = 0
 worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
 artifact = "/srv/models/qwen3_8_flash_next.ninfer"
+# ngram_table = "/srv/models/qwen3_8_flash_next.ngram-q8.ninfer"
 # Native RDMA selection; use comma-separated local HCA names when needed.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 
@@ -53,6 +56,7 @@ id = 1
 ssh = "user@192.0.2.11"
 worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
 artifact = "/srv/models/qwen3_8_flash_next.ninfer"
+# ngram_table = "/srv/models/qwen3_8_flash_next.ngram-q8.ninfer"
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 
 [[distributed.ranks]]

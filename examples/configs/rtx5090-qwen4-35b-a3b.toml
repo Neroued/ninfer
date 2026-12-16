@@ -6,6 +6,8 @@
 
 [model]
 path = "/srv/models/qwen4_35b_a3b.ninfer"
+# Optional higher-precision n-gram table override (Q8 ~20.3 GiB RAM; BF16 ~38.1 GiB RAM).
+# ngram_table = "/srv/models/qwen4_35b_a3b.ngram-q8.ninfer"
 vision = true
 
 [engine]
@@ -13,7 +15,7 @@ max_context = 262144 # Per-request limit (model supports up to 1,048,576; set 52
 max_concurrency = 8
 kv_dtype = "fp8"
 linear_state_dtype = "fp32"
-ple_placement = "auto" # auto: Device if fits, else Host RAM (~10.7 GiB), else Disk fallback.
+ple_placement = "auto" # auto / device / host / disk; auto tries Device, then Host RAM (10.7 GiB NF4 / 20.3 GiB Q8 / 38.1 GiB BF16), then Disk fallback.
 context_capacity = "auto"
 memory_headroom = "1GiB"
 prefill_chunk = 4096

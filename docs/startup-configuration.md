@@ -33,7 +33,7 @@ the file even though its own default profile is smaller.
 | Speculative length policy | fixed | adaptive |
 | Seed | 0 | Random per request |
 
-[PPL](perplexity.md) consumes model path, device, max context, KV type, SWA KV type, Context capacity, memory
+[PPL](perplexity.md) consumes model path, n-gram table override, device, max context, KV type, SWA KV type, linear state type, PLE placement, Context capacity, memory
 headroom, prefill chunk, GPU timing, log level and distributed deployment. Its default KV is FP8;
 its Engine context limit follows the scoring window unless explicitly set. Generation settings
 do not affect scoring.
@@ -78,6 +78,7 @@ are not opened.
 | TOML field | CLI flag | Values / default | Meaning |
 |---|---|---|---|
 | `model.path` | positional path | Required path | v3 artifact entry file |
+| `model.ngram_table` | `--ngram-table` | Path / `""` | Optional standalone v3 n-gram table override artifact (Q8 or BF16); explicit-only with no directory auto-discovery; empty uses the model's embedded table (`--ngram-table ""` clears TOML including per-node distributed overrides) |
 | `model.chat_template` | `--chat-template` | Path / `""` | Override the stored Jinja template; empty uses the artifact |
 | `model.vision` | `--vision` / `--no-vision` | bool / false | Load Vision and enable image/video requests |
 | `engine.device` | `--device` | Nonnegative int / 0 | Local device; distributed ranks declare devices separately |
@@ -85,7 +86,7 @@ are not opened.
 | `engine.kv_dtype` | `--kv-dtype` | `bf16/int8/fp8/nvfp4/k8v4` / `bf16` | Runtime KV representation; GLM latent KV and Inkling2 full-attention KV support BF16 and FP8 |
 | `engine.swa_kv_dtype` | `--swa-kv-dtype` | `bf16/fp8` / `bf16` | Runtime sliding-window attention KV representation (Inkling2) |
 | `engine.linear_state_dtype` | `--linear-state-dtype` | `fp32/bf16` / `fp32` | Runtime linear-attention (GDN/KDA) recurrent state representation; conv history stays BF16 |
-| `engine.ple_placement` | `--ple-placement` | `auto/host/disk` / `auto` | Qwen4 PLE table placement: `auto` prefers Device when resident weights fit, then Host RAM on discrete-memory targets (RTX 5090), then Disk; unified-memory targets (DGX Spark) use Device or Disk and reject explicit `host` |
+| `engine.ple_placement` | `--ple-placement` | `auto/device/host/disk` / `auto` | Qwen4 PLE n-gram table placement (`proj/conv/norm` always stay on GPU): `auto` prefers Device when resident weights fit, then Host RAM on discrete-memory targets (RTX 5090), then Disk; explicit `device` requires Device residency without fallback; unified-memory targets (DGX Spark) support `auto`/`device`/`disk` and reject explicit `host` |
 | `engine.context_capacity` | `--context-capacity` | Positive bytes or `auto` / `auto` | Shared Device KV/State capacity per rank |
 | `engine.memory_headroom` | `--memory-headroom` | Nonnegative bytes / `512MiB` | Per-rank startup planning allowance; `0B` adds no headroom |
 | `engine.prefill_chunk` | `--prefill-chunk` | Positive multiple of 128 or `default` | Qwen4 (Qwen4-35B-A3B and Flash Next), GLM5Next, Inkling2 and CPU expert offload default to 4096; other paths to 1024; bounded by max context |
@@ -257,6 +258,7 @@ Distributed settings are TOML fields; there are no `--tp`/`--ep` command-line al
 | `distributed.nodes[].ssh` | SSH destination | Required for remote nodes; omitted for the coordinator node |
 | `distributed.nodes[].worker` | Required absolute path | Product `ninfer-worker` on that node |
 | `distributed.nodes[].artifact` | Required absolute path | Artifact entry on that node |
+| `distributed.nodes[].ngram_table` | Optional absolute path / empty | Per-node standalone n-gram table override entry; must be set on every node (and paired with `model.ngram_table` / `--ngram-table`) or omitted everywhere; workers verify matching `artifact_id` and require Device PLE placement |
 | `distributed.nodes[].environment` | String-to-string table / empty | Worker environment, including Native RDMA or NCCL network selection |
 | `distributed.ranks[].rank` | Required unique integer | Global rank; contiguous from 0 |
 | `distributed.ranks[].node` | Required node ID | Hosting node |

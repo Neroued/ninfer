@@ -48,7 +48,8 @@
   "runtime": {
     "repository": "https://github.com/Neroued/ninfer",
     "cuda_architecture": "sm_120a / sm_121a",
-    "ple_placement": "auto (Host RAM on 32 GiB RTX 5090; Device on DGX Spark)",
+    "ple_placement": "auto | device | host | disk (Host RAM on 32 GiB RTX 5090; Device on DGX Spark; unified memory rejects host)",
+    "ngram_table": "explicit --ngram-table FILE or model.ngram_table (no auto-discovery); pass --ngram-table \"\" to revert to embedded NF4",
     "dflash2_draft_tokens": {
       "recommended": 7,
       "minimum": 1,
@@ -100,5 +101,53 @@
       "payload_span": 34204013060,
       "alignment": 558799
     }
-  }
+  },
+  "companion_artifacts": [
+    {
+      "filename": "qwen4_35b_a3b.ngram-q8.ninfer",
+      "bytes": 21846065152,
+      "payload_bytes": 21846036480,
+      "sha256": "46c9db85cbe3f15b381b880f2442470248b9c57f8ae8e737903db635622276ac",
+      "container_version": 3,
+      "artifact_id": "5c65d8e325334a3fbdc4640a7e4d7b01",
+      "architecture": "NInferTableOverride",
+      "override_kind": "ngram_table",
+      "target_architecture": "Qwen4MoeForCausalLM",
+      "target_model_type": "qwen4_moe_text",
+      "name": "Qwen4-35B-A3B-Ngram-Q8",
+      "recipe_id": "qwen4_ngram_q8",
+      "table_precision": "q8",
+      "format": "q8_g32_fp16",
+      "layout": "row_paged_g32_4k_v1",
+      "shards": 128,
+      "ple_shard_shape": [
+        1250028,
+        128
+      ],
+      "objects": 129
+    },
+    {
+      "filename": "qwen4_35b_a3b.ngram-bf16.ninfer",
+      "bytes": 40960946688,
+      "payload_bytes": 40960918016,
+      "sha256": "f2a8392078a785cf54b4a7eaec4006ca8ff0c82c365d3814b9958730045b9a32",
+      "container_version": 3,
+      "artifact_id": "85aa19c6277b4b6ab45ac2cd779087f5",
+      "architecture": "NInferTableOverride",
+      "override_kind": "ngram_table",
+      "target_architecture": "Qwen4MoeForCausalLM",
+      "target_model_type": "qwen4_moe_text",
+      "name": "Qwen4-35B-A3B-Ngram-BF16",
+      "recipe_id": "qwen4_ngram_bf16",
+      "table_precision": "bf16",
+      "format": "bf16",
+      "layout": "contiguous_le_v1",
+      "shards": 128,
+      "ple_shard_shape": [
+        1250028,
+        128
+      ],
+      "objects": 129
+    }
+  ]
 }

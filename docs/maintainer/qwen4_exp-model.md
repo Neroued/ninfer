@@ -72,15 +72,17 @@ QKV 类 parent 简单对半截断。LinearSplit 直接写各段连续输出，�
 
 PLE 根据 raw token 的二、三元组 hash 查表，组合 lookup embedding，再经投影、gate 与
 带 dilation 的卷积作用于 residual。视觉特征不替换 hash 输入的 token IDs。
-Lookup、投影和卷积有各自表示与历史合同，表的驻留位置不改变 Main 的消费语义。
+Lookup、投影和卷积有各自表示与历史合同，表的驻留位置与外部替换不改变 Main 的消费语义。
 
-运行时支持三种表驻留方式（由 `--ple-placement auto|host|disk` 控制）：
-- **Device 路径**：单机 Spark 运行 Qwen4-35B-A3B 与双机 Spark 运行 Flash Next 等显存充裕场景按分片驻留 Device（多卡时各 rank lookup 后合并精确 words）。
-- **Host RAM 路径**：仅用于独立显存目标（RTX 5090）；运行 Qwen4-35B-A3B 时，`auto` 自动将约 10.7 GiB 的 NF4 PLE 表驻留主机内存，使用低延迟 CPU/AVX 查表与固定槽位异步上传至 GPU，完全避免 MoE 专家卸载或磁盘随机读瓶颈。统一内存目标（DGX Spark）只有 Device 与 Disk 两种语义，显式 `--ple-placement host` 在启动与规划阶段会被拒绝。
-- **Disk 路径**：单机 Spark 运行 Flash Next 或内存受限时，从 V3 NF4 表按行读取，使用有界行缓存和准备/上传槽。
+- **多精度可选 n-gram 替换包**：除主模型内置的 NF4（`nf4_g16_e4m3fn` / `row_paged_g16_4k_v1`）外，支持通过 `--ngram-table FILE` / `model.ngram_table`（分布式为每节点 `distributed.nodes[].ngram_table`）显式加载独立 v3 覆盖包（`architectures=["NInferTableOverride"]`、`override_kind="ngram_table"`），支持 `q8_g32_fp16`（4 KiB 分页 AoS 布局 `row_paged_g32_4k_v1`，在 `W=128/160` 仅 0.39% padding）与无损 `bf16`（`contiguous_le_v1`）。仅替换静态查表 `text/layers/<L>/ple/table`，不动常驻 VRAM 的 `key`/`value` 投影、norms 与 `conv1d`。启动期执行五重校验（架构/模型类型、单层绑定集合、分片几何、格式布局及 280B `ple_hash_controls` 逐字节一致），无自动目录发现或静默回退；启用外部包时主模型内置 NF4 零 I/O 读取。
+- **表驻留策略（`--ple-placement auto|device|host|disk`）**：
+  - **Device 路径**：单机 Spark 运行 Qwen4-35B-A3B 与双机 Spark 分布式部署（分布式强制 Device，按 rank 分片独立物化并在握手期强校验跨节点 `ple_artifact_id` 一致；外部 4 KiB 分页表按 `device_alignment` 对齐分配）。
+  - **Host RAM 路径**：仅用于独立显存目标（RTX 5090）；使用 `O_DIRECT` 流式加载（避免 10–40 GiB 表污染 OS page cache）剥离 4K 页尾 padding 后紧排进 2 MiB THP 内存，热路径以 AVX-512/AVX2/NEON 查表解码并异步上传至 GPU，完全避免 MoE 专家卸载或磁盘随机读瓶颈。统一内存目标（DGX Spark）只有 `device` 与 `disk` 两种语义，显式 `host` 在启动与规划阶段会被拒绝；显式 `device` 在容量不足时直接报错不静默降级。
+  - **Disk 路径**：单机 Spark 运行 Flash Next 或内存受限时，按行从主模型或外部覆盖包（支持多卷 `.part-xxxx`）通过 `io_uring` `O_DIRECT` 读取，使用按 `align_up(row_bytes, 16)` 寻址的有界行缓存与准备/上传槽。
 
 数据生产可与前序计算重叠；Main 抓图不按 Host/Disk/Device 来源任意切碎。
 PLE 缓存不属于请求 State，只有卷积历史和真实 token 前沿参与恢复。
+`LoadSummary` 与 `prefill_signature` 均纳入 n-gram 表实际格式、布局、来源与放置策略。
 
 实现入口：[PLE](../../src/models/qwen4/ple/)、
 [PLE Pipeline](../../src/models/qwen4/program/ple_pipeline.cpp)。

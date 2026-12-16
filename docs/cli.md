@@ -319,10 +319,11 @@ path, plus other runtime/system memory. Its NF4 PLE rows are read from the artif
 On one Spark, experts are GPU resident and PLE remains disk-backed for Flash Next; on two Sparks,
 the Flash Next PLE table is sharded across Device memory. Qwen4-35B-A3B keeps all Text, Vision, MTP,
 and proposal weights resident in Device memory without MoE expert offload on both RTX 5090 and a
-single Spark: with `--ple-placement auto`, RTX 5090 places the 10.7 GiB NF4 PLE table in Host RAM
-(with `host` or `disk` overrides), whereas single-Spark unified memory keeps PLE resident in Device
-memory with `disk` fallback and rejects explicit `host` placement. These placements are selected by
-the model deployment.
+single Spark: with `--ple-placement auto`, RTX 5090 places the 10.7 GiB embedded NF4 PLE table in
+Host RAM (with explicit `device`, `host`, or `disk` overrides), whereas single-Spark unified memory
+keeps PLE resident in Device memory with `disk` fallback and rejects explicit `host` placement.
+Optional higher-precision Q8 or BF16 n-gram table overrides can be loaded explicitly via
+`--ngram-table FILE` (`model.ngram_table`). These placements are selected by the model deployment.
 
 The default prefill chunk is listed in [startup configuration](startup-configuration.md#model-and-execution).
 Use a positive multiple of 128 to choose it explicitly. The Host context-cache budget is separate

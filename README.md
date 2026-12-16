@@ -81,11 +81,15 @@ and component resources. These official downloads are available:
 | Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` + 3 parts | [Qwen3.8-Flash-Next](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
 | GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` + 5 parts | [GLM-5.3-Flash](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
 | Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
-| Qwen4-35B-A3B | Calibrated NVFP4/FP8/NF4 PLE | `qwen4_35b_a3b.ninfer` | [Qwen4-35B-A3B](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer) |
+| Qwen4-35B-A3B | Calibrated NVFP4/FP8/NF4 PLE (+ optional Q8/BF16 n-gram tables) | `qwen4_35b_a3b.ninfer` (+ optional `.ngram-{q8,bf16}.ninfer`) | [Qwen4-35B-A3B](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer) |
 
 ```bash
 hf download neroued/Qwen4-35B-A3B-NInfer \
   qwen4_35b_a3b.ninfer --local-dir models
+
+# Optional higher-precision n-gram table override (Q8 20.35 GiB or BF16 38.15 GiB):
+# hf download neroued/Qwen4-35B-A3B-NInfer qwen4_35b_a3b.ngram-q8.ninfer --local-dir models
+# Use with --ngram-table models/qwen4_35b_a3b.ngram-q8.ninfer (or model.ngram_table in TOML).
 
 hf download neroued/Qwen3.8-27B-nvfp4-NInfer \
   qwen3_8_27b_nvfp4.ninfer --local-dir models

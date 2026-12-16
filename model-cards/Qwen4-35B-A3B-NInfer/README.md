@@ -117,14 +117,29 @@ hf download neroued/Qwen4-35B-A3B-NInfer \
   qwen4_35b_a3b.ninfer --local-dir models
 ```
 
-The artifact is a single **31.86 GiB** (`34,205,684,228` bytes) v3 file:
+The base artifact is a single **31.86 GiB** (`34,205,684,228` bytes) v3 file with an embedded
+10M-row paged NF4 n-gram PLE table (recommended default).
+
+Optional standalone higher-precision n-gram table overrides are also published in this repository:
 
 ```bash
-sha256sum -c SHA256SUMS
+# Optional Q8 override (20.35 GiB, single file)
+hf download neroued/Qwen4-35B-A3B-NInfer \
+  qwen4_35b_a3b.ngram-q8.ninfer --local-dir models
+
+# Optional lossless BF16 override (38.15 GiB, single file)
+hf download neroued/Qwen4-35B-A3B-NInfer \
+  qwen4_35b_a3b.ngram-bf16.ninfer --local-dir models
 ```
 
-File size, SHA-256, component geometry, and object inventory are recorded in
-[artifact-manifest.json](artifact-manifest.json) and [SHA256SUMS](SHA256SUMS).
+Verify whichever files you downloaded (run inside `models/` with [SHA256SUMS](SHA256SUMS)):
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+File sizes, SHA-256 checksums, component geometry, companion overrides, and object inventory are
+recorded in [artifact-manifest.json](artifact-manifest.json) and [SHA256SUMS](SHA256SUMS).
 
 ## Representation
 
@@ -132,7 +147,7 @@ File size, SHA-256, component geometry, and object inventory are recorded in
 |---|---|---|
 | Routed MoE experts (40 Main + 1 MTP banks, 82 tensors) | Calibrated `nvfp4` (`batched_block_scale_k16_m128x4_v1`) + offline activation divisors (`82` tensors) | `AllowA4` (123 uses) |
 | GDN/QSA/HC/shared-expert/MTP linear projections, token embedding, Main output head (336 tensors) | Row-scaled FP8 (`fp8_e4m3fn_row_bf16`, `row_scale_v1`) | `AllowA8` (520 uses) / `A16Only` (head/embed) |
-| 10M-row n-gram PLE table (128 paged shards, ~10.73 GiB) | Paged NF4 (`nf4_g16_e4m3fn`, `row_paged_g16_4k_v1`) | Host RAM on RTX 5090, Device on DGX Spark (`--ple-placement auto`) |
+| 10M-row n-gram PLE table (128 paged shards, ~10.73 GiB) | Paged NF4 (`nf4_g16_e4m3fn`, `row_paged_g16_4k_v1`); optional standalone Q8 / BF16 overrides available below | Host RAM on RTX 5090, Device on DGX Spark (`--ple-placement auto`) |
 | 5-layer causal sliding-window DFlash2 (`W=2048`, `block=8`, ~410 MiB) | `q8_g32_fp16` attention/MLP projections (25 tensors) + BF16/FP32 conv/selector/norms | Shares Main embedding and FP8 Main head (`--proposal-head full`) |
 | 27-layer Vision encoder (~0.26 GiB) | Mixed `q4_g64_fp16` / `q5_g64_fp16` / `q6_g64_fp16` / `bf16` | Eager Vision encoding |
 | Optional full-vocabulary Q4 draft head (~0.25 GiB) | `q4_g64_fp16` (`row_split_k128_v1`) | `A16Only` (unloaded when `--proposal-head full`) |
@@ -141,6 +156,52 @@ File size, SHA-256, component geometry, and object inventory are recorded in
 Offline W4A4 activation calibration observed 272 mixed text, chat, and vision samples (`870,979`
 tokens per layer across Main and MTP) and improved held-out text NLL by `-0.0075` relative to
 `A16Only`.
+
+## Optional higher-precision n-gram table overrides
+
+The base artifact already embeds a 10M-row NF4 n-gram lookup table (~10.73 GiB). Two optional
+standalone v3 companion artifacts (`NInferTableOverride`, `override_kind = "ngram_table"`) replace
+**only** the static n-gram lookup table (leaving `key`/`value` projections, norms, and `conv1d`
+resident in the base model) without reading the embedded NF4 table:
+
+| File | Format / layout | File size | RTX 5090 Host RAM (`auto`) | Single DGX Spark Device (`auto`) |
+|---|---|---:|---:|---:|
+| `qwen4_35b_a3b.ninfer` *(embedded default)* | `nf4_g16_e4m3fn` / `row_paged_g16_4k_v1` | embedded (~10.90 GiB) | **10.73 GiB** *(64+ GiB RAM)* | **10.90 GiB** *(~30.5–31.1 GiB total, ~80 GiB KV)* |
+| `qwen4_35b_a3b.ngram-q8.ninfer` | `q8_g32_fp16` / `row_paged_g32_4k_v1` | **20.35 GiB** (`21,846,065,152` B) | **20.27 GiB** *(64+ GiB RAM)* | **20.35 GiB** *(~39.9–40.6 GiB total, ~70 GiB KV)* |
+| `qwen4_35b_a3b.ngram-bf16.ninfer` | `bf16` / `contiguous_le_v1` | **38.15 GiB** (`40,960,946,688` B) | **38.15 GiB** *(96+ GiB RAM)* | **38.15 GiB** *(~57.7–58.4 GiB total, ~52 GiB KV)* |
+
+Loading is strictly explicit (no directory auto-discovery and no silent fallback):
+
+```bash
+# CLI / Serve / Perplexity: pass --ngram-table explicitly
+./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml \
+  --ngram-table models/qwen4_35b_a3b.ngram-q8.ninfer
+
+# Or set model.ngram_table in TOML; pass --ngram-table "" on the CLI to revert to embedded NF4.
+```
+
+`--ple-placement` accepts `auto`, `device`, `host`, or `disk`. On RTX 5090, `auto` falls back to
+`disk` if available Host RAM (after the 8 GiB system reserve and Host context cache) cannot fit the
+selected table; on DGX Spark unified memory, `auto` keeps all three precisions in Device memory and
+rejects explicit `host`.
+
+### 1M-token perplexity comparison
+
+Measured with `ninfer-perplexity` on the full 16-stream `ninfer-ppl-1m-v1` corpus (**1,044,551**
+scored tokens across English reference, English long-form, Chinese reference, and C++/CUDA code) on
+RTX 5090 with Host RAM PLE (`--ple-placement host`) and identical base artifact `qwen4_35b_a3b.ninfer`:
+
+| Scoring protocol | Embedded NF4 (NLL / PPL) | Q8 override (NLL / PPL) | BF16 override (NLL / PPL) |
+|---|---:|---:|---:|
+| `context=4096, stride=2048, kv=bf16` | `1.628225` / **5.0948** | `1.627257` / **5.0899** (`-0.00097` NLL) | `1.627484` / **5.0911** (`-0.00074` NLL) |
+| `context=4096, stride=2048, kv=fp8` | `1.628279` / **5.0951** | `1.627844` / **5.0929** (`-0.00044` NLL) | `1.627677` / **5.0920** (`-0.00060` NLL) |
+| `context=65536, stride=32768, kv=fp8` | `1.560661` / **4.7620** | `1.560597` / **4.7617** (`-0.00006` NLL) | `1.560041` / **4.7590** (`-0.00062` NLL) |
+
+**Practical guidance:** the embedded NF4 table stays within `< 0.1%` relative PPL of Q8 and lossless
+BF16 across both 4K and 64K contexts, so most users should stick with `qwen4_35b_a3b.ninfer` alone.
+Download `qwen4_35b_a3b.ngram-q8.ninfer` if you have 64+ GiB RAM (or a DGX Spark) and want near-lossless
+n-gram reconstruction (`0.999989` mean row cosine) at half the size of BF16; use
+`qwen4_35b_a3b.ngram-bf16.ninfer` as a lossless reference.
 
 ## Run on RTX 5090
 

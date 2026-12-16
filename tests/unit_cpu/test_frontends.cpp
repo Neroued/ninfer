@@ -44,7 +44,7 @@ TEST_CASE("QwenTextFrontend: default thinking follows template, literal_spans an
     cfg.model_id           = "qwen3.5";
     cfg.cache_namespace_id = 7;
     cfg.block_tokens       = 16;
-    auto fe                = make_qwen_text_frontend(cfg);
+    auto fe                = FrontendRegistry::instance().get("qwen").create(cfg);
     CHECK(fe->family_name() == "qwen");
 
     // 1. Omitted enable_thinking follows official template default (starts_in_reasoning = true).
@@ -98,7 +98,7 @@ TEST_CASE("QwenTextFrontend: default thinking follows template, literal_spans an
     // 3. Server-level --default-chat-template-kwargs overrides default thinking cleanly.
     TextFrontendConfig cfg_no_think = cfg;
     cfg_no_think.default_chat_template_kwargs_json = R"({"enable_thinking": false})";
-    auto fe_nt                                     = make_qwen_text_frontend(cfg_no_think);
+    auto fe_nt                                     = FrontendRegistry::instance().get("qwen").create(cfg_no_think);
     const auto pp_nt                               = fe_nt->prepare_prompt(req);
     CHECK_FALSE(pp_nt.starts_in_reasoning);
     CHECK(pp_nt.reasoning_close.empty());
@@ -108,7 +108,7 @@ TEST_CASE("QwenTextFrontend: tool_choice Specific/allowed_tools/none, history ar
           " and rewrite_recovery_frontier") {
     TextFrontendConfig cfg;
     cfg.model_id = "qwen3.5";
-    auto fe      = make_qwen_text_frontend(cfg);
+    auto fe      = FrontendRegistry::instance().get("qwen").create(cfg);
 
     // 1. Specific tool_choice retains only requested tool; unknown tool name throws 400.
     const auto req_spec = parse_openai_chat_request(R"({
@@ -158,7 +158,7 @@ TEST_CASE("QwenTextFrontend: tool_choice Specific/allowed_tools/none, history ar
         CHECK(dec->accumulated_content().find("<tool_call>") != std::string::npos);
     }
 
-    // 3. Legacy tool history accepts JSON objects only.
+    // 3. Qwen3 tool history accepts JSON objects only.
     auto req_hist2 = parse_openai_chat_request(R"({
         "model": "qwen3.5",
         "preserve_thinking": false,
@@ -189,7 +189,7 @@ TEST_CASE("QwenOutputDecoder: strict <think> boundary, pure XML token-by-token s
           "and globally unique call_<24> IDs") {
     TextFrontendConfig cfg;
     cfg.model_id = "qwen3.5";
-    auto fe      = make_qwen_text_frontend(cfg);
+    auto fe      = FrontendRegistry::instance().get("qwen").create(cfg);
 
     const auto req = parse_openai_chat_request(R"({
         "model": "qwen3.5",
@@ -315,10 +315,10 @@ TEST_CASE("Responses instructions render before durable turns without changing m
         "input":[{"role":"system","content":"durable"},{"role":"user","content":[
             {"type":"input_text","text":"question"},
             {"type":"input_image","image_url":"test.jpg"}]}]})");
-    auto generic   = make_generic_text_frontend({});
-    auto legacy    = make_qwen_text_frontend({});
-    auto tight     = make_qwen_text_frontend(qwen4_config());
-    for (const auto* fe : {generic.get(), legacy.get(), tight.get()}) {
+    auto generic   = FrontendRegistry::instance().get("generic").create({});
+    auto qwen3    = FrontendRegistry::instance().get("qwen").create({});
+    auto tight     = FrontendRegistry::instance().get("qwen").create(qwen4_config());
+    for (const auto* fe : {generic.get(), qwen3.get(), tight.get()}) {
         const auto pp    = fe->prepare_prompt(req);
         const auto& text = pp.rendered_prompt;
         REQUIRE(text.find("question") != text.npos);
@@ -354,7 +354,7 @@ TEST_CASE("Responses instructions render before durable turns without changing m
 TEST_CASE("Qwen prepares close tokens only for prompts starting in reasoning") {
     auto req = parse_openai_responses_request(R"({"input":"think","thinking_budget":3})");
     for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
-        const auto fe       = make_qwen_text_frontend(cfg);
+        const auto fe       = FrontendRegistry::instance().get("qwen").create(cfg);
         req.enable_thinking = true;
         const auto pp       = fe->prepare_prompt(req);
         REQUIRE(pp.starts_in_reasoning);
@@ -371,7 +371,7 @@ TEST_CASE("Qwen prepares close tokens only for prompts starting in reasoning") {
     }
     req.enable_thinking.reset();
     try {
-        (void)make_generic_text_frontend({})->prepare_prompt(req);
+        (void)FrontendRegistry::instance().get("generic").create({})->prepare_prompt(req);
         FAIL("unsupported budget accepted");
     } catch (const ninfer::RequestError& e) {
         CHECK(e.kind() == ninfer::RequestErrorKind::ThinkingBudgetCapacityInsufficient);
@@ -387,7 +387,7 @@ TEST_CASE("Three-level templates receive native reasoning effort values") {
         REQUIRE(input);
         TextFrontendConfig cfg;
         cfg.chat_template_source.assign(std::istreambuf_iterator<char>(input), {});
-        const auto fe = make_qwen_text_frontend(std::move(cfg));
+        const auto fe = FrontendRegistry::instance().get("qwen").create(std::move(cfg));
         auto req      = parse_openai_responses_request(R"({"input":"question"})");
         for (const auto& [effort, expected] : {std::pair{"minimal", "low"},
                                                {"low", "low"},
@@ -419,36 +419,36 @@ TEST_CASE("Qwen protocol detection requires native class or all three special fr
             "2":{"content":"<tool_call>","special":true},
             "3":{"content":"</tool_call>","special":true}}
     })";
-    CHECK(detect_qwen_chat_protocol(qwen4_config().tokenizer_config_json) ==
-          QwenChatProtocol::Qwen4);
-    CHECK(detect_qwen_chat_protocol(compat) == QwenChatProtocol::Qwen4);
+    const auto& registry = FrontendRegistry::instance();
+    const auto& factory = registry.get("qwen");
+    CHECK_THROWS_AS((void)registry.get("unsupported"), std::invalid_argument);
+    CHECK(registry.get("generic").visible_added_tokens(compat).empty());
+    CHECK(factory.visible_added_tokens(compat).size() == 3);
     for (const auto json :
          {"", "{", "[]", "{}", R"({"tokenizer_class":"Qwen3Tokenizer"})",
           R"({"response_template":{"fields":{"reasoning_content":{"close":"</think>"}}}})"})
-        CHECK(detect_qwen_chat_protocol(json) == QwenChatProtocol::Legacy);
+        CHECK(factory.visible_added_tokens(json).empty());
 
     // Flash Next also has a tight reasoning field, with ordinary framing tokens.
     for (const auto key : {"1", "2", "3"}) {
         auto config = ninfer::json::MutDoc::parse(compat);
         auto token  = config.root().at("added_tokens_decoder").at(key);
         config.obj_put(token, "special", config.boolean(false));
-        CHECK(detect_qwen_chat_protocol(config.dump()) == QwenChatProtocol::Legacy);
+        CHECK(factory.visible_added_tokens(config.dump()).empty());
     }
     auto missing = ninfer::json::MutDoc::parse(compat);
     missing.obj_remove(missing.root(), "response_template");
-    CHECK(detect_qwen_chat_protocol(missing.dump()) == QwenChatProtocol::Legacy);
-    CHECK(qwen_visible_added_tokens(QwenChatProtocol::Legacy).empty());
+    CHECK(factory.visible_added_tokens(missing.dump()).empty());
     const std::array<std::string_view, 3> expected{"</think>", "<tool_call>", "</tool_call>"};
-    CHECK(std::ranges::equal(qwen_visible_added_tokens(QwenChatProtocol::Qwen4), expected));
+    CHECK(std::ranges::equal(factory.visible_added_tokens(qwen4_config().tokenizer_config_json), expected));
 }
 
 TEST_CASE(
     "Qwen4 template options map efforts, retain off, and reject conflicts and reserved markers") {
-    auto fe = make_qwen_text_frontend(qwen4_config());
+    auto fe = FrontendRegistry::instance().get("qwen").create(qwen4_config());
     auto req =
         parse_openai_chat_request(R"({"model":"q","messages":[{"role":"user","content":"x"}]})");
     const auto initial = fe->prepare_prompt(req);
-    CHECK(initial.chat_protocol == QwenChatProtocol::Qwen4);
     CHECK(initial.starts_in_reasoning);
     CHECK(initial.reasoning_close == "</think>");
     CHECK(initial.rendered_prompt.ends_with("<|im_start|>assistant\n<think>"));
@@ -486,21 +486,21 @@ TEST_CASE(
             CHECK(e.kind() == ninfer::RequestErrorKind::InvalidRequest);
         }
     }
-    auto legacy = make_qwen_text_frontend({});
+    auto qwen3 = FrontendRegistry::instance().get("qwen").create({});
     req.chat_template_kwargs_json.clear();
-    CHECK(legacy->prepare_prompt(req).segment_boundaries.empty());
+    CHECK(qwen3->prepare_prompt(req).segment_boundaries.empty());
 
     auto cfg                 = qwen4_config();
     cfg.chat_template_source = "{{ '<|im_start|>assistant\\n<think>\\n' }}";
-    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
+    CHECK_THROWS_AS((void)FrontendRegistry::instance().get("qwen").create(cfg), std::invalid_argument);
     cfg.chat_template_source = "{{ ninfer_control_segment }}{{ ninfer_data_segment }}";
-    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
+    CHECK_THROWS_AS((void)FrontendRegistry::instance().get("qwen").create(cfg), std::invalid_argument);
     cfg.tokenizer_config_json.clear();
-    CHECK_THROWS_AS((void)make_qwen_text_frontend(cfg), std::invalid_argument);
+    CHECK_THROWS_AS((void)FrontendRegistry::instance().get("qwen").create(cfg), std::invalid_argument);
 }
 
 TEST_CASE("Qwen4 data cuts, literal controls, standalone tools and assistant continuation") {
-    auto fe  = make_qwen_text_frontend(qwen4_config());
+    auto fe  = FrontendRegistry::instance().get("qwen").create(qwen4_config());
     auto req = parse_openai_chat_request(R"({
         "model":"q", "messages":[
             {"role":"user","content":"call"},
@@ -560,7 +560,7 @@ TEST_CASE("Qwen4 data cuts, literal controls, standalone tools and assistant con
 TEST_CASE("Qwen4 HTTP native reasoning_effort='off' and server default override precedence") {
     auto cfg                              = qwen4_config();
     cfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
-    auto fe                               = make_qwen_text_frontend(cfg);
+    auto fe                               = FrontendRegistry::instance().get("qwen").create(cfg);
 
     // Native Qwen4 "off" in chat_template_kwargs passes through HTTP parser cleanly.
     const auto off_req = parse_openai_chat_request(R"({
@@ -589,7 +589,7 @@ TEST_CASE("Qwen4 HTTP native reasoning_effort='off' and server default override 
 }
 
 TEST_CASE("Qwen4 reordered tool results preserve media identity and deferred cuts") {
-    auto fe       = make_qwen_text_frontend(qwen4_config());
+    auto fe       = FrontendRegistry::instance().get("qwen").create(qwen4_config());
     auto req      = parse_openai_chat_request(R"({
         "model":"q", "messages":[{"role":"user","content":"run"},
         {"role":"assistant","content":"","tool_calls":[
@@ -613,7 +613,7 @@ TEST_CASE("Qwen4 reordered tool results preserve media identity and deferred cut
 }
 
 TEST_CASE("Qwen4 decoding preserves post-think and pre-tool whitespace across streaming splits") {
-    auto fe        = make_qwen_text_frontend(qwen4_config());
+    auto fe        = FrontendRegistry::instance().get("qwen").create(qwen4_config());
     const auto req = parse_openai_chat_request(R"({
         "model":"q","messages":[{"role":"user","content":"run"}],
         "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]})");
@@ -641,8 +641,8 @@ TEST_CASE("Qwen generation resources and protocol select all six sampling defaul
     const ninfer::SamplingPreset custom{1.3f, 7, 0.6f, 0.35f, -1.0f, 0.25f};
     const ninfer::SamplingPreset non_thinking{0.7f, 20, 0.8f, 0.0f, 1.5f, 0.0f};
     for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
-        auto fe            = make_qwen_text_frontend(cfg);
-        const bool legacy  = cfg.tokenizer_config_json.empty();
+        auto fe            = FrontendRegistry::instance().get("qwen").create(cfg);
+        const bool qwen3  = cfg.tokenizer_config_json.empty();
         const auto presets = parse_qwen_sampling_defaults(config, cfg.tokenizer_config_json);
         const auto greedy = parse_qwen_sampling_defaults(R"({"temperature":1.9,"do_sample":false})",
                                                          cfg.tokenizer_config_json);
@@ -652,7 +652,7 @@ TEST_CASE("Qwen generation resources and protocol select all six sampling defaul
                 parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}]})");
             req.enable_thinking = enabled;
             const auto pp       = fe->prepare_prompt(req, {.sampling_defaults = presets});
-            CHECK(pp.sampling_defaults == (enabled || legacy ? custom : non_thinking));
+            CHECK(pp.sampling_defaults == (enabled || qwen3 ? custom : non_thinking));
             CHECK(fe->prepare_prompt(req, {.sampling_defaults = greedy})
                       .sampling_defaults.temperature == 0);
         }
@@ -676,7 +676,7 @@ TEST_CASE("Sampling overrides preserve explicit zeros independently of the rende
     CHECK(explicit_zero.sampling.temperature == 0.0f);
     CHECK(explicit_zero.sampling.presence_penalty == 0.0f);
     CHECK(explicit_zero.sampling.top_k == 0);
-    auto fe = make_qwen_text_frontend(qwen4_config());
+    auto fe = FrontendRegistry::instance().get("qwen").create(qwen4_config());
     for (const auto penalty : {0.0f, 1.5f}) {
         ninfer::ModelSamplingDefaults defaults{};
         defaults.thinking     = {.temperature = 1.0f, .top_k = 20, .top_p = 0.95f, .presence_penalty = penalty};
@@ -705,7 +705,7 @@ TEST_CASE("Qwen tool JSON preserves prompt member order without planning default
     const auto responses = parse_openai_responses_request(R"({"input":"go","tools":[
         {"type":"function","strict":false,"name":"ping","parameters":null}]})");
     for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
-        auto fe              = make_qwen_text_frontend(cfg);
+        auto fe              = FrontendRegistry::instance().get("qwen").create(cfg);
         const auto functions = [&](const CanonicalRequest& req) {
             const auto prompt = fe->prepare_prompt(req).rendered_prompt;
             auto pos          = prompt.find("<tools>\n");
@@ -754,7 +754,7 @@ TEST_CASE("Responses namespace survives history, tool choice, generated items an
     CHECK(ninfer::json::Doc::parse(req.input_items[1].json_utf8).ptr("/name").as_string() == "now");
     REQUIRE(req.tool_choice.allowed_names);
     CHECK(*req.tool_choice.allowed_names == std::vector<std::string>{req.tools[0].name});
-    auto fe       = make_qwen_text_frontend({});
+    auto fe       = FrontendRegistry::instance().get("qwen").create({});
     const auto pp = fe->prepare_prompt(req);
     CHECK(pp.rendered_prompt.find("<function=mcp__clock__now>") != std::string::npos);
     auto decoder = fe->create_output_decoder(req, &pp);
@@ -822,7 +822,7 @@ TEST_CASE("Tool result order follows the preceding calls without rewriting wire 
         {"role":"tool","tool_call_id":"b","content":"second-result"},
         {"role":"tool","tool_call_id":"a","content":"first-result"}]})");
     for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
-        auto fe = make_qwen_text_frontend(cfg);
+        auto fe = FrontendRegistry::instance().get("qwen").create(cfg);
         for (auto req : {responses, messages, chat}) {
             const auto prompt = fe->prepare_prompt(req).rendered_prompt;
             REQUIRE(prompt.find("second-result") != prompt.npos);
@@ -843,7 +843,7 @@ TEST_CASE("Tool result order follows the preceding calls without rewriting wire 
 }
 
 TEST_CASE("Client stops see only the answer and constrained reasoning waits for its whole close") {
-    auto fe = make_qwen_text_frontend({});
+    auto fe = FrontendRegistry::instance().get("qwen").create({});
     for (const auto& req :
          {parse_openai_chat_request(
               R"({"messages":[{"role":"user","content":"go"}],"stop":"Question:"})"),
@@ -889,7 +889,7 @@ TEST_CASE("Client stops see only the answer and constrained reasoning waits for 
 }
 
 TEST_CASE("Nullable string tool arguments distinguish bare null at every stream split") {
-    auto fe                 = make_qwen_text_frontend({});
+    auto fe                 = FrontendRegistry::instance().get("qwen").create({});
     auto req                = parse_openai_chat_request(R"({
         "messages":[{"role":"user","content":"go"}],"enable_thinking":false,
         "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",
@@ -954,7 +954,7 @@ TEST_CASE("Nullable string tool arguments distinguish bare null at every stream 
 }
 
 TEST_CASE("Free tool scanning recovers after prose and commits only unambiguous closing tags") {
-    auto fe        = make_qwen_text_frontend({});
+    auto fe        = FrontendRegistry::instance().get("qwen").create({});
     const auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
         "enable_thinking":false,"tool_constraints":"auto",
         "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",
@@ -977,7 +977,7 @@ TEST_CASE("Free tool scanning recovers after prose and commits only unambiguous 
 }
 
 TEST_CASE("Non-strict mismatches remain JSON and invalid output stays non-executable") {
-    auto fe  = make_qwen_text_frontend({});
+    auto fe  = FrontendRegistry::instance().get("qwen").create({});
     auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
         "enable_thinking":false,"tools":[{"type":"function","function":{"name":"f",
         "parameters":{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}}}]})");
@@ -1009,7 +1009,7 @@ TEST_CASE("Non-strict mismatches remain JSON and invalid output stays non-execut
 }
 
 TEST_CASE("Truncated tool records match streamed prefixes including stable parallel call IDs") {
-    auto fe  = make_qwen_text_frontend({});
+    auto fe  = FrontendRegistry::instance().get("qwen").create({});
     auto req = parse_openai_chat_request(R"({"messages":[{"role":"user","content":"go"}],
         "enable_thinking":false,"tools":[{"type":"function","function":{"name":"f",
         "parameters":{"type":"object","properties":{"text":{"type":"string"}}}}}]})");
@@ -1056,7 +1056,7 @@ TEST_CASE("Truncated tool records match streamed prefixes including stable paral
 
 TEST_CASE("Qwen JSON and tool branches survive streaming and continuation") {
     for (const auto& cfg : {TextFrontendConfig{}, qwen4_config()}) {
-        auto fe  = make_qwen_text_frontend(cfg);
+        auto fe  = FrontendRegistry::instance().get("qwen").create(cfg);
         auto req = parse_openai_chat_request(R"({
             "messages":[{"role":"user","content":"run"}],"enable_thinking":false,
             "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],

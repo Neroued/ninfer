@@ -349,8 +349,19 @@ std::vector<context::MultimodalTag> build_multimodal_tags(std::span<const protoc
     return tags;
 }
 
-std::unique_ptr<TextFrontend> make_generic_text_frontend(TextFrontendConfig cfg) {
-    return std::make_unique<GenericTextFrontend>(std::move(cfg));
+class GenericFactory final : public FrontendFactory {
+public:
+    std::string_view family_name() const noexcept override { return "generic"; }
+    std::span<const std::string_view> visible_added_tokens(std::string_view) const override {
+        return {};
+    }
+    std::unique_ptr<TextFrontend> create(TextFrontendConfig cfg) const override {
+        return std::make_unique<GenericTextFrontend>(std::move(cfg));
+    }
+};
+
+std::unique_ptr<FrontendFactory> generic_factory() {
+    return std::make_unique<GenericFactory>();
 }
 
 } // namespace ninfer::frontend

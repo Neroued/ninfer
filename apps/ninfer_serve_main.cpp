@@ -485,6 +485,8 @@ int main(int argc, char** argv) {
 
         dcfg.rank0_options.memory.validate();
         if (launch.dry_run) {
+            if (!launch.family_override.empty())
+                (void)ninfer::frontend::FrontendRegistry::instance().get(launch.family_override);
             const std::string summary =
                 ninfer::runtime::format_effective_config_summary(launch, topo);
             std::fwrite(summary.data(), 1, summary.size(), stdout);
@@ -612,9 +614,12 @@ int main(int argc, char** argv) {
         cfg.frontend_bootstrap.default_chat_template_kwargs_json =
             fe_opts.default_chat_template_kwargs_json;
         cfg.frontend_bootstrap.tool_strict_level = fe_opts.tool_strict_level;
-        auto fe =
-            ninfer::runtime::build_text_frontend(desc, cfg.model_id, launch.family_override, fe_opts);
-        auto grammar = ninfer::runtime::build_grammar_compiler(desc);
+        const auto& effective_family =
+            launch.family_override.empty() ? desc.frontend_family : launch.family_override;
+        const auto& factory = ninfer::frontend::FrontendRegistry::instance().get(effective_family);
+        auto frontend_cfg = ninfer::runtime::build_frontend_config(desc, factory, cfg.model_id, fe_opts);
+        auto grammar = ninfer::runtime::build_grammar_compiler(frontend_cfg);
+        auto fe = factory.create(std::move(frontend_cfg));
 
         ninfer::obs::BootReport boot{};
         boot.binary        = "ninfer-serve";

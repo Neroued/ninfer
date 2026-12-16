@@ -58,7 +58,7 @@ void print_usage() {
                  "  --host <addr>                  HTTP bind host (default: 0.0.0.0)\n"
                  "  --port <port>                  HTTP bind port (default: 8080)\n"
                  "  --model <id>                   Served model identifier\n"
-                 "  --family <name>                Frontend family: qwen | generic (default: qwen)\n"
+                 "  --family <name>                Require this frontend family on all workers\n"
                  "  --worker id=host:port[:role]   Register worker endpoint (repeatable)\n"
                  "  --prefill-timeout-ms <ms>      Prefill phase timeout (default: 300000)\n"
                  "  --import-timeout-ms <ms>       Decode PD import timeout (default: 60000)\n"
@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     ninfer::router_service::RouterServerConfig cfg;
     cfg.http.bind_host = "0.0.0.0";
     cfg.http.port      = 8080;
-    std::string family = "qwen";
+    auto& family = cfg.required_frontend_family;
     std::string config_path;
     std::string log_level  = "info";
     std::string log_format = "pretty";
@@ -211,13 +211,14 @@ int main(int argc, char** argv) {
 
         ninfer::log::set_level(ninfer::log::parse_level(log_level));
         ninfer::log::set_format(ninfer::log::parse_format(log_format));
+        if (!family.empty()) (void)ninfer::frontend::FrontendRegistry::instance().get(family);
         if (dry_run) {
             std::fprintf(stdout,
                          "=== Effective ninfer-router Configuration ===\n"
                          "  http:    %s:%u (io_threads=%u)\n"
                          "  model:   %s (family=%s, ha=%s, workers=%zu)\n",
                          cfg.http.bind_host.c_str(), cfg.http.port, cfg.http.io_threads,
-                         cfg.model_id.c_str(), family.c_str(),
+                         cfg.model_id.c_str(), family.empty() ? "per-model" : family.c_str(),
                          cfg.initial_ha_role == ninfer::router_service::RouterHaRole::Standby
                              ? "standby"
                              : "active",
@@ -230,12 +231,7 @@ int main(int argc, char** argv) {
     }
 
     cfg.require_frontend_bootstrap = true;
-    ninfer::frontend::TextFrontendConfig fcfg;
-    fcfg.model_id = cfg.model_id;
-    auto fe       = (family == "qwen") ? ninfer::frontend::make_qwen_text_frontend(fcfg)
-                                       : ninfer::frontend::make_generic_text_frontend(fcfg);
-
-    ninfer::router_service::RouterRuntime router(cfg, std::move(fe));
+    ninfer::router_service::RouterRuntime router(cfg);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 

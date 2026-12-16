@@ -52,16 +52,13 @@ struct FrontendRuntimeOptions {
     protocol::ToolStrictLevel tool_strict_level = protocol::ToolStrictLevel::Auto;
 };
 
-// Builds pure-CPU L5 TextFrontend from pure-L2 ModelRuntimeDescriptor.
-[[nodiscard]] std::unique_ptr<frontend::TextFrontend>
-build_text_frontend(const model::ModelRuntimeDescriptor& desc,
-                    std::string_view model_id_override = {},
-                    std::string_view family_override   = {},
-                    const FrontendRuntimeOptions& opts = {});
+// Share a single tokenizer and its control-token visibility between text and grammar.
+[[nodiscard]] frontend::TextFrontendConfig
+build_frontend_config(const model::ModelRuntimeDescriptor& desc, const frontend::FrontendFactory& factory,
+                      std::string_view model_id_override, const FrontendRuntimeOptions& opts);
 
-// Builds XGrammar GrammarCompiler from pure-L2 ModelRuntimeDescriptor tokenizer resources.
 [[nodiscard]] std::unique_ptr<text::GrammarCompiler>
-build_grammar_compiler(const model::ModelRuntimeDescriptor& desc);
+build_grammar_compiler(const frontend::TextFrontendConfig& cfg);
 
 // Populates ServingConfig::frontend_bootstrap from ModelRuntimeDescriptor::text_resources.
 void populate_serving_frontend_bootstrap(const model::ModelRuntimeDescriptor& desc,

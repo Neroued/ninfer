@@ -304,7 +304,7 @@ struct ServingRuntime::Impl {
     ServeStepObserver step_observer;
     engine::EngineRuntime engine_rt;
     std::unique_ptr<frontend::TextFrontend> frontend;
-    text::GrammarCompiler* grammar_compiler = nullptr;
+    std::unique_ptr<frontend::FrontendGrammarCompiler> grammar_compiler;
     protocol::InMemoryResponseStore response_store;
     TaskPool frontend_pool;
     std::unique_ptr<net::HttpServer> http;
@@ -572,7 +572,9 @@ struct ServingRuntime::Impl {
           engine_rt(make_rt_config(config), backend, gc,
                     transfer ? transfer : default_transfer.get(), &step_observer),
           frontend(std::move(fe)),
-          grammar_compiler(gc),
+          grammar_compiler(gc ? frontend::FrontendGrammarRegistry::instance().create(
+                                    frontend->family_name(), *gc, config.frontend_bootstrap.tokenizer_config_json)
+                              : nullptr),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
                                         {},
@@ -670,6 +672,7 @@ struct ServingRuntime::Impl {
         h.incarnation_epoch    = config.incarnation_epoch;
         h.role                 = engine_rt.snapshot().role;
         h.model_id             = config.model_id;
+        h.frontend_family      = frontend->family_name();
         h.sampling_defaults    = config.engine.model_spec.sampling_defaults;
         h.vocab_size            = config.engine.model_spec.vocab_size;
         h.kv_abi_fingerprint      = engine_rt.context_schema().kv_abi_fingerprint;
@@ -2019,8 +2022,7 @@ struct ServingRuntime::Impl {
             rspec.reasoning_close_tokens = std::move(prepared.reasoning_close_tokens);
             prepare_output(rspec);
             if (grammar_compiler)
-                rspec.grammar_session =
-                    frontend::compile_frontend_grammar(*grammar_compiler, prepared);
+                rspec.grammar_session = grammar_compiler->compile(prepared);
             rspec.reasoning_close = std::move(prepared.reasoning_close);
             bind_thinking_budget(rspec);
         } catch (const std::exception& e) {
@@ -2143,7 +2145,6 @@ struct ServingRuntime::Impl {
                                                req.semantic_byte_boundaries.end());
         prompt.semantic_boundary_roles         = std::move(req.semantic_boundary_roles);
         prompt.rewrite_recovery_boundary_index = req.rewrite_recovery_boundary_index;
-        prompt.chat_protocol   = req.chat_protocol;
         prompt.segment_boundaries.assign(req.segment_boundaries.begin(),
                                          req.segment_boundaries.end());
         prompt.media_placeholders.reserve(req.media_placeholders.size());
@@ -2154,7 +2155,7 @@ struct ServingRuntime::Impl {
         return prompt;
     }
 
-    void compile_mux_grammar(engine::RequestSpec& spec, frontend::QwenChatProtocol proto,
+    void compile_mux_grammar(engine::RequestSpec& spec,
                              std::shared_ptr<const frontend::ToolCallOutputContract> tools) {
         prepare_output(spec);
         if (grammar_compiler && (tools || spec.constraint)) {
@@ -2162,9 +2163,8 @@ struct ServingRuntime::Impl {
             prompt.constraint      = spec.constraint;
             prompt.reasoning_close = spec.reasoning_close;
             prompt.continuation    = spec.continuation;
-            prompt.chat_protocol   = proto;
             prompt.tool_contract   = std::move(tools);
-            spec.grammar_session   = frontend::compile_frontend_grammar(*grammar_compiler, prompt);
+            spec.grammar_session   = grammar_compiler->compile(prompt);
         }
         bind_thinking_budget(spec);
     }
@@ -2242,10 +2242,10 @@ struct ServingRuntime::Impl {
         const bool compile =
             grammar_compiler && (request.tool_contract || spec.constraint || spec.thinking_budget);
         auto submit =
-            [this, ms, peer, lease_id, lease_deadline_ns, reject, proto = request.chat_protocol,
+            [this, ms, peer, lease_id, lease_deadline_ns, reject,
              tools = std::move(request.tool_contract)](engine::RequestSpec& target) mutable {
                 if (ms->cancelled()) return;
-                compile_mux_grammar(target, proto, std::move(tools));
+                compile_mux_grammar(target, std::move(tools));
                 if (target.imported_from_pd && steady_now_ns() >= lease_deadline_ns) {
                     reject(expired_lease());
                     return;
@@ -2604,15 +2604,13 @@ struct ServingRuntime::Impl {
                             model::PdContextManifest mf;
                             model::PdInstanceLayout sl;
                             std::vector<std::byte> caps;
-                            frontend::QwenChatProtocol chat_protocol =
-                                frontend::QwenChatProtocol::Legacy;
                             std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract;
                         };
 
                         auto ictx           = std::make_shared<PdImportStartCtx>(PdImportStartCtx{
                             sess, ppeer, dreq.export_lease_id, std::move(rspec), std::move(src_mf),
                             *src_layout_opt, std::move(dreq.prefill_transport_caps_blob),
-                            dreq.chat_protocol, std::move(dreq.tool_contract)});
+                            std::move(dreq.tool_contract)});
                         TaskPool::Task task = [this, ms, ictx, deadline_ns, reject]() {
                             const auto expired = [&] {
                                 if (ms->cancelled()) return true;
@@ -2629,7 +2627,7 @@ struct ServingRuntime::Impl {
                                 return;
                             }
                             try {
-                                compile_mux_grammar(ictx->rspec, ictx->chat_protocol,
+                                compile_mux_grammar(ictx->rspec,
                                                     std::move(ictx->tool_contract));
                                 if (expired()) return;
                                 handoff(ms, [&] {

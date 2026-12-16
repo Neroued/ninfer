@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -20,12 +21,6 @@
 #include <vector>
 
 namespace ninfer::frontend {
-
-enum class QwenChatProtocol : std::uint8_t { Legacy = 0, Qwen4 = 1 };
-
-[[nodiscard]] QwenChatProtocol detect_qwen_chat_protocol(std::string_view tokenizer_config_json);
-[[nodiscard]] std::span<const std::string_view>
-qwen_visible_added_tokens(QwenChatProtocol protocol) noexcept;
 
 struct PrepareOptions {
     // When true and the request has media, skip dummy placeholder tokenization so L2
@@ -70,7 +65,6 @@ struct PreparedPrompt {
     std::optional<OutputConstraint> constraint{};
     std::string reasoning_close;
     std::string continuation;
-    QwenChatProtocol chat_protocol = QwenChatProtocol::Legacy;
     bool starts_in_reasoning       = false;
     bool tokenized                 = true;
     SamplingPreset sampling_defaults{};
@@ -194,7 +188,24 @@ struct TextFrontendConfig {
     std::vector<TokenId> eos_token_ids{256};
 };
 
-[[nodiscard]] std::unique_ptr<TextFrontend> make_generic_text_frontend(TextFrontendConfig cfg);
-[[nodiscard]] std::unique_ptr<TextFrontend> make_qwen_text_frontend(TextFrontendConfig cfg);
+class FrontendFactory {
+public:
+    virtual ~FrontendFactory() = default;
+    [[nodiscard]] virtual std::string_view family_name() const noexcept = 0;
+    [[nodiscard]] virtual std::span<const std::string_view>
+    visible_added_tokens(std::string_view tokenizer_config_json) const = 0;
+    [[nodiscard]] virtual std::unique_ptr<TextFrontend> create(TextFrontendConfig cfg) const = 0;
+};
+
+class FrontendRegistry {
+public:
+    static FrontendRegistry& instance();
+    void register_factory(std::unique_ptr<FrontendFactory> factory);
+    [[nodiscard]] const FrontendFactory& get(std::string_view family) const;
+
+private:
+    FrontendRegistry();
+    std::map<std::string, std::unique_ptr<FrontendFactory>, std::less<>> factories_;
+};
 
 } // namespace ninfer::frontend

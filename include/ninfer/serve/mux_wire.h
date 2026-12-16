@@ -60,7 +60,6 @@ struct MuxPrefillRequest {
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::optional<std::uint32_t> target_replica_id{};
     std::vector<std::uint64_t> segment_boundaries{};
-    frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
     bool count_only = false;
     router::PrefillDispatch dispatch{};
@@ -128,7 +127,6 @@ struct MuxDecodeRequest {
     bool has_draft_context = false;
     std::optional<std::uint32_t> target_replica_id{};
     std::vector<std::uint64_t> segment_boundaries{};
-    frontend::QwenChatProtocol chat_protocol = frontend::QwenChatProtocol::Legacy;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_contract{};
     bool count_only = false;
     std::uint64_t lease_expires_in_ms = 0;
@@ -212,6 +210,7 @@ struct MuxHello {
     std::uint64_t numeric_instance_id = 0;
     std::uint64_t incarnation_epoch   = 1;
     ServingRole role                  = ServingRole::Unified;
+    std::string frontend_family;
     std::string model_id;
     Hash128 kv_abi_fingerprint{};
     Locality locality{};

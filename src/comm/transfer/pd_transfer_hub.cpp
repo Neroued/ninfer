@@ -139,6 +139,7 @@ struct PdTransferHub::Impl {
     mutable std::mutex mu;
     std::unique_ptr<PdStagingPool> pool;
     bool prepared = false;
+    bool require_gdr = false;
     // Published once at startup. Window teardown requires quiesced users.
     std::vector<BackendSlot> slots;
     std::map<PeerTierKey, std::size_t> peer_backend_idx;
@@ -240,6 +241,11 @@ void PdTransferHub::prepare_pools(int device_id) {
         !cfg.rdma_shared_cq_entries || !cfg.rdma_max_inflight_per_peer) {
         throw std::invalid_argument("invalid PD concurrency or credit limit");
     }
+    const auto named = [](const auto& names) {
+        return std::find(names.begin(), names.end(), "rdma_gdr") != names.end();
+    };
+    impl_->require_gdr = named(cfg.transfer_backends) || named(cfg.intra_node_backends) ||
+                         named(cfg.inter_node_backends);
     bool staging = false;
     for (const auto& s : impl_->slots) {
         staging |= s.name == "tcp" || s.name == "rdma_staged";
@@ -279,6 +285,7 @@ void PdTransferHub::register_arenas(MemorySpan device_arena, MemorySpan host_are
                 s.dev_window = s.backend->register_arena(device_arena, logical_abi);
                 ++dev_ok;
             } catch (const ArenaUnsupported& e) {
+                if (impl_->require_gdr && s.name == "rdma_gdr") throw;
                 last_err = s.name + ": " + e.what();
                 log::debug("comm", "PD backend '" + s.name +
                                        "' declined device arena (" + e.what() + ")");
@@ -298,6 +305,7 @@ void PdTransferHub::register_arenas(MemorySpan device_arena, MemorySpan host_are
                 s.host_window = s.backend->register_arena(host_arena, logical_abi);
                 ++host_ok;
             } catch (const ArenaUnsupported& e) {
+                if (impl_->require_gdr && s.name == "rdma_gdr") throw;
                 last_err = s.name + ": " + e.what();
                 log::debug("comm", "PD backend '" + s.name +
                                        "' declined host arena (" + e.what() + ")");

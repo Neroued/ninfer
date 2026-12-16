@@ -188,7 +188,7 @@ template <class Schedule, bool FullTokens, class Epilogue, class OutputPolicy, c
           bool Programmatic = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_mma_kernel(
-    const std::uint8_t* __restrict__ x, const std::uint8_t* __restrict__ x_scales,
+    const std::uint8_t* x, const std::uint8_t* x_scales,
     const std::uint8_t* __restrict__ weight_codes, const std::uint8_t* __restrict__ weight_scales,
     int rows, int input_rows, float alpha, OutputPolicy output, Epilogue epilogue,
     RowPolicy row_policy, int token_offset, int count) {

@@ -29,8 +29,8 @@ __global__ __launch_bounds__(Warps * 32, 3)
 void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
                           common::FastDivisorU31 group_div, int batch_begin,
                           const std::int32_t* __restrict__ cu_seqlens,
-                          const common::RaggedChunkHeader* __restrict__ ragged_header,
-                          const std::int32_t* __restrict__ short_segments) {
+                          const common::RaggedChunkHeader* ragged_header,
+                          const std::int32_t* short_segments) {
     if constexpr (Mode == KdaRecMode::RaggedShort) {
         if (ragged_header != nullptr) { pdl::wait_for_dependencies(); }
     }

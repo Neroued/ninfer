@@ -564,8 +564,8 @@ __global__ __launch_bounds__(128, 2) void gdn_recurrent_kernel(
 template <int Lanes, int RowsPerSub, bool Normalize, bool Streaming, class StateT>
 __global__ __launch_bounds__(128, 2) void gdn_recurrent_ragged_short_kernel(
     const __grid_constant__ GdnKernelArgs args, const std::int32_t* __restrict__ cu_seqlens,
-    const common::RaggedChunkHeader* __restrict__ header,
-    const std::int32_t* __restrict__ short_segments, common::FastDivisorU31 group_div) {
+    const common::RaggedChunkHeader* header,
+    const std::int32_t* short_segments, common::FastDivisorU31 group_div) {
     if (header != nullptr) { pdl::wait_for_dependencies(); }
     const int num_short = (header != nullptr) ? header->num_short : args.batch;
     if (num_short <= 0) { return; }

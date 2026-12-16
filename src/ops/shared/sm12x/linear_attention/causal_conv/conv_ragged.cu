@@ -93,7 +93,7 @@ __device__ __forceinline__ std::int32_t find_segment(const std::int32_t* cu_seql
 // ============================================================================
 template <bool WeightFp32, bool IsSplit, bool PdlWait>
 __global__ __launch_bounds__(256, 4) void causal_conv_direct_decode_kernel(
-    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
+    const __nv_bfloat16* x, const void* __restrict__ weight,
     const __nv_bfloat16* state_in, __nv_bfloat16* state_out, CausalConvOutputDesc out,
     std::int32_t channels, bool apply_silu) {
     const std::int32_t c =
@@ -131,7 +131,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_decode_kernel(
 // ============================================================================
 template <bool WeightFp32, bool IsSplit, bool PdlWait>
 __global__ void causal_conv_direct_token_parallel_kernel(
-    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
+    const __nv_bfloat16* x, const void* __restrict__ weight,
     const __nv_bfloat16* state_in, __nv_bfloat16* state_out, CausalConvOutputDesc out,
     std::int32_t channels, std::int32_t width, bool apply_silu) {
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x);
@@ -188,8 +188,8 @@ __global__ void causal_conv_direct_token_parallel_kernel(
 // ============================================================================
 template <bool Vec2, bool WeightFp32, bool IsSplit, bool PdlWait, bool PublishState>
 __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
-    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ state_in, __nv_bfloat16* __restrict__ state_out,
+    const __nv_bfloat16* x, const void* __restrict__ weight,
+    const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
     CausalConvOutputDesc out, std::int32_t channels, std::int32_t width, std::int32_t time_tile,
     bool apply_silu) {
     const std::int32_t t_start = static_cast<std::int32_t>(blockIdx.y) * time_tile;
@@ -312,8 +312,8 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
 
 template <bool Vec2>
 __global__ __launch_bounds__(256, 4) void causal_conv_direct_publish_state_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ state_in,
-    __nv_bfloat16* __restrict__ state_out, std::int32_t channels, std::int32_t width) {
+    const __nv_bfloat16* x, const __nv_bfloat16* state_in,
+    __nv_bfloat16* state_out, std::int32_t channels, std::int32_t width) {
     pdl::wait_for_dependencies();
     const std::int64_t C64 = static_cast<std::int64_t>(channels);
     if constexpr (Vec2) {
@@ -365,8 +365,8 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_publish_state_kerne
 // ============================================================================
 template <bool Vec2, bool WeightFp32, bool IsSplit, bool PdlWait, bool PublishState>
 __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
-    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
-    const std::int32_t* __restrict__ cu_seqlens, const std::byte* __restrict__ arena_base,
+    const __nv_bfloat16* x, const void* __restrict__ weight,
+    const std::int32_t* __restrict__ cu_seqlens, const std::byte* arena_base,
     const std::int64_t* __restrict__ src_offsets, const std::int64_t* __restrict__ dst_offsets,
     std::size_t state_field_offset, CausalConvOutputDesc out, std::int32_t channels,
     std::int32_t total_tokens, std::int32_t num_seqs, std::int32_t time_tile, bool apply_silu) {
@@ -587,8 +587,8 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
 
 template <bool Vec2>
 __global__ __launch_bounds__(128, 8) void causal_conv_ragged_publish_state_kernel(
-    const __nv_bfloat16* __restrict__ x, const std::int32_t* __restrict__ cu_seqlens,
-    const std::byte* __restrict__ arena_base, const std::int64_t* __restrict__ src_offsets,
+    const __nv_bfloat16* x, const std::int32_t* __restrict__ cu_seqlens,
+    const std::byte* arena_base, const std::int64_t* __restrict__ src_offsets,
     const std::int64_t* __restrict__ dst_offsets, std::size_t state_field_offset,
     std::int32_t channels, std::int32_t num_seqs) {
     pdl::wait_for_dependencies();

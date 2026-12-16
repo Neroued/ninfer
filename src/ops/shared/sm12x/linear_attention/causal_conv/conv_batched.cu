@@ -111,7 +111,7 @@ __device__ __forceinline__ uint4 pack_8_act(const float (&vals)[8], bool apply_s
 // Handles arbitrary W>=1, B>=1, masked valid_columns, zero-init kInvalidStateOffset, in-place & CoW.
 template <bool WeightFp32, bool IsSplit, bool IsRecord, bool PdlDependent, int BlockThreads = 256>
 __global__ __launch_bounds__(BlockThreads, 2) void conv_batched_vec8_kernel(
-    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
+    const __nv_bfloat16* x, const void* __restrict__ weight,
     const std::byte* arena_base, std::size_t state_field_offset,
     const std::int64_t* __restrict__ src_offsets, const std::int64_t* __restrict__ dst_offsets,
     const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* __restrict__ conv_record,
@@ -195,7 +195,7 @@ __global__ __launch_bounds__(BlockThreads, 2) void conv_batched_vec8_kernel(
 // compute concurrently across grid.y (e.g. C=8192, W=8, B=1 -> 128 CTAs instead of 4 serial CTAs).
 template <bool WeightFp32, bool IsSplit, bool PdlDependent>
 __global__ __launch_bounds__(64, 4) void conv_batched_vec8_record_par_t_kernel(
-    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
+    const __nv_bfloat16* x, const void* __restrict__ weight,
     const std::byte* arena_base, std::size_t state_field_offset,
     const std::int64_t* __restrict__ src_offsets, const std::int32_t* __restrict__ valid_columns,
     __nv_bfloat16* __restrict__ conv_record, OutPtrs out, std::int32_t channels,
@@ -257,7 +257,7 @@ __global__ __launch_bounds__(64, 4) void conv_batched_vec8_record_par_t_kernel(
 // Scalar fallback for odd channel counts (C % 8 != 0) or < 16B alignment.
 template <bool WeightFp32, bool IsSplit, bool IsRecord, bool PdlDependent>
 __global__ __launch_bounds__(256, 2) void conv_batched_scalar_kernel(
-    const __nv_bfloat16* __restrict__ x, const void* __restrict__ weight,
+    const __nv_bfloat16* x, const void* __restrict__ weight,
     const std::byte* arena_base, std::size_t state_field_offset,
     const std::int64_t* __restrict__ src_offsets, const std::int64_t* __restrict__ dst_offsets,
     const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* __restrict__ conv_record,

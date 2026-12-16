@@ -316,7 +316,11 @@ materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_m
 // L2/L4-visible PD Transport Configuration & Narrow Port Interface (zero comm dependency)
 // -------------------------------------------------------------------------------------------------
 
+enum class PdPoolRole : std::uint8_t { Bidirectional = 0, PrefillOnly = 1, DecodeOnly = 2 };
+
 struct PdTransferConfig {
+    bool enabled = false;
+    PdPoolRole pool_role = PdPoolRole::Bidirectional;
     // Ordered backend preference when intra/inter not overridden. {"auto"} enables target defaults.
     std::vector<std::string> transfer_backends{"auto"};
     std::vector<std::string> intra_node_backends{};
@@ -328,7 +332,13 @@ struct PdTransferConfig {
     std::uint8_t rdma_traffic_class      = 0;
     std::uint8_t rdma_sl                 = 0;
     std::uint32_t rdma_qps_per_rail      = 2;
-    std::uint32_t staging_ring_mb        = 32;
+    std::uint32_t staging_ring_mb = 0; // Auto-size for the local memory architecture.
+    std::uint32_t staging_chunk_kb = 2048;
+    std::uint32_t max_concurrent_staged_lanes = 0;
+    std::uint32_t rdma_ctrl_srq_slots = 0;
+    std::uint32_t rdma_shared_cq_entries = 16384;
+    std::uint32_t rdma_max_inflight_per_peer = 512;
+    std::uint32_t max_inflight_ipc_transfers = 256;
     std::uint32_t transfer_timeout_ms    = 30000;
     std::uint32_t disconnect_deadline_ms = 3000;
 

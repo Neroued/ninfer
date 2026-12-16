@@ -845,6 +845,13 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     z3_req.min_zone3_device_bytes         = provisional_min_zone3;
     z3_req.requires_host_direct           = ctx_layout.compiled.has_host_direct_tracks;
 
+    if (config.pd_transfer.enabled) {
+        pd_hub = std::make_unique<comm::PdTransferHub>(config.pd_transfer);
+        pd_hub->prepare_pools(config.device_id);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2BackendStaging,
+                                       pd_hub->reserved_host_bytes());
+    }
+
     const auto z3_plan = common::sync_node_pool_budgets(
         config.endpoint_exchange, node_info, *mem_planner, z3_req,
         [&] { return device_memory_snapshot(config.device_id); });
@@ -897,11 +904,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     gpu_backend = std::make_unique<GpuExecutionBackend>(
         dev_ctx, zone3_device_arena, zone3_host_arena ? &*zone3_host_arena : nullptr, aux_pool,
         ws_arena, *step_executor, gcfg);
-    pd_hub = std::make_unique<comm::PdTransferHub>(config.pd_transfer);
-    pd_hub->register_arenas(zone3_device_arena.span(),
-                            zone3_host_arena ? zone3_host_arena->span() : MemorySpan{},
-                            ctx_layout.pd_layout.logical_abi_hash);
-    gpu_backend->attach_pd_port(pd_hub.get(), topo, ctx_layout.pd_layout);
+    if (pd_hub) {
+        pd_hub->register_arenas(zone3_device_arena.span(),
+                                zone3_host_arena ? zone3_host_arena->span() : MemorySpan{},
+                                ctx_layout.pd_layout.logical_abi_hash);
+        gpu_backend->attach_pd_port(pd_hub.get(), topo, ctx_layout.pd_layout);
+    }
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2BackendStaging,
                                      backend_staging_dev_bytes);
     mem_planner->record_host_alloc(MemoryAllocCategory::Zone2BackendStaging,

@@ -897,15 +897,25 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
     }
 
     if (const auto pd_tbl = root.table("pd"); pd_tbl.valid()) {
-        constexpr std::array<std::string_view, 13> kAllowedPd = {
+        constexpr std::array<std::string_view, 20> kAllowedPd = {
             "transfer_backends",      "intra_node_backends", "inter_node_backends",
             "data_bind_host",         "advertised_host",     "rdma_hcas",
             "rdma_gid_index",         "rdma_traffic_class",  "rdma_sl",
             "rdma_qps_per_rail",      "staging_ring_mb",     "transfer_timeout_ms",
-            "disconnect_deadline_ms",
+            "disconnect_deadline_ms", "enabled", "staging_chunk_kb", "max_concurrent_staged_lanes",
+            "rdma_ctrl_srq_slots", "rdma_shared_cq_entries", "rdma_max_inflight_per_peer",
+            "max_inflight_ipc_transfers",
         };
         pd_tbl.reject_unknown_keys(kAllowedPd);
         auto& pt = out.driver.rank0_options.pd_transfer;
+        pt.enabled = pd_tbl.bool_or("enabled", true);
+        out.pd_explicitly_disabled = !pt.enabled;
+        pt.staging_chunk_kb = pd_tbl.u32_or("staging_chunk_kb", pt.staging_chunk_kb);
+        pt.max_concurrent_staged_lanes = pd_tbl.u32_or("max_concurrent_staged_lanes", pt.max_concurrent_staged_lanes);
+        pt.rdma_ctrl_srq_slots = pd_tbl.u32_or("rdma_ctrl_srq_slots", pt.rdma_ctrl_srq_slots);
+        pt.rdma_shared_cq_entries = pd_tbl.u32_or("rdma_shared_cq_entries", pt.rdma_shared_cq_entries);
+        pt.rdma_max_inflight_per_peer = pd_tbl.u32_or("rdma_max_inflight_per_peer", pt.rdma_max_inflight_per_peer);
+        pt.max_inflight_ipc_transfers = pd_tbl.u32_or("max_inflight_ipc_transfers", pt.max_inflight_ipc_transfers);
         if (pd_tbl.contains("transfer_backends")) {
             pt.transfer_backends = pd_tbl.string_array("transfer_backends");
         }

@@ -98,6 +98,8 @@ public:
 
 using PdTransferConfig = model::PdTransferConfig;
 
+class PdStagingPool;
+
 class TransferBackend {
 public:
     virtual ~TransferBackend() = default;
@@ -111,6 +113,8 @@ public:
     register_arena(MemorySpan span, Hash128 kv_abi_fingerprint)        = 0;
     virtual void unregister_arena(TransferWindowHandle handle) noexcept = 0;
 
+    virtual void prepare_pools(int, PdStagingPool*) {}
+    [[nodiscard]] virtual std::size_t reserved_host_bytes() const noexcept { return 0; }
     virtual void configure(const PdTransferConfig& /*cfg*/) {}
 
     [[nodiscard]] virtual std::vector<std::byte>
@@ -232,6 +236,9 @@ public:
 
     // Registers local Zone 3 Device and/or HostPinned arenas across all active backends.
     // Throws if no configured backend can register the required arenas.
+    void prepare_pools(int device_id);
+    [[nodiscard]] std::size_t reserved_host_bytes() const noexcept;
+
     void register_arenas(MemorySpan device_arena, MemorySpan host_arena, Hash128 logical_abi);
     void unregister_arenas() noexcept;
 

@@ -130,12 +130,15 @@ void print_usage() {
                  "  --worker-bin <path>          Default path to ninfer-worker binary\n"
                  "  --connect-timeout-ms <ms>    Distributed startup timeout (default: 120000)\n"
                  "  --rdma-dev <hcas>            Comma-separated RoCE HCAs\n"
+                 "  --pd-enable                  Enable PD transfers in unified mode\n"
+                 "  --pd-chunk-kb <KiB>          Staging chunk size (256..8192, default 2048)\n"
+                 "  --pd-max-lanes <count>       Concurrent staging lanes (1..16, default 4)\n"
                  "  --pd-transfer-backends <csv> PD data-plane backends (auto|direct_ipc,rdma_gdr,rdma_staged,tcp)\n"
                  "  --pd-intra-backends <csv>    Intra-node PD backends override\n"
                  "  --pd-inter-backends <csv>    Inter-node PD backends override\n"
                  "  --pd-data-host <ip>          PD TCP data-plane bind IP\n"
                  "  --pd-advertise-host <ip>     PD TCP advertised IP for cross-host peers\n"
-                 "  --pd-staging-mb <MiB>        PD staged RDMA ring size per peer (default: 32)\n"
+                 "  --pd-staging-mb <MiB>        PD shared staging budget (default: auto)\n"
                  "  --log-level <lvl>            trace|debug|info|warn|error\n"
                  "  --log-format <fmt>           pretty | json (default: pretty)\n"
                  "  --status-interval <sec>      Periodic active-traffic heartbeat seconds (0=off, default: 10)\n"
@@ -200,11 +203,17 @@ int main(int argc, char** argv) {
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
         std::string cli_rdma_dev;
+        auto& pd = dcfg.rank0_options.pd_transfer;
 
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
             if (arg == "--config" || arg == "--deployment") {
                 ++i;
+                continue;
+            }
+            if (arg.starts_with("--pd-") && !launch.pd_explicitly_disabled) pd.enabled = true;
+            if (arg == "--pd-enable") {
+                pd.enabled = true;
                 continue;
             }
             if (arg == "--dry-run") {
@@ -334,6 +343,10 @@ int main(int argc, char** argv) {
                 dcfg.rank0_options.pd_transfer.data_bind_host = std::string(next());
             } else if (arg == "--pd-advertise-host") {
                 dcfg.rank0_options.pd_transfer.advertised_host = std::string(next());
+            } else if (arg == "--pd-chunk-kb") {
+                pd.staging_chunk_kb = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+            } else if (arg == "--pd-max-lanes") {
+                pd.max_concurrent_staged_lanes = static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--pd-staging-mb") {
                 dcfg.rank0_options.pd_transfer.staging_ring_mb =
                     static_cast<std::uint32_t>(std::stoul(std::string(next())));
@@ -356,6 +369,16 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly ||
+            eng_overrides.initial_role == ninfer::ServingRole::DecodeOnly) {
+            if (launch.pd_explicitly_disabled) {
+                throw std::invalid_argument("prefill/decode requires PD, conflicts with [pd] enabled=false");
+            }
+            pd.enabled = true;
+            pd.pool_role = eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly
+                               ? ninfer::model::PdPoolRole::PrefillOnly
+                               : ninfer::model::PdPoolRole::DecodeOnly;
+        }
         if (!cli_rdma_dev.empty()) {
             dcfg.rank0_options.pd_transfer.rdma_hcas.clear();
             std::size_t pos = 0;

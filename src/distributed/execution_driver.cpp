@@ -183,7 +183,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 5U;
+constexpr std::uint32_t kWorkerSpecVersion = 6U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -254,6 +254,8 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
         append_u32(buf, sl.end);
     }
     const auto& pt = o.pd_transfer;
+    append_u8(buf, pt.enabled);
+    append_u8(buf, static_cast<std::uint8_t>(pt.pool_role));
     append_str_vec(buf, pt.transfer_backends);
     append_str_vec(buf, pt.intra_node_backends);
     append_str_vec(buf, pt.inter_node_backends);
@@ -265,6 +267,12 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u8(buf, pt.rdma_sl);
     append_u32(buf, pt.rdma_qps_per_rail);
     append_u32(buf, pt.staging_ring_mb);
+    append_u32(buf, pt.staging_chunk_kb);
+    append_u32(buf, pt.max_concurrent_staged_lanes);
+    append_u32(buf, pt.rdma_ctrl_srq_slots);
+    append_u32(buf, pt.rdma_shared_cq_entries);
+    append_u32(buf, pt.rdma_max_inflight_per_peer);
+    append_u32(buf, pt.max_inflight_ipc_transfers);
     append_u32(buf, pt.transfer_timeout_ms);
     append_u32(buf, pt.disconnect_deadline_ms);
     return buf;
@@ -353,6 +361,8 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
         q.stage_layers[i].end   = read_u32(bytes, pos);
     }
     auto& pt                  = o.pd_transfer;
+    pt.enabled = read_u8(bytes, pos) != 0;
+    pt.pool_role = static_cast<model::PdPoolRole>(read_u8(bytes, pos));
     pt.transfer_backends      = read_str_vec(bytes, pos);
     pt.intra_node_backends    = read_str_vec(bytes, pos);
     pt.inter_node_backends    = read_str_vec(bytes, pos);
@@ -364,6 +374,12 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     pt.rdma_sl                = read_u8(bytes, pos);
     pt.rdma_qps_per_rail      = read_u32(bytes, pos);
     pt.staging_ring_mb        = read_u32(bytes, pos);
+    pt.staging_chunk_kb = read_u32(bytes, pos);
+    pt.max_concurrent_staged_lanes = read_u32(bytes, pos);
+    pt.rdma_ctrl_srq_slots = read_u32(bytes, pos);
+    pt.rdma_shared_cq_entries = read_u32(bytes, pos);
+    pt.rdma_max_inflight_per_peer = read_u32(bytes, pos);
+    pt.max_inflight_ipc_transfers = read_u32(bytes, pos);
     pt.transfer_timeout_ms    = read_u32(bytes, pos);
     pt.disconnect_deadline_ms = read_u32(bytes, pos);
     return spec;

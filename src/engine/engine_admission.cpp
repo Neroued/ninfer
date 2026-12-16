@@ -1,4 +1,5 @@
 #include "engine_internal.h"
+#include "ninfer/core/task_pool.h"
 
 namespace ninfer::engine {
 
@@ -111,6 +112,7 @@ EngineCore::Impl::try_preempt_victim(ReplicaState& rep, model::RequestId protect
 
 void EngineCore::Impl::detach_for_recovery(ReplicaState& rep, RequestRecord& req,
                                             model::StepId fence_step) {
+    drop_vision(req);
     remove_active_id(rep, req.id);
     const auto rel_fence = current_compute_fence(fence_step);
     clear_rolling_tail_on_release(rep, req, /*preserve_as_durable=*/true, rel_fence);
@@ -411,6 +413,8 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             append_step_patch(rep.cp_pending_patches[c], cp_admit_patches[c]);
         }
         rep.active_ids.push_back(id);
+        if (media_pool && !req.multimodal_slices.empty() && req.phase == RequestPhase::Prefilling)
+            vision_windows.try_emplace(id);
         if (!req.admitted) {
             leave_pending(req);
             req.admitted = true;
@@ -424,6 +428,142 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
         return true;
     }
     return false;
+}
+
+void EngineCore::bind_media_pool(TaskPool& pool, std::function<void()> wake) {
+    impl_->media_pool = &pool;
+    impl_->wake_media = std::move(wake);
+}
+
+void EngineCore::cancel_media_jobs() {
+    for (auto& [id, window] : impl_->vision_windows) {
+        window.cancel();
+        window = {};
+    }
+}
+
+void EngineCore::Impl::drop_vision(RequestRecord& req) {
+    if (req.multimodal_slices.empty()) return;
+    auto it = vision_windows.find(req.id);
+    if (it == vision_windows.end()) return;
+    it->second.cancel();
+    if (!req.in_flight_count) config.vision_materializer->release_slices(req.multimodal_slices);
+    vision_windows.erase(it);
+}
+
+void EngineCore::Impl::advance_vision() {
+    for (auto it = vision_windows.begin(); it != vision_windows.end();) {
+        auto& [id, window] = *it++;
+        auto& req          = requests.at(id);
+        if (req.cancel_requested) continue;
+        if (req.phase == RequestPhase::Decoding) {
+            drop_vision(req);
+            continue;
+        }
+        std::string error;
+        for (auto task = window.jobs.begin(); task != window.jobs.end();) {
+            const auto& job = task->second;
+            if (!job->done.load(std::memory_order_acquire)) {
+                ++task;
+                continue;
+            }
+            if (!job->error.empty()) {
+                error = std::move(job->error);
+                break;
+            }
+            task = window.jobs.erase(task);
+            window.checked_frontier.reset();
+        }
+        if (!error.empty()) {
+            finish_request_by_id(req.id, FinishReason::Error,
+                                 safe_fence_for_replica(req.replica_id), std::move(error));
+            continue;
+        }
+        prepare_vision(req, window);
+    }
+}
+
+void EngineCore::Impl::prepare_vision(RequestRecord& req, VisionWindow& window) {
+    const auto begin = req.replay_tokens_pending
+                           ? req.kv_computed_tokens - req.replay_tokens_pending
+                           : req.kv_scheduled_tokens;
+    if (begin >= req.prefill_end()) return;
+    if (window.checked_frontier == begin && !(window.awaiting_retirement && !req.in_flight_count))
+        return;
+
+    window.checked_frontier    = begin;
+    window.awaiting_retirement = false;
+    const auto chunk           = config.scheduler.max_prefill_tokens_per_step;
+    SchedulableSeq next;
+    next.computed_tokens    = begin;
+    next.total_tokens       = req.replay_tokens_pending ? req.kv_computed_tokens : req.prefill_end();
+    next.next_capture_token = req.replay_tokens_pending ? 0 : next_prefill_capture_token(req, begin);
+    next.multimodal_slices  = req.multimodal_slices;
+    const auto current_end = begin + next.prefill_chunk(chunk);
+    const auto horizon = begin + 2 * chunk;
+    auto* materializer = config.vision_materializer;
+    const auto slices  = std::span<const model::MultimodalSliceRef>(req.multimodal_slices);
+    bool waiting       = false;
+    // Current work precedes lookahead in the FIFO. Each independent input can
+    // make progress on a different worker. One video range shares one scan.
+    for (std::size_t i = 0; i < slices.size();) {
+        const auto& first = slices[i];
+        if (first.token_position >= horizon) break;
+        if (first.token_position + first.token_count <= begin) {
+            ++i;
+            continue;
+        }
+        const bool current = first.token_position < current_end;
+        if (const auto pending = window.jobs.find(i); pending != window.jobs.end()) {
+            waiting |= current;
+            i = pending->second->end;
+            continue;
+        }
+        if (first.token_position < begin && req.in_flight_count) {
+            // The previous PP flight may still consume or publish the suffix.
+            window.awaiting_retirement = waiting = true;
+            ++i;
+            continue;
+        }
+        const auto limit = current ? current_end : horizon;
+        const auto ready = [&](const auto& sl) {
+            const auto start = std::max(begin, sl.token_position);
+            const auto end   = std::min(limit, sl.token_position + sl.token_count);
+            return materializer->is_slice_ready(sl, start - sl.token_position, end - start);
+        };
+        if (ready(first)) {
+            ++i;
+            continue;
+        }
+        waiting |= current;
+        auto last = i + 1;
+        while (last < slices.size() && slices[last].token_position < limit &&
+               slices[last].media_handle == first.media_handle &&
+               slices[last].temporal_index == slices[last - 1].temporal_index + 1 &&
+               !window.jobs.contains(last) && !ready(slices[last]))
+            ++last;
+        auto job            = std::make_shared<VisionJob>();
+        job->end            = last;
+        TaskPool::Task task = [job, materializer,
+                               work  = std::vector(slices.begin() + i, slices.begin() + last),
+                               guard = req.multimodal_host_guard, wake = wake_media] {
+            const auto cancelled = [&] { return job->cancelled.load(); };
+            try {
+                if (!cancelled()) materializer->materialize_slices(work, cancelled);
+            } catch (const std::exception& ex) {
+                job->error = std::string("Preparing vision inputs failed: ") + ex.what();
+            } catch (...) { job->error = "Preparing vision inputs failed"; }
+            job->done.store(true, std::memory_order_release);
+            wake();
+        };
+        if (media_pool->try_enqueue(task) != EnqueueResult::Accepted) {
+            window.checked_frontier.reset();
+            break;
+        }
+        window.jobs.emplace(i, std::move(job));
+        i = last;
+    }
+    req.phase = waiting ? RequestPhase::PreparingVision : RequestPhase::Prefilling;
 }
 
 void EngineCore::Impl::expire_pending() {

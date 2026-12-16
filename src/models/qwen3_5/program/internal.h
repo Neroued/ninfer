@@ -458,6 +458,7 @@ make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     std::shared_ptr<const text::Tokenizer> tok,
                                     VisionItemStore& vision_store,
                                     std::size_t media_cache_bytes        = std::size_t{512} << 20,
-                                    std::uint32_t max_vision_unit_tokens = 0U);
+                                    std::uint32_t max_vision_unit_tokens = 0U,
+                                    const vision::VisionOutputPool* pool = nullptr);
 
 } // namespace ninfer::models::qwen3_5

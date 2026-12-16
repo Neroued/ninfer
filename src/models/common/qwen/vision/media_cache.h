@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/qwen/vision/preprocessor.h"
+#include "common/vision/output_pool.h"
 #include "ninfer/hash.h"
 #include "ninfer/text/tokenizer.h"
 
@@ -116,7 +117,13 @@ public:
     VisionPreprocessor(const VisionConfig& config, const VisionPreprocessorOptions& options,
                        std::uint32_t block_tokens, std::shared_ptr<const text::Tokenizer> tok,
                        VisionItemStore store, std::size_t cache_bytes, std::uint32_t max_unit,
-                       std::string_view key_domain);
+                       std::string_view key_domain,
+                       const models::vision::VisionOutputPool* pool = nullptr);
+    [[nodiscard]] bool is_slice_ready(const model::MultimodalSliceRef& slice, std::uint32_t offset,
+                                      std::uint32_t count) const override;
+    void materialize_slices(std::span<const model::MultimodalSliceRef> slices,
+                            const std::function<bool()>& cancelled) override;
+    void release_slices(std::span<const model::MultimodalSliceRef> slices) override;
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override;
 private:
     VisionConfig config_;
@@ -129,6 +136,7 @@ private:
     Hash128 options_hash_;
     std::uint32_t max_unit_;
     std::string key_domain_;
+    const models::vision::VisionOutputPool* pool_;
 };
 
 struct PreparedMediaPrompt {

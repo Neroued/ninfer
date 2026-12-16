@@ -4,6 +4,7 @@
 #include "ninfer/core/small_vector.h"
 #include "ninfer/core/telemetry.h"
 #include "ninfer/model/contract.h"
+#include "ninfer/model/multimodal.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/text/constraint.h"
 #include "ninfer/text/grammar.h"
@@ -112,6 +113,7 @@ struct EngineConfig {
     std::size_t max_pending_requests      = 0;
     std::size_t max_pending_prompt_tokens = 0;
     std::uint64_t pending_queue_timeout_ns = 0;
+    model::VisionMaterializer* vision_materializer = nullptr; // Borrowed from the model instance
 };
 
 struct RequestSpec {
@@ -150,6 +152,7 @@ struct RequestSpec {
 enum class RequestPhase : std::uint8_t {
     Queued,
     Promoting,
+    PreparingVision,
     PreemptedRecovery,
     Prefilling,
     Decoding,

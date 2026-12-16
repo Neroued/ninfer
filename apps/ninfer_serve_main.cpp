@@ -604,7 +604,7 @@ int main(int argc, char** argv) {
         }
 
         const auto& desc = local_inst->descriptor();
-        cfg.engine       = ninfer::runtime::build_engine_config(desc, eng_overrides);
+        cfg.engine       = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
         if (dcfg.rank0_options.enable_vision) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);
         }

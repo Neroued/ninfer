@@ -35,11 +35,12 @@ std::shared_ptr<model::MultimodalPreprocessor>
 make_qwen4_multimodal_preprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
                                    std::shared_ptr<const text::Tokenizer> tokenizer,
                                    VisionItemStore store, std::size_t media_cache_bytes,
-                                   std::uint32_t max_vision_unit_tokens) {
+                                   std::uint32_t max_vision_unit_tokens,
+                                   const vision::VisionOutputPool* pool) {
     return std::make_shared<qwen::vision::VisionPreprocessor>(
         cfg.vision.value(), cfg.vision_preprocessor, layout.compiled.block_tokens,
         std::move(tokenizer), std::move(store), media_cache_bytes, max_vision_unit_tokens,
-        "qwen4.vis.unit.v1");
+        "qwen4.vis.unit.v1", pool);
 }
 
 void VisionEmbeddings::inject(Tensor& embedding, const ExecutionView& exec) const {

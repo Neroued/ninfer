@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -52,8 +53,20 @@ struct MultimodalExpandResult {
     std::shared_ptr<void> host_guard{};
 };
 
+class VisionMaterializer {
+public:
+    virtual ~VisionMaterializer() = default;
+    // Offset and count are relative to the unit. A cached fragment can satisfy a
+    // partial step without preparing any host patches.
+    [[nodiscard]] virtual bool is_slice_ready(const MultimodalSliceRef& slice,
+                                              std::uint32_t offset, std::uint32_t count) const = 0;
+    virtual void materialize_slices(std::span<const MultimodalSliceRef> slices,
+                                    const std::function<bool()>& cancelled) = 0;
+    virtual void release_slices(std::span<const MultimodalSliceRef> slices) = 0;
+};
+
 // Pure-L2 multimodal expansion boundary (zero protocol/frontend/engine/CUDA dependencies).
-class MultimodalPreprocessor {
+class MultimodalPreprocessor : public VisionMaterializer {
 public:
     virtual ~MultimodalPreprocessor() = default;
 

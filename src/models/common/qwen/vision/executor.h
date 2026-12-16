@@ -22,9 +22,8 @@ void encode_slices(std::span<const VisionSlice> slices, Tensor& features, const 
     std::unordered_map<Hash128, std::uint32_t> complete;
     std::uint32_t dest = 0;
     for (const auto& slice : slices) {
-        const auto& sl = *slice.ref;
-        const auto key =
-            sl.cache_key == Hash128{} ? Hash128{sl.media_handle, sl.temporal_index} : sl.cache_key;
+        const auto& sl      = *slice.ref;
+        const auto key      = sl.unit_key();
         auto entry          = store.find(sl.media_handle);
         const bool whole    = slice.count == sl.token_count;
         const auto consumed = slice.start + slice.count;

@@ -875,13 +875,14 @@ TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks")
 
 TEST_CASE("Vision preparation charges shared live bytes and stops before acquiring the next item") {
     using namespace models::qwen::vision;
-    const text::Tokenizer tokenizer({R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]},
+    const auto tokenizer = std::make_shared<text::Tokenizer>(
+        text::TokenizerResources{R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]},
         "decoder":{"type":"ByteLevel"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[
             {"type":"Split","pattern":{"Regex":"a"},"behavior":"Isolated"},
             {"type":"Split","pattern":{"Regex":"b"},"behavior":"Isolated"},
             {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},
         "added_tokens":[{"id":1,"content":"<|image_pad|>","special":true,"single_word":false,"normalized":false,"lstrip":false,"rstrip":false}]})",
-                                     "{}"});
+                                 "{}"});
     constexpr auto png = "data:image/"
                          "png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+"
                          "A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -896,7 +897,7 @@ TEST_CASE("Vision preparation charges shared live bytes and stops before acquiri
     const model::MultimodalExpandInput request{"aa<|image_pad|><|image_pad|>", inputs};
     const auto pads = locate_media(request);
     auto prepare    = [&] {
-        return prepare_media_prompt(request, pads, tokenizer, cache, config, options,
+        return prepare_media_prompt(request, pads, *tokenizer, cache, config, options,
                                        hash_vision_options(config, options), 0);
     };
     media::VisionHostBudget budget(bytes);
@@ -927,6 +928,54 @@ TEST_CASE("Vision preparation charges shared live bytes and stops before acquiri
     });
     CHECK(request_over_cap.get());
     guard.reset();
-    media::VisionHostBudget::Lease again(budget);
-    CHECK_NOTHROW(again.charge(bytes));
+    {
+        media::VisionHostBudget::Lease again(budget);
+        CHECK_NOTHROW(again.charge(bytes));
+    }
+
+    VisionItemStore store;
+    VisionPreprocessor processor(config, options, 16, tokenizer, store, 0, 0, "test");
+    std::vector<model::MediaInput> images(30, inputs.front());
+    std::string rendered;
+    for (std::size_t i = 0; i < images.size(); ++i) rendered += "<|image_pad|>";
+    model::MultimodalExpandInput in{rendered, images};
+    const auto count  = images.size() * ref.feature_count;
+    const auto coords = 3 * count * sizeof(std::int32_t);
+    media::VisionHostBudget shared(bytes + 2 * coords);
+    auto expand = [&](bool count_only) {
+        media::VisionPreparation prep(shared, count, {}, count_only);
+        in.count_only = count_only;
+        return processor.expand(in);
+    };
+    const auto counted = expand(true);
+    CHECK(counted.expanded_tokens.size() == count);
+    CHECK_FALSE(counted.host_guard);
+    CHECK(store.size() == 0U);
+    CHECK(shared.used_bytes() == 0U);
+    auto first  = expand(false);
+    auto second = expand(false);
+    CHECK(first.expanded_tokens == counted.expanded_tokens);
+    CHECK(shared.used_bytes() == bytes + 2 * coords);
+    REQUIRE(first.slices.size() == images.size());
+    const auto slice = first.slices[0];
+    CHECK_FALSE(processor.is_slice_ready(slice, 0, slice.token_count));
+    auto entry = store.find(slice.media_handle);
+    REQUIRE(entry);
+    std::weak_ptr<const PreparedVisionItem> staged;
+    for (int replay = 0; replay < 2; ++replay) {
+        processor.materialize_slices({&slice, 1}, [] { return false; });
+        CHECK(processor.is_slice_ready(slice, 0, slice.token_count));
+        auto unit = entry->materialize_unit(0);
+        CHECK(unit->patches_bf16 == ref.patches_bf16);
+        staged = unit;
+        unit.reset();
+        processor.release_slices({&slice, 1});
+        CHECK(staged.expired());
+    }
+    entry.reset();
+    first.host_guard.reset();
+    CHECK(shared.used_bytes() == bytes + coords);
+    second.host_guard.reset();
+    CHECK(shared.used_bytes() == 0U);
+    CHECK(store.size() == 0U);
 }

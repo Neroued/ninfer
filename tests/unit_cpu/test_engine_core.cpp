@@ -4830,6 +4830,208 @@ TEST_CASE("Pending admission limits, timeout boundary, and typed reasoning rejec
     }
 }
 
+TEST_CASE("Prefill and lookahead defer only costly distinct units near the end of a chunk") {
+    struct Case {
+        std::vector<MultimodalSliceRef> slices;
+        std::uint32_t expected;
+    };
+
+    constexpr std::uint32_t budget = 2048;
+    const Case cases[]             = {
+        {{{1, {1, 0}, 0, 4, 1024}, {2, {2, 0}, 0, 1030, 1024}}, budget},
+        {{{1, {1, 0}, 0, 4, 2040}, {2, {2, 0}, 0, 2046, 2040}}, 2046},
+        {{{1, {1, 0}, 0, 4, 4096}}, budget},
+        {{{1, {1, 0}, 0, 4, 2040}, {2, {1, 0}, 0, 2046, 2040}}, budget},
+        {{{1, {1, 0}, 0, 4, 1024}, {2, {2, 0}, 0, 1536, 1024}}, budget},
+        {{{1, {1, 0}, 0, 4, 1024}, {2, {2, 0}, 0, 1536, 1025}}, 1536},
+        {{{1, {1, 0}, 0, 4, 1024}, {2, {2, 0}, 0, 1535, 1025}}, budget},
+        {{{1, {1, 0}, 0, 4, 512}, {2, {1, 0}, 0, 520, 512}, {3, {3, 0}, 0, 1800, 1280}}, budget},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.expected);
+        EngineConfig cfg;
+        cfg.model_spec.context_schema             = make_kv_only_schema(64, 4096);
+        cfg.model_spec.vocab_size                 = 257;
+        cfg.model_spec.max_context_tokens         = 16384;
+        cfg.model_spec.needs_ple_tokens           = true;
+        cfg.context_config.device_arena_bytes     = 8ULL << 20;
+        cfg.scheduler.max_prefill_tokens_per_step = budget;
+        cfg.enable_prefix_cache                   = false;
+        MockExecutionBackend backend;
+        EngineCore core(cfg, backend);
+        RequestSpec spec;
+        spec.prompt_tokens.assign(4 * budget, 7);
+        spec.max_output_tokens = 1;
+        spec.multimodal_slices = c.slices;
+        for (auto& sl : spec.multimodal_slices) sl.token_position += budget;
+        const auto id = core.submit(std::move(spec));
+        REQUIRE(core.tick(100));
+        REQUIRE(backend.submitted_envelopes.size() == 1);
+        const auto& hint = backend.submitted_envelopes[0].replica_commands[0].work[0].ple_lookahead;
+        CHECK(hint.token_offset == budget);
+        CHECK(hint.token_count == c.expected);
+        REQUIRE(core.tick(200));
+        REQUIRE(backend.submitted_envelopes.size() == 2);
+        const auto& row = backend.submitted_envelopes[1].replica_commands[0].work[0];
+        CHECK(row.token_offset == budget);
+        CHECK(row.token_count == c.expected);
+        for (unsigned step = 3; step < 12; ++step) (void)core.tick(step * 100);
+        CHECK(core.request_status(id)->phase == RequestPhase::Completed);
+    }
+}
+
+TEST_CASE("Vision waits for missing windows after prefix matching and isolates failed work") {
+    using namespace std::chrono_literals;
+
+    struct Materializer final : VisionMaterializer {
+        std::atomic<bool> hold{false}, entered{false}, interrupted{false};
+        std::atomic<unsigned> ready{0}, builds{0}, started{0};
+        bool fail                 = false;
+        std::uint64_t hold_handle = 0;
+
+        bool is_slice_ready(const MultimodalSliceRef& sl, std::uint32_t,
+                            std::uint32_t) const override {
+            return (ready.load() & (1U << sl.media_handle)) != 0;
+        }
+
+        void materialize_slices(std::span<const MultimodalSliceRef> slices,
+                                const std::function<bool()>& cancelled) override {
+            entered = true;
+            started.fetch_or(1U << slices.front().media_handle);
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            while (hold && (!hold_handle || slices.front().media_handle == hold_handle) &&
+                   !cancelled() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            if (cancelled()) {
+                interrupted = true;
+                return;
+            }
+            if (fail) throw std::runtime_error("media decode failed");
+            for (const auto& sl : slices) {
+                ready.fetch_or(1U << sl.media_handle);
+                ++builds;
+            }
+        }
+
+        void release_slices(std::span<const MultimodalSliceRef> slices) override {
+            for (const auto& sl : slices) ready.fetch_and(~(1U << sl.media_handle));
+        }
+    } media;
+
+    EngineConfig cfg;
+    cfg.vision_materializer                   = &media;
+    cfg.model_spec.context_schema             = make_kv_only_schema(4, 4096);
+    cfg.model_spec.vocab_size                 = 257;
+    cfg.scheduler.max_prefill_tokens_per_step = 8;
+    cfg.context_config.device_arena_bytes     = 8ULL << 20;
+    cfg.enable_decode_overlap                 = false;
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+    ninfer::TaskPool pool({2, 8, {}, {}});
+    EngineCore core(cfg, backend);
+    core.bind_media_pool(pool, [] {});
+    auto request = [] {
+        RequestSpec row;
+        row.prompt_tokens.assign(40, 7);
+        row.multimodal_slices = {
+            {1, {1, 0}, 0, 2, 12}, {2, {2, 0}, 0, 16, 5}, {3, {3, 0}, 0, 27, 5}};
+        row.max_output_tokens = 1;
+        return row;
+    };
+    std::uint64_t now = 0;
+    auto tick         = [&] { (void)core.tick(now += 1000); };
+    auto until        = [&](auto condition) {
+        const auto end = std::chrono::steady_clock::now() + 3s;
+        while (!condition() && std::chrono::steady_clock::now() < end) {
+            tick();
+            std::this_thread::yield();
+        }
+        REQUIRE(condition());
+    };
+    SUBCASE("A split larger than one chunk advances and a second request reuses the images") {
+        const auto id = core.submit(request());
+        until([&] { return core.request_status(id)->phase == RequestPhase::Completed; });
+        CHECK(media.builds.load() == 3);
+        CHECK(media.ready.load() == 0);
+        REQUIRE(backend.submitted_envelopes.size() >= 2);
+        const auto& first =
+            backend.submitted_envelopes.front().replica_commands.front().work.front();
+        CHECK(first.token_count == 8);
+        const auto& next = backend.submitted_envelopes[1].replica_commands.front().work.front();
+        CHECK(next.token_offset == 8);
+        CHECK(next.token_count == 8);
+        const auto replay = core.submit(request());
+        until([&] { return core.request_status(replay)->phase == RequestPhase::Completed; });
+        CHECK(core.request_status(replay)->cached_prompt_tokens >= 32);
+        CHECK(media.builds.load() == 3);
+    }
+    SUBCASE("Two inputs in a chunk can decode concurrently without waiting for lookahead") {
+        media.hold             = true;
+        media.hold_handle      = 1;
+        auto spec              = request();
+        spec.multimodal_slices = {{1, {1, 0}, 0, 0, 4},
+                                  {2, {2, 0}, 0, 4, 4},
+                                  {3, {3, 0}, 0, 8, 4},
+                                  {4, {4, 0}, 0, 16, 4}};
+        const auto id          = core.submit(std::move(spec));
+        until([&] { return (media.ready.load() & (1U << 2)) != 0; });
+        CHECK(core.request_status(id)->phase == RequestPhase::PreparingVision);
+        CHECK((media.started.load() & (1U << 4)) == 0);
+        media.hold = false;
+        until([&] { return core.request_status(id)->phase == RequestPhase::Completed; });
+        CHECK(media.builds.load() == 4);
+    }
+    SUBCASE("A pending future window cannot block a ready current chunk") {
+        media.hold             = true;
+        media.hold_handle      = 2;
+        auto spec              = request();
+        spec.multimodal_slices = {{1, {1, 0}, 0, 0, 8}, {2, {2, 0}, 0, 8, 8}};
+        const auto id          = core.submit(std::move(spec));
+        until([&] { return core.request_status(id)->computed_tokens == 8; });
+        CHECK(core.request_status(id)->phase == RequestPhase::PreparingVision);
+        CHECK(backend.submitted_envelopes.size() == 1);
+        media.hold = false;
+        until([&] { return core.request_status(id)->phase == RequestPhase::Completed; });
+        CHECK(media.builds.load() == 2);
+    }
+    SUBCASE("Blocked materialization permits independent decode and cancellation") {
+        media.hold    = true;
+        const auto id = core.submit(request());
+        until([&] { return media.entered.load(); });
+        CHECK(core.request_status(id)->phase == RequestPhase::PreparingVision);
+        RequestSpec text;
+        text.prompt_tokens.assign(4, 11);
+        text.max_output_tokens = 8;
+        const auto other       = core.submit(std::move(text));
+        until([&] { return core.request_status(other)->phase == RequestPhase::Completed; });
+        CHECK(core.request_status(id)->phase == RequestPhase::PreparingVision);
+        REQUIRE(core.cancel(id));
+        until([&] { return media.interrupted.load(); });
+        CHECK(core.request_status(id)->phase == RequestPhase::Cancelled);
+    }
+    SUBCASE("A decode failure is scoped to one admission") {
+        media.fail        = true;
+        const auto failed = core.submit(request());
+        until([&] { return core.request_status(failed)->phase == RequestPhase::Failed; });
+        CHECK(core.healthy());
+        media.fail      = false;
+        const auto good = core.submit(request());
+        until([&] { return core.request_status(good)->phase == RequestPhase::Completed; });
+    }
+    SUBCASE("Refit cancels the old window and replays after a fresh match") {
+        media.hold    = true;
+        const auto id = core.submit(request());
+        until([&] { return media.entered.load(); });
+        core.pause_drain();
+        core.refit_weights(1);
+        until([&] { return media.interrupted.load(); });
+        media.hold = false;
+        core.resume();
+        until([&] { return core.request_status(id)->phase == RequestPhase::Completed; });
+        CHECK(media.ready.load() == 0);
+    }
+}
+
 TEST_CASE("Replay registration stays charged through decode until final release") {
     using namespace ninfer::media;
     EngineConfig cfg;

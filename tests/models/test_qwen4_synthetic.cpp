@@ -1806,6 +1806,34 @@ TEST_CASE(
             CHECK(pool.stats().misses == 2);
             CHECK(pool.stats().hits == 1);
             CHECK(pool.stats().suffix_entries == 0);
+            auto cached = make_qwen4_multimodal_preprocessor(cfg, layout, tok, store, 0, 4, &pool);
+            CHECK_FALSE(processor->is_slice_ready(result.slices.front(), 0, 4));
+            CHECK(cached->is_slice_ready(result.slices.front(), 0, 4));
+            pool.reset_all();
+            CHECK_FALSE(cached->is_slice_ready(result.slices.front(), 2, 2));
+
+            // Reuse exactly the planned arena for a full visual chunk, without a cache.
+            models::vision::VisionOutputPool empty({256 * 2, 2, 0}, {});
+            Qwen4VisionRunner direct(cfg, w, store, {}, &empty, &ring);
+            row.token_offset = 2;
+            row.input_tokens.assign(4, 260);
+            processor->materialize_slices(result.slices, [] { return false; });
+            REQUIRE(processor->is_slice_ready(result.slices.front(), 0, 4));
+            const auto output = direct.prepare({&row, 1}, staging.span(), ws, exec);
+            CHECK_FALSE(processor->is_slice_ready(result.slices.front(), 0, 4));
+            CHECK(q4_download<int>(output.main.columns.const_memory_span(), exec) ==
+                  std::vector<int>{0, 1, 2, 3});
+            CHECK(q4_download<std::uint16_t>(output.main.features.const_memory_span(), exec) ==
+                  std::vector<std::uint16_t>(4 * 256, q4_bf16(1.F)));
+            for (int fragment = 0; fragment < 2; ++fragment) {
+                ws.reset();
+                row.token_offset = 2 + 2 * fragment;
+                row.input_tokens.assign(2, 260);
+                (void)direct.prepare({&row, 1}, staging.span(), ws, exec);
+                CHECK(processor->is_slice_ready(result.slices.front(), 2, 2) == (fragment == 0));
+                dev.synchronize(StreamDomain::Compute);
+            }
+            dev.synchronize(StreamDomain::Compute);
         }
         result.host_guard.reset();
         CHECK_FALSE(store.find(result.slices[0].media_handle));

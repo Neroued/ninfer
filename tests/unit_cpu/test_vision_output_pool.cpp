@@ -1,5 +1,7 @@
 #include "common/qwen/vision/media_cache.h"
 #include <filesystem>
+#include <future>
+#include <thread>
 #include <fstream>
 #include <unistd.h>
 #include "common/vision/output_pool.h"
@@ -125,6 +127,11 @@ TEST_CASE(
     CHECK(exp_plan.max_unit_features > 4096U);
     CHECK(exp_plan.workspace_bytes + exp_plan.output_bytes <= expanded.explicit_budget_bytes);
 
+    expanded.available_output_bytes = 0;
+    const auto direct = plan_vision_pool_capacity(expanded, query_ws);
+    CHECK(direct.output_bytes == 0U);
+    CHECK(direct.max_unit_features == exp_plan.max_unit_features);
+
     // 4. Explicit tiny budget (<1 unit) throws clearly
     VisionPoolPlanInputs too_small  = in;
     too_small.explicit_budget_bytes = 4096U;
@@ -162,6 +169,30 @@ TEST_CASE("Vision output cache stores compact suffixes and prefers unread blocks
     CHECK_FALSE(empty.store(a, 2, 1, write));
 }
 
+TEST_CASE("A disabled patch LRU coalesces overlapping builds without retaining results") {
+    using namespace models::qwen::vision;
+    MediaPreprocessCache cache(0);
+    std::promise<void> release;
+    auto start = release.get_future().share();
+    auto load  = [&] {
+        return cache.get_or_build({}, [&] {
+            start.wait();
+            return PreparedVisionItem{};
+        });
+    };
+    auto a              = std::async(std::launch::async, load);
+    auto b              = std::async(std::launch::async, load);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!cache.stats().singleflight_waits && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    release.set_value();
+    const auto item = a.get();
+    CHECK(item == b.get());
+    CHECK(cache.stats().misses == 1);
+    CHECK(cache.stats().entries == 0);
+    CHECK(load() != item);
+}
+
 TEST_CASE("Video sampling pads short tails and expands time, frame guards and byte origins") {
     using namespace ninfer::models::qwen::vision;
     const VisionConfig cfg;
@@ -176,10 +207,29 @@ TEST_CASE("Video sampling pads short tails and expands time, frame guards and by
     for (const auto& frames : expected) {
         CAPTURE(frames);
         y4m += "FRAME\n";
-        y4m.append(64 * 64 * 3 / 2, '\x80');
+        y4m.append(64 * 64, static_cast<char>(frame_count % 2 ? 235 : 16));
+        y4m.append(64 * 64 / 2, '\x80');
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(y4m.data()), y4m.size());
         ++frame_count;
         const auto item = preprocess_video_bytes(bytes, cfg, opts);
+        const auto meta = inspect_video_meta(bytes, cfg, opts);
+        CHECK(meta.layout.patches_bf16.empty());
+        CHECK(meta.layout.timestamps == item.timestamps);
+        for (std::size_t t = 0; t < item.timestamps.size(); ++t) {
+            std::size_t emitted = 0;
+            stream_video_units(bytes, cfg, meta, t, t + 1, {}, [&](PreparedVisionItem unit) {
+                ++emitted;
+                const auto n = unit.patches_bf16.size();
+                REQUIRE(n * item.timestamps.size() == item.patches_bf16.size());
+                CHECK(std::ranges::equal(unit.patches_bf16,
+                                         std::span(item.patches_bf16).subspan(t * n, n)));
+                REQUIRE(n >= 512);
+                // Limited-range black and white. An odd tail repeats black.
+                CHECK(unit.patches_bf16.front() == 0xbf80);
+                CHECK(unit.patches_bf16[256] == (2 * t + 1 < frame_count ? 0x3f80 : 0xbf80));
+            });
+            CHECK(emitted == 1);
+        }
         const std::array<int, 4> sides{256, 192, 160, 128};
         const auto side      = sides.at(frame_count - 1);
         const auto grid      = static_cast<std::uint32_t>(side / 32);

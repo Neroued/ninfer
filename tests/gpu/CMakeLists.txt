@@ -31,6 +31,8 @@ ninfer_add_gpu_test(test_comm_local_transfer
   LIBS ninfer_device ninfer_comm ninfer_engine
 )
 
+target_link_options(test_comm_local_transfer PRIVATE "$<HOST_LINK:LINKER:--wrap=cudaEventCreateWithFlags>")
+
 ninfer_add_gpu_test(test_gpu_execution_e2e
   SOURCES test_gpu_execution_e2e.cu
   LIBS ninfer_device ninfer_comm ninfer_engine ninfer_frontends ninfer_serve

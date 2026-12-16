@@ -1,5 +1,9 @@
 #include "../../src/comm/transfer/ipc_exports.h"
 #include "../../src/comm/transfer/rdma_credits.h"
+#include "../../src/comm/transfer/staging_pool.h"
+#include <atomic>
+#include <future>
+#include <set>
 
 #include <algorithm>
 #include <array>
@@ -186,7 +190,7 @@ namespace {
 using namespace ninfer;
 using namespace ninfer::comm;
 
-struct DrainProbe final : TransferBackend {
+struct DrainProbe : TransferBackend {
     std::string_view name() const noexcept override { return "drain_probe"; }
     int priority_for(const RankWindowDescriptor&, const RankWindowDescriptor&) const noexcept
         override { return -1; }
@@ -336,6 +340,11 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
                           src_buf.data() + 65536 + 128 + r * 1024, 256) == 0);
     }
 
+    // A single route override must leave the other direction on automatic discovery.
+    PdTransferConfig split;
+    split.inter_node_backends = {"tcp"};
+    CHECK_NOTHROW((void)PdTransferHub(split));
+
     // Explicit unavailable backend MUST fail-fast (zero silent fallback to tcp!).
     ninfer::comm::PdTransferConfig bad_cfg;
     bad_cfg.transfer_backends = {"nonexistent_transfer_backend"};
@@ -462,4 +471,264 @@ TEST_CASE("Fabric PCIe HCA tier selection and RDMA rail matching") {
             CHECK(ninfer::derive_host_node_id(hid.boot_id) != 0U);
         }
     }
+}
+
+TEST_CASE("PD staging reserves both directions and keeps unfenced leases isolated") {
+    using namespace std::chrono_literals;
+    using Direction = PdStagingPool::Direction;
+    using Slot      = PdStagingPool::Slot;
+    using Clock     = std::chrono::steady_clock;
+    PdTransferConfig cfg;
+    cfg.staging_ring_mb             = 1;
+    cfg.max_concurrent_staged_lanes = 2;
+    for (auto role : {model::PdPoolRole::Bidirectional, model::PdPoolRole::PrefillOnly,
+                      model::PdPoolRole::DecodeOnly}) {
+        cfg.pool_role = role;
+        PdStagingPool pool(cfg, 0, false);
+        REQUIRE(pool.size() == 4);
+        CHECK(pool.slot_bytes() == (256U << 10));
+        CHECK(pool.address(3) + pool.slot_bytes() == pool.base() + pool.bytes());
+        auto a = pool.acquire_lane(Clock::now());
+        auto b = pool.acquire_lane(Clock::now());
+        REQUIRE(a);
+        REQUIRE(b);
+        CHECK_FALSE(pool.acquire_lane(Clock::now()));
+        a.reset();
+        CHECK(pool.acquire_lane(Clock::now()));
+        for (auto dir : {Direction::Rx, Direction::Tx}) {
+            if (role == model::PdPoolRole::PrefillOnly && dir == Direction::Rx) continue;
+            if (role == model::PdPoolRole::DecodeOnly && dir == Direction::Tx) continue;
+            Slot ids[4]{};
+            auto n = pool.acquire_slots(dir, 1, ids, Clock::now());
+            REQUIRE(n == (role == model::PdPoolRole::Bidirectional ? 3 : 4));
+            if (n == 3) {
+                Slot id;
+                CHECK(pool.acquire_slots(dir, 1, {&id, 1}, Clock::now()) == 0);
+                auto other = dir == Direction::Rx ? Direction::Tx : Direction::Rx;
+                REQUIRE(pool.acquire_slots(other, 1, {&id, 1}, Clock::now()) == 1);
+                pool.release_slot(id);
+            }
+            for (unsigned i = 0; i < n; ++i) pool.release_slot(ids[i]);
+        }
+    }
+
+    cfg.pool_role = model::PdPoolRole::DecodeOnly;
+    PdStagingPool pool(cfg, 0, false);
+    const TransferPeerKey old{1, 7, 0}, next{1, 8, 0};
+    Slot first[2], second[2], after[4];
+    REQUIRE(pool.acquire_slots(Direction::Rx, 2, first, Clock::now(), old) == 2);
+    REQUIRE(pool.acquire_slots(Direction::Rx, 2, second, Clock::now(), next) == 2);
+    pool.quarantine_remote_peer_slots(old);
+    pool.release_remote_peer_slots(old);
+    pool.release_slot(first[1]);
+    CHECK(pool.acquire_slots(Direction::Rx, 1, after, Clock::now()) == 0);
+    pool.release_remote_peer_slots(next);
+    REQUIRE(pool.acquire_slots(Direction::Rx, 1, after, Clock::now()) == 2);
+    CHECK(std::is_permutation(after, after + 2, second));
+}
+
+TEST_CASE("PD staging waiters progress before a busy peer finishes its lease") {
+    using namespace std::chrono_literals;
+    using Clock       = std::chrono::steady_clock;
+    using Slot        = PdStagingPool::Slot;
+    constexpr auto rx = PdStagingPool::Direction::Rx;
+    PdTransferConfig cfg;
+    cfg.pool_role        = model::PdPoolRole::DecodeOnly;
+    cfg.staging_ring_mb  = 4;
+    cfg.staging_chunk_kb = 256;
+    PdStagingPool pool(cfg, 0, false);
+    const TransferPeerKey peer{31, 1, 0};
+    Slot ids[16];
+    REQUIRE(pool.acquire_slots(rx, 1, ids, Clock::now(), peer) == 16);
+    std::vector<std::future<std::size_t>> results;
+    auto deadline = Clock::now() + 2s;
+    for (unsigned i = 0; i < 3; ++i) {
+        results.push_back(std::async(std::launch::async, [&] {
+            Slot mine[4];
+            auto n = pool.acquire_slots(rx, 4, mine, deadline);
+            for (std::size_t j = 0; j < n; ++j) pool.release_slot(mine[j]);
+            return n;
+        }));
+    }
+    while (!pool.has_waiters(rx) && Clock::now() < deadline) std::this_thread::yield();
+    REQUIRE(pool.has_waiters(rx));
+    for (unsigned i = 0; i < 4; ++i) pool.release_slot(ids[i]);
+    for (auto& result : results) CHECK(result.get() == 4);
+    CHECK_FALSE(pool.has_waiters(rx));
+    pool.release_remote_peer_slots(peer);
+    CHECK(pool.acquire_slots(rx, 16, ids, Clock::now()) == 16);
+}
+
+TEST_CASE("RDMA shared completion credits isolate stalled peers and restore partial posts") {
+    auto rail  = std::make_shared<RdmaReadCredits::Rail>(64);
+    auto quota = std::make_shared<std::uint32_t>(32);
+    RdmaReadCredits stalled(rail, quota), healthy(rail, std::make_shared<std::uint32_t>(48));
+    stalled.add_qp(11, 1024);
+    stalled.add_qp(12, 1024);
+    healthy.add_qp(21, 1024);
+    const auto batch = stalled.acquire_batch(32);
+    REQUIRE(batch);
+    CHECK(batch->wr_count == 32);
+    CHECK(batch->cqe_count == 2);
+    CHECK_FALSE(stalled.acquire_batch(1));
+    REQUIRE(healthy.acquire_batch(32));
+    CHECK_FALSE(healthy.acquire_batch(1));
+    healthy.release_batch(21, 16, 1);
+    auto more = healthy.acquire_batch(32);
+    REQUIRE(more);
+    CHECK(more->wr_count == 16);
+    CHECK(more->cqe_count == 1);
+    healthy.release_batch(21, 32, 2);
+    // Nineteen accepted, including one signaled group and three unsignaled reads.
+    stalled.release_batch(11, 13, 1);
+    stalled.release_batch(11, 16, 1);
+    CHECK(*quota == 29);
+    stalled.release_fenced();
+    CHECK(*quota == 32);
+    CHECK(rail->cq == 64);
+    CHECK(rail->flush == 64);
+}
+
+TEST_CASE("TCP fixed workers preserve per-peer ordering over sixteen sockets and a 1 MiB pool") {
+    using namespace std::chrono_literals;
+    constexpr unsigned peers     = 16;
+    constexpr std::size_t stride = 640U << 10;
+    std::vector<std::byte> src(stride * peers), dst(src.size()), expected(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) src[i] = static_cast<std::byte>((i * 29) % 251);
+    PdTransferConfig cfg;
+    cfg.transfer_backends = {"tcp"};
+    cfg.data_bind_host = cfg.advertised_host = "127.0.0.1";
+    cfg.staging_ring_mb                      = 1;
+    cfg.max_concurrent_staged_lanes          = 2;
+    PdTransferHub p(cfg), d(cfg);
+    p.register_arenas({}, {src.data(), src.size(), MemoryKind::HostPinned}, {});
+    d.register_arenas({}, {dst.data(), dst.size(), MemoryKind::HostPinned}, {});
+    constexpr auto tier = context::StorageTier::Host;
+    const TransferPeerKey local{144, 2, 0};
+    for (unsigned i = 0; i < peers; ++i) {
+        const TransferPeerKey key{i + 1, 1, 0};
+        auto offer = d.prepare_connect_offer(local, key, tier);
+        REQUIRE(d.connect_peer(local, key, tier, p.accept_peer(key, local, tier, offer)) == "tcp");
+    }
+    std::set<std::uint64_t> tickets;
+    for (unsigned i = 0; i < peers; ++i) {
+        const TransferPeerKey key{i + 1, 1, 0};
+        const std::size_t base = stride * i;
+        for (const TransferOp& op : {TransferOp{base, base, stride},
+                                     TransferOp{base + 17, base + 3, 377, 480, 544, 1024}}) {
+            auto t = d.submit_batch(key, tier, TransferDirection::ReadFromRemote, {&op, 1});
+            REQUIRE(tickets.insert(t.id).second);
+            for (std::size_t row = 0; row < op.height; ++row)
+                std::memcpy(expected.data() + op.dst_offset + row * op.dst_pitch,
+                            src.data() + op.src_offset + row * op.src_pitch, op.bytes);
+        }
+    }
+    auto end = std::chrono::steady_clock::now() + 5s;
+    std::vector<CompletedTransfer> done;
+    while (done.size() < peers * 2 && std::chrono::steady_clock::now() < end) {
+        d.poll_completions(done);
+        std::this_thread::yield();
+    }
+    REQUIRE(done.size() == peers * 2);
+    for (const auto& c : done) {
+        CHECK(c.ok);
+        CHECK(c.remote_retired);
+        CHECK(tickets.erase(c.ticket.id) == 1);
+    }
+    CHECK(p.reserved_host_bytes() == (1U << 20));
+    CHECK(d.reserved_host_bytes() == (1U << 20));
+    CHECK(std::memcmp(dst.data(), expected.data(), dst.size()) == 0);
+}
+
+namespace {
+struct OfferCounts {
+    std::atomic<unsigned> prepared{}, aborted{};
+    std::promise<void> entered, release;
+};
+
+struct OfferProbe : DrainProbe {
+    explicit OfferProbe(std::shared_ptr<OfferCounts> counts) : counts_(std::move(counts)) {}
+
+    std::shared_ptr<OfferCounts> counts_;
+
+    TransferWindowHandle register_arena(MemorySpan span, Hash128 abi) override {
+        return {1, span, abi};
+    }
+
+    std::vector<std::byte> prepare_connect_offer(const TransferPeerKey&, const TransferPeerKey&,
+                                                 TransferWindowHandle, TransferQoS) override {
+        ++counts_->prepared;
+        return {std::byte{42}};
+    }
+
+    void abort_pending_offer(const TransferPeerKey&) override { ++counts_->aborted; }
+
+    void connect_peer(const TransferPeerKey&, const TransferPeerKey&, std::span<const std::byte>,
+                      TransferQoS) override {
+        counts_->entered.set_value();
+        counts_->release.get_future().wait_for(std::chrono::seconds(3));
+    }
+};
+
+struct OfferPlugin : TransferBackendPlugin {
+    explicit OfferPlugin(std::string_view n) : label(n) {}
+
+    std::string_view label;
+    std::shared_ptr<OfferCounts> counts = std::make_shared<OfferCounts>();
+
+    std::string_view name() const noexcept override { return label; }
+
+    int priority_for(const RankWindowDescriptor&,
+                     const RankWindowDescriptor&) const noexcept override {
+        return -1;
+    }
+
+    std::unique_ptr<TransferBackend> create() const override {
+        return std::make_unique<OfferProbe>(counts);
+    }
+};
+} // namespace
+
+TEST_CASE("Hub filters losing offers, cancels only pending work and polls during connect") {
+    using namespace std::chrono_literals;
+    auto first     = std::make_shared<OfferPlugin>("first");
+    auto second    = std::make_shared<OfferPlugin>("second");
+    auto& registry = TransferBackendRegistry::instance();
+    registry.register_plugin(first);
+    registry.register_plugin(second);
+    PdTransferConfig cfg;
+    cfg.transfer_backends = {"first", "second"};
+    std::byte b{};
+    PdTransferHub d(cfg), p(cfg);
+    for (auto* hub : {&p, &d}) {
+        hub->register_arenas({&b, 1, MemoryKind::HostPinned}, {}, {});
+        CHECK(hub->reserved_host_bytes() == 0);
+    }
+    TransferPeerKey local{1, 1, 0}, remote{2, 1, 0};
+    constexpr auto tier = context::StorageTier::Device;
+    auto caps           = p.export_transport_caps();
+    auto winner         = d.select_preferred_backend(tier, caps);
+    REQUIRE(winner == "first");
+    CHECK(d.select_preferred_backend(tier, caps, {&winner, 1}) == "second");
+    (void)d.prepare_connect_offer(local, remote, tier, {}, winner);
+    d.abort_pending_offer(remote, tier);
+    d.abort_pending_offer(remote, tier);
+    CHECK(first->counts->aborted.load() == 1);
+    auto offer   = d.prepare_connect_offer(local, remote, tier, {}, winner);
+    auto answer  = p.accept_peer(remote, local, tier, offer);
+    auto started = first->counts->entered.get_future();
+    auto connecting =
+        std::async(std::launch::async, [&] { return d.connect_peer(local, remote, tier, answer); });
+    REQUIRE(started.wait_for(1s) == std::future_status::ready);
+    auto polling = std::async(std::launch::async, [&] {
+        std::vector<CompletedTransfer> done;
+        for (unsigned i = 0; i < 1000; ++i) d.poll_completions(done);
+    });
+    CHECK(polling.wait_for(500ms) == std::future_status::ready);
+    first->counts->release.set_value();
+    CHECK(connecting.get() == winner);
+    d.abort_pending_offer(remote, tier);
+    CHECK(first->counts->prepared.load() == 2);
+    CHECK(first->counts->aborted.load() == 1);
+    CHECK(second->counts->prepared.load() == 0);
 }

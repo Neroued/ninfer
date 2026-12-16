@@ -847,7 +847,7 @@ numa_nodes = [0, 0, 0, 0, 1, 1, 1, 1]
     CHECK(ext_topo.ranks[12].device_id == 6U);
 }
 
-TEST_CASE("WorkerRuntimeSpec v5 and worker CLI preserve proposal head and PLE placement") {
+TEST_CASE("WorkerRuntimeSpec v6 and worker CLI preserve proposal head and PLE placement") {
     using model::PlePlacement;
     using model::ProposalHeadMode;
     WorkerRuntimeSpec spec{};
@@ -877,8 +877,8 @@ TEST_CASE("WorkerRuntimeSpec v5 and worker CLI preserve proposal head and PLE pl
     std::uint32_t version = 0;
     REQUIRE(bytes.size() >= 2 * sizeof(version));
     std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 5U);
-    version = 4U;
+    REQUIRE(version == 6U);
+    version = 5U;
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 
@@ -943,9 +943,21 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     spec.model_options.parallel.pp_size         = 2;
     spec.model_options.parallel.stage_layers    = {{0, 40}, {40, 64}};
     spec.model_options.comm_backend             = "nccl";
+    auto& pd = spec.model_options.pd_transfer;
+    pd.enabled = true;
+    pd.pool_role = model::PdPoolRole::DecodeOnly;
+    pd.transfer_backends = {"rdma_staged", "tcp"};
+    pd.staging_ring_mb = 48;
+    pd.staging_chunk_kb = 512;
+    pd.max_concurrent_staged_lanes = 3;
+    pd.rdma_ctrl_srq_slots = 192;
+    pd.rdma_shared_cq_entries = 8192;
+    pd.rdma_max_inflight_per_peer = 321;
+    pd.max_inflight_ipc_transfers = 8;
 
     const auto encoded = encode_worker_runtime_spec(spec);
     const auto decoded = decode_worker_runtime_spec(encoded);
+    CHECK(decoded.model_options.pd_transfer == spec.model_options.pd_transfer);
     CHECK(decoded.log_level == "debug");
     CHECK(decoded.model_options.artifact_path == "/global/model.ninfer");
     CHECK(decoded.model_options.kv_quant == model::KvQuantKind::Fp8G128);
@@ -1008,4 +1020,90 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     c0.close();
     c1.close();
     coord.stop();
+}
+
+TEST_CASE("PD handshake broadcasts to both workers before waiting on any rank") {
+    using namespace std::chrono_literals;
+
+    struct Backend final : model::ExecutionBackend {
+        std::atomic<unsigned> arriving{}, aborted{};
+
+        void submit_envelope(const model::CollectiveEnvelope&) override {}
+
+        std::vector<model::StepOutcome> poll_outcomes(std::uint64_t) override { return {}; }
+
+        void rendezvous(unsigned goal) {
+            ++arriving;
+            auto end = std::chrono::steady_clock::now() + 2s;
+            while (arriving.load() < goal) {
+                if (std::chrono::steady_clock::now() >= end)
+                    throw std::runtime_error("a handshake rank was serialized");
+                std::this_thread::yield();
+            }
+        }
+
+        std::vector<std::byte> pd_prepare_connect_offer(std::uint32_t r, const model::PdPeerHandle&,
+                                                        const model::PdPeerHandle&,
+                                                        context::StorageTier,
+                                                        std::string_view filter) override {
+            if (filter != "tcp") throw std::runtime_error("missing backend selection");
+            rendezvous(3);
+            return {static_cast<std::byte>(r)};
+        }
+
+        std::vector<std::byte> pd_accept_peer(std::uint32_t r, const model::PdPeerHandle&,
+                                              const model::PdPeerHandle&, context::StorageTier,
+                                              std::span<const std::byte> offer) override {
+            if (offer.size() != 1 || offer[0] != static_cast<std::byte>(r))
+                throw std::runtime_error("offer arrived on wrong rank");
+            rendezvous(6);
+            return {static_cast<std::byte>(r + 7)};
+        }
+
+        std::string pd_connect_peer(std::uint32_t r, const model::PdPeerHandle&,
+                                    const model::PdPeerHandle&, context::StorageTier,
+                                    std::span<const std::byte> answer) override {
+            if (answer.size() != 1 || answer[0] != static_cast<std::byte>(r + 7))
+                throw std::runtime_error("answer arrived on wrong rank");
+            rendezvous(9);
+            return "connected";
+        }
+
+        void pd_abort_pending_offer(std::uint32_t r, const model::PdPeerHandle& peer,
+                                    context::StorageTier) override {
+            if (peer.global_rank == 7 && r == 2) ++aborted;
+        }
+    } backend;
+
+    model::ParallelConfig pc;
+    pc.pcp_size = 3;
+    auto topo   = model::build_topology(pc);
+    engine::ShmControlConfig sc;
+    sc.rank_count = 2;
+    engine::ShmControlBus shm(sc);
+    engine::HierarchicalControlBus bus(3, &shm, {1, 2}, nullptr, {});
+    std::atomic<bool> stop{false};
+    std::vector<std::jthread> workers;
+    for (unsigned i = 0; i < 2; ++i) {
+        workers.emplace_back([&, i, fds = shm.take_worker_fds(i)](std::stop_token token) {
+            std::stop_callback finished(token, [&] { stop = true; });
+            model::ModelRuntimeDescriptor desc;
+            desc.topology = topo;
+            desc.rank     = i + 1;
+            engine::ShmControlWorker rank(fds);
+            (void)run_rank_worker_loop(rank, backend, stop, &desc);
+        });
+    }
+    DistributedExecutionDriver driver(topo, backend, bus, {1, 2});
+    std::vector<model::PdHandshake> batch;
+    for (unsigned r : {0, 2, 1})
+        batch.push_back({r, {9, 1, r}, {8, 2, r}, context::StorageTier::Device, "tcp"});
+    driver.pd_prepare_connect_offers(batch);
+    driver.pd_accept_peers(batch);
+    driver.pd_connect_peers(batch);
+    CHECK(backend.arriving.load() == 9);
+    for (auto& h : batch) CHECK(h.backend_filter == "connected");
+    CHECK(driver.pd_is_peer_connected(2, {8, 2, 2}, context::StorageTier::Device));
+    driver.pd_abort_pending_offer(2, {8, 2, 7}, context::StorageTier::Device);
+    CHECK(backend.aborted.load() == 1);
 }

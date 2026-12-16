@@ -337,26 +337,15 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
             dummy.patches_bf16.assign(static_cast<std::size_t>(patches) * dummy.features_per_patch,
                                       0U);
             const auto vb               = qwen::vision::build_unit_encoder_batch(dummy, 0U, vcfg);
-            const std::size_t req_stage = warm_enc.staging_bytes(vb.patches, 1U);
-            if (slot_vision_staging_pinned.empty() ||
-                slot_vision_staging_pinned[0].size() < req_stage) {
-                if (slot_vision_staging_pinned.empty()) {
-                    slot_vision_staging_pinned.emplace_back(req_stage);
-                } else {
-                    slot_vision_staging_pinned[0] = PinnedHostBuffer(req_stage);
-                }
-            }
             auto vsc = ws_arena.scope();
             Tensor dummy_out = ws_arena.alloc_tensor(
                 DType::BF16,
                 {static_cast<std::int32_t>(model_cfg.text.hidden_size),
                  static_cast<std::int32_t>(feats)});
-            warm_enc.encode(vb, dummy_out, ws_arena,
-                            slot_vision_staging_pinned[0].span().subspan(0U, req_stage),
-                            dev_ctx.compute_view());
-            // Synchronize before recycling slot_vision_staging_pinned[0] on the next warmup grid.
-            dev_ctx.synchronize(StreamDomain::Compute);
+            warm_enc.encode(vb, dummy_out, ws_arena, *vision_staging_ring,
+                                   dev_ctx.compute_view());
         }
+        dev_ctx.synchronize(StreamDomain::Compute);
         report.vision_ms = ms_since(t0);
     }
 

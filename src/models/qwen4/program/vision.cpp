@@ -176,16 +176,17 @@ void VisionEmbeddings::inject(Tensor& embedding, const ExecutionView& exec) cons
 
 Qwen4VisionRunner::Qwen4VisionRunner(const Qwen4Config& cfg, const Qwen4Weights& weights,
                                      VisionItemStore store, const model::RankIdentity& rank,
-                                     vision::VisionOutputPool* pool, comm::CollectiveGroup* tp,
+                                     vision::VisionOutputPool* pool, qwen::vision::VisionStagingRing* ring,
+                                     comm::CollectiveGroup* tp,
                                      comm::CollectiveGroup* pcp)
     : hidden_(static_cast<std::int32_t>(cfg.text.hidden_size)), store_(std::move(store)),
-      pool_(pool), tp_(rank.pcp.rank == 0 ? tp : nullptr), pcp_(pcp) {
+      pool_(pool), ring_(ring), tp_(rank.pcp.rank == 0 ? tp : nullptr), pcp_(pcp) {
     if ((rank.tp.size > 1 && !tp) || (rank.pcp.size > 1 && !pcp_))
         throw std::invalid_argument("Missing Qwen4 vision broadcast group");
     if (rank.tp.rank == 0 && rank.pcp.rank == 0) {
-        if (!pool_ || pool_->bytes_per_feature() != cfg.text.hidden_size * sizeof(std::uint16_t) ||
+        if (!ring_ || !pool_ || pool_->bytes_per_feature() != cfg.text.hidden_size * sizeof(std::uint16_t) ||
             !weights.vision || !cfg.vision)
-            throw std::invalid_argument("Missing Qwen4 vision encoder weights or output pool");
+            throw std::invalid_argument("Missing vision encoder weights, staging ring or output pool");
         encoder_.emplace(*cfg.vision, *weights.vision);
     }
 }
@@ -206,7 +207,7 @@ std::size_t Qwen4VisionRunner::workspace_bytes(std::uint32_t max_unit_features,
 }
 
 Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepWork> rows,
-                                            PinnedHostBuffer& staging, WorkspaceArena& ws,
+                                            MemorySpan column_staging, WorkspaceArena& ws,
                                             const ExecutionView& exec) {
     struct Slice {
         const model::MultimodalSliceRef* ref;
@@ -215,7 +216,6 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
 
     std::vector<Slice> slices;
     std::vector<std::int32_t> main_cols, hist_cols;
-    std::size_t stage_bytes = 0;
     std::int32_t base = 0, history_base = 0;
     for (const auto& row : rows) {
         const auto n    = static_cast<std::uint32_t>(row.input_tokens.size());
@@ -229,10 +229,6 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
                 main_cols.push_back(base + j);
                 if (j >= skip) hist_cols.push_back(history_base + j - skip);
             }
-            if (encoder_) {
-                const auto merge = encoder_->config().spatial_merge_size;
-                stage_bytes += encoder_->staging_bytes(sl.token_count * merge * merge);
-            }
         }
         base += n;
         history_base += n - skip;
@@ -242,9 +238,10 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
     const auto nh = static_cast<std::int32_t>(hist_cols.size());
     auto features = ws.alloc_tensor(DType::BF16, {hidden_, n});
     auto cols     = ws.alloc_tensor(DType::I32, {n + nh});
-    if (staging.size() < stage_bytes + cols.bytes())
-        staging = PinnedHostBuffer(stage_bytes + cols.bytes());
-    auto indices = staging.span().subspan(stage_bytes, cols.bytes());
+    if (column_staging.bytes < cols.bytes()) {
+        throw std::logic_error("Vision column indices exceed planned capacity");
+    }
+    auto indices = column_staging.subspan(0, cols.bytes());
     auto* ptr    = reinterpret_cast<std::int32_t*>(indices.data);
     std::copy(main_cols.begin(), main_cols.end(), ptr);
     std::copy(hist_cols.begin(), hist_cols.end(), ptr + n);
@@ -252,7 +249,7 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
     if (encoder_) {
         const auto block   = pool_->block_features();
         const auto bytes   = pool_->bytes_per_feature();
-        std::size_t offset = 0, dest = 0;
+        std::size_t dest = 0;
         vision::VisionOutputPool::Batch reservation(*pool_);
         for (const auto& slice : slices) {
             const auto& sl = *slice.ref;
@@ -269,9 +266,7 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
                 auto scope = ws.scope();
                 auto output =
                     ws.alloc_tensor(DType::BF16, {hidden_, static_cast<int>(batch.features)});
-                const auto size = encoder_->staging_bytes(batch.patches);
-                encoder_->encode(batch, output, ws, staging.span().subspan(offset, size), exec);
-                offset += size;
+                encoder_->encode(batch, output, ws, *ring_, exec);
                 for (std::uint32_t i = 0; i < batch.features; i += block) {
                     const auto len = bytes * std::min(block, batch.features - i);
                     copy_bytes_async(pool_->block_span(unit.blocks[i / block]).subspan(0, len),

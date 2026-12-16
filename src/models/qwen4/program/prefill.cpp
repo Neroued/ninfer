@@ -155,8 +155,9 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
     }
 
     Qwen4VisionChunk vis_chunk{};
-    if (st.vision_runner != nullptr && !st.slot_vision_staging_pinned.empty()) {
-        vis_chunk = st.vision_runner->prepare(work_span, st.slot_vision_staging_pinned[cmd.flight_slot],
+    if (st.vision_runner) {
+        vis_chunk = st.vision_runner->prepare(work_span,
+                                              st.slot_vision_cols_pinned[cmd.flight_slot].span(),
                                               ws, exec);
     }
 

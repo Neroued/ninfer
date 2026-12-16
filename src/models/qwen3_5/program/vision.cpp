@@ -161,13 +161,11 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             qwen::vision::VisionEncoderBatch batch;
             std::vector<std::uint32_t> blocks;
             std::uint32_t feature_count = 0;
-            std::size_t staging_bytes   = 0;
         };
 
         std::optional<vision::VisionOutputPool::Batch> reservations;
         std::vector<VisGatherCopy> vcopies;
         std::vector<VisEncodeMiss> misses;
-        std::size_t total_staging_bytes = 0U;
 
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
             if (lane == local) { first = total; }
@@ -207,14 +205,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                             if (vb.features != sl.token_count)
                                 throw std::invalid_argument(
                                     "Qwen35 feature count differs from media slice");
-                            const std::size_t req_stage =
-                                align_up(st.vision_encoder->staging_bytes(vb.patches, 1U), 256U);
-                            total_staging_bytes += req_stage;
                             misses.push_back(VisEncodeMiss{
                                 .batch         = std::move(vb),
                                 .blocks        = acq.blocks,
                                 .feature_count = sl.token_count,
-                                .staging_bytes = req_stage,
                             });
                         }
                         vcopies.push_back(VisGatherCopy{
@@ -227,24 +221,16 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             }
         }
 
-        // 1. Encode all cache misses inside a temporary ws scope using disjoint per-unit pinned staging
-        //    (zero host-device sync, zero DMA aliasing), then scatter async D2D into paged pool blocks.
+        // Encode misses on the same stream that scatters their features into the pool.
         if (!misses.empty()) {
-            auto& slot_stage = st.slot_vision_staging_pinned[cmd.flight_slot];
-            if (slot_stage.size() < total_staging_bytes) {
-                slot_stage = PinnedHostBuffer(total_staging_bytes);
-            }
             const std::size_t feat_bytes = static_cast<std::size_t>(H) * 2U;
             const std::uint32_t blk_f    = st.vision_output_pool->block_features();
-            std::size_t stage_off        = 0U;
             auto enc_scope               = ws.scope();
             for (const auto& m : misses) {
                 auto unit_scope = ws.scope();
                 Tensor unit_out =
                     ws.alloc_tensor(DType::BF16, {H, static_cast<std::int32_t>(m.feature_count)});
-                MemorySpan stage_sp = slot_stage.span().subspan(stage_off, m.staging_bytes);
-                stage_off += m.staging_bytes;
-                st.vision_encoder->encode(m.batch, unit_out, ws, stage_sp, exec);
+                st.vision_encoder->encode(m.batch, unit_out, ws, *st.vision_staging_ring, exec);
 
                 std::uint32_t rem   = m.feature_count;
                 std::uint32_t src_f = 0U;

@@ -804,30 +804,24 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             vision_output_dev.span());
 
         const std::uint32_t m2 = vcfg_m.spatial_merge_size * vcfg_m.spatial_merge_size;
-        const std::uint32_t init_stage_feats =
-            std::max<std::uint32_t>(1U, std::min<std::uint32_t>(vision_pool_plan.max_unit_features, 1024U));
-        const std::size_t init_stage_bytes =
-            probe_enc.staging_bytes(init_stage_feats * m2, 1U) +
-            static_cast<std::size_t>(max_tok) * 2U * sizeof(std::int32_t);
-        slot_vision_staging_pinned.reserve(max_flight_slots);
-        for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
-            slot_vision_staging_pinned.emplace_back(init_stage_bytes);
-            mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, init_stage_bytes);
-        }
-    } else if (has_vis_stage) {
-        const std::size_t col_stage_bytes =
-            static_cast<std::size_t>(max_tok) * 2U * sizeof(std::int32_t) + 4096U;
-        slot_vision_staging_pinned.reserve(max_flight_slots);
-        for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
-            slot_vision_staging_pinned.emplace_back(col_stage_bytes);
-            mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, col_stage_bytes);
-        }
+        const auto init_stage_feats = std::clamp(vision_pool_plan.max_unit_features, 1U, 1024U);
+        const auto slot_bytes = probe_enc.staging_bytes(init_stage_feats * m2, 1U);
+        vision_staging_ring.emplace(dev_ctx, slot_bytes);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                       qwen::vision::VisionStagingRing::kSlots * slot_bytes);
     }
     if (has_vis_stage) {
+        const auto col_stage_bytes = static_cast<std::size_t>(max_tok) * 2U * sizeof(std::int32_t) + 256U;
+        slot_vision_cols_pinned.reserve(max_flight_slots);
+        for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
+            slot_vision_cols_pinned.emplace_back(col_stage_bytes);
+            mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, col_stage_bytes);
+        }
         vision_runner = std::make_unique<Qwen4VisionRunner>(
             model_cfg, weights, vision_store, rid,
-            vision_output_pool ? &*vision_output_pool : nullptr, comm_bindings.tp_group,
-            comm_bindings.pcp_group);
+            vision_output_pool ? &*vision_output_pool : nullptr,
+            vision_staging_ring ? &*vision_staging_ring : nullptr,
+            comm_bindings.tp_group, comm_bindings.pcp_group);
         const std::uint32_t max_u = std::max<std::uint32_t>(1U, vision_pool_plan.max_unit_features);
         ws_bytes = align_up(
             std::max(ws_bytes,

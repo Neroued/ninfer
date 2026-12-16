@@ -49,6 +49,11 @@ struct LocalDmaTransferEngine::Impl {
                     "LocalDmaTransferEngine requires HostPinned memory for async Host Arena");
             }
         }
+        free_events.reserve(kMaxInFlightTransferEvents);
+        immediate_completed.reserve(kMaxInFlightTransferEvents);
+        for (std::size_t i = 0; i < kMaxInFlightTransferEvents; ++i) {
+            free_events.emplace_back(ctx);
+        }
     }
 
     ~Impl() {
@@ -98,46 +103,45 @@ struct LocalDmaTransferEngine::Impl {
             }
         }
 
-        if (!has_gpu_transfers) {
+        if (!has_gpu_transfers && pending.empty()) {
             immediate_completed.push_back(transfer_id);
             completed_jobs.fetch_add(1, std::memory_order_relaxed);
             completed_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
             return true;
         }
 
-        batch.submit(transfer_view);
+        if (has_gpu_transfers) { batch.submit(transfer_view); }
         batch.clear();
 
-        CompletionEvent ev;
-        if (!free_events.empty()) {
-            ev = std::move(free_events.back());
-            free_events.pop_back();
-        } else {
-            ev = CompletionEvent(device_ctx);
-        }
+        if (free_events.empty()) { reclaim(immediate_completed, true); }
+        auto ev = std::move(free_events.back());
+        free_events.pop_back();
         ev.record(transfer_view);
         pending.push_back(PendingJob{transfer_id, std::move(ev), total_bytes});
         in_flight.store(pending.size(), std::memory_order_relaxed);
         return true;
     }
 
-    std::vector<std::uint64_t> poll() {
-        std::lock_guard<std::mutex> lock(mu);
-        std::vector<std::uint64_t> done;
-        if (!immediate_completed.empty()) {
-            done.swap(immediate_completed);
-        }
+    void reclaim(std::vector<std::uint64_t>& done, bool need_event) {
         while (!pending.empty()) {
-            if (!pending.front().event.ready()) { break; }
-            auto job = std::move(pending.front());
-            pending.pop_front();
+            auto& job = pending.front();
+            if (!job.event.ready()) {
+                if (!need_event || !free_events.empty()) { break; }
+                job.event.synchronize();
+            }
             done.push_back(job.transfer_id);
             completed_jobs.fetch_add(1, std::memory_order_relaxed);
             completed_bytes.fetch_add(job.bytes, std::memory_order_relaxed);
-            if (free_events.size() < 64) {
-                free_events.push_back(std::move(job.event));
-            }
+            free_events.push_back(std::move(job.event));
+            pending.pop_front();
         }
+    }
+
+    std::vector<std::uint64_t> poll() {
+        std::lock_guard<std::mutex> lock(mu);
+        auto done = immediate_completed;
+        immediate_completed.clear();
+        reclaim(done, false);
         in_flight.store(pending.size(), std::memory_order_relaxed);
         return done;
     }

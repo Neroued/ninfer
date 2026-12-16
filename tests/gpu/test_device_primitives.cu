@@ -60,11 +60,10 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     CHECK(ctx.total_vram() > 0);
     CHECK((ctx.properties().warp_size == 32 || ctx.properties().warp_size == 64));
 
-    // Compute and Transfer created eagerly; Pipeline and Comm created lazily.
     CHECK(ctx.has_stream(ninfer::StreamDomain::Compute));
     CHECK(ctx.has_stream(ninfer::StreamDomain::Transfer));
-    CHECK_FALSE(ctx.has_stream(ninfer::StreamDomain::Pipeline));
-    CHECK_FALSE(ctx.has_stream(ninfer::StreamDomain::Comm));
+    CHECK(ctx.has_stream(ninfer::StreamDomain::Pipeline));
+    CHECK(ctx.has_stream(ninfer::StreamDomain::Comm));
 
     auto pipe_view = ctx.view(ninfer::StreamDomain::Pipeline);
     CHECK(pipe_view.valid());
@@ -80,6 +79,15 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     ninfer::DeviceStream extra(ctx);
     auto borrowed = ctx.borrowed_view(extra, ninfer::StreamDomain::Compute);
     CHECK(borrowed.native_stream() == extra.native_stream());
+
+    CHECK(extra.view().aux_stream() == nullptr);
+    CHECK(extra.view().aux_fork_event() == nullptr);
+    CHECK(extra.view().aux_join_event() == nullptr);
+    for (auto view : {ctx.compute_view(), ctx.transfer_view(), pipe_view, comm_view, borrowed}) {
+        CHECK(view.aux_stream() != nullptr);
+        CHECK(view.aux_fork_event() != nullptr);
+        CHECK(view.aux_join_event() != nullptr);
+    }
 
     auto env = ninfer::query_device_environment(0);
     CHECK_FALSE(env.gpu_name.empty());

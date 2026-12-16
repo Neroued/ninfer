@@ -74,60 +74,6 @@ GroupedRoutingBuffers alloc_grouping_buffers(WorkspaceArena& ws, std::int32_t to
 
 constexpr std::int32_t kConcurrentSharedMaxTokens = 256;
 
-struct MoeAuxSync {
-    int device_id          = -1;
-    cudaStream_t stream    = nullptr;
-    cudaEvent_t fork_event = nullptr;
-    cudaEvent_t join_event = nullptr;
-
-    void init(int dev) {
-        if (device_id == dev && stream != nullptr) { return; }
-        release();
-        int prev_dev = -1;
-        CUDA_CHECK(cudaGetDevice(&prev_dev));
-        if (prev_dev != dev) { CUDA_CHECK(cudaSetDevice(dev)); }
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-        const bool swapped         = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
-        try {
-            CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            CUDA_CHECK(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&join_event, cudaEventDisableTiming));
-            device_id = dev;
-        } catch (...) {
-            if (swapped) { (void)cudaThreadExchangeStreamCaptureMode(&mode); }
-            release();
-            if (prev_dev != dev) { (void)cudaSetDevice(prev_dev); }
-            throw;
-        }
-        if (swapped) { (void)cudaThreadExchangeStreamCaptureMode(&mode); }
-        if (prev_dev != dev) { CUDA_CHECK(cudaSetDevice(prev_dev)); }
-    }
-
-    void release() noexcept {
-        if (join_event) {
-            (void)cudaEventDestroy(join_event);
-            join_event = nullptr;
-        }
-        if (fork_event) {
-            (void)cudaEventDestroy(fork_event);
-            fork_event = nullptr;
-        }
-        if (stream) {
-            (void)cudaStreamDestroy(stream);
-            stream = nullptr;
-        }
-        device_id = -1;
-    }
-
-    ~MoeAuxSync() { release(); }
-};
-
-MoeAuxSync& thread_moe_aux_sync(int dev) {
-    thread_local MoeAuxSync sync;
-    sync.init(dev);
-    return sync;
-}
-
 struct SharedJoinGuard {
     cudaStream_t main_stream = nullptr;
     cudaEvent_t join_event   = nullptr;
@@ -285,21 +231,29 @@ const __nv_bfloat16* launch_shared_expert_concurrent(const __nv_bfloat16* x_bf16
     auto* shared_out = reinterpret_cast<__nv_bfloat16*>(
         ws.alloc_bytes(static_cast<std::size_t>(tokens) * spec.ffn.hidden * sizeof(std::uint16_t))
             .data);
-    auto& sync                = thread_moe_aux_sync(exec.device_id());
-    const cudaStream_t main_s = cuda_stream_of(exec);
-    CUDA_CHECK(cudaEventRecord(sync.fork_event, main_s));
-    CUDA_CHECK(cudaStreamWaitEvent(sync.stream, sync.fork_event, 0));
+    const auto main_s = cuda_stream_of(exec);
+    const auto aux_s  = static_cast<cudaStream_t>(exec.aux_stream());
+    const auto fork   = static_cast<cudaEvent_t>(exec.aux_fork_event());
+    const auto join   = static_cast<cudaEvent_t>(exec.aux_join_event());
+    if (!aux_s || !fork || !join) {
+        guard.joined = true;
+        eval_shared_expert_body(x_bf16, tokens, spec, term, validity, shared_out, ws,
+                                exec.device_id(), main_s);
+        return shared_out;
+    }
+    CUDA_CHECK(cudaEventRecord(fork, main_s));
+    CUDA_CHECK(cudaStreamWaitEvent(aux_s, fork, 0));
     guard.main_stream = main_s;
-    guard.join_event  = sync.join_event;
+    guard.join_event  = join;
     guard.joined      = false;
     try {
         eval_shared_expert_body(x_bf16, tokens, spec, term, validity, shared_out, ws,
-                                exec.device_id(), sync.stream);
+                                exec.device_id(), aux_s);
     } catch (...) {
-        (void)cudaEventRecord(sync.join_event, sync.stream);
+        (void)cudaEventRecord(join, aux_s);
         throw;
     }
-    CUDA_CHECK(cudaEventRecord(sync.join_event, sync.stream));
+    CUDA_CHECK(cudaEventRecord(join, aux_s));
     return shared_out;
 }
 

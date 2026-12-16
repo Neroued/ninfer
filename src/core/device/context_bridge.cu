@@ -112,11 +112,12 @@ struct ContextPatchApplier::ScatterIndex {
     FlatMap<std::uint64_t, std::size_t> positions;
 };
 
-ContextPatchApplier::FlightStaging::FlightStaging(std::int32_t device_id, std::size_t scatter_cap,
+ContextPatchApplier::FlightStaging::FlightStaging(const DeviceContext& ctx, std::size_t scatter_cap,
                                                   std::size_t relocate_cap)
     : host_scatter(scatter_cap * sizeof(DevicePageScatterEntry)),
-      device_scatter(device_id, scatter_cap * sizeof(DevicePageScatterEntry)),
-      relocate_batch(device_id, relocate_cap),
+      device_scatter(ctx.device_id(), scatter_cap * sizeof(DevicePageScatterEntry)),
+      relocate_batch(ctx.device_id(), relocate_cap),
+      scatter_flush_event(ctx),
       scatter_capacity(scatter_cap) {}
 
 ContextPatchApplier::ContextPatchApplier(const DeviceContext& device_ctx,
@@ -130,7 +131,7 @@ ContextPatchApplier::ContextPatchApplier(const DeviceContext& device_ctx,
     scatter_index_->positions.reserve(scatter_capacity_per_slot);
     slots_.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
-        slots_.emplace_back(device_id_, scatter_capacity_per_slot, relocate_batch_capacity);
+        slots_.emplace_back(device_ctx, scatter_capacity_per_slot, relocate_batch_capacity);
     }
 }
 
@@ -220,18 +221,27 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
     //    so parallel GPU threads NEVER race writing two offsets to the same table slot.
     if (!patch.device_page_writes.empty()) {
         const std::size_t raw_count = patch.device_page_writes.size();
-        if (raw_count > slot.scatter_capacity) {
-            // Cold-path growth (never hit when pre-sized for max_batch * max_new_pages).
-            slot.scatter_capacity = raw_count;
-            slot.host_scatter     = PinnedHostBuffer(raw_count * sizeof(DevicePageScatterEntry));
-            slot.device_scatter   = DeviceBuffer(device_id_, raw_count * sizeof(DevicePageScatterEntry));
-        }
         auto* host_entries            = reinterpret_cast<DevicePageScatterEntry*>(slot.host_scatter.data());
         const std::uint32_t row_pages = aux_pool.max_logical_pages();
         auto& positions = scatter_index_->positions;
         positions.clear();
         std::size_t unique_count = 0;
         const std::uint32_t cp_div = std::max(1U, aux_pool.plan().cp_size);
+        auto flush_scatter = [&](bool reuse_host) {
+            const auto bytes = unique_count * sizeof(DevicePageScatterEntry);
+            copy_bytes_async(slot.device_scatter.span().subspan(0, bytes),
+                             slot.host_scatter.span().subspan(0, bytes), compute_stream);
+            // Fence only the host read. FIFO order protects the device buffer and later writes.
+            if (reuse_host) { slot.scatter_flush_event.record(compute_stream); }
+            DeviceScope scope(device_id_);
+            constexpr unsigned threads = 256;
+            const auto blocks = static_cast<unsigned>((unique_count + threads - 1) / threads);
+            scatter_page_table_kernel<<<blocks, threads, 0, cuda_stream_of(compute_stream)>>>(
+                reinterpret_cast<const DevicePageScatterEntry*>(slot.device_scatter.data()),
+                static_cast<std::uint32_t>(unique_count));
+            CUDA_CHECK(cudaGetLastError());
+            if (reuse_host) { slot.scatter_flush_event.synchronize(); }
+        };
         for (const auto& w : patch.device_page_writes) {
             auto tbl_span = aux_pool.device_page_table_span(w.track_id);
             std::uint32_t local_p = (cp_div > 1U) ? (w.logical_page / cp_div) : w.logical_page;
@@ -250,24 +260,20 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
                 flat_idx,
                 w.offset.raw,
             };
-            auto [it, inserted] = positions.emplace(key, unique_count);
-            if (inserted) {
-                host_entries[unique_count++] = entry;
-            } else {
-                host_entries[it->second] = entry;
+            if (unique_count == slot.scatter_capacity) {
+                if (auto it = positions.find(key); it != positions.end()) {
+                    host_entries[it->second] = entry;
+                    continue;
+                }
+                flush_scatter(true);
+                positions.clear();
+                unique_count = 0;
             }
+            auto [it, inserted] = positions.try_emplace(key, unique_count);
+            host_entries[it->second] = entry;
+            if (inserted) { ++unique_count; }
         }
-        const std::size_t scatter_bytes = unique_count * sizeof(DevicePageScatterEntry);
-        copy_bytes_async(slot.device_scatter.span().subspan(0, scatter_bytes),
-                         slot.host_scatter.span().subspan(0, scatter_bytes), compute_stream);
-        DeviceScope scope(device_id_);
-        const unsigned threads = 256;
-        const unsigned blocks =
-            static_cast<unsigned>((unique_count + threads - 1) / threads);
-        scatter_page_table_kernel<<<blocks, threads, 0, cuda_stream_of(compute_stream)>>>(
-            reinterpret_cast<const DevicePageScatterEntry*>(slot.device_scatter.data()),
-            static_cast<std::uint32_t>(unique_count));
-        CUDA_CHECK(cudaGetLastError());
+        flush_scatter(false);
         stats_.device_page_writes += raw_count;
     }
 
@@ -325,6 +331,11 @@ GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
       arena_copy_batch_(device_ctx.device_id(), 512) {
     if (config_.max_flight_slots == 0 || config_.output_staging_bytes == 0) {
         throw std::invalid_argument("GpuExecutionBackend requires positive flight slots and staging");
+    }
+    free_transfer_events_.reserve(kMaxInFlightTransferEvents);
+    completed_arena_transfers_.reserve(kMaxInFlightTransferEvents);
+    for (std::size_t i = 0; i < kMaxInFlightTransferEvents; ++i) {
+        free_transfer_events_.emplace_back(device_ctx_);
     }
     flights_.reserve(config_.max_flight_slots);
     active_indices_.reserve(config_.max_flight_slots);
@@ -777,33 +788,37 @@ bool GpuExecutionBackend::submit_arena_transfer(std::uint64_t transfer_id,
         arena_copy_batch_.submit(tx_view);
         arena_copy_batch_.clear();
     }
-    CompletionEvent ev;
-    if (!free_transfer_events_.empty()) {
-        ev = std::move(free_transfer_events_.back());
-        free_transfer_events_.pop_back();
-    } else {
-        ev = CompletionEvent(device_ctx_);
+    if (free_transfer_events_.empty()) {
+        reclaim_arena_transfers(completed_arena_transfers_, true);
     }
+    auto ev = std::move(free_transfer_events_.back());
+    free_transfer_events_.pop_back();
     ev.record(tx_view);
     pending_arena_transfers_.push_back(PendingArenaTransfer{transfer_id, std::move(ev)});
     return true;
 }
 
-std::vector<std::uint64_t> GpuExecutionBackend::poll_arena_transfers() {
-    std::vector<std::uint64_t> done;
-    std::lock_guard lk(arena_transfer_mu_);
+void GpuExecutionBackend::reclaim_arena_transfers(std::vector<std::uint64_t>& done,
+                                                   bool need_event) {
     while (!pending_arena_transfers_.empty()) {
-        if (!pending_arena_transfers_.front().event.ready()) { break; }
-        auto entry = std::move(pending_arena_transfers_.front());
-        pending_arena_transfers_.pop_front();
-        done.push_back(entry.id);
-        if (free_transfer_events_.size() < 64U) {
-            free_transfer_events_.push_back(std::move(entry.event));
+        auto& entry = pending_arena_transfers_.front();
+        if (!entry.event.ready()) {
+            if (!need_event || !free_transfer_events_.empty()) { break; }
+            entry.event.synchronize();
         }
+        done.push_back(entry.id);
+        free_transfer_events_.push_back(std::move(entry.event));
+        pending_arena_transfers_.pop_front();
     }
-    return done;
 }
 
+std::vector<std::uint64_t> GpuExecutionBackend::poll_arena_transfers() {
+    std::lock_guard lk(arena_transfer_mu_);
+    auto done = completed_arena_transfers_;
+    completed_arena_transfers_.clear();
+    reclaim_arena_transfers(done, false);
+    return done;
+}
 
 void GpuExecutionBackend::attach_pd_port(model::PdTransferPort* port,
                                          model::ExecutionTopology topology,

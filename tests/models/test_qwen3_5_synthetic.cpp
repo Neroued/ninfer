@@ -1674,6 +1674,54 @@ TEST_CASE("MediaPreprocessCache enforces bounded LRU eviction and concurrent sin
     }
 }
 
+TEST_CASE("Penalty seed uploads preserve integer counts across chunks, rows and steps") {
+    constexpr std::size_t rows = 4, vocab = 97, width = 128;
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    common::PenaltySeedStaging staging(dev, rows, vocab, width);
+    DeviceBuffer scratch(0, 64U << 10);
+    WorkspaceArena ws(scratch.span());
+    DeviceBuffer counts(0, rows * width * sizeof(std::int32_t));
+    DeviceBuffer snapshot(0, counts.size());
+    counts.fill(0xff);
+    std::vector<bool> initialized(rows, true);
+    std::array<std::vector<TokenId>, rows> histories;
+    std::array<model::SequenceStepWork, rows> work;
+    std::vector<std::int32_t> expected(rows * width);
+    for (std::size_t i = 0; i < rows; ++i) {
+        auto& w = work[i];
+        w.table_row = (i + 1) % rows;
+        w.sampling.frequency_penalty = 0.5F;
+        w.reset_penalties = true;
+        const std::size_t lengths[] = {53001, 0, 16384, 33000};
+        for (std::size_t j = 0; j < lengths[i]; ++j) {
+            const auto token = static_cast<TokenId>((j * 7 + i) % (i == 2 ? vocab : vocab + 5));
+            histories[i].push_back(token);
+            if (token < static_cast<TokenId>(vocab)) { ++expected[w.table_row * width + token]; }
+            if (j % 19 == 0) { histories[i].push_back(-1); }
+        }
+        w.generated_tokens = histories[i];
+    }
+    staging.prepare_penalty_rows(work, counts.span(), initialized, ws, exec);
+    CHECK(ws.used_bytes() == 0);
+    copy_bytes_async(snapshot.span(), counts.span(), exec);
+    const auto initial = expected;
+    // Reset only one row, leaving long histories on the device while slots wrap again.
+    for (auto& w : work) { w.reset_penalties = false; }
+    auto& changed = work[1];
+    changed.reset_penalties = true;
+    changed.generated_tokens = histories[0];
+    std::copy_n(expected.begin() + width, width, expected.begin() + changed.table_row * width);
+    staging.prepare_penalty_rows(work, counts.span(), initialized, ws, exec);
+    CHECK(ws.used_bytes() == 0);
+    dev.synchronize();
+    std::vector<std::int32_t> actual(rows * width);
+    snapshot.copy_to_host(actual.data(), snapshot.size());
+    CHECK(actual == initial);
+    counts.copy_to_host(actual.data(), counts.size());
+    CHECK(actual == expected);
+}
+
 TEST_CASE("Qwen3.5 penalty rows rebuild from explicit generated_tokens without counting prompt tails") {
     const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.drafts = false})};
     auto opt        = load_options(file);
@@ -2866,6 +2914,48 @@ TEST_CASE("Qwen3.5 shifted visual embeddings distinguish identical pads in cold 
             }
         }
         if (graph) CHECK(state.graph_suite.body_hits() == 0);
+    }
+}
+
+TEST_CASE("Vision encoder preserves signed features across packed and chunked multi-image uploads") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false, {.edit = coordinate_keys})};
+    Qwen35InstanceState state(load_options(file));
+    SignedVision fixture(state, {});
+    const auto& encoder = *state.vision_encoder;
+    const auto exec = state.dev_ctx.compute_view();
+    constexpr std::size_t columns = 9, width = 512;
+    DeviceBuffer output(0, columns * width * sizeof(std::uint16_t));
+    DeviceBuffer scratch(0, encoder.workspace_bytes(2));
+    WorkspaceArena ws(scratch.span());
+    const auto packed = encoder.staging_bytes(8, 1);
+    for (auto slot_bytes : {packed, std::size_t{257}}) {
+        CAPTURE(slot_bytes);
+        qwen::vision::VisionStagingRing ring(state.dev_ctx, slot_bytes);
+        std::size_t offset = 0;
+        for (int i = 0; i < 6; ++i) {
+            const auto entry = state.vision_store.find(fixture.handles[i % 2]);
+            auto batch = qwen::vision::build_unit_encoder_batch(*entry->item, 0, encoder.config());
+            const auto patches = batch.patch_spans.front();
+            batch.patch_spans = {patches.subspan(0, 514), patches.subspan(514, patches.bytes - 514)};
+            const auto n = static_cast<std::int32_t>(batch.features);
+            auto dst = output.span().subspan(offset, n * width * sizeof(std::uint16_t));
+            Tensor out(dst, DType::BF16, {static_cast<int>(width), n});
+            encoder.encode(batch, out, ws, ring, exec);
+            offset += dst.bytes;
+        }
+        REQUIRE(offset == output.size());
+        const auto actual = download<std::uint16_t>(output.span(), exec);
+        // LayerNorm scales the two nonzero channels by sqrt(128 / 2).
+        // GELU(x) - GELU(-x) preserves the signed first channel of each feature.
+        double max_error = 0;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const double ref = i % width == 0 ? ((i / width) % 3 == 1 ? -8.0 : 8.0) : 0.0;
+            const double error = std::abs(as_float(actual[i]) - ref);
+            REQUIRE(std::isfinite(error));
+            max_error = std::max(max_error, error);
+        }
+        CHECK(max_error <= 0.0625);
+        CHECK(ring.slot_bytes() == slot_bytes);
     }
 }
 

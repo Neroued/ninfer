@@ -19,6 +19,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -377,6 +378,33 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
     CHECK(mp.nonfinite == 0);
     CHECK(mp.rel_l2 < 1.5e-2);
     CHECK(mp.cosine > 0.9998);
+
+    // Submit from a fresh thread, then consume after that thread has exited.
+    DeviceStream standalone(ctx);
+    for (const auto view : {exec, standalone.view()}) {
+        std::exception_ptr error;
+        std::thread worker([&] {
+            try {
+                ctx.bind_to_current_thread();
+                FusedMoeWeights fw{};
+                fw.routing = *din.routing_weights;
+                fw.routed  = {bank, {}};
+                fw.shared  = *din.shared_weights;
+                test_poison::poison_bf16_qnan(d_out, cuda_stream_of(view));
+                fused_moe(t_x, fspec, fw, {}, MoeEpilogue::Write, t_out, arena, view);
+            } catch (...) {
+                error = std::current_exception();
+            }
+        });
+        worker.join();
+        if (error) { std::rethrow_exception(error); }
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(view)));
+        d_out.copy_to_host(got.data(), d_out.size());
+        const auto result = compare_f64_vs_bf16(ref_out, got);
+        CHECK(result.nonfinite == 0);
+        CHECK(result.rel_l2 < 1.5e-2);
+        CHECK(result.cosine > 0.9998);
+    }
 
     // 4. P0 regression: fused_moe(subset=None) with has_shared_gate=true + Scaled shared using EXACT workspace!
     {

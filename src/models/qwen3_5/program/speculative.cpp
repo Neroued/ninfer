@@ -101,7 +101,8 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
                     min.positions      = pos_step.view({1, B});
                     min.rope_positions = rpos_step.view({1, B});
                 }
-                min.valid_columns      = b.d_live;
+                min.valid_columns = meta_tensor(
+                    st.meta_layout.draft_valid_off + d * B * sizeof(std::int32_t), DType::I32, {B});
                 min.table_rows         = b.d_rows;
                 min.mtp_kv             = b.mtp_kv;
                 min.moe_regime         = b.moe_regime;
@@ -111,7 +112,8 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
                 Tensor& next_raw = (d % 2 == 0) ? raw_a : raw_b;
                 st.mtp_exec->forward_batched(min, mnorm, &next_raw, ws, exec);
                 st.mtp_exec->propose_top1(mnorm, (*st.vocab_exec), min.positions.view({B}),
-                                          b.d_live, st.config.proposal_head, step_tok, ws, exec);
+                                          min.valid_columns, st.config.proposal_head, step_tok, ws,
+                                          exec);
 
                 copy_rows_async(
                     drafts_kb.memory_span().subspan(static_cast<std::size_t>(d) * 4U,
@@ -507,8 +509,13 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
         Tensor ltok_mut = b.ltok_t;
-        ops::commit_row_tokens(lic_tok, lic_cnt, b.d_rows, b.d_live, ltok_mut, b.tcnt_t, commit_col,
-                               accept_cnt, exec);
+        const Tensor fold_counts =
+            rid.pp.size > 1U
+                ? Tensor(st.token_counts_dev.span(), DType::I32,
+                         {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs})
+                : b.tcnt_t;
+        ops::commit_row_tokens(lic_tok, lic_cnt, b.d_rows, b.d_live, ltok_mut, fold_counts,
+                               commit_col, accept_cnt, exec, rid.pp.size > 1U ? b.d_scfg : nullptr);
         if (st.mtp_exec != nullptr) {
             ops::scatter_state_batch_columns(
                 raw_wb.view({H, W, B}), commit_col, b.state_view,
@@ -625,8 +632,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            b.tcnt_t.data ? common::SamplingPathKind::CandidateMasked
-                          : common::SamplingPathKind::FastGreedy,
+            common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             false,
             1,
@@ -639,8 +645,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            b.tcnt_t.data ? common::SamplingPathKind::CandidateMasked
-                          : common::SamplingPathKind::FastGreedy,
+            common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             false,
             1,

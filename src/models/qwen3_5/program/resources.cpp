@@ -254,14 +254,13 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         std::max(provisional_min_zone3,
                  common::requested_zone3_bytes(ctx_layout.compiled, rid.kv_cp.size, config));
 
-    const std::uint32_t max_graph_execs = dev_ctx.properties().max_graph_executables;
-    graph_suite.set_max_entries(max_graph_execs);
+    graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
+    graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
     const auto decode_buckets = common::select_qwen35_graph_buckets(
-        config, topo, static_cast<std::uint32_t>(weights.layers.size()), max_graph_execs);
+        config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties());
     const auto graph_spec =
-        common::plan_qwen35_graphs(
-            {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-             decode_buckets, max_graph_execs})
+        common::plan_qwen35_graphs({config, topo, static_cast<std::uint32_t>(weights.layers.size()),
+                                    weights.owns_lm_head, decode_buckets, dev_ctx.properties()})
             .memory;
 
     // 4. Allocate deterministic Zone 2 fixed metadata & auxiliary buffers (fully tracked in planner).

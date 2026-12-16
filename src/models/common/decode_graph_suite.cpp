@@ -5,6 +5,12 @@ namespace ninfer::models::common {
 bool DecodeGraphSuite::run_phase(const DecodeGraphKey& key, const ExecutionView& exec,
                                  const std::function<void()>& fn) {
     const bool body = is_body_phase(key.phase);
+    if ((key.phase == GraphPhaseKind::SplitHead || key.phase == GraphPhaseKind::SpecDecision) &&
+        (eager_light_heads_ || key.sampling_path == SamplingPathKind::CandidateLogprob)) {
+        fn();
+        if (key.sampling_path == SamplingPathKind::CandidateLogprob) ++cold_eager_fallbacks_;
+        return false;
+    }
     if (const auto it = graphs_.find(key); it != graphs_.end()) {
         it->second.launch(exec);
         ++(body ? body_hits_ : head_hits_);

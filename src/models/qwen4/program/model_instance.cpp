@@ -41,9 +41,8 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph && !offload_moe) {
         runtime_desc.model_spec.graph_buckets = common::select_qwen4_graph_buckets(
-            config, topo, static_cast<std::uint32_t>(weights.layers.size()),
-            dev_ctx.properties().max_graph_executables, config.ple_placement,
-            model_cfg.text.ple.has_value(), ple::kUploadSlotCount);
+            config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
+            config.ple_placement, model_cfg.text.ple.has_value(), ple::kUploadSlotCount);
     }
 
     runtime_desc.weight_arena_bytes              = weights.device_weight_bytes();
@@ -205,7 +204,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
 
     const auto graphs = common::plan_qwen4_graphs(
         {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-         runtime_desc.model_spec.graph_buckets, dev_ctx.properties().max_graph_executables},
+         runtime_desc.model_spec.graph_buckets, dev_ctx.properties()},
         config.ple_placement, weights.owns_ple_layer, ple::kUploadSlotCount);
 
     // 1. Text Prefill warmup.
@@ -295,10 +294,19 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
         step_executor->warmup_capture_extra_heads = graphs.warmup_extra_heads;
         for (const auto& batch : graphs.batches) {
             if (batch.verify_width > 1U && !warm_spec) continue;
-            auto cmd = make_batched(batch.verify_width, batch.bucket, batch.masked_fold);
+            auto cmd = make_batched(batch.verify_width, batch.bucket, false);
             if (batch.split_ple) {
                 // A GPU anchor forces a handoff even when host lookup could finish inline.
                 for (auto& w : cmd.work) w.use_gpu_prev_token = true;
+            }
+            if (batch.zero_source) {
+                cmd.mode = model::StepMode::ZeroSource;
+                cmd.work.clear();
+                cmd.collective.domain_max_tokens = batch.bucket * batch.verify_width;
+                cmd.collective.verify_width      = batch.verify_width;
+                cmd.collective.mtp_rounds        = batch.verify_width - 1U;
+                cmd.collective.mtp_max_tokens    = cmd.collective.mtp_rounds;
+                cmd.collective.vocab_slot_cols   = cmd.collective.domain_max_tokens;
             }
             run_step(std::move(cmd));
         }

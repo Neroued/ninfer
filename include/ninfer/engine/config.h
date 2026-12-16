@@ -44,6 +44,7 @@ struct SpeculativePolicy {
     double ewma_alpha              = 0.25;
     double min_accept_to_expand    = 0.45;
     double max_accept_to_shrink    = 0.20;
+    std::uint32_t probe_interval_steps = 16;
 };
 
 struct SchedulerPolicy {

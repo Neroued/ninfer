@@ -120,6 +120,8 @@ StepMetaLayout StepMetaLayout::build(std::int32_t max_b, std::int32_t max_width,
     l.state_dst_off    = alloc(b * sizeof(std::int64_t));
     l.emb_enabled_off  = alloc(b * w * sizeof(std::int32_t));
 
+    l.draft_valid_off = alloc(b * (w - 1) * sizeof(std::int32_t));
+
     // Decision-mutable contiguous suffix (updated in 1 async DMA during on_decision_batch)
     cur                  = align_up(cur, 64);
     l.decision_begin_off = cur;
@@ -276,6 +278,17 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
         si.max_tokens    = std::max(si.max_tokens, rc_toks);
         si.max_samp      = std::max(si.max_samp, rc_samp);
         si.max_mtp_pairs = std::max(si.max_mtp_pairs, rc_pairs);
+    }
+    // An all-idle graph warmup has no live rows from which to infer geometry.
+    if (!si.max_batch && !si.domain_any_ragged && !envelope->replica_commands.empty()) {
+        const auto& cmd = envelope->replica_commands.front();
+        if (cmd.mode == model::StepMode::ZeroSource && cmd.use_graph) {
+            si.max_batch      = static_cast<std::int32_t>(cmd.graph_bucket_rows);
+            si.max_tokens     = static_cast<std::int32_t>(cmd.collective.domain_max_tokens);
+            si.verify_w       = static_cast<std::int32_t>(cmd.verify_width);
+            si.domain_is_spec = si.verify_w > 1;
+            if (!si.domain_is_spec) si.max_mtp_pairs = si.max_samp = si.max_batch;
+        }
     }
     return si;
 }

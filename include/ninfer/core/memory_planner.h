@@ -65,6 +65,7 @@ struct GraphCaptureMemorySpec {
     std::uint32_t zero_source_trunk_graphs = 0;
     std::uint32_t segmented_layer_graphs   = 0;
     std::uint32_t lightweight_head_graphs  = 0;
+    std::size_t min_graph_executable_bytes = 0;
 };
 
 [[nodiscard]] std::size_t

@@ -55,7 +55,10 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         model::SequenceStepWork w;
         w.request_id        = s.request_id;
         w.seq_id            = s.seq_id;
-        std::uint32_t eff_draft = offer.speculative_enabled ? s.draft_budget : 0U;
+        std::uint32_t eff_draft =
+            offer.speculative_enabled
+                ? (limit > kAdaptiveSpecBatchLimit ? s.max_draft_budget : s.draft_budget)
+                : 0U;
         if (eff_draft > 0) {
             if (s.max_output_tokens > 0) {
                 const std::uint32_t rem_out =
@@ -217,15 +220,24 @@ void AdaptiveSpecState::reset(std::uint32_t max_draft_tokens) noexcept {
     ewma_accept_rate = 0.70;
     max_budget       = max_draft_tokens;
     current_budget   = max_draft_tokens;
+    non_spec_steps   = 0;
+}
+
+void AdaptiveSpecState::observe_non_spec_step(const SpeculativePolicy& policy) noexcept {
+    if (!current_budget && max_budget && ++non_spec_steps >= policy.probe_interval_steps) {
+        current_budget = (max_budget + 1U) / 2U;
+        non_spec_steps = 0;
+    }
 }
 
 void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
                                 const SpeculativePolicy& policy) noexcept {
     if (proposed == 0 || max_budget == 0) return;
+    non_spec_steps = 0;
     const double rate =
         static_cast<double>(std::min(accepted, proposed)) / static_cast<double>(proposed);
     ewma_accept_rate = policy.ewma_alpha * rate + (1.0 - policy.ewma_alpha) * ewma_accept_rate;
-    if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > 1) {
+    if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > 0) {
         --current_budget;
     } else if (ewma_accept_rate >= policy.min_accept_to_expand && current_budget < max_budget) {
         ++current_budget;

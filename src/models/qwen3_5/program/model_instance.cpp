@@ -40,8 +40,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph) {
         runtime_desc.model_spec.graph_buckets = common::select_qwen35_graph_buckets(
-            config, topo, static_cast<std::uint32_t>(weights.layers.size()),
-            dev_ctx.properties().max_graph_executables);
+            config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties());
     }
 
     runtime_desc.weight_arena_bytes     = weights.device_weight_bytes();
@@ -198,7 +197,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
 
     const auto graphs = common::plan_qwen35_graphs(
         {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-         runtime_desc.model_spec.graph_buckets, dev_ctx.properties().max_graph_executables});
+         runtime_desc.model_spec.graph_buckets, dev_ctx.properties()});
 
     // 1. Text Prefill warmup (compact eager).
     if (opts.prefill) {
@@ -288,7 +287,17 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
         for (const auto& batch : graphs.batches) {
             if (batch.verify_width > 1U && !warm_spec) continue;
             step_executor->forced_adp_b_slot = rid.adp.size > 1U ? batch.bucket : 0U;
-            run_step(make_batched(batch.verify_width, batch.bucket, batch.masked_fold));
+            auto cmd = make_batched(batch.verify_width, batch.bucket, false);
+            if (batch.zero_source) {
+                cmd.mode = model::StepMode::ZeroSource;
+                cmd.work.clear();
+                cmd.collective.domain_max_tokens = batch.bucket * batch.verify_width;
+                cmd.collective.verify_width      = batch.verify_width;
+                cmd.collective.mtp_rounds        = batch.verify_width - 1U;
+                cmd.collective.mtp_max_tokens    = cmd.collective.mtp_rounds;
+                cmd.collective.vocab_slot_cols   = cmd.collective.domain_max_tokens;
+            }
+            run_step(std::move(cmd));
         }
         step_executor->forced_adp_b_slot          = 0U;
         step_executor->warmup_capture_extra_heads = false;

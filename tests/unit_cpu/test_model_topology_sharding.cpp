@@ -563,6 +563,13 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     CHECK(plan_rank_weights(params, topo, 4).assignments[4].ownership == WeightOwnership::Whole);
     CHECK(p0.assignments[5].ownership == WeightOwnership::Omitted);
 
+    ParallelConfig pcp{};
+    pcp.pcp_size = 2;
+    auto parameter = params[4];
+    parameter.param_id = 0;
+    const auto pcp_plan = plan_rank_weights({&parameter, 1}, build_topology(pcp), 1);
+    CHECK(pcp_plan.assignments.front().ownership == WeightOwnership::Omitted);
+
     // PP1 rank 8 (pp=1, dp=0, tp=0, ep=0) owns tied embed_lm, hot expert 0 with 2D TP slice, and MTP!
     const auto p8 = plan_rank_weights(params, topo, 8);
     CHECK(p8.assignments[0].ownership == WeightOwnership::Sliced); // TiedEmbeddingLmHead on PP1 too!

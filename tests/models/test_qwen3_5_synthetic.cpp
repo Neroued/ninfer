@@ -2969,6 +2969,7 @@ TEST_CASE("Qwen3.5 retries a failed vision batch and encodes duplicate keys once
         build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
     auto opt     = load_options(file);
     opt.kv_quant = model::KvQuantKind::Bf16;
+    opt.max_prefill_tokens = 4;
     Qwen35InstanceState state(opt);
     bind_pages(state);
     const VisionCoordinates coords{{{{0, 0, 0}, {1, 1, 1}, {2, 2, 2}, {2, 2, 3}}, {{0, 0, 0}}}};
@@ -2989,6 +2990,14 @@ TEST_CASE("Qwen3.5 retries a failed vision batch and encodes duplicate keys once
     }
     CHECK(state.vision_output_pool->stats().misses == 3);
     CHECK(state.vision_output_pool->stats().hits == 1);
+
+    // Both units and the repeated first unit fill the entire configured chunk.
+    state.vision_output_pool.emplace(vision::VisionOutputPoolConfig{1024, 1, 0}, MemorySpan{});
+    run_ragged(state, cmd);
+    CHECK(state.vision_output_pool->stats().misses == 2);
+    for (int t = 0; t < 4; ++t) {
+        check_key(state, state.ctx_layout.main_kv_track_id, 0, t, coords[0][t], t == 2 ? -1 : 1);
+    }
 }
 
 namespace {

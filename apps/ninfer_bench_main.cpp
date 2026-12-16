@@ -815,6 +815,7 @@ int main(int argc, char** argv) {
         boot.graph_buckets              = desc.model_spec.graph_buckets;
         boot.overlap_enabled            = desc.enable_decode_overlap;
         boot.prefix_reuse_enabled       = desc.enable_prefix_cache;
+        boot.vision_enabled             = desc.vision_enabled;
         boot.max_batch_size             = rcfg.engine.scheduler.max_batch_size;
         boot.max_context_tokens         = desc.effective_max_context_tokens;
         boot.prefill_chunk_tokens       = desc.max_prefill_tokens;
@@ -822,6 +823,7 @@ int main(int argc, char** argv) {
         boot.device_total_bytes         = mrep.physical_device_total;
         boot.device_weights_bytes       = mrep.zone1_weights_device;
         boot.device_workspace_bytes     = mrep.zone2_workspace_device;
+        boot.device_vision_pool_bytes   = mrep.zone2_vision_output_device;
         boot.device_arena_bytes         = mrep.zone3_device_bytes;
         boot.device_free_post_boot_bytes =
             mrep.post_warmup_reconciled ? mrep.final_device_available : mrep.initial_device_available;

@@ -459,6 +459,8 @@ public:
                            " head_hits=" + std::to_string(state_->graph_suite.head_hits()) +
                            " head_misses=" + std::to_string(state_->graph_suite.head_misses()) +
                            " cached=" + std::to_string(state_->graph_suite.cached_entries()) +
+                           " cold_fallbacks=" +
+                           std::to_string(state_->graph_suite.cold_eager_fallbacks()) +
                            " evictions=" + std::to_string(state_->graph_suite.evictions()) + ")");
         }
     }

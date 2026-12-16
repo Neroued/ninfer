@@ -1607,7 +1607,9 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
         common::DecodeGraphKey lkey = base_key;
         lkey.segment_index          = static_cast<std::int32_t>(i);
         comm::MoeBackend::OffloadStageState stage{};
+        bool replayed = true;
         const bool captured = graph_suite.run_phase(lkey, exec, [&]() {
+            replayed = false;
             if (lw.kind == LayerKind::Gdn) {
                 run_layer_gdn_batched(i, local_gdn_ordinals_[i], residual, W, B, in, false,
                                       workspace, exec);
@@ -1621,7 +1623,7 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
         });
         if (captured) {
             offload_stages[lkey] = stage;
-        } else {
+        } else if (replayed) {
             stage = offload_stages.at(lkey);
         }
         (void)mb->execute_routed_after_sync(din, stage, residual, moe_ws, exec);

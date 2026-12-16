@@ -124,7 +124,6 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
         if (!hardware.empty()) hardware += "+";
         hardware += report.hardware_class;
     }
-    if constexpr (requires { describe_load(load, setup); }) describe_load(load, setup);
     load.cuda_sync_mode = prepared.reports.front().cuda_sync_mode;
     auto cost           = resolve_context_machine_cost({hardware, load.prefill_signature},
                                                        options.context_cost.preset_path);
@@ -134,6 +133,7 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
         for (const auto& part : weight.view.parts)
             formats.emplace(artifact::format_name(part.parent->geometry.format));
     load.weight_formats.assign(formats.begin(), formats.end());
+    if constexpr (requires { describe_load(load, setup); }) describe_load(load, setup);
     load.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     auto instance = std::make_unique<InferenceInstance<Types>>(

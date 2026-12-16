@@ -10,7 +10,8 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
                                  const distributed::RankIdentity& identity, DeviceContext& device,
                                  const distributed::ExecutionTopology& topology,
                                  distributed::CommunicationContext& communication,
-                                 const StartupObserver& observer)
+                                 const StartupObserver& observer,
+                                 const artifact::Reader* ple_reader)
     : device_(device) {
     const auto role = std::find_if(topology.roles.begin(), topology.roles.end(),
                                    [](const auto& r) { return r.role == "tensor"; });
@@ -27,14 +28,25 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         throw std::invalid_argument("Qwen4 rank plan differs from worker identity");
     if (request.artifact != reader.artifact_id())
         throw artifact::ArtifactError("Qwen4 worker artifact differs from coordinator");
+    if (request.ple_artifact) {
+        if (!ple_reader)
+            throw artifact::ArtifactError(
+                "Qwen4 worker is missing companion n-gram table artifact");
+        if (*request.ple_artifact != ple_reader->artifact_id())
+            throw artifact::ArtifactError(
+                "Qwen4 worker n-gram table artifact differs from coordinator");
+    } else if (ple_reader) {
+        throw artifact::ArtifactError(
+            "Qwen4 worker received unexpected companion n-gram table artifact");
+    }
     batches_ = std::make_shared<const BatchExecutionPlan>(std::move(request.batches));
     options_ = std::move(request.options);
     options_.startup_observer = observer;
     host_reservation_bytes_   = request.host_reservation_bytes;
     control_owner_            = request.control_owner;
-    auto definition           = read_definition(reader, models::load_options(options_));
+    auto definition = read_definition(reader, models::load_options(options_), ple_reader);
     load_.emplace(resolve_rank_load(reader, std::move(definition), std::move(request.rank),
-                                    device_.device()));
+                                    device_.device(), ple_reader));
     profile_       = execution::describe_model(load_->definition(), load_->weight_data(),
                                                load_->expert_data(), load_->rank_plan());
     capacity_plan_ = describe_execution_capacity(profile_, options_, batches_, device_);
@@ -51,8 +63,7 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
 }
 
 runtime::PreparationMemory RankPreparation::memory() const {
-    return {load_->materialization().device_capacity_bytes,
-            load_->materialization().host_capacity_bytes, host_reservation_bytes_};
+    return {load_->device_capacity_bytes(), load_->host_capacity_bytes(), host_reservation_bytes_};
 }
 
 void RankPreparation::materialize() {

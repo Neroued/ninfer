@@ -21,6 +21,7 @@ struct RankLoadRequest {
     BatchExecutionSpec batches;
     std::size_t host_reservation_bytes = 0;
     bool control_owner                 = false;
+    std::optional<artifact::ArtifactId> ple_artifact;
 };
 
 void encode_rank_load(distributed::wire::Encoder&, const RankLoadRequest&);

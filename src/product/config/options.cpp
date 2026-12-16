@@ -324,6 +324,7 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     }
     auto cli = command_patch(command);
     check_layer(cli, entry, command.config_path);
+    const bool cli_set_ngram_table = assignment(cli, Field::NgramTable).has_value();
     merge_layer(merged, std::move(cli), entry);
 
     parsed.common.extra_arguments = std::move(command.extra_arguments);
@@ -342,6 +343,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     launch.provenance.argv        = std::move(command.argv);
     engine.deployment             = std::move(file.deployment);
     launch.provenance.fields      = std::move(file.deployment_sources);
+    if (cli_set_ngram_table && engine.deployment) {
+        for (auto& node : engine.deployment->nodes) node.ngram_table.clear();
+    }
     for (const auto& spec : fields()) {
         const auto& setting = assignment(merged, spec.field);
         if (!setting || !applies_to(spec, entry)) continue;

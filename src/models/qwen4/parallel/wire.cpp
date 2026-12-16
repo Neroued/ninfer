@@ -35,6 +35,8 @@ void encode_rank_load(Encoder& out, const RankLoadRequest& request) {
     encode_batch_execution_spec(out, request.batches);
     out.u64(request.host_reservation_bytes);
     out.boolean(request.control_owner);
+    out.boolean(request.ple_artifact.has_value());
+    if (request.ple_artifact) out.raw(*request.ple_artifact);
 }
 
 RankLoadRequest decode_rank_load(Decoder& in) {
@@ -59,6 +61,12 @@ RankLoadRequest decode_rank_load(Decoder& in) {
     request.batches                = decode_batch_execution_spec(in);
     request.host_reservation_bytes = in.u64();
     request.control_owner          = in.boolean();
+    if (in.boolean()) {
+        artifact::ArtifactId ple_id{};
+        const auto bytes = in.raw(ple_id.size());
+        std::copy(bytes.begin(), bytes.end(), ple_id.begin());
+        request.ple_artifact = ple_id;
+    }
     return request;
 }
 

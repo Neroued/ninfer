@@ -92,18 +92,37 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
 
 ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
                                    std::shared_ptr<const ModelDefinition> definition, RankPlan rank,
-                                   Device device) {
+                                   Device device, const artifact::Reader* ple_reader) {
     if (rank.size == 1)
-        return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement);
+        return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement, {},
+                            ple_reader);
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("rank definition belongs to another artifact");
+    const auto& active_ple_reader = ple_reader ? *ple_reader : reader;
+    if (definition->config().text.ple &&
+        definition->ple_artifact_id() != active_ple_reader.artifact_id())
+        throw artifact::ArtifactError("PLE table definition belongs to another artifact");
     if (definition->config().draft)
         throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
     if (definition->config().text.ple && rank.ple_placement != ple::Placement::Device)
         throw artifact::ArtifactError("distributed Qwen4 requires Device PLE placement");
-    auto selection = select_weights(reader, *definition, rank, device);
-    auto storage   = artifact::plan_materialization(reader, selection.weights.requests);
-    ResolvedLoadPlan out(reader, reader, std::move(definition), std::move(storage), {}, {}, {}, {});
+    const bool external_ple = definition->config().text.ple && &active_ple_reader != &reader;
+    auto selection          = select_weights(reader, *definition, rank, device, !external_ple);
+    std::optional<artifact::MaterializationPlan> ple_storage;
+    if (external_ple) {
+        std::vector<artifact::PlacementRequest> ple_requests;
+        ple_requests.reserve(rank.ple_shards.size);
+        for (std::uint32_t i = rank.ple_shards.begin;
+             i < rank.ple_shards.begin + rank.ple_shards.size; ++i) {
+            selection.ple.push_back(ple_requests.size());
+            ple_requests.push_back({definition->ple_parameters().shards.at(i).object, device,
+                                    artifact::HostAccess::CpuOnly});
+        }
+        ple_storage = artifact::plan_materialization(active_ple_reader, ple_requests);
+    }
+    auto storage = artifact::plan_materialization(reader, selection.weights.requests);
+    ResolvedLoadPlan out(reader, active_ple_reader, std::move(definition), std::move(storage),
+                         std::move(ple_storage), {}, {}, {});
     out.rank_      = std::move(rank);
     out.selection_ = std::move(selection);
     out.parents_.reserve(out.materialization_.tensors.size());

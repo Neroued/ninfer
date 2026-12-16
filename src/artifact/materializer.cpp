@@ -394,7 +394,17 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
           plan.host_alignment);
     place(plan.ordinary_host_objects, out.host_storage_.span().subspan(plan.registered_host_bytes),
           false);
-    place(plan.device_objects, out.device_storage_.span(), true);
+    auto device_backing = out.device_storage_.span();
+    if (cuda && plan.device_alignment > 256) {
+        const auto align = plan.device_alignment;
+        if ((align & (align - 1)) != 0 || plan.device_capacity_bytes < align - 1)
+            throw ArtifactError("invalid device weight alignment");
+        const auto addr    = reinterpret_cast<std::uintptr_t>(device_backing.data);
+        const auto padding = (align - addr % align) % align;
+        device_backing =
+            device_backing.subspan(padding, plan.device_capacity_bytes - (align - 1));
+    }
+    place(plan.device_objects, device_backing, true);
     std::vector<CopyRange> ranges;
     for (std::size_t i = 0; i < out.tensors_.size(); ++i) {
         auto& object       = out.tensors_[i];

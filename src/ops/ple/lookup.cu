@@ -419,7 +419,21 @@ void launch_lookup(const Arguments& a, LookupFormat format, CudaExecutionView ex
         return;
     }
     const auto launch_generic = [&](auto dispatch_fn) {
-        if (columns <= 8) {
+        if constexpr (NINFER_TARGET_SPARK) {
+            if (columns <= 8) {
+                const int blocks = int(
+                    std::min(tasks, std::int64_t(execution.multiprocessor_count()) * 16));
+                dispatch_fn.template operator()<1>(blocks);
+            } else if (columns < 1024) {
+                const int blocks = int(std::min(
+                    (tasks + 3) / 4, std::int64_t(execution.multiprocessor_count()) * 16));
+                dispatch_fn.template operator()<4>(blocks);
+            } else {
+                const int blocks = int(std::min(
+                    (tasks + 7) / 8, std::int64_t(execution.multiprocessor_count()) * 16));
+                dispatch_fn.template operator()<8>(blocks);
+            }
+        } else if (columns <= 8) {
             dispatch_fn.template operator()<1>(int(tasks));
         } else {
             const int blocks = int(

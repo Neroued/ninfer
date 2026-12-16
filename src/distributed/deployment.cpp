@@ -21,6 +21,12 @@ void validate_deployment(const DeploymentOptions& options) {
         if (!nodes.insert(node.id).second) fail("duplicate node ID");
         if (!node.worker.is_absolute() || !node.artifact.is_absolute())
             fail("node worker and artifact paths must be absolute");
+        if (!node.ngram_table.empty()) {
+            if (!node.ngram_table.is_absolute())
+                fail("node ngram_table path must be absolute");
+            if (node.ngram_table.extension() != ".ninfer")
+                fail("node ngram_table must be a .ninfer artifact");
+        }
         if (node.id == options.coordinator_node) {
             if (!node.ssh.empty()) fail("coordinator node must use local launch");
         } else if (node.ssh.empty() || node.ssh.front() == '-') {

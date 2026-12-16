@@ -394,9 +394,26 @@ void model_preparation() {
     wire::Decoder qi(qb);
     const auto qd = q::decode_rank_load(qi);
     qi.finish();
+    require(!qd.ple_artifact.has_value(), "unexpected ple_artifact on embedded Qwen preparation");
     wire::Encoder qr;
     q::encode_rank_load(qr, qd);
     require(std::move(qr).take() == qb, "shared rank serialization changed Qwen preparation");
+
+    artifact::ArtifactId ple_id{};
+    for (std::size_t i = 0; i < ple_id.size(); ++i) ple_id[i] = std::byte{static_cast<unsigned char>(0xA0 + i)};
+    qwen.ple_artifact = ple_id;
+    wire::Encoder qw_ext;
+    q::encode_rank_load(qw_ext, qwen);
+    const auto qb_ext = std::move(qw_ext).take();
+    wire::Decoder qi_ext(qb_ext);
+    const auto qd_ext = q::decode_rank_load(qi_ext);
+    qi_ext.finish();
+    require(qd_ext.ple_artifact && *qd_ext.ple_artifact == ple_id,
+            "Qwen rank load lost companion ple_artifact identity");
+    wire::Encoder qr_ext;
+    q::encode_rank_load(qr_ext, qd_ext);
+    require(std::move(qr_ext).take() == qb_ext,
+            "companion ple_artifact serialization did not round-trip");
 
     glm::RankResourceDescription r{};
     r.rank                          = 1;
@@ -459,6 +476,7 @@ void native_work() {
     q::VisionInputBindings bindings;
     q::WorkContract contract{
         {128, 2, 32, 3, KvCacheStorage::BFloat16, EnginePurpose::Generation}, 256, 250, true, true};
+    contract.shape.speculative = SpeculativeBackend::Mtp;
     contract.batches = std::make_shared<const models::BatchExecutionPlan>(
         models::make_batch_execution_spec(2, 1, false));
     const auto original = row();
@@ -470,7 +488,7 @@ void native_work() {
                                            .valid_target_tokens = 3,
                                            .path                = ExecutionPath::Eager,
                                            .owner_target_tokens = {3}});
-    q::Work work{{}, q::MtpWork{{original}, {2}, {}, geometry}};
+    q::Work work{{}, q::SpeculativeWork{{original}, {2}, {}, geometry}};
     q::plan_work_batch(work, *contract.batches);
     work.actions[0].operations = {ctx::RecordClear{{ctx::ContextMemory::Device, 16384, 1024}},
                                   ctx::RecordCopy{{ctx::ContextMemory::Device, 2176, 256},
@@ -492,7 +510,7 @@ void native_work() {
     const auto decoded = q::decode_work(input, bindings);
     input.finish();
     contract.validate(decoded, runtime::FrameKind::Compute);
-    const auto& mtp = std::get<q::MtpWork>(decoded.operation);
+    const auto& mtp = std::get<q::SpeculativeWork>(decoded.operation);
     const auto& r   = mtp.rows.at(0);
     require(
         mtp.draft_extents == std::vector<std::uint32_t>{2} && mtp.speculative->verify_width == 3 &&
@@ -519,7 +537,7 @@ void native_work() {
     wire::Decoder rank_one_in(rank_one_bytes);
     const auto rank_one_work = q::decode_work(rank_one_in, bindings);
     rank_one_in.finish();
-    const auto& rank_one_row = std::get<q::MtpWork>(rank_one_work.operation).rows.at(0);
+    const auto& rank_one_row = std::get<q::SpeculativeWork>(rank_one_work.operation).rows.at(0);
     require(rank_one_row.states.size() == 1 && rank_one_row.states.at(1).source == 8192 &&
                 rank_one_row.states.at(1).destination == 16384 &&
                 rank_one_work.actions.at(1).empty(),

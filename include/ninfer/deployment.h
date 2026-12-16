@@ -23,6 +23,7 @@ struct DeploymentNode {
     std::string ssh;
     std::filesystem::path worker;
     std::filesystem::path artifact;
+    std::filesystem::path ngram_table;
     std::map<std::string, std::string, std::less<>> environment;
 };
 

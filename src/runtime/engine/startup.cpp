@@ -12,6 +12,7 @@
 #    include "models/glm5next/parallel/startup.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <stdexcept>
 
@@ -44,6 +45,37 @@ void validate_options(const EngineOptions& options) {
     }
     if (options.media_preprocess_threads > 64) {
         throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
+    }
+}
+
+void resolve_distributed_ngram_table(EngineOptions& options) {
+    if (!options.deployment) return;
+    auto& deployment    = *options.deployment;
+    const bool had_main = !options.ngram_table_path.empty();
+    const bool any_node = std::any_of(deployment.nodes.begin(), deployment.nodes.end(),
+                                      [](const auto& n) { return !n.ngram_table.empty(); });
+    if (!had_main && !any_node) return;
+    if (!had_main) {
+        const auto coord = std::find_if(
+            deployment.nodes.begin(), deployment.nodes.end(),
+            [&](const auto& n) { return n.id == deployment.coordinator_node; });
+        if (coord == deployment.nodes.end() || coord->ngram_table.empty())
+            throw std::invalid_argument(
+                "distributed: coordinator node or model.ngram_table must specify an n-gram table "
+                "path when any node sets ngram_table");
+        for (const auto& node : deployment.nodes) {
+            if (node.ngram_table.empty())
+                throw std::invalid_argument(
+                    "distributed: every node must specify ngram_table when node-level ngram_table "
+                    "overrides are configured without model.ngram_table (missing on node " +
+                    std::to_string(node.id) + ")");
+        }
+        options.ngram_table_path = coord->ngram_table;
+        return;
+    }
+    const auto fallback = std::filesystem::absolute(options.ngram_table_path).lexically_normal();
+    for (auto& node : deployment.nodes) {
+        if (node.ngram_table.empty()) node.ngram_table = fallback;
     }
 }
 
@@ -82,6 +114,7 @@ ConstructedModel construct_model(EngineOptions& options) {
     validate_options(options);
     if (options.deployment) {
         validate_deployment(*options.deployment);
+        resolve_distributed_ngram_table(options);
         if (options.deployment->ranks.size() == 1)
             options.device = options.deployment->ranks.front().device;
     }
@@ -121,9 +154,6 @@ ConstructedModel construct_model(EngineOptions& options) {
                 options.ple_placement != PlePlacement::Device)
                 throw std::invalid_argument(
                     "distributed Qwen4 requires Auto or Device PLE placement");
-            if (!options.ngram_table_path.empty())
-                throw std::invalid_argument(
-                    "distributed Qwen4 --ngram-table override is not yet implemented");
             auto built = detail::build_distributed_model<models::qwen4::ParallelStartup>(
                 reader, options, start);
             return {std::move(built.instance), std::move(built.load),

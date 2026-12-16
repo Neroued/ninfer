@@ -37,6 +37,11 @@ public:
                (ple_materialization_ ? ple_materialization_->device_capacity_bytes : 0);
     }
 
+    [[nodiscard]] std::size_t host_capacity_bytes() const noexcept {
+        return materialization_.host_capacity_bytes +
+               (ple_materialization_ ? ple_materialization_->host_capacity_bytes : 0);
+    }
+
     [[nodiscard]] const ple::disk::Table& disk_ple_table();
 
 private:
@@ -47,7 +52,7 @@ private:
                                          const artifact::Reader*);
     friend ResolvedLoadPlan resolve_rank_load(const artifact::Reader&,
                                               std::shared_ptr<const ModelDefinition>, RankPlan,
-                                              Device);
+                                              Device, const artifact::Reader*);
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
     ResolvedLoadPlan(const artifact::Reader&, const artifact::Reader&,
@@ -78,6 +83,6 @@ resolve_load(const artifact::Reader&, std::shared_ptr<const ModelDefinition>, De
                                                             const StartupObserver* = nullptr);
 [[nodiscard]] ResolvedLoadPlan resolve_rank_load(const artifact::Reader&,
                                                  std::shared_ptr<const ModelDefinition>, RankPlan,
-                                                 Device);
+                                                 Device, const artifact::Reader* ple_reader = nullptr);
 
 } // namespace ninfer::models::qwen4

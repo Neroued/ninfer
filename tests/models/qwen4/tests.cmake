@@ -116,6 +116,9 @@ set_tests_properties(ninfer_qwen4_dflash2_real_test PROPERTIES
 add_executable(ninfer_qwen4_ngram_override_test "${CMAKE_CURRENT_LIST_DIR}/test_ngram_override.cpp")
 ninfer_test_includes(ninfer_qwen4_ngram_override_test)
 target_link_libraries(ninfer_qwen4_ngram_override_test PRIVATE ninfer_model_execution)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_compile_definitions(ninfer_qwen4_ngram_override_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+endif()
 add_test(NAME ninfer_qwen4_ngram_override_host_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_ngram_override.py"
     $<TARGET_FILE:ninfer_qwen4_ngram_override_test> --host)

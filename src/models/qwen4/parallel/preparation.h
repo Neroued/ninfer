@@ -18,7 +18,7 @@ public:
     RankPreparation(const artifact::Reader&, std::span<const std::byte>,
                     const distributed::RankIdentity&, DeviceContext&,
                     const distributed::ExecutionTopology&, distributed::CommunicationContext&,
-                    const StartupObserver&);
+                    const StartupObserver&, const artifact::Reader* ple_reader = nullptr);
 
     [[nodiscard]] runtime::PreparationMemory memory() const;
     void materialize();

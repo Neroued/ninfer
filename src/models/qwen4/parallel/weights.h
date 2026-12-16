@@ -11,6 +11,6 @@ struct WeightSelection {
 };
 
 [[nodiscard]] WeightSelection select_weights(const artifact::Reader&, const ModelDefinition&,
-                                             const RankPlan&, Device);
+                                             const RankPlan&, Device, bool include_ple = true);
 
 } // namespace ninfer::models::qwen4

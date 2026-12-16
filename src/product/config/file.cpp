@@ -100,16 +100,25 @@ public:
         const auto& nodes = array(t, "nodes");
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto prefix = "distributed.nodes[" + std::to_string(i) + "]";
-            const auto& n =
-                table(nodes[i], prefix, {"id", "ssh", "worker", "artifact", "environment"});
+            const auto& n = table(nodes[i], prefix,
+                                  {"id", "ssh", "worker", "artifact", "ngram_table", "environment"});
             DeploymentNode value;
-            value.id       = required_number(n, "id", prefix);
-            value.ssh      = string(n, "ssh", prefix, false);
-            value.worker   = string(n, "worker", prefix, true);
-            value.artifact = string(n, "artifact", prefix, true);
+            value.id          = required_number(n, "id", prefix);
+            value.ssh         = string(n, "ssh", prefix, false);
+            value.worker      = string(n, "worker", prefix, true);
+            value.artifact    = string(n, "artifact", prefix, true);
+            value.ngram_table = string(n, "ngram_table", prefix, false);
             for (const auto key : {"worker", "artifact"})
                 if (!std::filesystem::path(n[key].value<std::string>().value()).is_absolute())
                     error(*n.get(key), prefix + "." + key, "expected an absolute path on the node");
+            if (!value.ngram_table.empty()) {
+                if (!value.ngram_table.is_absolute())
+                    error(*n.get("ngram_table"), prefix + ".ngram_table",
+                          "expected an absolute path on the node");
+                if (value.ngram_table.extension() != ".ninfer")
+                    error(*n.get("ngram_table"), prefix + ".ngram_table",
+                          "expected a .ninfer artifact path");
+            }
             if (const auto* env = n.get("environment")) {
                 if (!env->is_table()) error(*env, prefix + ".environment", "expected a table");
                 for (const auto& [key, item] : *env->as_table()) {

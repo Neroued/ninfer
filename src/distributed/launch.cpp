@@ -53,6 +53,7 @@ wire::Message bootstrap_message(const WorkerBootstrap& b, bool bind_launcher) {
     }
     out.u32(b.shutdown_timeout_ms);
     out.boolean(bind_launcher);
+    out.string(b.ngram_table.string());
     return {wire::Kind::Join, b.epoch, std::move(out).take()};
 }
 
@@ -126,6 +127,7 @@ WorkerBootstrap read_worker_bootstrap() {
     }
     out.shutdown_timeout_ms  = in.u32();
     const auto bind_launcher = in.boolean();
+    out.ngram_table          = in.string();
     in.finish();
     if (bind_launcher) {
         // The remote SSH session owns this worker, including failed NCCL teardown.
@@ -160,7 +162,8 @@ struct WorkerProcess::Impl {
 WorkerProcess::WorkerProcess(const DeploymentNode& node, WorkerBootstrap bootstrap, bool local,
                              std::span<const std::string> extra)
     : impl_(std::make_unique<Impl>()) {
-    bootstrap.artifact = node.artifact;
+    bootstrap.artifact    = node.artifact;
+    bootstrap.ngram_table = node.ngram_table;
     for (char** e = environ; *e; ++e) {
         const std::string_view assignment(*e);
         const auto equal = assignment.find('=');

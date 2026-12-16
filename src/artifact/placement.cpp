@@ -149,9 +149,12 @@ MaterializationPlan plan_materialization(const Reader& reader,
                 std::max({out.host_alignment, static_cast<std::size_t>(g.alignment),
                           static_cast<std::size_t>(kPayloadAlignment)});
         }
-        if (device[i])
+        if (device[i]) {
             out.device_objects.push_back(
                 {{i}, device_layout.add(g.bytes, g.alignment, "device tensor")});
+            out.device_alignment =
+                std::max(out.device_alignment, static_cast<std::size_t>(g.alignment));
+        }
     }
     if (!out.registered_host_objects.empty())
         out.registered_host_bytes = registered_layout.finish(out.host_alignment);
@@ -161,8 +164,12 @@ MaterializationPlan plan_materialization(const Reader& reader,
                                "registered Host weights");
     if (host_layout.finish())
         (void)host_storage.add(host_layout.finish(), out.host_alignment, "ordinary Host weights");
-    out.host_capacity_bytes   = host_storage.finish();
-    out.device_capacity_bytes = device_layout.finish();
+    out.host_capacity_bytes = host_storage.finish();
+    const auto device_bytes = device_layout.finish();
+    out.device_capacity_bytes =
+        device_bytes && out.device_alignment > 256
+            ? checked_add(device_bytes, out.device_alignment - 1, "aligned device weights")
+            : device_bytes;
     return out;
 }
 

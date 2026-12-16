@@ -4,9 +4,20 @@
 #include <algorithm>
 
 namespace ninfer::models::qwen4 {
+namespace {
+
+std::shared_ptr<const ModelDefinition> read_parallel_definition(const artifact::Reader& reader,
+                                                                const EngineOptions& options) {
+    if (options.ngram_table_path.empty()) return read_definition(reader, load_options(options));
+    artifact::Reader ple_reader(options.ngram_table_path);
+    return read_definition(reader, load_options(options), &ple_reader,
+                           options.ngram_table_path.filename().string());
+}
+
+} // namespace
 
 ParallelStartup::ParallelStartup(const artifact::Reader& reader, const EngineOptions& options)
-    : definition_(read_definition(reader, load_options(options))),
+    : definition_(read_parallel_definition(reader, options)),
       parallel_(plan_parallel(*definition_, *options.deployment)),
       batches_(std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
           options.max_concurrency, 1,
@@ -24,11 +35,15 @@ ParallelStartup::requests(const EngineOptions& options) const {
             return parallel_.topology.rank(r.rank).node == options.deployment->coordinator_node;
         });
     const auto media = options.enable_vision ? options.media_live_bytes : 0;
+    const std::optional<artifact::ArtifactId> ple_artifact =
+        definition_->has_external_ple()
+            ? std::optional<artifact::ArtifactId>(definition_->ple_artifact_id())
+            : std::nullopt;
     for (const auto& rank : parallel_.ranks) {
         const bool control_owner = control != parallel_.ranks.end() && control->rank == rank.rank;
         distributed::wire::Encoder out;
         encode_rank_load(out, {definition_->artifact_id(), rank, options, batches_->spec(),
-                               control_owner ? media : 0, control_owner});
+                               control_owner ? media : 0, control_owner, ple_artifact});
         payloads.push_back(std::move(out).take());
     }
     return payloads;
@@ -58,7 +73,10 @@ ParallelStartup::Codec ParallelStartup::codec() const {
 }
 
 std::string ParallelStartup::prefill_signature(std::uint32_t chunk) const {
-    return qwen4::prefill_signature(*definition_, nullptr, chunk) +
+    return qwen4::prefill_signature(*definition_, nullptr, chunk,
+                                    definition_->config().text.ple
+                                        ? std::optional(ple::Placement::Device)
+                                        : std::nullopt) +
            ";tp=" + std::to_string(parallel_.ranks.size()) +
            ";ep=" + std::to_string(parallel_.ranks.front().ep_size);
 }

@@ -18,13 +18,15 @@ namespace wire = distributed::wire;
 // Abort communication before releasing owners that may wait on device work.
 template <class Preparation>
 void run_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact::Reader> reader,
-              const RankPreparationRequest& request) {
+              const RankPreparationRequest& request,
+              std::unique_ptr<artifact::Reader> auxiliary_reader = {}) {
     using Types = typename Preparation::Types;
     std::unique_ptr<Preparation> preparing;
     std::unique_ptr<typename Preparation::Instance> instance;
     try {
-        const auto attempt = prepare_rank(connection, std::move(reader), request.model_payload,
-                                          request.memory_headroom_bytes, preparing);
+        const auto attempt =
+            prepare_rank(connection, std::move(reader), request.model_payload,
+                         request.memory_headroom_bytes, preparing, std::move(auxiliary_reader));
         if (attempt) {
             const auto observer = connection.startup_observer();
             StartupPhaseScope phase(observer, StartupPhase::EngineFinalize);
@@ -72,14 +74,23 @@ void run_worker(distributed::WorkerBootstrap bootstrap) {
             throw std::runtime_error("worker model plan identity differs");
         const auto observer = connection.startup_observer();
         std::unique_ptr<artifact::Reader> reader;
+        std::unique_ptr<artifact::Reader> ple_reader;
         {
             StartupPhaseScope phase(observer, StartupPhase::ArtifactInspect);
             reader = std::make_unique<artifact::Reader>(connection.bootstrap().artifact);
+            if (!connection.bootstrap().ngram_table.empty())
+                ple_reader = std::make_unique<artifact::Reader>(connection.bootstrap().ngram_table);
             phase.complete();
         }
-        switch (models::resolve_architecture(reader->directory())) {
+        const auto architecture = models::resolve_architecture(reader->directory());
+        if (ple_reader && architecture != models::Architecture::Qwen4) {
+            throw std::invalid_argument("--ngram-table is not supported by architecture " +
+                                        std::string(models::architecture_name(architecture)));
+        }
+        switch (architecture) {
         case models::Architecture::Qwen4:
-            run_rank<models::qwen4::RankPreparation>(connection, std::move(reader), request);
+            run_rank<models::qwen4::RankPreparation>(connection, std::move(reader), request,
+                                                     std::move(ple_reader));
             break;
         case models::Architecture::Glm5Next:
             run_rank<models::glm5next::RankPreparation>(connection, std::move(reader), request);

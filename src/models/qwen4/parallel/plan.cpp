@@ -169,6 +169,8 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
         }
     };
     for (const auto byte : definition.artifact_id()) mix(std::to_integer<unsigned>(byte));
+    if (definition.config().text.ple)
+        for (const auto byte : definition.ple_artifact_id()) mix(std::to_integer<unsigned>(byte));
     mix(size);
     mix(o.ep);
     mix(definition.options().vision);

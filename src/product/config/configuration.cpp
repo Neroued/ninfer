@@ -353,6 +353,7 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             append(key + "ssh", node.ssh);
             append(key + "worker", node.worker.string());
             append(key + "artifact", node.artifact.string());
+            if (!node.ngram_table.empty()) append(key + "ngram_table", node.ngram_table.string());
             for (const auto& [name, value] : node.environment)
                 append(key + "environment." + name, value);
         }

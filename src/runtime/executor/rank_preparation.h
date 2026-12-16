@@ -30,7 +30,8 @@ template <class Preparation>
 [[nodiscard]] std::optional<std::uint32_t>
 prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact::Reader> reader,
              std::span<const std::byte> payload, std::size_t memory_headroom_bytes,
-             std::unique_ptr<Preparation>& preparing) {
+             std::unique_ptr<Preparation>& preparing,
+             std::unique_ptr<artifact::Reader> auxiliary_reader = {}) {
     namespace wire       = distributed::wire;
     auto& device         = connection.device();
     const auto& topology = connection.topology();
@@ -38,9 +39,18 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
     const auto observer  = connection.startup_observer();
     {
         StartupPhaseScope phase(observer, StartupPhase::TargetPlan);
-        preparing =
-            std::make_unique<Preparation>(*reader, payload, connection.bootstrap().identity, device,
-                                          topology, connection.communication(), observer);
+        if constexpr (requires {
+                          Preparation(*reader, payload, connection.bootstrap().identity, device,
+                                      topology, connection.communication(), observer,
+                                      auxiliary_reader.get());
+                      })
+            preparing = std::make_unique<Preparation>(
+                *reader, payload, connection.bootstrap().identity, device, topology,
+                connection.communication(), observer, auxiliary_reader.get());
+        else
+            preparing = std::make_unique<Preparation>(
+                *reader, payload, connection.bootstrap().identity, device, topology,
+                connection.communication(), observer);
         phase.complete();
     }
     const auto requirement = preparing->memory();
@@ -61,6 +71,7 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
     }
     preparing->materialize();
     reader.reset();
+    auxiliary_reader.reset();
     const auto after_weights    = device_memory_snapshot(device.device());
     std::uint32_t attempt       = 0;
     std::size_t maximum_runtime = SIZE_MAX;

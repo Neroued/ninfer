@@ -309,7 +309,7 @@ async def _run_external(
 
     suites_data: dict[str, Any] = {}
     if "context" in suites_req:
-        mode_lbl = "spec" if is_spec_server else "mtp0"
+        mode_lbl = "spec" if is_spec_server else "none"
         suites_data["context"] = {
             mode_lbl: await run_context_suite(
                 client,
@@ -377,14 +377,14 @@ async def _run_managed(
 
     suites_data: dict[str, Any] = {}
     has_spec = args.speculative != "none"
-    run_ctx_mtp0 = "context" in suites_req
+    run_ctx_none = "context" in suites_req
     run_ctx_spec = "context" in suites_req and has_spec and cfg["context_run_spec"]
 
-    need_group1 = run_ctx_mtp0 or ("batch" in suites_req)
+    need_group1 = run_ctx_none or ("batch" in suites_req)
     need_group2 = "agentic" in suites_req
     need_group3 = run_ctx_spec or ("saturation" in suites_req)
 
-    # Group 1: MTP0 (speculative=none, prefix_cache=0) -> context(mtp0) + batch(mtp0)
+    # Group 1: `none` (speculative=none, prefix_cache=0) -> context(none) + batch(none)
     if need_group1:
         port = pick_free_port()
         cmd = _build_serve_cmd(
@@ -394,25 +394,25 @@ async def _run_managed(
             prefix_cache=0,
             max_context=args.max_context,
         )
-        manifest["server_commands"]["mtp0"] = cmd
+        manifest["server_commands"]["none"] = cmd
         async with ManagedServer(
-            cmd, port, out_dir / "server_mtp0.log", ready_timeout_s=args.ready_timeout_s
+            cmd, port, out_dir / "server_none.log", ready_timeout_s=args.ready_timeout_s
         ) as srv:
-            manifest["boot_reports"]["mtp0"] = srv.boot_info
-            manifest["vram_checks"]["mtp0"] = check_vram_headroom(
+            manifest["boot_reports"]["none"] = srv.boot_info
+            manifest["vram_checks"]["none"] = check_vram_headroom(
                 srv.boot_info, allow_low_vram=args.allow_low_vram_headroom
             )
             model_id = args.model or (srv.boot_info.get("model") or {}).get("model_id") or "default"
             manifest["model_id"] = model_id
             client = AsyncHttpClient(srv.base_url, timeout_s=args.request_timeout_s)
 
-            if run_ctx_mtp0:
-                suites_data.setdefault("context", {})["mtp0"] = await run_context_suite(
+            if run_ctx_none:
+                suites_data.setdefault("context", {})["none"] = await run_context_suite(
                     client,
                     model_id=model_id,
                     boot_info=srv.boot_info,
                     run_id=run_id,
-                    mode_label="mtp0",
+                    mode_label="none",
                     context_lengths=cfg["context_lengths"],
                     seeds=cfg["seeds"],
                     max_tokens=cfg["context_max_tokens"],
@@ -442,12 +442,12 @@ async def _run_managed(
             prefix_cache=1,
             max_context=args.agentic_max_context,
         )
-        manifest["server_commands"]["spec_agentic"] = cmd
+        manifest["server_commands"]["agentic"] = cmd
         async with ManagedServer(
-            cmd, port, out_dir / "server_spec_agentic.log", ready_timeout_s=args.ready_timeout_s
+            cmd, port, out_dir / "server_agentic.log", ready_timeout_s=args.ready_timeout_s
         ) as srv:
-            manifest["boot_reports"]["spec_agentic"] = srv.boot_info
-            manifest["vram_checks"]["spec_agentic"] = check_vram_headroom(
+            manifest["boot_reports"]["agentic"] = srv.boot_info
+            manifest["vram_checks"]["agentic"] = check_vram_headroom(
                 srv.boot_info, allow_low_vram=args.allow_low_vram_headroom
             )
             model_id = args.model or (srv.boot_info.get("model") or {}).get("model_id") or "default"
@@ -478,12 +478,12 @@ async def _run_managed(
             prefix_cache=0,
             max_context=args.max_context,
         )
-        manifest["server_commands"]["spec_peak"] = cmd
+        manifest["server_commands"]["peak"] = cmd
         async with ManagedServer(
-            cmd, port, out_dir / "server_spec_peak.log", ready_timeout_s=args.ready_timeout_s
+            cmd, port, out_dir / "server_peak.log", ready_timeout_s=args.ready_timeout_s
         ) as srv:
-            manifest["boot_reports"]["spec_peak"] = srv.boot_info
-            manifest["vram_checks"]["spec_peak"] = check_vram_headroom(
+            manifest["boot_reports"]["peak"] = srv.boot_info
+            manifest["vram_checks"]["peak"] = check_vram_headroom(
                 srv.boot_info, allow_low_vram=args.allow_low_vram_headroom
             )
             model_id = args.model or (srv.boot_info.get("model") or {}).get("model_id") or "default"

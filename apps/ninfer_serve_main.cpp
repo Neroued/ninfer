@@ -514,16 +514,14 @@ int main(int argc, char** argv) {
         std::unique_ptr<ninfer::distributed::DistributedExecutionDriver> dist_driver;
         ninfer::model::ExecutionBackend* exec_backend = nullptr;
         ninfer::model::ModelInstance* local_inst      = nullptr;
-        ninfer::model::ModelWarmupReport warmup_rep{};
-        double model_load_ms = 0.0;
+        ninfer::distributed::Rank0StartupReport startup;
 
         if (topo.world_size() > 1U) {
-            const auto t_load0 = std::chrono::steady_clock::now();
             dist_driver = std::make_unique<ninfer::distributed::DistributedExecutionDriver>(
                 dcfg, [](const ninfer::model::ModelLoadOptions& opt) {
                     return ninfer::runtime::load_model_instance(opt);
                 });
-            model_load_ms = ms_since(t_load0);
+            startup       = dist_driver->rank0_startup();
             exec_backend  = dist_driver.get();
             local_inst    = dist_driver->local_instance();
         } else {
@@ -541,7 +539,7 @@ int main(int argc, char** argv) {
             }
             const auto t_load0 = std::chrono::steady_clock::now();
             single_instance    = ninfer::runtime::load_model_instance(single_opts);
-            model_load_ms      = ms_since(t_load0);
+            startup.model_load_ms = ms_since(t_load0);
             const auto art_bytes =
                 std::filesystem::exists(node0_artifact)
                     ? static_cast<std::size_t>(std::filesystem::file_size(node0_artifact))
@@ -552,11 +550,12 @@ int main(int argc, char** argv) {
                           single_instance->descriptor().architecture.c_str(),
                           std::filesystem::path(node0_artifact).filename().c_str(),
                           static_cast<double>(art_bytes) / (1024.0 * 1024.0 * 1024.0),
-                          model_load_ms / 1000.0);
+                          startup.model_load_ms / 1000.0);
             ninfer::log::info("model", load_buf);
             if (single_opts.enable_warmup) {
-                warmup_rep =
+                startup.warmup =
                     single_instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
+                const auto& warmup_rep = startup.warmup;
                 char wbuf[256];
                 if (warmup_rep.vision_ms > 0.0) {
                     std::snprintf(
@@ -624,51 +623,10 @@ int main(int argc, char** argv) {
         boot.artifact_bytes     = std::filesystem::exists(node0_artifact)
                                       ? static_cast<std::size_t>(std::filesystem::file_size(node0_artifact))
                                       : 0U;
-        boot.kv_quant             = desc.kv_quant_name;
-        boot.linear_state_dtype   = desc.linear_state_dtype_name;
-        boot.ple_placement        = desc.ngram_placement_name;
-        boot.speculative_mode     = desc.speculative_mode_name;
-        boot.draft_tokens         = desc.draft_tokens;
-        boot.proposal_head        = desc.proposal_head_name;
+        ninfer::runtime::populate_model_boot_report(boot, desc, startup);
         boot.speculative_adaptive = eng_overrides.spec_adaptive;
-        boot.graph_enabled        = desc.graph_enabled;
-        boot.graph_buckets        = desc.model_spec.graph_buckets;
-        boot.overlap_enabled      = desc.enable_decode_overlap;
-        boot.prefix_reuse_enabled = desc.enable_prefix_cache;
-        boot.vision_enabled       = desc.vision_enabled;
-        boot.offload_moe_enabled  = desc.offload_moe_enabled;
         boot.max_batch_size       = cfg.engine.scheduler.max_batch_size;
-        boot.max_context_tokens   = desc.effective_max_context_tokens;
-        boot.prefill_chunk_tokens = desc.max_prefill_tokens;
-
-        const auto& mrep                = desc.memory_report;
-        boot.device_total_bytes         = mrep.physical_device_total;
-        boot.device_ceiling_bytes       = mrep.device_ceiling_bytes;
-        boot.device_weights_bytes       = mrep.zone1_weights_device;
-        boot.device_expert_cache_bytes  = mrep.zone1_expert_cache_device;
-        boot.device_workspace_bytes     = mrep.zone2_workspace_device;
-        boot.device_aux_bytes           = mrep.zone2_aux_and_meta_device + mrep.zone2_backend_staging_dev;
-        boot.device_vision_pool_bytes   = mrep.zone2_vision_output_device;
-        boot.device_comm_retained_bytes = mrep.comm_and_retained_device;
-        boot.device_arena_bytes         = mrep.zone3_device_bytes;
-        boot.device_warmup_growth_bytes = mrep.warmup_driver_growth_dev;
-        boot.device_free_post_boot_bytes =
-            mrep.post_warmup_reconciled ? mrep.final_device_available : mrep.initial_device_available;
-        boot.host_total_bytes           = mrep.physical_host_total;
-        boot.host_arena_bytes           = mrep.zone3_host_bytes;
-        boot.host_pinned_bytes          = mrep.tracked_host_total();
-        boot.host_free_post_boot_bytes  =
-            mrep.post_warmup_reconciled ? mrep.final_host_available : mrep.initial_host_available;
-        boot.kv_capacity_tokens_peak         = desc.kv_capacity_tokens_peak;
-        boot.kv_capacity_tokens_at_max_batch = desc.kv_capacity_tokens_at_max_batch;
-        boot.max_state_slots_peak            = desc.max_state_slots_peak;
-        boot.fabric_probe_ms                 = fabric_probe_ms;
-        boot.model_load_ms                   = model_load_ms;
-        boot.warmup_total_ms                 = warmup_rep.total_ms;
-        boot.warmup_prefill_ms               = warmup_rep.prefill_ms;
-        boot.warmup_graph_ms                 = warmup_rep.decode_graph_ms;
-        boot.warmup_vision_ms                = warmup_rep.vision_ms;
-        boot.warmup_graphs_captured          = warmup_rep.graphs_captured;
+        boot.fabric_probe_ms      = fabric_probe_ms;
 
         ninfer::serve::ServingRuntime server(cfg, *exec_backend, std::move(fe), grammar.get());
         server.start();

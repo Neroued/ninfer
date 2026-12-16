@@ -2607,8 +2607,8 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
         out.append(name).append("_count ").append(std::to_string(h.count)).push_back('\n');
     };
 
-    add_metric_u64("ninfer_engine_healthy", "gauge", "Engine or router health status (1=healthy, 0=unhealthy)",
-                   snap.healthy ? 1ULL : 0ULL);
+    add_metric_u64(snap.has_engine_metrics ? "ninfer_engine_healthy" : "ninfer_router_healthy",
+                   "gauge", "Health status (1=healthy, 0=unhealthy)", snap.healthy ? 1ULL : 0ULL);
     add_metric_u64("ninfer_requests_total", "counter", "Total serving requests accepted",
                    snap.requests_total);
     add_metric_u64("ninfer_requests_active", "gauge", "Currently active requests",
@@ -2647,9 +2647,9 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
                        snap.prompt_tokens_computed);
         add_metric_u64("ninfer_prompt_tokens_reused_total", "counter", "Total prompt tokens reused from prefix cache",
                        snap.prompt_tokens_reused);
-        add_metric_u64("ninfer_spec_drafts_proposed_total", "counter", "Total speculative draft tokens proposed",
+        add_metric_u64("ninfer_speculative_drafts_proposed_total", "counter", "Total speculative draft tokens proposed",
                        snap.spec_drafts_proposed_total);
-        add_metric_u64("ninfer_spec_drafts_accepted_total", "counter", "Total speculative draft tokens accepted",
+        add_metric_u64("ninfer_speculative_drafts_accepted_total", "counter", "Total speculative draft tokens accepted",
                        snap.spec_drafts_accepted_total);
         add_metric_u64("ninfer_host_demotions_completed_total", "counter", "Total KV/State host tier demotions completed",
                        snap.host_demotions_completed);

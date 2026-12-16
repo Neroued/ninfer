@@ -50,7 +50,7 @@ struct BootReport {
     std::size_t artifact_bytes       = 0;
     std::string kv_quant             = "int8";
     std::string linear_state_dtype   = "fp32";
-    std::string ple_placement        = "none";
+    std::string ngram_placement      = "none";
     std::string speculative_mode     = "none";
     std::uint32_t draft_tokens       = 0;
     std::string proposal_head        = "none";
@@ -58,7 +58,7 @@ struct BootReport {
     bool graph_enabled               = false;
     std::vector<std::uint32_t> graph_buckets{};
     bool overlap_enabled             = false;
-    bool prefix_reuse_enabled        = false;
+    bool prefix_cache                = false;
     bool vision_enabled              = false;
     bool offload_moe_enabled         = false;
     std::uint32_t max_batch_size     = 0;
@@ -87,6 +87,8 @@ struct BootReport {
     std::uint32_t kv_capacity_tokens_at_max_batch = 0;
     std::uint32_t max_state_slots_peak            = 0;
 
+    // Model load and warmup describe rank 0. Total boot includes distributed coordination.
+    std::uint32_t warmup_graphs_captured = 0;
     // Startup phase timings (milliseconds)
     double fabric_probe_ms        = 0.0;
     double model_load_ms          = 0.0;
@@ -94,7 +96,6 @@ struct BootReport {
     double warmup_prefill_ms      = 0.0;
     double warmup_graph_ms        = 0.0;
     double warmup_vision_ms       = 0.0;
-    std::uint32_t warmup_graphs_captured = 0;
     double total_boot_ms          = 0.0;
 };
 
@@ -334,7 +335,7 @@ struct WindowRates {
     double decode_tokens_per_second  = 0.0;
     double average_batch             = 0.0;
     double step_cadence_ms           = 0.0;
-    double speculative_acceptance    = 0.0;
+    double speculative_acceptance_rate = 0.0;
     double tokens_per_round          = 0.0;
     double prefix_cache_hit_rate     = 0.0;
 };

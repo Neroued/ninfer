@@ -1,8 +1,11 @@
 #include <doctest.h>
 
+#include "common/bench_stats.h"
 #include "common/runtime_assembly.h"
 #include "ninfer/error.h"
+#include "ninfer/json/json.h"
 
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -65,4 +68,121 @@ rdma_hcas = ["hca0", "hca1"]
     CHECK_THROWS_AS(parse_serve_toml("[engine]\nwarmup='true'", cfg), ConfigError);
 }
 
+TEST_CASE("Boot report separates rank zero loading, warmup timings and graph count") {
+    model::ModelRuntimeDescriptor desc;
+    desc.ngram_placement_name = "host";
+    desc.enable_prefix_cache  = true;
+    const distributed::Rank0StartupReport startup{
+        .model_load_ms = 75.0,
+        .warmup        = {.total_ms        = 16,
+                          .prefill_ms      = 3,
+                          .decode_graph_ms = 9,
+                          .vision_ms       = 4,
+                          .graphs_captured = 7},
+    };
+    for (const auto world : {1U, 2U}) {
+        obs::BootReport boot;
+        boot.world_size = world;
+        populate_model_boot_report(boot, desc, startup);
+        const auto doc  = json::Doc::parse(obs::encode_boot_report_json(boot));
+        const auto root = doc.root();
+        CHECK(root.ptr("/model/ngram_placement").as_string() == "host");
+        CHECK(root.ptr("/model/prefix_cache").as_bool());
+        CHECK(root.at("model_startup_scope").as_string() == "rank0");
+        CHECK(root.at("warmup_graphs_captured").as_u64() == 7);
+        const auto ms = root.at("startup_timings_ms");
+        CHECK_FALSE(ms.contains("warmup_graphs_captured"));
+        CHECK(ms.at("model_load").as_f64() == 75);
+        CHECK(ms.at("warmup_total").as_f64() == 16);
+        CHECK(ms.at("warmup_prefill").as_f64() == 3);
+        CHECK(ms.at("warmup_graphs").as_f64() == 9);
+        CHECK(ms.at("warmup_vision").as_f64() == 4);
+    }
+}
+
 } // namespace ninfer::runtime
+
+namespace ninfer::bench {
+
+TEST_CASE("Direct benchmark latency, commit cadence and draft acceptance have distinct samples") {
+    using enum obs::StepKind;
+    const obs::StepCommitRecord steps[]{
+        {.kind = Prefill, .input_tokens = 32, .submitted_ns = 0, .committed_ns = 8'000'000},
+        {.kind = Decode, .active_rows = 1, .committed_ns = 10'000'000, .pure_decode = true},
+        {.kind = Decode, .active_rows = 2, .committed_ns = 20'000'000, .pure_decode = false},
+        {.kind                = Decode,
+         .active_rows         = 2,
+         .committed_ns        = 30'000'000,
+         .pure_decode         = true,
+         .preemption_occurred = true},
+        {.kind                    = Decode,
+         .active_rows             = 2,
+         .committed_decode_tokens = 2,
+         .submitted_ns            = 31'000'000,
+         .committed_ns            = 33'000'000,
+         .pure_decode             = true},
+        {.kind                    = SpeculativeVerify,
+         .active_rows             = 2,
+         .committed_decode_tokens = 3,
+         .drafted_tokens          = 4,
+         .accepted_tokens         = 1,
+         .submitted_ns            = 34'000'000,
+         .committed_ns            = 38'000'000,
+         .pure_decode             = true},
+    };
+    const auto wave = summarize_steps(steps, 2, 32);
+    CHECK(wave.prefill_tokens_per_second.value() == doctest::Approx(4000));
+    CHECK(wave.step_latency_samples == 2);
+    CHECK(wave.step_latency_mean_ms.value() == doctest::Approx(3));
+    CHECK(wave.step_latency_p95_ms.value() == doctest::Approx(3.9));
+    CHECK(wave.steady_steps == 1);
+    CHECK(wave.steady_cadence_ms.value() == doctest::Approx(5));
+    CHECK(wave.steady_decode_tokens_per_second.value() == doctest::Approx(600));
+    CHECK(wave.speculative_acceptance_rate.value() == doctest::Approx(0.25));
+
+    const auto partial = summarize_steps(std::span(steps).first(5), 2, 32);
+    CHECK(partial.step_latency_samples == 1);
+    CHECK_FALSE(partial.steady_decode_tokens_per_second.has_value());
+    CHECK_FALSE(partial.speculative_acceptance_rate.has_value());
+    const auto short_wave = summarize_steps(std::span(steps).first(4), 2, 32);
+    CHECK_FALSE(short_wave.step_latency_mean_ms.has_value());
+
+    auto verify                    = steps[5];
+    verify.drafted_tokens          = 2;
+    verify.accepted_tokens         = 2;
+    verify.committed_decode_tokens = 4;
+    const auto other               = summarize_steps({&verify, 1}, 2, 0);
+    PointAggregate point{};
+    point.repeats = {wave, other, partial, short_wave};
+    CHECK(point.mean(&RepeatStats::steady_cadence_ms).value() == doctest::Approx(5));
+    CHECK(point.mean(&RepeatStats::speculative_acceptance_rate).value() == doctest::Approx(0.625));
+    CHECK(point.overall_speculative_acceptance_rate().value() == doctest::Approx(0.5));
+    std::string encoded;
+    json::Writer writer(encoded);
+    write_points_json(writer, {&point, 1});
+    const auto doc = json::Doc::parse(encoded);
+    CHECK(doc.root().ptr("/0/repeats/0/prefill_tokens_per_second").as_f64() ==
+          doctest::Approx(4000));
+    CHECK(doc.root().ptr("/0/repeats/2/steady_decode_tokens_per_second").is_null());
+    CHECK(doc.root().ptr("/0/repeats/3/step_latency_mean_ms").is_null());
+    CHECK(doc.root().ptr("/0/summary/overall_speculative_acceptance_rate").as_f64() ==
+          doctest::Approx(0.5));
+
+    std::ostringstream csv;
+    write_points_csv(csv, {&point, 1});
+    std::istringstream rows(csv.str());
+    std::string header, row;
+    REQUIRE(std::getline(rows, header).good());
+    REQUIRE(std::getline(rows, row).good());
+    std::istringstream columns(header), values(row);
+    std::string column, value;
+    while (std::getline(columns, column, ',')) {
+        REQUIRE(static_cast<bool>(std::getline(values, value, ',')));
+        const auto metric = doc.root().at(0U).at("summary").find(column);
+        if (metric.valid()) CHECK(std::stod(value) == doctest::Approx(metric.as_f64()));
+    }
+    CHECK(header.find("peak_kv_utilization") != std::string::npos);
+    CHECK(header.find("speculative_acceptance_rate_mean") != std::string::npos);
+}
+
+} // namespace ninfer::bench

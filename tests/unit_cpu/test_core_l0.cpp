@@ -216,7 +216,7 @@ TEST_CASE("L0 obs::RollingWindow and pretty formatters avoid ugly abbreviations"
     CHECK(rates.decode_tokens_per_second == doctest::Approx(1000.0));
     CHECK(rates.average_batch == doctest::Approx(8.0));
     CHECK(rates.step_cadence_ms == doctest::Approx(10.0));
-    CHECK(rates.speculative_acceptance == doctest::Approx(0.8));
+    CHECK(rates.speculative_acceptance_rate == doctest::Approx(0.8));
     CHECK(rates.tokens_per_round == doctest::Approx(5.0));
 
     obs::BootReport br{};
@@ -240,7 +240,7 @@ TEST_CASE("L0 obs::RollingWindow and pretty formatters avoid ugly abbreviations"
     CHECK(card.find("MaxContext") != std::string::npos);
     CHECK(card.find("Workspace") != std::string::npos);
     const auto bdoc = json::Doc::parse(obs::encode_boot_report_json(br));
-    CHECK(bdoc.root().at("schema_version").as_u64() == 2U);
+    CHECK(bdoc.root().at("schema_version").as_u64() == 3U);
     CHECK(bdoc.root().ptr("/model/speculative_mode").as_string() == "dflash");
 
     obs::HeartbeatSnapshot hb{};

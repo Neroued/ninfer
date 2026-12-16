@@ -1,4 +1,4 @@
-"""Artifact writers: manifest.json, results.json (schema_version=1), and report.md."""
+"""Artifact writers: manifest.json, results.json (schema_version=2), and report.md."""
 
 from __future__ import annotations
 
@@ -19,13 +19,13 @@ def _fmt(val: Any, digits: int = 1, suffix: str = "") -> str:
     return f"{f:.{digits}f}{suffix}"
 
 
-def _fmt_pm(mean: Any, sd: Any, digits: int = 1) -> str:
+def _fmt_pm(mean: Any, stddev: Any, digits: int = 1) -> str:
     if mean is None:
         return "-"
     m = float(mean)
-    if sd is None or float(sd) == 0.0:
+    if stddev is None:
         return f"{m:.{digits}f}"
-    return f"{m:.{digits}f} ± {float(sd):.{digits}f}"
+    return f"{m:.{digits}f} ± {float(stddev):.{digits}f}"
 
 
 def _fmt_pct(ratio: Any, digits: int = 1) -> str:
@@ -66,7 +66,7 @@ def write_artifacts(
 
 def _pick_primary_boot(manifest: dict[str, Any]) -> dict[str, Any]:
     boots = manifest.get("boot_reports") or {}
-    for key in ("spec_peak", "mtp0", "spec_agentic", "external"):
+    for key in ("peak", "none", "agentic", "external"):
         if key in boots and isinstance(boots[key], dict) and boots[key]:
             return boots[key]
     for v in boots.values():
@@ -126,16 +126,24 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
         )
     if model:
         lines.append(
-            f"| Model & Quant | `{model.get('architecture', '-')}` | "
+            f"| Model & Quant | `{model.get('architecture', '-')}`, "
             f"kv_quant=`{model.get('kv_quant', '-')}`, "
-            f"linear_state=`{model.get('linear_state_dtype', '-')}`, "
-            f"ple=`{model.get('ple_placement', '-')}` |"
+            f"linear_state_dtype=`{model.get('linear_state_dtype', '-')}`, "
+            f"prefix_cache=`{model.get('prefix_cache', '-')}`, "
+            f"ngram_placement=`{model.get('ngram_placement', '-')}` |"
         )
         lines.append(
             f"| Engine Limits | max_context=`{model.get('max_context_tokens', '-')}`, "
             f"max_batch=`{model.get('max_batch_size', '-')}`, "
             f"prefill_chunk=`{model.get('prefill_chunk_tokens', '-')}`, "
             f"graph=`{model.get('graph_enabled', '-')}`, overlap=`{model.get('overlap_enabled', '-')}` |"
+        )
+    timings = boot.get("startup_timings_ms") or {}
+    if timings:
+        lines.append(
+            f"| Model startup ({boot.get('model_startup_scope', '-')}) | "
+            f"load {_fmt(timings.get('model_load'))} ms, warmup {_fmt(timings.get('warmup_total'))} ms, "
+            f"graphs captured {boot.get('warmup_graphs_captured', '-')} |"
         )
     if mem:
         state_str = (
@@ -159,7 +167,7 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             gmem = (gboot or {}).get("memory") or {}
             grp_parts.append(
                 f"`{gname}`(spec={gm.get('speculative_mode', '-')}, "
-                f"prefix_reuse={int(bool(gm.get('prefix_reuse_enabled', False)))}, "
+                f"prefix_cache={gm.get('prefix_cache', '-')}, "
                 f"max_ctx={gm.get('max_context_tokens', '-')}, "
                 f"free={_gib(gmem.get('device_free_post_boot_bytes'))})"
             )
@@ -173,6 +181,14 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
         )
     lines.append("")
 
+    lines.append(
+        "Rates marked ± show the sample standard deviation across requests. "
+        "A dash means no sample. Mean acceptance weights requests equally. "
+        "Wave acceptance divides total accepted drafts by total proposed drafts. "
+        "Aggregate decode includes the full wave duration. Steady decode uses consecutive "
+        "unpreempted pure decode commits at the specified batch size."
+    )
+    lines.append("")
     suites_data = results.get("suites") or {}
 
     # Section 2: Suite A — Context
@@ -186,7 +202,7 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             if mode_label == "spec":
                 lines.append(
                     "| Target | Status | Prompt (avg) | Prefill (tok/s) | Server TTFT (ms) | "
-                    "Client TTFT (ms) | Decode (tok/s) | TPOT (ms) | Acc (%) | Tok/Rnd | Needle |"
+                    "Client TTFT (ms) | Decode (tok/s) | TPOT (ms) | Mean Acceptance (%) | Tokens/Round | Needle |"
                 )
                 lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
             else:
@@ -207,13 +223,13 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
                     continue
                 s = pt.get("summary") or {}
                 p_avg = _fmt(s.get("prompt_tokens_mean"), 0)
-                pf = _fmt_pm(s.get("prefill_tok_s_mean"), s.get("prefill_tok_s_sd"), 1)
-                sttft = _fmt_pm(s.get("server_ttft_ms_mean"), s.get("server_ttft_ms_sd"), 1)
-                cttft = _fmt_pm(s.get("client_ttft_ms_mean"), s.get("client_ttft_ms_sd"), 1)
-                dec = _fmt_pm(s.get("decode_tok_s_mean"), s.get("decode_tok_s_sd"), 1)
+                pf = _fmt_pm(s.get("prefill_tokens_per_second_mean"), s.get("prefill_tokens_per_second_stddev"), 1)
+                sttft = _fmt_pm(s.get("server_ttft_ms_mean"), s.get("server_ttft_ms_stddev"), 1)
+                cttft = _fmt_pm(s.get("client_ttft_ms_mean"), s.get("client_ttft_ms_stddev"), 1)
+                dec = _fmt_pm(s.get("decode_tokens_per_second_mean"), s.get("decode_tokens_per_second_stddev"), 1)
                 tpot = _fmt(s.get("tpot_ms_mean"), 2)
                 if mode_label == "spec":
-                    acc = _fmt_pct(s.get("spec_acceptance_mean"), 1)
+                    acc = _fmt_pct(s.get("speculative_acceptance_rate_mean"), 1)
                     tpr = _fmt(s.get("tokens_per_round_mean"), 2)
                     needle = f"{s.get('needle_hits', 0)}/{s.get('samples', 0)}"
                     lines.append(
@@ -237,18 +253,18 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             lines.append("")
             lines.append(
                 "| Category | Reqs | Prompt (avg) | Cache Hit (%) | Prefill (tok/s) | "
-                "Server TTFT (ms) | Decode (tok/s) | TPOT (ms) | Acc (%) | Tok/Rnd | Reasoning Share |"
+                "Server TTFT (ms) | Decode (tok/s) | TPOT (ms) | Mean Acceptance (%) | Tokens/Round | Reasoning Share |"
             )
             lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
             for cat_name, cs in c1_cats.items():
                 lines.append(
                     f"| `{cat_name}` | {cs.get('requests', 0)} | {_fmt(cs.get('prompt_tokens_mean'), 0)} | "
                     f"{_fmt_pct(cs.get('prefix_cache_hit_rate'), 1)} | "
-                    f"{_fmt_pm(cs.get('prefill_tok_s_mean'), cs.get('prefill_tok_s_sd'), 1)} | "
-                    f"{_fmt_pm(cs.get('server_ttft_ms_mean'), cs.get('server_ttft_ms_sd'), 1)} | "
-                    f"{_fmt_pm(cs.get('decode_tok_s_mean'), cs.get('decode_tok_s_sd'), 1)} | "
+                    f"{_fmt_pm(cs.get('prefill_tokens_per_second_mean'), cs.get('prefill_tokens_per_second_stddev'), 1)} | "
+                    f"{_fmt_pm(cs.get('server_ttft_ms_mean'), cs.get('server_ttft_ms_stddev'), 1)} | "
+                    f"{_fmt_pm(cs.get('decode_tokens_per_second_mean'), cs.get('decode_tokens_per_second_stddev'), 1)} | "
                     f"{_fmt(cs.get('tpot_ms_mean'), 2)} | "
-                    f"{_fmt_pct(cs.get('spec_acceptance_mean'), 1)} | "
+                    f"{_fmt_pct(cs.get('speculative_acceptance_rate_mean'), 1)} | "
                     f"{_fmt(cs.get('tokens_per_round_mean'), 2)} | "
                     f"{_fmt_pct(cs.get('reasoning_share'), 1)} |"
                 )
@@ -277,37 +293,37 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             lines.append("### 3.3 Closed-Loop Concurrency Scaling")
             lines.append("")
             lines.append(
-                "| C | Reqs | Makespan (s) | Agg Decode (tok/s) | Req/s | "
+                "| C | Reqs | Makespan (s) | Aggregate Decode (tok/s) | Req/s | "
                 "Client TTFT p50/p95 (ms) | Chunk ITL p50/p95 (ms) | "
-                "Prefix Hit (%) | Acc (%) | Full-B Steady (tok/s) | Peak KV (%) | Preempt |"
+                "Prefix Hit (%) | Wave Acceptance (%) | Full-B Steady (tok/s) | Peak KV (%) | Preempt |"
             )
             lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
             for cr in concs:
                 s = cr.get("summary") or {}
                 c_val = cr.get("concurrency", 0)
-                sd = (cr.get("stats_delta") or {}).get("steps", {}).get("decode_by_batch", {}).get(str(c_val)) or {}
+                bucket = (cr.get("stats_delta") or {}).get("steps", {}).get("decode_by_batch", {}).get(str(c_val)) or {}
                 steady_str = (
-                    f"{_fmt(sd.get('steady_decode_tokens_per_second'), 1)} ({sd.get('steady_steps', 0)} st)"
-                    if sd.get("steady_steps", 0) > 0
+                    f"{_fmt(bucket.get('steady_decode_tokens_per_second'), 1)} ({bucket.get('steady_steps', 0)} st)"
+                    if bucket.get("steady_steps", 0) > 0
                     else "-"
                 )
                 lines.append(
                     f"| {c_val} | {s.get('requests', 0)} | {_fmt(s.get('makespan_s'), 2)} | "
-                    f"{_fmt(s.get('aggregate_decode_tok_s'), 1)} | {_fmt(s.get('requests_per_second'), 2)} | "
+                    f"{_fmt(s.get('aggregate_decode_tokens_per_second'), 1)} | {_fmt(s.get('requests_per_second'), 2)} | "
                     f"{_fmt(s.get('client_ttft_ms_p50'), 1)} / {_fmt(s.get('client_ttft_ms_p95'), 1)} | "
                     f"{_fmt(s.get('chunk_itl_ms_p50'), 2)} / {_fmt(s.get('chunk_itl_ms_p95'), 2)} | "
                     f"{_fmt_pct(s.get('prefix_cache_hit_rate'), 1)} | "
-                    f"{_fmt_pct(s.get('wave_spec_acceptance'), 1)} | "
+                    f"{_fmt_pct(s.get('wave_speculative_acceptance_rate'), 1)} | "
                     f"{steady_str} | "
                     f"{_fmt_pct(s.get('peak_kv_utilization'), 1)} | "
                     f"{s.get('preemptions', 0)} |"
                 )
             lines.append("")
 
-    # Section 4: Suite C — Batch (MTP0)
+    # Section 4: Suite C — Batch
     batch_suite = suites_data.get("batch")
     if isinstance(batch_suite, dict) and batch_suite.get("waves"):
-        lines.append("## 4. Suite C — MTP0 Pure Batch Scaling (`batch`)")
+        lines.append(f"## 4. Suite C — Batch Scaling (`batch`, mode `{batch_suite['mode']}`)")
         lines.append("")
         lines.append(
             f"- Prompt calibrated target: `{batch_suite.get('prompt_tokens_target', 2048)}` tokens (cold, unique nonce), "
@@ -315,7 +331,7 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
         )
         lines.append("")
         lines.append(
-            "| B | Status | Makespan (s) | Agg Decode (tok/s) | Steady @ B (tok/s) | "
+            "| B | Status | Makespan (s) | Aggregate Decode (tok/s) | Steady @ B (tok/s) | "
             "Per-Seq Steady (tok/s) | Steady Cadence (ms) | Step Latency (ms) | Steady Steps | Peak KV (%) |"
         )
         lines.append("|---|---|---|---|---|---|---|---|---|---|")
@@ -325,10 +341,10 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
                 lines.append(f"| {b} | `{w.get('status')}` ({w.get('reason', '')}) | - | - | - | - | - | - | - | - |")
                 continue
             s = w.get("summary") or {}
-            steady = s.get("steady_decode_tok_s") or 0.0
-            per_seq = steady / b if b > 0 else 0.0
+            steady = s.get("steady_decode_tokens_per_second")
+            per_seq = steady / b if b > 0 and steady is not None else None
             lines.append(
-                f"| {b} | ok | {_fmt(s.get('makespan_s'), 2)} | {_fmt(s.get('aggregate_decode_tok_s'), 1)} | "
+                f"| {b} | ok | {_fmt(s.get('makespan_s'), 2)} | {_fmt(s.get('aggregate_decode_tokens_per_second'), 1)} | "
                 f"{_fmt(steady, 1)} | {_fmt(per_seq, 1)} | {_fmt(s.get('steady_cadence_ms'), 2)} | "
                 f"{_fmt(s.get('step_latency_mean_ms'), 2)} | {s.get('steady_steps', 0)} | "
                 f"{_fmt_pct(s.get('peak_kv_utilization'), 1)} |"
@@ -348,8 +364,8 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
         )
         lines.append("")
         lines.append(
-            "| B | Status | Makespan (s) | Agg Decode (tok/s) | Steady @ B (tok/s) | "
-            "Steady Cadence (ms) | Step Latency (ms) | Steady Steps | Wave Acc (%) | Tok/Rnd | Early Stops |"
+            "| B | Status | Makespan (s) | Aggregate Decode (tok/s) | Steady @ B (tok/s) | "
+            "Steady Cadence (ms) | Step Latency (ms) | Steady Steps | Wave Acceptance (%) | Tokens/Round | Early Stops |"
         )
         lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for w in sat["waves"]:
@@ -359,10 +375,10 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
                 continue
             s = w.get("summary") or {}
             lines.append(
-                f"| {b} | ok | {_fmt(s.get('makespan_s'), 2)} | {_fmt(s.get('aggregate_decode_tok_s'), 1)} | "
-                f"{_fmt(s.get('steady_decode_tok_s'), 1)} | {_fmt(s.get('steady_cadence_ms'), 2)} | "
+                f"| {b} | ok | {_fmt(s.get('makespan_s'), 2)} | {_fmt(s.get('aggregate_decode_tokens_per_second'), 1)} | "
+                f"{_fmt(s.get('steady_decode_tokens_per_second'), 1)} | {_fmt(s.get('steady_cadence_ms'), 2)} | "
                 f"{_fmt(s.get('step_latency_mean_ms'), 2)} | {s.get('steady_steps', 0)} | "
-                f"{_fmt_pct(s.get('wave_spec_acceptance'), 1)} | {_fmt(s.get('tokens_per_round'), 2)} | "
+                f"{_fmt_pct(s.get('wave_speculative_acceptance_rate'), 1)} | {_fmt(s.get('tokens_per_round'), 2)} | "
                 f"{s.get('early_stop_count', 0)}/{b} |"
             )
         lines.append("")

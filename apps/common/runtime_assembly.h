@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/telemetry.h"
 #include "ninfer/engine/config.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/model/registry.h"
@@ -68,6 +69,9 @@ void populate_serving_frontend_bootstrap(const model::ModelRuntimeDescriptor& de
 [[nodiscard]] std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
                                  engine::RequestSpec&)>
 build_multimodal_hook(model::ModelInstance& instance);
+
+void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntimeDescriptor& desc,
+                                const distributed::Rank0StartupReport& startup);
 
 // Unified serving configuration (single source of truth for TOML + CLI + --dry-run).
 struct ServeLaunchConfig {

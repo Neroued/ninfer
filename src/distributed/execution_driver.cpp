@@ -530,6 +530,7 @@ struct DistributedExecutionDriver::Impl {
     std::unique_ptr<net::MuxClient> owned_mux_client;
     std::unique_ptr<net::MuxRemoteControlTransport> owned_remote_tx;
     std::unique_ptr<engine::HierarchicalControlBus> owned_hbus;
+    Rank0StartupReport startup;
     std::unique_ptr<model::ModelInstance> owned_local_instance;
 
     // Non-owning active pointers (point either to owned_* or to injected references):
@@ -1077,15 +1078,18 @@ struct DistributedExecutionDriver::Impl {
                 return local_bootstrap.exchange_group_endpoints(
                     gid, gsz, lrk, ep, std::max(tms, cfg.connect_timeout_ms));
             };
-            owned_local_instance         = model_loader(opt0);
+            const auto load_start = std::chrono::steady_clock::now();
+            owned_local_instance = model_loader(opt0);
+            startup.model_load_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - load_start).count();
             if (!owned_local_instance) {
                 throw std::runtime_error("DistributedExecutionDriver: model_loader returned null");
             }
             if (opt0.enable_warmup) {
                 // P1-5: World barrier after weight load so disk-load skew never pollutes warmup timing.
                 local_bootstrap.barrier(0x5741524DU, std::max(cfg.connect_timeout_ms, 120000));
-                const auto wrep =
-                    owned_local_instance->warmup(model::ModelWarmupOptions{.enabled = true});
+                startup.warmup = owned_local_instance->warmup(model::ModelWarmupOptions{.enabled = true});
+                const auto& wrep = startup.warmup;
                 log::info("dist_driver",
                           "rank 0 warmup completed in " +
                               std::to_string(static_cast<std::int64_t>(wrep.total_ms)) +
@@ -2096,6 +2100,10 @@ DistributedExecutionDriver::pd_disconnect_inbound(std::uint64_t instance_id,
                          drain.pending_ranks.empty() && drain.drained;
     impl_->pending_drains.erase(rpc);
     return drained ? Status::Drained : Status::Pending;
+}
+
+const Rank0StartupReport& DistributedExecutionDriver::rank0_startup() const noexcept {
+    return impl_->startup;
 }
 
 model::ModelInstance* DistributedExecutionDriver::local_instance() noexcept {

@@ -98,7 +98,7 @@ ninfer_add_unit_test(test_residual_common SOURCES test_residual_common.cpp LIBS 
 
 ninfer_add_unit_test(test_runtime
   SOURCES test_runtime.cpp
-  LIBS ninfer_runtime
+  LIBS ninfer_runtime ninfer_bench_stats
 )
 
 ninfer_add_unit_test(test_distributed_bootstrap

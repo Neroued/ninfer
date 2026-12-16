@@ -261,18 +261,12 @@ build_multimodal_hook(model::ModelInstance& instance) {
                 .content_hash = {},
             });
         }
-        std::vector<model::MediaPlaceholder> placeholders;
-        placeholders.reserve(prepared.media_placeholders.size());
-        for (const auto& mp : prepared.media_placeholders) {
-            placeholders.push_back(model::MediaPlaceholder{
-                mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
-        }
         auto* prep = media::VisionPreparation::current();
         model::MultimodalExpandInput exp_in{
             .rendered_prompt          = prepared.rendered_prompt,
             .media                    = inputs,
             .literal_spans            = prepared.literal_spans,
-            .placeholders             = placeholders,
+            .placeholders             = prepared.media_placeholders,
             .semantic_byte_boundaries = prepared.semantic_byte_boundaries,
             .segment_boundaries       = prepared.segment_boundaries,
             .count_only               = prep && prep->count_only,

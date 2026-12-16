@@ -1,5 +1,6 @@
 #include "qwen4/context_schema.h"
 
+#include "common/kv_format.h"
 #include "ninfer/hash.h"
 
 #include <algorithm>
@@ -337,17 +338,6 @@ model::StateFieldPdPlacement make_replicated_state_pd(const context::CompiledSta
 
 } // namespace
 
-ops::AttentionKvFormat kv_format_for_kind(model::KvQuantKind kind, std::uint32_t block_tokens) {
-    switch (kind) {
-    case model::KvQuantKind::Bf16: return ops::make_kv_format_bf16(block_tokens);
-    case model::KvQuantKind::Int8G64: return ops::make_kv_format_int8_g64(block_tokens);
-    case model::KvQuantKind::Fp8G128: return ops::make_kv_format_fp8_g128(block_tokens);
-    case model::KvQuantKind::Nvfp4G16: return ops::make_kv_format_nvfp4_g16(block_tokens);
-    case model::KvQuantKind::K8V4: return ops::make_kv_format_k8v4(block_tokens);
-    }
-    throw std::invalid_argument("qwen4: unknown KvQuantKind");
-}
-
 Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
                                         const model::ExecutionTopology& topo, model::RankId rank,
                                         const ContextBuildOptions& opts) {
@@ -405,7 +395,7 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
     raw.model_id = opts.model_id;
 
     // Track 0 & 1: main_kv + main_qsa_index
-    out.main_kv_format = kv_format_for_kind(opts.kv_quant, opts.block_tokens);
+    out.main_kv_format = common::kv_format_for_kind(opts.kv_quant, opts.block_tokens);
     if (schema_qsa_layers > 0U) {
         out.main_kv_track_id = static_cast<std::uint32_t>(raw.paged_tracks.size());
         raw.paged_tracks.push_back(make_kv_track_spec("main_kv", schema_qsa_layers,
@@ -420,7 +410,7 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
 
     // Track 2 & 3 (optional): mtp_kv + mtp_qsa_index
     if (opts.enable_mtp && cfg.mtp.present) {
-        out.mtp_kv_format   = kv_format_for_kind(opts.kv_quant, opts.block_tokens);
+        out.mtp_kv_format   = common::kv_format_for_kind(opts.kv_quant, opts.block_tokens);
         out.mtp_kv_track_id = static_cast<std::uint32_t>(raw.paged_tracks.size());
         raw.paged_tracks.push_back(make_kv_track_spec("mtp_kv", 1U, tc.qsa.head_dim,
                                                       out.local_qsa_kv_heads, out.mtp_kv_format));

@@ -2148,11 +2148,7 @@ struct ServingRuntime::Impl {
         prompt.rewrite_recovery_boundary_index = req.rewrite_recovery_boundary_index;
         prompt.segment_boundaries.assign(req.segment_boundaries.begin(),
                                          req.segment_boundaries.end());
-        prompt.media_placeholders.reserve(req.media_placeholders.size());
-        for (const auto& mp : req.media_placeholders) {
-            prompt.media_placeholders.push_back(
-                {mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
-        }
+        prompt.media_placeholders = std::move(req.media_placeholders);
         return prompt;
     }
 

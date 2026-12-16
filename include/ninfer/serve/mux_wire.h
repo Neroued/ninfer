@@ -3,6 +3,7 @@
 #include "ninfer/context/store.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/hash.h"
+#include "ninfer/media_placeholder.h"
 #include "ninfer/protocol/types.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/router/replica_router.h"
@@ -23,13 +24,6 @@ namespace ninfer::serve {
 // Resolve the same sampling policy for direct execution, retries, and both PD stages.
 [[nodiscard]] model::SamplingConfig resolve_sampling(const protocol::SamplingParams& params,
                                                      const SamplingPreset& defaults);
-
-struct MuxMediaPlaceholder {
-    std::uint64_t byte_begin  = 0;
-    std::uint64_t byte_end    = 0;
-    std::uint64_t media_index = 0;
-    bool is_video             = false;
-};
 
 struct MuxSemanticBoundary {
     std::uint32_t token_offset = 0;
@@ -52,7 +46,7 @@ struct MuxPrefillRequest {
     std::vector<protocol::MediaRef> media_refs{};
     std::string rendered_prompt;
     std::vector<text::ByteSpan> literal_spans{};
-    std::vector<MuxMediaPlaceholder> media_placeholders{};
+    std::vector<MediaPlaceholder> media_placeholders{};
     std::vector<std::uint64_t> semantic_byte_boundaries{};
     std::vector<std::string> semantic_boundary_roles{};
     std::optional<std::uint64_t> rewrite_recovery_boundary_index{};
@@ -113,7 +107,7 @@ struct MuxDecodeRequest {
     std::vector<protocol::MediaRef> media_refs{};
     std::string rendered_prompt;
     std::vector<text::ByteSpan> literal_spans{};
-    std::vector<MuxMediaPlaceholder> media_placeholders{};
+    std::vector<MediaPlaceholder> media_placeholders{};
     std::vector<std::uint64_t> semantic_byte_boundaries{};
     std::vector<std::string> semantic_boundary_roles{};
     std::optional<std::uint64_t> rewrite_recovery_boundary_index{};

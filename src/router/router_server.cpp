@@ -1282,11 +1282,7 @@ struct RouterRuntime::Impl {
                                             prompt.semantic_byte_boundaries.end());
         req.semantic_boundary_roles         = prompt.semantic_boundary_roles;
         req.rewrite_recovery_boundary_index = prompt.rewrite_recovery_boundary_index;
-        req.media_placeholders.reserve(prompt.media_placeholders.size());
-        for (const auto& mp : prompt.media_placeholders) {
-            req.media_placeholders.push_back(
-                {mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
-        }
+        req.media_placeholders              = prompt.media_placeholders;
     }
 
     void begin_decode_phase(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns,

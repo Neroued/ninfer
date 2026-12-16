@@ -635,8 +635,8 @@ void Qwen4TextExecutor::fold_speculative_checkpoint_row(
         const Tensor tok_row = records.token_ids.slice(1, row, 1);
         ops::ple_state_extract(conv_one, {ple_row, valid_row}, single_cap_cols, conv_one,
                                single_cap_cols, exec);
-        ops::ple_token_tail_extract(tok_row, single_cap_cols, tail_one, cfg_.text.eos, tail_one,
-                                    &single_cap_cols, exec);
+        ops::ple_token_tail_extract(tok_row, single_cap_cols, tail_one, cfg_.text.ple->eos_token_id,
+                                    tail_one, &single_cap_cols, exec);
     }
 }
 

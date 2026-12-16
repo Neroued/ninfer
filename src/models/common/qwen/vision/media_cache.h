@@ -3,6 +3,7 @@
 #include "common/qwen/vision/preprocessor.h"
 #include "common/vision/output_pool.h"
 #include "ninfer/hash.h"
+#include "ninfer/media_placeholder.h"
 #include "ninfer/text/tokenizer.h"
 
 #include <algorithm>
@@ -150,7 +151,7 @@ struct PreparedMediaPrompt {
 // Image pads always correspond to one temporal unit. Tokenize those compact prompts
 // before inspection. Video timestamps require the sampled grid first.
 inline PreparedMediaPrompt prepare_media_prompt(const model::MultimodalExpandInput& input,
-                                                std::span<const model::MediaPlaceholder> pads,
+                                                std::span<const MediaPlaceholder> pads,
                                                 const text::Tokenizer& tokenizer,
                                                 MediaMetaCache& cache, const VisionConfig& config,
                                                 const VisionPreprocessorOptions& options,
@@ -188,7 +189,7 @@ inline PreparedMediaPrompt prepare_media_prompt(const model::MultimodalExpandInp
         text_tokens = n - prompt.units.size();
         check();
     };
-    const bool video = std::ranges::any_of(pads, &model::MediaPlaceholder::is_video);
+    const bool video = std::ranges::any_of(pads, &MediaPlaceholder::is_video);
     if (!video) encode();
     for (const auto& ph : pads) {
         const auto i        = ph.media_index;

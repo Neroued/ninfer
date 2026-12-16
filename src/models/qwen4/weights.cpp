@@ -1,9 +1,11 @@
 #include "qwen4/weights.h"
 
+#include "common/qwen/tokenizer.h"
 #include "ninfer/artifact/binder.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/nf4.h"
 #include "ninfer/core/transfer.h"
+#include "ninfer/text/tokenizer.h"
 
 #include <algorithm>
 #include <bit>
@@ -323,6 +325,15 @@ EmbeddedResources load_embedded_resources(const artifact::Reader& reader) {
     r.generation_config_json = read_resource_string(reader, "text", "generation_config.json");
     r.ple_hash_controls      = read_resource_bytes(reader, "text", "ple_hash_controls");
     return r;
+}
+
+std::shared_ptr<const text::Tokenizer> make_qwen4_tokenizer(const Qwen4Config& cfg,
+                                                            const EmbeddedResources& resources) {
+    const auto& config = resources.tokenizer_config_json;
+    text::TokenizerResources input{resources.tokenizer_json, config};
+    if (!cfg.text.is_exp_family || qwen::is_qwen4_protocol(config))
+        input.visible_added_tokens = qwen::kVisibleMarkers;
+    return std::make_shared<const text::Tokenizer>(input);
 }
 
 Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg,

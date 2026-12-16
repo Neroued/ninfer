@@ -665,7 +665,7 @@ model::SequenceStepOutput run_step(model::ModelInstance& instance, const model::
     }
 }
 
-void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
+void run_fullstack_exercise(bool is_moe, bool dflash_v2, model::KvQuantKind kv_kind) {
     const SyntheticArtifact file{build_synthetic_qwen35(is_moe, dflash_v2)};
 
     DeviceContext dev(0);
@@ -689,7 +689,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
     REQUIRE(weights.mtp_proposal.indexed);
 
     ContextBuildOptions copts{};
-    copts.kv_quant      = kv_mode;
+    copts.kv_quant      = kv_kind;
     copts.block_tokens  = 64;
     copts.enable_mtp    = true;
     copts.enable_dflash = true;
@@ -945,11 +945,11 @@ TEST_CASE("Text-only startup audits the ledger with and without warmup") {
 }
 
 TEST_CASE("Synthetic Qwen3.5 Dense + FP8 KV + MTP + DFlash2 full-stack") {
-    run_fullstack_exercise(/*is_moe=*/false, /*dflash_v2=*/true, KvQuantMode::Fp8G128);
+    run_fullstack_exercise(/*is_moe=*/false, /*dflash_v2=*/true, model::KvQuantKind::Fp8G128);
 }
 
 TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
-    run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, KvQuantMode::Int8G64);
+    run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, model::KvQuantKind::Int8G64);
 }
 
 TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement fail-fast") {
@@ -1863,7 +1863,7 @@ TEST_CASE("Qwen3.5 validates media offsets before reading images and preserves l
 
     struct Case {
         std::string prompt, kind;
-        std::vector<model::MediaPlaceholder> pads{};
+        std::vector<MediaPlaceholder> pads{};
         std::vector<text::ByteSpan> literals{};
     };
 
@@ -1884,7 +1884,7 @@ TEST_CASE("Qwen3.5 validates media offsets before reading images and preserves l
         "image", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+"
                  "A8AAQUBAScY42YAAAAASUVORK5CYII="}};
     const std::array literals{text::ByteSpan{0, 13}};
-    const std::array pads{model::MediaPlaceholder{13, 26, 0, false}};
+    const std::array pads{MediaPlaceholder{13, 26, 0, false}};
     for (bool located : {true, false}) {
         CAPTURE(located);
         model::MultimodalExpandInput input{"<|image_pad|><|image_pad|>", media, literals};

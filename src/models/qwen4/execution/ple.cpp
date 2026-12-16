@@ -20,16 +20,16 @@ ops::PleConvStateView history(const Qwen4ContextLayout& ctx,
     return {state, ctx.state_field(ctx.ple_conv_history_field_idx)};
 }
 
-void lookup(const TextConfig& cfg, const PleLayerWeights& w, const TextBatch& step,
+void lookup(const PleConfig& cfg, const PleLayerWeights& w, const TextBatch& step,
             const ops::PleTokenTailView& tail, const Tensor& ids, const ParallelCommBindings& comm,
             Tensor embedding, const ExecutionView& exec) {
     if (!comm.ple_hash) throw std::invalid_argument("Qwen4 Device PLE requires hash parameters");
     if (step.ragged) {
-        ple::run_device_ple_lookup_ragged(w, *comm.ple_hash, cfg.eos, comm.ple_group, ids,
+        ple::run_device_ple_lookup_ragged(w, *comm.ple_hash, cfg.eos_token_id, comm.ple_group, ids,
                                           *step.ragged, tail, embedding, exec);
     } else {
         auto dst = embedding.view({embedding.ne[0], step.width, step.batch});
-        ple::run_device_ple_lookup_batched(w, *comm.ple_hash, cfg.eos, comm.ple_group, ids,
+        ple::run_device_ple_lookup_batched(w, *comm.ple_hash, cfg.eos_token_id, comm.ple_group, ids,
                                            step.valid_columns, tail, dst, exec);
     }
 }
@@ -85,7 +85,7 @@ void run_ple(const TextConfig& cfg, const Qwen4ContextLayout& ctx, const PleLaye
         auto scratch = ws.scope();
         const int e  = int(cfg.ple->embedding);
         auto x = embedding.data ? embedding.view({e, m}) : ws.alloc_tensor(DType::BF16, {e, m});
-        if (!embedding.data) lookup(cfg, w, step, tail, ids, comm, x, exec);
+        if (!embedding.data) lookup(*cfg.ple, w, step, tail, ids, comm, x, exec);
         if (w.kv_fused) {
             const std::array parts{ops::SplitOutputSlice{key}, ops::SplitOutputSlice{value}};
             ops::linear_split(x, w.key_value.weight, parts, w.key_value.policy, ws, exec);
@@ -110,13 +110,13 @@ void run_ple(const TextConfig& cfg, const Qwen4ContextLayout& ctx, const PleLaye
         ops::ple_conv_add(residual, gated, w.convolution, *step.ragged, conv, values, residual,
                           exec, &norm);
         ops::ple_state_extract(conv, values, *step.ragged, conv, exec);
-        ops::ple_token_tail_extract(ids, *step.ragged, tail, cfg.eos, tail, exec);
+        ops::ple_token_tail_extract(ids, *step.ragged, tail, cfg.ple->eos_token_id, tail, exec);
     } else {
         ops::ple_gate_conv_add(proj, residual, gate, w.convolution, step.valid_columns, conv,
                                records, records ? nullptr : &conv, &step.valid_columns, residual,
                                &norm, ws, exec);
         if (!records) {
-            ops::ple_token_tail_extract(ids, step.valid_columns, tail, cfg.eos, tail,
+            ops::ple_token_tail_extract(ids, step.valid_columns, tail, cfg.ple->eos_token_id, tail,
                                         &step.valid_columns, exec);
         }
     }
@@ -129,7 +129,8 @@ void fold_ple(const TextConfig& cfg, const Qwen4ContextLayout& ctx,
     const auto tail = tokens(ctx, state);
     ops::ple_state_extract(conv, {records.ple.values, records.valid_columns}, commit, conv, commit,
                            exec);
-    ops::ple_token_tail_extract(records.token_ids, commit, tail, cfg.eos, tail, &commit, exec);
+    ops::ple_token_tail_extract(records.token_ids, commit, tail, cfg.ple->eos_token_id, tail,
+                                &commit, exec);
 }
 
 } // namespace ninfer::models::qwen4

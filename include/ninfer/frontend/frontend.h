@@ -3,6 +3,7 @@
 #include "ninfer/context/store.h"
 #include "ninfer/frontend/tool_contract.h"
 #include "ninfer/hash.h"
+#include "ninfer/media_placeholder.h"
 #include "ninfer/protocol/types.h"
 #include "ninfer/sampling_defaults.h"
 #include "ninfer/text/byte_span.h"
@@ -31,13 +32,6 @@ struct PrepareOptions {
     std::size_t max_prompt_tokens = 0;
 };
 
-struct MediaPlaceholderSpan {
-    std::size_t byte_begin  = 0; // Start of <|image_pad|> or <|video_pad|> inside rendered_prompt
-    std::size_t byte_end    = 0; // End of <|image_pad|> or <|video_pad|> inside rendered_prompt
-    std::size_t media_index = 0; // Index into PreparedPrompt::media_refs
-    bool is_video           = false;
-};
-
 struct SemanticBoundary {
     std::uint32_t token_offset = 0;
     std::string role;
@@ -52,7 +46,7 @@ struct PreparedPrompt {
     std::vector<text::ByteSpan> literal_spans{};
     // Byte offsets where tokenization restarts, including between adjacent data parts.
     std::vector<std::size_t> segment_boundaries{};
-    std::vector<MediaPlaceholderSpan> media_placeholders{};
+    std::vector<MediaPlaceholder> media_placeholders{};
     // Byte boundaries aligned with semantic_boundary_roles (used for deferred multimodal expansion).
     std::vector<std::size_t> semantic_byte_boundaries{};
     std::vector<std::string> semantic_boundary_roles{};

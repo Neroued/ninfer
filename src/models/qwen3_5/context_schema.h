@@ -3,6 +3,7 @@
 #include "qwen3_5/config.h"
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
+#include "ninfer/model/registry.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/attention/geometry.h"
@@ -14,21 +15,13 @@
 
 namespace ninfer::models::qwen3_5 {
 
-enum class KvQuantMode : std::uint8_t {
-    Bf16     = 0,
-    Int8G64  = 1,
-    Fp8G128  = 2,
-    Nvfp4G16 = 3,
-    K8V4     = 4,
-};
-
 struct ContextBuildOptions {
-    std::string model_id     = "qwen3_5";
-    KvQuantMode kv_quant     = KvQuantMode::Int8G64;
-    std::uint32_t block_tokens = 64; // 64 hits SM12x Tier-1 MMA fast path!
-    DType linear_state_dtype    = DType::FP32;
-    bool enable_mtp          = false;
-    bool enable_dflash       = false;
+    std::string model_id              = "qwen3_5";
+    model::KvQuantKind kv_quant       = model::KvQuantKind::Int8G64;
+    std::uint32_t block_tokens        = 64; // 64 hits SM12x Tier-1 MMA fast path!
+    DType linear_state_dtype          = DType::FP32;
+    bool enable_mtp                   = false;
+    bool enable_dflash                = false;
     std::size_t reference_arena_bytes = std::size_t{8} << 30;
 };
 
@@ -75,9 +68,6 @@ struct Qwen35ContextLayout {
 
     [[nodiscard]] ops::StateFieldSlice state_field(std::uint32_t field_idx) const;
 };
-
-[[nodiscard]] ops::AttentionKvFormat kv_format_for_mode(KvQuantMode mode,
-                                                        std::uint32_t block_tokens);
 
 [[nodiscard]] Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
                                                        const model::ExecutionTopology& topo,

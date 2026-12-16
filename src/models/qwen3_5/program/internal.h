@@ -375,7 +375,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
 
 struct Qwen35InstanceState {
     model::ModelLoadOptions config;
-    KvQuantMode kv_quant                  = KvQuantMode::Int8G64;
     comm::CommSelectionPolicy comm_policy = comm::CommSelectionPolicy::auto_select();
     ops::EpWireFormat ep_wire_format      = ops::EpWireFormat::Bf16;
     bool offload_moe                      = false;

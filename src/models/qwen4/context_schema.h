@@ -79,9 +79,6 @@ struct Qwen4ContextLayout {
     [[nodiscard]] ops::StateFieldSlice state_field(std::uint32_t field_idx) const;
 };
 
-[[nodiscard]] ops::AttentionKvFormat kv_format_for_kind(model::KvQuantKind kind,
-                                                        std::uint32_t block_tokens);
-
 [[nodiscard]] Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
                                                       const model::ExecutionTopology& topo,
                                                       model::RankId rank,

@@ -3,6 +3,7 @@
 #include "ninfer/frontend/frontend.h"
 #include "common/qwen/tokenizer.h"
 #include "ninfer/frontend/tool_contract.h"
+#include "ninfer/media_placeholder.h"
 #include "ninfer/text/jinja.h"
 
 #include <cstddef>
@@ -61,7 +62,7 @@ struct PromptMessageLayout {
 
 struct PromptLayout {
     std::vector<PromptMessageLayout> messages{};
-    std::vector<MediaPlaceholderSpan> media_placeholders{};
+    std::vector<MediaPlaceholder> media_placeholders{};
     bool starts_in_reasoning = false;
 };
 

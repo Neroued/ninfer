@@ -272,33 +272,25 @@ Qwen4Config parse_config(const artifact::Reader& reader) {
         }
     }
 
-    bool has_config_eos = false;
-    if (auto ev = tc.find("eos_token_id"); ev.valid() && !ev.is_null()) {
-        if (ev.is_array()) {
-            if (!ev.empty()) {
-                const auto eos = artifact::require_u64(ev.at(0), "qwen4.text.eos_token_id", false);
-                if (eos >= t.vocab_size || eos > std::numeric_limits<std::int32_t>::max()) {
-                    throw ArtifactError("qwen4.text: eos_token_id out of vocab range");
-                }
-                t.eos          = static_cast<std::int32_t>(eos);
-                has_config_eos = true;
-            }
-        } else {
-            const auto eos = artifact::require_u64(ev, "qwen4.text.eos_token_id", false);
-            if (eos >= t.vocab_size || eos > std::numeric_limits<std::int32_t>::max()) {
-                throw ArtifactError("qwen4.text: eos_token_id out of vocab range");
-            }
-            t.eos          = static_cast<std::int32_t>(eos);
-            has_config_eos = true;
+    if (auto ev = tc.find("eos_token_id");
+        ev.valid() && !ev.is_null() && !(ev.is_array() && ev.empty())) {
+        const auto eos =
+            artifact::require_u64(ev.is_array() ? ev.at(0) : ev, "qwen4.text.eos_token_id", false);
+        if (eos >= t.vocab_size || eos > std::numeric_limits<TokenId>::max()) {
+            throw ArtifactError("qwen4.text: eos_token_id out of vocab range");
         }
+        t.config_eos_token_id = static_cast<TokenId>(eos);
     }
     if (has_ple_pos) {
-        if (!has_config_eos) { throw ArtifactError("qwen4.text: PLE requires eos_token_id"); }
+        if (!t.config_eos_token_id) {
+            throw ArtifactError("qwen4.text: PLE requires eos_token_id");
+        }
         const auto shard = tc.at("ple_shard_shape");
         if (!shard.is_array() || shard.size() != 2U) {
             throw ArtifactError("qwen4.text: invalid ple_shard_shape");
         }
         PleConfig ple{};
+        ple.eos_token_id    = *t.config_eos_token_id;
         ple.layer           = ple_layer_idx;
         ple.shards          = req_u32(tc, "split_ngram_parts", "qwen4.text");
         ple.rows_per_shard  = static_cast<std::uint32_t>(
@@ -407,8 +399,8 @@ Qwen4Config parse_config(const artifact::Reader& reader) {
     // EOS tokens for generation termination
     out.eos_token_ids = parse_eos_from_generation_config(reader);
     if (out.eos_token_ids.empty()) {
-        if (has_config_eos) {
-            out.eos_token_ids.push_back(t.eos);
+        if (t.config_eos_token_id) {
+            out.eos_token_ids.push_back(*t.config_eos_token_id);
         } else {
             out.eos_token_ids = {248046, 248044};
         }

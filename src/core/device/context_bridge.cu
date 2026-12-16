@@ -3,6 +3,7 @@
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/log.h"
 #include "ninfer/core/nvtx.h"
+#include "ninfer/model/pd_transfer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -853,7 +854,7 @@ std::string GpuExecutionBackend::pd_select_preferred_backend(
 
 void GpuExecutionBackend::pd_abort_pending_offer(std::uint32_t, const model::PdPeerHandle& remote,
                                                   context::StorageTier tier) {
-    if (pd_port_) pd_port_->port_abort_pending_offer(remote, tier);
+    if (pd_port_) pd_port_->abort_pending_offer(remote, tier);
 }
 
 std::vector<std::byte> GpuExecutionBackend::pd_prepare_connect_offer(
@@ -865,7 +866,7 @@ std::vector<std::byte> GpuExecutionBackend::pd_prepare_connect_offer(
         port = pd_port_;
     }
     if (port == nullptr) { throw std::runtime_error("GpuExecutionBackend: PD port not attached"); }
-    return port->port_prepare_offer(local_peer, remote_peer, tier, filter);
+    return port->prepare_connect_offer(local_peer, remote_peer, tier, filter);
 }
 
 std::vector<std::byte> GpuExecutionBackend::pd_accept_peer(
@@ -878,7 +879,7 @@ std::vector<std::byte> GpuExecutionBackend::pd_accept_peer(
         port = pd_port_;
     }
     if (port == nullptr) { throw std::runtime_error("GpuExecutionBackend: PD port not attached"); }
-    return port->port_accept_peer(local_peer, remote_peer, tier, client_offer);
+    return port->accept_peer(local_peer, remote_peer, tier, client_offer);
 }
 
 std::string GpuExecutionBackend::pd_connect_peer(
@@ -891,7 +892,7 @@ std::string GpuExecutionBackend::pd_connect_peer(
         port = pd_port_;
     }
     if (port == nullptr) { throw std::runtime_error("GpuExecutionBackend: PD port not attached"); }
-    return port->port_connect_peer(local_peer, remote_peer, tier, server_answer);
+    return port->connect_peer(local_peer, remote_peer, tier, server_answer);
 }
 
 bool GpuExecutionBackend::pd_is_peer_connected(std::uint32_t /*local_rank*/,
@@ -903,7 +904,7 @@ bool GpuExecutionBackend::pd_is_peer_connected(std::uint32_t /*local_rank*/,
         port = pd_port_;
     }
     if (port == nullptr) { return false; }
-    return port->port_is_peer_connected(remote_peer, tier);
+    return port->is_peer_connected(remote_peer, tier);
 }
 
 bool GpuExecutionBackend::submit_pd_transfer(std::uint64_t transfer_id,
@@ -921,7 +922,7 @@ bool GpuExecutionBackend::submit_pd_transfer(std::uint64_t transfer_id,
     try {
         for (const auto& j : jobs) {
             if (j.ops.empty()) { continue; }
-            const std::uint64_t tk = pd_port_->port_submit_pull(j.remote_peer, j.tier, j.ops);
+            const std::uint64_t tk = pd_port_->submit_pull(j.remote_peer, j.tier, j.ops);
             submitted.push_back(tk);
         }
     } catch (const std::exception& ex) {
@@ -948,7 +949,7 @@ std::vector<model::PdTransferResult> GpuExecutionBackend::poll_pd_transfers() {
     }
     if (pd_port_ == nullptr) { return out; }
     std::vector<model::PdTransferResult> raw;
-    pd_port_->port_poll_completions(raw);
+    pd_port_->poll_completions(raw);
     for (auto& c : raw) {
         auto it = pd_ticket_to_tid_.find(c.transfer_id);
         if (it == pd_ticket_to_tid_.end()) { continue; }
@@ -983,7 +984,7 @@ void GpuExecutionBackend::pd_disconnect_peer(const model::PdPeerHandle& remote_p
         std::lock_guard lk(pd_mu_);
         port = pd_port_;
     }
-    if (port != nullptr) { port->port_disconnect_peer(remote_peer, deadline_ms); }
+    if (port != nullptr) { port->disconnect_peer(remote_peer, deadline_ms); }
 }
 
 model::InboundDrainStatus
@@ -994,7 +995,7 @@ GpuExecutionBackend::pd_disconnect_inbound(std::uint64_t instance_id,
         std::lock_guard lk(pd_mu_);
         port = pd_port_;
     }
-    if (port != nullptr) { return port->port_disconnect_inbound(instance_id, incarnation_epoch); }
+    if (port != nullptr) { return port->disconnect_inbound(instance_id, incarnation_epoch); }
     return model::InboundDrainStatus::Drained;
 }
 

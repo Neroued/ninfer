@@ -5,6 +5,7 @@
 #endif
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/log.h"
+#include "ninfer/model/pd_transfer.h"
 
 #include <algorithm>
 #include <cstring>
@@ -146,7 +147,7 @@ struct PdTransferHub::Impl {
         auto operator<=>(const PeerTierKey&) const = default;
     };
 
-    PdTransferConfig cfg;
+    model::PdTransferConfig cfg;
     LocalHostIdentity host_id;
     bool explicit_mode = false;
     std::vector<std::string> intra_order;
@@ -162,7 +163,7 @@ struct PdTransferHub::Impl {
     std::map<PeerTierKey, std::vector<std::size_t>> pending_offer_backends;
     Hash128 registered_abi{};
 
-    explicit Impl(PdTransferConfig c) : cfg(std::move(c)), host_id(query_local_host_identity()) {
+    explicit Impl(model::PdTransferConfig c) : cfg(std::move(c)), host_id(query_local_host_identity()) {
         const bool any_explicit = !is_auto_list(cfg.transfer_backends) ||
                                   !is_auto_list(cfg.intra_node_backends) ||
                                   !is_auto_list(cfg.inter_node_backends);
@@ -249,7 +250,7 @@ struct PdTransferHub::Impl {
     }
 };
 
-PdTransferHub::PdTransferHub(PdTransferConfig config)
+PdTransferHub::PdTransferHub(model::PdTransferConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
 
 PdTransferHub::~PdTransferHub() = default;
@@ -729,40 +730,40 @@ TransferPeerKey to_peer_key(const model::PdPeerHandle& h) noexcept {
 }
 } // namespace
 
-void PdTransferHub::port_abort_pending_offer(const model::PdPeerHandle& remote,
-                                             context::StorageTier tier) {
+void PdTransferHub::abort_pending_offer(const model::PdPeerHandle& remote,
+                                        context::StorageTier tier) {
     abort_pending_offer(to_peer_key(remote), tier);
 }
 
-std::vector<std::byte> PdTransferHub::port_prepare_offer(const model::PdPeerHandle& local,
-                                                         const model::PdPeerHandle& remote,
-                                                         context::StorageTier tier,
-                                                         std::string_view filter) {
+std::vector<std::byte> PdTransferHub::prepare_connect_offer(const model::PdPeerHandle& local,
+                                                            const model::PdPeerHandle& remote,
+                                                            context::StorageTier tier,
+                                                            std::string_view filter) {
     return prepare_connect_offer(to_peer_key(local), to_peer_key(remote), tier, {}, filter);
 }
 
-std::vector<std::byte> PdTransferHub::port_accept_peer(const model::PdPeerHandle& local,
-                                                       const model::PdPeerHandle& remote,
-                                                       context::StorageTier tier,
-                                                       std::span<const std::byte> client_offer) {
+std::vector<std::byte> PdTransferHub::accept_peer(const model::PdPeerHandle& local,
+                                                  const model::PdPeerHandle& remote,
+                                                  context::StorageTier tier,
+                                                  std::span<const std::byte> client_offer) {
     return accept_peer(to_peer_key(local), to_peer_key(remote), tier, client_offer);
 }
 
-std::string PdTransferHub::port_connect_peer(const model::PdPeerHandle& local,
-                                             const model::PdPeerHandle& remote,
-                                             context::StorageTier tier,
-                                             std::span<const std::byte> server_answer) {
+std::string PdTransferHub::connect_peer(const model::PdPeerHandle& local,
+                                        const model::PdPeerHandle& remote,
+                                        context::StorageTier tier,
+                                        std::span<const std::byte> server_answer) {
     return connect_peer(to_peer_key(local), to_peer_key(remote), tier, server_answer);
 }
 
-bool PdTransferHub::port_is_peer_connected(const model::PdPeerHandle& remote,
-                                           context::StorageTier tier) const noexcept {
+bool PdTransferHub::is_peer_connected(const model::PdPeerHandle& remote,
+                                      context::StorageTier tier) const noexcept {
     return is_peer_connected(to_peer_key(remote), tier);
 }
 
-std::uint64_t PdTransferHub::port_submit_pull(const model::PdPeerHandle& remote,
-                                              context::StorageTier tier,
-                                              std::span<const model::PdTransferOp> ops) {
+std::uint64_t PdTransferHub::submit_pull(const model::PdPeerHandle& remote,
+                                         context::StorageTier tier,
+                                         std::span<const model::PdTransferOp> ops) {
     std::vector<TransferOp> tops;
     tops.reserve(ops.size());
     for (const auto& o : ops) {
@@ -772,7 +773,7 @@ std::uint64_t PdTransferHub::port_submit_pull(const model::PdPeerHandle& remote,
     return submit_batch(to_peer_key(remote), tier, TransferDirection::ReadFromRemote, tops).id;
 }
 
-void PdTransferHub::port_poll_completions(std::vector<model::PdTransferResult>& out) {
+void PdTransferHub::poll_completions(std::vector<model::PdTransferResult>& out) {
     std::vector<CompletedTransfer> raw;
     poll_completions(raw);
     for (auto& c : raw) {
@@ -782,15 +783,9 @@ void PdTransferHub::port_poll_completions(std::vector<model::PdTransferResult>& 
     }
 }
 
-void PdTransferHub::port_disconnect_peer(const model::PdPeerHandle& remote,
-                                         std::uint32_t deadline_ms) {
+void PdTransferHub::disconnect_peer(const model::PdPeerHandle& remote, std::uint32_t deadline_ms) {
     disconnect_peer(to_peer_key(remote),
                     std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms));
-}
-
-model::InboundDrainStatus PdTransferHub::port_disconnect_inbound(std::uint64_t instance_id,
-                                                                 std::uint64_t incarnation_epoch) {
-    return disconnect_inbound(instance_id, incarnation_epoch);
 }
 
 } // namespace ninfer::comm

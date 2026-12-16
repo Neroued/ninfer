@@ -8,6 +8,7 @@
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/local_transfer_submitter.h"
 #include "ninfer/hash.h"
+#include "ninfer/model/pd_transfer.h"
 
 #include <atomic>
 #include <set>
@@ -259,7 +260,7 @@ TEST_CASE("Direct IPC saturates a fixed pool without losing tickets or allocatin
     REQUIRE(plugin);
     for (unsigned submissions : {64U, 400U}) {
         CAPTURE(submissions);
-        PdTransferConfig cfg;
+        model::PdTransferConfig cfg;
         if (submissions == 64) cfg.max_inflight_ipc_transfers = 8;
         auto server = plugin->create(), client = plugin->create();
         client->configure(cfg);
@@ -315,7 +316,7 @@ TEST_CASE("Direct IPC saturates a fixed pool without losing tickets or allocatin
 TEST_CASE("TCP device arenas preserve strided bytes through shared double buffers") {
     using namespace ninfer;
     using namespace ninfer::comm;
-    PdTransferConfig cfg;
+    model::PdTransferConfig cfg;
     cfg.transfer_backends = {"tcp"};
     cfg.data_bind_host = cfg.advertised_host = "127.0.0.1";
     cfg.staging_ring_mb                      = 1;

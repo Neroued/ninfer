@@ -1,5 +1,6 @@
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/json/json.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/net/mux.h"
 #include "ninfer/protocol/codec.h"
 #include "ninfer/serve/router_server.h"

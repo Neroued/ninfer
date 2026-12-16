@@ -6,6 +6,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/model/contract.h"
+#include "ninfer/model/pd_transfer.h"
 
 #include <cstddef>
 #include <cstdint>

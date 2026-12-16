@@ -6,6 +6,7 @@
 #include "ninfer/distributed/launcher.h"
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/distributed/mux_control_transport.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/net/http.h"
 
 #include <algorithm>

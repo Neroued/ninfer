@@ -3,6 +3,7 @@
 #include "engine_internal.h"
 
 #include "ninfer/core/log.h"
+#include "ninfer/model/pd_transfer.h"
 
 #include <atomic>
 #include <chrono>

@@ -9,6 +9,7 @@
 #include "ninfer/comm/transfer.h"
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/log.h"
+#include "ninfer/model/pd_transfer.h"
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
 #include <infiniband/verbs.h>
@@ -53,7 +54,7 @@ using CuMemGetHandleForAddressRangeFn       = int (*)(void*, std::uint64_t, std:
                                                 std::uint64_t);
 constexpr int kCuMemRangeHandleTypeDmaBufFd = 0x1;
 
-std::vector<roce::Port> select_rdma_ports(const PdTransferConfig& cfg, int device_id) {
+std::vector<roce::Port> select_rdma_ports(const model::PdTransferConfig& cfg, int device_id) {
     roce::PortDiscoveryOptions opts{};
     opts.device_id                = device_id;
     opts.hcas                     = cfg.rdma_hcas;
@@ -270,7 +271,7 @@ public:
         return 80;
     }
 
-    void configure(const PdTransferConfig& cfg) override {
+    void configure(const model::PdTransferConfig& cfg) override {
         std::lock_guard<std::mutex> lock(mu_);
         cfg_ = cfg;
     }
@@ -1026,7 +1027,7 @@ private:
     }
 
     mutable std::mutex mu_;
-    PdTransferConfig cfg_{};
+    model::PdTransferConfig cfg_{};
     std::vector<std::unique_ptr<RailDev>> rails_;
     std::uint64_t next_window_id_ = 1;
     std::uint64_t next_ticket_id_ = 1;
@@ -1423,7 +1424,7 @@ public:
         return 70;
     }
 
-    void configure(const PdTransferConfig& cfg) override { cfg_ = cfg; }
+    void configure(const model::PdTransferConfig& cfg) override { cfg_ = cfg; }
 
     std::size_t reserved_host_bytes() const noexcept override { return tx_.bytes + rx_.bytes; }
 
@@ -2222,7 +2223,7 @@ private:
         }
     }
 
-    PdTransferConfig cfg_{};
+    model::PdTransferConfig cfg_{};
     int device_{};
     PdStagingPool* pool_{};
     PinnedRingBuf tx_, rx_;

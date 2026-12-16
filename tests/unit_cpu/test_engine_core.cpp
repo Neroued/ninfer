@@ -6,6 +6,7 @@
 #include "ninfer/engine/engine.h"
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/error.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/text/grammar.h"
 
 #include <doctest.h>

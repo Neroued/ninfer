@@ -3,6 +3,7 @@
 #include <sys/eventfd.h>
 #include "ninfer/comm/transfer.h"
 #include "ninfer/core/log.h"
+#include "ninfer/model/pd_transfer.h"
 
 #if NINFER_HAS_GPU
 #    include <cuda_runtime_api.h>
@@ -487,7 +488,7 @@ public:
         return 10;
     }
 
-    void configure(const PdTransferConfig& cfg) override {
+    void configure(const model::PdTransferConfig& cfg) override {
         std::lock_guard<std::mutex> lock(mu_);
         cfg_ = cfg;
     }
@@ -1263,7 +1264,7 @@ private:
     std::deque<std::shared_ptr<InboundConn>> servers_;
     std::vector<std::thread> client_threads_, server_threads_;
     mutable std::mutex mu_;
-    PdTransferConfig cfg_{};
+    model::PdTransferConfig cfg_{};
     std::uint64_t next_window_id_ = 1;
     std::map<std::uint64_t, WindowRec> windows_;
     std::map<TransferPeerKey, std::shared_ptr<ClientPeerState>> peers_;

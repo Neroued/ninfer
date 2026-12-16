@@ -1,4 +1,5 @@
 #include "comm/transfer/staging_pool.h"
+#include "ninfer/model/pd_transfer.h"
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -24,7 +25,7 @@ PdStagingPool::DmaLane::~DmaLane() {
 PdStagingPool::DmaLane::~DmaLane() = default;
 #endif
 
-PdStagingPool::PdStagingPool(const PdTransferConfig& cfg, [[maybe_unused]] int device_id,
+PdStagingPool::PdStagingPool(const model::PdTransferConfig& cfg, [[maybe_unused]] int device_id,
                              [[maybe_unused]] bool uma) {
     if (cfg.staging_chunk_kb < 256 || cfg.staging_chunk_kb > 8192 ||
         cfg.max_concurrent_staged_lanes > 16)

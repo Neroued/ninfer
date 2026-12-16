@@ -2,6 +2,7 @@
 
 #include "ninfer/context/schema.h"
 #include "ninfer/context/types.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/core/small_vector.h"
 #include "ninfer/hash.h"

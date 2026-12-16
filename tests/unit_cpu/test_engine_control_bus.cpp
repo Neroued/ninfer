@@ -525,7 +525,7 @@ TEST_CASE("ControlBus wire codec round-trips full ContextStepPatch, CP patches, 
     w.token_offset            = 16;
     w.token_count             = 4;
     w.input_tokens            = {11, 22, 33, 44};
-    w.ple_token_ids           = {11, 22, 33, 44};
+    w.ngram_history_ids           = {11, 22, 33, 44};
     w.sampling.temperature    = 0.7f;
     w.sampling.stop_token_ids = {2, 999};
     w.multimodal_slices.push_back(decltype(w.multimodal_slices)::value_type{88, {16, 4}, 1, 2, 2, 0, 0, 0});
@@ -555,7 +555,7 @@ TEST_CASE("ControlBus wire codec round-trips full ContextStepPatch, CP patches, 
     const auto& dcmd = decoded.replica_commands[0];
     REQUIRE(dcmd.work.size() == 1);
     CHECK(dcmd.work[0].sampling.stop_token_ids == std::vector<TokenId>{2, 999});
-    CHECK(dcmd.work[0].ple_token_ids == std::vector<TokenId>{11, 22, 33, 44});
+    CHECK(dcmd.work[0].ngram_history_ids == std::vector<TokenId>{11, 22, 33, 44});
     REQUIRE(dcmd.work[0].multimodal_slices.size() == 1);
     CHECK(dcmd.work[0].multimodal_slices[0].media_handle == 88);
     CHECK(dcmd.work[0].mrope.enabled);

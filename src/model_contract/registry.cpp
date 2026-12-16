@@ -55,23 +55,23 @@ std::string_view speculative_kind_name(SpeculativeKind kind) noexcept {
     return "none";
 }
 
-PlePlacement parse_ple_placement(std::string_view text) {
-    if (text == "auto") return PlePlacement::Auto;
-    if (text == "device") return PlePlacement::Device;
-    if (text == "host") return PlePlacement::Host;
-    if (text == "disk") return PlePlacement::Disk;
-    throw std::invalid_argument("unknown ple_placement: " + std::string(text));
+NgramPlacement parse_ngram_placement(std::string_view text) {
+    if (text == "auto") return NgramPlacement::Auto;
+    if (text == "device") return NgramPlacement::Device;
+    if (text == "host") return NgramPlacement::Host;
+    if (text == "disk") return NgramPlacement::Disk;
+    throw std::invalid_argument("unknown ngram_placement: " + std::string(text));
 }
 
-std::string_view ple_placement_name(PlePlacement placement) noexcept {
+std::string_view ngram_placement_name(NgramPlacement placement) noexcept {
     switch (placement) {
-    case PlePlacement::Auto:
+    case NgramPlacement::Auto:
         return "auto";
-    case PlePlacement::Device:
+    case NgramPlacement::Device:
         return "device";
-    case PlePlacement::Host:
+    case NgramPlacement::Host:
         return "host";
-    case PlePlacement::Disk:
+    case NgramPlacement::Disk:
         return "disk";
     }
     return "unknown";

@@ -335,7 +335,7 @@ PlePlacementDecision resolve_ple_placement(const LookupParameters& params,
                            (staging_dev_bytes <= budget.device_available_for_ple);
 
     switch (budget.requested) {
-    case model::PlePlacement::Host:
+    case model::NgramPlacement::Host:
         if (budget.shared_physical_memory) {
             throw std::invalid_argument(
                 "Qwen4: --ple-placement host is unsupported on unified memory (UMA) devices; "
@@ -350,7 +350,7 @@ PlePlacementDecision resolve_ple_placement(const LookupParameters& params,
         }
         return make_host();
 
-    case model::PlePlacement::Device:
+    case model::NgramPlacement::Device:
         if (dev_total_bytes > budget.device_available_for_ple) {
             throw std::invalid_argument(
                 "Qwen4: --ple-placement device requires " +
@@ -360,10 +360,10 @@ PlePlacementDecision resolve_ple_placement(const LookupParameters& params,
         }
         return make_device();
 
-    case model::PlePlacement::Disk:
+    case model::NgramPlacement::Disk:
         return make_disk();
 
-    case model::PlePlacement::Auto:
+    case model::NgramPlacement::Auto:
         if (device_fits) { return make_device(); }
         if (host_fits) { return make_host(); }
         return make_disk();

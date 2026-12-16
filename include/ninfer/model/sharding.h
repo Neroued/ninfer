@@ -32,7 +32,6 @@ enum class StageRole : std::uint8_t {
     Draft,
     Vision,
     Mtp,
-    Ple,
 };
 
 enum class WeightOwnership : std::uint8_t {

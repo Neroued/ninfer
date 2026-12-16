@@ -955,11 +955,11 @@ TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
 TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement fail-fast") {
     const SyntheticArtifact synth{build_synthetic_qwen35(/*is_moe=*/false, /*dflash_v2=*/false)};
     for (const auto placement :
-         {model::PlePlacement::Device, model::PlePlacement::Host, model::PlePlacement::Disk}) {
+         {model::NgramPlacement::Device, model::NgramPlacement::Host, model::NgramPlacement::Disk}) {
         CAPTURE(placement);
         model::ModelLoadOptions opt{};
         opt.artifact_path = synth.path.string();
-        opt.ple_placement = placement;
+        opt.ngram_placement = placement;
         CHECK_THROWS_AS((void)models::qwen3_5::create_qwen3_5_instance(opt), std::invalid_argument);
     }
 }

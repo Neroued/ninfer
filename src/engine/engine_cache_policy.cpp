@@ -157,7 +157,16 @@ EngineCore::Impl::next_prefill_capture_token(const RequestRecord& req,
     return 0U;
 }
 
-void EngineCore::Impl::populate_ple_lookahead(const RequestRecord& req,
+void EngineCore::Impl::populate_ngram_ids(const RequestRecord& req, std::uint32_t begin,
+                                           std::uint32_t count, std::vector<TokenId>& ids) const {
+    const auto history = config.model_spec.ngram_history_tokens;
+    const auto available = std::min(begin, history);
+    ids.reserve(history + count);
+    ids.assign(history - available, TokenId{-1});
+    ids.insert(ids.end(), req.tokens.begin() + (begin - available), req.tokens.begin() + begin + count);
+}
+
+void EngineCore::Impl::populate_ngram_lookahead(const RequestRecord& req,
                                               model::SequenceStepWork& work) const {
     const auto begin  = work.token_offset + work.token_count;
     const bool replay = req.replay_tokens_pending != 0;
@@ -171,15 +180,10 @@ void EngineCore::Impl::populate_ple_lookahead(const RequestRecord& req,
     const auto end = begin + next.prefill_chunk(config.scheduler.max_prefill_tokens_per_step);
     if (begin >= end) return;
 
-    auto& hint        = work.ple_lookahead;
+    auto& hint        = work.ngram_lookahead;
     hint.token_offset = begin;
     hint.token_count  = end - begin;
-    // Every emitted row consumes at least one token, so only predecessor -2 can be absent.
-    hint.ple_token_ids.reserve(hint.token_count + 2);
-    if (begin == 1) hint.ple_token_ids.push_back(-1);
-    hint.ple_token_ids.insert(hint.ple_token_ids.end(),
-                              req.tokens.begin() + (begin > 1 ? begin - 2 : 0),
-                              req.tokens.begin() + end);
+    populate_ngram_ids(req, begin, hint.token_count, hint.token_ids);
 }
 
 std::optional<context::CheckpointTier>

@@ -34,13 +34,13 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
     runtime_desc.model_spec.sampling_defaults = common::parse_qwen_sampling_defaults(
         weights.resources.generation_config_json, weights.resources.tokenizer_config_json);
-    runtime_desc.model_spec.needs_ple_tokens              = model_cfg.text.ple.has_value();
+    runtime_desc.bind_ngram(model_cfg.text.ple ? 2U : 0U, config.ngram_placement);
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
     runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
     if (config.enable_graph && !offload_moe) {
         runtime_desc.model_spec.graph_buckets = common::select_qwen4_graph_buckets(
             config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
-            config.ple_placement, model_cfg.text.ple.has_value());
+            config.ngram_placement, model_cfg.text.ple.has_value());
     }
 
     runtime_desc.weight_arena_bytes              = weights.device_weight_bytes();
@@ -66,13 +66,6 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
         (rid.pp.size == 1U) && !(ple_driver != nullptr && ple_driver->is_host_ram());
     runtime_desc.kv_quant_name           = std::string(model::kv_quant_kind_name(config.kv_quant));
     runtime_desc.linear_state_dtype_name = (config.gdn_state_dtype == DType::BF16) ? "bf16" : "fp32";
-    runtime_desc.ple_placement_name      = !model_cfg.text.ple.has_value()
-                                               ? "none"
-                                               : (ple_placement == ple::ResolvedPlacement::Host
-                                                      ? "host"
-                                                      : (ple_placement == ple::ResolvedPlacement::Disk
-                                                             ? "disk"
-                                                             : "device"));
     runtime_desc.speculative_mode_name =
         runtime_desc.speculative_enabled
             ? std::string(model::speculative_kind_name(config.speculative))
@@ -107,7 +100,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup(const model::ModelWarmupOpti
     const auto graphs = common::plan_qwen4_graphs(
         {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
          runtime_desc.model_spec.graph_buckets, dev_ctx.properties()},
-        config.ple_placement, weights.owns_ple_layer);
+        config.ngram_placement, weights.owns_ple_layer);
 
     return common::run_graph_warmup(*this, opts, graphs);
 }
@@ -217,7 +210,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
                 w.token_offset     = 0U;
                 w.token_count      = tok_n;
                 w.input_tokens.assign(tok_n, 0);
-                if (has_ple) { w.ple_token_ids = {-1, -1}; }
+                if (has_ple) { w.ngram_history_ids = {-1, -1}; }
                 w.zero_init_state  = true;
                 w.src_state_offset = context::kInvalidByteOffset;
                 w.dst_state_offset = static_cast<std::uint64_t>(s) * state_stride;
@@ -256,7 +249,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
                 w.token_offset       = 4U;
                 w.token_count        = 1U;
                 w.input_tokens       = {0};
-                if (has_ple) { w.ple_token_ids = {0, 0}; }
+                if (has_ple) { w.ngram_history_ids = {0, 0}; }
                 w.use_gpu_prev_token = runtime_desc.enable_decode_overlap;
                 w.zero_init_state    = false;
                 w.src_state_offset   = static_cast<std::uint64_t>(s) * state_stride;

@@ -2029,7 +2029,7 @@ TEST_CASE("EngineCore sends the two raw tokens preceding each PLE work item") {
         cfg.topology                              = build_topology(ParallelConfig{});
         cfg.model_spec.context_schema             = make_kv_only_schema(4, 65536);
         cfg.model_spec.vocab_size                 = 512;
-        cfg.model_spec.needs_ple_tokens           = enabled;
+        cfg.model_spec.ngram_history_tokens       = enabled ? 2U : 0U;
         cfg.context_config.device_arena_bytes     = 8ULL * 1024 * 1024;
         cfg.scheduler.max_prefill_tokens_per_step = 4;
         cfg.enable_decode_overlap                 = false;
@@ -2065,10 +2065,10 @@ TEST_CASE("EngineCore sends the two raw tokens preceding each PLE work item") {
             CHECK(work.token_offset == offset);
             CHECK(work.use_gpu_prev_token == gpu_prev);
             if (!enabled) history.clear();
-            CHECK(work.ple_token_ids == history);
-            if (!enabled || kind != Kind::Prefill) CHECK(work.ple_lookahead.ple_token_ids.empty());
+            CHECK(work.ngram_history_ids == history);
+            if (!enabled || kind != Kind::Prefill) CHECK(work.ngram_lookahead.token_ids.empty());
             const auto decoded = decode_collective_envelope(encode_collective_envelope(env));
-            CHECK(decoded.replica_commands.at(0).work.at(0).ple_token_ids == history);
+            CHECK(decoded.replica_commands.at(0).work.at(0).ngram_history_ids == history);
         };
 
         {
@@ -2121,7 +2121,7 @@ TEST_CASE("Single-row PLE lookahead follows prefill, replay, checkpoint and visi
     EngineConfig cfg;
     cfg.model_spec.context_schema             = make_kv_only_schema(4, 4096);
     cfg.model_spec.vocab_size                 = 257;
-    cfg.model_spec.needs_ple_tokens           = true;
+    cfg.model_spec.ngram_history_tokens       = 2;
     cfg.context_config.device_arena_bytes     = 16 * kChunkBytes;
     cfg.scheduler.max_prefill_tokens_per_step = 8;
     cfg.enable_decode_overlap                 = false;
@@ -2140,7 +2140,7 @@ TEST_CASE("Single-row PLE lookahead follows prefill, replay, checkpoint and visi
         const auto& row = rows.front();
         REQUIRE(row.kind == SequenceWorkKind::Prefill);
         REQUIRE(row.token_offset + row.token_count == begin);
-        const auto& hint = row.ple_lookahead;
+        const auto& hint = row.ngram_lookahead;
         CHECK(hint.token_count == end - begin);
         std::vector<TokenId> expected;
         if (end > begin) {
@@ -2149,7 +2149,7 @@ TEST_CASE("Single-row PLE lookahead follows prefill, replay, checkpoint and visi
             for (auto pos = std::max(begin, 2U) - 2; pos < end; ++pos)
                 expected.push_back(100 + pos);
         }
-        CHECK(hint.ple_token_ids == expected);
+        CHECK(hint.token_ids == expected);
     };
 
     SUBCASE("A pending anchor is consumed, then only strictly future captures clip") {
@@ -2177,6 +2177,26 @@ TEST_CASE("Single-row PLE lookahead follows prefill, replay, checkpoint and visi
         check(0, 12, 20);
         REQUIRE(engine.tick(200));
         check(1, 20, 31);
+    }
+    SUBCASE("Four-gram history and lookahead pad all missing predecessors") {
+        cfg.scheduler.max_prefill_tokens_per_step = 1;
+        cfg.model_spec.ngram_history_tokens = 3;
+        EngineCore engine(cfg, backend);
+        (void)engine.submit(std::move(req));
+        const std::vector<std::vector<TokenId>> histories{
+            {-1, -1, -1}, {-1, -1, 100}, {-1, 100, 101}, {100, 101, 102}, {101, 102, 103}};
+        for (std::size_t i = 0; i < 4; ++i) {
+            REQUIRE(engine.tick(100 * (i + 1)));
+            const auto wire = encode_collective_envelope(backend.submitted_envelopes.at(i));
+            const auto env = decode_collective_envelope(wire);
+            const auto& row = env.replica_commands.at(0).work.at(0);
+            CHECK(row.token_offset == i);
+            CHECK(row.ngram_history_ids == histories[i]);
+            auto expected = histories[i + 1];
+            expected.push_back(static_cast<TokenId>(101 + i));
+            CHECK(row.ngram_lookahead.token_offset == i + 1);
+            CHECK(row.ngram_lookahead.token_ids == expected);
+        }
     }
     SUBCASE("The second token has only one predecessor") {
         cfg.scheduler.max_prefill_tokens_per_step = 1;
@@ -2232,7 +2252,7 @@ TEST_CASE("Single-row PLE lookahead follows prefill, replay, checkpoint and visi
         REQUIRE(engine.tick(100));
         const auto& rows = backend.submitted_envelopes.front().replica_commands.front().work;
         REQUIRE(rows.size() == 2);
-        for (const auto& row : rows) CHECK(row.ple_lookahead.ple_token_ids.empty());
+        for (const auto& row : rows) CHECK(row.ngram_lookahead.token_ids.empty());
     }
 }
 
@@ -4938,7 +4958,7 @@ TEST_CASE("Prefill and lookahead defer only costly distinct units near the end o
         cfg.model_spec.context_schema             = make_kv_only_schema(64, 4096);
         cfg.model_spec.vocab_size                 = 257;
         cfg.model_spec.max_context_tokens         = 16384;
-        cfg.model_spec.needs_ple_tokens           = true;
+        cfg.model_spec.ngram_history_tokens       = 2;
         cfg.context_config.device_arena_bytes     = 8ULL << 20;
         cfg.scheduler.max_prefill_tokens_per_step = budget;
         cfg.enable_prefix_cache                   = false;
@@ -4952,7 +4972,7 @@ TEST_CASE("Prefill and lookahead defer only costly distinct units near the end o
         const auto id = core.submit(std::move(spec));
         REQUIRE(core.tick(100));
         REQUIRE(backend.submitted_envelopes.size() == 1);
-        const auto& hint = backend.submitted_envelopes[0].replica_commands[0].work[0].ple_lookahead;
+        const auto& hint = backend.submitted_envelopes[0].replica_commands[0].work[0].ngram_lookahead;
         CHECK(hint.token_offset == budget);
         CHECK(hint.token_count == c.expected);
         REQUIRE(core.tick(200));

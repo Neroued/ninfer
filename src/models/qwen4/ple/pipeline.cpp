@@ -424,9 +424,9 @@ bool PleDriver::begin_ragged(std::uint32_t key, std::uint32_t total,
     return true;
 }
 
-bool PleDriver::prefetch(std::uint32_t origin, const model::PleLookaheadRange& hint) {
+bool PleDriver::prefetch(std::uint32_t origin, const model::NgramLookaheadRange& hint) {
     if (!handoff_ || !hint.token_count) return false;
-    const std::span<const TokenId> ids = hint.ple_token_ids;
+    const std::span<const TokenId> ids = hint.token_ids;
     const TokenTail tail{ids[0], ids[1]};
     auto* f = handoff_->begin(origin, 1, hint.token_count, {&tail, 1}, {}, {}, hint.token_offset);
     if (!f) return false;
@@ -440,7 +440,7 @@ bool PleDriver::try_claim(std::uint32_t key, const model::SequenceStepWork& row)
     auto* f = handoff_ ? handoff_->lookahead() : nullptr;
     if (!f) return false;
     if (row.kind != model::SequenceWorkKind::Prefill || row.token_offset != *f->lookahead_offset ||
-        row.token_count != f->tokens || !std::ranges::equal(row.ple_token_ids, f->tails.front()) ||
+        row.token_count != f->tokens || !std::ranges::equal(row.ngram_history_ids, f->tails.front()) ||
         !std::ranges::equal(row.input_tokens, f->ids())) {
         handoff_->cancel(*f);
         return false;

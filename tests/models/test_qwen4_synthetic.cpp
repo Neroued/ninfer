@@ -553,7 +553,7 @@ TEST_CASE("Qwen4 PLE placement policy follows physical memory boundaries across 
     // UMA rejects explicit Host fail-fast; Auto picks Device when headroom fits, else Disk.
     {
         ple::PlePlacementBudgetInput b{};
-        b.requested                   = model::PlePlacement::Host;
+        b.requested                   = model::NgramPlacement::Host;
         b.shared_physical_memory      = true;
         b.device_available_for_ple    = 1ULL << 30;
         b.node_host_available_bytes   = 1ULL << 30;
@@ -562,7 +562,7 @@ TEST_CASE("Qwen4 PLE placement policy follows physical memory boundaries across 
         CHECK_THROWS_AS((void)ple::resolve_ple_placement(ple_params, dev_sh, node_sh, b),
                         std::invalid_argument);
 
-        b.requested                = model::PlePlacement::Auto;
+        b.requested                = model::NgramPlacement::Auto;
         b.device_available_for_ple = 0; // Force fallback on UMA -> Disk (never Host!)
         const auto d_uma           = ple::resolve_ple_placement(ple_params, dev_sh, node_sh, b);
         CHECK(d_uma.placement == ple::ResolvedPlacement::Disk);
@@ -571,7 +571,7 @@ TEST_CASE("Qwen4 PLE placement policy follows physical memory boundaries across 
     // Discrete 8-GPU node: Auto falls back Device -> Host (1x node-shared, valid on world_size > 1!) -> Disk.
     {
         ple::PlePlacementBudgetInput b{};
-        b.requested                    = model::PlePlacement::Auto;
+        b.requested                    = model::NgramPlacement::Auto;
         b.shared_physical_memory       = false;
         b.offload_moe_experts          = true; // MoE offloaded -> Auto skips Device PLE
         b.device_available_for_ple     = 1ULL << 28;
@@ -885,11 +885,11 @@ TEST_CASE("Qwen4 PLE lookahead claims exact Host and Disk windows and retires st
     ple::PleDriver host(dev, table, kPleEos, 32);
     ple::PleDriver disk(dev, disk_table, kPleEos, 32);
 
-    const model::PleLookaheadRange hint{4, 6, {11, 19, 23, 29, 31, 37, 41, 43}};
+    const model::NgramLookaheadRange hint{4, 6, {11, 19, 23, 29, 31, 37, 41, 43}};
     model::SequenceStepWork row{};
     row.token_offset  = 4;
     row.token_count   = 6;
-    row.ple_token_ids = {11, 19};
+    row.ngram_history_ids = {11, 19};
     row.input_tokens  = {23, 29, 31, 37, 41, 43};
     const std::array<ple::TokenTail, 1> tails{{{11, 19}}};
     const std::array<std::uint32_t, 2> offsets{0, row.token_count};
@@ -944,10 +944,10 @@ TEST_CASE("Qwen4 PLE lookahead claims exact Host and Disk windows and retires st
                 other.input_tokens.pop_back();
                 break;
             case 2:
-                ++other.ple_token_ids.front();
+                ++other.ngram_history_ids.front();
                 break;
             case 3:
-                ++other.ple_token_ids.back();
+                ++other.ngram_history_ids.back();
                 break;
             case 4:
                 ++other.input_tokens.back();
@@ -1899,7 +1899,7 @@ TEST_CASE("Qwen4 step binding preserves all four page tables, twelve field range
     row.input_tokens     = {67};
     row.draft_tokens     = {68, 69};
     row.draft_budget     = 2;
-    row.ple_token_ids    = {12, 13};
+    row.ngram_history_ids    = {12, 13};
     row.table_row        = 3;
     row.src_state_offset = 2048;
     row.dst_state_offset = 4096;
@@ -3072,7 +3072,7 @@ model::ModelLoadOptions speculative_options(const TempArtifact& file) {
     opt.draft_tokens           = 3;
     opt.proposal_head          = model::ProposalHeadMode::Full;
     opt.enable_vision          = false;
-    opt.ple_placement          = model::PlePlacement::Device;
+    opt.ngram_placement          = model::NgramPlacement::Device;
     opt.memory.kv_cache_budget = std::size_t{64} << 20;
     return opt;
 }
@@ -3089,7 +3089,7 @@ model::StepCommand start_prompt(const model::ModelRuntimeDescriptor& desc, std::
         w.table_row             = row;
         w.token_count           = 4;
         w.input_tokens          = {5, 7, 11, 19};
-        w.ple_token_ids         = {-1, -1};
+        w.ngram_history_ids         = {-1, -1};
         w.zero_init_state       = true;
         w.dst_state_offset = row * align_up(desc.model_spec.context_schema.device_state_bytes, 256);
         w.sample           = true;
@@ -3108,7 +3108,7 @@ model::StepCommand verify_after_prompt(model::SequenceStepWork row, TokenId anch
     row.token_offset         = row.token_count;
     row.token_count          = 1;
     row.input_tokens         = {anchor};
-    row.ple_token_ids        = {11, 19};
+    row.ngram_history_ids        = {11, 19};
     row.zero_init_state      = false;
     row.src_state_offset     = row.dst_state_offset;
     row.draft_budget         = 3;
@@ -3254,7 +3254,7 @@ TEST_CASE("Qwen4 PP graph replay counts all licensed tokens only on counted comm
             for (TokenId tok : licensed) {
                 if (counted) expected.push_back(tok);
                 history.push_back(tok);
-                row.ple_token_ids = {row.ple_token_ids.back(), row.input_tokens.front()};
+                row.ngram_history_ids = {row.ngram_history_ids.back(), row.input_tokens.front()};
                 row.input_tokens  = {tok};
                 ++row.token_offset;
             }
@@ -3291,7 +3291,7 @@ TEST_CASE("Qwen4 restores public token counts for paired rows and interleaved fl
         w.input_tokens               = {prompt[row].generated_tokens.front()};
         w.token_offset               = 4;
         w.token_count                = 1;
-        w.ple_token_ids              = {11, 19};
+        w.ngram_history_ids              = {11, 19};
         w.zero_init_state            = false;
         w.src_state_offset           = w.dst_state_offset;
         w.reset_penalties            = true;
@@ -3316,7 +3316,7 @@ TEST_CASE("Qwen4 restores public token counts for paired rows and interleaved fl
         step.flight_slot = env.flight_slot = slot;
         step.mode                          = model::StepMode::Decode;
         auto& w                            = step.work.emplace_back(cmd.work[row]);
-        w.ple_token_ids                    = {19, w.input_tokens.front()};
+        w.ngram_history_ids                    = {19, w.input_tokens.front()};
         w.input_tokens                     = {pair[row].generated_tokens.front()};
         ++w.token_offset;
         w.own_generated_tokens(expected[row]);
@@ -3482,7 +3482,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
     const std::vector<TokenId> prompt{3, 17, 42, 7, 19, 101, 5, 88};
 
     for (const auto ple_mode :
-         {model::PlePlacement::Device, model::PlePlacement::Host, model::PlePlacement::Disk}) {
+         {model::NgramPlacement::Device, model::NgramPlacement::Host, model::NgramPlacement::Disk}) {
         CAPTURE(static_cast<int>(ple_mode));
         model::ModelLoadOptions opt{};
         opt.artifact_path          = f.path.string();
@@ -3493,10 +3493,10 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         opt.enable_graph           = true;
         opt.enable_decode_overlap  = true;
         opt.enable_vision          = false;
-        opt.ple_placement          = ple_mode;
+        opt.ngram_placement          = ple_mode;
         opt.memory.kv_cache_budget = std::size_t{64} << 20;
 
-        if (is_uma && ple_mode == model::PlePlacement::Host) {
+        if (is_uma && ple_mode == model::NgramPlacement::Host) {
             CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(opt)), std::invalid_argument);
             continue;
         }
@@ -3505,7 +3505,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         const auto& desc = inst->descriptor();
         CHECK(desc.architecture == "qwen4");
         CHECK(desc.frontend_family == "qwen");
-        CHECK(desc.model_spec.needs_ple_tokens);
+        CHECK(desc.model_spec.ngram_history_tokens == 2);
         // P0-09: public vocab domain is tokenizer size (262), strictly smaller than physical 512!
         CHECK(desc.model_spec.vocab_size == 262U);
         CHECK(desc.pd_layout.tracks.size() == 2U);
@@ -3519,7 +3519,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         const auto& ledger = inst->descriptor().memory_report;
         CHECK(ledger.post_warmup_reconciled);
         CHECK(ledger.node_media_cache_bytes == 0U);
-        CHECK((ledger.shared_node_host_bytes > 0U) == (ple_mode == model::PlePlacement::Host));
+        CHECK((ledger.shared_node_host_bytes > 0U) == (ple_mode == model::NgramPlacement::Host));
 
         const std::size_t st_stride =
             ((desc.model_spec.context_schema.device_state_bytes + 255U) / 256U) * 256U;
@@ -3536,8 +3536,8 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         chunk.table_row                 = 0U;
         chunk.token_count               = 4U;
         chunk.input_tokens.assign(prompt.begin(), prompt.begin() + 4);
-        chunk.ple_token_ids    = {-1, -1};
-        chunk.ple_lookahead    = {4U, 4U, {prompt.begin() + 2, prompt.end()}};
+        chunk.ngram_history_ids    = {-1, -1};
+        chunk.ngram_lookahead    = {4U, 4U, {prompt.begin() + 2, prompt.end()}};
         chunk.zero_init_state  = true;
         chunk.dst_state_offset = 0U;
         chunk.sample           = false;
@@ -3548,8 +3548,8 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         chunk.zero_init_state  = false;
         chunk.src_state_offset = 0U;
         chunk.token_offset     = 4U;
-        chunk.ple_token_ids    = {prompt[2], prompt[3]};
-        chunk.ple_lookahead    = {};
+        chunk.ngram_history_ids    = {prompt[2], prompt[3]};
+        chunk.ngram_lookahead    = {};
         chunk.input_tokens.assign(prompt.begin() + 4, prompt.end());
         chunk.sample                   = true;
         chunk.sampling.return_logprobs = true;
@@ -3578,7 +3578,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
             w.token_count        = 1U;
             w.use_gpu_prev_token = (step >= 1);
             if (!w.use_gpu_prev_token) { w.input_tokens = {seq_toks.back()}; }
-            w.ple_token_ids    = {seq_toks[pos - 2U], seq_toks[pos - 1U]};
+            w.ngram_history_ids    = {seq_toks[pos - 2U], seq_toks[pos - 1U]};
             w.zero_init_state  = false;
             w.src_state_offset = 0U;
             w.dst_state_offset = 0U;
@@ -3591,7 +3591,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
             seq_toks.push_back(dec_out[0].generated_tokens[0]);
         }
 
-        if (ple_mode == model::PlePlacement::Device) {
+        if (ple_mode == model::NgramPlacement::Device) {
             ref_tokens = seq_toks;
             ref_lp0    = pre_out[0].token_logprobs[0].logprob;
         } else {
@@ -3617,7 +3617,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
             w.token_offset     = pos;
             w.token_count      = 1U;
             w.input_tokens     = {seq_toks.back()};
-            w.ple_token_ids    = {seq_toks[pos - 2U], seq_toks[pos - 1U]};
+            w.ngram_history_ids    = {seq_toks[pos - 2U], seq_toks[pos - 1U]};
             w.src_state_offset = 0U;
             w.dst_state_offset = st_stride;
             w.sample           = true;
@@ -3642,7 +3642,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
             REQUIRE(gout.size() == 1U);
             REQUIRE(gout[0].generated_tokens.size() == 1U);
             CHECK(gout[0].generated_tokens[0] == 77);
-            if (ple_mode == model::PlePlacement::Host) {
+            if (ple_mode == model::NgramPlacement::Host) {
                 CHECK(inst->graph_body_hits() == hits + 1);
                 dec.step_id = 201U;
                 dec.split_head_decision = false;
@@ -3660,7 +3660,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         }
 
         // 4. Mid-flight InProgress cancel / teardown safety (for Host/Disk PLE).
-        if (ple_mode != model::PlePlacement::Device) {
+        if (ple_mode != model::NgramPlacement::Device) {
             model::StepCommand dec{};
             dec.step_id     = 250U;
             dec.flight_slot = 1U;
@@ -3673,7 +3673,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
             w.token_offset     = static_cast<std::uint32_t>(seq_toks.size() - 1U);
             w.token_count      = 1U;
             w.input_tokens     = {seq_toks.back()};
-            w.ple_token_ids    = {seq_toks[seq_toks.size() - 3U], seq_toks[seq_toks.size() - 2U]};
+            w.ngram_history_ids    = {seq_toks[seq_toks.size() - 3U], seq_toks[seq_toks.size() - 2U]};
             w.src_state_offset = 0U;
             w.dst_state_offset = 0U;
             w.sample           = true;
@@ -3694,9 +3694,9 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
     populate_full_qwen4_instance_artifact(f_spec.path, true, true, true, true);
 
     const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
-    const std::array<model::PlePlacement, 2> spec_ple_modes =
-        is_uma ? std::array{model::PlePlacement::Device, model::PlePlacement::Disk}
-               : std::array{model::PlePlacement::Device, model::PlePlacement::Host};
+    const std::array<model::NgramPlacement, 2> spec_ple_modes =
+        is_uma ? std::array{model::NgramPlacement::Device, model::NgramPlacement::Disk}
+               : std::array{model::NgramPlacement::Device, model::NgramPlacement::Host};
 
     // P1-08 / P2-05: Optimized proposal_head fails fast when artifact declares no proposal/head.
     {
@@ -3727,7 +3727,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
             opt.proposal_head          = model::ProposalHeadMode::Full;
             opt.enable_graph           = true;
             opt.enable_vision          = false;
-            opt.ple_placement          = ple_mode;
+            opt.ngram_placement          = ple_mode;
             opt.memory.kv_cache_budget = std::size_t{64} << 20;
 
             auto inst        = create_qwen4_instance(opt);
@@ -3766,7 +3766,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                 w.token_offset     = 0U;
                 w.token_count      = static_cast<std::uint32_t>(prompt.size());
                 w.input_tokens     = prompt;
-                w.ple_token_ids    = {-1, -1};
+                w.ngram_history_ids    = {-1, -1};
                 w.zero_init_state  = true;
                 w.src_state_offset = context::kInvalidByteOffset;
                 w.dst_state_offset = 0U;
@@ -3797,7 +3797,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                 w.token_offset     = 7U;
                 w.token_count      = 1U;
                 w.input_tokens     = {t7};
-                w.ple_token_ids    = {prompt[5], prompt[6]};
+                w.ngram_history_ids    = {prompt[5], prompt[6]};
                 w.zero_init_state  = false;
                 w.src_state_offset = 0U;
                 w.dst_state_offset = 2U * st_stride;
@@ -3865,7 +3865,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                     w.token_offset     = 8U;
                     w.token_count      = 1U;
                     w.input_tokens     = {t8};
-                    w.ple_token_ids    = {prompt[6], t7};
+                    w.ngram_history_ids    = {prompt[6], t7};
                     w.zero_init_state  = false;
                     w.src_state_offset = st_stride;
                     w.dst_state_offset = st_stride;
@@ -3891,7 +3891,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                     w.token_offset     = 7U;
                     w.token_count      = 1U;
                     w.input_tokens     = {t7};
-                    w.ple_token_ids    = {prompt[5], prompt[6]};
+                    w.ngram_history_ids    = {prompt[5], prompt[6]};
                     w.zero_init_state  = false;
                     w.src_state_offset = 0U;
                     w.dst_state_offset = 0U;
@@ -3916,7 +3916,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                     w.token_offset     = 8U;
                     w.token_count      = 1U;
                     w.input_tokens     = {t8};
-                    w.ple_token_ids    = {prompt[6], t7};
+                    w.ngram_history_ids    = {prompt[6], t7};
                     w.zero_init_state  = false;
                     w.src_state_offset = 0U;
                     w.dst_state_offset = 0U;
@@ -3945,7 +3945,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
                 w.token_offset     = 9U;
                 w.token_count      = 1U;
                 w.input_tokens     = {t8};
-                w.ple_token_ids    = {t7, t8};
+                w.ngram_history_ids    = {t7, t8};
                 w.zero_init_state  = false;
                 w.src_state_offset = 0U;
                 w.dst_state_offset = 0U;
@@ -3987,7 +3987,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
         opt.max_context_tokens     = 128U;
         opt.enable_graph           = true;
         opt.enable_vision          = false;
-        opt.ple_placement          = model::PlePlacement::Device;
+        opt.ngram_placement          = model::NgramPlacement::Device;
         opt.memory.kv_cache_budget = std::size_t{64} << 20;
         auto inst = create_qwen4_instance(opt);
         model::ModelWarmupOptions wopt{};
@@ -4008,7 +4008,7 @@ TEST_CASE("Qwen4 penalty rows rebuild from explicit generated_tokens without cou
     opt.max_context_tokens     = 128U;
     opt.enable_graph           = false;
     opt.enable_vision          = false;
-    opt.ple_placement          = model::PlePlacement::Device;
+    opt.ngram_placement          = model::NgramPlacement::Device;
     opt.memory.kv_cache_budget = std::size_t{64} << 20;
     auto inst    = create_qwen4_instance(opt);
     auto& backend = inst->execution_backend();
@@ -4049,7 +4049,7 @@ TEST_CASE("Qwen4 penalty rows rebuild from explicit generated_tokens without cou
         w.token_offset     = 0U;
         w.token_count      = 4U;
         w.input_tokens     = {5, 6, 7, 8};
-        w.ple_token_ids    = {-1, -1};
+        w.ngram_history_ids    = {-1, -1};
         w.zero_init_state  = true;
         w.dst_state_offset = 0U;
         w.sample           = true;
@@ -4069,7 +4069,7 @@ TEST_CASE("Qwen4 penalty rows rebuild from explicit generated_tokens without cou
         w.token_offset     = 4U;
         w.token_count      = 1U;
         w.input_tokens     = {tok};
-        w.ple_token_ids    = {7, 8};
+        w.ngram_history_ids    = {7, 8};
         w.zero_init_state  = false;
         w.src_state_offset = 0U;
         w.dst_state_offset = 0U;
@@ -4107,7 +4107,7 @@ TEST_CASE("Qwen4 penalty rows rebuild from explicit generated_tokens without cou
         w.token_offset     = 5U;
         w.token_count      = 1U;
         w.input_tokens     = {tok};
-        w.ple_token_ids    = {8, tok};
+        w.ngram_history_ids    = {8, tok};
         w.zero_init_state  = false;
         w.src_state_offset = 0U;
         w.dst_state_offset = 0U;

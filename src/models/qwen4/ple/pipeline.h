@@ -73,7 +73,7 @@ public:
     // Submit only into a spare slot. The originating step may cancel this prediction,
     // but its own retirement never depends on it. A single prefill/replay row can take
     // ownership before or after upload. Any other demand supersedes the prediction.
-    bool prefetch(std::uint32_t origin, const model::PleLookaheadRange& hint);
+    bool prefetch(std::uint32_t origin, const model::NgramLookaheadRange& hint);
     [[nodiscard]] bool try_claim(std::uint32_t flight_slot, const model::SequenceStepWork& row);
 
     // Append [count_per_row,B] (or a single [B] column), ordered after compute.

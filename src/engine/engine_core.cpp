@@ -1455,14 +1455,8 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     if (!req_cur.tokens.empty()) w_cur.input_tokens = {req_cur.tokens.back()};
                 }
                 w_cur.mrope = req_cur.mrope;
-                if (config.model_spec.needs_ple_tokens) {
-                    const auto tok_or_neg1 = [&](std::int64_t idx) -> TokenId {
-                        return (idx >= 0 && static_cast<std::size_t>(idx) < req_cur.tokens.size())
-                                   ? req_cur.tokens[static_cast<std::size_t>(idx)]
-                                   : TokenId{-1};
-                    };
-                    const auto pos      = static_cast<std::int64_t>(w_cur.token_offset);
-                    w_cur.ple_token_ids = {tok_or_neg1(pos - 2), tok_or_neg1(pos - 1)};
+                if (config.model_spec.ngram_history_tokens) {
+                    populate_ngram_ids(req_cur, w_cur.token_offset, 0, w_cur.ngram_history_ids);
                 }
 
                 ++wi;
@@ -1915,10 +1909,10 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     ++wi;
                 }
             }
-            if (config.model_spec.needs_ple_tokens && cmd.work.size() == 1 &&
+            if (config.model_spec.ngram_history_tokens && cmd.work.size() == 1 &&
                 cmd.work.front().kind == model::SequenceWorkKind::Prefill) {
                 auto& work = cmd.work.front();
-                populate_ple_lookahead(requests.at(work.request_id), work);
+                populate_ngram_lookahead(requests.at(work.request_id), work);
             }
             if (rep.cp_stores.size() > 1 && !cmd.cp_context_patches.empty()) {
                 cmd.cp_context_patches[0] = cmd.context_patch;

@@ -3,6 +3,7 @@
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
 #include "common/memory_setup.h"
+#include "qwen4/ple/parameters.h"
 #include "ninfer/core/memory_planner.h"
 #include "ninfer/core/file.h"
 #include "ninfer/core/layout.h"
@@ -654,7 +655,7 @@ TEST_CASE("Limited executable budgets retain the full grid with eager light head
         CHECK(buckets == make_fine_graph_buckets(batch));
         const GraphCaptureInputs in{cfg, topo, 40, true, buckets, device};
         for (const auto& plan :
-             {plan_qwen35_graphs(in), plan_qwen4_graphs(in, model::PlePlacement::Device, false)}) {
+             {plan_qwen35_graphs(in), plan_qwen4_graphs(in, model::NgramPlacement::Device, false)}) {
             CHECK(total_planned_graphs(plan.memory) == graphs);
             CHECK(estimate_graph_driver_reserve(plan.memory) ==
                   graphs * device.min_graph_executable_bytes);
@@ -671,12 +672,12 @@ TEST_CASE("Inline and asynchronous embedding graph costs match the execution pat
     const auto topo = model::build_topology(cfg.parallel);
 
     struct Case {
-        model::PlePlacement placement;
+        model::NgramPlacement placement;
         std::uint32_t batch, drafts;
         bool eager;
         std::uint32_t heavy, light;
     };
-    using enum model::PlePlacement;
+    using enum model::NgramPlacement;
     for (const Case& c : {Case{Host, 8, 0, false, 15, 0}, Case{Host, 16, 7, false, 41, 30},
                           Case{Disk, 8, 0, false, 10, 10}, Case{Host, 65, 0, false, 41, 2},
                           Case{Host, 8, 0, true, 5, 0}, Case{Disk, 16, 7, true, 34, 10}}) {
@@ -727,7 +728,7 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
     constexpr std::array buckets{1U, 10U};
     const GraphCaptureInputs in{cfg, topo, 64U, true, buckets};
     const auto hybrid   = plan_qwen35_graphs(in);
-    const auto resident = plan_qwen4_graphs(in, model::PlePlacement::Device, false);
+    const auto resident = plan_qwen4_graphs(in, model::NgramPlacement::Device, false);
     for (const auto* plan : {&hybrid, &resident}) {
         REQUIRE(plan->batches.size() == 5U);
         for (const auto& [bucket, width] :
@@ -773,13 +774,13 @@ TEST_CASE("Graph plans distinguish padded drafts, fixed-address PLE bodies and s
     cfg.speculative  = model::SpeculativeKind::DFlash;
     cfg.draft_tokens = 3U;
     CHECK(plan_qwen35_graphs(in).memory.full_trunk_graphs == 3U);
-    const auto disk = plan_qwen4_graphs(in, model::PlePlacement::Disk, true);
+    const auto disk = plan_qwen4_graphs(in, model::NgramPlacement::Disk, true);
     REQUIRE(disk.batches.size() == 3U);
     CHECK(std::ranges::count_if(disk.batches, [](const auto& b) { return b.verify_width == 4U; }) ==
           1);
     CHECK(disk.memory.full_trunk_graphs == 6U);
     CHECK(disk.memory.lightweight_head_graphs == 8U);
-    const auto host = plan_qwen4_graphs(in, model::PlePlacement::Host, true);
+    const auto host = plan_qwen4_graphs(in, model::NgramPlacement::Host, true);
     CHECK(host.memory.full_trunk_graphs == 7U);
     CHECK(host.memory.lightweight_head_graphs == 6U);
     CHECK(std::ranges::count_if(host.batches, [](const auto& b) { return b.fused_masked; }) == 1);
@@ -789,9 +790,32 @@ TEST_CASE("Graph plans distinguish padded drafts, fixed-address PLE bodies and s
     const auto offload           = plan_qwen35_graphs(in);
     CHECK(offload.memory.segmented_layer_graphs == 96U);
     CHECK(offload.memory.lightweight_head_graphs == 6U); // eager offloaded MTP proposal
-    CHECK(plan_qwen4_graphs(in, model::PlePlacement::Device, false).batches.empty());
+    CHECK(plan_qwen4_graphs(in, model::NgramPlacement::Device, false).batches.empty());
     cfg.enable_graph = false;
     CHECK(estimate_graph_driver_reserve(plan_qwen35_graphs(in).memory) == 0U);
+}
+
+TEST_CASE("Non-table pipeline ranks publish the agreed ngram placement") {
+    namespace q4 = models::qwen4;
+    model::ModelLoadOptions cfg;
+    cfg.parallel.pp_size = 2;
+    cfg.rank = 1;
+    const auto topo = model::build_topology(cfg.parallel);
+    q4::TextConfig text;
+    text.num_hidden_layers = 2;
+    text.ple.emplace().layer = 0;
+    using Placement = q4::ple::ResolvedPlacement;
+    for (auto owner : {Placement::Host, Placement::Disk}) {
+        const auto agreed = q4::ple::sync_ple_placement_across_stage(
+            [owner](auto, auto, auto, std::span<const std::byte> local, auto) {
+                CHECK(local.front() == std::byte{0});
+                return std::vector<std::vector<std::byte>>{{static_cast<std::byte>(owner)}, {local.front()}};
+            }, topo, cfg.rank, text, Placement::Device);
+        cfg.ngram_placement = static_cast<model::NgramPlacement>(agreed);
+        model::ModelRuntimeDescriptor desc;
+        desc.bind_ngram(2, cfg.ngram_placement);
+        CHECK(desc.ngram_placement_name == (owner == Placement::Host ? "host" : "disk"));
+    }
 }
 
 TEST_CASE("Graph reservations follow replica domains and pipeline stage ownership") {
@@ -820,10 +844,10 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     cfg.parallel.pp_size = 2U;
     const auto pipeline  = model::build_topology(cfg.parallel);
     const auto prefix =
-        plan_qwen4_graphs({cfg, pipeline, 16U, false, buckets}, model::PlePlacement::Disk, true);
+        plan_qwen4_graphs({cfg, pipeline, 16U, false, buckets}, model::NgramPlacement::Disk, true);
     cfg.rank             = 1U;
     const auto head =
-        plan_qwen4_graphs({cfg, pipeline, 16U, true, buckets}, model::PlePlacement::Disk, false);
+        plan_qwen4_graphs({cfg, pipeline, 16U, true, buckets}, model::NgramPlacement::Disk, false);
     CHECK(prefix.batches.size() == head.batches.size());
     CHECK(prefix.memory.full_trunk_graphs == 4U);
     CHECK(head.memory.full_trunk_graphs == 2U);

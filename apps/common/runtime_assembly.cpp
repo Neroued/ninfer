@@ -381,7 +381,7 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     if (arg == "--ple-placement") {
-        opt.ple_placement = model::parse_ple_placement(next());
+        opt.ngram_placement = model::parse_ngram_placement(next());
         return true;
     }
     if (arg == "--vision") {
@@ -735,7 +735,7 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                 model::parse_proposal_head_mode(mt.string_or("proposal_head", "optimized"));
         }
         if (mt.contains("ple_placement")) {
-            o.ple_placement = model::parse_ple_placement(mt.string_or("ple_placement", "auto"));
+            o.ngram_placement = model::parse_ngram_placement(mt.string_or("ple_placement", "auto"));
         }
         if (mt.contains("vision")) { o.enable_vision = mt.bool_or("vision", o.enable_vision); }
         if (mt.contains("comm_backend")) {

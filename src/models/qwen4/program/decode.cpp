@@ -17,8 +17,8 @@ std::vector<ple::TokenTail> build_batched_ple_tails(std::span<const model::Seque
                                                     std::int32_t B) {
     std::vector<ple::TokenTail> tails(static_cast<std::size_t>(B), ple::TokenTail{-1, -1});
     for (std::size_t i = 0; i < rows.size() && i < tails.size(); ++i) {
-        if (rows[i].ple_token_ids.size() == 2U) {
-            tails[i] = {rows[i].ple_token_ids[0], rows[i].ple_token_ids[1]};
+        if (rows[i].ngram_history_ids.size() == 2U) {
+            tails[i] = {rows[i].ngram_history_ids[0], rows[i].ngram_history_ids[1]};
         }
     }
     return tails;
@@ -1049,8 +1049,8 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         // Demand DMA is already ordered before the suffix. Start the next lookup on
         // the worker even for short Host windows, including after slot backpressure.
         for (const auto& row : cmd.work) {
-            if (row.ple_lookahead.token_count && row.seq_id % rid.adp.size == rid.adp.rank) {
-                st.ple_driver->prefetch(ctx.flight_slot, row.ple_lookahead);
+            if (row.ngram_lookahead.token_count && row.seq_id % rid.adp.size == rid.adp.rank) {
+                st.ple_driver->prefetch(ctx.flight_slot, row.ngram_lookahead);
                 break;
             }
         }

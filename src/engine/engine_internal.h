@@ -354,7 +354,9 @@ struct EngineCore::Impl {
     count_envelope_pending_decisions(const model::CollectiveEnvelope& env) const noexcept;
     [[nodiscard]] bool
     envelope_will_pause_for_decision(const model::CollectiveEnvelope& env) const noexcept;
-    void populate_ple_lookahead(const RequestRecord& req,
+    void populate_ngram_ids(const RequestRecord& req, std::uint32_t begin,
+                            std::uint32_t count, std::vector<TokenId>& ids) const;
+    void populate_ngram_lookahead(const RequestRecord& req,
                                 model::SequenceStepWork& work) const;
     bool launch_maintenance(std::uint64_t now_ns);
     bool try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill = nullptr);

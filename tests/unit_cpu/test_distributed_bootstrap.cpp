@@ -848,17 +848,17 @@ numa_nodes = [0, 0, 0, 0, 1, 1, 1, 1]
 }
 
 TEST_CASE("WorkerRuntimeSpec v6 and worker CLI preserve proposal head and PLE placement") {
-    using model::PlePlacement;
+    using model::NgramPlacement;
     using model::ProposalHeadMode;
     WorkerRuntimeSpec spec{};
     for (const auto head : {ProposalHeadMode::Optimized, ProposalHeadMode::Full}) {
         for (const auto placement :
-             {PlePlacement::Auto, PlePlacement::Device, PlePlacement::Host, PlePlacement::Disk}) {
+             {NgramPlacement::Auto, NgramPlacement::Device, NgramPlacement::Host, NgramPlacement::Disk}) {
             spec.model_options.proposal_head = head;
-            spec.model_options.ple_placement = placement;
+            spec.model_options.ngram_placement = placement;
             const auto decoded = decode_worker_runtime_spec(encode_worker_runtime_spec(spec));
             CHECK(decoded.model_options.proposal_head == head);
-            CHECK(decoded.model_options.ple_placement == placement);
+            CHECK(decoded.model_options.ngram_placement == placement);
 
             const auto args =
                 build_worker_model_args(decoded.model_options, "127.0.0.1", 1234, 5000);
@@ -869,7 +869,7 @@ TEST_CASE("WorkerRuntimeSpec v6 and worker CLI preserve proposal head and PLE pl
                 CHECK(*(it + 1) == expected);
             };
             check_flag("--proposal-head", model::proposal_head_mode_name(head));
-            check_flag("--ple-placement", model::ple_placement_name(placement));
+            check_flag("--ple-placement", model::ngram_placement_name(placement));
         }
     }
 
@@ -886,7 +886,7 @@ TEST_CASE("WorkerRuntimeSpec v6 and worker CLI preserve proposal head and PLE pl
     bytes                            = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
     spec.model_options.proposal_head = ProposalHeadMode::Optimized;
-    spec.model_options.ple_placement = static_cast<PlePlacement>(4);
+    spec.model_options.ngram_placement = static_cast<NgramPlacement>(4);
     bytes                            = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
 }

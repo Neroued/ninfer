@@ -3,7 +3,7 @@ schema_version: 1
 targets:
   qwen38fn:
     protocol: openai_chat
-    base_url: http://192.168.1.51:18080/v1
+    base_url: http://127.0.0.1:18080/v1
     model: qwen3.8-flash-next
     max_concurrency: 8
     request:

@@ -22,8 +22,6 @@ targets:
       retry_interval_seconds: 10
 
 suites:
-  # Run with --no-vision --kv-dtype fp8 --swa-kv-dtype bf16 --spec dspark --draft-tokens 7
-  # --proposal-head main --max-context 131072 --max-concurrency 8 --thinking-budget none
   ifbench:
     jobs:
       - id: ifbench
@@ -48,8 +46,6 @@ suites:
           judge_strategy: rule
           dataset_hub: modelscope
 
-  # Run with --no-vision --kv-dtype fp8 --swa-kv-dtype bf16 --spec dspark --draft-tokens 7
-  # --proposal-head main --max-context 196608 --max-concurrency 8 --thinking-budget 131072
   gpqa_diamond:
     jobs:
       - id: gpqa_diamond
@@ -69,9 +65,6 @@ suites:
             min_p: 0.0
         backend_args: *backend
 
-  # Run with --vision --vision-memory-budget 1GiB --kv-dtype fp8 --swa-kv-dtype bf16
-  # --spec dspark --draft-tokens 7 --proposal-head main --max-context 163840
-  # --max-concurrency 8 --thinking-budget 98304
   mmmu_pro:
     jobs:
       - id: mmmu_pro
@@ -88,8 +81,6 @@ suites:
             extra_params:
               dataset_format: standard (10 options)
 
-  # Run with --no-vision --kv-dtype fp8 --swa-kv-dtype bf16 --spec none
-  # --max-context 589824 --max-concurrency 1 --thinking-budget 49152 --no-prefix-reuse
   openai_mrcr:
     jobs:
       - id: openai_mrcr

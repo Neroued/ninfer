@@ -7,12 +7,12 @@ ninfer 是面向单机、集群和超节点的多硬件 C++20 推理引擎。架
 | 层 | 目录与职责 |
 | --- | --- |
 | L1 硬件基础 | `src/ops/` 算子、`src/comm/` 通信 |
-| L2 模型 | `src/models/` 模型实现、`src/artifact/` 模型产物读取、`src/model/` 拓扑与分片契约 |
+| L2 模型 | `src/models/` 模型实现、`src/artifact/` 模型产物读取、`src/model_contract/` 拓扑与分片契约 |
 | L3 上下文存储 | `src/context/` 统一多态上下文存储（Paged / Sliding / Linear / Checkpoint / Tiering） |
-| L4 实时引擎 | `src/engine/` 双通道调度、FlightWindow、Recompute 抢占、PD 协调与 SHM 控制面 |
-| L5 服务与集群 | `src/{net,protocol,frontends,router,serve,router_service}/` 异步网络与多路复用、OpenAI/Anthropic 协议、纯文本前端、联合代价路由与服务编排 |
+| L4 实时引擎 | `src/engine/` 双通道调度、FlightWindow、Recompute 抢占、PD 协调，`src/distributed/` 负责分布式执行与部署 |
+| L5 服务与集群 | `src/{net,protocol,frontends,router,serve}/` 异步网络与多路复用、OpenAI/Anthropic 协议、纯文本前端、联合代价路由与服务编排 |
 
-`include/ninfer/` 存放对外公开头文件（零第三方依赖泄露），`src/{core,text}/` 提供基础与文本模块，`apps/` 提供 `ninfer-serve` 与纯 CPU `ninfer-router` 可执行入口，`tests/` 存放纯 CPU 确定性单测与端到端仿真测试。
+`include/ninfer/` 存放对外公开头文件（零第三方依赖泄露），`src/{core,text}/` 提供基础与文本模块，`apps/` 提供服务、路由、工作进程与引擎基准入口，`tests/` 存放 CPU、设备、模型与算子测试。
 
 ## CPU 构建与测试
 
@@ -24,6 +24,38 @@ cmake --build --preset cpu-only-debug
 ctest --preset cpu-only-debug --output-on-failure
 ```
 
-构建输出位于 `build/cpu-only-debug/`，包含 `apps/ninfer-serve`、`apps/ninfer-router` 及测试套件 `unit_cpu`。另有 `cpu-only-release` 与 `cpu-only-asan` 预设。`unit_cpu` 覆盖基础设施、文本/模板/约束解码、多态上下文存储、6 轴拓扑与分片、确定性 L4 引擎与 SHM 控制总线、异步 HTTP/1.1 与 12B Mux、OpenAI/Anthropic 协议、纯 CPU 文本前端、联合代价路由器及本地环回 PD 分离与故障注入端到端测试。
+CPU 构建在 `build/cpu-only-debug/apps/` 生成 `ninfer-router` 与 `ninfer-worker`。可通过 `cmake --build --preset cpu-only-debug --target ninfer-router` 单独构建路由器。另有 `cpu-only-release` 与 `cpu-only-asan` 预设。
+
+`tests/unit_cpu/` 下的测试由 CTest 分别运行，覆盖基础设施、文本与约束解码、上下文存储、拓扑与分片、实时引擎、HTTP 与 Mux、服务协议、路由和本地环回故障注入。
+
+## 设备构建与启动配置
+
+`ninfer-serve` 和 `ninfer-bench` 需要设备后端。以 RTX 5090 为例，安装 CUDA 工具链并将 `MODEL_PATH` 设为所选 v3 产物路径后，可构建并检查服务配置。
+
+```bash
+cmake --preset rtx5090-release
+cmake --build --preset rtx5090-release
+build/rtx5090-release/apps/ninfer-serve --artifact "$MODEL_PATH" --dry-run \
+  --kv-quant fp8 --linear-state-dtype fp32 --ngram-placement auto \
+  --graph 1 --warmup 1 --prefix-cache 1 --speculative none
+```
+
+用 `--config` 指定 TOML 文件，显式命令行参数覆盖对应配置。布尔开关接受 `0`、`1`、`true`、`false`，TOML 使用原生布尔值。
+
+| 命令行 | TOML | 含义 |
+| --- | --- | --- |
+| `--host`、`--port` | `[server]` 下的 `host`、`port` | HTTP 监听地址和端口 |
+| `--linear-state-dtype` | `[model].linear_state_dtype` | 线性注意力状态精度，取 `fp32` 或 `bf16`，也接受全大写 |
+| `--ngram-placement` | `[model].ngram_placement` | 静态查表位置，取 `auto`、`device`、`host` 或 `disk` |
+| `--speculative`、`--proposal-head` | `[model]` 下的 `speculative`、`proposal_head` | 投机模式 `none`、`mtp`、`dflash` 与草稿头 `dedicated`、`main` |
+| `--graph`、`--warmup`、`--prefix-cache` | `[engine]` 下的 `graph`、`warmup`、`prefix_cache` | 图执行、模型启动预热和前缀缓存 |
+| `--device-memory-budget`、`--vision-memory-budget` | `[memory]` 下的 `device_memory_budget`、`vision_memory_budget` | 进程设备内存上限与视觉内存预算 |
+| `--rdma-hcas` | `[pd].rdma_hcas` | 命令行用逗号分隔设备名，PD 配置使用字符串数组 |
+
+部署配置中 `[node_defaults]` 和 `[[nodes]]` 的 `rdma_hcas` 是逗号分隔的字符串。节点显式 `env` 中的 `NINFER_RDMA_HCAS` 优先于该字符串。PD 传输优先使用显式设备列表。
+
+`ninfer-bench` 的 `--warmup-rounds` 设置每个测量点的未计时轮数，`--warmup` 控制模型启动预热。详见[基准工具与统计口径](tools/bench/README.md)。
+
+转换带草稿头的模型时，`indexed` 域需要通过 `--ranking` 指定按词表排列的 int64 频次文件。`full` 域保留全部词表行，无需频次文件。
 
 项目采用 [Apache License 2.0](LICENSE)。

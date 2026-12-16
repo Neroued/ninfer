@@ -15,7 +15,7 @@ import torch
 from .official_recipes import RECIPES
 from .methods import SOURCE_CACHE_BYTES
 from .pipeline import convert
-from .proposal import DEFAULT_RANKING, add_official_proposal
+from .proposal import add_official_proposal
 from .glm5next import build_model as build_glm5next
 from .inkling2 import build_model as build_inkling2
 from .qwen3_5 import build_model as build_qwen3_5
@@ -142,10 +142,14 @@ def main(argv=None):
     parser.add_argument(
         "--proposal",
         action="store_true",
-        help="include the architecture's optimized proposal head",
+        help="include the architecture's dedicated proposal head",
     )
     parser.add_argument("--proposal-rows", type=int, default=131072)
-    parser.add_argument("--ranking", type=Path, default=DEFAULT_RANKING)
+    parser.add_argument(
+        "--ranking",
+        type=Path,
+        help="int64 vocabulary counts required for indexed proposals, unused for full proposals",
+    )
     parser.add_argument("--name", help="public instance name saved in metadata")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
@@ -255,6 +259,7 @@ def main(argv=None):
             provenance["override"] = args.override
         if (
             args.proposal
+            and args.ranking is not None
             and model.components["text"]["proposal"]["domain"] == "indexed"
         ):
             provenance["ranking"] = str(args.ranking)

@@ -157,36 +157,18 @@ EngineCore::Impl::next_prefill_capture_token(const RequestRecord& req,
     return 0U;
 }
 
-void EngineCore::Impl::populate_ple_lookahead(const ReplicaState& rep, const RequestRecord& req,
+void EngineCore::Impl::populate_ple_lookahead(const RequestRecord& req,
                                               model::SequenceStepWork& work) const {
     const auto begin  = work.token_offset + work.token_count;
     const bool replay = req.replay_tokens_pending != 0;
     const auto limit  = replay ? req.kv_computed_tokens : req.prompt_len;
     if (begin >= limit) return;
-    auto end = begin + std::min(limit - begin, config.scheduler.max_prefill_tokens_per_step);
-    if (!replay) {
-        // The plan already spaces sparse captures from each reserved anchor. Skip the
-        // current frontier even when publication is still waiting for this flight.
-        const auto capture = next_prefill_capture_token(req, begin);
-        if (capture) end = std::min(end, capture);
-    }
-    if (config.model_spec.vision_window_tokens && !req.multimodal_slices.empty()) {
-        // Project just this row's consumed references. Shared keys remain charged until
-        // the last user retires. The live reservation table changes only at commit.
-        auto pins      = rep.active_vision_pins;
-        auto available = config.model_spec.vision_window_tokens - rep.active_vision_tokens;
-        for (const auto& [idx, key] : req.pinned_vision_slices) {
-            const auto& slice = req.multimodal_slices[idx];
-            if (slice.token_position + slice.token_count > begin) continue;
-            const auto pin = pins.find(key);
-            if (--pin->second.refcount == 0) {
-                available += pin->second.aligned_tokens;
-                pins.erase(pin);
-            }
-        }
-        FlatSet<Hash128> reserved;
-        end = limit_vision_window(req, begin, end, pins, reserved, available);
-    }
+    SchedulableSeq next;
+    next.computed_tokens    = begin;
+    next.total_tokens       = limit;
+    next.next_capture_token = replay ? 0 : next_prefill_capture_token(req, begin);
+    next.multimodal_slices  = req.multimodal_slices;
+    const auto end = begin + next.prefill_chunk(config.scheduler.max_prefill_tokens_per_step);
     if (begin >= end) return;
 
     auto& hint        = work.ple_lookahead;

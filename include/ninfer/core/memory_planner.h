@@ -46,7 +46,7 @@ struct MemoryPolicyConfig {
     // Stage-0 Vision GPU budget (0 = physical auto-sizing within remaining GPU budget).
     std::size_t vision_memory_budget = 0;
 
-    // Rank-0 CPU media preprocess LRU cache (default 512 MiB; 0 = off).
+    // Rank-0 CPU media preprocess LRU cache (auto 512 MiB discrete, 0 unified or text-only).
     std::optional<std::size_t> media_cache_bytes{};
 
     // Validates orthogonality & range invariants; throws std::invalid_argument on conflict.

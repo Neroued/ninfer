@@ -37,18 +37,6 @@ inline constexpr std::size_t kMaxCompletedHistory = 4096;
     return (tokens + block_tokens - 1U) / block_tokens;
 }
 
-[[nodiscard]] inline std::uint32_t align_vision_tokens(std::uint32_t tokens,
-                                                       std::uint32_t block_tokens) noexcept {
-    if (tokens == 0) return 0;
-    const std::uint32_t bt = std::max<std::uint32_t>(1U, block_tokens);
-    return ((tokens + bt - 1U) / bt) * bt;
-}
-
-[[nodiscard]] inline Hash128 slice_vision_key(const model::MultimodalSliceRef& sl) noexcept {
-    if (sl.cache_key.lo != 0 || sl.cache_key.hi != 0) return sl.cache_key;
-    return Hash128{sl.media_handle, static_cast<std::uint64_t>(sl.temporal_index)};
-}
-
 [[nodiscard]] inline bool is_eos_token(TokenId tok, const model::ModelSpec& spec,
                                        const model::SamplingConfig& sampling,
                                        std::uint32_t generated_before = UINT32_MAX) noexcept {
@@ -117,7 +105,6 @@ struct EngineCore::Impl {
         std::vector<model::MultimodalSliceRef> multimodal_slices;
         std::vector<SemanticCacheBoundary> semantic_boundaries;
         std::optional<std::uint32_t> rewrite_recovery_frontier;
-        FlatMap<std::size_t, Hash128> pinned_vision_slices;
         model::MRopeDelta mrope{};
         std::shared_ptr<void> multimodal_host_guard{};
         std::shared_ptr<void> vision_replay_guard{};
@@ -211,10 +198,6 @@ struct EngineCore::Impl {
     };
 
     struct ReplicaState {
-        struct ActiveVisionPin {
-            std::uint32_t refcount       = 0;
-            std::uint32_t aligned_tokens = 0;
-        };
         ReplicaState()                                   = default;
         ReplicaState(const ReplicaState&)                = delete;
         ReplicaState& operator=(const ReplicaState&)     = delete;
@@ -231,9 +214,6 @@ struct EngineCore::Impl {
         std::deque<model::RequestId> pending_queue;
         std::vector<model::RequestId> promoting_ids;
         std::vector<model::RequestId> active_ids;
-        FlatMap<Hash128, ActiveVisionPin> active_vision_pins;
-        std::uint32_t active_vision_tokens = 0;
-        std::vector<Hash128> pending_vision_releases;
         bool prefill_frozen                = false;
 
         // Per-replica Host Tier async state:
@@ -353,23 +333,12 @@ struct EngineCore::Impl {
     count_envelope_pending_decisions(const model::CollectiveEnvelope& env) const noexcept;
     [[nodiscard]] bool
     envelope_will_pause_for_decision(const model::CollectiveEnvelope& env) const noexcept;
-    [[nodiscard]] std::uint32_t
-    limit_vision_window(const RequestRecord& req, std::uint32_t begin, std::uint32_t end,
-                        const FlatMap<Hash128, ReplicaState::ActiveVisionPin>& pins,
-                        FlatSet<Hash128>& reserved, std::uint32_t& available) const;
-    void populate_ple_lookahead(const ReplicaState& rep, const RequestRecord& req,
+    void populate_ple_lookahead(const RequestRecord& req,
                                 model::SequenceStepWork& work) const;
-    void fit_vision_window(const ReplicaState& rep, ReplicaOffer& offer) const;
     bool launch_maintenance(std::uint64_t now_ns);
     bool try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill = nullptr);
 
-    // Admission, vision pins, preemption & promoting (engine_admission.cpp):
-    void release_req_vision_slice(ReplicaState& rep, RequestRecord& req, std::size_t slice_idx,
-                                  bool emit_release);
-    void release_all_req_vision_pins(ReplicaState& rep, RequestRecord& req,
-                                     bool emit_release = true);
-    void release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req,
-                                          std::uint32_t through);
+    // Admission, preemption & promoting (engine_admission.cpp):
     void rollback_growth(ReplicaState& rep, RequestRecord& req, model::StepCommand* cmd = nullptr);
     enum class TailAllocation { Ready, Deferred, Exhausted };
     TailAllocation ensure_tail_blocks(ReplicaState& rep, RequestRecord& req,

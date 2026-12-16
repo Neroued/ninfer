@@ -82,14 +82,15 @@ TEST_CASE("Optional pools on unified memory preserve runtime initialization and 
     CHECK(planner.plan_auto_expert_cache(snapshot, 8192 * MiB, 128 * MiB, graphs, 4 * MiB) == available);
 }
 
-TEST_CASE("plan_vision_pool_capacity physical auto-sizing, tight VRAM shrink, and explicit budget") {
+TEST_CASE(
+    "plan_vision_pool_capacity physical auto-sizing, tight VRAM shrink, and explicit budget") {
     // Synthetic linear encoder workspace: 64 KiB per feature
     auto query_ws = [](std::uint32_t f) -> std::size_t {
         return static_cast<std::size_t>(f) * 65536ULL;
     };
     const std::size_t bpf = 5120ULL * 2ULL; // 10 KiB/feature (Qwen3.8-27B BF16)
 
-    // 1. Auto-sizing: LLM ws = 256 MiB => F_free = 4096 features => pool = 4096 tokens (64 blocks)
+    // 1. Auto-sizing: LLM ws = 256 MiB => F_free = 4096 features => pool covers the checkpoint tail
     VisionPoolPlanInputs in{};
     in.llm_workspace_bytes     = std::size_t{256} << 20;
     in.available_output_bytes  = std::size_t{8} << 30;
@@ -102,127 +103,63 @@ TEST_CASE("plan_vision_pool_capacity physical auto-sizing, tight VRAM shrink, an
 
     const auto auto_plan = plan_vision_pool_capacity(in, query_ws);
     CHECK(auto_plan.max_unit_features == 4096U);
-    CHECK(auto_plan.pool_tokens == 4096U);
-    CHECK(auto_plan.pool_blocks == 64U);
-    CHECK(auto_plan.output_bytes == 64U * auto_plan.block_bytes);
+    CHECK(auto_plan.pool_tokens == 3072U);
+    CHECK(auto_plan.pool_blocks == 48U);
+    CHECK(auto_plan.output_bytes == 48U * auto_plan.block_bytes);
     CHECK(auto_plan.workspace_bytes == query_ws(4096U));
 
-    // 2. Tight VRAM shrink: only 10 MiB available for output => shrinks pool & max_unit cleanly
-    VisionPoolPlanInputs tight = in;
-    tight.available_output_bytes = std::size_t{10} << 20;
-    const auto tight_plan = plan_vision_pool_capacity(tight, query_ws);
-    CHECK(tight_plan.output_bytes <= tight.available_output_bytes);
-    CHECK(tight_plan.pool_tokens > 0U);
-    CHECK(tight_plan.max_unit_features <= tight_plan.pool_tokens);
+    in.constrain_to_available = true;
+    for (const auto blocks : {0U, 1U, 8U}) {
+        auto tight                   = in;
+        tight.available_output_bytes = auto_plan.block_bytes * blocks;
+        const auto plan              = plan_vision_pool_capacity(tight, query_ws);
+        CHECK(plan.output_bytes == tight.available_output_bytes);
+        CHECK(plan.pool_blocks == blocks);
+        CHECK(plan.max_unit_features == 4096);
+    }
 
     // 3. Explicit budget expansion: 1 GiB allows >4096 features
-    VisionPoolPlanInputs expanded = in;
+    VisionPoolPlanInputs expanded  = in;
     expanded.explicit_budget_bytes = std::size_t{1} << 30;
-    const auto exp_plan = plan_vision_pool_capacity(expanded, query_ws);
+    const auto exp_plan            = plan_vision_pool_capacity(expanded, query_ws);
     CHECK(exp_plan.max_unit_features > 4096U);
     CHECK(exp_plan.workspace_bytes + exp_plan.output_bytes <= expanded.explicit_budget_bytes);
 
     // 4. Explicit tiny budget (<1 unit) throws clearly
-    VisionPoolPlanInputs too_small = in;
+    VisionPoolPlanInputs too_small  = in;
     too_small.explicit_budget_bytes = 4096U;
     CHECK_THROWS_AS((void)plan_vision_pool_capacity(too_small, query_ws), std::invalid_argument);
 }
 
-TEST_CASE("VisionOutputPool paged allocation, pin/unpin idempotency, cold LRU reuse & eviction") {
-    constexpr std::size_t kBpf        = 256U;
-    constexpr std::uint32_t kBlkFeats = 64U;
-    constexpr std::uint32_t kTotalBlk = 4U; // 256 tokens capacity
-    const std::size_t blk_bytes       = kBpf * kBlkFeats; // 16384B (256B aligned)
-    std::vector<std::byte> storage(kTotalBlk * blk_bytes, std::byte{0});
-    MemorySpan backing{storage.data(), storage.size(), MemoryKind::Cpu, -1};
-
-    VisionOutputPool pool(VisionOutputPoolConfig{kBpf, kBlkFeats, kTotalBlk}, backing);
-    CHECK(pool.capacity_tokens() == 256U);
-    CHECK(pool.stats().free_blocks == 4U);
-
-    const Hash128 kA{1, 10};
-    const Hash128 kB{2, 20};
-    const Hash128 kC{3, 30};
-
-    {
-        VisionOutputPool::Batch abandoned(pool);
-        const auto first = abandoned.acquire_or_lookup(kA, 100U);
-        REQUIRE(first.needs_encode);
-        const auto duplicate = abandoned.acquire_or_lookup(kA, 100U);
-        CHECK_FALSE(duplicate.cache_hit);
-        CHECK_FALSE(duplicate.needs_encode);
-        CHECK(duplicate.blocks == first.blocks);
-        CHECK(abandoned.acquire_or_lookup(kB, 128U).needs_encode);
-        CHECK_THROWS_AS((void)abandoned.acquire_or_lookup(kC, 64U), std::runtime_error);
-    }
-    CHECK(pool.stats().free_blocks == 4U);
-    CHECK(pool.stats().hits == 0);
-    VisionOutputPool::Batch batch(pool);
-    // Acquire A (100 features -> 2 blocks): miss
-    const auto rA1 = batch.acquire_or_lookup(kA, 100U);
-    CHECK(!rA1.cache_hit);
-    REQUIRE(rA1.needs_encode);
-    batch.commit();
-    CHECK(rA1.blocks.size() == 2U);
-    CHECK(pool.stats().free_blocks == 2U);
-    CHECK(pool.stats().pinned_entries == 1U);
-
-    // Re-acquire A while pinned: hit returning exact same blocks
-    const auto rA2 = batch.acquire_or_lookup(kA, 100U);
-    CHECK(rA2.cache_hit);
-    CHECK(rA2.blocks == rA1.blocks);
-
-    // Acquire B (128 features -> 2 blocks): miss, pool now full (0 free blocks)
-    const auto rB1 = batch.acquire_or_lookup(kB, 128U);
-    CHECK(!rB1.cache_hit);
-    REQUIRE(rB1.needs_encode);
-    batch.commit();
-    CHECK(rB1.blocks.size() == 2U);
-    CHECK(pool.stats().free_blocks == 0U);
-
-    // While both A & B are pinned, acquiring C (64 features) MUST fail (pinned entries never evicted!)
-    CHECK_THROWS_AS((void)batch.acquire_or_lookup(kC, 64U), std::runtime_error);
-
-    // Unpin A (idempotent double release) -> A stays warm in cold LRU
-    pool.release_pin(kA);
-    pool.release_pin(kA);
-    CHECK(pool.stats().pinned_entries == 1U);
-    CHECK(pool.stats().cold_entries == 1U);
-
-    // Opportunistic hit on cold LRU entry A re-pins it with zero eviction!
-    const auto rA3 = batch.acquire_or_lookup(kA, 100U);
-    batch.commit();
-    CHECK(rA3.cache_hit);
-    CHECK(rA3.blocks == rA1.blocks);
-    CHECK(pool.stats().cold_entries == 0U);
-    CHECK(pool.stats().pinned_entries == 2U);
-
-    // Unpin B then A (LRU order: B oldest, A newest)
-    pool.release_pin(kB);
-    pool.release_pin(kA);
-    CHECK(pool.stats().cold_entries == 2U);
-
-    // Acquire C (128 features -> 2 blocks): MUST evict oldest cold entry B, keeping A resident!
-    const auto rC = batch.acquire_or_lookup(kC, 128U);
-    CHECK(!rC.cache_hit);
-    batch.commit();
-    CHECK(rC.blocks.size() == 2U);
-    CHECK(pool.stats().evictions == 1U);
-
-    // A is still warm in cold LRU -> cache hit!
-    const auto rA4 = batch.acquire_or_lookup(kA, 100U);
-    batch.commit();
-    CHECK(rA4.cache_hit);
-    CHECK(rA4.blocks == rA1.blocks);
-
-    // reset_all returns all blocks and resets counters
+TEST_CASE("Vision output cache stores compact suffixes and prefers unread blocks") {
+    std::array<std::byte, 768> memory{};
+    MemorySpan backing{memory.data(), memory.size(), MemoryKind::Cpu, -1};
+    VisionOutputPool pool({4, 64, 3}, backing);
+    const Hash128 a{1, 0}, b{2, 0}, c{3, 0}, d{4, 0};
+    auto write = [](MemorySpan dst, std::uint32_t start, std::uint32_t n) {
+        CHECK(dst.bytes == n * 4);
+        dst.data[0] = static_cast<std::byte>(start);
+    };
+    CHECK(pool.store(c, 36, 19, write));
+    CHECK(pool.has_fragment(c, 0, 36));
+    CHECK(pool.store(a, 158, 91, write));
+    CHECK_FALSE(pool.has_fragment(a, 90, 1));
+    auto hit = pool.lookup(a, 93, 3);
+    REQUIRE(hit.blocks.size() == 2);
+    CHECK(hit.start_offset == 91);
+    CHECK(pool.block_span(hit.blocks[1]).data[0] == std::byte{155});
+    CHECK_FALSE(pool.store(b, 64, 64, write));
+    CHECK(pool.lookup(a, 155, 3).blocks.size() == 2);
+    CHECK(pool.store(d, 128, 128, write));
+    CHECK_FALSE(pool.has_fragment(a, 155, 3));
+    CHECK(pool.has_fragment(c, 0, 36));
+    CHECK(pool.store(a, 193, 1, write));
+    CHECK_FALSE(pool.has_fragment(c, 19, 1));
+    CHECK_FALSE(pool.store(b, 194, 1, write));
     pool.reset_all();
-    const auto st = pool.stats();
-    CHECK(st.free_blocks == kTotalBlk);
-    CHECK(st.pinned_entries == 0U);
-    CHECK(st.cold_entries == 0U);
-    CHECK(st.hits == 0U);
-    CHECK(st.misses == 0U);
+    CHECK(pool.stats().free_blocks == 3);
+    VisionOutputPool empty({4, 64, 0}, {});
+    CHECK_FALSE(empty.store(a, 2, 1, write));
 }
 
 TEST_CASE("Video sampling pads short tails and expands time, frame guards and byte origins") {

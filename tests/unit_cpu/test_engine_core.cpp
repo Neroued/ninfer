@@ -2126,42 +2126,12 @@ TEST_CASE("Single-row PLE lookahead follows prefill, replay, checkpoint and visi
         check(2, 16, 16);
         check(3, 20, 24);
     }
-    SUBCASE("A consumed vision slice releases just the current owner's reservation") {
-        cfg.model_spec.vision_window_tokens = 8;
-        cfg.model_spec.vision_block_tokens  = 8;
-        req.multimodal_slices               = {{1, {1, 0}, 0, 0, 8}, {2, {2, 0}, 0, 8, 8}};
+    SUBCASE("Lookahead fills the next budget across an image") {
+        req.multimodal_slices = {{2, {2, 0}, 0, 10, 16}};
         EngineCore engine(cfg, backend);
         (void)engine.submit(std::move(req));
         REQUIRE(engine.tick(100));
         check(0, 8, 16);
-        CHECK(backend.submitted_envelopes.front()
-                  .replica_commands.front()
-                  .released_vision_keys.empty());
-        REQUIRE(engine.tick(200));
-        const auto& released =
-            backend.submitted_envelopes.back().replica_commands.front().released_vision_keys;
-        REQUIRE(released.size() == 1);
-        CHECK(released.front().lo == 1);
-    }
-    SUBCASE("Another owner's in-flight slice blocks a future unit but permits earlier text") {
-        ParallelConfig pc;
-        pc.pp_size                          = 2;
-        cfg.topology                        = build_topology(pc);
-        cfg.model_spec.vision_window_tokens = 16;
-        cfg.model_spec.vision_block_tokens  = 8;
-        backend.hold_completions            = true;
-        EngineCore engine(cfg, backend);
-        RequestSpec owner;
-        owner.prompt_tokens.assign(16, 7);
-        owner.multimodal_slices = {{1, {1, 0}, 0, 0, 16}};
-        owner.max_output_tokens = 1;
-        (void)engine.submit(std::move(owner));
-        REQUIRE(engine.tick(100));
-        REQUIRE(backend.submitted_envelopes.size() == 2);
-        req.multimodal_slices = {{2, {2, 0}, 0, 10, 16}};
-        (void)engine.submit(std::move(req));
-        REQUIRE(engine.tick(200));
-        check(2, 8, 10);
     }
     SUBCASE("Packed rows do not predict next windows") {
         cfg.model_spec.context_schema = make_hybrid_schema(4);
@@ -2839,48 +2809,6 @@ TEST_CASE("Single request exceeding StateImage CoW capacity fails cleanly instea
     CHECK(*reason == FinishReason::Error);
 }
 
-TEST_CASE("A blocked earlier image yields its prefill budget to the current vision owner") {
-    EngineConfig cfg;
-    cfg.model_spec.context_schema = make_kv_only_schema(16, 4096);
-    cfg.model_spec.vocab_size = 257;
-    cfg.model_spec.vision_window_tokens = 64;
-    cfg.model_spec.vision_block_tokens = 16;
-    cfg.model_spec.max_vision_unit_tokens = 64;
-    cfg.context_config.device_arena_bytes = 8 * 1024 * 1024;
-    cfg.scheduler.max_prefill_tokens_per_step = 32;
-    cfg.enable_prefix_cache = false;
-    MockExecutionBackend backend;
-    EngineCore engine(cfg, backend);
-    auto image = [](std::uint64_t handle, std::uint64_t arrival) {
-        RequestSpec spec;
-        spec.arrival_ns = arrival;
-        spec.prompt_tokens.assign(68, 7);
-        spec.multimodal_slices.push_back({handle, {handle, 0}, 0, 2, 64, 1, 16, 16});
-        spec.max_output_tokens = 1;
-        return spec;
-    };
-    const auto owner = engine.submit(image(1, 200));
-    REQUIRE(engine.tick(300));
-    // Earlier request finishes frontend processing after the owner pins its slice.
-    const auto waiting = engine.submit(image(2, 100));
-    REQUIRE(engine.tick(400));
-    REQUIRE(backend.submitted_envelopes.size() == 2);
-    const auto& work = backend.submitted_envelopes.back().replica_commands.front().work;
-    std::uint32_t spent = 0;
-    bool owner_progress = false;
-    for (const auto& row : work) {
-        spent += row.token_count;
-        if (row.request_id == owner && row.token_count > 0) owner_progress = true;
-    }
-    CHECK(owner_progress);
-    CHECK(spent == 32);
-    for (std::uint64_t i = 5; i < 30; ++i) (void)engine.tick(100 * i);
-    for (const auto id : {owner, waiting}) {
-        REQUIRE(engine.request_status(id).has_value());
-        CHECK(engine.request_status(id)->phase == RequestPhase::Completed);
-    }
-}
-
 TEST_CASE("Admission waits for one retiring page without draining unrelated cold prefixes") {
     EngineConfig cfg;
     cfg.model_spec.context_schema         = make_kv_only_schema(16, kChunkBytes);
@@ -3038,7 +2966,7 @@ TEST_CASE("A failed initial tail allocation leaves queue and reuse counters unco
     CHECK(engine.stats().reused_prompt_tokens == 16);
 }
 
-TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-image streaming, dedup, backpressure & cancel") {
+TEST_CASE("EngineCore enforces per-unit limits and admits packed media") {
     using ninfer::Hash128;
     using ninfer::RequestError;
     using ninfer::RequestErrorKind;
@@ -3052,11 +2980,9 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
     ecfg.model_spec.max_context_tokens         = 512;
     ecfg.model_spec.max_batch_size             = 4;
     ecfg.model_spec.max_vision_unit_tokens     = 64;
-    ecfg.model_spec.vision_window_tokens       = 64; // Fits 1 unit (64 tok) at a time
-    ecfg.model_spec.vision_block_tokens        = 64;
     ecfg.context_config.device_arena_bytes     = std::size_t{16} * 1024 * 1024;
     ecfg.context_config.max_active_seqs        = 8;
-    ecfg.scheduler.max_prefill_tokens_per_step = 256; // Prefill budget > vision_window_tokens
+    ecfg.scheduler.max_prefill_tokens_per_step = 256;
 
     MockExecutionBackend backend;
     EngineCore engine(ecfg, backend);
@@ -3082,8 +3008,6 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
         CHECK(caught_budget);
     }
 
-    // 2. Single prompt with TWO 64-token images (imgA at [4,68), imgB at [72,136)) under 64-token window:
-    //    MUST stream imgA in chunk 1 ([0,72)), emit released_vision_keys(imgA), then run imgB in chunk 2 ([72,140))!
     const Hash128 keyA{101, 1};
     const Hash128 keyB{202, 2};
     {
@@ -3096,30 +3020,21 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
 
         bool done = false;
         std::size_t prefill_steps = 0;
-        bool saw_release_A        = false;
-        bool saw_release_B        = false;
         std::size_t env_seen      = backend.submitted_envelopes.size();
         for (int step = 0; step < 50 && !done; ++step) {
             (void)engine.tick(static_cast<std::uint64_t>(step + 1) * 1000ULL);
             for (; env_seen < backend.submitted_envelopes.size(); ++env_seen) {
                 const auto& cmd = backend.submitted_envelopes[env_seen].replica_commands[0];
                 if (cmd.mode == StepMode::Prefill) { ++prefill_steps; }
-                for (const Hash128 k : cmd.released_vision_keys) {
-                    if (k == keyA) saw_release_A = true;
-                    if (k == keyB) saw_release_B = true;
-                }
             }
             for (const auto& ev : engine.poll_events()) {
                 if (ev.request_id == rid && ev.finished) { done = true; }
             }
         }
         CHECK(done);
-        CHECK(prefill_steps >= 2U); // Truncated at imgB boundary
-        CHECK(saw_release_A);
-        CHECK(saw_release_B);
+        CHECK(prefill_steps == 1U);
     }
 
-    // 3. Concurrent same-image dedup (2 requests sharing keyC) + 3rd request with different keyD (backpressure, no deadlock)
     const Hash128 keyC{303, 3};
     const Hash128 keyD{404, 4};
     {
@@ -3131,8 +3046,8 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
             return r;
         };
         const RequestId id1 = engine.submit(make_req(keyC, 10));
-        const RequestId id2 = engine.submit(make_req(keyC, 11)); // same keyC -> deduplicated!
-        const RequestId id3 = engine.submit(make_req(keyD, 12)); // distinct keyD -> backpressured until keyC released!
+        const RequestId id2 = engine.submit(make_req(keyC, 11));
+        const RequestId id3 = engine.submit(make_req(keyD, 12));
 
         int done_cnt = 0;
         for (int step = 0; step < 80 && done_cnt < 3; ++step) {
@@ -3148,12 +3063,10 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
         CHECK(done_cnt == 3);
     }
 
-    // 4. Cancel mid-prefill releases active vision pin cleanly (emitted on subsequent step)
     const Hash128 keyE{505, 5};
     {
-        // Window is 64 tokens; prompt has 80 tokens with slice at [4,68), prefill chunk limited via 2-step cancel
         EngineConfig ccfg                           = ecfg;
-        ccfg.scheduler.max_prefill_tokens_per_step  = 32; // Slice spans 2 chunks -> pinned after chunk 1!
+        ccfg.scheduler.max_prefill_tokens_per_step  = 32;
         MockExecutionBackend cbackend;
         EngineCore cengine(ccfg, cbackend);
 
@@ -3175,7 +3088,6 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
         const RequestId fid = cengine.submit(std::move(r2));
 
         bool f_done        = false;
-        bool saw_release_E = false;
         for (int step = 0; step < 50 && !f_done; ++step) {
             (void)cengine.tick(10'000ULL + static_cast<std::uint64_t>(step + 1) * 1000ULL);
             for (const auto& ev : cengine.poll_events()) {
@@ -3185,13 +3097,7 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
                 }
             }
         }
-        for (const auto& env : cbackend.submitted_envelopes) {
-            for (const Hash128 k : env.replica_commands[0].released_vision_keys) {
-                if (k == keyE) saw_release_E = true;
-            }
-        }
         CHECK(f_done);
-        CHECK(saw_release_E);
     }
 }
 

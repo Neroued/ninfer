@@ -684,11 +684,9 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         SizingArena sa;
         if (has_vis_b) {
             (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
-            (void)sa.alloc_tensor(DType::I32, {max_tok});
-            if (mtp_exec) {
-                (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
-                (void)sa.alloc_tensor(DType::I32, {max_tok});
-            }
+            (void)sa.alloc_tensor(DType::I32, {2, max_tok});
+            // History can require separate features when a prompt starts with a pad.
+            (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
         }
         if (weights.owns_lm_head) { (void)sa.alloc_tensor(DType::BF16, {H, max_tok}); }
         if (weights.owns_lm_head && mtp_exec) { (void)sa.alloc_tensor(DType::BF16, {D, max_tok}); }
@@ -784,6 +782,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         qwen::vision::QwenVisionEncoder probe_enc(vcfg_m, *weights.vision);
         vision::VisionPoolPlanInputs vpin{};
         vpin.llm_workspace_bytes     = llm_ws_bytes;
+        vpin.constrain_to_available  = true;
         vpin.available_output_bytes  = avail_for_vision;
         vpin.explicit_budget_bytes   = config.memory.vision_memory_budget;
         vpin.bytes_per_feature       = bytes_per_feature;
@@ -793,11 +792,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         vpin.max_prefill_tokens      = config.max_prefill_tokens;
 
         auto query_vis_ws = [&](std::uint32_t f) -> std::size_t {
-            return probe_enc.workspace_bytes(f) +
-                   align_up(static_cast<std::size_t>(f) * bytes_per_feature, 256U);
+            return Qwen4VisionRunner::workspace_bytes(
+                static_cast<std::int32_t>(model_cfg.text.hidden_size), &probe_enc, f, max_tok);
         };
         vision_pool_plan  = vision::plan_vision_pool_capacity(vpin, query_vis_ws);
-        vision_output_dev = DeviceBuffer(config.device_id, vision_pool_plan.output_bytes);
+        if (vision_pool_plan.output_bytes)
+            vision_output_dev = DeviceBuffer(config.device_id, vision_pool_plan.output_bytes);
         mem_planner->record_device_alloc(MemoryAllocCategory::Zone2VisionOutput,
                                          vision_output_dev.size());
         vision_output_pool.emplace(
@@ -824,12 +824,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             vision_output_pool ? &*vision_output_pool : nullptr,
             vision_staging_ring ? &*vision_staging_ring : nullptr,
             comm_bindings.tp_group, comm_bindings.pcp_group);
-        const std::uint32_t max_u = std::max<std::uint32_t>(1U, vision_pool_plan.max_unit_features);
-        ws_bytes = align_up(
-            std::max(ws_bytes,
-                     vision_runner->workspace_bytes(max_u, static_cast<std::uint32_t>(max_tok)) +
-                         kWorkspaceAlignPadBytes),
-            256U);
+        ws_bytes = align_up(std::max(llm_ws_bytes, vision_pool_plan.workspace_bytes), 256U);
     }
 
     ws_dev   = DeviceBuffer(config.device_id, ws_bytes);

@@ -386,7 +386,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override;
     std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand& cmd,
                                                           ConstMemorySpan staging) override;
-    void on_release_vision_keys(std::span<const Hash128> keys) override;
     void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
 };
 

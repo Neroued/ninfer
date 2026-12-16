@@ -412,7 +412,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         has_dflash_weights ? static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size())
                            : 0;
     SizingArena plan;
-    if (vision_active && (weights.owns_embedding || enable_mtp)) {
+    const bool forward_vision = rid.pp.size > 1U && enable_mtp;
+    if (vision_active && (weights.owns_embedding || forward_vision)) {
         (void)plan.alloc_tensor(DType::BF16, {hidden, max_tok}); // gathered visual features
     }
     if (has_mtp_weights) {
@@ -535,6 +536,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
         vision::VisionPoolPlanInputs vpin{};
         vpin.llm_workspace_bytes     = llm_ws_bytes;
+        vpin.constrain_to_available  = true;
         vpin.available_output_bytes  = avail_for_vision;
         vpin.explicit_budget_bytes   = config.memory.vision_memory_budget;
         vpin.bytes_per_feature       = bytes_per_feature;
@@ -544,11 +546,15 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         vpin.max_prefill_tokens      = config.max_prefill_tokens;
 
         auto query_vis_ws = [&](std::uint32_t f) -> std::size_t {
-            return vision_encoder->workspace_bytes(f) +
-                   align_up(static_cast<std::size_t>(f) * bytes_per_feature, 256U);
+            SizingArena sizing;
+            (void)sizing.alloc_tensor(DType::BF16, {hidden, max_tok});
+            (void)sizing.alloc_tensor(DType::BF16, {hidden, static_cast<int>(f)});
+            (void)sizing.alloc_bytes(vision_encoder->workspace_bytes(f));
+            return sizing.peak_bytes(256U);
         };
         vision_pool_plan  = vision::plan_vision_pool_capacity(vpin, query_vis_ws);
-        vision_output_dev = DeviceBuffer(config.device_id, vision_pool_plan.output_bytes);
+        if (vision_pool_plan.output_bytes)
+            vision_output_dev = DeviceBuffer(config.device_id, vision_pool_plan.output_bytes);
         mem_planner->record_device_alloc(MemoryAllocCategory::Zone2VisionOutput,
                                          vision_output_dev.size());
         vision_output_pool.emplace(

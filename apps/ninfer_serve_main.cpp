@@ -110,7 +110,7 @@ void print_usage() {
                  "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
                  "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
                  "  --gpu-memory-budget <SZ>     Explicit process GPU memory ceiling\n"
-                 "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB with vision, 0 disables)\n"
+                 "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
                  "  --kv-cache-budget <auto|SZ>  Zone 3 Unified Context Arena GPU cap (default: auto)\n"
                  "  --min-kv-tokens <N>          Fail-fast minimum KV token SLA guarantee (default: 0)\n"
                  "  --host-cache-budget <0|auto|SZ>  Per-rank Host Tier-2 pinned cache (default: 0=off)\n"

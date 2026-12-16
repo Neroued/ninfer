@@ -44,7 +44,22 @@ struct SchedulableSeq {
     std::uint32_t replay_tokens     = 0;
     // Next planned Prefill checkpoint token boundary (aligned to k * block_tokens; 0 = none).
     std::uint32_t next_capture_token = 0;
+    std::span<const model::MultimodalSliceRef> multimodal_slices{};
 
+
+    [[nodiscard]] std::uint32_t prefill_chunk(std::uint32_t budget) const noexcept {
+        const auto begin = computed_tokens - replay_tokens;
+        auto end = begin + std::min(budget, remaining_prefill());
+        if (!replay_tokens && next_capture_token > begin) end = std::min(end, next_capture_token);
+        if (multimodal_slices.empty()) return end - begin;
+        return vision_chunk(begin, end, budget);
+    }
+
+private:
+    [[nodiscard]] std::uint32_t vision_chunk(std::uint32_t begin, std::uint32_t end,
+                                              std::uint32_t budget) const noexcept;
+
+public:
     [[nodiscard]] constexpr bool needs_prefill() const noexcept {
         return !is_decode_ready && (computed_tokens < total_tokens || replay_tokens > 0);
     }

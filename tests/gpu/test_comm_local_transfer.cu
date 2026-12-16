@@ -9,6 +9,8 @@
 #include "ninfer/engine/local_transfer_submitter.h"
 #include "ninfer/hash.h"
 
+#include <atomic>
+#include <set>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -236,4 +238,134 @@ TEST_CASE("Direct IPC refuses to certify drain after exporting a live arena") {
     // Local importer cleanup is not communicated to the exporter by this protocol.
     CHECK(server->disconnect_inbound(11, 4) == model::InboundDrainStatus::Pending);
     server->unregister_arena(window);
+}
+
+namespace {
+std::atomic<unsigned> events_created{};
+}
+
+extern "C" cudaError_t __real_cudaEventCreateWithFlags(cudaEvent_t*, unsigned);
+
+extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned flags) {
+    auto status = __real_cudaEventCreateWithFlags(event, flags);
+    if (status == cudaSuccess) ++events_created;
+    return status;
+}
+
+TEST_CASE("Direct IPC saturates a fixed pool without losing tickets or allocating events") {
+    using namespace ninfer;
+    using namespace ninfer::comm;
+    const auto plugin = TransferBackendRegistry::instance().find("direct_ipc");
+    REQUIRE(plugin);
+    for (unsigned submissions : {64U, 400U}) {
+        CAPTURE(submissions);
+        PdTransferConfig cfg;
+        if (submissions == 64) cfg.max_inflight_ipc_transfers = 8;
+        auto server = plugin->create(), client = plugin->create();
+        client->configure(cfg);
+        constexpr std::size_t slice = 4096;
+        std::vector<std::byte> expected(slice * submissions), actual(expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            expected[i] = static_cast<std::byte>((i * 37 + i / slice) % 251);
+        DeviceBuffer src(0, expected.size()), dst(0, expected.size());
+        src.copy_from_host(expected.data(), expected.size());
+        dst.fill(0);
+        const auto before = events_created.load();
+        client->prepare_pools(0, nullptr);
+        CHECK(events_created.load() - before == (submissions == 64 ? 8U : 256U));
+        TransferWindowHandle source;
+        try {
+            source = server->register_arena(src.span(), {});
+        } catch (const ArenaUnsupported&) {
+            REQUIRE(probe_device_fabric(0).wsl2_wddm);
+            CHECK(server->disconnect_inbound(2, 1) == model::InboundDrainStatus::Drained);
+            continue;
+        }
+        auto target = client->register_arena(dst.span(), {});
+        const TransferPeerKey p{1, 1, 0}, d{2, 1, 0};
+        auto offer = client->prepare_connect_offer(d, p, target);
+        client->connect_peer(d, p, server->accept_peer(p, d, source, offer));
+        const auto allocated = events_created.load();
+        std::set<std::uint64_t> outstanding;
+        for (unsigned i = 0; i < submissions; ++i) {
+            const TransferOp op{i * slice, i * slice, slice};
+            auto t = client->submit_batch(p, target, TransferDirection::ReadFromRemote, {&op, 1});
+            REQUIRE(outstanding.insert(t.id).second);
+        }
+        std::vector<CompletedTransfer> done;
+        auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (done.size() < submissions && std::chrono::steady_clock::now() < end)
+            client->poll_completions(done);
+        CHECK(events_created.load() == allocated);
+        REQUIRE(done.size() == submissions);
+        for (auto& c : done) {
+            CHECK(c.ok);
+            CHECK(c.remote_retired);
+            CHECK(c.bytes == slice);
+            CHECK(outstanding.erase(c.ticket.id) == 1);
+        }
+        dst.copy_to_host(actual.data(), actual.size());
+        CHECK(actual == expected);
+        client->disconnect_peer(p, end);
+        client->unregister_arena(target);
+        server->unregister_arena(source);
+    }
+}
+
+TEST_CASE("TCP device arenas preserve strided bytes through shared double buffers") {
+    using namespace ninfer;
+    using namespace ninfer::comm;
+    PdTransferConfig cfg;
+    cfg.transfer_backends = {"tcp"};
+    cfg.data_bind_host = cfg.advertised_host = "127.0.0.1";
+    cfg.staging_ring_mb                      = 1;
+    cfg.max_concurrent_staged_lanes          = 2;
+    bool loopback = false;
+    SUBCASE("two pooled endpoints") {}
+    SUBCASE("one lane shared by both directions on a single endpoint") {
+        loopback = true;
+        cfg.max_concurrent_staged_lanes = 1;
+    }
+    constexpr std::size_t bytes              = 3U << 20;
+    std::vector<std::byte> input(bytes), expected(bytes), actual(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) input[i] = static_cast<std::byte>((i * 17 + 3) % 251);
+    DeviceBuffer src(0, loopback ? 2 * bytes : bytes), dst(0, bytes);
+    src.fill(0);
+    src.copy_from_host(input.data(), bytes);
+    dst.fill(0);
+    device_synchronize(0);
+    PdTransferHub server(cfg), receiver(cfg);
+    auto& client = loopback ? server : receiver;
+    server.prepare_pools(0);
+    if (!loopback) client.prepare_pools(0);
+    const auto allocated = events_created.load();
+    server.register_arenas(src.span(), {}, {});
+    if (!loopback) client.register_arenas(dst.span(), {}, {});
+    CHECK(server.reserved_host_bytes() == (1U << 20));
+    CHECK(client.reserved_host_bytes() == (1U << 20));
+    const TransferPeerKey p{42, 1, 0}, d{43, 1, 0};
+    constexpr auto tier = context::StorageTier::Device;
+    auto offer          = client.prepare_connect_offer(d, p, tier);
+    REQUIRE(client.connect_peer(d, p, tier, server.accept_peer(p, d, tier, offer)) == "tcp");
+    TransferOp ops[] = {{1024, 8, 500003}, {600000, 700000, 415, 480, 512, 4096}};
+    for (const auto& op : ops)
+        for (std::size_t r = 0; r < op.height; ++r)
+            std::memcpy(expected.data() + op.dst_offset + r * op.dst_pitch,
+                        input.data() + op.src_offset + r * op.src_pitch, op.bytes);
+    if (loopback) for (auto& op : ops) op.dst_offset += bytes;
+    auto ticket = client.submit_batch(p, tier, TransferDirection::ReadFromRemote, ops);
+    std::vector<CompletedTransfer> done;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (done.empty() && std::chrono::steady_clock::now() < end) {
+        client.poll_completions(done);
+        std::this_thread::yield();
+    }
+    REQUIRE(done.size() == 1);
+    CHECK(done.front().ticket == ticket);
+    REQUIRE(done.front().ok);
+    CHECK(done.front().remote_retired);
+    CHECK(events_created.load() == allocated);
+    if (loopback) src.copy_to_host(actual.data(), bytes, bytes);
+    else dst.copy_to_host(actual.data(), bytes);
+    CHECK(std::memcmp(actual.data(), expected.data(), bytes) == 0);
 }

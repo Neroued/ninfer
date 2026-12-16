@@ -2658,6 +2658,8 @@ public:
         hello_.role                = role;
         hello_.model_id            = std::move(model);
         hello_.vocab_size          = 257;
+        if (role == ServingRole::PrefillOnly)
+            hello_.pd_transport_caps_blob = {std::byte{42}, static_cast<std::byte>(id)};
         server_.start();
     }
 
@@ -2742,6 +2744,8 @@ TEST_CASE("Router disconnect groups colliding leases by exporter and retains can
     p1.export_lease(1);
     (void)p1.next(net::MuxTag::BindLeasePeer);
     auto first         = d1.next(net::MuxTag::DecodeImportRequest);
+    const std::vector<std::byte> caps1{std::byte{42}, std::byte{11}};
+    CHECK(serve::decode_mux_decode_req(first.payload).prefill_transport_caps_blob == caps1);
     const int attached = start_import(router);
     p1.export_lease(2);
     (void)p1.next(net::MuxTag::BindLeasePeer);
@@ -2754,6 +2758,8 @@ TEST_CASE("Router disconnect groups colliding leases by exporter and retains can
     p2.export_lease(1);
     (void)p2.next(net::MuxTag::BindLeasePeer);
     auto second = d2.next(net::MuxTag::DecodeImportRequest);
+    const std::vector<std::byte> caps2{std::byte{42}, std::byte{12}};
+    CHECK(serve::decode_mux_decode_req(second.payload).prefill_transport_caps_blob == caps2);
     cancel_import(a, d1, first.header.stream_id);
     REQUIRE(routes.set_draining("p1", false));
     REQUIRE(routes.set_draining("d2", true)); // Keep failover from starting another prefill.
@@ -3401,4 +3407,104 @@ TEST_CASE("Router admission queue absorbs 1P2D prefill burst without 503 and enf
     d1_w.stop();
     d0_w.stop();
     p_w.stop();
+}
+
+TEST_CASE("Decode releases a rejected PD offer before retry and aborts the fallback on rejection") {
+    using namespace std::chrono_literals;
+
+    struct Backend final : model::ExecutionBackend {
+        std::atomic<unsigned> offers{}, pending{}, aborted{};
+        model::PdInstanceLayout layout;
+
+        void submit_envelope(const model::CollectiveEnvelope&) override {}
+
+        std::vector<model::StepOutcome> poll_outcomes(std::uint64_t) override { return {}; }
+
+        std::optional<model::PdInstanceLayout> pd_instance_layout() const override {
+            return layout;
+        }
+
+        std::string
+        pd_select_preferred_backend(context::StorageTier, std::span<const std::byte> caps,
+                                    std::span<const std::string> excluded) const override {
+            if (caps.size() != 1 || caps[0] != std::byte{91})
+                throw std::runtime_error("missing caps");
+            if (excluded.empty()) return "first";
+            if (excluded.size() == 1 && excluded.front() == "first") return "second";
+            throw std::runtime_error("incorrect fallback");
+        }
+
+        std::vector<std::byte> pd_prepare_connect_offer(std::uint32_t, const model::PdPeerHandle&,
+                                                        const model::PdPeerHandle&,
+                                                        context::StorageTier,
+                                                        std::string_view filter) override {
+            if (pending.load() || filter != (offers.load() ? "second" : "first"))
+                throw std::runtime_error("previous offer still pending or wrong backend");
+            ++pending;
+            return {static_cast<std::byte>(++offers)};
+        }
+
+        void pd_abort_pending_offer(std::uint32_t rank, const model::PdPeerHandle& remote,
+                                    context::StorageTier tier) override {
+            if (rank == 0 && remote == model::PdPeerHandle{61, 1, 0} &&
+                tier == context::StorageTier::Device) {
+                --pending;
+                ++aborted;
+            }
+        }
+    } backend;
+
+    backend.layout.topology = model::build_topology({});
+    auto& ep                = backend.layout.rank_layouts.emplace_back();
+    auto& track             = ep.tracks.emplace_back();
+    track.name              = "main";
+    auto& plane             = track.planes.emplace_back();
+    plane.name              = "key";
+    plane.logical_layers    = {0};
+    plane.head_stride_bytes = plane.layer_stride_bytes = 64;
+    plane.row_bytes                                    = 1;
+    auto cfg = make_serve_cfg("receiver", 63, ServingRole::DecodeOnly);
+    serve::ServingRuntime worker(cfg, backend, frontend::make_qwen_text_frontend({}));
+    worker.start();
+    std::promise<serve::MuxErrorPayload> rejected;
+    auto result = rejected.get_future();
+    net::MuxClient client;
+    auto session = client.connect("127.0.0.1", worker.port());
+    auto id      = session->allocate_stream_id();
+    session->set_callbacks(
+        [&](net::MuxFrame f) {
+            if (f.header.tag == net::MuxTag::PdConnectReq) {
+                auto req = serve::decode_mux_pd_connect_req(f.payload);
+                serve::MuxPdConnectResp resp{};
+                resp.connect_req_id      = req.connect_req_id;
+                resp.prefill_instance_id = req.prefill_instance_id;
+                resp.decode_instance_id  = req.decode_instance_id;
+                resp.ok                  = false;
+                resp.error               = "peer rejected";
+                (void)session->send_frame(0, net::MuxTag::PdConnectResp,
+                                          serve::encode_mux_pd_connect_resp(resp));
+            } else if (f.header.tag == net::MuxTag::Error && f.header.stream_id == id)
+                rejected.set_value(serve::decode_mux_error(f.payload));
+        },
+        [](std::string) {});
+    session->start();
+    serve::MuxDecodeRequest req;
+    req.prefill_instance_id         = 61;
+    req.prefill_epoch               = 1;
+    req.export_lease_id             = 42;
+    req.prompt_tokens               = {1, 2, 3};
+    req.lease_expires_in_ms         = 10000;
+    req.prefill_layout_blob         = model::encode_pd_instance_layout(backend.layout);
+    req.prefill_transport_caps_blob = {std::byte{91}};
+    req.context_manifest_blob       = model::encode_pd_context_manifest({});
+    REQUIRE(session->send_frame(id, net::MuxTag::DecodeImportRequest,
+                                serve::encode_mux_decode_req(req)));
+    REQUIRE(result.wait_for(3s) == std::future_status::ready);
+    CHECK(result.get().error_type == "decode_import_busy");
+    CHECK(backend.offers.load() == 2);
+    CHECK(backend.aborted.load() == 2);
+    CHECK(backend.pending.load() == 0);
+    CHECK(worker.pd_stats().imports_started == 0);
+    session->close();
+    worker.stop();
 }

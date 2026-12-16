@@ -100,3 +100,9 @@ ninfer_add_unit_test(test_distributed_bootstrap
   SOURCES test_distributed_bootstrap.cpp
   LIBS ninfer_distributed
 )
+
+ninfer_add_unit_test(test_decode_graph_suite
+  SOURCES test_decode_graph_suite.cpp "${PROJECT_SOURCE_DIR}/src/models/common/decode_graph_suite.cpp"
+  LIBS ninfer_base
+  PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
+)

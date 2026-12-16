@@ -130,7 +130,9 @@ struct DeviceProperties {
     std::size_t total_global_mem = 0;
     DeviceMemoryProfile memory_profile{};
     // Maximum concurrently instantiated execution graphs per process (0 = unbounded).
-    std::uint32_t max_graph_executables = 0;
+    std::uint32_t max_graph_executables  = 0;
+    bool prefer_eager_light_heads        = false;
+    std::size_t min_graph_executable_bytes = 0;
 };
 
 class DeviceStream;

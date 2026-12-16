@@ -1,4 +1,9 @@
 #include "comm/internal_plugins.h"
+#include "comm/transfer/staging_pool.h"
+#include "ninfer/core/device.h"
+#include <unordered_map>
+#include <set>
+#include <unistd.h>
 #include "comm/transfer/rdma_credits.h"
 #include "comm/transports/roce_verbs/rdma.h"
 #include "ninfer/comm/transfer.h"
@@ -33,10 +38,8 @@ constexpr std::uint32_t kRdmaGdrOfferMagic     = 0x5247444FU; // "RGDO"
 constexpr std::uint32_t kRdmaGdrAnswerMagic    = 0x52474441U; // "RGDA"
 constexpr std::uint32_t kRdmaStagedOfferMagic  = 0x5253544FU; // "RSTO"
 constexpr std::uint32_t kRdmaStagedAnswerMagic = 0x52535441U; // "RSTA"
-constexpr std::uint32_t kRdmaWireVersion       = 2U;
+constexpr std::uint32_t kRdmaWireVersion       = 3U;
 constexpr std::size_t kMaxRdmaRails            = 8U;
-constexpr std::size_t kStagedSlots             = 8U;
-constexpr std::size_t kCtrlSlots        = 64U;
 constexpr std::size_t kCtrlBufBytes            = 65536U;
 constexpr std::size_t kChunkHdrBytes           = 64U;
 constexpr std::uint32_t kChunkMagic            = 0x5243484BU; // "RCHK"
@@ -46,18 +49,18 @@ constexpr std::uint32_t kCreditMagic           = 0x52435244U; // "RCRD"
 using RegDmabufMrFn = ibv_mr* (*)(ibv_pd*, std::uint64_t, std::size_t, std::uint64_t, int, int);
 // Dynamic CUDA Driver API ABI for DMA-BUF export (avoids compile-time dependency on <cuda.h> /
 // CUDA::cuda_driver, keeping compatibility with non-DMA-BUF drivers & peermem stacks).
-using CuMemGetHandleForAddressRangeFn = int (*)(void*, std::uint64_t, std::size_t, int,
+using CuMemGetHandleForAddressRangeFn       = int (*)(void*, std::uint64_t, std::size_t, int,
                                                 std::uint64_t);
 constexpr int kCuMemRangeHandleTypeDmaBufFd = 0x1;
 
 std::vector<roce::Port> select_rdma_ports(const PdTransferConfig& cfg, int device_id) {
     roce::PortDiscoveryOptions opts{};
-    opts.device_id                 = device_id;
-    opts.hcas                      = cfg.rdma_hcas;
-    opts.forced_gid_index          = cfg.rdma_gid_index;
-    opts.allow_infiniband          = true;
-    opts.prefer_closest_pcie_tier  = cfg.rdma_hcas.empty();
-    auto ports = roce::discover_ports(opts);
+    opts.device_id                = device_id;
+    opts.hcas                     = cfg.rdma_hcas;
+    opts.forced_gid_index         = cfg.rdma_gid_index;
+    opts.allow_infiniband         = true;
+    opts.prefer_closest_pcie_tier = cfg.rdma_hcas.empty();
+    auto ports                    = roce::discover_ports(opts);
     if (ports.size() > kMaxRdmaRails) { ports.resize(kMaxRdmaRails); }
     return ports;
 }
@@ -130,30 +133,17 @@ void transition_qp_rtr_rts(ibv_qp* qp, std::uint8_t local_port, std::uint8_t lin
     rts.rnr_retry     = 7;
     rts.sq_psn        = local_psn;
     rts.max_rd_atomic = max_rd_atomic;
-    rc = ibv_modify_qp(qp, &rts,
-                       IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
-                           IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC);
+    rc                = ibv_modify_qp(qp, &rts,
+                                      IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                                          IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC);
     if (rc != 0) {
         throw std::runtime_error("ibv_modify_qp(RTS) failed: " + std::string(std::strerror(rc)));
     }
 }
 
-void transition_qp_err_and_drain(ibv_qp* qp, ibv_cq* scq, ibv_cq* rcq,
-                                 std::chrono::steady_clock::time_point deadline) noexcept {
-    if (qp == nullptr) { return; }
-    ibv_qp_attr attr{};
-    attr.qp_state = IBV_QPS_ERR;
-    (void)ibv_modify_qp(qp, &attr, IBV_QP_STATE);
-    ibv_wc wcs[32];
-    while (std::chrono::steady_clock::now() < deadline) {
-        int n1 = (scq != nullptr) ? ibv_poll_cq(scq, 32, wcs) : 0;
-        int n2 = (rcq != nullptr) ? ibv_poll_cq(rcq, 32, wcs) : 0;
-        if (n1 <= 0 && n2 <= 0) { break; }
-    }
-}
-
 struct BinW {
     std::vector<std::byte> buf;
+
     template <class T>
     void pod(const T& v) {
         const std::size_t off = buf.size();
@@ -165,6 +155,7 @@ struct BinW {
 struct BinR {
     std::span<const std::byte> data;
     std::size_t pos = 0;
+
     template <class T>
     T pod() {
         if (sizeof(T) > data.size() - pos) {
@@ -179,14 +170,20 @@ struct BinR {
 
 struct RailDev {
     roce::Port port{};
-    ibv_context* ctx               = nullptr;
-    ibv_pd* pd                     = nullptr;
-    std::uint8_t mtu               = IBV_MTU_4096;
-    std::uint8_t max_init_rd_atom  = 16;
-    std::uint8_t max_dest_rd_atom  = 16;
-    std::size_t max_msg_bytes      = 16U << 20;
+    ibv_context* ctx              = nullptr;
+    ibv_pd* pd                    = nullptr;
+    std::uint8_t mtu              = IBV_MTU_4096;
+    std::uint8_t max_init_rd_atom = 16;
+    std::uint8_t max_dest_rd_atom = 16;
+    std::size_t max_msg_bytes     = 16U << 20;
+
+    bool srq = false;
+    ibv_cq *client_cq{}, *passive_cq{};
+    std::shared_ptr<RdmaReadCredits::Rail> budget;
 
     ~RailDev() {
+        if (client_cq) ibv_destroy_cq(client_cq);
+        if (passive_cq) ibv_destroy_cq(passive_cq);
         if (pd != nullptr) { ibv_dealloc_pd(pd); }
         if (ctx != nullptr) { ibv_close_device(ctx); }
     }
@@ -201,8 +198,10 @@ std::unique_ptr<RailDev> open_rail_dev(const roce::Port& p) {
     if (rd->pd == nullptr) { return nullptr; }
     ibv_device_attr dattr{};
     if (ibv_query_device(rd->ctx, &dattr) == 0) {
+        rd->srq = dattr.max_srq > 0;
         if (dattr.max_qp_init_rd_atom > 0) {
-            rd->max_init_rd_atom = static_cast<std::uint8_t>(std::min(16, dattr.max_qp_init_rd_atom));
+            rd->max_init_rd_atom =
+                static_cast<std::uint8_t>(std::min(16, dattr.max_qp_init_rd_atom));
         }
         if (dattr.max_qp_rd_atom > 0) {
             rd->max_dest_rd_atom = static_cast<std::uint8_t>(std::min(16, dattr.max_qp_rd_atom));
@@ -252,6 +251,7 @@ match_rails(const std::vector<std::size_t>& local_indices,
 class RdmaGdrTransferBackend final : public TransferBackend {
 public:
     RdmaGdrTransferBackend() = default;
+
     ~RdmaGdrTransferBackend() override { cleanup_all(); }
 
     std::string_view name() const noexcept override { return "rdma_gdr"; }
@@ -266,14 +266,35 @@ public:
         cfg_ = cfg;
     }
 
+    void prepare_pools(int device_id, PdStagingPool*) override {
+        auto named = [](const auto& names) {
+            return std::find(names.begin(), names.end(), "rdma_gdr") != names.end();
+        };
+        explicit_ = named(cfg_.transfer_backends) || named(cfg_.intra_node_backends) ||
+                    named(cfg_.inter_node_backends);
+        quiet_ = !explicit_ && device_memory_snapshot(device_id).shared_physical_memory;
+        for (const auto& port : select_rdma_ports(cfg_, device_id)) {
+            auto rd = open_rail_dev(port);
+            if (!rd) continue;
+            rd->client_cq  = ibv_create_cq(rd->ctx, static_cast<int>(cfg_.rdma_shared_cq_entries),
+                                           nullptr, nullptr, 0);
+            rd->passive_cq = ibv_create_cq(rd->ctx, 64, nullptr, nullptr, 0);
+            if (!rd->client_cq || !rd->passive_cq)
+                throw std::runtime_error("rdma_gdr: shared CQ allocation failed");
+            rd->budget = std::make_shared<RdmaReadCredits::Rail>(cfg_.rdma_shared_cq_entries);
+            rails_.push_back(std::move(rd));
+        }
+        routes_.resize(rails_.size());
+        if (explicit_ && rails_.empty()) throw std::runtime_error("rdma_gdr: no active HCA");
+    }
+
     TransferWindowHandle register_arena(MemorySpan span, Hash128 kv_abi_fingerprint) override {
         validate_memory_span(span);
         std::lock_guard<std::mutex> lock(mu_);
-        const int dev_id = is_device_memory(span.kind) ? span.device_id : -1;
-        ensure_rails_locked(dev_id);
         if (rails_.empty()) { throw ArenaUnsupported("rdma_gdr: no active RDMA HCAs discovered"); }
 
-        const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
+        const int access =
+            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
         WindowRec w{};
         w.id     = next_window_id_++;
         w.span   = span;
@@ -332,9 +353,12 @@ public:
             }
             if (!last_failures.empty()) { last_failures += "; "; }
             last_failures += rails_[r]->port.device + " errno=" + std::to_string(reg_err);
-            log::warn("rdma_gdr", "skipping HCA '" + rails_[r]->port.device +
-                                      "': ibv_reg_mr failed (errno=" + std::to_string(reg_err) +
-                                      ")");
+            const auto message = "skipping HCA '" + rails_[r]->port.device +
+                                 "': ibv_reg_mr failed (errno=" + std::to_string(reg_err) + ")";
+            if (quiet_)
+                log::debug("rdma_gdr", message);
+            else
+                log::warn("rdma_gdr", message);
         }
 
         if (ok_rails == 0U) {
@@ -342,9 +366,8 @@ public:
                 ::close(w.dmabuf_fd);
                 w.dmabuf_fd = -1;
             }
-            throw ArenaUnsupported(
-                "rdma_gdr: MR registration failed on all HCAs (" + last_failures +
-                "); use rdma_staged on UMA/non-peermem hosts");
+            throw ArenaUnsupported("rdma_gdr: MR registration failed on all HCAs (" +
+                                   last_failures + "); use rdma_staged on UMA/non-peermem hosts");
         }
 
         const auto id = w.id;
@@ -359,9 +382,11 @@ public:
         // Deferred reads borrow the window record. Fence active DMA before dropping
         // the record, and leave cancellation completions to the next poll.
         for (auto& [_, peer] : client_peers_) {
-            if (std::any_of(peer->pending.begin(), peer->pending.end(), [&](const auto& entry) {
-                    return entry.second.window_id == handle.window_id;
-                }) && !peer->teardown()) {
+            if (std::any_of(peer->pending.begin(), peer->pending.end(),
+                            [&](const auto& entry) {
+                                return entry.second.window_id == handle.window_id;
+                            }) &&
+                !cancel_peer(*peer, "rdma_gdr: arena unregistered")) {
                 return;
             }
         }
@@ -396,7 +421,8 @@ public:
             throw std::runtime_error("rdma_gdr::prepare_connect_offer: no registered rails");
         }
 
-        auto peer = std::make_unique<PeerConn>();
+        auto peer               = std::make_unique<PeerConn>();
+        auto quota              = std::make_shared<std::uint32_t>(cfg_.rdma_max_inflight_per_peer);
         const std::uint32_t qpr = std::clamp<std::uint32_t>(cfg_.rdma_qps_per_rail, 1U, 4U);
 
         BinW w;
@@ -409,9 +435,8 @@ public:
             auto& rd = *rails_[r];
             RailQps rq{};
             rq.local_rail = r;
-            rq.cq         = ibv_create_cq(rd.ctx, 1024, nullptr, nullptr, 0);
-            if (rq.cq == nullptr) { throw std::runtime_error("rdma_gdr: ibv_create_cq failed"); }
-            rq.credits = RdmaReadCredits(rq.cq->cqe);
+            rq.cq         = rd.client_cq;
+            rq.credits    = RdmaReadCredits(rd.budget, quota);
             w.pod(rd.port.link_layer);
             w.pod(rd.port.lid);
             w.pod(rd.port.network);
@@ -423,7 +448,7 @@ public:
                 init.recv_cq          = rq.cq;
                 init.qp_type          = IBV_QPT_RC;
                 init.sq_sig_all       = 0;
-                init.cap.max_send_wr  = 512;
+                init.cap.max_send_wr  = 1024;
                 init.cap.max_recv_wr  = 16;
                 init.cap.max_send_sge = 4;
                 init.cap.max_recv_sge = 1;
@@ -458,6 +483,7 @@ public:
         }
         const std::uint32_t rem_rails = rd.pod<std::uint32_t>();
         const std::uint32_t qpr       = rd.pod<std::uint32_t>();
+
         struct RemRail {
             std::uint8_t link_layer = IBV_LINK_LAYER_ETHERNET;
             std::uint16_t lid       = 0;
@@ -467,6 +493,7 @@ public:
             std::vector<std::uint32_t> qpns;
             std::vector<std::uint32_t> psns;
         };
+
         std::vector<RemRail> rem(rem_rails);
         std::vector<RdmaRailMatchEndpoint> rem_eps;
         rem_eps.reserve(rem_rails);
@@ -499,7 +526,7 @@ public:
 
         const std::uint8_t tc =
             (qos.traffic_class != 0U) ? qos.traffic_class : cfg_.rdma_traffic_class;
-        auto srv = std::make_unique<PeerConn>();
+        auto srv             = std::make_unique<PeerConn>();
         srv->exported_window = local_window.window_id;
 
         BinW w;
@@ -513,14 +540,12 @@ public:
         w.pod(qpr);
 
         for (const auto& [lidx, ridx] : pairs) {
-            auto& ldev = *rails_[lidx];
-            const auto& rr = rem[ridx];
+            auto& ldev                 = *rails_[lidx];
+            const auto& rr             = rem[ridx];
             const std::uint8_t eff_mtu = std::min(ldev.mtu, rr.mtu);
             RailQps rq{};
             rq.local_rail = lidx;
-            rq.cq         = ibv_create_cq(ldev.ctx, 256, nullptr, nullptr, 0);
-            if (rq.cq == nullptr) { throw std::runtime_error("rdma_gdr: server ibv_create_cq failed"); }
-
+            rq.cq         = ldev.passive_cq;
             w.pod(static_cast<std::uint32_t>(ridx)); // Tells client which of its rails matched
             w.pod(ldev.port.lid);
             w.pod(ldev.port.gid);
@@ -536,16 +561,17 @@ public:
                 init.cap.max_send_sge = 1;
                 init.cap.max_recv_sge = 1;
                 ibv_qp* qp            = ibv_create_qp(ldev.pd, &init);
-                if (qp == nullptr) { throw std::runtime_error("rdma_gdr: server ibv_create_qp failed"); }
+                if (qp == nullptr) {
+                    throw std::runtime_error("rdma_gdr: server ibv_create_qp failed");
+                }
                 rq.qps.push_back(qp);
                 transition_qp_init(qp, ldev.port.port,
                                    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
                                        IBV_ACCESS_REMOTE_WRITE);
                 const std::uint32_t psn = (qp->qp_num * 0x9e3779b1U + q + 7U) & 0xFFFFFFU;
-                transition_qp_rtr_rts(qp, ldev.port.port, ldev.port.link_layer,
-                                      ldev.port.gid_index, psn, eff_mtu, rr.lid, rr.gid,
-                                      rr.qpns[q], rr.psns[q], tc, cfg_.rdma_sl,
-                                      ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
+                transition_qp_rtr_rts(qp, ldev.port.port, ldev.port.link_layer, ldev.port.gid_index,
+                                      psn, eff_mtu, rr.lid, rr.gid, rr.qpns[q], rr.psns[q], tc,
+                                      cfg_.rdma_sl, ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
                 rq.psns.push_back(psn);
                 w.pod(qp->qp_num);
                 w.pod(psn);
@@ -571,8 +597,8 @@ public:
         const std::uint64_t rem_addr  = rd.pod<std::uint64_t>();
         const std::uint64_t rem_bytes = rd.pod<std::uint64_t>();
         const Hash128 rem_abi{rd.pod<std::uint64_t>(), rd.pod<std::uint64_t>()};
-        const std::uint32_t n_pairs   = rd.pod<std::uint32_t>();
-        const std::uint32_t qpr       = rd.pod<std::uint32_t>();
+        const std::uint32_t n_pairs = rd.pod<std::uint32_t>();
+        const std::uint32_t qpr     = rd.pod<std::uint32_t>();
 
         std::lock_guard<std::mutex> lock(mu_);
         auto pit = pending_client_peers_.find(remote);
@@ -602,20 +628,23 @@ public:
                 const std::uint32_t srv_qpn = rd.pod<std::uint32_t>();
                 const std::uint32_t srv_psn = rd.pod<std::uint32_t>();
                 transition_qp_rtr_rts(rq.qps.at(q), ldev.port.port, ldev.port.link_layer,
-                                      ldev.port.gid_index, rq.psns.at(q), eff_mtu, srv_lid,
-                                      srv_gid, srv_qpn, srv_psn, tc, cfg_.rdma_sl,
-                                      ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
+                                      ldev.port.gid_index, rq.psns.at(q), eff_mtu, srv_lid, srv_gid,
+                                      srv_qpn, srv_psn, tc, cfg_.rdma_sl, ldev.max_dest_rd_atom,
+                                      ldev.max_init_rd_atom);
             }
             active_rails.push_back(std::move(rq));
         }
         // Destroy any unmatched tentative QPs.
         for (auto& rq : peer->rail_qps) { rq.close(); }
-        peer->rail_qps       = std::move(active_rails);
+        peer->rail_qps = std::move(active_rails);
+        std::lock_guard data(comp_mu_);
         auto& previous = client_peers_[remote];
         if (previous && !cancel_peer(*previous, "rdma_gdr: connection replaced")) {
             throw std::runtime_error("rdma_gdr: previous client QP still live");
         }
         previous = std::move(peer);
+        for (auto& rq : previous->rail_qps)
+            for (auto* qp : rq.qps) routes_[rq.local_rail][qp->qp_num] = {previous.get(), &rq};
     }
 
     model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
@@ -642,15 +671,14 @@ public:
                          std::chrono::steady_clock::time_point /*deadline*/) override {
         std::lock_guard<std::mutex> lock(mu_);
         pending_client_peers_.erase(remote);
+        std::lock_guard data(comp_mu_);
         if (auto cit = client_peers_.find(remote); cit != client_peers_.end()) {
-            if (cancel_peer(*cit->second, "rdma_gdr: disconnected")) {
-                client_peers_.erase(cit);
-            }
+            if (cancel_peer(*cit->second, "rdma_gdr: disconnected")) { client_peers_.erase(cit); }
         }
     }
 
     bool needs_reconnect(const TransferPeerKey& remote) const noexcept override {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard lock(comp_mu_);
         auto it = client_peers_.find(remote);
         return it == client_peers_.end() || it->second->failed();
     }
@@ -661,7 +689,7 @@ public:
         if (dir != TransferDirection::ReadFromRemote) {
             throw std::invalid_argument("rdma_gdr: only ReadFromRemote is supported");
         }
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard lock(comp_mu_);
         auto wit = windows_.find(local_window.window_id);
         auto pit = client_peers_.find(remote);
         if (wit == windows_.end() || pit == client_peers_.end() || pit->second->failed()) {
@@ -684,16 +712,16 @@ public:
             const std::size_t sp = (op.src_pitch == 0U) ? op.bytes : op.src_pitch;
             const std::size_t dp = (op.dst_pitch == 0U) ? op.bytes : op.dst_pitch;
             for (std::size_t r = 0; r < op.height; ++r) {
-                std::size_t rem = op.bytes;
-                std::size_t off = 0;
+                std::size_t rem       = op.bytes;
+                std::size_t off       = 0;
                 std::size_t max_chunk = 16U << 20;
                 for (const auto& rq : peer.rail_qps) {
                     max_chunk = std::min(max_chunk, rails_[rq.local_rail]->max_msg_bytes);
                 }
                 while (rem > 0U) {
                     const std::size_t chunk = std::min<std::size_t>(rem, max_chunk);
-                    segs.push_back(Seg{op.src_offset + r * sp + off, op.dst_offset + r * dp + off,
-                                       chunk});
+                    segs.push_back(
+                        Seg{op.src_offset + r * sp + off, op.dst_offset + r * dp + off, chunk});
                     off += chunk;
                     rem -= chunk;
                 }
@@ -714,6 +742,7 @@ public:
         pt.bytes     = total_bytes;
         pt.start     = std::chrono::steady_clock::now();
         pt.deadline  = pt.start + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
+        active_.insert(&peer);
         refill(peer, ticket.id, pt, w);
         return ticket;
     }
@@ -721,43 +750,42 @@ public:
     int poll_fd() const noexcept override { return -1; }
 
     void poll_completions(std::vector<CompletedTransfer>& out) override {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard lock(comp_mu_);
         const auto now = std::chrono::steady_clock::now();
         ibv_wc wcs[64];
-        for (auto& [_, peer] : client_peers_) {
-            if (peer->pending.empty()) { continue; }
-            if (peer->closing || peer->pending.begin()->second.deadline <= now) {
-                cancel_peer(*peer, peer->closing ? "rdma_gdr: connection closed"
-                                                 : "rdma_gdr: transfer stall timeout");
-                continue;
-            }
-            bool poll_failed = false;
-            for (auto& rq : peer->rail_qps) {
-                // Drain what is ready before refilling. This loop is bounded by the
-                // reserved CQ credits and never waits for a completion.
-                int n;
-                do {
-                    n = ibv_poll_cq(rq.cq, 64, wcs);
-                    for (int i = 0; i < n; ++i) {
-                        const auto& wc = wcs[i];
-                        rq.credits.release(wc.qp_num);
-                        --peer->pending.at(wc.wr_id).outstanding;
-                        if (wc.status != IBV_WC_SUCCESS && peer->error.empty()) {
-                            peer->error = ibv_wc_status_str(wc.status);
-                        }
-                    }
-                } while (n == 64);
+        for (std::size_t r = 0; r < rails_.size(); ++r) {
+            int n;
+            do {
+                n = ibv_poll_cq(rails_[r]->client_cq, 64, wcs);
                 if (n < 0) {
-                    poll_failed = true;
+                    for (auto& [_, route] : routes_[r])
+                        route.first->error = "rdma_gdr: CQ poll failed";
                     break;
                 }
-            }
-            if (poll_failed) {
-                cancel_peer(*peer, "rdma_gdr: ibv_poll_cq failed");
+                for (int i = 0; i < n; ++i) {
+                    const auto& wc = wcs[i];
+                    auto route     = routes_[r].find(wc.qp_num);
+                    if (route == routes_[r].end()) continue;
+                    auto [peer, rq] = route->second;
+                    // Unsignaled WRs also generate error/flush CQEs. On the first
+                    // failure retire the remaining reservations at the QP fence.
+                    if (peer->failed()) continue;
+                    if (wc.status != IBV_WC_SUCCESS) {
+                        peer->error = ibv_wc_status_str(wc.status);
+                        continue;
+                    }
+                    auto count = static_cast<std::uint32_t>(wc.wr_id & 31U);
+                    rq->credits.release_batch(wc.qp_num, count, 1);
+                    peer->pending.at(wc.wr_id >> 5).outstanding -= count;
+                }
+            } while (n == 64);
+        }
+        for (auto cursor = active_.begin(); cursor != active_.end();) {
+            auto* peer = *cursor++;
+            if (peer->failed() || peer->pending.begin()->second.deadline <= now) {
+                cancel_peer(*peer, "rdma_gdr: transfer stall timeout");
                 continue;
             }
-            // A failed post stops new reads, but accepted work owns its buffers until
-            // every completion arrives or the watchdog destroys the connection.
             for (auto it = peer->pending.begin(); it != peer->pending.end();) {
                 auto& pt = it->second;
                 if (peer->error.empty() && pt.next < pt.segments.size()) {
@@ -770,6 +798,7 @@ public:
                     ++it;
                 }
             }
+            if (peer->pending.empty()) active_.erase(peer);
         }
         for (auto& c : completed_) { out.push_back(std::move(c)); }
         completed_.clear();
@@ -803,23 +832,23 @@ private:
                 if (ibv_destroy_qp(qp) != 0) { return false; }
                 qp = nullptr;
             }
-            if (cq && ibv_destroy_cq(cq) != 0) { return false; }
+
             cq = nullptr;
             return true;
         }
+
         ~RailQps() { close(); }
+
         RailQps()                          = default;
         RailQps(const RailQps&)            = delete;
         RailQps& operator=(const RailQps&) = delete;
+
         RailQps(RailQps&& o) noexcept
-            : local_rail(o.local_rail),
-              cq(o.cq),
-              remote_rkey(o.remote_rkey),
-              qps(std::move(o.qps)),
-              psns(std::move(o.psns)),
-              credits(std::move(o.credits)) {
+            : local_rail(o.local_rail), cq(o.cq), remote_rkey(o.remote_rkey), qps(std::move(o.qps)),
+              psns(std::move(o.psns)), credits(std::move(o.credits)) {
             o.cq = nullptr;
         }
+
         RailQps& operator=(RailQps&& o) noexcept {
             if (this != &o) {
                 close();
@@ -853,8 +882,8 @@ private:
 
     struct PeerConn {
         std::uint64_t exported_window = 0;
-        std::uint64_t remote_addr = 0;
-        std::size_t remote_bytes  = 0;
+        std::uint64_t remote_addr     = 0;
+        std::size_t remote_bytes      = 0;
         Hash128 remote_abi{};
         std::vector<RailQps> rail_qps;
         std::size_t rr = 0;
@@ -869,7 +898,7 @@ private:
             for (auto& rq : rail_qps) {
                 if (!rq.close()) { return false; }
             }
-            rail_qps.clear();
+
             return true;
         }
     };
@@ -878,61 +907,77 @@ private:
         std::size_t blocked = 0;
         while (pt.next < pt.segments.size() && blocked < peer.rail_qps.size()) {
             auto& rq = peer.rail_qps[peer.rr++ % peer.rail_qps.size()];
-            const auto slot = rq.credits.acquire();
-            if (!slot) {
+            const auto want =
+                static_cast<std::uint32_t>(std::min<std::size_t>(32, pt.segments.size() - pt.next));
+            auto batch = rq.credits.acquire_batch(want);
+            if (!batch) {
                 ++blocked;
                 continue;
             }
             blocked = 0;
-            const auto& seg = pt.segments[pt.next];
-            ibv_sge sge{};
-            sge.addr   = reinterpret_cast<std::uint64_t>(w.span.data + seg.dst_off);
-            sge.length = static_cast<std::uint32_t>(seg.bytes);
-            sge.lkey   = w.mrs[rq.local_rail]->lkey;
-
-            ibv_send_wr wr{};
-            wr.wr_id               = id;
-            wr.sg_list             = &sge;
-            wr.num_sge             = 1;
-            wr.opcode              = IBV_WR_RDMA_READ;
-            wr.send_flags          = IBV_SEND_SIGNALED;
-            wr.wr.rdma.remote_addr = peer.remote_addr + seg.src_off;
-            wr.wr.rdma.rkey        = rq.remote_rkey;
-            auto* qp = rq.qps[*slot];
+            ibv_send_wr wrs[32]{};
+            ibv_sge sges[32]{};
+            const auto count = batch->wr_count;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& seg = pt.segments[pt.next + i];
+                sges[i]         = {reinterpret_cast<std::uint64_t>(w.span.data + seg.dst_off),
+                                   static_cast<std::uint32_t>(seg.bytes), w.mrs[rq.local_rail]->lkey};
+                auto& wr        = wrs[i];
+                wr.next         = i + 1 < count ? &wrs[i + 1] : nullptr;
+                wr.wr_id        = (id << 5) | (i % 16 + 1);
+                wr.sg_list      = &sges[i];
+                wr.num_sge      = 1;
+                wr.opcode       = IBV_WR_RDMA_READ;
+                if (!wr.next || i % 16 == 15) wr.send_flags = IBV_SEND_SIGNALED;
+                wr.wr.rdma.remote_addr = peer.remote_addr + seg.src_off;
+                wr.wr.rdma.rkey        = rq.remote_rkey;
+            }
+            auto* qp         = rq.qps[batch->qp];
             ibv_send_wr* bad = nullptr;
-            if (const int rc = ibv_post_send(qp, &wr, &bad)) {
-                rq.credits.release(qp->qp_num);
+            if (int rc = ibv_post_send(qp, wrs, &bad)) {
+                const auto posted = static_cast<std::uint32_t>(bad - wrs);
+                rq.credits.release_batch(qp->qp_num, count - posted,
+                                         batch->cqe_count - posted / 16);
+                pt.outstanding += posted;
+                pt.next += posted;
                 peer.error = "rdma_gdr: ibv_post_send failed: " + std::string(std::strerror(rc));
                 return;
             }
-            ++pt.next;
-            ++pt.outstanding;
+            pt.outstanding += count;
+            pt.next += count;
         }
     }
 
     void complete(std::uint64_t id, const PendingTicket& pt, const std::string& error) {
         const auto elapsed = std::chrono::steady_clock::now() - pt.start;
-        const bool ok = error.empty();
-        completed_.push_back(CompletedTransfer{
-            {id}, ok, ok, pt.bytes, std::chrono::duration<double, std::milli>(elapsed).count(),
-            "rdma_gdr", error});
+        const bool ok      = error.empty();
+        completed_.push_back(
+            CompletedTransfer{{id},
+                              ok,
+                              ok,
+                              pt.bytes,
+                              std::chrono::duration<double, std::milli>(elapsed).count(),
+                              "rdma_gdr",
+                              error});
     }
 
     bool cancel_peer(PeerConn& peer, const char* reason) {
         if (peer.error.empty()) { peer.error = reason; }
+        for (auto& rq : peer.rail_qps)
+            for (auto* qp : rq.qps)
+                if (qp) routes_[rq.local_rail].erase(qp->qp_num);
         if (!peer.teardown()) { return false; }
+        for (auto& rq : peer.rail_qps) rq.credits.release_fenced();
+        active_.erase(&peer);
         for (const auto& [id, pt] : peer.pending) { complete(id, pt, peer.error); }
         peer.pending.clear();
         return true;
     }
 
-    void ensure_rails_locked(int device_id) {
-        if (!rails_.empty()) { return; }
-        const auto ports = select_rdma_ports(cfg_, device_id);
-        for (const auto& p : ports) {
-            if (auto rd = open_rail_dev(p)) { rails_.push_back(std::move(rd)); }
-        }
-    }
+    bool quiet_{}, explicit_{};
+    mutable std::mutex comp_mu_;
+    std::set<PeerConn*> active_;
+    std::vector<std::unordered_map<std::uint32_t, std::pair<PeerConn*, RailQps*>>> routes_;
 
     void cleanup_all() noexcept {
         std::lock_guard<std::mutex> lock(mu_);
@@ -981,11 +1026,14 @@ struct alignas(8) StagedPullReqHdr {
     std::uint64_t kv_abi_lo;
     std::uint64_t kv_abi_hi;
     std::uint64_t total_bytes;
+    std::uint16_t initial_slot_count;
+    std::uint16_t initial_slots[16];
 };
 
 struct alignas(8) StagedCreditMsg {
     std::uint32_t magic;
     std::uint32_t slot_idx;
+    std::uint64_t req_id;
 };
 
 struct alignas(64) StagedChunkHdr {
@@ -996,6 +1044,7 @@ struct alignas(64) StagedChunkHdr {
     std::uint32_t payload_bytes;
     std::uint32_t is_last;
 };
+
 static_assert(sizeof(StagedChunkHdr) == kChunkHdrBytes);
 
 struct PinnedRingBuf {
@@ -1003,9 +1052,10 @@ struct PinnedRingBuf {
     std::size_t bytes = 0;
 
     PinnedRingBuf() = default;
+
     explicit PinnedRingBuf(std::size_t n) : bytes(n) {
         if (n == 0U) { return; }
-        void* p = nullptr;
+        void* p               = nullptr;
         const cudaError_t err = cudaHostAlloc(&p, n, cudaHostAllocMapped);
         if (err != cudaSuccess || p == nullptr) {
             throw std::runtime_error(std::string("rdma_staged: cudaHostAllocMapped failed: ") +
@@ -1013,13 +1063,17 @@ struct PinnedRingBuf {
         }
         ptr = static_cast<std::byte*>(p);
     }
+
     ~PinnedRingBuf() { release(); }
+
     PinnedRingBuf(const PinnedRingBuf&)            = delete;
     PinnedRingBuf& operator=(const PinnedRingBuf&) = delete;
+
     PinnedRingBuf(PinnedRingBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
         o.ptr   = nullptr;
         o.bytes = 0;
     }
+
     PinnedRingBuf& operator=(PinnedRingBuf&& o) noexcept {
         if (this != &o) {
             release();
@@ -1030,6 +1084,7 @@ struct PinnedRingBuf {
         }
         return *this;
     }
+
     void release() noexcept {
         if (ptr != nullptr) {
             (void)cudaFreeHost(ptr);
@@ -1043,10 +1098,11 @@ struct PinnedRingBuf {
 bool pack_ops_slice(const MemorySpan& src_arena, std::span<const StagedWireOp> ops,
                     const std::vector<std::uint64_t>& prefix, std::uint64_t slice_begin,
                     std::size_t slice_len, std::byte* dst_flat, cudaStream_t stream) {
-    const bool is_dev = is_device_memory(src_arena.kind);
+    const bool is_dev   = is_device_memory(src_arena.kind);
     std::size_t written = 0;
-    auto it = std::upper_bound(prefix.begin(), prefix.end(), slice_begin);
-    std::size_t idx = (it == prefix.begin()) ? 0U : static_cast<std::size_t>((it - prefix.begin()) - 1);
+    auto it             = std::upper_bound(prefix.begin(), prefix.end(), slice_begin);
+    std::size_t idx =
+        (it == prefix.begin()) ? 0U : static_cast<std::size_t>((it - prefix.begin()) - 1);
 
     while (written < slice_len && idx < ops.size()) {
         const auto& op          = ops[idx];
@@ -1092,8 +1148,8 @@ bool pack_ops_slice(const MemorySpan& src_arena, std::span<const StagedWireOp> o
                         }
                     } else {
                         for (std::size_t r = 0; r < full_rows; ++r) {
-                            std::memcpy(dst_flat + written + r * row_b,
-                                        base + (row + r) * pitch, row_b);
+                            std::memcpy(dst_flat + written + r * row_b, base + (row + r) * pitch,
+                                        row_b);
                         }
                     }
                     const std::size_t done = full_rows * row_b;
@@ -1118,7 +1174,6 @@ bool pack_ops_slice(const MemorySpan& src_arena, std::span<const StagedWireOp> o
         }
         ++idx;
     }
-    if (is_dev) { return cudaStreamSynchronize(stream) == cudaSuccess; }
     return true;
 }
 
@@ -1126,10 +1181,11 @@ bool pack_ops_slice(const MemorySpan& src_arena, std::span<const StagedWireOp> o
 bool unpack_ops_slice(const MemorySpan& dst_arena, std::span<const TransferOp> ops,
                       const std::vector<std::uint64_t>& prefix, std::uint64_t slice_begin,
                       std::size_t slice_len, const std::byte* src_flat, cudaStream_t stream) {
-    const bool is_dev = is_device_memory(dst_arena.kind);
+    const bool is_dev    = is_device_memory(dst_arena.kind);
     std::size_t consumed = 0;
-    auto it = std::upper_bound(prefix.begin(), prefix.end(), slice_begin);
-    std::size_t idx = (it == prefix.begin()) ? 0U : static_cast<std::size_t>((it - prefix.begin()) - 1);
+    auto it              = std::upper_bound(prefix.begin(), prefix.end(), slice_begin);
+    std::size_t idx =
+        (it == prefix.begin()) ? 0U : static_cast<std::size_t>((it - prefix.begin()) - 1);
 
     while (consumed < slice_len && idx < ops.size()) {
         const auto& op          = ops[idx];
@@ -1173,8 +1229,8 @@ bool unpack_ops_slice(const MemorySpan& dst_arena, std::span<const TransferOp> o
                         }
                     } else {
                         for (std::size_t r = 0; r < full_rows; ++r) {
-                            std::memcpy(base + (row + r) * pitch,
-                                        src_flat + consumed + r * row_b, row_b);
+                            std::memcpy(base + (row + r) * pitch, src_flat + consumed + r * row_b,
+                                        row_b);
                         }
                     }
                     const std::size_t done = full_rows * row_b;
@@ -1199,1109 +1255,936 @@ bool unpack_ops_slice(const MemorySpan& dst_arena, std::span<const TransferOp> o
         }
         ++idx;
     }
-    if (is_dev) { return cudaStreamSynchronize(stream) == cudaSuccess; }
     return true;
 }
 
 class RdmaStagedTransferBackend final : public TransferBackend {
+    using Clock                          = std::chrono::steady_clock;
+    using Slot                           = PdStagingPool::Slot;
+    using Direction                      = PdStagingPool::Direction;
+    static constexpr unsigned tx_count   = 32;
+    static constexpr unsigned data_depth = 512;
+    static constexpr auto max_ops =
+        (kCtrlBufBytes - sizeof(StagedPullReqHdr)) / sizeof(StagedWireOp);
+    struct Peer;
+    using Handle = std::shared_ptr<Peer>;
+
+    struct Rail {
+        ibv_mr *pool{}, *tx{}, *rx{};
+        ibv_cq *ctrl{}, *data{};
+        ibv_srq *controls{}, *writes{};
+        std::unordered_map<std::uint32_t, Peer*> routes;
+        std::vector<unsigned> spare;
+
+        ~Rail() {
+            if (controls) ibv_destroy_srq(controls);
+            if (writes) ibv_destroy_srq(writes);
+            if (ctrl) ibv_destroy_cq(ctrl);
+            if (data) ibv_destroy_cq(data);
+            if (tx) ibv_dereg_mr(tx);
+            if (rx) ibv_dereg_mr(rx);
+            if (pool) ibv_dereg_mr(pool);
+        }
+    };
+
+    struct Endpoint {
+        std::uint32_t index{}, network{}, rkey{}, data{}, ctrl{};
+        std::uint16_t lid{};
+        std::uint8_t layer{}, mtu{};
+        std::array<std::byte, 16> gid{};
+    };
+
+    struct Link {
+        unsigned rail{};
+        ibv_qp *data{}, *ctrl{};
+        std::uint32_t rkey{};
+        std::optional<unsigned> rx;
+
+        ~Link() {
+            if (data) ibv_destroy_qp(data);
+            if (ctrl) ibv_destroy_qp(ctrl);
+        }
+    };
+
+    struct Job {
+        TransferTicket ticket{};
+        MemorySpan span{};
+        std::vector<TransferOp> ops;
+        std::size_t pos{}, bytes{};
+        Clock::time_point start = Clock::now();
+    };
+
+    struct Request {
+        StagedPullReqHdr hdr{};
+        std::vector<StagedWireOp> ops;
+        std::vector<std::uint64_t> prefix;
+        std::deque<Slot> slots;
+        std::uint64_t offset{};
+        std::size_t leased{};
+        Clock::time_point deadline{};
+    };
+
+    struct Peer {
+        TransferPeerKey key;
+        bool server{}, busy{}, queued{}, closed{}, drained = true, failed{};
+        TransferWindowHandle window{};
+        std::uint64_t remote_addr{}, remote_window{};
+        std::uint32_t remote_size{}, remote_bytes{};
+        std::vector<std::unique_ptr<Link>> links;
+        std::deque<Job> jobs;
+        std::deque<std::vector<std::byte>> pulls;
+        std::deque<StagedCreditMsg> credits;
+        std::deque<Slot> received;
+        std::set<Slot> posted;
+        std::set<unsigned> messages;
+        Request req;
+        std::size_t rr{};
+        std::uint64_t sequence{};
+        std::string error;
+    };
+
+    static void require(bool ok, const char* msg) {
+        if (!ok) throw std::runtime_error(std::string("rdma_staged: ") + msg);
+    }
+
+    static ibv_srq* make_srq(RailDev& dev, unsigned depth) {
+        ibv_srq_init_attr init{};
+        init.attr.max_wr  = depth;
+        init.attr.max_sge = 1;
+        auto* srq         = ibv_create_srq(dev.pd, &init);
+        require(srq, "create SRQ failed");
+        return srq;
+    }
+
+    bool post_recv(Rail& r, bool ctrl, ibv_qp* qp, unsigned index) {
+        ibv_recv_wr wr{}, *bad = nullptr;
+        ibv_sge sge{};
+        if (ctrl) {
+            sge        = {reinterpret_cast<std::uint64_t>(rx_.ptr + index * kCtrlBufBytes),
+                          static_cast<std::uint32_t>(kCtrlBufBytes), r.rx->lkey};
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+        }
+        wr.wr_id  = index;
+        auto* srq = ctrl ? r.controls : r.writes;
+        return (srq ? ibv_post_srq_recv(srq, &wr, &bad) : ibv_post_recv(qp, &wr, &bad)) == 0;
+    }
+
 public:
-    RdmaStagedTransferBackend() = default;
-    ~RdmaStagedTransferBackend() override { cleanup_all(); }
+    ~RdmaStagedTransferBackend() override {
+        {
+            std::lock_guard lock(mu_);
+            stop_ = true;
+            ready_.notify_all();
+        }
+        if (dispatcher_.joinable()) dispatcher_.join();
+        for (auto& t : workers_) t.join();
+        for (auto& [_, p] : clients_) close(*p);
+        for (auto& [_, p] : servers_) close(*p);
+        pending_.clear();
+    }
 
     std::string_view name() const noexcept override { return "rdma_staged"; }
 
-    int priority_for(const RankWindowDescriptor& /*local*/,
-                     const RankWindowDescriptor& /*remote*/) const noexcept override {
+    int priority_for(const RankWindowDescriptor&,
+                     const RankWindowDescriptor&) const noexcept override {
         return 70;
     }
 
-    void configure(const PdTransferConfig& cfg) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        cfg_ = cfg;
-    }
+    void configure(const PdTransferConfig& cfg) override { cfg_ = cfg; }
 
-    TransferWindowHandle register_arena(MemorySpan span, Hash128 kv_abi_fingerprint) override {
-        validate_memory_span(span);
-        std::lock_guard<std::mutex> lock(mu_);
-        ensure_rails_locked(is_device_memory(span.kind) ? span.device_id : -1);
-        if (rails_.empty()) {
-            throw ArenaUnsupported("rdma_staged: no active RDMA HCAs discovered");
+    std::size_t reserved_host_bytes() const noexcept override { return tx_.bytes + rx_.bytes; }
+
+    void prepare_pools(int device, PdStagingPool* pool) override {
+        for (auto& port : select_rdma_ports(cfg_, device))
+            if (auto dev = open_rail_dev(port)) devices_.push_back(std::move(dev));
+        if (devices_.empty()) return;
+        device_    = device;
+        pool_      = pool;
+        auto slots = cfg_.rdma_ctrl_srq_slots;
+        if (!slots) slots = device_memory_snapshot(device).shared_physical_memory ? 128 : 256;
+        if (cfg_.pool_role != model::PdPoolRole::PrefillOnly) {
+            tx_ = PinnedRingBuf(tx_count * kCtrlBufBytes);
+            for (unsigned i = 0; i < tx_count; ++i) free_tx_.push_back(i);
         }
-        const std::uint64_t wid = next_window_id_++;
-        windows_.emplace(wid, LocalWin{wid, span, kv_abi_fingerprint});
-        return TransferWindowHandle{wid, span, kv_abi_fingerprint};
+        if (cfg_.pool_role != model::PdPoolRole::DecodeOnly) {
+            require(slots >= devices_.size(), "need one receive buffer per rail");
+            rx_ = PinnedRingBuf(slots * kCtrlBufBytes);
+        }
+        for (std::size_t i = 0; i < devices_.size(); ++i) {
+            auto& d = *devices_[i];
+            auto& r = *rails_.emplace_back(std::make_unique<Rail>());
+            r.pool  = ibv_reg_mr(d.pd, pool->base(), pool->bytes(),
+                                 IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+            r.data  = ibv_create_cq(d.ctx, 4096, nullptr, nullptr, 0);
+            r.ctrl  = ibv_create_cq(d.ctx, 4096, nullptr, nullptr, 0);
+            require(r.pool && r.data && r.ctrl, "shared pool MR or CQ creation failed");
+            if (tx_.ptr) {
+                r.tx = ibv_reg_mr(d.pd, tx_.ptr, tx_.bytes, IBV_ACCESS_LOCAL_WRITE);
+                require(r.tx, "TX control registration failed");
+                if (d.srq) {
+                    r.writes = make_srq(d, data_depth);
+                    for (unsigned j = 0; j < data_depth; ++j)
+                        require(post_recv(r, false, nullptr, j), "data SRQ post failed");
+                }
+            }
+            if (rx_.ptr) {
+                r.rx = ibv_reg_mr(d.pd, rx_.ptr, rx_.bytes, IBV_ACCESS_LOCAL_WRITE);
+                require(r.rx, "RX control registration failed");
+                if (d.srq) r.controls = make_srq(d, slots);
+                // Each outstanding receive must have exclusive ownership of its buffer,
+                // including across HCAs sharing the same pinned region.
+                for (std::size_t j = i; j < slots; j += devices_.size()) {
+                    if (d.srq)
+                        require(post_recv(r, true, nullptr, static_cast<unsigned>(j)),
+                                "control SRQ post failed");
+                    else
+                        r.spare.push_back(static_cast<unsigned>(j));
+                }
+            }
+        }
+        dispatcher_ = std::thread([this] { dispatch(); });
+        for (std::size_t i = 0; i < pool_->lane_count(); ++i)
+            workers_.emplace_back([this] { work(); });
     }
 
-    void unregister_arena(TransferWindowHandle handle) noexcept override {
-        std::lock_guard<std::mutex> lock(mu_);
-        windows_.erase(handle.window_id);
+    TransferWindowHandle register_arena(MemorySpan span, Hash128 abi) override {
+        validate_memory_span(span);
+        if (rails_.empty()) throw ArenaUnsupported("rdma_staged: no active RDMA HCAs discovered");
+        return {++window_, span, abi};
     }
 
-    std::vector<std::byte> export_endpoint(TransferWindowHandle /*handle*/) const override {
-        return {};
+    void unregister_arena(TransferWindowHandle) noexcept override {}
+
+    std::vector<std::byte> export_endpoint(TransferWindowHandle) const override { return {}; }
+
+private:
+    static unsigned psn(unsigned qpn) { return (qpn * 0x9e3779b1U) & 0xffffffU; }
+
+    Endpoint create_link(Peer& peer, unsigned i, unsigned index) {
+        auto& d     = *devices_[i];
+        auto& r     = *rails_[i];
+        auto& l     = *peer.links.emplace_back(std::make_unique<Link>());
+        l.rail      = i;
+        auto create = [&](bool control, ibv_qp*& qp) {
+            ibv_qp_init_attr init{};
+            init.send_cq = init.recv_cq = control ? r.ctrl : r.data;
+            if (control && peer.server) init.srq = r.controls;
+            if (!control && !peer.server) init.srq = r.writes;
+            init.qp_type          = IBV_QPT_RC;
+            init.cap.max_send_wr  = 512;
+            init.cap.max_recv_wr  = control ? 1 : 32;
+            init.cap.max_send_sge = init.cap.max_recv_sge = 1;
+            if (control) init.cap.max_inline_data = sizeof(StagedCreditMsg);
+            qp = ibv_create_qp(d.pd, &init);
+            require(qp, "create QP failed");
+            transition_qp_init(qp, d.port.port, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        };
+        create(false, l.data);
+        create(true, l.ctrl);
+        if (!peer.server && !r.writes) {
+            for (unsigned j = 0; j < 32; ++j)
+                require(post_recv(r, false, l.data, j), "post immediate receive failed");
+        }
+        return {index,      d.port.network,    r.pool->rkey, l.data->qp_num, l.ctrl->qp_num,
+                d.port.lid, d.port.link_layer, d.mtu,        d.port.gid};
     }
 
-    std::vector<std::byte> prepare_connect_offer(const TransferPeerKey& /*local*/,
+    void activate(Link& l, const Endpoint& ep, TransferQoS qos) {
+        auto& d      = *devices_[l.rail];
+        auto connect = [&](ibv_qp* qp, unsigned number) {
+            transition_qp_rtr_rts(qp, d.port.port, d.port.link_layer, d.port.gid_index,
+                                  psn(qp->qp_num), std::min(d.mtu, ep.mtu), ep.lid, ep.gid, number,
+                                  psn(number),
+                                  qos.traffic_class ? qos.traffic_class : cfg_.rdma_traffic_class,
+                                  cfg_.rdma_sl, d.max_dest_rd_atom, d.max_init_rd_atom);
+        };
+        connect(l.data, ep.data);
+        connect(l.ctrl, ep.ctrl);
+        l.rkey = ep.rkey;
+    }
+
+    void publish(Peer& p) {
+        for (auto& link : p.links) {
+            auto& r                      = *rails_[link->rail];
+            r.routes[link->data->qp_num] = &p;
+            r.routes[link->ctrl->qp_num] = &p;
+        }
+    }
+
+    void retire(std::unique_lock<std::mutex>& lock, Peer& p, Clock::time_point deadline) {
+        p.failed = true;
+        p.error  = "disconnected";
+        if (!ready_.wait_until(lock, deadline, [&] { return !p.busy; })) return;
+        close(p);
+    }
+public:
+    std::vector<std::byte> prepare_connect_offer(const TransferPeerKey&,
                                                  const TransferPeerKey& remote,
-                                                 TransferWindowHandle local_window,
-                                                 TransferQoS /*qos*/) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        ensure_rails_locked(is_device_memory(local_window.span.kind) ? local_window.span.device_id : -1);
-        if (rails_.empty()) { throw std::runtime_error("rdma_staged: no active RDMA HCAs"); }
-
-        const std::size_t slot_bytes =
-            std::max<std::size_t>(1U << 20, (static_cast<std::size_t>(cfg_.staging_ring_mb) << 20) /
-                                                kStagedSlots);
-        auto st = std::make_shared<ClientPeer>();
-        st->remote       = remote;
-        st->device_id    = is_device_memory(local_window.span.kind) ? local_window.span.device_id : 0;
-        st->slot_bytes   = slot_bytes;
-        st->rx_ring      = PinnedRingBuf(slot_bytes * kStagedSlots);
-        st->ctrl_send    = PinnedRingBuf(kCtrlBufBytes * kCtrlSlots);
-        st->ctrl_recv    = PinnedRingBuf(kCtrlBufBytes * kCtrlSlots);
-
+                                                 TransferWindowHandle win, TransferQoS) override {
+        require(tx_.ptr, "prefill-only endpoint cannot initiate pulls");
+        auto p    = std::make_shared<Peer>();
+        p->key    = remote;
+        p->window = win;
         BinW w;
         w.pod(kRdmaStagedOfferMagic);
         w.pod(kRdmaWireVersion);
-        w.pod(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(st->rx_ring.ptr)));
-        w.pod(static_cast<std::uint32_t>(kStagedSlots));
-        w.pod(static_cast<std::uint32_t>(slot_bytes));
+        w.pod(reinterpret_cast<std::uint64_t>(pool_->base()));
+        w.pod(static_cast<std::uint32_t>(pool_->size()));
+        w.pod(static_cast<std::uint32_t>(pool_->slot_bytes()));
         w.pod(static_cast<std::uint32_t>(rails_.size()));
-
-        for (std::size_t r = 0; r < rails_.size(); ++r) {
-            auto& ldev = *rails_[r];
-            StagedRail sr{};
-            sr.local_rail = r;
-            sr.ring_mr = ibv_reg_mr(ldev.pd, st->rx_ring.ptr, st->rx_ring.bytes,
-                                    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-            if (sr.ring_mr == nullptr) {
-                throw std::runtime_error("rdma_staged: ibv_reg_mr(rx_ring) failed");
-            }
-            sr.data_cq = ibv_create_cq(ldev.ctx, 256, nullptr, nullptr, 0);
-            if (sr.data_cq == nullptr) { throw std::runtime_error("rdma_staged: create data_cq"); }
-            ibv_qp_init_attr dinit{};
-            dinit.send_cq          = sr.data_cq;
-            dinit.recv_cq          = sr.data_cq;
-            dinit.qp_type          = IBV_QPT_RC;
-            dinit.cap.max_send_wr  = 64;
-            dinit.cap.max_recv_wr  = 128;
-            dinit.cap.max_send_sge = 1;
-            dinit.cap.max_recv_sge = 1;
-            sr.data_qp             = ibv_create_qp(ldev.pd, &dinit);
-            if (sr.data_qp == nullptr) { throw std::runtime_error("rdma_staged: create data_qp"); }
-            transition_qp_init(sr.data_qp, ldev.port.port,
-                               IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-            sr.data_psn = (sr.data_qp->qp_num * 0x9e3779b1U + static_cast<std::uint32_t>(r)) &
-                          0xFFFFFFU;
-
-            // Create a control QP on EVERY candidate rail so server can pick any matched rail 0.
-            sr.ctrl_send_mr = ibv_reg_mr(ldev.pd, st->ctrl_send.ptr, st->ctrl_send.bytes,
-                                         IBV_ACCESS_LOCAL_WRITE);
-            sr.ctrl_recv_mr = ibv_reg_mr(ldev.pd, st->ctrl_recv.ptr, st->ctrl_recv.bytes,
-                                         IBV_ACCESS_LOCAL_WRITE);
-            sr.ctrl_cq      = ibv_create_cq(ldev.ctx, 256, nullptr, nullptr, 0);
-            ibv_qp_init_attr cinit{};
-            cinit.send_cq             = sr.ctrl_cq;
-            cinit.recv_cq             = sr.ctrl_cq;
-            cinit.qp_type             = IBV_QPT_RC;
-            cinit.cap.max_send_wr     = 128;
-            cinit.cap.max_recv_wr     = 128;
-            cinit.cap.max_send_sge    = 1;
-            cinit.cap.max_recv_sge    = 1;
-            cinit.cap.max_inline_data = 64;
-            sr.ctrl_qp                = ibv_create_qp(ldev.pd, &cinit);
-            if (sr.ctrl_qp == nullptr) { throw std::runtime_error("rdma_staged: create ctrl_qp"); }
-            transition_qp_init(sr.ctrl_qp, ldev.port.port, IBV_ACCESS_LOCAL_WRITE);
-            sr.ctrl_psn = (sr.ctrl_qp->qp_num * 0x9e3779b1U + 13U) & 0xFFFFFFU;
-
-            w.pod(ldev.port.link_layer);
-            w.pod(ldev.port.lid);
-            w.pod(ldev.port.network);
-            w.pod(ldev.port.gid);
-            w.pod(ldev.mtu);
-            w.pod(sr.ring_mr->rkey);
-            w.pod(sr.data_qp->qp_num);
-            w.pod(sr.data_psn);
-            w.pod(sr.ctrl_qp->qp_num);
-            w.pod(sr.ctrl_psn);
-            st->rails.push_back(std::move(sr));
-        }
-
-        pending_clients_[remote] = std::move(st);
+        for (unsigned i = 0; i < rails_.size(); ++i) w.pod(create_link(*p, i, i));
+        std::lock_guard lock(mu_);
+        pending_[remote] = std::move(p);
         return std::move(w.buf);
     }
 
-    std::vector<std::byte> accept_peer(const TransferPeerKey& /*local*/,
-                                       const TransferPeerKey& remote,
-                                       TransferWindowHandle local_window,
-                                       std::span<const std::byte> client_offer,
+    std::vector<std::byte> accept_peer(const TransferPeerKey&, const TransferPeerKey& remote,
+                                       TransferWindowHandle win, std::span<const std::byte> offer,
                                        TransferQoS qos) override {
-        BinR rd{client_offer};
-        if (rd.pod<std::uint32_t>() != kRdmaStagedOfferMagic ||
-            rd.pod<std::uint32_t>() != kRdmaWireVersion) {
-            throw std::invalid_argument("rdma_staged::accept_peer: invalid offer magic");
+        require(rx_.ptr, "decode-only endpoint cannot serve pulls");
+        BinR rd{offer};
+        require(rd.pod<unsigned>() == kRdmaStagedOfferMagic &&
+                    rd.pod<unsigned>() == kRdmaWireVersion,
+                "invalid offer");
+        auto p          = std::make_shared<Peer>();
+        p->key          = remote;
+        p->server       = true;
+        p->window       = win;
+        p->remote_addr  = rd.pod<std::uint64_t>();
+        p->remote_size  = rd.pod<unsigned>();
+        p->remote_bytes = rd.pod<unsigned>();
+        auto n          = rd.pod<unsigned>();
+        require(n <= kMaxRdmaRails && p->remote_bytes > kChunkHdrBytes, "invalid peer geometry");
+        std::vector<Endpoint> endpoints;
+        std::vector<RdmaRailMatchEndpoint> eps;
+        std::vector<std::size_t> local;
+        for (unsigned i = 0; i < n; ++i) {
+            auto ep = rd.pod<Endpoint>();
+            endpoints.push_back(ep);
+            eps.push_back({ep.layer, ep.network});
         }
-        const std::uint64_t cli_ring_addr  = rd.pod<std::uint64_t>();
-        const std::uint32_t cli_slots      = rd.pod<std::uint32_t>();
-        const std::uint32_t cli_slot_bytes = rd.pod<std::uint32_t>();
-        const std::uint32_t cli_nrails     = rd.pod<std::uint32_t>();
-
-        struct CliRail {
-            std::uint8_t link_layer = IBV_LINK_LAYER_ETHERNET;
-            std::uint16_t lid       = 0;
-            std::uint32_t net       = 0;
-            std::array<std::byte, 16> gid{};
-            std::uint8_t mtu       = IBV_MTU_4096;
-            std::uint32_t rkey     = 0;
-            std::uint32_t data_qpn = 0;
-            std::uint32_t data_psn = 0;
-            std::uint32_t ctrl_qpn = 0;
-            std::uint32_t ctrl_psn = 0;
-        };
-        std::vector<CliRail> cr(cli_nrails);
-        std::vector<RdmaRailMatchEndpoint> rem_eps;
-        rem_eps.reserve(cli_nrails);
-        for (std::uint32_t i = 0; i < cli_nrails; ++i) {
-            cr[i].link_layer = rd.pod<std::uint8_t>();
-            cr[i].lid        = rd.pod<std::uint16_t>();
-            cr[i].net        = rd.pod<std::uint32_t>();
-            cr[i].gid        = rd.pod<std::array<std::byte, 16>>();
-            cr[i].mtu        = rd.pod<std::uint8_t>();
-            cr[i].rkey       = rd.pod<std::uint32_t>();
-            cr[i].data_qpn   = rd.pod<std::uint32_t>();
-            cr[i].data_psn   = rd.pod<std::uint32_t>();
-            cr[i].ctrl_qpn   = rd.pod<std::uint32_t>();
-            cr[i].ctrl_psn   = rd.pod<std::uint32_t>();
-            rem_eps.push_back(RdmaRailMatchEndpoint{cr[i].link_layer, cr[i].net});
-        }
-
-        std::unique_lock lock(mu_);
-        if (!drain_servers(lock, [&](const auto& key) { return key == remote; })) {
-            throw std::runtime_error("rdma_staged: previous inbound reader still live");
-        }
-        auto wit = windows_.find(local_window.window_id);
-        if (wit == windows_.end()) {
-            throw std::invalid_argument("rdma_staged::accept_peer: unknown local window");
-        }
-        std::vector<std::size_t> all_local(rails_.size());
-        for (std::size_t i = 0; i < rails_.size(); ++i) { all_local[i] = i; }
-        const auto pairs = match_rails(all_local, rails_, rem_eps);
-        if (pairs.empty()) { throw std::runtime_error("rdma_staged::accept_peer: no matching rails"); }
-
-        auto srv             = std::make_shared<ServerPeer>();
-        srv->remote          = remote;
-        srv->remote_ring_addr = cli_ring_addr;
-        srv->remote_slots    = cli_slots;
-        srv->slot_bytes      = cli_slot_bytes;
-        srv->tx_ring         = PinnedRingBuf(static_cast<std::size_t>(cli_slot_bytes) * kStagedSlots);
-        srv->ctrl_recv       = PinnedRingBuf(kCtrlBufBytes * kCtrlSlots);
-
-        const std::uint8_t tc =
-            (qos.traffic_class != 0U) ? qos.traffic_class : cfg_.rdma_traffic_class;
-
+        for (std::size_t i = 0; i < rails_.size(); ++i) local.push_back(i);
+        auto pairs = match_rails(local, devices_, eps);
+        require(!pairs.empty(), "no matching rails");
         BinW w;
         w.pod(kRdmaStagedAnswerMagic);
         w.pod(kRdmaWireVersion);
-        w.pod(wit->second.id);
-        w.pod(wit->second.kv_abi.lo);
-        w.pod(wit->second.kv_abi.hi);
-        w.pod(static_cast<std::uint32_t>(pairs.size()));
-
-        for (std::size_t pi = 0; pi < pairs.size(); ++pi) {
-            const auto [lidx, ridx]    = pairs[pi];
-            auto& ldev                 = *rails_[lidx];
-            const auto& rr             = cr[ridx];
-            const std::uint8_t eff_mtu = std::min(ldev.mtu, rr.mtu);
-
-            StagedRail sr{};
-            sr.local_rail  = lidx;
-            sr.remote_rkey = rr.rkey;
-            sr.ring_mr     = ibv_reg_mr(ldev.pd, srv->tx_ring.ptr, srv->tx_ring.bytes,
-                                        IBV_ACCESS_LOCAL_WRITE);
-            sr.data_cq     = ibv_create_cq(ldev.ctx, 256, nullptr, nullptr, 0);
-            ibv_qp_init_attr dinit{};
-            dinit.send_cq          = sr.data_cq;
-            dinit.recv_cq          = sr.data_cq;
-            dinit.qp_type          = IBV_QPT_RC;
-            dinit.cap.max_send_wr  = 128;
-            dinit.cap.max_recv_wr  = 16;
-            dinit.cap.max_send_sge = 1;
-            dinit.cap.max_recv_sge = 1;
-            sr.data_qp             = ibv_create_qp(ldev.pd, &dinit);
-            transition_qp_init(sr.data_qp, ldev.port.port, IBV_ACCESS_LOCAL_WRITE);
-            sr.data_psn = (sr.data_qp->qp_num * 0x9e3779b1U + 29U) & 0xFFFFFFU;
-            transition_qp_rtr_rts(sr.data_qp, ldev.port.port, ldev.port.link_layer,
-                                  ldev.port.gid_index, sr.data_psn, eff_mtu, rr.lid, rr.gid,
-                                  rr.data_qpn, rr.data_psn, tc, cfg_.rdma_sl,
-                                  ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
-
-            std::uint32_t ctrl_qpn = 0;
-            std::uint32_t ctrl_psn = 0;
-            if (pi == 0U) {
-                sr.ctrl_recv_mr = ibv_reg_mr(ldev.pd, srv->ctrl_recv.ptr, srv->ctrl_recv.bytes,
-                                             IBV_ACCESS_LOCAL_WRITE);
-                sr.ctrl_cq      = ibv_create_cq(ldev.ctx, 256, nullptr, nullptr, 0);
-                ibv_qp_init_attr cinit{};
-                cinit.send_cq          = sr.ctrl_cq;
-                cinit.recv_cq          = sr.ctrl_cq;
-                cinit.qp_type          = IBV_QPT_RC;
-                cinit.cap.max_send_wr  = 32;
-                cinit.cap.max_recv_wr  = 128;
-                cinit.cap.max_send_sge = 1;
-                cinit.cap.max_recv_sge = 1;
-                sr.ctrl_qp             = ibv_create_qp(ldev.pd, &cinit);
-                transition_qp_init(sr.ctrl_qp, ldev.port.port, IBV_ACCESS_LOCAL_WRITE);
-                ctrl_qpn    = sr.ctrl_qp->qp_num;
-                ctrl_psn    = (ctrl_qpn * 0x9e3779b1U + 41U) & 0xFFFFFFU;
-                sr.ctrl_psn = ctrl_psn;
-                // Pre-post control recvs BEFORE moving to RTR so first client SEND never hits RNR!
-                for (std::size_t s = 0; s < kCtrlSlots; ++s) {
-                    post_ctrl_recv(sr.ctrl_qp, sr.ctrl_recv_mr, srv->ctrl_recv.ptr, s);
-                }
-                transition_qp_rtr_rts(sr.ctrl_qp, ldev.port.port, ldev.port.link_layer,
-                                      ldev.port.gid_index, sr.ctrl_psn, eff_mtu, rr.lid, rr.gid,
-                                      rr.ctrl_qpn, rr.ctrl_psn, tc, cfg_.rdma_sl,
-                                      ldev.max_dest_rd_atom, ldev.max_init_rd_atom);
-            }
-
-            w.pod(static_cast<std::uint32_t>(ridx));
-            w.pod(ldev.port.lid);
-            w.pod(ldev.port.gid);
-            w.pod(eff_mtu);
-            w.pod(sr.data_qp->qp_num);
-            w.pod(sr.data_psn);
-            w.pod(ctrl_qpn);
-            w.pod(ctrl_psn);
-            srv->rails.push_back(std::move(sr));
+        w.pod(win.window_id);
+        w.pod(static_cast<unsigned>(pairs.size()));
+        for (auto [i, j] : pairs) {
+            w.pod(create_link(*p, static_cast<unsigned>(i), static_cast<unsigned>(j)));
+            activate(*p->links.back(), endpoints[j], qos);
         }
-
-        server_peers_.emplace(remote, srv);
-        try {
-            srv->worker = std::thread([this, srv] {
-                cudaStream_t stream = nullptr;
-                bool drained = true;
-                try {
-                    server_worker_loop(srv, stream);
-                } catch (...) { drained = false; }
-                if (stream) {
-                    if (cudaStreamSynchronize(stream) != cudaSuccess) { drained = false; }
-                    (void)cudaStreamDestroy(stream);
-                }
-                std::lock_guard guard(mu_);
-                srv->drained = drained;
-                srv->exited = true;
-                server_cv_.notify_all();
-            });
-        } catch (...) {
-            server_peers_.erase(remote);
-            throw;
+        std::unique_lock lock(mu_);
+        if (auto it = servers_.find(remote); it != servers_.end()) {
+            auto old = it->second;
+            retire(lock, *old, deadline());
+            require(old->closed && old->drained, "previous reader still live");
         }
+        // All requests and credits use the first matched control QP in RC order.
+        auto& l = *p->links.front();
+        auto& r = *rails_[l.rail];
+        if (!r.controls) {
+            require(!r.spare.empty(), "no free per-QP control receive");
+            require(post_recv(r, true, l.ctrl, r.spare.back()), "post receive failed");
+            l.rx = r.spare.back();
+            r.spare.pop_back();
+        }
+        servers_[remote] = p;
+        publish(*p);
         return std::move(w.buf);
     }
 
-    void connect_peer(const TransferPeerKey& /*local*/, const TransferPeerKey& remote,
-                      std::span<const std::byte> remote_endpoint, TransferQoS qos) override {
-        BinR rd{remote_endpoint};
-        if (rd.pod<std::uint32_t>() != kRdmaStagedAnswerMagic ||
-            rd.pod<std::uint32_t>() != kRdmaWireVersion) {
-            throw std::invalid_argument("rdma_staged::connect_peer: invalid answer magic");
+    void connect_peer(const TransferPeerKey&, const TransferPeerKey& remote,
+                      std::span<const std::byte> answer, TransferQoS qos) override {
+        Handle p;
+        {
+            std::lock_guard lock(mu_);
+            auto node = pending_.extract(remote);
+            require(!node.empty(), "missing offer");
+            p = std::move(node.mapped());
         }
-        const std::uint64_t rem_wid = rd.pod<std::uint64_t>();
-        const Hash128 rem_abi{rd.pod<std::uint64_t>(), rd.pod<std::uint64_t>()};
-        const std::uint32_t n_pairs = rd.pod<std::uint32_t>();
-
-        std::lock_guard<std::mutex> lock(mu_);
-        auto pit = pending_clients_.find(remote);
-        if (pit == pending_clients_.end()) {
-            throw std::runtime_error("rdma_staged::connect_peer: missing pending client offer");
+        BinR rd{answer};
+        require(rd.pod<unsigned>() == kRdmaStagedAnswerMagic &&
+                    rd.pod<unsigned>() == kRdmaWireVersion,
+                "invalid answer");
+        p->remote_window = rd.pod<std::uint64_t>();
+        auto n           = rd.pod<unsigned>();
+        require(n && n <= p->links.size(), "invalid matched rail count");
+        std::vector<std::unique_ptr<Link>> links;
+        for (unsigned i = 0; i < n; ++i) {
+            auto ep = rd.pod<Endpoint>();
+            auto& l = p->links.at(ep.index);
+            require(l != nullptr, "duplicate rail");
+            activate(*l, ep, qos);
+            links.push_back(std::move(l));
         }
-        auto cli = std::move(pit->second);
-        pending_clients_.erase(pit);
-
-        cli->remote_window_id = rem_wid;
-        cli->remote_abi       = rem_abi;
-        const std::uint8_t tc =
-            (qos.traffic_class != 0U) ? qos.traffic_class : cfg_.rdma_traffic_class;
-
-        std::vector<StagedRail> active;
-        for (std::uint32_t i = 0; i < n_pairs; ++i) {
-            const std::uint32_t c_rail   = rd.pod<std::uint32_t>();
-            const std::uint16_t srv_lid  = rd.pod<std::uint16_t>();
-            const auto srv_gid           = rd.pod<std::array<std::byte, 16>>();
-            const std::uint8_t eff_mtu   = rd.pod<std::uint8_t>();
-            const std::uint32_t srv_dqpn = rd.pod<std::uint32_t>();
-            const std::uint32_t srv_dpsn = rd.pod<std::uint32_t>();
-            const std::uint32_t srv_cqpn = rd.pod<std::uint32_t>();
-            const std::uint32_t srv_cpsn = rd.pod<std::uint32_t>();
-
-            auto& sr   = cli->rails.at(c_rail);
-            auto& ldev = *rails_.at(sr.local_rail);
-            // Pre-post 64 0-byte recv WRs on data QP for WRITE_WITH_IMM completions BEFORE RTR!
-            for (std::size_t k = 0; k < 64U; ++k) { post_empty_data_recv(sr.data_qp, k); }
-            transition_qp_rtr_rts(sr.data_qp, ldev.port.port, ldev.port.link_layer,
-                                  ldev.port.gid_index, sr.data_psn, eff_mtu, srv_lid, srv_gid,
-                                  srv_dqpn, srv_dpsn, tc, cfg_.rdma_sl, ldev.max_dest_rd_atom,
-                                  ldev.max_init_rd_atom);
-            if (i == 0U) {
-                transition_qp_rtr_rts(sr.ctrl_qp, ldev.port.port, ldev.port.link_layer,
-                                      ldev.port.gid_index, sr.ctrl_psn, eff_mtu, srv_lid, srv_gid,
-                                      srv_cqpn, srv_cpsn, tc, cfg_.rdma_sl, ldev.max_dest_rd_atom,
-                                      ldev.max_init_rd_atom);
-            } else {
-                sr.close_ctrl();
-            }
-            active.push_back(std::move(sr));
-        }
-        for (auto& sr : cli->rails) { sr.close(); }
-        cli->rails           = std::move(active);
-        cli->worker          = std::thread([this, cli] { client_worker_loop(cli); });
-        client_peers_[remote] = std::move(cli);
-    }
-
-    model::InboundDrainStatus disconnect_inbound(std::uint64_t instance_id,
-                                                 std::uint64_t incarnation_epoch) override {
+        p->links = std::move(links);
         std::unique_lock lock(mu_);
-        const bool drained = drain_servers(lock, [&](const auto& key) {
-            return key.instance_id == instance_id && key.incarnation_epoch == incarnation_epoch;
-        });
-        return drained ? model::InboundDrainStatus::Drained : model::InboundDrainStatus::Pending;
+        if (auto it = clients_.find(remote); it != clients_.end()) {
+            auto old = it->second;
+            retire(lock, *old, deadline());
+            require(old->closed, "previous transfer still live");
+        }
+        clients_[remote] = p;
+        publish(*p);
     }
 
-    void disconnect_peer(const TransferPeerKey& remote,
-                         std::chrono::steady_clock::time_point deadline) override {
-        std::shared_ptr<ClientPeer> pending;
-        std::shared_ptr<ClientPeer> active;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (auto it = pending_clients_.find(remote); it != pending_clients_.end()) {
-                pending = std::move(it->second);
-                pending_clients_.erase(it);
-            }
-            if (auto it = client_peers_.find(remote); it != client_peers_.end()) {
-                active = std::move(it->second);
-                client_peers_.erase(it);
-            }
+    model::InboundDrainStatus disconnect_inbound(std::uint64_t id, std::uint64_t epoch) override {
+        std::unique_lock lock(mu_);
+        auto end = deadline();
+        std::vector<Handle> victims;
+        for (auto& [k, p] : servers_)
+            if (k.instance_id == id && k.incarnation_epoch == epoch) victims.push_back(p);
+        for (auto& p : victims) {
+            retire(lock, *p, end);
+            if (!p->closed || !p->drained) return model::InboundDrainStatus::Pending;
+            auto it = servers_.find(p->key);
+            if (it != servers_.end() && it->second == p) servers_.erase(it);
         }
-        if (pending) {
-            for (auto& r : pending->rails) { r.close(); }
-        }
-        if (active) { stop_client_peer(active, deadline); }
+        return model::InboundDrainStatus::Drained;
     }
 
-    bool needs_reconnect(const TransferPeerKey& remote) const noexcept override {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = client_peers_.find(remote);
-        return it == client_peers_.end() || it->second->dead.load(std::memory_order_acquire);
+    void disconnect_peer(const TransferPeerKey& key, Clock::time_point end) override {
+        std::unique_lock lock(mu_);
+        pending_.erase(key);
+        if (auto it = clients_.find(key); it != clients_.end()) {
+            auto p = it->second;
+            retire(lock, *p, end);
+            it = clients_.find(key);
+            if (p->closed && it != clients_.end() && it->second == p) clients_.erase(it);
+        }
     }
 
-    TransferTicket submit_batch(const TransferPeerKey& remote, TransferWindowHandle local_window,
-                                TransferDirection dir, std::span<const TransferOp> ops,
-                                TransferQoS /*qos*/, void* /*stream_handle*/) override {
-        if (dir != TransferDirection::ReadFromRemote) {
-            throw std::invalid_argument("rdma_staged: only ReadFromRemote is supported");
-        }
-        std::shared_ptr<ClientPeer> peer;
-        MemorySpan local_span;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            auto wit = windows_.find(local_window.window_id);
-            auto pit = client_peers_.find(remote);
-            if (wit == windows_.end() || pit == client_peers_.end()) {
-                throw std::runtime_error("rdma_staged::submit_batch: window or peer not connected");
-            }
-            local_span = wit->second.span;
-            peer       = pit->second;
-        }
-        for (const auto& op : ops) {
-            if (!validate_op_bounds(local_span.bytes, op.dst_offset, op.bytes, op.dst_pitch,
-                                    op.height)) {
-                throw std::out_of_range("rdma_staged::submit_batch: dst op out of bounds");
-            }
-        }
+    bool needs_reconnect(const TransferPeerKey& key) const noexcept override {
+        std::lock_guard lock(mu_);
+        auto it = clients_.find(key);
+        return it == clients_.end() || it->second->failed;
+    }
 
-        const TransferTicket ticket{next_ticket_id_.fetch_add(1U, std::memory_order_relaxed)};
-        ClientJob job{};
-        job.ticket     = ticket;
-        job.local_span = local_span;
+    TransferTicket submit_batch(const TransferPeerKey& key, TransferWindowHandle win,
+                                TransferDirection dir, std::span<const TransferOp> ops, TransferQoS,
+                                void*) override {
+        require(dir == TransferDirection::ReadFromRemote, "only pulls supported");
+        for (auto& op : ops)
+            require(validate_op_bounds(win.span.bytes, op.dst_offset, op.bytes, op.dst_pitch,
+                                       op.height),
+                    "invalid destination");
+        Job job;
         job.ops.assign(ops.begin(), ops.end());
-        {
-            std::lock_guard<std::mutex> qlock(peer->q_mu);
-            peer->queue.push_back(std::move(job));
-        }
-        peer->q_cv.notify_one();
+        job.span = win.span;
+        std::lock_guard lock(mu_);
+        auto& p = *clients_.at(key);
+        require(!p.failed, "peer disconnected");
+        TransferTicket ticket{++tickets_};
+        job.ticket = ticket;
+        p.jobs.push_back(std::move(job));
+        schedule(p);
         return ticket;
     }
 
     int poll_fd() const noexcept override { return -1; }
 
     void poll_completions(std::vector<CompletedTransfer>& out) override {
-        std::lock_guard<std::mutex> lock(comp_mu_);
-        for (auto& c : completed_) { out.push_back(std::move(c)); }
+        std::lock_guard lock(comp_mu_);
+        for (auto& c : completed_) out.push_back(std::move(c));
         completed_.clear();
     }
 
-    void abort_ticket(TransferTicket /*ticket*/) noexcept override {}
-
+    void abort_ticket(TransferTicket) noexcept override {}
 private:
-    struct LocalWin {
-        std::uint64_t id = 0;
-        MemorySpan span{};
-        Hash128 kv_abi{};
-    };
-
-    struct StagedRail {
-        std::size_t local_rail    = 0;
-        std::uint32_t remote_rkey = 0;
-        ibv_mr* ring_mr           = nullptr;
-        ibv_cq* data_cq           = nullptr;
-        ibv_qp* data_qp           = nullptr;
-        std::uint32_t data_psn    = 0;
-
-        ibv_mr* ctrl_send_mr      = nullptr;
-        ibv_mr* ctrl_recv_mr      = nullptr;
-        ibv_cq* ctrl_cq           = nullptr;
-        ibv_qp* ctrl_qp           = nullptr;
-        std::uint32_t ctrl_psn    = 0;
-
-        void close_ctrl() noexcept {
-            if (ctrl_qp != nullptr) { ibv_destroy_qp(ctrl_qp); ctrl_qp = nullptr; }
-            if (ctrl_cq != nullptr) { ibv_destroy_cq(ctrl_cq); ctrl_cq = nullptr; }
-            if (ctrl_send_mr != nullptr) { ibv_dereg_mr(ctrl_send_mr); ctrl_send_mr = nullptr; }
-            if (ctrl_recv_mr != nullptr) { ibv_dereg_mr(ctrl_recv_mr); ctrl_recv_mr = nullptr; }
-        }
-        void close() noexcept {
-            close_ctrl();
-            if (data_qp != nullptr) { ibv_destroy_qp(data_qp); data_qp = nullptr; }
-            if (data_cq != nullptr) { ibv_destroy_cq(data_cq); data_cq = nullptr; }
-            if (ring_mr != nullptr) { ibv_dereg_mr(ring_mr); ring_mr = nullptr; }
-        }
-        ~StagedRail() { close(); }
-        StagedRail()                             = default;
-        StagedRail(const StagedRail&)            = delete;
-        StagedRail& operator=(const StagedRail&) = delete;
-        StagedRail(StagedRail&& o) noexcept
-            : local_rail(o.local_rail),
-              remote_rkey(o.remote_rkey),
-              ring_mr(o.ring_mr),
-              data_cq(o.data_cq),
-              data_qp(o.data_qp),
-              data_psn(o.data_psn),
-              ctrl_send_mr(o.ctrl_send_mr),
-              ctrl_recv_mr(o.ctrl_recv_mr),
-              ctrl_cq(o.ctrl_cq),
-              ctrl_qp(o.ctrl_qp),
-              ctrl_psn(o.ctrl_psn) {
-            o.ring_mr = o.ctrl_send_mr = o.ctrl_recv_mr = nullptr;
-            o.data_cq = o.ctrl_cq = nullptr;
-            o.data_qp = o.ctrl_qp = nullptr;
-        }
-        StagedRail& operator=(StagedRail&& o) noexcept {
-            if (this != &o) {
-                close();
-                local_rail   = o.local_rail;
-                remote_rkey  = o.remote_rkey;
-                ring_mr      = o.ring_mr;
-                data_cq      = o.data_cq;
-                data_qp      = o.data_qp;
-                data_psn     = o.data_psn;
-                ctrl_send_mr = o.ctrl_send_mr;
-                ctrl_recv_mr = o.ctrl_recv_mr;
-                ctrl_cq      = o.ctrl_cq;
-                ctrl_qp      = o.ctrl_qp;
-                ctrl_psn     = o.ctrl_psn;
-                o.ring_mr = o.ctrl_send_mr = o.ctrl_recv_mr = nullptr;
-                o.data_cq = o.ctrl_cq = nullptr;
-                o.data_qp = o.ctrl_qp = nullptr;
-            }
-            return *this;
-        }
-    };
-
-    struct ClientJob {
-        TransferTicket ticket{};
-        MemorySpan local_span{};
-        std::vector<TransferOp> ops;
-    };
-
-    struct ClientPeer {
-        TransferPeerKey remote{};
-        int device_id                  = 0;
-        std::uint64_t remote_window_id = 0;
-        Hash128 remote_abi{};
-        std::size_t slot_bytes         = 4U << 20;
-        PinnedRingBuf rx_ring;
-        PinnedRingBuf ctrl_send;
-        PinnedRingBuf ctrl_recv;
-        std::vector<StagedRail> rails;
-        std::atomic<bool> stop{false};
-        std::atomic<bool> dead{false};
-        std::mutex q_mu;
-        std::condition_variable q_cv;
-        std::deque<ClientJob> queue;
-        std::thread worker;
-    };
-
-    struct ServerPeer {
-        TransferPeerKey remote{};
-        std::uint64_t remote_ring_addr = 0;
-        std::uint32_t remote_slots     = kStagedSlots;
-        std::size_t slot_bytes         = 4U << 20;
-        PinnedRingBuf tx_ring;
-        PinnedRingBuf ctrl_recv;
-        std::vector<StagedRail> rails;
-        std::atomic<bool> stop{false};
-        bool exited = false;
-        bool drained = false;
-        std::thread worker;
-    };
-
-    static void post_ctrl_recv(ibv_qp* qp, ibv_mr* mr, std::byte* base, std::size_t slot) {
-        ibv_sge sge{};
-        sge.addr   = reinterpret_cast<std::uint64_t>(base + slot * kCtrlBufBytes);
-        sge.length = static_cast<std::uint32_t>(kCtrlBufBytes);
-        sge.lkey   = mr->lkey;
-        ibv_recv_wr wr{};
-        wr.wr_id   = slot;
-        wr.sg_list = &sge;
-        wr.num_sge = 1;
-        ibv_recv_wr* bad = nullptr;
-        (void)ibv_post_recv(qp, &wr, &bad);
+    Clock::time_point deadline() const {
+        return Clock::now() + std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
     }
 
-    static void post_empty_data_recv(ibv_qp* qp, std::uint64_t wr_id) {
-        ibv_recv_wr wr{};
-        wr.wr_id   = wr_id;
-        wr.sg_list = nullptr;
-        wr.num_sge = 0;
-        ibv_recv_wr* bad = nullptr;
-        (void)ibv_post_recv(qp, &wr, &bad);
+    void complete(Peer& p, bool ok, bool retired) {
+        auto& job = p.jobs.front();
+        CompletedTransfer done{
+            job.ticket,
+            ok,
+            retired,
+            job.bytes,
+            std::chrono::duration<double, std::milli>(Clock::now() - job.start).count(),
+            "rdma_staged",
+            p.error};
+        p.jobs.pop_front();
+        std::lock_guard lock(comp_mu_);
+        completed_.push_back(std::move(done));
     }
 
-    void server_worker_loop(const std::shared_ptr<ServerPeer>& srv, cudaStream_t& st) {
-        auto& ctrl_rail = srv->rails[0];
-        int cur_dev     = -1;
+    static bool destroy(ibv_qp*& qp) {
+        if (!qp) return true;
+        ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_ERR;
+        bool ok       = ibv_modify_qp(qp, &attr, IBV_QP_STATE) == 0;
+        if (ibv_destroy_qp(qp) != 0) return false;
+        qp = nullptr;
+        return ok;
+    }
 
-        std::deque<std::uint32_t> free_remote_slots;
-        for (std::uint32_t s = 0; s < srv->remote_slots; ++s) { free_remote_slots.push_back(s); }
-
-        std::array<bool, kStagedSlots> local_slot_busy{};
-        std::size_t local_rr = 0;
-
-        auto poll_data_send_cqs = [&]() -> bool {
-            ibv_wc wcs[32];
-            for (auto& r : srv->rails) {
-                const int n = ibv_poll_cq(r.data_cq, 32, wcs);
-                if (n < 0) {
-                    log::warn("rdma_staged", "server ibv_poll_cq(data_cq) returned < 0");
-                    return false;
-                }
-                for (int i = 0; i < n; ++i) {
-                    if (wcs[i].status != IBV_WC_SUCCESS) {
-                        log::warn("rdma_staged", std::string("server data WC error: ") +
-                                                     ibv_wc_status_str(wcs[i].status));
-                        return false;
-                    }
-                    const std::size_t done_slot = static_cast<std::size_t>(wcs[i].wr_id);
-                    if (done_slot < kStagedSlots) { local_slot_busy[done_slot] = false; }
-                }
+    void close(Peer& p) {
+        if (p.closed) return;
+        p.closed = true;
+        watch_.erase(&p);
+        bool data_ok = true, ctrl_ok = true;
+        for (auto& l : p.links) {
+            auto& r = *rails_[l->rail];
+            r.routes.erase(l->data->qp_num);
+            r.routes.erase(l->ctrl->qp_num);
+            data_ok &= destroy(l->data);
+            bool ok = destroy(l->ctrl);
+            if (ok && l->rx) r.spare.push_back(*l->rx);
+            ctrl_ok &= ok;
+        }
+        if (ctrl_ok)
+            for (auto i : p.messages) free_tx_.push_back(i);
+        if (!p.server) {
+            if (data_ok && p.drained)
+                pool_->release_remote_peer_slots(p.key);
+            else
+                pool_->quarantine_remote_peer_slots(p.key);
+            bool submitted = p.req.hdr.req_id != 0;
+            while (!p.jobs.empty()) {
+                complete(p, false, !submitted);
+                submitted = false;
             }
-            return true;
-        };
+        }
+        if (data_ok)
+            for (auto s : p.posted) pool_->release_slot(s);
+    }
 
-        auto drain_ctrl_credits = [&](std::vector<std::vector<std::byte>>& deferred_pulls) -> bool {
-            ibv_wc wcs[32];
-            const int n = ibv_poll_cq(ctrl_rail.ctrl_cq, 32, wcs);
-            if (n < 0) {
-                log::warn("rdma_staged", "server ibv_poll_cq(ctrl_cq) returned < 0");
-                return false;
+    void schedule(Peer& p) {
+        if (p.closed || p.busy || p.queued) return;
+        p.queued = true;
+        queue_.push_back((p.server ? servers_ : clients_).at(p.key));
+        ready_.notify_one();
+    }
+
+    void fail(Peer& p, std::string error) {
+        p.failed = true;
+        p.error  = std::move(error);
+        schedule(p);
+    }
+
+    void consume(Rail& r, bool control, const ibv_wc& wc) {
+        auto it = r.routes.find(wc.qp_num);
+        if (it == r.routes.end()) return;
+        auto& p = *it->second;
+        if (wc.status != IBV_WC_SUCCESS) {
+            fail(p, ibv_wc_status_str(wc.status));
+            return;
+        }
+        if (wc.opcode == IBV_WC_RECV) {
+            auto slot = static_cast<unsigned>(wc.wr_id);
+            auto* src = rx_.ptr + slot * kCtrlBufBytes;
+            if (wc.byte_len == sizeof(StagedCreditMsg)) {
+                StagedCreditMsg msg{};
+                std::memcpy(&msg, src, sizeof(msg));
+                p.credits.push_back(msg);
+            } else
+                p.pulls.emplace_back(src, src + wc.byte_len);
+            if (!post_recv(r, true, p.links.front()->ctrl, slot)) fail(p, "control repost failed");
+            schedule(p);
+        } else if (wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+            auto slot = ntohl(wc.imm_data);
+            if (slot >= pool_->size())
+                fail(p, "invalid immediate slot");
+            else
+                p.received.push_back(static_cast<Slot>(slot));
+            ibv_qp* qp = nullptr;
+            if (!r.writes)
+                for (auto& l : p.links)
+                    if (rails_[l->rail].get() == &r) qp = l->data;
+            if (!post_recv(r, false, qp, static_cast<unsigned>(wc.wr_id)))
+                fail(p, "data repost failed");
+            schedule(p);
+        } else if (control) {
+            if (wc.wr_id) {
+                auto slot = static_cast<unsigned>(wc.wr_id - 1);
+                p.messages.erase(slot);
+                free_tx_.push_back(slot);
             }
-            for (int i = 0; i < n; ++i) {
-                if (wcs[i].status != IBV_WC_SUCCESS) {
-                    log::warn("rdma_staged", std::string("server ctrl WC error: ") +
-                                                 ibv_wc_status_str(wcs[i].status));
-                    return false;
-                }
-                const std::size_t slot = static_cast<std::size_t>(wcs[i].wr_id);
-                const std::byte* buf   = srv->ctrl_recv.ptr + slot * kCtrlBufBytes;
-                std::uint32_t magic    = 0;
-                if (wcs[i].byte_len >= 4U) { std::memcpy(&magic, buf, 4U); }
-                if (magic == kCreditMagic && wcs[i].byte_len >= sizeof(StagedCreditMsg)) {
-                    StagedCreditMsg cm{};
-                    std::memcpy(&cm, buf, sizeof(cm));
-                    free_remote_slots.push_back(cm.slot_idx);
-                } else if (magic == kPullReqMagic) {
-                    deferred_pulls.emplace_back(buf, buf + wcs[i].byte_len);
-                }
-                post_ctrl_recv(ctrl_rail.ctrl_qp, ctrl_rail.ctrl_recv_mr, srv->ctrl_recv.ptr, slot);
-            }
-            return true;
-        };
-
-        std::vector<std::vector<std::byte>> pending_pulls;
-        const std::size_t payload_cap = srv->slot_bytes - kChunkHdrBytes;
-
-        while (!srv->stop.load(std::memory_order_acquire)) {
-            if (pending_pulls.empty()) {
-                if (!drain_ctrl_credits(pending_pulls)) { break; }
-                if (pending_pulls.empty()) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
-                    continue;
-                }
-            }
-
-            auto raw = std::move(pending_pulls.front());
-            pending_pulls.erase(pending_pulls.begin());
-            if (raw.size() < sizeof(StagedPullReqHdr)) { continue; }
-            StagedPullReqHdr hdr{};
-            std::memcpy(&hdr, raw.data(), sizeof(hdr));
-            if (hdr.magic != kPullReqMagic ||
-                raw.size() < sizeof(hdr) + hdr.num_ops * sizeof(StagedWireOp)) {
-                continue;
-            }
-            std::vector<StagedWireOp> ops(hdr.num_ops);
-            if (hdr.num_ops > 0U) {
-                std::memcpy(ops.data(), raw.data() + sizeof(hdr),
-                            hdr.num_ops * sizeof(StagedWireOp));
-            }
-
-            MemorySpan span{};
-            bool valid = false;
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                auto it = windows_.find(hdr.window_id);
-                if (it != windows_.end() && it->second.kv_abi.lo == hdr.kv_abi_lo &&
-                    it->second.kv_abi.hi == hdr.kv_abi_hi) {
-                    span  = it->second.span;
-                    valid = true;
-                }
-            }
-
-            std::vector<std::uint64_t> prefix(ops.size() + 1U, 0U);
-            if (valid) {
-                for (std::size_t i = 0; i < ops.size(); ++i) {
-                    if (!validate_op_bounds(span.bytes, ops[i].src_offset,
-                                            static_cast<std::size_t>(ops[i].bytes),
-                                            static_cast<std::size_t>(ops[i].src_pitch),
-                                            static_cast<std::size_t>(ops[i].height))) {
-                        valid = false;
-                        break;
-                    }
-                    prefix[i + 1U] = prefix[i] + ops[i].bytes * ops[i].height;
-                }
-            }
-            if (valid && prefix.back() != hdr.total_bytes) { valid = false; }
-
-            if (valid && is_device_memory(span.kind) && cur_dev != span.device_id) {
-                if (st) {
-                    if (cudaStreamSynchronize(st) != cudaSuccess) {
-                        throw std::runtime_error("rdma_staged: source stream drain failed");
-                    }
-                    (void)cudaStreamDestroy(st);
-                    st = nullptr;
-                }
-                if (cudaSetDevice(span.device_id) != cudaSuccess ||
-                    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) {
-                    valid = false;
-                } else {
-                    cur_dev = span.device_id;
-                }
-            }
-
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(cfg_.transfer_timeout_ms);
-            std::uint64_t stream_off = 0;
-            std::size_t chunk_idx    = 0;
-            const std::uint64_t tot  = valid ? hdr.total_bytes : 0U;
-
-            bool ok = true;
-            do {
-                if (srv->stop.load(std::memory_order_acquire)) { break; }
-                const std::size_t clen =
-                    valid ? static_cast<std::size_t>(std::min<std::uint64_t>(tot - stream_off,
-                                                                             payload_cap))
-                          : 0U;
-                const bool is_last = (!valid) || (stream_off + clen >= tot);
-
-                // Always keep ctrl RQ topped up & harvest completed TX slots on every chunk!
-                if (!drain_ctrl_credits(pending_pulls) || !poll_data_send_cqs()) {
-                    ok = false;
-                    break;
-                }
-                // Acquire local TX slot (wait until previous RDMA WRITE from this exact slot completed).
-                const std::size_t lslot = (local_rr++) % kStagedSlots;
-                while (local_slot_busy[lslot]) {
-                    if (srv->stop.load(std::memory_order_acquire) ||
-                        std::chrono::steady_clock::now() >= deadline ||
-                        !drain_ctrl_credits(pending_pulls) || !poll_data_send_cqs()) {
-                        ok = false;
-                        break;
-                    }
-                    std::this_thread::yield();
-                }
-                if (!ok) { break; }
-
-                // Wait for remote RX slot credit from client.
-                while (free_remote_slots.empty()) {
-                    if (srv->stop.load(std::memory_order_acquire) ||
-                        std::chrono::steady_clock::now() >= deadline ||
-                        !drain_ctrl_credits(pending_pulls) || !poll_data_send_cqs()) {
-                        ok = false;
-                        break;
-                    }
-                    std::this_thread::yield();
-                }
-                if (!ok) { break; }
-                const std::uint32_t rslot = free_remote_slots.front();
-                free_remote_slots.pop_front();
-
-                std::byte* slot_ptr = srv->tx_ring.ptr + lslot * srv->slot_bytes;
-                if (valid && clen > 0U) {
-                    if (!pack_ops_slice(span, ops, prefix, stream_off, clen,
-                                        slot_ptr + kChunkHdrBytes, st)) {
-                        valid = false;
-                    }
-                }
-                StagedChunkHdr ch{};
-                ch.magic         = kChunkMagic;
-                ch.status        = valid ? 0U : 1U;
-                ch.req_id        = hdr.req_id;
-                ch.stream_offset = stream_off;
-                ch.payload_bytes = valid ? static_cast<std::uint32_t>(clen) : 0U;
-                ch.is_last       = is_last ? 1U : 0U;
-                std::memcpy(slot_ptr, &ch, sizeof(ch));
-
-                // Dual-rail round-robin chunk striping via IBV_WR_RDMA_WRITE_WITH_IMM!
-                auto& d_rail           = srv->rails[(chunk_idx++) % srv->rails.size()];
-                local_slot_busy[lslot] = true;
-
-                ibv_sge sge{};
-                sge.addr   = reinterpret_cast<std::uint64_t>(slot_ptr);
-                sge.length = static_cast<std::uint32_t>(kChunkHdrBytes + ch.payload_bytes);
-                sge.lkey   = d_rail.ring_mr->lkey;
-
-                ibv_send_wr wr{};
-                wr.wr_id               = static_cast<std::uint64_t>(lslot);
-                wr.sg_list             = &sge;
-                wr.num_sge             = 1;
-                wr.opcode              = IBV_WR_RDMA_WRITE_WITH_IMM;
-                wr.send_flags          = IBV_SEND_SIGNALED;
-                wr.imm_data            = htonl(rslot);
-                wr.wr.rdma.remote_addr =
-                    srv->remote_ring_addr + static_cast<std::uint64_t>(rslot) * srv->slot_bytes;
-                wr.wr.rdma.rkey = d_rail.remote_rkey;
-
-                ibv_send_wr* bad = nullptr;
-                if (ibv_post_send(d_rail.data_qp, &wr, &bad) != 0) {
-                    ok = false;
-                    break;
-                }
-                (void)poll_data_send_cqs();
-                stream_off += clen;
-                if (is_last) { break; }
-            } while (ok);
-            if (!ok) { break; }
+        } else {
+            auto slot = static_cast<Slot>(wc.wr_id);
+            p.posted.erase(slot);
+            pool_->release_slot(slot);
         }
     }
 
-    void client_worker_loop(const std::shared_ptr<ClientPeer>& cli) {
-        auto& ctrl_rail  = cli->rails[0];
-        int cur_dev      = -1;
-        cudaStream_t st  = nullptr;
-        auto cleanup_cuda = [&]() {
-            if (st != nullptr) {
-                (void)cudaStreamDestroy(st);
-                st = nullptr;
-            }
-        };
-
-        std::size_t ctrl_tx_slot = 0;
-        std::uint64_t next_req   = 1;
-
-        auto post_ctrl_send_sync = [&](const void* data, std::size_t len,
-                                       std::chrono::steady_clock::time_point deadline) -> bool {
-            const std::size_t s = (ctrl_tx_slot++) % kCtrlSlots;
-            std::byte* dst      = cli->ctrl_send.ptr + s * kCtrlBufBytes;
-            std::memcpy(dst, data, len);
-
-            ibv_sge sge{};
-            sge.addr   = reinterpret_cast<std::uint64_t>(dst);
-            sge.length = static_cast<std::uint32_t>(len);
-            sge.lkey   = ctrl_rail.ctrl_send_mr->lkey;
-
-            ibv_send_wr wr{};
-            wr.wr_id      = s + 1U;
-            wr.sg_list    = &sge;
-            wr.num_sge    = 1;
-            wr.opcode     = IBV_WR_SEND;
-            wr.send_flags = static_cast<unsigned int>(IBV_SEND_SIGNALED) | ((len <= 64U) ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0U);
-            ibv_send_wr* bad = nullptr;
-            if (ibv_post_send(ctrl_rail.ctrl_qp, &wr, &bad) != 0) { return false; }
-
-            ibv_wc wc{};
-            while (std::chrono::steady_clock::now() < deadline &&
-                   !cli->stop.load(std::memory_order_acquire)) {
-                const int n = ibv_poll_cq(ctrl_rail.ctrl_cq, 1, &wc);
-                if (n > 0) { return wc.status == IBV_WC_SUCCESS; }
-                if (n < 0) { return false; }
-            }
-            return false;
-        };
-
+    void dispatch() {
+        unsigned delay = 50;
         while (true) {
-            ClientJob job;
+            bool activity = false, active = false;
             {
-                std::unique_lock<std::mutex> lock(cli->q_mu);
-                cli->q_cv.wait(lock, [&] {
-                    return cli->stop.load(std::memory_order_acquire) || !cli->queue.empty();
-                });
-                if (cli->queue.empty()) { break; }
-                job = std::move(cli->queue.front());
-                cli->queue.pop_front();
-            }
-
-            const auto t0       = std::chrono::steady_clock::now();
-            const auto deadline = t0 + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
-            CompletedTransfer comp{};
-            comp.ticket  = job.ticket;
-            comp.backend = "rdma_staged";
-
-            if (cli->stop.load(std::memory_order_acquire) ||
-                cli->dead.load(std::memory_order_acquire)) {
-                comp.ok             = false;
-                comp.remote_retired = true;
-                comp.error          = "rdma_staged: peer disconnected";
-                push_completion(std::move(comp));
-                continue;
-            }
-
-            if (is_device_memory(job.local_span.kind) && cur_dev != job.local_span.device_id) {
-                cleanup_cuda();
-                if (cudaSetDevice(job.local_span.device_id) != cudaSuccess ||
-                    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) {
-                    cli->dead.store(true, std::memory_order_release);
-                    comp.ok             = false;
-                    comp.remote_retired = true;
-                    comp.error          = "rdma_staged: cudaStreamCreate failed";
-                    push_completion(std::move(comp));
-                    continue;
-                }
-                cur_dev = job.local_span.device_id;
-            }
-
-            // Split into sub-batches fitting inside kCtrlBufBytes (holds ~2000 ops per sub-batch).
-            const std::size_t max_ops_per_msg =
-                (kCtrlBufBytes - sizeof(StagedPullReqHdr)) / sizeof(StagedWireOp);
-            bool ok                 = true;
-            std::size_t total_bytes = 0;
-
-            std::size_t op_pos = 0;
-            while (op_pos < job.ops.size() && ok) {
-                const std::size_t cnt = std::min(job.ops.size() - op_pos, max_ops_per_msg);
-                const std::span<const TransferOp> sub(job.ops.data() + op_pos, cnt);
-                std::vector<std::uint64_t> prefix(cnt + 1U, 0U);
-                for (std::size_t i = 0; i < cnt; ++i) {
-                    prefix[i + 1U] = prefix[i] + sub[i].bytes * sub[i].height;
-                }
-                const std::uint64_t sub_bytes = prefix.back();
-                const std::uint64_t req_id    = next_req++;
-
-                std::vector<std::byte> msg(sizeof(StagedPullReqHdr) + cnt * sizeof(StagedWireOp));
-                StagedPullReqHdr hdr{};
-                hdr.magic       = kPullReqMagic;
-                hdr.num_ops     = static_cast<std::uint32_t>(cnt);
-                hdr.req_id      = req_id;
-                hdr.window_id   = cli->remote_window_id;
-                hdr.kv_abi_lo   = cli->remote_abi.lo;
-                hdr.kv_abi_hi   = cli->remote_abi.hi;
-                hdr.total_bytes = sub_bytes;
-                std::memcpy(msg.data(), &hdr, sizeof(hdr));
-                for (std::size_t i = 0; i < cnt; ++i) {
-                    StagedWireOp wo{sub[i].src_offset, sub[i].bytes, sub[i].src_pitch,
-                                    sub[i].height};
-                    std::memcpy(msg.data() + sizeof(hdr) + i * sizeof(wo), &wo, sizeof(wo));
-                }
-
-                if (!post_ctrl_send_sync(msg.data(), msg.size(), deadline)) {
-                    ok = false;
-                    break;
-                }
-
-                // Receive chunks across ALL rails in any order until sub_bytes received!
-                std::uint64_t got_bytes = 0;
-                bool saw_empty_last     = false;
-                ibv_wc wcs[32];
-                while (ok && ((sub_bytes > 0U && got_bytes < sub_bytes) ||
-                              (sub_bytes == 0U && !saw_empty_last))) {
-                    if (cli->stop.load(std::memory_order_acquire) ||
-                        std::chrono::steady_clock::now() >= deadline) {
-                        ok = false;
-                        break;
+                std::lock_guard lock(mu_);
+                if (stop_) return;
+                for (auto& r : rails_)
+                    for (bool ctrl : {true, false}) {
+                        ibv_wc wc[64];
+                        int n = ibv_poll_cq(ctrl ? r->ctrl : r->data, 64, wc);
+                        if (n < 0)
+                            for (auto& [_, p] : r->routes) fail(*p, "shared CQ failed");
+                        for (int j = 0; j < n; ++j) consume(*r, ctrl, wc[j]);
+                        activity |= n > 0;
                     }
-                    bool any = false;
-                    for (auto& r : cli->rails) {
-                        const int n = ibv_poll_cq(r.data_cq, 32, wcs);
-                        if (n < 0) {
-                            ok = false;
-                            break;
-                        }
-                        for (int i = 0; i < n; ++i) {
-                            any = true;
-                            if (wcs[i].status != IBV_WC_SUCCESS ||
-                                wcs[i].opcode != IBV_WC_RECV_RDMA_WITH_IMM) {
-                                log::warn("rdma_staged", std::string("client data WC error: ") +
-                                                             ibv_wc_status_str(wcs[i].status));
-                                ok = false;
-                                break;
-                            }
-                            post_empty_data_recv(r.data_qp, wcs[i].wr_id);
-                            const std::uint32_t rslot = ntohl(wcs[i].imm_data);
-                            if (rslot >= kStagedSlots) {
-                                ok = false;
-                                break;
-                            }
-                            const std::byte* sptr = cli->rx_ring.ptr + rslot * cli->slot_bytes;
-                            StagedChunkHdr ch{};
-                            std::memcpy(&ch, sptr, sizeof(ch));
-                            if (ch.magic != kChunkMagic || ch.req_id != req_id ||
-                                ch.status != 0U) {
-                                ok = false;
-                                break;
-                            }
-                            if (ch.payload_bytes > 0U) {
-                                if (!unpack_ops_slice(job.local_span, sub, prefix,
-                                                      ch.stream_offset, ch.payload_bytes,
-                                                      sptr + kChunkHdrBytes, st)) {
-                                    ok = false;
-                                    break;
-                                }
-                                got_bytes += ch.payload_bytes;
-                            }
-                            if (ch.is_last != 0U && sub_bytes == 0U) { saw_empty_last = true; }
-                            // Immediately return slot credit to server!
-                            StagedCreditMsg cm{kCreditMagic, rslot};
-                            if (!post_ctrl_send_sync(&cm, sizeof(cm), deadline)) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if (!ok) { break; }
-                    }
-                    if (!any) { std::this_thread::yield(); }
-                }
-                total_bytes += static_cast<std::size_t>(sub_bytes);
-                op_pos += cnt;
+                auto now = Clock::now();
+                for (auto* p : watch_)
+                    if (now >= p->req.deadline) fail(*p, "transfer timeout");
+                active = !watch_.empty();
             }
-
-            if (!ok) {
-                cli->dead.store(true, std::memory_order_release);
-                comp.ok             = false;
-                comp.remote_retired = false;
-                comp.error          = "rdma_staged: transfer error or timeout";
+            if (activity || active) {
+                delay = 50;
+                if (!activity) std::this_thread::yield();
             } else {
-                comp.ok             = true;
-                comp.remote_retired = true;
-                comp.bytes          = total_bytes;
-                comp.duration_ms =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-                        .count();
+                std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                delay = std::min(1000U, delay * 2);
             }
-            push_completion(std::move(comp));
         }
-        cleanup_cuda();
     }
 
-    void stop_client_peer(const std::shared_ptr<ClientPeer>& cli,
-                          std::chrono::steady_clock::time_point deadline) noexcept {
-        cli->stop.store(true, std::memory_order_release);
-        cli->q_cv.notify_all();
-        for (auto& r : cli->rails) {
-            transition_qp_err_and_drain(r.data_qp, r.data_cq, r.data_cq, deadline);
-            transition_qp_err_and_drain(r.ctrl_qp, r.ctrl_cq, r.ctrl_cq, deadline);
-        }
-        if (cli->worker.joinable()) { cli->worker.join(); }
-        for (auto& r : cli->rails) { r.close(); }
+    void send_ctrl(Peer& p, void* ptr, std::size_t bytes, unsigned id) {
+        auto& l = *p.links.front();
+        ibv_sge sge{reinterpret_cast<std::uint64_t>(ptr), static_cast<unsigned>(bytes),
+                    rails_[l.rail]->tx->lkey};
+        ibv_send_wr wr{}, *bad = nullptr;
+        wr.wr_id      = id;
+        wr.sg_list    = &sge;
+        wr.num_sge    = 1;
+        wr.opcode     = IBV_WR_SEND;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        if (!id) wr.send_flags |= IBV_SEND_INLINE;
+        require(!ibv_post_send(l.ctrl, &wr, &bad), "control send failed");
     }
 
-    // Keep timed-out readers discoverable on every retry. Waiting releases mu_ so a
-    // worker in the middle of looking up a source window can finish and publish exit.
-    template <class Matches>
-    bool drain_servers(std::unique_lock<std::mutex>& lock, Matches matches) {
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(cfg_.disconnect_deadline_ms);
-        for (const auto& [key, srv] : server_peers_) {
-            if (matches(key)) { srv->stop.store(true, std::memory_order_release); }
+    void write_chunk(Peer& p, Slot local, Slot remote, unsigned len) {
+        auto& l = *p.links[p.rr++ % p.links.size()];
+        ibv_sge sge{reinterpret_cast<std::uint64_t>(pool_->address(local)), len,
+                    rails_[l.rail]->pool->lkey};
+        ibv_send_wr wr{}, *bad = nullptr;
+        wr.wr_id               = local;
+        wr.sg_list             = &sge;
+        wr.num_sge             = 1;
+        wr.opcode              = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.send_flags          = IBV_SEND_SIGNALED;
+        wr.imm_data            = htonl(remote);
+        wr.wr.rdma.remote_addr = p.remote_addr + std::uint64_t(remote) * p.remote_bytes;
+        wr.wr.rdma.rkey        = l.rkey;
+        p.posted.insert(local);
+        require(!ibv_post_send(l.data, &wr, &bad), "RDMA write failed");
+    }
+
+    void start(Peer& p) {
+        p.req.deadline = Clock::now() + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
+        watch_.insert(&p);
+    }
+
+    void parse_pull(Peer& p) {
+        auto msg = std::move(p.pulls.front());
+        p.pulls.pop_front();
+        auto& req = p.req;
+        auto& h   = req.hdr;
+        require(msg.size() >= sizeof(h), "short pull");
+        std::memcpy(&h, msg.data(), sizeof(h));
+        require(h.magic == kPullReqMagic && h.initial_slot_count && h.initial_slot_count <= 16 &&
+                    h.num_ops <= max_ops &&
+                    msg.size() == sizeof(h) + h.num_ops * sizeof(StagedWireOp) &&
+                    h.window_id == p.window.window_id &&
+                    p.window.kv_abi_fingerprint == Hash128{h.kv_abi_lo, h.kv_abi_hi},
+                "invalid pull");
+        req.ops.resize(h.num_ops);
+        std::memcpy(req.ops.data(), msg.data() + sizeof(h), h.num_ops * sizeof(StagedWireOp));
+        req.prefix.push_back(0);
+        for (auto& op : req.ops) {
+            require(validate_op_bounds(p.window.span.bytes, op.src_offset, op.bytes, op.src_pitch,
+                                       op.height),
+                    "invalid source extent");
+            req.prefix.push_back(req.prefix.back() + op.bytes * op.height);
         }
-        if (!server_cv_.wait_until(lock, deadline, [&] {
-                for (const auto& [key, srv] : server_peers_) {
-                    if (matches(key) && !srv->exited) { return false; }
-                }
-                return true;
-            })) {
-            return false;
+        require(h.total_bytes && req.prefix.back() == h.total_bytes, "invalid pull length");
+        for (unsigned i = 0; i < h.initial_slot_count; ++i) {
+            require(h.initial_slots[i] < p.remote_size, "invalid lease");
+            req.slots.push_back(h.initial_slots[i]);
         }
-        for (auto it = server_peers_.begin(); it != server_peers_.end();) {
-            if (!matches(it->first)) {
-                ++it;
-                continue;
+        start(p);
+    }
+
+    // A worker owns one peer for one burst. Release the scheduler during slot waits
+    // and DMA so neither the CQ thread nor a peer in the opposite direction stalls.
+    struct Unlock {
+        std::unique_lock<std::mutex>& lock;
+
+        explicit Unlock(std::unique_lock<std::mutex>& l) : lock(l) { lock.unlock(); }
+
+        ~Unlock() { lock.lock(); }
+    };
+
+    struct Burst {
+        Slot slots[2]{};
+        unsigned count{};
+        PdStagingPool::Lane lane{nullptr, {nullptr}};
+        std::size_t len[2]{};
+        bool device{};
+    };
+
+    void transmit(Peer& p, std::unique_lock<std::mutex>& lock) {
+        auto& q = p.req;
+        if (!q.hdr.req_id) {
+            if (p.pulls.empty()) {
+                // Credits crossing the last write belong to an already completed request.
+                p.credits.clear();
+                return;
             }
-            auto& srv = *it->second;
-            if (srv.worker.joinable()) { srv.worker.join(); }
-            if (!srv.drained) { return false; }
-            it = server_peers_.erase(it);
-            if (std::chrono::steady_clock::now() >= deadline) { return false; }
+            parse_pull(p);
         }
-        return true;
-    }
-
-    void ensure_rails_locked(int device_id) {
-        if (!rails_.empty()) { return; }
-        const auto ports = select_rdma_ports(cfg_, device_id);
-        for (const auto& p : ports) {
-            if (auto rd = open_rail_dev(p)) { rails_.push_back(std::move(rd)); }
+        while (!p.credits.empty()) {
+            auto c = p.credits.front();
+            p.credits.pop_front();
+            if (c.req_id != q.hdr.req_id) continue;
+            require(c.magic == kCreditMagic && c.slot_idx < p.remote_size, "invalid credit");
+            q.slots.push_back(static_cast<Slot>(c.slot_idx));
         }
-    }
-
-    void push_completion(CompletedTransfer c) {
-        std::lock_guard<std::mutex> lock(comp_mu_);
-        completed_.push_back(std::move(c));
-    }
-
-    void cleanup_all() noexcept {
-        std::vector<std::shared_ptr<ClientPeer>> clis;
-        std::vector<std::shared_ptr<ServerPeer>> srvs;
+        if (q.slots.empty()) return;
+        const auto cap =
+            std::min<std::size_t>(pool_->slot_bytes(), p.remote_bytes) - kChunkHdrBytes;
+        const auto left = q.hdr.total_bytes - q.offset;
+        const auto want = std::min<std::size_t>(q.slots.size(), left > cap ? 2 : 1);
+        Burst b;
+        b.device = is_device_memory(p.window.span.kind);
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            for (auto& [_, p] : pending_clients_) {
-                for (auto& r : p->rails) { r.close(); }
+            Unlock unlock(lock);
+            b.count = static_cast<unsigned>(pool_->acquire_slots(
+                Direction::Tx, 1, {b.slots, want}, Clock::now() + std::chrono::microseconds(100)));
+        }
+        if (!b.count) return;
+        unsigned sent = 0;
+        try {
+            {
+                Unlock unlock(lock);
+                if (b.device) {
+                    b.lane = pool_->acquire_lane(q.deadline);
+                    require(bool(b.lane), "TX lane timeout");
+                }
+                for (unsigned i = 0; i < b.count; ++i) {
+                    auto* ptr = pool_->address(b.slots[i]);
+                    b.len[i]  = std::min(cap, q.hdr.total_bytes - q.offset);
+                    StagedChunkHdr h{kChunkMagic,
+                                     0,
+                                     q.hdr.req_id,
+                                     q.offset,
+                                     static_cast<unsigned>(b.len[i]),
+                                     q.offset + b.len[i] == q.hdr.total_bytes};
+                    std::memcpy(ptr, &h, sizeof(h));
+                    require(pack_ops_slice(p.window.span, q.ops, q.prefix, q.offset, b.len[i],
+                                           ptr + sizeof(h), b.device ? b.lane->stream : nullptr),
+                            "D2H failed");
+                    if (b.device)
+                        require(cudaEventRecord(b.lane->ev[i], b.lane->stream) == cudaSuccess,
+                                "TX event failed");
+                    q.offset += b.len[i];
+                }
             }
-            pending_clients_.clear();
-            for (auto& [_, p] : client_peers_) { clis.push_back(std::move(p)); }
-            client_peers_.clear();
-            for (auto& [_, p] : server_peers_) { srvs.push_back(std::move(p)); }
-            server_peers_.clear();
+            for (; sent < b.count; ++sent) {
+                if (b.device) {
+                    Unlock unlock(lock);
+                    require(cudaEventSynchronize(b.lane->ev[sent]) == cudaSuccess,
+                            "TX fence failed");
+                }
+                write_chunk(p, b.slots[sent], q.slots.front(),
+                            static_cast<unsigned>(b.len[sent] + kChunkHdrBytes));
+                q.slots.pop_front();
+            }
+        } catch (...) {
+            fence_failure(p, b);
+            if (p.drained)
+                for (unsigned i = sent; i < b.count; ++i)
+                    if (!p.posted.contains(b.slots[i])) pool_->release_slot(b.slots[i]);
+            throw;
         }
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-        for (auto& c : clis) { stop_client_peer(c, dl); }
-        for (auto& s : srvs) {
-            s->stop.store(true, std::memory_order_release);
-            if (s->worker.joinable()) { s->worker.join(); }
-            for (auto& r : s->rails) { r.close(); }
+        if (q.offset == q.hdr.total_bytes) {
+            watch_.erase(&p);
+            q = {};
         }
-        std::lock_guard<std::mutex> lock(mu_);
-        windows_.clear();
-        rails_.clear();
     }
 
-    mutable std::mutex mu_;
+    static void fence_failure(Peer& p, Burst& b) {
+        if (b.lane && cudaStreamSynchronize(b.lane->stream) != cudaSuccess) {
+            p.drained = false;
+            b.lane.release();
+        }
+    }
+
+    void request(Peer& p, std::unique_lock<std::mutex>& lock) {
+        auto& job = p.jobs.front();
+        auto& q   = p.req;
+        auto& h   = q.hdr;
+        if (job.pos == job.ops.size()) {
+            complete(p, true, true);
+            return;
+        }
+        if (q.prefix.empty()) {
+            start(p);
+            h.magic     = kPullReqMagic;
+            h.window_id = p.remote_window;
+            h.kv_abi_lo = p.window.kv_abi_fingerprint.lo;
+            h.kv_abi_hi = p.window.kv_abi_fingerprint.hi;
+            h.num_ops   = static_cast<unsigned>(std::min(max_ops, job.ops.size() - job.pos));
+            q.prefix.push_back(0);
+            for (auto& o : std::span(job.ops).subspan(job.pos, h.num_ops)) {
+                q.prefix.push_back(q.prefix.back() + o.bytes * o.height);
+                q.ops.push_back({o.src_offset, o.bytes, o.src_pitch, o.height});
+            }
+            h.total_bytes = q.prefix.back();
+            if (!h.total_bytes) {
+                job.pos += h.num_ops;
+                q = {};
+                watch_.erase(&p);
+                return;
+            }
+        }
+        if (free_tx_.empty()) {
+            ready_.wait_for(lock, std::chrono::microseconds(100));
+            return;
+        }
+        {
+            Unlock unlock(lock);
+            q.leased = pool_->acquire_slots(Direction::Rx, 1, h.initial_slots,
+                                            Clock::now() + std::chrono::microseconds(100), p.key);
+        }
+        if (!q.leased) return;
+        if (free_tx_.empty()) {
+            pool_->release_remote_peer_slots(p.key);
+            return;
+        }
+        h.initial_slot_count = static_cast<std::uint16_t>(q.leased);
+        h.req_id             = ++p.sequence;
+        auto id              = free_tx_.back();
+        free_tx_.pop_back();
+        p.messages.insert(id);
+        auto* dst = tx_.ptr + id * kCtrlBufBytes;
+        auto len  = q.ops.size() * sizeof(StagedWireOp);
+        std::memcpy(dst, &h, sizeof(h));
+        std::memcpy(dst + sizeof(h), q.ops.data(), len);
+        send_ctrl(p, dst, sizeof(h) + len, id + 1);
+    }
+
+    void receive(Peer& p, std::unique_lock<std::mutex>& lock) {
+        if (p.jobs.empty()) return;
+        auto& q = p.req;
+        if (!q.hdr.req_id) {
+            request(p, lock);
+            return;
+        }
+        auto& job = p.jobs.front();
+        if (p.received.empty()) return;
+        Burst b;
+        b.device = is_device_memory(job.span.kind);
+        try {
+            if (b.device) {
+                Unlock unlock(lock);
+                b.lane = pool_->acquire_lane(q.deadline);
+                require(bool(b.lane), "RX lane timeout");
+            }
+            while (b.count < 2 && !p.received.empty()) {
+                unsigned i = b.count++;
+                b.slots[i] = p.received.front();
+                p.received.pop_front();
+                auto* src = pool_->address(b.slots[i]);
+                StagedChunkHdr h{};
+                std::memcpy(&h, src, sizeof(h));
+                require(h.magic == kChunkMagic && !h.status && h.req_id == q.hdr.req_id &&
+                            h.payload_bytes <= pool_->slot_bytes() - sizeof(h) &&
+                            h.stream_offset <= q.hdr.total_bytes &&
+                            h.payload_bytes <= q.hdr.total_bytes - h.stream_offset,
+                        "invalid chunk");
+                b.len[i] = h.payload_bytes;
+                Unlock unlock(lock);
+                require(unpack_ops_slice(job.span,
+                                         std::span(job.ops).subspan(job.pos, q.hdr.num_ops),
+                                         q.prefix, h.stream_offset, h.payload_bytes,
+                                         src + sizeof(h), b.device ? b.lane->stream : nullptr),
+                        "H2D failed");
+                if (b.device)
+                    require(cudaEventRecord(b.lane->ev[i], b.lane->stream) == cudaSuccess,
+                            "RX event failed");
+            }
+            for (unsigned i = 0; i < b.count; ++i) {
+                if (b.device) {
+                    Unlock unlock(lock);
+                    require(cudaEventSynchronize(b.lane->ev[i]) == cudaSuccess, "RX fence failed");
+                }
+                q.offset += b.len[i];
+                const auto active = std::max<std::size_t>(1, watch_.size());
+                auto target       = std::max<std::size_t>(4, pool_->size() / active);
+                if (q.offset == q.hdr.total_bytes ||
+                    (q.leased > target && pool_->has_waiters(Direction::Rx))) {
+                    --q.leased;
+                    pool_->release_slot(b.slots[i]);
+                } else {
+                    StagedCreditMsg credit{kCreditMagic, b.slots[i], q.hdr.req_id};
+                    send_ctrl(p, &credit, sizeof(credit), 0);
+                }
+            }
+        } catch (...) {
+            fence_failure(p, b);
+            throw;
+        }
+        if (q.offset == q.hdr.total_bytes) {
+            // All stripes have arrived, including out-of-order writes on other rails.
+            pool_->release_remote_peer_slots(p.key);
+            job.bytes += q.offset;
+            job.pos += q.hdr.num_ops;
+            watch_.erase(&p);
+            q = {};
+            if (job.pos == job.ops.size()) complete(p, true, true);
+        }
+    }
+
+    void work() {
+        (void)cudaSetDevice(device_);
+        std::unique_lock lock(mu_);
+        while (true) {
+            ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+            if (stop_) return;
+            auto p = std::move(queue_.front());
+            queue_.pop_front();
+            p->queued = false;
+            if (p->closed) continue;
+            p->busy = true;
+            try {
+                if (!p->failed) {
+                    if (p->server)
+                        transmit(*p, lock);
+                    else
+                        receive(*p, lock);
+                }
+            } catch (const std::exception& e) { fail(*p, e.what()); }
+            p->busy = false;
+            if (p->failed)
+                close(*p);
+            else if (p->server ? (!p->pulls.empty() || !p->credits.empty() || !p->req.slots.empty())
+                               : (!p->jobs.empty() && (!p->req.hdr.req_id || !p->received.empty())))
+                schedule(*p);
+            ready_.notify_all();
+        }
+    }
+
     PdTransferConfig cfg_{};
-    std::vector<std::unique_ptr<RailDev>> rails_;
-    std::uint64_t next_window_id_ = 1;
-    std::atomic<std::uint64_t> next_ticket_id_{1};
-    std::map<std::uint64_t, LocalWin> windows_;
-    std::map<TransferPeerKey, std::shared_ptr<ClientPeer>> pending_clients_;
-    std::map<TransferPeerKey, std::shared_ptr<ClientPeer>> client_peers_;
-    std::condition_variable server_cv_;
-    std::map<TransferPeerKey, std::shared_ptr<ServerPeer>> server_peers_;
+    int device_{};
+    PdStagingPool* pool_{};
+    PinnedRingBuf tx_, rx_;
+    std::vector<unsigned> free_tx_;
+    std::vector<std::unique_ptr<RailDev>> devices_;
+    std::vector<std::unique_ptr<Rail>> rails_;
+    std::map<TransferPeerKey, Handle> pending_, clients_, servers_;
+    std::deque<Handle> queue_;
+    std::set<Peer*> watch_;
+    std::uint64_t window_{}, tickets_{};
+    mutable std::mutex mu_;
+    std::condition_variable ready_;
+    bool stop_{};
+    std::vector<std::thread> workers_;
+    std::thread dispatcher_;
     std::mutex comp_mu_;
     std::vector<CompletedTransfer> completed_;
 };
@@ -2309,10 +2192,12 @@ private:
 class RdmaGdrTransferPlugin final : public TransferBackendPlugin {
 public:
     std::string_view name() const noexcept override { return "rdma_gdr"; }
+
     int priority_for(const RankWindowDescriptor& /*local*/,
                      const RankWindowDescriptor& /*remote*/) const noexcept override {
         return 80;
     }
+
     std::unique_ptr<TransferBackend> create() const override {
         return std::make_unique<RdmaGdrTransferBackend>();
     }
@@ -2321,10 +2206,12 @@ public:
 class RdmaStagedTransferPlugin final : public TransferBackendPlugin {
 public:
     std::string_view name() const noexcept override { return "rdma_staged"; }
+
     int priority_for(const RankWindowDescriptor& /*local*/,
                      const RankWindowDescriptor& /*remote*/) const noexcept override {
         return 70;
     }
+
     std::unique_ptr<TransferBackend> create() const override {
         return std::make_unique<RdmaStagedTransferBackend>();
     }

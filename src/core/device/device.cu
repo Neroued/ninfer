@@ -87,6 +87,15 @@ void* create_stream_with_priority(int priority, const char* label) {
     return static_cast<void*>(s);
 }
 
+void* create_completion_event() {
+    cudaEvent_t event = nullptr;
+    const auto err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaEventCreateWithFlags failed", err));
+    }
+    return event;
+}
+
 } // namespace
 
 DeviceAllocationError::DeviceAllocationError(const char* operation, std::size_t requested_bytes)
@@ -101,7 +110,7 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
 }
 
 DeviceContext::DeviceContext(std::int32_t device_id)
-    : device_id_(device_id), lazy_mu_(std::make_unique<std::mutex>()) {
+    : device_id_(device_id) {
     if (device_id < 0) { throw std::invalid_argument("invalid negative CUDA device id"); }
     const unsigned int sync_flags = sync_schedule_from_environment();
     int count                     = 0;
@@ -136,63 +145,53 @@ DeviceContext::DeviceContext(std::int32_t device_id)
     properties_.total_global_mem         = raw_props.totalGlobalMem;
     properties_.memory_profile           = probe_device_memory_profile(device_id);
 
-    int least = 0, greatest = 0;
-    if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {
-        low_priority_  = least;
-        high_priority_ = greatest;
-    } else {
+    int low = 0, high = 0;
+    if (cudaDeviceGetStreamPriorityRange(&low, &high) != cudaSuccess) {
         (void)cudaGetLastError();
+        low = high = 0;
     }
-
-    compute_stream_ = create_stream_with_priority(high_priority_, "create compute stream failed");
     try {
-        transfer_stream_ =
-            create_stream_with_priority(low_priority_, "create transfer stream failed");
+        compute_stream_  = create_stream_with_priority(high, "create compute stream failed");
+        transfer_stream_ = create_stream_with_priority(low, "create transfer stream failed");
+        pipeline_stream_ = create_stream_with_priority(high, "create pipeline stream failed");
+        comm_stream_     = create_stream_with_priority(high, "create comm stream failed");
+        aux_stream_      = create_stream_with_priority(0, "create auxiliary stream failed");
+        aux_fork_event_  = create_completion_event();
+        aux_join_event_  = create_completion_event();
     } catch (...) {
-        destroy_stream(compute_stream_);
+        release();
         throw;
     }
 }
 
-DeviceContext::~DeviceContext() {
-    if (device_id_ >= 0 && (compute_stream_ || transfer_stream_ || pipeline_stream_ || comm_stream_)) {
-        bind_to_current_thread_noexcept();
-    }
+DeviceContext::~DeviceContext() { release(); }
+
+void DeviceContext::release() noexcept {
+    if (device_id_ >= 0) { bind_to_current_thread_noexcept(); }
+    destroy_event(aux_join_event_);
+    destroy_event(aux_fork_event_);
+    destroy_stream(aux_stream_);
     destroy_stream(comm_stream_);
     destroy_stream(pipeline_stream_);
     destroy_stream(transfer_stream_);
     destroy_stream(compute_stream_);
 }
 
-DeviceContext::DeviceContext(DeviceContext&& other) noexcept
-    : device_id_(std::exchange(other.device_id_, -1)),
-      compute_stream_(std::exchange(other.compute_stream_, nullptr)),
-      transfer_stream_(std::exchange(other.transfer_stream_, nullptr)),
-      pipeline_stream_(std::exchange(other.pipeline_stream_, nullptr)),
-      comm_stream_(std::exchange(other.comm_stream_, nullptr)),
-      lazy_mu_(std::move(other.lazy_mu_)),
-      high_priority_(other.high_priority_),
-      low_priority_(other.low_priority_),
-      properties_(std::move(other.properties_)) {}
+DeviceContext::DeviceContext(DeviceContext&& other) noexcept {
+    *this = std::move(other);
+}
 
 DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
     if (this == &other) { return *this; }
-    if (device_id_ >= 0 && (compute_stream_ || transfer_stream_ || pipeline_stream_ || comm_stream_)) {
-        bind_to_current_thread_noexcept();
-    }
-    destroy_stream(comm_stream_);
-    destroy_stream(pipeline_stream_);
-    destroy_stream(transfer_stream_);
-    destroy_stream(compute_stream_);
-
+    release();
     device_id_       = std::exchange(other.device_id_, -1);
     compute_stream_  = std::exchange(other.compute_stream_, nullptr);
     transfer_stream_ = std::exchange(other.transfer_stream_, nullptr);
     pipeline_stream_ = std::exchange(other.pipeline_stream_, nullptr);
     comm_stream_     = std::exchange(other.comm_stream_, nullptr);
-    lazy_mu_         = std::move(other.lazy_mu_);
-    high_priority_   = other.high_priority_;
-    low_priority_    = other.low_priority_;
+    aux_stream_      = std::exchange(other.aux_stream_, nullptr);
+    aux_fork_event_  = std::exchange(other.aux_fork_event_, nullptr);
+    aux_join_event_  = std::exchange(other.aux_join_event_, nullptr);
     properties_      = std::move(other.properties_);
     return *this;
 }
@@ -235,16 +234,8 @@ bool DeviceContext::has_stream(StreamDomain domain) const noexcept {
     switch (domain) {
     case StreamDomain::Compute:  return compute_stream_ != nullptr;
     case StreamDomain::Transfer: return transfer_stream_ != nullptr;
-    case StreamDomain::Pipeline: {
-        if (!lazy_mu_) { return false; }
-        std::lock_guard<std::mutex> lock(*lazy_mu_);
-        return pipeline_stream_ != nullptr;
-    }
-    case StreamDomain::Comm: {
-        if (!lazy_mu_) { return false; }
-        std::lock_guard<std::mutex> lock(*lazy_mu_);
-        return comm_stream_ != nullptr;
-    }
+    case StreamDomain::Pipeline: return pipeline_stream_ != nullptr;
+    case StreamDomain::Comm:     return comm_stream_ != nullptr;
     }
     return false;
 }
@@ -253,38 +244,25 @@ void* DeviceContext::native_stream(StreamDomain domain) const {
     switch (domain) {
     case StreamDomain::Compute:  return compute_stream_;
     case StreamDomain::Transfer: return transfer_stream_;
-    case StreamDomain::Pipeline: {
-        std::lock_guard<std::mutex> lock(*lazy_mu_);
-        if (pipeline_stream_ == nullptr) {
-            DeviceScope scope(device_id_);
-            pipeline_stream_ =
-                create_stream_with_priority(high_priority_, "create pipeline stream failed");
-        }
-        return pipeline_stream_;
-    }
-    case StreamDomain::Comm: {
-        std::lock_guard<std::mutex> lock(*lazy_mu_);
-        if (comm_stream_ == nullptr) {
-            DeviceScope scope(device_id_);
-            comm_stream_ =
-                create_stream_with_priority(high_priority_, "create comm stream failed");
-        }
-        return comm_stream_;
-    }
+    case StreamDomain::Pipeline: return pipeline_stream_;
+    case StreamDomain::Comm:     return comm_stream_;
     }
     throw std::invalid_argument("unknown StreamDomain");
 }
 
 ExecutionView DeviceContext::compute_view() const noexcept {
-    return {device_id_, compute_stream_, StreamDomain::Compute, multiprocessor_count()};
+    return {device_id_, compute_stream_, StreamDomain::Compute, multiprocessor_count(),
+            aux_stream_, aux_fork_event_, aux_join_event_};
 }
 
 ExecutionView DeviceContext::transfer_view() const noexcept {
-    return {device_id_, transfer_stream_, StreamDomain::Transfer, multiprocessor_count()};
+    return {device_id_, transfer_stream_, StreamDomain::Transfer, multiprocessor_count(),
+            aux_stream_, aux_fork_event_, aux_join_event_};
 }
 
 ExecutionView DeviceContext::view(StreamDomain domain) const {
-    return {device_id_, native_stream(domain), domain, multiprocessor_count()};
+    return {device_id_, native_stream(domain), domain, multiprocessor_count(),
+            aux_stream_, aux_fork_event_, aux_join_event_};
 }
 
 ExecutionView DeviceContext::borrowed_view(const DeviceStream& borrowed_stream,
@@ -315,7 +293,8 @@ ExecutionView DeviceContext::borrowed_view_native(void* borrowed_stream_raw,
             throw std::invalid_argument("stream belongs to another device");
         }
     }
-    return {device_id_, borrowed_stream_raw, domain, multiprocessor_count()};
+    return {device_id_, borrowed_stream_raw, domain, multiprocessor_count(),
+            aux_stream_, aux_fork_event_, aux_join_event_};
 }
 
 void DeviceContext::synchronize(StreamDomain domain) const {
@@ -458,12 +437,7 @@ float EventTimer::stop_ms() {
 
 CompletionEvent::CompletionEvent(const DeviceContext& ctx) {
     ctx.bind_to_current_thread();
-    cudaEvent_t ev        = nullptr;
-    const cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("cudaEventCreateWithFlags failed", err));
-    }
-    event_ = static_cast<void*>(ev);
+    event_ = create_completion_event();
 }
 
 CompletionEvent::~CompletionEvent() { destroy_event(event_); }

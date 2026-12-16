@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -144,6 +143,9 @@ public:
 
     [[nodiscard]] std::int32_t device_id() const noexcept { return device_id_; }
     [[nodiscard]] void* native_stream() const noexcept { return native_stream_; }
+    [[nodiscard]] void* aux_stream() const noexcept { return aux_stream_; }
+    [[nodiscard]] void* aux_fork_event() const noexcept { return aux_fork_event_; }
+    [[nodiscard]] void* aux_join_event() const noexcept { return aux_join_event_; }
     [[nodiscard]] StreamDomain domain() const noexcept { return domain_; }
     [[nodiscard]] int multiprocessor_count() const noexcept { return multiprocessor_count_; }
     [[nodiscard]] bool valid() const noexcept { return device_id_ >= 0 && native_stream_ != nullptr; }
@@ -153,19 +155,22 @@ private:
     friend class DeviceStream;
 
     ExecutionView(std::int32_t device_id, void* native_stream, StreamDomain domain,
-                  int multiprocessor_count) noexcept
+                  int multiprocessor_count, void* aux_stream = nullptr,
+                  void* aux_fork_event = nullptr, void* aux_join_event = nullptr) noexcept
         : device_id_(device_id), native_stream_(native_stream), domain_(domain),
-          multiprocessor_count_(multiprocessor_count) {}
+          multiprocessor_count_(multiprocessor_count), aux_stream_(aux_stream),
+          aux_fork_event_(aux_fork_event), aux_join_event_(aux_join_event) {}
 
     std::int32_t device_id_   = -1;
     void* native_stream_      = nullptr;
     StreamDomain domain_      = StreamDomain::Compute;
     int multiprocessor_count_ = 0;
+    void* aux_stream_         = nullptr;
+    void* aux_fork_event_     = nullptr;
+    void* aux_join_event_     = nullptr;
 };
 
 // Owns per-GPU runtime context and domain-isolated nonblocking streams.
-// Compute and Transfer streams are created eagerly; Pipeline and Comm streams are created
-// lazily on first demand so single-GPU execution pays zero extra stream overhead.
 struct DeviceContext {
     explicit DeviceContext(std::int32_t device_id = 0);
     ~DeviceContext();
@@ -200,18 +205,19 @@ struct DeviceContext {
     [[nodiscard]] ExecutionView borrowed_view_native(void* borrowed_stream,
                                                      StreamDomain domain = StreamDomain::Compute) const;
 
-    // Waits for the specified domain stream (no-op if lazy domain was never created).
+    // Waits for the specified domain stream.
     void synchronize(StreamDomain domain = StreamDomain::Compute) const;
 
 private:
     std::int32_t device_id_       = -1;
     void* compute_stream_         = nullptr;
     void* transfer_stream_        = nullptr;
-    mutable void* pipeline_stream_ = nullptr;
-    mutable void* comm_stream_     = nullptr;
-    mutable std::unique_ptr<std::mutex> lazy_mu_;
-    int high_priority_            = 0;
-    int low_priority_             = 0;
+    void* pipeline_stream_        = nullptr;
+    void* comm_stream_            = nullptr;
+    void* aux_stream_             = nullptr;
+    void* aux_fork_event_         = nullptr;
+    void* aux_join_event_         = nullptr;
+    void release() noexcept;
     DeviceProperties properties_{};
 };
 

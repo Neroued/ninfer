@@ -10,6 +10,8 @@ namespace ninfer {
 
 class ExecutionView;
 
+inline constexpr std::size_t kMaxInFlightTransferEvents = 64;
+
 // Exact byte copies between equally sized spans. Host-to-host copies allow overlapping
 // ranges via memmove. Device copies reject partial overlap.
 void copy_bytes(MemorySpan destination, ConstMemorySpan source);

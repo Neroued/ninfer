@@ -59,7 +59,7 @@ void initialize_fixed_aux_page_tables(FixedAuxPool& aux_pool, ExecutionView stre
 // memset faults).
 void zero_device_bytes_kernel_async(MemorySpan destination, ExecutionView stream);
 
-// Applies one rank's ContextStepPatch asynchronously on compute_stream with zero host sync.
+// Only oversized patches wait for a full scatter batch's host DMA to finish.
 // Maintains independent per-flight_slot pinned & device scatter staging buffers so Overlap=1
 // and P+2 multi-flight steps never trample each other.
 class ContextPatchApplier {
@@ -83,6 +83,9 @@ public:
                std::size_t state_image_bytes,
                std::vector<ResolvedStateBinding>& out_state_bindings);
 
+    [[nodiscard]] std::size_t scatter_capacity() const noexcept {
+        return slots_.front().scatter_capacity;
+    }
     [[nodiscard]] const ContextPatchStats& stats() const noexcept { return stats_; }
 
 private:
@@ -90,9 +93,10 @@ private:
         PinnedHostBuffer host_scatter;
         DeviceBuffer device_scatter;
         CopyBatch relocate_batch;
-        std::size_t scatter_capacity = 0;
+        CompletionEvent scatter_flush_event;
+        const std::size_t scatter_capacity;
 
-        FlightStaging(std::int32_t device_id, std::size_t scatter_cap, std::size_t relocate_cap);
+        FlightStaging(const DeviceContext& ctx, std::size_t scatter_cap, std::size_t relocate_cap);
     };
 
     std::int32_t device_id_ = 0;
@@ -359,6 +363,8 @@ private:
     CopyBatch arena_copy_batch_;
     std::deque<PendingArenaTransfer> pending_arena_transfers_;
     std::vector<CompletionEvent> free_transfer_events_;
+    std::vector<std::uint64_t> completed_arena_transfers_;
+    void reclaim_arena_transfers(std::vector<std::uint64_t>& done, bool need_event);
 };
 
 } // namespace ninfer

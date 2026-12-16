@@ -926,6 +926,69 @@ TEST_CASE("GPU Execution Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/P
     rtb.stop();
 }
 
+TEST_CASE("Page table scatter preserves last writes across full batches") {
+    constexpr std::uint32_t rows = 8, pages = 16;
+    GpuExecutionHarness h(4U << 20, 2U << 20, 4096, 4096, rows, pages, true);
+    ContextPatchApplier applier(h.ctx, 1, 16);
+    std::vector<ResolvedStateBinding> states;
+    std::vector<std::uint32_t> expected(rows * pages, context::PageOffset256::kInvalidRaw);
+    for (const auto distinct : {16U, 233U}) {
+        CAPTURE(distinct);
+        context::ContextStepPatch patch;
+        for (std::uint32_t i = 0; i < distinct; ++i) {
+            const auto index = (i * 17U) % (rows * pages);
+            for (std::uint32_t j = 0; j < 2; ++j) {
+                const auto offset = context::PageOffset256::from_bytes_checked((i * 2U + j) * 4096U);
+                patch.device_page_writes.push_back({0, index / pages, index % pages, offset});
+                expected[index] = offset.raw;
+            }
+        }
+        applier.apply(patch, 0, h.ctx.compute_view(), h.device_arena, &h.host_arena, h.aux_pool,
+                      4096, states);
+        std::vector<std::uint32_t> actual(rows * pages);
+        const auto bytes = actual.size() * sizeof(std::uint32_t);
+        copy_bytes({reinterpret_cast<std::byte*>(actual.data()), bytes},
+                   h.aux_pool.device_page_table_span(0).subspan(0, bytes), h.ctx.compute_view());
+        CHECK(actual == expected);
+        CHECK(applier.scatter_capacity() == 16);
+    }
+}
+
+TEST_CASE("Host tier DMA accepts bursts beyond the event pool and retires in FIFO order") {
+    GpuExecutionHarness h(4U << 20, 2U << 20, 4096, 4096, 8, 16, true);
+    constexpr std::size_t jobs = 100, bytes = 4096;
+    for (bool local : {false, true}) {
+        CAPTURE(local);
+        std::vector<std::uint64_t> expected;
+        auto* host = h.host_arena.span().data;
+        std::memset(host + jobs * bytes, 0, jobs * bytes);
+        for (std::size_t i = 0; i < jobs; ++i) {
+            std::memset(host + i * bytes, static_cast<int>(i + 1), bytes);
+            const context::TransferCopy copies[] = {
+                {context::StorageTier::Host, context::StorageTier::Device, 0, i * bytes, i * bytes, bytes},
+                {context::StorageTier::Device, context::StorageTier::Host, 0, i * bytes,
+                 (jobs + i) * bytes, bytes},
+            };
+            const auto id = 500U - i;
+            const bool accepted = local ? h.dma_engine.submit_copies(id, copies)
+                                        : h.backend.submit_arena_transfer(id, copies);
+            REQUIRE(accepted);
+            expected.push_back(id);
+        }
+        if (local) { CHECK(h.dma_engine.in_flight_count() <= 64); }
+        h.ctx.synchronize(StreamDomain::Transfer);
+        auto poll = [&] { return local ? h.dma_engine.poll_completed() : h.backend.poll_arena_transfers(); };
+        CHECK(poll() == expected);
+        CHECK(poll().empty());
+        CHECK(std::memcmp(host, host + jobs * bytes, jobs * bytes) == 0);
+        if (local) {
+            CHECK(h.dma_engine.in_flight_count() == 0);
+            CHECK(h.dma_engine.completed_jobs() == jobs);
+            CHECK(h.dma_engine.completed_bytes() == 2 * jobs * bytes);
+        }
+    }
+}
+
 TEST_CASE("ContextPatchApplier executes RelocatePage D2D, ClearState zero kernel, CopyState, and ZeroSource") {
     constexpr std::uint32_t kMaxSeqs  = 8;
     constexpr std::uint32_t kMaxPages = 16;

@@ -7,7 +7,9 @@
 
 #include <doctest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -257,106 +259,6 @@ TEST_CASE("ShardingRule plans all 7 rules with exact-once coverage and Omitted s
     CHECK(plan3.omitted_count == 4);
 }
 
-TEST_CASE("TopologyRemapCompiler precompiles PP4->EP8, TP2->TP4, and CP4->CP1 transfers") {
-    // 1. PP4 Prefill (4 stages x 9 layers = 36 layers) -> EP8 Decode (1 stage x 36 layers).
-    {
-        ParallelConfig p_cfg;
-        p_cfg.pp_size      = 4;
-        p_cfg.stage_layers = {{0, 9}, {9, 18}, {18, 27}, {27, 36}};
-        ParallelConfig d_cfg;
-        d_cfg.dp_size      = 8;
-        d_cfg.ep_size      = 8;
-        d_cfg.stage_layers = {{0, 36}};
-
-        ContextSchema p_raw;
-        p_raw.model_id     = "glm5next";
-        p_raw.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
-                               9ULL * 64 * 576}};
-        p_raw.state_image  = StateImageSpec{"kda_state", StatePersistence::Durable, 0, 256, {},
-                                            9ULL * 1024 * 1024};
-
-        ContextSchema d_raw;
-        d_raw.model_id     = "glm5next";
-        d_raw.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
-                               36ULL * 64 * 576}};
-        d_raw.state_image  = StateImageSpec{"kda_state", StatePersistence::Durable, 0, 256, {},
-                                            36ULL * 1024 * 1024};
-
-        EndpointContextDesc src{build_topology(p_cfg),
-                                compile_schema(p_raw),
-                                {{0, 0, 36, 1, false}},
-                                TrackPlacementDesc{kStateTrackId, 0, 36, 1, false}};
-        EndpointContextDesc dst{build_topology(d_cfg),
-                                compile_schema(d_raw),
-                                {{0, 0, 36, 1, false}},
-                                TrackPlacementDesc{kStateTrackId, 0, 36, 1, false}};
-
-        const auto remap = compile_topology_remap(src, dst);
-        CHECK(remap.block_tokens() == 64);
-        CHECK(remap.paged_cp_period() == 1);
-
-        // Destination rank 5 pulls 4 coalesced 9-layer chunks from PP stages 0, 1, 2, 3.
-        const auto kv_slices = remap.paged_slices(5, 0);
-        REQUIRE(kv_slices.size() == 4);
-        for (std::uint32_t s = 0; s < 4; ++s) {
-            CHECK(kv_slices[s].src_rank == s);
-            CHECK(kv_slices[s].dst_rank == 5);
-            CHECK(kv_slices[s].bytes == 9ULL * 64 * 576);
-            CHECK(kv_slices[s].dst_offset == s * 9ULL * 64 * 576);
-        }
-
-        // Contiguous StateImage maps 1-to-1 from src PP stage s into dst offset s * 9 MiB!
-        const auto st_slices = remap.fixed_slices(5);
-        REQUIRE(st_slices.size() == 4);
-        for (std::uint32_t s = 0; s < 4; ++s) {
-            CHECK(st_slices[s].src_rank == s);
-            CHECK(st_slices[s].src_track == kStateTrackId);
-            CHECK(st_slices[s].dst_track == kStateTrackId);
-            CHECK(st_slices[s].src_offset == 0);
-            CHECK(st_slices[s].dst_offset == s * 9ULL * 1024 * 1024);
-            CHECK(st_slices[s].bytes == 9ULL * 1024 * 1024);
-        }
-    }
-
-    // 2. Heterogeneous CP4 + TP2 -> CP1 + TP4 head resharding + block rotation remap.
-    {
-        ParallelConfig p_cfg;
-        p_cfg.pcp_size = 4;
-        p_cfg.tp_size = 2;
-        ParallelConfig d_cfg;
-        d_cfg.pcp_size = 1;
-        d_cfg.tp_size = 4;
-
-        // 4 layers, 8 global KV heads, 16 KiB per (layer, head).
-        ContextSchema p_raw;
-        p_raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 64, 0, 256, {},
-                               4ULL * 4 * 16384}};
-        ContextSchema d_raw;
-        d_raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 64, 0, 256, {},
-                               4ULL * 2 * 16384}};
-
-        EndpointContextDesc src{build_topology(p_cfg), compile_schema(p_raw), {{0, 0, 4, 8, true}},
-                                std::nullopt};
-        EndpointContextDesc dst{build_topology(d_cfg), compile_schema(d_raw), {{0, 0, 4, 8, true}},
-                                std::nullopt};
-
-        const auto remap = compile_topology_remap(src, dst);
-        CHECK(remap.paged_cp_period() == 4);
-
-        // dst_rank=3 owns heads [6, 8) (inside src tp=1). For block 6 (6 % 4 == 2), src rank is
-        // (cp=2, tp=1) -> rank = 2*2 + 1 = 5.
-        const auto slices = remap.paged_slices(3, 6);
-        REQUIRE(slices.size() == 4); // 4 layers, each layer copies 2 heads = 32 KiB
-        for (std::uint32_t l = 0; l < 4; ++l) {
-            CHECK(slices[l].src_rank == 5);
-            CHECK(slices[l].dst_rank == 3);
-            CHECK(slices[l].src_offset == (l * 4 + 2) * 16384ULL);
-            CHECK(slices[l].dst_offset == (l * 2) * 16384ULL);
-            CHECK(slices[l].bytes == 2 * 16384ULL);
-        }
-    }
-}
-
 TEST_CASE("ExecutionTopology covers 144-die supernode EP16+DCP and EP48 configs") {
     {
         ParallelConfig cfg;
@@ -390,32 +292,6 @@ TEST_CASE("ExecutionTopology covers 144-die supernode EP16+DCP and EP48 configs"
     }
 }
 
-TEST_CASE("TopologyRemapCompiler skips ExactBoundedReplay and rejects ABI mismatches") {
-    ParallelConfig cfg;
-    cfg.tp_size     = 1;
-    const auto topo = build_topology(cfg);
-
-    ContextSchema src_raw;
-    src_raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 4096}};
-    src_raw.state_image  = StateImageSpec{"swa", StatePersistence::ExactBoundedReplay, 128, 256, {},
-                                          8192};
-    ContextSchema dst_raw = src_raw;
-
-    EndpointContextDesc src{topo, compile_schema(src_raw), {{0, 0, 1, 1, false}},
-                            TrackPlacementDesc{kStateTrackId, 0, 1, 1, false}};
-    EndpointContextDesc dst{topo, compile_schema(dst_raw), {{0, 0, 1, 1, false}},
-                            TrackPlacementDesc{kStateTrackId, 0, 1, 1, false}};
-
-    const auto plan = compile_topology_remap(src, dst);
-    CHECK(plan.paged_slices(0, 0).size() == 1);
-    CHECK(plan.fixed_slices(0).empty());
-
-    dst_raw.paged_tracks[0].block_tokens = 128;
-    EndpointContextDesc bad_dst{topo, compile_schema(dst_raw), {{0, 0, 1, 1, false}},
-                                TrackPlacementDesc{kStateTrackId, 0, 1, 1, false}};
-    CHECK_THROWS_AS((void)compile_topology_remap(src, bad_dst), std::invalid_argument);
-}
-
 TEST_CASE("ExecutionTopology isolates eplb_transfer on StreamDomain::Transfer") {
     ParallelConfig cfg;
     cfg.dp_size = 8;
@@ -432,36 +308,6 @@ TEST_CASE("ExecutionTopology isolates eplb_transfer on StreamDomain::Transfer") 
     CHECK(topo.group(*ep_gid).members == topo.group(*eplb_gid).members);
     CHECK(topo.group(*ep_gid).stream_domain == StreamDomain::Compute);
     CHECK(topo.group(*eplb_gid).stream_domain == StreamDomain::Transfer);
-}
-
-TEST_CASE("coalesce_transfer_runs merges contiguous 1D and constant-stride 2D page runs") {
-    // 1. Strictly contiguous 1D copies merge into 1 single contiguous run.
-    std::vector<TransferCopy> contig;
-    for (std::uint32_t i = 0; i < 16; ++i) {
-        contig.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, i * 4096ULL,
-                                      8192ULL + i * 4096ULL, 4096ULL});
-    }
-    const auto merged_1d = coalesce_transfer_runs(contig);
-    REQUIRE(merged_1d.size() == 1);
-    CHECK(merged_1d[0].count == 1);
-    CHECK(merged_1d[0].row_bytes == 16 * 4096ULL);
-    CHECK(merged_1d[0].src_offset == 0);
-    CHECK(merged_1d[0].dst_offset == 8192ULL);
-
-    // 2. 1M-context simulation: 16,384 strided page copies collapse to 1 constant-stride 2D run!
-    std::vector<TransferCopy> strided;
-    strided.reserve(16384);
-    for (std::uint32_t i = 0; i < 16384; ++i) {
-        strided.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, i * 65536ULL,
-                                       i * 131072ULL, 32768ULL});
-    }
-    const auto merged_2d = coalesce_transfer_runs(strided);
-    REQUIRE(merged_2d.size() == 1);
-    CHECK(merged_2d[0].count == 16384);
-    CHECK(merged_2d[0].row_bytes == 32768ULL);
-    CHECK(merged_2d[0].src_stride == 65536LL);
-    CHECK(merged_2d[0].dst_stride == 131072LL);
-    CHECK(merged_2d[0].total_bytes() == 16384ULL * 32768ULL);
 }
 
 TEST_CASE("ExecutionTopology enforces coupled-domain divisibility, lcm domains, and decoupled locality") {
@@ -640,104 +486,6 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     }
 }
 
-TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-plane K/V, GQA fan-out, and safe 2D coalescing") {
-    // 1. Interleaved hybrid model (layers {3, 7, 11, 15} are Full Attention) PP2 + TP2 (PlaneMajor)
-    //    -> PP1 + TP4 (LayerPlaneHead) with GQA head replication (global_kv_heads = 2 < dst tp = 4)!
-    {
-        ParallelConfig p_cfg;
-        p_cfg.pp_size      = 2;
-        p_cfg.tp_size      = 2;
-        p_cfg.stage_layers = {{0, 8}, {8, 16}};
-        ParallelConfig d_cfg;
-        d_cfg.pp_size = 1;
-        d_cfg.tp_size = 4;
-
-        // 2 planes (K, V), 2 local layers per src PP stage, 1 local head per src TP rank, 4096 B/unit
-        ContextSchema p_raw;
-        p_raw.paged_tracks = {{"full_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
-                               2ULL * 2 * 1 * 4096}};
-        // dst has 4 local layers, 2 planes, 1 replicated head per dst TP rank, 4096 B/unit
-        ContextSchema d_raw;
-        d_raw.paged_tracks = {{"full_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
-                               4ULL * 2 * 1 * 4096}};
-
-        TrackPlacementDesc src_pl;
-        src_pl.track_id        = 0;
-        src_pl.global_kv_heads = 2;
-        src_pl.tp_sharded      = true;
-        src_pl.logical_layers  = {3, 7, 11, 15};
-        src_pl.plane_layout    = RecordPlaneLayout::PlaneMajor;
-        src_pl.plane_count     = 2;
-
-        TrackPlacementDesc dst_pl = src_pl;
-        dst_pl.plane_layout       = RecordPlaneLayout::LayerPlaneHead;
-
-        EndpointContextDesc src{build_topology(p_cfg), compile_schema(p_raw), {src_pl},
-                                std::nullopt};
-        EndpointContextDesc dst{build_topology(d_cfg), compile_schema(d_raw), {dst_pl},
-                                std::nullopt};
-
-        const auto remap = compile_topology_remap(src, dst);
-        // dst_rank=2 and dst_rank=3 BOTH replicate kv head 1 (owned by src tp=1: rank 1 on PP0, rank 3 on PP1)
-        for (RankId dr : {2U, 3U}) {
-            const auto slices = remap.paged_slices(dr, 0);
-            REQUIRE(slices.size() == 8); // 4 layers x 2 planes (different layout so each plane unit maps individually)
-            std::size_t total = 0;
-            for (const auto& s : slices) {
-                CHECK((s.src_rank == 1 || s.src_rank == 3));
-                CHECK(s.dst_rank == dr);
-                total += s.bytes;
-            }
-            CHECK(total == 4ULL * 2 * 4096);
-        }
-    }
-
-    // 2. coalesce_transfer_runs rejects negative & overlapping 2D strides, and runs two-pass 1D -> 2D!
-    {
-        // Negative src stride (src decreases as dst increases) MUST NOT coalesce into negative stride.
-        std::vector<TransferCopy> neg = {
-            {StorageTier::Device, StorageTier::Device, 0, 8192, 0, 4096},
-            {StorageTier::Device, StorageTier::Device, 0, 4096, 4096, 4096},
-            {StorageTier::Device, StorageTier::Device, 0, 0, 8192, 4096},
-        };
-        const auto neg_runs = coalesce_transfer_runs(neg);
-        CHECK(neg_runs.size() == 3);
-        for (const auto& r : neg_runs) {
-            CHECK(r.count == 1);
-            CHECK(r.src_stride >= 0);
-            CHECK(r.dst_stride >= 0);
-        }
-
-        // Overlapping src broadcast (same src_offset=0 -> multiple dst offsets): src_stride would be 0 < row_bytes!
-        std::vector<TransferCopy> bcast = {
-            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 4096},
-            {StorageTier::Device, StorageTier::Device, 0, 0, 4096, 4096},
-        };
-        const auto bcast_runs = coalesce_transfer_runs(bcast);
-        CHECK(bcast_runs.size() == 2);
-
-        // Two-pass 1D -> 2D: 4 groups of (3 contiguous 4KiB blocks = 12KiB) spaced by +64KiB stride
-        // MUST merge into ONE single 2D run (row_bytes = 12KiB, count = 4, stride = 64KiB)!
-        std::vector<TransferCopy> two_pass;
-        for (std::uint32_t g = 0; g < 4; ++g) {
-            for (std::uint32_t b = 0; b < 3; ++b) {
-                two_pass.push_back(TransferCopy{
-                    StorageTier::Device, StorageTier::Device, 0,
-                    g * 65536ULL + b * 4096ULL,
-                    g * 65536ULL + b * 4096ULL,
-                    4096ULL,
-                });
-            }
-        }
-        const auto tp_runs = coalesce_transfer_runs(two_pass);
-        REQUIRE(tp_runs.size() == 1);
-        CHECK(tp_runs[0].row_bytes == 3 * 4096ULL);
-        CHECK(tp_runs[0].count == 4);
-        CHECK(tp_runs[0].src_stride == 65536LL);
-        CHECK(tp_runs[0].dst_stride == 65536LL);
-    }
-}
-
 TEST_CASE("ShardingRule rejects incomplete 2D EPLB TP-groups, empty PP stage_layers, and preserves explicit node local_rank") {
     ParallelConfig cfg;
     cfg.dp_size = 2;
@@ -789,71 +537,6 @@ TEST_CASE("ShardingRule rejects incomplete 2D EPLB TP-groups, empty PP stage_lay
     CHECK(loc_topo.rank(1).local_rank == 0);
     CHECK(loc_topo.rank(3).local_rank == 1);
 }
-
-TEST_CASE("TopologyRemapCompiler slices unequal compound planes, enforces semantic ABI, and guarantees single-writer coverage") {
-    using namespace ninfer::context;
-    ParallelConfig p_cfg;
-    p_cfg.tp_size = 2;
-    ParallelConfig d_cfg;
-    d_cfg.tp_size = 2;
-
-    // 1. Unequal Qwen4-like compound track: 4-head FP8 K/V + 4-head FP32 Scale + 1-head Index!
-    auto make_schema = [&](ninfer::DType kv_dtype, std::uint32_t layers) {
-        ContextSchema s;
-        s.model_id = "qwen4_remap";
-        PagedTrackSpec tr;
-        tr.name         = "main_kv";
-        tr.block_tokens = 16;
-        tr.planes       = {
-            {"kv_data", kv_dtype, KvQuantFormat::None, 64, 2, 16, layers, 256, 0},
-            {"kv_scale", ninfer::DType::FP32, KvQuantFormat::None, 4, 2, 16, layers, 256, 0},
-            {"qsa_index", ninfer::DType::BF16, KvQuantFormat::None, 32, 1, 4, layers, 256, 0},
-        };
-        s.paged_tracks.push_back(std::move(tr));
-        return compile_schema(s);
-    };
-
-    EndpointContextDesc src;
-    src.topology         = build_topology(p_cfg);
-    src.schema           = make_schema(ninfer::DType::FP8_E4M3FN, 4);
-    src.track_placements = {{0, 0, 4, 4, true, {}, RecordPlaneLayout::Interleaved, 1}};
-
-    EndpointContextDesc dst;
-    dst.topology         = build_topology(d_cfg);
-    dst.schema           = make_schema(ninfer::DType::FP8_E4M3FN, 4);
-    dst.track_placements = {{0, 0, 4, 4, true, {}, RecordPlaneLayout::Interleaved, 1}};
-
-    const auto plan = compile_topology_remap(src, dst);
-    CHECK(!plan.paged_slices(0, 0).empty());
-    CHECK(!plan.paged_slices(1, 0).empty());
-
-    // 2. Semantic ABI mismatch (BF16 vs FP16 same byte width) MUST be rejected!
-    EndpointContextDesc bf16_src = src;
-    bf16_src.schema              = make_schema(ninfer::DType::BF16, 4);
-    EndpointContextDesc fp16_dst = dst;
-    fp16_dst.schema              = make_schema(ninfer::DType::FP16, 4);
-    CHECK_THROWS_AS((void)compile_topology_remap(bf16_src, fp16_dst), std::invalid_argument);
-
-    // 3. TP-replicated MLA (tp_sharded=false, tp=2 -> tp=2) selects canonical source rank 0 only (no duplicate writers!).
-    ContextSchema mla_s;
-    mla_s.model_id     = "mla_rep";
-    mla_s.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 4 * 4096}};
-    EndpointContextDesc mla_src{build_topology(p_cfg), compile_schema(mla_s),
-                                {{0, 0, 4, 1, false, {}, RecordPlaneLayout::Interleaved, 1}},
-                                std::nullopt};
-    EndpointContextDesc mla_dst = mla_src;
-    const auto mla_plan         = compile_topology_remap(mla_src, mla_dst);
-    REQUIRE(mla_plan.paged_slices(0, 0).size() == 1);
-    CHECK(mla_plan.paged_slices(0, 0)[0].src_rank == 0);
-    CHECK(mla_plan.paged_slices(0, 0)[0].bytes == 4 * 4096);
-
-    // 4. Missing source layer hole MUST be rejected!
-    EndpointContextDesc hole_src = mla_src;
-    hole_src.track_placements[0].logical_layer_end = 2;
-    hole_src.schema.paged_tracks[0].record_bytes   = 2 * 4096;
-    CHECK_THROWS_AS((void)compile_topology_remap(hole_src, mla_dst), std::invalid_argument);
-}
-
 
 TEST_CASE("plan_balanced_stage_layers balances mixed-precision and lm_head stage weights") {
     using ninfer::model::plan_balanced_stage_layers;
@@ -1118,6 +801,230 @@ TEST_CASE("compute_ep_input_sharing classifies full, partial, and disjoint EP re
     }
 }
 
+namespace {
+
+PdInstanceLayout pd_instance(const ParallelConfig& config, auto make_endpoint) {
+    PdInstanceLayout instance;
+    instance.topology = build_topology(config);
+    for (const auto& rank : instance.topology.ranks) {
+        instance.rank_layouts.push_back(make_endpoint(rank));
+    }
+    return instance;
+}
+
+TEST_CASE("PdRemapPlan assembles PP4 pages and durable state on one EP8 replica") {
+    ParallelConfig p, d;
+    p.pp_size                = 4;
+    p.stage_layers           = {{0, 9}, {9, 18}, {18, 27}, {27, 36}};
+    d.dp_size                = 8;
+    d.ep_size                = 8;
+    d.stage_layers           = {{0, 36}};
+    constexpr std::size_t kv = 64 * 576, state = 1024 * 1024;
+    const auto endpoint = [](const RankIdentity& rank) {
+        std::vector<std::uint32_t> layers(36 / rank.pp.size);
+        std::iota(layers.begin(), layers.end(), rank.pp.rank * layers.size());
+        PdEndpointLayout ep;
+        ep.tracks       = {{.name   = "mla",
+                            .planes = {{.name               = "kv",
+                                        .logical_layers     = layers,
+                                        .row_bytes          = 576,
+                                        .head_stride_bytes  = kv,
+                                        .layer_stride_bytes = kv}}}};
+        ep.state_fields = {{.name               = "state",
+                            .logical_layers     = layers,
+                            .layer_stride_bytes = state,
+                            .segments = {{.segment_name = "default", .bytes_per_head = state}}}};
+        return ep;
+    };
+    const auto src  = pd_instance(p, endpoint);
+    auto dst        = pd_instance(d, endpoint);
+    const auto plan = compile_pd_remap(src, dst, {.dst_replica_id = 5});
+    REQUIRE(plan.dst_ranks == std::vector<RankId>{5});
+    CHECK(plan.block_tokens == 64);
+    CHECK(plan.cp_period == 1);
+    const auto check_chunks = [](std::span<const PdRemapOp> ops, std::uint32_t track,
+                                 std::size_t chunk) {
+        REQUIRE(ops.size() == 4);
+        for (RankId stage = 0; stage < 4; ++stage) {
+            CHECK(ops[stage].src_rank == stage);
+            CHECK(ops[stage].dst_rank == 5);
+            CHECK(ops[stage].src_track_id == track);
+            CHECK(ops[stage].dst_track_id == track);
+            CHECK(ops[stage].op == PdTransferOp{0, stage * chunk, chunk});
+        }
+    };
+    check_chunks(plan.paged_ops_for(0, 0), 0, 9 * kv);
+    check_chunks(plan.state_ops_for(0), kStateTrackId, 9 * state);
+
+    for (auto& ep : dst.rank_layouts) {
+        ep.state_persistence      = StatePersistence::ExactBoundedReplay;
+        ep.exact_receptive_tokens = 128;
+    }
+    const auto replay = compile_pd_remap(src, dst, {.dst_replica_id = 5});
+    check_chunks(replay.paged_ops_for(0, 0), 0, 9 * kv);
+    CHECK(replay.state_ops_for(0).empty());
+}
+
+TEST_CASE("PdRemapPlan rotates CP4 sources when resharding TP2 to TP4") {
+    ParallelConfig p, d;
+    p.pcp_size                 = 4;
+    p.tp_size                  = 2;
+    d.tp_size                  = 4;
+    constexpr std::size_t head = 16384;
+    const auto endpoint        = [](const RankIdentity& rank) {
+        const auto count = 8 / rank.tp.size;
+        PdEndpointLayout ep;
+        ep.tracks = {{.name   = "kv",
+                             .planes = {{.name               = "data",
+                                         .logical_layers     = {0, 1, 2, 3},
+                                         .global_heads       = 8,
+                                         .head_begin         = rank.tp.rank * count,
+                                         .head_end           = (rank.tp.rank + 1) * count,
+                                         .row_bytes          = 256,
+                                         .head_stride_bytes  = head,
+                                         .layer_stride_bytes = count * head}}}};
+        return ep;
+    };
+    const auto plan = compile_pd_remap(pd_instance(p, endpoint), pd_instance(d, endpoint));
+    REQUIRE(plan.cp_period == 4);
+    for (std::uint32_t block = 0; block < 8; ++block) {
+        // D rank 3 pulls heads [6, 8) from TP lane 1 of the owning CP rank.
+        const auto ops = plan.paged_ops_for(3, block);
+        REQUIRE(ops.size() == 4);
+        for (std::size_t l = 0; l < 4; ++l) {
+            CHECK(ops[l].src_rank == (block % 4) * 2 + 1);
+            CHECK(ops[l].dst_rank == 3);
+            CHECK(ops[l].op == PdTransferOp{(4 * l + 2) * head, 2 * l * head, 2 * head});
+        }
+    }
+}
+
+TEST_CASE("PdRemapPlan fans out GQA heads from plane-major PP stages to interleaved K/V") {
+    ParallelConfig p, d;
+    p.pp_size           = 2;
+    p.tp_size           = 2;
+    p.stage_layers      = {{0, 8}, {8, 16}};
+    d.tp_size           = 4;
+    const auto endpoint = [](const RankIdentity& rank) {
+        const bool prefill = rank.pp.size == 2;
+        const std::vector<std::uint32_t> full{3, 7, 11, 15};
+        const auto count = full.size() / rank.pp.size;
+        const auto first = full.begin() + count * rank.pp.rank;
+        const std::vector<std::uint32_t> layers(first, first + count);
+        const auto head = prefill ? rank.tp.rank : rank.tp.rank / 2;
+        PlanePlacementDesc k{.name               = "k",
+                             .logical_layers     = layers,
+                             .global_heads       = 2,
+                             .head_begin         = head,
+                             .head_end           = head + 1,
+                             .head_replicated    = !prefill,
+                             .row_bytes          = 64,
+                             .head_stride_bytes  = 4096,
+                             .layer_stride_bytes = prefill ? 4096U : 8192U};
+        auto v               = k;
+        v.name               = "v";
+        v.plane_offset_bytes = prefill ? 8192 : 4096;
+        PdEndpointLayout ep;
+        ep.tracks = {{.name = "kv", .planes = {k, v}}};
+        return ep;
+    };
+    const auto plan = compile_pd_remap(pd_instance(p, endpoint), pd_instance(d, endpoint));
+    for (RankId dr = 0; dr < 4; ++dr) {
+        const auto ops = plan.paged_ops_for(dr, 0);
+        REQUIRE(ops.size() == 8);
+        for (std::size_t i = 0; i < 8; ++i) {
+            const auto layer = i / 2, plane = i % 2;
+            CHECK(ops[i].src_rank == (layer / 2) * 2 + dr / 2);
+            CHECK(ops[i].dst_rank == dr);
+            CHECK(ops[i].op == PdTransferOp{(2 * plane + layer % 2) * 4096, i * 4096, 4096});
+        }
+    }
+}
+
+TEST_CASE(
+    "PdRemapPlan covers unequal planes and replicated heads exactly once and rejects ABI gaps") {
+    using ninfer::DType;
+    ParallelConfig config;
+    config.tp_size  = 2;
+    const auto src  = pd_instance(config, [](const RankIdentity& rank) {
+        const auto h = rank.tp.rank * 2;
+        const std::vector<std::uint32_t> layers{0, 1, 2, 3};
+        PdEndpointLayout ep;
+        ep.tracks = {
+            {.name   = "kv",
+              .planes = {
+                 {"data", layers, 4, h, h + 2, false, 1, 64, 4096, 8192, 0, DType::FP8_E4M3FN},
+                 {"scale", layers, 4, h, h + 2, false, 1, 4, 256, 512, 32768, DType::FP32},
+                 {"index", layers, 1, 0, 1, true, 4, 32, 512, 512, 34816, DType::BF16},
+             }}};
+        return ep;
+    });
+    const auto plan = compile_pd_remap(src, src);
+    for (RankId dr = 0; dr < 2; ++dr) {
+        const auto ops = plan.paged_ops_for(dr, 0);
+        std::vector<PdRemapOp> sorted(ops.begin(), ops.end());
+        std::ranges::sort(sorted, {}, [](const auto& op) { return op.op.dst_offset; });
+        std::size_t next = 0;
+        for (const auto& op : sorted) {
+            CHECK(op.dst_rank == dr);
+            if (next < 34816) CHECK(op.src_rank == dr);
+            CHECK(op.op.height == 1);
+            CHECK(op.op.src_offset == next);
+            CHECK(op.op.dst_offset == next);
+            next += op.op.bytes;
+        }
+        CHECK(next == 36864);
+    }
+
+    auto dst = src;
+    SUBCASE("same-width dtype mismatch") {
+        dst.rank_layouts[0].tracks[0].planes.back().dtype = DType::FP16;
+    }
+    SUBCASE("missing layer") {
+        dst.rank_layouts[0].tracks[0].planes.front().logical_layers.push_back(4);
+    }
+    SUBCASE("block size mismatch") { dst.block_tokens = 128; }
+    SUBCASE("logical ABI mismatch") { dst.logical_abi_hash = {1, 2}; }
+    CHECK_THROWS_AS((void)compile_pd_remap(src, dst), std::invalid_argument);
+}
+
+TEST_CASE(
+    "PD page materialization merges adjacent pages and preserves reversed or repeated sources") {
+    const auto instance = pd_instance({}, [](const RankIdentity&) {
+        PdEndpointLayout ep;
+        ep.tracks = {{.name   = "kv",
+                      .planes = {{.name               = "data",
+                                  .logical_layers     = {0},
+                                  .row_bytes          = 64,
+                                  .head_stride_bytes  = 4096,
+                                  .layer_stride_bytes = 4096}}}};
+        return ep;
+    });
+    const auto plan     = compile_pd_remap(instance, instance);
+    ExportedTrackBlocks dst;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        dst.blocks.push_back({StorageTier::Device, 0, 0, i, i * 4096ULL, 4096});
+    }
+
+    struct Case {
+        std::vector<std::uint32_t> offsets_256;
+        std::vector<PdTransferOp> expected;
+    };
+
+    for (const auto& c : {
+             Case{{0, 16, 32}, {{0, 0, 12288}}},
+             Case{{32, 16, 0}, {{8192, 0, 4096}, {4096, 4096, 4096}, {0, 8192, 4096}}},
+             Case{{0, 0, 0}, {{0, 0, 4096}, {0, 4096, 4096}, {0, 8192, 4096}}},
+         }) {
+        PdContextManifest manifest;
+        manifest.tracks      = {{0, 3, 3, c.offsets_256, {}}};
+        const auto transfers = materialize_pd_transfers(plan, manifest, {&dst, 1}, std::nullopt);
+        REQUIRE(transfers.size() == 1);
+        CHECK(transfers[0].ops == c.expected);
+    }
+}
+
+} // namespace
 
 TEST_CASE("Stage 5: Heterogeneous PdRemapPlan (PP2->PP1, TP1->TP2 3-seg 2D gdn_conv, Prefix-Delta, codec)") {
     using namespace ninfer;

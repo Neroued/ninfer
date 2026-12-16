@@ -4,6 +4,7 @@
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/engine/engine.h"
 #include "ninfer/model/contract.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/registry.h"
 #include "ninfer/model/topology.h"
 

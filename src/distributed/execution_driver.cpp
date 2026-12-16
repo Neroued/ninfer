@@ -4,6 +4,7 @@
 #include "ninfer/distributed/bootstrap.h"
 #include "ninfer/distributed/launcher.h"
 #include "ninfer/distributed/mux_control_transport.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/net/mux.h"
 
 #include <algorithm>

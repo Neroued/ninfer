@@ -16,6 +16,7 @@
 #include "ninfer/comm/moe.h"
 #include "ninfer/comm/transfer.h"
 #include "ninfer/core/cpu_topology.h"
+#include "ninfer/model/pd_transfer.h"
 
 #include <cstring>
 #include <vector>
@@ -224,12 +225,13 @@ struct DrainProbePlugin final : TransferBackendPlugin {
 
 TEST_CASE("PD hub requires positive drain confirmation from every backend") {
     TransferBackendRegistry::instance().register_plugin(std::make_shared<DrainProbePlugin>());
-    PdTransferConfig cfg;
+    model::PdTransferConfig cfg;
     cfg.transfer_backends = {"drain_probe", "tcp"};
     PdTransferHub hub(cfg);
-    CHECK(hub.port_disconnect_inbound(42, 1) == model::InboundDrainStatus::Pending);
-    CHECK(hub.port_disconnect_inbound(42, 2) == model::InboundDrainStatus::Pending);
-    CHECK(hub.port_disconnect_inbound(42, 3) == model::InboundDrainStatus::Drained);
+    model::PdTransferPort& port = hub;
+    CHECK(port.disconnect_inbound(42, 1) == model::InboundDrainStatus::Pending);
+    CHECK(port.disconnect_inbound(42, 2) == model::InboundDrainStatus::Pending);
+    CHECK(port.disconnect_inbound(42, 3) == model::InboundDrainStatus::Drained);
 }
 
 TEST_CASE("Direct IPC exports quarantine the exporting peer incarnation until importer retirement") {
@@ -288,7 +290,7 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
         src_buf[i] = static_cast<std::byte>((i * 37U + 13U) & 0xFFU);
     }
 
-    ninfer::comm::PdTransferConfig pcfg;
+    model::PdTransferConfig pcfg;
     pcfg.transfer_backends = {"tcp"};
     pcfg.data_bind_host    = "127.0.0.1";
     pcfg.advertised_host   = "127.0.0.1";
@@ -341,12 +343,12 @@ TEST_CASE("Stage 5: PdTransferHub TCP 1-RTT 1D+2D transfer, explicit fail-fast, 
     }
 
     // A single route override must leave the other direction on automatic discovery.
-    PdTransferConfig split;
+    model::PdTransferConfig split;
     split.inter_node_backends = {"tcp"};
     CHECK_NOTHROW((void)PdTransferHub(split));
 
     // Explicit unavailable backend MUST fail-fast (zero silent fallback to tcp!).
-    ninfer::comm::PdTransferConfig bad_cfg;
+    model::PdTransferConfig bad_cfg;
     bad_cfg.transfer_backends = {"nonexistent_transfer_backend"};
     CHECK_THROWS((void)ninfer::comm::PdTransferHub(bad_cfg));
 
@@ -478,7 +480,7 @@ TEST_CASE("PD staging reserves both directions and keeps unfenced leases isolate
     using Direction = PdStagingPool::Direction;
     using Slot      = PdStagingPool::Slot;
     using Clock     = std::chrono::steady_clock;
-    PdTransferConfig cfg;
+    model::PdTransferConfig cfg;
     cfg.staging_ring_mb             = 1;
     cfg.max_concurrent_staged_lanes = 2;
     for (auto role : {model::PdPoolRole::Bidirectional, model::PdPoolRole::PrefillOnly,
@@ -532,7 +534,7 @@ TEST_CASE("PD staging waiters progress before a busy peer finishes its lease") {
     using Clock       = std::chrono::steady_clock;
     using Slot        = PdStagingPool::Slot;
     constexpr auto rx = PdStagingPool::Direction::Rx;
-    PdTransferConfig cfg;
+    model::PdTransferConfig cfg;
     cfg.pool_role        = model::PdPoolRole::DecodeOnly;
     cfg.staging_ring_mb  = 4;
     cfg.staging_chunk_kb = 256;
@@ -595,7 +597,7 @@ TEST_CASE("TCP fixed workers preserve per-peer ordering over sixteen sockets and
     constexpr std::size_t stride = 640U << 10;
     std::vector<std::byte> src(stride * peers), dst(src.size()), expected(src.size());
     for (std::size_t i = 0; i < src.size(); ++i) src[i] = static_cast<std::byte>((i * 29) % 251);
-    PdTransferConfig cfg;
+    model::PdTransferConfig cfg;
     cfg.transfer_backends = {"tcp"};
     cfg.data_bind_host = cfg.advertised_host = "127.0.0.1";
     cfg.staging_ring_mb                      = 1;
@@ -696,7 +698,7 @@ TEST_CASE("Hub filters losing offers, cancels only pending work and polls during
     auto& registry = TransferBackendRegistry::instance();
     registry.register_plugin(first);
     registry.register_plugin(second);
-    PdTransferConfig cfg;
+    model::PdTransferConfig cfg;
     cfg.transfer_backends = {"first", "second"};
     std::byte b{};
     PdTransferHub d(cfg), p(cfg);

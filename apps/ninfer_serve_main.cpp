@@ -7,6 +7,7 @@
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
 #include "common/runtime_assembly.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/serve/server.h"
 
 #include <atomic>

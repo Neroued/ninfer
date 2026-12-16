@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/comm/transfer.h"
+#include "ninfer/model/pd_transfer.h"
 
 #include <set>
 #include <utility>

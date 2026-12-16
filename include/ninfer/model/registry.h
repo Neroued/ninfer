@@ -3,6 +3,7 @@
 #include "ninfer/core/memory_planner.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/multimodal.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/types.h"

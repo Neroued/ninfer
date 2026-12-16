@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/context/types.h"
-#include "ninfer/model/remap.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/hash.h"
 #include "ninfer/types.h"
 
@@ -99,8 +99,6 @@ public:
 };
 
 
-using PdTransferConfig = model::PdTransferConfig;
-
 class PdStagingPool;
 
 class TransferBackend {
@@ -120,7 +118,7 @@ public:
     virtual void abort_pending_offer(const TransferPeerKey&) {}
     virtual void prepare_pools(int, PdStagingPool*) {}
     [[nodiscard]] virtual std::size_t reserved_host_bytes() const noexcept { return 0; }
-    virtual void configure(const PdTransferConfig& /*cfg*/) {}
+    virtual void configure(const model::PdTransferConfig& /*cfg*/) {}
 
     [[nodiscard]] virtual std::vector<std::byte>
     export_endpoint(TransferWindowHandle handle) const = 0;
@@ -233,7 +231,7 @@ private:
 // upward capability probing or silent fallback when an explicit backend list fails.
 class PdTransferHub final : public model::PdTransferPort {
 public:
-    explicit PdTransferHub(PdTransferConfig config = {});
+    explicit PdTransferHub(model::PdTransferConfig config = {});
     ~PdTransferHub() override;
 
     PdTransferHub(const PdTransferHub&)            = delete;
@@ -254,7 +252,6 @@ public:
         context::StorageTier tier, std::span<const std::byte> caps,
         std::span<const std::string> exclude = {}) const override;
     void abort_pending_offer(const TransferPeerKey& remote, context::StorageTier tier) noexcept;
-    void port_abort_pending_offer(const model::PdPeerHandle&, context::StorageTier) override;
 
     // 1-RTT client offer -> server accept -> client connect handshake.
     [[nodiscard]] std::vector<std::byte>
@@ -288,28 +285,26 @@ public:
     void disconnect_peer(const TransferPeerKey& remote,
                          std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] model::InboundDrainStatus
-    disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch);
+    disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override;
 
     // model::PdTransferPort overrides (narrow L2/L4 adapter).
+    void abort_pending_offer(const model::PdPeerHandle&, context::StorageTier) override;
     [[nodiscard]] std::vector<std::byte>
-    port_prepare_offer(const model::PdPeerHandle& local, const model::PdPeerHandle& remote,
-                       context::StorageTier tier, std::string_view backend_filter = {}) override;
+    prepare_connect_offer(const model::PdPeerHandle& local, const model::PdPeerHandle& remote,
+                          context::StorageTier tier, std::string_view backend_filter = {}) override;
     [[nodiscard]] std::vector<std::byte>
-    port_accept_peer(const model::PdPeerHandle& local, const model::PdPeerHandle& remote,
-                     context::StorageTier tier, std::span<const std::byte> client_offer) override;
-    std::string port_connect_peer(const model::PdPeerHandle& local,
-                                  const model::PdPeerHandle& remote, context::StorageTier tier,
-                                  std::span<const std::byte> server_answer) override;
-    [[nodiscard]] bool port_is_peer_connected(const model::PdPeerHandle& remote,
-                                              context::StorageTier tier) const noexcept override;
-    [[nodiscard]] std::uint64_t port_submit_pull(const model::PdPeerHandle& remote,
-                                                 context::StorageTier tier,
-                                                 std::span<const model::PdTransferOp> ops) override;
-    void port_poll_completions(std::vector<model::PdTransferResult>& out) override;
-    void port_disconnect_peer(const model::PdPeerHandle& remote,
-                              std::uint32_t deadline_ms) override;
-    [[nodiscard]] model::InboundDrainStatus
-    port_disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override;
+    accept_peer(const model::PdPeerHandle& local, const model::PdPeerHandle& remote,
+                context::StorageTier tier, std::span<const std::byte> client_offer) override;
+    std::string connect_peer(const model::PdPeerHandle& local, const model::PdPeerHandle& remote,
+                             context::StorageTier tier,
+                             std::span<const std::byte> server_answer) override;
+    [[nodiscard]] bool is_peer_connected(const model::PdPeerHandle& remote,
+                                         context::StorageTier tier) const noexcept override;
+    [[nodiscard]] std::uint64_t submit_pull(const model::PdPeerHandle& remote,
+                                            context::StorageTier tier,
+                                            std::span<const model::PdTransferOp> ops) override;
+    void poll_completions(std::vector<model::PdTransferResult>& out) override;
+    void disconnect_peer(const model::PdPeerHandle& remote, std::uint32_t deadline_ms) override;
 
 private:
     struct Impl;

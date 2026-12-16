@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/comm/transfer.h"
+#include "ninfer/model/pd_transfer.h"
 #include <array>
 #include <condition_variable>
 #include <mutex>
@@ -30,7 +31,7 @@ public:
 
     using Lane = std::unique_ptr<DmaLane, ReturnLane>;
 
-    PdStagingPool(const PdTransferConfig&, int device_id, bool uma);
+    PdStagingPool(const model::PdTransferConfig&, int device_id, bool uma);
     ~PdStagingPool();
     PdStagingPool(const PdStagingPool&)            = delete;
     PdStagingPool& operator=(const PdStagingPool&) = delete;

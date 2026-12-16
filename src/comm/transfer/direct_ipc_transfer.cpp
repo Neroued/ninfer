@@ -4,6 +4,7 @@
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/log.h"
+#include "ninfer/model/pd_transfer.h"
 
 #if NINFER_HAS_GPU
 #    include <cuda_runtime_api.h>
@@ -172,7 +173,7 @@ public:
         return direct_ipc_priority(local, remote);
     }
 
-    void configure(const PdTransferConfig& cfg) override {
+    void configure(const model::PdTransferConfig& cfg) override {
         capacity_ = cfg.max_inflight_ipc_transfers;
     }
 

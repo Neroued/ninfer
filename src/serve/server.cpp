@@ -9,6 +9,7 @@
 #include "ninfer/json/json.h"
 #include "ninfer/net/mux.h"
 #include "ninfer/media/acquire.h"
+#include "ninfer/model/pd_transfer.h"
 #include "ninfer/protocol/codec.h"
 #include "ninfer/protocol/sse_emitter.h"
 #include "ninfer/serve/mux_wire.h"

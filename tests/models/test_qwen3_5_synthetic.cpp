@@ -3154,6 +3154,54 @@ struct PolicyObserver final : comm::MoeBackendPlugin {
 };
 } // namespace
 
+TEST_CASE("Padded speculative replay leaves a row without drafts outside the proposal cache") {
+    const SyntheticArtifact file{
+        build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
+    auto opt         = load_options(file);
+    opt.kv_quant     = model::KvQuantKind::Bf16;
+    opt.speculative  = model::SpeculativeKind::Mtp;
+    opt.draft_tokens = 4;
+    opt.enable_graph = true;
+    Qwen35InstanceState st(opt);
+    bind_pages(st);
+    const auto track = st.ctx_layout.mtp_kv_track_id;
+    const auto page  = [&](int row) {
+        return download<std::uint16_t>(
+            st.zone3_device_arena.span().subspan(
+                page_address(track, row),
+                st.ctx_layout.compiled.paged_tracks.at(track).record_bytes),
+            st.dev_ctx.compute_view());
+    };
+    model::StepCommand pre{};
+    pre.mode = model::StepMode::Prefill;
+    pre.work = {prompt_row(0, 0, 4), prompt_row(1, 0, 4)};
+    run_ragged(st, pre);
+    for (int active : {1, 0}) {
+        const auto inactive_before = page(1 - active);
+        const auto active_before   = page(active);
+        model::StepCommand cmd{};
+        cmd.step_id           = 3 - active;
+        cmd.mode              = model::StepMode::SpeculativeVerify;
+        cmd.use_graph         = true;
+        cmd.graph_bucket_rows = 2;
+        cmd.verify_width      = 2;
+        for (int row : {0, 1}) {
+            auto& w        = cmd.work.emplace_back(prompt_row(row, 5 - active, 1));
+            w.kind         = row == active ? model::SequenceWorkKind::SpecVerify
+                                           : model::SequenceWorkKind::Decode;
+            w.sample       = true;
+            w.draft_budget = row == active ? 1 : 0;
+        }
+        submit_step(st, cmd);
+        const auto output = finish_step(st);
+        REQUIRE(output.size() == 2);
+        CHECK(output[1 - active].generated_tokens.size() == 1);
+        CHECK(output[active].proposed_drafts == 1);
+        CHECK(page(1 - active) == inactive_before);
+        CHECK(page(active) != active_before);
+    }
+}
+
 TEST_CASE("Qwen3.5 dispatches same-format expert layers with their own policies and scratch") {
     const auto observer = std::make_shared<PolicyObserver>();
     comm::MoeBackendRegistry::instance().register_plugin(observer);

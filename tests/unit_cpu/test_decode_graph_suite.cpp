@@ -53,4 +53,27 @@ TEST_CASE("Frozen and full decode graph caches replay hits and execute misses ea
         CHECK(suite.head_misses() == 1);
     }
 }
+
+TEST_CASE("Sampling policy bypasses cold heads even before freezing and keeps proposals") {
+    using namespace models::common;
+    DecodeGraphSuite suite;
+    ExecutionView exec;
+    int calls = 0;
+    for (auto phase : {GraphPhaseKind::SplitHead, GraphPhaseKind::SpecDecision}) {
+        DecodeGraphKey key{.sampling_path = SamplingPathKind::CandidateLogprob, .phase = phase};
+        CHECK_FALSE(suite.run_phase(key, exec, [&] { ++calls; }));
+        CHECK_FALSE(suite.has_phase(key));
+    }
+    CHECK(suite.cold_eager_fallbacks() == 2);
+    suite.set_eager_light_heads(true);
+    for (auto phase : {GraphPhaseKind::SplitHead, GraphPhaseKind::SpecDecision}) {
+        CHECK_FALSE(suite.run_phase({.phase = phase}, exec, [&] { ++calls; }));
+    }
+    CHECK(calls == 4);
+    CHECK(suite.cached_entries() == 0);
+    suite.freeze();
+    suite.unfreeze();
+    CHECK(suite.run_phase({.phase = GraphPhaseKind::SpecProposal}, exec, [] {}));
+    CHECK(suite.cached_entries() == 1);
+}
 } // namespace ninfer

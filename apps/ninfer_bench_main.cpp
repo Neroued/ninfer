@@ -254,6 +254,7 @@ struct BenchCliOptions {
     float top_p             = 1.0f;
     std::int32_t top_k      = 1;
     float presence_penalty  = 0.0f;
+    std::uint32_t logprobs  = 0U;
     std::uint64_t seed      = 101ULL;
     std::string json_out;
     std::string csv_out;
@@ -276,6 +277,7 @@ void print_usage() {
                  "  --repeats <N>                             Measured rounds per point (default: 3)\n"
                  "  --profile-measured                        Gate cudaProfilerStart/Stop + NVTX on 1 single point\n"
                  "  --temperature <f> / --top-p <f> / --top-k <N> / --presence-penalty <f> / --seed <u64>\n"
+                 "  --logprobs <N>                           Return top N log probabilities (0 disables)\n"
                  "  --json-out <path>                         Write structured JSON report\n"
                  "  --csv-out <path>                          Write summary CSV\n"
                  "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
@@ -674,6 +676,8 @@ int main(int argc, char** argv) {
                 bopt.presence_penalty = std::stof(std::string(next()));
             } else if (arg == "--seed") {
                 bopt.seed = std::stoull(std::string(next()));
+            } else if (arg == "--logprobs") {
+                bopt.logprobs = static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--json-out") {
                 bopt.json_out = std::string(next());
             } else if (arg == "--csv-out") {
@@ -874,6 +878,8 @@ int main(int argc, char** argv) {
             sc.top_p            = bopt.top_p;
             sc.top_k            = bopt.top_k;
             sc.presence_penalty = bopt.presence_penalty;
+            sc.return_logprobs  = bopt.logprobs > 0U;
+            sc.top_logprobs     = bopt.logprobs;
             sc.seed             = seed;
             sc.ignore_eos       = *bopt.ignore_eos;
             return sc;
@@ -969,6 +975,7 @@ int main(int argc, char** argv) {
                      "Prompt", "Decode", "Batch", "Cached", "Prefill(t/s)", "StepP50ms",
                      "Steady(t/s)", "CadenceMs", "Acc(%)", "Tok/Rnd", "Wall(ms)");
 
+        const auto free_before = ninfer::device_memory_snapshot(rank0_dev).cuda_free_bytes;
         std::vector<PointAggregate> results;
         for (std::uint32_t plen : bopt.prompt_tokens) {
             for (std::uint32_t bsz : bopt.batches) {
@@ -1002,6 +1009,9 @@ int main(int argc, char** argv) {
             }
         }
 
+        const auto free_after = ninfer::device_memory_snapshot(rank0_dev).cuda_free_bytes;
+        std::fprintf(stdout, "Device free bytes before and after benchmark: %zu %zu\n", free_before,
+                     free_after);
         runtime.stop();
         if (!bopt.json_out.empty()) { write_json_report(bopt.json_out, boot, bopt, results); }
         if (!bopt.csv_out.empty()) { write_csv_report(bopt.csv_out, results); }

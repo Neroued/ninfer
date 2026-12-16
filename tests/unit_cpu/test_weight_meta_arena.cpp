@@ -241,7 +241,7 @@ TEST_CASE("Headroom shortfalls warn at initialization and warmup while only owne
     const auto initial = memory_snapshot();
     const auto profile = DeviceMemoryProfile::wsl2_wddm_discrete();
     MemoryPolicyConfig policy{};
-    policy.gpu_memory_budget = 24 * GiB;
+    policy.device_memory_budget = 24 * GiB;
     StartupMemoryPlanner planner(initial, policy, profile);
     planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, 10 * GiB);
     auto before = initial;
@@ -347,7 +347,7 @@ TEST_CASE(
     StartupMemoryPlanner other(initial, policy, profile, 4);
     std::array ranks{local, local, local, other.propose_zone3(initial, {})};
     ranks[0].kv_cache_budget   = 16 * GiB;
-    ranks[1].gpu_memory_budget = 4 * GiB;
+    ranks[1].device_memory_budget = 4 * GiB;
     ranks[2].device_available -= GiB;
     const auto plans = solve_node_pool_budgets(ranks);
     REQUIRE(plans.size() == 4);
@@ -355,7 +355,7 @@ TEST_CASE(
     CHECK(plans[1].device_bytes == 4 * GiB);
     CHECK(plans[2].device_bytes == 9 * GiB);
     CHECK(plans[3].device_bytes == 30 * GiB);
-    ranks[1].gpu_memory_budget = 0;
+    ranks[1].device_memory_budget = 0;
     CHECK(solve_node_pool_budgets(ranks)[1].device_bytes == 6656 * MiB);
     ranks[1].min_zone3_device_bytes = 7 * GiB;
     CHECK_THROWS_AS((void)solve_node_pool_budgets(ranks), std::runtime_error);
@@ -427,7 +427,7 @@ TEST_CASE(
         .tracked_device          = 27 * MiB,
         .tracked_host            = 28 * MiB,
         .shared_node_host        = 29 * MiB,
-        .gpu_memory_budget       = 30 * GiB,
+        .device_memory_budget       = 30 * GiB,
         .kv_cache_budget         = 31 * MiB,
         .min_zone3_device_bytes  = 32 * MiB,
         .host_cache_budget       = 33 * MiB,
@@ -756,7 +756,7 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
     snapshot.total_bytes = snapshot.cuda_free_bytes = 32U * 1024U * MiB;
     snapshot.system_total_bytes = snapshot.system_available_bytes = 64U * 1024U * MiB;
     MemoryPolicyConfig policy{};
-    policy.gpu_memory_budget = 1024U * MiB + reserve;
+    policy.device_memory_budget = 1024U * MiB + reserve;
     Zone3PlanRequest request{};
     request.graph_spec = hybrid.memory;
     StartupMemoryPlanner automatic(snapshot, policy);
@@ -768,7 +768,7 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
     after.cuda_free_bytes -= reserve + 1U;
     CHECK_THROWS_AS(fixed.reconcile_post_warmup(snapshot, after), std::runtime_error);
     CHECK(fixed.report().device_budget_overage == 1U);
-    --policy.gpu_memory_budget;
+    --policy.device_memory_budget;
     StartupMemoryPlanner shortfall(snapshot, policy);
     CHECK_THROWS_AS((void)shortfall.plan_zone3(snapshot, request), std::runtime_error);
 }

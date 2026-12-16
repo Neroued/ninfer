@@ -96,6 +96,11 @@ ninfer_add_unit_test(test_moe_common SOURCES test_moe_common.cpp LIBS ninfer_ops
 
 ninfer_add_unit_test(test_residual_common SOURCES test_residual_common.cpp LIBS ninfer_ops_test_support)
 
+ninfer_add_unit_test(test_runtime
+  SOURCES test_runtime.cpp
+  LIBS ninfer_runtime
+)
+
 ninfer_add_unit_test(test_distributed_bootstrap
   SOURCES test_distributed_bootstrap.cpp
   LIBS ninfer_distributed

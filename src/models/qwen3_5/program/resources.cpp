@@ -119,10 +119,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument("Qwen35Instance: requested dedicated proposal head is missing");
     }
 
-    // Fail-fast if --ple-placement was explicitly requested on Qwen3.5 (no PLE tables).
+    // Fail-fast if --ngram-placement was explicitly requested on Qwen3.5 (no PLE tables).
     if (config.ngram_placement != model::NgramPlacement::Auto) {
         throw std::invalid_argument(
-            "Qwen35Instance: --ple-placement is not supported on Qwen3.5 (model has no PLE tables)");
+            "Qwen35Instance: --ngram-placement is not supported on Qwen3.5 (model has no PLE tables)");
     }
 
     // Fail-fast if --expert-cache was explicitly requested on an incompatible model/topology.

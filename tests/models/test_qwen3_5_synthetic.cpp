@@ -606,7 +606,7 @@ model::StepCommand prefill_command(const model::ModelInstance& instance, std::ui
             cursor += track.stride_bytes;
         }
     }
-    REQUIRE(cursor <= desc.zone3_device_bytes);
+    REQUIRE(cursor <= desc.context_device_bytes);
     return cmd;
 }
 

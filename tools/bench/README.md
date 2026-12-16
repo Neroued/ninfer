@@ -17,8 +17,8 @@ Fast development iteration (`dev`, ~2.5–4 min on RTX 5090):
 python3 -m tools.bench.serve \
   --profile dev \
   --serve-bin ./build/rtx5090-release/apps/ninfer-serve \
-  --artifact /home/neroued/ninfer/out/qwen4_35b_a3b.ninfer \
-  --kv-quant fp8 --gdn-state-dtype fp32 \
+  --artifact out/qwen4_35b_a3b.ninfer \
+  --kv-quant fp8 --linear-state-dtype fp32 \
   --speculative dflash --draft-tokens 7 --proposal-head main \
   --prefill-chunk 4096 --device-headroom 4G
 ```
@@ -29,8 +29,8 @@ Full milestone release campaign (`release`, 4 suites: `context`, `agentic`, `bat
 python3 -m tools.bench.serve \
   --profile release \
   --serve-bin ./build/rtx5090-release/apps/ninfer-serve \
-  --artifact /home/neroued/ninfer/out/qwen4_35b_a3b.ninfer \
-  --kv-quant fp8 --gdn-state-dtype fp32 \
+  --artifact out/qwen4_35b_a3b.ninfer \
+  --kv-quant fp8 --linear-state-dtype fp32 \
   --speculative dflash --draft-tokens 7 --proposal-head main \
   --prefill-chunk 4096 --device-headroom 4G
 ```

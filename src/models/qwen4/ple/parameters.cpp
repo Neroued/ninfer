@@ -338,12 +338,12 @@ PlePlacementDecision resolve_ple_placement(const LookupParameters& params,
     case model::NgramPlacement::Host:
         if (budget.shared_physical_memory) {
             throw std::invalid_argument(
-                "Qwen4: --ple-placement host is unsupported on unified memory (UMA) devices; "
-                "use --ple-placement device, disk, or auto");
+                "Qwen4: --ngram-placement host is unsupported on unified memory (UMA) devices; "
+                "use --ngram-placement device, disk, or auto");
         }
         if (total_node_host_needed > budget.node_host_available_bytes) {
             throw std::invalid_argument(
-                "Qwen4: --ple-placement host requires " +
+                "Qwen4: --ngram-placement host requires " +
                 std::to_string(total_node_host_needed >> 20) +
                 " MiB node Host RAM (1x shared table + per-rank staging), exceeding available " +
                 std::to_string(budget.node_host_available_bytes >> 20) + " MiB");
@@ -353,7 +353,7 @@ PlePlacementDecision resolve_ple_placement(const LookupParameters& params,
     case model::NgramPlacement::Device:
         if (dev_total_bytes > budget.device_available_for_ple) {
             throw std::invalid_argument(
-                "Qwen4: --ple-placement device requires " +
+                "Qwen4: --ngram-placement device requires " +
                 std::to_string(dev_total_bytes >> 20) +
                 " MiB Device VRAM for local PLE shards, exceeding available headroom " +
                 std::to_string(budget.device_available_for_ple >> 20) + " MiB");

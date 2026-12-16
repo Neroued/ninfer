@@ -425,8 +425,7 @@ int main(int argc, char** argv) {
             } else if (a == "--connect-timeout-ms") {
                 connect_timeout_ms = std::stoi(next());
             } else if (a == "--fetch-spec") {
-                const auto v = next();
-                fetch_spec   = (v == "1" || v == "true" || v == "on");
+                fetch_spec = ninfer::runtime::parse_bool_flag(a, next());
             } else if (a == "--echo-test") {
                 echo_test = true;
             } else if (a == "--log-level") {

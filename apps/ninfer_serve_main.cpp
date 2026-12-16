@@ -87,20 +87,20 @@ void print_usage() {
                  "  --device <id>                Local GPU device index for rank 0 (default: 0)\n"
                  "  --local-devices <d0,d1,...>  Local Node 0 GPU device IDs\n"
                  "  --kv-quant <fmt>             int8 | bf16 | fp8 | nvfp4 | k8v4 (default: int8)\n"
-                 "  --gdn-state-dtype <fmt>      fp32 | bf16 (default: fp32)\n"
-                 "  --max-context <auto|N>       Max context tokens (default: auto = min(model_max, Zone 3))\n"
+                 "  --linear-state-dtype <fmt>   fp32 | bf16 (default: fp32)\n"
+                 "  --max-context <auto|N>       Max context tokens (default: auto = min(model limit, context capacity))\n"
                  "  --max-batch <N>              Max concurrent batch size (default: 64)\n"
                  "  --prefill-chunk <N>          Max prefill tokens per step (default: 1024)\n"
                  "  --speculative <mode>         none | mtp | dflash (default: none)\n"
                  "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
                  "  --proposal-head <dedicated|main>  Speculative proposal head (default: dedicated)\n"
-                 "  --ple-placement <auto|device|host|disk>  Per-layer embeddings (default: auto)\n"
+                 "  --ngram-placement <auto|device|host|disk>  N-gram table placement (default: auto)\n"
                  "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
                  "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"
                  "  --tool-strict-level <lvl>    auto | function | parameter (default: auto)\n"
                  "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
-                 "  --warmup <0|1>               Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
-                 "  --prefix-reuse <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
+                 "  --warmup <0|1|true|false>    Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
+                 "  --prefix-cache <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
                  "  --overlap <0|1>              Enable non-speculative Decode Overlap=1 (default: 1)\n"
                  "  --batch-shape <policy>       graph-bucket | mixed-packed (default: graph-bucket)\n"
                  "  --min-pp-chunk <N>           Min adaptive PP Prefill quantum (0=fixed, default: 512)\n"
@@ -109,13 +109,13 @@ void print_usage() {
                  "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
                  "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
                  "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
-                 "  --gpu-memory-budget <SZ>     Explicit process GPU memory ceiling\n"
+                 "  --device-memory-budget <SZ>  Explicit process device memory ceiling\n"
                  "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
-                 "  --kv-cache-budget <auto|SZ>  Zone 3 Unified Context Arena GPU cap (default: auto)\n"
+                 "  --kv-cache-budget <auto|SZ>  Device context arena cap (default: auto)\n"
                  "  --min-kv-tokens <N>          Fail-fast minimum KV token SLA guarantee (default: 0)\n"
-                 "  --host-cache-budget <0|auto|SZ>  Per-rank Host Tier-2 pinned cache (default: 0=off)\n"
+                 "  --host-cache-budget <0|auto|SZ>  Per-rank pinned host cache (default: 0=off)\n"
                  "  --expert-cache <0|auto|SZ>   MoE host offload GPU expert cache (default: 0=off)\n"
-                 "  --vision-memory-budget <auto|SZ>  Stage-0 Vision GPU budget (default: auto)\n"
+                 "  --vision-memory-budget <auto|SZ>  Vision device memory budget (default: auto)\n"
                  "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
                  "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
                  "  --ep-wire <bf16|fp8>         EP dispatch wire format (default: bf16)\n"
@@ -129,7 +129,7 @@ void print_usage() {
                  "  --control-port <port>        Node-proxy control mux port (default: 29501)\n"
                  "  --worker-bin <path>          Default path to ninfer-worker binary\n"
                  "  --connect-timeout-ms <ms>    Distributed startup timeout (default: 120000)\n"
-                 "  --rdma-dev <hcas>            Comma-separated RoCE HCAs\n"
+                 "  --rdma-hcas <csv>           Comma-separated RoCE HCAs\n"
                  "  --pd-enable                  Enable PD transfers in unified mode\n"
                  "  --pd-chunk-kb <KiB>          Staging chunk size (256..8192, default 2048)\n"
                  "  --pd-max-lanes <count>       Concurrent staging lanes (1..16, default 4)\n"
@@ -202,7 +202,6 @@ int main(int argc, char** argv) {
         auto& dcfg          = launch.driver;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
-        std::string cli_rdma_dev;
         auto& pd = dcfg.rank0_options.pd_transfer;
 
         for (int i = 1; i < argc; ++i) {
@@ -220,15 +219,8 @@ int main(int argc, char** argv) {
                 launch.dry_run = true;
                 continue;
             }
-            if (arg == "--rdma-dev") {
-                if (i + 1 >= argc) {
-                    throw std::invalid_argument("missing value for --rdma-dev");
-                }
-                cli_rdma_dev = argv[++i];
-                ::setenv("NINFER_ROCE_HCAS", cli_rdma_dev.c_str(), 1);
-                continue;
-            }
-            if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
+            if (ninfer::runtime::parse_model_load_cli_arg(
+                    i, argc, argv, dcfg.rank0_options, dcfg.deployment ? &*dcfg.deployment : nullptr)) {
                 if (arg == "--device") cli_device = true;
                 continue;
             }
@@ -258,9 +250,9 @@ int main(int argc, char** argv) {
                 cfg.status_log_interval_sec =
                     static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--log-requests") {
-                cfg.log_requests = (std::stoi(std::string(next())) != 0);
+                cfg.log_requests = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--always-return-metrics") {
-                cfg.always_return_metrics = (std::stoi(std::string(next())) != 0);
+                cfg.always_return_metrics = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--batch-shape") {
                 const auto v = next();
                 if (v == "graph-bucket" || v == "graph_bucket") {
@@ -274,7 +266,7 @@ int main(int argc, char** argv) {
                 eng_overrides.min_pp_chunk_tokens =
                     static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--spec-adaptive") {
-                eng_overrides.spec_adaptive = (std::stoi(std::string(next())) != 0);
+                eng_overrides.spec_adaptive = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--spec-min-expand") {
                 eng_overrides.spec_min_accept_to_expand = std::stod(std::string(next()));
             } else if (arg == "--spec-max-shrink") {
@@ -378,25 +370,6 @@ int main(int argc, char** argv) {
             pd.pool_role = eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly
                                ? ninfer::model::PdPoolRole::PrefillOnly
                                : ninfer::model::PdPoolRole::DecodeOnly;
-        }
-        if (!cli_rdma_dev.empty()) {
-            dcfg.rank0_options.pd_transfer.rdma_hcas.clear();
-            std::size_t pos = 0;
-            while (pos < cli_rdma_dev.size()) {
-                auto c = cli_rdma_dev.find(',', pos);
-                if (c == std::string::npos) { c = cli_rdma_dev.size(); }
-                if (c > pos) {
-                    dcfg.rank0_options.pd_transfer.rdma_hcas.emplace_back(
-                        cli_rdma_dev.substr(pos, c - pos));
-                }
-                pos = c + 1U;
-            }
-        }
-        if (!cli_rdma_dev.empty() && dcfg.deployment.has_value()) {
-            dcfg.deployment->node_defaults.roce_hcas = cli_rdma_dev;
-            for (auto& node : dcfg.deployment->nodes) {
-                node.roce_hcas = cli_rdma_dev;
-            }
         }
         ninfer::log::set_level(ninfer::log::parse_level(launch.log_level));
         ninfer::log::set_format(ninfer::log::parse_format(launch.log_format));

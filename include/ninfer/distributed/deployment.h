@@ -35,13 +35,13 @@ struct NodeLaunchSpec {
     std::string artifact_path;                // Optional per-node override for .ninfer path
     std::string worker_binary;                // Optional per-node override for ninfer-worker
     std::vector<std::pair<std::string, std::string>> env; // Generic per-node env vars
-    std::string roce_hcas;                    // Convenience sugar -> NINFER_ROCE_HCAS
+    std::string rdma_hcas;                    // Convenience sugar -> NINFER_RDMA_HCAS
     std::string nccl_socket_ifname;           // Convenience sugar -> NCCL_SOCKET_IFNAME
     std::vector<std::uint32_t> device_ids;    // Explicit physical GPU device order
     std::vector<std::uint32_t> numa_nodes;    // Optional per-GPU NUMA node (default 0)
     bool is_local = true;
 
-    // Returns merged environment variables (roce_hcas + nccl_socket_ifname + explicit env;
+    // Returns merged environment variables (rdma_hcas + nccl_socket_ifname + explicit env;
     // explicit env entries win on key collision).
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> effective_env() const;
 };

@@ -46,7 +46,7 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.weight_arena_bytes              = weights.device_weight_bytes();
     runtime_desc.workspace_arena_bytes           = ws_dev.size();
     runtime_desc.vision_output_bytes             = vision_output_dev.size();
-    runtime_desc.zone3_host_bytes                = zone3_host_arena ? zone3_host_arena->size() : 0U;
+    runtime_desc.context_host_bytes                = zone3_host_arena ? zone3_host_arena->size() : 0U;
     runtime_desc.shared_physical_memory          = dev_ctx.properties().memory_profile.shared_physical_memory;
     runtime_desc.max_active_seqs                 = max_seqs;
     runtime_desc.max_prefill_tokens              = config.max_prefill_tokens;

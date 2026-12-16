@@ -65,7 +65,7 @@ struct DeviceList {
 };
 
 std::vector<std::string> parse_env_hca_allowlist() {
-    const char* env = std::getenv("NINFER_ROCE_HCAS");
+    const char* env = std::getenv("NINFER_RDMA_HCAS");
     if (env == nullptr || *env == '\0') { env = std::getenv("NINFER_COMM_HCA"); }
     if (env == nullptr || *env == '\0') { return {}; }
     std::string_view list(env);

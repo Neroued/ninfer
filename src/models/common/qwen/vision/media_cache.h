@@ -13,33 +13,28 @@
 
 namespace ninfer::models::qwen::vision {
 
-struct MediaSnapshot {
-    std::vector<std::uint8_t> bytes;
-    Hash128 content_hash;
-};
-
-// One immutable read for both cache identity and decoding, even for mutable local files.
-[[nodiscard]] MediaSnapshot read_media_snapshot(std::string_view uri,
-                                                const media::MediaAcquirePolicy& policy = {});
+[[nodiscard]] std::shared_ptr<const media::CompressedMedia>
+read_media_snapshot(std::string_view uri, const media::MediaAcquirePolicy& policy = {});
 
 struct MediaCacheKey {
     Hash128 content_hash{};
     MediaModality modality = MediaModality::Image;
     Hash128 options_hash{};
+    std::uint32_t temporal_index = 0;
 
     [[nodiscard]] bool operator==(const MediaCacheKey&) const noexcept = default;
 };
 
 struct MediaCacheStats {
-    std::size_t capacity_bytes    = 0;
-    std::size_t retained_bytes    = 0;
-    std::size_t entries           = 0;
-    std::size_t inflight          = 0;
-    std::uint64_t hits            = 0;
-    std::uint64_t misses          = 0;
+    std::size_t capacity_bytes       = 0;
+    std::size_t retained_bytes       = 0;
+    std::size_t entries              = 0;
+    std::size_t inflight             = 0;
+    std::uint64_t hits               = 0;
+    std::uint64_t misses             = 0;
     std::uint64_t singleflight_waits = 0;
-    std::uint64_t evictions       = 0;
-    std::uint64_t oversize_bypasses = 0;
+    std::uint64_t evictions          = 0;
+    std::uint64_t oversize_bypasses  = 0;
 };
 
 [[nodiscard]] Hash128 hash_vision_options(const VisionConfig& cfg,
@@ -57,13 +52,14 @@ public:
     MediaPreprocessCache(const MediaPreprocessCache&)            = delete;
     MediaPreprocessCache& operator=(const MediaPreprocessCache&) = delete;
 
-    [[nodiscard]] std::shared_ptr<const PreparedVisionItem>
-    get_or_build(const MediaCacheKey& key, const Builder& builder);
+    [[nodiscard]] std::shared_ptr<const PreparedVisionItem> get_or_build(const MediaCacheKey& key,
+                                                                         const Builder& builder);
 
-    // One snapshot per input. Live model registrations pin cache-owned entries for replay.
-    [[nodiscard]] std::shared_ptr<const PreparedVisionItem>
-    prepare(std::string_view uri, MediaModality modality, const VisionConfig& config,
-            const VisionPreprocessorOptions& options, Hash128 options_hash, Hash128& content_hash);
+    using Unit = std::shared_ptr<const PreparedVisionItem>;
+    using RangeBuilder =
+        std::function<std::vector<PreparedVisionItem>(std::uint32_t, std::uint32_t)>;
+    [[nodiscard]] std::vector<Unit> get_units(MediaCacheKey key, std::uint32_t begin,
+                                              std::uint32_t end, const RangeBuilder& builder);
 
     [[nodiscard]] MediaCacheStats stats() const;
 
@@ -72,22 +68,87 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+class MediaMetaCache {
+public:
+    explicit MediaMetaCache(std::size_t capacity = 8192);
+    ~MediaMetaCache();
+    [[nodiscard]] std::shared_ptr<const InspectedMediaMeta>
+    inspect(const media::CompressedMedia& snapshot, MediaModality modality,
+            const VisionConfig& config, const VisionPreprocessorOptions& options,
+            Hash128 options_hash);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct VisionHostEntry {
+    using Unit    = MediaPreprocessCache::Unit;
+    using Builder = std::function<std::vector<Unit>(std::uint32_t, std::uint32_t,
+                                                    const std::function<bool()>&)>;
+    std::vector<std::int32_t> mrope_positions;
+    std::uint32_t seq_len = 0;
+    VisionHostEntry()     = default;
+    VisionHostEntry(std::uint32_t count, Builder build);
+    [[nodiscard]] Unit materialize_unit(std::uint32_t index) const;
+    void materialize(std::uint32_t begin, std::uint32_t end,
+                     const std::function<bool()>& cancelled) const;
+    [[nodiscard]] bool ready(std::uint32_t index) const;
+    void release_unit(std::uint32_t index) const;
+private:
+    struct Slots;
+    std::shared_ptr<Slots> slots_;
+};
+
+class VisionItemStore {
+public:
+    VisionItemStore();
+    [[nodiscard]] std::shared_ptr<void> insert_batch(std::vector<VisionHostEntry> entries,
+                                                     std::vector<std::uint64_t>& handles);
+    [[nodiscard]] std::shared_ptr<const VisionHostEntry> find(std::uint64_t handle) const;
+    [[nodiscard]] std::size_t size() const;
+private:
+    struct State;
+    std::shared_ptr<State> state_;
+};
+
+class VisionPreprocessor final : public model::MultimodalPreprocessor {
+public:
+    VisionPreprocessor(const VisionConfig& config, const VisionPreprocessorOptions& options,
+                       std::uint32_t block_tokens, std::shared_ptr<const text::Tokenizer> tok,
+                       VisionItemStore store, std::size_t cache_bytes, std::uint32_t max_unit,
+                       std::string_view key_domain);
+    model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override;
+private:
+    VisionConfig config_;
+    VisionPreprocessorOptions options_;
+    std::uint32_t block_tokens_;
+    std::shared_ptr<const text::Tokenizer> tok_;
+    VisionItemStore store_;
+    MediaMetaCache metadata_;
+    std::shared_ptr<MediaPreprocessCache> cache_;
+    Hash128 options_hash_;
+    std::uint32_t max_unit_;
+    std::string key_domain_;
+};
+
 struct PreparedMediaPrompt {
     VisionPrompt prompt;
     text::BoundaryEncodedText encoded;
-    std::vector<Hash128> content;
-    std::vector<std::shared_ptr<const PreparedVisionItem>> items;
+    std::vector<std::shared_ptr<const media::CompressedMedia>> snapshots;
+    std::vector<std::shared_ptr<const InspectedMediaMeta>> items;
     std::vector<PreparedVisionItem> grids;
 };
 
 // Image pads always correspond to one temporal unit. Tokenize those compact prompts
-// before decoding the first image. Video timestamps require the decoded grid first.
-inline PreparedMediaPrompt prepare_media_prompt(
-    const model::MultimodalExpandInput& input, std::span<const model::MediaPlaceholder> pads,
-    const text::Tokenizer& tokenizer, MediaPreprocessCache& cache, const VisionConfig& config,
-    const VisionPreprocessorOptions& options, Hash128 options_hash, std::uint32_t max_unit) {
+// before inspection. Video timestamps require the sampled grid first.
+inline PreparedMediaPrompt prepare_media_prompt(const model::MultimodalExpandInput& input,
+                                                std::span<const model::MediaPlaceholder> pads,
+                                                const text::Tokenizer& tokenizer,
+                                                MediaMetaCache& cache, const VisionConfig& config,
+                                                const VisionPreprocessorOptions& options,
+                                                Hash128 options_hash, std::uint32_t max_unit) {
     PreparedMediaPrompt result;
-    result.content.resize(pads.size());
+    result.snapshots.resize(pads.size());
     result.items.resize(pads.size());
     result.grids.resize(pads.size());
     const auto* prep     = media::VisionPreparation::current();
@@ -124,24 +185,21 @@ inline PreparedMediaPrompt prepare_media_prompt(
     for (const auto& ph : pads) {
         const auto i        = ph.media_index;
         const auto modality = ph.is_video ? MediaModality::Video : MediaModality::Image;
-        auto& item          = result.items[i];
-        item            = cache.prepare(input.media[i].uri, modality, config, options, options_hash,
-                                        result.content[i]);
-        const auto unit = item->feature_count / static_cast<std::uint32_t>(item->grid.temporal);
+        auto& snapshot      = result.snapshots[i];
+        snapshot            = read_media_snapshot(input.media[i].uri,
+                                       prep ? prep->policy : media::MediaAcquirePolicy{});
+        if (prep && !input.count_only) prep->lease->charge(*snapshot);
+        result.items[i]  = cache.inspect(*snapshot, modality, config, options, options_hash);
+        const auto& item = result.items[i]->layout;
+        const auto unit  = item.feature_count / static_cast<std::uint32_t>(item.grid.temporal);
         if (max_unit && unit > max_unit)
             throw RequestError(
                 RequestErrorKind::MediaBudgetExceeded,
                 "vision unit requires " + std::to_string(unit) +
                     " tokens, exceeding max_vision_unit_tokens=" + std::to_string(max_unit));
-        features += item->feature_count;
+        features += item.feature_count;
         check();
-        auto& grid              = result.grids[i];
-        grid.grid               = item->grid;
-        grid.modality           = item->modality;
-        grid.patch_count        = item->patch_count;
-        grid.feature_count      = item->feature_count;
-        grid.features_per_patch = item->features_per_patch;
-        grid.timestamps         = item->timestamps;
+        result.grids[i] = item;
     }
     if (video) encode();
     return result;

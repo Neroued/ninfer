@@ -1,5 +1,4 @@
 #include "engine_internal.h"
-#include "ninfer/media/acquire.h"
 
 namespace ninfer::engine {
 
@@ -1071,15 +1070,6 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                         if (req.prefill_done_ns == 0U) req.prefill_done_ns = now_ns;
                         const bool exporting = role == ServingRole::PrefillOnly;
                         if (!exporting) req.phase = RequestPhase::Decoding;
-                        // Published KV can be evicted on preemption or invalidated by refit.
-                        // Keep the model's cache pins and M-RoPE registration for that replay.
-                        if (req.multimodal_host_guard && req.phase == RequestPhase::Decoding &&
-                            std::ranges::all_of(req.multimodal_slices, [&](const auto& slice) {
-                                return slice.token_position + slice.token_count <= req.kv_computed_tokens;
-                            })) {
-                            req.vision_replay_guard = media::VisionPreparation::finish_staging(
-                                std::move(req.multimodal_host_guard));
-                        }
                         if (req.imported_from_pd && req.pd_first_token) continue;
                         const bool sampled = so_it != out_map.end() &&
                                              !so_it->second->generated_tokens.empty();

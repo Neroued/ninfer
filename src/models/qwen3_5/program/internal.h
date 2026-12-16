@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/qwen/vision/media_cache.h"
 #include "common/coupled_vocab.h"
 #include "common/decode_graph_suite.h"
 #include "common/qwen/vision/encoder.h"
@@ -79,31 +80,8 @@ private:
 
 struct Qwen35InstanceState;
 
-struct VisionHostEntry {
-    std::shared_ptr<const qwen::vision::PreparedVisionItem> item;
-    std::vector<std::int32_t> mrope_positions; // Axis-major [3, seq_len] (attached to first handle)
-    std::uint32_t seq_len = 0;
-};
-
-class VisionItemStore {
-public:
-    VisionItemStore();
-
-    // Inserts a batch of entries and returns an opaque RAII guard that erases all allocated
-    // handles upon destruction (zero leak across prefix hits, cancellations, and rejections).
-    std::shared_ptr<void> insert_batch(std::vector<VisionHostEntry> entries,
-                                       std::vector<std::uint64_t>& out_handles);
-    [[nodiscard]] std::shared_ptr<const VisionHostEntry> find(std::uint64_t handle) const;
-    [[nodiscard]] std::size_t size() const;
-
-private:
-    struct State {
-        mutable std::mutex mu;
-        std::uint64_t next_handle = 1;
-        std::unordered_map<std::uint64_t, std::shared_ptr<const VisionHostEntry>> entries;
-    };
-    std::shared_ptr<State> state_;
-};
+using qwen::vision::VisionHostEntry;
+using qwen::vision::VisionItemStore;
 
 struct VisionPrefillArtifacts {
     std::vector<std::int32_t> h_pos_3d;

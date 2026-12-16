@@ -39,6 +39,7 @@ struct MultimodalExpandInput {
     std::span<const std::size_t> semantic_byte_boundaries{};
     // Tokenization cuts in the original rendered prompt, before media expansion.
     std::span<const std::size_t> segment_boundaries{};
+    bool count_only = false;
 };
 
 struct MultimodalExpandResult {

@@ -4830,7 +4830,7 @@ TEST_CASE("Pending admission limits, timeout boundary, and typed reasoning rejec
     }
 }
 
-TEST_CASE("Prefill relinquishes staging and keeps replay registrations until final release") {
+TEST_CASE("Replay registration stays charged through decode until final release") {
     using namespace ninfer::media;
     EngineConfig cfg;
     cfg.model_spec.context_schema         = make_kv_only_schema();
@@ -4856,11 +4856,12 @@ TEST_CASE("Prefill relinquishes staging and keeps replay registrations until fin
     VisionHostBudget::Lease next(budget);
     CHECK_THROWS_AS(next.charge(128), ninfer::RequestError);
     (void)core.tick(2);
-    CHECK_NOTHROW(next.charge(128));
+    CHECK_THROWS_AS(next.charge(128), ninfer::RequestError);
     CHECK_FALSE(registered.expired());
     CHECK(core.cancel(id));
     for (unsigned i = 3; i < 10 && !registered.expired(); ++i) (void)core.tick(i);
     CHECK(registered.expired());
+    CHECK_NOTHROW(next.charge(128));
 }
 
 TEST_CASE("Multi-chunk hybrid arena with checkpoints completes without spurious preemptions or deadlock") {

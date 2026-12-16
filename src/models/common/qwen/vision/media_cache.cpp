@@ -1,9 +1,10 @@
 #include "common/qwen/vision/media_cache.h"
 
 #include <bit>
-#include <condition_variable>
+#include <future>
 #include <exception>
 #include <list>
+#include <optional>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -16,7 +17,7 @@ struct MediaCacheKeyHash {
         std::uint64_t h = k.content_hash.lo ^ (k.content_hash.hi * 0x9e3779b97f4a7c15ULL);
         h ^= (k.options_hash.lo * 0xbf58476d1ce4e5b9ULL) ^ (k.options_hash.hi >> 1);
         h ^= static_cast<std::uint64_t>(k.modality) * 0x94d049bb133111ebULL;
-        return static_cast<std::size_t>(h);
+        return static_cast<std::size_t>(h ^ k.temporal_index);
     }
 };
 
@@ -25,26 +26,160 @@ std::size_t approx_item_bytes(const PreparedVisionItem& item) noexcept {
            item.timestamps.size() * sizeof(double);
 }
 
-struct Flight {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-    std::shared_ptr<const PreparedVisionItem> result;
-    std::exception_ptr error;
+class MediaSnapshotStore {
+    std::mutex mutex_;
+    std::unordered_map<Hash128, std::weak_ptr<const media::CompressedMedia>> live_;
+public:
+    auto intern(std::vector<std::uint8_t> bytes) {
+        const auto hash = hash128(std::as_bytes(std::span(bytes)));
+        std::lock_guard lock(mutex_);
+        auto& slot = live_[hash];
+        if (auto existing = slot.lock()) return existing;
+        std::shared_ptr<const media::CompressedMedia> result(
+            new media::CompressedMedia{std::move(bytes), hash},
+            [this, hash](const media::CompressedMedia* object) {
+                delete object;
+                std::lock_guard guard(mutex_);
+                auto it = live_.find(hash);
+                if (it != live_.end() && it->second.expired()) live_.erase(it);
+            });
+        slot = result;
+        return result;
+    }
 };
 
-struct CacheNode {
-    MediaCacheKey key{};
-    std::shared_ptr<const PreparedVisionItem> item;
-    std::size_t bytes = 0;
-};
+struct Cancelled {};
 
+template <typename T>
+class MediaCache {
+    using Ptr     = std::shared_ptr<const T>;
+    using Promise = std::promise<Ptr>;
+
+    struct Node {
+        MediaCacheKey key;
+        Ptr item;
+        std::size_t cost;
+    };
+
+    std::mutex mutex_;
+    std::list<Node> lru_;
+    std::unordered_map<MediaCacheKey, typename std::list<Node>::iterator, MediaCacheKeyHash>
+        entries_;
+    std::unordered_map<MediaCacheKey, std::shared_future<Ptr>, MediaCacheKeyHash> inflight_;
+    MediaCacheStats stats_;
+
+    void retain(MediaCacheKey key, const Ptr& item) {
+        const auto cap = stats_.capacity_bytes;
+        if (!cap) return;
+        std::size_t cost = 1;
+        if constexpr (std::is_same_v<T, PreparedVisionItem>) cost = approx_item_bytes(*item);
+        if (cost > cap) {
+            ++stats_.oversize_bypasses;
+            return;
+        }
+        while (stats_.retained_bytes + cost > cap) {
+            const auto& old = lru_.back();
+            stats_.retained_bytes -= old.cost;
+            entries_.erase(old.key);
+            lru_.pop_back();
+            ++stats_.evictions;
+        }
+        lru_.push_front({key, item, cost});
+        entries_.emplace(key, lru_.begin());
+        stats_.retained_bytes += cost;
+    }
+public:
+    explicit MediaCache(std::size_t capacity) { stats_.capacity_bytes = capacity; }
+
+    MediaCacheStats stats() {
+        std::lock_guard lock(mutex_);
+        stats_.entries  = entries_.size();
+        stats_.inflight = inflight_.size();
+        return stats_;
+    }
+
+    // Claim all missing units under one lock before decoding, so overlapping
+    // windows can join a flight without waiting on each other in a cycle.
+    template <class Build>
+    std::vector<Ptr> get(MediaCacheKey key, std::uint32_t begin, std::uint32_t end,
+                         const Build& build) {
+        struct Claim {
+            std::optional<Promise> owner;
+            std::shared_future<Ptr> wait;
+        };
+
+        std::vector<Claim> claims(end - begin);
+        std::vector<Ptr> result(end - begin);
+        {
+            std::lock_guard lock(mutex_);
+            for (auto i = begin; i < end; ++i) {
+                key.temporal_index = i;
+                auto& claim        = claims[i - begin];
+                if (auto hit = entries_.find(key); hit != entries_.end()) {
+                    lru_.splice(lru_.begin(), lru_, hit->second);
+                    result[i - begin] = hit->second->item;
+                    ++stats_.hits;
+                } else if (auto flight = inflight_.find(key); flight != inflight_.end()) {
+                    claim.wait = flight->second;
+                    ++stats_.singleflight_waits;
+                } else {
+                    inflight_.emplace(key, claim.owner.emplace().get_future().share());
+                    ++stats_.misses;
+                }
+            }
+        }
+        try {
+            for (auto i = begin; i < end;) {
+                if (!claims[i - begin].owner) {
+                    ++i;
+                    continue;
+                }
+                auto last = i + 1;
+                while (last < end && claims[last - begin].owner) ++last;
+                auto built       = build(i, last);
+                const auto first = i;
+                std::lock_guard lock(mutex_);
+                for (; i < last; ++i) {
+                    key.temporal_index = i;
+                    auto& value        = result[i - begin];
+                    value              = std::make_shared<const T>(std::move(built[i - first]));
+                    retain(key, value);
+                    auto& owner = claims[i - begin].owner;
+                    owner->set_value(value);
+                    owner.reset();
+                    inflight_.erase(key);
+                }
+            }
+        } catch (...) {
+            std::lock_guard lock(mutex_);
+            for (auto i = begin; i < end; ++i) {
+                if (auto& owner = claims[i - begin].owner) {
+                    key.temporal_index = i;
+                    owner->set_exception(std::current_exception());
+                    inflight_.erase(key);
+                }
+            }
+            throw;
+        }
+        for (auto i = begin; i < end; ++i) {
+            if (auto& wait = claims[i - begin].wait; wait.valid()) {
+                try {
+                    result[i - begin] = wait.get();
+                } catch (const Cancelled&) {
+                    // Cancellation belongs to the builder, never a different request.
+                    result[i - begin] = get(key, i, i + 1, build).front();
+                }
+            }
+        }
+        return result;
+    }
+};
 } // namespace
 
-MediaSnapshot read_media_snapshot(std::string_view uri, const media::MediaAcquirePolicy& policy) {
-    auto bytes        = decode_media_uri(uri, policy);
-    const auto digest = hash128(std::as_bytes(std::span(bytes)));
-    return {std::move(bytes), digest};
+std::shared_ptr<const media::CompressedMedia>
+read_media_snapshot(std::string_view uri, const media::MediaAcquirePolicy& policy) {
+    static MediaSnapshotStore store;
+    return store.intern(decode_media_uri(uri, policy));
 }
 
 Hash128 hash_vision_options(const VisionConfig& cfg,
@@ -63,157 +198,260 @@ Hash128 hash_vision_options(const VisionConfig& cfg,
     return h.finish();
 }
 
-struct MediaPreprocessCache::Impl {
-    explicit Impl(std::size_t cap) : capacity_bytes(cap) {}
-
-    std::size_t capacity_bytes = 0;
-    mutable std::mutex mu;
-    std::list<CacheNode> lru;
-    std::unordered_map<MediaCacheKey, std::list<CacheNode>::iterator, MediaCacheKeyHash> entries;
-    std::unordered_map<MediaCacheKey, std::shared_ptr<Flight>, MediaCacheKeyHash> inflight;
-    std::size_t retained_bytes        = 0;
-    std::uint64_t hits                = 0;
-    std::uint64_t misses              = 0;
-    std::uint64_t singleflight_waits  = 0;
-    std::uint64_t evictions           = 0;
-    std::uint64_t oversize_bypasses   = 0;
+struct MediaPreprocessCache::Impl : MediaCache<PreparedVisionItem> {
+    using MediaCache::MediaCache;
 };
 
-MediaPreprocessCache::MediaPreprocessCache(std::size_t capacity_bytes)
-    : impl_(std::make_unique<Impl>(capacity_bytes)) {}
+struct MediaMetaCache::Impl : MediaCache<InspectedMediaMeta> {
+    using MediaCache::MediaCache;
+};
+
+MediaPreprocessCache::MediaPreprocessCache(std::size_t capacity)
+    : impl_(std::make_unique<Impl>(capacity)) {}
 
 MediaPreprocessCache::~MediaPreprocessCache() = default;
 
+MediaMetaCache::MediaMetaCache(std::size_t capacity) : impl_(std::make_unique<Impl>(capacity)) {}
+
+MediaMetaCache::~MediaMetaCache() = default;
+
+MediaCacheStats MediaPreprocessCache::stats() const { return impl_->stats(); }
+
 std::shared_ptr<const PreparedVisionItem>
 MediaPreprocessCache::get_or_build(const MediaCacheKey& key, const Builder& builder) {
-    std::shared_ptr<Flight> wait_flight;
-    std::shared_ptr<Flight> own_flight;
-    {
-        std::lock_guard lk(impl_->mu);
-        if (const auto it = impl_->entries.find(key); it != impl_->entries.end()) {
-            impl_->lru.splice(impl_->lru.begin(), impl_->lru, it->second);
-            ++impl_->hits;
-            return it->second->item;
-        }
-        if (const auto fit = impl_->inflight.find(key); fit != impl_->inflight.end()) {
-            wait_flight = fit->second;
-            ++impl_->singleflight_waits;
-        } else {
-            own_flight = std::make_shared<Flight>();
-            impl_->inflight.emplace(key, own_flight);
-            ++impl_->misses;
-        }
-    }
+    return impl_
+        ->get(key, key.temporal_index, key.temporal_index + 1,
+              [&](auto, auto) { return std::array{builder()}; })
+        .front();
+}
 
-    if (wait_flight) {
-        std::unique_lock lk(wait_flight->mu);
-        wait_flight->cv.wait(lk, [&] { return wait_flight->done; });
-        if (wait_flight->error) std::rethrow_exception(wait_flight->error);
-        return wait_flight->result;
-    }
+std::vector<MediaPreprocessCache::Unit>
+MediaPreprocessCache::get_units(MediaCacheKey key, std::uint32_t begin, std::uint32_t end,
+                                const RangeBuilder& builder) {
+    return impl_->get(key, begin, end, builder);
+}
 
-    std::shared_ptr<const PreparedVisionItem> built;
-    std::exception_ptr err;
+std::shared_ptr<const InspectedMediaMeta>
+MediaMetaCache::inspect(const media::CompressedMedia& snapshot, MediaModality modality,
+                        const VisionConfig& config, const VisionPreprocessorOptions& options,
+                        Hash128 options_hash) {
     try {
-        built = std::make_shared<const PreparedVisionItem>(builder());
-    } catch (...) {
-        err = std::current_exception();
+        return impl_
+            ->get({snapshot.content_hash, modality, options_hash}, 0, 1,
+                  [&](auto, auto) {
+                      return std::array{modality == MediaModality::Image
+                                            ? inspect_image_meta(snapshot.bytes, config, options)
+                                            : inspect_video_meta(snapshot.bytes, config, options)};
+                  })
+            .front();
+    } catch (const media::decode::Error& ex) {
+        throw RequestError(ex.kind() == media::decode::ErrorKind::BudgetExceeded
+                               ? RequestErrorKind::MediaBudgetExceeded
+                               : RequestErrorKind::InvalidMedia,
+                           ex.what());
     }
-
-    {
-        std::lock_guard lk(impl_->mu);
-        impl_->inflight.erase(key);
-        if (!err && built && impl_->capacity_bytes) {
-            const std::size_t bytes = approx_item_bytes(*built);
-            if (bytes > impl_->capacity_bytes) {
-                ++impl_->oversize_bypasses;
-            } else {
-                // Remove stale copy if somehow present, then evict LRU until within budget.
-                if (const auto existing = impl_->entries.find(key);
-                    existing != impl_->entries.end()) {
-                    impl_->retained_bytes -= existing->second->bytes;
-                    impl_->lru.erase(existing->second);
-                    impl_->entries.erase(existing);
-                }
-                // Never evict an item still held by a model registration: a later
-                // preemption/refit may need those bytes after staging was released.
-                auto cursor = impl_->lru.end();
-                while (cursor != impl_->lru.begin() &&
-                       impl_->retained_bytes + bytes > impl_->capacity_bytes) {
-                    --cursor;
-                    if (cursor->item.use_count() > 1) continue;
-                    impl_->retained_bytes -= cursor->bytes;
-                    impl_->entries.erase(cursor->key);
-                    cursor = impl_->lru.erase(cursor);
-                    ++impl_->evictions;
-                }
-                if (impl_->retained_bytes + bytes <= impl_->capacity_bytes) {
-                    impl_->lru.push_front(CacheNode{key, built, bytes});
-                    impl_->entries.emplace(key, impl_->lru.begin());
-                    impl_->retained_bytes += bytes;
-                }
-            }
-        }
-    }
-
-    {
-        std::lock_guard lk(own_flight->mu);
-        own_flight->result = built;
-        own_flight->error  = err;
-        own_flight->done   = true;
-    }
-    own_flight->cv.notify_all();
-
-    if (err) std::rethrow_exception(err);
-    return built;
 }
 
-std::shared_ptr<const PreparedVisionItem>
-MediaPreprocessCache::prepare(std::string_view uri, MediaModality modality,
-                              const VisionConfig& config, const VisionPreprocessorOptions& options,
-                              Hash128 options_hash, Hash128& content_hash) {
-    auto* prep = media::VisionPreparation::current();
-    const auto snapshot =
-        read_media_snapshot(uri, prep ? prep->policy : media::MediaAcquirePolicy{});
-    content_hash = snapshot.content_hash;
-    const MediaCacheKey key{content_hash, modality, options_hash};
-    auto item = get_or_build(key, [&] {
-        try {
-            return modality == MediaModality::Video
-                       ? preprocess_video_bytes(snapshot.bytes, config, options)
-                       : preprocess_image_bytes(snapshot.bytes, config, options);
-        } catch (const media::decode::Error& ex) {
-            throw RequestError(ex.kind() == media::decode::ErrorKind::BudgetExceeded
-                                   ? RequestErrorKind::MediaBudgetExceeded
-                                   : RequestErrorKind::InvalidMedia,
-                               ex.what());
-        }
-    });
-    if (prep) {
-        bool cached;
-        {
-            std::lock_guard lk(impl_->mu);
-            const auto hit = impl_->entries.find(key);
-            cached         = hit != impl_->entries.end() && hit->second->item == item;
-        }
-        prep->charge(item->patches_bf16.size() * sizeof(std::uint16_t), cached);
-    }
-    return item;
+struct VisionHostEntry::Slots {
+    std::mutex mutex;
+    std::vector<Unit> units;
+    Builder build;
+
+    Slots(std::uint32_t count, Builder builder) : units(count), build(std::move(builder)) {}
+};
+
+VisionHostEntry::VisionHostEntry(std::uint32_t count, Builder builder)
+    : slots_(std::make_shared<Slots>(count, std::move(builder))) {}
+
+bool VisionHostEntry::ready(std::uint32_t index) const {
+    std::lock_guard lock(slots_->mutex);
+    return slots_->units.at(index) != nullptr;
 }
 
-MediaCacheStats MediaPreprocessCache::stats() const {
-    std::lock_guard lk(impl_->mu);
-    return MediaCacheStats{
-        .capacity_bytes     = impl_->capacity_bytes,
-        .retained_bytes     = impl_->retained_bytes,
-        .entries            = impl_->entries.size(),
-        .inflight           = impl_->inflight.size(),
-        .hits               = impl_->hits,
-        .misses             = impl_->misses,
-        .singleflight_waits = impl_->singleflight_waits,
-        .evictions          = impl_->evictions,
-        .oversize_bypasses  = impl_->oversize_bypasses,
+void VisionHostEntry::release_unit(std::uint32_t index) const {
+    std::lock_guard lock(slots_->mutex);
+    slots_->units.at(index).reset();
+}
+
+VisionHostEntry::Unit VisionHostEntry::materialize_unit(std::uint32_t index) const {
+    {
+        std::lock_guard lock(slots_->mutex);
+        if (auto item = slots_->units.at(index)) return item;
+    }
+    auto built = slots_->build(index, index + 1, {}).front();
+    std::lock_guard lock(slots_->mutex);
+    auto& slot = slots_->units.at(index);
+    if (!slot) slot = std::move(built);
+    return slot;
+}
+
+void VisionHostEntry::materialize(std::uint32_t begin, std::uint32_t end,
+                                  const std::function<bool()>& cancelled) const {
+    try {
+        auto built = slots_->build(begin, end, cancelled);
+        std::lock_guard lock(slots_->mutex);
+        if (cancelled && cancelled()) return;
+        std::move(built.begin(), built.end(), slots_->units.begin() + begin);
+    } catch (const Cancelled&) {}
+}
+
+struct VisionItemStore::State {
+    std::mutex mutex;
+    std::uint64_t next = 1;
+    std::unordered_map<std::uint64_t, std::shared_ptr<const VisionHostEntry>> entries;
+};
+
+VisionItemStore::VisionItemStore() : state_(std::make_shared<State>()) {}
+
+std::shared_ptr<void> VisionItemStore::insert_batch(std::vector<VisionHostEntry> entries,
+                                                    std::vector<std::uint64_t>& handles) {
+    struct Guard {
+        std::shared_ptr<State> state;
+        std::vector<std::uint64_t> ids;
+
+        ~Guard() {
+            std::lock_guard lock(state->mutex);
+            for (const auto id : ids) state->entries.erase(id);
+        }
     };
+
+    auto guard   = std::make_shared<Guard>();
+    guard->state = state_;
+    guard->ids.reserve(entries.size());
+    std::lock_guard lock(state_->mutex);
+    for (auto& entry : entries) {
+        const auto id = state_->next++;
+        state_->entries.emplace(id, std::make_shared<const VisionHostEntry>(std::move(entry)));
+        guard->ids.push_back(id);
+    }
+    handles = guard->ids;
+    return guard;
+}
+
+std::shared_ptr<const VisionHostEntry> VisionItemStore::find(std::uint64_t handle) const {
+    std::lock_guard lock(state_->mutex);
+    const auto it = state_->entries.find(handle);
+    return it == state_->entries.end() ? nullptr : it->second;
+}
+
+std::size_t VisionItemStore::size() const {
+    std::lock_guard lock(state_->mutex);
+    return state_->entries.size();
+}
+
+VisionPreprocessor::VisionPreprocessor(const VisionConfig& config,
+                                       const VisionPreprocessorOptions& options,
+                                       std::uint32_t block_tokens,
+                                       std::shared_ptr<const text::Tokenizer> tok,
+                                       VisionItemStore store, std::size_t cache_bytes,
+                                       std::uint32_t max_unit, std::string_view domain)
+    : config_(config), options_(options), block_tokens_(block_tokens), tok_(std::move(tok)),
+      store_(std::move(store)), cache_(std::make_shared<MediaPreprocessCache>(cache_bytes)),
+      options_hash_(hash_vision_options(config, options)), max_unit_(max_unit),
+      key_domain_(domain) {
+    if (!tok_ || !block_tokens_) throw std::invalid_argument("Missing tokenizer or block size");
+}
+
+model::MultimodalExpandResult
+VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
+    const auto pads = locate_media(input);
+    if (input.media.empty()) return {};
+    model::MultimodalExpandResult result;
+    auto& tokens                                    = result.expanded_tokens;
+    auto [prompt, encoded, snapshots, items, grids] = prepare_media_prompt(
+        input, pads, *tok_, metadata_, config_, options_, options_hash_, max_unit_);
+    const auto semantic_count = input.semantic_byte_boundaries.size();
+    std::vector<MediaTokenRun> runs;
+    std::vector<std::size_t> expanded_ends;
+    std::size_t cursor = 0;
+    for (std::size_t i = 0; i < prompt.units.size(); ++i) {
+        const auto& ph   = prompt.units[i];
+        const auto t     = ph.temporal_index;
+        const auto begin = encoded.boundaries[semantic_count + 2 * i].exact_frontier;
+        const auto end   = encoded.boundaries[semantic_count + 2 * i + 1].exact_frontier;
+        if (!begin || !end || *end != *begin + 1)
+            throw std::invalid_argument("media pad must encode as one token");
+        tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor,
+                      encoded.input_ids.begin() + *begin);
+        cursor             = *end;
+        const auto& item   = grids[ph.media_index];
+        const auto count   = item.feature_count / static_cast<std::uint32_t>(item.grid.temporal);
+        const auto pos     = static_cast<std::uint32_t>(tokens.size());
+        const auto content = snapshots[ph.media_index]->content_hash;
+        if (t == 0) result.mm_tags.push_back({pos / block_tokens_, content});
+        tokens.insert(tokens.end(), count, encoded.input_ids[*begin]);
+        expanded_ends.push_back(tokens.size());
+        Hasher128 hash;
+        hash.update(key_domain_);
+        hash.update_value(content);
+        hash.update_value(static_cast<std::uint32_t>(item.modality));
+        hash.update_value(options_hash_);
+        hash.update_value(t);
+        runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
+        result.slices.push_back({0, hash.finish(), t, pos, count, 1,
+                                 static_cast<std::uint32_t>(item.grid.height),
+                                 static_cast<std::uint32_t>(item.grid.width)});
+    }
+    tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor, encoded.input_ids.end());
+    for (std::size_t i = 0; i < semantic_count; ++i) {
+        const auto& b       = encoded.boundaries[i];
+        const auto frontier = b.exact_frontier.value_or(b.stable_frontier);
+        auto expanded       = frontier;
+        for (std::size_t j = 0; j < prompt.units.size(); ++j) {
+            const auto end = *encoded.boundaries[semantic_count + 2 * j + 1].exact_frontier;
+            if (end > frontier) break;
+            expanded = expanded_ends[j] + (frontier - end);
+        }
+        result.semantic_token_boundaries.push_back(static_cast<std::uint32_t>(expanded));
+    }
+    auto mrope =
+        compute_mrope_positions(static_cast<std::uint32_t>(tokens.size()), grids, runs, config_);
+    const auto delta = mrope.rope_delta;
+    result.mrope     = {delta, delta, delta, true, 0};
+    if (input.count_only) return result;
+    if (auto* prep = media::VisionPreparation::current())
+        prep->lease->charge(mrope.positions.size() * sizeof(std::int32_t));
+    std::vector<VisionHostEntry> entries;
+    entries.reserve(pads.size() + 1);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto count = items[i]->layout.grid.temporal;
+        entries.emplace_back(count, [snapshot = std::move(snapshots[i]), meta = std::move(items[i]),
+                                     cache = cache_, config = config_, options = options_,
+                                     hash = options_hash_](std::uint32_t begin, std::uint32_t end,
+                                                           const std::function<bool()>& cancelled) {
+            media::decode::Policy policy;
+            if (cancelled)
+                policy.checkpoint = [&] {
+                    if (cancelled()) throw Cancelled{};
+                };
+            return cache->get_units({snapshot->content_hash, meta->layout.modality, hash}, begin,
+                                    end, [&](auto first, auto last) {
+                                        std::vector<PreparedVisionItem> units;
+                                        units.reserve(last - first);
+                                        if (meta->layout.modality == MediaModality::Image)
+                                            units.push_back(preprocess_image_bytes(
+                                                snapshot->bytes, config, options, policy));
+                                        else
+                                            stream_video_units(snapshot->bytes, config, *meta,
+                                                               first, last, policy,
+                                                               [&](PreparedVisionItem unit) {
+                                                                   units.push_back(std::move(unit));
+                                                               });
+                                        return units;
+                                    });
+        });
+    }
+    auto& coords           = entries.emplace_back();
+    coords.mrope_positions = std::move(mrope.positions);
+    coords.seq_len         = static_cast<std::uint32_t>(tokens.size());
+    std::vector<std::uint64_t> handles;
+    result.host_guard = store_.insert_batch(std::move(entries), handles);
+    if (auto* prep = media::VisionPreparation::current())
+        result.host_guard = prep->bind(std::move(result.host_guard));
+    for (std::size_t i = 0; i < runs.size(); ++i)
+        result.slices[i].media_handle = handles[runs[i].item_index];
+    result.mrope.host_positions_handle = handles.back();
+    return result;
 }
 
 } // namespace ninfer::models::qwen::vision

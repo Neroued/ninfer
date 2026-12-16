@@ -31,144 +31,15 @@ std::shared_ptr<const text::Tokenizer> make_qwen4_tokenizer(const Qwen4Config& c
     return std::make_shared<const text::Tokenizer>(input);
 }
 
-struct VisionItemStore::State {
-    std::mutex mutex;
-    std::uint64_t next = 1;
-    std::unordered_map<std::uint64_t, std::shared_ptr<const VisionHostEntry>> entries;
-};
-
-VisionItemStore::VisionItemStore() : state_(std::make_shared<State>()) {}
-
-std::shared_ptr<void> VisionItemStore::insert_batch(std::vector<VisionHostEntry> entries,
-                                                    std::vector<std::uint64_t>& handles) {
-    struct Guard {
-        std::shared_ptr<State> state;
-        std::vector<std::uint64_t> ids;
-
-        ~Guard() {
-            std::lock_guard lock(state->mutex);
-            for (const auto id : ids) state->entries.erase(id);
-        }
-    };
-
-    auto guard   = std::make_shared<Guard>();
-    guard->state = state_;
-    guard->ids.reserve(entries.size());
-    std::lock_guard lock(state_->mutex);
-    for (auto& entry : entries) {
-        const auto id = state_->next++;
-        state_->entries.emplace(id, std::make_shared<const VisionHostEntry>(std::move(entry)));
-        guard->ids.push_back(id);
-    }
-    handles = guard->ids;
-    return guard;
-}
-
-std::shared_ptr<const VisionHostEntry> VisionItemStore::find(std::uint64_t handle) const {
-    std::lock_guard lock(state_->mutex);
-    const auto it = state_->entries.find(handle);
-    return it == state_->entries.end() ? nullptr : it->second;
-}
-
-namespace {
-class Qwen4MultimodalPreprocessor final : public model::MultimodalPreprocessor {
-public:
-    Qwen4MultimodalPreprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
-                                std::shared_ptr<const text::Tokenizer> tok, VisionItemStore store,
-                                std::size_t cache_bytes, std::uint32_t max_unit)
-        : config_(cfg.vision.value()), options_(cfg.vision_preprocessor),
-          block_tokens_(layout.compiled.block_tokens), tok_(std::move(tok)),
-          store_(std::move(store)), cache_(cache_bytes),
-          options_hash_(qwen::vision::hash_vision_options(config_, options_)), max_unit_(max_unit) {
-        if (!tok_ || !block_tokens_)
-            throw std::invalid_argument("Missing Qwen4 tokenizer or block size");
-    }
-
-    model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
-        if (input.media.empty()) return {};
-        const auto pads = qwen::vision::locate_media(input);
-        model::MultimodalExpandResult result;
-        auto& tokens = result.expanded_tokens;
-        auto [prompt, encoded, contents, items, grids] = qwen::vision::prepare_media_prompt(
-            input, pads, *tok_, cache_, config_, options_, options_hash_, max_unit_);
-        const auto semantic_count = input.semantic_byte_boundaries.size();
-        std::vector<VisionHostEntry> entries(pads.size() + 1);
-        for (std::size_t i = 0; i < items.size(); ++i) entries[i].item = std::move(items[i]);
-        std::vector<qwen::vision::MediaTokenRun> runs;
-        std::vector<std::size_t> expanded_ends;
-        std::size_t cursor = 0;
-        for (std::size_t i = 0; i < prompt.units.size(); ++i) {
-            const auto& ph   = prompt.units[i];
-            const auto t     = ph.temporal_index;
-            const auto begin = encoded.boundaries[semantic_count + 2 * i].exact_frontier;
-            const auto end   = encoded.boundaries[semantic_count + 2 * i + 1].exact_frontier;
-            if (!begin || !end || *end != *begin + 1)
-                throw std::invalid_argument("Qwen4 media pad must encode as one token");
-            tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor,
-                          encoded.input_ids.begin() + *begin);
-            cursor           = *end;
-            const auto& item = grids[ph.media_index];
-            const auto count = item.feature_count / static_cast<std::uint32_t>(item.grid.temporal);
-            const auto pos   = static_cast<std::uint32_t>(tokens.size());
-            const auto content = contents[ph.media_index];
-            if (t == 0) result.mm_tags.push_back({pos / block_tokens_, content});
-            tokens.insert(tokens.end(), count, encoded.input_ids[*begin]);
-            expanded_ends.push_back(tokens.size());
-            Hasher128 hash;
-            hash.update("qwen4.vis.unit.v1");
-            hash.update_value(content);
-            hash.update_value(item.modality);
-            hash.update_value(options_hash_);
-            hash.update_value(t);
-            runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
-            result.slices.push_back({0, hash.finish(), t, pos, count, 1,
-                                     static_cast<std::uint32_t>(item.grid.height),
-                                     static_cast<std::uint32_t>(item.grid.width)});
-        }
-        tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor, encoded.input_ids.end());
-        for (std::size_t i = 0; i < semantic_count; ++i) {
-            const auto& b       = encoded.boundaries[i];
-            const auto frontier = b.exact_frontier.value_or(b.stable_frontier);
-            auto expanded = frontier;
-            for (std::size_t j = 0; j < prompt.units.size(); ++j) {
-                const auto end = *encoded.boundaries[semantic_count + 2 * j + 1].exact_frontier;
-                if (end > frontier) break;
-                expanded = expanded_ends[j] + (frontier - end);
-            }
-            result.semantic_token_boundaries.push_back(static_cast<std::uint32_t>(expanded));
-        }
-        auto mrope = qwen::vision::compute_mrope_positions(
-            static_cast<std::uint32_t>(tokens.size()), grids, runs, config_);
-        entries.back().mrope_positions = std::move(mrope.positions);
-        std::vector<std::uint64_t> handles;
-        result.host_guard = store_.insert_batch(std::move(entries), handles);
-        for (std::size_t i = 0; i < runs.size(); ++i)
-            result.slices[i].media_handle = handles[runs[i].item_index];
-        const auto delta = mrope.rope_delta;
-        result.mrope     = {delta, delta, delta, true, handles.back()};
-        return result;
-    }
-
-private:
-    qwen::vision::VisionConfig config_;
-    qwen::vision::VisionPreprocessorOptions options_;
-    std::uint32_t block_tokens_;
-    std::shared_ptr<const text::Tokenizer> tok_;
-    VisionItemStore store_;
-    qwen::vision::MediaPreprocessCache cache_;
-    Hash128 options_hash_;
-    std::uint32_t max_unit_;
-};
-} // namespace
-
 std::shared_ptr<model::MultimodalPreprocessor>
 make_qwen4_multimodal_preprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
                                    std::shared_ptr<const text::Tokenizer> tokenizer,
                                    VisionItemStore store, std::size_t media_cache_bytes,
                                    std::uint32_t max_vision_unit_tokens) {
-    return std::make_shared<Qwen4MultimodalPreprocessor>(cfg, layout, std::move(tokenizer),
-                                                         std::move(store), media_cache_bytes,
-                                                         max_vision_unit_tokens);
+    return std::make_shared<qwen::vision::VisionPreprocessor>(
+        cfg.vision.value(), cfg.vision_preprocessor, layout.compiled.block_tokens,
+        std::move(tokenizer), std::move(store), media_cache_bytes, max_vision_unit_tokens,
+        "qwen4.vis.unit.v1");
 }
 
 void VisionEmbeddings::inject(Tensor& embedding, const ExecutionView& exec) const {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/step_meta.h"
+#include "common/qwen/vision/media_cache.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "qwen4/context_schema.h"
 
@@ -8,7 +9,7 @@
 
 namespace ninfer::models::qwen4 {
 
-class VisionItemStore;
+using qwen::vision::VisionItemStore;
 struct Qwen4Weights;
 
 struct Qwen4ContextViews {

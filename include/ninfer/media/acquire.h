@@ -1,8 +1,10 @@
 #pragma once
 
 #include "ninfer/error.h"
+#include "ninfer/hash.h"
 
-#include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -30,11 +32,18 @@ struct MediaAcquirePolicy {
 [[nodiscard]] std::vector<std::uint8_t> acquire_media(std::string_view uri,
                                                       const MediaAcquirePolicy& policy = {});
 
-// The shared counter outlives any outstanding model-store registrations.
+struct CompressedMedia {
+    std::vector<std::uint8_t> bytes;
+    Hash128 content_hash;
+};
+
+// Snapshots shared by overlapping registrations are charged once per budget.
+// Coordinates belong to a single request. Both charges end with its registration.
 class VisionHostBudget {
     struct State {
-        std::size_t limit;
-        std::atomic<std::size_t> used{0};
+        std::mutex mutex;
+        std::unordered_map<Hash128, std::size_t> references;
+        std::size_t limit, used = 0;
 
         explicit State(std::size_t bytes) : limit(bytes) {}
     };
@@ -44,70 +53,83 @@ class VisionHostBudget {
 public:
     explicit VisionHostBudget(std::size_t bytes) : state_(std::make_shared<State>(bytes)) {}
 
+    [[nodiscard]] std::size_t used_bytes() const {
+        std::lock_guard lock(state_->mutex);
+        return state_->used;
+    }
+
     class Lease {
         std::shared_ptr<State> state_;
         std::size_t charged_ = 0;
+        std::unordered_map<Hash128, std::size_t> snapshots_;
 
+        void check(std::size_t bytes) const {
+            if (state_->limit && bytes > state_->limit - state_->used)
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                   "aggregate host vision byte budget exceeded");
+        }
     public:
         explicit Lease(const VisionHostBudget& budget) : state_(budget.state_) {}
-
-        Lease(Lease&& other) noexcept
-            : state_(other.state_), charged_(std::exchange(other.charged_, 0)) {}
 
         Lease(const Lease&)            = delete;
         Lease& operator=(const Lease&) = delete;
 
-        ~Lease() { state_->used.fetch_sub(charged_, std::memory_order_relaxed); }
+        ~Lease() {
+            std::lock_guard lock(state_->mutex);
+            state_->used -= charged_;
+            for (const auto& [key, bytes] : snapshots_) {
+                auto it = state_->references.find(key);
+                if (!--it->second) {
+                    state_->references.erase(it);
+                    state_->used -= bytes;
+                }
+            }
+        }
 
         void charge(std::size_t bytes) {
-            auto used = state_->used.load(std::memory_order_relaxed);
-            do {
-                if (state_->limit && bytes > state_->limit - used)
-                    throw RequestError(RequestErrorKind::MediaBudgetExceeded,
-                                       "aggregate host vision byte budget exceeded");
-            } while (
-                !state_->used.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+            std::lock_guard lock(state_->mutex);
+            check(bytes);
             charged_ += bytes;
+            state_->used += bytes;
+        }
+
+        void charge(const CompressedMedia& media) {
+            const auto key = media.content_hash;
+            if (snapshots_.contains(key)) return;
+            std::lock_guard lock(state_->mutex);
+            auto& refs       = state_->references;
+            const auto bytes = media.bytes.size();
+            if (!refs.contains(key)) check(bytes);
+            auto [it, _] = refs.try_emplace(key, 0);
+            snapshots_.emplace(key, bytes);
+            if (!it->second++) state_->used += bytes;
         }
     };
 };
 
-// The synchronous model expansion interface is shared with local CLI callers. Bind the
-// worker's policy only for the dynamic extent of expand(), including nested calls.
 class VisionPreparation {
     inline static thread_local VisionPreparation* current_ = nullptr;
     VisionPreparation* previous_                           = current_;
 
+    struct Registration {
+        std::shared_ptr<VisionHostBudget::Lease> lease;
+        std::shared_ptr<void> model_guard;
+    };
 public:
     MediaAcquirePolicy policy;
     std::size_t max_context;
     std::shared_ptr<VisionHostBudget::Lease> lease;
+    bool count_only;
 
-    void charge(std::size_t bytes, bool cached) {
-        if (cached)
-            lease->charge(bytes);
-        else
-            uncached_.charge(bytes);
-    }
-
-    // Keep the erased RequestSpec guard usable with arbitrary model hooks. The
-    // registration carries two lifetimes, staging until KV commit and replay
-    // through completion. Uncached inputs stay charged for the replay lifetime.
     std::shared_ptr<void> bind(std::shared_ptr<void> model_guard) {
-        auto replay = std::make_shared<Replay>(std::move(uncached_), std::move(model_guard));
-        return std::shared_ptr<void>(lease.get(), Registration{std::move(replay), lease});
-    }
-
-    static std::shared_ptr<void> finish_staging(std::shared_ptr<void> guard) {
-        if (auto* registration = std::get_deleter<Registration>(guard)) return registration->replay;
-        // A single, opaque model registration cannot be split safely.
-        return guard;
+        return std::make_shared<Registration>(lease, std::move(model_guard));
     }
 
     VisionPreparation(const VisionHostBudget& budget, std::size_t context,
-                      MediaAcquirePolicy acquire)
+                      MediaAcquirePolicy acquire, bool count = false)
         : policy(std::move(acquire)), max_context(context),
-          lease(std::make_shared<VisionHostBudget::Lease>(budget)), uncached_(budget) {
+          lease(count ? nullptr : std::make_shared<VisionHostBudget::Lease>(budget)),
+          count_only(count) {
         current_ = this;
     }
 
@@ -117,24 +139,6 @@ public:
     VisionPreparation& operator=(const VisionPreparation&) = delete;
 
     static VisionPreparation* current() noexcept { return current_; }
-
-private:
-    VisionHostBudget::Lease uncached_;
-
-    struct Replay {
-        VisionHostBudget::Lease storage;
-        std::shared_ptr<void> model_guard;
-    };
-
-    struct Registration {
-        std::shared_ptr<Replay> replay;
-        std::shared_ptr<VisionHostBudget::Lease> staging;
-
-        void operator()(void*) {
-            replay.reset();
-            staging.reset();
-        }
-    };
 };
 
 } // namespace ninfer::media

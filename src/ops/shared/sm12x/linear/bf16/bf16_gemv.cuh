@@ -85,7 +85,7 @@ __device__ __forceinline__ void mac_bf16_vec(const Bf16VecPack<Values>& w,
 template <GemmKernelSpec Spec, int ActiveTokens, bool FullK, class Output, class Epilogue,
           bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gemv_simt_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ w, Output output,
     Epilogue epilogue, std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens,
     std::int32_t k_phase_stride) {
     static_assert(ActiveTokens >= 1 && ActiveTokens <= 4);

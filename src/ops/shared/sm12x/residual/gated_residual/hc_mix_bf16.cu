@@ -761,8 +761,8 @@ __global__ __launch_bounds__((WarpsR * WarpsT + 1) * 32, MinBlocks) void hc_bf16
 // Kernel 2b: L2 Split-K Reduce + SiLU(0.25*u) -> L2-hot BF16 latent [R, M] (+ optional fused inject reduce).
 template <int R, bool FusedInject = false>
 __global__ __launch_bounds__(256) void hc_bf16_k2b_reduce_silu_kernel(
-    const float* __restrict__ partials, __nv_bfloat16* __restrict__ latent,
-    const float* __restrict__ inj_partials, float* __restrict__ next_injection, int M, int sk) {
+    const float* partials, __nv_bfloat16* __restrict__ latent,
+    const float* inj_partials, float* __restrict__ next_injection, int M, int sk) {
     constexpr int kPairs     = R / 2;
     const int tid            = static_cast<int>(threadIdx.x);
     const int t              = static_cast<int>(blockIdx.x);

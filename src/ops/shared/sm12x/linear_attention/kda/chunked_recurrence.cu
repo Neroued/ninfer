@@ -72,11 +72,11 @@ __device__ __forceinline__ void load_kda_stage_tma(KdaStage<DV>& stage, std::uin
 template <int DV, int Stages, bool Ragged, class StateT>
 __global__ __launch_bounds__((DV / 8 + 1) * 32, (DV >= 64 ? 1 : 2))
 void kda_chunk_recurrence_kernel(
-    const __grid_constant__ KdaKernelArgs args, const KdaChunk* __restrict__ kda_ws,
+    const __grid_constant__ KdaKernelArgs args, const KdaChunk* kda_ws,
     std::int32_t win_chunk_begin, std::int32_t win_chunk_count, std::int32_t win_idx,
     float* __restrict__ carry_base, const std::int32_t* __restrict__ cu_seqlens,
-    const common::RaggedChunkHeader* __restrict__ ragged_header,
-    const common::RaggedChunkEntry* __restrict__ ragged_entries) {
+    const common::RaggedChunkHeader* ragged_header,
+    const common::RaggedChunkEntry* ragged_entries) {
     pdl::wait_for_dependencies();
 
     constexpr int kConsumers = DV / 8;

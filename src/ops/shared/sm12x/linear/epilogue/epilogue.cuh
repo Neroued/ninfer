@@ -495,7 +495,7 @@ __device__ __forceinline__ uint4 pack_float4x2_to_bf16_vec8(float4 a, float4 b) 
 }
 
 template <int FixedSplits, class Epilogue>
-__global__ void uniform_split_k_reduce_vec8_kernel(const float* __restrict__ partials,
+__global__ void uniform_split_k_reduce_vec8_kernel(const float* partials,
                                                    ContiguousBf16Output output, Epilogue epilogue,
                                                    std::int32_t vec_rows,
                                                    common::FastDivisorU31 vec_rows_div,
@@ -538,7 +538,7 @@ __global__ void uniform_split_k_reduce_vec8_kernel(const float* __restrict__ par
 }
 
 template <int FixedSplits, class Output, class Epilogue>
-__global__ void uniform_split_k_reduce_kernel(const float* __restrict__ partials, Output output,
+__global__ void uniform_split_k_reduce_kernel(const float* partials, Output output,
                                               Epilogue epilogue, std::int32_t rows,
                                               common::FastDivisorU31 rows_div, std::int32_t tokens,
                                               std::int32_t runtime_splits) {
@@ -565,7 +565,7 @@ __global__ void uniform_split_k_reduce_kernel(const float* __restrict__ partials
 
 template <class Epilogue>
 __global__ void tail_wave_split_k_reduce_vec8_kernel(
-    const float* __restrict__ tail_partials, RuntimeTileSchedule sched, std::int32_t bm,
+    const float* tail_partials, RuntimeTileSchedule sched, std::int32_t bm,
     std::int32_t bn, std::int32_t rows, std::int32_t tokens, ContiguousBf16Output output,
     Epilogue epilogue) {
     pdl::wait_for_dependencies();
@@ -609,7 +609,7 @@ __global__ void tail_wave_split_k_reduce_vec8_kernel(
 }
 
 template <class Output, class Epilogue>
-__global__ void tail_wave_split_k_reduce_kernel(const float* __restrict__ tail_partials,
+__global__ void tail_wave_split_k_reduce_kernel(const float* tail_partials,
                                                 RuntimeTileSchedule sched, std::int32_t bm,
                                                 std::int32_t bn, std::int32_t rows,
                                                 std::int32_t tokens, Output output,

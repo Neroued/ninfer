@@ -37,8 +37,8 @@ __global__ __launch_bounds__(256, 3) void kda_chunk_prepare_kernel(
     const __grid_constant__ KdaKernelArgs args, KdaChunk* __restrict__ kda_ws,
     std::int32_t win_chunk_begin, std::int32_t win_chunk_count,
     const std::int32_t* __restrict__ cu_seqlens,
-    const common::RaggedChunkHeader* __restrict__ ragged_header,
-    const common::RaggedChunkEntry* __restrict__ ragged_entries) {
+    const common::RaggedChunkHeader* ragged_header,
+    const common::RaggedChunkEntry* ragged_entries) {
     if constexpr (Ragged) { pdl::wait_for_dependencies(); }
 
     const int tid   = static_cast<int>(threadIdx.x);

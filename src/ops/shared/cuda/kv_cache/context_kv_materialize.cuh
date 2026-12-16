@@ -1287,7 +1287,7 @@ void context_kv_bf16_tma_kernel(
 // ============================================================================
 template <bool Fp32NormW, bool SplitK>
 __launch_bounds__(256) __global__ void context_kv_post_kernel(
-    const float* __restrict__ scratch, const std::int32_t* __restrict__ positions,
+    const float* scratch, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ cu_seqlens, const std::int32_t* __restrict__ counts,
     const __grid_constant__ KvMatBatchDev batch, int num_seqs, int width, int max_count,
     int total_tasks, bool is_ragged, int head_dim, int hkv, int rotary_dim, float eps,

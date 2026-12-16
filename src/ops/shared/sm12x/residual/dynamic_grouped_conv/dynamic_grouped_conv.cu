@@ -14,8 +14,8 @@ namespace {
 
 template <bool PdlDependent, bool HasResidual>
 __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ base_side,
-    const __nv_bfloat16* __restrict__ delta, const __nv_bfloat16* residual,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ base_side,
+    const __nv_bfloat16* delta, const __nv_bfloat16* residual,
     const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* out,
     std::int32_t H, std::int32_t W, std::int32_t B, std::int32_t G, std::int32_t group_size,
     std::int32_t delta_stride, std::int32_t delta_side_off) {
@@ -113,8 +113,8 @@ __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
 
 template <bool PdlDependent, bool HasResidual>
 __global__ __launch_bounds__(256) void dynamic_grouped_conv_scalar_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ base_side,
-    const __nv_bfloat16* __restrict__ delta, const __nv_bfloat16* residual,
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ base_side,
+    const __nv_bfloat16* delta, const __nv_bfloat16* residual,
     const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* out,
     std::int32_t H, std::int32_t W, std::int32_t B, std::int32_t G, std::int32_t group_size,
     std::int32_t delta_stride, std::int32_t delta_side_off) {

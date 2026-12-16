@@ -610,6 +610,7 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     write_boundaries(w, m);
     w.blob(m.context_manifest_blob);
     w.blob(m.prefill_layout_blob);
+    w.blob(m.prefill_transport_caps_blob);
     w.mrope(m.mrope);
     w.opt_logprob(m.first_token_logprob);
     w.u8(m.has_draft_context ? 1U : 0U);
@@ -653,6 +654,7 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     read_boundaries(r, m);
     m.context_manifest_blob = r.blob();
     m.prefill_layout_blob   = r.blob();
+    m.prefill_transport_caps_blob   = r.blob();
     m.mrope                 = r.mrope();
     m.first_token_logprob   = r.opt_logprob();
     m.has_draft_context     = r.u8() != 0;
@@ -816,6 +818,7 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.u32(m.max_context_tokens);
     w.h128(m.draft_abi_hash);
     w.blob(m.pd_layout_blob);
+    w.blob(m.pd_transport_caps_blob);
     w.u32(m.replica_count);
     auto write_preset = [&](const SamplingPreset& p) {
         w.f32(p.temperature);
@@ -857,6 +860,7 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
     m.max_context_tokens        = r.u32();
     m.draft_abi_hash            = r.h128();
     m.pd_layout_blob            = r.blob();
+    m.pd_transport_caps_blob            = r.blob();
     m.replica_count             = r.u32();
     auto read_preset = [&]() -> SamplingPreset {
         SamplingPreset p;

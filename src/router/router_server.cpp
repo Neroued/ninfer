@@ -188,6 +188,7 @@ struct RouterRuntime::Impl {
         std::atomic<bool> hello_received{false};
         router::ReplicaTelemetry initial_telemetry;
         std::vector<std::byte> pd_layout_blob{};
+        std::vector<std::byte> pd_transport_caps_blob{};
         std::unique_ptr<net::MuxPool> pool;
     };
 
@@ -691,6 +692,7 @@ struct RouterRuntime::Impl {
         peer->max_context_tokens = h.max_context_tokens;
         peer->replica_count      = std::max(1U, h.replica_count);
         peer->pd_layout_blob     = h.pd_layout_blob;
+        peer->pd_transport_caps_blob     = h.pd_transport_caps_blob;
         auto endpoint            = peer->ep;
         endpoint.model_id        = model_id;
         if (h.kv_abi_fingerprint != Hash128{}) {
@@ -1413,6 +1415,7 @@ struct RouterRuntime::Impl {
             if (s->prefill_peer &&
                 confirmed_layout_pairs.find(lpkey) == confirmed_layout_pairs.end()) {
                 dreq.prefill_layout_blob = s->prefill_peer->pd_layout_blob;
+                dreq.prefill_transport_caps_blob = s->prefill_peer->pd_transport_caps_blob;
             }
         }
         if (const std::uint32_t rcnt = s->decode_peer->replica_count; rcnt > 1U) {

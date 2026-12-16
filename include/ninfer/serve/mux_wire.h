@@ -122,6 +122,7 @@ struct MuxDecodeRequest {
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::vector<std::byte> context_manifest_blob{};
     std::vector<std::byte> prefill_layout_blob{};
+    std::vector<std::byte> prefill_transport_caps_blob{};
     model::MRopeDelta mrope{};
     std::optional<model::TokenLogprob> first_token_logprob{};
     bool has_draft_context = false;
@@ -223,6 +224,7 @@ struct MuxHello {
     std::uint32_t max_context_tokens = 0;
     Hash128 draft_abi_hash{};
     std::vector<std::byte> pd_layout_blob{};
+    std::vector<std::byte> pd_transport_caps_blob{};
     std::uint32_t replica_count      = 1;
     ModelSamplingDefaults sampling_defaults{};
     std::uint32_t vocab_size = 0;

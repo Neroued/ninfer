@@ -843,16 +843,32 @@ std::optional<model::PdInstanceLayout> GpuExecutionBackend::pd_instance_layout()
     return pd_single_layout_;
 }
 
+std::vector<std::byte> GpuExecutionBackend::pd_transport_caps() const {
+    return pd_port_ ? pd_port_->export_transport_caps() : std::vector<std::byte>{};
+}
+
+std::string GpuExecutionBackend::pd_select_preferred_backend(
+    context::StorageTier tier, std::span<const std::byte> caps,
+    std::span<const std::string> exclude) const {
+    if (!pd_port_) throw std::runtime_error("PD port not attached");
+    return pd_port_->select_preferred_backend(tier, caps, exclude);
+}
+
+void GpuExecutionBackend::pd_abort_pending_offer(std::uint32_t, const model::PdPeerHandle& remote,
+                                                  context::StorageTier tier) {
+    if (pd_port_) pd_port_->port_abort_pending_offer(remote, tier);
+}
+
 std::vector<std::byte> GpuExecutionBackend::pd_prepare_connect_offer(
     std::uint32_t /*local_rank*/, const model::PdPeerHandle& local_peer,
-    const model::PdPeerHandle& remote_peer, context::StorageTier tier) {
+    const model::PdPeerHandle& remote_peer, context::StorageTier tier, std::string_view filter) {
     model::PdTransferPort* port = nullptr;
     {
         std::lock_guard lk(pd_mu_);
         port = pd_port_;
     }
     if (port == nullptr) { throw std::runtime_error("GpuExecutionBackend: PD port not attached"); }
-    return port->port_prepare_offer(local_peer, remote_peer, tier);
+    return port->port_prepare_offer(local_peer, remote_peer, tier, filter);
 }
 
 std::vector<std::byte> GpuExecutionBackend::pd_accept_peer(

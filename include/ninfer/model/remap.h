@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::model {
@@ -353,6 +355,14 @@ struct PdPeerHandle {
     auto operator<=>(const PdPeerHandle&) const = default;
 };
 
+struct PdHandshake {
+    std::uint32_t local_rank{};
+    PdPeerHandle local{}, remote{};
+    context::StorageTier tier{};
+    std::string backend_filter{};
+    std::vector<std::byte> blob{};
+};
+
 struct PdRankTransferJob {
     std::uint32_t dst_rank            = 0;
     PdPeerHandle remote_peer{};
@@ -380,10 +390,15 @@ enum class InboundDrainStatus : std::uint8_t {
 class PdTransferPort {
 public:
     virtual ~PdTransferPort() = default;
+    [[nodiscard]] virtual std::vector<std::byte> export_transport_caps() const = 0;
+    [[nodiscard]] virtual std::string select_preferred_backend(
+        context::StorageTier tier, std::span<const std::byte> caps,
+        std::span<const std::string> exclude = {}) const = 0;
+    virtual void port_abort_pending_offer(const PdPeerHandle&, context::StorageTier) = 0;
 
     [[nodiscard]] virtual std::vector<std::byte>
     port_prepare_offer(const PdPeerHandle& local, const PdPeerHandle& remote,
-                       context::StorageTier tier) = 0;
+                       context::StorageTier tier, std::string_view backend_filter = {}) = 0;
 
     [[nodiscard]] virtual std::vector<std::byte>
     port_accept_peer(const PdPeerHandle& local, const PdPeerHandle& remote,

@@ -68,17 +68,25 @@ struct Stage {
         return !device || lane;
     }
 
+    bool fenced = true;
+
+    bool ensure_lane(PdStagingPool::Deadline deadline) {
+        if (!lane) lane = pool->acquire_lane(deadline);
+        return bool(lane);
+    }
+
     bool drain() {
 #if NINFER_HAS_GPU
         if (lane && cudaStreamSynchronize(lane->stream) != cudaSuccess) {
             // Do not lend unfenced DMA resources to another worker.
             lane.release();
-            count = 0;
+            count  = 0;
+            fenced = false;
             return false;
         }
 #endif
         lane.reset();
-        return true;
+        return fenced;
     }
 
     ~Stage() {
@@ -113,7 +121,7 @@ bool wait_fd_ready(int fd, short events, std::chrono::steady_clock::time_point d
 
 bool send_all_bounded(int fd, const void* data, std::size_t n,
                       std::chrono::steady_clock::time_point deadline,
-                      const std::atomic<bool>& abort_flag) {
+                      const std::atomic<bool>& abort_flag, Stage* shared = nullptr) {
     const auto* p    = static_cast<const std::byte*>(data);
     std::size_t sent = 0;
     while (sent < n) {
@@ -126,6 +134,8 @@ bool send_all_bounded(int fd, const void* data, std::size_t n,
         }
         if (rc < 0 && errno == EINTR) { continue; }
         if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // Bidirectional sockets must never wait on a peer while monopolizing DMA.
+            if (shared && !shared->drain()) return false;
             if (!wait_fd_ready(fd, POLLOUT, deadline)) { return false; }
             continue;
         }
@@ -136,7 +146,7 @@ bool send_all_bounded(int fd, const void* data, std::size_t n,
 
 bool recv_all_bounded(int fd, void* data, std::size_t n,
                       std::chrono::steady_clock::time_point deadline,
-                      const std::atomic<bool>& abort_flag) {
+                      const std::atomic<bool>& abort_flag, Stage* shared = nullptr) {
     auto* p         = static_cast<std::byte*>(data);
     std::size_t got = 0;
     while (got < n) {
@@ -150,6 +160,8 @@ bool recv_all_bounded(int fd, void* data, std::size_t n,
         if (rc == 0) { return false; }
         if (errno == EINTR) { continue; }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // Bidirectional sockets must never wait on a peer while monopolizing DMA.
+            if (shared && !shared->drain()) return false;
             if (!wait_fd_ready(fd, POLLIN, deadline)) { return false; }
             continue;
         }
@@ -883,6 +895,9 @@ private:
     bool serve_one(const std::shared_ptr<InboundConn>& conn, bool& keep) {
         const int fd = conn->fd;
         Stage stage{pool_};
+#if NINFER_HAS_GPU
+        auto* shared = cfg_.pool_role == model::PdPoolRole::Bidirectional ? &stage : nullptr;
+#endif
         do {
             if (conn->abort) break;
             const auto deadline = std::chrono::steady_clock::now() +
@@ -933,6 +948,15 @@ private:
             }
             const std::uint64_t total_bytes = ok ? prefix.back() : 0U;
 
+            const bool is_dev = is_device_memory(span.kind);
+            const bool single_flat =
+                !is_dev && wops.size() == 1 &&
+                (wops[0].height == 1 || !wops[0].src_pitch || wops[0].src_pitch == wops[0].bytes);
+            // Advertise readiness only after acquiring TX resources. Otherwise two
+            // peers may hold opposite ends of different sockets in a small pool.
+            if (total_bytes && !single_flat &&
+                !stage.borrow(PdStagingPool::Direction::Tx, is_dev, deadline))
+                break;
             RespHeader rh{kTcpRespMagic, ok ? 0U : 1U, total_bytes};
             if (!send_all_bounded(fd, &rh, sizeof(rh), deadline, conn->abort)) { break; }
             if (!ok || !total_bytes) {
@@ -940,19 +964,13 @@ private:
                 break;
             }
 
-            const bool is_dev = is_device_memory(span.kind);
-            bool send_ok      = true;
-
+            bool send_ok = true;
             if (!is_dev) {
-                const bool single_flat =
-                    (wops.size() == 1U) && (wops[0].height == 1U || wops[0].src_pitch == 0U ||
-                                            wops[0].src_pitch == wops[0].bytes);
                 if (single_flat) {
                     send_ok = send_all_bounded(fd, span.data + wops[0].src_offset,
                                                static_cast<std::size_t>(total_bytes), deadline,
                                                conn->abort);
                 } else {
-                    if (!stage.borrow(PdStagingPool::Direction::Tx, false, deadline)) break;
                     std::uint64_t off = 0;
                     while (off < total_bytes && send_ok) {
                         const std::size_t clen = static_cast<std::size_t>(
@@ -969,9 +987,6 @@ private:
                 }
             } else {
 #if NINFER_HAS_GPU
-                if (!stage.borrow(PdStagingPool::Direction::Tx, true, deadline)) break;
-                auto cstream = stage.lane->stream;
-                auto& ev     = stage.lane->ev;
                 {
                     // Double-buffered GPU D2H <-> TCP send pipeline: overlap chunk k+1 D2H with
                     // chunk k send!
@@ -980,12 +995,14 @@ private:
                         std::min<std::uint64_t>(total_bytes, stage[0].bytes));
                     int cur_slot = 0;
                     if (!pack_tcp_ops_slice(span, wops, prefix, cur_off, cur_len,
-                                            stage[cur_slot].ptr, cstream) ||
-                        cudaEventRecord(ev[cur_slot], cstream) != cudaSuccess) {
+                                            stage[cur_slot].ptr, stage.lane->stream) ||
+                        cudaEventRecord(stage.lane->ev[cur_slot], stage.lane->stream) !=
+                            cudaSuccess) {
                         send_ok = false;
                     }
                     while (send_ok && cur_len > 0U) {
-                        if (cudaEventSynchronize(ev[cur_slot]) != cudaSuccess) {
+                        if (stage.lane &&
+                            cudaEventSynchronize(stage.lane->ev[cur_slot]) != cudaSuccess) {
                             send_ok = false;
                             break;
                         }
@@ -997,15 +1014,17 @@ private:
                                 : 0U;
                         const int nxt_slot = cur_slot ^ 1;
                         if (nxt_len > 0U) {
-                            if (!pack_tcp_ops_slice(span, wops, prefix, nxt_off, nxt_len,
-                                                    stage[nxt_slot].ptr, cstream) ||
-                                cudaEventRecord(ev[nxt_slot], cstream) != cudaSuccess) {
+                            if (!stage.ensure_lane(deadline) ||
+                                !pack_tcp_ops_slice(span, wops, prefix, nxt_off, nxt_len,
+                                                    stage[nxt_slot].ptr, stage.lane->stream) ||
+                                cudaEventRecord(stage.lane->ev[nxt_slot], stage.lane->stream) !=
+                                    cudaSuccess) {
                                 send_ok = false;
                                 break;
                             }
                         }
                         if (!send_all_bounded(fd, stage[cur_slot].ptr, cur_len, deadline,
-                                              conn->abort)) {
+                                              conn->abort, shared)) {
                             send_ok = false;
                             break;
                         }
@@ -1050,6 +1069,9 @@ private:
 
     void run_job(const std::shared_ptr<ClientPeerState>& st, const ClientJob& job) {
         Stage stage{pool_};
+#if NINFER_HAS_GPU
+        auto* shared = cfg_.pool_role == model::PdPoolRole::Bidirectional ? &stage : nullptr;
+#endif
         const auto t0       = std::chrono::steady_clock::now();
         const auto deadline = t0 + std::chrono::milliseconds(cfg_.transfer_timeout_ms);
         CompletedTransfer comp{};
@@ -1137,8 +1159,6 @@ private:
 #if NINFER_HAS_GPU
                 ok = stage.borrow(PdStagingPool::Direction::Rx, true, deadline);
                 if (ok) {
-                    auto cstream = stage.lane->stream;
-                    auto& ev     = stage.lane->ev;
                     // Double-buffered TCP recv <-> GPU H2D pipeline: overlap chunk k H2D with chunk
                     // k+1 recv!
                     bool slot_busy[2]{false, false};
@@ -1147,7 +1167,7 @@ private:
                     while (off < expected_bytes && ok) {
                         const int slot = static_cast<int>(chunks & 1U);
                         if (slot_busy[slot]) {
-                            if (cudaEventSynchronize(ev[slot]) != cudaSuccess) {
+                            if (cudaEventSynchronize(stage.lane->ev[slot]) != cudaSuccess) {
                                 ok = false;
                                 break;
                             }
@@ -1156,13 +1176,15 @@ private:
                         const std::size_t clen = static_cast<std::size_t>(
                             std::min<std::uint64_t>(expected_bytes - off, stage[slot].bytes));
                         if (!recv_all_bounded(st->sock_fd, stage[slot].ptr, clen, deadline,
-                                              st->stop)) {
+                                              st->stop, shared)) {
                             ok = false;
                             break;
                         }
-                        if (!unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
-                                                  stage[slot].ptr, cstream) ||
-                            cudaEventRecord(ev[slot], cstream) != cudaSuccess) {
+                        if (!stage.ensure_lane(deadline) ||
+                            !unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
+                                                  stage[slot].ptr, stage.lane->stream) ||
+                            cudaEventRecord(stage.lane->ev[slot], stage.lane->stream) !=
+                                cudaSuccess) {
                             ok = false;
                             break;
                         }

@@ -32,6 +32,7 @@ enum class ControlOp : std::uint8_t {
     PdSubmitTransfer    = 0x0A,
     PdDisconnectPeer    = 0x0B,
     PdDisconnectInbound = 0x0C,
+    PdAbortOffer        = 0x0D,
     Shutdown            = 0xFF,
 };
 
@@ -125,10 +126,14 @@ public:
     std::vector<engine::ArenaTransferResult> poll_arena_transfer_results() override;
 
     [[nodiscard]] std::optional<model::PdInstanceLayout> pd_instance_layout() const override;
+    [[nodiscard]] std::vector<std::byte> pd_transport_caps() const override;
+    [[nodiscard]] std::string pd_select_preferred_backend(
+        context::StorageTier, std::span<const std::byte>, std::span<const std::string>) const override;
+    void pd_abort_pending_offer(std::uint32_t, const model::PdPeerHandle&, context::StorageTier) override;
     [[nodiscard]] std::vector<std::byte>
     pd_prepare_connect_offer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
                              const model::PdPeerHandle& remote_peer,
-                             context::StorageTier tier) override;
+                             context::StorageTier tier, std::string_view backend_filter = {}) override;
     [[nodiscard]] std::vector<std::byte>
     pd_accept_peer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
                    const model::PdPeerHandle& remote_peer, context::StorageTier tier,
@@ -136,6 +141,9 @@ public:
     std::string pd_connect_peer(std::uint32_t local_rank, const model::PdPeerHandle& local_peer,
                                 const model::PdPeerHandle& remote_peer, context::StorageTier tier,
                                 std::span<const std::byte> server_answer) override;
+    void pd_prepare_connect_offers(std::span<model::PdHandshake>) override;
+    void pd_accept_peers(std::span<model::PdHandshake>) override;
+    void pd_connect_peers(std::span<model::PdHandshake>) override;
     [[nodiscard]] bool pd_is_peer_connected(std::uint32_t local_rank,
                                             const model::PdPeerHandle& remote_peer,
                                             context::StorageTier tier) const override;
@@ -152,6 +160,7 @@ public:
     [[nodiscard]] const model::ExecutionTopology& topology() const noexcept;
 
 private:
+    void handshake(ControlOp, std::span<model::PdHandshake>);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -36,6 +36,9 @@ struct TransferPeerKey {
     std::uint64_t incarnation_epoch = 0;
     std::uint32_t global_rank       = 0;
 
+    // Separate windows can be negotiated concurrently for the same pair of ranks.
+    context::StorageTier tier = context::StorageTier::Device;
+
     auto operator<=>(const TransferPeerKey&) const = default;
 };
 
@@ -113,6 +116,8 @@ public:
     register_arena(MemorySpan span, Hash128 kv_abi_fingerprint)        = 0;
     virtual void unregister_arena(TransferWindowHandle handle) noexcept = 0;
 
+    [[nodiscard]] virtual std::vector<std::byte> export_capability_summary() const { return {}; }
+    virtual void abort_pending_offer(const TransferPeerKey&) {}
     virtual void prepare_pools(int, PdStagingPool*) {}
     [[nodiscard]] virtual std::size_t reserved_host_bytes() const noexcept { return 0; }
     virtual void configure(const PdTransferConfig& /*cfg*/) {}
@@ -244,10 +249,18 @@ public:
 
     [[nodiscard]] std::vector<std::string> active_backends(context::StorageTier tier) const;
 
+    [[nodiscard]] std::vector<std::byte> export_transport_caps() const override;
+    [[nodiscard]] std::string select_preferred_backend(
+        context::StorageTier tier, std::span<const std::byte> caps,
+        std::span<const std::string> exclude = {}) const override;
+    void abort_pending_offer(const TransferPeerKey& remote, context::StorageTier tier) noexcept;
+    void port_abort_pending_offer(const model::PdPeerHandle&, context::StorageTier) override;
+
     // 1-RTT client offer -> server accept -> client connect handshake.
     [[nodiscard]] std::vector<std::byte>
     prepare_connect_offer(const TransferPeerKey& local, const TransferPeerKey& remote,
-                          context::StorageTier tier, TransferQoS qos = {});
+                          context::StorageTier tier, TransferQoS qos = {},
+                          std::string_view backend_filter = {});
 
     [[nodiscard]] std::vector<std::byte>
     accept_peer(const TransferPeerKey& local, const TransferPeerKey& remote,
@@ -280,7 +293,7 @@ public:
     // model::PdTransferPort overrides (narrow L2/L4 adapter).
     [[nodiscard]] std::vector<std::byte>
     port_prepare_offer(const model::PdPeerHandle& local, const model::PdPeerHandle& remote,
-                       context::StorageTier tier) override;
+                       context::StorageTier tier, std::string_view backend_filter = {}) override;
     [[nodiscard]] std::vector<std::byte>
     port_accept_peer(const model::PdPeerHandle& local, const model::PdPeerHandle& remote,
                      context::StorageTier tier, std::span<const std::byte> client_offer) override;

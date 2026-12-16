@@ -1,3 +1,4 @@
+#include "ninfer/engine/scheduler.h"
 #include "ninfer/media/acquire.h"
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/runtime.h"
@@ -776,6 +777,55 @@ TEST_CASE("EngineCore Speculative 4-stage + real XGrammar JSON Schema rolls back
     CHECK(engine.context_store(0).sequence_count() == 0);
     CHECK(engine.context_store(0).capacity().device.pinned_bytes == 0);
     CHECK(engine.context_store(0).capacity().device.retiring_bytes == 0);
+}
+
+TEST_CASE("Speculation recovers from a zero budget and large batches keep full width") {
+    SchedulerPolicy policy{};
+    auto& spec                = policy.speculative;
+    spec.enabled              = true;
+    spec.max_draft_tokens     = 4;
+    spec.ewma_alpha           = 1.0;
+    spec.probe_interval_steps = 3;
+    AdaptiveSpecState state{};
+    state.reset(spec.max_draft_tokens);
+    for (int i = 0; i < 4; ++i) state.observe(state.current_budget, 0, spec);
+    REQUIRE(state.current_budget == 0);
+    state.observe_non_spec_step(spec);
+    state.observe_non_spec_step(spec);
+    CHECK(state.current_budget == 0);
+    state.observe_non_spec_step(spec);
+    CHECK(state.current_budget > 0);
+    for (int i = 0; i < 4; ++i) state.observe(1, 1, spec);
+    CHECK(state.current_budget == 4);
+    spec.max_accept_to_shrink = -1.0;
+    for (int i = 0; i < 4; ++i) state.observe(1, 0, spec);
+    CHECK(state.current_budget == 4);
+
+    spec.max_accept_to_shrink = 0.2;
+    ModelSpec model{};
+    model.max_batch_size   = 8;
+    model.max_draft_tokens = 4;
+    for (auto rows : {4U, 5U}) {
+        std::vector<SchedulableSeq> active(rows);
+        for (unsigned i = 0; i < rows; ++i) {
+            active[i].request_id        = i + 1;
+            active[i].is_decode_ready   = true;
+            active[i].max_output_tokens = i == 0 ? 2U : 32U;
+            active[i].draft_budget      = 0;
+            active[i].max_draft_budget  = i == 1 ? 0U : 4U;
+        }
+        const auto offer = StepScheduler(policy).build_offer(0, 1, ServingRole::Unified, false,
+                                                             false, active, model, 0);
+        auto env =
+            DomainPlanner().plan_step(1, 0, std::span{&offer, 1}, model, policy, 0, 0, false);
+        REQUIRE(env.has_value());
+        const auto& cmd = env->replica_commands.front();
+        REQUIRE(cmd.work.size() == rows);
+        CHECK(cmd.verify_width == (rows == 4 ? 1 : 5));
+        CHECK(cmd.work.front().draft_budget == (rows == 4 ? 0 : 1));
+        CHECK(cmd.work[1].draft_budget == 0);
+        CHECK(cmd.work.back().draft_budget == (rows == 4 ? 0 : 4));
+    }
 }
 
 TEST_CASE("Grammar rejection is distinguished from a fully approved speculative prefix") {

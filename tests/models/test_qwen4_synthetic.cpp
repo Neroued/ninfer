@@ -772,18 +772,14 @@ void check_ple_embedding(DeviceContext& dev, ple::PleDriver& driver, const Tenso
     PinnedHostBuffer actual(reference.bytes()), expected(reference.bytes());
     const auto compute = dev.compute_view();
     ExecutionGraph graph;
-    const auto read = [&] {
-        copy_bytes_async(actual.span(), view.embedding.const_memory_span(), compute);
-    };
     if (replay) {
-        graph.capture(compute, [&] {
-            view.ready_event->wait_external(compute);
-            read();
-        });
+        const auto fixed = driver.stage_for_compute(view, compute);
+        graph.capture(compute,
+                      [&] { copy_bytes_async(actual.span(), fixed.const_memory_span(), compute); });
         graph.launch(compute);
     } else {
         view.ready_event->wait(compute);
-        read();
+        copy_bytes_async(actual.span(), view.embedding.const_memory_span(), compute);
     }
     driver.mark_consumed(key, compute);
     wait_for_ple(driver, [&] { return driver.is_retired(key); });
@@ -864,8 +860,8 @@ TEST_CASE(
                     CHECK_FALSE(driver->try_consume(23).has_value());
                     driver->append_device_tokens(23, tokens.slice(0, 2, 2), 2, compute);
                 }
-                check_ple_embedding(dev, *driver, ref, 23);
-                check_ple_embedding(dev, *driver, ref, 9);
+                check_ple_embedding(dev, *driver, ref, 23, true);
+                check_ple_embedding(dev, *driver, ref, 9, true);
             }
         }
         d_counts.copy_from_host(offsets.data(), sizeof(offsets));
@@ -980,7 +976,18 @@ TEST_CASE("Qwen4 PLE lookahead claims exact Host and Disk windows and retires st
             auto view = driver->try_consume(2);
             REQUIRE(view.has_value());
             CHECK(view->ready_event == nullptr);
+            const auto* fixed = view->embedding.data;
             driver->mark_consumed(2, dev.compute_view());
+            wait_for_ple(*driver, [&] { return driver->is_retired(2); });
+            for (auto key : {3U, 4U}) {
+                REQUIRE(driver->begin_batched(key, 1, 6, tails, row.input_tokens, false, {},
+                                              dev.compute_view()));
+                const auto next = driver->try_consume(key);
+                REQUIRE(next.has_value());
+                CHECK(next->embedding.data == fixed);
+                driver->mark_consumed(key, dev.compute_view());
+                wait_for_ple(*driver, [&] { return driver->is_retired(key); });
+            }
         }
         driver->drain();
         CHECK_FALSE(driver->unrecoverable_error());
@@ -3601,10 +3608,27 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
             di.grammar_mask[77U / 32U] = (1U << (77U % 32U));
             db.inputs.push_back(std::move(di));
 
+            const auto hits = inst->graph_body_hits();
+            const auto misses = inst->graph_body_misses();
             const auto gout = run_backend_step_blocking(backend, dec, &db);
             REQUIRE(gout.size() == 1U);
             REQUIRE(gout[0].generated_tokens.size() == 1U);
             CHECK(gout[0].generated_tokens[0] == 77);
+            if (ple_mode == model::PlePlacement::Host) {
+                CHECK(inst->graph_body_hits() == hits + 1);
+                dec.step_id = 201U;
+                dec.split_head_decision = false;
+                auto& row = dec.work.front();
+                row.has_grammar_mask = false;
+                row.sampling.return_logprobs = true;
+                row.sampling.top_logprobs = 5U;
+                const auto cold = run_backend_step_blocking(backend, dec);
+                REQUIRE(cold.size() == 1U);
+                REQUIRE(cold.front().token_logprobs.size() == 1U);
+                CHECK(cold.front().token_logprobs.front().top_logprobs.size() == 5U);
+                CHECK(inst->graph_body_hits() == hits + 2);
+                CHECK(inst->graph_body_misses() == misses);
+            }
         }
 
         // 4. Mid-flight InProgress cancel / teardown safety (for Host/Disk PLE).

@@ -603,6 +603,121 @@ TEST_CASE("Zone 3 stripes each resident track after applying its logical window"
     CHECK(max_feasible_blocks(22U * MiB, schema, 1U, 0U) == 6U);
 }
 
+TEST_CASE("Decode buckets cover every requested maximum and sparse verify rounds up") {
+    using namespace models::common;
+    const std::vector<std::uint32_t> grid{1,  2,  4,  6,   8,   12,  16,  24,  32,  40,  48,
+                                          56, 64, 96, 128, 192, 256, 384, 512, 768, 1024};
+    for (auto max : {0U, 1U, 4U, 6U, 8U, 16U, 64U, 256U, 300U, 1024U}) {
+        CAPTURE(max);
+        auto expected = grid;
+        std::erase_if(expected, [&](auto bucket) { return bucket > max; });
+        if (max == 300U) expected.push_back(max);
+        CHECK(make_fine_graph_buckets(max) == expected);
+    }
+    CHECK(make_offload_graph_buckets(9) == std::vector<std::uint32_t>{1, 2, 4, 8, 9});
+
+    struct Case {
+        std::uint32_t budget;
+        std::vector<std::uint32_t> small, large;
+    };
+
+    for (const auto& c : std::vector<Case>{
+             {0, {}, {}}, {1, {2}, {2}}, {2, {3}, {3}}, {4, {3, 5}, {5}}, {7, {4, 8}, {8}}}) {
+        for (auto bucket : {1U, 4U, 6U, 64U}) {
+            CAPTURE(c.budget);
+            CAPTURE(bucket);
+            const auto& widths = bucket <= 4U ? c.small : c.large;
+            CHECK(planned_spec_verify_widths(bucket, c.budget) == widths);
+            CHECK(select_graph_verify_width(1, bucket, c.budget) == 1);
+            for (auto req = 2U; req <= c.budget + 1U; ++req) {
+                CHECK(select_graph_verify_width(req, bucket, c.budget) ==
+                      *std::ranges::lower_bound(widths, req));
+            }
+        }
+    }
+}
+
+TEST_CASE("Limited executable budgets retain the full grid with eager light heads") {
+    using namespace models::common;
+    DeviceProperties device{};
+    device.max_graph_executables      = 120;
+    device.prefer_eager_light_heads   = true;
+    device.min_graph_executable_bytes = 4 * MiB;
+    model::ModelLoadOptions cfg{};
+    const auto topo = model::build_topology(cfg.parallel);
+    for (const auto [batch, drafts, graphs] :
+         {std::array{64U, 0U, 13U}, std::array{64U, 4U, 45U}, std::array{256U, 4U, 57U}}) {
+        cfg.max_batch_size = batch;
+        cfg.speculative    = drafts ? model::SpeculativeKind::Mtp : model::SpeculativeKind::None;
+        cfg.draft_tokens   = drafts;
+        const auto buckets = select_qwen35_graph_buckets(cfg, topo, 40, device);
+        CHECK(buckets == make_fine_graph_buckets(batch));
+        const GraphCaptureInputs in{cfg, topo, 40, true, buckets, device};
+        for (const auto& plan :
+             {plan_qwen35_graphs(in), plan_qwen4_graphs(in, model::PlePlacement::Device, false)}) {
+            CHECK(total_planned_graphs(plan.memory) == graphs);
+            CHECK(estimate_graph_driver_reserve(plan.memory) ==
+                  graphs * device.min_graph_executable_bytes);
+            CHECK_FALSE(plan.warmup_extra_heads);
+        }
+    }
+    GraphCaptureMemorySpec mixed{true, 100, 1, 1, 1, 1, 4 * MiB};
+    CHECK(estimate_graph_driver_reserve(mixed) == 18 * MiB);
+}
+
+TEST_CASE("Inline and asynchronous embedding graph costs match the execution paths") {
+    using namespace models::common;
+    model::ModelLoadOptions cfg{};
+    const auto topo = model::build_topology(cfg.parallel);
+
+    struct Case {
+        model::PlePlacement placement;
+        std::uint32_t batch, drafts;
+        bool eager;
+        std::uint32_t heavy, light;
+    };
+    using enum model::PlePlacement;
+    for (const Case& c : {Case{Host, 8, 0, false, 15, 0}, Case{Host, 16, 7, false, 41, 30},
+                          Case{Disk, 8, 0, false, 10, 10}, Case{Host, 65, 0, false, 41, 2},
+                          Case{Host, 8, 0, true, 5, 0}, Case{Disk, 16, 7, true, 34, 10}}) {
+        cfg.max_batch_size = c.batch;
+        cfg.draft_tokens   = c.drafts;
+        cfg.speculative = c.drafts ? model::SpeculativeKind::DFlash : model::SpeculativeKind::None;
+        DeviceProperties device{};
+        device.prefer_eager_light_heads = c.eager;
+        const auto buckets = select_qwen4_graph_buckets(cfg, topo, 40, device, c.placement, true);
+        const auto plan =
+            plan_qwen4_graphs({cfg, topo, 40, true, buckets, device}, c.placement, true);
+        CHECK(plan.memory.full_trunk_graphs == c.heavy);
+        CHECK(plan.memory.lightweight_head_graphs == c.light);
+    }
+}
+
+TEST_CASE("Automatic arena calibration uses the worst rank, retains the floor and retries once") {
+    using namespace models::common;
+    model::ModelLoadOptions cfg{};
+    const auto single = model::build_topology(cfg.parallel);
+    CHECK(calibrated_zone3_bytes(cfg, single, GiB, 128 * MiB, 64 * MiB, false) == GiB);
+    const auto reduced = calibrated_zone3_bytes(cfg, single, GiB, 128 * MiB, 64 * MiB + 1, false);
+    CHECK(reduced == 894 * MiB);
+    CHECK(calibrated_zone3_bytes(cfg, single, reduced, 128 * MiB, 128 * MiB, true) == reduced);
+    CHECK_THROWS_AS((void)calibrated_zone3_bytes(cfg, single, GiB, 896 * MiB, 64 * MiB + 1, false),
+                    std::runtime_error);
+    cfg.parallel.tp_size = 2;
+    const auto pair      = model::build_topology(cfg.parallel);
+    std::vector<std::byte> peer;
+    cfg.endpoint_exchange = [&](auto, auto, auto, std::span<const std::byte> payload, auto) {
+        std::vector<std::byte> self(payload.begin(), payload.end());
+        if (peer.empty()) peer = self;
+        return std::vector{self, peer};
+    };
+    CHECK(calibrated_zone3_bytes(cfg, pair, GiB, 128 * MiB, 100 * MiB, false) == 860 * MiB);
+    cfg.rank = 1;
+    CHECK(calibrated_zone3_bytes(cfg, pair, GiB, 128 * MiB, 0, false) == 860 * MiB);
+    cfg.memory.kv_cache_budget = GiB;
+    CHECK(calibrated_zone3_bytes(cfg, pair, GiB, 128 * MiB, 200 * MiB, false) == GiB);
+}
+
 TEST_CASE("Graph plans reserve each reachable batched decode/verify variant before sizing Zone 3") {
     using namespace models::common;
     model::ModelLoadOptions cfg{};

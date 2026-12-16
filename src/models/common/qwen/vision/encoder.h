@@ -12,7 +12,10 @@
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/activation_packet.h"
 
+#include <array>
 #include <cstddef>
+#include <span>
+#include <utility>
 #include <cstdint>
 #include <vector>
 
@@ -63,6 +66,28 @@ void register_vision_weight_specs(const artifact::Reader& reader, const VisionCo
                                                 const common::ParallelWeightLoader& loader,
                                                 const VisionConfig& cfg);
 
+// Single producer. A slot can be reused as soon as the last DMA has read it.
+class VisionStagingRing {
+public:
+    static constexpr std::size_t kSlots = 2;
+
+    VisionStagingRing(const DeviceContext& ctx, std::size_t slot_bytes);
+    [[nodiscard]] std::size_t slot_bytes() const noexcept { return slot_bytes_; }
+    [[nodiscard]] std::pair<std::size_t, MemorySpan> acquire_slot();
+    void mark_slot_recorded(std::size_t idx, const ExecutionView& exec);
+    void upload_bytes(MemorySpan dst_dev, const void* src, std::size_t bytes,
+                      const ExecutionView& exec);
+    void upload_spans(MemorySpan dst_dev, std::span<const ConstMemorySpan> spans,
+                      const ExecutionView& exec);
+
+private:
+    std::array<PinnedHostBuffer, kSlots> slots_;
+    std::array<CompletionEvent, kSlots> events_;
+    std::array<bool, kSlots> in_use_{};
+    std::size_t next_slot_ = 0;
+    std::size_t slot_bytes_;
+};
+
 // 100% platform-agnostic Qwen3.5 27-layer ViT + Spatial Merger encoder using Wave 1 & Wave 2.1 ops.
 class QwenVisionEncoder {
 public:
@@ -70,15 +95,13 @@ public:
 
     [[nodiscard]] std::size_t workspace_bytes(std::uint32_t max_features) const;
 
-    // Required pinned host staging bytes for zero-sync async H2D uploads in `encode()`.
+    // Slot size for a single packed upload. Smaller slots stream the inputs in chunks.
     [[nodiscard]] std::size_t staging_bytes(std::uint32_t max_patches,
                                             std::uint32_t max_segments = 1) const noexcept;
 
     // Encodes one VisionEncoderBatch into Device BF16 `output` [output_hidden_size, batch.features].
-    // Uses `workspace` (>= workspace_bytes(batch.features)) and `pinned_staging`
-    // (MemoryKind::HostPinned with >= staging_bytes(batch.patches, segs)) for 100% async H2D.
     void encode(const VisionEncoderBatch& batch, Tensor& output, WorkspaceArena& workspace,
-                MemorySpan pinned_staging, const ExecutionView& exec) const;
+                VisionStagingRing& ring, const ExecutionView& exec) const;
 
     [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
 

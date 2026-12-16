@@ -254,6 +254,52 @@ namespace {
 std::size_t align_up_sz(std::size_t n, std::size_t a) noexcept { return (n + a - 1U) & ~(a - 1U); }
 } // namespace
 
+VisionStagingRing::VisionStagingRing(const DeviceContext& ctx, std::size_t slot_bytes)
+    : slot_bytes_(slot_bytes) {
+    if (slot_bytes == 0) { throw std::invalid_argument("Vision staging requires nonempty slots"); }
+    for (std::size_t i = 0; i < kSlots; ++i) {
+        slots_[i] = PinnedHostBuffer(slot_bytes);
+        events_[i] = CompletionEvent(ctx);
+    }
+}
+
+std::pair<std::size_t, MemorySpan> VisionStagingRing::acquire_slot() {
+    const auto idx = next_slot_;
+    next_slot_ ^= 1U;
+    if (in_use_[idx]) {
+        events_[idx].synchronize();
+        in_use_[idx] = false;
+    }
+    return {idx, slots_[idx].span()};
+}
+
+void VisionStagingRing::mark_slot_recorded(std::size_t idx, const ExecutionView& exec) {
+    events_[idx].record(exec);
+    in_use_[idx] = true;
+}
+
+void VisionStagingRing::upload_bytes(MemorySpan dst_dev, const void* src, std::size_t bytes,
+                                     const ExecutionView& exec) {
+    const auto* data = static_cast<const std::byte*>(src);
+    for (std::size_t offset = 0; offset < bytes;) {
+        const auto [idx, slot] = acquire_slot();
+        const auto n = std::min(slot_bytes_, bytes - offset);
+        std::memcpy(slot.data, data + offset, n);
+        copy_bytes_async(dst_dev.subspan(offset, n), slot.subspan(0, n), exec);
+        mark_slot_recorded(idx, exec);
+        offset += n;
+    }
+}
+
+void VisionStagingRing::upload_spans(MemorySpan dst_dev, std::span<const ConstMemorySpan> spans,
+                                     const ExecutionView& exec) {
+    std::size_t offset = 0;
+    for (const auto& span : spans) {
+        upload_bytes(dst_dev.subspan(offset, span.bytes), span.data, span.bytes, exec);
+        offset += span.bytes;
+    }
+}
+
 std::size_t QwenVisionEncoder::staging_bytes(std::uint32_t max_patches,
                                              std::uint32_t max_segments) const noexcept {
     if (max_patches == 0U) { return 256U; }
@@ -270,7 +316,7 @@ std::size_t QwenVisionEncoder::staging_bytes(std::uint32_t max_patches,
 }
 
 void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
-                               WorkspaceArena& workspace, MemorySpan pinned_staging,
+                               WorkspaceArena& workspace, VisionStagingRing& ring,
                                const ExecutionView& exec) const {
     if (batch.features == 0 || batch.patches == 0 || batch.cu_seqlens.size() < 2) {
         throw std::invalid_argument("QwenVisionEncoder::encode: empty batch");
@@ -291,53 +337,12 @@ void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
     }
     const std::size_t req_staging =
         staging_bytes(batch.patches, static_cast<std::uint32_t>(n_segs));
-    if (pinned_staging.kind != MemoryKind::HostPinned || pinned_staging.data == nullptr ||
-        pinned_staging.bytes < req_staging) {
-        throw std::invalid_argument("QwenVisionEncoder::encode: pinned_staging must be HostPinned with >= staging_bytes()");
+    const auto patch_bytes = static_cast<std::size_t>(patches) * PW * sizeof(std::uint16_t);
+    std::size_t total_bytes = 0;
+    for (const auto& sp : batch.patch_spans) { total_bytes += sp.bytes; }
+    if (total_bytes != patch_bytes) {
+        throw std::invalid_argument("Vision patch byte count mismatch");
     }
-    const std::size_t expected_patch_elems =
-        static_cast<std::size_t>(patches) * static_cast<std::size_t>(PW);
-    std::size_t total_patch_elems = 0U;
-    for (const auto& sp : batch.patch_spans) { total_patch_elems += sp.size(); }
-    if (total_patch_elems != expected_patch_elems) {
-        throw std::invalid_argument("QwenVisionEncoder::encode: patch_spans element count mismatch");
-    }
-
-    // Pack all host inputs into caller's per-flight-slot HostPinned staging (zero sync H2D).
-    auto* pbase     = pinned_staging.data;
-    std::size_t cur = 0U;
-    auto stage_raw  = [&](const void* src, std::size_t bytes) -> ConstMemorySpan {
-        cur                   = align_up_sz(cur, 64U);
-        const std::size_t off = cur;
-        if (bytes > 0U) { std::memcpy(pbase + off, src, bytes); }
-        cur += bytes;
-        return ConstMemorySpan{pbase + off, bytes, MemoryKind::HostPinned, pinned_staging.device_id};
-    };
-    const std::size_t pos_bytes =
-        static_cast<std::size_t>(patches) * 2U * sizeof(std::int32_t);
-    const std::size_t cu_bytes =
-        static_cast<std::size_t>(n_segs + 1) * sizeof(std::int32_t);
-    const std::size_t patch_bytes = expected_patch_elems * sizeof(std::uint16_t);
-    const std::size_t pidx_bytes  = static_cast<std::size_t>(patches) * 4U * sizeof(std::int32_t);
-    const std::size_t pwgt_bytes  = static_cast<std::size_t>(patches) * 4U * sizeof(float);
-
-    const ConstMemorySpan s_pos = stage_raw(batch.positions.data(), pos_bytes);
-    const ConstMemorySpan s_cu  = stage_raw(batch.cu_seqlens.data(), cu_bytes);
-    cur                         = align_up_sz(cur, 64U);
-    const std::size_t patch_off = cur;
-    std::byte* patch_dst        = pbase + patch_off;
-    for (const auto& sp : batch.patch_spans) {
-        const std::size_t b = sp.size() * sizeof(std::uint16_t);
-        if (b > 0U) {
-            std::memcpy(patch_dst, sp.data(), b);
-            patch_dst += b;
-        }
-    }
-    cur += patch_bytes;
-    const ConstMemorySpan s_patch{pbase + patch_off, patch_bytes, MemoryKind::HostPinned,
-                                  pinned_staging.device_id};
-    const ConstMemorySpan s_pidx = stage_raw(batch.position_indices.data(), pidx_bytes);
-    const ConstMemorySpan s_pwgt = stage_raw(batch.position_weights.data(), pwgt_bytes);
 
     const std::int32_t seg_len0 = batch.cu_seqlens[1] - batch.cu_seqlens[0];
     bool equal_segments         = true;
@@ -353,18 +358,49 @@ void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
     Tensor position_ids = workspace.alloc_tensor(DType::I32, {patches, 2});
     Tensor cu_seqlens   = workspace.alloc_tensor(DType::I32, {n_segs + 1});
 
-    copy_bytes_async(position_ids.memory_span(), s_pos, exec);
-    copy_bytes_async(cu_seqlens.memory_span(), s_cu, exec);
-
     // 1. Patch embedding + bias + 2D bilinear position embedding
     {
         auto stem_scope     = workspace.scope();
         Tensor patch_bf16   = workspace.alloc_tensor(DType::BF16, {PW, patches});
         Tensor pos_indices  = workspace.alloc_tensor(DType::I32, {4, patches});
         Tensor pos_weights  = workspace.alloc_tensor(DType::FP32, {4, patches});
-        copy_bytes_async(patch_bf16.memory_span(), s_patch, exec);
-        copy_bytes_async(pos_indices.memory_span(), s_pidx, exec);
-        copy_bytes_async(pos_weights.memory_span(), s_pwgt, exec);
+        if (req_staging <= ring.slot_bytes()) {
+            auto [idx, slot] = ring.acquire_slot();
+            std::size_t cur = 0;
+            auto pack = [&](std::size_t bytes) {
+                const auto off = align_up_sz(cur, 64U);
+                cur = off + bytes;
+                return slot.subspan(off, bytes);
+            };
+            auto stage = [&](const void* src, std::size_t bytes) {
+                auto span = pack(bytes);
+                std::memcpy(span.data, src, bytes);
+                return span;
+            };
+            const auto pos = stage(batch.positions.data(), position_ids.bytes());
+            const auto cu = stage(batch.cu_seqlens.data(), cu_seqlens.bytes());
+            const auto patch = pack(patch_bf16.bytes());
+            auto* dst = patch.data;
+            for (const auto& sp : batch.patch_spans) {
+                if (sp.empty()) { continue; }
+                std::memcpy(dst, sp.data, sp.bytes);
+                dst += sp.bytes;
+            }
+            const auto indices = stage(batch.position_indices.data(), pos_indices.bytes());
+            const auto weights = stage(batch.position_weights.data(), pos_weights.bytes());
+            copy_bytes_async(position_ids.memory_span(), pos, exec);
+            copy_bytes_async(cu_seqlens.memory_span(), cu, exec);
+            copy_bytes_async(patch_bf16.memory_span(), patch, exec);
+            copy_bytes_async(pos_indices.memory_span(), indices, exec);
+            copy_bytes_async(pos_weights.memory_span(), weights, exec);
+            ring.mark_slot_recorded(idx, exec);
+        } else {
+            ring.upload_bytes(position_ids.memory_span(), batch.positions.data(), position_ids.bytes(), exec);
+            ring.upload_bytes(cu_seqlens.memory_span(), batch.cu_seqlens.data(), cu_seqlens.bytes(), exec);
+            ring.upload_spans(patch_bf16.memory_span(), batch.patch_spans, exec);
+            ring.upload_bytes(pos_indices.memory_span(), batch.position_indices.data(), pos_indices.bytes(), exec);
+            ring.upload_bytes(pos_weights.memory_span(), batch.position_weights.data(), pos_weights.bytes(), exec);
+        }
 
         const std::size_t ws_sz = std::max<std::size_t>(
             256, ops::linear_workspace_capacity_bytes(

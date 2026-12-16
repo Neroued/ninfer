@@ -2588,7 +2588,7 @@ struct SignedVision {
         a.vision_output_dev          = DeviceBuffer(0, 4096);
         a.vision_output_pool.emplace(vision::VisionOutputPoolConfig{1024, 1, 4},
                                      a.vision_output_dev.span());
-        a.slot_vision_staging_pinned.resize(a.max_flight_slots);
+        a.vision_staging_ring.emplace(a.dev_ctx, a.vision_encoder->staging_bytes(8));
 
         std::vector<VisionHostEntry> entries;
         for (int row = 0; row < 2; ++row) {

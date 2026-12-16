@@ -55,12 +55,13 @@ public:
     // The producer owns the encoder and borrows pool storage. Other ranks receive features.
     Qwen4VisionRunner(const Qwen4Config& cfg, const Qwen4Weights& weights, VisionItemStore store,
                       const model::RankIdentity& rank, vision::VisionOutputPool* pool,
+                      qwen::vision::VisionStagingRing* ring,
                       comm::CollectiveGroup* tp = nullptr, comm::CollectiveGroup* pcp = nullptr);
 
     // Use one ordered stream per pool. Keep the flight slot's staging and workspace alive
     // until the stream has consumed the returned views. Rows are in ragged token order.
     [[nodiscard]] Qwen4VisionChunk prepare(std::span<const model::SequenceStepWork> rows,
-                                           PinnedHostBuffer& staging, WorkspaceArena& workspace,
+                                           MemorySpan column_staging, WorkspaceArena& workspace,
                                            const ExecutionView& exec);
     [[nodiscard]] std::size_t workspace_bytes(std::uint32_t max_unit_features,
                                               std::uint32_t max_tokens) const;
@@ -70,6 +71,7 @@ private:
     VisionItemStore store_;
     std::optional<qwen::vision::QwenVisionEncoder> encoder_;
     vision::VisionOutputPool* pool_;
+    qwen::vision::VisionStagingRing* ring_;
     comm::CollectiveGroup* tp_;
     comm::CollectiveGroup* pcp_;
 };

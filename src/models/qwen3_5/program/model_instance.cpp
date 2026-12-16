@@ -325,26 +325,14 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
             dummy.patches_bf16.assign(
                 static_cast<std::size_t>(patches) * dummy.features_per_patch, 0U);
             const auto vb               = qwen::vision::build_unit_encoder_batch(dummy, 0U, vcfg);
-            const std::size_t req_stage = vision_encoder->staging_bytes(vb.patches, 1U);
-            if (slot_vision_staging_pinned.empty() ||
-                slot_vision_staging_pinned[0].size() < req_stage) {
-                if (slot_vision_staging_pinned.empty()) {
-                    slot_vision_staging_pinned.emplace_back(req_stage);
-                } else {
-                    slot_vision_staging_pinned[0] = PinnedHostBuffer(req_stage);
-                }
-            }
             auto vsc         = ws_arena.scope();
             Tensor dummy_out = ws_arena.alloc_tensor(
                 DType::BF16,
                 {static_cast<std::int32_t>(model_cfg.text.hidden_size), static_cast<std::int32_t>(feats)});
-            vision_encoder->encode(
-                vb, dummy_out, ws_arena,
-                slot_vision_staging_pinned[0].span().subspan(0U, req_stage),
-                dev_ctx.compute_view());
-            // The next shape reuses the same pinned upload buffer.
-            dev_ctx.synchronize(StreamDomain::Compute);
+            vision_encoder->encode(vb, dummy_out, ws_arena, *vision_staging_ring,
+                                   dev_ctx.compute_view());
         }
+        dev_ctx.synchronize(StreamDomain::Compute);
         report.vision_ms = ms_since(t0);
     }
 

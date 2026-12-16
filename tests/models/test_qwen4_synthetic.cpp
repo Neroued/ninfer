@@ -1761,16 +1761,17 @@ TEST_CASE(
             vit.merger_fc2_bias             = bias(256, 1.F);
             DeviceBuffer backing(0, 4 * 256 * 2);
             models::vision::VisionOutputPool pool({256 * 2, 2, 2}, backing.span());
-            Qwen4VisionRunner runner(cfg, w, store, {}, &pool);
+            models::qwen::vision::VisionStagingRing ring(dev, 4096);
+            Qwen4VisionRunner runner(cfg, w, store, {}, &pool, &ring);
             DeviceBuffer storage(0, runner.workspace_bytes(4, 4)), embeddings(0, 4 * 256 * 2);
             WorkspaceArena ws(storage.span());
-            PinnedHostBuffer staging;
+            PinnedHostBuffer staging(8 * sizeof(int));
             row.multimodal_slices = result.slices;
             row.input_tokens.assign(result.expanded_tokens.begin(),
                                     result.expanded_tokens.begin() + 4);
             row.token_offset                           = 0;
             row.multimodal_slices.front().media_handle = 0;
-            CHECK_THROWS_AS((void)runner.prepare({&row, 1}, staging, ws, exec), std::runtime_error);
+            CHECK_THROWS_AS((void)runner.prepare({&row, 1}, staging.span(), ws, exec), std::runtime_error);
             dev.synchronize(StreamDomain::Compute);
             ws.reset();
             CHECK(pool.stats().free_blocks == 2);
@@ -1779,7 +1780,7 @@ TEST_CASE(
                 row.token_offset = 4 * chunk;
                 row.input_tokens.assign(result.expanded_tokens.begin() + row.token_offset,
                                         result.expanded_tokens.begin() + row.token_offset + 4);
-                auto output    = runner.prepare({&row, 1}, staging, ws, exec);
+                auto output    = runner.prepare({&row, 1}, staging.span(), ws, exec);
                 const int col  = chunk == 0 ? 2 : 0;
                 const int pair = chunk == 0 ? 1 : 0;
                 CHECK(q4_download<int>(output.main.columns.const_memory_span(), exec) ==

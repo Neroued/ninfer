@@ -556,15 +556,11 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
             vision_output_dev.span());
 
         const std::uint32_t m2 = vcfg_m.spatial_merge_size * vcfg_m.spatial_merge_size;
-        const std::uint32_t init_stage_feats =
-            std::max<std::uint32_t>(1U, std::min<std::uint32_t>(vision_pool_plan.max_unit_features, 1024U));
-        const std::size_t init_stage_bytes =
-            vision_encoder->staging_bytes(init_stage_feats * m2, 1U);
-        slot_vision_staging_pinned.reserve(max_flight_slots);
-        for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
-            slot_vision_staging_pinned.emplace_back(init_stage_bytes);
-            mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, init_stage_bytes);
-        }
+        const auto init_stage_feats = std::clamp(vision_pool_plan.max_unit_features, 1U, 1024U);
+        const auto vision_slot_bytes = vision_encoder->staging_bytes(init_stage_feats * m2, 1U);
+        vision_staging_ring.emplace(dev_ctx, vision_slot_bytes);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                       qwen::vision::VisionStagingRing::kSlots * vision_slot_bytes);
 
         ws_bytes = align_up(std::max(llm_ws_bytes, vision_pool_plan.workspace_bytes), 256U);
     }

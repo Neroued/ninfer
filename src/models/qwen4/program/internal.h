@@ -307,8 +307,9 @@ struct Qwen4InstanceState {
     vision::VisionPoolPlan vision_pool_plan{};
     DeviceBuffer vision_output_dev;
     std::optional<vision::VisionOutputPool> vision_output_pool;
+    std::optional<qwen::vision::VisionStagingRing> vision_staging_ring;
     std::unique_ptr<Qwen4VisionRunner> vision_runner;
-    std::vector<PinnedHostBuffer> slot_vision_staging_pinned;
+    std::vector<PinnedHostBuffer> slot_vision_cols_pinned;
     common::DecodeGraphSuite graph_suite;
 
     std::uint32_t max_flight_slots = 4U;

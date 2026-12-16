@@ -269,7 +269,9 @@ build_unit_encoder_batch(const PreparedVisionItem& item, std::uint32_t temporal_
     }
 
     VisionEncoderBatch out{};
-    out.patch_spans.emplace_back(item.patches_bf16.data() + src_off, src_cnt);
+    out.patch_spans.push_back({
+        reinterpret_cast<const std::byte*>(item.patches_bf16.data() + src_off),
+        src_cnt * sizeof(std::uint16_t), MemoryKind::Cpu, -1});
     out.positions.resize(static_cast<std::size_t>(fp) * 2U);
     out.position_indices.reserve(static_cast<std::size_t>(fp) * 4U);
     out.position_weights.reserve(static_cast<std::size_t>(fp) * 4U);
@@ -355,7 +357,9 @@ build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionCon
                 static_cast<std::size_t>(t) * frame_patches * item.features_per_patch;
             const std::size_t src_cnt =
                 static_cast<std::size_t>(frame_patches) * item.features_per_patch;
-            cur.patch_spans.emplace_back(item.patches_bf16.data() + src_off, src_cnt);
+            cur.patch_spans.push_back({
+                reinterpret_cast<const std::byte*>(item.patches_bf16.data() + src_off),
+                src_cnt * sizeof(std::uint16_t), MemoryKind::Cpu, -1});
             for (std::int32_t by = 0; by < h / merge; ++by) {
                 for (std::int32_t bx = 0; bx < w / merge; ++bx) {
                     for (std::int32_t iy = 0; iy < merge; ++iy) {

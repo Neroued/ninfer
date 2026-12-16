@@ -4,6 +4,7 @@
 #include "ninfer/media/acquire.h"
 #include "ninfer/media/decode.h"
 #include "ninfer/model/multimodal.h"
+#include "ninfer/types.h"
 
 #include <cstdint>
 #include <span>
@@ -66,7 +67,7 @@ locate_media(const model::MultimodalExpandInput& input);
 
 struct VisionEncoderBatch {
     // Non-owning views into PreparedVisionItem::patches_bf16 (caller keeps items alive during encode).
-    std::vector<std::span<const std::uint16_t>> patch_spans;
+    std::vector<ConstMemorySpan> patch_spans;
     std::vector<std::int32_t> positions;        // Axis-major [patches, 2]: all y then all x
     std::vector<std::int32_t> position_indices; // [4, patches] (4 corners per patch)
     std::vector<float> position_weights;        // [4, patches]

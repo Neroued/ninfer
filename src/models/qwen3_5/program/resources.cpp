@@ -310,8 +310,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         static_cast<std::size_t>(token_domain) * max_seqs * sizeof(std::int32_t);
     token_counts_dev = DeviceBuffer(config.device_id, tc_bytes);
     zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
-    slot_penalty_seed_pinned.resize(max_flight_slots);
-    slot_penalty_seed_dev.resize(max_flight_slots);
+    if (token_counts_dev.size() > 0U) {
+        penalty_seeds.emplace(dev_ctx, max_seqs, token_domain, token_domain);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                       common::PenaltySeedStaging::kSlots *
+                                           common::PenaltySeedStaging::kChunkBytes);
+    }
     row_penalties_zeroed.assign(max_seqs, true);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, token_counts_dev.size());
 
@@ -384,10 +388,20 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                  256U);
     ragged_meta_dev = DeviceBuffer(config.device_id, rmeta_bytes);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, ragged_meta_dev.size());
+    std::size_t slot_meta_bytes = rmeta_bytes;
+    if (has_dflash_weights && rid.adp.size > 1U) {
+        // Across lanes, each row contributes two indices and two offsets, each token
+        // one position. Each lane adds one cu_seqlens sentinel and five alignments.
+        const auto rows = static_cast<std::size_t>(max_b);
+        const auto lanes = static_cast<std::size_t>(rid.adp.size);
+        slot_meta_bytes += align_up((2U * rows + lanes + max_tok) * sizeof(std::int32_t) +
+                                        2U * rows * sizeof(std::int64_t) + lanes * 5U * 15U,
+                                    16U);
+    }
     slot_ragged_meta_pinned.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
-        slot_ragged_meta_pinned.emplace_back(rmeta_bytes);
-        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, rmeta_bytes);
+        slot_ragged_meta_pinned.emplace_back(slot_meta_bytes);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, slot_meta_bytes);
     }
 
     dev_ctx.synchronize(StreamDomain::Compute);
@@ -486,7 +500,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         (void)plan.alloc_tensor(DType::I32, {max_b});
         (void)plan.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
     }
-    const auto llm_ws_bytes = plan.peak_bytes(256U);
+    const auto llm_ws_bytes = std::max(plan.peak_bytes(256U), common::PenaltySeedStaging::kChunkBytes);
 
     const auto max_staging =
         OutputStagingLayout::compute(max_graph_batch, max_w, true, true, kMaxTopLogprobs);

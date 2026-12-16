@@ -83,6 +83,11 @@ public:
     [[nodiscard]] const artifact::MaterializationStats& stats() const noexcept {
         return materialized_.stats();
     }
+    [[nodiscard]] std::size_t aux_device_bytes() const noexcept {
+        std::size_t bytes = 0;
+        for (const auto& buffer : expert_index_buffers_) { bytes += buffer.size(); }
+        return bytes;
+    }
     [[nodiscard]] std::size_t omitted_count() const noexcept { return omitted_count_; }
     [[nodiscard]] const artifact::MaterializedArtifact& materialized() const noexcept {
         return materialized_;

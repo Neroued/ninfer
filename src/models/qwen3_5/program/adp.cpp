@@ -94,7 +94,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
         }
     }
 
-    prepare_penalty_rows(cmd.work, cmd.flight_slot, exec);
+    prepare_penalty_rows(cmd.work, ctx.workspace, exec);
 
     bool any_pen = false, any_ms = false, any_lp = false;
     std::int32_t max_top_lp_k = 0;

@@ -237,7 +237,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     std::int32_t max_active_seqs = 0;
     CompletionEvent pp_ctrl_ev_a;
     CompletionEvent pp_ctrl_ev_b;
-    std::vector<common::PenaltyRowRebuild> rebuilds_;
     std::vector<bool> slot_had_output;
     std::vector<OutputStagingLayout> slot_output_layout;
     std::vector<AdpSlotPlan> slot_adp_plan;
@@ -303,7 +302,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
 
     void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                              std::uint32_t flight_slot, const ExecutionView& exec);
+                              WorkspaceArena& ws, const ExecutionView& exec);
 
     // Builds per-row SamplingConfig (excluding compact grammar mask pointer, bound via pack_compact_grammar_masks).
     [[nodiscard]] ops::SamplingConfig build_row_sampling(const model::SequenceStepWork& w,
@@ -437,8 +436,7 @@ struct Qwen35InstanceState {
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
     DeviceBuffer token_counts_dev;
-    std::vector<PinnedHostBuffer> slot_penalty_seed_pinned;
-    std::vector<DeviceBuffer> slot_penalty_seed_dev;
+    std::optional<common::PenaltySeedStaging> penalty_seeds;
     std::vector<bool> row_penalties_zeroed;
     StepMetaLayout meta_layout{};
     std::vector<PinnedHostBuffer> slot_meta_pinned;

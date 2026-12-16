@@ -1,5 +1,8 @@
 #include "common/step_meta.h"
 
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/transfer.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -8,6 +11,79 @@
 #include <string>
 
 namespace ninfer::models::common {
+
+PenaltySeedStaging::PenaltySeedStaging(const DeviceContext& ctx, std::size_t max_rows,
+                                       std::uint32_t token_domain, std::uint32_t row_width)
+    : token_domain_(token_domain), row_width_(row_width) {
+    rebuilds_.reserve(max_rows);
+    for (std::size_t i = 0; i < kSlots; ++i) {
+        pinned_[i] = PinnedHostBuffer(kChunkBytes);
+        events_[i] = CompletionEvent(ctx);
+    }
+}
+
+void PenaltySeedStaging::prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
+                                              MemorySpan counts,
+                                              std::vector<bool>& row_penalties_zeroed,
+                                              WorkspaceArena& ws, const ExecutionView& exec) {
+    const auto valid = [this](TokenId id) {
+        return id >= 0 && static_cast<std::uint32_t>(id) < token_domain_;
+    };
+    rebuilds_.clear();
+    std::size_t max_seed = 0;
+    for (const auto& w : rows) {
+        if (w.table_row >= row_penalties_zeroed.size()) { continue; }
+        if (w.reset_penalties) { row_penalties_zeroed[w.table_row] = false; }
+        const bool enabled = w.sampling.presence_penalty != 0.0F ||
+                             w.sampling.frequency_penalty != 0.0F ||
+                             w.sampling.repetition_penalty != 1.0F;
+        if (!enabled || row_penalties_zeroed[w.table_row]) { continue; }
+        const auto n = static_cast<std::size_t>(std::ranges::count_if(w.generated_tokens, valid));
+        max_seed = std::max(max_seed, n);
+        rebuilds_.push_back({w.table_row, w.generated_tokens, n});
+        row_penalties_zeroed[w.table_row] = true;
+    }
+    if (rebuilds_.empty()) { return; }
+
+    const auto row_span = [&](std::uint32_t row) {
+        const auto bytes = row_width_ * sizeof(std::int32_t);
+        return counts.subspan(row * bytes, bytes);
+    };
+    for (const auto& r : rebuilds_) {
+        zero_device_bytes_kernel_async(row_span(r.table_row), exec);
+    }
+    if (max_seed == 0) { return; }
+
+    // One stream orders every upload and increment, including reuse of this workspace.
+    auto scope = ws.scope();
+    const auto dev_chunk = ws.alloc_bytes(std::min(max_seed, kChunkTokens) * sizeof(std::int32_t));
+    for (const auto& r : rebuilds_) {
+        if (r.seed_count == 0) { continue; }
+        Tensor row(row_span(r.table_row), DType::I32, {static_cast<std::int32_t>(row_width_)});
+        auto it = r.history.begin();
+        for (auto remaining = r.seed_count; remaining > 0;) {
+            const auto s = next_slot_;
+            next_slot_ ^= 1U;
+            if (slot_in_use_[s]) {
+                events_[s].synchronize();
+                slot_in_use_[s] = false;
+            }
+            auto* out = reinterpret_cast<std::int32_t*>(pinned_[s].data());
+            const auto n = std::min(remaining, kChunkTokens);
+            for (std::size_t i = 0; i < n; ++it) {
+                if (valid(*it)) { out[i++] = *it; }
+            }
+            const auto bytes = n * sizeof(std::int32_t);
+            const auto chunk = dev_chunk.subspan(0, bytes);
+            copy_bytes_async(chunk, pinned_[s].span().subspan(0, bytes), exec);
+            events_[s].record(exec);
+            slot_in_use_[s] = true;
+            Tensor ids(chunk, DType::I32, {static_cast<std::int32_t>(n)});
+            ops::increment_token_counts(ids, row, exec);
+            remaining -= n;
+        }
+    }
+}
 
 StepMetaLayout StepMetaLayout::build(std::int32_t max_b, std::int32_t max_width,
                                      std::int32_t vocab_size, std::int32_t vocab_shard_begin,

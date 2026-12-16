@@ -170,7 +170,6 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     std::int32_t max_active_seqs = 0;
     CompletionEvent pp_ctrl_ev_a;
     CompletionEvent pp_ctrl_ev_b;
-    std::vector<common::PenaltyRowRebuild> rebuilds_;
     std::vector<bool> slot_had_output;
     std::vector<OutputStagingLayout> slot_output_layout;
     std::vector<PendingPleState> pending_ple;
@@ -195,7 +194,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
     void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                              std::uint32_t flight_slot, const ExecutionView& exec);
+                              WorkspaceArena& ws, const ExecutionView& exec);
     [[nodiscard]] ops::LogprobOutputs
     make_batched_logprob_outputs(std::int32_t B, std::int32_t W, bool enabled,
                                  std::int32_t top_lp_k = kMaxTopLogprobs) const;
@@ -321,8 +320,7 @@ struct Qwen4InstanceState {
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
     DeviceBuffer token_counts_dev;
-    std::vector<PinnedHostBuffer> slot_penalty_seed_pinned;
-    std::vector<DeviceBuffer> slot_penalty_seed_dev;
+    std::optional<common::PenaltySeedStaging> penalty_seeds;
     std::vector<bool> row_penalties_zeroed;
     std::unique_ptr<Qwen4StepMeta> step_meta;
     DeviceBuffer graph_scratch_dev;

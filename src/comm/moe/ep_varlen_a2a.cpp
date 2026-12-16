@@ -131,7 +131,12 @@ public:
             static_cast<std::size_t>(spec_.num_global_experts) * sizeof(std::int32_t);
         d_primary_owner_ = DeviceBuffer(dev_id, align_up(owner_bytes, 256U));
         d_primary_owner_.copy_from_host(default_owners.data(), owner_bytes);
-        h_eplb_stage_    = PinnedHostBuffer(align_up(owner_bytes, 256U));
+        const auto offset_bytes = owner_bytes + sizeof(std::uint32_t);
+        const auto peer_bytes = owner_bytes * spec_.ep_size;
+        d_replica_offsets_ = DeviceBuffer(dev_id, offset_bytes);
+        d_replica_peers_ = DeviceBuffer(dev_id, peer_bytes);
+        h_eplb_stage_ = PinnedHostBuffer(align_up(owner_bytes, 64U) + align_up(offset_bytes, 64U) +
+                                         align_up(peer_bytes, 64U));
         h_overflow_host_ = PinnedHostBuffer(256U);
         has_multi_replica_ = false;
 
@@ -146,15 +151,15 @@ public:
                 256U);
         }
 
-        if (spec_.device_context != nullptr) {
-            overflow_event_ = CompletionEvent(*spec_.device_context);
-            if (spec_.shared.kind != ops::SharedExpertKind::None) {
-                shared_stream_.emplace(*spec_.device_context);
-                shared_view_.emplace(spec_.device_context->borrowed_view(
-                    *shared_stream_, StreamDomain::Compute));
-                shared_fork_ev_ = CompletionEvent(*spec_.device_context);
-                shared_join_ev_ = CompletionEvent(*spec_.device_context);
-            }
+        const auto& ctx = spec_.device_context ? *spec_.device_context : owned_dev_ctx_.emplace(dev_id);
+        overflow_event_ = CompletionEvent(ctx);
+        eplb_uploaded_ = CompletionEvent(ctx);
+        eplb_in_use_ = false;
+        if (spec_.device_context && spec_.shared.kind != ops::SharedExpertKind::None) {
+            shared_stream_.emplace(ctx);
+            shared_view_.emplace(ctx.borrowed_view(*shared_stream_, StreamDomain::Compute));
+            shared_fork_ev_ = CompletionEvent(ctx);
+            shared_join_ev_ = CompletionEvent(ctx);
         }
 
         prepared_ = true;
@@ -429,9 +434,15 @@ public:
             throw std::invalid_argument("EpVarlenA2aMoeBackend::update_eplb expert count mismatch");
         }
         const std::uint32_t E = spec_.num_global_experts;
-        std::vector<std::int32_t> primary(E, 0);
-        std::vector<std::uint32_t> offsets(E + 1U, 0U);
-        std::vector<std::int32_t> peers;
+        const std::size_t primary_bytes = E * sizeof(std::int32_t);
+        const auto off_pos = align_up(primary_bytes, 64U);
+        const auto peer_pos = off_pos + align_up(d_replica_offsets_.size(), 64U);
+        if (eplb_in_use_) { eplb_uploaded_.synchronize(); }
+        auto* primary = reinterpret_cast<std::int32_t*>(h_eplb_stage_.data());
+        auto* offsets = reinterpret_cast<std::uint32_t*>(h_eplb_stage_.data() + off_pos);
+        auto* peers = reinterpret_cast<std::int32_t*>(h_eplb_stage_.data() + peer_pos);
+        std::uint32_t peer_count = 0;
+        offsets[0] = 0;
         bool multi = false;
 
         for (std::uint32_t e = 0; e < E; ++e) {
@@ -439,52 +450,32 @@ public:
             if (r.empty()) {
                 throw std::invalid_argument("EpVarlenA2aMoeBackend::update_eplb empty owner list");
             }
+            if (r.size() > spec_.ep_size) {
+                throw std::invalid_argument("EPLB replica count exceeds group size");
+            }
             if (r.size() > 1U) { multi = true; }
             for (std::uint32_t p : r) {
                 if (p >= spec_.ep_size) {
                     throw std::invalid_argument("EpVarlenA2aMoeBackend::update_eplb rank out of range");
                 }
-                peers.push_back(static_cast<std::int32_t>(p));
+                peers[peer_count++] = static_cast<std::int32_t>(p);
             }
             primary[e]     = static_cast<std::int32_t>(r[0]);
-            offsets[e + 1] = static_cast<std::uint32_t>(peers.size());
+            offsets[e + 1] = peer_count;
         }
 
-        const std::size_t primary_bytes = static_cast<std::size_t>(E) * sizeof(std::int32_t);
-        const std::size_t off_bytes     = static_cast<std::size_t>(E + 1U) * sizeof(std::uint32_t);
-        const std::size_t peer_bytes    = peers.size() * sizeof(std::int32_t);
-        const std::size_t need_stage =
-            align_up(primary_bytes, 64U) + align_up(off_bytes, 64U) + align_up(peer_bytes, 64U);
-        if (h_eplb_stage_.size() < need_stage) {
-            h_eplb_stage_ = PinnedHostBuffer(align_up(need_stage, 256U));
-        }
-
-        const std::size_t off_pos  = align_up(primary_bytes, 64U);
-        const std::size_t peer_pos = off_pos + align_up(off_bytes, 64U);
-        std::memcpy(h_eplb_stage_.data(), primary.data(), primary_bytes);
-
-        copy_bytes_async(
-            MemorySpan{d_primary_owner_.data(), primary_bytes, MemoryKind::Device, exec.device_id()},
-            ConstMemorySpan{h_eplb_stage_.data(), primary_bytes, MemoryKind::HostPinned, -1}, exec);
-
+        auto stage = h_eplb_stage_.span();
+        copy_bytes_async(d_primary_owner_.span().subspan(0, primary_bytes),
+                         stage.subspan(0, primary_bytes), exec);
         if (multi) {
-            if (d_replica_offsets_.size() < off_bytes) {
-                d_replica_offsets_ = DeviceBuffer(exec.device_id(), align_up(off_bytes, 256U));
-            }
-            if (d_replica_peers_.size() < peer_bytes) {
-                d_replica_peers_ = DeviceBuffer(exec.device_id(), align_up(peer_bytes, 256U));
-            }
-            std::memcpy(h_eplb_stage_.data() + off_pos, offsets.data(), off_bytes);
-            std::memcpy(h_eplb_stage_.data() + peer_pos, peers.data(), peer_bytes);
-            copy_bytes_async(
-                MemorySpan{d_replica_offsets_.data(), off_bytes, MemoryKind::Device, exec.device_id()},
-                ConstMemorySpan{h_eplb_stage_.data() + off_pos, off_bytes, MemoryKind::HostPinned, -1},
-                exec);
-            copy_bytes_async(
-                MemorySpan{d_replica_peers_.data(), peer_bytes, MemoryKind::Device, exec.device_id()},
-                ConstMemorySpan{h_eplb_stage_.data() + peer_pos, peer_bytes, MemoryKind::HostPinned, -1},
-                exec);
+            const auto peer_bytes = peer_count * sizeof(std::int32_t);
+            copy_bytes_async(d_replica_offsets_.span(),
+                             stage.subspan(off_pos, d_replica_offsets_.size()), exec);
+            copy_bytes_async(d_replica_peers_.span().subspan(0, peer_bytes),
+                             stage.subspan(peer_pos, peer_bytes), exec);
         }
+        eplb_uploaded_.record(exec);
+        eplb_in_use_ = true;
         has_multi_replica_ = multi;
 #else
         (void)table; (void)exec;
@@ -494,10 +485,6 @@ public:
     [[nodiscard]] MoeOverflowResult check_last_overflow(const ExecutionView& exec) const override {
 #if NINFER_HAS_GPU
         if (!prepared_) { return {}; }
-        if (!overflow_event_) {
-            owned_dev_ctx_.emplace(exec.device_id());
-            overflow_event_ = CompletionEvent(*owned_dev_ctx_);
-        }
         copy_bytes_async(
             MemorySpan{h_overflow_host_.data(), sizeof(std::uint32_t), MemoryKind::HostPinned, -1},
             ConstMemorySpan{reinterpret_cast<const std::byte*>(meta_view_.overflow_flag),
@@ -545,7 +532,9 @@ private:
     DeviceBuffer d_replica_peers_;
     PinnedHostBuffer h_eplb_stage_;
     mutable PinnedHostBuffer h_overflow_host_;
-    mutable std::optional<DeviceContext> owned_dev_ctx_;
+    std::optional<DeviceContext> owned_dev_ctx_;
+    CompletionEvent eplb_uploaded_;
+    bool eplb_in_use_ = false;
     mutable CompletionEvent overflow_event_;
     std::optional<DeviceStream> shared_stream_;
     std::optional<ExecutionView> shared_view_;

@@ -101,7 +101,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const bool any_mrope = std::ranges::any_of(cmd.work, [](const auto& w) {
         return w.mrope.enabled || w.mrope.host_positions_handle || !w.multimodal_slices.empty();
     });
-    prepare_penalty_rows(cmd.work, cmd.flight_slot, exec);
+    prepare_penalty_rows(cmd.work, ctx.workspace, exec);
     for (std::int32_t s = 0; s < S; ++s) {
         const std::size_t widx = active_indices[static_cast<std::size_t>(s)];
         const auto& w          = cmd.work[widx];
@@ -546,6 +546,15 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             df_full_ptr = &df_full;
         }
         const std::size_t feat_col_bytes = static_cast<std::size_t>(F) * 2U;
+        auto stage = st.slot_ragged_meta_pinned[cmd.flight_slot].span();
+        std::size_t lane_offset = st.ragged_meta_dev.size();
+        auto upload = [&](Tensor& dst, const auto& values) {
+            const auto bytes = values.size() * sizeof(values[0]);
+            auto src = stage.subspan(lane_offset, bytes);
+            std::memcpy(src.data, values.data(), bytes);
+            copy_bytes_async(dst.memory_span(), src, exec);
+            lane_offset += align_up(bytes, 16U);
+        };
         for (std::uint32_t r = 0; r < rid.adp.size; ++r) {
             const std::int32_t nr = adp_per_lane_n[r];
             if (nr <= 0) { continue; }
@@ -581,26 +590,11 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             Tensor d_lpos         = ws.alloc_tensor(DType::I32, {nr});
             Tensor d_lsst         = ws.alloc_tensor(DType::I64, {sr});
             Tensor d_ldst         = ws.alloc_tensor(DType::I64, {sr});
-            copy_bytes(d_lcu.memory_span(),
-                       ConstMemorySpan{reinterpret_cast<const std::byte*>(l_cu.data()),
-                                       l_cu.size() * 4U, MemoryKind::Cpu, -1},
-                       exec);
-            copy_bytes(d_lrow.memory_span(),
-                       ConstMemorySpan{reinterpret_cast<const std::byte*>(l_rows.data()),
-                                       l_rows.size() * 4U, MemoryKind::Cpu, -1},
-                       exec);
-            copy_bytes(d_lpos.memory_span(),
-                       ConstMemorySpan{reinterpret_cast<const std::byte*>(l_pos.data()),
-                                       l_pos.size() * 4U, MemoryKind::Cpu, -1},
-                       exec);
-            copy_bytes(d_lsst.memory_span(),
-                       ConstMemorySpan{reinterpret_cast<const std::byte*>(l_sst.data()),
-                                       l_sst.size() * 8U, MemoryKind::Cpu, -1},
-                       exec);
-            copy_bytes(d_ldst.memory_span(),
-                       ConstMemorySpan{reinterpret_cast<const std::byte*>(l_dst.data()),
-                                       l_dst.size() * 8U, MemoryKind::Cpu, -1},
-                       exec);
+            upload(d_lcu, l_cu);
+            upload(d_lrow, l_rows);
+            upload(d_lpos, l_pos);
+            upload(d_lsst, l_sst);
+            upload(d_ldst, l_dst);
 
             ops::RaggedBatchView rb_r{};
             rb_r.cu_seqlens   = d_lcu;

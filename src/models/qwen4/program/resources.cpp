@@ -579,8 +579,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         static_cast<std::size_t>(model_cfg.text.vocab_size) * max_seqs * sizeof(std::int32_t);
     token_counts_dev = DeviceBuffer(config.device_id, tc_bytes);
     zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
-    slot_penalty_seed_pinned.resize(max_flight_slots);
-    slot_penalty_seed_dev.resize(max_flight_slots);
+    if (token_counts_dev.size() > 0U) {
+        penalty_seeds.emplace(dev_ctx, max_seqs, public_vocab_size, model_cfg.text.vocab_size);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                       common::PenaltySeedStaging::kSlots *
+                                           common::PenaltySeedStaging::kChunkBytes);
+    }
     row_penalties_zeroed.assign(max_seqs, true);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, token_counts_dev.size());
 
@@ -709,7 +713,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             (void)sa.alloc_bytes(static_cast<std::size_t>(max_graph_batch) * sizeof(ops::SamplingConfig));
             (void)sa.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
         }
-        llm_ws_bytes = sa.peak_bytes();
+        llm_ws_bytes = std::max(sa.peak_bytes(), common::PenaltySeedStaging::kChunkBytes);
     }
     llm_ws_bytes = align_up(llm_ws_bytes + kWorkspaceAlignPadBytes, 256U);
 
@@ -735,7 +739,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         split_ple_vis
             ? align_up(static_cast<std::size_t>(max_tok) *
                            (model_cfg.text.hidden_size * 2U + sizeof(std::int32_t)) *
-                           (mtp_exec ? 2U : 1U),
+                           (mtp_exec && weights.owns_lm_head ? 2U : 1U),
                        256U)
             : 0U;
     const std::size_t draft_readback_per_slot =

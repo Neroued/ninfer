@@ -102,9 +102,8 @@ public:
                                                          min_t, max_t);
         cpu_ws_ = HostBuffer(align_up(std::max<std::size_t>(cpu_ws_bytes, 4096U), 256U));
 
-        if (spec_.device_context != nullptr) {
-            route_ready_event_ = CompletionEvent(*spec_.device_context);
-        }
+        const auto& ctx = spec_.device_context ? *spec_.device_context : owned_device_ctx_.emplace(dev_id);
+        route_ready_event_ = CompletionEvent(ctx);
 
         ready_keys_.reserve(e_sz);
         gpu_keys_.reserve(e_sz);
@@ -209,10 +208,6 @@ public:
         }
         const std::uint32_t local_tokens = stage.local_tokens;
         if (local_tokens == 0U) { return MoeOverflowResult{false, 0}; }
-        if (!route_ready_event_) {
-            owned_device_ctx_.emplace(exec.device_id());
-            route_ready_event_ = CompletionEvent(*owned_device_ctx_);
-        }
 
         // Wait for Phase 1 async D2H (runs outside CUDA Graph capture).
         route_ready_event_.record(exec);

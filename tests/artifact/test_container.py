@@ -186,9 +186,8 @@ def test_unknown_codec_is_deferred_until_object_is_consumed(tmp_path):
             reader.read_object("w")
 
 
-def test_default_file_limit_accounts_for_framing():
-    size = 32_000_000_000
-    description = {
+def _single_object_description(size: int) -> dict:
+    return {
         "components": {"text": {"config": {}}},
         "bindings": {},
         "uses": [],
@@ -202,14 +201,63 @@ def test_default_file_limit_accounts_for_framing():
             }
         ],
     }
-    directory, _, start = layout_directory("large.ninfer", description, size)
+
+
+def test_explicit_file_limit_accounts_for_framing():
+    size = 32_000_000_000
+    description = _single_object_description(size)
+    directory, _, start = layout_directory(
+        "large.ninfer", description, size, max_file_bytes=size
+    )
     assert len(directory.files) == 2
     assert start + directory.files[0].payload_bytes <= size
     assert 4096 + directory.files[1].payload_bytes <= size
     description["objects"][0]["bytes"] = size - start
     directory, _, same_start = layout_directory(
-        "small.ninfer", description, size - start
+        "small.ninfer", description, size - start, max_file_bytes=size
     )
     assert same_start == start and len(directory.files) == 1
     with pytest.raises(ArtifactError):
         layout_directory("small.ninfer", description, 1 << 64)
+
+
+def test_default_smart_tail_merge_policy():
+    # Just over 32 GB (tiny framing tail) merges into one single file.
+    size_32g = 32_000_000_000
+    directory, _, start = layout_directory(
+        "exact32g.ninfer", _single_object_description(size_32g), size_32g
+    )
+    assert len(directory.files) == 1
+    assert start + directory.files[0].payload_bytes <= 50_000_000_000
+
+    # 40.96 GB (trailing part ~8.96 GB < 30% of 32 GB) stays a single file.
+    size_bf16 = 40_960_918_016
+    directory, _, start = layout_directory(
+        "ngram_bf16.ninfer", _single_object_description(size_bf16), size_bf16
+    )
+    assert len(directory.files) == 1
+    assert start + directory.files[0].payload_bytes <= 50_000_000_000
+
+    # 41.6 GB (trailing part >= 30% of 32 GB) splits into two files.
+    size_split = 41_600_000_000
+    directory, _, start = layout_directory(
+        "split.ninfer", _single_object_description(size_split), size_split
+    )
+    assert len(directory.files) == 2
+    assert start + directory.files[0].payload_bytes <= 32_000_000_000
+
+    # 102.4 GB (3x32 GB + 6.4 GB tail < 30%) merges the tail into the 3rd file (<= 50 GB).
+    size_102g = 102_400_000_000
+    directory, _, start = layout_directory(
+        "flash_bf16.ninfer", _single_object_description(size_102g), size_102g
+    )
+    assert len(directory.files) == 3
+    assert 4096 + directory.files[2].payload_bytes <= 50_000_000_000
+    assert sum(f.payload_bytes for f in directory.files) == size_102g
+
+    # 108.45 GB (3x32 GB + 12.45 GB tail >= 30%) stays 4 files.
+    size_108g = 108_445_200_388
+    directory, _, _ = layout_directory(
+        "flash_full.ninfer", _single_object_description(size_108g), size_108g
+    )
+    assert len(directory.files) == 4

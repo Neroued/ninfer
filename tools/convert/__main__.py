@@ -173,7 +173,7 @@ def main(argv=None):
         "--max-file-bytes",
         type=int,
         default=None,
-        help="maximum bytes per container file (default: 32GB; 50GB for ngram_table)",
+        help="strict per-file byte ceiling (default: 32GB target, merging trailing parts <30%% up to 50GB)",
     )
     args = parser.parse_args(argv)
     if args.cpu_threads <= 0:
@@ -229,11 +229,6 @@ def main(argv=None):
                     f"unsupported source architecture for ngram_table override: {architectures!r}"
                 )
             model = ngram_adapters[architectures[0]](base)
-            max_file_bytes = (
-                args.max_file_bytes
-                if args.max_file_bytes is not None
-                else 50_000_000_000
-            )
         else:
             adapters = {
                 "Glm5NextForCausalLM": build_glm5next,
@@ -261,11 +256,6 @@ def main(argv=None):
                 components=components,
                 companions=companions,
                 resource_overrides=overrides,
-            )
-            max_file_bytes = (
-                args.max_file_bytes
-                if args.max_file_bytes is not None
-                else 32_000_000_000
             )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
@@ -308,7 +298,7 @@ def main(argv=None):
             device=args.device,
             rows_per_chunk=args.rows_per_chunk,
             source_cache_bytes=args.source_cache_mib * 1024 * 1024,
-            max_file_bytes=max_file_bytes,
+            max_file_bytes=args.max_file_bytes,
             progress=progress,
         )
         print(

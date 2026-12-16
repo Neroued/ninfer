@@ -76,10 +76,19 @@ void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExch
 
 inline constexpr std::uint32_t kInlineHostMaxTokens = 64U;
 
-[[nodiscard]] inline bool fuse_inline_ple_head(bool pipeline, bool coupled, bool owns_lm_head,
+[[nodiscard]] inline bool fuse_inline_ngram_head(bool pipeline, bool coupled, bool owns_lm_head,
                                                const DeviceProperties& device) noexcept {
     return !pipeline && !coupled && owns_lm_head && !device.prefer_eager_light_heads;
 }
+
+// Global capabilities and agreed placement, identical on all pipeline stages.
+struct GraphCapturePolicy {
+    bool segmented_offload                = false;
+    bool zero_source_vocab_verify         = false;
+    bool zero_source_ep_mtp_head          = false;
+    model::NgramPlacement ngram_placement = model::NgramPlacement::Device;
+    bool has_ngram_table                  = false;
+};
 
 struct GraphCaptureInputs {
     const model::ModelLoadOptions& config;
@@ -88,6 +97,7 @@ struct GraphCaptureInputs {
     bool owns_lm_head;
     std::span<const std::uint32_t> decode_buckets;
     const DeviceProperties& device = {};
+    bool owns_ngram_table = false; // Local capture only, never used to select buckets.
 };
 
 struct GraphCapturePlan {
@@ -120,18 +130,12 @@ struct GraphCapturePlan {
 //   Tier 3: power-of-two buckets + extra_heads=true
 //   Tier 4: power-of-two buckets + extra_heads=false (+ memory spec cap)
 [[nodiscard]] std::vector<std::uint32_t>
-select_qwen35_graph_buckets(const model::ModelLoadOptions& config,
-                            const model::ExecutionTopology& topology, std::uint32_t local_layers,
-                            const DeviceProperties& device);
-[[nodiscard]] std::vector<std::uint32_t>
-select_qwen4_graph_buckets(const model::ModelLoadOptions& config,
-                           const model::ExecutionTopology& topology, std::uint32_t local_layers,
-                           const DeviceProperties& device, model::NgramPlacement placement,
-                           bool has_ple);
+select_graph_buckets(const model::ModelLoadOptions& config,
+                     const model::ExecutionTopology& topology, std::uint32_t local_layers,
+                     const DeviceProperties& device, const GraphCapturePolicy& policy);
 
-[[nodiscard]] GraphCapturePlan plan_qwen35_graphs(const GraphCaptureInputs& inputs);
-[[nodiscard]] GraphCapturePlan plan_qwen4_graphs(const GraphCaptureInputs& inputs,
-                                                 model::NgramPlacement placement, bool owns_ple);
+[[nodiscard]] GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& inputs,
+                                                   const GraphCapturePolicy& policy);
 
 struct ContextCapacitySummary {
     std::size_t zone3_device_bytes                = 0;

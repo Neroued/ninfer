@@ -3,6 +3,7 @@
 #include "common/dflash/config.h"
 #include "common/qwen/vision/config.h"
 #include "ninfer/artifact/reader.h"
+#include "ninfer/model/registry.h"
 #include "ninfer/ops/normalization.h"
 #include "ninfer/types.h"
 
@@ -139,6 +140,7 @@ struct Qwen4Config {
     std::vector<TokenId> eos_token_ids;
 };
 
+[[nodiscard]] model::ArtifactMatcher qwen4_artifact_matcher() noexcept;
 [[nodiscard]] bool is_qwen4_artifact(const artifact::Reader& reader) noexcept;
 [[nodiscard]] Qwen4Config parse_config(const artifact::Reader& reader);
 

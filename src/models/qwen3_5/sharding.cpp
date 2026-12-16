@@ -147,7 +147,7 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     gu_rule.kind       = model::ShardingKind::StageOwned;
     gu_rule.stage_role = role;
     gu_rule.layer_idx  = layer_idx;
-    if (use_ep || use_etp) {
+    if (use_ep || use_etp || role == model::StageRole::Draft) {
         gu_rule.inner_kind     = model::ShardingKind::ExpertSharded;
         gu_rule.axis           = model::ParallelAxis::Ep;
         gu_rule.num_experts = static_cast<std::uint32_t>(E);
@@ -164,7 +164,7 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     dn_rule.kind       = model::ShardingKind::StageOwned;
     dn_rule.stage_role = role;
     dn_rule.layer_idx  = layer_idx;
-    if (use_ep || use_etp) {
+    if (use_ep || use_etp || role == model::StageRole::Draft) {
         dn_rule.inner_kind     = model::ShardingKind::ExpertSharded;
         dn_rule.axis           = model::ParallelAxis::Ep;
         dn_rule.num_experts = static_cast<std::uint32_t>(E);
@@ -480,20 +480,20 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
     // 5. Optional MTP component (StageOwned on Mtp / last stage)
     if (opts.load_mtp && cfg.mtp.present) {
         add_spec(plan.device_specs, "mtp/embedding_norm", {H},
-                 stage_replicated(model::StageRole::Mtp));
+                 stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, "mtp/hidden_norm", {H},
-                 stage_replicated(model::StageRole::Mtp));
+                 stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, "mtp/input_projection", {H, 2 * H},
-                 stage_replicated(model::StageRole::Mtp));
+                 stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, "mtp/final_norm", {H},
-                 stage_replicated(model::StageRole::Mtp));
+                 stage_replicated(model::StageRole::Draft));
 
         const std::string p = "mtp/layers/0/";
         add_spec(plan.device_specs, p + "input_norm", {H},
-                 stage_replicated(model::StageRole::Mtp));
+                 stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, p + "post_attention_norm", {H},
-                 stage_replicated(model::StageRole::Mtp));
-        register_full_attn_block(reader, tc, topo, p, model::StageRole::Mtp, 0, plan.mtp_layout,
+                 stage_replicated(model::StageRole::Draft));
+        register_full_attn_block(reader, tc, topo, p, model::StageRole::Draft, 0, plan.mtp_layout,
                                  plan.device_specs, plan.device_composites);
         if (!tc.is_moe) {
             const std::uint64_t I = tc.intermediate_size;
@@ -504,16 +504,16 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
             plan.device_composites.emplace(gu, artifact::concat_bindings(reader, parts));
             add_spec(plan.device_specs, gu, {2 * I, H},
                      topo.config.tp_size > 1U
-                         ? stage_fused_row_sharded(model::StageRole::Mtp, model::ParallelAxis::Tp,
+                         ? stage_fused_row_sharded(model::StageRole::Draft, model::ParallelAxis::Tp,
                                                    {I, I})
-                         : stage_replicated(model::StageRole::Mtp));
+                         : stage_replicated(model::StageRole::Draft));
             add_spec(plan.device_specs, p + "mlp/down", {H, I},
                      topo.config.tp_size > 1U
-                         ? stage_col_sharded(model::StageRole::Mtp, model::ParallelAxis::Tp)
-                         : stage_replicated(model::StageRole::Mtp));
+                         ? stage_col_sharded(model::StageRole::Draft, model::ParallelAxis::Tp)
+                         : stage_replicated(model::StageRole::Draft));
         } else {
             // Keep MTP experts GPU-resident so speculative draft steps never stall on CPU offload.
-            register_moe_block(reader, tc, topo, p, model::StageRole::Mtp, 0,
+            register_moe_block(reader, tc, topo, p, model::StageRole::Draft, 0,
                                /*offload_experts=*/false, plan.device_specs, plan.device_composites,
                                plan.host_expert_specs, plan.host_expert_composites);
         }

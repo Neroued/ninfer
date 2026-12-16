@@ -1,4 +1,4 @@
-#include "common/sampling_defaults.h"
+#include "common/qwen/sampling_defaults.h"
 
 #include "ninfer/json/json.h"
 
@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-namespace ninfer::models::common {
+namespace ninfer::models::qwen {
 ModelSamplingDefaults parse_qwen_sampling_defaults(std::string_view generation_config_json,
                                                    std::string_view tokenizer_config_json) {
     constexpr std::string_view resource = "generation_config.json";
@@ -68,7 +68,7 @@ ModelSamplingDefaults parse_qwen_sampling_defaults(std::string_view generation_c
     };
     if (!do_sample) { preset.temperature = 0.0F; }
 
-    if (!qwen::is_qwen4_protocol(tokenizer_config_json)) {
+    if (!is_qwen4_protocol(tokenizer_config_json)) {
         return ModelSamplingDefaults{.thinking = preset, .non_thinking = preset, .has_presets = true};
     }
 
@@ -109,4 +109,4 @@ ModelSamplingDefaults qwen35_sampling_defaults(bool is_moe) noexcept {
     return out;
 }
 
-} // namespace ninfer::models::common
+} // namespace ninfer::models::qwen

@@ -1,4 +1,5 @@
 #include "ninfer/model/contract.h"
+#include "ninfer/json/json.h"
 #include "ninfer/model/registry.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/model/sharding.h"
@@ -18,10 +19,44 @@ using ninfer::StreamDomain;
 using namespace ninfer::model;
 using namespace ninfer::context;
 
-TEST_CASE("ModelLoadOptions uses canonical lowercase PLE placements and proposal head modes") {
+TEST_CASE("Artifact discovery prioritizes model_type then ordered architectures") {
+    class Factory final : public ModelFactory {
+    public:
+        explicit Factory(std::string_view key) : key_(key) {}
+
+        std::string_view architecture() const noexcept override { return key_; }
+
+        ArtifactMatcher artifact_matcher() const noexcept override {
+            static constexpr std::string_view types[] = {"alpha_text", "beta_text"};
+            static constexpr std::string_view names[] = {"AlphaLM", "BetaLM"};
+            const auto i                              = key_ == "alpha" ? 0 : 1;
+            return {{types + i, 1}, {names + i, 1}};
+        }
+
+        void normalize_parallel_config(const std::string&, ParallelConfig&) const override {}
+
+        std::unique_ptr<ModelInstance> create(const ModelLoadOptions&) const override { return {}; }
+    private:
+        std::string_view key_;
+    };
+
+    auto& registry = ModelRegistry::instance();
+    for (auto key : {"alpha", "beta"}) registry.register_factory(std::make_unique<Factory>(key));
+    for (auto [config, key] :
+         {std::pair{R"({"model_type":"beta_text","architectures":["AlphaLM"]})", "beta"},
+          std::pair{R"({"model_type":"other","architectures":[1,"AlphaLM","BetaLM"]})", "alpha"},
+          std::pair{R"({"architectures":["BetaLM","AlphaLM"]})", "beta"}}) {
+        const auto* factory = registry.find_artifact(ninfer::json::Doc::parse(config).root());
+        REQUIRE(factory);
+        CHECK(factory->architecture() == key);
+    }
+    CHECK_FALSE(registry.find_artifact(ninfer::json::Doc::parse("{}").root()));
+}
+
+TEST_CASE("ModelLoadOptions uses canonical lowercase ngram placements and proposal head modes") {
     const ModelLoadOptions defaults;
     CHECK(defaults.ngram_placement == NgramPlacement::Auto);
-    CHECK(defaults.proposal_head == ProposalHeadMode::Optimized);
+    CHECK(defaults.proposal_head == ProposalHeadMode::Dedicated);
 
     constexpr std::pair<std::string_view, NgramPlacement> placements[] = {
         {"auto", NgramPlacement::Auto},
@@ -38,14 +73,15 @@ TEST_CASE("ModelLoadOptions uses canonical lowercase PLE placements and proposal
     }
 
     constexpr std::pair<std::string_view, ProposalHeadMode> modes[] = {
-        {"optimized", ProposalHeadMode::Optimized},
-        {"full", ProposalHeadMode::Full},
+        {"dedicated", ProposalHeadMode::Dedicated},
+        {"main", ProposalHeadMode::Main},
     };
     for (const auto& [name, value] : modes) {
         CHECK(parse_proposal_head_mode(name) == value);
         CHECK(proposal_head_mode_name(value) == name);
     }
-    for (const auto* name : {"", "Optimized", "FULL", "full ", " optimized", "indexed"}) {
+    for (const auto* name :
+         {"", "optimized", "full", "Dedicated", "MAIN", "main ", " dedicated", "indexed"}) {
         CHECK_THROWS_AS((void)parse_proposal_head_mode(name), std::invalid_argument);
     }
 }
@@ -542,7 +578,7 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     params.push_back({5, "mtp.head", {512, 512},
                       {.kind = ShardingKind::StageOwned,
                        .inner_kind = ShardingKind::Replicated,
-                       .stage_role = StageRole::Mtp}});
+                       .stage_role = StageRole::Draft}});
 
     // Rank 0 (pp=0, tp=0, ep=0) vs Rank 1 (pp=0, tp=1, ep=1)
     const auto p0 = plan_rank_weights(params, topo, 0);
@@ -583,6 +619,25 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     CHECK(p8.assignments[3].scale_slices == std::vector<SliceRange>{{0, 1}, {4, 5}});
     CHECK(p8.assignments[4].ownership == WeightOwnership::Omitted);
     CHECK(p8.assignments[5].ownership == WeightOwnership::Whole);
+
+    // Only the routed bank repeats across PP. Its EP/TP slices are still local to each rank.
+    auto draft            = params[3];
+    draft.param_id        = 6;
+    draft.name            = "draft.experts";
+    draft.rule.stage_role = StageRole::Draft;
+    params.push_back(draft);
+    CHECK(plan_rank_weights(params, topo, 0).assignments[6].ownership == WeightOwnership::Omitted);
+    auto replicated                = topo.config;
+    replicated.draft_expert_policy = DraftExpertPolicy::ReplicatedAcrossDomain;
+    const auto domain              = build_topology(replicated);
+    for (auto r : {0U, 8U}) {
+        const auto plan = plan_rank_weights(params, domain, r);
+        CHECK(plan.assignments[5].ownership ==
+              (r ? WeightOwnership::Whole : WeightOwnership::Omitted));
+        CHECK(plan.assignments[6].ownership == WeightOwnership::Expert);
+        CHECK(plan.assignments[6].expert_ids == std::vector<std::uint32_t>{0});
+        CHECK(plan.assignments[6].inner_axis_slices == p8.assignments[3].inner_axis_slices);
+    }
 }
 
 TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-plane K/V, GQA fan-out, and safe 2D coalescing") {

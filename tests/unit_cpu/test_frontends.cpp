@@ -1,4 +1,4 @@
-#include "common/sampling_defaults.h"
+#include "common/qwen/sampling_defaults.h"
 #include "ninfer/error.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/protocol/codec.h"
@@ -635,7 +635,7 @@ TEST_CASE("Qwen4 decoding preserves post-think and pre-tool whitespace across st
 }
 
 TEST_CASE("Qwen generation resources and protocol select all six sampling defaults") {
-    using namespace ninfer::models::common;
+    using namespace ninfer::models::qwen;
     const auto config = R"({"temperature":1.3,"top_k":7,"top_p":0.6,"min_p":0.35,
                             "presence_penalty":-1.0,"frequency_penalty":0.25})";
     const ninfer::SamplingPreset custom{1.3f, 7, 0.6f, 0.35f, -1.0f, 0.25f};

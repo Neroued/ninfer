@@ -183,7 +183,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 6U;
+constexpr std::uint32_t kWorkerSpecVersion = 7U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -196,7 +196,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_str(buf, o.artifact_path);
     append_str(buf, o.model_id);
     append_u8(buf, static_cast<std::uint8_t>(o.kv_quant));
-    append_u8(buf, static_cast<std::uint8_t>(o.gdn_state_dtype));
+    append_u8(buf, static_cast<std::uint8_t>(o.linear_state_dtype));
     append_u32(buf, o.max_context_tokens);
     append_u32(buf, o.max_batch_size);
     append_u32(buf, o.max_prefill_tokens);
@@ -238,6 +238,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u32(buf, q.vocab_tp_size);
     append_u32(buf, q.ranks_per_node);
     append_u32(buf, q.ranks_per_clique);
+    append_u8(buf, static_cast<std::uint8_t>(q.draft_expert_policy));
 
     append_u32(buf, static_cast<std::uint32_t>(q.rank_localities.size()));
     for (const auto& loc : q.rank_localities) {
@@ -292,14 +293,14 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.artifact_path            = read_str(bytes, pos);
     o.model_id                 = read_str(bytes, pos);
     o.kv_quant                 = static_cast<model::KvQuantKind>(read_u8(bytes, pos));
-    o.gdn_state_dtype          = static_cast<DType>(read_u8(bytes, pos));
+    o.linear_state_dtype          = static_cast<DType>(read_u8(bytes, pos));
     o.max_context_tokens          = read_u32(bytes, pos);
     o.max_batch_size              = read_u32(bytes, pos);
     o.max_prefill_tokens          = read_u32(bytes, pos);
     o.speculative                 = static_cast<model::SpeculativeKind>(read_u8(bytes, pos));
     o.draft_tokens                = read_u32(bytes, pos);
     const auto proposal_head = read_u8(bytes, pos);
-    if (proposal_head > static_cast<std::uint8_t>(model::ProposalHeadMode::Full)) {
+    if (proposal_head > static_cast<std::uint8_t>(model::ProposalHeadMode::Main)) {
         throw std::invalid_argument("WorkerRuntimeSpec: invalid proposal_head");
     }
     const auto ngram_placement = read_u8(bytes, pos);
@@ -342,6 +343,10 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     q.vocab_tp_size    = read_u32(bytes, pos);
     q.ranks_per_node   = read_u32(bytes, pos);
     q.ranks_per_clique = read_u32(bytes, pos);
+    const auto policy = read_u8(bytes, pos);
+    if (policy > static_cast<std::uint8_t>(model::DraftExpertPolicy::ReplicatedAcrossDomain))
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid draft_expert_policy");
+    q.draft_expert_policy = static_cast<model::DraftExpertPolicy>(policy);
 
     const std::uint32_t nloc = read_u32(bytes, pos);
     q.rank_localities.resize(nloc);
@@ -397,7 +402,7 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--artifact", opt.artifact_path);
     if (!opt.model_id.empty()) { push("--model", opt.model_id); }
     push("--kv-quant", std::string(model::kv_quant_kind_name(opt.kv_quant)));
-    push("--gdn-state-dtype", opt.gdn_state_dtype == DType::BF16 ? "bf16" : "fp32");
+    push("--gdn-state-dtype", opt.linear_state_dtype == DType::BF16 ? "bf16" : "fp32");
     push("--max-context",
          opt.max_context_tokens == 0U ? std::string("auto") : std::to_string(opt.max_context_tokens));
     push("--max-batch", std::to_string(opt.max_batch_size));
@@ -465,6 +470,9 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--vocab-tp", std::to_string(p.vocab_tp_size));
     push("--ranks-per-node", std::to_string(p.ranks_per_node));
     push("--ranks-per-clique", std::to_string(p.ranks_per_clique));
+    push("--draft-expert-policy",
+         p.draft_expert_policy == model::DraftExpertPolicy::ReplicatedAcrossDomain
+             ? "replicated-across-domain" : "co-located-with-last-stage");
     if (!p.rank_localities.empty()) {
         std::ostringstream rl;
         for (std::size_t i = 0; i < p.rank_localities.size(); ++i) {

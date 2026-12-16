@@ -2303,9 +2303,9 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
                                      .dst_state_offset = 7 << 20}};
         auto verify = meta.stage_batched(rows, 4, exec, {.captures = caps});
         Tensor drafts(drafts_mem.span(), DType::I32, {3, 2});
-        for (auto mode : {model::ProposalHeadMode::Optimized, model::ProposalHeadMode::Full}) {
+        for (auto mode : {model::ProposalHeadMode::Dedicated, model::ProposalHeadMode::Main}) {
             CAPTURE(mode);
-            if (offload && mode == model::ProposalHeadMode::Optimized) {
+            if (offload && mode == model::ProposalHeadMode::Dedicated) {
                 CHECK_THROWS_AS(
                     mtp.propose_chain(verify, ctx, verify.anchors, mode, drafts, ws, exec),
                     std::invalid_argument);
@@ -2314,7 +2314,7 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
             mtp.propose_chain(verify, ctx, verify.anchors, mode, drafts, ws, exec);
             dev.synchronize(StreamDomain::Compute);
             const auto ids   = q4_download<int>(drafts.const_memory_span(), exec);
-            const int winner = begin + (mode == model::ProposalHeadMode::Full ? 3 : 5);
+            const int winner = begin + (mode == model::ProposalHeadMode::Main ? 3 : 5);
             CHECK(ids[0] == winner);
             CHECK(ids[1] == winner + 1);
             CHECK(ids[2] == winner);
@@ -2360,7 +2360,7 @@ namespace {
 void populate_full_qwen4_instance_artifact(
     const std::filesystem::path& path, bool is_moe, bool fused6_qsa, bool include_mtp,
     bool include_dflash2, const std::function<void(Qwen4SynthBuilder&)>& customize = {},
-    bool optimized = false) {
+    bool dedicated = false) {
     populate_text_execution(path, is_moe, fused6_qsa);
     Qwen4SynthBuilder b;
     std::string text_cfg;
@@ -2546,12 +2546,12 @@ void populate_full_qwen4_instance_artifact(
             R"("resources":{}})";
     }
     b.add_model_uses();
-    if (optimized) {
+    if (dedicated) {
         if (include_mtp) b.uses.push_back({"proposal/head", "mtp/final_hidden"});
         if (include_dflash2) b.uses.push_back({"proposal/head", "dflash2/final_hidden"});
     }
     if (customize) customize(b);
-    b.write_to(path, text_cfg, extra_components, optimized);
+    b.write_to(path, text_cfg, extra_components, dedicated);
 }
 
 TEST_CASE("Qwen4 draft configuration requires causal sliding layers and explicit RoPE geometry") {
@@ -2618,9 +2618,9 @@ TEST_CASE("DFlash2 materializes only the committed tail of each cyclic window") 
     const ProposalHeadView proposal{};
     const ProjWeight head{identity};
     DFlashBindings bindings{cfg, weights, proposal, identity, head, geometry};
-    bindings.proposal_mode = model::ProposalHeadMode::Optimized;
+    bindings.proposal_mode = model::ProposalHeadMode::Dedicated;
     CHECK_THROWS_AS((void)DFlashExecutor(bindings), std::invalid_argument);
-    bindings.proposal_mode = model::ProposalHeadMode::Full;
+    bindings.proposal_mode = model::ProposalHeadMode::Main;
     const DFlashExecutor executor(bindings);
     const auto sign = [](int column, int d) { return (column >> (d % 10)) & 1 ? -1.F : 1.F; };
 
@@ -2823,10 +2823,10 @@ TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibr
         use(b, "text/layers/0/attention_hc/up").policy     = "AllowA8";
         use(b, "text/layers/0/attention_hc/inject").policy = "A16Only";
     };
-    const auto load = [&](bool optimized, bool offload) {
+    const auto load = [&](bool dedicated, bool offload) {
         artifact::Reader reader(file.path);
         return load_weights(reader, parse_config(reader), topo, 0, 0, exec,
-                            {.load_proposal = optimized, .offload_moe_experts = offload});
+                            {.load_proposal = dedicated, .offload_moe_experts = offload});
     };
     populate_full_qwen4_instance_artifact(file.path, true, true, true, true, calibrated, true);
     for (bool offload : {false, true}) {
@@ -3070,7 +3070,7 @@ model::ModelLoadOptions speculative_options(const TempArtifact& file) {
     opt.max_context_tokens     = 256;
     opt.speculative            = model::SpeculativeKind::Mtp;
     opt.draft_tokens           = 3;
-    opt.proposal_head          = model::ProposalHeadMode::Full;
+    opt.proposal_head          = model::ProposalHeadMode::Main;
     opt.enable_vision          = false;
     opt.ngram_placement          = model::NgramPlacement::Device;
     opt.memory.kv_cache_budget = std::size_t{64} << 20;
@@ -3698,7 +3698,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
         is_uma ? std::array{model::NgramPlacement::Device, model::NgramPlacement::Disk}
                : std::array{model::NgramPlacement::Device, model::NgramPlacement::Host};
 
-    // P1-08 / P2-05: Optimized proposal_head fails fast when artifact declares no proposal/head.
+    // P1-08 / P2-05: Dedicated proposal_head fails fast when artifact declares no proposal/head.
     {
         model::ModelLoadOptions opt_bad{};
         opt_bad.artifact_path          = f_spec.path.string();
@@ -3707,7 +3707,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
         opt_bad.max_context_tokens     = 256U;
         opt_bad.speculative            = model::SpeculativeKind::Mtp;
         opt_bad.draft_tokens           = 3U;
-        opt_bad.proposal_head          = model::ProposalHeadMode::Optimized;
+        opt_bad.proposal_head          = model::ProposalHeadMode::Dedicated;
         opt_bad.memory.kv_cache_budget = std::size_t{64} << 20;
         CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(opt_bad)), std::invalid_argument);
     }
@@ -3724,7 +3724,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
             opt.max_context_tokens     = 256U;
             opt.speculative            = spec_kind;
             opt.draft_tokens           = 3U;
-            opt.proposal_head          = model::ProposalHeadMode::Full;
+            opt.proposal_head          = model::ProposalHeadMode::Main;
             opt.enable_graph           = true;
             opt.enable_vision          = false;
             opt.ngram_placement          = ple_mode;

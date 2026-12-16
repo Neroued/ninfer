@@ -363,8 +363,6 @@ TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trip
     cmd.verify_width                 = 4;
     cmd.collective.domain_max_tokens = 32;
     cmd.collective.verify_width      = 4;
-    cmd.collective.mtp_rounds        = 3;
-    cmd.collective.mtp_max_tokens    = 3;
     cmd.collective.vocab_slot_cols   = 32;
     cmd.collective.vocab_mode        = ninfer::model::VocabMode::StochasticTopK;
     cmd.eplb_epoch                   = 7;

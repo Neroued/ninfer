@@ -137,11 +137,11 @@ void require_shared(const artifact::Reader& reader, const std::string& alias,
 }
 
 ProjWeight bind_draft_head(artifact::Binder& binder, const common::ParallelWeightLoader& loader,
-                           const std::string& component, bool optimized) {
+                           const std::string& component, bool dedicated) {
     const auto alias = component + "/output_head";
     const auto input = component + "/final_hidden";
     require_shared(binder.reader(), alias, "text/output_head");
-    if (optimized) return bind_proj(binder, loader, "proposal/head", input);
+    if (dedicated) return bind_proj(binder, loader, "proposal/head", input);
     return projection(loader, "text/output_head", resolve_use(binder, alias, input));
 }
 
@@ -529,9 +529,9 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
         out.vision = qwen::vision::bind_vision_weights(reader, out.device_loader, *cfg.vision);
     }
 
-    const bool optimized = opts.load_proposal && tc.has_proposal_head;
-    if (optimized && out.owns_lm_head && !out.device_loader.owns("proposal/head")) {
-        throw std::invalid_argument("Qwen4: missing optimized proposal head");
+    const bool dedicated = opts.load_proposal && tc.has_proposal_head;
+    if (dedicated && out.owns_lm_head && !out.device_loader.owns("proposal/head")) {
+        throw std::invalid_argument("Qwen4: missing dedicated proposal head");
     }
 
     // 5. Optional MTP
@@ -539,7 +539,7 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
         auto& m                  = out.mtp;
         m.loaded                 = true;
         m.output_head            = bind_draft_head(binder, out.device_loader, "mtp", false);
-        if (optimized) {
+        if (dedicated) {
             m.proposal.head   = bind_draft_head(binder, out.device_loader, "mtp", true);
             m.proposal.loaded = true;
         }
@@ -572,7 +572,7 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
         auto& dw                = out.dflash;
         dw.loaded               = true;
         dw.is_v2                = df.is_v2;
-        if (optimized) {
+        if (dedicated) {
             out.dflash_proposal.head   = bind_draft_head(binder, out.device_loader, pref, true);
             out.dflash_proposal.loaded = true;
         } else {

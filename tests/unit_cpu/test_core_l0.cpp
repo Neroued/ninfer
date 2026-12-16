@@ -227,7 +227,7 @@ TEST_CASE("L0 obs::RollingWindow and pretty formatters avoid ugly abbreviations"
     br.kv_quant                        = "fp8";
     br.speculative_mode                = "dflash";
     br.draft_tokens                    = 7;
-    br.proposal_head                   = "full";
+    br.proposal_head                   = "main";
     br.speculative_adaptive            = true;
     br.graph_enabled                   = true;
     br.max_batch_size                  = 32;

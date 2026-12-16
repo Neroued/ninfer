@@ -685,7 +685,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                     auto cont = bind_ple_continuation(B);
                     const bool fusion_enabled =
                         use_trunk_graph &&
-                        common::fuse_inline_ple_head(has_pp, si.coupled, st.weights.owns_lm_head,
+                        common::fuse_inline_ngram_head(has_pp, si.coupled, st.weights.owns_lm_head,
                                                      st.dev_ctx.properties());
                     const bool fuse_head = fusion_enabled && !b.split_head_decision && !b.any_lp;
                     const bool fast_g = (b.spath == common::SamplingPathKind::FastGreedy);

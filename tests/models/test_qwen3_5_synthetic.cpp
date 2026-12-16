@@ -845,7 +845,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
         min.mtp_kv            = mtp_kv;
         mtp_exec.forward_batched(min, mtp_norm, nullptr, ws, exec);
         Tensor mtp_tok = ws.alloc_tensor(DType::I32, {1});
-        mtp_exec.propose_top1(mtp_norm, vocab_exec, d_fp, d_lv, model::ProposalHeadMode::Optimized,
+        mtp_exec.propose_top1(mtp_norm, vocab_exec, d_fp, d_lv, model::ProposalHeadMode::Dedicated,
                               mtp_tok, ws, exec);
 
         // DFlash1/DFlash2 propose K=3 block
@@ -864,7 +864,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
         copy_bytes(d_sc.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_sc), sizeof(h_sc), MemoryKind::Cpu), exec);
         const auto* d_sc_ptr = reinterpret_cast<const ops::SamplingConfig*>(d_sc.data());
         din.block_width      = W;
-        din.proposal_head    = model::ProposalHeadMode::Optimized;
+        din.proposal_head    = model::ProposalHeadMode::Dedicated;
         din.sampling_configs = d_sc_ptr;
         DFlashProposeOutputs dout{};
         dout.drafts = drafts_kb;
@@ -976,8 +976,8 @@ TEST_CASE("Qwen3.5 rejects missing draft components, invalid geometry and invali
     for (const auto& test : std::array{
              Case{"MTP", {.drafts = false}, Kind::Mtp},
              Case{"DFlash", {.drafts = false}, Kind::DFlash},
-             Case{"optimized", {.proposal = false}, Kind::Mtp},
-             Case{"optimized", {.proposal = false}, Kind::DFlash},
+             Case{"dedicated", {.proposal = false}, Kind::Mtp},
+             Case{"dedicated", {.proposal = false}, Kind::DFlash},
              Case{"proposal ID", {.invalid_index = true}, Kind::Mtp},
              Case{"tokenizer", {.merge_id = 257}},
              Case{"tokenizer", {.merge_id = 512}},
@@ -1211,7 +1211,7 @@ TEST_CASE("Qwen3.5 long prefill keeps capture buffers live and excludes padded l
             CHECK(score == doctest::Approx(-std::log(257.F)).epsilon(1.e-4));
         }
 
-        // Also exercise the separate full-domain optimized proposal head. The grammar
+        // Also exercise the separate full-domain dedicated proposal head. The grammar
         // handshake exposes every proposed ID before any target verification decision.
         auto short_prompt    = prefill_command(*instance, 12);
         short_prompt.step_id = 2;
@@ -1245,7 +1245,7 @@ TEST_CASE("Qwen3.5 DFlash snapshots retain the full history at the intermediate 
         false, false, {.proposal = false, .zero_context = true, .padded_logits = true})};
     auto opt          = load_options(file);
     opt.speculative   = model::SpeculativeKind::DFlash;
-    opt.proposal_head = model::ProposalHeadMode::Full;
+    opt.proposal_head = model::ProposalHeadMode::Main;
     opt.draft_tokens  = 4;
     opt.enable_graph  = true;
     auto instance     = create_qwen3_5_instance(opt);
@@ -1584,9 +1584,9 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
         return tokens;
     };
     using enum model::ProposalHeadMode;
-    CHECK(run(4, true, Optimized).front() == begin + 7);
-    CHECK(run(4, false, Optimized).front() == begin + 3);
-    CHECK(run(4, true, Full).front() == begin + 9);
+    CHECK(run(4, true, Dedicated).front() == begin + 7);
+    CHECK(run(4, false, Dedicated).front() == begin + 3);
+    CHECK(run(4, true, Main).front() == begin + 9);
     cfg.is_v2 = weights.is_v2 = true;
     for (const auto type : {QType::BF16, QType::Q8_G32_FP16}) {
         CAPTURE(type);
@@ -1598,14 +1598,14 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
         };
         weights.selector_pred_codebook = codebook(begin + 7);
         weights.selector_succ_codebook = codebook(begin + 11);
-        const auto causal              = run(4, true, Optimized);
-        const auto symmetric           = run(4, false, Optimized);
+        const auto causal              = run(4, true, Dedicated);
+        const auto symmetric           = run(4, false, Dedicated);
         CHECK(causal[0] == begin + 7);
         CHECK(causal[1] == begin + 11);
         CHECK(symmetric[0] == begin + 3);
         CHECK(symmetric[1] == begin + 3);
-        CHECK(run(4, true, Full).front() == begin + 9);
-        CHECK(run(18, true, Optimized)[1] == begin + 11);
+        CHECK(run(4, true, Main).front() == begin + 9);
+        CHECK(run(18, true, Dedicated)[1] == begin + 11);
     }
 }
 
@@ -3442,7 +3442,7 @@ TEST_CASE("Qwen3.5 DFlash2 sparse grammar rejection uses the original proposal a
     opt.parallel.tp_size = opt.parallel.adp_size = 2;
     opt.parallel.vocab_tp_size                   = 1;
     opt.speculative                              = model::SpeculativeKind::DFlash;
-    opt.proposal_head                            = model::ProposalHeadMode::Full;
+    opt.proposal_head                            = model::ProposalHeadMode::Main;
     opt.draft_tokens                             = 2;
     Qwen35InstanceState a(opt);
     opt.rank = 1;

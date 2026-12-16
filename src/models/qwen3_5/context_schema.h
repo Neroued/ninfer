@@ -26,7 +26,7 @@ struct ContextBuildOptions {
     std::string model_id     = "qwen3_5";
     KvQuantMode kv_quant     = KvQuantMode::Int8G64;
     std::uint32_t block_tokens = 64; // 64 hits SM12x Tier-1 MMA fast path!
-    DType gdn_state_dtype    = DType::FP32;
+    DType linear_state_dtype    = DType::FP32;
     bool enable_mtp          = false;
     bool enable_dflash       = false;
     std::size_t reference_arena_bytes = std::size_t{8} << 30;

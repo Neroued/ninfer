@@ -1,5 +1,8 @@
 #include "ninfer/model/registry.h"
 
+#include "ninfer/json/json.h"
+
+#include <algorithm>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -78,19 +81,56 @@ std::string_view ngram_placement_name(NgramPlacement placement) noexcept {
 }
 
 ProposalHeadMode parse_proposal_head_mode(std::string_view text) {
-    if (text == "optimized") return ProposalHeadMode::Optimized;
-    if (text == "full") return ProposalHeadMode::Full;
+    if (text == "dedicated") return ProposalHeadMode::Dedicated;
+    if (text == "main") return ProposalHeadMode::Main;
     throw std::invalid_argument("unknown proposal_head: " + std::string(text));
 }
 
 std::string_view proposal_head_mode_name(ProposalHeadMode mode) noexcept {
     switch (mode) {
-    case ProposalHeadMode::Optimized:
-        return "optimized";
-    case ProposalHeadMode::Full:
-        return "full";
+    case ProposalHeadMode::Dedicated:
+        return "dedicated";
+    case ProposalHeadMode::Main:
+        return "main";
     }
     return "unknown";
+}
+
+std::optional<std::size_t> ArtifactMatcher::match_priority(json::Val config) const {
+    if (const auto type = config.find("model_type").try_string();
+        type && std::ranges::find(model_types, *type) != model_types.end())
+        return 0;
+    if (const auto names = config.find("architectures"); names.is_array()) {
+        std::size_t index = 0;
+        for (const auto name : names.array()) {
+            ++index;
+            if (const auto value = name.try_string();
+                value && std::ranges::find(architectures, *value) != architectures.end())
+                return index;
+        }
+    }
+    return std::nullopt;
+}
+
+const ModelFactory* ModelRegistry::find_artifact(json::Val text_config) const {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const ModelFactory* best = nullptr;
+    std::optional<std::size_t> priority;
+    bool ambiguous = false;
+    for (const auto& [_, factory] : st.factories) {
+        const auto match = factory->artifact_matcher().match_priority(text_config);
+        if (!match) continue;
+        if (!priority || *match < *priority) {
+            best      = factory.get();
+            priority  = match;
+            ambiguous = false;
+        } else if (*match == *priority) {
+            ambiguous = true;
+        }
+    }
+    if (ambiguous) throw std::invalid_argument("ambiguous artifact model architecture");
+    return best;
 }
 
 ModelRegistry& ModelRegistry::instance() {

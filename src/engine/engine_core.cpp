@@ -96,8 +96,6 @@ void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_
     model::CollectiveGeometry geom;
     geom.domain_max_tokens = domain_max_tokens;
     geom.verify_width      = coupled_domain ? domain_verify_width : 1U;
-    geom.mtp_rounds        = geom.verify_width > 1 ? (geom.verify_width - 1U) : 0U;
-    geom.mtp_max_tokens    = geom.mtp_rounds;
     geom.vocab_slot_cols   = domain_max_tokens;
     geom.vocab_mode        = any_full_logits
                                  ? model::VocabMode::FullLogits
@@ -112,8 +110,6 @@ void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_
         } else {
             cmd.collective                = geom;
             cmd.collective.verify_width   = cmd.verify_width;
-            cmd.collective.mtp_rounds     = cmd.verify_width > 1 ? (cmd.verify_width - 1U) : 0U;
-            cmd.collective.mtp_max_tokens = cmd.collective.mtp_rounds;
         }
     }
 }

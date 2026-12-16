@@ -184,8 +184,8 @@ DFlashExecutor::DFlashExecutor(const DFlashBindings& b)
       output_head_(b.output_head), geom_(b.geometry), tp_size_(b.tp_size), vtp_size_(b.vtp_size),
       tp_group_(b.tp_group), vtp_group_(b.vtp_group) {
     if (!w_.loaded) { throw std::invalid_argument("DFlash weights not loaded"); }
-    if (proposal_mode_ == model::ProposalHeadMode::Optimized && !proposal_.loaded) {
-        throw std::invalid_argument("DFlash: missing optimized proposal head");
+    if (proposal_mode_ == model::ProposalHeadMode::Dedicated && !proposal_.loaded) {
+        throw std::invalid_argument("DFlash: missing dedicated proposal head");
     }
     if (!context_policies_.empty() && context_policies_.size() != w_.layers.size()) {
         throw std::invalid_argument("DFlash: inconsistent context policy count");
@@ -345,7 +345,7 @@ std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_
     const auto K = df.is_v2 ? static_cast<std::int32_t>(df.selector_top_k) : 1;
     (void)s.alloc_tensor(DType::BF16, {H, tail});
     (void)s.alloc_tensor(DType::I64, {K, tail});
-    auto scratch = head_scratch(proposal_mode_ == model::ProposalHeadMode::Optimized);
+    auto scratch = head_scratch(proposal_mode_ == model::ProposalHeadMode::Dedicated);
     if (!proposal_mode_ && proposal_.loaded) { scratch = std::max(scratch, head_scratch(true)); }
     if (vtp_size_ > 1U) {
         (void)s.alloc_tensor(DType::I64, {K, tail, static_cast<std::int32_t>(vtp_size_)});
@@ -478,7 +478,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                    const common::CoupledVocabExecutor& vocab,
                                    DFlashProposeOutputs& out, WorkspaceArena& workspace,
                                    const ExecutionView& exec) const {
-    const bool use_prop = in.proposal_head == model::ProposalHeadMode::Optimized;
+    const bool use_prop = in.proposal_head == model::ProposalHeadMode::Dedicated;
     if ((proposal_mode_ && *proposal_mode_ != in.proposal_head) ||
         (use_prop && !proposal_.loaded)) {
         throw std::invalid_argument("DFlash: requested proposal head is not bound");

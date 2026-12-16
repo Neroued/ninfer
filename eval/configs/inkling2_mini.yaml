@@ -23,7 +23,7 @@ targets:
 
 suites:
   # Run with --no-vision --kv-dtype fp8 --swa-kv-dtype bf16 --spec dspark --draft-tokens 7
-  # --proposal-head full --max-context 131072 --max-concurrency 8 --thinking-budget none
+  # --proposal-head main --max-context 131072 --max-concurrency 8 --thinking-budget none
   ifbench:
     jobs:
       - id: ifbench
@@ -49,7 +49,7 @@ suites:
           dataset_hub: modelscope
 
   # Run with --no-vision --kv-dtype fp8 --swa-kv-dtype bf16 --spec dspark --draft-tokens 7
-  # --proposal-head full --max-context 196608 --max-concurrency 8 --thinking-budget 131072
+  # --proposal-head main --max-context 196608 --max-concurrency 8 --thinking-budget 131072
   gpqa_diamond:
     jobs:
       - id: gpqa_diamond
@@ -70,7 +70,7 @@ suites:
         backend_args: *backend
 
   # Run with --vision --vision-memory-budget 1GiB --kv-dtype fp8 --swa-kv-dtype bf16
-  # --spec dspark --draft-tokens 7 --proposal-head full --max-context 163840
+  # --spec dspark --draft-tokens 7 --proposal-head main --max-context 163840
   # --max-concurrency 8 --thinking-budget 98304
   mmmu_pro:
     jobs:

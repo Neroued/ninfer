@@ -135,7 +135,7 @@ Hash128 compute_qwen35_logical_abi_hash(const Qwen35Config& cfg, const ContextBu
     h.update_value(tc.linear_num_value_heads);
     h.update_value(tc.linear_value_head_dim);
     h.update_value(tc.linear_conv_kernel_dim);
-    h.update_value(static_cast<std::uint8_t>(opts.gdn_state_dtype));
+    h.update_value(static_cast<std::uint8_t>(opts.linear_state_dtype));
     for (const auto lk : tc.layer_types) { h.update_value(static_cast<std::uint8_t>(lk)); }
     return h.finish();
 }
@@ -324,14 +324,14 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
     st.alignment   = 256;
 
     if (schema_gdn_layers > 0U) {
-        const std::size_t elem_b = (opts.gdn_state_dtype == DType::FP32) ? 4U : 2U;
+        const std::size_t elem_b = (opts.linear_state_dtype == DType::FP32) ? 4U : 2U;
         const std::size_t rec_layer_bytes =
             static_cast<std::size_t>(tc.linear_key_head_dim) * tc.linear_value_head_dim *
             out.local_gdn_value_heads * elem_b;
         out.gdn_recurrent_field_idx = static_cast<std::uint32_t>(st.fields.size());
         st.fields.push_back(context::StateFieldDesc{
             .name            = "gdn_recurrent",
-            .dtype           = opts.gdn_state_dtype,
+            .dtype           = opts.linear_state_dtype,
             .layers          = schema_gdn_layers,
             .per_layer_bytes = rec_layer_bytes,
             .alignment       = 256,
@@ -469,7 +469,7 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
     const std::uint32_t gdn_rank = (attn_tp > 1U) ? c.attn_tp.rank : c.pcp.rank;
     if (out.gdn_recurrent_field_idx != UINT32_MAX) {
         const auto& cf           = cst.fields.at(out.gdn_recurrent_field_idx);
-        const std::size_t elem_b = (opts.gdn_state_dtype == DType::FP32) ? 4U : 2U;
+        const std::size_t elem_b = (opts.linear_state_dtype == DType::FP32) ? 4U : 2U;
         model::StateFieldPdPlacement fp{};
         fp.field_idx          = out.gdn_recurrent_field_idx;
         fp.name               = cf.spec.name;

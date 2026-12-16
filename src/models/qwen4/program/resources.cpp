@@ -240,10 +240,10 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     const bool has_ple       = model_cfg.text.ple.has_value();
 
     if ((enable_mtp || enable_dflash) &&
-        config.proposal_head == model::ProposalHeadMode::Optimized &&
+        config.proposal_head == model::ProposalHeadMode::Dedicated &&
         !model_cfg.text.has_proposal_head) {
-        throw std::invalid_argument(
-            "Qwen4Instance: --proposal-head optimized requested but artifact declares no proposal/head");
+        throw std::invalid_argument("Qwen4Instance: --proposal-head dedicated requested but "
+                                    "artifact declares no proposal/head");
     }
 
     // Fail-fast on unsupported parallel/modality layouts instead of silently producing wrong output.
@@ -337,7 +337,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     copts.model_id        = config.model_id;
     copts.kv_quant        = kv_quant;
     copts.block_tokens    = 64U;
-    copts.gdn_state_dtype = config.gdn_state_dtype;
+    copts.linear_state_dtype = config.linear_state_dtype;
     copts.enable_mtp      = enable_mtp;
     copts.enable_dflash   = enable_dflash;
     if (config.memory.kv_cache_budget) copts.reference_arena_bytes = config.memory.kv_cache_budget;
@@ -359,16 +359,16 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
     graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
-    const auto device_decode_buckets = common::select_qwen4_graph_buckets(
+    const auto device_decode_buckets = common::select_graph_buckets(
         config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
-        dev_ctx.properties(), model::NgramPlacement::Device, has_ple);
+        dev_ctx.properties(), graph_policy(model::NgramPlacement::Device));
 
     Qwen4LoadOptions lopts{};
     lopts.load_vision           = vision_active;
     lopts.load_mtp              = enable_mtp;
     lopts.load_dflash           = enable_dflash;
     lopts.load_proposal       = (enable_mtp || enable_dflash) &&
-                                config.proposal_head == model::ProposalHeadMode::Optimized &&
+                                config.proposal_head == model::ProposalHeadMode::Dedicated &&
                                 model_cfg.text.has_proposal_head;
     lopts.offload_moe_experts = offload_moe;
     lopts.load_device_ple     = false;
@@ -391,10 +391,11 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                 reader, model_cfg, topo, config.rank, config.device_id, lopts);
             const auto pre_w_snap = device_memory_snapshot(config.device_id);
             // Evaluate the device placement candidate with its own graph keys.
-            const auto device_graphs = common::plan_qwen4_graphs(
+            const auto device_graphs = common::plan_batched_graphs(
                 {config, topo, ctx_layout.local_qsa_layers + ctx_layout.local_gdn_layers,
-                 rid.pp.rank + 1U == rid.pp.size, device_decode_buckets, dev_ctx.properties()},
-                model::NgramPlacement::Device, true);
+                 rid.pp.rank + 1U == rid.pp.size, device_decode_buckets, dev_ctx.properties(),
+                 true},
+                graph_policy(model::NgramPlacement::Device));
             // Keep the existing 256-token-per-row target for automatic KV sizing.
             const auto batch_blocks = config.max_batch_size * 256U / copts.block_tokens;
             const auto kv_floor =
@@ -540,13 +541,14 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
 
     const bool split_ple = (ple_driver != nullptr && ple_driver->requires_handoff());
-    const auto decode_buckets = common::select_qwen4_graph_buckets(
+    const auto decode_buckets = common::select_graph_buckets(
         config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
-        config.ngram_placement, has_ple);
+        graph_policy(config.ngram_placement));
     const auto graph_spec =
-        common::plan_qwen4_graphs({config, topo, static_cast<std::uint32_t>(weights.layers.size()),
-                                   weights.owns_lm_head, decode_buckets, dev_ctx.properties()},
-                                  config.ngram_placement, weights.owns_ple_layer)
+        common::plan_batched_graphs(
+            {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
+             decode_buckets, dev_ctx.properties(), weights.owns_ple_layer},
+            graph_policy(config.ngram_placement))
             .memory;
 
     // 5. Allocate Zone 2 fixed metadata & auxiliary buffers.

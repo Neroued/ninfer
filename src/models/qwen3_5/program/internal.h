@@ -47,6 +47,12 @@
 
 namespace ninfer::models::qwen3_5 {
 
+inline constexpr common::GraphCapturePolicy kGraphPolicy{
+    .segmented_offload = true,
+    .zero_source_vocab_verify = true,
+    .zero_source_ep_mtp_head = true,
+};
+
 using common::AdpSlotPlan;
 using common::align_up;
 using common::analyze_envelope_sync;

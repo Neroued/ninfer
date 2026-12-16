@@ -18,7 +18,7 @@ struct ContextBuildOptions {
     std::string model_id              = "qwen4";
     model::KvQuantKind kv_quant       = model::KvQuantKind::Int8G64;
     std::uint32_t block_tokens        = 64; // Must be a multiple of QSA compression (4)
-    DType gdn_state_dtype             = DType::FP32;
+    DType linear_state_dtype             = DType::FP32;
     bool enable_mtp                   = false;
     bool enable_dflash                = false;
     std::size_t reference_arena_bytes = std::size_t{8} << 30;

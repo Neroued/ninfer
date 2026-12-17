@@ -145,7 +145,7 @@ TEST_CASE("GPU MoE route_tokens matches FP64 reference across all 3 policies, sh
         check_routing_case(ctx, glm, T, 2000 + T, false, T == 40);
     }
     glm.hidden = 1024;
-    for (int T : {1, 2, 17, 33, 65, 129, 257, 513}) {
+    for (int T : {1, 2, 17, 33, 65, 129, 257, 513, 768}) {
         check_routing_case(ctx, glm, T, 2100 + T, false, true);
     }
     // 3. DeepSeek GroupLimitedTopK (E=128, 8 groups, top 4 groups, K=8)

@@ -3,6 +3,8 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include <array>
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "ninfer/ops/linear_attention/gdn.h"
 #include "ninfer/ops/linear_attention/kda.h"
@@ -29,11 +31,23 @@ using namespace ninfer::ops::bench;
 
 namespace {
 
+struct KdaCase {
+    LinearAttentionGeometry geometry;
+    DType state_dtype;
+};
+
+constexpr KdaCase kKdaCases[] = {
+    {{128, 128, 32, 32}, DType::FP32}, {{128, 128, 32, 32}, DType::BF16},
+    {{128, 128, 64, 64}, DType::FP32}, {{128, 128, 64, 64}, DType::BF16},
+};
+
 struct BenchCfg {
     std::string suite = "all";
     bool use_graph    = true;
     bool cold_cache   = true;
     bool body_timing  = true;
+    bool glm5next     = false;
+    int graph_batch   = 1;
     int warmup        = 10;
     int repeat        = 50;
 };
@@ -43,7 +57,7 @@ TimingStats time_op(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
                     std::uint64_t* flush_buf, LaunchFn&& fn) {
     if (cfg.body_timing && cfg.use_graph) {
         return measure_op_body(dev, true, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
-                               flush_buf, std::forward<LaunchFn>(fn));
+                               flush_buf, std::forward<LaunchFn>(fn), cfg.graph_batch);
     }
     return measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
                       flush_buf, std::forward<LaunchFn>(fn));
@@ -159,8 +173,8 @@ void print_row(const char* suite, const std::string& label, double us, std::uint
     const double cmp_us  = hw.bf16_f32_tflops > 0 ? flops / (hw.bf16_f32_tflops * 1e6) : 0.0;
     const double roof_us = std::max(mem_us, cmp_us);
     const double roof_pct = us > 0 ? (100.0 * roof_us / us) : 0.0;
-    std::printf("%-9s %-44s %8.2f us | %7.1f GB/s (%5.1f%% BW) | %6.2f TF | %5.1f%% Roof\n", suite,
-                label.c_str(), us, gbs, bw_pct, tflops, roof_pct);
+    std::printf("%-9s %-44s %8.2f us | %7.1f GB/s (%5.1f%% BW) | %6.2f TF | %5.1f%% Roof | %llu B %.0f FLOP\n", suite,
+                label.c_str(), us, gbs, bw_pct, tflops, roof_pct, static_cast<unsigned long long>(bytes), flops);
 }
 
 // Logical HBM bytes for GDN (matching v1 traffic.h running_traffic)
@@ -199,6 +213,7 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
     // GDN Decode
     for (LinearAttentionGeometry g :
          {LinearAttentionGeometry{128, 128, 16, 48}, LinearAttentionGeometry{128, 128, 16, 32}}) {
+        if (cfg.glm5next) { continue; }
         for (DType dt : {DType::FP32, DType::BF16}) {
             for (int B : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
                 const int W = 1;
@@ -238,12 +253,15 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
     }
 
     // KDA Decode
-    const LinearAttentionGeometry kg{128, 128, 32, 32};
-    for (DType dt : {DType::FP32, DType::BF16}) {
+    for (const auto& [kg, dt] : kKdaCases) {
         for (int B : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
             const int W = 1;
             const std::size_t est = static_cast<std::size_t>(B) * kg.value_heads * 128ULL * 128ULL * dtype_size(dt) * 2ULL;
-            if (!BenchStateArena::fits_vram(est)) { continue; }
+            if (!BenchStateArena::fits_vram(est)) {
+                std::fprintf(stderr, "SKIP KDA decode H=%d B=%d state_bytes=%zu insufficient VRAM\n",
+                             kg.value_heads, B, est);
+                continue;
+            }
             DeviceBuffer q(dev.device_id(), 128ULL * kg.qk_heads * W * B * 2ULL);
             DeviceBuffer k(dev.device_id(), 128ULL * kg.qk_heads * W * B * 2ULL);
             DeviceBuffer v(dev.device_id(), 128ULL * kg.value_heads * W * B * 2ULL);
@@ -259,7 +277,7 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             fill_bf16(be, static_cast<std::size_t>(kg.value_heads) * W * B, 15, -1.0F, 1.0F);
             fill_f32(al, kg.value_heads, 16, -0.5F, 0.5F);
             fill_f32(dtp, 128ULL * kg.value_heads, 17, -0.5F, 0.5F);
-            auto arena = BenchStateArena::make(dev, B, 1, 0, kg, dt, true, false);
+            auto arena = BenchStateArena::make(dev, B, 1, 0, kg, dt, false);
             Tensor tq(q.span(), DType::BF16, {128, kg.qk_heads, W, B});
             Tensor tk(k.span(), DType::BF16, {128, kg.qk_heads, W, B});
             Tensor tv(v.span(), DType::BF16, {128, kg.value_heads, W, B});
@@ -275,7 +293,7 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                                                           kg, sv, ws, to, exec);
                                  });
             char lbl[64];
-            std::snprintf(lbl, sizeof(lbl), "KDA (32,32) %s B=%d alias",
+            std::snprintf(lbl, sizeof(lbl), "KDA (%d,%d) %s B=%d distinct", kg.qk_heads, kg.value_heads,
                           dt == DType::BF16 ? "BF16" : "FP32", B);
             print_row("decode", lbl, st.median_us, kda_logical_bytes(kg, 1, B, dt),
                       linear_attn_flops(kg, B), hw);
@@ -291,6 +309,7 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
 
     const LinearAttentionGeometry gg_geom{128, 128, 16, 48};
     for (DType dt : {DType::FP32, DType::BF16}) {
+        if (cfg.glm5next) { continue; }
         for (int B : {1, 4, 8}) {
             for (int W : {4, 8, 16}) {
                 DeviceBuffer q(dev.device_id(), 128ULL * gg_geom.qk_heads * W * B * 2ULL);
@@ -334,8 +353,7 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
         }
     }
 
-    const LinearAttentionGeometry kg{128, 128, 32, 32};
-    for (DType dt : {DType::FP32, DType::BF16}) {
+    for (const auto& [kg, dt] : kKdaCases) {
         for (int B : {1, 4, 8}) {
             for (int W : {4, 8, 16}) {
                 DeviceBuffer q(dev.device_id(), 128ULL * kg.qk_heads * W * B * 2ULL);
@@ -378,12 +396,45 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 const std::uint64_t rec_b = qk_b + 2ULL * v_b + 2ULL * v_b;
                 const std::uint64_t tot   = (2 * qk_b + 2 * v_b + s_b) + (v_b + rec_b);
                 char lbl[64];
-                std::snprintf(lbl, sizeof(lbl), "KDA-rec (32,32) %s B=%d W=%d",
+                std::snprintf(lbl, sizeof(lbl), "KDA-rec (%d,%d) %s B=%d W=%d", kg.qk_heads, kg.value_heads,
                               dt == DType::BF16 ? "BF16" : "FP32", B, W);
                 print_row("record", lbl, st.median_us, tot, linear_attn_flops(kg, W * B), hw);
             }
         }
     }
+}
+
+// Produce real KDA recurrence records outside the timer. Zeroed alpha/delta planes
+// would measure a degenerate replay.
+void prepare_kda_fold(const DeviceContext& dev, BenchStateArena& arena, LinearReplayRecordView records) {
+    const auto& spec = records.spec;
+    const auto g = spec.geometry;
+    const int h = g.value_heads, b = spec.record_capacity, w = spec.width;
+    const std::size_t n = static_cast<std::size_t>(h) * b * w;
+    const auto id = dev.device_id();
+    DeviceBuffer q(id, n * 256), k(id, n * 256), v(id, n * 256), gate(id, n * 256),
+        beta(id, n * 2), al(id, h * 4), bias(id, h * 128 * 4), out(id, n * 256);
+    fill_bf16(q, n * 128, 11);
+    fill_bf16(k, n * 128, 12);
+    fill_bf16(v, n * 128, 13);
+    fill_bf16(gate, n * 128, 14, -1, 1);
+    fill_bf16(beta, n, 15, -1, 1);
+    fill_f32(al, h, 16, -0.5F, 0.5F);
+    fill_f32(bias, h * 128, 17, -1, 1);
+    fill_bf16_uniform_kernel<<<1024, 256>>>(static_cast<__nv_bfloat16*>(records.conv.data),
+                                             records.conv.numel(), 29, -0.1F, 0.1F);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto tensor = [&](DeviceBuffer& buf) {
+        return Tensor(buf.span(), DType::BF16, {128, h, w, b});
+    };
+    auto y = tensor(out);
+    for (int l = 0; l < spec.layers; ++l) {
+        kimi_delta_attention_replay_record(tensor(q), tensor(k), tensor(v), tensor(gate),
+            Tensor(beta.span(), DType::BF16, {h, w, b}), Tensor(al.span(), DType::FP32, {h}),
+            Tensor(bias.span(), DType::FP32, {128, h}), {}, g, arena.rec_view(l, b),
+            records.layer(l, b).recurrence, y, dev.compute_view());
+    }
+    dev.synchronize();
 }
 
 void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const HardwareRoofline& hw,
@@ -402,22 +453,32 @@ void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const Hardwa
     const std::vector<FoldCase> cases = {
         {"GDN-27B", LinearReplayKind::Gdn, 48, {128, 128, 16, 48}, 10240},
         {"GDN-35B", LinearReplayKind::Gdn, 30, {128, 128, 16, 32}, 8192},
-        {"KDA-48B", LinearReplayKind::Kda, 34, {128, 128, 32, 32}, 12288},
+        {"KDA-32", LinearReplayKind::Kda, 34, {128, 128, 32, 32}, 12288},
+        {"KDA-64", LinearReplayKind::Kda, 34, {128, 128, 64, 64}, 24576},
     };
     for (const auto& fc : cases) {
+        if (cfg.glm5next && fc.kind != LinearReplayKind::Kda) { continue; }
         for (DType dt : {DType::FP32, DType::BF16}) {
             for (int B : {1, 4, 8, 32, 64}) {
                 for (int commit : {1, 4, 8}) {
                     if (B >= 32 && commit != 4) { continue; }
                     const int W = 8;
                     const std::size_t est = static_cast<std::size_t>(fc.L) * B * fc.g.value_heads * 128ULL * 128ULL * dtype_size(dt) * 2ULL;
-                    if (!BenchStateArena::fits_vram(est)) { continue; }
-                    auto arena  = BenchStateArena::make(dev, B, fc.L, fc.conv_c, fc.g, dt, true);
+                    if (!BenchStateArena::fits_vram(est)) {
+                        std::fprintf(stderr, "SKIP %s fold B=%d m=%d state_bytes=%zu insufficient VRAM\n",
+                                     fc.name, B, commit, est);
+                        continue;
+                    }
+                    auto arena  = BenchStateArena::make(dev, B, fc.L, fc.conv_c, fc.g, dt,
+                                                       fc.kind == LinearReplayKind::Gdn);
                     auto layout = plan_linear_replay_records(
                         {fc.kind, fc.L, B, W, fc.conv_c, fc.g, true});
                     DeviceBuffer rec_buf(dev.device_id(), layout.total_bytes);
                     CUDA_CHECK(cudaMemset(rec_buf.data(), 0, rec_buf.size()));
                     auto rec_view = bind_linear_replay_records(rec_buf.span(), layout);
+                    if (fc.kind == LinearReplayKind::Kda) {
+                        prepare_kda_fold(dev, arena, rec_view);
+                    }
                     std::vector<std::int32_t> hc(B, commit);
                     DeviceBuffer cb(dev.device_id(), hc.size() * sizeof(std::int32_t));
                     h2d_sync(cb.data(), hc.data(), hc.size() * sizeof(std::int32_t));
@@ -464,10 +525,12 @@ void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const Har
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
 
-    const std::vector<int> t_list = {16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384};
+    const std::vector<int> t_list = {16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+                                     768, 1024, 1536, 2048, 3072, 4096, 8192, 16384};
 
     // GDN Chunked
     for (LinearAttentionGeometry g : {LinearAttentionGeometry{128, 128, 16, 48}}) {
+        if (cfg.glm5next) { continue; }
         for (DType dt : {DType::FP32, DType::BF16}) {
             const int max_t = t_list.back();
             DeviceBuffer q(dev.device_id(), 128ULL * g.qk_heads * max_t * 2ULL);
@@ -519,8 +582,7 @@ void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const Har
     }
 
     // KDA Chunked
-    const LinearAttentionGeometry kg{128, 128, 32, 32};
-    for (DType dt : {DType::FP32, DType::BF16}) {
+    for (const auto& [kg, dt] : kKdaCases) {
         const int max_t = t_list.back();
         DeviceBuffer q(dev.device_id(), 128ULL * kg.qk_heads * max_t * 2ULL);
         DeviceBuffer k(dev.device_id(), 128ULL * kg.qk_heads * max_t * 2ULL);
@@ -568,7 +630,7 @@ void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const Har
                                                           tso, ws, to, exec);
                                  });
             char lbl[64];
-            std::snprintf(lbl, sizeof(lbl), "KDA (32,32) %s T=%d",
+            std::snprintf(lbl, sizeof(lbl), "KDA (%d,%d) %s T=%d", kg.qk_heads, kg.value_heads,
                           dt == DType::BF16 ? "BF16" : "FP32", T);
             print_row("chunked", lbl, st.median_us, kda_logical_bytes(kg, T, 1, dt),
                       linear_attn_flops(kg, T), hw);
@@ -600,7 +662,6 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
     }
 
     const LinearAttentionGeometry gg{128, 128, 16, 48};
-    const LinearAttentionGeometry kg{128, 128, 32, 32};
 
     for (const auto& mx : mixes) {
         const int S = static_cast<int>(mx.lens.size());
@@ -619,6 +680,7 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
 
         // GDN ragged
         for (DType dt : {DType::FP32, DType::BF16}) {
+            if (cfg.glm5next) { continue; }
             DeviceBuffer q(dev.device_id(), 128ULL * gg.qk_heads * N * 2ULL);
             DeviceBuffer k(dev.device_id(), 128ULL * gg.qk_heads * N * 2ULL);
             DeviceBuffer v(dev.device_id(), 128ULL * gg.value_heads * N * 2ULL);
@@ -656,7 +718,7 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
         }
 
         // KDA ragged
-        for (DType dt : {DType::FP32, DType::BF16}) {
+        for (const auto& [kg, dt] : kKdaCases) {
             DeviceBuffer q(dev.device_id(), 128ULL * kg.qk_heads * N * 2ULL);
             DeviceBuffer k(dev.device_id(), 128ULL * kg.qk_heads * N * 2ULL);
             DeviceBuffer v(dev.device_id(), 128ULL * kg.value_heads * N * 2ULL);
@@ -672,7 +734,7 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             fill_bf16(be, static_cast<std::size_t>(kg.value_heads) * N, 75, -1.0F, 1.0F);
             fill_f32(al, kg.value_heads, 76, -0.5F, 0.5F);
             fill_f32(dtp, 128ULL * kg.value_heads, 77, -0.5F, 0.5F);
-            auto arena = BenchStateArena::make(dev, S, 1, 0, kg, dt, true);
+            auto arena = BenchStateArena::make(dev, S, 1, 0, kg, dt, false);
             const std::size_t ws_cap = kda_ragged_workspace_capacity_bytes(kg, 1, N, 1, S, dt);
             DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_cap, 256));
             WorkspaceArena ws(ws_buf.span());
@@ -695,7 +757,7 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                     N +
                 2ULL * S * kg.value_heads * 128ULL * 128ULL * dtype_size(dt);
             char lbl[64];
-            std::snprintf(lbl, sizeof(lbl), "KDA %s %s", dt == DType::BF16 ? "BF16" : "FP32",
+            std::snprintf(lbl, sizeof(lbl), "KDA (%d,%d) %s %s", kg.qk_heads, kg.value_heads, dt == DType::BF16 ? "BF16" : "FP32",
                           mx.name);
             print_row("ragged", lbl, st.median_us, bytes, linear_attn_flops(kg, N), hw);
         }
@@ -710,6 +772,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
 
     // 6A. causal_conv1d_silu (Direct T=1..4096 & Batched Decode B=16/64/256)
     for (int C : {8192, 10240, 12288}) {
+        if (cfg.glm5next) { continue; }
         for (int T : {1, 4, 64, 512, 2048, 4096}) {
             DeviceBuffer x(dev.device_id(), static_cast<std::size_t>(C) * T * 2ULL);
             DeviceBuffer w(dev.device_id(), static_cast<std::size_t>(C) * 4 * 2ULL);
@@ -755,6 +818,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
     // 6B. gdn_control_proj & gdn_norm_control_proj
     struct CtrlShape { int H; int K; };
     for (CtrlShape cs : {CtrlShape{48, 5120}, CtrlShape{32, 2048}, CtrlShape{48, 2560}}) {
+        if (cfg.glm5next) { continue; }
         for (int M : {1, 4, 16, 64, 512, 2048, 4096}) {
             DeviceBuffer x(dev.device_id(), static_cast<std::size_t>(cs.K) * M * 2ULL);
             DeviceBuffer nw(dev.device_id(), static_cast<std::size_t>(cs.K) * 2ULL);
@@ -824,13 +888,22 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         {"GDN27B-FP4_G256", QType::FP4_E2M1_G256_FP32, 5120, 10240, 2048, 2048, 6144},
         {"GDN35B-FP8", QType::FP8_E4M3FN_ROW_BF16, 2048, 8192, 2048, 2048, 4096},
         {"GDN35B-INT4_G128", QType::INT4_G128_FP32, 2048, 8192, 2048, 2048, 4096},
-        {"KDA48B-MXFP8", QType::MXFP8, 4096, 12288, 4096, 4096, 4096},
+        {"KDA64-Q8", QType::Q8_G32_FP16, 4096, 24576, 8192, 8192, 8192},
+        {"KDA64-MXFP8", QType::MXFP8, 4096, 24576, 8192, 8192, 8192},
+        {"KDA32-Q8", QType::Q8_G32_FP16, 4096, 12288, 4096, 4096, 4096},
+        {"KDA32-MXFP8", QType::MXFP8, 4096, 12288, 4096, 4096, 4096},
         {"KDA48B-FP8_BLOCK", QType::FP8_E4M3FN_BLOCK128X128_FP32, 4096, 12288, 4096, 4096, 4096},
     };
     const auto& caps    = common::target_capabilities();
     const auto preparer = make_weight_preparer();
     for (const auto& pc : pcases) {
-        if (!caps.supports_linear_qtype(pc.qtype)) { continue; }
+        if (cfg.glm5next && pc.qtype != QType::Q8_G32_FP16 && pc.qtype != QType::MXFP8) {
+            continue;
+        }
+        if (!cfg.glm5next && !caps.supports_linear_qtype(pc.qtype)) {
+            std::fprintf(stderr, "SKIP %s unsupported weight format\n", pc.name);
+            continue;
+        }
         auto wb = test_util::make_test_weight(dev, pc.qtype, pc.C, pc.K, 0x77ULL, 0.05F, false);
         const std::uint64_t wshape[]{static_cast<std::uint64_t>(pc.C),
                                      static_cast<std::uint64_t>(pc.K)};
@@ -843,27 +916,43 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         const int max_m = 4096;
         DeviceBuffer x(dev.device_id(), static_cast<std::size_t>(pc.K) * max_m * 2ULL);
         DeviceBuffer tmp(dev.device_id(), static_cast<std::size_t>(pc.C) * max_m * 2ULL);
-        DeviceBuffer cw(dev.device_id(), static_cast<std::size_t>(pc.C) * 4 * 2ULL);
+        const auto tap_type = pc.qtype == QType::Q8_G32_FP16 ? DType::FP32 : DType::BF16;
+        const auto tap_bytes = dtype_size(tap_type);
+        DeviceBuffer cw(dev.device_id(), static_cast<std::size_t>(pc.C) * 4 * tap_bytes);
         DeviceBuffer cs(dev.device_id(), static_cast<std::size_t>(pc.C) * 3 * 2ULL);
         DeviceBuffer o0(dev.device_id(), static_cast<std::size_t>(pc.c0) * max_m * 2ULL);
         DeviceBuffer o1(dev.device_id(), static_cast<std::size_t>(pc.c1) * max_m * 2ULL);
         DeviceBuffer o2(dev.device_id(), static_cast<std::size_t>(pc.c2) * max_m * 2ULL);
         fill_bf16(x, static_cast<std::size_t>(pc.K) * max_m, 101);
-        fill_bf16(cw, static_cast<std::size_t>(pc.C) * 4, 102);
+        if (tap_type == DType::FP32) {
+            fill_f32(cw, static_cast<std::size_t>(pc.C) * 4, 102, -0.5F, 0.5F);
+        } else {
+            fill_bf16(cw, static_cast<std::size_t>(pc.C) * 4, 102);
+        }
         fill_bf16(cs, static_cast<std::size_t>(pc.C) * 3, 103);
 
-        const std::size_t ws_cap =
-            linear_workspace_capacity_bytes(pc.qtype, wb.weight.layout, pc.C, pc.K, (pc.qtype == QType::NVFP4 ? ActivationPolicy::AllowA4 : ActivationPolicy::AllowA8), 1, max_m);
+        const auto policy = pc.qtype == QType::NVFP4 ? ActivationPolicy::AllowA4
+                            : pc.qtype == QType::Q8_G32_FP16 ? ActivationPolicy::A16Only
+                                                            : ActivationPolicy::AllowA8;
+        const std::array segments{pc.c0, pc.c1, pc.c2};
+        const bool split = pc.qtype == QType::Q8_G32_FP16 || pc.qtype == QType::MXFP8;
+        auto ws_cap = linear_workspace_capacity_bytes(pc.qtype, wb.weight.layout, pc.C, pc.K,
+                                                      policy, 1, max_m);
+        if (split) {
+            ws_cap = std::max(ws_cap, linear_split_workspace_capacity_bytes(
+                pc.qtype, wb.weight.layout, segments, pc.K, policy, 1, max_m));
+        }
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_cap, 256));
         WorkspaceArena ws(ws_buf.span());
         wake_gpu_clocks(dev, flush_ptr, flush_bytes);
 
-        for (int M : {1, 4, 16, 64, 512, 2048, 4096}) {
+        for (int M : {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384,
+                      512, 768, 1024, 1536, 2048, 3072, 4096}) {
             Tensor tx(x.span().subspan(0, static_cast<std::size_t>(pc.K) * M * 2ULL), DType::BF16,
                       {pc.K, M});
             Tensor ttmp(tmp.span().subspan(0, static_cast<std::size_t>(pc.C) * M * 2ULL),
                         DType::BF16, {pc.C, M});
-            Tensor tcw(cw.span(), DType::BF16, {pc.C, 4});
+            Tensor tcw(cw.span(), tap_type, {pc.C, 4});
             Tensor tcs(cs.span(), DType::BF16, {pc.C, 3});
             Tensor to0(o0.span().subspan(0, static_cast<std::size_t>(pc.c0) * M * 2ULL),
                        DType::BF16, {pc.c0, M});
@@ -874,7 +963,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
 
             auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                      ws.reset();
-                                     linear(tx, wb.weight, ttmp, (pc.qtype == QType::NVFP4 ? ActivationPolicy::AllowA4 : ActivationPolicy::AllowA8), ws, exec);
+                                     linear(tx, wb.weight, ttmp, policy, ws, exec);
                                      causal_conv1d_silu(
                                          ttmp, tcw, tcs, tcs, CausalConvSplitOutputs{to0, to1, to2},
                                          exec,
@@ -884,10 +973,35 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                                  });
             const std::uint64_t bytes = wb.model_weight_bytes +
                                         static_cast<std::uint64_t>(pc.K) * M * 2ULL +
-                                        static_cast<std::uint64_t>(pc.C) * (M + 10ULL) * 2ULL;
+                                        static_cast<std::uint64_t>(pc.C) * ((M + 6ULL) * 2ULL + 4 * tap_bytes);
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "%s lin+pdl_conv M=%d", pc.name, M);
             print_row("projconv", lbl, st.median_us, bytes, 2.0 * pc.C * pc.K * M, hw);
+            if (split) {
+                // The convolution takes a single contiguous input. A split QKV projection
+                // therefore needs three independent per-partition weights and states.
+                const int c = pc.c0;
+                std::array<SplitOutputSlice, 3> slices;
+                std::array<Tensor, 3> kernels, states, outputs{to0, to1, to2};
+                for (int i = 0; i < 3; ++i) {
+                    const auto offset = static_cast<std::size_t>(i) * c * 2;
+                    slices[i] = {Tensor(tmp.span().subspan(offset * M, c * M * 2ULL),
+                                        DType::BF16, {c, M}), 0, c};
+                    const auto plane = static_cast<std::size_t>(c) * 4 * tap_bytes;
+                    kernels[i] = Tensor(cw.span().subspan(i * plane, plane), tap_type, {c, 4});
+                    states[i] = Tensor(cs.span().subspan(offset * 3, c * 6ULL), DType::BF16, {c, 3});
+                }
+                const auto split_stats = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
+                    ws.reset();
+                    linear_split(tx, wb.weight, slices, policy, ws, exec);
+                    for (int i = 0; i < 3; ++i) {
+                        causal_conv1d_silu(slices[i].dst, kernels[i], states[i], states[i],
+                                           outputs[i], exec, {.pdl_dependent = true});
+                    }
+                });
+                std::snprintf(lbl, sizeof(lbl), "%s split+3pdl_conv M=%d", pc.name, M);
+                print_row("projconv", lbl, split_stats.median_us, bytes, 2.0 * pc.C * pc.K * M, hw);
+            }
         }
     }
 }
@@ -899,13 +1013,19 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--suite" && i + 1 < argc) cfg.suite = argv[++i];
+        else if (arg == "--glm5next") cfg.glm5next = true;
         else if (arg == "--cold" && i + 1 < argc) cfg.cold_cache = std::stoi(argv[++i]) != 0;
         else if (arg == "--graph" && i + 1 < argc) cfg.use_graph = std::stoi(argv[++i]) != 0;
         else if (arg == "--warmup" && i + 1 < argc) cfg.warmup = std::stoi(argv[++i]);
         else if (arg == "--repeat" && i + 1 < argc) cfg.repeat = std::stoi(argv[++i]);
+        else if (arg == "--body-timing") cfg.body_timing = true;
+        else if (arg == "--graph-batch" && i + 1 < argc) cfg.graph_batch = std::stoi(argv[++i]);
         else if (arg == "--body" && i + 1 < argc) cfg.body_timing = std::stoi(argv[++i]) != 0;
     }
 
+    if (cfg.graph_batch < 1 || (cfg.graph_batch > 1 && (!cfg.body_timing || !cfg.use_graph))) {
+        throw std::invalid_argument("graph batch must be positive and requires graph body timing");
+    }
     DeviceContext dev(0);
     const auto hw = detect_roofline(dev);
     std::printf("Device: %s | Sustained Read: %.2f GB/s | BF16: %.2f TF | SMs: %d\n", hw.name,

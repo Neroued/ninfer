@@ -239,7 +239,7 @@ void print_usage() {
                  "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
                  "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
                  "  --device-memory-budget <SZ>  Explicit process device memory ceiling\n"
-                 "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
+                 "  --media-cache <auto|SZ>      Per-producer media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
                  "  (All standard ninfer-serve model/kv/speculative/graph/memory/parallel flags are supported.)\n");
 }
 

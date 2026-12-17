@@ -56,7 +56,8 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             for (std::size_t s = 0; s < lane.size(); ++s) {
                 const auto& w = cmd.work[lane[s]];
                 const auto& m = w.mrope;
-                auto source   = st.vision_store.find(m.host_positions_handle);
+                auto source   = m.host_positions_handle ? st.vision_store.find(m.host_positions_handle)
+                                                        : nullptr;
                 if (!source && !m.host_positions_handle) {
                     for (const auto& slice : w.multimodal_slices) {
                         auto entry = st.vision_store.find(slice.media_handle);

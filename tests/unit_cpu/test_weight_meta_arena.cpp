@@ -383,9 +383,10 @@ TEST_CASE(
     current.system_available_bytes -= 20 * GiB;
     Zone3PlanRequest request{};
     request.pending_backend_staging_host = 64 * MiB;
+    StartupMemoryPlanner peer(initial, {}, {}, 8, false);
     std::array<NodeRankMemoryProposal, 8> ranks{};
     for (std::size_t i = 0; i < ranks.size(); ++i) {
-        ranks[i]                   = planner.propose_zone3(current, request);
+        ranks[i]                   = (i ? peer : planner).propose_zone3(current, request);
         ranks[i].device_pool_id    = i;
         ranks[i].host_cache_budget = 4 * GiB;
     }
@@ -450,7 +451,6 @@ TEST_CASE(
     const auto local       = compute_local_node_rank_info(topology, 3);
     CHECK(local.node_ordinal == 1U);
     CHECK(local.local_rank_index == 1U);
-    CHECK_FALSE(local.node_contains_rank0);
     REQUIRE(local.local_ranks_on_node == 2U);
     const auto initial = memory_snapshot();
     StartupMemoryPlanner planner(initial, {}, {}, 2, false);
@@ -539,11 +539,8 @@ TEST_CASE("memory_setup resolves unified pool capacity, --min-kv-tokens, --max-c
     const auto r3 = models::common::compute_local_node_rank_info(topo, 3U);
     const auto r4 = models::common::compute_local_node_rank_info(topo, 4U);
     CHECK(r0.local_ranks_on_node == 4U);
-    CHECK(r0.node_contains_rank0 == true);
     CHECK(r3.local_ranks_on_node == 4U);
-    CHECK(r3.node_contains_rank0 == true);
     CHECK(r4.local_ranks_on_node == 4U);
-    CHECK(r4.node_contains_rank0 == false);
 }
 
 TEST_CASE("Zone 3 capacity and explicit token promises use complete track slabs") {

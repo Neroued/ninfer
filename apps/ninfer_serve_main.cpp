@@ -124,7 +124,7 @@ void print_usage() {
         "  --host-cache-budget <0|auto|SZ>  Per-rank pinned host cache (default: 0=off)\n"
         "  --expert-cache <0|auto|SZ>   MoE host offload GPU expert cache (default: 0=off)\n"
         "  --vision-memory-budget <auto|SZ>  Vision device memory budget (default: auto)\n"
-        "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
+        "  --media-cache <auto|SZ>      Per-producer media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
         "\nParallelism & Cluster:\n"
         "  --dp/pp/pcp/tp/adp/dcp/sp/ep/etp/vocab-tp <N>  Parallelism dimensions\n"
         "  --stage-layers <b0:e0,...>   Explicit PP stage layer ranges\n"

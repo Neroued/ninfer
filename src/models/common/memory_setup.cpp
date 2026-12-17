@@ -35,7 +35,6 @@ LocalNodeRankInfo compute_local_node_rank_info(const model::ExecutionTopology& t
 
     const auto& self        = topo.rank(rank);
     out.local_rank_index    = self.local_rank;
-    out.node_contains_rank0 = topo.rank(0).locality.node_id == self.locality.node_id;
     out.local_ranks_on_node = 0;
     // Count node leaders in first-appearance order. Physical node IDs need not be dense.
     for (const auto& peer : topo.ranks) {
@@ -212,12 +211,14 @@ Zone3PlanResult sync_node_pool_budgets(const model::ModelLoadOptions::EndpointEx
 void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExchangeFn& exchange,
                                      const model::ExecutionTopology& topo, model::RankId rank,
                                      std::size_t& zone3_device_bytes,
-                                     std::size_t& zone3_host_bytes) {
+                                     std::size_t& zone3_host_bytes,
+                                     std::uint32_t& max_vision_unit_tokens) {
     if (topo.world_size() <= 1U) return;
     if (!exchange) throw std::invalid_argument("Zone 3 synchronization requires endpoint exchange");
     std::vector<std::byte> payload;
     append_le(payload, zone3_device_bytes);
     append_le(payload, zone3_host_bytes);
+    append_le(payload, max_vision_unit_tokens, 4U);
 
     const auto all = exchange(kZone3SyncGroupId, topo.world_size(), rank, payload, 120000);
     if (all.size() != topo.world_size()) throw std::runtime_error("incomplete Zone 3 exchange");
@@ -225,6 +226,10 @@ void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExch
         std::span<const std::byte> bytes{peer};
         zone3_device_bytes = std::min<std::size_t>(zone3_device_bytes, take_le(bytes));
         zone3_host_bytes   = std::min<std::size_t>(zone3_host_bytes, take_le(bytes));
+        // Only producers plan encoder scratch. Zero has no vote in the admission limit.
+        const auto limit = static_cast<std::uint32_t>(take_le(bytes, 4U));
+        if (limit && (!max_vision_unit_tokens || limit < max_vision_unit_tokens))
+            max_vision_unit_tokens = limit;
     }
 }
 

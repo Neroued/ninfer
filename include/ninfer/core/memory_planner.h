@@ -46,7 +46,7 @@ struct MemoryPolicyConfig {
     // Stage-0 Vision GPU budget (0 = physical auto-sizing within remaining GPU budget).
     std::size_t vision_memory_budget = 0;
 
-    // Rank-0 CPU media preprocess LRU cache (auto 512 MiB discrete, 0 unified or text-only).
+    // Per-producer CPU media preprocess LRU cache (auto 512 MiB discrete, 0 unified or text-only).
     std::optional<std::size_t> media_cache_bytes{};
 
     // Validates orthogonality & range invariants; throws std::invalid_argument on conflict.
@@ -147,7 +147,7 @@ struct MemoryBudgetReport {
     std::size_t zone2_backend_staging_dev  = 0;
     std::size_t zone3_device_bytes         = 0;
 
-    // Tracked owned Host allocations (pinned + rank-0 media cache tracked separately above)
+    // Tracked owned Host allocations (pinned allocations, with each producer media cache tracked separately above)
     std::size_t zone1_weights_host         = 0;
     std::size_t zone1_expert_cache_host    = 0;
     std::size_t zone2_aux_and_meta_host    = 0;

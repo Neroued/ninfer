@@ -174,7 +174,7 @@ solve_node_pool_budgets(std::span<const NodeRankMemoryProposal> ranks) {
         }
         host_available = std::min(host_available, r.host_available);
         host_headroom  = std::max(host_headroom, r.host_headroom);
-        media          = std::max(media, r.node_media_cache);
+        media          = saturating_add(media, r.node_media_cache);
         shared_host    = std::max(shared_host, r.shared_node_host);
         pending_host += r.pending_host;
         if (r.host_cache_auto) ++auto_host_ranks;

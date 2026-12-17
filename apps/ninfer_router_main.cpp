@@ -4,12 +4,15 @@
 #include "ninfer/serve/router_server.h"
 
 #include <array>
+#include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -17,36 +20,86 @@ namespace {
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
-ninfer::ServingRole parse_role(std::string_view r) {
-    if (r == "prefill" || r == "PrefillOnly") return ninfer::ServingRole::PrefillOnly;
-    if (r == "decode" || r == "DecodeOnly") return ninfer::ServingRole::DecodeOnly;
-    return ninfer::ServingRole::Unified;
+std::uint32_t parse_u32_strict(std::string_view s, std::string_view label) {
+    if (s.empty()) {
+        throw std::invalid_argument(std::string(label) + ": empty integer value");
+    }
+    std::uint32_t value = 0;
+    const auto* begin   = s.data();
+    const auto* end     = s.data() + s.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end) {
+        throw std::invalid_argument(std::string(label) + ": invalid unsigned integer '" +
+                                    std::string(s) + "'");
+    }
+    return value;
 }
 
-// Parses --worker id=host:port:role (role defaults to unified).
-ninfer::router::DiscoveredEndpoint parse_worker_cli(std::string_view spec,
-                                                    const std::string& default_model) {
+std::uint16_t parse_port_strict(std::string_view s, std::string_view label, bool allow_zero) {
+    const std::uint32_t v = parse_u32_strict(s, label);
+    if (v > 65535U || (!allow_zero && v == 0U)) {
+        throw std::invalid_argument(std::string(label) + ": port out of range (" +
+                                    (allow_zero ? "0..65535" : "1..65535") + "): '" +
+                                    std::string(s) + "'");
+    }
+    return static_cast<std::uint16_t>(v);
+}
+
+ninfer::ServingRole parse_role(std::string_view r) {
+    if (r == "unified" || r == "Unified") return ninfer::ServingRole::Unified;
+    if (r == "prefill" || r == "PrefillOnly") return ninfer::ServingRole::PrefillOnly;
+    if (r == "decode" || r == "DecodeOnly") return ninfer::ServingRole::DecodeOnly;
+    throw std::invalid_argument("invalid worker role '" + std::string(r) +
+                                "' (expected: unified | prefill | decode)");
+}
+
+const char* role_name(ninfer::ServingRole r) noexcept {
+    switch (r) {
+    case ninfer::ServingRole::PrefillOnly: return "prefill";
+    case ninfer::ServingRole::DecodeOnly: return "decode";
+    case ninfer::ServingRole::Unified: return "unified";
+    }
+    return "unified";
+}
+
+// Parses --worker id=host:port[:role] or id=[ipv6]:port[:role] (role defaults to unified).
+ninfer::router::DiscoveredEndpoint parse_worker_cli(std::string_view spec) {
     ninfer::router::DiscoveredEndpoint ep;
-    ep.model_id = default_model;
     const auto eq = spec.find('=');
-    if (eq == std::string_view::npos || eq == 0) {
-        throw std::invalid_argument("expected --worker id=host:port[:role]");
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= spec.size()) {
+        throw std::invalid_argument("expected --worker id=host:port[:role], got '" +
+                                    std::string(spec) + "'");
     }
-    ep.instance_id     = std::string(spec.substr(0, eq));
-    const auto rest    = spec.substr(eq + 1);
-    const auto colon1  = rest.find(':');
-    if (colon1 == std::string_view::npos) {
-        throw std::invalid_argument("missing port in --worker spec");
+    ep.instance_id = std::string(spec.substr(0, eq));
+    const auto rest = spec.substr(eq + 1);
+    std::string_view host_sv;
+    std::string_view after_host;
+    if (!rest.empty() && rest.front() == '[') {
+        const auto close = rest.find(']');
+        if (close == std::string_view::npos || close <= 1 || close + 1 >= rest.size() ||
+            rest[close + 1] != ':') {
+            throw std::invalid_argument("invalid IPv6 host:port in --worker '" +
+                                        std::string(spec) + "'");
+        }
+        host_sv    = rest.substr(1, close - 1);
+        after_host = rest.substr(close + 2);
+    } else {
+        const auto colon1 = rest.find(':');
+        if (colon1 == std::string_view::npos || colon1 == 0) {
+            throw std::invalid_argument("expected host:port[:role] in --worker '" +
+                                        std::string(spec) + "'");
+        }
+        host_sv    = rest.substr(0, colon1);
+        after_host = rest.substr(colon1 + 1);
     }
-    ep.host           = std::string(rest.substr(0, colon1));
-    const auto after1 = rest.substr(colon1 + 1);
-    const auto colon2 = after1.find(':');
+    ep.host = std::string(host_sv);
+    const auto colon2 = after_host.find(':');
     if (colon2 == std::string_view::npos) {
-        ep.port = static_cast<std::uint16_t>(std::atoi(std::string(after1).c_str()));
+        ep.port = parse_port_strict(after_host, "--worker port", false);
         ep.role = ninfer::ServingRole::Unified;
     } else {
-        ep.port = static_cast<std::uint16_t>(std::atoi(std::string(after1.substr(0, colon2)).c_str()));
-        ep.role = parse_role(after1.substr(colon2 + 1));
+        ep.port = parse_port_strict(after_host.substr(0, colon2), "--worker port", false);
+        ep.role = parse_role(after_host.substr(colon2 + 1));
     }
     return ep;
 }
@@ -57,9 +110,9 @@ void print_usage() {
                  "  --config <path>                Load TOML configuration (supports [[workers]])\n"
                  "  --host <addr>                  HTTP bind host (default: 0.0.0.0)\n"
                  "  --port <port>                  HTTP bind port (default: 8080)\n"
-                 "  --model <id>                   Served model identifier\n"
+                 "  --model <id>                   Default model ID constraint (default: auto-discover from workers)\n"
                  "  --family <name>                Require this frontend family on all workers\n"
-                 "  --worker id=host:port[:role]   Register worker endpoint (repeatable)\n"
+                 "  --worker id=host:port[:role]   Register worker endpoint (repeatable; role=unified|prefill|decode)\n"
                  "  --prefill-timeout-ms <ms>      Prefill phase timeout (default: 300000)\n"
                  "  --import-timeout-ms <ms>       Decode PD import timeout (default: 60000)\n"
                  "  --inter-token-timeout-ms <ms>  Decode inter-token idle timeout (default: 30000)\n"
@@ -69,7 +122,7 @@ void print_usage() {
                  "  --standby                      Start in Standby HA role\n"
                  "  --log-level <lvl>              trace | debug | info | warn | error\n"
                  "  --log-format <fmt>             pretty | json (default: pretty)\n"
-                 "  --dry-run                      Validate config and print summary\n"
+                 "  --dry-run                      Validate config and print effective summary\n"
                  "  --help                         Show this help message\n");
 }
 
@@ -81,6 +134,7 @@ int main(int argc, char** argv) {
     ninfer::router_service::RouterServerConfig cfg;
     cfg.http.bind_host = "0.0.0.0";
     cfg.http.port      = 8080;
+    cfg.model_id.clear(); // Empty = auto-discover model_id from each worker's MuxHello.
     auto& family = cfg.required_frontend_family;
     std::string config_path;
     std::string log_level  = "info";
@@ -145,25 +199,46 @@ int main(int argc, char** argv) {
                     "host", "port", "io_threads"};
                 tbl.reject_unknown_keys(kAllowedServer);
                 cfg.http.bind_host = tbl.string_or("host", cfg.http.bind_host);
-                cfg.http.port      = static_cast<std::uint16_t>(tbl.u32_or("port", cfg.http.port));
+                const std::uint32_t sp = tbl.u32_or("port", cfg.http.port);
+                if (sp > 65535U) {
+                    throw std::invalid_argument("server.port out of range (0..65535): " +
+                                                std::to_string(sp));
+                }
+                cfg.http.port       = static_cast<std::uint16_t>(sp);
                 cfg.http.io_threads = tbl.u32_or("io_threads", cfg.http.io_threads);
             }
+            std::size_t idx = 0;
             for (const auto& w : root.array_of_tables("workers")) {
                 constexpr std::array<std::string_view, 6> kAllowedWorker = {
                     "instance_id", "host", "port", "role", "model_id", "incarnation_epoch"};
                 w.reject_unknown_keys(kAllowedWorker);
                 ninfer::router::DiscoveredEndpoint ep;
-                ep.instance_id       = w.string_or("instance_id", "");
-                ep.host              = w.string_or("host", "127.0.0.1");
-                ep.port              = static_cast<std::uint16_t>(w.u32_or("port", 8000));
+                ep.instance_id = w.string_or("instance_id", "");
+                if (ep.instance_id.empty()) {
+                    throw std::invalid_argument("workers[" + std::to_string(idx) +
+                                                "]: missing required non-empty 'instance_id'");
+                }
+                ep.host = w.string_or("host", "127.0.0.1");
+                if (ep.host.empty()) {
+                    throw std::invalid_argument("workers[" + std::to_string(idx) +
+                                                "]: 'host' must not be empty");
+                }
+                const std::uint32_t wp = w.u32_or("port", 8000U);
+                if (wp == 0U || wp > 65535U) {
+                    throw std::invalid_argument("workers[" + std::to_string(idx) +
+                                                "]: port out of range (1..65535): " +
+                                                std::to_string(wp));
+                }
+                ep.port              = static_cast<std::uint16_t>(wp);
                 ep.role              = parse_role(w.string_or("role", "unified"));
-                ep.model_id          = w.string_or("model_id", cfg.model_id);
+                ep.model_id          = w.string_or("model_id", "");
                 ep.incarnation_epoch = w.u64_or("incarnation_epoch", 1);
-                if (!ep.instance_id.empty()) workers.push_back(std::move(ep));
+                workers.push_back(std::move(ep));
+                ++idx;
             }
         }
 
-        // CLI overrides & repeatable --worker flags (parse --model before --worker).
+        // CLI overrides & repeatable --worker flags.
         std::vector<std::string_view> cli_worker_specs;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -172,23 +247,27 @@ int main(int argc, char** argv) {
             } else if (arg == "--host" && i + 1 < argc) {
                 cfg.http.bind_host = argv[++i];
             } else if (arg == "--port" && i + 1 < argc) {
-                cfg.http.port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
+                cfg.http.port = parse_port_strict(argv[++i], "--port", true);
             } else if (arg == "--model" && i + 1 < argc) {
                 cfg.model_id = argv[++i];
             } else if (arg == "--family" && i + 1 < argc) {
                 family = argv[++i];
             } else if (arg == "--prefill-timeout-ms" && i + 1 < argc) {
-                cfg.prefill_timeout_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                cfg.prefill_timeout_ms = parse_u32_strict(argv[++i], "--prefill-timeout-ms");
             } else if (arg == "--import-timeout-ms" && i + 1 < argc) {
-                cfg.import_timeout_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                cfg.import_timeout_ms = parse_u32_strict(argv[++i], "--import-timeout-ms");
             } else if (arg == "--inter-token-timeout-ms" && i + 1 < argc) {
-                cfg.inter_token_timeout_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                cfg.inter_token_timeout_ms =
+                    parse_u32_strict(argv[++i], "--inter-token-timeout-ms");
             } else if (arg == "--reconnect-base-ms" && i + 1 < argc) {
-                cfg.reconnect_base_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                cfg.reconnect_base_ms = parse_u32_strict(argv[++i], "--reconnect-base-ms");
             } else if (arg == "--reconnect-max-ms" && i + 1 < argc) {
-                cfg.reconnect_max_ms = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                cfg.reconnect_max_ms = parse_u32_strict(argv[++i], "--reconnect-max-ms");
             } else if (arg == "--mux-conns" && i + 1 < argc) {
-                cfg.mux_connections_per_peer = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                cfg.mux_connections_per_peer = parse_u32_strict(argv[++i], "--mux-conns");
+                if (cfg.mux_connections_per_peer == 0U) {
+                    throw std::invalid_argument("--mux-conns must be >= 1");
+                }
             } else if (arg == "--standby") {
                 cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
             } else if (arg == "--log-level" && i + 1 < argc) {
@@ -200,11 +279,24 @@ int main(int argc, char** argv) {
             } else if (arg == "--worker" && i + 1 < argc) {
                 cli_worker_specs.push_back(argv[++i]);
             } else {
-                throw std::invalid_argument("unknown or incomplete router argument: " + std::string(arg));
+                throw std::invalid_argument("unknown or incomplete router argument: " +
+                                            std::string(arg));
             }
         }
         for (const auto spec : cli_worker_specs) {
-            workers.push_back(parse_worker_cli(spec, cfg.model_id));
+            workers.push_back(parse_worker_cli(spec));
+        }
+
+        // Apply optional global --model / model_id default and reject duplicate worker IDs.
+        std::unordered_set<std::string> seen_ids;
+        seen_ids.reserve(workers.size());
+        for (auto& w : workers) {
+            if (!seen_ids.insert(w.instance_id).second) {
+                throw std::invalid_argument("duplicate worker instance_id: '" + w.instance_id + "'");
+            }
+            if (w.model_id.empty() && !cfg.model_id.empty()) {
+                w.model_id = cfg.model_id;
+            }
         }
 
         ninfer::log::set_level(ninfer::log::parse_level(log_level));
@@ -213,14 +305,24 @@ int main(int argc, char** argv) {
         if (dry_run) {
             std::fprintf(stdout,
                          "=== Effective ninfer-router Configuration ===\n"
-                         "  server:  %s:%u (io_threads=%u)\n"
-                         "  model:   %s (family=%s, ha=%s, workers=%zu)\n",
+                         "  server:   %s:%u (io_threads=%u, mux_conns=%u)\n"
+                         "  model:    %s (family=%s, ha=%s, workers=%zu)\n",
                          cfg.http.bind_host.c_str(), cfg.http.port, cfg.http.io_threads,
-                         cfg.model_id.c_str(), family.empty() ? "per-model" : family.c_str(),
+                         cfg.mux_connections_per_peer,
+                         cfg.model_id.empty() ? "auto-discover" : cfg.model_id.c_str(),
+                         family.empty() ? "per-model" : family.c_str(),
                          cfg.initial_ha_role == ninfer::router_service::RouterHaRole::Standby
                              ? "standby"
                              : "active",
                          workers.size());
+            if (!workers.empty()) {
+                std::fprintf(stdout, "  workers:\n");
+                for (const auto& w : workers) {
+                    std::fprintf(stdout, "    - %-16s %s:%u  role=%-7s  model=%s\n",
+                                 w.instance_id.c_str(), w.host.c_str(), w.port, role_name(w.role),
+                                 w.model_id.empty() ? "auto" : w.model_id.c_str());
+                }
+            }
             return 0;
         }
     } catch (const std::exception& ex) {
@@ -228,6 +330,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const std::size_t worker_count = workers.size();
     cfg.require_frontend_bootstrap = true;
     ninfer::router_service::RouterRuntime router(cfg);
     std::signal(SIGINT, on_signal);
@@ -245,9 +348,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    ninfer::log::info("router", "Ready — listening on http://" + cfg.http.bind_host + ":" +
-                                    std::to_string(router.port()) +
-                                    " (model=" + cfg.model_id + ", pure-CPU)");
+    const std::string model_label = cfg.model_id.empty() ? "auto" : cfg.model_id;
+    ninfer::log::info("router",
+                      "Listening on http://" + cfg.http.bind_host + ":" +
+                          std::to_string(router.port()) + " (model=" + model_label +
+                          ", workers=" + std::to_string(worker_count) + ", pure-CPU, state=" +
+                          (router.ready() ? "ready" : "waiting-for-workers") + ")");
+    if (worker_count == 0U) {
+        ninfer::log::warn("router", "no workers configured; waiting for discovery or registration");
+    }
 
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     ninfer::log::info("router", "Shutdown signal received; draining active requests...");

@@ -60,17 +60,17 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
         }
         if constexpr (F == Form::Pre) {
             if (tile == first_tile) {
-                // Neighboring requests cover all streams of one token. The retained
-                // shared copy makes the source disposable while F remains reusable in L2.
-                const auto streaming = common::l2_streaming_policy();
+                // Let the initial residual tile age normally. The persistent
+                // prefetch below streams subsequent tiles, preserving the
+                // earliest rows for the following post and the projection for reuse.
                 for (int i = tid; i < 4 * Tokens * (H / 8); i += Threads) {
                     const int t = i / (4 * (H / 8)), s = i / (H / 8) % 4, d = i % (H / 8) * 8;
                     const auto m = m0 + t;
-                    common::cp_async_cache_hint<Cache::cg>(
+                    common::cp_async_zfill<16, Cache::cg>(
                         x + (s * Tokens + t) * H + projection_shared_column(t, d),
                         static_cast<const __nv_bfloat16*>(o.residual) +
                             (m < o.columns ? m : 0) * (4 * D) + s * D + rank * H + d,
-                        m < o.columns ? 16 : 0, streaming);
+                        m < o.columns ? 16 : 0);
                 }
                 common::cp_commit();
             }

@@ -74,7 +74,9 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                 }
                 common::cp_commit();
             }
-            if (Stages == 0 || tile == first_tile) {
+            // The first weight-stage wait also retires the preceding X group.
+            // Only the direct projection needs a separate wait before MMA.
+            if constexpr (Stages == 0) {
                 common::cp_wait<0>();
                 __syncthreads();
             }

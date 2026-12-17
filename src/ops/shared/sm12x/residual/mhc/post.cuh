@@ -3,7 +3,7 @@
 #include <cuda_bf16.h>
 
 namespace ninfer::ops::sm12x::residual::mhc {
-template <int D, int Threads, int Values>
+template <int D, int Threads, int Values, bool Stream = false>
 __global__ void post_register_kernel(Operands o, std::int64_t tile_offset) {
     constexpr int HiddenTile = Threads * Values;
     const auto tile          = tile_offset + blockIdx.x;
@@ -14,8 +14,19 @@ __global__ void post_register_kernel(Operands o, std::int64_t tile_offset) {
     common::Bf16Vector<Values> values[4];
     mixed_vectors<D>(o, m, d, post.word, mix.word, values);
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        values[j].store(static_cast<__nv_bfloat16*>(o.updated) + m * (4 * D) + j * D + d);
+    for (int j = 0; j < 4; ++j) {
+        auto* dst = static_cast<__nv_bfloat16*>(o.updated) + m * (4 * D) + j * D + d;
+        if constexpr (Stream) {
+            // Once the input and result exceed L2 together, avoid displacing
+            // the live input pages with the write stream.
+            static_assert(Values == 8);
+            const auto words = common::load_vec<uint4>(&values[j]);
+            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(dst), "r"(words.x),
+                         "r"(words.y), "r"(words.z), "r"(words.w)
+                         : "memory");
+        } else
+            values[j].store(dst);
+    }
 }
 
 template <int D, int Threads, int Values>

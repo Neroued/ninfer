@@ -497,7 +497,18 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
           false);
 #if NINFER_HAS_GPU
     if (use_gpu) {
-        place(plan.device_objects, out.device_state_->device_storage.span(), true);
+        auto device_backing = out.device_state_->device_storage.span();
+        if (plan.device_alignment > 256) {
+            const auto align = plan.device_alignment;
+            if ((align & (align - 1)) != 0 || plan.device_capacity_bytes < align - 1) {
+                throw ArtifactError("invalid device weight alignment");
+            }
+            const auto addr    = reinterpret_cast<std::uintptr_t>(device_backing.data);
+            const auto padding = (align - addr % align) % align;
+            device_backing =
+                device_backing.subspan(padding, plan.device_capacity_bytes - (align - 1));
+        }
+        place(plan.device_objects, device_backing, true);
     }
 #endif
 

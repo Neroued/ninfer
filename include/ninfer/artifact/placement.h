@@ -58,6 +58,7 @@ struct MaterializationPlan {
     std::size_t object_count             = 0;
     std::int32_t device_id               = -1;
     std::size_t device_capacity_bytes    = 0;
+    std::size_t device_alignment         = 256;
     std::size_t host_capacity_bytes      = 0;
     std::size_t host_alignment           = 256;
     std::size_t registered_host_bytes    = 0;

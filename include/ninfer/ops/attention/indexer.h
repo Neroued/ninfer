@@ -41,10 +41,10 @@ struct SparseBlockIndexerGeometry {
 };
 
 struct SparseBlockSelection {
-    Tensor block_ids;      // Device I32 [top_k, T, B] (batched) or [top_k, N] (ragged)
-    Tensor block_counts;   // Device I32 [T, B]        (batched) or [N]        (ragged)
-    Tensor selection_end;  // optional Device I32 [T, B] (batched) or [N] (ragged):
-                           // frozen exclusive original-token end E = p + 1 (0 for inert rows); empty disables write
+    Tensor block_ids{};     // Device I32 [top_k, T, B] (batched) or [top_k, N] (ragged)
+    Tensor block_counts{};  // Device I32 [T, B]        (batched) or [N]        (ragged)
+    Tensor selection_end{}; // optional Device I32 [T, B] (batched) or [N] (ragged):
+                            // frozen exclusive original-token end E = p + 1 (0 for inert rows); empty disables write
 };
 
 // sm_count == 0 defaults to active target ChipHardwareProfile::sm_count.

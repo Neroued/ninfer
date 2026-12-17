@@ -65,19 +65,19 @@ struct MhcParams {
 
 struct MhcPreWeights {
     Weight projection{}; // BF16 Contiguous [S*(S+2), S*H], 16-byte aligned
-    Tensor base;         // BF16 or FP32 [S*(S+2)]
-    Tensor scale;        // BF16 or FP32 [3]
-    Tensor gamma;        // BF16 or FP32 [H], direct gain
+    Tensor base{};       // BF16 or FP32 [S*(S+2)]
+    Tensor scale{};      // BF16 or FP32 [3]
+    Tensor gamma{};      // BF16 or FP32 [H], direct gain
 };
 
 struct MhcCoefficients {
-    Tensor post; // FP32 [S, M]
-    Tensor mix;  // FP32 [S_new, S_old, M]: mix[j, i, m] = C[i, j, m]
+    Tensor post{}; // FP32 [S, M]
+    Tensor mix{};  // FP32 [S_new, S_old, M]: mix[j, i, m] = C[i, j, m]
 };
 
 struct MhcPreOutputs {
-    Tensor block_input; // BF16 [H, M]
-    MhcCoefficients coefficients;
+    Tensor block_input{}; // BF16 [H, M]
+    MhcCoefficients coefficients{};
 };
 
 // Workspace high-water capacity over inclusive [min_tokens, max_tokens].

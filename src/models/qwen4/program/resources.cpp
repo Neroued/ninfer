@@ -267,10 +267,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument(
             "Qwen4Instance: --vision is unsupported with coupled DP > 1 (process-local media handles)");
     }
-    if (vision_active && enable_mtp && rid.pp.size > 1U) {
-        throw std::invalid_argument(
-            "Qwen4Instance: --vision with --spec mtp is unsupported across PP > 1");
-    }
+    const bool forward_history = vision_active && enable_mtp && rid.pp.size > 1U;
 
     if (!has_ple && config.ngram_placement != model::NgramPlacement::Auto) {
         throw std::invalid_argument(
@@ -707,13 +704,16 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     {
         const std::int32_t H = static_cast<std::int32_t>(model_cfg.text.hidden_size);
         const std::int32_t D = static_cast<std::int32_t>(model_cfg.text.residual_width());
-        const bool has_vis_b = (weights.owns_embedding && vision_active);
+        const bool has_vis_b = weights.owns_embedding && vision_active;
         SizingArena sa;
         if (has_vis_b) {
             (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
             (void)sa.alloc_tensor(DType::I32, {2, max_tok});
             // History can require separate features when a prompt starts with a pad.
             (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
+        } else if (forward_history) {
+            (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
+            (void)sa.alloc_tensor(DType::I32, {max_tok});
         }
         if (weights.owns_lm_head) { (void)sa.alloc_tensor(DType::BF16, {H, max_tok}); }
         if (weights.owns_lm_head && mtp_exec) { (void)sa.alloc_tensor(DType::BF16, {D, max_tok}); }
@@ -760,13 +760,15 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                            model_cfg.text.hidden_size * static_cast<std::size_t>(max_tok) * 2U,
                        256U)
             : 0U;
-    const bool split_ple_vis =
-        (split_ple && weights.owns_embedding && vision_active);
+    const unsigned split_ple_vis =
+        split_ple && vision_active ? unsigned(weights.owns_embedding) +
+                                         unsigned(mtp_exec && weights.owns_lm_head)
+                                   : 0U;
     const std::size_t ple_vis_dev_bytes =
         split_ple_vis
             ? align_up(static_cast<std::size_t>(max_tok) *
                            (model_cfg.text.hidden_size * 2U + sizeof(std::int32_t)) *
-                           (mtp_exec && weights.owns_lm_head ? 2U : 1U),
+                           split_ple_vis,
                        256U)
             : 0U;
     const std::size_t draft_readback_per_slot =
@@ -788,8 +790,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
     // Stage-0 VisionOutputPool + Qwen4VisionRunner
     std::size_t ws_bytes = llm_ws_bytes;
-    const bool has_vis_stage =
-        (weights.owns_embedding && vision_active);
+    const bool has_vis_stage = (weights.owns_embedding && vision_active) || forward_history;
     if (is_vis_producer) {
         const auto mem_snap_pre = device_memory_snapshot(config.device_id);
         const std::size_t avail_for_vision = mem_planner->available_device_for_optional(
@@ -1029,7 +1030,8 @@ void Qwen4InstanceState::init_comm_groups() {
             config.max_prefill_tokens,
             static_cast<std::size_t>(max_graph_batch) *
                 static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
-        const std::size_t mrope_bytes = pp_max_toks * 3U * sizeof(std::int32_t);
+        const std::size_t mrope_bytes =
+            (pp_max_toks + max_graph_batch) * 3U * sizeof(std::int32_t);
         // Qwen4 exchanges 4-stream HC residual [4*H, M] BF16 between PP stages!
         const std::size_t slot_bytes = align_up(
             static_cast<std::size_t>(model_cfg.text.residual_width()) * pp_max_toks * 2U +

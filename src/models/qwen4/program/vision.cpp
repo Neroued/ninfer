@@ -37,8 +37,10 @@ Qwen4VisionRunner::Qwen4VisionRunner(const Qwen4Config& cfg, const Qwen4Weights&
                                      vision::VisionOutputPool* pool, qwen::vision::VisionStagingRing* ring,
                                      comm::CollectiveGroup* tp,
                                      comm::CollectiveGroup* pcp)
-    : hidden_(static_cast<std::int32_t>(cfg.text.hidden_size)), store_(std::move(store)),
+    : hidden_(static_cast<std::int32_t>(cfg.text.hidden_size)),
+      receives_history_(rank.pp.rank != 0), store_(std::move(store)),
       pool_(pool), ring_(ring), tp_(rank.pcp.rank == 0 ? tp : nullptr), pcp_(pcp) {
+    if (receives_history_) return;
     if ((rank.tp.size > 1 && !tp) || (rank.pcp.size > 1 && !pcp_))
         throw std::invalid_argument("Missing Qwen4 vision broadcast group");
     if (rank.tp.rank == 0 && rank.pcp.rank == 0) {
@@ -96,6 +98,16 @@ Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepW
     if (slices.empty()) return {};
     const auto n  = static_cast<std::int32_t>(main_cols.size());
     const auto nh = static_cast<std::int32_t>(hist_cols.size());
+    if (receives_history_) {
+        if (!nh) return {};
+        // Only history crosses PP. Rebuild its shifted columns from the replicated rows.
+        auto history = ws.alloc_tensor(DType::BF16, {hidden_, nh});
+        auto columns = ws.alloc_tensor(DType::I32, {nh});
+        auto indices = column_staging.subspan(0, columns.bytes());
+        std::copy(hist_cols.begin(), hist_cols.end(), reinterpret_cast<std::int32_t*>(indices.data));
+        copy_bytes_async(columns.memory_span(), indices, exec);
+        return {{}, {history, columns}};
+    }
     auto features = ws.alloc_tensor(DType::BF16, {hidden_, n});
     auto cols     = ws.alloc_tensor(DType::I32, {n + nh});
     if (column_staging.bytes < cols.bytes()) {

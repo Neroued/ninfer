@@ -123,10 +123,12 @@ Qwen4StepExecutor::Qwen4StepExecutor(Qwen4InstanceState& state)
                 static_cast<std::size_t>(st.max_step_tokens) * st.model_cfg.text.hidden_size * 2U;
             const std::size_t vc_bytes =
                 static_cast<std::size_t>(st.max_step_tokens) * sizeof(std::int32_t);
-            ple_vis_main_dev =
-                DeviceBuffer(st.config.device_id, std::max<std::size_t>(256U, vf_bytes));
-            ple_vis_main_cols_dev =
-                DeviceBuffer(st.config.device_id, std::max<std::size_t>(256U, vc_bytes));
+            if (st.weights.owns_embedding) {
+                ple_vis_main_dev =
+                    DeviceBuffer(st.config.device_id, std::max<std::size_t>(256U, vf_bytes));
+                ple_vis_main_cols_dev =
+                    DeviceBuffer(st.config.device_id, std::max<std::size_t>(256U, vc_bytes));
+            }
             if (st.mtp_exec != nullptr && st.weights.owns_lm_head) {
                 ple_vis_hist_dev =
                     DeviceBuffer(st.config.device_id, std::max<std::size_t>(256U, vf_bytes));
@@ -911,6 +913,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         RaggedTextStepInput rin{};
         rin.token_ids      = pp.ragged_view.token_ids;
         rin.positions      = pp.ragged_view.rope_positions;
+        rin.previous_rope  = pp.ragged_view.previous_rope;
         rin.batch          = pp.ragged_view.ragged();
         rin.main_kv        = pp.ragged_ctx.main_kv;
         rin.main_qsa_index = pp.ragged_ctx.main_qsa_index;
@@ -1068,6 +1071,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         RaggedTextStepInput rin{};
         rin.token_ids            = state.ragged_view.token_ids;
         rin.positions            = state.ragged_view.rope_positions;
+        rin.previous_rope        = state.ragged_view.previous_rope;
         rin.batch                = state.ragged_view.ragged();
         rin.main_kv              = state.ragged_ctx.main_kv;
         rin.main_qsa_index       = state.ragged_ctx.main_qsa_index;

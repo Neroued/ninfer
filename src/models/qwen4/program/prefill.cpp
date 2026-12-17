@@ -159,6 +159,16 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         vis_chunk = st.vision_runner->prepare(work_span,
                                               st.slot_vision_cols_pinned[cmd.flight_slot].span(),
                                               ws, exec);
+        if (rid.pp.size > 1 && st.config.speculative == model::SpeculativeKind::Mtp &&
+            vis_chunk.history.features.data) {
+            const auto& pipeline = *st.comm_bindings.pipeline_exec;
+            pp_ctrl_ev_a.record(exec);
+            pp_ctrl_ev_a.wait(pipeline);
+            broadcast_tensor_if_needed(st.pp_prev_group, vis_chunk.history.features, pipeline);
+            broadcast_tensor_if_needed(st.pp_next_group, vis_chunk.history.features, pipeline);
+            pp_ctrl_ev_b.record(pipeline);
+            pp_ctrl_ev_b.wait(exec);
+        }
     }
 
     const auto ctx_views =
@@ -272,6 +282,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         RaggedTextStepInput rin{};
         rin.token_ids           = view.token_ids;
         rin.positions           = view.rope_positions;
+        rin.previous_rope       = view.previous_rope;
         rin.batch               = view.ragged();
         rin.main_kv             = ctx_views.main_kv;
         rin.main_qsa_index      = ctx_views.main_qsa_index;
@@ -317,6 +328,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
     RaggedTextStepInput rin{};
     rin.token_ids            = view.token_ids;
     rin.positions            = view.rope_positions;
+    rin.previous_rope        = view.previous_rope;
     rin.batch                = view.ragged();
     rin.main_kv              = ctx_views.main_kv;
     rin.main_qsa_index       = ctx_views.main_qsa_index;

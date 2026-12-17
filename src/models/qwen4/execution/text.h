@@ -76,6 +76,7 @@ struct Qwen4ReplayLayout {
 struct RaggedTextStepInput {
     Tensor token_ids; // I32 [N]
     Tensor positions; // Optional RoPE [N] or [N,3], defaults to batch.positions
+    Tensor previous_rope; // [3,B] for MTP pairs spanning a chunk boundary
     ops::RaggedBatchView batch{};
     ops::PagedKvTrackView main_kv{}, main_qsa_index{};
     ops::StateImageBatchView state{};

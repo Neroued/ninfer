@@ -241,8 +241,8 @@ int main(int argc, char** argv) {
             std::printf(
                 "Usage: ninfer_bench_linear --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
                 "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,...\n"
-                "  [--op linear|split|swiglu|candidates|quant|swiglu_to_packet]\n"
-                "  [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
+                "  [--op linear|pair|split|swiglu|candidates|quant|swiglu_to_packet]\n"
+                "  [--body-timing] [--graph-batch N] [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
                 "  [--bias] [--residual] [--warmup N] [--repeat N] [--flush-mib M] [--csv-out PATH]\n");
             return 0;
         }
@@ -506,6 +506,53 @@ int main(int argc, char** argv) {
     };
     wake_gpu_p0();
 
+    auto print_derived = [&](int t, const TimingStats& st) {
+        std::printf("%-6d %10.3f %10.3f %10.3f\n", t, st.median_us, st.min_us, st.p95_us);
+        if (csv.is_open()) {
+            csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << st.median_us
+                << "," << st.min_us << "," << st.p95_us << ",,,,,," << op_mode << ",,,,,,,,\n";
+        }
+    };
+    auto time_weighted = [&](auto&& launch) {
+        auto indexed = [&](int b) {
+            const auto idx = static_cast<std::size_t>(b) % w_ring.size();
+            launch(*w_ring[idx], idx);
+        };
+        return body_timing
+                   ? measure_op_body_indexed(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                             flush_ptr, graph_batch, indexed)
+                   : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
+                                [&] { indexed(0); });
+    };
+
+    if (op_mode == "pair") {
+        // Two independent KDA gates with distinct input, weight and output storage.
+        if (qtype != QType::BF16 || has_bias || has_residual) {
+            throw std::invalid_argument("pair requires BF16 without epilogues");
+        }
+        DeviceBuffer x2(dev.device_id(), d_x.size()), y2(dev.device_id(), d_out.size());
+        fill_bf16_uniform_kernel<<<1024, 256>>>(reinterpret_cast<__nv_bfloat16*>(x2.data()),
+                                                x2.size() / 2, 397ULL, -0.5F, 0.5F);
+        std::vector<TestWeightBundle> second;
+        for (std::size_t i = 0; i < w_ring.size(); ++i) {
+            second.push_back(make_test_weight(dev, qtype, n, k, 723ULL, 0.05F, false));
+            prepare_weight(second.back());
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (int t : tokens) {
+            Tensor a(d_x.span(), DType::BF16, {k, t}), b(x2.span(), DType::BF16, {k, t});
+            Tensor u(d_out.span(), DType::BF16, {n, t}), v(y2.span(), DType::BF16, {n, t});
+            const auto st = time_weighted([&](const Weight& first, std::size_t i) {
+                ws.reset();
+                linear(a, first, u, policy, ws, exec);
+                ws.reset();
+                linear(b, second[i].weight, v, policy, ws, exec);
+            });
+            print_derived(t, st);
+        }
+        return 0;
+    }
+
     if (op_mode != "linear") {
         std::size_t derived_ws = ws_cap;
         ActivationPacketPlan packet_plan{};
@@ -582,27 +629,17 @@ int main(int argc, char** argv) {
                                 DType::BF16, {segments[si], t});
                     slices.push_back(SplitOutputSlice{st_t, 0, segments[si]});
                 }
-                auto launch = [&]() {
+                st = time_weighted([&](const Weight& weight, std::size_t) {
                     dws.reset();
-                    linear_split(x_t, wb.weight, slices, policy, dws, exec, bptr);
-                };
-                st = body_timing
-                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
-                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                      flush_ptr, launch);
+                    linear_split(x_t, weight, slices, policy, dws, exec, bptr);
+                });
             } else if (op_mode == "swiglu") {
                 Tensor out_t(d_out.span().subspan(0, static_cast<std::size_t>(n / 2) * t * 2ULL),
                              DType::BF16, {n / 2, t});
-                auto launch = [&]() {
+                st = time_weighted([&](const Weight& weight, std::size_t) {
                     dws.reset();
-                    linear_swiglu(x_t, wb.weight, out_t, policy, dws, exec, bptr, clamp_limit);
-                };
-                st = body_timing
-                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
-                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                      flush_ptr, launch);
+                    linear_swiglu(x_t, weight, out_t, policy, dws, exec, bptr, clamp_limit);
+                });
             } else {
                 CandidateSpec spec{.kind         = (cand_kind == "top1" ? CandidateKind::Top1
                                                     : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
@@ -613,22 +650,12 @@ int main(int argc, char** argv) {
                 Tensor keys_t(d_keys.span().subspan(
                                   0, static_cast<std::size_t>(out_rows) * t * sizeof(std::int64_t)),
                               DType::I64, {out_rows, t});
-                auto launch = [&]() {
+                st = time_weighted([&](const Weight& weight, std::size_t) {
                     dws.reset();
-                    linear_candidates(x_t, wb.weight, keys_t, spec, policy, dws, exec, bptr);
-                };
-                st = body_timing
-                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
-                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                      flush_ptr, launch);
+                    linear_candidates(x_t, weight, keys_t, spec, policy, dws, exec, bptr);
+                });
             }
-            std::printf("%-6d %10.3f %10.3f %10.3f\n", t, st.median_us, st.min_us, st.p95_us);
-            if (csv.is_open()) {
-                csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << st.median_us
-                    << "," << st.min_us << "," << st.p95_us << ",0,0,-1," << st.median_us
-                    << ",-," << op_mode << ",100\n";
-            }
+            print_derived(t, st);
         }
         return 0;
     }

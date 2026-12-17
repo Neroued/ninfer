@@ -406,7 +406,7 @@ struct RouteData {
 };
 
 RouteData make_routes(std::int32_t T, std::int32_t E, std::int32_t K, std::string_view dist,
-                      std::int32_t local_pool = -1) {
+                      std::int32_t local_pool = -1, bool balanced = false) {
     if (local_pool <= 0 || local_pool > E) { local_pool = E; }
     RouteData r{};
     r.ids.resize(static_cast<std::size_t>(T) * K);
@@ -422,7 +422,14 @@ RouteData make_routes(std::int32_t T, std::int32_t E, std::int32_t K, std::strin
     for (std::int32_t t = 0; t < T; ++t) {
         std::vector<std::int32_t> chosen;
         chosen.reserve(K);
-        if (dist == "same") {
+        if (balanced && (dist == "uniform" || dist == "same" || dist == "skew")) {
+            // Same workloads as spread/reuse/tail in the TP and native baselines.
+            const int hot = dist == "same" ? K : (dist == "skew" ? K / 2 : 0);
+            for (int j = 0; j < K; ++j) {
+                const int ordinal = j < hot ? j : hot + (t * (K - hot) + j - hot) % (local_pool - hot);
+                chosen.push_back((107 * ordinal + 19) % local_pool);
+            }
+        } else if (dist == "same") {
             for (std::int32_t k = 0; k < K; ++k) { chosen.push_back((k * 7) % local_pool); }
         } else if (dist == "skew") {
             const std::int32_t hot = std::min<std::int32_t>(16, local_pool);
@@ -505,9 +512,9 @@ void print_row(const MoeHwRoofline& hw, const char* suite, const char* case_name
     const double bw_pct     = 100.0 * eff_gbps / hw.peak_bw_gbps;
     const double eff_tflops = (s > 0.0) ? (semantic_flops / (s * 1e12)) : 0.0;
     const double tf_pct     = 100.0 * eff_tflops / peak_tflops_for(hw, qt);
-    std::printf("%s,%s,%s,%s,%s,%d,%d,%s,%.2f,%.2f,%.2f,%.1f,%.1f%%,%.2f,%.1f%%\n", suite,
+    std::printf("%s,%s,%s,%s,%s,%d,%d,%s,%.2f,%.2f,%.2f,%.1f,%.1f%%,%.2f,%.1f%%,%.0f,%.0f\n", suite,
                 case_name, fmt, shape, dist, T, uniq_e, cold ? "cold" : "warm", st.median_us,
-                st.min_us, st.p95_us, eff_gbps, bw_pct, eff_tflops, tf_pct);
+                st.min_us, st.p95_us, eff_gbps, bw_pct, eff_tflops, tf_pct, semantic_bytes, semantic_flops);
     std::fflush(stdout);
 }
 
@@ -522,6 +529,7 @@ struct Options {
     std::string routed_dtype = "auto";   // auto | bf16 | fp32
     std::string cache        = "cold";   // cold | warm | both
     bool use_graph           = true;
+    int graph_batch          = 1;
     int warmup               = 5;
     int repeat               = 30;
     std::vector<int> tokens{1, 2, 4, 8, 16, 32, 64, 256, 512, 2048, 4096};
@@ -540,6 +548,7 @@ std::vector<int> parse_csv_ints(const std::string& s) {
 
 Options parse_args(int argc, char** argv) {
     Options o;
+    bool explicit_tokens = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next           = [&]() -> std::string {
@@ -556,14 +565,20 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--routed-dtype") { o.routed_dtype = next(); }
         else if (a == "--cache") { o.cache = next(); }
         else if (a == "--graph") { o.use_graph = std::stoi(next()) != 0; }
+        else if (a == "--body-timing") { o.use_graph = true; } // GPU graphs use body timing.
+        else if (a == "--graph-batch") { o.graph_batch = std::stoi(next()); }
         else if (a == "--warmup") { o.warmup = std::stoi(next()); }
         else if (a == "--repeat") { o.repeat = std::stoi(next()); }
-        else if (a == "--tokens") { o.tokens = parse_csv_ints(next()); }
+        else if (a == "--tokens") {
+            o.tokens = parse_csv_ints(next());
+            explicit_tokens = true;
+        }
         else if (a == "--workers") { o.workers = parse_csv_ints(next()); }
         else if (a == "--help" || a == "-h") {
-            std::puts("ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|inkling|ep|cpu\n"
-                      "  --format all|nvfp4|nvfp4_csf|fp8_b128|fp8_b64|mxfp8|bf16|q4_q5|q4_q6|q8_q8\n"
-                      "  --op routed|fused|both  --dist independent|same|skew|all  --route-ids FILE\n"
+            std::puts("ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|glm5next|inkling|ep|cpu\n"
+                      "  --suite glm5next --case tp2|ep2 --format nvfp4|nvfp4_csf|fp8_b128|nvfp4_mul_a16\n"
+                      "  --body-timing --graph-batch N  --format all|nvfp4|nvfp4_csf|fp8_b128|fp8_b64|mxfp8|bf16|q4_q5|q4_q6|q8_q8\n"
+                      "  --op routed|fused|both  --dist independent|uniform|same|skew|all  --route-ids FILE\n"
                       "  --epilogue auto|write|add  --routed-dtype auto|bf16|fp32\n"
                       "  --tokens 1,2,4,8,...    --cache cold|warm|both  --graph 0|1\n"
                       "  --warmup 5 --repeat 30  --workers 1,8,16");
@@ -571,6 +586,17 @@ Options parse_args(int argc, char** argv) {
         } else {
             throw std::invalid_argument("unknown arg: " + a);
         }
+    }
+    if (o.suite == "glm5next" && !explicit_tokens) {
+        o.tokens = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384,
+                    512, 768, 1024, 1536, 2048, 3072, 4096};
+    }
+    if (o.suite == "glm5next" && o.dist != "all" && o.dist != "uniform" && o.dist != "same" &&
+        o.dist != "skew" && o.dist != "independent") {
+        throw std::invalid_argument("unknown routing distribution: " + o.dist);
+    }
+    if (o.graph_batch < 1 || (!o.use_graph && o.graph_batch != 1)) {
+        throw std::invalid_argument("graph batch must be positive and requires graph execution");
     }
     return o;
 }
@@ -607,6 +633,7 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw, const 
     if (opt.cache == "warm" || opt.cache == "both") caches.push_back(false);
 
     for (const auto& rc : cases) {
+        if (!want_case(opt, rc.name)) { continue; }
         const int H = rc.spec.hidden;
         const int E = rc.spec.experts;
         const int K = rc.spec.top_k;
@@ -671,7 +698,7 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw, const 
                         route_tokens(tx, rc.spec, rw, routes,
                                      rc.spec.has_shared_gate ? &tsh : nullptr, ws,
                                      dev.compute_view());
-                    });
+                    }, opt.graph_batch);
                 print_row(hw, "routing", rc.name, "bf16", shape_buf, "na", T, E, cold, st, bytes,
                           flops, QType::BF16);
             }
@@ -715,7 +742,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
     const MoeExpertsView experts_view{device_expert_bank(gu_bank.view, dn_bank.view), nvfp4_cal};
 
     std::unique_ptr<GpuBenchBank> sh_gu_bank, sh_dn_bank;
-    if (cfg.has_shared) {
+    if (cfg.has_shared && opt.op != "routed") {
         sh_gu_bank = std::make_unique<GpuBenchBank>(dev, cfg.shared_q, cfg.shared_l, 1,
                                                     2 * cfg.shared_I, cfg.H, 203);
         sh_dn_bank = std::make_unique<GpuBenchBank>(dev, cfg.shared_q, cfg.shared_l, 1,
@@ -753,10 +780,12 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
         fspec.shared.ffn.gate_up_layout = cfg.shared_l;
         fspec.shared.ffn.down_layout    = cfg.shared_l;
         fspec.shared.ffn.gate_up_policy =
-            (cfg.shared_q == QType::BF16 || cfg.shared_q == QType::Q8_G32_FP16)
+            (cfg.shared_q == QType::BF16 || cfg.shared_q == QType::Q8_G32_FP16 ||
+             cfg.shared_q == QType::FP8_E4M3FN_BLOCK128X128_FP32)
                 ? ActivationPolicy::A16Only
-                : (cfg.shared_q == QType::FP8_E4M3FN_ROW_BF16 ? ActivationPolicy::AllowA8
-                                                              : cfg.act_policy);
+                : ((cfg.shared_q == QType::FP8_E4M3FN_ROW_BF16 || cfg.shared_q == QType::MXFP8)
+                       ? ActivationPolicy::AllowA8
+                       : cfg.act_policy);
         fspec.shared.ffn.down_policy = fspec.shared.ffn.gate_up_policy;
         fspec.shared.ffn.activation  = cfg.act;
     }
@@ -812,24 +841,29 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                                     static_cast<std::size_t>(max_T) * cfg.H, 302, 0.2F);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    const bool is_qwen4_suite = (std::string_view(cfg.suite) == "qwen4");
+    const bool glm5next = std::string_view(cfg.suite) == "glm5next";
+    const bool default_write = glm5next || std::string_view(cfg.suite) == "qwen4";
+    const QType compute_type =
+        cfg.act_policy == ActivationPolicy::A16Only ? QType::BF16 : cfg.gu_q;
     const DType routed_out_dtype =
         (opt.routed_dtype == "bf16")
             ? DType::BF16
             : ((opt.routed_dtype == "fp32")
                    ? DType::FP32
-                   : (is_qwen4_suite ? DType::BF16 : DType::FP32));
+                   : (default_write ? DType::BF16 : DType::FP32));
     const MoeEpilogue fused_epilogue =
         (opt.epilogue == "write")
             ? MoeEpilogue::Write
             : ((opt.epilogue == "add")
                    ? MoeEpilogue::AddResidual
-                   : (is_qwen4_suite ? MoeEpilogue::Write : MoeEpilogue::AddResidual));
+                   : (default_write ? MoeEpilogue::Write : MoeEpilogue::AddResidual));
 
+    const bool do_routed = (opt.op == "routed" || opt.op == "both");
+    const bool do_fused  = (opt.op == "fused" || opt.op == "both");
     const SharedExpertSpec no_sh{};
-    const std::size_t ws_r = routed_moe_workspace_capacity_bytes(
+    const std::size_t ws_r = !do_routed ? 0 : routed_moe_workspace_capacity_bytes(
         rspec, no_sh, sk, routed_out_dtype, MoeEpilogue::Write, 1, max_T);
-    const std::size_t ws_f = fused_moe_workspace_capacity_bytes(
+    const std::size_t ws_f = !do_fused ? 0 : fused_moe_workspace_capacity_bytes(
         fspec, sk, DType::BF16, fused_epilogue, 1, max_T);
     const std::size_t ws_rt = route_tokens_workspace_capacity_bytes(fspec.routing, 1, max_T);
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>({ws_r, ws_f, ws_rt, 4096}));
@@ -845,7 +879,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
         }
         dists = {"trace"};
     } else if (opt.dist == "all") {
-        dists = {"independent", "same", "skew"};
+        dists = {glm5next ? "uniform" : "independent", "same", "skew"};
     } else {
         dists = {opt.dist};
     }
@@ -856,14 +890,11 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
     char shape_buf[64];
     std::snprintf(shape_buf, sizeof(shape_buf), "H%d_I%d_E%d_K%d", cfg.H, cfg.I, cfg.E, cfg.K);
 
-    const bool do_routed = (opt.op == "routed" || opt.op == "both");
-    const bool do_fused  = (opt.op == "fused" || opt.op == "both");
-
     for (const auto& dist : dists) {
         for (int T : opt.tokens) {
             const auto rd = !opt.route_ids.empty()
                                 ? load_routes_from_file(opt.route_ids, T, cfg.E, cfg.K)
-                                : make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts);
+                                : make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts, glm5next);
             CUDA_CHECK(cudaMemcpy(d_ids.data(), rd.ids.data(), rd.ids.size() * 4,
                                   cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_wts.data(), rd.weights.data(), rd.weights.size() * 4,
@@ -935,11 +966,11 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                             ws.reset();
                             routed_moe(tx, rspec, experts_view, routes, subset, no_shared_term,
                                        MoeEpilogue::Write, tout_routed, ws, dev.compute_view());
-                        });
+                        }, opt.graph_batch);
                     std::string cname = std::string(cfg.case_name) + "_routed";
                     print_row(hw, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf, dist.c_str(),
                               T, rd.unique_experts, cold, st, routed_w_bytes + routed_io,
-                              routed_flops, cfg.gu_q);
+                              routed_flops, compute_type);
                 }
             }
 
@@ -1010,10 +1041,10 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                             ws.reset();
                             fused_moe(tx, fspec, fw, subset, fused_epilogue, tout_bf16,
                                       ws, dev.compute_view(), fopts);
-                        });
+                        }, opt.graph_batch);
                     std::string cname = std::string(cfg.case_name) + "_fused";
                     print_row(hw, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf, dist.c_str(),
-                              T, true_uniq, cold, st, fused_bytes, fused_flops, cfg.gu_q);
+                              T, true_uniq, cold, st, fused_bytes, fused_flops, compute_type);
                 }
             }
         }
@@ -1359,7 +1390,7 @@ int main(int argc, char** argv) {
                 hw.name.c_str(), hw.sm_count, hw.peak_bw_gbps, hw.meas_bw_gbps, hw.peak_bf16_tf,
                 hw.peak_fp8_tf, hw.peak_fp4_tf);
     std::puts("suite,case,format,shape,dist,T,unique_experts,cache,median_us,min_us,p95_us,"
-              "eff_gbps,bw_pct,eff_tflops,tflops_pct");
+              "eff_gbps,bw_pct,eff_tflops,tflops_pct,semantic_bytes,semantic_flops");
     std::fflush(stdout);
 
     constexpr std::size_t kFlushBytes = 256ULL << 20;
@@ -1459,6 +1490,40 @@ int main(int argc, char** argv) {
         for (const auto& c : cfgs) {
             if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
+            }
+        }
+    }
+
+    if (want_suite(opt, "glm5next")) {
+        struct Recipe {
+            const char* name;
+            QType experts;
+            QuantLayout layout;
+            ActivationPolicy policy;
+            QType shared;
+            QuantLayout shared_layout;
+        };
+        const Recipe recipes[] = {
+            {"nvfp4", QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
+             ActivationPolicy::AllowA4, QType::Q8_G32_FP16, QuantLayout::RowSplit},
+            {"fp8_b128", QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128,
+             ActivationPolicy::AllowA8, QType::Q8_G32_FP16, QuantLayout::RowSplit},
+            {"nvfp4_csf", QType::NVFP4_MUL, QuantLayout::Csf32, ActivationPolicy::AllowA4,
+             QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128},
+            {"nvfp4_mul_a16", QType::NVFP4_MUL, QuantLayout::BatchedBlockScaleK16M128x4,
+             ActivationPolicy::A16Only, QType::MXFP8, QuantLayout::RowGroupScale},
+        };
+        for (bool ep : {false, true}) {
+            const auto* name = ep ? "ep2" : "tp2";
+            if (!want_case(opt, name)) { continue; }
+            for (const auto& r : recipes) {
+                if (!want_format(opt, r.name)) { continue; }
+                const MoeBenchConfig cfg{
+                    "glm5next", name, r.name, 4096, ep ? 2048 : 1024, 288, 8, r.experts, r.experts,
+                    r.layout, r.layout, r.policy, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+                    MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1024,
+                    r.shared, r.shared_layout, ep ? 144 : 288};
+                run_moe_config(dev, hw, opt, cfg, kFlushBytes, flush_ptr);
             }
         }
     }

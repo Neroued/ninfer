@@ -21,6 +21,10 @@
 #include <optional>
 #include <vector>
 
+#ifdef NINFER_BENCH_DGC
+#include "dgc.cuh"
+#endif
+
 using namespace ninfer;
 using namespace ninfer::ops;
 using namespace ninfer::ops::bench;
@@ -45,9 +49,10 @@ std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 
 
 // The candidate grid is deterministic so graph replay walks the same token rows.
 void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_timing,
+                    int rows, int domain, int graph_batch,
                     bool match_v1_bf16_opt, int warmup, int repeat, std::uint64_t* flush,
                     std::size_t flush_bytes, const HardwareRoofline& rf) {
-    constexpr int rows = 248320, domain = 248077, rank = 256, candidates = 16;
+    constexpr int rank = 256, candidates = 16;
     constexpr int max_batch = 64, max_steps = 15;
     constexpr int columns = max_batch * max_steps;
     const auto exec = dev.compute_view();
@@ -112,7 +117,7 @@ void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_t
                 };
                 const auto st = body_timing
                                     ? measure_op_body(dev, true, cold, warmup, repeat, flush_bytes,
-                                                      flush, launch_sel)
+                                                      flush, launch_sel, graph_batch)
                                     : measure_op(dev, true, cold, warmup, repeat, flush_bytes,
                                                  flush, launch_sel);
                 // Per step: 17 codebook rows, hidden, IDs/unary/q, draft and confidence.
@@ -136,13 +141,17 @@ int main(int argc, char** argv) {
     bool body_timing      = false;
     bool residual_inplace = false;
     bool match_v1_bf16    = true;
-    bool selector = false, dense = false;
+    bool selector = false, dense = false, glm5next = false, dgc = false;
+    int graph_batch = 1;
     int warmup      = 5;
     int repeat      = 25;
     for (int i = 1; i < argc; ++i) {
         const std::string a(argv[i]);
         if (a == "--selector") selector = true;
         else if (a == "--selector-grid") selector = dense = true;
+        else if (a == "--glm5next") glm5next = true;
+        else if (a == "--dgc") dgc = true;
+        else if (a == "--graph-batch" && i + 1 < argc) graph_batch = std::stoi(argv[++i]);
         else if (a == "--warm") cold_cache = false;
         else if (a == "--cold") cold_cache = true;
         else if (a == "--body-timing") body_timing = true;
@@ -152,6 +161,9 @@ int main(int argc, char** argv) {
         else if (a == "--warmup" && i + 1 < argc) warmup = std::atoi(argv[++i]);
     }
 
+    if (graph_batch < 1 || (!body_timing && graph_batch > 1)) {
+        throw std::invalid_argument("positive --graph-batch requires --body-timing for batched runs");
+    }
     DeviceContext dev(0);
     auto exec             = dev.compute_view();
     const int dev0        = dev.device_id();
@@ -161,8 +173,17 @@ int main(int argc, char** argv) {
     auto* flush_ptr = reinterpret_cast<std::uint64_t*>(flush_b.data());
     wake_gpu_clocks(dev, flush_ptr, fb);
 
+    if (dgc) {
+#ifdef NINFER_BENCH_DGC
+        bench_dgc(dev, cold_cache, body_timing, graph_batch, warmup, repeat, fb, flush_ptr);
+        return 0;
+#else
+        throw std::invalid_argument("--dgc requires CMAKE_PROJECT_INCLUDE=bench/ops/base/dgc.cmake");
+#endif
+    }
     if (selector) {
-        bench_selector(dev, dense, cold_cache, body_timing, match_v1_bf16, warmup, repeat,
+        bench_selector(dev, dense, cold_cache, body_timing, glm5next ? 154880 : 248320,
+                       glm5next ? 154880 : 248077, graph_batch, match_v1_bf16, warmup, repeat,
                        flush_ptr, fb, rf);
         return 0;
     }
@@ -179,10 +200,37 @@ int main(int argc, char** argv) {
     auto run_case = [&](const char* fam, const char* name, const char* shape, double bytes,
                         auto&& fn) {
         const auto s = body_timing
-                           ? measure_op_body(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn)
+                           ? measure_op_body(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn, graph_batch)
                            : measure_op(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn);
         print_row(fam, name, shape, bytes, s, rf);
     };
+
+    if (glm5next) {
+        constexpr int d = 4096, max_t = 4096;
+        DeviceBuffer input(dev0, 4ULL * d * max_t), output(dev0, 4ULL * d * max_t);
+        DeviceBuffer weights(dev0, 4ULL * d), enabled(dev0, 4ULL * max_t);
+        fill_bf16_uniform_kernel<<<512, 256, 0, cuda_stream_of(exec)>>>(
+            reinterpret_cast<__nv_bfloat16*>(input.data()), 2ULL * d * max_t, 31, -0.5F, 0.5F);
+        fill_bf16_uniform_kernel<<<64, 256, 0, cuda_stream_of(exec)>>>(
+            reinterpret_cast<__nv_bfloat16*>(weights.data()), 2 * d, 33, 0.5F, 1.5F);
+        std::vector<int> live(max_t, 1);
+        CUDA_CHECK(cudaMemcpy(enabled.data(), live.data(), enabled.size(), cudaMemcpyHostToDevice));
+        Tensor ew(weights.span().subspan(0, d * 2), DType::BF16, {d});
+        Tensor hw(weights.span().subspan(d * 2, d * 2), DType::BF16, {d});
+        for (int t : {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384,
+                      512, 768, 1024, 1536, 2048, 3072, 4096}) {
+            const auto size = 2ULL * d * t;
+            Tensor e(input.span().subspan(0, size), DType::BF16, {d, t});
+            Tensor h(input.span().subspan(size, size), DType::BF16, {d, t});
+            Tensor mask(enabled.span(), DType::I32, {t});
+            Tensor out(output.span(), DType::BF16, {2 * d, t});
+            char shape[64];
+            std::snprintf(shape, sizeof(shape), "D=%d,T=%d", d, t);
+            run_case("norm", "paired_rmsnorm_concat", shape, 4.0 * size + 4.0 * (d + t), [&] {
+                paired_rmsnorm_concat(e, h, ew, hw, mask, 1e-6F, out, exec);
+            });
+        }
+    }
 
     // -------------------------------------------------------------------------
     // 1. Normalization: rmsnorm, residual_add_rmsnorm, and fused rmsnorm_to_packet vs separate!
@@ -498,10 +546,10 @@ int main(int argc, char** argv) {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Sampling: vocabulary_candidates on 248,320 vocab (B=1 & B=16, greedy & Top-20)
+    // 6. Vocabulary candidates (greedy and Top-20)
     // -------------------------------------------------------------------------
-    {
-        const int vocab = 248320;
+    const auto vocabs = glm5next ? std::vector<int>{154880, 77440} : std::vector<int>{248320};
+    for (int vocab : vocabs) {
         for (int b : {1, 16, 64, 128, 256}) {
             const std::size_t n = std::size_t(vocab) * b;
             DeviceBuffer dl(dev0, n * 2), dcfgs(dev0, b * sizeof(SamplingConfig)),
@@ -524,7 +572,7 @@ int main(int argc, char** argv) {
             Tensor tg(dout_g.span(), DType::I64, {1, 1, b});
             Tensor tk(dout_k.span(), DType::I64, {20, 1, b});
             char shp[64];
-            std::snprintf(shp, sizeof(shp), "V=248320,B=%d", b);
+            std::snprintf(shp, sizeof(shp), "V=%d,B=%d", vocab, b);
 
             run_case("sampling", "vocab_candidates(greedy K=1)", shp, double(n * 2), [&]() {
                 vocabulary_candidates(tl, 0, vocab, nullptr, {}, {}, CandidateFormat::Keys, tg, ws,
@@ -584,6 +632,7 @@ int main(int argc, char** argv) {
             {"ctx_kv_mat(FP8_ROW)", QType::FP8_E4M3FN_ROW_BF16},
         };
         for (const auto& mc : mcases) {
+            if (glm5next) { continue; }
             auto wk = test_util::make_test_weight(dev, mc.qt, kv_rows, hidden, 710ULL, 0.1F, false);
             auto wv = test_util::make_test_weight(dev, mc.qt, kv_rows, hidden, 720ULL, 0.1F, false);
             KvMaterializeLayer layer{wk.weight, wv.weight, t_nw, state, kf, vf, 0, cap, cap};
@@ -615,12 +664,14 @@ int main(int argc, char** argv) {
     {
         struct MultiCase { const char* name; QType qt; int hidden; int hkv; int layers; };
         const MultiCase cases[] = {
+            {"ctx_kv_mat_5L(BF16-H8)", QType::BF16, 4096, 8, 5},
             {"ctx_kv_mat_5L(BF16)", QType::BF16, 4096, 4, 5},
             {"ctx_kv_mat_5L(Q8_G32)", QType::Q8_G32_FP16, 5120, 4, 5},
             {"ctx_kv_mat_5L(FP8_ROW)", QType::FP8_E4M3FN_ROW_BF16, 4096, 4, 5},
         };
         const int head_dim = 128, max_t = 4096, cap = 4096;
         for (const auto& mc : cases) {
+            if (glm5next ? mc.qt != QType::BF16 : mc.hkv == 8) { continue; }
             const int kv_rows             = mc.hkv * head_dim;
             const std::size_t plane_bytes = static_cast<std::size_t>(head_dim) * cap * mc.hkv * 2ULL;
             const std::size_t layer_str   = align_up(plane_bytes, 256);
@@ -675,7 +726,11 @@ int main(int argc, char** argv) {
                              static_cast<std::uint32_t>(l), cap, cap};
             }
             wake_gpu_clocks(dev, flush_ptr, fb);
-            for (int T : {1, 16, 64, 256, 512, 1024, 2048, 4096}) {
+            const auto widths = glm5next
+                ? std::vector<int>{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256,
+                                   384, 512, 768, 1024, 1536, 2048, 3072, 4096}
+                : std::vector<int>{1, 16, 64, 256, 512, 1024, 2048, 4096};
+            for (int T : widths) {
                 const std::int32_t h_cu[2] = {0, T};
                 CUDA_CHECK(cudaMemcpy(d_cu.data(), h_cu, 8, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaStreamSynchronize(nullptr));

@@ -61,7 +61,7 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
 
     // Part B: Cyclic-Ring SWA (D=128, Hq=24, Hkv=8 => G=3, DFlash2/DSpark style + Causal/BlockWide)
     {
-        const std::vector<std::tuple<const char*, AttentionHeadGeometry, CyclicWindowMode, std::int32_t, std::int32_t, std::int32_t, std::uint32_t>> cases = {
+        std::vector<std::tuple<std::string, AttentionHeadGeometry, CyclicWindowMode, std::int32_t, std::int32_t, std::int32_t, std::uint32_t>> cases = {
             {"CyclicBlk G3 B=1 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::BlockWide, 1, 16, 4096, 1024},
             {"CyclicBlk G3 B=8 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::BlockWide, 8, 16, 4096, 1024},
             {"CyclicSym G3 B=1 Q=16 W=1024",  {128, 24, 8}, CyclicWindowMode::Symmetric, 1, 16, 4096, 1024},
@@ -71,6 +71,14 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
             {"CyclicCau G8 B=8 Q=16 W=2048",  {128, 16, 2}, CyclicWindowMode::Causal,    8, 16, 4096, 2048},
             {"CyclicBlk G3 B=8 Q=16 W=2048",  {128, 24, 8}, CyclicWindowMode::BlockWide, 8, 16, 4096, 2048},
         };
+        for (int h : {16, 32}) {
+            for (int b : {1, 4, 8, 16, 32, 64}) {
+                const auto name = "CyclicSym H=" + std::to_string(h) + " B=" +
+                                  std::to_string(b) + " Q=16 W=2048";
+                cases.emplace_back(name, AttentionHeadGeometry{128, h, h / 4},
+                                   CyclicWindowMode::Symmetric, b, 16, 4096, 2048);
+            }
+        }
         for (const auto& [name, g, mode, B, Q, L, win] : cases) {
             const std::uint32_t cap = std::max<std::uint32_t>(2048U, win);
             const std::size_t field_bytes =
@@ -125,19 +133,30 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
             DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
             WorkspaceArena ws(ws_buf.span());
 
-            auto ts = time_attn_op(
-                dev, cfg, use_graph, flush_bytes, flush_buf,
-                [&]() {
-                    ws.reset();
-                    cyclic_sliding_window_attention(dq, dtk, dtv, anchor, dval.tensor, g, win,
-                                                    mode, ring, ws, dout, exec, {});
-                });
+            auto launch = [&] {
+                ws.reset();
+                cyclic_sliding_window_attention(dq, dtk, dtv, anchor, dval.tensor, g, win,
+                                                mode, ring, ws, dout, exec, {});
+            };
+            const auto ts = cfg.profile == "glm5next" && cfg.body_timing
+                                ? bench::measure_op_body(dev, use_graph, cfg.cold_cache, cfg.warmup,
+                                                         cfg.repeat, flush_bytes, flush_buf, launch, 16)
+                                : time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, launch);
 
-            const double vis       = static_cast<double>(std::min<std::uint32_t>(win, static_cast<std::uint32_t>(L)));
-            const double flops     = 4.0 * B * Q * g.query_heads * g.head_dim * vis;
-            const double min_bytes = static_cast<double>(B) * vis * g.kv_heads * (2.0 * g.head_dim * 2.0) +
-                                     static_cast<double>(q_el) * 4.0;
-            auto rec = evaluate_roofline(hw, "swa", "", name, "bf16", win, B, Q, L, use_graph,
+            // Count the union of visible history plus the live block once for traffic.
+            // The mask is evaluated per query for the useful QK and PV work.
+            const int w = static_cast<int>(win);
+            const auto history = mode == CyclicWindowMode::BlockWide ? w : w - 1;
+            const double union_kv = std::min(L, history) + Q;
+            double pairs = 0;
+            for (int q = 0; q < Q; ++q) {
+                pairs += mode == CyclicWindowMode::BlockWide ? union_kv
+                        : mode == CyclicWindowMode::Causal ? std::min(L + q + 1, w)
+                        : std::min(L + q, w - 1) + std::min(Q - q, w);
+            }
+            const double flops = 4.0 * B * g.query_heads * g.head_dim * pairs;
+            const double min_bytes = B * union_kv * g.kv_heads * 4.0 * g.head_dim + q_el * 4.0;
+            auto rec = evaluate_roofline(hw, "swa", "", name.c_str(), "bf16", win, B, Q, L, use_graph,
                                          cfg.cold_cache, ts, flops, min_bytes, hw.bf16_f32_tflops);
             print_record(rec);
             out.push_back(std::move(rec));

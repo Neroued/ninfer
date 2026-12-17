@@ -9,6 +9,47 @@ using namespace ninfer::ops;
 using namespace ninfer::ops::common;
 using namespace ninfer::ops::test_util;
 
+TEST_CASE("Wide BF16 projections preserve token offsets across cache-sized strips and a partial tail") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr int n = 16384, k = 4096, t = 3073;
+    constexpr auto policy = ActivationPolicy::A16Only;
+    auto wb = make_test_weight(dev, QType::BF16, n, k, 0x58F1ULL);
+    auto hx = make_host_bf16(static_cast<std::size_t>(k) * t, 0x58F2ULL);
+    DeviceBuffer dx(dev.device_id(), hx.size() * 2);
+    dx.copy_from_host(hx.data(), dx.size());
+    Tensor x(dx.span(), DType::BF16, {k, t});
+    const int rows[] = {0, 127, 128, 255, 256, n / 2, n - 1};
+    std::vector<double> ref;
+    reference_linear_f64(wb.host_view, hx.data(), t, nullptr, nullptr, rows, ref);
+    const auto candidates = tuning::inspect_linear_pool(
+        QType::BF16, QuantLayout::Contiguous, n, k, t, policy);
+    int checked = 0;
+    for (const auto& c : candidates) {
+        if (c.bm * c.bn < 128 * 256) { continue; }
+        CAPTURE(c.name);
+        CanaryDeviceBuffer dy(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
+        Tensor y(dy.span(), DType::BF16, {n, t});
+        CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(256, c.workspace_bytes));
+        WorkspaceArena ws(scratch.span());
+        tuning::launch_linear_pool_candidate(c.kernel_id, c.split_k, c.raster, x, wb.weight, y,
+                                             policy, ws, exec, {});
+        dev.synchronize();
+        REQUIRE(dy.verify_guards());
+        REQUIRE(scratch.verify_guards());
+        std::vector<std::uint16_t> got(static_cast<std::size_t>(n) * t);
+        CUDA_CHECK(cudaMemcpy(got.data(), y.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<std::uint16_t> sampled;
+        sampled.reserve(ref.size());
+        for (int token = 0; token < t; ++token) {
+            for (int row : rows) { sampled.push_back(got[token * n + row]); }
+        }
+        CHECK(compare_bf16_vs_f64(sampled, ref).rel_l2 < 0.015);
+        ++checked;
+    }
+    CHECK(checked > 0);
+}
+
 TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K matches FP64 reference") {
     DeviceContext dev(0);
     auto exec = dev.compute_view();

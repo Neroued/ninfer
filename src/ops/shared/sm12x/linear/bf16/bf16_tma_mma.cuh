@@ -139,7 +139,7 @@ SM12X_HD constexpr int bf16_tma_total_smem_bytes_ex() {
            bf16_tma_barrier_bytes<Spec>();
 }
 
-template <GemmKernelSpec Spec>
+template <GemmKernelSpec Spec, int WideUnroll = 0>
 __device__ __forceinline__ void
 bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
                        float (&acc)[Spec.mma_m()][Spec.mma_n()][4], int warp, int lane) {
@@ -177,9 +177,9 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
         }
     };
 
-    // Stream larger fragment on 128-acc warp tiles (256x128, 128x256): uses only 12-20 frag regs
-    // so 9-warp CTAs fit strictly inside SM12x's 168-reg hardware ceiling with ZERO stack spill!
-    if constexpr (kMmaM * kMmaN >= 32) {
+    // Large tiles with predication or a collective epilogue need more
+    // live addresses. Stream one operand there to bound register pressure.
+    if constexpr (kMmaM * kMmaN >= 32 && WideUnroll == 0) {
         if constexpr (kMmaM >= kMmaN) {
             unsigned b_frag[kMmaN][2];
 #pragma unroll 1
@@ -235,7 +235,10 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
     } else if constexpr (kMmaM * kMmaN >= 16) {
         unsigned a_frag[kMmaM][4];
         unsigned b_frag[kMmaN][2];
-#pragma unroll
+        // On 128-accumulator tiles, four unrolled K steps exceed the
+        // register budget. Two retain overlap without a local stack frame.
+        constexpr int kUnroll = WideUnroll > 0 ? WideUnroll : kKSteps;
+#pragma unroll kUnroll
         for (int ks = 0; ks < kKSteps; ++ks) {
             load_frags(ks, a_frag, b_frag);
 #pragma unroll
@@ -372,8 +375,9 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
             for (int i = 0; i < k_count; ++i) {
                 const int s = i & 1;
                 common::cta_mbarrier_wait(full + s, (i >> 1) & 1U);
-                bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp,
-                                             lane);
+                constexpr bool direct = kUseDirectWarpStore && std::is_same_v<Epilogue, IdentityEpilogue>;
+                bf16_tma_compute_stage<Spec, direct ? 2 : 0>(a_smem + s * BM * BK, b_smem + s * BN * BK,
+                                                    acc, warp, lane);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 __syncwarp();
                 if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
@@ -417,7 +421,8 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
 #pragma unroll
                 for (int ni = 0; ni < Spec.mma_n(); ++ni) {
                     const int gt = tok0 + wn * Spec.warp.n + ni * 8 + 2 * lid;
-                    store_mma_fragment_warp_bf16<false, ShiftTail>(
+                    // Large token tiles stream the output to keep input stripes resident.
+                    store_mma_fragment_warp_bf16<(BN >= 256 || BM >= 256), ShiftTail>(
                         output, epilogue, gr, gt,
                         make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
                         rows, tokens, first_tok);
@@ -514,8 +519,13 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
                 for (int i = 0; i < k_count; ++i) {
                     const int s = i & 1;
                     common::cta_mbarrier_wait(full + s, (i >> 1) & 1U);
-                    bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc,
-                                                 warp, lane);
+                    // A row-tail epilogue needs more live addresses. Keep
+                    // one sequential fragment bank in this specialization.
+                    constexpr int unroll = PredicatedRows && std::is_same_v<Output, ContiguousBf16Output> &&
+                                                   std::is_same_v<Epilogue, IdentityEpilogue>
+                                               ? 1 : 0;
+                    bf16_tma_compute_stage<Spec, unroll>(a_smem + s * BM * BK, b_smem + s * BN * BK,
+                                                         acc, warp, lane);
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     __syncwarp();
                     if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }

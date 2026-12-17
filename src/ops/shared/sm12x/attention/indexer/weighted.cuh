@@ -23,7 +23,14 @@ struct WeightedStorage {
     } rows[Width];
 };
 
-template <int Width, bool Fp8, bool Paired = false>
+// Every parent consumes eight 512-key leaves. When there is spare space,
+// fit six partitions of 640 keys in that same range. The final worker
+// owns the remaining entries so each parent starts on a worker boundary.
+constexpr int coarse_keys           = 512 + selection_slack;
+constexpr int partitions_per_parent = Layout::fan_in * 512 / coarse_keys;
+constexpr int parent_tail           = Layout::fan_in * 512 % coarse_keys;
+
+template <int Width, bool Fp8, bool Paired = false, bool Wide = false>
 __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
     const __grid_constant__ IndexerLaunchArgs a, int groups, int workers, int capacity) {
     using Storage = WeightedStorage<Width, Fp8>;
@@ -76,19 +83,24 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
         // space after the worker partitions to defer the last exact prune
         // to the merge. Ragged tiles keep the planner's interleaved layout.
         const int row_base = tile.base * Width + warp * capacity;
-        // Intermediate radix selection can retain 128 extra contenders.
-        // A second full leaf can hold the entire remaining queue. Trees
-        // need a fixed 512-key stride at every parent boundary.
-        const int partition_keys = !a.is_ragged && !direct && workers > 1 && workers <= 32
-                                       ? (2 * workers <= capacity                           ? 1024
-                                          : workers % 4 == 0 && workers * 5 / 4 <= capacity ? 640
-                                                                                            : 512)
-                                       : 512;
+        // In a flat merge, spare leaves can hold either the entire
+        // queue or the coarse radix boundary. In a tree, align every
+        // parent with the first key of a worker's partition.
+        const int flat_keys       = !a.is_ragged && !direct && workers > 1 && workers <= 32
+                                        ? (2 * workers <= capacity ? 1024
+                                           : workers % 4 == 0 && workers * 5 / 4 <= capacity ? coarse_keys
+                                                                                             : 512)
+                                        : 512;
+        const bool last_in_parent = worker % partitions_per_parent == partitions_per_parent - 1;
+        const int partition_keys =
+            Wide ? coarse_keys + (last_in_parent ? parent_tail : 0) : flat_keys;
         if (!a.is_ragged && worker == 0 && !lane && warp < tile.count) {
             auto row = tile;
             row.base = row_base;
             row.first += warp;
-            if (!direct) row.splits = workers * partition_keys / 512;
+            if (!direct)
+                row.splits = Wide ? workers / partitions_per_parent * Layout::fan_in
+                                  : workers * partition_keys / 512;
             if (workers > 32) a.query_tile[row.first] = 0;
             a.tiles[row.first] = row;
             if (pair) {
@@ -212,9 +224,9 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
         __syncthreads();
         // Keep candidate maintenance out of the direct MMA loop.
         const auto run = [&]<bool Direct, bool TwoQueries = false>() {
-            // Unroll both buffers of the four-warp FP8 pipeline so their
-            // stage addresses are static across the MMA instructions.
-            constexpr int factor = Fp8 && Width == 4 ? 2 : 1;
+            // Unroll both buffers of the four-warp FP8 pipeline. Keep the
+            // wider tree's loop compact to limit register pressure.
+            constexpr int factor = Fp8 && Width == 4 && !Wide ? 2 : 1;
 #pragma unroll factor
             for (int g = begin, iteration = 0; g < end; g += step, ++iteration) {
                 const int buf = iteration & 1;
@@ -310,8 +322,11 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
             run.template operator()<false>();
         if (!direct && limit > 512) {
             __syncwarp();
+            const int offset =
+                Wide ? worker * coarse_keys + worker / partitions_per_parent * parent_tail
+                     : worker * partition_keys;
             const auto index = a.is_ragged ? (std::size_t(tile.base + worker) * Width + warp) * 512
-                                           : std::size_t(row_base) * 512 + worker * partition_keys;
+                                           : std::size_t(row_base) * 512 + offset;
             for (int j = lane; j < partition_keys; j += 32) {
                 if (tile.splits == 1)
                     a.out_block_ids[std::size_t(q) * 512 + j] = unpack_block_id(keys[j]);

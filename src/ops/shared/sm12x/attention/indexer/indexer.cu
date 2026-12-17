@@ -161,8 +161,9 @@ __device__ float score_single_block_generic(const IndexerLaunchArgs& a, int q_ab
 using Layout            = common::IndexerWorkspace;
 using Tile              = common::IndexerTile;
 using Key               = std::uint64_t;
-constexpr unsigned full = 0xffffffffU;
-constexpr int pitch_qsa = Layout::row_keys;
+constexpr unsigned full       = 0xffffffffU;
+constexpr int pitch_qsa       = Layout::row_keys;
+constexpr int selection_slack = 128;
 // Keep the one-shot warp selection in registers. Longer splits start
 // pruning once their first packed candidate buffer has filled.
 constexpr int short_columns = 52 * 32;
@@ -944,7 +945,7 @@ __device__ __forceinline__ Key coarse_cutoff(const Key (&keys)[items], unsigned 
     }
     bucket          = __shfl_sync(full, bucket, owner);
     before          = __shfl_sync(full, before, owner);
-    const bool fits = before + hist[bucket] <= need + 128;
+    const bool fits = before + hist[bucket] <= need + selection_slack;
     __syncwarp();
     return fits ? Key(lo + (unsigned(bucket) << shift)) << 32 : 0;
 }
@@ -976,7 +977,7 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
         const int n = __reduce_add_sync(full, __popc(positive));
         if (n >= k) {
             mask = positive;
-            if (n == k || (intermediate && n <= k + 128)) threshold = Key(1) << 63;
+            if (n == k || (intermediate && n <= k + selection_slack)) threshold = Key(1) << 63;
         } else {
             mask &= ~positive;
             need -= n;
@@ -1070,7 +1071,7 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
         if constexpr (Streaming) {
             // For an intermediate prune we can retain the entire boundary
             // bin. Every discarded key still has at least k better keys.
-            if (intermediate && hist[bucket] - need <= 128) {
+            if (intermediate && hist[bucket] - need <= selection_slack) {
                 const Key lower = (largest & ~(Key(127) << shift)) | (Key(bucket) << shift);
                 threshold       = lower & (~Key(0) << shift);
                 break;
@@ -1678,6 +1679,13 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
                         common::prepare_shared<sizeof(WeightedStorage<Width, Fp8>), paired, true>(
                             device);
                     score = paired;
+                } else if (!a.is_ragged && workers > 32 && workers % partitions_per_parent == 0 &&
+                           workers / partitions_per_parent * Layout::fan_in <= capacity) {
+                    constexpr auto wide = indexer_weighted_kernel<Width, Fp8, false, true>;
+                    shared =
+                        common::prepare_shared<sizeof(WeightedStorage<Width, Fp8>), wide, true>(
+                            device);
+                    score = wide;
                 }
             }
             if (!shared)

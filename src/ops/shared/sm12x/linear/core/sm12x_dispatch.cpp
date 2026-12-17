@@ -174,11 +174,16 @@ bool try_launch_fused_candidates(const __nv_bfloat16* x_bf16, const Weight& w,
         !candidates::can_fuse_linear_candidates(w.qtype, w.layout, w.n, w.k, spec, policy, t)) {
         return false;
     }
-    const std::size_t ws_bytes = candidates::fused_candidates_workspace_bytes(w.n, t, spec);
+    const std::size_t ws_bytes = candidates::fused_candidates_workspace_bytes(w.qtype, w.k, w.n, t, spec);
     if (ws_bytes > workspace.remaining_bytes()) { return false; }
     void* ws_ptr            = ws_bytes ? workspace.alloc_bytes(ws_bytes, 256).data : nullptr;
     const auto* bias_ptr    = bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr;
     const cudaStream_t strm = cuda_stream_of(exec);
+    if (candidates::candidate_panel_rows(w.qtype, w.k, t) != candidates::kFusedCandidatesBlockRows) {
+        candidates::launch_sliced_candidates(x_bf16, w, bias_ptr, out_keys, ws_ptr, t, spec,
+                                             exec.device_id(), strm);
+        return true;
+    }
     if (w.qtype == QType::Q4_G64_FP16) {
         candidates::launch_fused_q4_candidates(
             x_bf16, static_cast<const std::uint8_t*>(w.qdata),

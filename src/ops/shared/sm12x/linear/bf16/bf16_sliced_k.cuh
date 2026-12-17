@@ -209,7 +209,9 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
     }
     __syncthreads();
 
-    if constexpr (Paired) {
+    if constexpr (requires { epilogue.template finish_sliced<Spec>(output, partial, row0, tok0, tokens); }) {
+        epilogue.template finish_sliced<Spec>(output, partial, row0, tok0, tokens);
+    } else if constexpr (Paired) {
         constexpr int kHalfM    = BM / 2;
         constexpr int kOutElems = kHalfM * BN;
         for (int idx = tid; idx < kOutElems; idx += kThreads) {

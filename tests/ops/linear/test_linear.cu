@@ -332,7 +332,7 @@ TEST_CASE("BF16 linear_split, linear_swiglu, linear_candidates, and ActivationPa
     }
 }
 
-TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLse/TopK, arbitrary T, partial rows, bias, Graph") {
+TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1WithLse/TopK, arbitrary T, partial rows, bias, Graph") {
     auto& dev = gpu();
     auto exec = dev.compute_view();
 
@@ -343,7 +343,7 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
         std::int32_t t;
         bool with_bias;
     };
-    const std::vector<FusedCandCase> cases = {
+    std::vector<FusedCandCase> cases = {
         {QType::Q4_G64_FP16, 128, 512, 1, false},
         {QType::Q4_G64_FP16, 300, 512, 7, true},
         {QType::Q4_G64_FP16, 1024, 512, 17, true},
@@ -353,10 +353,23 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
         {QType::BF16, 128, 256, 8, false},
         {QType::BF16, 300, 512, 19, true},
         {QType::BF16, 1024, 256, 33, true},
+        {QType::BF16, 137, 1024, 1, false},
+        {QType::BF16, 137, 1024, 16, true},
+        {QType::BF16, 137, 1024, 17, false},
+        {QType::BF16, 137, 1024, 48, true},
+        {QType::MXFP8, 128, 4096, 1, true},
+        {QType::MXFP8, 129, 4096, 16, false},
+        {QType::MXFP8, 257, 4096, 17, true},
+        {QType::MXFP8, 257, 4096, 48, false},
+        {QType::MXFP8, 257, 4096, 64, true},
     };
 
+    for (int t = 1; t <= 64; ++t) {
+        cases.push_back({QType::MXFP8, 75, 384, t, t % 2 == 0});
+    }
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const auto& c = cases[ci];
+        CAPTURE(ci);
         if (!ninfer::ops::common::target_capabilities().supports_linear_qtype(c.qtype)) {
             continue;
         }
@@ -452,7 +465,7 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
             CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(topk) * c.t * 8);
             Tensor out_t(d_out.span(), DType::I64, {topk, c.t});
 
-            if (ci == 2 && topk == 16) {
+            if ((ci == 2 || (c.qtype == QType::MXFP8 && c.t == 17)) && topk == 16) {
                 cudaGraph_t graph      = nullptr;
                 cudaGraphExec_t gexec  = nullptr;
                 CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeRelaxed));
@@ -482,6 +495,81 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
                 for (int r = 1; r < topk; ++r) {
                     CHECK(static_cast<std::uint64_t>(h_got[tok * topk + r - 1]) >
                           static_cast<std::uint64_t>(h_got[tok * topk + r]));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("MXFP8 candidate heads preserve score order, ID ties and LSE over the full vocabulary") {
+    auto& dev = gpu();
+    const auto exec = dev.compute_view();
+    constexpr int k = 4096;
+    constexpr int max_t = 64;
+    constexpr int top = 16;
+    // A sparse activation makes an independent FP64 reference affordable at
+    // production widths. Probe both ends and interior UE8M0 groups. Powers of
+    // two keep the ties exact even when the device changes reduction order.
+    std::vector<std::uint16_t> hx(k * max_t, 0);
+    for (int t = 0; t < max_t; ++t) {
+        hx[t * k + t * 32] = float_to_bf16_bits_rn(1.0F);
+        hx[t * k + k - 1 - t * 32] = float_to_bf16_bits_rn(-0.5F);
+    }
+    DeviceBuffer dx(dev.device_id(), hx.size() * 2);
+    CUDA_CHECK(cudaMemcpy(dx.data(), hx.data(), dx.size(), cudaMemcpyHostToDevice));
+    for (int n : {77440, 154880}) {
+        CAPTURE(n);
+        auto wb = make_test_weight(dev, QType::MXFP8, n, k, 0xCA11ULL);
+        const auto* codes = static_cast<const std::uint8_t*>(wb.host_view.qdata);
+        const auto* scales = static_cast<const std::uint8_t*>(wb.host_view.scales);
+        std::vector<std::uint16_t> hb(n);
+        for (int r = 0; r < n; ++r) { hb[r] = float_to_bf16_bits_rn((r % 31 - 15) / 256.0F); }
+        DeviceBuffer db(dev.device_id(), hb.size() * 2);
+        CUDA_CHECK(cudaMemcpy(db.data(), hb.data(), db.size(), cudaMemcpyHostToDevice));
+        Tensor bias(db.span(), DType::BF16, {n});
+        for (auto kind : {CandidateKind::Top1, CandidateKind::Top1WithLse, CandidateKind::TopK}) {
+            const int tokens = kind == CandidateKind::TopK ? max_t :
+                               kind == CandidateKind::Top1 ? 1 : 17;
+            const int width = kind == CandidateKind::Top1WithLse ? 2 :
+                              kind == CandidateKind::TopK ? top : 1;
+            CAPTURE(tokens);
+            const CandidateSpec spec{.kind = kind, .k = kind == CandidateKind::TopK ? top : 1};
+            constexpr auto policy = ActivationPolicy::AllowA8;
+            const auto bytes = linear_candidates_workspace_capacity_bytes(
+                wb.weight.qtype, wb.weight.layout, n, k, spec, policy, 1, max_t, true);
+            CanaryDeviceBuffer scratch(dev.device_id(), bytes);
+            WorkspaceArena ws(scratch.span());
+            CanaryDeviceBuffer out(dev.device_id(), width * tokens * sizeof(std::int64_t));
+            Tensor x(dx.span(), DType::BF16, {k, tokens});
+            Tensor y(out.span(), DType::I64, {width, tokens});
+            linear_candidates(x, wb.weight, y, spec, policy, ws, exec, &bias);
+            dev.synchronize();
+            REQUIRE(scratch.verify_guards());
+            REQUIRE(out.verify_guards());
+            std::vector<std::uint64_t> got(width * tokens), ref(n);
+            CUDA_CHECK(cudaMemcpy(got.data(), y.data, got.size() * sizeof(std::uint64_t),
+                                  cudaMemcpyDeviceToHost));
+            for (int t = 0; t < tokens; ++t) {
+                double sum = 0;
+                for (int r = 0; r < n; ++r) {
+                    auto value = [&](int c) {
+                        const int idx = r * k + c;
+                        return static_cast<double>(fp8_e4m3fn_to_float(codes[idx])) *
+                               ue8m0_to_float(scales[idx / 32]);
+                    };
+                    const double score = value(t * 32) - 0.5 * value(k - 1 - t * 32) +
+                                         bf16_bits_to_float(hb[r]);
+                    ref[r] = pack_candidate_order_key(static_cast<float>(score), r);
+                    if (kind == CandidateKind::Top1WithLse) { sum += std::exp(score); }
+                }
+                std::partial_sort(ref.begin(), ref.begin() + spec.k, ref.end(), std::greater<>{});
+                for (int j = 0; j < spec.k; ++j) {
+                    const auto key = got[t * width + j];
+                    CHECK(unpack_candidate_id(key) == unpack_candidate_id(ref[j]));
+                    CHECK(std::abs(unpack_candidate_score(key) - unpack_candidate_score(ref[j])) < 1e-6F);
+                }
+                if (kind == CandidateKind::Top1WithLse) {
+                    CHECK(std::abs(std::bit_cast<double>(got[t * width + 1]) - std::log(sum)) < 1e-9);
                 }
             }
         }
@@ -2159,6 +2247,7 @@ TEST_CASE("Raw and packet linear_candidates match host logits for Top1, Top1With
     };
     const CandCfg cfgs[] = {
         {QType::BF16, ActivationPolicy::A16Only},
+        {QType::MXFP8, ActivationPolicy::AllowA8},
         {QType::FP8_E4M3FN_ROW_BF16, ActivationPolicy::AllowA8},
         {QType::FP8_E4M3FN_BLOCK128X128_BF16, ActivationPolicy::AllowA8},
         {QType::INT8_ROW_FP32, ActivationPolicy::AllowA8},

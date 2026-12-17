@@ -728,13 +728,44 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
     const bool all_fused =
         candidates::can_fuse_linear_candidates(qtype, layout, n, k, spec, policy, min_tokens) &&
         candidates::can_fuse_linear_candidates(qtype, layout, n, k, spec, policy, max_tokens);
-    const std::size_t fused_ws =
-        candidates::fused_candidates_workspace_bytes(n, max_tokens, spec);
-    if (all_fused) {
-        return fused_ws;
+    // The partial buffer peaks at the end of either panel regime.
+    const auto partial_bytes = [&](int t) {
+        return candidates::can_fuse_linear_candidates(qtype, layout, n, k, spec, policy, t)
+                   ? candidates::fused_candidates_workspace_bytes(qtype, k, n, t, spec)
+                   : std::size_t{0};
+    };
+    const auto last_fused = std::min(max_tokens, candidates::candidate_token_limit(qtype, k));
+    auto fused_ws = last_fused >= min_tokens ? partial_bytes(last_fused) : 0;
+    if (min_tokens <= candidates::kSmallPanelTokens && max_tokens > candidates::kSmallPanelTokens) {
+        fused_ws = std::max(fused_ws, partial_bytes(candidates::kSmallPanelTokens));
     }
-    const std::size_t lin_ws = sm12x_linear_workspace_bytes(cfg, qtype, layout, n, k, policy,
-                                                            min_tokens, max_tokens, has_bias, false);
+    std::size_t lin_ws = 0;
+    if (all_fused) {
+        // Only an opaque A8 packet without a BF16 view can need logits
+        // here. Its route may have stricter row alignment than the fused
+        // producer. Never require that route for an ordinary BF16 input.
+        if ((qtype != QType::MXFP8 && qtype != QType::FP8_E4M3FN_ROW_BF16) ||
+            !common::policy_allows_path(policy, common::ActivationPath::A8)) {
+            return fused_ws;
+        }
+        const auto pool = pool_for_qtype(cfg, qtype, layout);
+        bool needs_logits = false;
+        for (int t = min_tokens; t <= max_tokens; ++t) {
+            const ProblemDesc prob{.qtype = qtype, .m = n, .n = t, .k = k, .policy = policy,
+                                   .prequantized = true, .has_workspace = true, .allow_split_k = true};
+            const auto dec = select_best_generic_kernel(cfg.hw, pool, prob);
+            if (!dec.found || pool[dec.kernel_index].act_path != common::ActivationPath::A8) {
+                continue;
+            }
+            needs_logits = true;
+            lin_ws = std::max(lin_ws, route_workspace_bytes(cfg, qtype, pool[dec.kernel_index],
+                                                            dec.split_k, dec.raster, n, t, k, true));
+        }
+        if (!needs_logits) { return fused_ws; }
+    } else {
+        lin_ws = sm12x_linear_workspace_bytes(cfg, qtype, layout, n, k, policy,
+                                               min_tokens, max_tokens, has_bias, false);
+    }
     const std::size_t logits = common::align_up<256>(
         static_cast<std::size_t>(n) * static_cast<std::size_t>(max_tokens) * 2ULL);
     std::size_t topk_ws = 0;

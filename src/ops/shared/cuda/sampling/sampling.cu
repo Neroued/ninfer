@@ -2182,10 +2182,13 @@ __device__ void merge_gathered_16(const unsigned long long* keys, int steps, int
     }
 }
 
-__device__ int path_draw_rank(float edge, float temperature, unsigned long long seed, int position,
-                              float* q, float* confidence) {
-    const int lane      = static_cast<int>(threadIdx.x) & 31;
-    const float maximum = warp_max(edge);
+__device__ int path_draw_rank(float edge, float temperature, float u, float* q, float* confidence) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    // Reduce the ordered bits in one warp instruction. Only the low half
+    // of the warp contains candidates and participates in the distribution.
+    const auto best =
+        __reduce_max_sync(0xffffffffU, ordered_score_bits(fmaxf(edge, -CUDART_INF_F)));
+    const float maximum = score_from_order_key(static_cast<std::uint64_t>(best) << 32);
     if (!isfinite(maximum)) {
         if (lane < kPathCands) { q[lane] = 0.0F; }
         if (confidence && lane == 0) { *confidence = 0.0F; }
@@ -2194,7 +2197,7 @@ __device__ int path_draw_rank(float edge, float temperature, unsigned long long 
     if (!(temperature > 0.0F)) {
         if (confidence) {
             const float w    = isfinite(edge) ? __expf(edge - maximum) : 0.0F;
-            const float mass = warp_sum(w);
+            const float mass = warp_sum<kPathCands>(w);
             if (lane == 0) { *confidence = 1.0F / mass; }
         }
         const unsigned winners = __ballot_sync(0xffffffffU, lane < kPathCands && edge == maximum);
@@ -2204,12 +2207,10 @@ __device__ int path_draw_rank(float edge, float temperature, unsigned long long 
     }
     const float weight =
         lane < kPathCands ? __expf(scaled_score_difference(edge, maximum, temperature)) : 0.0F;
-    const float mass = warp_sum(weight);
+    const float mass = warp_sum<kPathCands>(weight);
     if (confidence && lane == 0) { *confidence = 1.0F / mass; }
-    const float prob = weight / mass;
+    const float prob = lane < kPathCands ? weight / mass : 0.0F;
     if (lane < kPathCands) { q[lane] = prob; }
-    float u = lane == 0 ? sampling_uniform(seed, position, kSamplePurposeDFlash2Proposal, 0U) : 0.0F;
-    u       = __shfl_sync(0xffffffffU, u, 0);
     float cum = prob;
 #pragma unroll
     for (int off = 1; off < kPathCands; off <<= 1) {
@@ -2220,6 +2221,12 @@ __device__ int path_draw_rank(float edge, float temperature, unsigned long long 
         __ballot_sync(0xffffffffU, lane < kPathCands && prob > 0.0F && u < cum);
     const unsigned pos = __ballot_sync(0xffffffffU, lane < kPathCands && prob > 0.0F);
     return hits ? (__ffs(static_cast<int>(hits)) - 1) : (31 - __clz(static_cast<int>(pos)));
+}
+
+__device__ int path_draw_rank(float edge, float temperature, unsigned long long seed, int position,
+                              float* q, float* confidence) {
+    const float u = sampling_uniform(seed, position, kSamplePurposeDFlash2Proposal);
+    return path_draw_rank(edge, temperature, u, q, confidence);
 }
 
 struct PathCodebook {
@@ -2395,10 +2402,8 @@ std::size_t path_transition_bytes(int min_steps, int max_steps, int min_batch, i
            std::min(max_batch, kPathMaxParallelBatch);
 }
 
-// Single-predecessor sequential walk kernel: 1 CTA (512 threads = 16 warps) per sequence.
-// Reads ONLY the actual selected predecessor per step (1 row instead of 16) and keeps all 16
-// successor chunks directly in registers across the 16 warps — optimal whenever B already
-// saturates device SMs (e.g. Spark B >= 24) or outside the parallel lattice step/batch range.
+// One warp per successor. The first eight warps also build the common
+// hidden/predecessor product, one feature per thread.
 template <bool Gathered, bool Q8>
 __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_kernel(
     const unsigned long long* __restrict__ keys, const int* __restrict__ in_ids,
@@ -2440,11 +2445,16 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
     const auto seed         = __ldg(&configs[row].seed);
     const int position      = __ldg(base_positions + row);
     const int anchor_tok    = __ldg(anchors + row);
-    int cur_pred_w0         = anchor_tok;
+    // Positions are independent of predecessor choices. Warp zero draws
+    // the next 32 uniforms together and selects the current one by lane.
+    float random = 0.0F;
     if (tid == 0) { pred_token = anchor_tok; }
 
 #pragma unroll 1
     for (int s = 0; s < steps; ++s) {
+        if (warp == 0 && (s & 31) == 0 && temperature > 0.0F) {
+            random = sampling_uniform(seed, position + s + lane, kSamplePurposeDFlash2Proposal);
+        }
         const auto col      = first + s;
         const int* ids_ptr  = nullptr;
         const float* un_ptr = nullptr;
@@ -2461,10 +2471,10 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
             un_ptr  = in_unary + col * kPathCands;
         }
 
-        // Issue every warp's successor codes + scale + unary load BEFORE warp 0 fills product[].
-        // Warp 0 already holds cur_pred_w0 in registers from step s-1 (all warps synced at end of
-        // step s-1 before draw), so zero pre-product barrier is needed (only 2 barriers per step!).
-        const int cand_tok   = ids_ptr[warp];
+        // Overlap independent successor reads with the previous draw.
+        const int rank_token = ids_ptr[lane & (kPathCands - 1)];
+        const int cand_tok   = __shfl_sync(0xffffffffU, rank_token, warp);
+        const float h = tid < kPathRank ? __bfloat162float(hidden[col * kPathRank + tid]) : 0.0F;
         const int safe_tok   = cand_tok == INT_MAX ? 0 : cand_tok;
         const auto s_idx     = static_cast<std::int64_t>(safe_tok) * 32 + lane;
         const auto succ_pack = __ldg(static_cast<const typename Chunk::Pack*>(succ_cb.data) + s_idx);
@@ -2474,50 +2484,31 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
         }
         const float un_val = (lane == 0) ? un_ptr[warp] : 0.0F;
 
-        if (warp == 0) {
-            if (cur_pred_w0 < 0) {
-                if (lane < kPathCands) { proposal_q[col * kPathCands + lane] = 0.0F; }
-                if (lane == 0) {
-                    drafts[col] = 0;
-                    if (confidence) { confidence[col] = 0.0F; }
-                }
-            } else {
-                const int safe_pred = cur_pred_w0 == INT_MAX ? 0 : cur_pred_w0;
-                const auto p_idx    = static_cast<std::int64_t>(safe_pred) * 32 + lane;
-                const auto p_pack =
-                    __ldg(static_cast<const typename Chunk::Pack*>(pred_cb.data) + p_idx);
-                const auto h_pack =
-                    __ldg(reinterpret_cast<const uint4*>(hidden + col * kPathRank + lane * 8));
-                const float2 h0 = bf16x2_bits_to_float2(h_pack.x);
-                const float2 h1 = bf16x2_bits_to_float2(h_pack.y);
-                const float2 h2 = bf16x2_bits_to_float2(h_pack.z);
-                const float2 h3 = bf16x2_bits_to_float2(h_pack.w);
-                float4 lo, hi;
-                if constexpr (Q8) {
-                    const float p_sc = __half2float(
-                        __ldg(pred_cb.scales + static_cast<std::int64_t>(safe_pred) * 8 + (lane >> 2)));
-                    lo.x = static_cast<float>(static_cast<std::int8_t>(p_pack.x)) * p_sc * h0.x;
-                    lo.y = static_cast<float>(static_cast<std::int8_t>(p_pack.x >> 8)) * p_sc * h0.y;
-                    lo.z = static_cast<float>(static_cast<std::int8_t>(p_pack.x >> 16)) * p_sc * h1.x;
-                    lo.w = static_cast<float>(static_cast<std::int8_t>(p_pack.x >> 24)) * p_sc * h1.y;
-                    hi.x = static_cast<float>(static_cast<std::int8_t>(p_pack.y)) * p_sc * h2.x;
-                    hi.y = static_cast<float>(static_cast<std::int8_t>(p_pack.y >> 8)) * p_sc * h2.y;
-                    hi.z = static_cast<float>(static_cast<std::int8_t>(p_pack.y >> 16)) * p_sc * h3.x;
-                    hi.w = static_cast<float>(static_cast<std::int8_t>(p_pack.y >> 24)) * p_sc * h3.y;
-                } else {
-                    const float2 p0 = bf16x2_bits_to_float2(p_pack.x);
-                    const float2 p1 = bf16x2_bits_to_float2(p_pack.y);
-                    const float2 p2 = bf16x2_bits_to_float2(p_pack.z);
-                    const float2 p3 = bf16x2_bits_to_float2(p_pack.w);
-                    lo              = make_float4(p0.x * h0.x, p0.y * h0.y, p1.x * h1.x, p1.y * h1.y);
-                    hi              = make_float4(p2.x * h2.x, p2.y * h2.y, p3.x * h3.x, p3.y * h3.y);
-                }
-                reinterpret_cast<float4*>(product)[lane * 2]     = lo;
-                reinterpret_cast<float4*>(product)[lane * 2 + 1] = hi;
+        // The gathered merge already synchronized the previous step.
+        if constexpr (!Gathered) { __syncthreads(); }
+        const int pred = pred_token;
+        if (pred < 0) {
+            if (tid < kPathCands) { proposal_q[col * kPathCands + tid] = 0.0F; }
+            if (tid == 0) {
+                drafts[col] = 0;
+                if (confidence) { confidence[col] = 0.0F; }
             }
+            if constexpr (Gathered) { __syncthreads(); }
+            continue;
+        }
+        if (tid < kPathRank) {
+            const auto offset =
+                static_cast<std::int64_t>(pred == INT_MAX ? 0 : pred) * kPathRank + tid;
+            float value;
+            if constexpr (Q8) {
+                value = static_cast<float>(static_cast<const std::int8_t*>(pred_cb.data)[offset]) *
+                        __half2float(pred_cb.scales[offset / 32]);
+            } else {
+                value = __bfloat162float(static_cast<const __nv_bfloat16*>(pred_cb.data)[offset]);
+            }
+            product[tid] = value * h;
         }
         __syncthreads();
-        if (pred_token < 0) { continue; }
 
         const auto* prod4 = reinterpret_cast<const float4*>(product) + lane * 2;
         const float4 p0   = prod4[0];
@@ -2553,16 +2544,14 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
 
         if (warp == 0) {
             const float score = lane < kPathCands ? edge[lane] : -CUDART_INF_F;
-            const int sel     = path_draw_rank(score, temperature, seed, position + s,
-                                               proposal_q + col * kPathCands,
-                                               confidence ? confidence + col : nullptr);
-            int next_tok = -1;
+            const float u     = __shfl_sync(0xffffffffU, random, s & 31);
+            const int sel     = path_draw_rank(score, temperature, u, proposal_q + col * kPathCands,
+                                           confidence ? confidence + col : nullptr);
+            const int chosen  = __shfl_sync(0xffffffffU, rank_token, sel & (kPathCands - 1));
             if (lane == 0) {
-                next_tok    = sel >= 0 ? ids_ptr[sel] : -1;
-                drafts[col] = sel >= 0 ? next_tok : 0;
-                pred_token  = next_tok;
+                drafts[col] = sel >= 0 ? chosen : 0;
+                pred_token  = sel >= 0 ? chosen : -1;
             }
-            cur_pred_w0 = __shfl_sync(0xffffffffU, next_tok, 0);
         }
     }
 }
@@ -3005,7 +2994,9 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
         const auto stream   = cuda_stream_of(exec);
         const int sm_count  = common::cached_sm_count(dev);
         const auto bytes    = path_transition_bytes(steps, steps, batch, batch);
-        const bool use_walk = (bytes == 0) || (batch * 2 >= sm_count);
+        const int lattice_limit = Gathered ? (steps > 5 ? 2 : 0) : (steps > 4 ? 7 : 0);
+        const bool use_walk =
+            bytes == 0 || (sm_count == 48 ? batch > lattice_limit : batch * 2 >= sm_count);
         if (use_walk) {
             candidate_selector_walk_kernel<Gathered, Q8><<<batch, kPathCands * 32, 0, stream>>>(
                 packed, ids, unary, hidden, anchor, pred, succ, positions, configs, merged, tokens,

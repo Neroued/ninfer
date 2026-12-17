@@ -622,8 +622,9 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         };
         // Exercise identical padding rules on both sides of the parallel scoring threshold.
         constexpr PathCase cases[] = {
-            {1, 0}, {3, 2}, {4, 2}, {8, 1}, {15, 0}, {15, 3}, {17, 2},
-            {3, 0, true}, {4, 0, true}, {3, 2, true}, {4, 2, true},
+            {1, 0},        {3, 2},       {4, 2},       {8, 1},       {15, 0},
+            {15, 3},       {17, 2},      {3, 0, true}, {4, 0, true}, {5, 0, true},
+            {33, 0, true}, {3, 2, true}, {4, 2, true},
         };
         for (const auto& [steps, ranks, padded] : cases) {
             INFO("format=" << static_cast<int>(qt) << " steps=" << steps << " ranks=" << ranks

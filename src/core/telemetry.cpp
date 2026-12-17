@@ -195,6 +195,27 @@ std::string format_boot_summary_pretty(const BootReport& r) {
     }
     rows.push_back(std::move(cap));
 
+    if (r.pd_enabled) {
+        std::string pd_line = "PD          Role: " +
+                              (r.pd_pool_role.empty() ? r.role : r.pd_pool_role);
+        if (!r.pd_transfer_backends.empty()) {
+            pd_line += "  |  Backends: ";
+            for (std::size_t i = 0; i < r.pd_transfer_backends.size(); ++i) {
+                if (i) pd_line.push_back(',');
+                pd_line += r.pd_transfer_backends[i];
+            }
+        }
+        if (!r.pd_data_bind_host.empty()) { pd_line += "  |  Bind: " + r.pd_data_bind_host; }
+        if (!r.pd_advertised_host.empty()) {
+            pd_line += "  |  Advertise: " + r.pd_advertised_host;
+        }
+        pd_line += "  |  Staging: " +
+                   (r.pd_staging_ring_mb > 0U
+                        ? (std::to_string(r.pd_staging_ring_mb) + " MiB")
+                        : std::string("auto"));
+        rows.push_back(std::move(pd_line));
+    }
+
     rows.push_back("Endpoint    http://" + r.listen_host + ":" + std::to_string(r.listen_port) +
                    "  |  Instance: " + r.instance_id + "  |  Role: " + r.role +
                    "  |  Boot: " + format_fixed(r.total_boot_ms / 1000.0, 2) + "s");
@@ -374,6 +395,26 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.key("max_state_slots_peak");
     w.val_u64(r.max_state_slots_peak);
     w.end_obj();
+
+    if (r.pd_enabled) {
+        w.key("pd");
+        w.begin_obj();
+        w.key("enabled");
+        w.val_bool(true);
+        w.key("pool_role");
+        w.val_str(r.pd_pool_role.empty() ? r.role : r.pd_pool_role);
+        w.key("transfer_backends");
+        w.begin_arr();
+        for (const auto& b : r.pd_transfer_backends) w.val_str(b);
+        w.end_arr();
+        w.key("data_bind_host");
+        w.val_str(r.pd_data_bind_host);
+        w.key("advertised_host");
+        w.val_str(r.pd_advertised_host);
+        w.key("staging_ring_mb");
+        w.val_u64(r.pd_staging_ring_mb);
+        w.end_obj();
+    }
 
     w.key("model_startup_scope");
     w.val_str("rank0");

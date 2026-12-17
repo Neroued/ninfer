@@ -88,6 +88,7 @@ using ModelLoaderFn =
     std::function<std::unique_ptr<model::ModelInstance>(const model::ModelLoadOptions&)>;
 
 // Serializes ModelLoadOptions into canonical ninfer-worker CLI flags (retained for compat tools).
+[[nodiscard]] std::string resolve_local_bootstrap_host(std::string_view bind_host);
 [[nodiscard]] std::vector<std::string>
 build_worker_model_args(const model::ModelLoadOptions& options, const std::string& bootstrap_host,
                         std::uint16_t bootstrap_port, int connect_timeout_ms);

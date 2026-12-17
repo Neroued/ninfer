@@ -90,6 +90,14 @@ struct BootReport {
     std::uint32_t kv_capacity_tokens_at_max_batch = 0;
     std::uint32_t max_state_slots_peak            = 0;
 
+    // PD disaggregation summary
+    bool pd_enabled = false;
+    std::string pd_pool_role{};
+    std::vector<std::string> pd_transfer_backends{};
+    std::string pd_data_bind_host{};
+    std::string pd_advertised_host{};
+    std::uint32_t pd_staging_ring_mb = 0;
+
     // Model load and warmup describe rank 0. Total boot includes distributed coordination.
     std::uint32_t warmup_graphs_captured = 0;
     // Startup phase timings (milliseconds)

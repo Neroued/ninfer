@@ -1061,6 +1061,20 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     c0.close();
     c1.close();
     coord.stop();
+
+    // 4. Local bootstrap host resolution matches specific IPv4 bind hosts (e.g. 127.0.0.2) cleanly!
+    CHECK(resolve_local_bootstrap_host("") == "127.0.0.1");
+    CHECK(resolve_local_bootstrap_host("0.0.0.0") == "127.0.0.1");
+    CHECK(resolve_local_bootstrap_host("::") == "127.0.0.1");
+    CHECK(resolve_local_bootstrap_host("192.168.100.50") == "192.168.100.50");
+    BootstrapCoordinator specific_coord("127.0.0.2", 0, 1, kDigest);
+    specific_coord.start();
+    BootstrapClient specific_client;
+    specific_client.connect(resolve_local_bootstrap_host("127.0.0.2"), specific_coord.bound_port(),
+                            0U, kDigest, 3000);
+    CHECK_FALSE(specific_coord.aborted());
+    specific_client.close();
+    specific_coord.stop();
 }
 
 TEST_CASE("PD handshake broadcasts to both workers before waiting on any rank") {

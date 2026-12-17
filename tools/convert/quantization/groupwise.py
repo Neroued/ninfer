@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from tools.artifact.formats import QuantFormat, get_format
-from tools.artifact.layouts import row_split_geometry
+from tools.artifact.layouts import align_up, row_split_geometry
 
 _MAX_FP16_MAG_WORD = 0x7BFF
 
@@ -260,6 +260,7 @@ def quantize_matrix(
     format: str | QuantFormat,
     *,
     device: str | torch.device | None = None,
+    k_alignment: int | None = None,
 ) -> QuantizedMatrix:
     """Quantize logical ``[N,K]`` values to exact minimum-MSE codes and FP16 scales.
 
@@ -277,16 +278,31 @@ def quantize_matrix(
     if not weight.dtype.is_floating_point:
         raise TypeError(f"weight must be floating point, got {weight.dtype}")
 
-    geometry = row_split_geometry(spec, weight.shape)
+    if k_alignment is None:
+        geometry = row_split_geometry(spec, weight.shape)
+        n, k, k_pad, groups_per_row = (
+            geometry.n,
+            geometry.k,
+            geometry.k_pad,
+            geometry.groups_per_row,
+        )
+    else:
+        if k_alignment <= 0 or k_alignment % spec.group_size != 0:
+            raise ValueError(
+                f"k_alignment ({k_alignment}) must be a positive multiple of {spec.group_size}"
+            )
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        if n <= 0 or k <= 0:
+            raise ValueError("shape dimensions must be positive integers")
+        k_pad = align_up(k, k_alignment)
+        groups_per_row = k_pad // spec.group_size
     target = pick_device() if device is None else pick_device(device)
     logical = weight.detach().to(device=target).float()
     if not bool(torch.isfinite(logical).all()):
         raise ValueError("grouped quantization source contains NaN or infinity")
-    if geometry.k_pad != geometry.k:
-        physical = torch.zeros(
-            (geometry.n, geometry.k_pad), dtype=torch.float32, device=target
-        )
-        physical[:, : geometry.k].copy_(logical)
+    if k_pad != k:
+        physical = torch.zeros((n, k_pad), dtype=torch.float32, device=target)
+        physical[:, :k].copy_(logical)
         logical = physical
 
     grouped = logical.reshape(-1, spec.group_size).contiguous()
@@ -301,6 +317,6 @@ def quantize_matrix(
     else:
         raise ValueError("grouped quantization supports CPU or CUDA")
     return QuantizedMatrix(
-        codes=codes.reshape(geometry.n, geometry.groups_per_row, spec.group_size),
-        scales=scales.reshape(geometry.n, geometry.groups_per_row),
+        codes=codes.reshape(n, groups_per_row, spec.group_size),
+        scales=scales.reshape(n, groups_per_row),
     )

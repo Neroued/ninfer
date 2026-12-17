@@ -171,6 +171,53 @@ def bank_source(store, name, shape, role):
     return LogicalSource(shape, f"{store.path}:{name}/{role}", read)
 
 
+def _load_ple_table(base, cfg, p, s):
+    ed = cfg["ple_embed_dim"]
+    heads = (cfg["ngram_size"] - 1) * cfg["heads_per_ngram"]
+    names = [
+        s + f"ple.ple_embedding.ngram_embedding.shard_{j}.weight"
+        for j in range(cfg["split_ngram_parts"])
+    ]
+    shard_shape = base.describe(names[0]).shape
+    if len(shard_shape) != 2 or shard_shape[0] <= 0 or shard_shape[1] * heads != ed:
+        raise ValueError(f"{names[0]}: invalid PLE shard shape {shard_shape}")
+    for name in names:
+        if (
+            base.describe(name).shape != shard_shape
+            or base.describe(name).dtype != "BF16"
+        ):
+            raise ValueError("inconsistent PLE shards")
+    width = prod(shard_shape)
+
+    def read(begin, end):
+        chunks = []
+        while begin < end:
+            j, local = divmod(begin, width)
+            stop = min(end, (j + 1) * width)
+            chunks.append(base.read_flat(names[j], local, local + stop - begin))
+            begin = stop
+        return torch.cat(chunks) if chunks else torch.empty(0, dtype=torch.bfloat16)
+
+    shape = (len(names) * shard_shape[0], shard_shape[1])
+    consumed = set(names)
+    parameter = Parameter(
+        p + "ple/table", shape, LogicalSource(shape, "PLE shard bank", read)
+    )
+    controls = []
+    for role, n in [
+        ("layer_multipliers", cfg["ngram_size"]),
+        ("ngram_heads_vocab_sizes", heads),
+        ("ngram_heads_offsets", heads),
+    ]:
+        name = s + "ple.ple_embedding." + role
+        info = base.describe(name)
+        if info.dtype != "I64" or info.shape != (n,):
+            raise ValueError(f"{name}: invalid hash control")
+        controls.append(base.read_flat(name).view(torch.uint8).numpy().tobytes())
+        consumed.add(name)
+    return parameter, b"".join(controls), shard_shape, consumed
+
+
 class Builder:
     def __init__(self, model, base, cfg):
         self.model, self.base, self.cfg = model, base, cfg
@@ -493,61 +540,13 @@ class Builder:
             source_shape=(h * c, 1, taps),
             transpose=(2, 0, 1),
         )
-        names = [
-            s + f"ple.ple_embedding.ngram_embedding.shard_{j}.weight"
-            for j in range(self.cfg["split_ngram_parts"])
-        ]
-        shard_shape = self.base.describe(names[0]).shape
-        if len(shard_shape) != 2 or shard_shape[0] <= 0 or shard_shape[1] * heads != ed:
-            raise ValueError(f"{names[0]}: invalid PLE shard shape {shard_shape}")
-        for name in names:
-            if (
-                self.base.describe(name).shape != shard_shape
-                or self.base.describe(name).dtype != "BF16"
-            ):
-                raise ValueError("inconsistent PLE shards")
-        width = prod(shard_shape)
-
-        def read(begin, end):
-            chunks = []
-            while begin < end:
-                j, local = divmod(begin, width)
-                stop = min(end, (j + 1) * width)
-                chunks.append(
-                    self.base.read_flat(names[j], local, local + stop - begin)
-                )
-                begin = stop
-            return torch.cat(chunks) if chunks else torch.empty(0, dtype=torch.bfloat16)
-
-        shape = (len(names) * shard_shape[0], shard_shape[1])
-        self.consumed.update(names)
-        self.model.add(
-            Parameter(
-                p + "ple/table", shape, LogicalSource(shape, "PLE shard bank", read)
-            )
+        parameter, controls, shard_shape, consumed = _load_ple_table(
+            self.base, self.cfg, p, s
         )
-        controls = []
-        for role, n in [
-            ("layer_multipliers", self.cfg["ngram_size"]),
-            (
-                "ngram_heads_vocab_sizes",
-                heads,
-            ),
-            (
-                "ngram_heads_offsets",
-                heads,
-            ),
-        ]:
-            name = s + "ple.ple_embedding." + role
-            info = self.base.describe(name)
-            if info.dtype != "I64" or info.shape != (n,):
-                raise ValueError(f"{name}: invalid hash control")
-            controls.append(
-                self.base.read_flat(name).view(torch.uint8).numpy().tobytes()
-            )
-            self.consumed.add(name)
+        self.consumed.update(consumed)
+        self.model.add(parameter)
         rid = "resource/text/ple_hash_controls"
-        self.model.resources[rid] = b"".join(controls)
+        self.model.resources[rid] = controls
         self.model.components["text"]["resources"]["ple_hash_controls"] = rid
         self.cfg["ple_shard_shape"] = list(shard_shape)
 
@@ -807,4 +806,47 @@ def build_model(
         raise ValueError(
             f"Qwen4 source coverage differs: missing {sorted(expected-b.consumed)}, extra {sorted(b.consumed-expected)}"
         )
+    return model
+
+
+def build_ngram_table_model(base):
+    """Build a standalone v3 n-gram table override model without reading backbone weights."""
+    cfg = text_config(base.config)
+    layers = cfg.get("ple_layer_ids") or []
+    if len(layers) != 1:
+        raise ValueError(
+            f"Qwen4 n-gram table override requires exactly one PLE layer, got {layers!r}"
+        )
+    layer = layers[0]
+    prefix = (
+        "model.language_model."
+        if f"model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_0.weight"
+        in base.weight_map
+        else "model."
+    )
+    p = f"text/layers/{layer}/"
+    s = f"{prefix}layers.{layer}."
+    parameter, controls, shard_shape, _ = _load_ple_table(base, cfg, p, s)
+    override_cfg = {
+        "architectures": ["NInferTableOverride"],
+        "model_type": "ninfer_table_override",
+        "override_kind": "ngram_table",
+        "target_architecture": cfg["architectures"][0],
+        "target_model_type": cfg["model_type"],
+        "ple_layer_ids": list(layers),
+        "ple_embed_dim": cfg["ple_embed_dim"],
+        "ngram_size": cfg["ngram_size"],
+        "heads_per_ngram": cfg["heads_per_ngram"],
+        "split_ngram_parts": cfg["split_ngram_parts"],
+        "ple_shard_shape": list(shard_shape),
+    }
+    rid = "resource/text/ple_hash_controls"
+    records = {
+        "text": {
+            "config": override_cfg,
+            "resources": {"ple_hash_controls": rid},
+        }
+    }
+    model = Model(records, resources={rid: controls})
+    model.add(parameter)
     return model

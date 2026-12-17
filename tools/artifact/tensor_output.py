@@ -17,6 +17,7 @@ from .codecs.fp4_g256 import validate_fp4_g256_words
 from .codecs.mxfp8 import validate_mxfp8_words
 from .codecs._tensor_bytes import _exact_uint8_matrix
 from .codecs.nf4 import divisor_word, nf4_rows
+from .codecs.q8_paged import q8_paged_rows
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
     DirectFormat,
@@ -79,6 +80,8 @@ class TensorOutput:
             for _, offset, size in g.planes:
                 gaps.append((previous, offset))
                 previous = offset + size
+        elif obj.layout == "row_paged_g32_4k_v1":
+            gaps = ()
         elif isinstance(self.format, QuantFormat):
             g = row_split_geometry(self.format, obj.shape)
             gaps = (
@@ -145,6 +148,8 @@ class TensorOutput:
         self._padding()
         if isinstance(self.format, Nf4Format):
             self._write_nf4(row_begin, codes, scales, weight_scale)
+        elif obj.layout == "row_paged_g32_4k_v1":
+            self._write_q8_paged(row_begin, codes, scales, weight_scale)
         elif isinstance(self.format, QuantFormat):
             g = row_split_geometry(self.format, obj.shape)
             block = encode_row_split(codes, scales, self.format, (rows, k))
@@ -271,3 +276,30 @@ class TensorOutput:
         )
         if final:
             self.write_bytes(g.weight_divisor_offset, divisor)
+
+    def _write_q8_paged(self, row_begin, codes, scales, weight_scale):
+        if weight_scale is not None:
+            raise ValueError("paged Q8 does not accept a matrix weight scale")
+        g = row_paged_geometry(self.format, self.object.shape)
+        if row_begin != self._next_row:
+            raise ValueError("paged Q8 streaming output requires consecutive rows")
+        rows = q8_paged_rows(codes, scales, g.k)
+        self._next_row += rows.shape[0]
+        if self._pending_rows is not None:
+            rows = np.concatenate((self._pending_rows, rows), axis=0)
+        full, tail = divmod(rows.shape[0], g.rows_per_page)
+        final = self._next_row == g.n
+        count = full + int(final and tail > 0)
+        if count:
+            pages = np.zeros((count, 4096), dtype=np.uint8)
+            used = g.rows_per_page * g.row_bytes
+            pages[:full, :used] = rows[: full * g.rows_per_page].reshape(full, used)
+            if final and tail:
+                pages[full, : tail * g.row_bytes] = rows[
+                    full * g.rows_per_page :
+                ].reshape(-1)
+            self.write_bytes(self._pages_written * 4096, memoryview(pages).cast("B"))
+            self._pages_written += count
+        self._pending_rows = (
+            rows[full * g.rows_per_page :].copy() if tail and not final else None
+        )

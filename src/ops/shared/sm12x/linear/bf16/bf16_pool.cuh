@@ -197,6 +197,13 @@ inline constexpr GemmKernelSpec kSpecCpAsync_32x64_K256{
     .tile = {.m = 32, .n = 64, .k = 256}, .warp = {.m = 16, .n = 16, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
+// One complete reduction per CTA. There is no refill and no split workspace.
+inline constexpr GemmKernelSpec kSpecCpAsync_64x16_K128{
+    .archetype = sm12x::KernelArchetype::CpAsyncMma,
+    .tile = {.m = 64, .n = 16, .k = 128}, .warp = {.m = 16, .n = 8, .k_warps = 1},
+    .pipe = {.stages = 1, .min_blocks = 2},
+    .static_k = 128,
+};
 inline constexpr GemmKernelSpec kSpecCpAsync_64x32_K64{
     .archetype = sm12x::KernelArchetype::CpAsyncMma, .split_k = common::SplitKCapability::Both,
     .tile = {.m = 64, .n = 32, .k = 64}, .warp = {.m = 32, .n = 16, .k_warps = 1},
@@ -361,6 +368,9 @@ struct Bf16LaunchArgs {
 bool dispatch_bf16_gemv(std::uint32_t id, const Bf16LaunchArgs& a);
 bool dispatch_bf16_simt(std::uint32_t id, const Bf16LaunchArgs& a);
 bool dispatch_bf16_sliced_k(std::uint32_t id, const Bf16LaunchArgs& a);
+bool try_launch_pair(const Tensor& x0, const Tensor& x1, const Weight& w0, const Weight& w1,
+                     Tensor& y0, Tensor& y1, cudaStream_t stream);
+
 bool dispatch_bf16_cpasync(std::uint32_t id, const Bf16LaunchArgs& a);
 bool dispatch_bf16_tma_warpspec(std::uint32_t id, const Bf16LaunchArgs& a);
 bool dispatch_bf16_tma_regb_persist(std::uint32_t id, const Bf16LaunchArgs& a);

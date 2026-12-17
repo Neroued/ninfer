@@ -55,10 +55,10 @@ constexpr int bf16_cpasync_smem_bytes_paired() {
 }
 
 template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue,
-          bool Paired = false>
-__global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpasync_mma_kernel(
+          bool Paired = false, bool Streaming = false>
+__device__ __forceinline__ void bf16_cpasync_mma_body(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
-    Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched,
+    Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched, TileWork tw,
     std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens) {
     constexpr int BM       = Spec.tile.m;
     constexpr int BN       = Spec.tile.n;
@@ -72,9 +72,6 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
     constexpr int kKSteps  = BK / 16;
     constexpr int kThreads = Spec.threads();
     static_assert(BM % WM == 0 && BN % WN == 0 && BK % 64 == 0);
-
-    const TileWork tw = decode_tile_work(sched, static_cast<int>(blockIdx.x));
-    if (!tw.valid) { return; }
 
     const int k         = Spec.static_k > 0 ? Spec.static_k : runtime_k;
     const int half_rows = rows >> 1;
@@ -307,10 +304,22 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
                 const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
                 const float4 v =
                     make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
-                dispatch_store_mma_fragment<false, FullM>(output, epilogue, gr, gt, v, rows, tokens);
+                dispatch_store_mma_fragment<false, FullM, Streaming>(output, epilogue, gr, gt, v, rows, tokens);
             }
         }
     }
+}
+
+template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue,
+          bool Paired = false>
+__global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpasync_mma_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
+    Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched,
+    std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens) {
+    const auto tile = decode_tile_work(sched, static_cast<int>(blockIdx.x));
+    if (!tile.valid) { return; }
+    bf16_cpasync_mma_body<Spec, FullM, FullN, FullK, Output, Epilogue, Paired>(
+        x, w, output, epilogue, split_partials, sched, tile, rows, runtime_k, tokens);
 }
 
 template <GemmKernelSpec Spec, bool Paired = false, class Output, class Epilogue>

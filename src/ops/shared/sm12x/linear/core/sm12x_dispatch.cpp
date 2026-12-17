@@ -15,17 +15,39 @@ using detail::execute_linear_common;
 using detail::execute_linear_swiglu_to_packet_common;
 using detail::try_execute_fused_swiglu;
 
-void sm12x_linear(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w, Tensor& out,
-                  ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
-                  LinearEpilogue epilogue) {
-    if (!exec.valid()) { throw std::invalid_argument("linear: invalid ExecutionView"); }
-    common::validate_linear_operands(x, w, out, epilogue, exec.device_id());
+namespace {
+void launch_linear(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w, Tensor& out,
+                   ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
+                   LinearEpilogue epilogue) {
     execute_linear_common(
         cfg, static_cast<const __nv_bfloat16*>(x.data), nullptr, w,
         static_cast<__nv_bfloat16*>(out.data), false, {},
         epilogue.bias ? static_cast<const __nv_bfloat16*>(epilogue.bias->data) : nullptr,
         epilogue.residual ? static_cast<const __nv_bfloat16*>(epilogue.residual->data) : nullptr,
         epilogue.residual ? epilogue.residual->ne[0] : 0, x.ne[1], policy, workspace, exec);
+}
+} // namespace
+
+void sm12x_linear(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w, Tensor& out,
+                  ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
+                  LinearEpilogue epilogue) {
+    if (!exec.valid()) { throw std::invalid_argument("linear: invalid ExecutionView"); }
+    common::validate_linear_operands(x, w, out, epilogue, exec.device_id());
+    launch_linear(cfg, x, w, out, policy, workspace, exec, epilogue);
+}
+
+void sm12x_linear_pair(const TargetLinearConfig& cfg, const Tensor& x0, const Tensor& x1,
+                       const Weight& w0, const Weight& w1, Tensor& y0, Tensor& y1,
+                       ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
+                       LinearEpilogue ep0, LinearEpilogue ep1) {
+    if (!exec.valid()) { throw std::invalid_argument("linear_pair: invalid ExecutionView"); }
+    common::validate_linear_pair_operands(x0, x1, w0, w1, y0, y1, ep0, ep1, exec.device_id());
+    if (w0.qtype == QType::BF16 && !ep0.bias && !ep0.residual && !ep1.bias && !ep1.residual &&
+        bf16::try_launch_pair(x0, x1, w0, w1, y0, y1, cuda_stream_of(exec))) {
+        return;
+    }
+    launch_linear(cfg, x0, w0, y0, policy, workspace, exec, ep0);
+    launch_linear(cfg, x1, w1, y1, policy, workspace, exec, ep1);
 }
 
 void sm12x_linear_packet(const TargetLinearConfig& cfg, const ActivationPacket& x, const Weight& w,

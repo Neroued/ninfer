@@ -1,4 +1,5 @@
 #include "common/linear/operands.h"
+#include "common/base/operands.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -195,6 +196,40 @@ void validate_linear_operands(const Tensor& x, const Weight& w, const Tensor& ou
             throw std::invalid_argument("linear: residual shape mismatch");
         }
     }
+}
+
+void validate_linear_pair_operands(const Tensor& x0, const Tensor& x1,
+                                   const Weight& w0, const Weight& w1,
+                                   const Tensor& y0, const Tensor& y1,
+                                   const LinearEpilogue& ep0, const LinearEpilogue& ep1,
+                                   std::int32_t exec_device) {
+    validate_linear_operands(x0, w0, y0, ep0, exec_device);
+    validate_linear_operands(x1, w1, y1, ep1, exec_device);
+    if (w0.n != w1.n || w0.k != w1.k || w0.qtype != w1.qtype || w0.layout != w1.layout ||
+        x0.ne[1] != x1.ne[1]) {
+        throw std::invalid_argument("linear_pair: weight geometry, format and token count must match");
+    }
+    constexpr auto op = "linear_pair";
+    check_disjoint(y0, y1, "outputs", op);
+    auto check_output = [&](const Tensor& y, const LinearEpilogue& own, const LinearEpilogue& other) {
+        check_disjoint(y, x0, "output and first input", op);
+        check_disjoint(y, x1, "output and second input", op);
+        for (const auto* w : {&w0, &w1}) {
+            // Packed weights include any scale and high planes in the parent payload.
+            const auto* start = w->payload ? w->payload : w->qdata;
+            const auto bytes = w->payload_bytes ? w->payload_bytes :
+                static_cast<std::size_t>(w->n) * w->k * sizeof(std::uint16_t);
+            if (ranges_overlap(y.data, tensor_span_bytes(y), start, bytes)) {
+                throw std::invalid_argument("linear_pair: output overlaps weight storage");
+            }
+        }
+        if (own.bias) { check_disjoint(y, *own.bias, "output and bias", op); }
+        if (other.bias) { check_disjoint(y, *other.bias, "output and other bias", op); }
+        if (own.residual) { check_disjoint_or_exact_alias(y, *own.residual, "output and residual", op); }
+        if (other.residual) { check_disjoint(y, *other.residual, "output and other residual", op); }
+    };
+    check_output(y0, ep0, ep1);
+    check_output(y1, ep1, ep0);
 }
 
 void validate_linear_packet_operands(const ActivationPacket& x, const Weight& w, const Tensor& out,

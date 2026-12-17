@@ -21,6 +21,45 @@ using namespace ninfer;
 using namespace ninfer::ops;
 using namespace ninfer::ops::common;
 
+TEST_CASE("Paired linear validates both lanes and complete output spans before dispatch") {
+    std::array<std::uint16_t, 96> storage{};
+    auto matrix = [&](int begin, int rows = 4, int tokens = 2) {
+        return Tensor(storage.data() + begin, MemoryKind::Device, 0, DType::BF16, {rows, tokens});
+    };
+    const auto input = matrix(0);
+    const auto first = matrix(8);
+    const auto second = matrix(16);
+    const auto bias = matrix(24, 4, 1);
+    const Weight weight{.memory_kind = MemoryKind::Device, .device_id = 0,
+                        .payload = storage.data() + 32, .payload_bytes = 32,
+                        .qtype = QType::BF16, .qdata = storage.data() + 32,
+                        .n = 4, .k = 4, .layout = QuantLayout::Contiguous, .csf = {}};
+    auto check = [&](const Tensor& other_input, const Weight& other_weight, const Tensor& output,
+                     LinearEpilogue ep0 = {}, LinearEpilogue ep1 = {}) {
+        validate_linear_pair_operands(input, other_input, weight, other_weight,
+                                      first, output, ep0, ep1, 0);
+    };
+    // Identical read-only spans and two independent in-place residuals.
+    CHECK_NOTHROW(check(input, weight, second, {&bias, &first}, {&bias, &second}));
+    for (int start : {0, 4, 8, 12, 31, 40}) {
+        CAPTURE(start);
+        CHECK_THROWS_AS(check(input, weight, matrix(start)), std::invalid_argument);
+    }
+    const auto partial = matrix(9);
+    const auto other_bias = matrix(14, 4, 1);
+    CHECK_THROWS_AS(check(matrix(6), weight, second), std::invalid_argument);
+    CHECK_THROWS_AS(check(input, weight, second, {nullptr, &partial}), std::invalid_argument);
+    CHECK_THROWS_AS(check(input, weight, second, {nullptr, &second}), std::invalid_argument);
+    CHECK_THROWS_AS(check(input, weight, second, {}, {&other_bias, nullptr}), std::invalid_argument);
+    CHECK_THROWS_AS(check(matrix(48, 4, 3), weight, matrix(60, 4, 3)), std::invalid_argument);
+    auto different = weight;
+    different.k = 2;
+    CHECK_THROWS_AS(check(matrix(48, 2), different, second), std::invalid_argument);
+    different = weight;
+    different.n = 8;
+    CHECK_THROWS_AS(check(input, different, matrix(48, 8)), std::invalid_argument);
+}
+
 TEST_CASE("linear candidate order key packing preserves strict score desc and id asc order") {
     const auto k_pos_hi = pack_candidate_order_key(2.5F, 100);
     const auto k_pos_lo = pack_candidate_order_key(2.5F, 200);

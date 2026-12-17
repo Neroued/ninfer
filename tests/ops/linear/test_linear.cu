@@ -488,6 +488,107 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
     }
 }
 
+TEST_CASE("Paired linear covers independent projections, graph replay and scoped fallback") {
+    auto& dev = gpu();
+    const auto exec = dev.compute_view();
+    struct Shape {
+        QType type;
+        int n, k, tokens;
+        bool with_epilogue = false;
+        bool share_reads = false;
+    };
+    const Shape cases[] = {
+        {QType::BF16, 4096, 128, 1},
+        {QType::BF16, 8192, 128, 1},
+        {QType::BF16, 4096, 128, 16, false, true},
+        {QType::BF16, 512, 128, 17},
+        {QType::BF16, 512, 128, 32},
+        {QType::BF16, 512, 128, 33},
+        {QType::BF16, 512, 128, 65},
+        {QType::BF16, 512, 128, 128},
+        {QType::BF16, 512, 128, 129},
+        {QType::BF16, 512, 128, 192},
+        {QType::BF16, 512, 128, 193},
+        {QType::BF16, 576, 128, 257},
+        {QType::BF16, 512, 128, 512},
+        {QType::BF16, 512, 128, 513},
+        {QType::BF16, 512, 128, 8, true},
+        {QType::BF16, 129, 128, 3},
+        {QType::BF16, 288, 4096, 128, true, true},
+        {QType::MXFP8, 256, 1024, 97, true},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.n);
+        CAPTURE(c.tokens);
+        const auto policy = c.type == QType::BF16 ? ActivationPolicy::A16Only : ActivationPolicy::AllowA8;
+        auto w0 = make_test_weight(dev, c.type, c.n, c.k, 6161);
+        auto w1 = make_test_weight(dev, c.type, c.n, c.k, 6162);
+        auto a = make_host_bf16(static_cast<std::size_t>(c.k) * c.tokens, 101);
+        auto b = make_host_bf16(a.size(), 102);
+        auto bias = make_host_bf16(c.n, 103);
+        auto residual = make_host_bf16(static_cast<std::size_t>(c.n) * c.tokens, 104);
+        DeviceBuffer da(dev.device_id(), a.size() * 2), db(dev.device_id(), b.size() * 2);
+        DeviceBuffer dk(dev.device_id(), bias.size() * 2);
+        da.copy_from_host(a.data(), da.size());
+        db.copy_from_host(b.data(), db.size());
+        dk.copy_from_host(bias.data(), dk.size());
+        Tensor x0(da.span(), DType::BF16, {c.k, c.tokens});
+        Tensor x1(db.span(), DType::BF16, {c.k, c.tokens});
+        Tensor bias_tensor(dk.span(), DType::BF16, {c.n});
+        CanaryDeviceBuffer dy0(dev.device_id(), residual.size() * 2);
+        CanaryDeviceBuffer dy1(dev.device_id(), residual.size() * 2);
+        Tensor y0(dy0.span(), DType::BF16, {c.n, c.tokens});
+        Tensor y1(dy1.span(), DType::BF16, {c.n, c.tokens});
+        CUDA_CHECK(cudaMemcpy(y1.data, residual.data(), residual.size() * 2, cudaMemcpyHostToDevice));
+        const auto capacity = linear_pair_workspace_capacity_bytes(
+            c.type, w0.weight.layout, c.n, c.k, policy, c.tokens, c.tokens,
+            c.with_epilogue, c.with_epilogue);
+        CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(capacity, 256));
+        WorkspaceArena ws(scratch.span());
+        const auto free = ws.remaining_bytes();
+        const LinearEpilogue first{.bias = c.with_epilogue ? &bias_tensor : nullptr};
+        const LinearEpilogue second{.residual = c.with_epilogue ? &y1 : nullptr};
+        const auto& rhs = c.share_reads ? w0 : w1;
+        auto run = [&] {
+            linear_pair(x0, c.share_reads ? x0 : x1, w0.weight, rhs.weight, y0, y1,
+                        policy, ws, exec, first, second);
+        };
+        if (c.tokens == 1 || c.tokens == 65) {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t replay = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
+            run();
+            CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(replay, cuda_stream_of(exec)));
+            dev.synchronize();
+            CUDA_CHECK(cudaGraphExecDestroy(replay));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        } else {
+            run();
+            dev.synchronize();
+        }
+        CHECK(ws.remaining_bytes() == free);
+        REQUIRE(scratch.verify_guards());
+        REQUIRE(dy0.verify_guards());
+        REQUIRE(dy1.verify_guards());
+        for (int lane = 0; lane < 2; ++lane) {
+            CAPTURE(lane);
+            std::vector<std::uint16_t> values(residual.size());
+            CUDA_CHECK(cudaMemcpy(values.data(), lane == 0 ? y0.data : y1.data,
+                                  values.size() * 2, cudaMemcpyDeviceToHost));
+            std::vector<double> ref;
+            reference_linear_f64(lane == 0 ? w0.host_view : rhs.host_view,
+                                 lane == 0 || c.share_reads ? a.data() : b.data(), c.tokens,
+                                 lane == 0 && c.with_epilogue ? bias.data() : nullptr,
+                                 lane == 1 && c.with_epilogue ? residual.data() : nullptr, {}, ref);
+            CHECK(compare_bf16_vs_f64(values, ref).rel_l2 < (c.type == QType::BF16 ? 0.015 : 0.08));
+        }
+        CHECK_THROWS_AS(linear_pair(x0, x1, w0.weight, w1.weight, y0, y0,
+                                    policy, ws, exec), std::invalid_argument);
+    }
+}
+
 TEST_CASE("Split projections preserve parent bias indices and independent segment strides") {
     auto& dev = gpu();
     const auto exec = dev.compute_view();

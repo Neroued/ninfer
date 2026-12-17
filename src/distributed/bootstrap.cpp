@@ -236,6 +236,7 @@ struct BootstrapCoordinator::Impl {
     std::vector<std::byte> runtime_spec_blob;
     std::unordered_map<std::uint32_t, NodeProxyPlan> node_plans;
     std::unordered_map<std::uint32_t, std::string> rank_artifacts;
+    std::unordered_map<std::uint32_t, std::string> rank_ngram_artifacts;
     std::map<std::uint32_t, RegisteredNodeProxy> registered_proxies;
 
     struct Peer {
@@ -314,6 +315,7 @@ struct BootstrapCoordinator::Impl {
             append_u32(rep, static_cast<std::uint32_t>(plan.device_ids.size()));
             for (auto d : plan.device_ids) { append_u32(rep, d); }
             append_str(rep, plan.artifact_override);
+            append_str(rep, plan.ngram_artifact_override);
             append_bytes(rep, spec_copy);
             (void)send_frame(peer.fd, MsgType::NodeProxyWelcome, rep.data(), rep.size(), 5000);
             return;
@@ -324,11 +326,16 @@ struct BootstrapCoordinator::Impl {
             const std::uint32_t rk  = read_u32(p, off, sz);
             std::vector<std::byte> spec_copy;
             std::string art_ovr;
+            std::string ngram_ovr;
             {
                 std::lock_guard<std::mutex> lk(mu);
                 spec_copy = runtime_spec_blob;
                 if (const auto it = rank_artifacts.find(rk); it != rank_artifacts.end()) {
                     art_ovr = it->second;
+                }
+                if (const auto it = rank_ngram_artifacts.find(rk);
+                    it != rank_ngram_artifacts.end()) {
+                    ngram_ovr = it->second;
                 }
             }
             if (spec_copy.empty()) {
@@ -339,6 +346,7 @@ struct BootstrapCoordinator::Impl {
             std::vector<std::byte> rep;
             append_bytes(rep, spec_copy);
             append_str(rep, art_ovr);
+            append_str(rep, ngram_ovr);
             (void)send_frame(peer.fd, MsgType::FetchSpecReply, rep.data(), rep.size(), 5000);
             return;
         }
@@ -525,6 +533,11 @@ void BootstrapCoordinator::set_node_proxy_plans(std::vector<NodeProxyPlan> plans
         if (!pl.artifact_override.empty()) {
             for (const auto r : pl.global_ranks) { impl_->rank_artifacts[r] = pl.artifact_override; }
         }
+        if (!pl.ngram_artifact_override.empty()) {
+            for (const auto r : pl.global_ranks) {
+                impl_->rank_ngram_artifacts[r] = pl.ngram_artifact_override;
+            }
+        }
         const std::uint32_t nid = pl.node_id;
         impl_->node_plans[nid]  = std::move(pl);
     }
@@ -534,6 +547,12 @@ void BootstrapCoordinator::set_rank_artifact_override(std::uint32_t global_rank,
                                                       std::string artifact_path) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->rank_artifacts[global_rank] = std::move(artifact_path);
+}
+
+void BootstrapCoordinator::set_rank_ngram_artifact_override(std::uint32_t global_rank,
+                                                            std::string ngram_artifact_path) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->rank_ngram_artifacts[global_rank] = std::move(ngram_artifact_path);
 }
 
 void BootstrapCoordinator::start() {
@@ -656,8 +675,9 @@ NodeProxyWelcome BootstrapClient::register_node_proxy(const std::string& master_
         const std::uint32_t nd = read_u32(p, off, sz);
         w.device_ids.resize(nd);
         for (std::uint32_t i = 0; i < nd; ++i) { w.device_ids[i] = read_u32(p, off, sz); }
-        w.artifact_override = read_str(p, off, sz);
-        w.runtime_spec_blob = read_bytes(p, off, sz);
+        w.artifact_override       = read_str(p, off, sz);
+        w.ngram_artifact_override = read_str(p, off, sz);
+        w.runtime_spec_blob       = read_bytes(p, off, sz);
         return w;
     } catch (...) {
         ::close(fd);
@@ -693,8 +713,9 @@ FetchedRuntimeSpec BootstrapClient::fetch_runtime_spec(const std::string& master
         const auto* p   = rep.data();
         const auto sz   = rep.size();
         FetchedRuntimeSpec out{};
-        out.runtime_spec_blob = read_bytes(p, off, sz);
-        out.artifact_override = read_str(p, off, sz);
+        out.runtime_spec_blob       = read_bytes(p, off, sz);
+        out.artifact_override       = read_str(p, off, sz);
+        out.ngram_artifact_override = read_str(p, off, sz);
         return out;
     } catch (...) {
         ::close(fd);

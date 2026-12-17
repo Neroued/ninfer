@@ -100,6 +100,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to ninfer-serve binary in managed mode",
     )
     p.add_argument("--artifact", default="", help="Path to .ninfer model artifact (managed mode)")
+    p.add_argument(
+        "--ngram-artifact",
+        default="",
+        help="Optional path to companion n-gram table .ninfer override (managed mode)",
+    )
     p.add_argument("--model", default="", help="Served model ID (auto-detected if omitted)")
     p.add_argument("--device", type=int, default=0, help="GPU device index (default: 0)")
     p.add_argument("--kv-quant", default="fp8", help="KV cache quantization (default: fp8)")
@@ -272,6 +277,8 @@ def _build_serve_cmd(
         "--status-interval",
         "0",
     ]
+    if getattr(args, "ngram_artifact", ""):
+        cmd.extend(["--ngram-artifact", str(args.ngram_artifact)])
     if args.device_memory_budget is not None:
         cmd.extend(["--device-memory-budget", args.device_memory_budget])
     if args.model:

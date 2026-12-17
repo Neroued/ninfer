@@ -425,10 +425,12 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
         parser = build_arg_parser()
         args = parser.parse_args([
             "--linear-state-dtype", "BF16", "--ngram-placement", "disk",
+            "--ngram-artifact", "/models/qwen4.ngram-q8.ninfer",
             "--device-memory-budget", "10GiB", "--warmup", "false",
         ])
         self.assertEqual(args.linear_state_dtype, "BF16")
         self.assertEqual(args.ngram_placement, "disk")
+        self.assertEqual(args.ngram_artifact, "/models/qwen4.ngram-q8.ninfer")
         self.assertEqual(args.device_memory_budget, "10GiB")
         self.assertEqual(args.warmup, "false")
         for flag, value in (("--linear-state-dtype", "fp16"), ("--warmup", "2")):

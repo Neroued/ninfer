@@ -859,7 +859,9 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     using model::NgramPlacement;
     using model::ProposalHeadMode;
     WorkerRuntimeSpec spec{};
-    spec.model_options.linear_state_dtype = DType::BF16;
+    spec.model_options.artifact_path       = "/models/base.ninfer";
+    spec.model_options.ngram_artifact_path = "/models/override.q8.ninfer";
+    spec.model_options.linear_state_dtype  = DType::BF16;
     spec.model_options.enable_prefix_cache = false;
     spec.model_options.enable_warmup = false;
     spec.model_options.memory.device_memory_budget = 1U << 30;
@@ -871,6 +873,7 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
             spec.model_options.proposal_head = head;
             spec.model_options.ngram_placement = placement;
             const auto decoded = decode_worker_runtime_spec(encode_worker_runtime_spec(spec));
+            CHECK(decoded.model_options.ngram_artifact_path == "/models/override.q8.ninfer");
             CHECK(decoded.model_options.proposal_head == head);
             CHECK(decoded.model_options.ngram_placement == placement);
 
@@ -882,6 +885,7 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
                 REQUIRE(it + 1 != args.end());
                 CHECK(*(it + 1) == expected);
             };
+            check_flag("--ngram-artifact", "/models/override.q8.ninfer");
             check_flag("--linear-state-dtype", "bf16");
             check_flag("--warmup", "0");
             check_flag("--prefix-cache", "0");
@@ -909,8 +913,8 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     std::uint32_t version = 0;
     REQUIRE(bytes.size() >= 2 * sizeof(version));
     std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 7U);
-    version = 6U;
+    REQUIRE(version == 8U);
+    version = 7U;
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 
@@ -1017,10 +1021,11 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     BootstrapCoordinator coord("127.0.0.1", 0, 2, kDigest);
     coord.set_runtime_spec(encoded);
     coord.set_node_proxy_plans({NodeProxyPlan{
-        .node_id           = 1U,
-        .global_ranks      = {1U},
-        .device_ids        = {0U},
-        .artifact_override = "/node1/local/model.ninfer",
+        .node_id                 = 1U,
+        .global_ranks            = {1U},
+        .device_ids              = {0U},
+        .artifact_override       = "/node1/local/model.ninfer",
+        .ngram_artifact_override = {},
     }});
     coord.start();
     const std::uint16_t bp = coord.bound_port();
@@ -1142,4 +1147,66 @@ TEST_CASE("PD handshake broadcasts to both workers before waiting on any rank") 
     CHECK(driver.pd_is_peer_connected(2, {8, 2, 2}, context::StorageTier::Device));
     driver.pd_abort_pending_offer(2, {8, 2, 7}, context::StorageTier::Device);
     CHECK(backend.aborted.load() == 1);
+}
+
+TEST_CASE("Deployment TOML and Bootstrap propagate per-node ngram_artifact overrides") {
+    const auto cfg = parse_deployment_toml(R"(
+[cluster]
+launcher = "ssh"
+master_host = "192.168.1.50"
+
+[parallel]
+tp = 2
+
+[node_defaults]
+artifact = "/default/model.ninfer"
+ngram_artifact = "/default/model.ngram-q8.ninfer"
+
+[[nodes]]
+node_id = 0
+host = "192.168.1.50"
+local = true
+devices = [0]
+
+[[nodes]]
+node_id = 1
+host = "192.168.1.51"
+local = false
+devices = [0]
+artifact = "/node1/model.ninfer"
+ngram_artifact = "/node1/model.ngram-bf16.ninfer"
+)");
+    REQUIRE(cfg.nodes.size() == 2U);
+    CHECK(cfg.nodes[0].artifact_path == "/default/model.ninfer");
+    CHECK(cfg.nodes[0].ngram_artifact_path == "/default/model.ngram-q8.ninfer");
+    CHECK(cfg.nodes[1].artifact_path == "/node1/model.ninfer");
+    CHECK(cfg.nodes[1].ngram_artifact_path == "/node1/model.ngram-bf16.ninfer");
+
+    WorkerRuntimeSpec spec{};
+    spec.model_options.artifact_path       = "/global/model.ninfer";
+    spec.model_options.ngram_artifact_path = "/global/model.ngram-q8.ninfer";
+    BootstrapCoordinator coord("127.0.0.1", 0, 2U, 0x12345678ULL);
+    coord.set_runtime_spec(encode_worker_runtime_spec(spec));
+    coord.set_node_proxy_plans({NodeProxyPlan{
+        .node_id                 = 1U,
+        .global_ranks            = {1U},
+        .device_ids              = {0U},
+        .artifact_override       = "/node1/model.ninfer",
+        .ngram_artifact_override = "/node1/model.ngram-bf16.ninfer",
+    }});
+    coord.start();
+    const auto port = coord.bound_port();
+    REQUIRE(port != 0U);
+
+    const auto welcome = BootstrapClient::register_node_proxy(
+        "127.0.0.1", port, NodeProxyRegistration{1U, "127.0.0.1", 29501, 1U}, 5000);
+    CHECK(welcome.artifact_override == "/node1/model.ninfer");
+    CHECK(welcome.ngram_artifact_override == "/node1/model.ngram-bf16.ninfer");
+
+    const auto fetched = BootstrapClient::fetch_runtime_spec("127.0.0.1", port, 1U, 5000);
+    CHECK(fetched.artifact_override == "/node1/model.ninfer");
+    CHECK(fetched.ngram_artifact_override == "/node1/model.ngram-bf16.ninfer");
+    const auto decoded = decode_worker_runtime_spec(fetched.runtime_spec_blob);
+    CHECK(decoded.model_options.ngram_artifact_path == "/global/model.ngram-q8.ninfer");
+    coord.stop();
 }

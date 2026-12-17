@@ -226,6 +226,7 @@ void print_usage() {
                  "  --warmup-rounds <N>                       Unmeasured warmup rounds per point (default: 1)\n"
                  "  --prefix-cache <0|1>                      Enable prefix caching (default: 1)\n"
                  "  --linear-state-dtype <fp32|bf16>           Linear attention state precision (default: fp32)\n"
+                 "  --ngram-artifact <path>                   Optional companion n-gram table .ninfer override\n"
                  "  --ngram-placement <auto|device|host|disk>  N-gram table placement (default: auto)\n"
                  "  --rdma-hcas <csv>                         Comma-separated RDMA HCAs\n"
                  "  --warmup <0|1|true|false>                 Enable model graph/kernel startup warmup (default: 1)\n"

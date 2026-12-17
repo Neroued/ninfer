@@ -184,7 +184,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 7U;
+constexpr std::uint32_t kWorkerSpecVersion = 8U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -195,6 +195,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u32(buf, kWorkerSpecVersion);
     append_str(buf, spec.log_level);
     append_str(buf, o.artifact_path);
+    append_str(buf, o.ngram_artifact_path);
     append_str(buf, o.model_id);
     append_u8(buf, static_cast<std::uint8_t>(o.kv_quant));
     append_u8(buf, static_cast<std::uint8_t>(o.linear_state_dtype));
@@ -292,6 +293,7 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     auto& q                    = o.parallel;
     spec.log_level             = read_str(bytes, pos);
     o.artifact_path            = read_str(bytes, pos);
+    o.ngram_artifact_path      = read_str(bytes, pos);
     o.model_id                 = read_str(bytes, pos);
     o.kv_quant                 = static_cast<model::KvQuantKind>(read_u8(bytes, pos));
     o.linear_state_dtype       = static_cast<DType>(read_u8(bytes, pos));
@@ -409,6 +411,7 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
         args.push_back(val);
     };
     push("--artifact", opt.artifact_path);
+    if (!opt.ngram_artifact_path.empty()) { push("--ngram-artifact", opt.ngram_artifact_path); }
     if (!opt.model_id.empty()) { push("--model", opt.model_id); }
     push("--kv-quant", std::string(model::kv_quant_kind_name(opt.kv_quant)));
     push("--linear-state-dtype", opt.linear_state_dtype == DType::BF16 ? "bf16" : "fp32");
@@ -708,6 +711,7 @@ struct DistributedExecutionDriver::Impl {
         std::vector<std::uint32_t> local_devs;
         std::vector<std::pair<std::string, std::string>> node0_env;
         std::string node0_artifact_override;
+        std::string node0_ngram_artifact_override;
         struct RemoteNodePlan {
             std::uint32_t node_id = 0;
             std::string host;
@@ -715,6 +719,7 @@ struct DistributedExecutionDriver::Impl {
             std::vector<std::uint32_t> global_ranks;
             std::vector<std::uint32_t> device_ids;
             std::string artifact_override;
+            std::string ngram_artifact_override;
             std::optional<NodeLaunchSpec> ssh_spec;
             bool wait_bootstrap_registration = false;
         };
@@ -733,6 +738,9 @@ struct DistributedExecutionDriver::Impl {
                         if (!node.artifact_path.empty()) {
                             node0_artifact_override = node.artifact_path;
                         }
+                        if (!node.ngram_artifact_path.empty()) {
+                            node0_ngram_artifact_override = node.ngram_artifact_path;
+                        }
                         for (std::size_t i = 0; i < node.device_ids.size(); ++i, ++cur_rank) {
                             if (cur_rank == 0U) {
                                 cfg.rank0_options.device_id =
@@ -750,6 +758,7 @@ struct DistributedExecutionDriver::Impl {
                                                                : cfg.control_mux_port;
                         rp.device_ids                  = node.device_ids;
                         rp.artifact_override           = node.artifact_path;
+                        rp.ngram_artifact_override     = node.ngram_artifact_path;
                         rp.wait_bootstrap_registration = true;
                         if (use_ssh) { rp.ssh_spec = node; }
                         for (std::size_t i = 0; i < node.device_ids.size(); ++i, ++cur_rank) {
@@ -763,6 +772,9 @@ struct DistributedExecutionDriver::Impl {
                 node0_env                         = dcfg.node_defaults.effective_env();
                 if (!dcfg.node_defaults.artifact_path.empty()) {
                     node0_artifact_override = dcfg.node_defaults.artifact_path;
+                }
+                if (!dcfg.node_defaults.ngram_artifact_path.empty()) {
+                    node0_ngram_artifact_override = dcfg.node_defaults.ngram_artifact_path;
                 }
                 auto dev_for = [&](std::uint32_t li) -> std::uint32_t {
                     return (li < dcfg.node_defaults.device_ids.size())
@@ -779,6 +791,7 @@ struct DistributedExecutionDriver::Impl {
                     rp.node_id                     = nid;
                     rp.port                        = cfg.control_mux_port;
                     rp.artifact_override           = dcfg.node_defaults.artifact_path;
+                    rp.ngram_artifact_override     = dcfg.node_defaults.ngram_artifact_path;
                     rp.wait_bootstrap_registration = true;
                     for (std::uint32_t li = 0U; li < gpus_per_node; ++li) {
                         rp.global_ranks.push_back(nid * gpus_per_node + li);
@@ -791,6 +804,9 @@ struct DistributedExecutionDriver::Impl {
                 node0_env = dcfg.node_defaults.effective_env();
                 if (!dcfg.node_defaults.artifact_path.empty()) {
                     node0_artifact_override = dcfg.node_defaults.artifact_path;
+                }
+                if (!dcfg.node_defaults.ngram_artifact_path.empty()) {
+                    node0_ngram_artifact_override = dcfg.node_defaults.ngram_artifact_path;
                 }
                 auto dev_for = [&](std::uint32_t r) -> std::uint32_t {
                     if (r < cfg.local_device_ids.size()) { return cfg.local_device_ids[r]; }
@@ -868,11 +884,15 @@ struct DistributedExecutionDriver::Impl {
             }
         }
 
-        // Apply Node 0 local environment variables & optional per-node artifact override.
+        // Apply Node 0 local environment variables & optional per-node artifact overrides.
         for (const auto& [k, v] : node0_env) { ::setenv(k.c_str(), v.c_str(), 1); }
-        const std::string global_artifact = cfg.rank0_options.artifact_path;
+        const std::string global_artifact       = cfg.rank0_options.artifact_path;
+        const std::string global_ngram_artifact = cfg.rank0_options.ngram_artifact_path;
         if (!node0_artifact_override.empty()) {
             cfg.rank0_options.artifact_path = node0_artifact_override;
+        }
+        if (!node0_ngram_artifact_override.empty()) {
+            cfg.rank0_options.ngram_artifact_path = node0_ngram_artifact_override;
         }
 
         worker_ranks.clear();
@@ -889,9 +909,10 @@ struct DistributedExecutionDriver::Impl {
 
         // 3. Start BootstrapCoordinator with authoritative WorkerRuntimeSpec & NodeProxy plans
         WorkerRuntimeSpec rspec{};
-        rspec.model_options               = cfg.rank0_options;
-        rspec.model_options.artifact_path = global_artifact;
-        rspec.log_level                   = cfg.log_level;
+        rspec.model_options                     = cfg.rank0_options;
+        rspec.model_options.artifact_path       = global_artifact;
+        rspec.model_options.ngram_artifact_path = global_ngram_artifact;
+        rspec.log_level                         = cfg.log_level;
 
         const std::uint64_t topo_digest = topo.digest.lo ^ topo.digest.hi;
         coordinator = std::make_unique<BootstrapCoordinator>(
@@ -902,12 +923,17 @@ struct DistributedExecutionDriver::Impl {
                 coordinator->set_rank_artifact_override(r, node0_artifact_override);
             }
         }
+        if (!node0_ngram_artifact_override.empty()) {
+            for (const auto r : local_ranks) {
+                coordinator->set_rank_ngram_artifact_override(r, node0_ngram_artifact_override);
+            }
+        }
         if (!remote_plans.empty()) {
             std::vector<NodeProxyPlan> np_plans;
             np_plans.reserve(remote_plans.size());
             for (const auto& rp : remote_plans) {
-                np_plans.push_back(NodeProxyPlan{
-                    rp.node_id, rp.global_ranks, rp.device_ids, rp.artifact_override});
+                np_plans.push_back(NodeProxyPlan{rp.node_id, rp.global_ranks, rp.device_ids,
+                                                 rp.artifact_override, rp.ngram_artifact_override});
             }
             coordinator->set_node_proxy_plans(std::move(np_plans));
         }

@@ -51,6 +51,9 @@ struct BootReport {
     std::string kv_quant             = "int8";
     std::string linear_state_dtype   = "fp32";
     std::string ngram_placement      = "none";
+    std::string ngram_format         = "none";
+    std::string ngram_artifact_path{};
+    std::size_t ngram_table_bytes    = 0;
     std::string speculative_mode     = "none";
     std::uint32_t draft_tokens       = 0;
     std::string proposal_head        = "none";

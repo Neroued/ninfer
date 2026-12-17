@@ -16,7 +16,8 @@ struct NodeProxyPlan {
     std::uint32_t node_id = 0;
     std::vector<std::uint32_t> global_ranks;
     std::vector<std::uint32_t> device_ids;
-    std::string artifact_override; // Optional per-node .ninfer path
+    std::string artifact_override;       // Optional per-node .ninfer path
+    std::string ngram_artifact_override; // Optional per-node companion n-gram .ninfer path
 };
 
 // Peer endpoint reported back to Leader once a NodeProxy registers (supports dynamic Pod IPs).
@@ -40,12 +41,14 @@ struct NodeProxyWelcome {
     std::vector<std::uint32_t> global_ranks;
     std::vector<std::uint32_t> device_ids;
     std::string artifact_override;
+    std::string ngram_artifact_override;
     std::vector<std::byte> runtime_spec_blob;
 };
 
 struct FetchedRuntimeSpec {
     std::vector<std::byte> runtime_spec_blob;
     std::string artifact_override;
+    std::string ngram_artifact_override;
 };
 
 // Leader-side TCP rendezvous server coordinating topology digest verification,
@@ -64,6 +67,8 @@ public:
     void set_runtime_spec(std::vector<std::byte> spec_blob);
     void set_node_proxy_plans(std::vector<NodeProxyPlan> plans);
     void set_rank_artifact_override(std::uint32_t global_rank, std::string artifact_path);
+    void set_rank_ngram_artifact_override(std::uint32_t global_rank,
+                                          std::string ngram_artifact_path);
 
     void start();
     [[nodiscard]] std::uint16_t bound_port() const noexcept;

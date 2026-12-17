@@ -79,6 +79,7 @@ void print_usage() {
                  "  --deployment <toml>          Optional standalone topology TOML (merged before CLI)\n"
                  "  --dry-run                    Validate config, print effective topology, and exit\n"
                  "  --artifact <[id=]path>       Model .ninfer artifact path\n"
+                 "  --ngram-artifact <path>      Optional companion n-gram table .ninfer override\n"
                  "  --host <addr>                HTTP bind host (default: 0.0.0.0)\n"
                  "  --port <port>                HTTP bind port (default: 8000)\n"
                  "  --model <id>                 Served model identifier\n"
@@ -387,12 +388,16 @@ int main(int argc, char** argv) {
                 .count();
         };
 
-        // Resolve Node 0's effective local artifact path (per-node override takes precedence locally).
-        std::string node0_artifact = dcfg.rank0_options.artifact_path;
+        // Resolve Node 0's effective local artifact paths (per-node overrides take precedence locally).
+        std::string node0_artifact       = dcfg.rank0_options.artifact_path;
+        std::string node0_ngram_artifact = dcfg.rank0_options.ngram_artifact_path;
         if (dcfg.deployment.has_value()) {
             for (const auto& n : dcfg.deployment->nodes) {
-                if ((n.is_local || n.node_id == 0U) && !n.artifact_path.empty()) {
-                    node0_artifact = n.artifact_path;
+                if (n.is_local || n.node_id == 0U) {
+                    if (!n.artifact_path.empty()) { node0_artifact = n.artifact_path; }
+                    if (!n.ngram_artifact_path.empty()) {
+                        node0_ngram_artifact = n.ngram_artifact_path;
+                    }
                     break;
                 }
             }
@@ -526,8 +531,9 @@ int main(int argc, char** argv) {
             exec_backend  = dist_driver.get();
             local_inst    = dist_driver->local_instance();
         } else {
-            auto single_opts          = dcfg.rank0_options;
-            single_opts.artifact_path = node0_artifact;
+            auto single_opts                = dcfg.rank0_options;
+            single_opts.artifact_path       = node0_artifact;
+            single_opts.ngram_artifact_path = node0_ngram_artifact;
             if (dcfg.deployment.has_value()) {
                 for (const auto& n : dcfg.deployment->nodes) {
                     if (n.is_local || n.node_id == 0U) {

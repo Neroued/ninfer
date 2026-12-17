@@ -33,6 +33,7 @@ struct NodeLaunchSpec {
     std::uint16_t ssh_port = 0;               // 0 = default SSH port (22)
     std::vector<std::string> ssh_options;     // Optional extra ssh flags
     std::string artifact_path;                // Optional per-node override for .ninfer path
+    std::string ngram_artifact_path;          // Optional per-node override for companion n-gram .ninfer path
     std::string worker_binary;                // Optional per-node override for ninfer-worker
     std::vector<std::pair<std::string, std::string>> env; // Generic per-node env vars
     std::string rdma_hcas;                    // Convenience sugar -> NINFER_RDMA_HCAS

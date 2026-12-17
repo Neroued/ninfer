@@ -148,8 +148,14 @@ std::string format_boot_summary_pretty(const BootReport& r) {
     }
     rows.push_back(std::move(device_line));
 
+    std::string ngram_label = r.ngram_placement;
+    if (r.ngram_placement != "none" && !r.ngram_format.empty() && r.ngram_format != "none") {
+        ngram_label += " (" + r.ngram_format;
+        if (!r.ngram_artifact_path.empty()) { ngram_label += ", override"; }
+        ngram_label += ")";
+    }
     std::string rt1 = "Runtime     KV: " + r.kv_quant + "  |  LinearState: " + r.linear_state_dtype +
-                      "  |  Ngram: " + r.ngram_placement + "  |  Graph: " + (r.graph_enabled ? "on" : "off") +
+                      "  |  Ngram: " + ngram_label + "  |  Graph: " + (r.graph_enabled ? "on" : "off") +
                       "  |  Overlap: " + (r.overlap_enabled ? "on" : "off");
     rows.push_back(std::move(rt1));
 
@@ -293,6 +299,12 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.val_str(r.linear_state_dtype);
     w.key("ngram_placement");
     w.val_str(r.ngram_placement);
+    w.key("ngram_format");
+    w.val_str(r.ngram_format);
+    w.key("ngram_artifact_path");
+    w.val_str(r.ngram_artifact_path);
+    w.key("ngram_table_bytes");
+    w.val_u64(r.ngram_table_bytes);
     w.key("speculative_mode");
     w.val_str(r.speculative_mode);
     w.key("draft_tokens");

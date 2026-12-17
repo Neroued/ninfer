@@ -17,7 +17,7 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
                          std::int32_t* out_ids, float* out_weights, float* out_shared_gate,
                          DeviceValidity validity, const void* read_ahead,
                          std::size_t read_ahead_bytes, float* scratch_scores, int sm_count,
-                         bool trigger_pdl, cudaStream_t stream);
+                         bool trigger_pdl, bool compact, int dev, cudaStream_t stream);
 
 void launch_pack_token_packet(const __nv_bfloat16* x, const std::int32_t* route_ids,
                               const float* route_weights, std::int32_t tokens,

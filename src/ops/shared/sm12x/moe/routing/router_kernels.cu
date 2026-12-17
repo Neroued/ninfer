@@ -2,6 +2,7 @@
 #include "shared/sm12x/moe/routing/launch.h"
 
 #include "pdl.cuh"
+#include "shared/sm12x/moe/routing/dense_scores.cuh"
 #include "common/moe/operands.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/launch.h"
@@ -299,14 +300,63 @@ __global__ __launch_bounds__(BM == 16 ? 256 : 128, 2) void router_bf16_mma_kerne
 
 // Warp-level argmax with deterministic tie-break by lower global expert ID.
 __device__ __forceinline__ void warp_argmax_tiebreak(float& val, int& id) {
+    const auto key = common::ordered_score_bits(val);
+    const auto best = __reduce_max_sync(0xffffffffU, key);
+    id = __reduce_min_sync(0xffffffffU, key == best ? id : INT_MAX);
+    val = __shfl_sync(0xffffffffU, val, id & 31);
+}
+
+// One warp owns a dense top-8 decision. Selecting on the corrected score
+// must keep the original sigmoid probability for the final normalization.
+template <int Warps, int Entries>
+__global__ __launch_bounds__(Warps * 32) void select_sigmoid_top8(const float* logits,
+                                                                  const float* bias, int* ids,
+                                                                  float* weights, int tokens,
+                                                                  float scale, float epsilon,
+                                                                  bool trigger_pdl) {
+    if (trigger_pdl && threadIdx.x == 0) pdl::trigger_dependents();
+    const int lane = threadIdx.x & 31, t = blockIdx.x * Warps + threadIdx.x / 32;
+    if (t >= tokens) return;
+    const auto* row = logits + std::int64_t(t) * 32 * Entries;
+    float score[Entries], prob[Entries];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFU, val, off);
-        const int oi   = __shfl_xor_sync(0xFFFFFFFFU, id, off);
-        if (ov > val || (ov == val && oi < id)) {
-            val = ov;
-            id  = oi;
+    for (int j = 0; j < Entries; ++j) {
+        const int e           = j * 32 + lane;
+        const float raw       = row[e];
+        prob[j]               = 1.F / (1.F + __expf(-raw));
+        const float corrected = prob[j] + bias[e];
+        score[j]              = isfinite(raw) && isfinite(corrected) ? corrected : -CUDART_INF_F;
+    }
+    int id       = -1;
+    float weight = 0.F, den = 0.F;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float best = -CUDART_INF_F, p = 0.F;
+        int e = INT_MAX;
+#pragma unroll
+        for (int j = 0; j < Entries; ++j) {
+            if (score[j] > best) {
+                best = score[j];
+                e    = j * 32 + lane;
+                p    = prob[j];
+            }
         }
+        const unsigned key     = common::ordered_score_bits(best);
+        const unsigned max_key = __reduce_max_sync(0xffffffffU, key);
+        const int selected     = __reduce_min_sync(0xffffffffU, key == max_key ? e : INT_MAX);
+        const float raw        = __shfl_sync(0xffffffffU, p, selected & 31);
+        den += raw;
+        if (lane == k && selected != INT_MAX) {
+            id     = selected;
+            weight = raw;
+        }
+#pragma unroll
+        for (int j = 0; j < Entries; ++j)
+            if (j * 32 + lane == selected) score[j] = -CUDART_INF_F;
+    }
+    if (lane < 8) {
+        ids[std::int64_t(t) * 8 + lane]     = id;
+        weights[std::int64_t(t) * 8 + lane] = den > 0.F ? weight * (scale / (den + epsilon)) : 0.F;
     }
 }
 
@@ -580,7 +630,7 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
                          std::int32_t* out_ids, float* out_weights, float* out_shared_gate,
                          DeviceValidity validity, const void* read_ahead,
                          std::size_t read_ahead_bytes, float* scratch_scores, int sm_count,
-                         bool trigger_pdl, cudaStream_t stream) {
+                         bool trigger_pdl, bool compact, int dev, cudaStream_t stream) {
     const std::int32_t ctrl_rows =
         spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
     const std::int32_t padded_rows =
@@ -650,10 +700,27 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     };
     if (validity.valid_columns || validity.active_limit) {
         launch_scores(validity);
+    } else if (compact && spec.kind == MoeRoutingKind::TopKSigmoid &&
+               ctrl_rows % 48 == 0 && spec.hidden % 1024 == 0 && !read_ahead &&
+               tokens <= 65535) {
+        project_dense_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden, dev, stream);
     } else {
         launch_scores(DenseTokens{});
     }
     CUDA_CHECK(cudaGetLastError());
+
+    if (spec.kind == MoeRoutingKind::TopKSigmoid && spec.top_k == 8 &&
+        !validity.valid_columns && !validity.active_limit && spec.experts == 9 * 32) {
+        auto launch = [&]<int W>() {
+            select_sigmoid_top8<W, 9><<<(tokens + W - 1) / W, W * 32, 0, stream>>>(
+                scratch_scores, correction_bias, out_ids, out_weights, tokens,
+                spec.scaling_factor, spec.normalization_epsilon, trigger_pdl);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (tokens < 512) { launch.template operator()<4>(); }
+        else { launch.template operator()<8>(); }
+        return;
+    }
 
     // Stage 2: PDL-chained Warp-Per-Token TopK Selection
     //   tokens <= 16: 1 warp/CTA (tokens CTAs across SMs, zero idle warps at T=1..8)

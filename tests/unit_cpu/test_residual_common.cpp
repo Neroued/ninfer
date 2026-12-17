@@ -6,6 +6,7 @@
 #include "ninfer/ops/linear_attention/gdn.h"
 #include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/residual/gated_residual.h"
+#include "ninfer/ops/residual/mhc.h"
 #include "ninfer/ops/residual/ple.h"
 #include "common/attention/indexer_operands.h"
 #include "common/attention/qsa_operands.h"

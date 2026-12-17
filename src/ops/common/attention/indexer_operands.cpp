@@ -46,9 +46,12 @@ void resolve_index_track(const PagedKvTrackView& track, std::uint32_t layer_idx,
     out.key_data_off = kp.offset_bytes + static_cast<std::size_t>(layer_idx) * kp.layer_stride_bytes;
     if (kp.quant == context::KvQuantFormat::None) {
         require(kp.dtype == DType::BF16, "unquantized index keys must be BF16");
+        require(!g.hadamard_keys, "hadamard_keys requires Fp8Group128Ue8m0 index keys");
         out.key_codec = IndexKeyCodec::Bf16;
     } else if (kp.quant == context::KvQuantFormat::Fp8Group128Ue8m0) {
         require((g.head_dim % 128) == 0, "FP8 G128 index keys require head_dim % 128 == 0");
+        require(!g.hadamard_keys || g.head_dim == 128,
+                "hadamard_keys requires head_dim == 128");
         require(kp.dtype == DType::FP8_E4M3FN && track.num_planes >= 2,
                 "FP8 index key plane must be FP8_E4M3FN with scale plane at planes[1]");
         const auto& sp = track.planes[1];
@@ -152,6 +155,13 @@ validate_sparse_block_indexer_batched(const Tensor& index_query, const Tensor& h
                 out.block_counts.ne[1] == B && out.block_counts.ne[2] == 1 &&
                 out.block_counts.ne[3] == 1,
             "out.block_counts must be contiguous I32 [T, B]");
+    if (out.selection_end.data != nullptr) {
+        require(out.selection_end.dtype == DType::I32 && out.selection_end.is_contiguous() &&
+                    out.selection_end.ne[0] == T && out.selection_end.ne[1] == B &&
+                    out.selection_end.ne[2] == 1 && out.selection_end.ne[3] == 1,
+                "out.selection_end must be contiguous I32 [T, B]");
+        v.has_selection_end = true;
+    }
     resolve_index_track(index_track, layer_idx, geometry, v);
     return v;
 }
@@ -207,6 +217,14 @@ validate_sparse_block_indexer_ragged(const Tensor& index_query, const Tensor& he
                 out.block_counts.ne[1] == 1 && out.block_counts.ne[2] == 1 &&
                 out.block_counts.ne[3] == 1,
             "ragged out.block_counts must be contiguous I32 [N]");
+    if (out.selection_end.data != nullptr) {
+        require(out.selection_end.dtype == DType::I32 && out.selection_end.is_contiguous() &&
+                    out.selection_end.ne[0] == batch.total_tokens &&
+                    out.selection_end.ne[1] == 1 && out.selection_end.ne[2] == 1 &&
+                    out.selection_end.ne[3] == 1,
+                "ragged out.selection_end must be contiguous I32 [N]");
+        v.has_selection_end = true;
+    }
     resolve_index_track(index_track, layer_idx, geometry, v);
     return v;
 }

@@ -36,11 +36,15 @@ struct SparseBlockIndexerGeometry {
     std::int32_t block_tokens = 4;
     std::int32_t top_k        = 512;
     bool weighted             = false;
+    bool hadamard_keys        = false; // true => FP8 keys stored in normalized H128 basis (R = H128/sqrt(128));
+                                       //         query rotated by R and per-head G128 FP8 quantized
 };
 
 struct SparseBlockSelection {
-    Tensor block_ids;    // Device I32 [top_k, T, B] (batched) or [top_k, N] (ragged)
-    Tensor block_counts; // Device I32 [T, B]        (batched) or [N]        (ragged)
+    Tensor block_ids;      // Device I32 [top_k, T, B] (batched) or [top_k, N] (ragged)
+    Tensor block_counts;   // Device I32 [T, B]        (batched) or [N]        (ragged)
+    Tensor selection_end;  // optional Device I32 [T, B] (batched) or [N] (ragged):
+                           // frozen exclusive original-token end E = p + 1 (0 for inert rows); empty disables write
 };
 
 // sm_count == 0 defaults to active target ChipHardwareProfile::sm_count.

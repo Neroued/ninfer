@@ -3,6 +3,7 @@
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/engine/engine.h"
+#include "ninfer/engine/vision_transfer.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/registry.h"
@@ -57,6 +58,7 @@ struct ExternalNodeProxySpec {
 
 struct WorkerRuntimeSpec {
     model::ModelLoadOptions model_options{};
+    std::uint16_t media_port = 0;
     std::string log_level = "info";
 };
 
@@ -163,6 +165,7 @@ public:
     [[nodiscard]] model::InboundDrainStatus
     pd_disconnect_inbound(std::uint64_t instance_id, std::uint64_t incarnation_epoch) override;
 
+    [[nodiscard]] engine::VisionTransfer* vision_transfer() noexcept;
     [[nodiscard]] const Rank0StartupReport& rank0_startup() const noexcept;
     [[nodiscard]] model::ModelInstance* local_instance() noexcept;
     [[nodiscard]] const model::ModelInstance* local_instance() const noexcept;

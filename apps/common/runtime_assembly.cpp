@@ -248,7 +248,8 @@ std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
 build_multimodal_hook(model::ModelInstance& instance) {
     auto* mm = instance.multimodal_preprocessor();
     if (mm == nullptr) { return {}; }
-    return [mm](const protocol::CanonicalRequest&, frontend::PreparedPrompt& prepared,
+    const bool distributed = instance.descriptor().topology.config.dp_size > 1U;
+    return [mm, distributed](const protocol::CanonicalRequest&, frontend::PreparedPrompt& prepared,
                 engine::RequestSpec& rspec) {
         if (prepared.media_refs.empty()) { return; }
         std::vector<model::MediaInput> inputs;
@@ -270,6 +271,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
             .semantic_byte_boundaries = prepared.semantic_byte_boundaries,
             .segment_boundaries       = prepared.segment_boundaries,
             .count_only               = prep && prep->count_only,
+            .export_media             = distributed,
         };
         auto res                = mm->expand(exp_in);
         prepared.token_ids      = std::move(res.expanded_tokens);
@@ -286,6 +288,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
         }
         rspec.multimodal_slices     = std::move(res.slices);
         rspec.mrope                 = res.mrope;
+        rspec.vision_registration   = std::move(res.registration);
         rspec.multimodal_host_guard = std::move(res.host_guard);
     };
 }

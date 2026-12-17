@@ -326,7 +326,6 @@ struct SynthOptions {
     bool zero_context      = false;
     bool padded_logits     = false;
     bool capture_all       = false;
-    bool vision            = false;
     std::uint32_t layers   = 2;
     std::uint32_t merge_id = 256;
     std::uint32_t mask_id  = 257; // First non-public embedding row, like 248077 of 248320
@@ -548,11 +547,6 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
     if (opt.full_proposal) { comps += R"(,"proposal":{"domain":"full"})"; }
     comps += "}";
     if (opt.drafts) { comps += R"(,"mtp":{"config":)" + opt.mtp_config + "}," + df_cfg; }
-    if (opt.vision) {
-        comps += R"(,"vision":{"config":{"depth":1,"hidden_size":128,"intermediate_size":256,
-                     "num_heads":2,"patch_size":16,"temporal_patch_size":2,
-                     "spatial_merge_size":2,"num_position_embeddings":16}})";
-    }
     if (opt.edit) { opt.edit(b); }
     b.write_to(p, comps);
     return p;
@@ -1044,13 +1038,6 @@ TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attemptin
     CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
                          doctest::Contains("ADP"),
                          std::invalid_argument);
-
-    const SyntheticArtifact vision{build_synthetic_qwen35(true, false, {.vision = true})};
-    opt                  = load_options(vision);
-    opt.parallel.dp_size = opt.parallel.ep_size = 2;
-    opt.enable_vision    = true;
-    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
-                         doctest::Contains("vision"), std::invalid_argument);
 }
 
 TEST_CASE("Qwen3.5 pipeline stages share the tied vocabulary shard without repeating embedding") {

@@ -502,6 +502,7 @@ int main(int argc, char** argv) {
         const auto& desc = local_inst->descriptor();
         ninfer::engine::EngineRuntimeConfig rcfg{};
         rcfg.engine = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
+        if (dist_driver) rcfg.engine.vision_transfer = dist_driver->vision_transfer();
 
         ninfer::obs::BootReport boot{};
         boot.binary        = "ninfer-bench";

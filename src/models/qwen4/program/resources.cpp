@@ -263,10 +263,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             "Qwen4Instance: cross-replica VTP (DP x VTP) is unsupported with DFlash2");
     }
     const bool vision_active = config.enable_vision && model_cfg.vision.has_value();
-    if (vision_active && rid.dp.size > 1U) {
-        throw std::invalid_argument(
-            "Qwen4Instance: --vision is unsupported with coupled DP > 1 (process-local media handles)");
-    }
     const bool forward_history = vision_active && enable_mtp && rid.pp.size > 1U;
 
     if (!has_ple && config.ngram_placement != model::NgramPlacement::Auto) {
@@ -863,7 +859,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // 8. Phase 2: Exact single-anchor Zone 3 planning + multi-rank sync + ContextSchema finalization.
     Zone3PlanRequest z3_req{};
     z3_req.pending_backend_staging_device = backend_staging_dev_bytes;
-    z3_req.pending_backend_staging_host   = backend_staging_host_bytes;
+    // Retain at most one default acquisition limit of idle compressed snapshots,
+    // separately from the full per-producer decoded cache. Active input is leased.
+    const auto snapshot_budget = is_vis_producer && rid.dp.rank != 0U
+        ? std::min(media::MediaAcquirePolicy{}.max_bytes, mem_planner->report().node_media_cache_bytes)
+        : 0U;
+    z3_req.pending_backend_staging_host = backend_staging_host_bytes + snapshot_budget;
     z3_req.graph_spec                     = graph_spec;
     z3_req.min_zone3_device_bytes         = provisional_min_zone3;
     z3_req.requires_host_direct           = ctx_layout.compiled.has_host_direct_tracks;
@@ -929,6 +930,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
     // 10. Populate ModelRuntimeDescriptor for L4 EngineCore / ServingRuntime.
     build_runtime_descriptor(max_seqs);
+    runtime_desc.remote_snapshot_budget = snapshot_budget;
 
     log::debug("model",
                "initialized qwen4 artifact=" + config.artifact_path +

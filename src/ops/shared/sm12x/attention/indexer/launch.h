@@ -29,6 +29,9 @@ struct IndexerLaunchArgs {
     const std::int32_t* cu_seqlens = nullptr; // optional I32 [num_seqs + 1] (ragged)
     std::int32_t* out_block_ids    = nullptr; // I32 [top_k, Q_total]
     std::int32_t* out_block_counts = nullptr; // I32 [Q_total]
+    std::int32_t* selection_end    = nullptr;
+    std::uint8_t* prepared_query   = nullptr;
+    float* coefficients            = nullptr;
     common::IndexerPlan* plan      = nullptr;
     common::IndexerTile* tiles     = nullptr;
     int* query_tile                = nullptr;
@@ -48,6 +51,6 @@ struct IndexerLaunchArgs {
 };
 
 void launch_sparse_block_indexer(IndexerLaunchArgs args, const common::ChipHardwareProfile& hw,
-                                 cudaStream_t stream);
+                                 int device, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x_attn

@@ -16,6 +16,7 @@ void require(bool cond, const char* msg) {
 
 void validate_geometry(SparseBlockIndexerGeometry g) {
     require(g.head_dim > 0 && (g.head_dim % 16) == 0, "head_dim must be positive multiple of 16");
+    require(!g.hadamard_keys || g.head_dim == 128, "hadamard_keys requires head_dim == 128");
     require(g.index_heads > 0, "index_heads must be positive");
     require(g.block_tokens > 0 && (64 % g.block_tokens) == 0, "block_tokens must divide 64");
     require(g.top_k > 0 && g.top_k <= 2048, "top_k must be in [1, 2048]");
@@ -50,8 +51,6 @@ void resolve_index_track(const PagedKvTrackView& track, std::uint32_t layer_idx,
         out.key_codec = IndexKeyCodec::Bf16;
     } else if (kp.quant == context::KvQuantFormat::Fp8Group128Ue8m0) {
         require((g.head_dim % 128) == 0, "FP8 G128 index keys require head_dim % 128 == 0");
-        require(!g.hadamard_keys || g.head_dim == 128,
-                "hadamard_keys requires head_dim == 128");
         require(kp.dtype == DType::FP8_E4M3FN && track.num_planes >= 2,
                 "FP8 index key plane must be FP8_E4M3FN with scale plane at planes[1]");
         const auto& sp = track.planes[1];
@@ -85,10 +84,14 @@ IndexerWorkspace indexer_workspace(SparseBlockIndexerGeometry g, int queries, in
     // query must also accommodate its wider two-level reduction.
     const std::size_t leaves = q * Layout::max_parts * Layout::row_keys;
     const std::size_t tree   = g.index_heads == 32 && g.top_k == Layout::tree_top_k
-                                   ? (Layout::leaf_count + Layout::parent_count) * Layout::tree_top_k
+                                   ? std::min(q, std::size_t(4)) *
+                                       (Layout::leaf_count + Layout::parent_count) *
+                                       Layout::tree_top_k
                                    : 0;
     const auto bytes         = std::min(std::max(leaves, tree) * sizeof(std::uint64_t), budget);
-    return {align_up<256U>(metadata), align_up<256U>(bytes)};
+    // One E4M3 vector and one FP32 scaled coefficient per rotated head.
+    const auto prepared = g.hadamard_keys ? q * g.index_heads * (128 + sizeof(float)) : 0;
+    return {align_up<256U>(metadata), align_up<256U>(bytes), align_up<256U>(prepared)};
 }
 
 std::size_t compute_sparse_block_indexer_workspace_bytes(SparseBlockIndexerGeometry geometry,
@@ -97,7 +100,7 @@ std::size_t compute_sparse_block_indexer_workspace_bytes(SparseBlockIndexerGeome
     validate_geometry(geometry);
     require(max_queries > 0, "max_queries must be positive");
     const auto ws = indexer_workspace(geometry, max_queries, std::max(sm_count, 1), l2);
-    return ws.metadata + ws.candidates;
+    return ws.metadata + ws.candidates + ws.prepared;
 }
 
 ValidatedIndexerOperands

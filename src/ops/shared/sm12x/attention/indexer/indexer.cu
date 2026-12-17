@@ -3,6 +3,8 @@
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/sm12x/primitives/pipeline.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 #include "shared/sm12x/attention/indexer/launch.h"
 
@@ -12,6 +14,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <climits>
+#include <numeric>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x_attn {
 namespace {
@@ -123,6 +127,17 @@ __device__ float score_single_block_generic(const IndexerLaunchArgs& a, int q_ab
         const std::uint8_t* dp = nullptr;
         const std::uint8_t* sp = nullptr;
         resolve_fp8_key_ptrs(a.track, table_row, block_id, D, dp, sp);
+        if (a.geom.hadamard_keys) {
+            for (int h = 0; h < H_I; ++h) {
+                const auto head = std::size_t(q_abs) * H_I + h;
+                float dot       = 0.f;
+                for (int d = 0; d < 128; ++d)
+                    dot = fmaf(fp8_e4m3_to_float(a.prepared_query[head * 128 + d]),
+                               fp8_e4m3_to_float(dp[d]), dot);
+                total += a.coefficients[head] * fmaxf(dot, 0.f);
+            }
+            return total * common::ue8m0_to_float(*sp);
+        }
         for (int h = 0; h < H_I; ++h) {
             const __nv_bfloat16* qh = q_base + static_cast<std::int64_t>(h) * D;
             float dot               = 0.0F;
@@ -152,11 +167,59 @@ constexpr int pitch_qsa = Layout::row_keys;
 constexpr int short_columns = 52 * 32;
 static_assert(short_columns <= 2 * pitch_qsa);
 
-__device__ __forceinline__ int visibility(const IndexerLaunchArgs& a, int q) {
+__device__ __forceinline__ int query_end(const IndexerLaunchArgs& a, int q) {
     if (a.valid_cols && q % a.tokens >= a.valid_cols[q / a.tokens]) return 0;
-    // block_tokens divides 64 (validated at the public boundary).
-    const int p = a.positions[q];
-    return p < 0 ? 0 : (p + 1) >> (__ffs(a.geom.block_tokens) - 1);
+    return max(0, a.positions[q] + 1);
+}
+
+__device__ __forceinline__ int visibility(const IndexerLaunchArgs& a, int q) {
+    return query_end(a, q) >> (__ffs(a.geom.block_tokens) - 1);
+}
+
+// Each warp owns a head. The low two Sylvester stages are lane-local.
+__global__ void prepare_index_query(const __grid_constant__ IndexerLaunchArgs a) {
+    const int head = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const int q    = head / a.geom.index_heads;
+    if (q >= a.queries || visibility(a, q) <= a.geom.top_k) return;
+    const auto off = std::size_t(head) * 128 + lane * 4;
+    auto raw = common::load_vec<uint2>(static_cast<const __nv_bfloat16*>(a.index_query) + off);
+    const auto* bf = reinterpret_cast<const __nv_bfloat16*>(&raw);
+    float x[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(bf[j]);
+#pragma unroll
+    for (int s = 1; s < 4; s *= 2) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j & s) continue;
+            float lo = x[j], hi = x[j + s];
+            x[j]     = lo + hi;
+            x[j + s] = lo - hi;
+        }
+    }
+#pragma unroll
+    for (int s = 1; s < 32; s *= 2) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float peer = __shfl_xor_sync(full, x[j], s);
+            x[j]       = lane & s ? peer - x[j] : peer + x[j];
+        }
+    }
+    float peak = 1.e-4f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        x[j] *= 0.08838834764831845f;
+        peak = fmaxf(peak, fabsf(x[j]));
+    }
+    peak              = __uint_as_float(__reduce_max_sync(full, __float_as_uint(peak)));
+    const auto scale  = common::fp8_ue8m0_scale(peak);
+    const unsigned lo = common::fp8_quant_code2(x[0], x[1], scale.inverse_scale);
+    const unsigned hi = common::fp8_quant_code2(x[2], x[3], scale.inverse_scale);
+    *reinterpret_cast<unsigned*>(a.prepared_query + off) = lo | (hi << 16);
+    if (!lane)
+        a.coefficients[head] =
+            load_head_weight(a, q, head % a.geom.index_heads) * common::ue8m0_to_float(scale.scale);
 }
 
 __device__ __forceinline__ int segment(const IndexerLaunchArgs& a, int q) {
@@ -519,35 +582,49 @@ __device__ __forceinline__ void emit(const IndexerLaunchArgs& a, int q, int slot
 
 // Decode keeps both Q and one whole page per warp in registers. Permute the
 // reduction dimension identically in Q and K for contiguous 16-byte loads.
-template <int Heads, bool Fp8>
+template <int Heads, bool Fp8, bool Native = false>
 struct DecodeMma {
     static constexpr int groups = (Heads + 7) / 8;
-    uint4 q[groups][4];
+    using Fragment              = std::conditional_t<Native, uint2, uint4>;
+    Fragment q[groups][4];
     float weights[groups][2];
 
     __device__ void init(const IndexerLaunchArgs& a, int query) {
         const int lane = threadIdx.x & 31;
 #pragma unroll
         for (int j = 0; j < groups; ++j) {
-            auto* src = static_cast<const __nv_bfloat16*>(a.index_query) +
-                        (std::size_t(query) * Heads + (j * 8 + (lane >> 2)) % Heads) * 128;
+            const auto row = (std::size_t(query) * Heads + (j * 8 + (lane >> 2)) % Heads) * 128;
+            const int h    = j * 8 + (lane & 3) * 2;
 #pragma unroll
-            for (int z = 0; z < 4; ++z)
-                q[j][z] = common::load_vec<uint4>(src + z * 32 + (lane & 3) * 8);
+            for (int z = 0; z < 4; ++z) {
+                const auto off = row + z * 32 + (lane & 3) * 8;
+                if constexpr (Native)
+                    q[j][z] = common::load_vec<uint2>(a.prepared_query + off);
+                else
+                    q[j][z] = common::load_vec<uint4>(
+                        static_cast<const __nv_bfloat16*>(a.index_query) + off);
+            }
             if constexpr (Heads == 32) {
-                weights[j][0] = load_head_weight(a, query, j * 8 + (lane & 3) * 2);
-                weights[j][1] = load_head_weight(a, query, j * 8 + (lane & 3) * 2 + 1);
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+                    weights[j][r] = Native ? a.coefficients[query * 32 + h + r]
+                                           : load_head_weight(a, query, h + r);
             }
         }
     }
 
-    __device__ __forceinline__ uint4 load(const std::uint8_t* row, int z) {
+    __device__ __forceinline__ Fragment load(const std::uint8_t* row, int z) {
         const int col = z * 32 + (threadIdx.x & 3) * 8;
-        if constexpr (!Fp8) return common::load_vec<uint4>(row + col * 2);
-        const auto w = common::load_vec<uint2>(row + col);
-        return make_uint4(
-            common::fp8_e4m3x2_to_bf16x2_bits(w.x), common::fp8_e4m3x2_to_bf16x2_bits(w.x >> 16),
-            common::fp8_e4m3x2_to_bf16x2_bits(w.y), common::fp8_e4m3x2_to_bf16x2_bits(w.y >> 16));
+        if constexpr (Native) {
+            return common::load_vec<uint2>(row + col);
+        } else {
+            if constexpr (!Fp8) return common::load_vec<uint4>(row + col * 2);
+            const auto w = common::load_vec<uint2>(row + col);
+            return make_uint4(common::fp8_e4m3x2_to_bf16x2_bits(w.x),
+                              common::fp8_e4m3x2_to_bf16x2_bits(w.x >> 16),
+                              common::fp8_e4m3x2_to_bf16x2_bits(w.y),
+                              common::fp8_e4m3x2_to_bf16x2_bits(w.y >> 16));
+        }
     }
 
     __device__ __forceinline__ void score(const IndexerLaunchArgs& a, const std::uint8_t* page,
@@ -558,13 +635,17 @@ struct DecodeMma {
         float acc[groups][4]{};
 #pragma unroll
         for (int z = 0; z < 4; ++z) {
-            uint4 ka = load(keys, z), kb = load(keys + 8 * (Fp8 ? 128 : 256), z);
+            auto ka = load(keys, z), kb = load(keys + 8 * (Fp8 ? 128 : 256), z);
 #pragma unroll
             for (int j = 0; j < groups; ++j) {
-                const uint4 b = q[j][z];
+                const auto b  = q[j][z];
                 auto& c       = acc[j];
-                common::mma_bf16(c[0], c[1], c[2], c[3], ka.x, kb.x, ka.y, kb.y, b.x, b.y);
-                common::mma_bf16(c[0], c[1], c[2], c[3], ka.z, kb.z, ka.w, kb.w, b.z, b.w);
+                if constexpr (Native) {
+                    common::mma_fp8_e4m3(c[0], c[1], c[2], c[3], ka.x, kb.x, ka.y, kb.y, b.x, b.y);
+                } else {
+                    common::mma_bf16(c[0], c[1], c[2], c[3], ka.x, kb.x, ka.y, kb.y, b.x, b.y);
+                    common::mma_bf16(c[0], c[1], c[2], c[3], ka.z, kb.z, ka.w, kb.w, b.z, b.w);
+                }
             }
         }
 #pragma unroll
@@ -580,8 +661,10 @@ struct DecodeMma {
             }
             v += __shfl_xor_sync(full, v, 1);
             if constexpr (Heads == 32) v += __shfl_xor_sync(full, v, 2);
-            if constexpr (Fp8)
-                v *= ue8m0_to_float(page[a.track.key_scale_off + (lane >> 2) + r * 8]);
+            if constexpr (Fp8) {
+                const auto scale = page[a.track.key_scale_off + (lane >> 2) + r * 8];
+                v *= Native ? common::ue8m0_to_float(scale) : ue8m0_to_float(scale);
+            }
             s[r] = v;
         }
     }
@@ -643,7 +726,7 @@ __device__ __forceinline__ bool verify_window(const IndexerLaunchArgs& a) {
     return true;
 }
 
-template <int Heads, bool Fp8, int Threads = 256>
+template <int Heads, bool Fp8, int Threads = 256, bool Native = false>
 __global__
 __launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ IndexerLaunchArgs a) {
     __shared__ Key keys[4096];
@@ -674,7 +757,7 @@ __launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ In
                     if (v <= k || slot * 256 >= v) break;
                     int g = slot * 256 + (tid >> 5) * 16;
                     if (g >= v) break;
-                    DecodeMma<Heads, Fp8> m;
+                    DecodeMma<Heads, Fp8, Native> m;
                     m.init(a, 0);
                     float s[2];
                     m.score(a, resolve_page_ptr(a.track, a.table_rows[0], g >> 4), s);
@@ -696,7 +779,7 @@ __launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ In
         int begin = 16 * (pages * part / tile.splits);
         int end   = min(tile.visible, 16 * (pages * (part + 1) / tile.splits));
         if (slice && end - begin > k) break;
-        DecodeMma<Heads ? Heads : 4, Fp8> mma;
+        DecodeMma<Heads ? Heads : 4, Fp8, Native> mma;
         if constexpr (Heads) {
             mma.init(a, tile.first);
             if (end - begin <= k && tile.splits > 1) {
@@ -802,7 +885,9 @@ __device__ __forceinline__ void cp_async_wait() {
 
 // Refine the kth prefix in one warp, skipping common high bits (particularly
 // useful for dense ties). The packed key is unique at bit zero.
-__device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* hist) {
+template <bool Streaming = false>
+__device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* hist,
+                                           int* retained = nullptr, bool intermediate = false) {
     const int lane      = threadIdx.x & 31;
     constexpr int items = pitch_qsa / 32;
     Key keys[items];
@@ -815,8 +900,54 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
     }
     int need      = k;
     Key threshold = 0;
-    while (true) {
-        Key hi = 0, lo = ~Key(0);
+    if constexpr (Streaming) {
+        // A binary split at zero avoids serializing most of a signed tile
+        // on just two exponent bins in the first radix round.
+        unsigned positive = 0;
+#pragma unroll
+        for (int j = 0; j < items; ++j)
+            if (keys[j] >> 63) positive |= 1u << j;
+        const int n = __reduce_add_sync(full, __popc(positive));
+        if (n >= k) {
+            mask = positive;
+            if (n == k || (intermediate && n <= k + 128)) threshold = Key(1) << 63;
+        } else {
+            mask &= ~positive;
+            need -= n;
+        }
+    }
+    while (!threshold) {
+        Key largest, smallest;
+        if constexpr (Streaming) {
+            // Use 32-bit extrema until all contenders have identical
+            // scores. Only a tie or a single missing winner needs ID bits.
+            unsigned hi = 0, lo = full;
+#pragma unroll
+            for (int j = 0; j < items; ++j) {
+                const unsigned score = keys[j] >> 32;
+                if (mask & (1U << j)) {
+                    hi = max(hi, score);
+                    lo = min(lo, score);
+                }
+            }
+            hi       = __reduce_max_sync(full, hi);
+            lo       = __reduce_min_sync(full, lo);
+            largest  = Key(hi) << 32;
+            smallest = Key(lo) << 32;
+            if (hi == lo || need == 1) {
+                unsigned mx = 0, mn = full;
+#pragma unroll
+                for (int j = 0; j < items; ++j) {
+                    if ((mask & (1U << j)) && unsigned(keys[j] >> 32) == hi) {
+                        mx = max(mx, unsigned(keys[j]));
+                        mn = min(mn, unsigned(keys[j]));
+                    }
+                }
+                largest |= __reduce_max_sync(full, mx);
+                smallest |= __reduce_min_sync(full, mn);
+            }
+        } else {
+            Key hi = 0, lo = ~Key(0);
 #pragma unroll
         for (int j = 0; j < items; ++j) {
             if (mask & (1U << j)) {
@@ -828,7 +959,9 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
         unsigned low      = __reduce_min_sync(full, unsigned(lo >> 32));
         unsigned mx       = __reduce_max_sync(full, high == (hi >> 32) ? unsigned(hi) : 0U);
         unsigned mn       = __reduce_min_sync(full, low == (lo >> 32) ? unsigned(lo) : full);
-        const Key largest = Key(high) << 32 | mx, smallest = Key(low) << 32 | mn;
+        largest           = Key(high) << 32 | mx;
+        smallest          = Key(low) << 32 | mn;
+        }
         if (need == 1) {
             threshold = largest;
             break;
@@ -866,6 +999,15 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
         }
         need -= __shfl_sync(full, before, best);
         bucket = __shfl_sync(full, bucket, best);
+        if constexpr (Streaming) {
+            // For an intermediate prune we can retain the entire boundary
+            // bin. Every discarded key still has at least k better keys.
+            if (intermediate && hist[bucket] - need <= 128) {
+                const Key lower = (largest & ~(Key(127) << shift)) | (Key(bucket) << shift);
+                threshold       = lower & (~Key(0) << shift);
+                break;
+            }
+        }
         if (!shift) {
             threshold = (largest & ~Key(127)) | bucket;
             break;
@@ -885,6 +1027,7 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
         int v = __shfl_up_sync(full, sum, s);
         if (lane >= s) sum += v;
     }
+    if constexpr (Streaming) *retained = __shfl_sync(full, sum, 31);
     int i = sum - __popc(mask);
 #pragma unroll
     for (int j = 0; j < items; ++j)
@@ -892,6 +1035,8 @@ __device__ __forceinline__ Key warp_select(Key* data, int count, int k, int* his
     __syncwarp();
     return threshold;
 }
+
+#include "shared/sm12x/attention/indexer/weighted.cuh"
 
 // For a complete short split the block ID is implicit in the column, so
 // one worker can hold twice as many entries before the first compression.
@@ -1213,6 +1358,41 @@ __launch_bounds__(512) void indexer_combine_kernel(const __grid_constant__ Index
     fast_select_topk(keys, 512, sm, [&](int i, Key key) { dest[i] = key; });
 }
 
+// A 512-thread merge consumes at most 16 leaves with 16 items per lane.
+constexpr int weighted_merge_limit = 16;
+
+// A small number of wide, long tiles needs more than 32 independent
+// leaf CTAs to occupy the device. Each parent reads eight sibling sets.
+__global__
+__launch_bounds__(512) void weighted_combine_kernel(const __grid_constant__ IndexerLaunchArgs a,
+                                                    int width, int parents) {
+    __shared__ TopKShared sm;
+    if (!threadIdx.x) pdl::trigger_dependents();
+    const int q    = blockIdx.x / parents;
+    const int part = blockIdx.x % parents;
+    pdl::wait_for_dependencies();
+    if (visibility(a, q) <= 512) return;
+    const Tile t = a.tiles[q];
+    if (t.splits <= weighted_merge_limit || part * Layout::fan_in >= t.splits) return;
+    Key keys[Layout::fan_in];
+#pragma unroll
+    for (int j = 0; j < Layout::fan_in; ++j) {
+        const int i    = part * Layout::fan_in + j;
+        const auto idx = (std::size_t(t.base + i) * width + q - t.first) * 512;
+        keys[j]        = i < t.splits ? a.ws_cands[idx + threadIdx.x] : 0;
+    }
+    const auto base = a.pool + t.base / Layout::fan_in + part;
+    auto* dest      = a.ws_cands + (std::size_t(base) * width + q - t.first) * 512;
+    // A parent at the visible tail can have fewer than 512 valid
+    // candidates, even none for a shorter sibling query. Leaf intervals
+    // are consecutive, so an incomplete first leaf is the entire set.
+    if (__syncthreads_or(keys[0] == 0)) {
+        dest[threadIdx.x] = keys[0];
+        return;
+    }
+    fast_select_topk(keys, 512, sm, [&](int j, Key x) { dest[j] = x; });
+}
+
 template <int Items>
 __device__ __forceinline__ void merge_cta(const IndexerLaunchArgs& a, int q, const Tile& tile,
                                           int width, int pitch, TopKShared& sm) {
@@ -1229,8 +1409,8 @@ __device__ __forceinline__ void merge_cta(const IndexerLaunchArgs& a, int q, con
         }
         if (k == 512) {
             const int part   = i >> 9;
-            const auto index = std::size_t(tile.base + part) * 32 + q - tile.first;
-            keys[j]          = part < tile.splits ? a.ws_cands[index * pitch_qsa + (i & 511)] : 0;
+            const auto index = std::size_t(tile.base + part) * width + q - tile.first;
+            keys[j]          = part < tile.splits ? a.ws_cands[index * pitch + (i & 511)] : 0;
             continue;
         }
         int part = i / k;
@@ -1243,13 +1423,15 @@ __device__ __forceinline__ void merge_cta(const IndexerLaunchArgs& a, int q, con
     if (!threadIdx.x) a.out_block_counts[q] = k;
 }
 
-template <int Threads>
+template <int Threads, bool Weighted = false>
 __global__
 __launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ IndexerLaunchArgs a,
                                                      int width, int pitch, bool planned) {
     __shared__ TopKShared sm;
     int q = blockIdx.x;
-    int v = visibility(a, q);
+    const int end = query_end(a, q);
+    if (a.selection_end && !threadIdx.x) a.selection_end[q] = end;
+    int v = end >> (__ffs(a.geom.block_tokens) - 1);
     if (v <= a.geom.top_k) {
         for (int i = threadIdx.x; i < v; i += blockDim.x)
             a.out_block_ids[std::size_t(q) * a.geom.top_k + i] = i;
@@ -1257,16 +1439,16 @@ __launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ Ind
         return;
     }
     Tile t{};
-    // A single query has no descriptor dependency. The wider KPool
-    // tree writes its parents after all leaf slots.
-    if (a.queries == 1 && a.use_tree) {
+    // Only single-query decode skips the descriptor. Its tree writes
+    // parents immediately after the leaves.
+    if (!Weighted && a.queries == 1 && a.use_tree) {
         t.splits = idiv_up(v, 512);
         if (v > 16384) {
             t.splits = idiv_up(min(v / 512, a.pool), Layout::fan_in);
             t.base   = a.pool;
         }
         pdl::wait_for_dependencies();
-    } else if (a.queries == 1) {
+    } else if (!Weighted && a.queries == 1) {
         t.splits = min(a.pool, max(1, v / 512));
         pdl::wait_for_dependencies();
     } else {
@@ -1274,10 +1456,32 @@ __launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ Ind
         t = a.tiles[planned ? a.query_tile[q] : q];
     }
     if (t.splits <= 1) return;
+    if (Weighted && Threads == 512 && t.splits > weighted_merge_limit) {
+        t.splits = idiv_up(t.splits, Layout::fan_in);
+        t.base   = a.pool + t.base / Layout::fan_in;
+    }
     // A partial leaf of the direct KPool path has an implicit tail.
     // The other layouts explicitly zero-pad their partition results.
     t.visible = a.queries == 1 && a.use_tree ? v : INT_MAX;
-    if constexpr (Threads == 512) {
+    if constexpr (!Weighted) {
+        width = Threads == 512 ? Layout::query_width : 1;
+        pitch = Threads == 512 ? pitch_qsa : a.geom.top_k;
+    }
+    if constexpr (Threads == 256) {
+        if (t.splits <= 2)
+            merge_cta<4>(a, q, t, width, pitch, sm);
+        else if (t.splits <= 4)
+            merge_cta<8>(a, q, t, width, pitch, sm);
+        else
+            merge_cta<16>(a, q, t, width, pitch, sm);
+    } else if constexpr (Threads == 512 && Weighted) {
+        if (t.splits <= 4)
+            merge_cta<4>(a, q, t, width, pitch, sm);
+        else if (t.splits <= 8)
+            merge_cta<8>(a, q, t, width, pitch, sm);
+        else
+            merge_cta<16>(a, q, t, width, pitch, sm);
+    } else if constexpr (Threads == 512) {
         if (t.splits <= 10)
             merge_cta<10>(a, q, t, width, pitch, sm);
         else
@@ -1295,11 +1499,101 @@ __launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ Ind
 } // namespace
 
 void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardwareProfile& hw,
-                                 cudaStream_t stream) {
+                                 int device, cudaStream_t stream) {
     const bool qsa = a.geom.head_dim == 128 && a.geom.index_heads == 4 && !a.geom.weighted &&
                      !a.track.is_fp8 && a.track.blocks_per_page == 16;
     const bool kpool =
         a.geom.head_dim == 128 && a.geom.index_heads == 32 && a.track.blocks_per_page == 16;
+    if (a.geom.hadamard_keys) {
+        prepare_index_query<<<idiv_up(a.queries * a.geom.index_heads, 4), 128, 0, stream>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (kpool && (a.queries > 1 || a.geom.hadamard_keys) && a.geom.top_k == 512 &&
+        (!a.track.is_fp8 || a.geom.hadamard_keys)) {
+        const auto launch = [&]<int Width, bool Fp8>() {
+            constexpr auto kernel = indexer_weighted_kernel<Width, Fp8>;
+            const int shared =
+                common::prepare_shared<sizeof(WeightedStorage<Width, Fp8>), kernel, true>(device);
+            const int groups   = idiv_up(a.tokens, Width) * a.batch;
+            // Limit simultaneous workers by the shared memory needed for
+            // both key stages, histograms and per-warp candidate queues.
+            const int resident = hw.sm_count * (Width == 8   ? 1
+                                                : Width == 4 ? 2
+                                                : Width == 2 ? 3
+                                                : Fp8        ? 5
+                                                             : 4);
+            const int slots    = int(a.candidate_bytes / sizeof(Key) / 512 / Width);
+            a.pool             = std::min(resident, slots);
+            int workers        = std::max(1, a.pool / groups);
+            if (a.is_ragged) {
+                indexer_plan_kernel<<<1, 512, 0, stream>>>(a, Width);
+                CUDA_CHECK(cudaGetLastError());
+            } else {
+                // Fill the last wave by subdividing a tile into balanced
+                // partitions. Avoid multiplying work for already large grids.
+                if ((groups < resident || (Width == 8 && groups <= 2 * resident)) &&
+                    resident % groups) {
+                    const int balanced = resident / std::gcd(groups, resident);
+                    if (balanced <= 3 * workers && balanced * groups <= slots) workers = balanced;
+                }
+                if (workers > 32) {
+                    const int available = slots / groups / (Layout::fan_in + 1) * Layout::fan_in;
+                    workers = std::max(32, std::min({workers / Layout::fan_in * Layout::fan_in,
+                                                     available, Layout::leaf_count}));
+                }
+                a.pool = groups * workers;
+            }
+            // Stripe direct leaves across fewer CTAs than leaf slots.
+            // When several tiles share a history, a wider merge avoids
+            // incremental pruning up to 8192 pools without rereading K.
+            const bool expanded = Width == 4 && a.tokens >= 16 && !a.is_ragged && workers >= 6 &&
+                                  workers <= weighted_merge_limit;
+            const int padded   = expanded                        ? weighted_merge_limit
+                                 : workers > 16 && workers <= 32 ? 32
+                                 : workers >= 3 && workers <= 8  ? (Width == 8 ? 4 : 8)
+                                                                 : workers;
+            const int capacity = std::max(workers, std::min(padded, slots / groups));
+            kernel<<<std::min(resident, a.pool), Width * 32, shared, stream>>>(a, groups, workers,
+                                                                               capacity);
+            CUDA_CHECK(cudaGetLastError());
+            if (!a.is_ragged && workers > 32) {
+                const int parents = workers / Layout::fan_in;
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(unsigned(a.queries * parents)), dim3(512), 0, stream},
+                    weighted_combine_kernel, a, Width, parents));
+            }
+            if (!a.is_ragged &&
+                (expanded || workers > 32 || (Width == 8 && workers >= 3 && workers <= 8)))
+                CUDA_CHECK(pdl::launch_dependent({dim3(unsigned(a.queries)), dim3(512), 0, stream},
+                                                 indexer_merge_kernel<512, true>, a, Width, 512,
+                                                 false));
+            else if (!a.is_ragged && workers <= 8)
+                CUDA_CHECK(pdl::launch_dependent({dim3(unsigned(a.queries)), dim3(256), 0, stream},
+                                                 indexer_merge_kernel<256, true>, a, Width, 512,
+                                                 false));
+            else
+                CUDA_CHECK(pdl::launch_dependent({dim3(unsigned(a.queries)), dim3(1024), 0, stream},
+                                                 indexer_merge_kernel<1024, true>, a, Width, 512,
+                                                 a.is_ragged));
+        };
+        const auto dispatch = [&]<bool Fp8>() {
+            if (a.tokens == 1)
+                launch.template operator()<1, Fp8>();
+            else if (a.tokens == 2)
+                launch.template operator()<2, Fp8>();
+            // Complete eight-query windows amortize a larger shared tile
+            // across requests. Four warps let wider streams run two CTAs per SM.
+            else if (a.tokens == 8 && a.batch > 1)
+                launch.template operator()<8, Fp8>();
+            else
+                launch.template operator()<4, Fp8>();
+        };
+        if (a.track.is_fp8)
+            dispatch.template operator()<true>();
+        else
+            dispatch.template operator()<false>();
+        return;
+    }
     int width = 1;
     int pitch = a.geom.top_k;
     if (qsa && a.geom.top_k <= 512 && a.tokens >= Layout::query_width) {
@@ -1319,7 +1613,12 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
                        int(a.candidate_bytes / sizeof(Key) / pitch / width)});
     const bool tree = a.queries == 1 && kpool && a.geom.top_k == Layout::tree_top_k;
     a.use_tree      = tree;
-    if (tree) a.pool = Layout::leaf_count;
+    if (tree) {
+        // Full waves avoid long tails for individual long queries. Retain
+        // enough workers for every 256-column leaf in the direct range.
+        const int waves = hw.sm_count * 2 / Layout::fan_in * Layout::fan_in;
+        a.pool          = std::clamp(waves, 64, Layout::leaf_count);
+    }
     bool plan = width > 1 || a.queries > kMaxDynamicPoolBatch || a.queries > a.pool;
     if (plan) {
         indexer_plan_kernel<<<1, 512, 0, stream>>>(a, width);
@@ -1331,6 +1630,8 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
     if (a.queries == 1 && (qsa || kpool)) {
         if (qsa)
             indexer_decode_kernel<4, false, 512><<<workers, 512, 0, stream>>>(a);
+        else if (a.geom.hadamard_keys)
+            indexer_decode_kernel<32, true, 512, true><<<workers, 512, 0, stream>>>(a);
         else if (a.track.is_fp8)
             indexer_decode_kernel<32, true, 512><<<workers, 512, 0, stream>>>(a);
         else
@@ -1341,7 +1642,9 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
     else if (qsa)
         indexer_decode_kernel<4, false><<<workers, 256, 0, stream>>>(a);
     else if (kpool) {
-        if (a.track.is_fp8)
+        if (a.geom.hadamard_keys)
+            indexer_decode_kernel<32, true, 256, true><<<workers, 256, 0, stream>>>(a);
+        else if (a.track.is_fp8)
             indexer_decode_kernel<32, true><<<workers, 256, 0, stream>>>(a);
         else
             indexer_decode_kernel<32, false><<<workers, 256, 0, stream>>>(a);

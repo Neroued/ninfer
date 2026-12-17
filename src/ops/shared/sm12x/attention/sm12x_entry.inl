@@ -481,9 +481,10 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
     const auto ws = common::indexer_workspace(v.geometry, Q, hw.sm_count, hw.l2_bytes);
     auto scope = workspace.scope();
     auto* plan = reinterpret_cast<common::IndexerPlan*>(
-        workspace.alloc_bytes(ws.metadata + ws.candidates, 256).data);
+        workspace.alloc_bytes(ws.metadata + ws.candidates + ws.prepared, 256).data);
     auto* tiles = reinterpret_cast<common::IndexerTile*>(plan + 1);
 
+    auto* prepared = reinterpret_cast<std::uint8_t*>(plan) + ws.metadata + ws.candidates;
     sm12x_attn::IndexerLaunchArgs args{
         .index_query      = index_query.data,
         .head_weights     = head_weights.data,
@@ -498,6 +499,11 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
                                         : nullptr,
         .out_block_ids    = static_cast<std::int32_t*>(out.block_ids.data),
         .out_block_counts = static_cast<std::int32_t*>(out.block_counts.data),
+        .selection_end    = static_cast<std::int32_t*>(out.selection_end.data),
+        .prepared_query   = ws.prepared ? prepared : nullptr,
+        .coefficients     = ws.prepared ? reinterpret_cast<float*>(
+                                            prepared + std::size_t(Q) * v.geometry.index_heads * 128)
+                                        : nullptr,
         .plan             = plan,
         .tiles            = tiles,
         .query_tile       = reinterpret_cast<int*>(tiles + 2 * Q),
@@ -523,7 +529,7 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
         .weights_fp32 = v.weights_fp32,
     };
 
-    sm12x_attn::launch_sparse_block_indexer(args, hw, cuda_stream_of(exec));
+    sm12x_attn::launch_sparse_block_indexer(args, hw, exec.device_id(), cuda_stream_of(exec));
 }
 
 context::KvQuantFormat k_quant_of(common::KvCodecKind c) noexcept {

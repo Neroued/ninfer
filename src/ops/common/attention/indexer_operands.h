@@ -54,6 +54,7 @@ struct IndexerWorkspace {
 
     std::size_t metadata;
     std::size_t candidates;
+    std::size_t prepared;
 };
 
 [[nodiscard]] IndexerWorkspace indexer_workspace(SparseBlockIndexerGeometry geometry, int queries,

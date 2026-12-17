@@ -682,12 +682,35 @@ void apply_mrope_interleaved_64_f64(double* vec, const std::int32_t rho[3], floa
 
 } // namespace
 
+// Evaluate the defining matrix independently of the warp butterfly. Round
+// to E4M3 after normalization and decode with the same power-of-two scale.
+static void rotate_and_quantize_index_f64(double* values, bool query) {
+    double transformed[128];
+    double peak = query ? 1.e-4 : 0.;
+    for (unsigned i = 0; i < 128; ++i) {
+        double sum = 0.;
+        for (unsigned j = 0; j < 128; ++j)
+            sum += (std::popcount(i & j) & 1) ? -values[j] : values[j];
+        transformed[i] = sum / std::sqrt(128.);
+        peak           = std::max(peak, std::abs(transformed[i]));
+    }
+    if (peak == 0.) return;
+    const auto exponent = std::max(-127, static_cast<int>(std::ceil(std::log2(peak / 448.))));
+    for (int i = 0; i < 128; ++i) {
+        const auto code =
+            float_to_fp8_e4m3fn_rn(static_cast<float>(std::ldexp(transformed[i], -exponent)));
+        values[i] = std::ldexp(static_cast<double>(fp8_e4m3fn_to_float(code)), exponent);
+    }
+}
+
 void reference_sparse_block_indexer_f64(std::span<const std::uint16_t> index_query_bf16,
                                         std::span<const double> head_weights_f64,
                                         std::span<const double> index_keys_f64,
                                         std::int32_t position, SparseBlockIndexerGeometry geometry,
                                         std::vector<std::int32_t>& block_ids_out,
-                                        std::int32_t& block_count_out) {
+                                        std::int32_t& block_count_out,
+                                        std::int32_t* selection_end_out) {
+    if (selection_end_out) *selection_end_out = position < 0 ? 0 : position + 1;
     const std::int32_t C = (position >= 0) ? ((position + 1) / geometry.block_tokens) : 0;
     block_count_out      = std::min<std::int32_t>(geometry.top_k, C);
     block_ids_out.assign(static_cast<std::size_t>(block_count_out), 0);
@@ -702,15 +725,26 @@ void reference_sparse_block_indexer_f64(std::span<const std::uint16_t> index_que
     std::vector<Cand> cands(static_cast<std::size_t>(C));
     const std::int32_t D  = geometry.head_dim;
     const std::int32_t HI = geometry.index_heads;
+    std::vector<double> query(std::size_t(HI) * D);
+    for (std::size_t i = 0; i < query.size(); ++i)
+        query[i] = bf16_bits_to_float(index_query_bf16[i]);
+    if (geometry.hadamard_keys) {
+        if (D != 128) throw std::invalid_argument("H128 index head dimension");
+        for (int h = 0; h < HI; ++h) rotate_and_quantize_index_f64(query.data() + h * D, true);
+    }
     for (std::int32_t g = 0; g < C; ++g) {
         const double* kvec = index_keys_f64.data() + static_cast<std::size_t>(g) * D;
-        double sum         = 0.0;
+        double key[128];
+        if (geometry.hadamard_keys) {
+            std::copy_n(kvec, D, key);
+            rotate_and_quantize_index_f64(key, false);
+            kvec = key;
+        }
+        double sum = 0.0;
         for (std::int32_t h = 0; h < HI; ++h) {
-            const std::uint16_t* qvec = index_query_bf16.data() + static_cast<std::size_t>(h) * D;
+            const double* qvec        = query.data() + static_cast<std::size_t>(h) * D;
             double dot                = 0.0;
-            for (std::int32_t d = 0; d < D; ++d) {
-                dot += static_cast<double>(bf16_bits_to_float(qvec[d])) * kvec[d];
-            }
+            for (std::int32_t d = 0; d < D; ++d) { dot += qvec[d] * kvec[d]; }
             const double w = (geometry.weighted && !head_weights_f64.empty())
                                  ? head_weights_f64[static_cast<std::size_t>(h)]
                                  : 1.0;

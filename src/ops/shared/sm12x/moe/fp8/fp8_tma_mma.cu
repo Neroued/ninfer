@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::moe {
 namespace {
@@ -32,7 +33,21 @@ constexpr std::size_t kMaxDynamicSmem = 99U * 1024U;
 struct alignas(128) Fp8TmaMaps {
     CUtensorMap weights;
     CUtensorMap mid_codes;
+    int code_row_stride;
 };
+
+template <class Act>
+__device__ __forceinline__ float gate_product(Act act, float g, float u) {
+    if constexpr (std::is_same_v<Act, ClampedSwiGluAct> || std::is_same_v<Act, SwiGluAct>) {
+        if constexpr (std::is_same_v<Act, ClampedSwiGluAct>) {
+            g = fminf(g, act.limit);
+            u = fmaxf(-act.limit, fminf(u, act.limit));
+        }
+        return g * common::rcp_approx_ftz(1.F + __expf(-g)) * u;
+    } else {
+        return act(g, u);
+    }
+}
 
 // Down loads a full box from each job start. Clear only the in-bounds tail past
 // the current packed prefix during GateUp, before any CTA can exit early.
@@ -40,10 +55,10 @@ __device__ __forceinline__ void zero_fp8_mid_tail(std::uint8_t* codes, int strid
                                                   int capacity) {
     if (live == 0 || live == capacity) { return; }
     const int tail = min(capacity - live, kTmaCols - 1);
-    const auto vectors = static_cast<std::int64_t>(tail) * (stride / 16);
+    // The in-bounds padding spans at most kTmaCols - 1 rows.
+    const int vectors = tail * (stride / 16);
     auto* dst = reinterpret_cast<uint4*>(codes + static_cast<std::int64_t>(live) * stride);
-    for (auto i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < vectors; i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vectors; i += gridDim.x * blockDim.x) {
         dst[i] = make_uint4(0, 0, 0, 0);
     }
 }
@@ -281,8 +296,7 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
         const auto* w_scale_base =
             reinterpret_cast<const std::uint8_t*>(bank.scales) +
             static_cast<std::uint64_t>(phys) * bank.scale_stride;
-        const int w_row_base =
-            static_cast<int>(static_cast<std::uint64_t>(phys) * (bank.code_stride / k_dim));
+        const int w_row_base = static_cast<int>(phys) * maps.code_row_stride;
         constexpr int kTmaBytes =
             (S::kBranches * Features + (Gate ? 0 : kTmaCols)) * kTmaKStep;
         const int bulk_branch_bytes = Features * s_stride;
@@ -539,8 +553,9 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
                 float amax = 0.0F;
 #pragma unroll
                 for (int n = 0; n < kMmaRows; ++n) {
-                    const float v0 = act(acc[m][0][n][2 * p], acc[m][1][n][2 * p]);
-                    const float v1 = act(acc[m][0][n][2 * p + 1], acc[m][1][n][2 * p + 1]);
+                    const float v0 = gate_product(act, acc[m][0][n][2 * p], acc[m][1][n][2 * p]);
+                    const float v1 =
+                        gate_product(act, acc[m][0][n][2 * p + 1], acc[m][1][n][2 * p + 1]);
                     vals[n]        = make_float2(v0, v1);
                     amax           = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
                 }
@@ -734,8 +749,7 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
             asm volatile("setmaxnreg.dec.sync.aligned.u32 48;" : : : "memory");
         }
         const int tid = threadIdx.x;
-        const int w_row_base =
-            static_cast<int>(static_cast<std::uint64_t>(phys) * (bank.code_stride / k_dim));
+        const int w_row_base = static_cast<int>(phys) * maps.code_row_stride;
         constexpr int kTmaBytes =
             (S::kBranches * Features + (Gate ? 0 : kTmaCols)) * kTmaKStep;
 
@@ -896,67 +910,47 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                 Gate ? load_fp8_block_scale<Mode>(w_scale_base, rows + row_begin + first_row, k64, k_dim)
                      : 1.0F;
 
-            float p[kEffMmaToks][S::kBranches][kEffMmaRows][4]{};
-            unsigned xf[2][kEffMmaToks][kXWords];
-            load_x(sub * 2, 0, xf);
-#pragma unroll
-            for (int ss = 0; ss < 2; ++ss) {
-                const int step   = sub * 2 + ss;
-                const int x_slot = ss & 1;
-                if (ss == 0) { load_x(step + 1, 1, xf); }
-#pragma unroll
-                for (int b = 0; b < S::kBranches; ++b) {
-                    unsigned wf[2][kWWords];
-                    load_w(step, b, 0, wf[0]);
-#pragma unroll
-                    for (int n = 0; n < kEffMmaRows; ++n) {
-                        const int w_slot = n & 1;
-                        if (n + 1 < kEffMmaRows) { load_w(step, b, n + 1, wf[w_slot ^ 1]); }
-#pragma unroll
-                        for (int m = 0; m < kEffMmaToks; ++m) {
-                            if constexpr (kSwapped) {
-                                common::mma_fp8_e4m3(
-                                    p[m][b][n][0], p[m][b][n][1], p[m][b][n][2], p[m][b][n][3],
-                                    wf[w_slot][0], wf[w_slot][1], wf[w_slot][2], wf[w_slot][3],
-                                    xf[x_slot][m][0], xf[x_slot][m][1]);
-                            } else {
-                                common::mma_fp8_e4m3(
-                                    p[m][b][n][0], p[m][b][n][1], p[m][b][n][2], p[m][b][n][3],
-                                    xf[x_slot][m][0], xf[x_slot][m][1], xf[x_slot][m][2],
-                                    xf[x_slot][m][3], wf[w_slot][0], wf[w_slot][1]);
-                            }
-                        }
-                    }
-                }
-            }
-
-            const int xs_col = (x_group_k == 64) ? k64 : ((x_group_k == 128) ? kt : 0);
+            // Accumulate a pair of K32 fragments immediately. Keeping a second
+            // full tile of unscaled partials live spills the K loop on compact SMs.
+            const int xs_col = x_group_k == 64 ? k64 : (x_group_k == 128 ? kt : 0);
+            float2 scales[kEffMmaToks];
 #pragma unroll
             for (int m = 0; m < kEffMmaToks; ++m) {
-                const float sx0 =
-                    (x_scale_base0[m] >= 0) ? __ldg(x_scales + x_scale_base0[m] + xs_col) : 0.0F;
-                const float sx1 =
-                    (x_scale_base1[m] >= 0) ? __ldg(x_scales + x_scale_base1[m] + xs_col) : 0.0F;
-                const float f00 = sw0 * sx0;
-                const float f01 = sw0 * sx1;
-                const float f10 = sw1 * sx0;
-                const float f11 = sw1 * sx1;
+                scales[m].x =
+                    x_scale_base0[m] >= 0 ? __ldg(x_scales + x_scale_base0[m] + xs_col) : 0.F;
+                scales[m].y =
+                    x_scale_base1[m] >= 0 ? __ldg(x_scales + x_scale_base1[m] + xs_col) : 0.F;
+            }
+            unsigned xf[2][kEffMmaToks][kXWords];
+            load_x(sub * 2, 0, xf);
+            load_x(sub * 2 + 1, 1, xf);
+#pragma unroll
+            for (int b = 0; b < S::kBranches; ++b) {
+                const float weight_scale = b ? sw1 : sw0;
 #pragma unroll
                 for (int n = 0; n < kEffMmaRows; ++n) {
-                    if constexpr (kSwapped) {
-                        acc[m][0][n][0] = fmaf(p[m][0][n][0], f00, acc[m][0][n][0]);
-                        acc[m][0][n][1] = fmaf(p[m][0][n][1], f01, acc[m][0][n][1]);
-                        acc[m][0][n][2] = fmaf(p[m][0][n][2], f00, acc[m][0][n][2]);
-                        acc[m][0][n][3] = fmaf(p[m][0][n][3], f01, acc[m][0][n][3]);
-                    } else {
-                        acc[m][0][n][0] = fmaf(p[m][0][n][0], f00, acc[m][0][n][0]);
-                        acc[m][0][n][1] = fmaf(p[m][0][n][1], f00, acc[m][0][n][1]);
-                        acc[m][0][n][2] = fmaf(p[m][0][n][2], f01, acc[m][0][n][2]);
-                        acc[m][0][n][3] = fmaf(p[m][0][n][3], f01, acc[m][0][n][3]);
-                        acc[m][1][n][0] = fmaf(p[m][1][n][0], f10, acc[m][1][n][0]);
-                        acc[m][1][n][1] = fmaf(p[m][1][n][1], f10, acc[m][1][n][1]);
-                        acc[m][1][n][2] = fmaf(p[m][1][n][2], f11, acc[m][1][n][2]);
-                        acc[m][1][n][3] = fmaf(p[m][1][n][3], f11, acc[m][1][n][3]);
+                    unsigned wf[2][kWWords];
+                    load_w(sub * 2, b, n, wf[0]);
+                    load_w(sub * 2 + 1, b, n, wf[1]);
+#pragma unroll
+                    for (int m = 0; m < kEffMmaToks; ++m) {
+                        float p[4]{};
+#pragma unroll
+                        for (int step = 0; step < 2; ++step) {
+                            auto& x = xf[step][m];
+                            auto& w = wf[step];
+                            if constexpr (kSwapped)
+                                common::mma_fp8_e4m3(p[0], p[1], p[2], p[3], w[0], w[1], w[2], w[3],
+                                                     x[0], x[1]);
+                            else
+                                common::mma_fp8_e4m3(p[0], p[1], p[2], p[3], x[0], x[1], x[2], x[3],
+                                                     w[0], w[1]);
+                        }
+#pragma unroll
+                        for (int z = 0; z < 4; ++z) {
+                            const float sx  = (z & (kSwapped ? 1 : 2)) ? scales[m].y : scales[m].x;
+                            acc[m][b][n][z] = fmaf(p[z], weight_scale * sx, acc[m][b][n][z]);
+                        }
                     }
                 }
             }
@@ -992,8 +986,8 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
                         u0 *= tile.row_scales[Features + r_loc];
                         u1 *= tile.row_scales[Features + r_loc + 1];
                     }
-                    const float v0   = act(g0, u0);
-                    const float v1   = act(g1, u1);
+                    const float v0   = gate_product(act, g0, u0);
+                    const float v1   = gate_product(act, g1, u1);
                     vals[m][p][n]    = make_float2(v0, v1);
                     amax             = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
                 }
@@ -1010,15 +1004,15 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
             for (int p = 0; p < 2; ++p) {
                 const int col = first_token + m * 16 + p * 8 + (lane >> 2);
                 if (col < columns) {
-                    const float amax =
-                        fmaxf(tile.gate_amax[col][0], tile.gate_amax[col][1]);
-                    const float sc           = common::fp8_fp32_scale(amax);
-                    const float inv_sc       = 1.0F / sc;
+                    const float amax = fmaxf(tile.gate_amax[col][0], tile.gate_amax[col][1]);
+                    const float sc   = amax * (1.F / common::kFp8E4M3MaxFinite);
+                    const float inv_sc =
+                        amax > 0.F ? __fdividef(common::kFp8E4M3MaxFinite, amax) : 0.F;
                     const std::int64_t p_col = static_cast<std::int64_t>(packed + col);
 #pragma unroll
                     for (int n = 0; n < kMmaRows; ++n) {
-                        const std::uint16_t q2 = common::fp8_quant_code2(
-                            vals[m][p][n].x, vals[m][p][n].y, inv_sc);
+                        const std::uint16_t q2 =
+                            common::fp8_quant_code2(vals[m][p][n].x, vals[m][p][n].y, inv_sc);
                         *reinterpret_cast<std::uint16_t*>(
                             mid_codes + p_col * intermediate + base_row + n * 8) = q2;
                     }
@@ -1193,6 +1187,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         const bool wide_gu = ((I % 96) == 0);
         const int gu_feat  = wide_gu ? 96 : 64;
         Fp8TmaMaps gu_maps{};
+        gu_maps.code_row_stride = static_cast<int>(bank.gate_up.code_stride / H);
         gu_maps.weights = make_fp8_tma_map_2d(bank.gate_up.codes, H, gu_total_rows, kTmaKStep,
                                               static_cast<std::uint32_t>(gu_feat));
         const int gu_grid = std::max(1, max_jobs * (I / gu_feat));
@@ -1234,6 +1229,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         const bool wide_dn = ((H % 192) == 0);
         const int dn_feat  = wide_dn ? 192 : 128;
         Fp8TmaMaps dn_maps{};
+        dn_maps.code_row_stride = static_cast<int>(bank.down.code_stride / I);
         dn_maps.weights = make_fp8_tma_map_2d(bank.down.codes, I, dn_total_rows, kTmaKStep,
                                               static_cast<std::uint32_t>(dn_feat));
         dn_maps.mid_codes = make_fp8_tma_map_2d(
@@ -1273,6 +1269,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         // Non-MX FP8: 3-stage pipeline + 8 consumer warps (RowWarps=2, TokWarps=4 -> kMmaTokens=2)
         // with direct __ldg x_scales and 100% pure-TMA Down!
         Fp8TmaMaps gu_maps{};
+        gu_maps.code_row_stride = static_cast<int>(bank.gate_up.code_stride / H);
         gu_maps.weights = make_fp8_tma_map_2d(bank.gate_up.codes, H, gu_total_rows, kTmaKStep, 64U);
         const int gu_grid = std::max(1, max_jobs * (I / 64));
 
@@ -1291,6 +1288,7 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         CUDA_CHECK(cudaGetLastError());
 
         Fp8TmaMaps dn_maps{};
+        dn_maps.code_row_stride = static_cast<int>(bank.down.code_stride / I);
         dn_maps.weights = make_fp8_tma_map_2d(bank.down.codes, I, dn_total_rows, kTmaKStep, 128U);
         dn_maps.mid_codes = make_fp8_tma_map_2d(
             scratch.mid_codes, I, static_cast<std::uint64_t>(total_assign), kTmaKStep, 128U);

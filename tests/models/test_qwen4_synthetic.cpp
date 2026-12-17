@@ -1861,6 +1861,22 @@ TEST_CASE(
                 dev.synchronize(StreamDomain::Compute);
                 ws.reset();
             }
+            // PP2 MTP head has no encoder or embedding weights. Its causal columns must
+            // match the producer, including a row that starts directly on an image pad.
+            model::RankIdentity head{};
+            head.pp = {1, 2};
+            Qwen4VisionRunner receiver(cfg, {}, {}, head, nullptr, nullptr);
+            row.token_offset = 0;
+            row.input_tokens.assign(4, 260);
+            row.multimodal_slices.front().token_position = 0;
+            auto received = receiver.prepare({&row, 1}, staging.span(), ws, exec);
+            CHECK_FALSE(received.main.features.data);
+            REQUIRE(received.history.features.ne[1] == 3);
+            CHECK(q4_download<int>(received.history.columns.const_memory_span(), exec) ==
+                  std::vector<int>{0, 1, 2});
+            dev.synchronize(StreamDomain::Compute);
+            ws.reset();
+            row.multimodal_slices = result.slices;
             CHECK(pool.stats().misses == 2);
             CHECK(pool.stats().hits == 1);
             CHECK(pool.stats().suffix_entries == 0);

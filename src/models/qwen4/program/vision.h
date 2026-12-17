@@ -55,6 +55,7 @@ public:
 
 private:
     std::int32_t hidden_;
+    bool receives_history_;
     VisionItemStore store_;
     std::optional<qwen::vision::QwenVisionEncoder> encoder_;
     vision::VisionOutputPool* pool_;

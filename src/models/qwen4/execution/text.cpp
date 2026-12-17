@@ -396,12 +396,14 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         for (auto i = first; i < end; ++i) ffn(i, zero, out, {});
         return;
     }
+    Tensor previous_rope;
     TextBatch step{};
     const Qwen4ReplayRecords* replay = nullptr;
     if constexpr (ragged) {
         step.width          = in.batch.total_tokens;
         step.batch          = 1;
         step.ragged         = &in.batch;
+        previous_rope       = in.previous_rope;
         step.positions      = in.batch.positions;
         step.rope_positions = in.positions.data ? in.positions : in.batch.positions;
         step.table_rows     = in.batch.table_rows;
@@ -438,10 +440,12 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                                  in.external_hidden_in.const_memory_span(), exec);
             } else if (comm_.stage_rt) {
                 if (step.rope_positions.numel() == 3LL * m) {
-                    const std::array fields{frame.residual.memory_span(),
-                                            step.rope_positions.memory_span()};
-                    comm_.stage_rt->recv_from_prev_stage_multi(in.microbatch_id, fields, pipe,
-                                                               exec);
+                    std::array<MemorySpan, 3> fields{frame.residual.memory_span(),
+                                                     step.rope_positions.memory_span()};
+                    if (previous_rope.data) fields[2] = previous_rope.memory_span();
+                    comm_.stage_rt->recv_from_prev_stage_multi(
+                        in.microbatch_id, std::span(fields).first(previous_rope.data ? 3 : 2),
+                        pipe, exec);
                 } else
                     comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, frame.residual, pipe,
                                                          exec);
@@ -510,9 +514,12 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         if (!in.external_hidden_out.data) {
             if (!comm_.stage_rt) throw std::invalid_argument("Qwen4 missing pipeline output");
             if (step.rope_positions.numel() == 3LL * m) {
-                const std::array fields{dst.const_memory_span(),
-                                        step.rope_positions.const_memory_span()};
-                comm_.stage_rt->send_to_next_stage_multi(in.microbatch_id, fields, exec, pipe);
+                std::array<ConstMemorySpan, 3> fields{dst.const_memory_span(),
+                                                      step.rope_positions.const_memory_span()};
+                if (previous_rope.data) fields[2] = previous_rope.const_memory_span();
+                comm_.stage_rt->send_to_next_stage_multi(
+                    in.microbatch_id, std::span(fields).first(previous_rope.data ? 3 : 2),
+                    exec, pipe);
             } else
                 comm_.stage_rt->send_to_next_stage(in.microbatch_id, dst, exec, pipe);
         }

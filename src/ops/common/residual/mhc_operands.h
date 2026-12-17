@@ -34,6 +34,7 @@ enum class Method {
     VectorProjection,
     ClusterProjection,
     Post,
+    StreamingPost,
     Mean,
     SplitMean,
     ClusterMean

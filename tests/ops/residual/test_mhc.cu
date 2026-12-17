@@ -275,6 +275,7 @@ TEST_CASE("mHC projection, Sinkhorn, in-place update, strided mean and mutated g
                                            {g, 97, 7, false, true, false},
                                            {g, 151, 20, true, true, false},
                                            {g, 384, 20, false, false, false},
+                                           {g, 512, 20, true, true, false},
                                            {g, 1029, 20, true, true, false}})
             run_case(dev, test);
     }

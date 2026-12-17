@@ -1258,6 +1258,60 @@ __global__ void rmsnorm_pack_tail_kernel(const __nv_bfloat16* __restrict__ input
     }
 }
 
+template <int Block, bool UnitOffset>
+__global__ __launch_bounds__(Block) void paired_rmsnorm_vec8_kernel(
+    const uint4* emb, const uint4* hid, const uint4* emb_w, const uint4* hid_w,
+    const std::int32_t* enabled, uint4* __restrict__ out, float eps) {
+    constexpr int vectors = 4096 / 8;
+    constexpr int count   = vectors / Block;
+    constexpr int warps   = Block / 32;
+    const int tid         = threadIdx.x;
+    const int col         = blockIdx.x / 2;
+    const bool is_emb     = (blockIdx.x & 1) == 0;
+    const auto* src       = (is_emb ? emb : hid) + std::int64_t(col) * vectors;
+    const auto* weight    = is_emb ? emb_w : hid_w;
+    auto* dst             = out + std::int64_t(blockIdx.x) * vectors;
+
+    if (is_emb && !enabled[col]) {
+#pragma unroll
+        for (int i = 0; i < count; ++i) { dst[tid + i * Block] = {}; }
+        return;
+    }
+    uint4 x[count], w[count];
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+        x[i] = src[tid + i * Block];
+        w[i] = weight[tid + i * Block];
+    }
+    float sum = 0.0F;
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+        const unsigned bits[]{x[i].x, x[i].y, x[i].z, x[i].w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const auto v = common::bf16x2_bits_to_float2(bits[j]);
+            sum          = fmaf(v.x, v.x, fmaf(v.y, v.y, sum));
+        }
+    }
+    __shared__ float partial[warps];
+    sum = common::warp_reduce_sum(sum);
+    if ((tid & 31) == 0) { partial[tid >> 5] = sum; }
+    __syncthreads();
+    const float total = common::warp_sum<warps>(partial[tid & (warps - 1)]);
+    const float inv   = rsqrtf(total / 4096.0F + eps);
+    auto scale        = [&](unsigned xb, unsigned wb) {
+        const auto v = common::bf16x2_bits_to_float2(xb);
+        const auto g = common::bf16x2_bits_to_float2(wb);
+        return common::pack_bf16x2(v.x * (UnitOffset ? 1.0F + g.x : g.x) * inv,
+                                          v.y * (UnitOffset ? 1.0F + g.y : g.y) * inv);
+    };
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+        dst[tid + i * Block] = make_uint4(scale(x[i].x, w[i].x), scale(x[i].y, w[i].y),
+                                          scale(x[i].z, w[i].z), scale(x[i].w, w[i].w));
+    }
+}
+
 template <bool Fp32EW, bool Fp32HW, bool UnitOffset>
 __global__ void paired_rmsnorm_concat_kernel(const __nv_bfloat16* __restrict__ emb,
                                              const __nv_bfloat16* __restrict__ hid,
@@ -1630,6 +1684,35 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
     const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>(static_cast<std::int64_t>(m) * 2, 65535));
     const bool ew_f32   = embedding_weight.dtype == DType::FP32;
     const bool hw_f32   = hidden_weight.dtype == DType::FP32;
+    if (d == 4096 && !ew_f32 && !hw_f32 && m <= INT_MAX / 2 &&
+        common::is_aligned_ptr(embedding.data, 16) && common::is_aligned_ptr(hidden.data, 16) &&
+        common::is_aligned_ptr(embedding_weight.data, 16) &&
+        common::is_aligned_ptr(hidden_weight.data, 16) && common::is_aligned_ptr(out.data, 16)) {
+        auto launch = [&]<int Block, bool UnitOffset>() {
+            paired_rmsnorm_vec8_kernel<Block, UnitOffset>
+                <<<2 * m, Block, 0, cuda_stream_of(exec)>>>(
+                    static_cast<const uint4*>(embedding.data),
+                    static_cast<const uint4*>(hidden.data),
+                    static_cast<const uint4*>(embedding_weight.data),
+                    static_cast<const uint4*>(hidden_weight.data),
+                    static_cast<const std::int32_t*>(embedding_enabled.data),
+                    static_cast<uint4*>(out.data), epsilon);
+        };
+        auto dispatch = [&]<bool UnitOffset>() {
+            if ((m >= 16 && m <= 32) || m >= 1024) {
+                launch.template operator()<512, UnitOffset>();
+            } else {
+                launch.template operator()<256, UnitOffset>();
+            }
+        };
+        if (unit_offset) {
+            dispatch.template operator()<true>();
+        } else {
+            dispatch.template operator()<false>();
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     auto run = [&]<bool Fp32EW, bool Fp32HW>() {
         if (unit_offset) {
             paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, true><<<grid, 256, 0, cuda_stream_of(exec)>>>(

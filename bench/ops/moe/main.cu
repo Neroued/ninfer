@@ -28,6 +28,7 @@
 #include <fstream>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -202,7 +203,8 @@ struct GpuBenchBank {
     std::uint64_t bytes_per_expert = 0;
 
     GpuBenchBank(const DeviceContext& dev, QType qtype, QuantLayout qlayout, std::uint64_t E,
-                 std::uint64_t rows, std::uint64_t cols, std::uint32_t seed) {
+                 std::uint64_t rows, std::uint64_t cols, std::uint32_t seed,
+                 bool typical_csf = false) {
         const int dev_id = dev.device_id();
         std::vector<std::uint64_t> shape;
         if (qlayout == QuantLayout::RowSplit || qlayout == QuantLayout::RowScale ||
@@ -237,9 +239,13 @@ struct GpuBenchBank {
                 for (std::uint64_t g = 0; g < scols; ++g) {
                     const std::uint64_t rv = next64();
                     const std::uint8_t b   = static_cast<std::uint8_t>(48 + (r % 12));
-                    one_scales[r * scols + g] = ((rv & 63U) == 0U)
-                                                    ? static_cast<std::uint8_t>(b + 22)
-                                                    : static_cast<std::uint8_t>(b + (rv % 10));
+                    // Anchor the encoder's row quantile at b. Otherwise an apparently sparse
+                    // high tail also produces low exceptions and distorts the Csf32 workload.
+                    // The native benchmark targets 0.2832% exceptions.
+                    const bool exception = typical_csf ? rv % 353 == 0 : (rv & 63U) == 0;
+                    const auto offset = typical_csf ? (g % 4 ? rv % 16 : 0) : rv % 10;
+                    one_scales[r * scols + g] =
+                        static_cast<std::uint8_t>(b + (exception ? 22 : offset));
                 }
             }
             const auto enc1 = csf32_encode_bank_scales(1, rows, cols, one_scales.data());
@@ -731,15 +737,47 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                     const MoeBenchConfig& cfg, std::size_t flush_bytes, std::uint64_t* flush_buf) {
     const int max_T = *std::max_element(opt.tokens.begin(), opt.tokens.end());
 
-    GpuBenchBank gu_bank(dev, cfg.gu_q, cfg.gu_l, cfg.E, 2 * cfg.I, cfg.H, 201);
-    GpuBenchBank dn_bank(dev, cfg.dn_q, cfg.dn_l, cfg.E, cfg.H, cfg.I, 202);
+    const bool glm5next = std::string_view(cfg.suite) == "glm5next";
+    const bool local = glm5next && cfg.local_experts < cfg.E;
+    const bool interleaved = local && cfg.gu_q == QType::NVFP4_MUL;
+    const bool calibrated = glm5next && cfg.gu_l == QuantLayout::Csf32;
+    const int matrices = local ? cfg.local_experts : cfg.E;
+    GpuBenchBank gu_bank(dev, cfg.gu_q, cfg.gu_l, matrices, 2 * cfg.I, cfg.H, 201, calibrated);
+    GpuBenchBank dn_bank(dev, cfg.dn_q, cfg.dn_l, matrices, cfg.H, cfg.I, 202, calibrated);
+    auto bank = device_expert_bank(gu_bank.view, dn_bank.view);
+    const auto logical_id = [&](int e) { return interleaved ? 2 * e : e; };
+    DeviceBuffer slots;
+    if (local) {
+        std::vector<std::uint32_t> mapping(cfg.E, UINT32_MAX);
+        for (int e = 0; e < matrices; ++e) {
+            mapping[logical_id(e)] = interleaved ? matrices - 1 - e : e;
+        }
+        slots = DeviceBuffer(dev.device_id(), mapping.size() * sizeof(std::uint32_t));
+        slots.copy_from_host(mapping.data(), slots.size());
+        bank.count = cfg.E;
+        bank.gate_up.expert_indices = reinterpret_cast<const std::uint32_t*>(slots.data());
+        bank.down.expert_indices = bank.gate_up.expert_indices;
+    }
+
+    DeviceBuffer divisors;
     ExpertActivationCalibration nvfp4_cal{};
-    if ((cfg.gu_q == QType::NVFP4 || cfg.gu_q == QType::NVFP4_MUL) &&
-        cfg.act_policy == ActivationPolicy::AllowA4) {
+    if (calibrated) {
+        // Csf32 uses per-expert activation scales indexed by global ID even on EP ranks.
+        std::vector<float> values(2 * cfg.E);
+        std::mt19937 generator(113);
+        std::uniform_real_distribution<float> scale(1.0F / 512.0F, 1.5F / 512.0F);
+        for (float& divisor : values) { divisor = 1.0F / scale(generator); }
+        divisors = DeviceBuffer(dev.device_id(), values.size() * sizeof(float));
+        divisors.copy_from_host(values.data(), divisors.size());
+        nvfp4_cal.gate_up_scales = reinterpret_cast<const float*>(divisors.data());
+        nvfp4_cal.down_scales = nvfp4_cal.gate_up_scales + cfg.E;
+        nvfp4_cal.gate_up_count = nvfp4_cal.down_count = cfg.E;
+    } else if ((cfg.gu_q == QType::NVFP4 || cfg.gu_q == QType::NVFP4_MUL) &&
+               cfg.act_policy == ActivationPolicy::AllowA4) {
         nvfp4_cal.gate_up_scalar = 719.7991333F;
         nvfp4_cal.down_scalar    = 313.927002F;
     }
-    const MoeExpertsView experts_view{device_expert_bank(gu_bank.view, dn_bank.view), nvfp4_cal};
+    const MoeExpertsView experts_view{bank, nvfp4_cal};
 
     std::unique_ptr<GpuBenchBank> sh_gu_bank, sh_dn_bank;
     if (cfg.has_shared && opt.op != "routed") {
@@ -793,12 +831,9 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
     const ExpertSubsetKind sk =
         (cfg.local_experts < cfg.E) ? ExpertSubsetKind::MaskOnes : ExpertSubsetKind::All;
     DeviceBuffer d_mask(dev.device_id(), static_cast<std::size_t>(cfg.E) * 4);
-    {
-        std::vector<std::uint32_t> h_mask(cfg.E, 0U);
-        for (int e = 0; e < cfg.local_experts; ++e) { h_mask[e] = 1U; }
-        CUDA_CHECK(cudaMemcpy(d_mask.data(), h_mask.data(), h_mask.size() * 4,
-                              cudaMemcpyHostToDevice));
-    }
+    std::vector<std::uint32_t> h_mask(cfg.E, 0U);
+    for (int e = 0; e < cfg.local_experts; ++e) { h_mask[logical_id(e)] = 1U; }
+    d_mask.copy_from_host(h_mask.data(), d_mask.size());
     ExpertSubset subset{};
     subset.kind = sk;
     if (sk == ExpertSubsetKind::MaskOnes) {
@@ -841,7 +876,6 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                                     static_cast<std::size_t>(max_T) * cfg.H, 302, 0.2F);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    const bool glm5next = std::string_view(cfg.suite) == "glm5next";
     const bool default_write = glm5next || std::string_view(cfg.suite) == "qwen4";
     const QType compute_type =
         cfg.act_policy == ActivationPolicy::A16Only ? QType::BF16 : cfg.gu_q;
@@ -892,9 +926,12 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
 
     for (const auto& dist : dists) {
         for (int T : opt.tokens) {
-            const auto rd = !opt.route_ids.empty()
-                                ? load_routes_from_file(opt.route_ids, T, cfg.E, cfg.K)
-                                : make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts, glm5next);
+            auto rd = !opt.route_ids.empty()
+                          ? load_routes_from_file(opt.route_ids, T, cfg.E, cfg.K)
+                          : make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts, glm5next);
+            if (interleaved && opt.route_ids.empty()) {
+                for (auto& id : rd.ids) { id = logical_id(id); }
+            }
             CUDA_CHECK(cudaMemcpy(d_ids.data(), rd.ids.data(), rd.ids.size() * 4,
                                   cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_wts.data(), rd.weights.data(), rd.weights.size() * 4,
@@ -948,7 +985,8 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
             };
 
             const double per_expert_bytes =
-                static_cast<double>(gu_bank.bytes_per_expert + dn_bank.bytes_per_expert);
+                static_cast<double>(gu_bank.bytes_per_expert + dn_bank.bytes_per_expert) +
+                (calibrated ? 2 * sizeof(float) : 0) + (local ? sizeof(std::uint32_t) : 0);
             const double routed_w_bytes = static_cast<double>(rd.unique_experts) * per_expert_bytes;
             const double out_elem_b = (routed_out_dtype == DType::BF16) ? 2.0 : 4.0;
             const double routed_io =
@@ -1016,7 +1054,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                                       cudaMemcpyDeviceToHost));
                 std::set<std::int32_t> actual_uniq;
                 for (std::int32_t id : h_probe_ids) {
-                    if (id >= 0 && id < cfg.local_experts) { actual_uniq.insert(id); }
+                    if (id >= 0 && id < cfg.E && h_mask[id]) { actual_uniq.insert(id); }
                 }
                 const int true_uniq = static_cast<int>(actual_uniq.size());
 

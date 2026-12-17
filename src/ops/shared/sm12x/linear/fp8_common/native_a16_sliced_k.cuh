@@ -322,6 +322,13 @@ native_fp8_a16_sliced_k_body(const Input* __restrict__ x, const std::uint8_t* __
                         partial[row_offset(lr, lt + 1)] = a[1];
                         if constexpr (BR >= 16) partial[row_offset(lr + 8, lt + 1)] = a[3];
                     }
+                } else if constexpr (std::is_same_v<Output, SplitBf16Output> &&
+                                     std::is_same_v<Rows, Fp8IdentityRows> && BR >= 16 && BT % 8 == 0) {
+                    // The final reduction warp owns an intact m16n8 fragment.
+                    // Resolve a segment once per fragment, including the parent
+                    // row offset for bias, instead of scanning for every score.
+                    dispatch_store_mma_fragment(output, epilogue, row_begin + lr, token_begin + lt,
+                                                make_float4(a[0], a[1], a[2], a[3]), n, tokens);
                 } else {
                     const int row0 = rows.weight_row(row_begin, lr, n);
                     const int row1 = rows.weight_row(row_begin, lr + 8, n);

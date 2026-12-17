@@ -125,12 +125,16 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             f"comm=`{hw.get('comm_backend', '-')}` |"
         )
     if model:
+        ngram_fmt = model.get("ngram_format")
+        ngram_fmt_str = (
+            f", ngram_format=`{ngram_fmt}`" if ngram_fmt and ngram_fmt != "none" else ""
+        )
         lines.append(
             f"| Model & Quant | `{model.get('architecture', '-')}`, "
             f"kv_quant=`{model.get('kv_quant', '-')}`, "
             f"linear_state_dtype=`{model.get('linear_state_dtype', '-')}`, "
             f"prefix_cache=`{model.get('prefix_cache', '-')}`, "
-            f"ngram_placement=`{model.get('ngram_placement', '-')}` |"
+            f"ngram_placement=`{model.get('ngram_placement', '-')}`{ngram_fmt_str} |"
         )
         lines.append(
             f"| Engine Limits | max_context=`{model.get('max_context_tokens', '-')}`, "

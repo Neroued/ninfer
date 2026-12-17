@@ -18,6 +18,8 @@ TEST_CASE("Launch model flags override TOML and reject malformed input") {
 [server]
 host = "localhost"
 [model]
+artifact = "/models/base.ninfer"
+ngram_artifact = "/models/override.q8.ninfer"
 linear_state_dtype = "BF16"
 ngram_placement = "disk"
 [engine]
@@ -32,6 +34,8 @@ rdma_hcas = ["hca0", "hca1"]
                      cfg);
     auto& opt = cfg.driver.rank0_options;
     CHECK(cfg.serving.http.bind_host == "localhost");
+    CHECK(opt.artifact_path == "/models/base.ninfer");
+    CHECK(opt.ngram_artifact_path == "/models/override.q8.ninfer");
     CHECK(opt.linear_state_dtype == DType::BF16);
     CHECK(opt.ngram_placement == model::NgramPlacement::Disk);
     CHECK_FALSE(opt.enable_prefix_cache);
@@ -56,6 +60,8 @@ rdma_hcas = ["hca0", "hca1"]
             parse_serve_toml(std::string("[model]\nlinear_state_dtype='") + text + "'", cfg),
             std::invalid_argument);
     }
+    REQUIRE(apply("--ngram-artifact", "/models/override.bf16.ninfer"));
+    CHECK(opt.ngram_artifact_path == "/models/override.bf16.ninfer");
     REQUIRE(apply("--prefix-cache", "true"));
     CHECK(opt.enable_prefix_cache);
     for (const auto flag : {"--graph", "--warmup", "--vision", "--overlap", "--prefix-cache"}) {
@@ -70,8 +76,9 @@ rdma_hcas = ["hca0", "hca1"]
 
 TEST_CASE("Boot report separates rank zero loading, warmup timings and graph count") {
     model::ModelRuntimeDescriptor desc;
-    desc.ngram_placement_name = "host";
-    desc.enable_prefix_cache  = true;
+    desc.bind_ngram(2U, model::NgramPlacement::Host, "q8_g32_fp16",
+                    "/models/override.q8.ninfer", 21846036480ULL);
+    desc.enable_prefix_cache = true;
     const distributed::Rank0StartupReport startup{
         .model_load_ms = 75.0,
         .warmup        = {.total_ms        = 16,
@@ -84,9 +91,14 @@ TEST_CASE("Boot report separates rank zero loading, warmup timings and graph cou
         obs::BootReport boot;
         boot.world_size = world;
         populate_model_boot_report(boot, desc, startup);
+        const auto pretty = obs::format_boot_summary_pretty(boot);
+        CHECK(pretty.find("Ngram: host (q8_g32_fp16, override)") != std::string::npos);
         const auto doc  = json::Doc::parse(obs::encode_boot_report_json(boot));
         const auto root = doc.root();
         CHECK(root.ptr("/model/ngram_placement").as_string() == "host");
+        CHECK(root.ptr("/model/ngram_format").as_string() == "q8_g32_fp16");
+        CHECK(root.ptr("/model/ngram_artifact_path").as_string() == "/models/override.q8.ninfer");
+        CHECK(root.ptr("/model/ngram_table_bytes").as_u64() == 21846036480ULL);
         CHECK(root.ptr("/model/prefix_cache").as_bool());
         CHECK(root.at("model_startup_scope").as_string() == "rank0");
         CHECK(root.at("warmup_graphs_captured").as_u64() == 7);

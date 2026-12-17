@@ -295,6 +295,9 @@ void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntime
     boot.kv_quant             = desc.kv_quant_name;
     boot.linear_state_dtype   = desc.linear_state_dtype_name;
     boot.ngram_placement      = desc.ngram_placement_name;
+    boot.ngram_format         = desc.ngram_format_name;
+    boot.ngram_artifact_path  = desc.ngram_artifact_path;
+    boot.ngram_table_bytes    = desc.ngram_table_bytes;
     boot.speculative_mode     = desc.speculative_mode_name;
     boot.draft_tokens         = desc.draft_tokens;
     boot.proposal_head        = desc.proposal_head_name;
@@ -395,6 +398,10 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--proposal-head") {
         opt.proposal_head = model::parse_proposal_head_mode(next());
+        return true;
+    }
+    if (arg == "--ngram-artifact") {
+        opt.ngram_artifact_path = std::string(next());
         return true;
     }
     if (arg == "--ngram-placement") {
@@ -643,12 +650,12 @@ protocol::ToolStrictLevel parse_tool_strict_str(std::string_view lvl) {
 
 void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir) {
-    constexpr std::array<std::string_view, 22> kAllowedRoot = {
-        "topology_file", "log_level",           "log_format", "family",
-        "instance_id",   "numeric_instance_id", "model_id",   "frontend_threads",
-        "artifact",      "role",                "server",
-        "model",         "memory",              "engine",     "frontend",
-        "parallel",      "cluster",             "node_defaults", "nodes",
+    constexpr std::array<std::string_view, 23> kAllowedRoot = {
+        "topology_file", "log_level",           "log_format",     "family",
+        "instance_id",   "numeric_instance_id", "model_id",       "frontend_threads",
+        "artifact",      "ngram_artifact",      "role",           "server",
+        "model",         "memory",              "engine",         "frontend",
+        "parallel",      "cluster",             "node_defaults",  "nodes",
         "comm_backend",  "pd",                  "observability",
     };
     root.reject_unknown_keys(kAllowedRoot);
@@ -678,6 +685,10 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
     if (root.contains("artifact")) {
         out.driver.rank0_options.artifact_path =
             root.string_or("artifact", out.driver.rank0_options.artifact_path);
+    }
+    if (root.contains("ngram_artifact")) {
+        out.driver.rank0_options.ngram_artifact_path =
+            root.string_or("ngram_artifact", out.driver.rank0_options.ngram_artifact_path);
     }
     if (root.contains("role")) {
         out.engine_overrides.initial_role =
@@ -726,15 +737,18 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [model]
     if (const auto mt = root.table("model"); mt.valid()) {
-        constexpr std::array<std::string_view, 15> kAllowedModel = {
-            "artifact",        "model_id",           "device",              "kv_quant",
-            "linear_state_dtype", "speculative",        "draft_tokens",        "proposal_head",
-            "vision",          "comm_backend",       "moe_backend",         "moe_decode_backend",
-            "moe_prefill_backend", "ep_wire",        "ngram_placement",
+        constexpr std::array<std::string_view, 16> kAllowedModel = {
+            "artifact",           "ngram_artifact",   "model_id",           "device",
+            "kv_quant",           "linear_state_dtype", "speculative",      "draft_tokens",
+            "proposal_head",      "vision",           "comm_backend",       "moe_backend",
+            "moe_decode_backend", "moe_prefill_backend", "ep_wire",         "ngram_placement",
         };
         mt.reject_unknown_keys(kAllowedModel);
         auto& o = out.driver.rank0_options;
         if (mt.contains("artifact")) { o.artifact_path = mt.string_or("artifact", o.artifact_path); }
+        if (mt.contains("ngram_artifact")) {
+            o.ngram_artifact_path = mt.string_or("ngram_artifact", o.ngram_artifact_path);
+        }
         if (mt.contains("model_id")) {
             out.serving.model_id = mt.string_or("model_id", out.serving.model_id);
             o.model_id           = out.serving.model_id;
@@ -1037,7 +1051,9 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                                     ? "decode"
                                     : "unified"))
         << "  log_level=" << cfg.log_level << "\n";
-    oss << "  model:    id=" << cfg.serving.model_id << "  artifact=" << o.artifact_path << "\n";
+    oss << "  model:    id=" << cfg.serving.model_id << "  artifact=" << o.artifact_path;
+    if (!o.ngram_artifact_path.empty()) { oss << "  ngram_artifact=" << o.ngram_artifact_path; }
+    oss << "\n";
     oss << "  quant:    kv_quant=" << model::kv_quant_kind_name(o.kv_quant)
         << "  linear_state_dtype=" << (o.linear_state_dtype == DType::BF16 ? "bf16" : "fp32")
         << "  ngram_placement=" << model::ngram_placement_name(o.ngram_placement)
@@ -1126,6 +1142,9 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                     oss << "]";
                 }
                 if (!n.artifact_path.empty()) { oss << " artifact=" << n.artifact_path; }
+                if (!n.ngram_artifact_path.empty()) {
+                    oss << " ngram_artifact=" << n.ngram_artifact_path;
+                }
                 if (!n.worker_binary.empty()) { oss << " bin=" << n.worker_binary; }
                 const auto eff_env = n.effective_env();
                 if (!eff_env.empty()) {

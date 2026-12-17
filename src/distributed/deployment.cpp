@@ -51,12 +51,12 @@ void merge_env_entries(std::vector<std::pair<std::string, std::string>>& dst,
 
 void parse_node_fields(const config::ConfigNode& nt, NodeLaunchSpec& n, bool is_defaults,
                        std::size_t idx) {
-    constexpr std::array<std::string_view, 18> kAllowedNodeKeys = {
-        "node_id",       "domain_id",          "clique_id",  "host",
-        "data_ip",       "control_port",       "ssh_user",   "ssh_port",
-        "ssh_options",   "artifact",           "worker_binary", "env",
-        "rdma_hcas",     "nccl_socket_ifname", "devices",    "gpus",
-        "numa_nodes",    "local",
+    constexpr std::array<std::string_view, 19> kAllowedNodeKeys = {
+        "node_id",       "domain_id",          "clique_id",      "host",
+        "data_ip",       "control_port",       "ssh_user",       "ssh_port",
+        "ssh_options",   "artifact",           "ngram_artifact", "worker_binary",
+        "env",           "rdma_hcas",          "nccl_socket_ifname", "devices",
+        "gpus",          "numa_nodes",         "local",
     };
     nt.reject_unknown_keys(kAllowedNodeKeys);
 
@@ -85,6 +85,9 @@ void parse_node_fields(const config::ConfigNode& nt, NodeLaunchSpec& n, bool is_
     }
     if (nt.contains("ssh_options")) { n.ssh_options = nt.string_array("ssh_options"); }
     if (nt.contains("artifact")) { n.artifact_path = nt.string_or("artifact", n.artifact_path); }
+    if (nt.contains("ngram_artifact")) {
+        n.ngram_artifact_path = nt.string_or("ngram_artifact", n.ngram_artifact_path);
+    }
     if (nt.contains("worker_binary")) {
         n.worker_binary = nt.string_or("worker_binary", n.worker_binary);
     }

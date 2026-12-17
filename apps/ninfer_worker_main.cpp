@@ -47,6 +47,7 @@ void print_usage() {
                  "  --connect-timeout-ms <ms> Bootstrap connect timeout (default: 120000)\n"
                  "  --fetch-spec <0|1>        Fetch authoritative WorkerRuntimeSpec from Leader\n"
                  "  --artifact <path>         Optional node-local .ninfer path override\n"
+                 "  --ngram-artifact <path>   Optional node-local companion n-gram .ninfer override\n"
                  "  --echo-test               Spawn shm-echo workers under node-proxy (pure-CPU tests)\n"
                  "  --log-level <lvl>         trace|debug|info|warn|error\n");
 }
@@ -80,7 +81,8 @@ int run_shm_echo() {
 
 int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& bootstrap_host,
                     std::uint16_t bootstrap_port, int connect_timeout_ms, bool fetch_spec,
-                    const std::string& cli_artifact_override) {
+                    const std::string& cli_artifact_override,
+                    const std::string& cli_ngram_artifact_override) {
     auto fds = ninfer::distributed::recv_inherited_shm_fds(10000);
     ninfer::engine::ShmControlWorker shm_worker(fds);
     ninfer::distributed::BootstrapClient client;
@@ -102,6 +104,11 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
                 opts.artifact_path = cli_artifact_override;
             } else if (!fetched.artifact_override.empty()) {
                 opts.artifact_path = fetched.artifact_override;
+            }
+            if (!cli_ngram_artifact_override.empty()) {
+                opts.ngram_artifact_path = cli_ngram_artifact_override;
+            } else if (!fetched.ngram_artifact_override.empty()) {
+                opts.ngram_artifact_path = fetched.ngram_artifact_override;
             }
         }
         if (opts.artifact_path.empty()) {
@@ -169,8 +176,10 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
                    const std::string& advertise_host, std::vector<std::uint32_t> global_ranks,
                    std::vector<std::uint32_t> devices, const std::string& self_bin, bool echo_test,
                    ninfer::model::ModelLoadOptions model_opts,
-                   const std::string& cli_artifact_override, const std::string& bootstrap_host,
-                   std::uint16_t bootstrap_port, int connect_timeout_ms) {
+                   const std::string& cli_artifact_override,
+                   const std::string& cli_ngram_artifact_override,
+                   const std::string& bootstrap_host, std::uint16_t bootstrap_port,
+                   int connect_timeout_ms) {
     // Bind Mux HttpServer first so port=0 (ephemeral) resolves before Bootstrap registration.
     ninfer::net::HttpServerConfig hcfg{};
     hcfg.bind_host  = bind_host;
@@ -202,8 +211,9 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
     srv.start();
     const std::uint16_t actual_mux_port = srv.port();
 
-    std::string effective_artifact = cli_artifact_override;
-    bool use_fetch_spec            = false;
+    std::string effective_artifact       = cli_artifact_override;
+    std::string effective_ngram_artifact = cli_ngram_artifact_override;
+    bool use_fetch_spec                  = false;
 
     // Authoritative Bootstrap registration (used by SSH Mode B and external K8s/Slurm Mode C).
     if (!echo_test && global_ranks.empty()) {
@@ -221,6 +231,9 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
         global_ranks = welcome.global_ranks;
         if (devices.empty()) { devices = welcome.device_ids; }
         if (effective_artifact.empty()) { effective_artifact = welcome.artifact_override; }
+        if (effective_ngram_artifact.empty()) {
+            effective_ngram_artifact = welcome.ngram_artifact_override;
+        }
         if (!welcome.runtime_spec_blob.empty()) {
             const auto spec =
                 ninfer::distributed::decode_worker_runtime_spec(welcome.runtime_spec_blob);
@@ -291,6 +304,10 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
                 if (!effective_artifact.empty()) {
                     argv.emplace_back("--artifact");
                     argv.push_back(effective_artifact);
+                }
+                if (!effective_ngram_artifact.empty()) {
+                    argv.emplace_back("--ngram-artifact");
+                    argv.push_back(effective_ngram_artifact);
                 }
             } else {
                 argv.insert(argv.end(), legacy_model_args.begin(), legacy_model_args.end());
@@ -370,6 +387,7 @@ int main(int argc, char** argv) {
     bool fetch_spec              = false;
     std::string log_level        = "info";
     std::string cli_artifact;
+    std::string cli_ngram_artifact;
     std::vector<std::uint32_t> ranks;
     std::vector<std::uint32_t> devices;
     ninfer::model::ModelLoadOptions model_opts{};
@@ -382,6 +400,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (a == "--artifact" && i + 1 < argc) { cli_artifact = argv[i + 1]; }
+            if (a == "--ngram-artifact" && i + 1 < argc) { cli_ngram_artifact = argv[i + 1]; }
             if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, model_opts)) { continue; }
             auto next = [&]() -> std::string {
                 if (i + 1 >= argc) {
@@ -440,12 +459,14 @@ int main(int argc, char** argv) {
         if (mode == "shm-echo") { return run_shm_echo(); }
         if (mode == "rank-worker") {
             return run_rank_worker(std::move(model_opts), bootstrap_host, bootstrap_port,
-                                   connect_timeout_ms, fetch_spec, cli_artifact);
+                                   connect_timeout_ms, fetch_spec, cli_artifact,
+                                   cli_ngram_artifact);
         }
         if (mode == "node-proxy") {
             return run_node_proxy(node_id, bind_host, port, advertise_host, std::move(ranks),
                                   std::move(devices), self_bin, echo_test, std::move(model_opts),
-                                  cli_artifact, bootstrap_host, bootstrap_port, connect_timeout_ms);
+                                  cli_artifact, cli_ngram_artifact, bootstrap_host, bootstrap_port,
+                                  connect_timeout_ms);
         }
         std::cerr << "Unknown --mode: " << mode << "\n";
         return 1;

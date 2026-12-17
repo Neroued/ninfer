@@ -1655,6 +1655,53 @@ TEST_CASE("linear_candidates 2-stage parallel TopK (N=8192 > 4096, K=16 and K=64
 }
 
 
+TEST_CASE("Two-pass candidate order handles signed ties and a partial token domain") {
+    auto& dev = gpu();
+    const auto exec = dev.compute_view();
+    constexpr int n = 4352, k = 128, t = 65, first = 131;
+    constexpr auto policy = ActivationPolicy::A16Only;
+    auto wb = make_test_weight(dev, QType::BF16, n, k, 0x19B7ULL);
+    std::vector<std::uint16_t> input(k * t, 0), values(n);
+    DeviceBuffer dx(dev.device_id(), input.size() * 2);
+    DeviceBuffer db(dev.device_id(), values.size() * 2);
+    dx.copy_from_host(input.data(), dx.size());
+    Tensor x(dx.span(), DType::BF16, {k, t});
+    Tensor bias(db.span(), DType::BF16, {n});
+    struct Case {
+        int top, rows, offset;
+    };
+    for (const auto c : {Case{8, 4095, -64}, Case{16, 4101, -31}, Case{32, 4231, 0}}) {
+        CAPTURE(c.top);
+        CAPTURE(c.rows);
+        const CandidateSpec spec{.kind = CandidateKind::TopK, .k = c.top,
+                                 .token_begin = first, .token_domain = first + c.rows};
+        std::vector<std::uint64_t> ref;
+        for (int r = 0; r < n; ++r) {
+            const float score = r < c.rows ? static_cast<float>((r * 7) % 32 + c.offset) : 64.0F;
+            values[r] = float_to_bf16_bits_rn(score);
+            if (r < c.rows) { ref.push_back(pack_candidate_order_key(score, first + r)); }
+        }
+        std::sort(ref.begin(), ref.end(), std::greater<>{});
+        db.copy_from_host(values.data(), db.size());
+        const auto bytes = linear_candidates_workspace_capacity_bytes(
+            QType::BF16, wb.weight.layout, n, k, spec, policy, 1, t, true);
+        CanaryDeviceBuffer scratch(dev.device_id(), bytes);
+        WorkspaceArena ws(scratch.span());
+        std::vector<std::uint64_t> got(t * c.top);
+        CanaryDeviceBuffer dy(dev.device_id(), got.size() * sizeof(std::uint64_t));
+        Tensor y(dy.span(), DType::I64, {c.top, t});
+        linear_candidates(x, wb.weight, y, spec, policy, ws, exec, &bias);
+        dev.synchronize();
+        REQUIRE(scratch.verify_guards());
+        REQUIRE(dy.verify_guards());
+        CUDA_CHECK(cudaMemcpy(got.data(), y.data, got.size() * sizeof(std::uint64_t),
+                              cudaMemcpyDeviceToHost));
+        for (int i = 0; i < t; ++i) {
+            CHECK(std::equal(ref.begin(), ref.begin() + c.top, got.begin() + i * c.top));
+        }
+    }
+}
+
 TEST_CASE("Linear handles odd dimensions and executes within its queried workspace capacity") {
     auto& dev = gpu();
     const auto exec = dev.compute_view();

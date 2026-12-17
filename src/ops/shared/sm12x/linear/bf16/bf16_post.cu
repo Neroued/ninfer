@@ -1,6 +1,7 @@
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/launch.h"
 #include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/candidates/candidates_common.cuh"
 #include "shared/sm12x/linear/epilogue/epilogue.cuh"
 
 #include <algorithm>
@@ -159,6 +160,72 @@ __global__ void candidates_topk_from_bf16_kernel(
     }
 }
 
+// BF16 logits have only 16 significant order bits. Within a contiguous
+// 2048-row chunk the remaining 16 bits can encode the local tie breaker.
+// Each warp selects its own prefix with native 32-bit max reductions.
+// A single CTA barrier then suffices to merge all eight prefixes.
+__global__ void candidates_topk_compact_kernel(
+    const __nv_bfloat16* __restrict__ logits, std::int64_t* __restrict__ partials,
+    int rows, int k, int token_begin, int token_domain) {
+    constexpr int kChunk = 2048;
+    constexpr int kWarps = 8;
+    constexpr int kThreads = kWarps * 32;
+    const int chunk = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    const int row0 = chunk * kChunk;
+    const int count = min(kChunk, min(rows, token_domain - token_begin) - row0);
+    const auto* col = logits + static_cast<std::int64_t>(t) * rows + row0;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    unsigned keys[kChunk / kThreads];
+#pragma unroll
+    for (int i = 0; i < kChunk / kThreads; ++i) {
+        const int r = i * kThreads + tid;
+        unsigned key = 0;
+        if (r < count) {
+            const float value = __bfloat162float(col[r]);
+            if (!isnan(value)) {
+                key = (common::ordered_score_bits(value) & 0xffff0000U) | (0xffffU - r);
+            }
+        }
+        keys[i] = key;
+    }
+    unsigned chosen = 0;
+    for (int rank = 0; rank < k; ++rank) {
+        unsigned best = 0;
+#pragma unroll
+        for (auto key : keys) { best = max(best, key); }
+        const unsigned winner = __reduce_max_sync(0xffffffffU, best);
+        if (lane == rank) { chosen = winner; }
+#pragma unroll
+        for (auto& key : keys) {
+            if (key == winner) { key = 0; }
+        }
+    }
+    __shared__ std::uint64_t warp_keys[kWarps][32];
+    std::uint64_t key = 0;
+    if (chosen != 0) {
+        // Negative scores are complemented by ordered_score_bits, so
+        // their implicit low mantissa bits are ones in the order key.
+        const unsigned bits = (chosen & 0xffff0000U) | ((chosen >> 31) ? 0U : 0xffffU);
+        const unsigned id = token_begin + row0 + (0xffffU - (chosen & 0xffffU));
+        key = (static_cast<std::uint64_t>(bits) << 32) | (0xffffffffU - id);
+    }
+    warp_keys[warp][lane] = key;
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int w = 1; w < kWarps; ++w) {
+            key = candidates::warp_bitonic_merge_sorted_desc_32(key, warp_keys[w][lane], lane);
+        }
+        if (lane < k) {
+            const auto group = static_cast<std::int64_t>(t) * gridDim.x + chunk;
+            partials[group * k + lane] = static_cast<std::int64_t>(key);
+        }
+    }
+}
+
 // 2-stage parallel register-cached Top-K for large vocabularies (e.g. N=248320):
 // Stage 1: grid=(chunks, tokens), block=256, each chunk owns <=2048 rows (<=8 keys/thread in regs).
 // Reads logits from global memory ONCE, then extracts top-k per chunk purely in registers.
@@ -285,9 +352,15 @@ void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_
         common::for_each_token_slice(tokens, 1, [&](int offset, int count) {
             const auto token_offset = static_cast<std::int64_t>(offset);
             const dim3 g1(static_cast<unsigned>(chunks), static_cast<unsigned>(count));
-            candidates_topk_stage1_bf16_kernel<<<g1, 256, 0, stream>>>(
-                logits + token_offset * rows, stage1_partials + token_offset * chunks * eff_k,
-                rows, count, eff_k, chunks, spec.token_begin, domain, id_map);
+            const auto* src = logits + token_offset * rows;
+            auto* dst = stage1_partials + token_offset * chunks * eff_k;
+            if (!id_map && eff_k >= 8 && eff_k <= 32) {
+                candidates_topk_compact_kernel<<<g1, 256, 0, stream>>>(
+                    src, dst, rows, eff_k, spec.token_begin, domain);
+            } else {
+                candidates_topk_stage1_bf16_kernel<<<g1, 256, 0, stream>>>(
+                    src, dst, rows, count, eff_k, chunks, spec.token_begin, domain, id_map);
+            }
             CUDA_CHECK(cudaGetLastError());
         });
         candidates_topk_stage2_merge_kernel<<<grid, 512, 0, stream>>>(

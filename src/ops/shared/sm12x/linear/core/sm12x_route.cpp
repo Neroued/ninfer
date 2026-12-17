@@ -736,7 +736,8 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
                    ? candidates::fused_candidates_workspace_bytes(qtype, k, n, t, spec)
                    : std::size_t{0};
     };
-    const auto last_fused = std::min(max_tokens, candidates::candidate_token_limit(qtype, k));
+    const auto last_fused =
+        std::min(max_tokens, candidates::candidate_token_limit(qtype, k, n, spec));
     auto fused_ws = last_fused >= min_tokens ? partial_bytes(last_fused) : 0;
     if (min_tokens <= candidates::kSmallPanelTokens && max_tokens > candidates::kSmallPanelTokens) {
         fused_ws = std::max(fused_ws, partial_bytes(candidates::kSmallPanelTokens));

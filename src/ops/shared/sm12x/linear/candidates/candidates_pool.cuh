@@ -30,8 +30,16 @@ inline constexpr int kMergeKeys = 4096;
     return kFusedCandidatesBlockRows;
 }
 
-[[nodiscard]] inline int candidate_token_limit(QType qtype, int k) noexcept {
-    return candidate_panel_rows(qtype, k, 1) == kFusedCandidatesBlockRows ? 32 : kSlicedTokens;
+[[nodiscard]] inline int candidate_token_limit(QType qtype, int k, int rows,
+                                                const CandidateSpec& spec) noexcept {
+    if (candidate_panel_rows(qtype, k, 1) == kFusedCandidatesBlockRows) { return 32; }
+    // Parallel BF16 selection makes two passes cheaper once the cost of
+    // publishing and merging the sliced panels exceeds the logits traffic.
+    // Small and remapped vocabularies keep the full-precision fused scores.
+    if (rows > 4096 && !spec.row_to_global_ids && spec.kind == CandidateKind::TopK && spec.k > 1) {
+        return qtype == QType::MXFP8 ? 32 : 48;
+    }
+    return kSlicedTokens;
 }
 
 [[nodiscard]] inline bool can_fuse_linear_candidates(QType qtype, QuantLayout layout,
@@ -39,7 +47,9 @@ inline constexpr int kMergeKeys = 4096;
                                                      const CandidateSpec& spec,
                                                      ActivationPolicy policy,
                                                      std::int32_t tokens) noexcept {
-    if (rows < 1 || tokens < 1 || tokens > candidate_token_limit(qtype, k)) { return false; }
+    if (rows < 1 || tokens < 1 || tokens > candidate_token_limit(qtype, k, rows, spec)) {
+        return false;
+    }
     if (spec.kind == CandidateKind::TopK &&
         (spec.k < 1 || spec.k > kFusedCandidatesMaxTopK)) {
         return false;

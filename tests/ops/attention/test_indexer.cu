@@ -665,16 +665,17 @@ TEST_CASE(
     // 1. KPool H_I=32 weighted BF16 & FP8 UE8M0 G128
     struct CodecCase {
         bool fp8, rotate;
-        int tokens;
+        int tokens, batch = 1;
     };
 
     for (const auto c :
-         {CodecCase{false, false, 1}, CodecCase{true, false, 1}, CodecCase{true, true, 1},
+         {CodecCase{false, false, 1, 2}, CodecCase{true, false, 1, 2}, CodecCase{true, true, 1},
           CodecCase{true, true, 2}, CodecCase{true, true, 5}, CodecCase{false, false, 17},
-          CodecCase{true, true, 17}, CodecCase{false, false, 512}, CodecCase{true, true, 512}}) {
+          CodecCase{true, true, 17}, CodecCase{false, false, 16, 16}, CodecCase{true, true, 16, 16},
+          CodecCase{false, false, 512}, CodecCase{true, true, 512}}) {
         const bool is_fp8 = c.fp8;
         const SparseBlockIndexerGeometry geom{128, 32, 4, 512, true, c.rotate};
-        const int T = c.tokens, B = T == 1 && !c.rotate ? 2 : 1, N = B * T, C = 1200;
+        const int T = c.tokens, B = c.batch, N = B * T, C = 1200;
         INFO("T=", T, " B=", B, " fp8=", is_fp8, " rotate=", c.rotate);
         auto tr = make_index_track(dev, geom, is_fp8, B, 96);
         XorShift64 rng(is_fp8 ? 0xF8F81234ULL : 0xBF161234ULL);
@@ -1045,9 +1046,14 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         if (c.heads == 32 && c.pattern == Ties && c.top == 512 && c.layout == Uniform)
             lengths = n > 256 ? std::vector<int>{513, 1025}
                               : std::vector<int>{128, 512, 4096, 32768, 65536};
+        // Cross a leaf boundary within one causal query group. A subgroup
+        // can finish inside a partially filled leaf while another continues.
+        const bool staggered = c.heads == 32 && c.pattern == Ties && c.layout == Uniform &&
+                               t == 16 && (b == 1 || b == 16);
+        if (staggered) lengths.push_back(b == 1 ? 16385 : 4097);
         // Short final parents straddle a 4096-pool boundary. Depending
         // on position they receive an empty, partial or complete leaf.
-        const bool partial = c.heads == 32 && b == 1 && t == 4;
+        const bool partial = c.heads == 32 && b == 1 && (t == 4 || t == 8);
         if (partial) lengths.insert(lengths.end(), {8193, 16385, 20481, 32769, 33280});
         if (c.layout != Uniform) lengths = {b == 8 ? 16384 : 65536};
         std::map<int, std::vector<int>> expected;
@@ -1055,6 +1061,9 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
             CAPTURE(visible);
             std::fill(pos.begin(), pos.end(), visible * 4 - 1);
             if (partial && visible > 8192) std::iota(pos.begin(), pos.end(), visible * 4 - t);
+            if (staggered)
+                for (int row = 0; row < b; ++row)
+                    std::iota(pos.begin() + row * t, pos.begin() + (row + 1) * t, visible * 4 - t);
             if (c.layout == Padded) std::fill(pos.begin(), pos.end(), 65535);
             if (c.layout == Skew) std::fill(pos.begin() + 1, pos.end(), b == 16 ? 1023 : 511);
             if (ragged) {

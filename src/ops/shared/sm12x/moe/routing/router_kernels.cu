@@ -21,6 +21,19 @@ namespace {
 __device__ __forceinline__ float dot8_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b) {
     const uint4 av  = common::load_vec<uint4>(a);
     const uint4 bv  = common::load_vec<uint4>(b);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+    const unsigned lhs[]{av.x, av.y, av.z, av.w};
+    const unsigned rhs[]{bv.x, bv.y, bv.z, bv.w};
+    float even = 0.F, odd = 0.F;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        asm("{.reg .b16 x,y,u,v; mov.b32 {x,y},%2; mov.b32 {u,v},%3;"
+            "fma.rn.f32.bf16 %0,x,u,%0; fma.rn.f32.bf16 %1,y,v,%1;}"
+            : "+f"(even), "+f"(odd) : "r"(lhs[p]), "r"(rhs[p]));
+    }
+    return even + odd;
+#else
     const float2 a0 = common::bf16x2_bits_to_float2(av.x);
     const float2 a1 = common::bf16x2_bits_to_float2(av.y);
     const float2 a2 = common::bf16x2_bits_to_float2(av.z);
@@ -37,6 +50,7 @@ __device__ __forceinline__ float dot8_bf16(const __nv_bfloat16* a, const __nv_bf
     s               = fmaf(a2.y, b2.y, s);
     s               = fmaf(a3.x, b3.x, s);
     return fmaf(a3.y, b3.y, s);
+#endif
 }
 
 // Specialize the dense score path so its K loop has no mask loads or row division.
@@ -700,10 +714,29 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     };
     if (validity.valid_columns || validity.active_limit) {
         launch_scores(validity);
-    } else if (compact && spec.kind == MoeRoutingKind::TopKSigmoid &&
+    } else if (compact && tokens > 1 && spec.kind == MoeRoutingKind::TopKSigmoid &&
                ctrl_rows % 48 == 0 && spec.hidden % 1024 == 0 && !read_ahead &&
                tokens <= 65535) {
-        project_dense_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden, dev, stream);
+        // Keep wider projections on ties. A narrower tile may remove
+        // a partially occupied final wave on a small device.
+        const auto cost = [&](int n) {
+            const int blocks = (ctrl_rows / 48) * common::div_up(tokens, n);
+            return common::div_up(blocks, sm_count) * n;
+        };
+        if (tokens > 512 && cost(48) < cost(64)) {
+            constexpr GemmKernelSpec s{.tile = {48, 48, 64},
+                                       .warp = {16, 24, 1},
+                                       .pipe = {.stages = 2, .min_blocks = 2}};
+            const bf16::Bf16TmaDescriptors desc{
+                bf16::make_bf16_tma_map<64, false>(control, ctrl_rows, spec.hidden, 48),
+                bf16::make_bf16_tma_map<64, false>(x, tokens, spec.hidden, 48)};
+            const dim3 grid(ctrl_rows / 48, common::div_up(tokens, 48));
+            route_tma<s><<<grid, s.threads(), 0, stream>>>(
+                desc, {scratch_scores, ctrl_rows}, tokens, spec.hidden / 64);
+        } else {
+            project_dense_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden,
+                                 dev, stream);
+        }
     } else {
         launch_scores(DenseTokens{});
     }

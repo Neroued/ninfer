@@ -65,6 +65,7 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
         {512, 1024, 65},
         {1024, 1024, 128},
         {333, 768, 70},
+        {384, 256, 257},
     };
     for (const auto& sc : cases) {
         auto wb  = make_test_weight(dev, QType::BF16, sc.n, sc.k, 0x555ULL ^ sc.t);

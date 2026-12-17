@@ -55,8 +55,10 @@ template <int BR, int BT, int BK, int WR, int WT, int ST, int GR = 8>
 struct Fp8BlockA16TmaSchedule : NativeFp8MmaSchedule<BR, BT, BK, WR, WT, ST, 1, GR> {
     static constexpr int kConsumerWarps   = (BR / WR) * (BT / WT);
     static constexpr int kConsumerThreads = kConsumerWarps * 32;
-    static constexpr int kProducerThreads = 32;
-    static constexpr int kThreads         = kConsumerThreads + 32;
+    // A full producer group can return its unused registers to the two
+    // consumer groups holding both scaled and unscaled accumulators.
+    static constexpr int kProducerThreads = kConsumerWarps == 8 && BK == 128 ? 128 : 32;
+    static constexpr int kThreads         = kConsumerThreads + kProducerThreads;
     static constexpr bool kTmaSwizzle     = true;
     static constexpr int kSegmentsPerRow  = BK / 16;
     static constexpr auto kSwizzle        = Bf16MmaSwizzle::Tma128;
@@ -107,8 +109,11 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
         common::cta_mbarrier_fence_init();
     }
     __syncthreads();
-    float accum[S::kMmaRows][S::kMmaTokens][4]{};
     if (producer) {
+        if constexpr (S::kProducerThreads == 128) {
+            asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
+            if (tid >= S::kConsumerThreads + 32) { return; }
+        }
 #pragma unroll 1
         for (int kt = 0; kt < tiles; ++kt) {
             int slot = kt % ST;
@@ -124,7 +129,13 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
                                     (kt + first_k_tile) * (BK / 64), tb, full + slot);
             }
         }
-    } else {
+        return;
+    }
+    if constexpr (S::kProducerThreads == 128) {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
+    }
+    float accum[S::kMmaRows][S::kMmaTokens][4]{};
+    {
         const int warp = tid >> 5, wr = warp / S::kWarpsTokens, wt = warp % S::kWarpsTokens;
         // Keep the unscaled FP32 sum across both K64 transfers. Apply the represented
         // scale only after the complete K128 group, matching the K128 arithmetic.
@@ -198,7 +209,7 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
         }
     }
     __syncthreads();
-    if (producer) return;
+
     if (tid == 0) { pdl::trigger_dependents(); }
     if constexpr (Partial) {
 #pragma unroll

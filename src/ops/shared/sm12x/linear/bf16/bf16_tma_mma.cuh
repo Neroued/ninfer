@@ -177,7 +177,7 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
         }
     };
 
-    // Large tiles with predication or a collective epilogue need more
+    // Large tiles with a collective epilogue need more
     // live addresses. Stream one operand there to bound register pressure.
     if constexpr (kMmaM * kMmaN >= 32 && WideUnroll == 0) {
         if constexpr (kMmaM >= kMmaN) {
@@ -232,11 +232,10 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
                 }
             }
         }
-    } else if constexpr (kMmaM * kMmaN >= 16) {
+    } else if constexpr (kMmaM * kMmaN >= 16 && WideUnroll != 4) {
         unsigned a_frag[kMmaM][4];
         unsigned b_frag[kMmaN][2];
-        // On 128-accumulator tiles, four unrolled K steps exceed the
-        // register budget. Two retain overlap without a local stack frame.
+        // Limit live fragments on schedules without register redistribution.
         constexpr int kUnroll = WideUnroll > 0 ? WideUnroll : kKSteps;
 #pragma unroll kUnroll
         for (int ks = 0; ks < kKSteps; ++ks) {
@@ -272,12 +271,29 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
     }
 }
 
+// Eight consumer warps holding 128 FP32 accumulators can also keep both
+// operand buffers live if a full producer warpgroup donates its registers.
+// The CTA then needs 128 * 40 + 256 * 232 = 64512 registers.
+template <GemmKernelSpec Spec, class Output, class Epilogue, bool Paired>
+inline constexpr bool kRedistributeBf16Registers =
+    !Paired && std::is_same_v<Output, ContiguousBf16Output> &&
+    std::is_same_v<Epilogue, IdentityEpilogue> && Spec.consumer_warps() == 8 &&
+    Spec.mma_m() * Spec.mma_n() == 32 && Spec.tile.k == 64 && Spec.pipe.stages == 2 &&
+    Spec.tma_pipe == TmaPipeMode::WarpSpecialized &&
+    Spec.archetype == sm12x::KernelArchetype::TmaMma &&
+    Spec.split_k == common::SplitKCapability::None;
+
+template <GemmKernelSpec Spec, class Output, class Epilogue, bool Paired>
+inline constexpr int kBf16TmaThreads =
+    kRedistributeBf16Registers<Spec, Output, Epilogue, Paired> ? 384 : Spec.threads();
+
 // ============================================================================
 // Mode A & C: Warp-Specialized TMA MMA (Static Grid OR Persistent CTA + Split-K!)
 // ============================================================================
 template <GemmKernelSpec Spec, bool FullTokens, bool PredicatedRows, bool PredicatedK,
           bool ShiftTail, bool IsSplitK, class Output, class Epilogue, bool Paired = false>
-__global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma_warpspec_kernel(
+__global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
+                             Spec.pipe.min_blocks) void bf16_tma_warpspec_kernel(
     const __grid_constant__ Bf16TmaDescriptors desc, Output output, Epilogue epilogue,
     float* __restrict__ split_partials, RuntimeTileSchedule sched, std::int32_t rows,
     std::int32_t tokens) {
@@ -285,12 +301,13 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     constexpr int BN              = Spec.tile.n;
     constexpr int BK              = Spec.tile.k;
     constexpr int S               = Spec.pipe.stages;
-    constexpr int kProdThreads    = Spec.producer_warps() * 32;
+    constexpr bool kRedistribute  = kRedistributeBf16Registers<Spec, Output, Epilogue, Paired>;
+    constexpr int kProdThreads    = kRedistribute ? 128 : Spec.producer_warps() * 32;
     constexpr int kConsumerWarps  = Spec.consumer_warps();
     constexpr bool kIsPersistent  = (Spec.archetype == sm12x::KernelArchetype::PersistentTmaMma);
     constexpr bool kUseDirectWarpStore =
-        !Paired && std::is_same_v<Output, ContiguousBf16Output> && !PredicatedRows;
-    static_assert(kProdThreads == 32);
+        !Paired && std::is_same_v<Output, ContiguousBf16Output> && (!PredicatedRows || kRedistribute);
+    static_assert(kProdThreads == 32 || kRedistribute);
     static_assert(bf16_tma_total_smem_bytes_ex<Spec, kUseDirectWarpStore, Output, Epilogue, Paired>() <=
                   99 * 1024);
 
@@ -325,11 +342,14 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
         const int k_begin   = tw.k_tile_begin;
         const int k_count   = tw.k_tile_end - tw.k_tile_begin;
         const int phase =
-            (sched.k_phase_stride > 0 && k_count > 1)
+            (!kRedistribute && sched.k_phase_stride > 0 && k_count > 1)
                 ? static_cast<int>((static_cast<std::int64_t>(tw.tile_m) * sched.k_phase_stride) %
                                    k_count)
                 : 0;
         if (static_cast<int>(threadIdx.x) < kProdThreads) {
+            if constexpr (kRedistribute) {
+                asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
+            }
             if (threadIdx.x == 0) {
                 auto issue_w = [&](__nv_bfloat16* dst, int k_sector, std::uint64_t* barrier) {
                     if constexpr (Paired) {
@@ -369,15 +389,17 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
             }
             return;
         }
+        if constexpr (kRedistribute) {
+            asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
+        }
         float acc[Spec.mma_m()][Spec.mma_n()][4] = {};
         if constexpr ((Spec.mma_m() * Spec.mma_n() >= 32) && (S == 2)) {
 #pragma unroll 1
             for (int i = 0; i < k_count; ++i) {
                 const int s = i & 1;
                 common::cta_mbarrier_wait(full + s, (i >> 1) & 1U);
-                constexpr bool direct = kUseDirectWarpStore && std::is_same_v<Epilogue, IdentityEpilogue>;
-                bf16_tma_compute_stage<Spec, direct ? 2 : 0>(a_smem + s * BM * BK, b_smem + s * BN * BK,
-                                                    acc, warp, lane);
+                bf16_tma_compute_stage<Spec, kRedistribute ? 4 : 0>(
+                    a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp, lane);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 __syncwarp();
                 if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
@@ -422,7 +444,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
                 for (int ni = 0; ni < Spec.mma_n(); ++ni) {
                     const int gt = tok0 + wn * Spec.warp.n + ni * 8 + 2 * lid;
                     // Large token tiles stream the output to keep input stripes resident.
-                    store_mma_fragment_warp_bf16<(BN >= 256 || BM >= 256), ShiftTail>(
+                    store_mma_fragment_warp_bf16<(BN >= 256 || BM >= 256), ShiftTail, PredicatedRows>(
                         output, epilogue, gr, gt,
                         make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
                         rows, tokens, first_tok);
@@ -942,17 +964,18 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
                                 const RuntimeTileSchedule& sched, std::int32_t m, std::int32_t k,
                                 std::int32_t n, int sm_count, int dev, cudaStream_t stream) {
     constexpr int BK = Spec.tile.k;
+    constexpr int kThreads = kBf16TmaThreads<Spec, Output, Epilogue, Paired>;
     if (sm12x::occ_probe_active()) [[unlikely]] {
         constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output>;
         constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
         if constexpr (Spec.tma_pipe == TmaPipeMode::RegisterB) {
             (void)sm12x::maybe_capture_occ(
                 bf16_tma_regb_kernel<Spec, true, false, false, false, Output, Epilogue, Paired>,
-                Spec.threads(), kSmem);
+                kThreads, kSmem);
         } else {
             (void)sm12x::maybe_capture_occ(
                 bf16_tma_warpspec_kernel<Spec, true, false, false, false, false, Output, Epilogue, Paired>,
-                Spec.threads(), kSmem);
+                kThreads, kSmem);
         }
         return;
     }
@@ -968,7 +991,7 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             ? static_cast<unsigned>(std::min<int>(sched.grid_ctas, sm_count * Spec.pipe.min_blocks))
             : static_cast<unsigned>(sched.grid_ctas);
     const dim3 grid(grid_x, 1, 1);
-    const dim3 block(static_cast<unsigned>(Spec.threads()), 1, 1);
+    const dim3 block(static_cast<unsigned>(kThreads), 1, 1);
 
     auto dispatch = [&]<bool FT, bool PR, bool PK, bool ST>() {
         const Bf16TmaDescriptors desc{
@@ -976,7 +999,8 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             make_bf16_tma_map<BK, PK>(x, n, k, Spec.tile.n),
         };
         if constexpr (Spec.tma_pipe == TmaPipeMode::RegisterB) {
-            constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output> && !PR;
+            constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output> &&
+                                     (!PR || kRedistributeBf16Registers<Spec, Output, Epilogue, Paired>);
             constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
             constexpr auto kernel =
                 bf16_tma_regb_kernel<Spec, FT, PR, PK, ST, Output, Epilogue, Paired>;
@@ -984,7 +1008,8 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched, m,
                                                    n);
         } else {
-            constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output> && !PR;
+            constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output> &&
+                                     (!PR || kRedistributeBf16Registers<Spec, Output, Epilogue, Paired>);
             constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
             if constexpr (Spec.split_k == common::SplitKCapability::None) {
                 constexpr auto kernel =

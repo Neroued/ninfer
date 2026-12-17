@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <limits>
 #include <vector>
 
@@ -1234,6 +1235,128 @@ TEST_CASE("Grouped A16 experts reuse weights across changing loads and graph rep
                 CUDA_CHECK(cudaGraphExecDestroy(replay));
                 CUDA_CHECK(cudaGraphDestroy(graph));
             }
+        }
+    }
+}
+
+TEST_CASE(
+    "Scaled MXFP8 and Q8 shared projections preserve the residual across live-prefix replays") {
+    DeviceContext ctx(0);
+    const int dev     = ctx.device_id();
+    const auto exec   = ctx.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    constexpr int H = 512, I = 128, E = 2, K = 1, Shared = 1024, Period = 2;
+    constexpr auto q      = QType::NVFP4_MUL;
+    constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
+    constexpr MoeActivationSpec act{MoeActivationKind::ClampedSwiGlu, 10.F};
+    auto gu = DeviceSyntheticBank::create(ctx, q, layout, E, 2 * I, H, 9750, 0.1F);
+    auto dn = DeviceSyntheticBank::create(ctx, q, layout, E, H, I, 9751, 0.1F);
+    MoeExpertsView experts{{gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, dev},
+                           {}};
+    const HostMoeBankRef bank{&gu.host.parent, &dn.host.parent, nullptr, E};
+    for (auto mx : {QType::MXFP8, QType::Q8_G32_FP16}) {
+        const bool is_mx      = mx == QType::MXFP8;
+        const auto scales     = is_mx ? QuantLayout::RowGroupScale : QuantLayout::RowSplit;
+        const auto activation = is_mx ? ActivationPolicy::AllowA8 : ActivationPolicy::A16Only;
+        INFO("shared type=" << static_cast<int>(mx));
+        auto sg = DeviceSyntheticBank::create(ctx, mx, scales, 1, 2 * Shared, H, 9752, 0.12F);
+        auto sd = DeviceSyntheticBank::create(ctx, mx, scales, 1, H, Shared, 9753, 0.12F);
+        SharedExpertSpec shared{SharedExpertKind::Scaled,
+                                {H, Shared, mx, mx, scales, scales, activation, activation, act}};
+        for (const auto& [tokens, policy, separate] :
+             {std::tuple{3, ActivationPolicy::A16Only, false},
+              {7, ActivationPolicy::A16Only, true},
+              {13, ActivationPolicy::A16Only, true},
+              {65, ActivationPolicy::AllowA4, false},
+              {257, ActivationPolicy::A16Only, false},
+              {385, ActivationPolicy::A16Only, true},
+              {512, ActivationPolicy::A16Only, false}}) {
+            CAPTURE(tokens);
+            CAPTURE(separate);
+            const RoutedMoeSpec spec{{H, I, q, q, layout, layout, policy, policy, act}, E, K};
+            constexpr auto add = MoeEpilogue::AddResidual;
+            const auto bytes   = routed_moe_workspace_capacity_bytes(
+                spec, shared, ExpertSubsetKind::All, DType::BF16, add, 1, tokens);
+            test_util::CanaryDeviceBuffer arena(dev, bytes), output(dev, tokens * H * 2);
+            WorkspaceArena ws(arena.span());
+            DeviceBuffer dx(dev, tokens * H * 2), dr(dev, tokens * H * 2), di(dev, tokens * 4),
+                dc(dev, tokens * 4), dw(dev, tokens * 4), limit(dev, 4);
+            std::vector<std::uint16_t> x(tokens * H), res(tokens * H);
+            std::vector<int> ids(tokens);
+            std::vector<float> w(tokens, 0.75F), coeff(tokens);
+            std::vector<double> residual(Period * H);
+            for (int t = 0; t < tokens; ++t) {
+                ids[t]   = t % Period;
+                coeff[t] = t % Period ? 0.8125F : 0.25F;
+                for (int h = 0; h < H; ++h) {
+                    int j = t * H + h, k = j % (Period * H);
+                    x[j]   = float_to_bf16_bits_rn(test_util::uniform_f32(k, 9754, -0.8F, 0.8F));
+                    res[j] = float_to_bf16_bits_rn(test_util::uniform_f32(k, 9755, -0.1F, 0.1F));
+                    residual[k] = bf16_bits_to_float(res[j]);
+                }
+            }
+            dx.copy_from_host(x.data(), dx.size());
+            dr.copy_from_host(res.data(), dr.size());
+            di.copy_from_host(ids.data(), di.size());
+            dw.copy_from_host(w.data(), dw.size());
+            dc.copy_from_host(coeff.data(), dc.size());
+            const auto input    = make_dev_tensor(dx, DType::BF16, {H, tokens});
+            const auto original = make_dev_tensor(dr, DType::BF16, {H, tokens});
+            Tensor out(output.span(), DType::BF16, {H, tokens});
+            ExpertRoutes routes{make_dev_tensor(di, DType::I32, {K, tokens}),
+                                make_dev_tensor(dw, DType::FP32, {K, tokens})};
+            SharedExpertTerm term{shared.kind,
+                                  {sg.dev_single_weight, sd.dev_single_weight},
+                                  make_dev_tensor(dc, DType::FP32, {tokens}),
+                                  activation,
+                                  activation};
+            MoeExecOptions opts{};
+            if (is_mx) opts.validity.active_limit = make_dev_tensor(limit, DType::I32, {1});
+            opts.aux_residual = separate ? &original : nullptr;
+            HostSharedExpertRef sh{shared.kind, &sg.host.parent, &sd.host.parent, coeff.data(),
+                                   act};
+            std::vector<double> ref;
+            reference_routed_moe_f64(x.data(), Period, spec, bank, ids.data(), w.data(),
+                                     ExpertSubsetKind::All, nullptr, sh, add, residual.data(),
+                                     nullptr, 1, Period, 0, ref);
+            cudaGraph_t graph{};
+            cudaGraphExec_t replay{};
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            routed_moe(input, spec, experts, routes, {}, term, add, out, ws, exec, opts);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+            for (int live : {tokens, tokens - 1, 0}) {
+                if (!is_mx && live != tokens) break;
+                CAPTURE(live);
+                limit.copy_from_host(&live, 4);
+                test_poison::poison_u8_ff(arena.span(), stream);
+                if (separate)
+                    test_poison::poison_bf16_qnan(output.span(), stream);
+                else
+                    CUDA_CHECK(cudaMemcpyAsync(out.data, dr.data(), dr.size(),
+                                               cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaGraphLaunch(replay, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CHECK(arena.verify_guards());
+                CHECK(output.verify_guards());
+                std::vector<std::uint16_t> got(tokens * H);
+                CUDA_CHECK(cudaMemcpy(got.data(), out.data, dr.size(), cudaMemcpyDeviceToHost));
+                CHECK(std::equal(got.begin() + live * H, got.end(), res.begin() + live * H));
+                if (live) {
+                    got.resize(live * H);
+                    std::vector<double> expected(live * H);
+                    for (int j = 0; j < live * H; ++j) expected[j] = ref[j % (Period * H)];
+                    const auto m = compare_f64_vs_bf16(expected, got);
+                    CHECK(m.nonfinite == 0);
+                    CHECK(m.cosine >
+                          (policy == ActivationPolicy::AllowA4 ? 0.98 : (is_mx ? 0.996 : 0.9995)));
+                    CHECK(m.rel_l2 < (policy == ActivationPolicy::AllowA4
+                                          ? nvfp4_a4_l2_limit(tokens)
+                                          : (is_mx ? 0.08 : 0.015)));
+                }
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(replay));
+            CUDA_CHECK(cudaGraphDestroy(graph));
         }
     }
 }

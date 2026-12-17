@@ -350,6 +350,15 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
     run_fp8_case(ctx, 384, 384, 4, 2, 128, QType::MXFP8, QuantLayout::RowGroupScale,
                  {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
                  MoeEpilogue::Write, DType::BF16, false, false, false, 605);
+    for (int tokens : {3, 129}) {
+        run_fp8_case(ctx, 128, 128, 4, 1, tokens, QType::MXFP8, QuantLayout::RowGroupScale,
+                     {MoeActivationKind::ClampedSwiGlu, 10.0F}, ExpertSubsetKind::All,
+                     MoeEpilogue::Write, DType::BF16, true, false, tokens > 7, 607, tokens > 7);
+    }
+    run_fp8_case(ctx, 256, 128, 4, 1, 129, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                 QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+                 ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false, true,
+                 606, true);
     run_fp8_case(ctx, 256, 128, 4, 2, 128, QType::FP8_E4M3FN_BLOCK128X128_BF16,
                  QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 7.0F},
                  ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false, false, 602);

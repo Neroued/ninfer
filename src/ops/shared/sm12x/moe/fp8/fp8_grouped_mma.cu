@@ -1347,6 +1347,8 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
     }
 
     if (use_atomic) {
+        // With deferred shared down, the caller consumes the FP32 sum.
+        if (!out) { return; }
         launch_finalize_routed_sum(scratch.routed_sum, shared_out, shared_coeff, residual, out,
                                    out_dtype, epilogue, validity, H, tokens, stream);
     } else {

@@ -10,6 +10,7 @@ set(NINFER_SM12X_MOE_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/nvfp4/nvfp4_grouped_mma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/nvfp4/nvfp4_tma_mma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/shared_block_a16.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/shared_mxfp8.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/fp8_decode.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/fp8_grouped_mma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/fp8_tma_mma.cu"

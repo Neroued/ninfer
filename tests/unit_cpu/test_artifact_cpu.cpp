@@ -240,3 +240,78 @@ TEST_CASE("ShardingAdapter compiles RowSharded, ColSharded, Expert, Ix30, and Om
     CHECK(m0.stats().host_capacity_bytes == 0);
     CHECK(m0.stats().device_capacity_bytes == 0);
 }
+
+TEST_CASE("MaterializationPlan reserves alignment padding for >256B device tensors") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("ninfer_device_align_test_" + std::to_string(static_cast<long>(::getpid())));
+    std::filesystem::create_directories(dir);
+    struct Guard {
+        std::filesystem::path p;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } guard{dir};
+
+    const auto entry = dir / "paged.ninfer";
+    const std::array<std::uint64_t, 2> q8_shape{4, 128};
+    const auto q8_geom = ninfer::weight_geometry(ninfer::QType::Q8_G32_FP16,
+                                                 ninfer::QuantLayout::RowPagedG32_4K, q8_shape);
+    REQUIRE(q8_geom.alignment == 4096U);
+    const std::array<std::uint64_t, 2> bf16_shape{8, 16};
+    const auto bf16_geom = ninfer::weight_geometry(ninfer::QType::BF16,
+                                                   ninfer::QuantLayout::Contiguous, bf16_shape);
+    REQUIRE(bf16_geom.alignment == 256U);
+
+    const std::uint64_t off0 = 0;
+    const std::uint64_t off1 = ninfer::artifact::align_up(off0 + bf16_geom.bytes, 4096, "off1");
+    const std::uint64_t payload_total =
+        ninfer::artifact::align_up(off1 + q8_geom.bytes, 4096, "total");
+
+    std::string json = "{";
+    json += R"("files":[{"path":null,"payload_bytes":)" + std::to_string(payload_total) + "}],";
+    json += R"("objects":[)";
+    json += R"({"id":"w/bf16","kind":"tensor","shape":[8,16],"format":"bf16","layout":"contiguous_le_v1","offset":)" +
+            std::to_string(off0) + R"(,"bytes":)" + std::to_string(bf16_geom.bytes) + "},";
+    json += R"({"id":"w/q8","kind":"tensor","shape":[4,128],"format":"q8_g32_fp16","layout":"row_paged_g32_4k_v1","offset":)" +
+            std::to_string(off1) + R"(,"bytes":)" + std::to_string(q8_geom.bytes) + "}";
+    json += "],";
+    json += R"("components":{"text":{"config":{},"resources":{}}},)";
+    json += R"("bindings":{"bf16":{"object":"w/bf16"},"q8":{"object":"w/q8"}},)";
+    json += R"("uses":[],)";
+    json += R"("metadata":{"name":"align-test"})";
+    json += "}";
+
+    std::array<std::byte, 32> header{};
+    std::copy(ninfer::artifact::kEntryMagic.begin(), ninfer::artifact::kEntryMagic.end(),
+              header.begin());
+    write_u64_le(header.data() + 8, json.size());
+    for (std::size_t i = 0; i < 16; ++i) { header[16 + i] = static_cast<std::byte>(0xb0u + i); }
+    const auto payload_start =
+        ninfer::artifact::align_up(32 + json.size(), ninfer::artifact::kPayloadAlignment, "ps");
+    std::vector<std::byte> buf(static_cast<std::size_t>(payload_start + payload_total),
+                               std::byte{0});
+    std::memcpy(buf.data(), header.data(), header.size());
+    std::memcpy(buf.data() + 32, json.data(), json.size());
+    std::ofstream ofs(entry, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    ofs.close();
+
+    ninfer::artifact::Reader reader(entry);
+    const auto bf16_obj = reader.directory().bindings.at("bf16").parts.at(0).object;
+    const auto q8_obj   = reader.directory().bindings.at("q8").parts.at(0).object;
+
+    // 256B-aligned device tensor needs no extra base padding.
+    const std::array<ninfer::artifact::PlacementRequest, 1> r256{
+        ninfer::artifact::PlacementRequest{bf16_obj, ninfer::MemoryKind::Device, 0}};
+    const auto p256 = ninfer::artifact::plan_materialization(reader, r256);
+    CHECK(p256.device_alignment == 256U);
+    CHECK(p256.device_capacity_bytes == bf16_geom.bytes);
+
+    // 4096B-aligned device tensor reserves align - 1 bytes to guarantee 4 KiB base alignment.
+    const std::array<ninfer::artifact::PlacementRequest, 1> r4k{
+        ninfer::artifact::PlacementRequest{q8_obj, ninfer::MemoryKind::Device, 0}};
+    const auto p4k = ninfer::artifact::plan_materialization(reader, r4k);
+    CHECK(p4k.device_alignment == 4096U);
+    CHECK(p4k.device_capacity_bytes == q8_geom.bytes + 4095U);
+}

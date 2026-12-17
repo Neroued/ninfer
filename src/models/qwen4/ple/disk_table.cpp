@@ -1,6 +1,7 @@
 #include "qwen4/ple/disk_table.h"
 
 #include "ninfer/core/buffer.h"
+#include "ninfer/core/q8_row.h"
 #include "ninfer/core/read_queue.h"
 #include "qwen4/ple/host_table.h"
 
@@ -278,9 +279,13 @@ struct DiskTable::Impl {
             if (cancelled.load(std::memory_order_relaxed)) return;
             if (shard_ids[i] == UINT32_MAX) continue;
             std::memcpy(scratch.data(), bytes.data() + i * stride, encoded_bytes);
-            detail::decode_row(params.format, scratch, nullptr,
-                               luts.empty() ? nullptr : &luts[shard_ids[i]],
-                               output.subspan(i * width, width));
+            if (params.format == QType::Q8_G32_FP16) {
+                decode_q8_g32_row(scratch, output.subspan(i * width, width));
+            } else {
+                detail::decode_row(params.format, scratch, nullptr,
+                                   luts.empty() ? nullptr : &luts[shard_ids[i]],
+                                   output.subspan(i * width, width));
+            }
         }
     }
 };

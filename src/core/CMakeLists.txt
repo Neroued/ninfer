@@ -26,6 +26,7 @@ add_library(ninfer_weight_meta STATIC
   weight_view.cpp
   weight_bank.cpp
   nf4.cpp
+  q8_row.cpp
   execution_arena.cpp
   memory_planner.cpp
   buffer.cpp

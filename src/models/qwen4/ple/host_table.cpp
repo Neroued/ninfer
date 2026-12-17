@@ -1,6 +1,7 @@
 #include "qwen4/ple/host_table.h"
 
 #include "ninfer/core/buffer.h"
+#include "ninfer/core/q8_row.h"
 #include "ninfer/hash.h"
 
 #include <algorithm>
@@ -123,6 +124,25 @@ struct RightsMessage {
     }
 };
 
+void validate_q8_shard_scales(const LookupParameters& params, const TableShardMeta& shard,
+                              const std::byte* shard_base) {
+    const auto& g = shard.geometry;
+    for (std::uint32_t r = 0; r < shard.rows; ++r) {
+        const std::byte* scales = nullptr;
+        if (g.rows_per_page) {
+            scales = shard_base + weight_paged_row_offset(g, r) + params.row_width;
+        } else if (g.layout == QuantLayout::RowSplit) {
+            scales = shard_base + g.scale_offset +
+                     static_cast<std::size_t>(r) * g.scale_row_bytes;
+        } else {
+            throw std::invalid_argument("unsupported Q8_G32_FP16 PLE layout");
+        }
+        if (!validate_q8_g32_scales(scales, params.row_width)) {
+            throw std::invalid_argument("Host PLE Q8_G32_FP16 table contains non-finite scale");
+        }
+    }
+}
+
 void load_table(const artifact::Reader& reader, const LookupParameters& params, std::byte* base) {
     // Include the per-shard LUTs in the same immutable node allocation as the encoded shards.
     if (params.format == QType::NF4_G16_E4M3FN) {
@@ -135,6 +155,9 @@ void load_table(const artifact::Reader& reader, const LookupParameters& params, 
     for (const auto& shard : params.shards) {
         reader.read_into(reader.directory().tensor(shard.object).offset,
                          {base, shard.geometry.bytes});
+        if (params.format == QType::Q8_G32_FP16) {
+            validate_q8_shard_scales(params, shard, base);
+        }
         base += shard.geometry.bytes;
     }
 }
@@ -224,17 +247,10 @@ void decode_row(QType format, std::span<const std::byte> encoded, const std::byt
     } else if (format == QType::BF16) {
         std::memcpy(output.data(), encoded.data(), output.size_bytes());
     } else if (format == QType::Q8_G32_FP16) {
-        const auto* scales = split_scales ? split_scales : encoded.data() + output.size();
-        for (std::size_t i = 0; i < output.size(); i += 32) {
-            _Float16 half;
-            std::memcpy(&half, scales + i / 32 * sizeof(half), sizeof(half));
-            const auto scale = static_cast<float>(half);
-            for (std::size_t j = i; j < i + 32; ++j) {
-                const float value = std::bit_cast<std::int8_t>(encoded[j]) * scale;
-                const auto bits   = std::bit_cast<std::uint32_t>(value);
-                output[j] =
-                    static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
-            }
+        if (split_scales) {
+            decode_q8_g32_row_validated(encoded.data(), split_scales, output);
+        } else {
+            decode_q8_g32_row_validated(encoded, output);
         }
     } else {
         throw std::invalid_argument("invalid PLE row format");

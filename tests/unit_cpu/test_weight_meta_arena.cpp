@@ -8,6 +8,7 @@
 #include "ninfer/core/file.h"
 #include "ninfer/core/layout.h"
 #include "ninfer/core/nf4.h"
+#include "ninfer/core/q8_row.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/core/weight_view.h"
@@ -1035,4 +1036,73 @@ TEST_CASE("Vision preparation charges shared live bytes and stops before acquiri
     second.host_guard.reset();
     CHECK(shared.used_bytes() == 0U);
     CHECK(store.size() == 0U);
+}
+
+TEST_CASE("L0 q8_row: SIMD Q8_G32_FP16 decode matches IEEE-754 RNE and rejects non-finite scales") {
+    auto fp16_to_f32_ref = [](std::uint16_t bits) -> float {
+        const std::uint32_t sign = (std::uint32_t{bits} >> 15) & 1U;
+        const std::uint32_t exp  = (std::uint32_t{bits} >> 10) & 0x1fU;
+        const std::uint32_t frac = std::uint32_t{bits} & 0x3ffU;
+        if (exp == 0U) {
+            if (frac == 0U) { return std::bit_cast<float>(sign << 31); }
+            const float mag = std::ldexp(static_cast<float>(frac), -24);
+            return sign ? -mag : mag;
+        }
+        return std::bit_cast<float>((sign << 31) | ((exp + 112U) << 23) | (frac << 13));
+    };
+    auto f32_to_bf16_rne_ref = [](float v) -> std::uint16_t {
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+        return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
+    };
+
+    const std::array<std::uint16_t, 8> test_scales{
+        0x3c00U, // +1.0
+        0xbc00U, // -1.0
+        0x0000U, // +0.0
+        0x8000U, // -0.0
+        0x0001U, // smallest subnormal
+        0x03ffU, // largest subnormal
+        0x3555U, // ~1/3 (exercises RNE ties)
+        0x5b80U, // large normal
+    };
+
+    for (const std::size_t width : {std::size_t{32}, std::size_t{64}, std::size_t{128}, std::size_t{256}}) {
+        const std::size_t groups = width / 32U;
+        std::vector<std::byte> encoded(width + groups * 2U);
+        std::vector<std::byte> split_scales(groups * 2U);
+        std::vector<std::uint16_t> expected(width);
+
+        for (std::size_t g = 0; g < groups; ++g) {
+            const std::uint16_t sw = test_scales[g % test_scales.size()];
+            std::memcpy(encoded.data() + width + g * 2U, &sw, 2U);
+            std::memcpy(split_scales.data() + g * 2U, &sw, 2U);
+            const float sf = fp16_to_f32_ref(sw);
+            for (std::size_t j = 0; j < 32U; ++j) {
+                const auto code = static_cast<std::int8_t>(static_cast<int>((g * 37U + j * 9U) % 255U) - 127);
+                encoded[g * 32U + j] = static_cast<std::byte>(code);
+                expected[g * 32U + j] = f32_to_bf16_rne_ref(static_cast<float>(code) * sf);
+            }
+        }
+
+        CHECK(validate_q8_g32_row(encoded, width));
+        std::vector<std::uint16_t> got_aos(width, 0xdeadU);
+        decode_q8_g32_row(encoded, got_aos);
+        CHECK(got_aos == expected);
+
+        std::vector<std::uint16_t> got_split(width, 0xbeefU);
+        decode_q8_g32_row_validated(encoded.data(), split_scales.data(), got_split);
+        CHECK(got_split == expected);
+    }
+
+    // Reject non-finite FP16 scales (+Inf, -Inf, qNaN) and invalid geometries.
+    for (const std::uint16_t bad : {std::uint16_t{0x7c00U}, std::uint16_t{0xfc00U}, std::uint16_t{0x7e00U}}) {
+        std::vector<std::byte> bad_row(128U + 8U, std::byte{0});
+        std::memcpy(bad_row.data() + 128U + 2U, &bad, 2U);
+        CHECK_FALSE(validate_q8_g32_row(bad_row, 128U));
+        std::vector<std::uint16_t> out(128U, 0x1234U);
+        CHECK_THROWS_AS(decode_q8_g32_row(bad_row, out), std::invalid_argument);
+        CHECK(out[0] == 0x1234U);
+    }
+    CHECK_FALSE(validate_q8_g32_row({}, 0U));
+    CHECK_FALSE(validate_q8_g32_row(std::vector<std::byte>(18U), 16U));
 }

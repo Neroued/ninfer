@@ -304,7 +304,8 @@ struct VisionItemStore::State {
 VisionItemStore::VisionItemStore() : state_(std::make_shared<State>()) {}
 
 std::shared_ptr<void> VisionItemStore::insert_batch(std::vector<VisionHostEntry> entries,
-                                                    std::vector<std::uint64_t>& handles) {
+                                                    std::vector<std::uint64_t>& handles,
+                                                    std::span<const std::uint64_t> assigned) {
     struct Guard {
         std::shared_ptr<State> state;
         std::vector<std::uint64_t> ids;
@@ -320,8 +321,9 @@ std::shared_ptr<void> VisionItemStore::insert_batch(std::vector<VisionHostEntry>
     guard->ids.reserve(entries.size());
     std::lock_guard lock(state_->mutex);
     for (auto& entry : entries) {
-        const auto id = state_->next++;
-        state_->entries.emplace(id, std::make_shared<const VisionHostEntry>(std::move(entry)));
+        const auto id = assigned.empty() ? state_->next++ : assigned[guard->ids.size()];
+        if (!id || !state_->entries.emplace(id, std::make_shared<const VisionHostEntry>(std::move(entry))).second)
+            throw std::invalid_argument("Duplicate or invalid remote vision handle");
         guard->ids.push_back(id);
     }
     handles = guard->ids;
@@ -378,6 +380,82 @@ void VisionPreprocessor::materialize_slices(std::span<const model::MultimodalSli
 void VisionPreprocessor::release_slices(std::span<const model::MultimodalSliceRef> slices) {
     for (const auto& slice : slices)
         if (auto entry = store_.find(slice.media_handle)) entry->release_unit(slice.temporal_index);
+}
+
+VisionHostEntry
+VisionPreprocessor::make_entry(std::shared_ptr<const media::CompressedMedia> snapshot,
+                               std::shared_ptr<const InspectedMediaMeta> meta) const {
+    const auto count = meta->layout.grid.temporal;
+    return VisionHostEntry(count, [snapshot = std::move(snapshot), meta = std::move(meta),
+                                   cache = cache_, config = config_, options = options_,
+                                   hash = options_hash_](std::uint32_t begin, std::uint32_t end,
+                                                         const std::function<bool()>& cancelled) {
+        media::decode::Policy policy;
+        if (cancelled)
+            policy.checkpoint = [&] {
+                if (cancelled()) throw Cancelled{};
+            };
+        return cache->get_units({snapshot->content_hash, meta->layout.modality, hash}, begin, end,
+                                [&](auto first, auto last) {
+                                    std::vector<PreparedVisionItem> units;
+                                    units.reserve(last - first);
+                                    if (meta->layout.modality == MediaModality::Image)
+                                        units.push_back(preprocess_image_bytes(
+                                            snapshot->bytes, config, options, policy));
+                                    else
+                                        stream_video_units(snapshot->bytes, config, *meta, first,
+                                                           last, policy,
+                                                           [&](PreparedVisionItem unit) {
+                                                               units.push_back(std::move(unit));
+                                                           });
+                                    return units;
+                                });
+    });
+}
+
+std::shared_ptr<void> VisionPreprocessor::register_remote(const model::VisionRegistration& reg) {
+    std::vector<VisionHostEntry> entries;
+    std::vector<PreparedVisionItem> grids;
+    std::vector<MediaTokenRun> runs;
+    std::vector<std::uint64_t> ids;
+    std::size_t cursor = 0;
+    for (const auto& d : reg.items) {
+        if (!d.snapshot || d.snapshot->content_hash != d.content_hash ||
+            d.options_hash != options_hash_)
+            throw std::invalid_argument(
+                "Inconsistent remote media snapshot or preprocessing options");
+        auto meta  = std::make_shared<InspectedMediaMeta>();
+        auto& item = meta->layout;
+        if (d.video) {
+            meta->video     = d.video->info;
+            item.modality   = MediaModality::Video;
+            item.timestamps = d.video->timestamps;
+        }
+        const auto count = d.video ? item.timestamps.size() : 1U;
+        for (std::size_t t = 0; t < count; ++t) {
+            const auto& slice = reg.slices.at(cursor++);
+            if (slice.media_handle != d.media_handle || slice.temporal_index != t ||
+                (t && (slice.grid_h != std::uint32_t(item.grid.height) ||
+                       slice.grid_w != std::uint32_t(item.grid.width))))
+                throw std::invalid_argument("Inconsistent remote media slices");
+            item.grid = {int(count), int(slice.grid_h), int(slice.grid_w)};
+            item.feature_count += slice.token_count;
+            runs.push_back({slice.token_position, slice.token_count,
+                            static_cast<std::uint32_t>(grids.size()), slice.temporal_index});
+        }
+        item.patch_count        = item.grid.total_patches();
+        item.features_per_patch = config_.patch_width();
+        grids.push_back(item);
+        ids.push_back(d.media_handle);
+        entries.push_back(make_entry(d.snapshot, std::move(meta)));
+    }
+    if (cursor != reg.slices.size()) throw std::invalid_argument("Unbound remote media slices");
+    auto& coords           = entries.emplace_back();
+    coords.seq_len         = reg.seq_len;
+    coords.mrope_positions = compute_mrope_positions(reg.seq_len, grids, runs, config_).positions;
+    ids.push_back(reg.mrope_handle);
+    std::vector<std::uint64_t> handles;
+    return store_.insert_batch(std::move(entries), handles, ids);
 }
 
 model::MultimodalExpandResult
@@ -442,32 +520,7 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
     std::vector<VisionHostEntry> entries;
     entries.reserve(pads.size() + 1);
     for (std::size_t i = 0; i < items.size(); ++i) {
-        const auto count = items[i]->layout.grid.temporal;
-        entries.emplace_back(count, [snapshot = std::move(snapshots[i]), meta = std::move(items[i]),
-                                     cache = cache_, config = config_, options = options_,
-                                     hash = options_hash_](std::uint32_t begin, std::uint32_t end,
-                                                           const std::function<bool()>& cancelled) {
-            media::decode::Policy policy;
-            if (cancelled)
-                policy.checkpoint = [&] {
-                    if (cancelled()) throw Cancelled{};
-                };
-            return cache->get_units({snapshot->content_hash, meta->layout.modality, hash}, begin,
-                                    end, [&](auto first, auto last) {
-                                        std::vector<PreparedVisionItem> units;
-                                        units.reserve(last - first);
-                                        if (meta->layout.modality == MediaModality::Image)
-                                            units.push_back(preprocess_image_bytes(
-                                                snapshot->bytes, config, options, policy));
-                                        else
-                                            stream_video_units(snapshot->bytes, config, *meta,
-                                                               first, last, policy,
-                                                               [&](PreparedVisionItem unit) {
-                                                                   units.push_back(std::move(unit));
-                                                               });
-                                        return units;
-                                    });
-        });
+        entries.push_back(make_entry(snapshots[i], items[i]));
     }
     auto& coords           = entries.emplace_back();
     coords.mrope_positions = std::move(mrope.positions);
@@ -479,6 +532,23 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
     for (std::size_t i = 0; i < runs.size(); ++i)
         result.slices[i].media_handle = handles[runs[i].item_index];
     result.mrope.host_positions_handle = handles.back();
+    if (input.export_media) {
+        auto reg = std::make_shared<model::VisionRegistration>();
+        reg->seq_len = static_cast<std::uint32_t>(tokens.size());
+        reg->mrope_handle = handles.back();
+        reg->slices = result.slices;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            auto& d = reg->items.emplace_back();
+            d.media_handle = handles[i];
+            d.snapshot = std::move(snapshots[i]);
+            d.content_hash = d.snapshot->content_hash;
+            d.options_hash = options_hash_;
+            if (items[i]->layout.modality == MediaModality::Video)
+                d.video = std::make_shared<const model::RemoteMediaDescriptor::Video>(
+                    items[i]->video, items[i]->layout.timestamps);
+        }
+        result.registration = std::move(reg);
+    }
     return result;
 }
 

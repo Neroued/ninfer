@@ -2,6 +2,8 @@
 
 #include "ninfer/context/types.h"
 #include "ninfer/media_placeholder.h"
+#include "ninfer/media/acquire.h"
+#include "ninfer/media/decode.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/text/byte_span.h"
 #include "ninfer/types.h"
@@ -35,6 +37,26 @@ struct MultimodalExpandInput {
     // Tokenization cuts in the original rendered prompt, before media expansion.
     std::span<const std::size_t> segment_boundaries{};
     bool count_only = false;
+    bool export_media = false;
+};
+
+// Immutable source bytes and inspection results. Grid geometry travels in the slices.
+struct RemoteMediaDescriptor {
+    std::uint64_t media_handle = 0;
+    Hash128 content_hash{}, options_hash{};
+    std::shared_ptr<const media::CompressedMedia> snapshot;
+    struct Video {
+        media::decode::VideoInfo info;
+        std::vector<double> timestamps;
+    };
+    std::shared_ptr<const Video> video; // Null for images
+};
+
+struct VisionRegistration {
+    std::uint32_t seq_len = 0;
+    std::uint64_t mrope_handle = 0;
+    std::vector<MultimodalSliceRef> slices;
+    std::vector<RemoteMediaDescriptor> items;
 };
 
 struct MultimodalExpandResult {
@@ -43,6 +65,7 @@ struct MultimodalExpandResult {
     std::vector<MultimodalSliceRef> slices;
     std::vector<std::uint32_t> semantic_token_boundaries;
     MRopeDelta mrope{};
+    std::shared_ptr<const VisionRegistration> registration;
     // Opaque RAII lifetime guard releasing model-private host vision/M-RoPE entries when dropped.
     std::shared_ptr<void> host_guard{};
 };
@@ -63,6 +86,10 @@ public:
 class MultimodalPreprocessor : public VisionMaterializer {
 public:
     virtual ~MultimodalPreprocessor() = default;
+
+    // The returned guard owns all producer-side handles until the request is dropped.
+    [[nodiscard]] virtual std::shared_ptr<void>
+    register_remote(const VisionRegistration& registration) = 0;
 
     [[nodiscard]] virtual MultimodalExpandResult
     expand(const MultimodalExpandInput& input) = 0;

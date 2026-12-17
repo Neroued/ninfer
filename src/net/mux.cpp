@@ -392,6 +392,10 @@ std::uint32_t MuxSession::allocate_stream_id() noexcept {
     }
 }
 
+void MuxSession::post(std::function<void()> task) {
+    asio::post(impl_->core->strand, std::move(task));
+}
+
 bool MuxSession::send_frame(MuxFrame frame) {
     auto& core = *impl_->core;
     if (!core.alive.load(std::memory_order_acquire)) return false;

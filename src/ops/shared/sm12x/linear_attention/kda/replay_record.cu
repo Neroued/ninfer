@@ -16,6 +16,119 @@
 namespace ninfer::ops::sm12x::linear_attn {
 namespace {
 
+// Produce each normalized key, query and gate once per CTA. A warp owns a
+// token during preparation and a stripe of value rows during recurrence.
+template <int Rows, class StateT>
+__global__ __launch_bounds__(128, 2) void kda_record_four_kernel(
+    const __grid_constant__ KdaKernelArgs a, __nv_bfloat16* keys, float* deltas, float* alphas,
+    common::FastDivisorU31 group, int batch_begin) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int head = blockIdx.x, tile = blockIdx.z;
+    const int b      = batch_begin + blockIdx.y;
+    const int qh     = group.divide(head);
+    const int dk     = lane * 4;
+    const int dv     = (tile * 4 + warp) * Rows;
+    const auto first = std::int64_t(b) * a.width;
+    const int valid  = a.valid_columns ? a.valid_columns[b] : a.width;
+    auto* out        = static_cast<__nv_bfloat16*>(a.out);
+    if (lane < Rows) {
+        for (int t = valid; t < a.width; ++t) {
+            out[((first + t) * a.value_heads + head) * 128 + dv + lane] = __float2bfloat16(0.F);
+        }
+    }
+    if (!valid) { return; }
+
+    float state[Rows][4]{};
+    if (is_valid_state_offset(a.src_offsets[b])) {
+        const auto* src = reinterpret_cast<const StateT*>(
+            static_cast<const std::byte*>(a.state_in) + a.src_offsets[b]);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            load_state_4<StateLoadPolicy::Cached>(state[r], src + (head * 128 + dv + r) * 128 + dk);
+        }
+    }
+    __shared__ float4 key[4][32], query[4][32], decay[4][32];
+    __shared__ float values[4][128], beta[4];
+    const float scale = expf(a.a_log[head]);
+    const auto bias   = common::load_vec<float4>(a.dt_bias + head * 128 + dk);
+    const float db[]{bias.x, bias.y, bias.z, bias.w};
+    auto normalized = [&](const void* ptr, std::int64_t index) {
+        float x[4];
+        common::load_bf16x4(x, static_cast<const __nv_bfloat16*>(ptr) + index);
+        const float sq  = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+        const float inv = rsqrtf(common::warp_sum(sq) + common::kLinearQkL2NormEps);
+        return make_float4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
+    };
+    for (int base = 0; base < valid; base += 4) {
+        if (base + warp < valid) {
+            const auto tc = first + base + warp;
+            const auto qo = (tc * a.qk_heads + qh) * 128 + dk;
+            const auto vo = (tc * a.value_heads + head) * 128 + dk;
+            float gate[4], value[4];
+            common::load_bf16x4(gate, static_cast<const __nv_bfloat16*>(a.g) + vo);
+            common::load_bf16x4(value, static_cast<const __nv_bfloat16*>(a.v) + vo);
+            key[warp][lane]   = normalized(a.k, qo);
+            query[warp][lane] = normalized(a.q, qo);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                gate[j] =
+                    common::exp2_approx_ftz(a.lower_bound * common::kLog2E *
+                                            common::sigmoid_approx(scale * (gate[j] + db[j])));
+            }
+            decay[warp][lane] = make_float4(gate[0], gate[1], gate[2], gate[3]);
+            common::store_vec(values[warp] + dk,
+                              make_float4(value[0], value[1], value[2], value[3]));
+            if (tile == 0) {
+                common::store_vec(alphas + vo, decay[warp][lane]);
+                if (head == 0 || group.divide(head - 1) != qh) {
+                    common::store_vec(keys + qo, common::load_vec<uint2>(
+                                                     static_cast<const __nv_bfloat16*>(a.k) + qo));
+                }
+            }
+            if (lane == 0) {
+                beta[warp] = common::sigmoid_approx(__bfloat162float(
+                    static_cast<const __nv_bfloat16*>(a.beta)[tc * a.value_heads + head]));
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (base + t >= valid) { break; }
+            const auto k = key[t][lane], q = query[t][lane], g = decay[t][lane];
+            const float kv[]{k.x, k.y, k.z, k.w}, qv[]{q.x, q.y, q.z, q.w},
+                gv[]{g.x, g.y, g.z, g.w};
+            float delta = 0.F, output = 0.F;
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float pred = 0.F;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    state[r][j] *= gv[j];
+                    pred = fmaf(state[r][j], kv[j], pred);
+                }
+                const float d = beta[t] * (values[t][dv + r] - common::warp_sum(pred));
+                float readout = 0.F;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    state[r][j] = fmaf(d, kv[j], state[r][j]);
+                    readout     = fmaf(state[r][j], qv[j], readout);
+                }
+                readout = common::warp_sum(readout);
+                if (r == lane) {
+                    delta  = d;
+                    output = readout;
+                }
+            }
+            if (lane < Rows) {
+                const auto idx = ((first + base + t) * a.value_heads + head) * 128 + dv + lane;
+                deltas[idx]    = delta;
+                out[idx]       = __float2bfloat16(output * a.scale);
+            }
+        }
+        if (base + 4 < valid) { __syncthreads(); }
+    }
+}
+
 inline constexpr int kRecWinCap = 16;
 
 template <int BlockDv, int Cap>
@@ -281,6 +394,36 @@ void launch_kda_replay_record(const KdaKernelArgs& args, void* key_record, float
     const bool narrow = (total_heads * 8 < static_cast<std::int64_t>(policy.hw.sm_count) * 3);
     const auto qk_div = common::FastDivisorU31::make(static_cast<std::uint32_t>(args.qk_heads));
     const int group   = args.value_heads / args.qk_heads;
+
+    if (policy.hw.sm_count <= 64 && args.normalize_qk && args.width >= 2 &&
+        (args.width <= 4 || args.value_heads <= 32 || (args.width <= 8 && total_heads <= 256))) {
+        const auto div = common::FastDivisorU31::make(static_cast<std::uint32_t>(group));
+        auto launch    = [&]<int Rows, class StateT>() {
+            for (int b0 = 0; b0 < args.batch; b0 += 65535) {
+                const dim3 grid(args.value_heads, std::min(65535, args.batch - b0), 32 / Rows);
+                kda_record_four_kernel<Rows, StateT>
+                    <<<grid, 128, 0, stream>>>(args, static_cast<__nv_bfloat16*>(key_record),
+                                                  delta_record, alpha_record, div, b0);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        };
+        auto dispatch = [&]<int Rows>() {
+            if (args.state_dtype == DType::BF16) {
+                launch.template operator()<Rows, __nv_bfloat16>();
+            } else {
+                launch.template operator()<Rows, float>();
+            }
+        };
+        if (args.value_heads <= 32 && args.batch > 1 && args.width <= 4) {
+            dispatch.template operator()<2>();
+        } else if (args.value_heads <= 32 &&
+                   (args.width >= 12 || (args.batch == 1 && args.width > 4))) {
+            dispatch.template operator()<8>();
+        } else {
+            dispatch.template operator()<4>();
+        }
+        return;
+    }
 
     const auto submit = [&]<int Warps, int RowsPerSub, bool Norm, class StateT>() {
         constexpr int kTiles     = 128 / (Warps * 2 * RowsPerSub);

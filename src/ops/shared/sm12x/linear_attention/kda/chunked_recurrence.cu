@@ -8,6 +8,7 @@
 #include "shared/sm12x/linear_attention/core/state_io.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
+#include <algorithm>
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -70,13 +71,23 @@ __device__ __forceinline__ void load_kda_stage_tma(KdaStage<DV>& stage, std::uin
 }
 
 template <int DV, int Stages, bool Ragged, class StateT>
-__global__ __launch_bounds__((DV / 8 + 1) * 32, (DV >= 64 ? 1 : 2))
-void kda_chunk_recurrence_kernel(
-    const __grid_constant__ KdaKernelArgs args, const KdaChunk* kda_ws,
-    std::int32_t win_chunk_begin, std::int32_t win_chunk_count, std::int32_t win_idx,
-    float* __restrict__ carry_base, const std::int32_t* __restrict__ cu_seqlens,
-    const common::RaggedChunkHeader* ragged_header,
-    const common::RaggedChunkEntry* ragged_entries) {
+__global__ __launch_bounds__(
+    (DV / 8 + 1) * 32,
+    (DV >= 64
+         ? 1
+         : (Stages == 2
+                ? 3
+                : 2))) void kda_chunk_recurrence_kernel(const __grid_constant__ KdaKernelArgs args,
+                                                        const KdaChunk* kda_ws,
+                                                        std::int32_t win_chunk_begin,
+                                                        std::int32_t win_chunk_count,
+                                                        std::int32_t win_idx,
+                                                        float* __restrict__ carry_base,
+                                                        const std::int32_t* __restrict__ cu_seqlens,
+                                                        const common::RaggedChunkHeader*
+                                                            ragged_header,
+                                                        const common::RaggedChunkEntry*
+                                                            ragged_entries) {
     pdl::wait_for_dependencies();
 
     constexpr int kConsumers = DV / 8;
@@ -85,6 +96,9 @@ void kda_chunk_recurrence_kernel(
 
     extern __shared__ __align__(256) unsigned char sm_raw[];
     auto& sm = *reinterpret_cast<KdaRecurrenceShared<DV, Stages>*>(sm_raw);
+    // The pipeline is idle during both transposes. Using all stages avoids
+    // a block-wide rendezvous for each 16-row slice of the state.
+    static_assert(sizeof(sm.stage) >= DV * 132 * sizeof(float));
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -94,8 +108,18 @@ void kda_chunk_recurrence_kernel(
     const int value_start = (static_cast<int>(blockIdx.x) % kStripes) * DV;
 
     const int win_chunk_end = win_chunk_begin + win_chunk_count;
-    const int seg_count     = Ragged ? ragged_header->num_chunked : 1;
-    const int seg_idx       = Ragged ? static_cast<int>(blockIdx.y) : 0;
+    int seg_count = 1, seg_idx = 0;
+    if constexpr (Ragged) {
+        // Every participating segment owns at least one chunk in this
+        // window. Skip the finished prefix and bound the launch by the
+        // number of chunks, including when one sequence spans many windows.
+        if (win_chunk_begin >= ragged_header->total_chunks) { return; }
+        const int n = ragged_header->num_chunked;
+        const int first =
+            win_chunk_begin == 0 ? 0 : find_ragged_chunk_index(ragged_entries, n, win_chunk_begin);
+        seg_idx   = first + static_cast<int>(blockIdx.y);
+        seg_count = min(n, first + win_chunk_count);
+    }
 
     const std::int64_t head_elems = static_cast<std::int64_t>(head) * kHeadDim * kHeadDim;
     const std::int64_t state_slot_elems =
@@ -132,8 +156,8 @@ void kda_chunk_recurrence_kernel(
         if (carry_in) {
             const int carry_slot = Ragged ? (win_idx & 1) : 0;
             const float* c_ptr   = carry_base + carry_slot * state_slot_elems + head_elems;
-            load_state_mma_coalesced<DV, kThreads>(state, c_ptr, true, value_start, warp, lane, tid,
-                                                   sm_tile);
+            load_state_mma_coalesced<DV, kThreads, DV>(state, c_ptr, true, value_start, warp, lane,
+                                                       tid, sm_tile);
         } else if (starts_here) {
             if constexpr (Ragged) {
                 const std::int64_t soff = args.src_offsets[seg_id];
@@ -144,14 +168,14 @@ void kda_chunk_recurrence_kernel(
                                                      soff) +
                                                  head_elems)
                                               : nullptr;
-                load_state_mma_coalesced<DV, kThreads>(state, src_ptr, valid_src, value_start, warp,
-                                                       lane, tid, sm_tile);
+                load_state_mma_coalesced<DV, kThreads, DV>(state, src_ptr, valid_src, value_start,
+                                                           warp, lane, tid, sm_tile);
             } else {
                 const bool valid_src = (args.state_in != nullptr);
                 const auto* src_ptr =
                     valid_src ? (static_cast<const StateT*>(args.state_in) + head_elems) : nullptr;
-                load_state_mma_coalesced<DV, kThreads>(state, src_ptr, valid_src, value_start, warp,
-                                                       lane, tid, sm_tile);
+                load_state_mma_coalesced<DV, kThreads, DV>(state, src_ptr, valid_src, value_start,
+                                                           warp, lane, tid, sm_tile);
             }
         } else {
             const StateT* src_ptr = nullptr;
@@ -163,8 +187,8 @@ void kda_chunk_recurrence_kernel(
             } else {
                 src_ptr = static_cast<const StateT*>(args.state_out) + head_elems;
             }
-            load_state_mma_coalesced<DV, kThreads>(state, src_ptr, true, value_start, warp, lane,
-                                                   tid, sm_tile);
+            load_state_mma_coalesced<DV, kThreads, DV>(state, src_ptr, true, value_start, warp,
+                                                       lane, tid, sm_tile);
         }
 
         if (tid == 0) {
@@ -213,8 +237,8 @@ void kda_chunk_recurrence_kernel(
         if (carry_out) {
             const int carry_slot = Ragged ? ((win_idx + 1) & 1) : 0;
             float* c_ptr         = carry_base + carry_slot * state_slot_elems + head_elems;
-            store_state_mma_coalesced<DV, kThreads, false>(state, c_ptr, value_start, warp, lane,
-                                                           tid, sm_tile);
+            store_state_mma_coalesced<DV, kThreads, false, DV>(state, c_ptr, value_start, warp,
+                                                               lane, tid, sm_tile);
         } else {
             StateT* dst_ptr = nullptr;
             if constexpr (Ragged) {
@@ -225,8 +249,8 @@ void kda_chunk_recurrence_kernel(
             } else {
                 dst_ptr = static_cast<StateT*>(args.state_out) + head_elems;
             }
-            store_state_mma_coalesced<DV, kThreads, Ragged>(state, dst_ptr, value_start, warp, lane,
-                                                            tid, sm_tile);
+            store_state_mma_coalesced<DV, kThreads, Ragged, DV>(state, dst_ptr, value_start, warp,
+                                                                lane, tid, sm_tile);
         }
     }
 }
@@ -272,6 +296,12 @@ void dispatch_kda_recurrence(int value_tile, int stages, dim3 grid, const KdaKer
         default: d_state.template operator()<8, St>(); return;
         }
     };
+    if constexpr (!Ragged) {
+        if (value_tile == 32 && win_count <= 2) {
+            d_state.template operator()<32, 2>();
+            return;
+        }
+    }
     if (stages <= 3) d_tile.template operator()<3>();
     else d_tile.template operator()<4>();
 }
@@ -326,7 +356,8 @@ void launch_kda_chunked_ragged(const KdaKernelArgs& args, const std::int32_t* cu
     const int max_chunks = ws_plan.max_chunks;
     const int value_tile = common::select_register_chunk_value_tile(
         args.value_heads, std::min(args.batch, max_chunks), policy.hw.sm_count, true);
-    const unsigned seg_grid = static_cast<unsigned>(std::min(args.batch, 65535));
+    const unsigned seg_grid =
+        static_cast<unsigned>(std::min({args.batch, ws_plan.window_chunks, 65535}));
     const dim3 rec_grid(static_cast<unsigned>(args.value_heads * (kHeadDim / value_tile)), seg_grid);
 
     int win_idx = 0;

@@ -488,6 +488,81 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
     }
 }
 
+TEST_CASE("Split projections preserve parent bias indices and independent segment strides") {
+    auto& dev = gpu();
+    const auto exec = dev.compute_view();
+    struct Shape {
+        QType qtype;
+        int k, tokens;
+        std::array<int, 3> rows;
+        int padding;
+        ActivationPolicy policy;
+    };
+    constexpr auto a8 = ActivationPolicy::AllowA8;
+    constexpr auto a16 = ActivationPolicy::A16Only;
+    const Shape cases[] = {
+        {QType::MXFP8, 4096, 4096, {4096, 4096, 4096}, 0, a8},
+        {QType::MXFP8, 1024, 257, {129, 254, 129}, 1, a8},
+        {QType::MXFP8, 1024, 129, {64, 128, 320}, 2, a8},
+        {QType::BF16, 4096, 192, {63, 65, 128}, 1, a16},
+        {QType::BF16, 128, 7, {96, 64, 96}, 2, a16},
+        {QType::Q8_G32_FP16, 1024, 127, {129, 254, 129}, 1, a16},
+        {QType::FP8_E4M3FN_BLOCK128X128_FP32, 1024, 128, {160, 192, 160}, 0, a8},
+        {QType::NVFP4, 1024, 128, {160, 192, 160}, 0, ActivationPolicy::AllowA4},
+    };
+    for (const auto& c : cases) {
+        const int n = c.rows[0] + c.rows[1] + c.rows[2];
+        CAPTURE(n);
+        CAPTURE(c.tokens);
+        auto wb = make_test_weight(dev, c.qtype, n, c.k, 0x6348ULL);
+        auto hx = make_host_bf16(static_cast<std::size_t>(c.tokens) * c.k, 0x44ULL);
+        auto hb = make_host_bf16(n, 0x47ULL);
+        DeviceBuffer dx(dev.device_id(), hx.size() * 2);
+        DeviceBuffer db(dev.device_id(), hb.size() * 2);
+        dx.copy_from_host(hx.data(), dx.size());
+        db.copy_from_host(hb.data(), db.size());
+        Tensor x(dx.span(), DType::BF16, {c.k, c.tokens});
+        Tensor bias(db.span(), DType::BF16, {n});
+        const auto bytes = linear_split_workspace_capacity_bytes(
+            c.qtype, wb.weight.layout, c.rows, c.k, c.policy, c.tokens, c.tokens, true);
+        CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(bytes, 256));
+        WorkspaceArena ws(scratch.span());
+        std::array<SplitOutputSlice, 3> slices{};
+        std::vector<DeviceBuffer> buffers;
+        for (int j = 0; j < 3; ++j) {
+            const int ld = c.rows[j] + 2 * c.padding;
+            buffers.emplace_back(dev.device_id(), static_cast<std::size_t>(ld) * c.tokens * 2);
+            buffers.back().fill(0x55);
+            slices[j] = {Tensor(buffers.back().span(), DType::BF16, {ld, c.tokens}),
+                         c.padding, c.rows[j]};
+        }
+        linear_split(x, wb.weight, slices, c.policy, ws, exec, &bias);
+        dev.synchronize();
+        REQUIRE(scratch.verify_guards());
+        int begin = 0;
+        for (int j = 0; j < 3; ++j) {
+            const int ld = slices[j].dst.ne[0];
+            std::vector<std::uint16_t> data(static_cast<std::size_t>(ld) * c.tokens);
+            buffers[j].copy_to_host(data.data(), buffers[j].size());
+            const std::array<int, 6> rows = {begin, begin + 1, begin + 15, begin + c.rows[j] / 2,
+                                             begin + c.rows[j] - 2, begin + c.rows[j] - 1};
+            std::vector<double> ref;
+            reference_linear_f64(wb.host_view, hx.data(), c.tokens, hb.data(), nullptr, rows, ref);
+            std::vector<std::uint16_t> selected;
+            for (int t = 0; t < c.tokens; ++t) {
+                for (int pad = 0; pad < c.padding; ++pad) {
+                    CHECK(data[t * ld + pad] == 0x5555);
+                    CHECK(data[(t + 1) * ld - 1 - pad] == 0x5555);
+                }
+                for (int r : rows) { selected.push_back(data[t * ld + c.padding + r - begin]); }
+            }
+            const auto error = compare_bf16_vs_f64(selected, ref);
+            CHECK(error.rel_l2 < (c.policy == a16 ? 0.015 : c.policy == a8 ? 0.08 : 0.25));
+            begin += c.rows[j];
+        }
+    }
+}
+
 TEST_CASE("Negative validation throws on bad arguments and unsupported QTypes") {
     CHECK_THROWS((void)linear_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous, 0, 64,
                                                  ActivationPolicy::A16Only, 1, 8));

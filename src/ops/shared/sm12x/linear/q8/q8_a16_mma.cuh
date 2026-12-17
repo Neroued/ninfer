@@ -303,10 +303,15 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             for (int ni = 0; ni < NT; ++ni) {
                 const int c0   = n0 + wn * WN + ni * 8 + 2 * lid;
                 const float* a = acc[mi][ni];
-                store(r0, c0, a[0]);
-                store(r0, c0 + 1, a[1]);
-                store(r0 + 8, c0, a[2]);
-                store(r0 + 8, c0 + 1, a[3]);
+                if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+                    dispatch_store_mma_fragment<false, Full>(
+                        output_tile, epilogue, r0, c0, make_float4(a[0], a[1], a[2], a[3]), m, n);
+                } else {
+                    store(r0, c0, a[0]);
+                    store(r0, c0 + 1, a[1]);
+                    store(r0 + 8, c0, a[2]);
+                    store(r0 + 8, c0 + 1, a[3]);
+                }
             }
         }
     }

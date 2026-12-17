@@ -15,33 +15,6 @@ __device__ __forceinline__ const Output& linear_output_tile(const Output& output
     return output;
 }
 
-template <class Output>
-__device__ __forceinline__ void linear_store_bf16_vector(const Output& output, int row, int token,
-                                                         uint4 values) {
-    if constexpr (requires { output.store_vector(row, token, values); }) {
-        output.store_vector(row, token, values);
-    } else if constexpr (std::is_same_v<Output, SplitBf16Output>) {
-        const SplitTileBinding b = output.bind_tile(row, 8);
-        if (b.vec8_ok) {
-            b.as_shifted().store_vector(row, token, values);
-        } else {
-            const unsigned words[4]{values.x, values.y, values.z, values.w};
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const auto bits = static_cast<unsigned short>(words[i >> 1] >> ((i & 1) * 16));
-                *output.at(row + i, token) = __ushort_as_bfloat16(bits);
-            }
-        }
-    } else {
-        const unsigned words[4]{values.x, values.y, values.z, values.w};
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const auto bits = static_cast<unsigned short>(words[i >> 1] >> ((i & 1) * 16));
-            output.store(row + i, token, __bfloat162float(__ushort_as_bfloat16(bits)));
-        }
-    }
-}
-
 __device__ __forceinline__ void
 linear_store_bf16_vector_split_bound(const SplitBf16Output& output, const SplitTileBinding& b,
                                      int row, int token, uint4 values) {

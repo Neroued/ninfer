@@ -298,7 +298,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
             return;
         }
 
-        // Direct writeback via warp-shuffle vector stores (Contiguous FullM) or scalar fallback.
+        // Direct writeback, including split panels with aligned pairs.
 #pragma unroll
         for (int mi = 0; mi < kMmaM; ++mi) {
             const int gr = row0 + wm * WM + mi * 16 + gid;
@@ -307,11 +307,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
                 const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
                 const float4 v =
                     make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
-                if constexpr (std::is_same_v<Output, ContiguousBf16Output> && FullM) {
-                    store_mma_fragment_warp_bf16<false, false>(output, epilogue, gr, gt, v, rows, tokens);
-                } else {
-                    store_mma_fragment_scalar<FullM, FullN>(output, epilogue, gr, gt, v, rows, tokens);
-                }
+                dispatch_store_mma_fragment<false, FullM>(output, epilogue, gr, gt, v, rows, tokens);
             }
         }
     }

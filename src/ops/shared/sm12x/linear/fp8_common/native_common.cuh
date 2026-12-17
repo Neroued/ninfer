@@ -32,26 +32,36 @@ native_fp8_finish(Output output, Epilogue epilogue, unsigned char* scratch,
     } else {
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         const int wr = warp / S::kWarpsTokens, wt = warp % S::kWarpsTokens;
+        const auto store_warp = [&]<class Destination>(const Destination& dst) {
 #pragma unroll
-        for (int r = 0; r < S::kMmaRows; ++r) {
-            const int row = row_begin + wr * S::kWarpRows + r * 16 + (lane >> 2);
+            for (int r = 0; r < S::kMmaRows; ++r) {
+                const int row = row_begin + wr * S::kWarpRows + r * 16 + (lane >> 2);
 #pragma unroll
-            for (int t = 0; t < S::kMmaTokens; ++t) {
-                const int token  = token_begin + wt * S::kWarpTokens + t * 8 + 2 * (lane & 3);
-                const auto& a    = acc[r][t];
-                const auto value = make_float4(a[0], a[1], a[2], a[3]);
-                if constexpr (requires {
-                                  epilogue.store_fragment(output, row, token, value, rows, tokens);
-                              }) {
-                    if (row - (lane >> 2) + 16 <= rows)
-                        linear_finish_mma_fragment<Full, Output, Epilogue, true>(
-                            output, epilogue, row, token, value, rows, tokens);
-                } else {
-                    linear_finish_mma_fragment<Full, Output, Epilogue, false>(
-                        output, epilogue, row, token, value, rows, tokens);
+                for (int t = 0; t < S::kMmaTokens; ++t) {
+                    const int token  = token_begin + wt * S::kWarpTokens + t * 8 + 2 * (lane & 3);
+                    const auto& a    = acc[r][t];
+                    const auto value = make_float4(a[0], a[1], a[2], a[3]);
+                    if constexpr (requires {
+                                      epilogue.store_fragment(dst, row, token, value, rows, tokens);
+                                  }) {
+                        if (row - (lane >> 2) + 16 <= rows)
+                            linear_finish_mma_fragment<Full, Destination, Epilogue, true>(
+                                dst, epilogue, row, token, value, rows, tokens);
+                    } else {
+                        linear_finish_mma_fragment<Full, Destination, Epilogue, false>(
+                            dst, epilogue, row, token, value, rows, tokens);
+                    }
                 }
             }
+        };
+        if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+            const auto binding = output.bind_tile(row_begin + wr * S::kWarpRows, S::kWarpRows);
+            if (binding.pair2_ok) {
+                store_warp(binding.as_shifted());
+                return;
+            }
         }
+        store_warp(output);
     }
 }
 

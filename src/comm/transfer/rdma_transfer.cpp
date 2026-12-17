@@ -2029,11 +2029,14 @@ private:
                                      static_cast<unsigned>(b.len[i]),
                                      q.offset + b.len[i] == q.hdr.total_bytes};
                     std::memcpy(ptr, &h, sizeof(h));
+                    auto* dma_stream =
+                        b.device ? static_cast<cudaStream_t>(b.lane->stream) : nullptr;
                     require(pack_ops_slice(p.window.span, q.ops, q.prefix, q.offset, b.len[i],
-                                           ptr + sizeof(h), b.device ? b.lane->stream : nullptr),
+                                           ptr + sizeof(h), dma_stream),
                             "D2H failed");
                     if (b.device)
-                        require(cudaEventRecord(b.lane->ev[i], b.lane->stream) == cudaSuccess,
+                        require(cudaEventRecord(static_cast<cudaEvent_t>(b.lane->ev[i]),
+                                                dma_stream) == cudaSuccess,
                                 "TX event failed");
                     q.offset += b.len[i];
                 }
@@ -2041,7 +2044,8 @@ private:
             for (; sent < b.count; ++sent) {
                 if (b.device) {
                     Unlock unlock(lock);
-                    require(cudaEventSynchronize(b.lane->ev[sent]) == cudaSuccess,
+                    require(cudaEventSynchronize(
+                                static_cast<cudaEvent_t>(b.lane->ev[sent])) == cudaSuccess,
                             "TX fence failed");
                 }
                 write_chunk(p, b.slots[sent], q.slots.front(),
@@ -2062,7 +2066,8 @@ private:
     }
 
     static void fence_failure(Peer& p, Burst& b) {
-        if (b.lane && cudaStreamSynchronize(b.lane->stream) != cudaSuccess) {
+        if (b.lane &&
+            cudaStreamSynchronize(static_cast<cudaStream_t>(b.lane->stream)) != cudaSuccess) {
             p.drained = false;
             b.lane.release();
         }
@@ -2153,19 +2158,24 @@ private:
                         "invalid chunk");
                 b.len[i] = h.payload_bytes;
                 Unlock unlock(lock);
+                auto* dma_stream =
+                    b.device ? static_cast<cudaStream_t>(b.lane->stream) : nullptr;
                 require(unpack_ops_slice(job.span,
                                          std::span(job.ops).subspan(job.pos, q.hdr.num_ops),
                                          q.prefix, h.stream_offset, h.payload_bytes,
-                                         src + sizeof(h), b.device ? b.lane->stream : nullptr),
+                                         src + sizeof(h), dma_stream),
                         "H2D failed");
                 if (b.device)
-                    require(cudaEventRecord(b.lane->ev[i], b.lane->stream) == cudaSuccess,
+                    require(cudaEventRecord(static_cast<cudaEvent_t>(b.lane->ev[i]),
+                                            dma_stream) == cudaSuccess,
                             "RX event failed");
             }
             for (unsigned i = 0; i < b.count; ++i) {
                 if (b.device) {
                     Unlock unlock(lock);
-                    require(cudaEventSynchronize(b.lane->ev[i]) == cudaSuccess, "RX fence failed");
+                    require(cudaEventSynchronize(static_cast<cudaEvent_t>(b.lane->ev[i])) ==
+                                cudaSuccess,
+                            "RX fence failed");
                 }
                 q.offset += b.len[i];
                 const auto active = std::max<std::size_t>(1, watch_.size());

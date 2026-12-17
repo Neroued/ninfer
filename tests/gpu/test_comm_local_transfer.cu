@@ -245,13 +245,21 @@ namespace {
 std::atomic<unsigned> events_created{};
 }
 
-extern "C" cudaError_t __real_cudaEventCreateWithFlags(cudaEvent_t*, unsigned);
+#define NINFER_WRAP_CONCAT_IMPL(a, b) a##b
+#define NINFER_WRAP_CONCAT(a, b)      NINFER_WRAP_CONCAT_IMPL(a, b)
 
-extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned flags) {
-    auto status = __real_cudaEventCreateWithFlags(event, flags);
+extern "C" cudaError_t
+NINFER_WRAP_CONCAT(__real_, cudaEventCreateWithFlags)(cudaEvent_t*, unsigned);
+
+extern "C" cudaError_t
+NINFER_WRAP_CONCAT(__wrap_, cudaEventCreateWithFlags)(cudaEvent_t* event, unsigned flags) {
+    auto status = NINFER_WRAP_CONCAT(__real_, cudaEventCreateWithFlags)(event, flags);
     if (status == cudaSuccess) ++events_created;
     return status;
 }
+
+#undef NINFER_WRAP_CONCAT
+#undef NINFER_WRAP_CONCAT_IMPL
 
 TEST_CASE("Direct IPC saturates a fixed pool without losing tickets or allocating events") {
     using namespace ninfer;

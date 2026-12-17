@@ -7,9 +7,6 @@
 #include <mutex>
 #include <optional>
 #include <utility>
-// Forward declarations keep this internal type identical in host-only consumers.
-struct CUstream_st;
-struct CUevent_st;
 
 namespace ninfer::comm {
 class PdStagingPool {
@@ -19,8 +16,8 @@ public:
     using Slot     = std::uint16_t;
 
     struct DmaLane {
-        CUstream_st* stream{};
-        CUevent_st* ev[2]{};
+        void* stream{};
+        void* ev[2]{};
         ~DmaLane();
     };
 

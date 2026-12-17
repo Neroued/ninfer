@@ -31,7 +31,11 @@ ninfer_add_gpu_test(test_comm_local_transfer
   LIBS ninfer_device ninfer_comm ninfer_engine
 )
 
-target_link_options(test_comm_local_transfer PRIVATE "$<HOST_LINK:LINKER:--wrap=cudaEventCreateWithFlags>")
+set(_ninfer_event_create_symbol "cudaEventCreateWithFlags")
+if(DEFINED NINFER_GPU_EVENT_CREATE_SYMBOL AND NOT NINFER_GPU_EVENT_CREATE_SYMBOL STREQUAL "")
+  set(_ninfer_event_create_symbol "${NINFER_GPU_EVENT_CREATE_SYMBOL}")
+endif()
+target_link_options(test_comm_local_transfer PRIVATE "$<HOST_LINK:LINKER:--wrap=${_ninfer_event_create_symbol}>")
 
 ninfer_add_gpu_test(test_gpu_execution_e2e
   SOURCES test_gpu_execution_e2e.cu

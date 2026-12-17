@@ -78,7 +78,7 @@ struct Stage {
 
     bool drain() {
 #if NINFER_HAS_GPU
-        if (lane && cudaStreamSynchronize(lane->stream) != cudaSuccess) {
+        if (lane && cudaStreamSynchronize(static_cast<cudaStream_t>(lane->stream)) != cudaSuccess) {
             // Do not lend unfenced DMA resources to another worker.
             lane.release();
             count  = 0;
@@ -995,15 +995,18 @@ private:
                     std::size_t cur_len   = static_cast<std::size_t>(
                         std::min<std::uint64_t>(total_bytes, stage[0].bytes));
                     int cur_slot = 0;
+                    auto* dma_stream = static_cast<cudaStream_t>(stage.lane->stream);
                     if (!pack_tcp_ops_slice(span, wops, prefix, cur_off, cur_len,
-                                            stage[cur_slot].ptr, stage.lane->stream) ||
-                        cudaEventRecord(stage.lane->ev[cur_slot], stage.lane->stream) !=
-                            cudaSuccess) {
+                                            stage[cur_slot].ptr, dma_stream) ||
+                        cudaEventRecord(static_cast<cudaEvent_t>(stage.lane->ev[cur_slot]),
+                                        dma_stream) != cudaSuccess) {
                         send_ok = false;
                     }
                     while (send_ok && cur_len > 0U) {
                         if (stage.lane &&
-                            cudaEventSynchronize(stage.lane->ev[cur_slot]) != cudaSuccess) {
+                            cudaEventSynchronize(
+                                static_cast<cudaEvent_t>(stage.lane->ev[cur_slot])) !=
+                                cudaSuccess) {
                             send_ok = false;
                             break;
                         }
@@ -1015,11 +1018,15 @@ private:
                                 : 0U;
                         const int nxt_slot = cur_slot ^ 1;
                         if (nxt_len > 0U) {
-                            if (!stage.ensure_lane(deadline) ||
-                                !pack_tcp_ops_slice(span, wops, prefix, nxt_off, nxt_len,
-                                                    stage[nxt_slot].ptr, stage.lane->stream) ||
-                                cudaEventRecord(stage.lane->ev[nxt_slot], stage.lane->stream) !=
-                                    cudaSuccess) {
+                            if (!stage.ensure_lane(deadline)) {
+                                send_ok = false;
+                                break;
+                            }
+                            dma_stream = static_cast<cudaStream_t>(stage.lane->stream);
+                            if (!pack_tcp_ops_slice(span, wops, prefix, nxt_off, nxt_len,
+                                                    stage[nxt_slot].ptr, dma_stream) ||
+                                cudaEventRecord(static_cast<cudaEvent_t>(stage.lane->ev[nxt_slot]),
+                                                dma_stream) != cudaSuccess) {
                                 send_ok = false;
                                 break;
                             }
@@ -1168,7 +1175,9 @@ private:
                     while (off < expected_bytes && ok) {
                         const int slot = static_cast<int>(chunks & 1U);
                         if (slot_busy[slot]) {
-                            if (cudaEventSynchronize(stage.lane->ev[slot]) != cudaSuccess) {
+                            if (cudaEventSynchronize(
+                                    static_cast<cudaEvent_t>(stage.lane->ev[slot])) !=
+                                cudaSuccess) {
                                 ok = false;
                                 break;
                             }
@@ -1181,11 +1190,15 @@ private:
                             ok = false;
                             break;
                         }
-                        if (!stage.ensure_lane(deadline) ||
-                            !unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
-                                                  stage[slot].ptr, stage.lane->stream) ||
-                            cudaEventRecord(stage.lane->ev[slot], stage.lane->stream) !=
-                                cudaSuccess) {
+                        if (!stage.ensure_lane(deadline)) {
+                            ok = false;
+                            break;
+                        }
+                        auto* dma_stream = static_cast<cudaStream_t>(stage.lane->stream);
+                        if (!unpack_tcp_ops_slice(job.local_span, job.ops, prefix, off, clen,
+                                                  stage[slot].ptr, dma_stream) ||
+                            cudaEventRecord(static_cast<cudaEvent_t>(stage.lane->ev[slot]),
+                                            dma_stream) != cudaSuccess) {
                             ok = false;
                             break;
                         }

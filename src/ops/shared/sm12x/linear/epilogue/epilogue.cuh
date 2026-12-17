@@ -168,6 +168,33 @@ store_mma_fragment_warp_bf16(const OutputT& output, const Epilogue& epilogue,
     }
 }
 
+template <class Output>
+__device__ __forceinline__ void linear_store_bf16_vector(const Output& output, int row, int token,
+                                                         uint4 values) {
+    if constexpr (requires { output.store_vector(row, token, values); }) {
+        output.store_vector(row, token, values);
+    } else if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+        const SplitTileBinding b = output.bind_tile(row, 8);
+        if (b.vec8_ok) {
+            b.as_shifted().store_vector(row, token, values);
+        } else {
+            const unsigned words[4]{values.x, values.y, values.z, values.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const auto bits = static_cast<unsigned short>(words[i >> 1] >> ((i & 1) * 16));
+                *output.at(row + i, token) = __ushort_as_bfloat16(bits);
+            }
+        }
+    } else {
+        const unsigned words[4]{values.x, values.y, values.z, values.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const auto bits = static_cast<unsigned short>(words[i >> 1] >> ((i & 1) * 16));
+            output.store(row + i, token, __bfloat162float(__ushort_as_bfloat16(bits)));
+        }
+    }
+}
+
 // Universal scalar fragment fallback (handles predicated rows, split outputs, or partials).
 template <bool FullRows, bool FullTokens, bool TokenWindow = false, class Output, class Epilogue>
 __device__ __forceinline__ void
@@ -187,19 +214,29 @@ store_mma_fragment_scalar(const Output& output, const Epilogue& epilogue, int ro
 }
 
 
-// Unified m16n8 fragment store: branchless coalesced 32-bit warp-shuffle pairs when compile-time
-// FullRows guarantees complete 16-row interior even-stride contiguous tiles (ZERO register bloat!),
-// clean scalar path on partial/odd/split/residual tiles.
+// A split can fall inside a CTA or a warp. Resolve the 16-row interval
+// uniformly before issuing any warp shuffle. Bias indexes stay in parent
+// coordinates and only the destination address receives the row shift.
 template <bool TokenWindow = false, bool FullRows = false, bool Streaming = false, class Output,
           class Epilogue>
 __device__ __forceinline__ void
 dispatch_store_mma_fragment(const Output& output, const Epilogue& epilogue, int row, int token,
                             float4 v, int rows, int tokens, int first_token = 0) {
-    if constexpr (FullRows && std::is_same_v<Output, ContiguousBf16Output> &&
+    if constexpr (FullRows && (std::is_same_v<Output, ContiguousBf16Output> ||
+                               std::is_same_v<Output, ShiftedContiguousBf16Output>) &&
                   !Epilogue::kHasResidual) {
         store_mma_fragment_warp_bf16<Streaming, TokenWindow>(output, epilogue, row, token, v, rows,
                                                              tokens, first_token);
     } else {
+        if constexpr (std::is_same_v<Output, SplitBf16Output> && !Epilogue::kHasResidual) {
+            const int base = row - static_cast<int>((threadIdx.x & 31U) >> 2);
+            const auto binding = output.bind_tile(base, 16);
+            if (binding.pair2_ok) {
+                store_mma_fragment_warp_bf16<Streaming, TokenWindow>(
+                    binding.as_shifted(), epilogue, row, token, v, rows, tokens, first_token);
+                return;
+            }
+        }
         store_mma_fragment_scalar<FullRows, false, TokenWindow>(output, epilogue, row, token, v,
                                                                 rows, tokens, first_token);
     }
@@ -317,12 +354,17 @@ struct WarpFragmentStoreAdapter : BaseEpilogue {
     template <class Output>
     __device__ __forceinline__ void store_fragment(const Output& output, int row, int token,
                                                    float4 v, int rows, int tokens) const {
-        if constexpr (std::is_same_v<Output, ContiguousBf16Output> && !BaseEpilogue::kHasResidual) {
+        if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+            dispatch_store_mma_fragment<false, !CheckRowBounds, Streaming>(
+                output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens);
+        } else if constexpr ((std::is_same_v<Output, ContiguousBf16Output> ||
+                              std::is_same_v<Output, ShiftedContiguousBf16Output>) &&
+                             !BaseEpilogue::kHasResidual) {
             store_mma_fragment_warp_bf16<Streaming, false, CheckRowBounds>(
-                output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens, 0);
+                output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens);
         } else {
-            store_mma_fragment_scalar<false, false, false>(
-                output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens, 0);
+            store_mma_fragment_scalar<false, false>(
+                output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens);
         }
     }
 };
@@ -494,9 +536,9 @@ __device__ __forceinline__ uint4 pack_float4x2_to_bf16_vec8(float4 a, float4 b) 
     return out;
 }
 
-template <int FixedSplits, class Epilogue>
+template <int FixedSplits, class Output, class Epilogue>
 __global__ void uniform_split_k_reduce_vec8_kernel(const float* partials,
-                                                   ContiguousBf16Output output, Epilogue epilogue,
+                                                   Output output, Epilogue epilogue,
                                                    std::int32_t vec_rows,
                                                    common::FastDivisorU31 vec_rows_div,
                                                    std::int32_t tokens,
@@ -532,7 +574,7 @@ __global__ void uniform_split_k_reduce_vec8_kernel(const float* partials,
         const int vr  = static_cast<int>(idx) - tok * vec_rows;
         const int r0  = vr << 3;
         apply_epilogue_vec8(epilogue, r0, tok, a, b);
-        output.store_vector(r0, tok, pack_float4x2_to_bf16_vec8(a, b));
+        linear_store_bf16_vector(output, r0, tok, pack_float4x2_to_bf16_vec8(a, b));
     }
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
@@ -563,10 +605,10 @@ __global__ void uniform_split_k_reduce_kernel(const float* partials, Output outp
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
-template <class Epilogue>
+template <class Output, class Epilogue>
 __global__ void tail_wave_split_k_reduce_vec8_kernel(
     const float* tail_partials, RuntimeTileSchedule sched, std::int32_t bm,
-    std::int32_t bn, std::int32_t rows, std::int32_t tokens, ContiguousBf16Output output,
+    std::int32_t bn, std::int32_t rows, std::int32_t tokens, Output output,
     Epilogue epilogue) {
     pdl::wait_for_dependencies();
     const int tail_idx = static_cast<int>(blockIdx.x);
@@ -602,7 +644,7 @@ __global__ void tail_wave_split_k_reduce_vec8_kernel(
                 b.x += sb.x; b.y += sb.y; b.z += sb.z; b.w += sb.w;
             }
             apply_epilogue_vec8(epilogue, gr, gt, a, b);
-            output.store_vector(gr, gt, pack_float4x2_to_bf16_vec8(a, b));
+            linear_store_bf16_vector(output, gr, gt, pack_float4x2_to_bf16_vec8(a, b));
         }
     }
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
@@ -648,10 +690,14 @@ inline void launch_split_k_reduce(const RuntimeTileSchedule& sched, const float*
                                   std::int32_t m, std::int32_t n, std::int32_t bm,
                                   std::int32_t bn, Output output, Epilogue epilogue,
                                   cudaStream_t stream) {
+    constexpr bool vector_output = std::is_same_v<Output, ContiguousBf16Output> ||
+                                   std::is_same_v<Output, SplitBf16Output>;
+    // Split destinations resolve alignment independently for each 8-row
+    // vector. Only the FP32 partial rows must be aligned across the parent.
+    const bool can_vec8 = (m & 7) == 0;
     if (sched.split_k_mode == common::SplitKMode::Uniform) {
-        const bool can_vec8 = std::is_same_v<Output, ContiguousBf16Output> && ((m & 7) == 0);
-        if constexpr (std::is_same_v<Output, ContiguousBf16Output>) {
-            if (can_vec8 && ((output.ld & 7) == 0) &&
+        if constexpr (vector_output) {
+            if (can_vec8 &&
                 static_cast<std::int64_t>(m >> 3) * n <= 0x7fffffffLL) {
                 const std::int32_t vec_rows   = m >> 3;
                 const std::int64_t total_vecs = static_cast<std::int64_t>(vec_rows) * n;
@@ -661,7 +707,7 @@ inline void launch_split_k_reduce(const RuntimeTileSchedule& sched, const float*
                 const pdl::LaunchConfig lcfg{dim3(blocks), dim3(256), 0, stream};
                 auto run_v8 = [&]<int Fixed>() {
                     CUDA_CHECK(pdl::launch_dependent(
-                        lcfg, uniform_split_k_reduce_vec8_kernel<Fixed, Epilogue>, partials, output,
+                        lcfg, uniform_split_k_reduce_vec8_kernel<Fixed, Output, Epilogue>, partials, output,
                         epilogue, vec_rows, vr_div, n, sched.uniform_splits));
                 };
                 switch (sched.uniform_splits) {
@@ -694,14 +740,14 @@ inline void launch_split_k_reduce(const RuntimeTileSchedule& sched, const float*
         default: run_s.template operator()<0>(); break;
         }
     } else if (sched.split_k_mode == common::SplitKMode::TailWave) {
-        if constexpr (std::is_same_v<Output, ContiguousBf16Output>) {
-            if (((bm & 7) == 0) && ((m & 7) == 0) && ((output.ld & 7) == 0)) {
+        if constexpr (vector_output) {
+            if (((bm & 7) == 0) && can_vec8) {
                 const int tile_vecs = (bm >> 3) * bn;
                 const int chunks    = (tile_vecs + 127) / 128;
                 const pdl::LaunchConfig lcfg{
                     dim3(static_cast<unsigned>(sched.tail_tiles), static_cast<unsigned>(chunks)),
                     dim3(128), 0, stream};
-                CUDA_CHECK(pdl::launch_dependent(lcfg, tail_wave_split_k_reduce_vec8_kernel<Epilogue>, partials, sched, bm, bn, m, n, output,
+                CUDA_CHECK(pdl::launch_dependent(lcfg, tail_wave_split_k_reduce_vec8_kernel<Output, Epilogue>, partials, sched, bm, bn, m, n, output,
                                                  epilogue));
                 return;
             }

@@ -8,6 +8,7 @@
 #include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/residual/gated_residual.h"
 #include "ninfer/ops/residual/ple.h"
+#include "ninfer/ops/residual/mhc.h"
 #include "cuda_bridge.h"
 #include "../common/bench_harness.h"
 
@@ -177,6 +178,8 @@ TimingStats run_timing(const DeviceContext& dev, const BenchCfg& cfg, std::size_
     return measure_op(dev, false, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
                       std::forward<LaunchFn>(fn));
 }
+
+#include "mhc_suite.cuh"
 
 void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
                     std::uint64_t* flush_buf) {
@@ -542,6 +545,7 @@ int main(int argc, char** argv) {
         else if (a == "--inplace" && i + 1 < argc) { cfg.inplace = (std::stoi(argv[++i]) != 0); }
         else if (a == "--warmup" && i + 1 < argc) { cfg.warmup = std::stoi(argv[++i]); }
         else if (a == "--repeat" && i + 1 < argc) { cfg.repeat = std::stoi(argv[++i]); }
+        else if (a == "--body-timing") { cfg.use_graph = true; }
         else if (a == "--graph-batch" && i + 1 < argc) { cfg.graph_batch = std::stoi(argv[++i]); }
     }
     DeviceContext dev(0);
@@ -552,6 +556,7 @@ int main(int argc, char** argv) {
     auto* fptr = reinterpret_cast<std::uint64_t*>(flush_buf.data());
 
     wake_gpu_clocks(dev, fptr, flush_bytes);
+    if (cfg.suite == "all" || cfg.suite == "mhc") { bench_mhc_suite(dev, cfg, flush_bytes, fptr); }
     const bool has_hc_ple = ops::common::target_capabilities().has_hc_ple;
     if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "hc") { bench_hc_suite(dev, cfg, flush_bytes, fptr); }
     if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "ple") { bench_ple_suite(dev, cfg, flush_bytes, fptr); }

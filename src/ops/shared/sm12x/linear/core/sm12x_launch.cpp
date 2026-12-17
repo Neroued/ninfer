@@ -77,6 +77,30 @@ void launch_bf16_kernel_by_id(const TargetLinearConfig& cfg, const sm12x::Kernel
         .stream         = cuda_stream_of(exec),
     };
 
+    // A large output competes with the activation stripe for cache. For
+    // unsplit wide tiles, keep two thirds of L2 available for that stripe
+    // and handle the final partial strip without a separate tiny launch.
+    if ((desc.id == bf16::kBf16Tma_128x256_K64 || desc.id == bf16::kBf16Tma_256x128_K64) &&
+        !is_split && !residual) {
+        const auto l2 = cfg.hw.l2_bytes;
+        const auto row_bytes = static_cast<std::size_t>(k) * sizeof(__nv_bfloat16);
+        if (row_bytes * n > l2 * 4 / 5 &&
+            static_cast<std::size_t>(m) * n * sizeof(__nv_bfloat16) > l2 * 4) {
+            const int tiles = static_cast<int>((l2 * 2 / 3) / (row_bytes * desc.bn));
+            const int slab = std::max(1, tiles) * desc.bn;
+            for (int first = 0; first < n;) {
+                const int count = n - first < slab + desc.bn ? n - first : slab;
+                args.x = x + static_cast<std::size_t>(first) * k;
+                args.out = out + static_cast<std::size_t>(first) * m;
+                args.n = count;
+                args.sched = make_runtime_schedule(m, count, k, desc.bm, desc.bn, desc.bk,
+                                                   {common::RasterOrder::TokenFast, 1}, {});
+                bf16::dispatch_bf16_tma_warpspec(desc.id, args);
+                first += count;
+            }
+            return;
+        }
+    }
     const bool ok = bf16::dispatch_bf16_gemv(desc.id, args) ||
                     bf16::dispatch_bf16_simt(desc.id, args) ||
                     bf16::dispatch_bf16_sliced_k(desc.id, args) ||

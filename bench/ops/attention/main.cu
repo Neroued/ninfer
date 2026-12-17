@@ -25,7 +25,7 @@ bool starts_with(const char* s, const char* prefix) {
 void print_usage() {
     std::printf(
         "Usage: ninfer_bench_attention [options]\n"
-        "  --suite=all|decode|verify|prefill|ragged|swa|context|vision|qsa\n"
+        "  --suite=all|decode|verify|prefill|ragged|swa|context|lse_merge|vision|qsa\n"
         "  --format=all|bf16|int8|fp8|nvfp4|k8v4\n"
         "  --profile=quick|full\n"
         "  --cold-cache=1|0\n"
@@ -81,8 +81,10 @@ int main(int argc, char** argv) {
                 prop.name.c_str(), hw.name, prop.compute_capability_major,
                 prop.compute_capability_minor, dev.multiprocessor_count(),
                 static_cast<double>(l2_bytes) / (1024.0 * 1024.0));
-    std::printf("Roofline Ceilings: BW_Spec=%.1f GB/s (Copy=%.1f) | BF16=%.1f TFLOPS | MXFP8=%.1f TFLOPS | Hybrid(MXFP8+FP16)=%.1f TFLOPS\n",
-                hw.dram_spec_gbs, hw.sustained_read_gbs, hw.bf16_f32_tflops, hw.mxfp8_f32_tflops,
+    const double fp8_peak =
+        (hw.mxfp8_f32_tflops > 0.0) ? hw.mxfp8_f32_tflops : hw.fp8_f32_tflops;
+    std::printf("Roofline Ceilings: BW_Spec=%.1f GB/s (Copy=%.1f) | BF16=%.1f TFLOPS | FP8=%.1f TFLOPS | Hybrid(FP8+FP16)=%.1f TFLOPS\n",
+                hw.dram_spec_gbs, hw.sustained_read_gbs, hw.bf16_f32_tflops, fp8_peak,
                 effective_peak_tflops(hw, ops::common::KvCodecKind::Fp8G128, true));
     std::printf("Config: suite=%s format=%s profile=%s cold_cache=%d graph=%s warmup=%d repeat=%d\n\n",
                 cfg.suite.c_str(), cfg.format.c_str(), cfg.profile.c_str(),
@@ -103,8 +105,12 @@ int main(int argc, char** argv) {
     if (want_suite(cfg, "ragged"))  { run_ragged_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
     if (want_suite(cfg, "swa"))     { run_swa_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
     if (want_suite(cfg, "context")) { run_context_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
+    if (cfg.suite == "lse_merge")   { run_lse_merge_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
     if (want_suite(cfg, "vision"))  { run_vision_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
-    if (want_suite(cfg, "qsa"))     { run_qsa_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
+    if (want_suite(cfg, "qsa") &&
+        (cfg.suite == "qsa" || ops::common::target_capabilities().has_sparse_attention)) {
+        run_qsa_suite(dev, hw, cfg, flush_ptr, flush_bytes, records);
+    }
 
     print_diagnostics(records);
     write_json_report(cfg.json, hw, records);

@@ -268,6 +268,7 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
     cache.replace({0, cfg.capacity_bytes, 256}, half_place);
     cache.prepare({half_keys, {}});
     while (!cache.progress().required_published) { cache.wait_for_progress(); }
+    ctx.synchronize(StreamDomain::Transfer);
     CHECK(!busy_transitions.empty());
 
     // Attach MoeHitCounter to verify GPU-resident hits are counted cleanly.

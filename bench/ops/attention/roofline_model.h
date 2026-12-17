@@ -63,10 +63,12 @@ enum class BoundKind : std::uint8_t { Launch, Memory, Compute };
 [[nodiscard]] inline double effective_peak_tflops(const bench::HardwareRoofline& hw,
                                                   common::KvCodecKind codec,
                                                   bool uses_mxfp8_qk) noexcept {
+    const double fp8_peak =
+        (hw.mxfp8_f32_tflops > 0.0) ? hw.mxfp8_f32_tflops : hw.fp8_f32_tflops;
     if (uses_mxfp8_qk &&
         (codec == common::KvCodecKind::Fp8G128 || codec == common::KvCodecKind::K8V4) &&
-        hw.mxfp8_f32_tflops > 0.0 && hw.bf16_f32_tflops > 0.0) {
-        return 2.0 / ((1.0 / hw.mxfp8_f32_tflops) + (1.0 / hw.bf16_f32_tflops));
+        fp8_peak > 0.0 && hw.bf16_f32_tflops > 0.0) {
+        return 2.0 / ((1.0 / fp8_peak) + (1.0 / hw.bf16_f32_tflops));
     }
     return hw.bf16_f32_tflops;
 }

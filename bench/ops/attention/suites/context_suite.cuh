@@ -4,6 +4,10 @@
 
 namespace ninfer::ops::bench_attn {
 
+inline void run_lse_merge_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
+                                const BenchConfig& cfg, std::uint64_t* flush_buf,
+                                std::size_t flush_bytes, std::vector<BenchRecord>& out);
+
 inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
                               const BenchConfig& cfg, std::uint64_t* flush_buf,
                               std::size_t flush_bytes, std::vector<BenchRecord>& out) {
@@ -153,6 +157,14 @@ inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoo
         }
     }
 
+    run_lse_merge_suite(dev, hw, cfg, flush_buf, flush_bytes, out);
+}
+
+inline void run_lse_merge_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
+                                const BenchConfig& cfg, std::uint64_t* flush_buf,
+                                std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+    const auto exec      = dev.compute_view();
+    const bool use_graph = resolve_graph(cfg, true);
     // attention_lse_merge (Context Parallel partial-LSE merge, D=128/256, R=2/4/8, T=1..256)
     struct MergeCase { int D; int Hq; int T; int R; bool gated; };
     const MergeCase mcases[] = {

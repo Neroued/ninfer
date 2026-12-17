@@ -6,19 +6,19 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 
 namespace ninfer::ops {
 namespace {
 
-template <bool PdlDependent, bool HasResidual>
+template <bool PdlDependent, bool HasResidual, bool Group16>
 __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
-    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ base_side,
-    const __nv_bfloat16* delta, const __nv_bfloat16* residual,
-    const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* out,
-    std::int32_t H, std::int32_t W, std::int32_t B, std::int32_t G, std::int32_t group_size,
-    std::int32_t delta_stride, std::int32_t delta_side_off) {
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ base_side, const __nv_bfloat16* delta,
+    const __nv_bfloat16* residual, const std::int32_t* __restrict__ valid_columns,
+    __nv_bfloat16* out, std::int32_t H, std::int32_t W, std::int32_t B, std::int32_t G,
+    std::int32_t group_size, std::int32_t delta_stride, std::int32_t delta_side_off) {
     const std::int32_t col = static_cast<std::int32_t>(blockIdx.x);
     if (col >= W * B) { return; }
     const std::int32_t b        = col / W;
@@ -28,19 +28,22 @@ __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
     const __nv_bfloat16* b0_ptr = base_side;
     const __nv_bfloat16* b1_ptr = base_side + H;
 
+    // Stripe a column across CTAs so even short drafts can use multiple SMs.
+    const int first  = blockIdx.y * blockDim.x + tid;
+    const int stride = blockDim.x * gridDim.y;
     // Prefetch first iteration of static base_side weights BEFORE PDL wait!
     uint4 b0_pref{};
     uint4 b1_pref{};
-    if (tid < vecs) {
-        b0_pref = reinterpret_cast<const uint4*>(b0_ptr)[tid];
-        if (i > 0) { b1_pref = reinterpret_cast<const uint4*>(b1_ptr)[tid]; }
+    if (first < vecs) {
+        b0_pref = reinterpret_cast<const uint4*>(b0_ptr)[first];
+        if (i > 0) { b1_pref = reinterpret_cast<const uint4*>(b1_ptr)[first]; }
     }
     if constexpr (PdlDependent) { pdl::wait_for_dependencies(); }
 
     const std::int64_t col_off = static_cast<std::int64_t>(col) * H;
     if (valid_columns != nullptr && i >= valid_columns[b]) {
         const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
-        for (std::int32_t v = tid; v < vecs; v += 256) {
+        for (std::int32_t v = first; v < vecs; v += stride) {
             if constexpr (HasResidual) {
                 reinterpret_cast<uint4*>(out + col_off)[v] =
                     reinterpret_cast<const uint4*>(residual + col_off)[v];
@@ -57,15 +60,15 @@ __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
     const __nv_bfloat16* d0_ptr = d_col;
     const __nv_bfloat16* d1_ptr = d_col + G;
 
-    for (std::int32_t v = tid; v < vecs; v += 256) {
+    for (std::int32_t v = first; v < vecs; v += stride) {
         const std::int32_t h0 = v << 3;
         const uint4 xv        = reinterpret_cast<const uint4*>(x_cur)[v];
-        const uint4 b0v       = (v == tid) ? b0_pref : reinterpret_cast<const uint4*>(b0_ptr)[v];
+        const uint4 b0v       = (v == first) ? b0_pref : reinterpret_cast<const uint4*>(b0_ptr)[v];
         uint4 xpv{};
         uint4 b1v{};
         if (i > 0) {
             xpv = reinterpret_cast<const uint4*>(x_prev)[v];
-            b1v = (v == tid) ? b1_pref : reinterpret_cast<const uint4*>(b1_ptr)[v];
+            b1v = (v == first) ? b1_pref : reinterpret_cast<const uint4*>(b1_ptr)[v];
         }
         uint4 resv{};
         if constexpr (HasResidual) { resv = reinterpret_cast<const uint4*>(residual + col_off)[v]; }
@@ -80,8 +83,8 @@ __global__ __launch_bounds__(256) void dynamic_grouped_conv_vec8_kernel(
         auto* ob = reinterpret_cast<__nv_bfloat16*>(&outv);
 
         // Fast path when all 8 channels belong to the same group (standard group_size=16, H%16==0).
-        if ((group_size & 7) == 0) {
-            const std::int32_t g = h0 / group_size;
+        if (Group16 || (group_size & 7) == 0) {
+            const std::int32_t g = Group16 ? v / 2 : h0 / group_size;
             const float d0       = __bfloat162float(d0_ptr[g]);
             const float d1       = (i > 0) ? __bfloat162float(d1_ptr[g]) : 0.0F;
 #pragma unroll
@@ -238,21 +241,30 @@ void dynamic_grouped_conv(const Tensor& x, const Tensor& base_kernel, const Tens
     const unsigned grid = static_cast<unsigned>(total_cols);
     auto launch_one = [&]<bool Pdl, bool HasRes>() {
         if (aligned16) {
-            if constexpr (Pdl) {
-                CUDA_CHECK(pdl::launch_dependent(
-                    {dim3(grid), dim3(256U), 0, cuda_stream_of(exec)},
-                    dynamic_grouped_conv_vec8_kernel<true, HasRes>,
-                    static_cast<const __nv_bfloat16*>(x.data), base_side,
-                    static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
-                    static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,
-                    delta_stride, delta_side_off));
+            const unsigned threads = grid <= 16 ? 64U : 128U;
+            const dim3 stripes(grid, std::min(65535U, (unsigned(H / 8) + threads - 1) / threads));
+            auto submit = [&]<bool Group16>() {
+                constexpr auto kernel = dynamic_grouped_conv_vec8_kernel<Pdl, HasRes, Group16>;
+                if constexpr (Pdl) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {stripes, dim3(threads), 0, cuda_stream_of(exec)}, kernel,
+                        static_cast<const __nv_bfloat16*>(x.data), base_side,
+                        static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
+                        static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,
+                        delta_stride, delta_side_off));
+                } else {
+                    kernel<<<stripes, threads, 0, cuda_stream_of(exec)>>>(
+                        static_cast<const __nv_bfloat16*>(x.data), base_side,
+                        static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
+                        static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,
+                        delta_stride, delta_side_off);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+            };
+            if (opts.group_size == 16) {
+                submit.template operator()<true>();
             } else {
-                dynamic_grouped_conv_vec8_kernel<false, HasRes><<<grid, 256U, 0, cuda_stream_of(exec)>>>(
-                    static_cast<const __nv_bfloat16*>(x.data), base_side,
-                    static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
-                    static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,
-                    delta_stride, delta_side_off);
-                CUDA_CHECK(cudaGetLastError());
+                submit.template operator()<false>();
             }
         } else {
             if constexpr (Pdl) {

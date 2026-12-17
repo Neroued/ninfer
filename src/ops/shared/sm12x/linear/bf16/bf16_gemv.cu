@@ -13,6 +13,7 @@ bool dispatch_bf16_gemv(std::uint32_t id, const Bf16LaunchArgs& a) {
         return true;
     };
     switch (id) {
+    case kBf16Gemv_R1_KW16_V8: return go.template operator()<kSpecGemv_R1_KW16_V8>();
     case kBf16Gemv_R16_RPW4_KW1: return go.template operator()<kSpecGemv_R16_RPW4_KW1>();
     case kBf16Gemv_R16_RPW8_KW1: return go.template operator()<kSpecGemv_R16_RPW8_KW1>();
     case kBf16Gemv_R4_KW4_V8: return go.template operator()<kSpecGemv_R4_KW4_V8>();

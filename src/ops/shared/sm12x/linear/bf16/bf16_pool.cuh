@@ -23,12 +23,14 @@ enum Bf16KernelId : std::uint32_t {
     kBf16Gemv_R4_KW4_V8     = 1003, // Spark GB10 winner (4 row-groups x 4 k-warps = 512t)
     kBf16Gemv_R2_KW4_V8     = 1004, // Skinny N winner
     kBf16Gemv_R2_KW4_V16    = 1005, // Deep K winner
+    kBf16Gemv_R1_KW16_V8    = 1007,
     // SIMT (T=2..4, multi-row WarpPacked activation reuse)
     kBf16Simt_R16_RPW4_T2   = 1011,
     kBf16Simt_R16_RPW4_T3   = 1012,
     kBf16Simt_R16_RPW4_T4   = 1013,
     kBf16Simt_R4_T2_KW2     = 1014,
     kBf16Simt_R4_T4_KW2     = 1015,
+    kBf16Simt_R1_T8_KW8     = 1016,
     // Sliced-K MMA (T=2..64)
     kBf16Sliced_16x8_KW16   = 1020, // Skinny N=256 winner
     kBf16Sliced_16x8_KW8    = 1021,
@@ -79,6 +81,22 @@ inline constexpr GemmKernelSpec kSpecGemv_R16_RPW4_KW1{
     .tile = {.m = 16, .n = 1, .k = 256}, .warp = {.m = 4, .n = 1, .k_warps = 1},
     .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
     .values_per_lane = 8, .accum_chains = 4, .rows_per_warp = 4, .phase_unroll = 2,
+};
+// A full warp group streams one row in a single step or in two steps
+// with eight simultaneous activation columns.
+inline constexpr GemmKernelSpec kSpecGemv_R1_KW16_V8{
+    .archetype = sm12x::KernelArchetype::Gemv,
+    .tile = {.m = 1, .n = 1, .k = 4096}, .warp = {.m = 1, .n = 1, .k_warps = 16},
+    .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
+    .static_k = 16 * 32 * 8, .values_per_lane = 8, .accum_chains = 4,
+    .rows_per_warp = 1, .phase_unroll = 4,
+};
+inline constexpr GemmKernelSpec kSpecSimt_R1_T8_KW8{
+    .archetype = sm12x::KernelArchetype::Simt,
+    .tile = {.m = 1, .n = 8, .k = 2048}, .warp = {.m = 1, .n = 8, .k_warps = 8},
+    .pipe = {.stages = 1, .min_blocks = 2}, .weight_cache = Cache::ca,
+    .static_k = 2 * 8 * 32 * 8, .values_per_lane = 8, .accum_chains = 2,
+    .rows_per_warp = 1, .phase_unroll = 2,
 };
 inline constexpr GemmKernelSpec kSpecGemv_R16_RPW8_KW1{
     .archetype = sm12x::KernelArchetype::Gemv,

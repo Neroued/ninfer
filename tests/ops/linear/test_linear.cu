@@ -148,6 +148,16 @@ TEST_CASE("BF16 linear covers full token sweep, arbitrary non-aligned shapes, al
                            96, 127, 128, 129, 192, 255, 256, 320}) {
         verify_bf16_linear_case(256, 512, t, false, false, false, (t == 1 || t == 16 || t == 129));
     }
+    for (int t : {1, 3, 16, 17, 32}) {
+        verify_bf16_linear_case(4096, 128, t, t == 3, t == 17, false, t == 1);
+    }
+    for (int t : {1, 2, 3, 4, 6, 8}) {
+        verify_bf16_linear_case(1024, 4096, t, t == 3, t == 6, t == 8);
+    }
+    for (int k : {2048, 4096, 6144, 12288}) {
+        verify_bf16_linear_case(4096, k, 48, false, false, false);
+    }
+    verify_bf16_linear_case(4096, 6144, 128, false, false, false);
     // Arbitrary non-aligned unseen shapes (including odd M and odd K!)
     verify_bf16_linear_case(333, 768, 19, true, false, false, true);
     verify_bf16_linear_case(257, 333, 17, false, true, false, true);
@@ -2044,6 +2054,38 @@ TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and 
             reference_linear_swiglu_f64(wbo.host_view, hxo.data(), ot, nullptr, 0.0F, {}, refo);
             CHECK(compare_bf16_vs_f64(goto_v, refo).rel_l2 < sp.max_rel_l2);
         }
+    }
+
+    // A full K32 raster group. Sample both ends of each reduction panel.
+    if (caps.supports_linear_qtype(QType::Q8_G32_FP16)) {
+        constexpr int n = 2048, k = 4096, t = 4096;
+        constexpr auto policy = ActivationPolicy::A16Only;
+        constexpr float clamp = 10.0F;
+        auto wb = make_test_weight(dev, QType::Q8_G32_FP16, n, k, 0x5431ULL, 0.25F);
+        auto hx = make_host_bf16(static_cast<std::size_t>(k) * t, 0x5432ULL, 1.0F);
+        DeviceBuffer dx(dev.device_id(), hx.size() * 2);
+        dx.copy_from_host(hx.data(), dx.size());
+        Tensor x(dx.span(), DType::BF16, {k, t});
+        CanaryDeviceBuffer dy(dev.device_id(), static_cast<std::size_t>(n / 2) * t * 2);
+        Tensor y(dy.span(), DType::BF16, {n / 2, t});
+        const auto bytes = linear_swiglu_workspace_capacity_bytes(
+            wb.weight.qtype, wb.weight.layout, n, k, policy, t, t);
+        CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(256, bytes));
+        WorkspaceArena ws(scratch.span());
+        linear_swiglu(x, wb.weight, y, policy, ws, exec, nullptr, clamp);
+        dev.synchronize();
+        REQUIRE(dy.verify_guards());
+        REQUIRE(scratch.verify_guards());
+        std::vector<std::uint16_t> got(static_cast<std::size_t>(n / 2) * t);
+        CUDA_CHECK(cudaMemcpy(got.data(), y.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        const int rows[] = {0, 15, 63, 64, 127, 128, 511, 512, n / 2 - 1};
+        std::vector<std::uint16_t> sampled;
+        for (int token = 0; token < t; ++token) {
+            for (int r : rows) { sampled.push_back(got[token * (n / 2) + r]); }
+        }
+        std::vector<double> ref;
+        reference_linear_swiglu_f64(wb.host_view, hx.data(), t, nullptr, clamp, rows, ref);
+        CHECK(compare_bf16_vs_f64(sampled, ref).rel_l2 < 0.025);
     }
 
     // BF16 Split-K SwiGLU + fused workspace elimination bounds

@@ -401,6 +401,13 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     return spec;
 }
 
+std::string resolve_local_bootstrap_host(std::string_view bind_host) {
+    if (bind_host.empty() || bind_host == "0.0.0.0" || bind_host == "::" || bind_host == "[::]") {
+        return "127.0.0.1";
+    }
+    return std::string(bind_host);
+}
+
 std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& opt,
                                                  const std::string& bootstrap_host,
                                                  std::uint16_t bootstrap_port,
@@ -938,7 +945,8 @@ struct DistributedExecutionDriver::Impl {
             coordinator->set_node_proxy_plans(std::move(np_plans));
         }
         coordinator->start();
-        const std::uint16_t actual_bp = coordinator->bound_port();
+        const std::uint16_t actual_bp   = coordinator->bound_port();
+        const std::string local_bp_host = resolve_local_bootstrap_host(cfg.bootstrap_bind_host);
 
         log::info("dist_driver",
                   "leader started bootstrap=" + cfg.bootstrap_bind_host + ":" +
@@ -970,7 +978,7 @@ struct DistributedExecutionDriver::Impl {
                         "--device",
                         std::to_string(local_devs[i]),
                         "--bootstrap-host",
-                        "127.0.0.1",
+                        local_bp_host,
                         "--bootstrap-port",
                         std::to_string(actual_bp),
                         "--connect-timeout-ms",
@@ -1097,7 +1105,8 @@ struct DistributedExecutionDriver::Impl {
             bus = owned_hbus.get();
 
             // 6. Connect local Rank 0 BootstrapClient & load local Rank 0 ModelInstance
-            local_bootstrap.connect("127.0.0.1", actual_bp, 0U, topo_digest, cfg.connect_timeout_ms);
+            local_bootstrap.connect(local_bp_host, actual_bp, 0U, topo_digest,
+                                    cfg.connect_timeout_ms);
             model::ModelLoadOptions opt0 = cfg.rank0_options;
             opt0.rank                    = 0U;
             opt0.endpoint_exchange = [&](std::uint32_t gid, std::uint32_t gsz, std::uint32_t lrk,

@@ -73,79 +73,89 @@ ninfer::distributed::ExternalNodeProxySpec parse_node_proxy_spec(std::string_vie
 }
 
 void print_usage() {
-    std::fprintf(stdout,
-                 "Usage: ninfer-serve [--config <serve.toml>] [--artifact <path>] [options]\n"
-                 "  --config <path>              Load unified serve.toml configuration\n"
-                 "  --deployment <toml>          Optional standalone topology TOML (merged before CLI)\n"
-                 "  --dry-run                    Validate config, print effective topology, and exit\n"
-                 "  --artifact <[id=]path>       Model .ninfer artifact path\n"
-                 "  --ngram-artifact <path>      Optional companion n-gram table .ninfer override\n"
-                 "  --host <addr>                HTTP bind host (default: 0.0.0.0)\n"
-                 "  --port <port>                HTTP bind port (default: 8000)\n"
-                 "  --model <id>                 Served model identifier\n"
-                 "  --family <name>              Frontend family override: qwen | generic\n"
-                 "  --role <role>                Serving role: unified | prefill | decode\n"
-                 "  --instance-id <id>           Cluster instance identifier\n"
-                 "  --device <id>                Local GPU device index for rank 0 (default: 0)\n"
-                 "  --local-devices <d0,d1,...>  Local Node 0 GPU device IDs\n"
-                 "  --kv-quant <fmt>             int8 | bf16 | fp8 | nvfp4 | k8v4 (default: int8)\n"
-                 "  --linear-state-dtype <fmt>   fp32 | bf16 (default: fp32)\n"
-                 "  --max-context <auto|N>       Max context tokens (default: auto = min(model limit, context capacity))\n"
-                 "  --max-batch <N>              Max concurrent batch size (default: 64)\n"
-                 "  --prefill-chunk <N>          Max prefill tokens per step (default: 1024)\n"
-                 "  --speculative <mode>         none | mtp | dflash (default: none)\n"
-                 "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
-                 "  --proposal-head <dedicated|main>  Speculative proposal head (default: dedicated)\n"
-                 "  --ngram-placement <auto|device|host|disk>  N-gram table placement (default: auto)\n"
-                 "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
-                 "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"
-                 "  --tool-strict-level <lvl>    auto | function | parameter (default: auto)\n"
-                 "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
-                 "  --warmup <0|1|true|false>    Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
-                 "  --prefix-cache <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
-                 "  --overlap <0|1>              Enable non-speculative Decode Overlap=1 (default: 1)\n"
-                 "  --batch-shape <policy>       graph-bucket | mixed-packed (default: graph-bucket)\n"
-                 "  --min-pp-chunk <N>           Min adaptive PP Prefill quantum (0=fixed, default: 512)\n"
-                 "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
-                 "  --spec-min-expand <f>        Adaptive spec expand EWMA threshold (default: 0.45)\n"
-                 "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
-                 "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
-                 "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
-                 "  --device-memory-budget <SZ>  Explicit process device memory ceiling\n"
-                 "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
-                 "  --kv-cache-budget <auto|SZ>  Device context arena cap (default: auto)\n"
-                 "  --min-kv-tokens <N>          Fail-fast minimum KV token SLA guarantee (default: 0)\n"
-                 "  --host-cache-budget <0|auto|SZ>  Per-rank pinned host cache (default: 0=off)\n"
-                 "  --expert-cache <0|auto|SZ>   MoE host offload GPU expert cache (default: 0=off)\n"
-                 "  --vision-memory-budget <auto|SZ>  Vision device memory budget (default: auto)\n"
-                 "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
-                 "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
-                 "  --ep-wire <bf16|fp8>         EP dispatch wire format (default: bf16)\n"
-                 "  --dp/pp/pcp/tp/adp/dcp/sp/ep/etp/vocab-tp <N>  Parallelism dimensions\n"
-                 "  --stage-layers <b0:e0,...>   Explicit PP stage layer ranges\n"
-                 "  --launcher <mode>            Cluster launcher: local | ssh | external\n"
-                 "  --expected-nodes <N>         External mode node count (dynamic Bootstrap rendezvous)\n"
-                 "  --node-proxy <id>=<ip>:<p>[@r0,...]  Connect to pre-started remote node-proxy\n"
-                 "  --bootstrap-host <ip|host>   Leader address advertised to remote workers\n"
-                 "  --bootstrap-port <port>      Bootstrap rendezvous TCP port (default: 29500)\n"
-                 "  --control-port <port>        Node-proxy control mux port (default: 29501)\n"
-                 "  --worker-bin <path>          Default path to ninfer-worker binary\n"
-                 "  --connect-timeout-ms <ms>    Distributed startup timeout (default: 120000)\n"
-                 "  --rdma-hcas <csv>           Comma-separated RoCE HCAs\n"
-                 "  --pd-enable                  Enable PD transfers in unified mode\n"
-                 "  --pd-chunk-kb <KiB>          Staging chunk size (256..8192, default 2048)\n"
-                 "  --pd-max-lanes <count>       Concurrent staging lanes (1..16, default 4)\n"
-                 "  --pd-transfer-backends <csv> PD data-plane backends (auto|direct_ipc,rdma_gdr,rdma_staged,tcp)\n"
-                 "  --pd-intra-backends <csv>    Intra-node PD backends override\n"
-                 "  --pd-inter-backends <csv>    Inter-node PD backends override\n"
-                 "  --pd-data-host <ip>          PD TCP data-plane bind IP\n"
-                 "  --pd-advertise-host <ip>     PD TCP advertised IP for cross-host peers\n"
-                 "  --pd-staging-mb <MiB>        PD shared staging budget (default: auto)\n"
-                 "  --log-level <lvl>            trace|debug|info|warn|error\n"
-                 "  --log-format <fmt>           pretty | json (default: pretty)\n"
-                 "  --status-interval <sec>      Periodic active-traffic heartbeat seconds (0=off, default: 10)\n"
-                 "  --log-requests <0|1>         Log per-request summary at INFO level (default: 0)\n"
-                 "  --always-return-metrics <0|1>  Include ninfer_metrics in all responses (default: 0)\n");
+    std::fprintf(
+        stdout,
+        "Usage: ninfer-serve [--config <serve.toml>] [--artifact <path>] [options]\n"
+        "\nConfiguration & Lifecycle:\n"
+        "  --config <path>              Load unified serve.toml configuration\n"
+        "  --deployment <toml>          Optional standalone topology TOML (merged before CLI)\n"
+        "  --dry-run                    Validate config, print effective topology, and exit\n"
+        "  --help, -h                   Show this help message\n"
+        "\nServer & Frontend:\n"
+        "  --host <addr>                HTTP bind host (default: 0.0.0.0)\n"
+        "  --port <port>                HTTP bind port (default: 8000)\n"
+        "  --role <role>                Serving role: unified | prefill | decode\n"
+        "  --instance-id <id>           Cluster instance identifier (default: serve-0 or <role>-<port>)\n"
+        "  --model <id>                 Served model identifier (default: artifact filename stem)\n"
+        "  --family <name>              Frontend family override: qwen | generic\n"
+        "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"
+        "  --tool-strict-level <lvl>    auto | function | parameter (default: auto)\n"
+        "\nModel & Quantization:\n"
+        "  --artifact <[id=]path>       Model .ninfer artifact path\n"
+        "  --ngram-artifact <path>      Optional companion n-gram table .ninfer override\n"
+        "  --ngram-placement <auto|device|host|disk>  N-gram table placement (default: auto)\n"
+        "  --device <id>                Local GPU device index for rank 0 (default: 0)\n"
+        "  --local-devices <d0,d1,...>  Local Node 0 GPU device IDs\n"
+        "  --kv-quant <fmt>             int8 | bf16 | fp8 | nvfp4 | k8v4 (default: int8)\n"
+        "  --linear-state-dtype <fmt>   fp32 | bf16 (default: fp32)\n"
+        "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
+        "\nEngine & Speculative:\n"
+        "  --max-context <auto|N>       Max context tokens (default: auto = min(model limit, context capacity))\n"
+        "  --max-batch <N>              Max concurrent batch size (default: 64)\n"
+        "  --prefill-chunk <N>          Max prefill tokens per step (default: 1024)\n"
+        "  --min-pp-chunk <N>           Min adaptive PP Prefill quantum (0=fixed, default: 512)\n"
+        "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
+        "  --warmup <0|1|true|false>    Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
+        "  --prefix-cache <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
+        "  --overlap <0|1>              Enable non-speculative Decode Overlap=1 (default: 1)\n"
+        "  --batch-shape <policy>       graph-bucket | mixed-packed (default: graph-bucket)\n"
+        "  --speculative <mode>         none | mtp | dflash (default: none)\n"
+        "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
+        "  --proposal-head <dedicated|main>  Speculative proposal head (default: dedicated)\n"
+        "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
+        "  --spec-min-expand <f>        Adaptive spec expand EWMA threshold (default: 0.45)\n"
+        "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
+        "\nMemory Budgets:\n"
+        "  --device-headroom <auto|SZ>  Target free device memory (default auto, 0 disables)\n"
+        "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
+        "  --device-memory-budget <SZ>  Explicit process device memory ceiling\n"
+        "  --kv-cache-budget <auto|SZ>  Device context arena cap (default: auto)\n"
+        "  --min-kv-tokens <N>          Fail-fast minimum KV token SLA guarantee (default: 0)\n"
+        "  --host-cache-budget <0|auto|SZ>  Per-rank pinned host cache (default: 0=off)\n"
+        "  --expert-cache <0|auto|SZ>   MoE host offload GPU expert cache (default: 0=off)\n"
+        "  --vision-memory-budget <auto|SZ>  Vision device memory budget (default: auto)\n"
+        "  --media-cache <auto|SZ>      Rank 0 media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
+        "\nParallelism & Cluster:\n"
+        "  --dp/pp/pcp/tp/adp/dcp/sp/ep/etp/vocab-tp <N>  Parallelism dimensions\n"
+        "  --stage-layers <b0:e0,...>   Explicit PP stage layer ranges\n"
+        "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
+        "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
+        "  --ep-wire <bf16|fp8>         EP dispatch wire format (default: bf16)\n"
+        "  --launcher <mode>            Cluster launcher: local | ssh | external\n"
+        "  --expected-nodes <N>         External mode node count (dynamic Bootstrap rendezvous)\n"
+        "  --node-proxy <id>=<ip>:<p>[@r0,...]  Connect to pre-started remote node-proxy\n"
+        "  --bootstrap-host <ip|host>   Leader address advertised to remote workers\n"
+        "  --bootstrap-port <port>      Bootstrap rendezvous TCP port (default: 29500)\n"
+        "  --control-port <port>        Node-proxy control mux port (default: 29501)\n"
+        "  --worker-bin <path>          Default path to ninfer-worker binary\n"
+        "  --connect-timeout-ms <ms>    Distributed startup timeout (default: 120000)\n"
+        "  --rdma-hcas <csv>            Comma-separated RoCE HCAs\n"
+        "\nPD Disaggregation:\n"
+        "  --pd-enable                  Enable PD transfers in unified mode\n"
+        "  --pd-transfer-backends <csv> PD data-plane backends (auto|direct_ipc,rdma_gdr,rdma_staged,tcp)\n"
+        "  --pd-intra-backends <csv>    Intra-node PD backends override\n"
+        "  --pd-inter-backends <csv>    Inter-node PD backends override\n"
+        "  --pd-data-host <ip>          PD TCP data-plane bind IP\n"
+        "  --pd-advertise-host <ip>     PD TCP advertised IP for cross-host peers\n"
+        "  --pd-staging-mb <MiB>        PD shared staging budget (default: auto)\n"
+        "  --pd-chunk-kb <KiB>          Staging chunk size (256..8192, default 2048)\n"
+        "  --pd-max-lanes <count>       Concurrent staging lanes (1..16, default 4)\n"
+        "\nObservability:\n"
+        "  --log-level <lvl>            trace|debug|info|warn|error\n"
+        "  --log-format <fmt>           pretty | json (default: pretty)\n"
+        "  --status-interval <sec>      Periodic active-traffic heartbeat seconds (0=off, default: 10)\n"
+        "  --log-requests <0|1>         Log per-request summary at INFO level (default: 0)\n"
+        "  --always-return-metrics <0|1>  Include ninfer_metrics in all responses (default: 0)\n");
 }
 
 } // namespace
@@ -199,9 +209,10 @@ int main(int argc, char** argv) {
         }
 
         // Layer 3: Explicit CLI flags (highest precedence — never clobbered by TOML)
-        auto& cfg           = launch.serving;
-        bool cli_device = false;
-        auto& dcfg          = launch.driver;
+        auto& cfg            = launch.serving;
+        bool cli_device      = false;
+        bool cli_instance_id = false;
+        auto& dcfg           = launch.driver;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
         auto& pd = dcfg.rank0_options.pd_transfer;
@@ -244,6 +255,7 @@ int main(int argc, char** argv) {
                 eng_overrides.initial_role = parse_role(next());
             } else if (arg == "--instance-id") {
                 cfg.instance_id = std::string(next());
+                cli_instance_id = true;
             } else if (arg == "--log-level") {
                 launch.log_level = std::string(next());
             } else if (arg == "--log-format") {
@@ -418,6 +430,16 @@ int main(int argc, char** argv) {
         }
         dcfg.rank0_options.model_id = cfg.model_id;
 
+        if (cfg.instance_id == "serve-0" && !cli_instance_id &&
+            (eng_overrides.initial_role != ninfer::ServingRole::Unified || cfg.http.port != 8000U)) {
+            const char* prefix =
+                (eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly)
+                    ? "prefill"
+                    : (eng_overrides.initial_role == ninfer::ServingRole::DecodeOnly ? "decode"
+                                                                                     : "serve");
+            cfg.instance_id = std::string(prefix) + "-" + std::to_string(cfg.http.port);
+        }
+
         // Derive collision-free numeric_instance_id, fresh incarnation_epoch on restart, and host node_id.
         {
             const auto& host_id = ninfer::query_local_host_identity();
@@ -456,7 +478,12 @@ int main(int argc, char** argv) {
         if (std::filesystem::exists(node0_artifact)) {
             ninfer::runtime::normalize_model_parallel_config(node0_artifact,
                                                              dcfg.rank0_options.parallel);
-        } else if (!launch.dry_run) {
+        } else if (launch.dry_run) {
+            std::fprintf(stderr,
+                         "ninfer-serve dry-run warning: artifact not found locally (%s); "
+                         "skipping model-specific parallel normalization\n",
+                         node0_artifact.c_str());
+        } else {
             throw std::runtime_error("artifact file does not exist: " + node0_artifact);
         }
 
@@ -634,6 +661,19 @@ int main(int argc, char** argv) {
         boot.speculative_adaptive = eng_overrides.spec_adaptive;
         boot.max_batch_size       = cfg.engine.scheduler.max_batch_size;
         boot.fabric_probe_ms      = fabric_probe_ms;
+        boot.pd_enabled           = dcfg.rank0_options.pd_transfer.enabled;
+        if (boot.pd_enabled) {
+            const auto& pd_cfg = dcfg.rank0_options.pd_transfer;
+            boot.pd_pool_role  = (pd_cfg.pool_role == ninfer::model::PdPoolRole::PrefillOnly)
+                                     ? "prefill"
+                                     : (pd_cfg.pool_role == ninfer::model::PdPoolRole::DecodeOnly
+                                            ? "decode"
+                                            : "bidirectional");
+            boot.pd_transfer_backends = pd_cfg.transfer_backends;
+            boot.pd_data_bind_host    = pd_cfg.data_bind_host;
+            boot.pd_advertised_host   = pd_cfg.advertised_host;
+            boot.pd_staging_ring_mb   = pd_cfg.staging_ring_mb;
+        }
 
         ninfer::serve::ServingRuntime server(cfg, *exec_backend, std::move(fe), grammar.get());
         server.start();

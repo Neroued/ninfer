@@ -1045,6 +1045,7 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
     std::ostringstream oss;
     oss << "=== Effective ninfer-serve Configuration ===\n";
     oss << "  server:   " << cfg.serving.http.bind_host << ":" << cfg.serving.http.port
+        << "  instance=" << cfg.serving.instance_id
         << "  role=" << (cfg.engine_overrides.initial_role == ServingRole::PrefillOnly
                              ? "prefill"
                              : (cfg.engine_overrides.initial_role == ServingRole::DecodeOnly
@@ -1099,13 +1100,47 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << " adp=" << p.adp_size << " dcp=" << p.dcp_size << " sp=" << p.sp_size
         << " ep=" << p.ep_size << " etp=" << p.etp_size << " vocab_tp=" << p.vocab_tp_size
         << "  comm=" << o.comm_backend << "  moe=" << o.moe_backend << "\n";
-    if (!o.pd_transfer.rdma_hcas.empty()) {
-        oss << "  pd:       rdma_hcas=";
-        for (std::size_t i = 0; i < o.pd_transfer.rdma_hcas.size(); ++i) {
-            if (i) oss << ",";
-            oss << o.pd_transfer.rdma_hcas[i];
+    const auto& pd_cfg = o.pd_transfer;
+    if (pd_cfg.enabled || cfg.engine_overrides.initial_role != ServingRole::Unified ||
+        !pd_cfg.rdma_hcas.empty()) {
+        auto join_csv = [](const std::vector<std::string>& items) {
+            std::string s;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (i) s.push_back(',');
+                s += items[i];
+            }
+            return s;
+        };
+        const char* pool_role_str =
+            (pd_cfg.pool_role == model::PdPoolRole::PrefillOnly)
+                ? "prefill"
+                : (pd_cfg.pool_role == model::PdPoolRole::DecodeOnly ? "decode" : "bidirectional");
+        oss << "  pd:       enabled=" << (pd_cfg.enabled ? "on" : "off")
+            << "  pool_role=" << pool_role_str;
+        if (!pd_cfg.transfer_backends.empty()) {
+            oss << "  backends=" << join_csv(pd_cfg.transfer_backends);
         }
-        oss << "\n";
+        if (!pd_cfg.intra_node_backends.empty()) {
+            oss << "  intra=" << join_csv(pd_cfg.intra_node_backends);
+        }
+        if (!pd_cfg.inter_node_backends.empty()) {
+            oss << "  inter=" << join_csv(pd_cfg.inter_node_backends);
+        }
+        if (!pd_cfg.data_bind_host.empty()) { oss << "  data_host=" << pd_cfg.data_bind_host; }
+        if (!pd_cfg.advertised_host.empty()) {
+            oss << "  advertise_host=" << pd_cfg.advertised_host;
+        }
+        if (!pd_cfg.rdma_hcas.empty()) { oss << "  rdma_hcas=" << join_csv(pd_cfg.rdma_hcas); }
+        oss << "  staging="
+            << (pd_cfg.staging_ring_mb > 0U
+                    ? (std::to_string(pd_cfg.staging_ring_mb) + "MiB")
+                    : std::string("auto"))
+            << "  chunk=" << pd_cfg.staging_chunk_kb << "KiB"
+            << "  lanes="
+            << (pd_cfg.max_concurrent_staged_lanes > 0U
+                    ? std::to_string(pd_cfg.max_concurrent_staged_lanes)
+                    : std::string("auto"))
+            << "\n";
     }
     if (!p.stage_layers.empty()) {
         oss << "  stages:   ";

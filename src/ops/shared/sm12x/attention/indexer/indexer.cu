@@ -12,6 +12,7 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <climits>
 #include <numeric>
@@ -1631,9 +1632,9 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
             const int slots    = int(a.candidate_bytes / sizeof(Key) / 512 / Width);
             a.pool             = std::min(resident, slots);
             int workers        = std::max(1, a.pool / groups);
-            // Reserve a parent for each complete group of leaves. If a
-            // multi-level tree has spare capacity, extend shorter direct
-            // scans to 64 leaves without reducing resident worker count.
+            // Reserve a parent for each group of leaves. Round direct
+            // scans to the next power of two where the fixed pool permits,
+            // keeping the resident worker count for longer histories.
             const int available = slots / groups / (Layout::fan_in + 1) * Layout::fan_in;
             if (a.is_ragged) {
                 indexer_plan_kernel<<<1, 512, 0, stream>>>(a, Width);
@@ -1663,7 +1664,7 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
                                      ? (Width == 8 || (a.tokens <= Width && groups >= 32) ? 4 : 8)
                                      : workers;
             const int capacity = !a.is_ragged && workers > 32
-                                     ? std::min(std::max(workers, 64), available)
+                                     ? std::min(int(std::bit_ceil(unsigned(workers))), available)
                                      : std::max(workers, std::min(padded, slots / groups));
             // With two full waves, each paired worker gets one eight-query
             // direct scan or two independent four-query streaming scans.

@@ -1054,7 +1054,7 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         // Short final parents straddle a 4096-pool boundary. Depending
         // on position they receive an empty, partial or complete leaf.
         const bool partial = c.heads == 32 && b == 1 && (t == 4 || t == 8);
-        if (partial) lengths.insert(lengths.end(), {8193, 16385, 20481, 32769, 33280});
+        if (partial) lengths.insert(lengths.end(), {8193, 16385, 20481, 32769, 33280, 65537});
         if (c.layout != Uniform) lengths = {b == 8 ? 16384 : 65536};
         std::map<int, std::vector<int>> expected;
         for (int visible : lengths) {

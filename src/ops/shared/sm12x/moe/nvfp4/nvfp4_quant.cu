@@ -3,6 +3,7 @@
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/math.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
@@ -163,6 +164,72 @@ __global__ void nvfp4_quantize_input_kernel(const __nv_bfloat16* __restrict__ x,
     if constexpr (PdlWait) { pdl::wait_for_dependencies(); }
 }
 
+// With an inverse permutation a CTA can stream the original token once,
+// preserving the logical calibration divisor for each packed destination.
+__global__ void
+quantize_token_routes(const __nv_bfloat16* __restrict__ x, int hidden, int top_k,
+                      const int* __restrict__ ids, const int* __restrict__ positions,
+                      ExpertActivationCalibration cal, std::uint8_t* __restrict__ codes,
+                      std::uint8_t* __restrict__ scales, int stride, float* __restrict__ sum) {
+    const int token = blockIdx.x, groups = hidden / 16;
+    if (sum) {
+        auto* dst = reinterpret_cast<float4*>(sum + std::int64_t(token) * hidden);
+        for (int v = threadIdx.x; v < hidden / 4; v += blockDim.x) {
+            asm volatile("st.global.cs.v4.b32 [%0], {0,0,0,0};" ::"l"(dst + v) : "memory");
+        }
+    }
+    const int first = token * top_k;
+    int start       = 0;
+    while (start < top_k && positions[first + start] < 0) ++start;
+    if (start == top_k) return;
+    for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+        const auto* src = x + std::int64_t(token) * hidden + g * 16;
+        const auto a    = common::load_vec<uint4>(src);
+        const auto b    = common::load_vec<uint4>(src + 8);
+        const unsigned bits[]{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        float2 values[8];
+        float maximum = 0.F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            values[i] = common::bf16x2_bits_to_float2(bits[i]);
+            maximum   = fmaxf(maximum, fmaxf(fabsf(values[i].x), fabsf(values[i].y)));
+        }
+        for (int j = start; j < top_k; ++j) {
+            const int slot = positions[first + j];
+            if (slot < 0) continue;
+            const float divisor = resolve_activation_divisor(cal, false, ids[first + j]);
+            // Both E4M3 and E2M1 decision midpoints multiplied by
+            // their denominators are exactly representable. One FMA
+            // correction keeps ties intact while reusing a reciprocal
+            // across the sixteen elements that share a scale.
+            const auto divide = [](float value, float denominator, float inv) {
+                const float y = fminf(6.F * 448.F, fmaxf(-6.F * 448.F, value));
+                const float q = y * inv;
+                return fmaf(fmaf(-q, denominator, y), inv, q);
+            };
+            const auto sc = __nv_cvt_float_to_fp8(divide(maximum * divisor, 6.F, 1.F / 6.F),
+                                                  __NV_SATFINITE, __NV_E4M3);
+            unsigned lo = 0, hi = 0;
+            if (sc) {
+                const auto decoded = common::decode_e4m3(sc);
+                const float inv    = common::rcp_approx_ftz(decoded);
+                float2 v[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    v[i] = make_float2(divide(values[i].x * divisor, decoded, inv),
+                                       divide(values[i].y * divisor, decoded, inv));
+                }
+                common::pack_nvfp4_e2m1x16(v, lo, hi);
+            }
+            reinterpret_cast<uint2*>(codes)[std::int64_t(slot) * groups + g] = make_uint2(lo, hi);
+            auto* row = scales + std::int64_t(slot) * stride;
+            row[g]    = sc;
+            if (g == groups - 1)
+                for (int q = groups; q < stride; ++q) row[q] = 0;
+        }
+    }
+}
+
 __global__ void nvfp4_quantize_assignments_kernel(
     const __nv_bfloat16* __restrict__ x, int tokens, int hidden,
     const std::int32_t* __restrict__ route_ids, ExpertActivationCalibration cal,
@@ -199,6 +266,14 @@ void launch_nvfp4_quantize_assignments(const __nv_bfloat16* x, int tokens, int h
                                        const std::int32_t* route_ids, ExpertActivationCalibration cal,
                                        const Nvfp4MoeScratch& scratch, int scale_stride,
                                        bool zero_routed_sum, cudaStream_t stream) {
+    if (scratch.grp.assign_to_packed) {
+        quantize_token_routes<<<tokens, 256, 0, stream>>>(
+            x, hidden, top_k, route_ids, scratch.grp.assign_to_packed, cal,
+            scratch.gathered_codes, scratch.gathered_scales, scale_stride,
+            zero_routed_sum ? scratch.routed_sum : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto elements = static_cast<std::int64_t>(tokens) * hidden;
     const auto work = std::max(elements / 16 * top_k, zero_routed_sum ? elements / 4 : 0);
     const int blocks = static_cast<int>(std::min<std::int64_t>((work + 255) / 256, 65535));

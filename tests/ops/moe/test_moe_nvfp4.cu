@@ -285,7 +285,14 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
             check_result(live);
         };
         // Start with a fresh, partially used workspace, then shrink after a full replay.
-        if (single_expert_replay) { replay(7); }
+        if (single_expert_replay) {
+            replay(7);
+            if (layout == QuantLayout::Csf32) {
+                for (int prefix : {48, 96, 192, 513}) {
+                    if (prefix < T) { replay(prefix); }
+                }
+            }
+        }
         replay(T);
         if (single_expert_replay) { replay(13); }
         CUDA_CHECK(cudaGraphExecDestroy(gexec));
@@ -415,6 +422,14 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
                        {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
                        MoeEpilogue::Write, DType::BF16, false, true, false, true, 804);
     }
+
+    // The live prefix crosses both scale-cache reuse thresholds on replay.
+    run_nvfp4_case(ctx, 512, 512, 2, 1, 1025, QType::NVFP4_MUL, QuantLayout::Csf32,
+                   {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
+                   MoeEpilogue::Write, DType::BF16, false, true, false, true, 805, true);
+    run_nvfp4_case(ctx, 512, 256, 4, 2, 1, QType::NVFP4_MUL, QuantLayout::Csf32,
+                   clamped, ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false,
+                   false, true, 806);
 
     // 6. Qwen4 decode/multi-token PDL & MaxT=8 NVFP4 shared expert (H=2560, I=640 / I=320, K=10)
     run_nvfp4_case(ctx, 2560, 640, 24, 10, 1, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,

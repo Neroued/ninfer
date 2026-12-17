@@ -48,18 +48,19 @@ struct Product {
 
 // Cache up to two 1024-feature stripes in registers, so the ordinary
 // case performs one read and one compacting write per value.
-template <bool CacheRow>
+template <int CachedStripes>
 __global__ void normalize_product(Product product, GroupedRoutingBuffers grp, const int* ids) {
+    constexpr bool CacheRow = CachedStripes > 0;
     __shared__ float maxima[8];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     if (grp.meta[3] <= 2) return;
     for (int col = blockIdx.x; col < grp.meta[1]; col += gridDim.x) {
-        if (grp.counts[ids[grp.sorted_assign[col]]] <= 2) continue;
+        if (grp.meta[5] && grp.counts[ids[grp.sorted_assign[col]]] <= 2) continue;
         auto* row       = product.row(col);
         const auto* src = reinterpret_cast<const float4*>(row);
         float maximum   = 0.F;
-        float4 cached[2]{};
-        const int stripes = CacheRow ? 2 : (product.width + 1023) / 1024;
+        float4 cached[CacheRow ? CachedStripes : 1]{};
+        const int stripes = CacheRow ? CachedStripes : (product.width + 1023) / 1024;
 #pragma unroll 2
         for (int part = 0; part < stripes; ++part) {
             const int idx = part * 256 + tid;
@@ -98,6 +99,12 @@ __global__ void normalize_product(Product product, GroupedRoutingBuffers grp, co
             *reinterpret_cast<std::uint8_t*>(row + product.width) =
                 static_cast<std::uint8_t>(exponent);
     }
+}
+
+__device__ __forceinline__ float gated_product(ClampedSwiGluAct act, float g, float u) {
+    g = fminf(g, act.limit);
+    u = fmaxf(-act.limit, fminf(u, act.limit));
+    return g * common::rcp_approx_ftz(1.F + __expf(-g)) * u;
 }
 
 struct Matrix {
@@ -430,7 +437,7 @@ __launch_bounds__(S::threads,
                         const int r   = row0 + wm * 16 + (lane >> 2) + half * 8;
                         const float g = acc[0][n][t + 2 * half] * weight.multiplier;
                         const float u = acc[1][n][t + 2 * half] * weight.multiplier;
-                        product.store<S::fp16_product>(col, r, activation(g, u));
+                        product.store<S::fp16_product>(col, r, gated_product(activation, g, u));
                     }
                 } else {
                     const float inverse = S::fp16_product ? product.inverse(col) : 1.F;
@@ -524,7 +531,7 @@ __global__ __launch_bounds__(128) void vector_gate(const __nv_bfloat16* x,
         for (int col = 0; col < MaxColumns; ++col) {
             const float g = common::warp_reduce_sum(gate[col]) * weight.multiplier;
             const float u = common::warp_reduce_sum(up[col]) * weight.multiplier;
-            if (!lane && begin + col < end) product.store<true>(begin + col, row, activation(g, u));
+            if (!lane && begin + col < end) product.store<true>(begin + col, row, gated_product(activation, g, u));
         }
     }
 }
@@ -682,10 +689,12 @@ void launch_nvfp4_grouped_a16(const __nv_bfloat16* x, int tokens, const RoutedMo
         if constexpr (Fp16) {
             if (tokens > 2) {
                 const int blocks = std::min(tokens * spec.top_k, 6 * sms);
-                if (i <= 2048)
-                    normalize_product<true><<<blocks, 256, 0, stream>>>(product, grp, ids);
+                if (i <= 1024)
+                    normalize_product<1><<<blocks, 256, 0, stream>>>(product, grp, ids);
+                else if (i <= 2048)
+                    normalize_product<2><<<blocks, 256, 0, stream>>>(product, grp, ids);
                 else
-                    normalize_product<false><<<blocks, 256, 0, stream>>>(product, grp, ids);
+                    normalize_product<0><<<blocks, 256, 0, stream>>>(product, grp, ids);
                 CUDA_CHECK(cudaGetLastError());
             }
         }

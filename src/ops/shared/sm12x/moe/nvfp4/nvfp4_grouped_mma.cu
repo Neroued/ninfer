@@ -690,19 +690,38 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const std::int32_t K = spec.top_k;
     const std::int32_t E = spec.experts;
 
-    const int tma_cols = select_nvfp4_tma_cols(spec, experts.bank, preq_scale_tile_tokens,
-                                               tokens, use_atomic, tma_min_avg_load, compact_sm_schedule);
+    const bool per_assignment = per_assignment_input(experts.calibration);
+    int tma_cols = select_nvfp4_tma_cols(spec, experts.bank, preq_scale_tile_tokens, tokens,
+                                         use_atomic, tma_min_avg_load, compact_sm_schedule);
+    if (tma_cols == 256 && !per_assignment) { tma_cols = tokens > 64 ? 128 : 0; }
     const bool use_tma = (tma_cols > 0);
     const int eff_tile_n =
         use_tma ? tma_cols
-                : ((tile_n >= 128) ? 128
-                                   : (tile_n >= 64 ? 64
-                                                   : (tile_n >= 32 ? 32
-                                                                   : (tile_n >= 16 ? 16 : 8))));
-    const bool per_assignment = per_assignment_input(experts.calibration);
+                : ((tile_n >= 128)
+                       ? 128
+                       : (tile_n >= 64 ? 64 : (tile_n >= 32 ? 32 : (tile_n >= 16 ? 16 : 8))));
+    const bool gu_csf = (experts.bank.gate_up.layout == QuantLayout::Csf32);
+    const bool dn_csf = (experts.bank.down.layout == QuantLayout::Csf32);
+
+    auto tiles = tma_cols == 256 ? ExpertTiles{{0, 16, 64, 128, 1024}, {2, 16, 64, 128, 128, 1024}}
+                                 : kQuantTiles;
+    if (compact_sm_schedule && !gu_csf && !dn_csf) {
+        // A single tile for a medium-load expert can read the original
+        // activations directly, without the gather for a dense TMA stream.
+        tiles = ExpertTiles{{8, 16, 32, 64, 128}, {8, 16, 32, 64, 128, 128}};
+    }
+    // One warp covers two K16 groups in each lane. Bound the full-K
+    // compressed scale tile to 16 KiB per CTA.
+    if (gu_csf && dn_csf && per_assignment &&
+        spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu && H % 1024 == 0 &&
+        I % 1024 == 0 && H <= 4096 && I <= 4096) {
+        tiles.upper[0] = 2;
+    }
+    const bool paired_only      = compact_sm_schedule && tokens <= 2 && tiles.upper[0] == 2;
     const bool need_input_quant = !per_assignment && (!preq_codes || !preq_scales);
-    const bool grp_armed_pdl = launch_moe_grouping(
-        route_ids, route_weights, tokens, E, K, compact_sm_schedule ? 0 : eff_tile_n, subset, validity, hit_counter,
+    const bool grp_armed_pdl    = launch_moe_grouping(
+        route_ids, route_weights, tokens, E, K,
+        compact_sm_schedule ? (paired_only ? 2 : 0) : eff_tile_n, subset, validity, hit_counter,
         scratch.grp, stream, wait_route_pdl, need_input_quant);
 
     const std::uint8_t* in_codes  = preq_codes;
@@ -734,18 +753,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const std::int32_t mid_scale_stride = ((I >> 4) + 15) & ~15;
     const bool gu_mul                   = (spec.ffn.gate_up_qtype == QType::NVFP4_MUL);
     const bool dn_mul                   = (spec.ffn.down_qtype == QType::NVFP4_MUL);
-    const bool gu_csf                   = (experts.bank.gate_up.layout == QuantLayout::Csf32);
-    const bool dn_csf                   = (experts.bank.down.layout == QuantLayout::Csf32);
-
-    auto tiles = kQuantTiles;
-    // One warp covers two K16 groups in each lane. Bound the full-K
-    // compressed scale tile to 16 KiB per CTA.
-    if (gu_csf && dn_csf && per_assignment &&
-        spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu && H % 1024 == 0 &&
-        I % 1024 == 0 && H <= 4096 && I <= 4096) {
-        tiles.upper[0] = 2;
-    }
-    if (compact_sm_schedule) { launch_expert_tiles(scratch.grp, E, tiles, stream); }
+    if (compact_sm_schedule && !paired_only) { launch_expert_tiles(scratch.grp, E, tiles, stream); }
     if (use_atomic && !sum_is_zeroed) {
         launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
     }
@@ -753,6 +761,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         scratch.grp, tokens, eff_tile_n, compact_sm_schedule,
         [&](GroupedRoutingBuffers grp, int width) {
             if (width == 2) {
+                if (paired_only) { grp.bucket = -1; }
                 const ClampedSwiGluAct act{spec.ffn.activation.clamp_limit};
                 csf_pair::contract<true><<<sm_count * 6, 256, H * 4, stream>>>(
                     in_codes, in_scales, experts.bank.gate_up, experts.calibration, grp,
@@ -764,7 +773,14 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
-            if (use_tma && width == tma_cols) { return; }
+            // Staged Csf32 restoration is most useful on short jobs.
+            // At 17 to 64 columns one CTA can decode and contract a
+            // panel directly, avoiding the extra TMA producer warps.
+            if (use_tma && (tma_cols == 256       ? width != 64
+                            : compact_sm_schedule ? grp.bucket == kDenseBucket
+                                                  : width == tma_cols)) {
+                return;
+            }
             const bool small_sm = compact_sm_schedule;
             const std::int64_t avg_load =
                 (static_cast<std::int64_t>(tokens) * K) / std::max<std::int32_t>(1, E);

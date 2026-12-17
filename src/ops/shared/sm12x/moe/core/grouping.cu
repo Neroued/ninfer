@@ -190,6 +190,12 @@ __global__ void scatter_routes_kernel(const std::int32_t* __restrict__ route_ids
         sorted_weights[pos]    = route_weights[a];
         if (assign_to_packed) { assign_to_packed[a] = pos; }
     }
+    if (assign_to_packed) {
+        for (int a = total + blockIdx.x * blockDim.x + threadIdx.x; a < tokens * top_k;
+             a += gridDim.x * blockDim.x) {
+            assign_to_packed[a] = -1;
+        }
+    }
 }
 
 
@@ -350,6 +356,11 @@ __global__ void moe_group_single_block_kernel(
             buf.sorted_weights[pos] = route_weights[a];
             if (buf.assign_to_packed) { buf.assign_to_packed[a] = pos; }
         } else if (buf.assign_to_packed) {
+            buf.assign_to_packed[a] = -1;
+        }
+    }
+    if (buf.assign_to_packed) {
+        for (int a = total + tid; a < tokens * top_k; a += kThreads) {
             buf.assign_to_packed[a] = -1;
         }
     }

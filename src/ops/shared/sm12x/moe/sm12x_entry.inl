@@ -425,6 +425,14 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             auto routed_scope = ws.scope();
             sc.grp            = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
             std::int32_t dual_in_ss = 0;
+            // Per-expert calibration bypasses the ordinary input codes.
+            // Reuse their budget for the inverse permutation when enough
+            // independent token blocks are available to fill the SMs.
+            if (per_assignment && tokens >= exec.multiprocessor_count() &&
+                spec.top_k <= spec.ffn.hidden / 8) {
+                sc.grp.assign_to_packed = reinterpret_cast<std::int32_t*>(
+                    ws.alloc_bytes(A * sizeof(std::int32_t)).data);
+            }
             if (!per_assignment && !has_preq_a4) {
                 const std::size_t in_ss = ((H >> 4) + 7U) & ~7U;
                 dual_in_ss              = static_cast<std::int32_t>(in_ss);

@@ -40,8 +40,8 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
                                        mhc_post_pre_workspace_capacity_bytes(g, 1, max_m),
                                        mhc_post_mean_norm_workspace_capacity_bytes(g, 1, max_m)}));
         WorkspaceArena arena(scratch.span());
-        for (int m : {1,  2,   3,   4,   6,   8,   12,  16,   24,   32,   48,   64,
-                      96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096}) {
+        // Keep allocations identical on partial sweeps near the L2 transition.
+        for (int m : cfg.mhc_columns) {
             Tensor tx(x.buf.span(), DType::BF16, {h, 4, m}), ty(y.buf.span(), DType::BF16, {h, m});
             Tensor tr(updated.buf.span(), DType::BF16, {h, 4, m}),
                 tt(tap.buf.span(), DType::BF16, {h, m, 1});

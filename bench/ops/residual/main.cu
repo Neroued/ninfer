@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,8 @@ namespace {
 
 struct BenchCfg {
     std::string suite = "all";
+    std::vector<int> mhc_columns{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64,
+                                 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096};
     bool use_graph    = true;
     bool cold_cache   = true;
     bool inplace      = false;
@@ -545,6 +548,19 @@ int main(int argc, char** argv) {
         else if (a == "--inplace" && i + 1 < argc) { cfg.inplace = (std::stoi(argv[++i]) != 0); }
         else if (a == "--warmup" && i + 1 < argc) { cfg.warmup = std::stoi(argv[++i]); }
         else if (a == "--repeat" && i + 1 < argc) { cfg.repeat = std::stoi(argv[++i]); }
+        else if (a == "--mhc-columns" && i + 1 < argc) {
+            std::istringstream columns(argv[++i]);
+            std::string item;
+            cfg.mhc_columns.clear();
+            while (std::getline(columns, item, ',')) {
+                std::size_t consumed = 0;
+                const int m = std::stoi(item, &consumed);
+                if (consumed != item.size() || m < 1 || m > 4096)
+                    throw std::invalid_argument("expected mHC columns in [1,4096]");
+                cfg.mhc_columns.push_back(m);
+            }
+            if (cfg.mhc_columns.empty()) throw std::invalid_argument("missing mHC columns");
+        }
         else if (a == "--body-timing") { cfg.use_graph = true; }
         else if (a == "--graph-batch" && i + 1 < argc) { cfg.graph_batch = std::stoi(argv[++i]); }
     }

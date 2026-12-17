@@ -228,7 +228,12 @@ void launch_typed(Form form, Operands o, Plan p, void* scratch, const ExecutionV
         for (std::int64_t offset = 0; offset < tiles; offset += GridLimit) {
             const auto count = static_cast<unsigned>(std::min(GridLimit, tiles - offset));
             if (p.output_vector == 8) {
-                post_register_kernel<D, 128, 8><<<count, 128, 0, cuda_stream_of(e)>>>(o, offset);
+                if (o.columns > 256)
+                    post_register_kernel<D, 128, 8, true>
+                        <<<count, 128, 0, cuda_stream_of(e)>>>(o, offset);
+                else
+                    post_register_kernel<D, 128, 8>
+                        <<<count, 128, 0, cuda_stream_of(e)>>>(o, offset);
             } else if (p.output_vector == 4) {
                 if (p.output_threads == 128)
                     post_vector_kernel<D, 128, 4><<<count, 128, 0, cuda_stream_of(e)>>>(o, offset);

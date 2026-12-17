@@ -232,6 +232,16 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
         std::uint32_t b0 = load_tap(t_start - 3);
         std::uint32_t b1 = load_tap(t_start - 2);
         std::uint32_t b2 = load_tap(t_start - 1);
+        // Only the first time tile reads the history. Let its owner
+        // publish the tail for this channel pair, even for an in-place update.
+        if constexpr (PublishState) {
+            if (t_start == 0) {
+#pragma unroll
+                for (int i = 0; i < 3; ++i) {
+                    common::store_vec(state_out + i * C64 + c_base, load_tap(width - 3 + i));
+                }
+            }
+        }
         // All state_in reads are complete! Release dependent state-publish kernel early via PDL.
         if constexpr (!PublishState) { pdl::trigger_dependents(); }
 
@@ -239,6 +249,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
         float2 s1 = common::bf16x2_bits_to_float2(b1);
         float2 s2 = common::bf16x2_bits_to_float2(b2);
 
+#pragma unroll 4
         for (std::int32_t t = t_start; t < t_end; ++t) {
             const std::uint32_t xb =
                 common::load_vec<std::uint32_t>(x + static_cast<std::int64_t>(t) * C64 + c_base);
@@ -248,16 +259,7 @@ __global__ __launch_bounds__(256, 4) void causal_conv_direct_kernel(
             const std::uint32_t packed =
                 common::pack_bf16x2(apply_act(a0, apply_silu), apply_act(a1, apply_silu));
             store_out_2<IsSplit>(out, t, c_base, channels, packed);
-            b0 = b1; b1 = b2; b2 = xb;
             s0 = s1; s1 = s2; s2 = xf;
-        }
-
-        if constexpr (PublishState) {
-            if (t_end == width) {
-                common::store_vec(state_out + c_base, b0);
-                common::store_vec(state_out + C64 + c_base, b1);
-                common::store_vec(state_out + 2 * C64 + c_base, b2);
-            }
         }
     } else {
         const std::int32_t c = static_cast<std::int32_t>(blockIdx.x) *
@@ -771,7 +773,9 @@ void launch_causal_conv_direct(const void* x, const void* weight, const void* st
     const int kThr          = (policy.hw.sm_count <= 64 && v.width >= 256) ? 256 : 128;
     const int c_blocks      = vec2 ? common::div_up(v.channels / 2, kThr)
                                    : common::div_up(v.channels, kThr);
-    const std::int32_t tile = select_conv_time_tile(c_blocks, v.width, policy.hw.sm_count);
+    const std::int32_t tile = vec2 && policy.hw.sm_count <= 64 && v.width >= 128
+                                  ? 8
+                                  : select_conv_time_tile(c_blocks, v.width, policy.hw.sm_count);
     const int t_blocks      = common::div_up(v.width, tile);
     const dim3 grid(static_cast<unsigned>(c_blocks), static_cast<unsigned>(t_blocks));
     const bool in_place_multi = (state_in == state_out) && (t_blocks > 1);
@@ -796,8 +800,10 @@ void launch_causal_conv_direct(const void* x, const void* weight, const void* st
     };
 
     const auto d_pub = [&]<bool V2, bool WF32, bool Split, bool Pdl>() {
-        if (in_place_multi) dispatch.template operator()<V2, WF32, Split, Pdl, false>();
-        else dispatch.template operator()<V2, WF32, Split, Pdl, true>();
+        if (in_place_multi && (!V2 || tile < 3))
+            dispatch.template operator()<V2, WF32, Split, Pdl, false>();
+        else
+            dispatch.template operator()<V2, WF32, Split, Pdl, true>();
     };
     const auto d_pdl = [&]<bool V2, bool WF32, bool Split>() {
         if (v.pdl_dependent) d_pub.template operator()<V2, WF32, Split, true>();

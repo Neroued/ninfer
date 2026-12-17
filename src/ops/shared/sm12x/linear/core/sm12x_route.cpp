@@ -431,6 +431,8 @@ bool swiglu_kernel_supports_fused(QType qtype, const sm12x::KernelDescriptor& d,
         return true;
     }
     if (qtype == QType::BF16) {
+        // A one-row CTA cannot produce both halves of a fused gate.
+        if (d.bm < 2) { return false; }
         if (want_pkt != SwiGluPacketKind::None) { return false; }
         if (d.archetype == sm12x::KernelArchetype::TmaMma ||
             d.archetype == sm12x::KernelArchetype::PersistentTmaMma ||

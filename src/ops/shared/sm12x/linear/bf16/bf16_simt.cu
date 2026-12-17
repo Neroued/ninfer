@@ -13,6 +13,7 @@ bool dispatch_bf16_simt(std::uint32_t id, const Bf16LaunchArgs& a) {
         return true;
     };
     switch (id) {
+    case kBf16Simt_R1_T8_KW8: return go.template operator()<kSpecSimt_R1_T8_KW8>();
     case kBf16Simt_R16_RPW4_T2: return go.template operator()<kSpecSimt_R16_RPW4_T2>();
     case kBf16Simt_R16_RPW4_T3: return go.template operator()<kSpecSimt_R16_RPW4_T3>();
     case kBf16Simt_R16_RPW4_T4: return go.template operator()<kSpecSimt_R16_RPW4_T4>();

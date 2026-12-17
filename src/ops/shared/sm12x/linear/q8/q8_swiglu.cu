@@ -186,8 +186,8 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q8_a16_tma_k32<S, SwiGluRowMajorMmaRows<S>>(
                 ops, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
-                static_cast<int>(a.raster.order), std::max<int>(1, a.raster.group_size), nullptr,
-                nullptr);
+                S::kStaticK ? -1 : static_cast<int>(a.raster.order),
+                std::max<int>(1, a.raster.group_size), nullptr, nullptr);
         });
         return true;
     };
@@ -295,8 +295,16 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
 
     case kQ8TmaK32_128x128_R8:
         return go_k32.template operator()<Q8A16TmaK32Schedule<8, 0, false>>();
-    case kQ8TmaK32_128x128_R8_Bias:
+    case kQ8TmaK32_128x128_R8_Bias: {
+        // With a full group on both axes the fixed K32 pipeline can
+        // traverse 16 adjacent weight stripes without dynamic raster math.
+        using Wide = Q8A16TmaK32Schedule<16, 4096, true>;
+        if (a.k == Wide::kStaticK && a.rows >= Wide::kRasterRows * Wide::kBlockRows &&
+            a.tokens >= Wide::kRasterRows * Wide::kBlockTokens) {
+            return go_k32.template operator()<Wide>();
+        }
         return go_k32.template operator()<Q8A16TmaK32Schedule<8, 0, true>>();
+    }
     case kQ8TmaK32Pref_128x128_R8:
         return go_k32.template operator()<Q8A16TmaK32PrefetchSchedule<8, 0, true, 4, 1, 4>>();
     case kQ8TmaPref_64x128_K64_G2:

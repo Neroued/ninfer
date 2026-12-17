@@ -88,7 +88,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
     const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ w, Output output,
     Epilogue epilogue, std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens,
     std::int32_t k_phase_stride) {
-    static_assert(ActiveTokens >= 1 && ActiveTokens <= 4);
+    static_assert(ActiveTokens >= 1 && ActiveTokens <= 8);
     static_assert(!Paired || (Spec.tile.m >= 2 && (Spec.tile.m % 2) == 0));
     constexpr int kRowsPerWarp   = Spec.rows_per_warp;
     constexpr int kKWarps        = Spec.warp.k_warps;

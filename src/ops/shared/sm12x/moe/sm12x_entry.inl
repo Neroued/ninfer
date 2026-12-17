@@ -692,7 +692,8 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
         static_cast<const __nv_bfloat16*>(x.data), T, spec, ctrl_ptr, bias_ptr,
         static_cast<std::int32_t*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
         sh_ptr, sm12x::moe::make_device_validity(opts), opts.read_ahead, opts.read_ahead_bytes,
-        scores, exec.multiprocessor_count(), trigger_pdl, cuda_stream_of(exec));
+        scores, exec.multiprocessor_count(), trigger_pdl,
+        sm12x::moe::target_moe_policy().compact_sm_schedule, exec.device_id(), cuda_stream_of(exec));
 }
 
 SharedExpertSpec validate_routed_common(const Tensor* x_bf16, std::int32_t tokens,

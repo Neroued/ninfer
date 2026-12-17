@@ -134,6 +134,10 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
 
     // 1. Batched decode and verification with valid_columns and graph capture
     auto batches = masked_batches();
+    batches.push_back({DType::FP32, 1, std::vector<int>(16, 1), std::vector<int>(16, 16)});
+    // A shared input history fits in L2 even when the output batch spills.
+    batches.push_back({DType::FP32, 1, std::vector<int>(32, 1), std::vector<int>(32, 32)});
+    batches.push_back({DType::BF16, 1, std::vector<int>(64, 1), std::vector<int>(64, 64)});
     // Large state images exercise streaming loads and stores with shared CoW sources.
     for (auto dt : {DType::FP32, DType::BF16}) {
         std::vector<int> valid(256, 1);
@@ -347,20 +351,21 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         std::int32_t conv_c;
         bool norm_qk;
         bool host_fold;
+        int heads  = 4;
+        int layers = 3;
     };
+
     const std::vector<ReplayCfg> cfgs = {
-        {DType::FP32, 6, 256, true, false},
-        {DType::BF16, 6, 256, true, true},
-        {DType::FP32, 6, 0, false, false},
-        {DType::BF16, 12, 129, true, false},
-        {DType::BF16, 20, 128, true, false},
-        {DType::FP32, 20, 128, true, false},
+        {DType::FP32, 6, 256, true, false},        {DType::BF16, 6, 256, true, true},
+        {DType::FP32, 6, 0, false, false},         {DType::BF16, 12, 129, true, false},
+        {DType::BF16, 20, 128, true, false},       {DType::FP32, 20, 128, true, false},
+        {DType::FP32, 4, 256, true, false, 32, 1}, {DType::BF16, 8, 256, true, true, 32, 2},
     };
 
     for (std::size_t ci = 0; ci < cfgs.size(); ++ci) {
         const auto& cfg        = cfgs[ci];
-        const std::int32_t L   = 3, B = 4, cap = 6, row_begin = 1;
-        const LinearAttentionGeometry g{128, 128, 4, 4};
+        const std::int32_t L = cfg.layers, B = 4, cap = 6, row_begin = 1;
+        const LinearAttentionGeometry g{128, 128, cfg.heads, cfg.heads};
         const std::vector<std::int32_t> valid = {cfg.W, cfg.W - 1, cfg.W, cfg.W};
         const std::vector<std::int32_t> commit = {
             0, 1, cfg.W >= 20 ? 19 : (cfg.W - 1), cfg.W >= 20 ? 17 : 3};

@@ -17,9 +17,9 @@ void launch_build_ragged_chunk_index(const std::int32_t* cu_seqlens, std::int32_
                                      cudaStream_t stream);
 
 // Device binary search mapping global chunk index -> entry in chunked_entries[0..num_chunked).
-__device__ __forceinline__ common::RaggedChunkEntry
-find_ragged_chunk_entry(const common::RaggedChunkEntry* entries, std::int32_t num_chunked,
-                        std::int32_t global_chunk) {
+__device__ __forceinline__ int find_ragged_chunk_index(const common::RaggedChunkEntry* entries,
+                                                       std::int32_t num_chunked,
+                                                       std::int32_t global_chunk) {
     std::int32_t lo = 0;
     std::int32_t hi = num_chunked;
     while (lo + 1 < hi) {
@@ -30,7 +30,13 @@ find_ragged_chunk_entry(const common::RaggedChunkEntry* entries, std::int32_t nu
             hi = mid;
         }
     }
-    return entries[lo];
+    return lo;
+}
+
+__device__ __forceinline__ common::RaggedChunkEntry
+find_ragged_chunk_entry(const common::RaggedChunkEntry* entries, std::int32_t num_chunked,
+                        std::int32_t global_chunk) {
+    return entries[find_ragged_chunk_index(entries, num_chunked, global_chunk)];
 }
 
 } // namespace ninfer::ops::sm12x::linear_attn

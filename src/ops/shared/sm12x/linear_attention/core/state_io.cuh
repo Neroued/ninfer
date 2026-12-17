@@ -200,15 +200,16 @@ __device__ __forceinline__ void store_float4_streaming(float* ptr, float4 v) {
 
 // Coalesced 128-bit load of [DV, 128] external state into MMA S^T[key, value] register layout
 // across consumer warps (warp w owns value cols [w*8 .. w*8+7], all 128 keys), reusing
-// an already-allocated >= 8448B SMEM region (e.g. sm.stage[0]) with zero extra SMEM and
+// an already-allocated TileRows x 132 float scratch region in sm.stage with
 // zero bank conflicts (stride = 132 floats per row).
-template <int DV, int kThreads, class StateT, StateLoadPolicy LoadPol = StateLoadPolicy::Cached>
+template <int DV, int kThreads, int TileRows = 16, class StateT,
+          StateLoadPolicy LoadPol = StateLoadPolicy::Cached>
 __device__ __forceinline__ void
 load_state_mma_coalesced(float (&state)[8][4], const StateT* state_in, bool valid_src,
                          int value_start, int warp, int lane, int tid, float* sm_tile) {
     constexpr int kConsumers = DV / 8;
     constexpr int kStride    = 132;
-    constexpr int kTileRows  = DV < 16 ? DV : 16;
+    constexpr int kTileRows  = DV < TileRows ? DV : TileRows;
     if (!valid_src) {
         if (warp < kConsumers) {
 #pragma unroll
@@ -254,13 +255,13 @@ load_state_mma_coalesced(float (&state)[8][4], const StateT* state_in, bool vali
 }
 
 // Inverse of load_state_mma_coalesced: MMA registers -> SMEM transpose -> 128-bit coalesced store.
-template <int DV, int kThreads, bool Streaming, class StateT>
+template <int DV, int kThreads, bool Streaming, int TileRows = 16, class StateT>
 __device__ __forceinline__ void
 store_state_mma_coalesced(const float (&state)[8][4], StateT* state_out, int value_start, int warp,
                           int lane, int tid, float* sm_tile) {
     constexpr int kConsumers = DV / 8;
     constexpr int kStride    = 132;
-    constexpr int kTileRows  = DV < 16 ? DV : 16;
+    constexpr int kTileRows  = DV < TileRows ? DV : TileRows;
     const int g              = lane / 4;
     const int t              = lane & 3;
     for (int v_blk = 0; v_blk < DV; v_blk += kTileRows) {

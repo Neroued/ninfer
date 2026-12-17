@@ -8,11 +8,152 @@
 namespace ninfer::ops::sm12x::linear_attn {
 namespace {
 
+// A CTA owns a stripe of the state. Keep it in FP32 registers through the
+// entire commit, including commits spanning multiple record windows.
+template <int Warps, StateLoadPolicy Load, class StateT, class Rows>
+__global__ __launch_bounds__(Warps * 32, 2) void kda_fold_stripe_kernel(
+    const __grid_constant__ LinearFoldArgs<StateT> a, const __grid_constant__ Rows rows) {
+    constexpr int tile_rows = 4 * Warps;
+    constexpr int tiles     = 128 / tile_rows;
+    constexpr int window    = 8;
+    const int lane          = threadIdx.x % 32;
+    const int warp          = threadIdx.x / 32;
+    const int head          = blockIdx.x / tiles;
+    const int tile          = blockIdx.x % tiles;
+    const int layer         = a.layer_begin + blockIdx.y;
+    const int batch         = blockIdx.z;
+    const auto row          = load_fold_row(rows, batch);
+    const int count         = row.commit_columns;
+    if (count == 0) { return; }
+
+    const int qhead = a.group_div.divide(head);
+    const int col   = lane * 4;
+    const int dv    = tile * tile_rows + warp * 4;
+    const auto first =
+        (std::int64_t(layer) * a.record_capacity + a.record_row_begin + a.batch_begin + batch) *
+        a.width;
+    auto* base     = a.arena_base + a.recurrent_offset_bytes + layer * a.recurrent_layer_stride;
+    const auto off = std::int64_t(head) * 128 * 128;
+    float4 state[4]{};
+    if (is_valid_state_offset(row.source_offset)) {
+        const auto* src = reinterpret_cast<const StateT*>(base + row.source_offset) + off;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float values[4];
+            load_state_4<Load>(values, src + (dv + r) * 128 + col);
+            state[r] = make_float4(values[0], values[1], values[2], values[3]);
+        }
+    }
+
+    auto load_key = [&](std::int64_t t) {
+        float k[4];
+        common::load_bf16x4(k, a.key_record + (t * a.qk_heads + qhead) * 128 + col);
+        auto key = make_float4(k[0], k[1], k[2], k[3]);
+        if (a.normalize_qk) {
+            const float sq = k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3];
+            key = scale_f4_scalar(key, rsqrtf(common::warp_sum(sq) + common::kLinearQkL2NormEps));
+        }
+        return key;
+    };
+    auto apply = [&](float4 key, float4 decay, float4 delta) {
+        const float d[]{delta.x, delta.y, delta.z, delta.w};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { state[r] = fma_outer(scale_f4(state[r], decay), d[r], key); }
+    };
+    if (count == 1) {
+        const auto vo = (first * a.value_heads + head) * 128;
+        apply(load_key(first), common::load_vec<float4>(a.alpha_record + vo + col),
+              common::load_vec<float4>(a.delta_record + vo + dv));
+    } else {
+        __shared__ float4 keys[window][32], decay[window][32], deltas[window][Warps];
+        if (count <= 4) {
+            // For a short commit each producer warp can compute the decay
+            // suffix directly. Share it across the rows in the stripe and
+            // rendezvous only once before the rank-one updates.
+            if (warp < count) {
+                const auto tc = first + warp;
+                const auto vo = (tc * a.value_heads + head) * 128;
+                if (lane < Warps) {
+                    common::cp_async<16, Cache::cg>(&deltas[warp][lane],
+                                                    a.delta_record + vo + tile * tile_rows + col);
+                }
+                common::cp_commit();
+                const auto key = load_key(tc);
+                float4 suffix  = make_float4(1.F, 1.F, 1.F, 1.F);
+#pragma unroll
+                for (int j = 3; j >= 1; --j) {
+                    if (j < count && j > warp) {
+                        const auto off_j = ((first + j) * a.value_heads + head) * 128;
+                        suffix           = scale_f4(suffix,
+                                                    common::load_vec<float4>(a.alpha_record + off_j + col));
+                    }
+                }
+                keys[warp][lane] = scale_f4(key, suffix);
+                if (warp == 0) {
+                    decay[0][lane] =
+                        scale_f4(suffix, common::load_vec<float4>(a.alpha_record + vo + col));
+                }
+                common::cp_wait<0>();
+            }
+            __syncthreads();
+            const auto scale = decay[0][lane];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) { state[r] = scale_f4(state[r], scale); }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j < count) {
+                    const auto k = keys[j][lane];
+                    const auto d = deltas[j][warp];
+                    state[0]     = fma_outer(state[0], d.x, k);
+                    state[1]     = fma_outer(state[1], d.y, k);
+                    state[2]     = fma_outer(state[2], d.z, k);
+                    state[3]     = fma_outer(state[3], d.w, k);
+                }
+            }
+        } else {
+            for (int t = 0; t < count; t += window) {
+                const int n = min(window, count - t);
+                for (int j = warp; j < n; j += Warps) {
+                    const auto tc = first + t + j;
+                    const auto vo = (tc * a.value_heads + head) * 128;
+                    common::cp_async<16, Cache::cg>(&decay[j][lane], a.alpha_record + vo + col);
+                    if (lane < Warps) {
+                        common::cp_async<16, Cache::cg>(
+                            &deltas[j][lane], a.delta_record + vo + tile * tile_rows + col);
+                    }
+                    keys[j][lane] = load_key(tc);
+                }
+                common::cp_commit();
+                common::cp_wait<0>();
+                __syncthreads();
+#pragma unroll
+                for (int j = 0; j < window; ++j) {
+                    if (j < n) { apply(keys[j][lane], decay[j][lane], deltas[j][warp]); }
+                }
+                if (t + window < count) { __syncthreads(); }
+            }
+        }
+    }
+
+    auto* dst = reinterpret_cast<StateT*>(base + row.destination_offset) + off;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) { store_fold_row4<true>(dst, dv + r, col, state[r]); }
+    if (warp == 0) {
+        const int stripe  = tile * a.value_heads + head;
+        const int stripes = tiles * a.value_heads;
+        if ((a.conv_channels & 7) == 0) {
+            publish_conv_tail3<true>(a, row, first, layer, stripe, stripes, lane);
+        } else {
+            publish_conv_tail3<false>(a, row, first, layer, stripe, stripes, lane);
+        }
+    }
+}
+
 template <class StateT, class Rows>
 void launch_kda_fold_typed(const LinearReplayRecordView& records,
                            const LinearStateAllLayersView& states, const Rows& rows, int batch,
                            int batch_begin, const common::ValidatedReplayFold& v,
-                           cudaStream_t stream) {
+                           const TargetPolicy& policy, cudaStream_t stream) {
     const auto planes = common::LinearReplayRecordAccess::planes(records);
     LinearFoldArgs<StateT> a{
         static_cast<const __nv_bfloat16*>(planes.key.data),
@@ -36,6 +177,31 @@ void launch_kda_fold_typed(const LinearReplayRecordView& records,
         batch_begin,
         v.normalize_qk,
     };
+    if (policy.fold_use_subgroup) {
+        auto submit = [&]<int Warps, StateLoadPolicy Load>() {
+            constexpr int tiles = 128 / (Warps * 4);
+            for (int l0 = 0; l0 < v.layers; l0 += 65535) {
+                a.layer_begin = l0;
+                const dim3 grid(v.geometry.value_heads * tiles, std::min(65535, v.layers - l0),
+                                batch);
+                kda_fold_stripe_kernel<Warps, Load><<<grid, Warps * 32, 0, stream>>>(a, rows);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        };
+        const auto groups = std::int64_t(v.layers) * batch * v.geometry.value_heads;
+        if (v.geometry.value_heads < 32) {
+            submit.template operator()<4, StateLoadPolicy::Cached>();
+        } else if (v.layers == 1) {
+            submit.template operator()<16, StateLoadPolicy::L2Retained>();
+        } else if (groups <= 48 * policy.hw.sm_count) {
+            // For short grids avoid allocating the one-use state lines in L1.
+            // Cached loads give higher sustained throughput on larger grids.
+            submit.template operator()<8, StateLoadPolicy::NoAllocL1>();
+        } else {
+            submit.template operator()<8, StateLoadPolicy::Cached>();
+        }
+        return;
+    }
     constexpr int kWarps   = 8;
     const bool conv_vec8   = (v.conv_channels <= 0 || ((v.conv_channels & 7) == 0));
     const bool multi_tile  = (v.width > kFoldTileWidth);
@@ -67,33 +233,33 @@ void launch_kda_fold_typed(const LinearReplayRecordView& records,
 void launch_kda_replay_fold_device(const LinearReplayRecordView& records,
                                    const LinearStateAllLayersView& states,
                                    const std::int32_t* commit_columns,
-                                   const common::ValidatedReplayFold& v,
-                                   const TargetPolicy& /*policy*/, cudaStream_t stream) {
+                                   const common::ValidatedReplayFold& v, const TargetPolicy& policy,
+                                   cudaStream_t stream) {
     const auto* src_off = static_cast<const std::int64_t*>(states.state.src_offsets.data);
     const auto* dst_off = static_cast<const std::int64_t*>(states.state.dst_offsets.data);
     for (int b0 = 0; b0 < v.active_rows; b0 += 65535) {
         const int nb = std::min(65535, v.active_rows - b0);
         const DeviceFoldRows dr{src_off + b0, dst_off + b0, commit_columns + b0};
         if (v.state_dtype == DType::BF16)
-            launch_kda_fold_typed<__nv_bfloat16>(records, states, dr, nb, b0, v, stream);
+            launch_kda_fold_typed<__nv_bfloat16>(records, states, dr, nb, b0, v, policy, stream);
         else
-            launch_kda_fold_typed<float>(records, states, dr, nb, b0, v, stream);
+            launch_kda_fold_typed<float>(records, states, dr, nb, b0, v, policy, stream);
     }
 }
 
 void launch_kda_replay_fold_host(const LinearReplayRecordView& records,
                                  const LinearStateAllLayersView& states,
                                  std::span<const LinearReplayFoldRow> rows,
-                                 const common::ValidatedReplayFold& v,
-                                 const TargetPolicy& /*policy*/, cudaStream_t stream) {
+                                 const common::ValidatedReplayFold& v, const TargetPolicy& policy,
+                                 cudaStream_t stream) {
     for (int b0 = 0; b0 < v.active_rows; b0 += kMaxHostFoldRows) {
         const int nb = std::min(kMaxHostFoldRows, v.active_rows - b0);
         HostFoldRows hr{};
         for (int i = 0; i < nb; ++i) { hr.rows[i] = rows[static_cast<std::size_t>(b0 + i)]; }
         if (v.state_dtype == DType::BF16)
-            launch_kda_fold_typed<__nv_bfloat16>(records, states, hr, nb, b0, v, stream);
+            launch_kda_fold_typed<__nv_bfloat16>(records, states, hr, nb, b0, v, policy, stream);
         else
-            launch_kda_fold_typed<float>(records, states, hr, nb, b0, v, stream);
+            launch_kda_fold_typed<float>(records, states, hr, nb, b0, v, policy, stream);
     }
 }
 

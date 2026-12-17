@@ -18,8 +18,8 @@ void check(cudaError_t rc) {
 
 PdStagingPool::DmaLane::~DmaLane() {
     for (auto event : ev)
-        if (event) cudaEventDestroy(event);
-    if (stream) cudaStreamDestroy(stream);
+        if (event) cudaEventDestroy(static_cast<cudaEvent_t>(event));
+    if (stream) cudaStreamDestroy(static_cast<cudaStream_t>(stream));
 }
 #else
 PdStagingPool::DmaLane::~DmaLane() = default;
@@ -51,8 +51,14 @@ PdStagingPool::PdStagingPool(const model::PdTransferConfig& cfg, [[maybe_unused]
 #endif
     for (auto& lane : lanes_) {
 #if NINFER_HAS_GPU
-        check(cudaStreamCreateWithFlags(&lane.stream, cudaStreamNonBlocking));
-        for (auto& e : lane.ev) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        cudaStream_t stream{};
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        lane.stream = stream;
+        for (auto& e : lane.ev) {
+            cudaEvent_t event{};
+            check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+            e = event;
+        }
 #endif
         available_.push_back(&lane);
     }

@@ -3558,3 +3558,79 @@ TEST_CASE("Decode releases a rejected PD offer before retry and aborts the fallb
     session->close();
     worker.stop();
 }
+
+TEST_CASE("Router auto-discovers worker model IDs when model_id is omitted and returns 503 before connect") {
+    auto rcfg                       = test_router_config();
+    rcfg.model_id.clear();
+    rcfg.require_frontend_bootstrap = true;
+    rcfg.reconnect_base_ms          = 100;
+    rcfg.reconnect_max_ms           = 200;
+
+    router_service::RouterRuntime router(rcfg);
+    router.start();
+
+    // Register an unreachable auto-model worker first: router must stay not-ready and return 503 (not 404).
+    auto prov = std::make_shared<router::StaticDiscoveryProvider>(std::vector<router::DiscoveredEndpoint>{
+        {"pending-0", 1, "127.0.0.1", 1, ServingRole::Unified, "", {}, {}, 0, ""},
+    });
+    router.attach_discovery(prov);
+    CHECK_FALSE(router.ready());
+    const auto pre_resp = http_call(
+        router.port(), "POST", "/v1/chat/completions",
+        R"({"model":"qwen4_35b_a3b","messages":[{"role":"user","content":"Hi"}]})");
+    CHECK(pre_resp.status == 503);
+
+    ScriptedCpuBackend backend_a("A"), backend_b("B");
+    auto start_worker = [](const std::string& id, std::uint64_t nid, const std::string& model,
+                           ScriptedCpuBackend& backend) {
+        auto scfg                            = make_serve_cfg(id, nid, ServingRole::Unified, model);
+        scfg.frontend_bootstrap.tokenizer_json        = make_byte_bpe_tokenizer_json();
+        scfg.frontend_bootstrap.tokenizer_config_json = "{}";
+        scfg.frontend_bootstrap.chat_template_jinja   = "{{ messages[0].content }}";
+        scfg.frontend_bootstrap.eos_token_ids         = {256};
+        frontend::TextFrontendConfig fe;
+        fe.model_id             = model;
+        fe.chat_template_source = scfg.frontend_bootstrap.chat_template_jinja;
+        fe.tokenizer            = std::make_shared<text::Tokenizer>(
+            text::TokenizerResources{scfg.frontend_bootstrap.tokenizer_json, "{}", {}});
+        auto srv = std::make_unique<serve::ServingRuntime>(
+            scfg, backend, frontend::FrontendRegistry::instance().get("qwen").create(fe));
+        srv->start();
+        return srv;
+    };
+
+    auto w_a = start_worker("u-a", 71, "qwen4_35b_a3b", backend_a);
+    auto w_b = start_worker("u-b", 72, "qwen3_6_27b", backend_b);
+    CHECK(prov->remove("pending-0"));
+    prov->upsert({"u-a", 1, "127.0.0.1", w_a->port(), ServingRole::Unified, "", {}, {}, 0, ""});
+    prov->upsert({"u-b", 1, "127.0.0.1", w_b->port(), ServingRole::Unified, "", {}, {}, 0, ""});
+    REQUIRE(wait_until([&]() {
+        if (!router.ready()) return false;
+        const auto m = http_call(router.port(), "GET", "/v1/models");
+        return m.status == 200 && m.body.find("qwen4_35b_a3b") != std::string::npos &&
+               m.body.find("qwen3_6_27b") != std::string::npos;
+    }));
+
+    const auto stats = http_call(router.port(), "GET", "/stats");
+    REQUIRE(stats.status == 200);
+    const auto sdoc = json::Doc::parse(stats.body);
+    CHECK(sdoc.root().ptr("/instance/model").as_string() == "qwen3_6_27b,qwen4_35b_a3b");
+
+    // Known models succeed; unknown model returns 404 once all auto-model workers are connected.
+    const auto ok_a = http_call(
+        router.port(), "POST", "/v1/chat/completions",
+        R"({"model":"qwen4_35b_a3b","messages":[{"role":"user","content":"Hi"}]})");
+    CHECK(ok_a.status == 200);
+    const auto ok_b = http_call(
+        router.port(), "POST", "/v1/chat/completions",
+        R"({"model":"qwen3_6_27b","messages":[{"role":"user","content":"Hi"}]})");
+    CHECK(ok_b.status == 200);
+    const auto bad = http_call(
+        router.port(), "POST", "/v1/chat/completions",
+        R"({"model":"no-such-model","messages":[{"role":"user","content":"Hi"}]})");
+    CHECK(bad.status == 404);
+
+    router.stop();
+    w_a->stop();
+    w_b->stop();
+}

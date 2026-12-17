@@ -335,6 +335,7 @@ struct RouterRuntime::Impl {
     std::atomic<RouterHaRole> ha_role;
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> draining{false};
+    std::atomic<bool> last_logged_ready{false};
     std::atomic<std::uint64_t> next_req_seq{1};
     std::atomic<std::uint64_t> next_resp_id{1};
     std::string id_boot_salt;
@@ -651,11 +652,31 @@ struct RouterRuntime::Impl {
         }
     }
 
+    void maybe_log_readiness_transition(std::string_view trigger) {
+        if (stop_flag.load(std::memory_order_acquire)) return;
+        const bool now_ready = is_ready();
+        bool prev            = last_logged_ready.load(std::memory_order_relaxed);
+        while (prev != now_ready) {
+            if (last_logged_ready.compare_exchange_weak(prev, now_ready,
+                                                        std::memory_order_acq_rel)) {
+                if (now_ready) {
+                    log::info("router", "Router is READY (" + std::string(trigger) + ")");
+                } else {
+                    log::warn("router", "Router is NOT READY (" + std::string(trigger) + ")");
+                }
+                break;
+            }
+        }
+    }
+
     void accept_hello(const std::shared_ptr<WorkerPeer>& peer, const serve::MuxHello& h) {
         const auto& id       = peer->ep.instance_id;
         const auto& model_id = !peer->ep.model_id.empty() ? peer->ep.model_id
                                : !h.model_id.empty()      ? h.model_id
                                                           : config.model_id;
+        if (model_id.empty()) {
+            throw std::invalid_argument("worker Hello missing model_id and router has no default model_id");
+        }
         if (!h.model_id.empty() && model_id != h.model_id)
             throw std::invalid_argument("worker model differs from registered model " + model_id);
         if (!config.required_frontend_family.empty() &&
@@ -680,37 +701,54 @@ struct RouterRuntime::Impl {
                              h.kv_abi_fingerprint, blocks, make_frontend(h, model_id, blocks)});
         }
 
-        std::lock_guard lk(peers_mu);
-        if (!current_peer_locked(peer)) return;
-        const PeerEpochKey identity{h.numeric_instance_id, h.incarnation_epoch};
-        if (peer->hello_received) {
-            if (peer->binding != binding || peer->identity != identity)
-                throw std::invalid_argument("inconsistent mux pool identity for " + id);
-            return;
-        }
-        peer->identity           = identity;
-        peer->max_context_tokens = h.max_context_tokens;
-        peer->replica_count      = std::max(1U, h.replica_count);
-        peer->pd_layout_blob     = h.pd_layout_blob;
-        peer->pd_transport_caps_blob     = h.pd_transport_caps_blob;
-        auto endpoint            = peer->ep;
-        endpoint.model_id        = model_id;
-        if (h.kv_abi_fingerprint != Hash128{}) {
-            endpoint.kv_abi_fingerprint = h.kv_abi_fingerprint;
-            auto& abis                  = model_prefix_abis[model_id];
-            if (std::find(abis.begin(), abis.end(), h.kv_abi_fingerprint) == abis.end()) {
-                abis.push_back(h.kv_abi_fingerprint);
+        bool first_hello = false;
+        {
+            std::lock_guard lk(peers_mu);
+            if (!current_peer_locked(peer)) return;
+            const PeerEpochKey identity{h.numeric_instance_id, h.incarnation_epoch};
+            if (peer->hello_received) {
+                if (peer->binding != binding || peer->identity != identity)
+                    throw std::invalid_argument("inconsistent mux pool identity for " + id);
+                return;
             }
+            first_hello              = true;
+            peer->identity           = identity;
+            peer->max_context_tokens = h.max_context_tokens;
+            peer->replica_count      = std::max(1U, h.replica_count);
+            peer->pd_layout_blob     = h.pd_layout_blob;
+            peer->pd_transport_caps_blob     = h.pd_transport_caps_blob;
+            auto endpoint            = peer->ep;
+            endpoint.model_id        = model_id;
+            if (h.kv_abi_fingerprint != Hash128{}) {
+                endpoint.kv_abi_fingerprint = h.kv_abi_fingerprint;
+                auto& abis                  = model_prefix_abis[model_id];
+                if (std::find(abis.begin(), abis.end(), h.kv_abi_fingerprint) == abis.end()) {
+                    abis.push_back(h.kv_abi_fingerprint);
+                }
+            }
+            if (h.logical_abi_fingerprint != Hash128{}) {
+                endpoint.logical_abi_fingerprint = h.logical_abi_fingerprint;
+            }
+            endpoint.locality             = h.locality;
+            endpoint.coupled_ep_domain_id = h.coupled_ep_domain_id;
+            models[model_id]              = binding;
+            peer->binding                 = std::move(binding);
+            (void)replica_router.register_instance(std::move(endpoint), peer->initial_telemetry);
+            peer->hello_received.store(true, std::memory_order_release);
         }
-        if (h.logical_abi_fingerprint != Hash128{}) {
-            endpoint.logical_abi_fingerprint = h.logical_abi_fingerprint;
+        if (first_hello) {
+            const char* role_str = (peer->ep.role == ServingRole::PrefillOnly)
+                                       ? "prefill"
+                                       : (peer->ep.role == ServingRole::DecodeOnly ? "decode"
+                                                                                   : "unified");
+            log::info("router",
+                      "worker ready: id=" + id + " (" + peer->ep.host + ":" +
+                          std::to_string(peer->ep.port) + ") role=" + role_str + " model=" +
+                          model_id + " family=" + h.frontend_family + " max_context=" +
+                          std::to_string(h.max_context_tokens) + " replicas=" +
+                          std::to_string(std::max(1U, h.replica_count)));
+            maybe_log_readiness_transition("worker " + id + " joined");
         }
-        endpoint.locality             = h.locality;
-        endpoint.coupled_ep_domain_id = h.coupled_ep_domain_id;
-        models[model_id]              = binding;
-        peer->binding                 = std::move(binding);
-        (void)replica_router.register_instance(std::move(endpoint), peer->initial_telemetry);
-        peer->hello_received.store(true, std::memory_order_release);
     }
 
     // ---------- Worker Control-Plane (MuxClient I/O thread -> lock-free / delivery_queue) ----------
@@ -749,7 +787,11 @@ struct RouterRuntime::Impl {
                         updated = true;
                     }
                 }
-                if (updated) wake_delivery_for_admission();
+                if (updated) {
+                    wake_delivery_for_admission();
+                    maybe_log_readiness_transition("telemetry update from " +
+                                                   peer->ep.instance_id);
+                }
             } catch (...) {}
             return;
         }
@@ -857,6 +899,12 @@ struct RouterRuntime::Impl {
             }
             if (was_present) {
                 mux_errors.fetch_add(1, std::memory_order_relaxed);
+                log::warn("router", "worker disconnected: id=" + dead_peer->ep.instance_id + " (" +
+                                        dead_peer->ep.host + ":" +
+                                        std::to_string(dead_peer->ep.port) + "): " + reason +
+                                        " (will auto-retry)");
+                maybe_log_readiness_transition("worker " + dead_peer->ep.instance_id +
+                                               " disconnected");
                 reconnect_cv.notify_one();
             }
         }
@@ -959,6 +1007,7 @@ struct RouterRuntime::Impl {
             ev.reason      = "worker removed";
             ev.was_present = true;
             push_event(std::move(ev));
+            maybe_log_readiness_transition("worker " + std::string(instance_id) + " removed");
         }
         return peer != nullptr || removed_cfg;
     }
@@ -2247,10 +2296,24 @@ struct RouterRuntime::Impl {
             w.begin_obj();
             w.key("schema_version");
             w.val_u64(2);
+            std::string stats_model = config.model_id;
+            if (stats_model.empty()) {
+                std::vector<std::string> live_models;
+                {
+                    std::lock_guard lk(peers_mu);
+                    live_models.reserve(models.size());
+                    for (const auto& [mid, _] : models) live_models.push_back(mid);
+                }
+                std::ranges::sort(live_models);
+                for (std::size_t i = 0; i < live_models.size(); ++i) {
+                    if (i) stats_model.push_back(',');
+                    stats_model += live_models[i];
+                }
+            }
             w.key("instance");
             w.begin_obj();
             w.key("model");
-            w.val_str(config.model_id);
+            w.val_str(stats_model);
             w.key("ha_role");
             w.val_str(ha_role.load(std::memory_order_acquire) == RouterHaRole::Active ? "active"
                                                                                       : "standby");
@@ -2305,12 +2368,14 @@ struct RouterRuntime::Impl {
         }
         if (req.method == "POST" && req.path == "/admin/promote") {
             ha_role.store(RouterHaRole::Active, std::memory_order_release);
+            maybe_log_readiness_transition("promoted to active");
             stream->send_response(
                 net::HttpResponse{200, "application/json", api.headers(), R"({"role":"active"})"});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/demote") {
             ha_role.store(RouterHaRole::Standby, std::memory_order_release);
+            maybe_log_readiness_transition("demoted to standby");
             stream->send_response(
                 net::HttpResponse{200, "application/json", api.headers(), R"({"role":"standby"})"});
             return;
@@ -2318,6 +2383,7 @@ struct RouterRuntime::Impl {
         if (req.method == "POST" && req.path == "/admin/drain") {
             draining.store(true, std::memory_order_release);
             http->begin_drain();
+            maybe_log_readiness_transition("draining");
             stream->send_response(
                 net::HttpResponse{200, "application/json", api.headers(), R"({"draining":true})"});
             return;
@@ -2389,7 +2455,8 @@ struct RouterRuntime::Impl {
                 }
             } else {
                 known = known || std::ranges::any_of(configured_workers, [&](const auto& entry) {
-                            return entry.second.ep.model_id == creq.model;
+                            return entry.second.ep.model_id == creq.model ||
+                                   (entry.second.ep.model_id.empty() && !entry.second.connected);
                         });
             }
         }

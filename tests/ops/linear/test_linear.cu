@@ -691,6 +691,8 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
     constexpr auto a16 = ActivationPolicy::A16Only;
     const Shape cases[] = {
         {QType::MXFP8, 4096, 4096, {4096, 4096, 4096}, 0, a8},
+        {QType::MXFP8, 4096, 64, {4096, 4096, 4096}, 0, a16},
+        {QType::MXFP8, 1024, 32, {129, 254, 129}, 1, a16},
         {QType::MXFP8, 1024, 257, {129, 254, 129}, 1, a8},
         {QType::MXFP8, 1024, 129, {64, 128, 320}, 2, a8},
         {QType::BF16, 4096, 192, {63, 65, 128}, 1, a16},

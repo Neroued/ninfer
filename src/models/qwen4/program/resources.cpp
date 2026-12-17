@@ -1,6 +1,7 @@
 #include "qwen4/program/internal.h"
 #include "common/graph_warmup.h"
 
+#include "ninfer/artifact/formats.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/log.h"
 #include "ninfer/core/transfer.h"
@@ -275,6 +276,10 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument(
             "Qwen4Instance: --ngram-placement is not valid on a model without PLE tables");
     }
+    if (!has_ple && !config.ngram_artifact_path.empty()) {
+        throw std::invalid_argument(
+            "Qwen4Instance: --ngram-artifact is not valid on a model without PLE tables");
+    }
 
     if (config.memory.offload_moe_requested()) {
         if (!model_cfg.text.is_moe) {
@@ -299,6 +304,27 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                     " lies outside last PP stage [" + std::to_string(last_stage.begin) + "," +
                     std::to_string(last_stage.end) + "); cross-stage DFlash is unsupported");
             }
+        }
+    }
+
+    std::optional<artifact::Reader> ngram_override_reader;
+    const artifact::Reader* effective_ngram_reader = &reader;
+    if (has_ple) {
+        ple_device_assignment = ple::compute_device_shard_assignment(
+            model_cfg.text, topo, config.rank, model_cfg.text.ple->shards);
+        ple_node_sharing = ple::compute_node_sharing_info(model_cfg.text, topo, config.rank);
+        // Only ranks on the PP stage owning the PLE layer open/validate the n-gram table source
+        // (and fail fast BEFORE initializing GPU memory or multi-rank collectives).
+        if (ple_device_assignment.owns_ple_layer) {
+            const auto embedded = load_embedded_resources(reader);
+            if (!config.ngram_artifact_path.empty()) {
+                ngram_override_reader.emplace(config.ngram_artifact_path);
+                ple::validate_ngram_override_artifact(reader, *ngram_override_reader,
+                                                      model_cfg.text, embedded.ple_hash_controls);
+                effective_ngram_reader = &*ngram_override_reader;
+            }
+            ple_params.emplace(ple::load_lookup_parameters(*effective_ngram_reader, model_cfg.text,
+                                                           embedded.ple_hash_controls));
         }
     }
 
@@ -375,14 +401,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
     ple::PlePlacementDecision ple_decision{};
     if (has_ple) {
-        const auto embedded = load_embedded_resources(reader);
-        ple_params.emplace(
-            ple::load_lookup_parameters(reader, model_cfg.text, embedded.ple_hash_controls));
-        ple_device_assignment = ple::compute_device_shard_assignment(
-            model_cfg.text, topo, config.rank,
-            static_cast<std::uint32_t>(ple_params->shards.size()));
-        ple_node_sharing = ple::compute_node_sharing_info(model_cfg.text, topo, config.rank);
-
         ple::PlePlacementBudgetInput b_in{};
         std::size_t dev_avail_for_ple = 0U;
         std::size_t host_avail_node   = 0U;
@@ -462,7 +480,9 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             }
             log::debug("memory",
                        "PLE placement resolved: " + std::string(placement_name(ple_placement)) +
-                           " (rank=" + std::to_string(config.rank) + ", unified=" +
+                           " (rank=" + std::to_string(config.rank) + ", format=" +
+                           std::string(artifact::format_name(ple_params->format)) + ", source=" +
+                           (ngram_override_reader ? "override" : "embedded") + ", unified=" +
                            (b_in.shared_physical_memory ? "1" : "0") + ", device_ple=" +
                            std::to_string(ple_decision.device_weight_bytes >> 20) +
                            " MiB, node_host_ple=" +
@@ -473,7 +493,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // 3. Load Zone 1 weights via ParallelWeightLoader.
     auto upload_exec = dev_ctx.compute_view();
     weights          = load_weights(reader, model_cfg, topo, config.rank, config.device_id,
-                                    upload_exec, lopts, ple_params ? &*ple_params : nullptr);
+                                    upload_exec, lopts, ple_params ? &*ple_params : nullptr, {},
+                                    effective_ngram_reader);
     dev_ctx.synchronize(StreamDomain::Compute);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone1Weights,
                                      weights.device_weight_bytes());
@@ -497,9 +518,9 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                 config.endpoint_exchange, topo, config.rank, ple_node_sharing);
             mem_planner->validate_shared_node_host_alloc("node-shared Host PLE table",
                                                          ple_decision.node_shared_host_bytes);
-            ple_host_table = std::make_unique<ple::HostTable>(reader, *ple_params, ple_node_sharing,
-                                                              shared_key);
-            ple_driver     = std::make_unique<ple::PleDriver>(
+            ple_host_table = std::make_unique<ple::HostTable>(
+                *effective_ngram_reader, *ple_params, ple_node_sharing, shared_key);
+            ple_driver = std::make_unique<ple::PleDriver>(
                 dev_ctx, *ple_host_table, ple_eos, static_cast<std::uint32_t>(max_tok));
             mem_planner->record_shared_node_host_alloc(ple_decision.node_shared_host_bytes);
             mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
@@ -511,8 +532,9 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             dopts.cache_bytes       = ple::kDefaultDiskCacheBytes;
             dopts.io_depth          = ple::kDefaultDiskIoDepth;
             dopts.host_offload_busy = config.host_offload_busy;
-            ple_disk_table = std::make_unique<ple::DiskTable>(reader, *ple_params, dopts);
-            ple_driver     = std::make_unique<ple::PleDriver>(
+            ple_disk_table =
+                std::make_unique<ple::DiskTable>(*effective_ngram_reader, *ple_params, dopts);
+            ple_driver = std::make_unique<ple::PleDriver>(
                 dev_ctx, *ple_disk_table, ple_eos, static_cast<std::uint32_t>(max_tok));
             mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                              ple_decision.device_staging_bytes);

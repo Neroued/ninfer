@@ -961,7 +961,7 @@ TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
     run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, default_test_kv_quant());
 }
 
-TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement fail-fast") {
+TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement and companion n-gram override fail-fast") {
     const SyntheticArtifact synth{build_synthetic_qwen35(/*is_moe=*/false, /*dflash_v2=*/false)};
     for (const auto placement :
          {model::NgramPlacement::Device, model::NgramPlacement::Host, model::NgramPlacement::Disk}) {
@@ -970,6 +970,13 @@ TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement fail-fast") {
         opt.artifact_path = synth.path.string();
         opt.ngram_placement = placement;
         CHECK_THROWS_AS((void)models::qwen3_5::create_qwen3_5_instance(opt), std::invalid_argument);
+    }
+    {
+        model::ModelLoadOptions opt{};
+        opt.artifact_path       = synth.path.string();
+        opt.ngram_artifact_path = "/tmp/nonexistent-ngram-override.ninfer";
+        CHECK_THROWS_WITH_AS((void)models::qwen3_5::create_qwen3_5_instance(opt),
+                             doctest::Contains("--ngram-artifact"), std::invalid_argument);
     }
 }
 

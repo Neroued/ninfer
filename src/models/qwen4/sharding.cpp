@@ -721,41 +721,6 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
                      stage_replicated(model::StageRole::Layer, l));
             add_spec(plan.device_specs, pp_ple + "convolution", {Kc, W},
                      stage_replicated(model::StageRole::Layer, l));
-
-            // Device PLE table shards: whole-tensor per shard (NEVER slice_tensor on RowPagedG16_4K!).
-            if (opts.load_device_ple && opts.ple_device_shards.owns_ple_layer) {
-                const auto& tb = reader.directory().bindings.at(pp_ple + "table");
-                const std::uint32_t n_shards = static_cast<std::uint32_t>(tb.parts.size());
-                for (std::uint32_t s = 0; s < n_shards; ++s) {
-                    const auto& part = tb.parts[s];
-                    const auto& g    = reader.geometry(part.object);
-                    artifact::Binding sb{};
-                    sb.parts.push_back(part);
-                    sb.elements     = g.elements;
-                    sb.whole_object = true;
-                    const std::string skey = pp_ple + "table/" + std::to_string(s);
-                    plan.device_composites.emplace(skey, std::move(sb));
-
-                    const bool keep =
-                        (s >= opts.ple_device_shards.shard_begin && s < opts.ple_device_shards.shard_end);
-                    model::ShardingRule sr{};
-                    sr.kind       = model::ShardingKind::StageOwned;
-                    sr.inner_kind = model::ShardingKind::CustomAssembly;
-                    sr.stage_role = model::StageRole::Layer;
-                    sr.layer_idx  = l;
-                    sr.custom     = [keep](const model::WeightParamSpec& ps,
-                                           const model::ExecutionTopology&, model::RankId) {
-                        model::RankWeightAssignment a{};
-                        a.param_id    = ps.param_id;
-                        a.name        = ps.name;
-                        a.ownership   = keep ? model::WeightOwnership::Whole
-                                             : model::WeightOwnership::Omitted;
-                        a.local_shape = keep ? ps.global_shape : std::vector<std::uint64_t>{};
-                        return a;
-                    };
-                    add_spec(plan.device_specs, skey, g.shape, std::move(sr));
-                }
-            }
         }
 
         // FFN HC + Dense or MoE FFN
@@ -822,6 +787,52 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
                               plan.device_composites);
     }
 
+    return plan;
+}
+
+PleDeviceShardingPlan build_ple_device_sharding_plan(const artifact::Reader& ngram_reader,
+                                                     const Qwen4Config& cfg,
+                                                     const Qwen4LoadOptions& opts) {
+    PleDeviceShardingPlan plan{};
+    if (!cfg.text.ple.has_value() || !opts.load_device_ple ||
+        !opts.ple_device_shards.owns_ple_layer) {
+        return plan;
+    }
+    const std::uint32_t l      = cfg.text.ple->layer;
+    const std::string pp_ple   = "text/layers/" + std::to_string(l) + "/ple/";
+    const auto& tb             = ngram_reader.directory().bindings.at(pp_ple + "table");
+    const auto n_shards        = static_cast<std::uint32_t>(tb.parts.size());
+    std::uint32_t next_id      = 0U;
+
+    // Device PLE table shards are loaded as whole-tensor objects (never row-sliced on 4 KiB paged layouts).
+    for (std::uint32_t s = 0; s < n_shards; ++s) {
+        const auto& part = tb.parts[s];
+        const auto& g    = ngram_reader.geometry(part.object);
+        artifact::Binding sb{};
+        sb.parts.push_back(part);
+        sb.elements     = g.elements;
+        sb.whole_object = true;
+        const std::string skey = pp_ple + "table/" + std::to_string(s);
+        plan.device_composites.emplace(skey, std::move(sb));
+
+        const bool keep =
+            (s >= opts.ple_device_shards.shard_begin && s < opts.ple_device_shards.shard_end);
+        model::ShardingRule sr{};
+        sr.kind       = model::ShardingKind::StageOwned;
+        sr.inner_kind = model::ShardingKind::CustomAssembly;
+        sr.stage_role = model::StageRole::Layer;
+        sr.layer_idx  = l;
+        sr.custom     = [keep](const model::WeightParamSpec& ps, const model::ExecutionTopology&,
+                               model::RankId) {
+            model::RankWeightAssignment a{};
+            a.param_id    = ps.param_id;
+            a.name        = ps.name;
+            a.ownership   = keep ? model::WeightOwnership::Whole : model::WeightOwnership::Omitted;
+            a.local_shape = keep ? ps.global_shape : std::vector<std::uint64_t>{};
+            return a;
+        };
+        plan.device_specs.push_back(model::WeightParamSpec{next_id++, skey, g.shape, std::move(sr)});
+    }
     return plan;
 }
 

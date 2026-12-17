@@ -60,7 +60,19 @@ struct LookupParameters {
     [[nodiscard]] std::size_t total_table_bytes() const noexcept;
     [[nodiscard]] std::size_t range_table_bytes(std::uint32_t shard_begin,
                                                 std::uint32_t shard_end) const noexcept;
+    // Exact device backing capacity matching MaterializationPlan for [shard_begin, shard_end),
+    // including per-shard alignment and >256B base alignment padding.
+    [[nodiscard]] std::size_t aligned_range_table_bytes(std::uint32_t shard_begin,
+                                                        std::uint32_t shard_end) const noexcept;
 };
+
+// Strictly validates a standalone NInferTableOverride companion artifact against the base model
+// (target architecture/model_type, PLE layer/geometry/shard shape, single table binding, and
+// byte-identical ple_hash_controls resource). Throws artifact::ArtifactError on any mismatch.
+void validate_ngram_override_artifact(const artifact::Reader& base_reader,
+                                      const artifact::Reader& override_reader,
+                                      const TextConfig& text_cfg,
+                                      std::span<const std::byte> base_controls);
 
 // Parses PLE hash controls (280B resource) and shard metadata/divisors without reading table rows.
 // Supports NF4_G16_E4M3FN/RowPagedG16_4K (real artifacts) as well as Q8_G32_FP16 and BF16 tables.

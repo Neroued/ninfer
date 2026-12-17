@@ -53,9 +53,18 @@ struct Qwen4ShardingPlan {
     bool ple_kv_fused = false;
 };
 
+struct PleDeviceShardingPlan {
+    std::vector<model::WeightParamSpec> device_specs;
+    artifact::CompositeBindingMap device_composites;
+};
+
 [[nodiscard]] Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader,
                                                     const Qwen4Config& cfg,
                                                     const model::ExecutionTopology& topo,
                                                     const Qwen4LoadOptions& opts = {});
+
+[[nodiscard]] PleDeviceShardingPlan
+build_ple_device_sharding_plan(const artifact::Reader& ngram_reader, const Qwen4Config& cfg,
+                               const Qwen4LoadOptions& opts);
 
 } // namespace ninfer::models::qwen4

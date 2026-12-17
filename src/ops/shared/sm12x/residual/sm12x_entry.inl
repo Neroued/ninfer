@@ -3,6 +3,7 @@
 #include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/residual/gated_residual.h"
 #include "ninfer/ops/residual/mhc.h"
+#include "shared/sm12x/residual/mhc/launch.h"
 #include "ninfer/ops/residual/ple.h"
 #include "common/residual/operands.h"
 #include "cuda_bridge.h"
@@ -269,51 +270,83 @@ void ple_token_tail_extract(const Tensor& token_ids, const RaggedBatchView& batc
 }
 
 // ============================================================================
-// Manifold-Constrained Hyper-Connections (mHC) — contract-locked stubs (Wave 1A)
+// Manifold-Constrained Hyper-Connections
 // ============================================================================
-std::size_t mhc_pre_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
-                                             std::int32_t) {
-    throw std::runtime_error("mhc_pre_workspace_capacity_bytes: not yet implemented");
+namespace {
+using MhcForm = common::mhc::Form;
+
+std::size_t mhc_capacity(MhcForm form, MhcGeometry g, int first, int last, int sm) {
+    return common::mhc::capacity(form, g, first, last,
+                                 sm == 0 ? target_hw::kChipProfile.sm_count : sm);
 }
 
-std::size_t mhc_expand_pre_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
-                                                    std::int32_t) {
-    throw std::runtime_error("mhc_expand_pre_workspace_capacity_bytes: not yet implemented");
+void run_mhc(const common::mhc::Request& r, WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto scope = workspace.scope();
+    sm12x::residual::mhc::launch(r.form, common::mhc::validate(r, &workspace, exec.device_id()),
+                                 exec);
+}
+} // namespace
+
+std::size_t mhc_pre_workspace_capacity_bytes(MhcGeometry g, int first, int last, int sm) {
+    return mhc_capacity(MhcForm::Pre, g, first, last, sm);
 }
 
-std::size_t mhc_post_pre_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
-                                                  std::int32_t) {
-    throw std::runtime_error("mhc_post_pre_workspace_capacity_bytes: not yet implemented");
+std::size_t mhc_expand_pre_workspace_capacity_bytes(MhcGeometry g, int first, int last, int sm) {
+    return mhc_capacity(MhcForm::ExpandPre, g, first, last, sm);
 }
 
-std::size_t mhc_post_mean_norm_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
-                                                        std::int32_t) {
-    throw std::runtime_error("mhc_post_mean_norm_workspace_capacity_bytes: not yet implemented");
+std::size_t mhc_post_pre_workspace_capacity_bytes(MhcGeometry g, int first, int last, int sm) {
+    return mhc_capacity(MhcForm::PostPre, g, first, last, sm);
 }
 
-void mhc_pre(const Tensor&, const MhcPreWeights&, const MhcParams&, MhcPreOutputs&, WorkspaceArena&,
-             const ExecutionView&) {
-    throw std::runtime_error("mhc_pre: not yet implemented");
+std::size_t mhc_post_mean_norm_workspace_capacity_bytes(MhcGeometry g, int first, int last,
+                                                        int sm) {
+    return mhc_capacity(MhcForm::PostMeanNorm, g, first, last, sm);
 }
 
-void mhc_post(const Tensor&, const Tensor&, const MhcCoefficients&, Tensor&, const ExecutionView&) {
-    throw std::runtime_error("mhc_post: not yet implemented");
+void mhc_pre(const Tensor& x, const MhcPreWeights& w, const MhcParams& p, MhcPreOutputs& out,
+             WorkspaceArena& workspace, const ExecutionView& exec) {
+    run_mhc({.form = MhcForm::Pre, .input = x, .weights = &w, .params = &p, .out = &out}, workspace,
+            exec);
 }
 
-void mhc_expand_pre(const Tensor&, const MhcPreWeights&, const MhcParams&, Tensor&, MhcPreOutputs&,
-                    WorkspaceArena&, const ExecutionView&) {
-    throw std::runtime_error("mhc_expand_pre: not yet implemented");
+void mhc_post(const Tensor& x, const Tensor& block, const MhcCoefficients& c, Tensor& updated,
+              const ExecutionView& exec) {
+    const common::mhc::Request r{MhcForm::Post, x, &block, &c, nullptr, nullptr, &updated};
+    sm12x::residual::mhc::launch(r.form, common::mhc::validate(r, nullptr, exec.device_id()), exec);
 }
 
-void mhc_post_pre(const Tensor&, const Tensor&, const MhcCoefficients&, const MhcPreWeights&,
-                  const MhcParams&, Tensor&, MhcPreOutputs&, WorkspaceArena&, const ExecutionView&,
-                  const Tensor*) {
-    throw std::runtime_error("mhc_post_pre: not yet implemented");
+void mhc_expand_pre(const Tensor& x, const MhcPreWeights& w, const MhcParams& p, Tensor& residual,
+                    MhcPreOutputs& out, WorkspaceArena& workspace, const ExecutionView& exec) {
+    run_mhc({MhcForm::ExpandPre, x, nullptr, nullptr, &w, &p, &residual, &out}, workspace, exec);
 }
 
-void mhc_post_mean_norm(const Tensor&, const Tensor&, const MhcCoefficients&, const Tensor&, float,
-                        Tensor&, WorkspaceArena&, const ExecutionView&) {
-    throw std::runtime_error("mhc_post_mean_norm: not yet implemented");
+void mhc_post_pre(const Tensor& x, const Tensor& block, const MhcCoefficients& c,
+                  const MhcPreWeights& w, const MhcParams& p, Tensor& updated, MhcPreOutputs& out,
+                  WorkspaceArena& workspace, const ExecutionView& exec, const Tensor* tap) {
+    run_mhc({.form    = MhcForm::PostPre,
+             .input   = x,
+             .block   = &block,
+             .coeff   = &c,
+             .weights = &w,
+             .params  = &p,
+             .updated = &updated,
+             .out     = &out,
+             .tap     = tap},
+            workspace, exec);
+}
+
+void mhc_post_mean_norm(const Tensor& x, const Tensor& block, const MhcCoefficients& c,
+                        const Tensor& gamma, float epsilon, Tensor& hidden,
+                        WorkspaceArena& workspace, const ExecutionView& exec) {
+    run_mhc({.form    = MhcForm::PostMeanNorm,
+             .input   = x,
+             .block   = &block,
+             .coeff   = &c,
+             .gamma   = &gamma,
+             .epsilon = epsilon,
+             .hidden  = &hidden},
+            workspace, exec);
 }
 
 } // namespace ninfer::ops

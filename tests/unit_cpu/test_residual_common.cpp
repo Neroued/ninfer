@@ -11,6 +11,9 @@
 #include "common/attention/indexer_operands.h"
 #include "common/attention/qsa_operands.h"
 #include "common/residual/operands.h"
+#include "common/residual/mhc_operands.h"
+#include "common/testing/residual/mhc_reference.h"
+#include "ninfer/core/execution_arena.h"
 #include "common/testing/attention/reference.h"
 #include "common/testing/residual/reference.h"
 
@@ -306,3 +309,92 @@ TEST_CASE("SparseBlockIndexer and QSA O(1) workspace and exact FP64 references")
 }
 
 } // TEST_SUITE
+
+TEST_CASE("mHC validation rejects malformed projection, coefficients, aliases and tap strides") {
+    auto view = [](int slot, DType type, std::initializer_list<int> dims) {
+        return Tensor(kBufA + slot * 2048, MemoryKind::Device, 0, type, dims);
+    };
+    auto x = view(0, DType::BF16, {16, 2, 6}), y = view(1, DType::BF16, {16, 6});
+    MhcCoefficients c{view(2, DType::FP32, {2, 6}), view(3, DType::FP32, {2, 2, 6})};
+    MhcPreWeights weights{
+        {}, view(4, DType::BF16, {8}), view(5, DType::FP32, {3}), view(6, DType::FP32, {16})};
+    auto& f  = weights.projection;
+    f.ndim   = 2;
+    f.layout = QuantLayout::Contiguous;
+    f.qtype  = QType::BF16;
+    f.n = f.shape[0] = f.padded_shape[0] = 8;
+    f.k = f.shape[1] = f.padded_shape[1] = 32;
+    f.memory_kind                        = MemoryKind::Device;
+    f.device_id                          = 0;
+    f.qdata = f.payload = kBufB;
+    f.payload_bytes     = 512;
+    auto updated        = x;
+    MhcParams p;
+    MhcPreOutputs out{view(7, DType::BF16, {16, 6}),
+                      {view(8, DType::FP32, {2, 6}), view(9, DType::FP32, {2, 2, 6})}};
+    auto tap      = view(10, DType::BF16, {16, 3, 2});
+    tap.nb[1]     = 34;
+    tap.nb[2]     = 112;
+    auto validate = [&] {
+        WorkspaceArena arena(
+            {reinterpret_cast<std::byte*>(kBufC), sizeof(kBufC), MemoryKind::Device, 0});
+        mhc::validate({.form    = mhc::Form::PostPre,
+                       .input   = x,
+                       .block   = &y,
+                       .coeff   = &c,
+                       .weights = &weights,
+                       .params  = &p,
+                       .updated = &updated,
+                       .out     = &out,
+                       .tap     = &tap},
+                      &arena, 0);
+    };
+    CHECK_NOTHROW(validate());
+    SUBCASE("partial overlap") { updated.data = kBufA + 16; }
+    SUBCASE("live coefficients") { out.coefficients.mix = c.mix; }
+    SUBCASE("wrong dtype") { weights.scale.dtype = DType::I32; }
+    SUBCASE("projection size") { --f.payload_bytes; }
+    SUBCASE("projection layout") { f.layout = QuantLayout::RowScale; }
+    SUBCASE("gamma device") { weights.gamma.device_id = 1; }
+    SUBCASE("invalid iterations") { p.sinkhorn_iters = 0; }
+    SUBCASE("invalid epsilon") { p.coeff_epsilon = 0; }
+    SUBCASE("tap columns overlap") { tap.nb[1] = 30; }
+    SUBCASE("tap batch overlap") { tap.nb[2] = 96; }
+    SUBCASE("tap alignment") { tap.nb[2] = 113; }
+    SUBCASE("tap shape") { tap.ne[2] = 3; }
+    SUBCASE("tap alias") { tap.data = y.data; }
+    CHECK_THROWS_AS(validate(), std::invalid_argument);
+}
+
+TEST_CASE("mHC workspace intervals reject invalid dimensions and include internal maxima") {
+    using mhc::Form;
+    for (auto g : {MhcGeometry{4096, 4}, MhcGeometry{5120, 4}, MhcGeometry{256, 3}}) {
+        for (auto form : {Form::Pre, Form::ExpandPre, Form::PostPre, Form::PostMeanNorm}) {
+            for (auto first : {1, 6, 31, 140, 451, 618}) {
+                std::size_t peak = 0;
+                for (int m = first; m <= 701; ++m)
+                    peak = std::max(peak, mhc::capacity(form, g, m, m, 48));
+                CHECK(mhc::capacity(form, g, first, 701, 48) == peak);
+            }
+        }
+    }
+    for (auto g : {MhcGeometry{0, 4}, MhcGeometry{15, 2}, MhcGeometry{5120, 1}})
+        CHECK_THROWS_AS(mhc::capacity(Form::Pre, g, 1, 1, 48), std::invalid_argument);
+    CHECK_THROWS_AS(mhc::capacity(Form::Pre, {}, 0, 2, 48), std::invalid_argument);
+    CHECK_THROWS_AS(mhc::capacity(Form::Pre, {}, 2, 1, 48), std::invalid_argument);
+    CHECK_THROWS_AS(mhc::capacity(Form::Pre, {}, 1, 2, -1), std::invalid_argument);
+}
+
+TEST_CASE("mHC post oracle averages the rounded residual before normalization") {
+    std::vector<std::uint16_t> x(32, 0x3f80), y(16, 0x3f80), tap(16), gamma(16, 0x3f80);
+    const Tensor t(tap.data(), MemoryKind::Cpu, -1, DType::BF16, {16, 1, 1});
+    const Tensor w(gamma.data(), MemoryKind::Cpu, -1, DType::BF16, {16});
+    const float post[]{0.003F, 0.004F}, mix[]{1, 0, 0, 1};
+    const auto ref = reference_mhc_post_f64({16, 2}, x, y, post, mix, w, 1.F, &t);
+    CHECK(ref.residual[0] == 0x3f80);
+    CHECK(ref.residual[16] == 0x3f81);
+    CHECK(tap.front() == 0x3f80);
+    const double mean = 1. + 1. / 256.;
+    CHECK(ref.hidden.front() ==
+          doctest::Approx(mean / std::sqrt(mean * mean + 1.)).epsilon(1.e-12));
+}

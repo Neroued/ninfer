@@ -1,6 +1,7 @@
 #include "shared/sm12x/moe/nvfp4/launch.h"
 
 #include "cuda_bridge.h"
+#include "shared/sm12x/moe/nvfp4/csf_pair.cuh"
 #include "common/moe/planner.h"
 #include "common/quant/nvfp4.h"
 #include "shared/cuda/primitives/launch.h"
@@ -58,31 +59,42 @@ __device__ __forceinline__ float fp4_quotient(float x, float d, float reciprocal
     return fmaf(fmaf(-q, d, y), reciprocal, q);
 }
 
-__device__ __forceinline__ Nvfp4ProductGroup encode_nvfp4_group16(float2 a, float2 b, float divisor,
-                                                                  int lane) {
-    float largest = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
-    largest       = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFU, largest, 1));
-    largest       = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFU, largest, 2));
+struct ProductScale {
+    std::uint8_t code;
+    float decoded, reciprocal, divisor;
+
+    __device__ __forceinline__ unsigned encode(float2 v) const {
+        const auto pair = make_float2(fp4_quotient(v.x * divisor, decoded, reciprocal),
+                                      fp4_quotient(v.y * divisor, decoded, reciprocal));
+        return code ? unsigned(__nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest)) : 0U;
+    }
+};
+
+__device__ __forceinline__ ProductScale product_scale(float largest, float divisor) {
     // Multiples of six at adjacent E4M3 midpoints are exact. Keep
     // the residual correction so an approximate reciprocal cannot
     // move a tie across the scale quantization boundary.
-    const float scale = fp4_quotient(largest * divisor, 6.F, 1.F / 6.F);
-    const std::uint8_t sc = __nv_cvt_float_to_fp8(scale, __NV_SATFINITE, __NV_E4M3);
-    const float decoded = common::decode_e4m3(sc);
+    const float scale      = fp4_quotient(largest * divisor, 6.F, 1.F / 6.F);
+    const std::uint8_t sc  = __nv_cvt_float_to_fp8(scale, __NV_SATFINITE, __NV_E4M3);
+    const float decoded    = common::decode_e4m3(sc);
     const float reciprocal = sc ? common::rcp_approx_ftz(decoded) : 0.F;
-    auto encode = [&](float2 v) {
-        const auto pair = make_float2(fp4_quotient(v.x * divisor, decoded, reciprocal),
-                                      fp4_quotient(v.y * divisor, decoded, reciprocal));
-        return sc ? unsigned(__nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest)) : 0U;
-    };
-    const unsigned a_code = encode(a);
-    const unsigned b_code = encode(b);
+    return {sc, decoded, reciprocal, divisor};
+}
+
+__device__ __forceinline__ Nvfp4ProductGroup encode_nvfp4_group16(float2 a, float2 b, float divisor,
+                                                                  int lane) {
+    float largest         = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+    largest               = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFU, largest, 1));
+    largest               = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFU, largest, 2));
+    const auto scale      = product_scale(largest, divisor);
+    const unsigned a_code = scale.encode(a);
+    const unsigned b_code = scale.encode(b);
     unsigned pair         = (a_code | (b_code << 16)) << (((lane & 3) * 8) & 15);
     pair |= __shfl_xor_sync(0xFFFFFFFFU, pair, 1);
     const unsigned other = __shfl_xor_sync(0xFFFFFFFFU, pair, 2);
     const unsigned lo    = (pair & 0xFFFFU) | (other << 16);
     const unsigned hi    = (pair >> 16) | (other & 0xFFFF0000U);
-    return {make_uint2(lo, hi), sc};
+    return {make_uint2(lo, hi), scale.code};
 }
 
 // TMA zero-fills beyond capacity, but the last tile can also read up to tile_cols - 1
@@ -101,7 +113,7 @@ __global__ __launch_bounds__(256, 4) void prepare_nvfp4_tma_rows(
     std::int32_t out_scale_stride, std::int32_t hidden, std::uint8_t* mid_codes,
     std::uint8_t* mid_scales, int mid_scale_stride, int intermediate, int capacity, int tile_cols) {
     const std::int32_t total_assign = grp.meta[1];
-    if (total_assign == 0 || !grp.select_jobs()) { return; }
+    if (total_assign == 0 || (grp.bucket >= 0 && !grp.select_jobs())) { return; }
     const int tail = min(capacity - total_assign, tile_cols - 1);
     for (int i = blockIdx.x; i < tail; i += gridDim.x) {
         const int row = total_assign + i;
@@ -723,6 +735,447 @@ CUtensorMap make_nvfp4_tma_map(const void* ptr, std::uint64_t cols, std::uint64_
     return map;
 }
 
+namespace compressed {
+
+// The row-major MMA fragment spans eight lanes at fixed lane % 4.
+__device__ __forceinline__ void store_group(float lo, float hi, float divisor,
+                                            std::uint8_t* product, std::uint8_t* scales, int width,
+                                            int col, int row) {
+    const int lane = threadIdx.x % 32;
+    float largest  = fmaxf(fabsf(lo), fabsf(hi));
+#pragma unroll
+    for (int d = 4; d <= 16; d *= 2)
+        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffU, largest, d));
+    const auto sf         = product_scale(largest, divisor);
+    const unsigned packed = sf.encode(make_float2(lo, hi));
+    unsigned low = (packed & 15U) << ((lane / 4) * 4), high = (packed >> 4) << ((lane / 4) * 4);
+#pragma unroll
+    for (int d = 4; d <= 16; d *= 2) {
+        low |= __shfl_xor_sync(0xffffffffU, low, d);
+        high |= __shfl_xor_sync(0xffffffffU, high, d);
+    }
+    if (lane < 4 && col >= 0) {
+        const auto g                         = std::int64_t(col) * (width / 16) + row / 16;
+        reinterpret_cast<uint2*>(product)[g] = make_uint2(low, high);
+        scales[g]                            = sf.code;
+    }
+}
+
+// For a long gate-up panel, a warp restores the full K extent once
+// for up to four successive column tiles. Shorter panels and long down
+// projections stream scales with the associated weight tile instead.
+template <bool Gate, int Columns, bool Cache>
+struct Shape {
+    static constexpr bool gate = Gate, cache = Cache;
+    static constexpr int columns = Columns, features = Gate ? 32 : 64;
+    static constexpr int step             = columns <= 64 ? 256 : 128;
+    static constexpr int stages           = Cache || columns <= 64 ? 2 : 3;
+    static constexpr int producer_threads = 64;
+    static constexpr int consumer_threads = Cache ? 256 : 128;
+    static constexpr int threads          = producer_threads + consumer_threads;
+    static constexpr int warp_columns = columns / (consumer_threads / 64), atoms = warp_columns / 8;
+    static constexpr int max_k      = Gate ? 4096 : 2048;
+    static constexpr int min_blocks = Columns <= 16 ? 3 : (Columns == 256 ? 1 : 2);
+};
+
+struct Maps {
+    CUtensorMap weights, inputs, scales;
+};
+
+template <class S>
+struct Shared {
+    static constexpr int length = S::cache ? S::max_k : S::step;
+
+    struct Panel {
+        alignas(16) unsigned scales[length];
+        unsigned bounds[S::cache ? length / 64 : 1][4], starts[S::cache ? length / 64 : 1][2];
+    } recovery[S::stages];
+
+    alignas(S::step * 4) std::uint8_t weights[S::stages][64 * (S::step / 2)];
+    alignas(S::step * 4) std::uint8_t inputs[S::stages][S::columns * (S::step / 2)];
+    alignas(128) unsigned input_scales[2][S::columns * 4];
+    std::uint64_t full[S::stages], empty[S::stages], scale_full[2], scale_empty[2];
+};
+
+template <class S>
+__device__ __forceinline__ void restore(typename Shared<S>::Panel& tile, Csf32ScaleView src,
+                                        int row0, int intermediate, int quads) {
+    const int lane         = threadIdx.x % 32;
+    const unsigned rows[2] = {unsigned(row0), unsigned(row0 + (S::gate ? intermediate : 32))};
+    auto* packed           = reinterpret_cast<std::uint8_t*>(tile.scales);
+    // A commit group never exceeds 16 asynchronous copies per lane.
+    for (int j = lane; j < quads * 8; j += 32) {
+        const auto loc = common::csf32_dev::locate_block(src, (j & 4) ? rows[1] : rows[0],
+                                                         (j / 8) * 4 + ((j / 2) & 1) * 2);
+        common::cp_async<16>(packed + j * 16, src.nibbles + loc.nibbles + (j & 1) * 16);
+    }
+    common::cp_commit();
+    const unsigned base[2] = {src.bases[src.row_begin + rows[0] + lane],
+                              src.bases[src.row_begin + rows[1] + lane]};
+    for (int j = lane; j < quads * 4; j += 32) {
+        const auto loc = common::csf32_dev::locate_block(src, (j & 2) ? rows[1] : rows[0],
+                                                         (j / 4) * 4 + (j & 1) * 2);
+        tile.bounds[j / 4][j % 4] =
+            unsigned(src.offsets[loc.offset]) | (unsigned(src.offsets[loc.offset + 1]) << 16);
+        if (!(j & 1)) tile.starts[j / 4][(j / 2) & 1] = src.page_bases[loc.page] / 2;
+    }
+    common::cp_wait<0>();
+    __syncwarp();
+    // Read both halves before expanding from the end. Packed nibbles and
+    // unpacked scales occupy the same CTA-local storage.
+    for (int q = quads - 1; q >= 0; --q) {
+        unsigned words[2];
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const unsigned pair = unsigned(packed[q * 128 + b * 64 + lane]) |
+                                  (unsigned(packed[q * 128 + b * 64 + 32 + lane]) << 8);
+            const unsigned v = __byte_perm(pair, 0, 0x1100);
+            words[b] = ((v & 0x000f000fU) | ((v >> 4) & 0x0f000f00U)) + base[b] * 0x01010101U;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            tile.scales[csf_pair::scale_word(b * 32 + lane, q)] = words[b];
+            const unsigned first = tile.bounds[q][2 * b], second = tile.bounds[q][2 * b + 1];
+            if ((first >> 16) != (first & 65535) || (second >> 16) != (second & 65535)) {
+                __syncwarp();
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const unsigned interval = j ? second : first;
+                    for (unsigned i = (interval & 65535) + lane; i < (interval >> 16); i += 32) {
+                        const unsigned rec = src.exceptions[std::uint64_t(tile.starts[q][b]) + i];
+                        const auto row     = b * 32 + (rec & 255) / 2;
+                        packed[4 * csf_pair::scale_word(row, q) + 2 * j + (rec & 1)] = rec >> 8;
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+
+template <class S>
+__device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int row, int row0,
+                                        int begin, int rotation, int steps, int intermediate,
+                                        int sequence, Csf32ScaleView src) {
+    const int tid = threadIdx.x - (S::cache ? 32 : 0), lane = tid % 32, warp = tid / 32;
+    constexpr int bytes    = S::step / 2;
+    constexpr int groups   = S::step / 64;
+    constexpr int warps    = S::producer_threads / 32;
+    constexpr int sections = S::cache ? 1 : 2 * groups / warps;
+    const unsigned rows[]{unsigned(row0), unsigned(row0 + (S::gate ? intermediate : 32))};
+    unsigned bases[2]{};
+    if constexpr (!S::cache) {
+        bases[0] = src.bases[src.row_begin + rows[0] + lane];
+        bases[1] = src.bases[src.row_begin + rows[1] + lane];
+    }
+#pragma unroll 1
+    for (int kt = 0; kt < steps; ++kt) {
+        const int tick = sequence * steps + kt, stage = tick % S::stages;
+        const int physical = kt + rotation >= steps ? kt + rotation - steps : kt + rotation;
+        common::cta_mbarrier_wait(tile.empty + stage, 1 ^ ((tick / S::stages) & 1));
+        if (!tid) {
+            const bool copy_scale = S::step == 256 || !(kt & 1);
+            common::cta_mbarrier_expect_tx(
+                tile.full + stage, (64 + S::columns) * bytes + (copy_scale ? S::columns * 16 : 0));
+            common::tma_load_2d(tile.weights[stage], &maps.weights, physical * bytes, row,
+                                tile.full + stage);
+            if constexpr (S::gate)
+                common::tma_load_2d(tile.weights[stage] + 32 * bytes, &maps.weights,
+                                    physical * bytes, row + intermediate, tile.full + stage);
+            common::tma_load_2d(tile.inputs[stage], &maps.inputs, physical * bytes, begin,
+                                tile.full + stage);
+            if (copy_scale)
+                common::tma_load_2d(tile.input_scales[S::step == 256 ? stage : (kt / 2) % 2],
+                                    &maps.scales, physical * (S::step / 16) / 16 * 16, begin,
+                                    tile.full + stage);
+        }
+        if constexpr (!S::cache) {
+            // The two 32-row halves own disjoint scale words. Issue all
+            // four-scale records before waiting on any individual patch.
+            unsigned words[sections], bounds[sections][2], starts[sections];
+#pragma unroll
+            for (int j = 0; j < sections; ++j) {
+                const int item = warp + j * warps, part = item / groups, g = item % groups;
+                const auto loc   = common::csf32_dev::locate_block(src, rows[part],
+                                                                   physical * (S::step / 16) + g * 4);
+                const auto other = common::csf32_dev::locate_block(
+                    src, rows[part], physical * (S::step / 16) + g * 4 + 2);
+                const unsigned pair = unsigned(src.nibbles[loc.nibbles + lane]) |
+                                      (unsigned(src.nibbles[other.nibbles + lane]) << 8);
+                const unsigned v = __byte_perm(pair, 0, 0x1100);
+                words[j] =
+                    ((v & 0x000f000fU) | ((v >> 4) & 0x0f000f00U)) + bases[part] * 0x01010101U;
+                bounds[j][0] = unsigned(src.offsets[loc.offset]) |
+                               (unsigned(src.offsets[loc.offset + 1]) << 16);
+                bounds[j][1] = unsigned(src.offsets[other.offset]) |
+                               (unsigned(src.offsets[other.offset + 1]) << 16);
+                starts[j] = src.page_bases[loc.page] / 2;
+            }
+            auto* decoded = tile.recovery[stage].scales;
+#pragma unroll
+            for (int j = 0; j < sections; ++j) {
+                const int item = warp + j * warps, part = item / groups, g = item % groups;
+                decoded[g * 64 + part * 32 + lane] = words[j];
+            }
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < sections; ++j) {
+                const int item = warp + j * warps, part = item / groups, g = item % groups;
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const unsigned interval = bounds[j][half];
+                    for (unsigned n = (interval & 65535) + lane; n < (interval >> 16); n += 32) {
+                        const unsigned rec = src.exceptions[std::uint64_t(starts[j]) + n];
+                        auto* target =
+                            reinterpret_cast<std::uint8_t*>(decoded + g * 64 + part * 32);
+                        target[4 * ((rec & 255) / 2) + 2 * half + (rec & 1)] = rec >> 8;
+                    }
+                }
+            }
+        }
+        __syncwarp();
+        common::cta_mbarrier_arrive(tile.full + stage);
+    }
+}
+
+template <class S>
+__device__ __forceinline__ void consume(Shared<S>& tile, int columns, float (&acc)[2][S::atoms][4],
+                                        int sequence, int steps, int rotation) {
+    const int consumer = threadIdx.x - S::producer_threads, lane = consumer & 31;
+    const int warp = consumer / 32, wm = warp % 2, wn = warp / 2;
+#pragma unroll 1
+    for (int kt = 0; kt < steps; ++kt) {
+        const int tick  = sequence * (steps) + kt;
+        const int stage = tick % S::stages;
+        common::cta_mbarrier_wait(&tile.full[stage], (tick / S::stages) & 1U);
+#pragma unroll
+        for (int ki = 0; ki < S::step / 64; ++ki) {
+            unsigned pb0[2], pb1[2], pbs[2];
+            const auto load_b = [&](int n, int slot) {
+                const int column = wn * S::warp_columns + n * 8;
+                common::ldmatrix_x2(
+                    pb0[slot], pb1[slot],
+                    common::smem_addr(tile.inputs[stage] +
+                                      tma_swizzle_nvfp4<S::step>(
+                                          column + (lane & 7), ki * 32 + ((lane >> 3) & 1) * 16)));
+                pbs[slot] = tile.input_scales[S::step == 256 ? stage : (kt / 2) % 2]
+                                             [(column + (lane >> 2)) * 4 +
+                                              (S::step == 256 ? 0 : (kt & 1) * 2) + ki];
+            };
+            if (wn * S::warp_columns < columns) load_b(0, 0);
+            unsigned a[2][4], as[2];
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int base = S::gate ? wm * 16 + m * 32 : wm * 32 + m * 16;
+                const int row  = base + (lane & 7) + ((lane >> 3 & 1) * 8),
+                          col  = ki * 32 + (lane >> 4) * 16;
+                common::ldmatrix_x4(
+                    a[m][0], a[m][1], a[m][2], a[m][3],
+                    common::smem_addr(tile.weights[stage] + tma_swizzle_nvfp4<S::step>(row, col)));
+                const int sr = base + ((lane & 1) << 3) + (lane >> 2);
+                if constexpr (S::cache) {
+                    const int physical =
+                        kt + rotation >= steps ? kt + rotation - steps : kt + rotation;
+                    as[m] = tile.recovery[sequence & 1]
+                                .scales[csf_pair::scale_word(sr, physical * 2 + ki)];
+                } else
+                    as[m] = tile.recovery[stage].scales[ki * 64 + sr];
+            }
+#pragma unroll
+            for (int n = 0; n < S::atoms; ++n) {
+                if (n + 1 < S::atoms && (wn * S::warp_columns + (n + 1) * 8 < columns))
+                    load_b(n + 1, (n + 1) & 1);
+                if (wn * S::warp_columns + n * 8 < columns) {
+#pragma unroll
+                    for (int m = 0; m < 2; ++m)
+                        common::mma_nvfp4_e4m3(acc[m][n][0], acc[m][n][1], acc[m][n][2],
+                                               acc[m][n][3], a[m][0], a[m][1], a[m][2], a[m][3],
+                                               pb0[n & 1], pb1[n & 1], as[m], pbs[n & 1]);
+                }
+            }
+        }
+        // Every consumer releases its shared reads before the producer can reuse the stage.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        common::cta_mbarrier_arrive(&tile.empty[stage]);
+    }
+}
+
+template <class S>
+__global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
+    const __grid_constant__ Maps maps, ExpertMatrixDeviceView bank,
+    const __grid_constant__ ExpertActivationCalibration calibration, GroupedRoutingBuffers grp,
+    std::uint8_t* product, std::uint8_t* scales, float* sum, float limit, int hidden,
+    int intermediate, int code_pitch, float input_divisor) {
+    const int jobs = grp.select_jobs();
+    if (!jobs) return;
+    const int tid = threadIdx.x, lane = tid % 32, warp = (tid - S::producer_threads) / 32,
+              wm = warp % 2, wn = warp / 2;
+    extern __shared__ __align__(1024) std::uint8_t workspace[];
+    auto& s = *reinterpret_cast<Shared<S>*>(workspace);
+    if (!tid) {
+#pragma unroll
+        for (int slot = 0; slot < S::stages; ++slot) {
+            common::cta_mbarrier_init(s.full + slot, S::cache ? 32 : S::producer_threads);
+            common::cta_mbarrier_init(s.empty + slot, S::consumer_threads);
+            if constexpr (S::cache) {
+                common::cta_mbarrier_init(s.scale_full + slot, 32);
+                common::cta_mbarrier_init(s.scale_empty + slot, S::consumer_threads);
+            }
+        }
+        common::cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+    const int rows     = (S::gate ? intermediate : hidden) / S::features;
+    const int window   = S::gate || S::columns <= 64 ? rows : min(8, rows);
+    const int k_tiles  = (S::gate ? hidden : intermediate) / S::step;
+    const int rotation = (int(blockIdx.x) % (k_tiles / 2)) * 2;
+    auto run           = [&]<int Role>() {
+        int sequence = 0;
+        for (int task = blockIdx.x; task < jobs * rows; task += gridDim.x) {
+            const int job = task / window % jobs, expert = grp.job_experts[job];
+            const int count = grp.counts[expert];
+
+            const int start = grp.job_starts[job], first = start - grp.offsets[expert];
+            const auto phys = resolve_physical_slot(bank, expert);
+
+            const int row0 = (task % window + task / (jobs * window) * window) * S::features;
+            if (phys >= bank.physical_count) {
+                if constexpr (Role == 2 && S::gate) {
+                    const int cols = min(S::cache ? 4 * S::columns : S::columns, count - first);
+                    for (int j = tid - S::producer_threads; j < cols * 2;
+                         j += S::consumer_threads) {
+                        const int off = (start + j / 2) * (intermediate / 16) + row0 / 16 + j % 2;
+                        reinterpret_cast<uint2*>(product)[off] = uint2{};
+                        scales[off]                            = 0;
+                    }
+                }
+                continue;
+            }
+            const int slot = sequence & 1, phase = (sequence / 2) & 1;
+            if constexpr (Role == 0) {
+                common::cta_mbarrier_wait(s.scale_empty + slot, 1 ^ phase);
+                const auto view = common::csf32_dev::expert_csf_view(bank.csf, phys);
+                restore<S>(s.recovery[slot], view, row0, intermediate, 2 * k_tiles);
+                __syncwarp();
+                common::cta_mbarrier_arrive(s.scale_full + slot);
+            } else {
+                if constexpr (S::cache && Role == 2)
+                    common::cta_mbarrier_wait(s.scale_full + slot, phase);
+                for (int nTile = 0; nTile < (S::cache && S::gate ? 4 : 1); ++nTile) {
+                    const int begin   = start + nTile * S::columns;
+                    const int columns = min(S::columns, count - first - nTile * S::columns);
+                    if (columns <= 0) break;
+                    if constexpr (Role == 1) {
+                        Csf32ScaleView view{};
+                        if constexpr (!S::cache)
+                            view = common::csf32_dev::expert_csf_view(bank.csf, phys);
+                        produce<S>(s, maps, int(phys) * code_pitch + row0, row0, begin, rotation,
+                                             k_tiles, intermediate, sequence, view);
+                    } else {
+                        float acc[2][S::atoms][4]{};
+                        consume<S>(s, columns, acc, sequence, k_tiles, rotation);
+                        const float multiplier =
+                            bank.matrix_scales[std::uint64_t(phys) * bank.matrix_scale_stride];
+                        const float divisor =
+                            S::gate
+                                          ? resolve_gate_up_input_divisor(input_divisor, calibration, expert)
+                                          : resolve_activation_divisor(calibration, true, expert);
+                        const float product_divisor =
+                            resolve_activation_divisor(calibration, true, expert);
+#pragma unroll
+                        for (int n = 0; n < S::atoms; ++n) {
+#pragma unroll
+                            for (int j = 0; j < 2; ++j) {
+                                const int c = wn * S::warp_columns + n * 8 + (lane & 3) * 2 + j;
+                                if constexpr (S::gate) {
+                                    const float alpha = __fdividef(multiplier, divisor);
+                                    auto eval         = [&](int idx) {
+                                        const float g = fminf(acc[0][n][idx] * alpha, limit);
+                                        const float u =
+                                            fmaxf(-limit, fminf(acc[1][n][idx] * alpha, limit));
+                                        return g * common::rcp_approx_ftz(1.F + __expf(-g)) * u;
+                                    };
+                                    store_group(eval(j), eval(j + 2), product_divisor, product,
+                                                scales, intermediate, c < columns ? begin + c : -1,
+                                                row0 + wm * 16);
+                                } else if (c < columns) {
+                                    auto* dst =
+                                        sum + std::int64_t(grp.sorted_tokens[begin + c]) * hidden;
+                                    const float coeff = Nvfp4RouteScale(divisor, multiplier, true)(
+                                        grp.sorted_weights[begin + c]);
+#pragma unroll
+                                    for (int m = 0; m < 2; ++m)
+#pragma unroll
+                                        for (int v = 0; v < 2; ++v)
+                                            atomicAdd(dst + row0 + wm * 32 + m * 16 + (lane >> 2) +
+                                                          v * 8,
+                                                      acc[m][n][j + 2 * v] * coeff);
+                                }
+                            }
+                        }
+                    }
+                }
+                if constexpr (S::cache && Role == 2)
+                    common::cta_mbarrier_arrive(s.scale_empty + slot);
+            }
+            ++sequence;
+        }
+    };
+    if constexpr (S::cache) {
+        if (tid < 32) {
+            run.template operator()<0>();
+            return;
+        }
+    }
+    if (tid < S::producer_threads)
+        run.template operator()<1>();
+    else
+        run.template operator()<2>();
+}
+
+template <bool Gate>
+void launch(const RoutedMoeSpec& spec, const MoeExpertsView& experts, const Nvfp4MoeScratch& sc,
+            ExpertTiles tiles, int tokens, int sms, int dev, cudaStream_t stream) {
+    const int h = spec.ffn.hidden, i = spec.ffn.intermediate, k = Gate ? h : i;
+    const auto& bank = Gate ? experts.bank.gate_up : experts.bank.down;
+    const int pitch  = static_cast<int>(bank.code_stride / (k / 2));
+    const auto a     = std::uint64_t(tokens) * spec.top_k;
+    const auto no    = CU_TENSOR_MAP_L2_PROMOTION_NONE;
+    const auto run   = [&]<int Bucket, int Columns, bool Cache = false>() {
+        if (tokens <= tiles.upper[Bucket - 1]) return;
+        using S             = Shape<Gate, Columns, Cache>;
+        constexpr int bytes = S::step / 2;
+        const auto sw       = bytes == 64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B;
+        const auto maps =
+            Maps{make_nvfp4_tma_map(bank.codes, k / 2, std::uint64_t(bank.physical_count) * pitch,
+                                      bytes, S::features, sw, no),
+                 make_nvfp4_tma_map(Gate ? sc.gathered_codes : sc.mid_codes, k / 2, a, bytes,
+                                    Columns, sw, no),
+                 make_nvfp4_tma_map(Gate ? sc.gathered_scales : sc.mid_scales, k / 16, a, 16,
+                                    Columns, CU_TENSOR_MAP_SWIZZLE_NONE, no)};
+        auto grp              = sc.grp;
+        grp.bucket            = Bucket;
+        constexpr auto kernel = contract<S>;
+        const int smem        = common::prepare_shared<sizeof(Shared<S>), kernel, true>(dev);
+        kernel<<<S::min_blocks * sms, S::threads, smem, stream>>>(
+            maps, bank, experts.calibration, grp, sc.mid_codes, sc.mid_scales, sc.routed_sum,
+            spec.ffn.activation.clamp_limit, h, i, pitch, 0.F);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    run.template operator()<1, 16>();
+    if constexpr (!Gate) {
+        if (k <= Shape<false, 128, true>::max_k && k >= h / 2)
+            run.template operator()<3, 128, true>();
+        else
+            run.template operator()<3, 128>();
+    } else
+        run.template operator()<3, 128>();
+    if constexpr (Gate) run.template operator()<5, 256, true>();
+}
+
+} // namespace compressed
+
 bool matrix_tma_affine(const ExpertMatrixDeviceView& mat, int k_dim) noexcept {
     if (mat.codes == nullptr || mat.offsets != nullptr || mat.physical_count == 0U) { return false; }
     const std::size_t code_str = static_cast<std::size_t>(k_dim >> 1);
@@ -752,7 +1205,15 @@ int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView&
     if (H < 128 || I < 128 || (H % 128) != 0 || (I % 128) != 0) { return 0; }
     if (!matrix_tma_affine(bank.gate_up, H)) { return 0; }
     if (!matrix_tma_affine(bank.down, I)) { return 0; }
-    if (dynamic) { return tokens > 64 ? 128 : 0; }
+    if (dynamic) {
+        if (tokens > 2 && bank.gate_up.layout == QuantLayout::Csf32 &&
+            bank.down.layout == QuantLayout::Csf32 && bank.gate_up.format == QType::NVFP4_MUL &&
+            bank.down.format == QType::NVFP4_MUL && H % 512 == 0 && I % 512 == 0 &&
+            H <= compressed::Shape<true, 256, true>::max_k &&
+            spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu)
+            return 256;
+        return tokens > 64 ? 128 : 0;
+    }
     const bool any_csf =
         (bank.gate_up.layout == QuantLayout::Csf32) || (bank.down.layout == QuantLayout::Csf32);
     const std::int64_t avg_load =
@@ -790,13 +1251,32 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                                    : CU_TENSOR_MAP_L2_PROMOTION_NONE;
 
     const auto g_scale_stride = static_cast<int>(common::nvfp4_sorted_scale_stride(H));
-    const bool gather = !per_assignment_input(experts.calibration);
-    const int blocks = std::min(total_assign, gather ? std::max(sm_count * 16, 64) : eff_cols);
-    prepare_nvfp4_tma_rows<<<blocks, 256, 0, stream>>>(
-        gather ? in_codes : nullptr, gather ? in_scales : nullptr, in_scale_stride, scratch.grp,
-        scratch.gathered_codes, scratch.gathered_scales, g_scale_stride, H, scratch.mid_codes,
-        scratch.mid_scales, mid_scale_stride, I, total_assign, eff_cols);
-    CUDA_CHECK(cudaGetLastError());
+    const bool gather         = !per_assignment_input(experts.calibration);
+    auto dense                = scratch.grp;
+    if (tma_cols == 256) {
+        auto all   = scratch.grp;
+        all.bucket = -1;
+        prepare_nvfp4_tma_rows<<<std::min(total_assign, 256), 256, 0, stream>>>(
+            nullptr, nullptr, in_scale_stride, all, scratch.gathered_codes, scratch.gathered_scales,
+            g_scale_stride, H, scratch.mid_codes, scratch.mid_scales, mid_scale_stride, I,
+            total_assign, 256);
+        CUDA_CHECK(cudaGetLastError());
+        compressed::launch<true>(spec, experts, scratch, tiles, tokens, sm_count, dev, stream);
+        compressed::launch<false>(spec, experts, scratch, tiles, tokens, sm_count, dev, stream);
+        if (tokens <= tiles.upper[kDenseBucket - 2]) return;
+        // The cached gate covers four 256-column panels per job. Run
+        // the regular gate on shorter dense jobs. For Down merge both
+        // sets into one interleaved queue of 128-column jobs.
+        dense.bucket = kDenseBucket - 1;
+        tiles.upper[kDenseBucket - 1] = tokens;
+    } else {
+        const int blocks = std::min(total_assign, gather ? std::max(sm_count * 16, 64) : eff_cols);
+        prepare_nvfp4_tma_rows<<<blocks, 256, 0, stream>>>(
+            gather ? in_codes : nullptr, gather ? in_scales : nullptr, in_scale_stride, scratch.grp,
+            scratch.gathered_codes, scratch.gathered_scales, g_scale_stride, H, scratch.mid_codes,
+            scratch.mid_scales, mid_scale_stride, I, total_assign, eff_cols);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     // TMA zero-fills past the allocation even when the first box is taller than it.
     const auto x_rows = static_cast<std::uint64_t>(total_assign);
@@ -858,7 +1338,7 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                 const int smem   = common::prepare_shared<sizeof(S), kGu, true>(dev);
                 const int blocks = Pers ? std::min((gu_tasks + 1) / 2, sm_count) : gu_tasks;
                 kGu<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
-                    gu_maps, gu_bank, calibration, scratch.grp, act,
+                    gu_maps, gu_bank, calibration, dense, act,
                     scratch.mid_codes, scratch.mid_scales, mid_scale_stride, nullptr, gu_mul, H, I,
                     0, gu_row_stride);
             };
@@ -945,7 +1425,7 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
             const int smem   = common::prepare_shared<sizeof(S), kDn, true>(dev);
             const int blocks = Pers ? std::min((dn_tasks + 1) / 2, sm_count) : dn_tasks;
             kDn<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
-                dn_maps, dn_bank, experts.calibration, scratch.grp, SwiGluAct{}, nullptr,
+                dn_maps, dn_bank, experts.calibration, dense, SwiGluAct{}, nullptr,
                 nullptr, mid_scale_stride, scratch.routed_sum, dn_mul, H, I, dn_row_win,
                 dn_row_stride);
         };

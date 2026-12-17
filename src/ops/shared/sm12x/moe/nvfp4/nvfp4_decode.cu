@@ -78,31 +78,6 @@ __device__ __forceinline__ void dot_nvfp4_bf16_dual(const unsigned (&w)[8], uint
 #endif
 }
 
-__device__ __forceinline__ float2 decode_e4m3x2_f32(std::uint16_t packed) {
-    unsigned h2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-}
-
-__device__ __forceinline__ float dot16_nvfp4_bf16(uint2 packed_codes, const float2 (&xv)[8]) {
-    float sum = 0.0F;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const auto c =
-            common::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes.x >> (i * 8)));
-        sum = fmaf(c.x, xv[i].x, sum);
-        sum = fmaf(c.y, xv[i].y, sum);
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const auto c =
-            common::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes.y >> (i * 8)));
-        sum = fmaf(c.x, xv[i + 4].x, sum);
-        sum = fmaf(c.y, xv[i + 4].y, sum);
-    }
-    return sum;
-}
-
 __device__ __forceinline__ float dot16_nvfp4_f32_scaled(int2 packed_codes,
                                                         std::uint8_t scale_code,
                                                         const float (&xv)[16], float acc) {
@@ -128,54 +103,58 @@ __device__ __forceinline__ float dot16_nvfp4_f32_scaled(int2 packed_codes,
     return fmaf(scale, s0 + s1, acc);
 }
 
-__device__ __forceinline__ float dot16_nvfp4_f32(uint2 packed_codes, const float (&xv)[16]) {
-    float sum = 0.0F;
+// Keep a raw BF16 activation in registers through the weight decode.
+struct Bf16Group {
+    uint4 first, second;
+};
+
+__device__ __forceinline__ Bf16Group load_bf16_group(const __nv_bfloat16* p) {
+    return {common::load_vec<uint4>(p), common::load_vec<uint4>(p + 8)};
+}
+
+__device__ __forceinline__ float apply_group(int2 codes, unsigned scale, Bf16Group x, float acc) {
+    unsigned w[8];
+    decode_nvfp4_group_bf16(codes, scale, w);
+    float odd = 0.F;
+    dot_nvfp4_bf16_dual(w, x.first, x.second, acc, odd);
+    return acc + odd;
+}
+
+// The down input is FP32. Keep its residual plane when using native
+// BF16 FMA so the product is not rounded to one BF16 before reduction.
+struct DownGroup {
+    Bf16Group high, low;
+};
+
+__device__ __forceinline__ DownGroup load_down_group(const float* p) {
+    unsigned hi[8], lo[8];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const auto c =
-            common::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes.x >> (i * 8)));
-        sum = fmaf(c.x, xv[2 * i], sum);
-        sum = fmaf(c.y, xv[2 * i + 1], sum);
+    for (int j = 0; j < 8; ++j) {
+        const float2 v = common::load_vec<float2>(p + j * 2);
+        hi[j] = common::pack_bf16x2(v.x, v.y);
+        const auto rounded = common::bf16x2_bits_to_float2(hi[j]);
+        lo[j] = common::pack_bf16x2(v.x - rounded.x, v.y - rounded.y);
     }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const auto c =
-            common::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes.y >> (i * 8)));
-        sum = fmaf(c.x, xv[8 + 2 * i], sum);
-        sum = fmaf(c.y, xv[8 + 2 * i + 1], sum);
-    }
-    return sum;
+    auto group = [](const unsigned* x) {
+        return Bf16Group{make_uint4(x[0], x[1], x[2], x[3]), make_uint4(x[4], x[5], x[6], x[7])};
+    };
+    return {group(hi), group(lo)};
 }
 
-__device__ __forceinline__ float dot32_nvfp4_bf16(uint4 codes, std::uint16_t scales2,
-                                                  const float2 (&xv0)[8], const float2 (&xv1)[8],
-                                                  float acc) {
-    const float2 s = decode_e4m3x2_f32(scales2);
-    acc            = fmaf(s.x, dot16_nvfp4_bf16(make_uint2(codes.x, codes.y), xv0), acc);
-    acc            = fmaf(s.y, dot16_nvfp4_bf16(make_uint2(codes.z, codes.w), xv1), acc);
-    return acc;
+__device__ __forceinline__ float apply_group(int2 codes, unsigned scale, DownGroup x, float acc) {
+    unsigned w[8];
+    decode_nvfp4_group_bf16(codes, scale, w);
+    float odd = 0.F;
+    dot_nvfp4_bf16_dual(w, x.high.first, x.high.second, acc, odd);
+    dot_nvfp4_bf16_dual(w, x.low.first, x.low.second, acc, odd);
+    return acc + odd;
 }
 
-__device__ __forceinline__ float dot32_nvfp4_f32(uint4 codes, std::uint16_t scales2,
-                                                 const float (&xv0)[16], const float (&xv1)[16],
-                                                 float acc) {
-    const float2 s = decode_e4m3x2_f32(scales2);
-    acc            = fmaf(s.x, dot16_nvfp4_f32(make_uint2(codes.x, codes.y), xv0), acc);
-    acc            = fmaf(s.y, dot16_nvfp4_f32(make_uint2(codes.z, codes.w), xv1), acc);
-    return acc;
-}
-
-__device__ __forceinline__ void load_bf16x16_f32(const __nv_bfloat16* src, float2 (&xv)[8]) {
-    const uint4 a = common::load_vec<uint4>(src);
-    const uint4 b = common::load_vec<uint4>(src + 8);
-    xv[0]         = common::bf16x2_bits_to_float2(a.x);
-    xv[1]         = common::bf16x2_bits_to_float2(a.y);
-    xv[2]         = common::bf16x2_bits_to_float2(a.z);
-    xv[3]         = common::bf16x2_bits_to_float2(a.w);
-    xv[4]         = common::bf16x2_bits_to_float2(b.x);
-    xv[5]         = common::bf16x2_bits_to_float2(b.y);
-    xv[6]         = common::bf16x2_bits_to_float2(b.z);
-    xv[7]         = common::bf16x2_bits_to_float2(b.w);
+template<class Group>
+__device__ __forceinline__ float dot_csf_pair(uint4 codes, std::uint16_t scales, Group a,
+                                               Group b, float acc) {
+    acc = apply_group(make_int2(codes.x, codes.y), scales & 255U, a, acc);
+    return apply_group(make_int2(codes.z, codes.w), scales >> 8, b, acc);
 }
 
 // ============================================================================
@@ -345,9 +324,8 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
         for (std::int32_t lp = lane; lp < pairs; lp += 32) {
             const std::int32_t lg = lp << 1;
             const std::int32_t g  = g0 + lg;
-            float2 xv0[8], xv1[8];
-            load_bf16x16_f32(xt + (g << 4), xv0);
-            load_bf16x16_f32(xt + ((g + 1) << 4), xv1);
+            const auto xv0 = load_bf16_group(xt + (g << 4));
+            const auto xv1 = load_bf16_group(xt + ((g + 1) << 4));
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int lr           = warp * 8 + r;
@@ -358,7 +336,7 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
                     const std::uint16_t gs =
                         static_cast<std::uint16_t>(s_g_scales[lr][lg]) |
                         (static_cast<std::uint16_t>(s_g_scales[lr][lg + 1]) << 8);
-                    g_acc[r] = dot32_nvfp4_bf16(gc, gs, xv0, xv1, g_acc[r]);
+                    g_acc[r] = dot_csf_pair(gc, gs, xv0, xv1, g_acc[r]);
 
                     const std::int32_t ur = row + intermediate;
                     const uint4 uc        = common::load_vec<uint4>(
@@ -366,7 +344,7 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
                     const std::uint16_t us =
                         static_cast<std::uint16_t>(s_u_scales[lr][lg]) |
                         (static_cast<std::uint16_t>(s_u_scales[lr][lg + 1]) << 8);
-                    u_acc[r] = dot32_nvfp4_bf16(uc, us, xv0, xv1, u_acc[r]);
+                    u_acc[r] = dot_csf_pair(uc, us, xv0, xv1, u_acc[r]);
                 }
             }
         }
@@ -590,9 +568,8 @@ __global__ __launch_bounds__(kWarps * 32, 2) void nvfp4_csf32_direct_down_fused_
                 for (std::int32_t lp = lane; lp < pairs; lp += 32) {
                     const std::int32_t lg = lp << 1;
                     const std::int32_t g  = g0 + lg;
-                    float xv0[16], xv1[16];
-                    load_f32x16(mt + (g << 4), xv0);
-                    load_f32x16(mt + ((g + 1) << 4), xv1);
+                    const auto xv0 = load_down_group(mt + (g << 4));
+                    const auto xv1 = load_down_group(mt + ((g + 1) << 4));
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         const std::int32_t hr = base + r0 + r;
@@ -602,7 +579,7 @@ __global__ __launch_bounds__(kWarps * 32, 2) void nvfp4_csf32_direct_down_fused_
                             const std::uint16_t ws =
                                 static_cast<std::uint16_t>(s_scales[warp][r0 + r][lg]) |
                                 (static_cast<std::uint16_t>(s_scales[warp][r0 + r][lg + 1]) << 8);
-                            acc[r] = dot32_nvfp4_f32(wc, ws, xv0, xv1, acc[r]);
+                            acc[r] = dot_csf_pair(wc, ws, xv0, xv1, acc[r]);
                         }
                     }
                 }

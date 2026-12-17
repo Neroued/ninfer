@@ -17,8 +17,15 @@ if(TARGET ninfer_qwen3_5)
 endif()
 
 if(TARGET ninfer_qwen4)
-  add_executable(test_qwen4_synthetic models/test_qwen4_synthetic.cpp)
-  target_link_libraries(test_qwen4_synthetic PRIVATE ninfer_qwen4 ninfer::doctest)
+  add_executable(vision_test_worker "${PROJECT_SOURCE_DIR}/apps/ninfer_worker_main.cpp"
+                 models/loopback_collective.cpp)
+  target_link_libraries(vision_test_worker PRIVATE ninfer_runtime ninfer_device)
+  ninfer_apply_warnings(vision_test_worker)
+  add_executable(test_qwen4_synthetic models/test_qwen4_synthetic.cpp models/loopback_collective.cpp)
+  add_dependencies(test_qwen4_synthetic vision_test_worker)
+  target_compile_definitions(test_qwen4_synthetic PRIVATE
+                             VISION_TEST_WORKER="$<TARGET_FILE:vision_test_worker>")
+  target_link_libraries(test_qwen4_synthetic PRIVATE ninfer_qwen4 ninfer_runtime PkgConfig::LIBCURL ninfer::doctest)
   ninfer_apply_warnings(test_qwen4_synthetic)
   add_test(NAME test_qwen4_synthetic COMMAND test_qwen4_synthetic)
 endif()

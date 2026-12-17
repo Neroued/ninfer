@@ -4986,6 +4986,51 @@ TEST_CASE("Prefill and lookahead defer only costly distinct units near the end o
     }
 }
 
+TEST_CASE("Stopping a remote vision request keeps its handles until the last flight retires") {
+    struct Transfer final : VisionTransfer {
+        unsigned drops = 0;
+
+        void prepare(std::uint32_t, RequestId, std::shared_ptr<const VisionRegistration>,
+                     VisionRange, Ready ready) override {
+            ready({});
+        }
+
+        void release_decoded(std::uint32_t, RequestId) override {}
+
+        void drop(std::uint32_t, RequestId) override { ++drops; }
+    } transfer;
+
+    ParallelConfig pc;
+    pc.dp_size = pc.ep_size = 2;
+    EngineConfig cfg;
+    cfg.topology                          = build_topology(pc);
+    cfg.model_spec.context_schema         = make_kv_only_schema();
+    cfg.model_spec.vocab_size             = 257;
+    cfg.context_config.device_arena_bytes = 8ULL << 20;
+    cfg.enable_decode_overlap             = false;
+    cfg.vision_transfer                   = &transfer;
+    MockExecutionBackend backend;
+    backend.completion_delay_polls = 4;
+    ninfer::TaskPool pool({2, 8, {}, {}});
+    EngineCore core(cfg, backend);
+    core.bind_media_pool(pool, [] {});
+    RequestSpec row;
+    row.target_replica_id = 1;
+    row.prompt_tokens.assign(16, 7);
+    row.multimodal_slices   = {{1, {1, 0}, 0, 2, 12}};
+    row.vision_registration = std::make_shared<VisionRegistration>();
+    const auto id           = core.submit(std::move(row));
+    for (unsigned i = 0; i < 8 && !core.has_in_flight(); ++i) (void)core.tick(i + 1);
+    REQUIRE(core.has_in_flight());
+    REQUIRE(core.cancel(id));
+    core.cancel_media_jobs();
+    CHECK(transfer.drops == 0);
+    for (unsigned i = 0; i < 16 && !core.is_drained(); ++i) (void)core.tick(i + 16);
+    CHECK(core.is_drained());
+    CHECK(core.request_status(id)->phase == RequestPhase::Cancelled);
+    CHECK(transfer.drops == 1);
+}
+
 TEST_CASE("Vision waits for missing windows after prefix matching and isolates failed work") {
     using namespace std::chrono_literals;
 
@@ -5054,6 +5099,24 @@ TEST_CASE("Vision waits for missing windows after prefix matching and isolates f
         }
         REQUIRE(condition());
     };
+    SUBCASE("The first text chunk retains the final visual predecessor for MTP") {
+        auto spec              = request();
+        spec.multimodal_slices = {{1, {1, 0}, 0, 0, 8}};
+        spec.mrope             = {-4, -4, -4, true, 73};
+        const auto id          = core.submit(std::move(spec));
+        until([&] { return core.request_status(id)->phase == RequestPhase::Completed; });
+        REQUIRE(backend.submitted_envelopes.size() >= 3);
+        for (const auto& envelope : backend.submitted_envelopes) {
+            for (const auto& row : envelope.replica_commands.front().work) {
+                CAPTURE(row.token_offset);
+                CHECK(row.mrope.enabled);
+                CHECK(row.mrope.t_delta == -4);
+                CHECK(row.mrope.h_delta == -4);
+                CHECK(row.mrope.w_delta == -4);
+                CHECK(row.mrope.host_positions_handle == (row.token_offset <= 8 ? 73U : 0U));
+            }
+        }
+    }
     SUBCASE("A split larger than one chunk advances and a second request reuses the images") {
         const auto id = core.submit(request());
         until([&] { return core.request_status(id)->phase == RequestPhase::Completed; });

@@ -564,7 +564,11 @@ struct TwoRankEpGroup final : comm::CollectiveGroup {
             throw std::logic_error("unsupported collective in TwoRankEpGroup");
         }
         if (dst.bytes > 0U) {
-            CUDA_CHECK(cudaMemcpy(dst.data, out.data(), dst.bytes, cudaMemcpyHostToDevice));
+            // The simulated collective must publish on the rank's nonblocking
+            // stream before its next consumer, and retain the CPU buffer until copied.
+            CUDA_CHECK(cudaMemcpyAsync(dst.data, out.data(), dst.bytes, cudaMemcpyHostToDevice,
+                                       stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
 };
@@ -629,6 +633,7 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
     const std::array<float, 1> h_one{512.0F};
     CUDA_CHECK(cudaMemcpy(d_cal_het.data(), h_het.data(), sizeof(h_het), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_cal_one.data(), h_one.data(), sizeof(h_one), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
 
     ExpertBankDeviceView bank{d_gu.dev_matrix_view, d_dn.dev_matrix_view, E, MemoryKind::Device,
                               ctx.device_id()};

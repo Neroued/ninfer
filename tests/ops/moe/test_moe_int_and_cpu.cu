@@ -434,7 +434,15 @@ TEST_CASE("MoE poisoned validity and route domain - int_and_cpu") {
                          QuantLayout::RowSplit, QuantLayout::RowSplit};
     const MoeFfnSpec q8{128, 128, QType::Q8_G32_FP16, QType::Q8_G32_FP16,
                         QuantLayout::RowSplit, QuantLayout::RowSplit};
-    for (int t : {4, 28, 128}) { check_poisoned_routes(ctx, ffn, q8, t, t - 1); }
+    const auto& caps = common::target_capabilities();
+    if (!caps.supports_moe(ffn.gate_up_qtype, ffn.gate_up_layout) ||
+        !caps.supports_moe(ffn.down_qtype, ffn.down_layout)) {
+        MESSAGE("Unsupported MoE Q4/Q5 RowSplit formats");
+        return;
+    }
+    if (caps.supports_moe(q8.gate_up_qtype, q8.gate_up_layout)) {
+        for (int t : {4, 28, 128}) { check_poisoned_routes(ctx, ffn, q8, t, t - 1); }
+    }
     check_poisoned_routes(ctx, ffn, ffn, 4, 3);
     // Capacity crosses the 48 MiB FP32 sum boundary on RTX 5090. Keep a
     // short active prefix so the padded tail dominates the packed combine.

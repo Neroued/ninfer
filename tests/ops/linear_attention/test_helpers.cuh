@@ -19,6 +19,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -88,14 +89,26 @@ struct MaskedBatch {
     DType state_dtype;
     int width;
     std::vector<int> valid;
+    std::vector<int> sources;
     bool masked = true;
 };
 
 inline std::vector<MaskedBatch> masked_batches() {
-    return {{DType::FP32, 4, {0, 1, 3, 4}}, {DType::BF16, 4, {0, 1, 3, 4}},
-            {DType::FP32, 4, {0, 2, 4, 3}}, {DType::BF16, 4, {0, 2, 4, 3}},
-            {DType::FP32, 1, {0, 1, 1, 1}}, {DType::BF16, 1, {0, 1, 1, 1}},
-            {DType::FP32, 1, {1, 1, 1, 1}, false}, {DType::BF16, 1, {1, 1, 1, 1}, false}};
+    std::vector<MaskedBatch> batches;
+    for (auto dt : {DType::FP32, DType::BF16}) {
+        // Row b writes slot b. Slot B is a shared, read-only CoW source.
+        const std::vector<int> mixed{-1, 1, -1, 4};
+        batches.push_back({dt, 4, {0, 1, 3, 4}, mixed});
+        batches.push_back({dt, 4, {0, 2, 4, 3}, mixed});
+        batches.push_back({dt, 1, {0, 1, 1, 1}, mixed});
+        batches.push_back({dt, 1, {1, 1, 1, 1}, mixed, false});
+        for (int w : {1, 4, 12, 17}) {
+            const std::vector<int> valid{0, 1, w, std::max(1, w - 1), 0};
+            batches.push_back({dt, w, valid, {5, 1, -1, 5, 5}});
+            batches.push_back({dt, w, valid, {0, 1, -1, 5, 4}});
+        }
+    }
+    return batches;
 }
 
 // Poison only the padding in the last two dimensions [width, batch].
@@ -174,6 +187,28 @@ struct OwnedStateArena {
                rec_field.offset_bytes + static_cast<std::size_t>(layer) * rec_field.layer_stride_bytes;
     }
 };
+
+// Compare complete inactive images and the shared CoW source, including other layers.
+inline void check_preserved_images(OwnedStateArena& arena, std::span<const int> valid,
+                                   std::span<const std::byte> before) {
+    for (std::size_t slot = 0; slot <= valid.size(); ++slot) {
+        if (slot < valid.size() && valid[slot] != 0) { continue; }
+        CAPTURE(slot);
+        const auto offset = slot * arena.image_bytes;
+        const auto after = download_vec<std::byte>(arena.arena.span().data + offset, arena.image_bytes);
+        CHECK(std::equal(after.begin(), after.end(), before.begin() + offset));
+    }
+}
+
+inline void check_replay_conv_tail(const void* dst, int channels, int commit,
+                                   std::span<const std::uint16_t> history,
+                                   std::span<const std::uint16_t> input) {
+    std::vector<std::uint16_t> concatenated(3 * channels, 0);
+    std::copy(history.begin(), history.end(), concatenated.begin());
+    concatenated.insert(concatenated.end(), input.begin(), input.begin() + commit * channels);
+    const auto got = download_vec<std::uint16_t>(dst, 3 * channels);
+    CHECK(std::equal(got.begin(), got.end(), concatenated.end() - 3 * channels));
+}
 
 inline OwnedStateArena make_state_arena(const DeviceContext& dev, std::int32_t num_slots,
                                         std::uint32_t layers, std::int32_t conv_channels,

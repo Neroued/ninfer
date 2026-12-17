@@ -65,7 +65,7 @@ TEST_CASE("GDN direct: recurrent & L2-windowed chunked (FP32 & BF16 state, alias
         {{128, 128, 2, 6}, 16, DType::FP32, 0, true},
         {{128, 128, 2, 6}, 37, DType::BF16, 1, true},
         {{128, 128, 4, 8}, 130, DType::FP32, 2, false},
-        // Long multi-window BF16 test (exercises L2 windowing + FP32 carry slot!)
+        {{128, 128, 2, 6}, 31, DType::BF16, 1, true},
         {{128, 128, 8, 24}, 2048, DType::BF16, 0, true},
     };
 
@@ -152,13 +152,13 @@ TEST_CASE("GDN batched L3 StateImage: decode & verify, FP32/BF16, CoW/alias/zero
     DeviceContext dev(0);
     auto exec = dev.compute_view();
 
-    for (const auto& [st_dt, W, valid, masked] : masked_batches()) {
+    for (const auto& [st_dt, W, valid, src_s, masked] : masked_batches()) {
         INFO("masked=" << masked << " W=" << W << " valid[1]=" << valid[1] << " BF16=" << (st_dt == DType::BF16));
         const LinearAttentionGeometry g{128, 128, 4, 12};
         const int B = static_cast<int>(valid.size());
-        const std::vector<std::int32_t> src_s = {-1, 1, -1, 3};
-        const std::vector<std::int32_t> dst_s = {0, 1, 2, 4};
-        auto arena = make_state_arena(dev, 5, 2, 0, g, st_dt, src_s, dst_s);
+        std::vector<std::int32_t> dst_s(B);
+        std::iota(dst_s.begin(), dst_s.end(), 0);
+        auto arena = make_state_arena(dev, B + 1, 2, 0, g, st_dt, src_s, dst_s);
         const auto init_f64 = seed_recurrent_sources(arena, 1, src_s, 7000, 0.3F);
         const std::size_t st_n = static_cast<std::size_t>(128) * 128 * g.value_heads;
 
@@ -206,11 +206,7 @@ TEST_CASE("GDN batched L3 StateImage: decode & verify, FP32/BF16, CoW/alias/zero
                             view, ws, dout.tensor, exec);
         });
 
-        // An inactive row with a real destination must leave the whole image untouched.
-        if (valid[0] == 0) {
-            const auto inactive = download_vec<std::byte>(arena.arena.data(), arena.image_bytes);
-            CHECK(std::equal(inactive.begin(), inactive.end(), before.begin()));
-        }
+        check_preserved_images(arena, valid, before);
 
         auto got_out = download_vec<std::uint16_t>(dout.tensor.data, hv.size());
         const float scale = 1.0F / std::sqrt(128.0F);
@@ -265,9 +261,9 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
     DeviceContext dev(0);
     auto exec = dev.compute_view();
 
-    const LinearAttentionGeometry g{128, 128, 4, 12};
     // 1. Pure-short zero-workspace ragged (total_tokens = 4 < 16)
     {
+        const LinearAttentionGeometry g{128, 128, 4, 12};
         const std::vector<std::int32_t> cu = {0, 1, 2, 3, 4};
         auto arena = make_state_arena(dev, 4, 1, 0, g, DType::BF16, {0, 1, -1, 3}, {0, 1, 2, 3});
         const auto hq = make_host_bf16(128 * g.qk_heads * 4, 8001, 0.5F);
@@ -291,19 +287,31 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
     }
 
     // 2. Mixed empty + short + multi-window long segments (BF16 ping-pong carry + FP32)
-    for (DType st_dt : {DType::FP32, DType::BF16}) {
-        const std::vector<std::int32_t> lens = {0, 1, 5, 16, 37, 0, 1600, 65};
+    struct RaggedCase {
+        LinearAttentionGeometry geometry;
+        DType state_dtype;
+        int longest;
+    };
+    const RaggedCase cases[] = {
+        {{128, 128, 4, 12}, DType::FP32, 1600},
+        {{128, 128, 4, 12}, DType::BF16, 1600},
+        {{128, 128, 1, 1}, DType::BF16, 32769},
+    };
+    for (const auto& [g, st_dt, longest] : cases) {
+        CAPTURE(longest);
+        const std::vector<std::int32_t> lens = {0, 1, 5, 16, 37, 0, longest, 65, 0};
         const std::int32_t S                 = static_cast<std::int32_t>(lens.size());
         std::vector<std::int32_t> cu(S + 1, 0);
         for (int s = 0; s < S; ++s) cu[s + 1] = cu[s] + lens[s];
         const std::int32_t N = cu.back();
 
-        const std::vector<std::int32_t> src_s = {0, 1, -1, 3, 4, -1, -1, 7};
-        const std::vector<std::int32_t> dst_s = {8, 1, 9, 10, 4, 11, 6, 12};
+        const std::vector<std::int32_t> src_s = {0, 1, -1, 3, 4, -1, -1, 7, 2};
+        const std::vector<std::int32_t> dst_s = {8, 1, 9, 10, 4, 11, 6, 12, 2};
         auto arena = make_state_arena(dev, 13, 1, 0, g, st_dt, src_s, dst_s);
 
         const std::size_t st_n = static_cast<std::size_t>(128) * 128 * g.value_heads;
         const auto init_f64 = seed_recurrent_sources(arena, 0, src_s, 8100, 0.25F);
+        const auto before = download_vec<std::byte>(arena.arena.data(), arena.arena.size());
         const auto hq = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * N, 8200, 0.6F);
         const auto hk = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * N, 8300, 0.6F);
         const auto hv = make_host_bf16(static_cast<std::size_t>(128) * g.value_heads * N, 8400, 0.6F);
@@ -322,7 +330,7 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
         test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
-        RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = S, .total_tokens = N, .max_seqlen = 1600};
+        RaggedBatchView rb{dcu.tensor, {}, {}, S, N, longest};
 
         capture_and_replay_graph(cuda_stream_of(exec), [&] {
             ws.reset();
@@ -336,9 +344,13 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
             if (lens[s] == 0) {
                 // Empty segments transfer the history unchanged, including cold-start zeros.
                 const auto bytes = arena.rec_field.per_layer_bytes;
-                const auto expected = src_s[s] < 0 ? std::vector<std::byte>(bytes)
-                    : download_vec<std::byte>(arena.slot_rec_ptr(src_s[s], 0), bytes);
-                CHECK(download_vec<std::byte>(arena.slot_rec_ptr(dst_s[s], 0), bytes) == expected);
+                const auto got = download_vec<std::byte>(arena.slot_rec_ptr(dst_s[s], 0), bytes);
+                if (src_s[s] < 0) {
+                    CHECK(std::all_of(got.begin(), got.end(), [](auto b) { return b == std::byte{}; }));
+                } else {
+                    const auto offset = arena.slot_rec_ptr(src_s[s], 0) - arena.arena.span().data;
+                    CHECK(std::equal(got.begin(), got.end(), before.begin() + offset));
+                }
                 continue;
             }
             std::vector<double> empty_si;
@@ -390,6 +402,8 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
         {DType::FP32, 6, 256, true, false, false},
         {DType::BF16, 6, 256, true, true, false},
         {DType::FP32, 8, 0, false, false, true},  // recurrent-only + normalize_qk=false + g=-100 fallback!
+        {DType::BF16, 12, 129, true, false, false},
+        {DType::BF16, 20, 128, true, false, false},
         {DType::FP32, 20, 128, true, false, false}, // commit > 16 multi-tile fold!
     };
 
@@ -562,25 +576,12 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
                 }
 
                 if (cfg.conv_c > 0) {
-                    // Verify exact tail-3 conv state
-                    std::vector<std::uint16_t> expected_conv(static_cast<std::size_t>(cfg.conv_c) * 3, 0);
-                    const int m = commit[b];
-                    const std::uint16_t* xb =
-                        l_hx[l].data() + static_cast<std::size_t>(b) * cfg.W * cfg.conv_c;
-                    for (int j = 0; j < 3; ++j) {
-                        const int src_col = m - 3 + j;
-                        for (int c = 0; c < cfg.conv_c; ++c) {
-                            if (src_col >= 0) {
-                                expected_conv[j * cfg.conv_c + c] = xb[src_col * cfg.conv_c + c];
-                            } else if (src_s[b] >= 0) {
-                                expected_conv[j * cfg.conv_c + c] =
-                                    init_conv[l][src_s[b]][(3 + src_col) * cfg.conv_c + c];
-                            }
-                        }
-                    }
-                    auto got_conv = download_vec<std::uint16_t>(
-                        arena.slot_conv_ptr(dst_s[b], l), static_cast<std::size_t>(cfg.conv_c) * 3);
-                    CHECK(got_conv == expected_conv);
+                    const auto history = src_s[b] < 0 ? std::span<const std::uint16_t>{}
+                        : std::span<const std::uint16_t>(init_conv[l][src_s[b]]);
+                    const auto input = std::span(l_hx[l]).subspan(b * cfg.W * cfg.conv_c,
+                                                                  cfg.W * cfg.conv_c);
+                    check_replay_conv_tail(arena.slot_conv_ptr(dst_s[b], l), cfg.conv_c,
+                                           commit[b], history, input);
                 }
             }
         }

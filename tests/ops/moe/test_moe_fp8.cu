@@ -118,6 +118,7 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
             CUDA_CHECK(cudaMemcpy(d_out.data(), h_res.data(), d_out.size(), cudaMemcpyHostToDevice));
         }
     }
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
 
     RoutedMoeSpec spec{};
     spec.experts            = E;
@@ -210,7 +211,11 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
             m = compare_f64_vs_fp32(ref_out, got);
         }
 
-        const bool is_a8 = (T > 2);
+        // AllowA8 also applies to the shared projections. In particular, the
+        // block-128 paired SwiGLU path can quantize even a single token.
+        const bool is_a8 =
+            T > 2 || (with_shared && sh_term.gate_up_policy == ActivationPolicy::AllowA8 &&
+                      sh_term.down_policy == ActivationPolicy::AllowA8);
         CHECK(m.nonfinite == 0);
         CHECK(m.cosine > (is_a8 ? 0.996 : 0.9995));
         CHECK(m.rel_l2 < (is_a8 ? 0.08 : 0.015));
@@ -479,6 +484,7 @@ TEST_CASE("FP8 and MXFP8 MoE direct ActivationPacket and MoeTokenPacket consumpt
         DeviceBuffer d_ids(ctx.device_id(), static_cast<std::size_t>(T) * K * 4);
         DeviceBuffer d_wts(ctx.device_id(), static_cast<std::size_t>(T) * K * 4);
         CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
 
         Tensor t_x       = make_dev_tensor(d_x, DType::BF16, {H, T});
         Tensor t_out_ref = make_dev_tensor(d_out_ref, DType::BF16, {H, T});
@@ -576,6 +582,10 @@ TEST_CASE("MoE poisoned validity and route domain - fp8") {
     for (auto [q, layout] : {std::pair{QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale},
                              std::pair{QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128},
                              std::pair{QType::MXFP8, QuantLayout::RowGroupScale}}) {
+        if (!common::target_capabilities().supports_moe(q, layout)) {
+            MESSAGE("Unsupported MoE FP8 format " << static_cast<int>(q));
+            continue;
+        }
         const MoeFfnSpec ffn{128, 128, q, q, layout, layout, ActivationPolicy::AllowA8,
                              ActivationPolicy::AllowA8};
         for (int t : {2, 4, 28, 128}) { check_poisoned_routes(ctx, ffn, ffn, t, t - 1); }

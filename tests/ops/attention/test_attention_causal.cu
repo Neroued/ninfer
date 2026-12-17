@@ -8,6 +8,7 @@
 #include "ninfer/ops/kv_cache.h"
 #include "common/testing/attention/reference.h"
 #include "common/testing/prng.h"
+#include "common/target_hardware.h"
 
 #include <doctest.h>
 
@@ -430,6 +431,10 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
         for (std::size_t i = static_cast<std::size_t>(V) * g.query_heads * g.head_dim; i < q_per_b; ++i) {
             tail_or |= got_b[i];
         }
+        CAPTURE(W);
+        CAPTURE(L);
+        CAPTURE(V);
+        CAPTURE(with_lse);
         CHECK(tail_or == 0);
     }
 }
@@ -443,18 +448,42 @@ TEST_CASE("causal_paged_attention Decode and Verify match FP64 across ALL 5 KV f
     // 1. BF16/FP16 (Decode W=1, Verify W=4/8, Masked with V=0, Read-Only Cached closed-loop with Wave 1 kv_cache_append)
     run_causal_batched_case(dev, g6, make_kv_format_bf16(), 1, {0, 17, 130, 512}, {1, 1, 1, 1}, false, true, 0, 0, true, 501, 1e-2, 5e-3);
     run_causal_batched_case(dev, g8, make_kv_format_bf16(), 8, {63, 256, 700}, {5, 0, 8}, true, false, 0, 0, true, 502, 1e-2, 5e-3);
+    const auto& caps = common::target_capabilities();
+    auto supports_fmt = [&](const AttentionKvFormat& fmt) {
+        return caps.supports_attention_kv(fmt.k_quant, fmt.v_quant);
+    };
     // 2. INT8-G64 + Hadamard
-    run_causal_batched_case(dev, g6, make_kv_format_int8_g64(), 1, {25, 300}, {1, 1}, false, true, 0, 0, true, 503, 1.5e-2, 8e-3);
-    run_causal_batched_case(dev, g8, make_kv_format_int8_g64(), 4, {120, 400}, {3, 4}, true, false, 0, 0, false, 504, 1.5e-2, 8e-3);
+    if (supports_fmt(make_kv_format_int8_g64())) {
+        run_causal_batched_case(dev, g6, make_kv_format_int8_g64(), 1, {25, 300}, {1, 1}, false, true, 0, 0, true, 503, 1.5e-2, 8e-3);
+        run_causal_batched_case(dev, g8, make_kv_format_int8_g64(), 4, {120, 400}, {3, 4}, true, false, 0, 0, false, 504, 1.5e-2, 8e-3);
+    } else {
+        CHECK_THROWS_AS((void)causal_paged_attention_workspace_capacity_bytes(
+                            g6, make_kv_format_int8_g64(), 1, 1, 1, dev.multiprocessor_count()),
+                        std::invalid_argument);
+    }
     // 3. FP8-G128 + Hadamard
-    run_causal_batched_case(dev, g6, make_kv_format_fp8_g128(), 1, {40, 350}, {1, 1}, false, true, 0, 0, true, 505, 1.5e-2, 8e-3);
-    run_causal_batched_case(dev, g8, make_kv_format_fp8_g128(), 8, {100, 500}, {8, 0}, true, false, 0, 0, true, 506, 1.5e-2, 8e-3);
+    if (supports_fmt(make_kv_format_fp8_g128())) {
+        run_causal_batched_case(dev, g6, make_kv_format_fp8_g128(), 1, {40, 350}, {1, 1}, false, true, 0, 0, true, 505, 1.5e-2, 8e-3);
+        run_causal_batched_case(dev, g8, make_kv_format_fp8_g128(), 8, {100, 500}, {8, 0}, true, false, 0, 0, true, 506, 1.5e-2, 8e-3);
+    }
     // 4. NVFP4-G16 + Hadamard R*K & R*V + R^T
-    run_causal_batched_case(dev, g6, make_kv_format_nvfp4_g16(), 1, {32, 260}, {1, 1}, false, true, 0, 0, true, 507, 1.5e-2, 8e-3);
-    run_causal_batched_case(dev, g8, make_kv_format_nvfp4_g16(), 4, {90, 300}, {4, 2}, true, false, 0, 0, false, 508, 1.5e-2, 8e-3);
+    if (supports_fmt(make_kv_format_nvfp4_g16())) {
+        run_causal_batched_case(dev, g6, make_kv_format_nvfp4_g16(), 1, {32, 260}, {1, 1}, false, true, 0, 0, true, 507, 1.5e-2, 8e-3);
+        run_causal_batched_case(dev, g8, make_kv_format_nvfp4_g16(), 4, {90, 300}, {4, 2}, true, false, 0, 0, false, 508, 1.5e-2, 8e-3);
+    } else {
+        CHECK_THROWS_AS((void)causal_paged_attention_workspace_capacity_bytes(
+                            g6, make_kv_format_nvfp4_g16(), 1, 1, 1, dev.multiprocessor_count()),
+                        std::invalid_argument);
+    }
     // 5. K8V4 (FP8 K + NVFP4 V + Hadamard R*K & R*V + R^T)
-    run_causal_batched_case(dev, g6, make_kv_format_k8v4(), 1, {55, 290}, {1, 1}, false, true, 0, 0, true, 509, 1.5e-2, 8e-3);
-    run_causal_batched_case(dev, g8, make_kv_format_k8v4(), 6, {80, 410}, {6, 3}, true, true, 0, 0, true, 510, 1.5e-2, 8e-3);
+    if (supports_fmt(make_kv_format_k8v4())) {
+        run_causal_batched_case(dev, g6, make_kv_format_k8v4(), 1, {55, 290}, {1, 1}, false, true, 0, 0, true, 509, 1.5e-2, 8e-3);
+        run_causal_batched_case(dev, g8, make_kv_format_k8v4(), 6, {80, 410}, {6, 3}, true, true, 0, 0, true, 510, 1.5e-2, 8e-3);
+    } else {
+        CHECK_THROWS_AS((void)causal_paged_attention_workspace_capacity_bytes(
+                            g6, make_kv_format_k8v4(), 1, 1, 1, dev.multiprocessor_count()),
+                        std::invalid_argument);
+    }
     // 6. Standard Llama/Qwen D=128 (32, 8) BF16 & unrotated FP8
     auto fp8_d128       = make_kv_format_fp8_g128();
     fp8_d128.hadamard_k = false;
@@ -471,6 +500,12 @@ TEST_CASE("causal_paged_attention poisoned pages, scales, split workspace and ma
                            make_kv_format_fp8_g128(), make_kv_format_nvfp4_g16(), make_kv_format_k8v4()}) {
         CAPTURE(static_cast<int>(fmt.k_quant));
         CAPTURE(static_cast<int>(fmt.v_quant));
+        if (!common::target_capabilities().supports_attention_kv(fmt.k_quant, fmt.v_quant)) {
+            CHECK_THROWS_AS((void)causal_paged_attention_workspace_capacity_bytes(
+                                g, fmt, 1, 1, 1, dev.multiprocessor_count()),
+                            std::invalid_argument);
+            continue;
+        }
         for (const int width : {1, 4, 8}) {
             CAPTURE(width);
             std::vector<int> history{0}, valid{0};
@@ -487,9 +522,21 @@ TEST_CASE("causal_paged_attention poisoned pages, scales, split workspace and ma
         }
         run_causal_batched_case(dev, g, fmt, 4, {0, 0, 62, 125}, {0, 1, 3, 4}, true, true,
                                 128, 4, true, 1103, 0.05, 0.025);
-        // Force a live split merge and leave later tiles completely inactive.
+        // Direct epilogues without optional outputs, including a two-warp verify tile.
+        run_causal_batched_case(dev, {256, 16, 2}, fmt, 4, {96}, {3}, true, true,
+                                0, 0, false, 1108, 0.05, 0.025);
+        run_causal_batched_case(dev, g, fmt, 8, {31, 32}, {3, 0}, true, true,
+                                0, 0, false, 1105, 0.05, 0.025);
+        run_causal_batched_case(dev, g, fmt, 320, {128}, {33}, true, true,
+                                0, 0, false, 1106, 0.05, 0.025);
+        // The second verify tile is wholly inactive despite a live prefix.
+        run_causal_batched_case(dev, {256, 32, 2}, fmt, 16, {130, 65}, {3, 0}, true, true,
+                                0, 0, true, 1109, 0.05, 0.025);
+        // Long interiors exercise both direct and split prefill with a single live query.
         run_causal_batched_case(dev, g, fmt, 320, {2048}, {1}, true, false,
                                 0, 0, true, 1104, 0.05, 0.025);
+        run_causal_batched_case(dev, g, fmt, 320, {8192}, {1}, true, false,
+                                0, 0, true, 1107, 0.05, 0.025);
         // One partially live tile followed by a completely inactive tile.
         for (const int live : {0, 33}) {
             run_causal_batched_case(dev, g, fmt, 320, {0}, {live}, true, true,
@@ -501,13 +548,25 @@ TEST_CASE("causal_paged_attention poisoned pages, scales, split workspace and ma
 TEST_CASE("causal_paged_attention Prefill TiledMMA (incl. SM12x MXFP8) matches FP64 across all 5 KV formats") {
     DeviceContext dev(0);
     const AttentionHeadGeometry g6{256, 24, 4};
-    // Crosses Grouped->Tiled threshold on both 5090 and Spark!
+    const auto& caps = common::target_capabilities();
+    auto supports_fmt = [&](const AttentionKvFormat& fmt) {
+        return caps.supports_attention_kv(fmt.k_quant, fmt.v_quant);
+    };
+    // Crosses Grouped->Tiled threshold on all GPU targets!
     run_causal_batched_case(dev, g6, make_kv_format_bf16(), 400, {128}, {400}, false, true, 0, 0, true, 601, 1.2e-2, 6e-3);
-    run_causal_batched_case(dev, g6, make_kv_format_int8_g64(), 200, {96}, {200}, false, true, 0, 0, false, 602, 1.8e-2, 1e-2);
-    // SM12x Native MXFP8 QK^T (on-chip Q->FP8 quant adds tiny FP8 Q rounding; verify tight envelope!)
-    run_causal_batched_case(dev, g6, make_kv_format_fp8_g128(), 160, {128}, {160}, false, true, 0, 0, true, 603, 5e-2, 2.5e-2);
-    run_causal_batched_case(dev, g6, make_kv_format_nvfp4_g16(), 160, {64}, {160}, false, true, 0, 0, true, 604, 1.8e-2, 1e-2);
-    run_causal_batched_case(dev, g6, make_kv_format_k8v4(), 160, {128}, {160}, false, true, 0, 0, true, 605, 5e-2, 2.5e-2);
+    if (supports_fmt(make_kv_format_int8_g64())) {
+        run_causal_batched_case(dev, g6, make_kv_format_int8_g64(), 200, {96}, {200}, false, true, 0, 0, false, 602, 1.8e-2, 1e-2);
+    }
+    // Native FP8/MXFP8 QK^T (on-chip Q->FP8 quant adds tiny FP8 Q rounding; verify tight envelope!)
+    if (supports_fmt(make_kv_format_fp8_g128())) {
+        run_causal_batched_case(dev, g6, make_kv_format_fp8_g128(), 160, {128}, {160}, false, true, 0, 0, true, 603, 5e-2, 2.5e-2);
+    }
+    if (supports_fmt(make_kv_format_nvfp4_g16())) {
+        run_causal_batched_case(dev, g6, make_kv_format_nvfp4_g16(), 160, {64}, {160}, false, true, 0, 0, true, 604, 1.8e-2, 1e-2);
+    }
+    if (supports_fmt(make_kv_format_k8v4())) {
+        run_causal_batched_case(dev, g6, make_kv_format_k8v4(), 160, {128}, {160}, false, true, 0, 0, true, 605, 5e-2, 2.5e-2);
+    }
 }
 
 TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE closed-loop, and Single-Graph invariance") {
@@ -591,6 +650,9 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         for (int codec_i = 0; codec_i < 2; ++codec_i) {
             const AttentionHeadGeometry gc{256, 8, 2};
             const auto fmtc = (codec_i == 0) ? make_kv_format_int8_g64() : make_kv_format_fp8_g128();
+            if (!common::target_capabilities().supports_attention_kv(fmtc.k_quant, fmtc.v_quant)) {
+                continue;
+            }
             const std::int32_t Lc = 320, Wc = 128; // 7 pages of 64 tokens -> tests multi-page CP striping!
             std::vector<std::uint16_t> hqc(static_cast<std::size_t>(Wc) * gc.query_heads * gc.head_dim);
             std::vector<std::uint16_t> hkc(static_cast<std::size_t>(Lc + Wc) * gc.kv_heads * gc.head_dim);
@@ -753,6 +815,9 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         };
         const int S = static_cast<int>(q_lens.size());
         for (const auto& fmt : fmts) {
+            if (!common::target_capabilities().supports_attention_kv(fmt.k_quant, fmt.v_quant)) {
+                continue;
+            }
             auto kv = make_paged_kv(dev, g, fmt, S, 36);
             std::vector<std::vector<double>> dk_ref, dv_ref;
             populate_history_via_kv_append(dev, kv.track, g, fmt, h_lens, dk_ref, dv_ref, 951);
@@ -915,6 +980,8 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             }
             h2d_sync(dpos.tensor.data, hpos.data(), hpos.size() * sizeof(std::int32_t));
             h2d_sync(dval.tensor.data, v_steps[step].data(), B * sizeof(std::int32_t));
+            test_poison::poison_bf16_qnan(out_canary.span(), cuda_stream_of(exec));
+            test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
             gexec.launch(cuda_stream_of(exec));
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(out_canary.verify_guards());
@@ -950,6 +1017,9 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         };
         std::uint64_t s = 4200;
         for (const auto& [fmt, tol] : fmts) {
+            if (!common::target_capabilities().supports_attention_kv(fmt.k_quant, fmt.v_quant)) {
+                continue;
+            }
             // (a) Direct single-split GroupedMMA + output_gate (L=12, W=4, B=1)
             run_causal_batched_case(dev, g256, fmt, 4, {12}, {4}, false, true, 0, 0, false, s++,
                                     tol, tol * 0.6, /*with_gate=*/true);
@@ -968,6 +1038,9 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         // (e) Ragged Mixed Batch (short grouped + long tiled in one batch) + output_gate
         for (const auto& fmt : {make_kv_format_bf16(), make_kv_format_fp8_g128(),
                                 make_kv_format_k8v4()}) {
+            if (!common::target_capabilities().supports_attention_kv(fmt.k_quant, fmt.v_quant)) {
+                continue;
+            }
             const std::vector<std::int32_t> h_lens{256, 128, 512, 128};
             const std::vector<std::int32_t> q_lens{8, 3, 1, 144};
             const std::int32_t S = 4;
@@ -1083,6 +1156,7 @@ TEST_CASE("Large dynamic decode and ragged worklists replay against FP64 page su
           Case{make_kv_format_fp8_g128()}, Case{make_kv_format_nvfp4_g16()},
           Case{make_kv_format_k8v4()}, Case{make_kv_format_bf16(), true}}) {
         const auto& fmt = c.fmt;
+        if (!common::target_capabilities().supports_attention_kv(fmt.k_quant, fmt.v_quant)) { continue; }
         CAPTURE(static_cast<int>(fmt.k_quant));
         CAPTURE(static_cast<int>(fmt.v_quant));
         CAPTURE(c.general);

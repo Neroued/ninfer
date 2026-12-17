@@ -6,6 +6,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/indexer.h"
 #include "common/numeric/math.h"
+#include "common/target_hardware.h"
 #include "common/testing/attention/reference.h"
 #include "common/testing/prng.h"
 
@@ -190,6 +191,7 @@ void check_topk_exact(const std::vector<std::int32_t>& got, std::int32_t got_cnt
 } // namespace
 
 TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial monotonic/ties, and static Graph 1..256K") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     ExecutionView exec = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -535,6 +537,7 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
 }
 
 TEST_CASE("sparse_block_indexer: long prefill with peaks across partition boundaries") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     ExecutionView exec  = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -607,6 +610,7 @@ TEST_CASE("sparse_block_indexer: long prefill with peaks across partition bounda
 }
 
 TEST_CASE("sparse_block_indexer: GLM5Next KPool H_I=32 weighted (BF16 & FP8 UE8M0 G128) + Generic geometry") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     ExecutionView exec = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -745,6 +749,7 @@ TEST_CASE("sparse_block_indexer: GLM5Next KPool H_I=32 weighted (BF16 & FP8 UE8M
 }
 
 TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and fixed capacity Graph") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     auto exec   = dev.execution_view();
     auto stream = cuda_stream_of(exec);
@@ -958,4 +963,13 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         CUDA_CHECK(cudaGraphDestroy(graph));
     }
+}
+
+TEST_CASE("sparse_block_indexer: unsupported target fails fast") {
+    if (common::target_capabilities().has_sparse_attention) { return; }
+    const SparseBlockIndexerGeometry geom{128, 4, 4, 512, false};
+    CHECK_THROWS_AS((void)sparse_block_indexer_workspace_capacity_bytes(geom, 1, 1, 1),
+                    std::runtime_error);
+    CHECK_THROWS_AS((void)sparse_block_indexer_ragged_workspace_capacity_bytes(geom, 1, 1, 1, 1),
+                    std::runtime_error);
 }

@@ -259,6 +259,9 @@ TEST_CASE("cyclic_sliding_window_attention matches FP64 across Symmetric, Causal
                         {50, 2050, 5000}, {8, 6, 0}, true, 203);
     run_cyclic_swa_case(dev, {128, 24, 8}, 1024, 1024, CyclicWindowMode::BlockWide, true, 8,
                         {0, 512, 1024, 3000}, {3, 8, 8, 0}, true, 204);
+    // Partial group and a complete inactive tile after a full ring page.
+    run_cyclic_swa_case(dev, {256, 16, 2}, 129, 129, CyclicWindowMode::Symmetric, false, 19,
+                        {128, 129}, {3, 0}, true, 206);
     run_cyclic_swa_case(dev, {64, 8, 2}, 300, 300, CyclicWindowMode::Symmetric, true, 4,
                         {10, 450}, {4, 3}, true, 205);
 }
@@ -394,6 +397,15 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
         h2d_sync(dlens.tensor.data, len_steps[step].data(), B * sizeof(std::int32_t));
         h2d_sync(dval.tensor.data, val_steps[step].data(), B * sizeof(std::int32_t));
         const auto stream = cuda_stream_of(exec);
+        h2d_sync(dqk.tensor.data, hqk.data(), kv_el * 2);
+        h2d_sync(dqv.tensor.data, hqv.data(), kv_el * 2);
+        for (int b = 0; b < B; ++b) {
+            const auto live = val_steps[step][b] * g.kv_heads * g.head_dim;
+            for (auto* base : {dqk.buf.data(), dqv.buf.data()}) {
+                test_poison::poison_bf16_qnan(base + (b * kv_per_b + live) * 2,
+                                              (kv_per_b - live) * 2, stream);
+            }
+        }
         test_poison::poison_bf16_qnan(out_canary.span(), stream);
         test_poison::poison_f32_qnan(logs, stream);
         test_poison::poison_u8_ff(ws_buf, stream);

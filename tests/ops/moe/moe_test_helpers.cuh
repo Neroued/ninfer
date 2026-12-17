@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../common/poison_arena.cuh"
+
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
@@ -54,16 +56,19 @@ struct DeviceSyntheticBank {
         out.host = ops::common::make_synthetic_moe_bank(format, layout, matrices, rows, cols, seed,
                                                         amp);
         out.dev_buf = DeviceBuffer(ctx.device_id(), out.host.storage.size());
-        CUDA_CHECK(cudaMemcpy(out.dev_buf.data(), out.host.storage.data(), out.host.storage.size(),
-                              cudaMemcpyHostToDevice));
+        // In-place layout preparation and its upload must share the nonblocking stream.
+        const auto exec = ctx.compute_view();
+        CUDA_CHECK(cudaMemcpyAsync(out.dev_buf.data(), out.host.storage.data(),
+                                   out.host.storage.size(), cudaMemcpyHostToDevice,
+                                   cuda_stream_of(exec)));
         out.dev_parent             = out.host.parent;
         out.dev_parent.memory_kind = MemoryKind::Device;
         out.dev_parent.device_id   = ctx.device_id();
         out.dev_parent.data        = out.dev_buf.data();
         if (auto preparer = ops::make_weight_preparer()) {
-            preparer->prepare_device_weight(out.dev_parent, out.dev_buf.span(), ctx.compute_view());
-            ctx.synchronize();
+            preparer->prepare_device_weight(out.dev_parent, out.dev_buf.span(), exec);
         }
+        ctx.synchronize();
         if (!out.host.matrix_scales.empty()) {
             out.dev_matrix_scales =
                 DeviceBuffer(ctx.device_id(), out.host.matrix_scales.size() * sizeof(float));
@@ -154,7 +159,8 @@ inline double nvfp4_a4_l2_limit(int live_tokens) {
 // FP64 oracle receives the canonical -1 representation of missing experts.
 inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn,
                                   const ops::MoeFfnSpec& shared, int tokens, int live_prefix,
-                                  ops::ExpertActivationCalibration calibration = {}) {
+                                  ops::ExpertActivationCalibration calibration = {},
+                                  bool graph_replay                            = false) {
     using namespace ops;
     using namespace ops::common;
     using namespace test_poison;
@@ -179,12 +185,13 @@ inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn
     const HostMoeBankRef hbank{&gu.host.parent, &dn.host.parent, nullptr, E};
     const std::size_t n = static_cast<std::size_t>(tokens) * H;
     const float nan = std::bit_cast<float>(kF32QuietNaN);
-    std::vector<std::int32_t> columns(tokens / 2, 2), ids(tokens * K);
+    const int stride    = tokens == 1 ? 1 : 2;
+    std::vector<std::int32_t> columns(tokens / stride, stride), ids(tokens * K);
     std::vector<float> weights(tokens * K, nan), coeff(tokens, nan);
     std::vector<std::uint16_t> x(n, kBf16QuietNaN);
     int active_rows = 0;
     for (int t = 0; t < tokens; ++t) {
-        if (t % 4 == 0) { columns[t / 2] = 1; }
+        if (t % 4 == 0) { columns[t / stride] = 1; }
         ids[t * K] = t % E;
         ids[t * K + 1] = t % 4 == 0 ? -1 : (t % 4 == 2 ? E : (t + 1) % E);
         if (t % 4 == 1 || t >= live_prefix) { continue; }
@@ -212,8 +219,8 @@ inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn
                         make_dev_tensor(dw, DType::FP32, {K, tokens})};
     DeviceBuffer hits(dev, 2 * E * sizeof(std::uint32_t)), bank(dev, 4), limit(dev, 4);
     MoeExecOptions opts{};
-    opts.validity = {make_dev_tensor(dv, DType::I32, {tokens / 2}), 2,
-                     make_dev_tensor(limit, DType::I32, {1}), offset};
+    opts.validity                     = {make_dev_tensor(dv, DType::I32, {tokens / stride}), stride,
+                                         make_dev_tensor(limit, DType::I32, {1}), offset};
     opts.hit_counter = {reinterpret_cast<std::uint32_t*>(hits.data()),
                         reinterpret_cast<const std::uint32_t*>(bank.data()), E};
     const std::uint32_t selected_bank = 1;
@@ -233,7 +240,7 @@ inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn
         std::vector<std::uint32_t> expected;
         reference_routed_moe_f64(x.data(), live_prefix, spec, hbank, ids.data(), weights.data(),
                                  ExpertSubsetKind::All, nullptr, href, MoeEpilogue::Write, nullptr,
-                                 columns.data(), 2, live_prefix, 0, ref, &expected);
+                                 columns.data(), stride, live_prefix, 0, ref, &expected);
         DeviceBuffer out(dev, n * dtype_size(dtype)), aux(dev, out.size());
         auto y = make_dev_tensor(out, dtype, {H, tokens});
         auto residual = make_dev_tensor(aux, dtype, {H, tokens});
@@ -242,7 +249,17 @@ inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn
             opts.aux_residual = add ? &residual : nullptr;
             DeviceBuffer arena(dev, routed_moe_workspace_capacity_bytes(
                 spec, {kind, shared}, ExpertSubsetKind::All, dtype, ep, 1, tokens));
+            WorkspaceArena ws(arena.span());
+            cudaGraph_t graph{};
+            cudaGraphExec_t instance{};
+            if (graph_replay) {
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+                routed_moe(tx, spec, experts, routes, {}, term, ep, y, ws, exec, opts);
+                CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0));
+            }
             for (int live : {live_prefix, 0}) {
+                const auto poison_index = live ? H : 0;
                 INFO("T=" << tokens << " active=" << live << " bf16=" << bf16 << " add=" << add
                           << " format=" << static_cast<int>(ffn.gate_up_qtype));
                 const int end = live ? offset + live : offset - static_cast<int>(add);
@@ -258,14 +275,20 @@ inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn
                     // 0x3f3f... is finite. The NaN payload on
                     // the first inactive row must survive as raw storage, even for BF16.
                     CUDA_CHECK(cudaMemsetAsync(aux.data(), 0x3f, aux.size(), stream));
-                    CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(aux.data()) + H * dtype_size(dtype),
-                                               0xff, dtype_size(dtype), stream));
+                    if (live < tokens) {
+                        auto* payload =
+                            static_cast<std::byte*>(aux.data()) + poison_index * dtype_size(dtype);
+                        CUDA_CHECK(cudaMemsetAsync(payload, 0xff, dtype_size(dtype), stream));
+                    }
                 }
                 if (!live || !bf16) { poison_u8_ff(arena, stream); }
                 else if (add) { poison_f32_qnan(arena, stream); }
                 else { poison_bf16_qnan(arena, stream); }
-                WorkspaceArena ws(arena.span());
-                routed_moe(tx, spec, experts, routes, {}, term, ep, y, ws, exec, opts);
+                if (graph_replay) {
+                    CUDA_CHECK(cudaGraphLaunch(instance, stream));
+                } else {
+                    routed_moe(tx, spec, experts, routes, {}, term, ep, y, ws, exec, opts);
+                }
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 std::vector<std::uint32_t> got_hits(2 * E);
                 CUDA_CHECK(cudaMemcpy(got_hits.data(), hits.data(), hits.size(), cudaMemcpyDeviceToHost));
@@ -301,7 +324,9 @@ inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn
                         for (int h = 0; h < H; ++h) {
                             const int i = t * H + h;
                             if (t >= live || t % 4 == 1) {
-                                const Bits bits = i == H ? std::numeric_limits<Bits>::max() : residual_bits;
+                                const Bits bits = i == poison_index
+                                                      ? std::numeric_limits<Bits>::max()
+                                                      : residual_bits;
                                 if (got[i] != (add ? bits : 0U)) { ++invalid_mismatches; }
                                 continue;
                             }
@@ -321,6 +346,24 @@ inline void check_poisoned_routes(DeviceContext& ctx, const ops::MoeFfnSpec& ffn
                 };
                 if (bf16) { check.template operator()<std::uint16_t>(); }
                 else { check.template operator()<std::uint32_t>(); }
+                if (graph_replay && add && !live) {
+                    auto in_place         = opts;
+                    in_place.aux_residual = nullptr;
+                    poison_u8_ff(arena, stream);
+                    CUDA_CHECK(cudaMemcpyAsync(out.data(), aux.data(), out.size(),
+                                               cudaMemcpyDeviceToDevice, stream));
+                    routed_moe(tx, spec, experts, routes, {}, term, ep, y, ws, exec, in_place);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (bf16) {
+                        check.template operator()<std::uint16_t>();
+                    } else {
+                        check.template operator()<std::uint32_t>();
+                    }
+                }
+            }
+            if (graph_replay) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+                CUDA_CHECK(cudaGraphDestroy(graph));
             }
         }
     }

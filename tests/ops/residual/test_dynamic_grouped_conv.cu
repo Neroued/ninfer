@@ -71,6 +71,13 @@ TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_column
             std::fill_n(hx.begin() + first * H, (W - count) * H, test_poison::kBf16QuietNaN);
             std::fill_n(hdel.begin() + first * d_rows, (W - count) * d_rows,
                         test_poison::kBf16QuietNaN);
+            if (with_res) {
+                // Inactive residual bytes include signed zero and noncanonical NaN payloads.
+                constexpr std::uint16_t payloads[] = {0xFFC1U, 0x8000U, 0x7FC5U};
+                for (int i = first * H; i < (b + 1) * W * H; ++i) {
+                    if (i % 4 != 3) { hres[i] = payloads[i % 4]; }
+                }
+            }
         }
 
         std::vector<double> ref;
@@ -79,17 +86,6 @@ TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_column
             with_res ? std::span<const std::uint16_t>(hres) : std::span<const std::uint16_t>{},
             with_valid ? std::span<const std::int32_t>(hvalid) : std::span<const std::int32_t>{},
             H, W, B, group_size, side, ref);
-        if (with_valid && with_res) {
-            for (int b = 0; b < B; ++b) {
-                for (int i = hvalid[static_cast<std::size_t>(b)]; i < W; ++i) {
-                    const std::size_t col = static_cast<std::size_t>(b) * W + i;
-                    for (int h = 0; h < H; ++h) {
-                        ref[col * H + h] = static_cast<double>(bf16_bits_to_float(hres[col * H + h]));
-                    }
-                }
-            }
-        }
-
         auto dx    = upload_bf16(dev, {H, W, B}, hx);
         auto dbase = upload_bf16(dev, {H, 2, 2}, hbase);
         auto ddel  = upload_bf16(dev, {d_rows, W, B}, hdel);
@@ -126,23 +122,28 @@ TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_column
 
         std::vector<std::uint16_t> got(static_cast<std::size_t>(H) * W * B);
         CUDA_CHECK(cudaMemcpy(got.data(), out_ref.data, got.size() * 2ULL, cudaMemcpyDeviceToHost));
-        const auto err = compare_bf16_vs_f64(got, ref);
-        CHECK(err.rel_l2 < 5.0e-3);
         for (int b = 0; b < B; ++b) {
             for (int i = (b * W + hvalid[b]) * H; i < (b + 1) * W * H; ++i) {
                 CHECK(got[i] == (with_res ? hres[i] : 0x0000U));
+                // Exclude the byte-copy contract from the live floating-point error.
+                got[i] = 0;
             }
         }
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 5.0e-3);
     };
 
     run_case(5120, 8, 4, 16, 0, true, false, false, false, false, false);
     run_case(5120, 8, 4, 16, 1, true, true, false, false, true, false);
     run_case(5120, 8, 4, 16, 1, false, true, true, true, true, true);
     for (bool residual : {false, true}) {
+        run_case(5120, 1, 4, 16, 0, true, residual, false, true, false, true);
         run_case(60, 4, 5, 4, 0, true, residual, false, true, false, false);
         run_case(64, 4, 5, 4, 1, false, residual, false, true, true, true);
         run_case(5120, 4, 5, 16, 1, true, residual, false, true, false, false);
     }
+    run_case(5120, 1, 4, 16, 0, true, true, true, true, false, true);
+    run_case(60, 4, 6, 4, 0, true, true, true, true, false, true);
+    run_case(5120, 4, 6, 16, 0, true, true, true, true, false, true);
     run_case(64, 5, 2, 4, 1, false, true, true, false, false, false);
 }
 

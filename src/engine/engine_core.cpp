@@ -1451,6 +1451,12 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     if (!req_cur.tokens.empty()) w_cur.input_tokens = {req_cur.tokens.back()};
                 }
                 w_cur.mrope = req_cur.mrope;
+                if (!req_cur.multimodal_slices.empty()) {
+                    const auto& last = req_cur.multimodal_slices.back();
+                    // MTP also reads offset - 1, which must be in the linear text suffix.
+                    if (w_cur.token_offset > last.token_position + last.token_count)
+                        w_cur.mrope.host_positions_handle = 0;
+                }
                 if (config.model_spec.ngram_history_tokens) {
                     populate_ngram_ids(req_cur, w_cur.token_offset, 0, w_cur.ngram_history_ids);
                 }

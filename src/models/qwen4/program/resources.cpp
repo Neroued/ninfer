@@ -331,8 +331,10 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // Phase 0: Anchor initial Device + Host snapshot BEFORE any comm, weight, or arena allocations.
     const auto initial_snap = device_memory_snapshot(config.device_id);
     const auto node_info    = common::compute_local_node_rank_info(topo, config.rank);
+    const bool is_vis_producer =
+        vision_active && rid.pp.rank == 0U && rid.tp.rank == 0U && rid.pcp.rank == 0U;
     mem_planner.emplace(initial_snap, config.memory, dev_ctx.properties().memory_profile,
-                        node_info.local_ranks_on_node, node_info.node_contains_rank0 && vision_active);
+                        node_info.local_ranks_on_node, is_vis_producer);
     if (mem_planner->report().ceiling_clamped_by_available) {
         log::warn("qwen4",
                   "requested GPU memory ceiling (" +
@@ -788,8 +790,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     std::size_t ws_bytes = llm_ws_bytes;
     const bool has_vis_stage =
         (weights.owns_embedding && vision_active);
-    const bool is_vis_producer =
-        (has_vis_stage && rid.tp.rank == 0U && rid.pcp.rank == 0U && weights.vision.has_value());
     if (is_vis_producer) {
         const auto mem_snap_pre = device_memory_snapshot(config.device_id);
         const std::size_t avail_for_vision = mem_planner->available_device_for_optional(
@@ -881,7 +881,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     std::size_t synced_dev_bytes  = z3_plan.device_bytes;
     std::size_t synced_host_bytes = z3_plan.host_bytes;
     common::sync_zone3_budgets_across_ranks(config.endpoint_exchange, topo, config.rank,
-                                            synced_dev_bytes, synced_host_bytes);
+                                            synced_dev_bytes, synced_host_bytes,
+                                            vision_pool_plan.max_unit_features);
 
     common::bind_device_arena(*this, synced_dev_bytes, synced_host_bytes);
 

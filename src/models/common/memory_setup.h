@@ -18,11 +18,9 @@ struct LocalNodeRankInfo {
     std::uint32_t local_ranks_on_node = 1;
     std::uint32_t node_ordinal        = 0;
     std::uint32_t local_rank_index    = 0;
-    bool node_contains_rank0          = true;
 };
 
-// Deterministically counts how many ranks share this rank's physical node_id
-// and whether rank 0 (owner of CPU media_cache) resides on this node.
+// Deterministically counts how many ranks share this rank's physical node_id.
 [[nodiscard]] LocalNodeRankInfo compute_local_node_rank_info(const model::ExecutionTopology& topo,
                                                              model::RankId rank) noexcept;
 
@@ -64,7 +62,8 @@ compute_min_viable_zone3_bytes(const context::CompiledContextSchema& schema,
 void sync_zone3_budgets_across_ranks(const model::ModelLoadOptions::EndpointExchangeFn& exchange,
                                      const model::ExecutionTopology& topo, model::RankId rank,
                                      std::size_t& zone3_device_bytes,
-                                     std::size_t& zone3_host_bytes);
+                                     std::size_t& zone3_host_bytes,
+                                     std::uint32_t& max_vision_unit_tokens);
 
 // Returns the current size for explicit budgets, small deficits or a completed retry.
 [[nodiscard]] std::size_t calibrated_zone3_bytes(const model::ModelLoadOptions& config,

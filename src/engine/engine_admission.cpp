@@ -113,6 +113,7 @@ EngineCore::Impl::try_preempt_victim(ReplicaState& rep, model::RequestId protect
 void EngineCore::Impl::detach_for_recovery(ReplicaState& rep, RequestRecord& req,
                                             model::StepId fence_step) {
     drop_vision(req);
+    if (req.remote_registered) config.vision_transfer->release_decoded(req.replica_id, req.id);
     remove_active_id(rep, req.id);
     const auto rel_fence = current_compute_fence(fence_step);
     clear_rolling_tail_on_release(rep, req, /*preserve_as_durable=*/true, rel_fence);
@@ -440,6 +441,16 @@ void EngineCore::cancel_media_jobs() {
         window.cancel();
         window = {};
     }
+    if (impl_->config.vision_transfer) {
+        for (auto& [id, req] : impl_->requests) {
+            // A forced stop may leave an envelope queued on the independent
+            // control bus. Its inputs live until retirement or worker teardown.
+            if (req.remote_registered && !req.in_flight_count) {
+                impl_->config.vision_transfer->drop(req.replica_id, id);
+                req.remote_registered = false;
+            }
+        }
+    }
 }
 
 void EngineCore::Impl::drop_vision(RequestRecord& req) {
@@ -447,7 +458,8 @@ void EngineCore::Impl::drop_vision(RequestRecord& req) {
     auto it = vision_windows.find(req.id);
     if (it == vision_windows.end()) return;
     it->second.cancel();
-    if (!req.in_flight_count) config.vision_materializer->release_slices(req.multimodal_slices);
+    if (!req.replica_id && !req.in_flight_count)
+        config.vision_materializer->release_slices(req.multimodal_slices);
     vision_windows.erase(it);
 }
 
@@ -461,6 +473,16 @@ void EngineCore::Impl::advance_vision() {
             continue;
         }
         std::string error;
+        if (window.remote) {
+            if (!window.remote->done.load(std::memory_order_acquire)) continue;
+            {
+                // Drain the wake callback before dropping the runtime's last reference.
+                std::lock_guard lock(window.remote->mutex);
+                error = std::move(window.remote->error);
+            }
+            window.remote.reset();
+            req.phase = RequestPhase::Prefilling;
+        }
         for (auto task = window.jobs.begin(); task != window.jobs.end();) {
             const auto& job = task->second;
             if (!job->done.load(std::memory_order_acquire)) {
@@ -501,6 +523,35 @@ void EngineCore::Impl::prepare_vision(RequestRecord& req, VisionWindow& window) 
     next.multimodal_slices  = req.multimodal_slices;
     const auto current_end = begin + next.prefill_chunk(chunk);
     const auto horizon = begin + 2 * chunk;
+    if (req.replica_id) {
+        const auto& last = req.multimodal_slices.back();
+        if (begin > last.token_position + last.token_count) {
+            req.phase = RequestPhase::Prefilling;
+            return;
+        }
+        // A split unit can still be in use by the previous PP flight. Wait
+        // until it has published or retired the suffix before probing the pool.
+        if (req.in_flight_count && std::ranges::any_of(req.multimodal_slices, [begin](auto& s) {
+                return s.token_position < begin && begin < s.token_position + s.token_count;
+            })) {
+            window.awaiting_retirement = true;
+            req.phase = RequestPhase::PreparingVision;
+            return;
+        }
+        req.phase = RequestPhase::PreparingVision;
+        req.remote_registered = true;
+        window.remote = std::make_shared<RemoteWindow>();
+        config.vision_transfer->prepare(
+            req.replica_id, req.id, req.vision_registration, {begin, current_end, horizon},
+            [job = window.remote, wake = wake_media](std::string error) {
+                std::lock_guard lock(job->mutex);
+                if (job->cancelled) return;
+                job->error = std::move(error);
+                job->done.store(true, std::memory_order_release);
+                wake();
+            });
+        return;
+    }
     auto* materializer = config.vision_materializer;
     const auto slices  = std::span<const model::MultimodalSliceRef>(req.multimodal_slices);
     bool waiting       = false;

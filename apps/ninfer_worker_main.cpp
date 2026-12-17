@@ -2,6 +2,7 @@
 #include "ninfer/distributed/bootstrap.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
+#include "ninfer/distributed/media_transfer.h"
 #include "ninfer/distributed/launcher.h"
 #include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/engine/control_bus.h"
@@ -87,6 +88,7 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
     ninfer::engine::ShmControlWorker shm_worker(fds);
     ninfer::distributed::BootstrapClient client;
     try {
+        std::uint16_t media_port = 0;
         if (fetch_spec || opts.artifact_path.empty()) {
             const auto rank_id = opts.rank;
             const auto dev_id  = opts.device_id;
@@ -97,6 +99,7 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
             if (!spec.log_level.empty()) {
                 ninfer::log::set_level(ninfer::log::parse_level(spec.log_level));
             }
+            media_port     = spec.media_port;
             opts           = spec.model_options;
             opts.rank      = rank_id;
             opts.device_id = dev_id;
@@ -155,8 +158,20 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
                           "rank " + std::to_string(opts.rank) + " loaded " +
                               instance->descriptor().architecture + " and entering control loop");
 
+        std::unique_ptr<ninfer::distributed::MediaTransferClient> media;
+        const auto& rank = topo.rank(opts.rank);
+        const auto& desc = instance->descriptor();
+        if (desc.vision_enabled && rank.dp.rank && !rank.pp.rank && !rank.tp.rank && !rank.pcp.rank) {
+            auto* processor = instance->multimodal_preprocessor();
+            if (!processor || !media_port)
+                throw std::runtime_error("Missing distributed vision producer binding");
+            media = std::make_unique<ninfer::distributed::MediaTransferClient>(
+                bootstrap_host, media_port, rank.dp.rank, *processor,
+                desc.remote_snapshot_budget, connect_timeout_ms);
+        }
         const int rc = ninfer::distributed::run_rank_worker_loop(
             shm_worker, instance->execution_backend(), g_stop, &instance->descriptor());
+        media.reset();
         instance.reset();
         client.close();
         return rc;

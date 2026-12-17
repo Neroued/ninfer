@@ -913,8 +913,8 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     std::uint32_t version = 0;
     REQUIRE(bytes.size() >= 2 * sizeof(version));
     std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 8U);
-    version = 7U;
+    REQUIRE(version == 9U);
+    version = 8U;
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 
@@ -980,6 +980,7 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     spec.model_options.memory.host_headroom          = std::size_t{4} << 30U;
     spec.model_options.memory.expert_cache_budget    = std::size_t{6} << 30U;
     spec.model_options.memory.vision_memory_budget   = std::size_t{512} << 20U;
+    spec.media_port = 48910;
     spec.model_options.parallel.pp_size         = 2;
     spec.model_options.parallel.stage_layers    = {{0, 40}, {40, 64}};
     spec.model_options.comm_backend             = "nccl";
@@ -997,6 +998,7 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
 
     const auto encoded = encode_worker_runtime_spec(spec);
     const auto decoded = decode_worker_runtime_spec(encoded);
+    CHECK(decoded.media_port == spec.media_port);
     CHECK(decoded.model_options.pd_transfer == spec.model_options.pd_transfer);
     CHECK(decoded.log_level == "debug");
     CHECK(decoded.model_options.artifact_path == "/global/model.ninfer");

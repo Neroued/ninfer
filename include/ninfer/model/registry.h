@@ -109,6 +109,7 @@ struct ModelRuntimeDescriptor {
     RankId rank                         = 0;
     std::size_t weight_arena_bytes      = 0;
     std::size_t workspace_arena_bytes   = 0;
+    std::size_t remote_snapshot_budget = 0;
     std::size_t vision_output_bytes     = 0;
     std::size_t context_device_bytes    = 0;
     std::size_t context_host_bytes      = 0;

@@ -3,6 +3,7 @@
 #include "ninfer/core/log.h"
 #include "ninfer/distributed/bootstrap.h"
 #include "ninfer/distributed/launcher.h"
+#include "ninfer/distributed/media_transfer.h"
 #include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/net/mux.h"
@@ -184,7 +185,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 8U;
+constexpr std::uint32_t kWorkerSpecVersion = 9U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -194,6 +195,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u32(buf, kWorkerSpecMagic);
     append_u32(buf, kWorkerSpecVersion);
     append_str(buf, spec.log_level);
+    append_u32(buf, spec.media_port);
     append_str(buf, o.artifact_path);
     append_str(buf, o.ngram_artifact_path);
     append_str(buf, o.model_id);
@@ -292,6 +294,7 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     auto& o                    = spec.model_options;
     auto& q                    = o.parallel;
     spec.log_level             = read_str(bytes, pos);
+    spec.media_port            = static_cast<std::uint16_t>(read_u32(bytes, pos));
     o.artifact_path            = read_str(bytes, pos);
     o.ngram_artifact_path      = read_str(bytes, pos);
     o.model_id                 = read_str(bytes, pos);
@@ -543,6 +546,7 @@ struct DistributedExecutionDriver::Impl {
     std::unique_ptr<engine::HierarchicalControlBus> owned_hbus;
     Rank0StartupReport startup;
     std::unique_ptr<model::ModelInstance> owned_local_instance;
+    std::unique_ptr<MediaTransferHub> media_hub;
 
     // Non-owning active pointers (point either to owned_* or to injected references):
     model::ExecutionBackend* local_backend = nullptr;
@@ -920,6 +924,13 @@ struct DistributedExecutionDriver::Impl {
         rspec.model_options.artifact_path       = global_artifact;
         rspec.model_options.ngram_artifact_path = global_ngram_artifact;
         rspec.log_level                         = cfg.log_level;
+        if (topo.config.dp_size > 1U && cfg.rank0_options.enable_vision) {
+            media_hub = std::make_unique<MediaTransferHub>(
+                remote_plans.empty() ? resolve_local_bootstrap_host(cfg.bootstrap_bind_host)
+                                     : cfg.bootstrap_bind_host,
+                topo.config.dp_size);
+            rspec.media_port = media_hub->port();
+        }
 
         const std::uint64_t topo_digest = topo.digest.lo ^ topo.digest.hi;
         coordinator = std::make_unique<BootstrapCoordinator>(
@@ -1173,6 +1184,10 @@ struct DistributedExecutionDriver::Impl {
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
+            if (media_hub && r0_desc.vision_enabled)
+                media_hub->wait_connected(std::chrono::milliseconds(cfg.connect_timeout_ms));
+            else
+                media_hub.reset();
             bool all_pd = cfg.rank0_options.pd_transfer.enabled && !pd_rank_layouts.empty();
             for (const auto& ep : pd_rank_layouts) {
                 if (!ep.has_value()) { all_pd = false; break; }
@@ -2136,6 +2151,10 @@ DistributedExecutionDriver::pd_disconnect_inbound(std::uint64_t instance_id,
                          drain.pending_ranks.empty() && drain.drained;
     impl_->pending_drains.erase(rpc);
     return drained ? Status::Drained : Status::Pending;
+}
+
+engine::VisionTransfer* DistributedExecutionDriver::vision_transfer() noexcept {
+    return impl_->media_hub.get();
 }
 
 const Rank0StartupReport& DistributedExecutionDriver::rank0_startup() const noexcept {

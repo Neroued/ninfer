@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -96,13 +97,27 @@ struct EngineCore::Impl {
         std::size_t end = 0;
     };
 
+    struct RemoteWindow {
+        std::mutex mutex;
+        bool cancelled = false;
+        std::atomic<bool> done{false};
+        std::string error;
+    };
+
     struct VisionWindow {
+        std::shared_ptr<RemoteWindow> remote;
         // Jobs own disjoint, contiguous ranges of this request's immutable slices.
         std::unordered_map<std::size_t, std::shared_ptr<VisionJob>> jobs;
         std::optional<std::uint32_t> checked_frontier;
         bool awaiting_retirement = false;
 
         void cancel() {
+            // A transport callback can outlive EngineRuntime. Drain its wake-up
+            // before releasing the owner, even when the reply lost a cancel race.
+            if (remote) {
+                std::lock_guard lock(remote->mutex);
+                remote->cancelled = true;
+            }
             for (auto& [index, job] : jobs) job->cancelled.store(true);
         }
     };
@@ -125,6 +140,8 @@ struct EngineCore::Impl {
         std::optional<std::uint32_t> rewrite_recovery_frontier;
         model::MRopeDelta mrope{};
         std::shared_ptr<void> multimodal_host_guard{};
+        std::shared_ptr<const model::VisionRegistration> vision_registration;
+        bool remote_registered = false;
         bool penalties_reset_pending        = true;
         std::uint32_t max_output_tokens     = 0;
         model::SamplingConfig sampling{};

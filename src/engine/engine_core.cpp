@@ -437,6 +437,8 @@ void EngineCore::Impl::remove_promoting_id(ReplicaState& rep, model::RequestId i
 }
 
 void EngineCore::Impl::finalize_deferred_sequence_release(ReplicaState& rep, RequestRecord& req) {
+        // A Drop on the independent media socket must not overtake the final PP reader.
+        if (req.remote_registered) config.vision_transfer->drop(req.replica_id, req.id);
         const model::StepId fence_step =
             std::max(req.deferred_release_fence, safe_fence_for_replica(rep.replica_id));
         const auto fence = current_compute_fence(fence_step);
@@ -2440,6 +2442,11 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.multimodal_slices     = std::move(spec.multimodal_slices);
     rec.mrope                 = spec.mrope;
     rec.multimodal_host_guard = std::move(spec.multimodal_host_guard);
+    if (rec.replica_id && !rec.multimodal_slices.empty()) {
+        if (!impl_->config.vision_transfer || !spec.vision_registration)
+            throw std::invalid_argument("Missing remote vision registration or transfer channel");
+        rec.vision_registration = std::move(spec.vision_registration);
+    }
     rec.max_output_tokens = spec.max_output_tokens;
     rec.sampling          = std::move(spec.sampling);
     rec.lora_id           = spec.lora_id;

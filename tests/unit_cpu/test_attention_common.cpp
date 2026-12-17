@@ -1,5 +1,7 @@
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/geometry.h"
+#include "ninfer/ops/attention/indexer.h"
+#include "ninfer/ops/attention/kpool_mla.h"
 #include "ninfer/ops/attention/sliding_window.h"
 #include "common/attention/operands.h"
 #include "common/attention/partition.h"

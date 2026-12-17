@@ -2,11 +2,14 @@
 
 #include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/residual/gated_residual.h"
+#include "ninfer/ops/residual/mhc.h"
 #include "ninfer/ops/residual/ple.h"
 #include "common/residual/operands.h"
 #include "cuda_bridge.h"
 #include "shared/sm12x/residual/gated_residual/launch.h"
 #include "shared/sm12x/residual/ple/launch.h"
+
+#include <stdexcept>
 
 namespace ninfer::ops {
 
@@ -263,6 +266,54 @@ void ple_token_tail_extract(const Tensor& token_ids, const RaggedBatchView& batc
         token_ids, nullptr, &batch, before, after, nullptr);
     sm12x::residual::ple::launch_ple_token_tail_extract(
         token_ids, batch.cu_seqlens, before, eos, after, nullptr, shape, cuda_stream_of(exec));
+}
+
+// ============================================================================
+// Manifold-Constrained Hyper-Connections (mHC) — contract-locked stubs (Wave 1A)
+// ============================================================================
+std::size_t mhc_pre_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
+                                             std::int32_t) {
+    throw std::runtime_error("mhc_pre_workspace_capacity_bytes: not yet implemented");
+}
+
+std::size_t mhc_expand_pre_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
+                                                    std::int32_t) {
+    throw std::runtime_error("mhc_expand_pre_workspace_capacity_bytes: not yet implemented");
+}
+
+std::size_t mhc_post_pre_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
+                                                  std::int32_t) {
+    throw std::runtime_error("mhc_post_pre_workspace_capacity_bytes: not yet implemented");
+}
+
+std::size_t mhc_post_mean_norm_workspace_capacity_bytes(MhcGeometry, std::int32_t, std::int32_t,
+                                                        std::int32_t) {
+    throw std::runtime_error("mhc_post_mean_norm_workspace_capacity_bytes: not yet implemented");
+}
+
+void mhc_pre(const Tensor&, const MhcPreWeights&, const MhcParams&, MhcPreOutputs&, WorkspaceArena&,
+             const ExecutionView&) {
+    throw std::runtime_error("mhc_pre: not yet implemented");
+}
+
+void mhc_post(const Tensor&, const Tensor&, const MhcCoefficients&, Tensor&, const ExecutionView&) {
+    throw std::runtime_error("mhc_post: not yet implemented");
+}
+
+void mhc_expand_pre(const Tensor&, const MhcPreWeights&, const MhcParams&, Tensor&, MhcPreOutputs&,
+                    WorkspaceArena&, const ExecutionView&) {
+    throw std::runtime_error("mhc_expand_pre: not yet implemented");
+}
+
+void mhc_post_pre(const Tensor&, const Tensor&, const MhcCoefficients&, const MhcPreWeights&,
+                  const MhcParams&, Tensor&, MhcPreOutputs&, WorkspaceArena&, const ExecutionView&,
+                  const Tensor*) {
+    throw std::runtime_error("mhc_post_pre: not yet implemented");
+}
+
+void mhc_post_mean_norm(const Tensor&, const Tensor&, const MhcCoefficients&, const Tensor&, float,
+                        Tensor&, WorkspaceArena&, const ExecutionView&) {
+    throw std::runtime_error("mhc_post_mean_norm: not yet implemented");
 }
 
 } // namespace ninfer::ops

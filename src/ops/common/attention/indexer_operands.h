@@ -27,6 +27,7 @@ struct ValidatedIndexerOperands {
     std::int32_t batch            = 0; // B (batched) or 1 (ragged)
     std::int32_t num_seqs         = 0; // B (batched) or S (ragged)
     bool has_valid_columns        = false;
+    bool has_selection_end        = false;
 };
 
 // Descriptors scale with the query batch. Candidate storage is a fixed pool shared by

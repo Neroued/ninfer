@@ -25,6 +25,8 @@ from .schema import (
 )
 
 DEFAULT_MAX_FILE_BYTES = 32_000_000_000
+DEFAULT_HARD_MAX_FILE_BYTES = 50_000_000_000
+DEFAULT_TAIL_MERGE_RATIO = (3, 10)  # Merge final part if < 30% of target and <= 50 GB.
 ZERO_CHUNK_BYTES = 1024 * 1024
 
 
@@ -33,11 +35,25 @@ def layout_directory(
     description: dict,
     payload_bytes: int,
     *,
-    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_file_bytes: int | None = None,
 ) -> tuple[Directory, bytes, int]:
-    """Resolve JSON reserve and file segments before any payload is generated."""
+    """Resolve JSON reserve and file segments before any payload is generated.
+
+    When max_file_bytes is omitted (None), uses the default 32 GB target split size and
+    merges a small trailing part (< 30% of the target) into the preceding file provided
+    the merged file stays within the 50 GB hard cap. When max_file_bytes is specified
+    explicitly, it is enforced as a strict per-file ceiling.
+    """
     integer(payload_bytes, "payload bytes", positive=True)
-    integer(max_file_bytes, "maximum file bytes", positive=True)
+    allow_tail_merge = max_file_bytes is None
+    target_file_bytes = (
+        DEFAULT_MAX_FILE_BYTES
+        if max_file_bytes is None
+        else integer(max_file_bytes, "maximum file bytes", positive=True)
+    )
+    hard_max_file_bytes = (
+        DEFAULT_HARD_MAX_FILE_BYTES if allow_tail_merge else target_file_bytes
+    )
     value = deepcopy(description)
     value["files"] = [{"path": None, "payload_bytes": payload_bytes}]
     reserve = (
@@ -46,18 +62,20 @@ def layout_directory(
     )
     while True:
         entry_start = integer(HEADER.size + reserve, "entry payload offset")
-        if entry_start >= max_file_bytes:
+        if entry_start >= target_file_bytes:
             raise ArtifactError(
                 "maximum file bytes cannot contain the entry metadata and payload"
             )
-        if entry_start + payload_bytes <= max_file_bytes:
+        if entry_start + payload_bytes <= target_file_bytes:
             files = [{"path": None, "payload_bytes": payload_bytes}]
         else:
             entry_capacity = (
-                (max_file_bytes - entry_start) // PAYLOAD_ALIGNMENT * PAYLOAD_ALIGNMENT
+                (target_file_bytes - entry_start)
+                // PAYLOAD_ALIGNMENT
+                * PAYLOAD_ALIGNMENT
             )
             part_capacity = (
-                (max_file_bytes - PAYLOAD_ALIGNMENT)
+                (target_file_bytes - PAYLOAD_ALIGNMENT)
                 // PAYLOAD_ALIGNMENT
                 * PAYLOAD_ALIGNMENT
             )
@@ -76,6 +94,21 @@ def layout_directory(
                     }
                 )
                 remaining -= count
+            if allow_tail_merge and len(files) >= 2:
+                tail_num, tail_den = DEFAULT_TAIL_MERGE_RATIO
+                last_file_bytes = PAYLOAD_ALIGNMENT + files[-1]["payload_bytes"]
+                prev_framing = entry_start if len(files) == 2 else PAYLOAD_ALIGNMENT
+                merged_file_bytes = (
+                    prev_framing
+                    + files[-2]["payload_bytes"]
+                    + files[-1]["payload_bytes"]
+                )
+                if (
+                    last_file_bytes * tail_den < target_file_bytes * tail_num
+                    and merged_file_bytes <= hard_max_file_bytes
+                ):
+                    files[-2]["payload_bytes"] += files[-1]["payload_bytes"]
+                    files.pop()
         value["files"] = files
         encoded = encode_directory(value)
         if len(encoded) <= reserve:
@@ -119,7 +152,7 @@ class ArtifactWriter:
         uses: Sequence[dict] = (),
         metadata: dict | None = None,
         provenance: dict | None = None,
-        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        max_file_bytes: int | None = None,
     ) -> None:
         self.path = Path(path)
         self.objects = plan_objects(specs)

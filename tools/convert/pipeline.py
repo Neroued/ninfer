@@ -13,7 +13,7 @@ import torch
 
 from tools.artifact.schema import ResourceSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
+from tools.artifact.writer import ArtifactWriter
 
 from .methods import SOURCE_CACHE_BYTES
 from .model import Model
@@ -36,7 +36,7 @@ def convert(
     device: str = "cuda",
     rows_per_chunk: int | None = None,
     source_cache_bytes: int = SOURCE_CACHE_BYTES,
-    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_file_bytes: int | None = None,
     progress: Callable[[int, int, WeightJob], None] | None = None,
 ) -> dict:
     path = Path(output)

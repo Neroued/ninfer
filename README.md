@@ -46,6 +46,7 @@ build/rtx5090-release/apps/ninfer-serve --artifact "$MODEL_PATH" --dry-run \
 | --- | --- | --- |
 | `--host`、`--port` | `[server]` 下的 `host`、`port` | HTTP 监听地址和端口 |
 | `--linear-state-dtype` | `[model].linear_state_dtype` | 线性注意力状态精度，取 `fp32` 或 `bf16`，也接受全大写 |
+| `--ngram-artifact` | `[model].ngram_artifact` | 可选伴随 n-gram 表替换产物路径（仅显式指定时加载，多节点部署支持 `[node_defaults]`/`[[nodes]]` 覆盖） |
 | `--ngram-placement` | `[model].ngram_placement` | 静态查表位置，取 `auto`、`device`、`host` 或 `disk` |
 | `--speculative`、`--proposal-head` | `[model]` 下的 `speculative`、`proposal_head` | 投机模式 `none`、`mtp`、`dflash` 与草稿头 `dedicated`、`main` |
 | `--graph`、`--warmup`、`--prefix-cache` | `[engine]` 下的 `graph`、`warmup`、`prefix_cache` | 图执行、模型启动预热和前缀缓存 |

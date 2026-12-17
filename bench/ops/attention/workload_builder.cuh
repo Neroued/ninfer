@@ -1,6 +1,7 @@
 #pragma once
 
 #include "roofline_model.h"
+#include "common/target_hardware.h"
 #include "../common/bench_harness.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
@@ -47,8 +48,15 @@ time_attn_op(const DeviceContext& dev, const BenchConfig& cfg, bool use_graph,
     return cfg.suite == "all" || cfg.suite == name;
 }
 
+[[nodiscard]] inline AttentionKvFormat make_format_by_name(const std::string& name,
+                                                           std::uint32_t block_tokens = 64);
+
 [[nodiscard]] inline bool want_format(const BenchConfig& cfg, const char* name) {
-    return cfg.format == "all" || cfg.format == name;
+    if (cfg.format == "all") {
+        const auto fmt = make_format_by_name(name);
+        return ops::common::target_capabilities().supports_attention_kv(fmt.k_quant, fmt.v_quant);
+    }
+    return cfg.format == name;
 }
 
 [[nodiscard]] inline bool resolve_graph(const BenchConfig& cfg, bool default_graph) {
@@ -58,7 +66,7 @@ time_attn_op(const DeviceContext& dev, const BenchConfig& cfg, bool use_graph,
 }
 
 [[nodiscard]] inline AttentionKvFormat make_format_by_name(const std::string& name,
-                                                           std::uint32_t block_tokens = 64) {
+                                                           std::uint32_t block_tokens) {
     if (name == "int8")  { return make_kv_format_int8_g64(block_tokens); }
     if (name == "fp8")   { return make_kv_format_fp8_g128(block_tokens); }
     if (name == "nvfp4") { return make_kv_format_nvfp4_g16(block_tokens); }
@@ -66,7 +74,7 @@ time_attn_op(const DeviceContext& dev, const BenchConfig& cfg, bool use_graph,
     return make_kv_format_bf16(block_tokens);
 }
 
-__global__ inline void fill_u32_pattern_kernel(std::uint32_t* __restrict__ dst, std::size_t n,
+static __global__ void fill_u32_pattern_kernel(std::uint32_t* __restrict__ dst, std::size_t n,
                                                std::uint32_t pat) {
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {

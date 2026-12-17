@@ -281,34 +281,45 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
     // 3. Cooperative kernel toggle inside DecodeGraphSection (GB10 protection path).
     {
         dev_a.fill(0);
-        ninfer::DecodeGraphSection coop_section;
-        ninfer::DecodeGraphDefinition def;
         auto* ptr           = reinterpret_cast<std::uint32_t*>(dev_a.data());
         std::uint32_t n     = kN;
-        std::uint32_t delta = 5u;
-        void* args[]        = {&ptr, &n, &delta};
-        def.capture(cuda_stream_of(ctx), [&] {
-            coop_section.capture(cuda_stream_of(ctx), [&] {
-                CUDA_CHECK(cudaLaunchCooperativeKernel(
-                    reinterpret_cast<const void*>(cooperative_add_kernel), dim3(1), dim3(kN), args,
-                    0, cuda_stream_of(ctx)));
+        std::uint32_t delta = 0u;
+        void* probe_args[]  = {&ptr, &n, &delta};
+        const cudaError_t probe_rc = cudaLaunchCooperativeKernel(
+            reinterpret_cast<const void*>(cooperative_add_kernel), dim3(1), dim3(kN), probe_args, 0,
+            cuda_stream_of(ctx));
+        if (probe_rc == cudaSuccess) {
+            ctx.synchronize();
+            ninfer::DecodeGraphSection coop_section;
+            ninfer::DecodeGraphDefinition def;
+            delta        = 5u;
+            void* args[] = {&ptr, &n, &delta};
+            def.capture(cuda_stream_of(ctx), [&] {
+                coop_section.capture(cuda_stream_of(ctx), [&] {
+                    CUDA_CHECK(cudaLaunchCooperativeKernel(
+                        reinterpret_cast<const void*>(cooperative_add_kernel), dim3(1), dim3(kN), args,
+                        0, cuda_stream_of(ctx)));
+                });
             });
-        });
-        ninfer::DecodeGraphExecutable exec;
-        exec.instantiate(def);
+            ninfer::DecodeGraphExecutable exec;
+            exec.instantiate(def);
 
-        coop_section.set_enabled(exec, false);
-        exec.launch(cuda_stream_of(ctx));
-        ctx.synchronize();
-        std::vector<std::uint32_t> out(kN, 99);
-        dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
-        for (auto v : out) { CHECK(v == 0u); }
+            coop_section.set_enabled(exec, false);
+            exec.launch(cuda_stream_of(ctx));
+            ctx.synchronize();
+            std::vector<std::uint32_t> out(kN, 99);
+            dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
+            for (auto v : out) { CHECK(v == 0u); }
 
-        coop_section.set_enabled(exec, true);
-        exec.launch(cuda_stream_of(ctx));
-        ctx.synchronize();
-        dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
-        for (auto v : out) { CHECK(v == 5u); }
+            coop_section.set_enabled(exec, true);
+            exec.launch(cuda_stream_of(ctx));
+            ctx.synchronize();
+            dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
+            for (auto v : out) { CHECK(v == 5u); }
+        } else {
+            (void)cudaGetLastError();
+            CHECK((probe_rc == cudaErrorNotSupported || probe_rc == cudaErrorNotYetImplemented));
+        }
     }
 
     // 4. CUDA 13 PDL programmatic edge capture + DecodeGraphKernelSlice + KernelPatch hot update.

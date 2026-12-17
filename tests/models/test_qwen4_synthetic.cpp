@@ -15,6 +15,7 @@
 #include "qwen4/ple/parameters.h"
 #include "qwen4/sharding.h"
 #include "qwen4/weights.h"
+#include "common/target_hardware.h"
 
 #include <algorithm>
 #include <array>
@@ -841,6 +842,7 @@ void check_ple_embedding(DeviceContext& dev, ple::PleDriver& driver, const Tenso
 
 TEST_CASE(
     "Qwen4 PLE matches Device bits for cold and warm decode, device appends and packed prefill") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     DeviceContext dev;
     const auto compute = dev.compute_view();
     const std::array<TokenId, 16> ids{91, 17, 29,    11, 87, 3,  19, 12,
@@ -1622,6 +1624,7 @@ void exercise_text(bool moe, bool fused6, bool offload) {
 
 TEST_CASE(
     "Qwen4 text unifies Device and split PLE, captures HC features and folds speculative windows") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     struct Case {
         bool moe, fused6, offload;
     };
@@ -2150,6 +2153,7 @@ void check_mtp_forks(const Qwen4Config& cfg, Qwen4Weights& weights, Q4Matrices& 
 
 TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts and verify "
           "checkpoints") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     CHECK(mtp_history_frontier(-1) == 0);
     CHECK(mtp_history_frontier(0) == 0);
     CHECK(mtp_history_frontier(1) == 0);
@@ -2770,6 +2774,7 @@ TEST_CASE("Qwen4 rejects a tokenizer hole below the public vocabulary limit") {
 }
 
 TEST_CASE("Qwen4 binds exact projection inputs, scalar and logical expert calibrations") {
+    if (!ops::common::target_capabilities().supports_moe_qtype(QType::NVFP4)) { return; }
     const TempArtifact file{std::filesystem::temp_directory_path() /
                             ("q4_uses_" + std::to_string(::getpid()) + ".ninfer")};
     DeviceContext dev;
@@ -3242,6 +3247,7 @@ void check_counts(const Qwen4InstanceState& program, std::uint32_t row,
 }
 
 TEST_CASE("Qwen4 PP graph replay counts all licensed tokens only on counted commits") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     const TempArtifact file{std::filesystem::temp_directory_path() /
                             ("q4_pp_counts_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(file.path, false, true, true, false, [](auto& b) {
@@ -3307,6 +3313,7 @@ TEST_CASE("Qwen4 PP graph replay counts all licensed tokens only on counted comm
 }
 
 TEST_CASE("Qwen4 restores public token counts for paired rows and interleaved flights") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     const TempArtifact file{std::filesystem::temp_directory_path() /
                             ("q4_rows_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(file.path, false, true, false, false);
@@ -3417,6 +3424,7 @@ struct CacheConsumer final : comm::MoeBackendPlugin {
 };
 
 TEST_CASE("Qwen4 explicit cache budgets admit complete, ready experts and support MTP inference") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     const TempArtifact file{std::filesystem::temp_directory_path() /
                             ("q4_warm_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(file.path, true, true, true, false);
@@ -3461,6 +3469,7 @@ TEST_CASE("Qwen4 explicit cache budgets admit complete, ready experts and suppor
 } // namespace
 
 TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead grammar, and teardown") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     register_qwen4_model();
     REQUIRE(model::ModelRegistry::instance().find("qwen4") != nullptr);
 
@@ -3729,6 +3738,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
 }
 
 TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpoints, and Dense/Exp variants") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     const TempArtifact f_spec{std::filesystem::temp_directory_path() /
                               ("synth_qwen4_spec_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(f_spec.path, true, true, true, true);
@@ -4038,6 +4048,7 @@ TEST_CASE("Qwen4Instance runs MTP and Causal DFlash2 speculative verify, checkpo
 }
 
 TEST_CASE("Qwen4 penalty rows rebuild from explicit generated_tokens without counting prompt tails") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
     const TempArtifact file{std::filesystem::temp_directory_path() /
                             ("synth_qwen4_pen_" + std::to_string(::getpid()) + ".ninfer")};
     populate_full_qwen4_instance_artifact(file.path, false, true, false, false);

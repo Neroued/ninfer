@@ -28,6 +28,7 @@
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/linear_attention/types.h"
 #include "ninfer/ops/sequence.h"
+#include "common/target_hardware.h"
 
 #include <algorithm>
 #include <array>
@@ -565,9 +566,17 @@ struct SyntheticArtifact {
     }
 };
 
+model::KvQuantKind default_test_kv_quant() noexcept {
+    return ops::common::target_capabilities().supports_attention_kv(
+               context::KvQuantFormat::Int8Group64F16, context::KvQuantFormat::Int8Group64F16)
+               ? model::KvQuantKind::Int8G64
+               : model::KvQuantKind::Fp8G128;
+}
+
 model::ModelLoadOptions load_options(const SyntheticArtifact& file) {
     model::ModelLoadOptions opt{};
     opt.artifact_path          = file.path.string();
+    opt.kv_quant               = default_test_kv_quant();
     opt.enable_graph           = false;
     opt.enable_vision          = false;
     opt.max_batch_size         = 2;
@@ -949,7 +958,7 @@ TEST_CASE("Synthetic Qwen3.5 Dense + FP8 KV + MTP + DFlash2 full-stack") {
 }
 
 TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
-    run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, model::KvQuantKind::Int8G64);
+    run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, default_test_kv_quant());
 }
 
 TEST_CASE("Qwen3.5 rejects explicit non-Auto PLE placement fail-fast") {
@@ -1129,7 +1138,9 @@ TEST_CASE("Qwen3.5 host experts are ready in local banks on a late pipeline stag
     device.synchronize();
     // Submit a real last-stage decode with a supplied pipeline activation. This also
     // exercises the bank ID passed by the text executor to the host-offload backend.
-    const auto layout = build_context_layout(cfg, topology, 1, ContextBuildOptions{});
+    ContextBuildOptions ctx_opts{};
+    ctx_opts.kv_quant = default_test_kv_quant();
+    const auto layout = build_context_layout(cfg, topology, 1, ctx_opts);
     ParallelCommBindings groups{};
     const auto spec = make_qwen35_moe_topology_spec(cfg, stage.layers.front().moe, topology.rank(1),
                                                     groups, 1, true, &device, &cache);

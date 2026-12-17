@@ -377,6 +377,7 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
     for (int t = 1; t <= 64; ++t) {
         cases.push_back({QType::MXFP8, 75, 384, t, t % 2 == 0});
     }
+    cases.push_back({QType::BF16, 128, 4096, 1, true});
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const auto& c = cases[ci];
         CAPTURE(ci);

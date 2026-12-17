@@ -89,9 +89,16 @@ void launch_sliced_candidates(const __nv_bfloat16* x, const Weight& w, const __n
                 input, dst, ep, dev, stream);
         }
     } else if (publish_all && w.k % bf16::kSpecGemv_R2_KW4_V8.tile.k == 0) {
-        bf16::launch_bf16_gemv_simt<bf16::kSpecGemv_R2_KW4_V8>(
-            x, static_cast<const __nv_bfloat16*>(w.qdata), KeyOutput{cp, dst}, IdentityEpilogue{},
-            w.n, w.k, tokens, 4, stream);
+        const auto publish = [&]<GemmKernelSpec S>() {
+            bf16::launch_bf16_gemv_simt<S>(
+                x, static_cast<const __nv_bfloat16*>(w.qdata), KeyOutput{cp, dst}, IdentityEpilogue{},
+                w.n, w.k, tokens, 4, stream);
+        };
+        if (w.k == bf16::kSpecGemv_R1_KW16_V8.static_k) {
+            publish.template operator()<bf16::kSpecGemv_R1_KW16_V8>();
+        } else {
+            publish.template operator()<bf16::kSpecGemv_R2_KW4_V8>();
+        }
     } else {
         auto run = [&]<GemmKernelSpec S>() {
             auto sched = make_runtime_schedule(w.n, tokens, w.k, S.tile.m, S.tile.n, S.tile.k,

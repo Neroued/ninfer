@@ -356,10 +356,17 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
     };
 
     const std::vector<ReplayCfg> cfgs = {
-        {DType::FP32, 6, 256, true, false},        {DType::BF16, 6, 256, true, true},
-        {DType::FP32, 6, 0, false, false},         {DType::BF16, 12, 129, true, false},
-        {DType::BF16, 20, 128, true, false},       {DType::FP32, 20, 128, true, false},
-        {DType::FP32, 4, 256, true, false, 32, 1}, {DType::BF16, 8, 256, true, true, 32, 2},
+        {DType::FP32, 6, 256, true, false},
+        {DType::BF16, 6, 256, true, true},
+        {DType::FP32, 6, 0, false, false},
+        {DType::BF16, 12, 129, true, false},
+        {DType::BF16, 20, 128, true, false},
+        {DType::FP32, 20, 128, true, false},
+        {DType::FP32, 4, 256, true, false, 32, 1},
+        {DType::BF16, 8, 256, true, true, 32, 2},
+        // Check complete eight- and sixteen-column folds against the FP64 recurrence.
+        {DType::FP32, 9, 256, true, false, 64, 2},
+        {DType::BF16, 17, 256, true, true, 32, 1},
     };
 
     for (std::size_t ci = 0; ci < cfgs.size(); ++ci) {

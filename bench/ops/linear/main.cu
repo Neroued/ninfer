@@ -330,7 +330,9 @@ int main(int argc, char** argv) {
     L2FlushContext flush(dev, flush_mib << 20);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::size_t ws_cap = linear_workspace_capacity_bytes(
+    const auto capacity = op_mode == "pair" ? linear_pair_workspace_capacity_bytes
+                                             : linear_workspace_capacity_bytes;
+    std::size_t ws_cap = capacity(
         qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
     if (sweep_pool) {
         const std::size_t max_sweep_ws =
@@ -454,7 +456,7 @@ int main(int argc, char** argv) {
     };
 
     if (op_mode == "pair") {
-        // Two independent KDA gates with distinct input, weight and output storage.
+        // Two independent projections with distinct input, weight and output storage.
         if (qtype != QType::BF16 || has_bias || has_residual) {
             throw std::invalid_argument("pair requires BF16 without epilogues");
         }
@@ -469,9 +471,7 @@ int main(int argc, char** argv) {
             Tensor u(d_out.span(), DType::BF16, {n, t}), v(y2.span(), DType::BF16, {n, t});
             const auto st = measure_op(dev, mcfg, flush, [&]() {
                 ws.reset();
-                linear(a, wb.weight, u, policy, ws, exec);
-                ws.reset();
-                linear(b, second.weight, v, policy, ws, exec);
+                linear_pair(a, b, wb.weight, second.weight, u, v, policy, ws, exec);
             });
             const double pair_bytes =
                 2.0 * (static_cast<double>(wb.model_weight_bytes) +

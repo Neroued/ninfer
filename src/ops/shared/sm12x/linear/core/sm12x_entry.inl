@@ -74,6 +74,25 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, ActivationPolicy poli
     sm12x::sm12x_linear(target_config(), x, w, out, policy, workspace, exec, epilogue);
 }
 
+std::size_t linear_pair_workspace_capacity_bytes(
+    QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k, ActivationPolicy policy,
+    std::int32_t min_tokens, std::int32_t max_tokens, bool has_bias, bool has_residual) {
+    // Both lanes have the same geometry and use the same stream. The
+    // non-fused path releases the first scope before allocating the next.
+    return linear_workspace_capacity_bytes(qtype, layout, n, k, policy, min_tokens, max_tokens,
+                                            has_bias, has_residual);
+}
+
+void linear_pair(const Tensor& first_input, const Tensor& second_input,
+                 const Weight& first_weight, const Weight& second_weight,
+                 Tensor& first_out, Tensor& second_out, ActivationPolicy policy,
+                 WorkspaceArena& workspace, const ExecutionView& exec,
+                 LinearEpilogue first_epilogue, LinearEpilogue second_epilogue) {
+    sm12x::sm12x_linear_pair(target_config(), first_input, second_input, first_weight, second_weight,
+                             first_out, second_out, policy, workspace, exec,
+                             first_epilogue, second_epilogue);
+}
+
 void linear(const ActivationPacket& x, const Weight& w, Tensor& out, ActivationPolicy policy,
             WorkspaceArena& workspace, const ExecutionView& exec, LinearEpilogue epilogue) {
     sm12x::sm12x_linear_packet(target_config(), x, w, out, policy, workspace, exec, epilogue);

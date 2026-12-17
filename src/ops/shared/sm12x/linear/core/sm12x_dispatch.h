@@ -53,6 +53,11 @@ void sm12x_linear(const TargetLinearConfig& cfg, const Tensor& x, const Weight& 
                   ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
                   LinearEpilogue epilogue);
 
+void sm12x_linear_pair(const TargetLinearConfig& cfg, const Tensor& x0, const Tensor& x1,
+                       const Weight& w0, const Weight& w1, Tensor& y0, Tensor& y1,
+                       ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
+                       LinearEpilogue ep0, LinearEpilogue ep1);
+
 void sm12x_linear_packet(const TargetLinearConfig& cfg, const ActivationPacket& x, const Weight& w,
                          Tensor& out, ActivationPolicy policy, WorkspaceArena& workspace,
                          const ExecutionView& exec, LinearEpilogue epilogue);

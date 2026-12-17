@@ -27,6 +27,12 @@ void validate_optional_bias(const Tensor* bias, std::int32_t expected_rows,
 void validate_linear_operands(const Tensor& x, const Weight& w, const Tensor& out,
                               const LinearEpilogue& epilogue, std::int32_t exec_device);
 
+void validate_linear_pair_operands(const Tensor& x0, const Tensor& x1,
+                                   const Weight& w0, const Weight& w1,
+                                   const Tensor& y0, const Tensor& y1,
+                                   const LinearEpilogue& ep0, const LinearEpilogue& ep1,
+                                   std::int32_t exec_device);
+
 void validate_linear_packet_operands(const ActivationPacket& x, const Weight& w, const Tensor& out,
                                      const LinearEpilogue& epilogue, std::int32_t exec_device);
 

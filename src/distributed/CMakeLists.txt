@@ -3,6 +3,7 @@ add_library(ninfer_distributed STATIC
   bootstrap.cpp
   launcher.cpp
   mux_control_transport.cpp
+  media_transfer.cpp
   execution_driver.cpp)
 target_include_directories(ninfer_distributed
   PRIVATE "${PROJECT_SOURCE_DIR}/src")

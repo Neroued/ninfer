@@ -105,7 +105,8 @@ class VisionItemStore {
 public:
     VisionItemStore();
     [[nodiscard]] std::shared_ptr<void> insert_batch(std::vector<VisionHostEntry> entries,
-                                                     std::vector<std::uint64_t>& handles);
+                                                     std::vector<std::uint64_t>& handles,
+                                                     std::span<const std::uint64_t> assigned = {});
     [[nodiscard]] std::shared_ptr<const VisionHostEntry> find(std::uint64_t handle) const;
     [[nodiscard]] std::size_t size() const;
 private:
@@ -125,8 +126,11 @@ public:
     void materialize_slices(std::span<const model::MultimodalSliceRef> slices,
                             const std::function<bool()>& cancelled) override;
     void release_slices(std::span<const model::MultimodalSliceRef> slices) override;
+    std::shared_ptr<void> register_remote(const model::VisionRegistration&) override;
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override;
 private:
+    VisionHostEntry make_entry(std::shared_ptr<const media::CompressedMedia> snapshot,
+                               std::shared_ptr<const InspectedMediaMeta> meta) const;
     VisionConfig config_;
     VisionPreprocessorOptions options_;
     std::uint32_t block_tokens_;

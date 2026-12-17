@@ -39,6 +39,15 @@ enum class MuxTag : std::uint8_t {
     Admitted            = 25,
     ControlBroadcast    = 32,
     ControlAck          = 33,
+    MediaBlobChunk      = 40,
+    MediaRegister       = 41,
+    MediaPrepare        = 42,
+    MediaReady          = 43,
+    MediaReleaseDecoded = 44,
+    MediaDrop           = 45,
+    MediaEvicted        = 46,
+    MediaNeedBlobs      = 47,
+    MediaChunkAck       = 48,
 };
 
 inline constexpr std::uint8_t kMuxFlagEndStream  = 0x01;
@@ -95,6 +104,8 @@ public:
     [[nodiscard]] std::uint64_t session_id() const noexcept;
     [[nodiscard]] std::uint32_t allocate_stream_id() noexcept;
 
+    // Serialize asynchronous producer work with the session callbacks.
+    void post(std::function<void()> task);
     bool send_frame(MuxFrame frame);
     bool send_frame(std::uint32_t stream_id, MuxTag tag, std::span<const std::byte> payload = {},
                     std::uint8_t flags = 0);

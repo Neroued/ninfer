@@ -1,5 +1,7 @@
 #include "common/qwen/vision/media_cache.h"
 #include <future>
+#include <barrier>
+#include "ninfer/distributed/media_transfer.h"
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
 #include "common/memory_setup.h"
@@ -396,6 +398,18 @@ TEST_CASE(
         rank.host_cache_auto   = true;
     }
     for (const auto& plan : solve_node_pool_budgets(ranks)) CHECK(plan.host_bytes == 1984 * MiB);
+    // Eight producers each keep the full 512 MiB. The remaining 27.5 GiB is
+    // split between eight automatic host caches and 50% spare capacity.
+    auto producers = ranks;
+    for (auto& rank : producers) {
+        const auto device    = rank.device_pool_id;
+        rank                 = planner.propose_zone3(current, request);
+        rank.device_pool_id  = device;
+        rank.host_cache_auto = true;
+        CHECK(rank.node_media_cache == 512 * MiB);
+    }
+    for (const auto& plan : solve_node_pool_budgets(producers))
+        CHECK(plan.host_bytes == 1760 * MiB);
     ranks[0].host_cache_auto   = false;
     ranks[0].host_cache_budget = 3 * GiB;
     ranks[1].kv_cache_budget   = 512 * MiB;
@@ -407,6 +421,35 @@ TEST_CASE(
     CHECK(solve_node_pool_budgets(ranks)[1].host_bytes == 0U);
     ranks[1].requires_host_direct = true;
     CHECK_THROWS_AS((void)solve_node_pool_budgets(ranks), std::runtime_error);
+}
+
+TEST_CASE("Zone 3 synchronization admits the smallest nonzero producer capacity on every rank") {
+    model::ParallelConfig cfg;
+    cfg.dp_size = cfg.tp_size = 2;
+    cfg.ep_size               = 4;
+    const auto topo           = model::build_topology(cfg);
+    for (auto limits : {std::array{8192U, 0U, 1024U, 0U}, std::array{0U, 0U, 0U, 0U}}) {
+        const auto expected = limits.front() ? 1024U : 0U;
+        std::vector<std::vector<std::byte>> messages(limits.size());
+        std::barrier rendezvous(static_cast<std::ptrdiff_t>(limits.size()));
+        auto exchange = [&](auto, auto, auto rank, std::span<const std::byte> payload, int) {
+            messages[rank].assign(payload.begin(), payload.end());
+            rendezvous.arrive_and_wait();
+            return messages;
+        };
+        std::vector<std::future<void>> ranks;
+        for (unsigned i = 0; i < limits.size(); ++i) {
+            ranks.push_back(std::async(std::launch::async, [&, i] {
+                std::size_t device = (4 + i) * GiB, host = (7 - i) * GiB;
+                models::common::sync_zone3_budgets_across_ranks(exchange, topo, i, device, host,
+                                                                limits[i]);
+                CHECK(device == 4 * GiB);
+                CHECK(host == 4 * GiB);
+            }));
+        }
+        for (auto& rank : ranks) rank.get();
+        for (auto limit : limits) CHECK(limit == expected);
+    }
 }
 
 TEST_CASE(
@@ -928,7 +971,7 @@ TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks")
     }
 }
 
-TEST_CASE("Vision preparation charges shared live bytes and stops before acquiring the next item") {
+TEST_CASE("Vision preparation enforces host budgets and preserves snapshots across remote replay") {
     using namespace models::qwen::vision;
     const auto tokenizer = std::make_shared<text::Tokenizer>(
         text::TokenizerResources{R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]},
@@ -1033,6 +1076,72 @@ TEST_CASE("Vision preparation charges shared live bytes and stops before acquiri
     second.host_guard.reset();
     CHECK(shared.used_bytes() == 0U);
     CHECK(store.size() == 0U);
+
+    // A suffix strictly beyond the last image can reconstruct even the MTP predecessor.
+    using namespace std::chrono_literals;
+    in.export_media = true;
+    rendered += "aaaaaaaa";
+    in.rendered_prompt = rendered;
+    auto expanded      = processor.expand(in);
+    REQUIRE(expanded.registration);
+    VisionItemStore worker;
+    std::array<std::byte, 256> backing{};
+    models::vision::VisionOutputPool pool({2, 64, 1}, {backing.data(), backing.size()});
+    VisionPreprocessor remote(config, options, 16, tokenizer, worker, 0, 0, "test", &pool);
+    distributed::MediaTransferHub hub("127.0.0.1", 2);
+    distributed::MediaTransferClient client("127.0.0.1", hub.port(), 1, remote, 0, 3000);
+    hub.wait_connected(3s);
+    auto prepare_first = [&] {
+        auto ready  = std::make_shared<std::promise<std::string>>();
+        auto future = ready->get_future();
+        hub.prepare(1, 7, expanded.registration, {0, slice.token_count, slice.token_count},
+                    [ready](auto error) { ready->set_value(std::move(error)); });
+        REQUIRE(future.wait_for(3s) == std::future_status::ready);
+        REQUIRE(future.get().empty());
+    };
+    auto until = [](auto predicate) {
+        const auto limit = std::chrono::steady_clock::now() + 3s;
+        while (!predicate() && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+        REQUIRE(predicate());
+    };
+    prepare_first();
+    const auto h     = expanded.mrope.host_positions_handle;
+    const auto local = store.find(h);
+    REQUIRE(local);
+    REQUIRE(worker.find(h));
+    CHECK(worker.find(h)->mrope_positions == local->mrope_positions);
+    CHECK(expanded.mrope.t_delta == expanded.mrope.h_delta);
+    CHECK(expanded.mrope.t_delta == expanded.mrope.w_delta);
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        for (auto p = count; p < expanded.expanded_tokens.size(); ++p)
+            CHECK(local->mrope_positions[axis * expanded.expanded_tokens.size() + p] ==
+                  static_cast<int>(p) + expanded.mrope.t_delta);
+    }
+    const auto handle = expanded.slices.front().media_handle;
+    REQUIRE(worker.find(handle));
+    CHECK(worker.find(handle)->ready(0));
+    CHECK_FALSE(store.find(handle)->ready(0));
+    CHECK_FALSE(worker.find(expanded.slices.back().media_handle)->ready(0));
+    CHECK(worker.find(handle)->materialize_unit(0)->patches_bf16 == ref.patches_bf16);
+    hub.release_decoded(1, 7);
+    until([&] { return !worker.find(handle)->ready(0); });
+    CHECK(worker.find(h)->mrope_positions == local->mrope_positions);
+    CHECK(client.stats().referenced_blobs == 1);
+    // A resident encoder fragment can satisfy replay without a host decode.
+    REQUIRE(pool.store(expanded.slices.front().unit_key(), slice.token_count, slice.token_count,
+                       [](auto, auto, auto) {}));
+    prepare_first();
+    CHECK_FALSE(worker.find(handle)->ready(0));
+    pool.reset_all();
+    prepare_first();
+    CHECK(worker.find(handle)->ready(0));
+    CHECK(hub.stats(1).payload_bytes == bytes);
+    CHECK(hub.stats(1).registrations == 1);
+    hub.drop(1, 7);
+    until([&] { return client.stats().requests == 0; });
+    CHECK(client.stats().referenced_blobs == 0);
+    CHECK(client.stats().cold_bytes == 0);
+    CHECK(worker.size() == 0U);
 }
 
 TEST_CASE("L0 q8_row: SIMD Q8_G32_FP16 decode matches IEEE-754 RNE and rejects non-finite scales") {

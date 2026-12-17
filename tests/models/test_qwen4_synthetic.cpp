@@ -2,6 +2,11 @@
 #include <doctest.h>
 
 #include "common/dflash/executor.h"
+#include "common/runtime_assembly.h"
+#include "ninfer/distributed/media_transfer.h"
+#include "ninfer/core/task_pool.h"
+#include <thread>
+#include <curl/curl.h>
 #include "ninfer/artifact/reader.h"
 #include "ninfer/context/store.h"
 #include "qwen4/program/internal.h"
@@ -30,6 +35,10 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+
+namespace ninfer::test {
+extern thread_local std::vector<std::vector<std::byte>> sent_payloads;
+}
 
 namespace {
 
@@ -1705,7 +1714,7 @@ struct Q4Matrices {
     }
 };
 
-std::string q4_byte_tokenizer() {
+std::string q4_byte_tokenizer(bool chat = false) {
     std::string json = R"({"pre_tokenizer":{"type":"Sequence","pretokenizers":[
         {"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated"},
         {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},
@@ -1725,6 +1734,14 @@ std::string q4_byte_tokenizer() {
         json +=
             R"({"id":)" + std::to_string(id++) + R"(,"content":")" + marker +
             R"(","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false})";
+    }
+    if (chat) {
+        for (auto marker :
+             {"<|im_start|>", "<|im_end|>", "<think>", "<|vision_start|>", "<|vision_end|>"}) {
+            json +=
+                R"(,{"id":)" + std::to_string(id++) + R"(,"content":")" + marker +
+                R"(","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false})";
+        }
     }
     return json + "]}";
 }
@@ -2435,7 +2452,7 @@ namespace {
 void populate_full_qwen4_instance_artifact(
     const std::filesystem::path& path, bool is_moe, bool fused6_qsa, bool include_mtp,
     bool include_dflash2, const std::function<void(Qwen4SynthBuilder&)>& customize = {},
-    bool dedicated = false) {
+    bool dedicated = false, bool include_vision = false) {
     populate_text_execution(path, is_moe, fused6_qsa);
     Qwen4SynthBuilder b;
     std::string text_cfg;
@@ -2590,7 +2607,7 @@ void populate_full_qwen4_instance_artifact(
     }
 
     b.add_resource("ple_hash_controls", make_ple_controls(256));
-    const std::string tok_str = q4_byte_tokenizer();
+    const std::string tok_str = q4_byte_tokenizer(include_vision);
     b.add_resource("tokenizer.json",
                    std::vector<std::byte>(reinterpret_cast<const std::byte*>(tok_str.data()),
                                           reinterpret_cast<const std::byte*>(tok_str.data()) +
@@ -2619,6 +2636,45 @@ void populate_full_qwen4_instance_artifact(
             R"("dflash_config":{"target_layer_ids":[0,2],"mask_token_id":0,)"
             R"("conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}},)"
             R"("resources":{}})";
+    }
+    if (include_vision) {
+        // A constant, nonzero merger output makes every image column observable.
+        b.bind_bf16("vision/patch_embedding", {64, 1536});
+        b.bind_bf16("vision/patch_embedding_bias", {64});
+        b.bind_bf16("vision/position_embedding", {16, 64});
+        const std::string layer = "vision/layers/0/";
+        for (auto field : {"norm1_weight", "norm1_bias", "norm2_weight", "norm2_bias"})
+            b.bind_bf16(layer + field, {64});
+        auto packed       = b.add_tensor_obj({192, 64}, "bf16", 2);
+        auto bias         = b.add_tensor_obj({192}, "bf16", 2);
+        std::uint64_t off = 0;
+        for (auto projection : {"query", "key", "value"}) {
+            auto prefix = layer + "attention/" + projection;
+            b.bindings.push_back({prefix, "", {{packed, off * 64, (off + 64) * 64}}});
+            b.bindings.push_back({prefix + "_bias", "", {{bias, off, off + 64}}});
+            off += 64;
+        }
+        b.bind_bf16(layer + "attention/output", {64, 64});
+        b.bind_bf16(layer + "attention/output_bias", {64});
+        b.bind_bf16(layer + "mlp/fc1", {128, 64});
+        b.bind_bf16(layer + "mlp/fc1_bias", {128});
+        b.bind_bf16(layer + "mlp/fc2", {64, 128});
+        b.bind_bf16(layer + "mlp/fc2_bias", {64});
+        b.bind_bf16("vision/merger/norm_weight", {64});
+        b.bind_bf16("vision/merger/norm_bias", {64});
+        b.bind_bf16("vision/merger/fc1", {256, 256});
+        b.bind_bf16("vision/merger/fc1_bias", {256});
+        b.bind_bf16("vision/merger/fc2", {256, 256});
+        b.bind_bf16("vision/merger/fc2_bias", {256});
+        for (int i = 0; i < 256; ++i) {
+            const auto value = q4_bf16(i % 2 ? 1.F : -1.F);
+            std::memcpy(b.payload.data() + b.objs.back().offset + 2 * i, &value, 2);
+        }
+        if (!extra_components.empty()) extra_components += ",";
+        extra_components +=
+            R"("vision":{"config":{"depth":1,"hidden_size":64,"intermediate_size":128,
+            "num_heads":1,"patch_size":16,"temporal_patch_size":2,"spatial_merge_size":2,
+            "num_position_embeddings":16},"resources":{}})";
     }
     b.add_model_uses();
     if (dedicated) {
@@ -3275,6 +3331,258 @@ void check_counts(const Qwen4InstanceState& program, std::uint32_t row,
     const auto bytes = stride * sizeof(std::int32_t);
     program.token_counts_dev.copy_to_host(actual.data(), bytes, row * bytes);
     CHECK(actual == expected);
+}
+
+constexpr auto kPng = "data:image/"
+                      "png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+"
+                      "A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+void check_dp_http(model::ModelInstance& instance, distributed::DistributedExecutionDriver& driver,
+                   distributed::MediaTransferHub& hub, const engine::EngineConfig& engine_config) {
+    const auto& desc    = instance.descriptor();
+    const auto& factory = frontend::FrontendRegistry::instance().get(desc.frontend_family);
+    serve::ServingConfig config;
+    config.http.bind_host  = "127.0.0.1";
+    config.http.port       = 0;
+    config.model_id        = desc.model_id;
+    config.engine          = engine_config;
+    config.multimodal_hook = [expand = runtime::build_multimodal_hook(instance)](
+                                 const auto& request, auto& prompt, auto& spec) {
+        spec.target_replica_id = 1;
+        expand(request, prompt, spec);
+    };
+    serve::ServingRuntime server(
+        config, driver,
+        factory.create(runtime::build_frontend_config(desc, factory, desc.model_id, {})));
+    server.start();
+    const auto post = [&](const std::string& uri, long status) {
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(),
+                                                                   curl_easy_cleanup);
+        REQUIRE(client);
+        auto url = "http://127.0.0.1:" + std::to_string(server.port()) + "/v1/chat/completions";
+        auto body =
+            R"({"model":")" + desc.model_id +
+            R"(","max_tokens":1,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":")" +
+            uri + R"("}},{"type":"text","text":"describe"}]}]})";
+        std::string response;
+        auto* c = client.get();
+        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(c, CURLOPT_NOPROXY, "*");
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &response);
+        curl_easy_setopt(
+            c, CURLOPT_WRITEFUNCTION, +[](char* data, size_t n, size_t count, void* dst) -> size_t {
+                static_cast<std::string*>(dst)->append(data, n * count);
+                return n * count;
+            });
+        REQUIRE(curl_easy_perform(c) == CURLE_OK);
+        long actual = 0;
+        REQUIRE(curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &actual) == CURLE_OK);
+        INFO(response);
+        REQUIRE(actual == status);
+        return response;
+    };
+    const auto error = post("data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/", 400);
+    CHECK(json::Doc::parse(error).ptr("/error/code").as_string() == "invalid_media");
+    CHECK(hub.stats(1).registrations == 0);
+    CHECK(hub.stats(1).payload_bytes == 0);
+    CHECK(server.engine_stats().steps_submitted == 0);
+    (void)post(kPng, 200);
+    CHECK(hub.stats(1).registrations == 1);
+    CHECK(hub.stats(1).payload_bytes > 0);
+    server.stop();
+}
+
+TEST_CASE("Two-process vision runs coupled DP and PP with speculative history on one GPU") {
+    using namespace std::chrono_literals;
+    using namespace ninfer::distributed;
+    using namespace ninfer::engine;
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("vision_pp_dp_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, false, true, true, false, {}, false, true);
+    runtime::register_builtin_models();
+
+    const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
+
+    enum Scenario { Coupled, Http, Pipeline, PipelineSplitPle };
+
+    for (auto mode : {Coupled, Http, Pipeline, PipelineSplitPle}) {
+        CAPTURE(mode);
+        const bool pipeline = mode == Pipeline || mode == PipelineSplitPle;
+        DistributedDriverConfig config;
+        config.bootstrap_port      = 0;
+        config.bootstrap_bind_host = "127.0.0.1";
+        config.local_device_ids    = {0, 0};
+        config.worker_binary       = VISION_TEST_WORKER;
+        config.connect_timeout_ms  = 15000;
+        auto& opt                  = config.rank0_options;
+        opt                        = speculative_options(file);
+        opt.enable_warmup = opt.enable_graph = opt.enable_decode_overlap = false;
+        opt.enable_vision                                                = true;
+        opt.max_prefill_tokens                                           = 64;
+        opt.memory.vision_memory_budget                                  = 32U << 20;
+        opt.comm_backend                                                 = "synthetic_loopback";
+        opt.parallel.rank_device_ids                                     = {0, 0};
+        if (pipeline) {
+            opt.parallel.pp_size = 2;
+            if (mode == PipelineSplitPle) {
+                // Place PLE on the head stage so its split host/disk handoff preserves history.
+                opt.parallel.stage_layers = {{0, 1}, {1, 4}};
+                opt.ngram_placement =
+                    is_uma ? model::NgramPlacement::Disk : model::NgramPlacement::Host;
+            }
+        } else {
+            opt.parallel.dp_size = opt.parallel.ep_size = 2;
+            opt.max_context_tokens                      = 3072;
+            opt.max_batch_size                          = 4;
+            opt.memory.media_cache_bytes                = 8U << 20;
+            opt.memory.kv_cache_budget                  = 16U << 20;
+            opt.speculative                             = model::SpeculativeKind::None;
+            opt.draft_tokens                            = 0;
+        }
+        normalize_qwen4_parallel_config(opt.artifact_path, opt.parallel);
+        DistributedExecutionDriver driver(config, runtime::load_model_instance);
+        auto& instance = *driver.local_instance();
+        auto cfg       = runtime::build_engine_config(instance, {.min_pp_chunk_tokens = 64});
+        auto* hub      = dynamic_cast<MediaTransferHub*>(driver.vision_transfer());
+        REQUIRE((hub == nullptr) == pipeline);
+        cfg.vision_transfer = hub;
+        REQUIRE(cfg.model_spec.max_vision_unit_tokens >= 64);
+        if (mode == Http) {
+            check_dp_http(instance, driver, *hub, cfg);
+            continue;
+        }
+        driver.on_execution_thread_start();
+        TaskPool pool({2, 8, {}, {}});
+        EngineCore core(cfg, driver);
+        core.bind_media_pool(pool, [] {});
+        auto submit = [&](bool repeat, unsigned pressure = 0) {
+            frontend::PreparedPrompt prompt;
+            prompt.rendered_prompt = "<|image_pad|>" + std::string(pressure ? 2900
+                                                                   : repeat ? 100
+                                                                            : 90,
+                                                                   'a');
+            prompt.media_refs.push_back({"image", kPng});
+            RequestSpec spec;
+            runtime::build_multimodal_hook(instance)({}, prompt, spec);
+            REQUIRE(spec.multimodal_slices.size() == 1);
+            REQUIRE(spec.multimodal_slices.front().token_count == 64);
+            REQUIRE(bool(spec.vision_registration) == !pipeline);
+            spec.prompt_tokens = std::move(prompt.token_ids);
+            spec.mm_tags       = std::move(prompt.mm_tags);
+            spec.namespace_id  = pressure;
+            if (!pressure) spec.semantic_boundaries = {{128, true}};
+            spec.max_output_tokens        = 8;
+            spec.sampling.ignore_eos      = true;
+            spec.sampling.temperature     = 0;
+            spec.sampling.return_logprobs = true;
+            if (!pipeline && !repeat) spec.target_replica_id = 1;
+            return core.submit(std::move(spec));
+        };
+        auto steady_now_ns = [] {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+        auto finish = [&](model::RequestId id) {
+            const auto limit = std::chrono::steady_clock::now() + 15s;
+            unsigned tokens = 0, logprobs = 0;
+            while (std::chrono::steady_clock::now() < limit) {
+                (void)core.tick(steady_now_ns());
+                for (const auto& event : core.poll_events()) {
+                    if (event.request_id != id) continue;
+                    INFO(event.error);
+                    REQUIRE(event.error.empty());
+                    tokens += event.new_tokens.size();
+                    for (auto& lp : event.token_logprobs) {
+                        ++logprobs;
+                        CHECK(std::isfinite(lp.logprob));
+                        CHECK(lp.logprob <= 0.F);
+                    }
+                    if (event.finished) {
+                        REQUIRE(event.metrics);
+                        CHECK(event.metrics->replica_id == unsigned(!pipeline));
+                        CHECK(tokens == 8);
+                        CHECK(logprobs == tokens);
+                        if (pipeline) CHECK(event.metrics->drafted_tokens > 0);
+                        return event.cached_prompt_tokens;
+                    }
+                }
+                std::this_thread::yield();
+            }
+            throw std::runtime_error("vision request did not finish");
+        };
+        if (!pipeline) {
+            auto cancel = submit(false);
+            (void)core.tick(steady_now_ns());
+            REQUIRE(core.request_status(cancel)->phase == RequestPhase::PreparingVision);
+            REQUIRE(core.cancel(cancel));
+            CHECK(core.request_status(cancel)->phase == RequestPhase::Cancelled);
+        }
+        ninfer::test::sent_payloads.clear();
+        auto first = submit(false);
+        if (!pipeline) {
+            (void)core.tick(steady_now_ns());
+            REQUIRE(core.request_status(first)->phase == RequestPhase::PreparingVision);
+            core.pause_drain();
+            core.refit_weights(1);
+            core.resume();
+        }
+        CHECK(finish(first) == 0);
+        if (pipeline) {
+            // The first 8x8 image has 63 causal pairs. In the following
+            // chunk the previous token is at (0,7,7), not a text coordinate.
+            std::vector<std::uint16_t> history(63 * 256);
+            for (std::size_t i = 0; i < history.size(); ++i)
+                history[i] = q4_bf16(i % 2 ? 1.F : -1.F);
+            const std::array<std::int32_t, 3> previous{0, 7, 7};
+            bool saw_history = false, saw_previous = false;
+            for (const auto& packet : ninfer::test::sent_payloads) {
+                saw_history |= std::ranges::equal(packet, std::as_bytes(std::span(history)));
+                const auto coords = std::as_bytes(std::span(previous));
+                if (packet.size() >= coords.size())
+                    saw_previous |=
+                        std::ranges::equal(std::span(packet).last(coords.size()), coords);
+            }
+            CHECK(saw_history);
+            CHECK(saw_previous);
+        }
+        auto before = hub ? hub->stats(1) : MediaTransferStats{};
+        CHECK(finish(submit(true)) >= 128);
+        if (hub) {
+            CHECK(before.payload_bytes > 0);
+            CHECK(before.windows > 0);
+            auto after = hub->stats(1);
+            CHECK(after.payload_bytes == before.payload_bytes);
+            CHECK(after.registrations == before.registrations);
+            CHECK(after.windows == before.windows);
+            // Four independent prefixes fit individually, but the 16 MiB arena
+            // cannot keep all four live while extending the first one.
+            std::array<model::RequestId, 4> pressure{};
+            unsigned ns = 0;
+            for (auto& id : pressure) id = submit(false, ++ns);
+            const auto deadline = std::chrono::steady_clock::now() + 20s;
+            unsigned completed  = 0;
+            while (completed < pressure.size() && std::chrono::steady_clock::now() < deadline) {
+                (void)core.tick(steady_now_ns());
+                for (const auto& ev : core.poll_events()) {
+                    if (!ev.finished) continue;
+                    INFO(ev.error);
+                    REQUIRE(ev.error.empty());
+                    REQUIRE(ev.metrics);
+                    CHECK(ev.metrics->replica_id == 1);
+                    ++completed;
+                }
+            }
+            REQUIRE(completed == pressure.size());
+            for (auto id : pressure) CHECK(core.request_status(id)->generated_tokens == 8);
+            CHECK(core.stats().preemptions > 0);
+            CHECK(hub->stats(1).registrations == after.registrations + pressure.size());
+            CHECK(hub->stats(1).payload_bytes == after.payload_bytes);
+        }
+        core.cancel_media_jobs();
+    }
 }
 
 TEST_CASE("Qwen4 PP graph replay counts all licensed tokens only on counted commits") {

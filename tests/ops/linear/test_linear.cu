@@ -609,6 +609,8 @@ TEST_CASE("Paired linear covers independent projections, graph replay and scoped
         {QType::BF16, 512, 128, 192},
         {QType::BF16, 512, 128, 193},
         {QType::BF16, 576, 128, 257},
+        {QType::BF16, 512, 128, 257, false, true},
+        {QType::BF16, 128, 128, 1537},
         {QType::BF16, 512, 128, 512},
         {QType::BF16, 512, 128, 513},
         {QType::BF16, 512, 128, 8, true},

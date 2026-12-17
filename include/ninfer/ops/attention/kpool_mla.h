@@ -67,16 +67,16 @@ struct KpoolTailStateView {
 };
 
 struct KpoolRawRecordWriteView {
-    Tensor raw_keys;  // BF16 [Di, W, B] (batched) or [Di, N] (ragged)
-    Tensor raw_gates; // BF16 [Di, W, B] (batched) or [Di, N] (ragged)
-    Tensor offsets;   // Device I32 [B] (batched only; empty for ragged)
+    Tensor raw_keys{};  // BF16 [Di, W, B] (batched) or [Di, N] (ragged)
+    Tensor raw_gates{}; // BF16 [Di, W, B] (batched) or [Di, N] (ragged)
+    Tensor offsets{};   // Device I32 [B] (batched only; empty for ragged)
 };
 
 struct KpoolRawRecordReadView {
-    Tensor raw_keys;       // BF16 [Di, W, R, L] (outer strides may be padded, non-overlapping)
-    Tensor raw_gates;      // BF16 [Di, W, R, L]
-    Tensor base_positions; // Device I32 [R], frontier F0 at record column 0
-    Tensor valid_columns;  // Device I32 [R], available prefix length u in [0, W]
+    Tensor raw_keys{};       // BF16 [Di, W, R, L] (outer strides may be padded, non-overlapping)
+    Tensor raw_gates{};      // BF16 [Di, W, R, L]
+    Tensor base_positions{}; // Device I32 [R], frontier F0 at record column 0
+    Tensor valid_columns{};  // Device I32 [R], available prefix length u in [0, W]
 };
 
 // ============================================================================
@@ -99,19 +99,19 @@ struct KpoolRawRecordReadView {
 //    Inert columns t >= valid_columns[b] write exact +0 to requested outputs and touch no cache/tail/records.
 // ============================================================================
 struct KpoolMlaPrepareInput {
-    Tensor latent_raw;     // BF16 [Dc, T, B] or [Dc, N]
-    Tensor index_key_raw;  // BF16 [Di, T, B] or [Di, N]
-    Tensor pool_gate_raw;  // BF16 [Di, T, B] or [Di, N]
-    Tensor query_raw;      // optional BF16 [Rq, T, B] or [Rq, N]
-    Tensor head_coeff_raw; // optional BF16 [Hi, T, B] or [Hi, N]
+    Tensor latent_raw{};     // BF16 [Dc, T, B] or [Dc, N]
+    Tensor index_key_raw{};  // BF16 [Di, T, B] or [Di, N]
+    Tensor pool_gate_raw{};  // BF16 [Di, T, B] or [Di, N]
+    Tensor query_raw{};      // optional BF16 [Rq, T, B] or [Rq, N]
+    Tensor head_coeff_raw{}; // optional BF16 [Hi, T, B] or [Hi, N]
 };
 
 struct KpoolMlaPrepareParams {
-    Tensor latent_norm;    // BF16/FP32 [Dc], direct gain
-    Tensor query_norm;     // optional BF16/FP32 [Rq], direct gain (required iff query_raw present)
-    Tensor index_norm;     // BF16/FP32 [Di], LayerNorm gain
-    Tensor index_bias;     // BF16/FP32 [Di], LayerNorm bias
-    Tensor pool_ape;       // BF16 [Di, block_tokens]
+    Tensor latent_norm{};    // BF16/FP32 [Dc], direct gain
+    Tensor query_norm{};     // optional BF16/FP32 [Rq], direct gain (required iff query_raw present)
+    Tensor index_norm{};     // BF16/FP32 [Di], LayerNorm gain
+    Tensor index_bias{};     // BF16/FP32 [Di], LayerNorm bias
+    Tensor pool_ape{};       // BF16 [Di, block_tokens]
     float rms_epsilon      = 1e-5F;
     float index_epsilon    = 1e-6F;
     bool index_hadamard    = true;  // applies when index_track uses Fp8Group128Ue8m0
@@ -119,8 +119,8 @@ struct KpoolMlaPrepareParams {
 };
 
 struct KpoolMlaPrepareOutput {
-    Tensor query_lowrank; // optional BF16 [Rq, T, B] or [Rq, N] (may exact-alias in.query_raw)
-    Tensor head_coeff;    // optional FP32 [Hi, T, B] or [Hi, N]
+    Tensor query_lowrank{}; // optional BF16 [Rq, T, B] or [Rq, N] (may exact-alias in.query_raw)
+    Tensor head_coeff{};    // optional FP32 [Hi, T, B] or [Hi, N]
 };
 
 void kpool_mla_prepare(const KpoolMlaPrepareInput& in, const KpoolMlaPrepareParams& params,

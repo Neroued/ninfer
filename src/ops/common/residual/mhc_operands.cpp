@@ -16,8 +16,8 @@ Plan projection(int width, int hidden, int threads, int vector, int last) {
     return {Method::Projection, hidden, width / hidden, threads, vector, last};
 }
 
-Plan post(int threads, int vector, int last) {
-    return {Method::Post, threads * vector, 0, threads, vector, last};
+Plan post(int threads, int vector, int last, Method method = Method::Post) {
+    return {method, threads * vector, 0, threads, vector, last};
 }
 
 Plan select(Form form, MhcGeometry g, int columns) {
@@ -53,7 +53,8 @@ Plan select(Form form, MhcGeometry g, int columns) {
         if (columns <= 64) return post(128, 4, 64);
         if (columns <= 128) return post(128, 8, 128);
         if (columns <= 256) return post(256, 4, 256);
-        if (kHidden == 4096 && columns <= 384) return post(128, 8, 384);
+        if (kHidden == 4096 && columns <= 384) return post(128, 8, 384, Method::StreamingPost);
+        if (kHidden == 4096 && columns <= 512) return post(256, 4, 512, Method::StreamingPost);
         return post(512, 1, Unlimited);
     case Form::PostMeanNorm:
         if (columns <= 4) return {Method::SplitMean, 128, kHidden / 128, 128, 4, 4};

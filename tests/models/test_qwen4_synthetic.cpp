@@ -501,7 +501,7 @@ TEST_CASE("Qwen4 foundation parses Dense, MoE 6-way, and Exp 2+4 schemas and sha
                   (fused6 ? QsaProjPacking::Fused6Way : QsaProjPacking::Split2And4));
 
             const auto rplan = model::plan_rank_weights(splan.device_specs, topo, r);
-            CHECK(rplan.omitted_count == 2U); // Exactly 2 non-local PLE shards omitted!
+            CHECK(rplan.omitted_count == 0U); // Backbone plan excludes Device PLE table shards
 
             // Verify real artifact::build_rank_tensor_requests compiles every planned tensor cleanly!
             std::unordered_map<std::string, artifact::Shape> lshapes;
@@ -509,8 +509,23 @@ TEST_CASE("Qwen4 foundation parses Dense, MoE 6-way, and Exp 2+4 schemas and sha
             const auto tplan = artifact::build_rank_tensor_requests(
                 reader, rplan, MemoryKind::Device, 0, artifact::HostAccess::CpuOnly,
                 &splan.device_composites, &lshapes);
-            CHECK(tplan.omitted_count == 2U);
-            CHECK(tplan.requests.size() == splan.device_specs.size() - 2U);
+            CHECK(tplan.omitted_count == 0U);
+            CHECK(tplan.requests.size() == splan.device_specs.size());
+
+            // Verify separate Device PLE sharding plan omits exactly the 2 non-local shards!
+            const auto ple_splan = build_ple_device_sharding_plan(reader, cfg, lopts);
+            CHECK(ple_splan.device_specs.size() == 4U);
+            const auto ple_rplan = model::plan_rank_weights(ple_splan.device_specs, topo, r);
+            CHECK(ple_rplan.omitted_count == 2U);
+            std::unordered_map<std::string, artifact::Shape> ple_lshapes;
+            for (const auto& sp : ple_splan.device_specs) {
+                ple_lshapes.emplace(sp.name, sp.global_shape);
+            }
+            const auto ple_tplan = artifact::build_rank_tensor_requests(
+                reader, ple_rplan, MemoryKind::Device, 0, artifact::HostAccess::CpuOnly,
+                &ple_splan.device_composites, &ple_lshapes);
+            CHECK(ple_tplan.omitted_count == 2U);
+            CHECK(ple_tplan.requests.size() == 2U);
 
             const auto ctx = build_context_layout(cfg, topo, r, ContextBuildOptions{});
             CHECK(ctx.main_kv_track_id == 0U);
@@ -4181,4 +4196,367 @@ TEST_CASE("Qwen4 penalty rows rebuild from explicit generated_tokens without cou
         run_backend_step_blocking(backend, make_decode(5U, winner, {runner, runner, winner}));
     REQUIRE(rec_b.size() == 1U);
     CHECK(rec_b[0].generated_tokens.front() == winner);
+}
+
+TEST_CASE("Qwen4 companion multi-precision n-gram override: NF4/Q8/BF16, placements, validation, and PP non-owner isolation") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
+
+    // 1. Build a synthetic Qwen4 MoE base artifact with ple_embed_dim=512, ple_shard_shape=[64,32]
+    //    so all three table precisions (NF4_G16, Q8_G32, BF16) are valid.
+    const auto pid = std::to_string(::getpid());
+    const TempArtifact raw_base{std::filesystem::temp_directory_path() /
+                                ("q4_ovr_raw_" + pid + ".ninfer")};
+    populate_full_qwen4_instance_artifact(raw_base.path, true, true, false, false);
+
+    const TempArtifact base_file{std::filesystem::temp_directory_path() /
+                                 ("q4_ovr_base_" + pid + ".ninfer")};
+    std::vector<std::byte> base_controls;
+    {
+        artifact::Reader r(raw_base.path);
+        const auto& dir = r.directory();
+        Qwen4SynthBuilder b;
+        std::string text_cfg = dir.component("text").config.dump();
+        auto rep_str         = [&](const std::string& from, const std::string& to) {
+            const auto pos = text_cfg.find(from);
+            REQUIRE(pos != std::string::npos);
+            text_cfg.replace(pos, from.size(), to);
+        };
+        rep_str(R"("ple_shard_shape":[64,16])", R"("ple_shard_shape":[64,32])");
+        rep_str(R"("ple_embed_dim":256)", R"("ple_embed_dim":512)");
+
+        std::unordered_set<std::string> skip_objs;
+        const auto& kv_b = dir.bindings.at("text/layers/1/ple/key");
+        for (const auto& p : kv_b.parts) { skip_objs.insert(dir.tensor(p.object).id); }
+        const auto& tb_b = dir.bindings.at("text/layers/1/ple/table");
+        for (const auto& p : tb_b.parts) { skip_objs.insert(dir.tensor(p.object).id); }
+
+        for (const auto& obj : dir.objects) {
+            if (auto* t = std::get_if<artifact::TensorObject>(&obj)) {
+                if (skip_objs.contains(t->id)) { continue; }
+                const auto elem_sz = t->format == "bf16" ? 2U : 4U;
+                const auto off     = artifact::align_up(b.payload.size(), 256U, "copy obj");
+                b.objs.push_back(
+                    {t->id, "tensor", t->shape, t->format, t->layout, off, t->bytes});
+                b.payload.resize(off + t->bytes);
+                r.read_into(t->offset, std::span<std::byte>(b.payload.data() + off, t->bytes));
+                (void)elem_sz;
+            }
+        }
+        for (const auto& [name, binding] : dir.bindings) {
+            if (name == "text/layers/1/ple/key" || name == "text/layers/1/ple/value" ||
+                name == "text/layers/1/ple/table") {
+                continue;
+            }
+            Qwen4SynthBuilder::Bind bind{name, {}, {}};
+            if (binding.whole_object) {
+                bind.single_obj = dir.tensor(binding.parts.front().object).id;
+            } else {
+                for (const auto& p : binding.parts) {
+                    bind.parts.push_back({dir.tensor(p.object).id, p.begin, p.end});
+                }
+            }
+            b.bindings.push_back(std::move(bind));
+        }
+
+        // Rebuild ple/key + ple/value with H_ple=512 (W4H=1024, H=256) and built-in BF16 table [64,32] x 4.
+        constexpr std::uint64_t W4H = 1024;
+        constexpr std::uint64_t H   = 256;
+        auto add_named_bf16 = [&](const std::string& oid, std::vector<std::uint64_t> shape) {
+            std::uint64_t elems = 1;
+            for (auto d : shape) { elems *= d; }
+            const auto bytes = elems * 2U;
+            const auto off   = artifact::align_up(b.payload.size(), 256U, "wide ple");
+            b.objs.push_back({oid, "tensor", std::move(shape), "bf16", "contiguous_le_v1", off,
+                              bytes});
+            b.payload.resize(off + bytes);
+            return oid;
+        };
+        const auto pkv_oid = add_named_bf16("weight/ple_wide_kv", {W4H + H, 512});
+        {
+            const auto& obj = b.objs.back();
+            std::uint32_t s = 12345U;
+            for (std::size_t off = obj.offset; off < obj.offset + obj.bytes; off += 2U) {
+                s               = s * 1664525U + 1013904223U;
+                const float val = float(int(s >> 24) - 128) / 256.F;
+                const auto w    = std::uint16_t(std::bit_cast<std::uint32_t>(val) >> 16);
+                std::memcpy(b.payload.data() + off, &w, 2U);
+            }
+        }
+        b.bindings.push_back({"text/layers/1/ple/key", "", {{pkv_oid, 0, W4H * 512}}});
+        b.bindings.push_back(
+            {"text/layers/1/ple/value", "", {{pkv_oid, W4H * 512, (W4H + H) * 512}}});
+
+        std::vector<Qwen4SynthBuilder::PartRef> tparts;
+        for (std::uint64_t s = 0; s < 4U; ++s) {
+            const auto sid =
+                add_named_bf16("weight/ple_wide_table/" + std::to_string(s), {64, 32});
+            // Distinct built-in pattern (small positive values).
+            const auto& obj = b.objs.back();
+            for (std::size_t off = obj.offset; off < obj.offset + obj.bytes; off += 2U) {
+                const std::uint16_t w = 0x3b00U; // ~0.002
+                std::memcpy(b.payload.data() + off, &w, 2U);
+            }
+            tparts.push_back({sid, 0, 64 * 32});
+        }
+        b.bindings.push_back({"text/layers/1/ple/table", "", std::move(tparts)});
+
+        for (const auto& [role, handle] : dir.component("text").resources) {
+            auto bytes = r.read_object(handle);
+            if (role == "ple_hash_controls") { base_controls = bytes; }
+            b.add_resource(role, bytes);
+        }
+        b.add_model_uses();
+        b.write_to(base_file.path, text_cfg);
+    }
+
+    auto write_companion = [&](const std::filesystem::path& path, QType qtype, QuantLayout layout,
+                               const std::string& cfg_json,
+                               const std::vector<std::byte>& controls,
+                               bool include_controls = true, bool add_extra_binding = false) {
+        Qwen4SynthBuilder b;
+        Qwen4SynthBuilder::Bind bind{"text/layers/1/ple/table", "", {}};
+        for (std::uint32_t s = 0; s < 4U; ++s) {
+            const artifact::Shape shape{64, 32};
+            const auto g    = weight_geometry(qtype, layout, shape);
+            const auto name = "weight/ple_override/" + std::to_string(s);
+            const auto off  = artifact::align_up(b.payload.size(), g.alignment, "override shard");
+            b.objs.push_back({name, "tensor", shape, std::string(artifact::format_name(qtype)),
+                              std::string(artifact::layout_name(layout)), off, g.bytes});
+            bind.parts.push_back({name, 0, g.elements});
+            b.payload.resize(off + g.bytes);
+            auto* base = b.payload.data() + off;
+            if (qtype == QType::NF4_G16_E4M3FN) {
+                const float divisor = 1.0F;
+                std::memcpy(base + g.matrix_scale_offset, &divisor, sizeof(divisor));
+            }
+            for (std::uint32_t r = 0; r < 64U; ++r) {
+                const auto row = s * 64U + r;
+                auto* p        = base + (g.rows_per_page ? weight_paged_row_offset(g, r)
+                                                         : r * g.code_bytes_per_row);
+                if (qtype == QType::BF16) {
+                    for (std::uint32_t i = 0; i < 32U; ++i) {
+                        const float v = ((row + i) % 2U == 0U ? 1.0F : -1.0F) *
+                                        (0.25F + static_cast<float>((row * 7U + i) % 13U) * 0.05F);
+                        const auto w = std::uint16_t(std::bit_cast<std::uint32_t>(v) >> 16);
+                        std::memcpy(p + 2U * i, &w, 2U);
+                    }
+                } else if (qtype == QType::NF4_G16_E4M3FN) {
+                    for (std::uint32_t i = 0; i < 16U; ++i) {
+                        p[i] = static_cast<std::byte>((row * 17U + i * 29U) & 0xffU);
+                    }
+                    for (std::uint32_t i = 0; i < 2U; ++i) {
+                        p[16U + i] = static_cast<std::byte>(0x38U); // E4M3FN 1.0
+                    }
+                } else {
+                    for (std::uint32_t i = 0; i < 32U; ++i) {
+                        const auto code = static_cast<std::int8_t>(
+                            static_cast<int>((row * 13U + i * 5U) % 201U) - 100);
+                        p[i] = static_cast<std::byte>(code);
+                    }
+                    const std::uint16_t scale = 0x2c00U; // FP16 0.0625
+                    std::memcpy(base + weight_scale_offset(g, r, 0), &scale, 2U);
+                }
+            }
+        }
+        b.bindings.push_back(std::move(bind));
+        if (add_extra_binding) { b.bind_bf16("text/extra_tensor", {4, 4}); }
+        if (include_controls) { b.add_resource("ple_hash_controls", controls); }
+        b.write_to(path, cfg_json);
+    };
+
+    const std::string valid_cfg =
+        R"({"architectures":["NInferTableOverride"],"model_type":"ninfer_table_override","override_kind":"ngram_table",)"
+        R"("target_architecture":"Qwen4MoeForCausalLM","target_model_type":"qwen4_moe_text",)"
+        R"("ple_layer_ids":[1],"ple_embed_dim":512,"ngram_size":3,"heads_per_ngram":8,)"
+        R"("split_ngram_parts":4,"ple_shard_shape":[64,32]})";
+
+    const TempArtifact q8_file{std::filesystem::temp_directory_path() /
+                               ("q4_ovr_q8_" + pid + ".ninfer")};
+    const TempArtifact bf16_file{std::filesystem::temp_directory_path() /
+                                 ("q4_ovr_bf16_" + pid + ".ninfer")};
+    const TempArtifact nf4_file{std::filesystem::temp_directory_path() /
+                                ("q4_ovr_nf4_" + pid + ".ninfer")};
+    write_companion(q8_file.path, QType::Q8_G32_FP16, QuantLayout::RowPagedG32_4K, valid_cfg,
+                    base_controls);
+    write_companion(bf16_file.path, QType::BF16, QuantLayout::Contiguous, valid_cfg, base_controls);
+    write_companion(nf4_file.path, QType::NF4_G16_E4M3FN, QuantLayout::RowPagedG16_4K, valid_cfg,
+                    base_controls);
+
+    // Companion override must NEVER be accepted as a base Qwen4 artifact.
+    {
+        artifact::Reader q8_reader(q8_file.path);
+        CHECK_FALSE(is_qwen4_artifact(q8_reader));
+    }
+
+    auto run_probe_step = [](model::ModelInstance& inst) -> float {
+        auto& backend      = inst.execution_backend();
+        const auto& desc   = inst.descriptor();
+        const auto& schema = desc.model_spec.context_schema;
+        model::StepCommand cmd{};
+        cmd.step_id = 1U;
+        cmd.mode    = model::StepMode::Prefill;
+        std::size_t cursor = 2U * schema.state_image.value().stride_bytes;
+        const auto pages =
+            (desc.effective_max_context_tokens + schema.block_tokens - 1U) / schema.block_tokens;
+        for (const auto& track : schema.paged_tracks) {
+            for (std::uint32_t pg = 0U; pg < pages; ++pg) {
+                cmd.context_patch.device_page_writes.push_back({
+                    .track_id     = track.track_id,
+                    .table_row    = 0U,
+                    .logical_page = pg,
+                    .offset       = context::PageOffset256::from_bytes(cursor),
+                });
+                cursor += track.stride_bytes;
+            }
+        }
+        model::SequenceStepWork w{};
+        w.request_id              = 1U;
+        w.seq_id                  = 1U;
+        w.kind                    = model::SequenceWorkKind::Prefill;
+        w.table_row               = 0U;
+        w.token_offset            = 0U;
+        w.token_count             = 6U;
+        w.input_tokens            = {5, 19, 37, 53, 71, 89};
+        w.ngram_history_ids       = {-1, -1};
+        w.zero_init_state         = true;
+        w.dst_state_offset        = 0U;
+        w.sample                  = true;
+        w.sampling.return_logprobs = true;
+        w.sampling.top_logprobs    = 1U;
+        cmd.work.push_back(std::move(w));
+        const auto out = run_backend_step_blocking(backend, cmd);
+        REQUIRE(out.size() == 1U);
+        REQUIRE(out[0].token_logprobs.size() == 1U);
+        CHECK(std::isfinite(out[0].token_logprobs[0].logprob));
+        return out[0].token_logprobs[0].logprob;
+    };
+
+    const DeviceContext probe_dev(0);
+    const bool is_uma = probe_dev.properties().memory_profile.shared_physical_memory;
+
+    // 2. Verify Q8_G32_FP16, BF16, and NF4 companion overrides across Device, Host (discrete), Disk.
+    struct FormatCase {
+        const std::filesystem::path* path;
+        const char* format_name;
+    };
+    const std::array<FormatCase, 3> fmt_cases{{
+        {&q8_file.path, "q8_g32_fp16"},
+        {&bf16_file.path, "bf16"},
+        {&nf4_file.path, "nf4_g16_e4m3fn"},
+    }};
+
+    for (const auto& fc : fmt_cases) {
+        CAPTURE(fc.format_name);
+        float device_lp             = 0.0F;
+        std::size_t device_w_bytes  = 0U;
+        std::size_t disk_w_bytes    = 0U;
+        for (const auto placement :
+             {model::NgramPlacement::Device, model::NgramPlacement::Host,
+              model::NgramPlacement::Disk}) {
+            CAPTURE(placement);
+            model::ModelLoadOptions opt{};
+            opt.artifact_path          = base_file.path.string();
+            opt.ngram_artifact_path    = fc.path->string();
+            opt.ngram_placement        = placement;
+            opt.max_batch_size         = 2U;
+            opt.max_prefill_tokens     = 64U;
+            opt.max_context_tokens     = 128U;
+            opt.enable_graph           = false;
+            opt.enable_vision          = false;
+            opt.memory.kv_cache_budget = std::size_t{64} << 20;
+
+            if (is_uma && placement == model::NgramPlacement::Host) {
+                CHECK_THROWS_AS((void)create_qwen4_instance(opt), std::invalid_argument);
+                continue;
+            }
+            auto inst        = create_qwen4_instance(opt);
+            const auto& desc = inst->descriptor();
+            CHECK(desc.ngram_format_name == fc.format_name);
+            CHECK(desc.ngram_artifact_path == fc.path->string());
+            CHECK(desc.ngram_table_bytes > 0U);
+            CHECK(desc.ngram_placement_name == model::ngram_placement_name(placement));
+
+            const float lp = run_probe_step(*inst);
+            if (placement == model::NgramPlacement::Device) {
+                device_lp      = lp;
+                device_w_bytes = desc.weight_arena_bytes;
+            } else {
+                CHECK(lp == doctest::Approx(device_lp).epsilon(1e-3F));
+                if (placement == model::NgramPlacement::Disk) {
+                    disk_w_bytes = desc.weight_arena_bytes;
+                }
+            }
+        }
+        CHECK(device_w_bytes > disk_w_bytes);
+    }
+
+    // 3. Verify all manifest / controls rejection cases fail fast.
+    auto expect_override_rejected = [&](const std::string& bad_cfg,
+                                        const std::vector<std::byte>& bad_ctrl,
+                                        bool inc_ctrl, bool extra_bind) {
+        const TempArtifact bad{std::filesystem::temp_directory_path() /
+                               ("q4_ovr_bad_" + pid + ".ninfer")};
+        write_companion(bad.path, QType::Q8_G32_FP16, QuantLayout::RowPagedG32_4K, bad_cfg,
+                        bad_ctrl, inc_ctrl, extra_bind);
+        model::ModelLoadOptions opt{};
+        opt.artifact_path          = base_file.path.string();
+        opt.ngram_artifact_path    = bad.path.string();
+        opt.ngram_placement        = model::NgramPlacement::Device;
+        opt.max_batch_size         = 2U;
+        opt.max_prefill_tokens     = 64U;
+        opt.max_context_tokens     = 128U;
+        opt.enable_graph           = false;
+        opt.enable_vision          = false;
+        opt.memory.kv_cache_budget = std::size_t{64} << 20;
+        CHECK_THROWS_AS((void)create_qwen4_instance(opt), artifact::ArtifactError);
+    };
+
+    auto mutate_cfg = [&](const std::string& from, const std::string& to) {
+        std::string out = valid_cfg;
+        const auto pos  = out.find(from);
+        REQUIRE(pos != std::string::npos);
+        out.replace(pos, from.size(), to);
+        return out;
+    };
+
+    // Wrong architecture / model_type / override_kind / target / shape / extra binding / controls.
+    expect_override_rejected(mutate_cfg("NInferTableOverride", "WrongOverride"), base_controls, true, false);
+    expect_override_rejected(mutate_cfg("ninfer_table_override", "wrong_type"), base_controls, true, false);
+    expect_override_rejected(mutate_cfg("ngram_table", "other_table"), base_controls, true, false);
+    expect_override_rejected(mutate_cfg("Qwen4MoeForCausalLM", "Qwen4ForCausalLM"), base_controls, true, false);
+    expect_override_rejected(mutate_cfg("qwen4_moe_text", "qwen4_exp_text"), base_controls, true, false);
+    expect_override_rejected(mutate_cfg("[64,32]", "[32,32]"), base_controls, true, false);
+    expect_override_rejected(valid_cfg, base_controls, true, true);
+    expect_override_rejected(valid_cfg, base_controls, false, false);
+    auto tampered_controls = base_controls;
+    tampered_controls[0] ^= std::byte{0x01};
+    expect_override_rejected(valid_cfg, tampered_controls, true, false);
+
+    // 4. Verify PP > 1 non-PLE-owner stage (stage 1) NEVER opens ngram_artifact_path.
+    {
+        auto plugin = std::make_shared<HeadStagePlugin>();
+        comm::CommBackendRegistry::instance().register_plugin(plugin);
+        model::ModelLoadOptions opt{};
+        opt.artifact_path          = base_file.path.string();
+        opt.ngram_artifact_path    = "/nonexistent/stage1-must-never-open.ninfer";
+        opt.ngram_placement        = model::NgramPlacement::Device;
+        opt.parallel.pp_size       = 2U;
+        opt.rank                   = 1U;
+        opt.comm_backend           = plugin->name();
+        opt.max_batch_size         = 2U;
+        opt.max_prefill_tokens     = 64U;
+        opt.max_context_tokens     = 128U;
+        opt.enable_graph           = false;
+        opt.enable_vision          = false;
+        opt.memory.kv_cache_budget = std::size_t{64} << 20;
+        opt.endpoint_exchange      = [](auto, auto size, auto, auto payload, auto) {
+            return std::vector<std::vector<std::byte>>(
+                size, std::vector<std::byte>(payload.begin(), payload.end()));
+        };
+        normalize_qwen4_parallel_config(opt.artifact_path, opt.parallel);
+        Qwen4InstanceState stage1(opt);
+        CHECK_FALSE(stage1.weights.owns_ple_layer);
+        CHECK(stage1.runtime_desc.ngram_format_name == "remote");
+        CHECK(stage1.runtime_desc.ngram_placement_name == "device");
+    }
 }

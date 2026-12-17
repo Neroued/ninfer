@@ -340,7 +340,8 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
                           const model::ExecutionTopology& topo, model::RankId rank,
                           std::int32_t device_id, const ExecutionView& upload_exec,
                           const Qwen4LoadOptions& opts, const ple::LookupParameters* ple_params,
-                          const artifact::MaterializeOptions& mat_opts) {
+                          const artifact::MaterializeOptions& mat_opts,
+                          const artifact::Reader* ngram_reader) {
     const auto& tc   = cfg.text;
     const auto& c    = topo.rank(rank);
     const auto range = resolve_stage_range(topo, c.pp.rank, tc.num_hidden_layers);
@@ -356,6 +357,18 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
     out.device_loader.load(reader, topo, rank, plan.device_specs, MemoryKind::Device, device_id,
                            &upload_exec, artifact::HostAccess::CpuOnly, mat_opts,
                            &plan.device_composites);
+
+    if (opts.load_device_ple && opts.ple_device_shards.owns_ple_layer) {
+        const artifact::Reader& effective_ngram_reader = ngram_reader ? *ngram_reader : reader;
+        const auto ple_plan =
+            build_ple_device_sharding_plan(effective_ngram_reader, cfg, opts);
+        if (!ple_plan.device_specs.empty()) {
+            out.ple_device_loader.load(effective_ngram_reader, topo, rank, ple_plan.device_specs,
+                                       MemoryKind::Device, device_id, &upload_exec,
+                                       artifact::HostAccess::CpuOnly, mat_opts,
+                                       &ple_plan.device_composites);
+        }
+    }
 
     if (opts.offload_moe_experts && !plan.host_expert_specs.empty()) {
         out.host_expert_loader.load(reader, topo, rank, plan.host_expert_specs, MemoryKind::Cpu, -1,
@@ -500,7 +513,7 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
                     const std::uint32_t s  = s_beg + idx;
                     const std::string skey = pp + "table/" + std::to_string(s);
                     const auto& meta       = ple_params->shards[s];
-                    const auto& parent     = out.device_loader.parent(skey);
+                    const auto& parent     = out.ple_device_loader.parent(skey);
 
                     Tensor lut_tensor{};
                     if (is_nf4) {

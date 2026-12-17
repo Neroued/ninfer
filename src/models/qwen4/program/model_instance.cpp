@@ -3,6 +3,7 @@
 #include "common/qwen/sampling_defaults.h"
 #include "qwen4/program/register.h"
 
+#include "ninfer/artifact/formats.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/log.h"
 #include "ninfer/core/transfer.h"
@@ -34,7 +35,16 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
     runtime_desc.model_spec.sampling_defaults = qwen::parse_qwen_sampling_defaults(
         weights.resources.generation_config_json, weights.resources.tokenizer_config_json);
-    runtime_desc.bind_ngram(model_cfg.text.ple ? 2U : 0U, config.ngram_placement);
+    if (!model_cfg.text.ple.has_value()) {
+        runtime_desc.bind_ngram(0U, model::NgramPlacement::Auto);
+    } else if (ple_params.has_value()) {
+        runtime_desc.bind_ngram(2U, config.ngram_placement,
+                                std::string(artifact::format_name(ple_params->format)),
+                                config.ngram_artifact_path, ple_params->total_table_bytes());
+    } else {
+        runtime_desc.bind_ngram(2U, config.ngram_placement, "remote", config.ngram_artifact_path,
+                                0U);
+    }
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
     runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
     if (config.enable_graph && !offload_moe) {

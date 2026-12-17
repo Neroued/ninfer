@@ -56,6 +56,7 @@ enum class ProposalHeadMode : std::uint8_t { Dedicated = 0, Main = 1 };
 // Model-agnostic load configuration passed from thin runtime assembly into L2 ModelRegistry.
 struct ModelLoadOptions {
     std::string artifact_path;
+    std::string ngram_artifact_path;
     std::string model_id;
     std::int32_t device_id             = 0;
     ParallelConfig parallel{};
@@ -132,6 +133,9 @@ struct ModelRuntimeDescriptor {
     std::string kv_quant_name           = "int8";
     std::string linear_state_dtype_name = "fp32";
     std::string ngram_placement_name      = "none";
+    std::string ngram_format_name         = "none";
+    std::string ngram_artifact_path{};
+    std::size_t ngram_table_bytes         = 0;
     std::string speculative_mode_name   = "none";
     std::string proposal_head_name      = "none";
     bool offload_moe_enabled            = false;
@@ -141,9 +145,21 @@ struct ModelRuntimeDescriptor {
     ModelTextResources text_resources;
 
     // All pipeline stages publish the agreed placement, including ranks without a local table.
-    void bind_ngram(std::uint32_t history_tokens, NgramPlacement placement) {
+    void bind_ngram(std::uint32_t history_tokens, NgramPlacement placement,
+                    std::string format_name = {}, std::string artifact_path = {},
+                    std::size_t table_bytes = 0) {
         model_spec.ngram_history_tokens = history_tokens;
-        ngram_placement_name = history_tokens ? model::ngram_placement_name(placement) : "none";
+        if (history_tokens == 0U) {
+            ngram_placement_name = "none";
+            ngram_format_name    = "none";
+            ngram_artifact_path.clear();
+            ngram_table_bytes = 0;
+        } else {
+            ngram_placement_name = model::ngram_placement_name(placement);
+            ngram_format_name    = format_name.empty() ? "unknown" : std::move(format_name);
+            ngram_artifact_path  = std::move(artifact_path);
+            ngram_table_bytes    = table_bytes;
+        }
     }
 };
 

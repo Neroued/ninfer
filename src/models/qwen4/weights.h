@@ -149,6 +149,7 @@ struct EmbeddedResources {
 
 struct Qwen4Weights {
     common::ParallelWeightLoader device_loader;
+    common::ParallelWeightLoader ple_device_loader;
     common::ParallelWeightLoader host_expert_loader;
 
     bool owns_embedding = false;
@@ -179,6 +180,8 @@ struct Qwen4Weights {
     [[nodiscard]] std::size_t device_weight_bytes() const noexcept {
         auto bytes = static_cast<std::size_t>(device_loader.stats().device_capacity_bytes) +
                      device_loader.aux_device_bytes() +
+                     static_cast<std::size_t>(ple_device_loader.stats().device_capacity_bytes) +
+                     ple_device_loader.aux_device_bytes() +
                      ple.nf4_luts_dev.size();
         for (const auto& buffer : expert_scales) bytes += buffer.size();
         return bytes;
@@ -198,6 +201,7 @@ load_weights(const artifact::Reader& reader, const Qwen4Config& cfg,
              const model::ExecutionTopology& topo, model::RankId rank, std::int32_t device_id,
              const ExecutionView& upload_exec, const Qwen4LoadOptions& opts = {},
              const ple::LookupParameters* ple_params      = nullptr,
-             const artifact::MaterializeOptions& mat_opts = {});
+             const artifact::MaterializeOptions& mat_opts = {},
+             const artifact::Reader* ngram_reader         = nullptr);
 
 } // namespace ninfer::models::qwen4

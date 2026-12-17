@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -111,6 +112,105 @@ std::size_t LookupParameters::range_table_bytes(std::uint32_t shard_begin,
     return sum;
 }
 
+std::size_t LookupParameters::aligned_range_table_bytes(std::uint32_t shard_begin,
+                                                        std::uint32_t shard_end) const noexcept {
+    const std::uint32_t hi =
+        std::min<std::uint32_t>(shard_end, static_cast<std::uint32_t>(shards.size()));
+    std::size_t cursor    = 0;
+    std::size_t max_align = 256U;
+    for (std::uint32_t s = shard_begin; s < hi; ++s) {
+        const auto& g          = shards[s].geometry;
+        const std::size_t aln  = std::max<std::size_t>(1U, static_cast<std::size_t>(g.alignment));
+        cursor                 = ((cursor + aln - 1U) / aln) * aln + static_cast<std::size_t>(g.bytes);
+        max_align              = std::max(max_align, aln);
+    }
+    if (cursor > 0U && max_align > 256U) { cursor += max_align - 1U; }
+    return cursor;
+}
+
+void validate_ngram_override_artifact(const artifact::Reader& base_reader,
+                                      const artifact::Reader& override_reader,
+                                      const TextConfig& text_cfg,
+                                      std::span<const std::byte> base_controls) {
+    using namespace artifact;
+    if (!text_cfg.ple.has_value()) {
+        throw ArtifactError("ple: base model has no PLE tables to override");
+    }
+    const auto& ple_cfg = *text_cfg.ple;
+    const auto& base_dir = base_reader.directory();
+    const auto& ovr_dir  = override_reader.directory();
+
+    const auto ovr_it = ovr_dir.components.find("text");
+    if (ovr_it == ovr_dir.components.end()) {
+        throw ArtifactError("n-gram table override artifact is missing 'text' component");
+    }
+    const auto& ovr_comp = ovr_it->second;
+    const auto ovr_cfg   = ovr_comp.config;
+
+    const auto archs = ovr_cfg.at("architectures");
+    if (!archs.is_array() || archs.size() != 1U ||
+        require_id(archs.at(0), "override architectures[0]") != "NInferTableOverride") {
+        throw ArtifactError(
+            "n-gram table override artifact must declare architectures=[\"NInferTableOverride\"]");
+    }
+    if (require_id(ovr_cfg.at("model_type"), "override model_type") != "ninfer_table_override") {
+        throw ArtifactError(
+            "n-gram table override artifact must declare model_type=\"ninfer_table_override\"");
+    }
+    if (require_id(ovr_cfg.at("override_kind"), "override_kind") != "ngram_table") {
+        throw ArtifactError(
+            "n-gram table override artifact must declare override_kind=\"ngram_table\"");
+    }
+
+    const auto base_cfg    = base_dir.component("text").config;
+    const auto base_arch   = require_id(base_cfg.at("architectures").at(0), "base architecture");
+    const auto base_type   = require_id(base_cfg.at("model_type"), "base model_type");
+    const auto target_arch = require_id(ovr_cfg.at("target_architecture"), "target_architecture");
+    const auto target_type = require_id(ovr_cfg.at("target_model_type"), "target_model_type");
+    if (target_arch != base_arch || target_type != base_type) {
+        throw ArtifactError("n-gram table override target (" + target_arch + "/" + target_type +
+                            ") does not match base model (" + base_arch + "/" + base_type + ")");
+    }
+
+    const auto layer_ids = ovr_cfg.at("ple_layer_ids");
+    if (!layer_ids.is_array() || layer_ids.size() != 1U ||
+        require_u64(layer_ids.at(0), "override ple_layer_ids[0]", false) != ple_cfg.layer) {
+        throw ArtifactError("n-gram table override ple_layer_ids does not match base model");
+    }
+    if (require_u64(ovr_cfg.at("ple_embed_dim"), "override ple_embed_dim", true) !=
+            ple_cfg.embedding ||
+        require_u64(ovr_cfg.at("ngram_size"), "override ngram_size", true) != ple_cfg.ngram_size ||
+        require_u64(ovr_cfg.at("heads_per_ngram"), "override heads_per_ngram", true) !=
+            ple_cfg.heads_per_ngram ||
+        require_u64(ovr_cfg.at("split_ngram_parts"), "override split_ngram_parts", true) !=
+            ple_cfg.shards) {
+        throw ArtifactError("n-gram table override PLE geometry does not match base model");
+    }
+
+    const auto shard_shape = ovr_cfg.at("ple_shard_shape");
+    if (!shard_shape.is_array() || shard_shape.size() != 2U ||
+        require_u64(shard_shape.at(0), "override ple_shard_shape[0]", true) !=
+            ple_cfg.rows_per_shard ||
+        require_u64(shard_shape.at(1), "override ple_shard_shape[1]", true) != ple_cfg.row_width) {
+        throw ArtifactError("n-gram table override ple_shard_shape does not match base model");
+    }
+
+    const std::string table_key = "text/layers/" + std::to_string(ple_cfg.layer) + "/ple/table";
+    if (ovr_dir.bindings.size() != 1U || !ovr_dir.bindings.contains(table_key)) {
+        throw ArtifactError("n-gram table override must bind only " + table_key);
+    }
+
+    const auto ctrl_it = ovr_comp.resources.find("ple_hash_controls");
+    if (ctrl_it == ovr_comp.resources.end()) {
+        throw ArtifactError("n-gram table override is missing resource ple_hash_controls");
+    }
+    const auto ovr_controls = override_reader.read_object(ctrl_it->second);
+    if (ovr_controls.size() != base_controls.size() ||
+        std::memcmp(ovr_controls.data(), base_controls.data(), base_controls.size()) != 0) {
+        throw ArtifactError("n-gram table override ple_hash_controls differs from base model");
+    }
+}
+
 LookupParameters load_lookup_parameters(const artifact::Reader& reader, const TextConfig& text_cfg,
                                         std::span<const std::byte> controls) {
     using namespace artifact;
@@ -159,6 +259,9 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader, const Te
         }
         if (width != ple_cfg.row_width) {
             throw ArtifactError("ple: shard width does not match config ple_shard_shape[1]");
+        }
+        if (ple_cfg.rows_per_shard > 0U && g.shape[0] != ple_cfg.rows_per_shard) {
+            throw ArtifactError("ple: shard row count does not match config ple_shard_shape[0]");
         }
 
         const auto next_cursor = checked_add(row_cursor, g.shape[0], "ple total rows");
@@ -277,7 +380,7 @@ PlePlacementDecision resolve_ple_placement(const LookupParameters& params,
                                            const PleNodeSharingInfo& node_sharing,
                                            const PlePlacementBudgetInput& budget) {
     const std::size_t dev_shards_bytes =
-        params.range_table_bytes(device_shards.shard_begin, device_shards.shard_end);
+        params.aligned_range_table_bytes(device_shards.shard_begin, device_shards.shard_end);
     const std::size_t dev_lut_bytes =
         (params.format == QType::NF4_G16_E4M3FN)
             ? align256(static_cast<std::size_t>(device_shards.local_shard_count()) *

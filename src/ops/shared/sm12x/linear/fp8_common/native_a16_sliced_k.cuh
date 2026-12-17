@@ -94,13 +94,14 @@ native_fp8_a16_sliced_k_body(const Input* __restrict__ x, const std::uint8_t* __
     constexpr bool fp32_input    = std::is_same_v<Input, float>;
     using Storage                = NativeFp8SlicedKStorage<S, Input, Scale>;
     constexpr int planes         = Storage::kPlanes;
-    constexpr bool row_consumer  = NativeFp8SlicedRowConsumer<Epilogue, Output, BT>::value;
     constexpr bool swizzled_rows = [] {
         if constexpr (requires { Epilogue::kSwizzleRowStorage; })
             return Epilogue::kSwizzleRowStorage;
         return false;
     }();
     using RowTile         = NativeFp8SlicedRowTile<S, swizzled_rows>;
+    constexpr bool row_consumer = NativeFp8SlicedRowConsumer<Epilogue, Output, BT>::value ||
+        requires { epilogue.template finish_rows<S>(output, RowTile{}, 0, 0, n, tokens); };
     const auto row_offset = [](int row, int token) { return RowTile::offset(row, token); };
     auto* code_shared     = raw;
     auto* activation      = reinterpret_cast<__nv_bfloat16*>(raw + Storage::kCodes);

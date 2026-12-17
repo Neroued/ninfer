@@ -329,9 +329,8 @@ __global__ void candidates_stage2_top1_lse_kernel(const std::int64_t* partials,
     }
 }
 
-// Single-pass threshold-pruned streaming Top-K (1 <= k <= 32) using pure-register bitonic
-// networks + CTA-wide monotonic threshold s_tau + 32-slot warp queue.
-// Expected surviving elements across entire 248K vocab is ~k * ln(groups) -> <= 1-2 sorts/warp!
+// Each warp keeps its own cutoff. A candidate below the local kth key
+// cannot enter the global top k. No shared threshold or atomic polling.
 __global__ void candidates_stage2_topk_kernel(const std::int64_t* partials,
                                               std::int64_t* __restrict__ out_keys,
                                               std::int32_t total_partials, std::int32_t tokens,
@@ -343,23 +342,18 @@ __global__ void candidates_stage2_topk_kernel(const std::int64_t* partials,
     const int tid        = static_cast<int>(threadIdx.x);
     const int warp       = tid >> 5;
     const int lane       = tid & 31;
-    const std::int64_t* src = partials + static_cast<std::int64_t>(t) * total_partials;
+    const int first = static_cast<int>(blockIdx.y) * kMergeKeys;
+    const auto* src = partials + static_cast<std::int64_t>(t) * total_partials + first;
+    if (gridDim.y > 1) { total_partials = min(total_partials - first, kMergeKeys); }
 
     __shared__ std::uint64_t s_q[kWarps][32];
     __shared__ std::uint64_t s_warp_top[kWarps][32];
-    __shared__ unsigned long long s_tau;
-    if (tid == 0) { s_tau = 0ULL; }
-    __syncthreads();
-
     std::uint64_t best_k    = 0ULL;
     std::uint64_t local_tau = 0ULL;
     int q_cnt               = 0;
 
     auto consume = [&](std::uint64_t c) {
-        const std::uint64_t shared_tau =
-            static_cast<std::uint64_t>(*static_cast<const volatile unsigned long long*>(&s_tau));
-        const std::uint64_t tau = (local_tau > shared_tau) ? local_tau : shared_tau;
-        const bool pass         = (c > tau);
+        const bool pass         = (c > local_tau);
         const unsigned mask     = __ballot_sync(0xffffffffU, pass);
         if (mask != 0U) {
             const int cnt  = __popc(mask);
@@ -374,9 +368,6 @@ __global__ void candidates_stage2_topk_kernel(const std::int64_t* partials,
                 const std::uint64_t batch = s_q[warp][lane];
                 best_k                    = warp_bitonic_merge_unsorted_32(best_k, batch, lane);
                 local_tau                 = __shfl_sync(0xffffffffU, best_k, eff_k - 1);
-                if (lane == 0 && local_tau > shared_tau) {
-                    atomicMax(&s_tau, static_cast<unsigned long long>(local_tau));
-                }
                 __syncwarp();
                 if (pass && rank >= rem) { s_q[warp][rank - rem] = c; }
                 q_cnt = cnt - rem;
@@ -397,13 +388,10 @@ __global__ void candidates_stage2_topk_kernel(const std::int64_t* partials,
         const std::uint64_t c2 = static_cast<std::uint64_t>(src[i2]);
         const std::uint64_t c3 =
             (i3 < total_partials) ? static_cast<std::uint64_t>(src[i3]) : 0ULL;
-        const std::uint64_t shared_tau =
-            static_cast<std::uint64_t>(*static_cast<const volatile unsigned long long*>(&s_tau));
-        const std::uint64_t tau = (local_tau > shared_tau) ? local_tau : shared_tau;
         const std::uint64_t mx01 = (c0 > c1) ? c0 : c1;
         const std::uint64_t mx23 = (c2 > c3) ? c2 : c3;
         const std::uint64_t mx   = (mx01 > mx23) ? mx01 : mx23;
-        if (__any_sync(0xffffffffU, mx > tau)) {
+        if (__any_sync(0xffffffffU, mx > local_tau)) {
             consume(c0);
             consume(c1);
             consume(c2);
@@ -433,7 +421,8 @@ __global__ void candidates_stage2_topk_kernel(const std::int64_t* partials,
             final_top = warp_bitonic_merge_sorted_desc_32(final_top, s_warp_top[w][lane], lane);
         }
         if (lane < eff_k) {
-            out_keys[static_cast<std::int64_t>(t) * eff_k + lane] =
+            const auto group = static_cast<std::int64_t>(t) * gridDim.y + blockIdx.y;
+            out_keys[group * eff_k + lane] =
                 static_cast<std::int64_t>(final_top);
         }
         if (lane == 0) { pdl::trigger_dependents(); }
@@ -443,7 +432,7 @@ __global__ void candidates_stage2_topk_kernel(const std::int64_t* partials,
 } // namespace
 
 void launch_candidates_stage2(const CandidateStageParams& cp,
-                                     const std::int64_t* partials, std::int64_t* out_keys,
+                                     std::int64_t* partials, std::int64_t* out_keys,
                                      std::int32_t tokens, cudaStream_t stream) {
     if (cp.groups <= 1) { return; }
     const dim3 grid(static_cast<unsigned>(tokens));
@@ -456,9 +445,20 @@ void launch_candidates_stage2(const CandidateStageParams& cp,
         CUDA_CHECK(pdl::launch_dependent(lcfg, candidates_stage2_top1_lse_kernel, partials,
                                          out_keys, cp.groups, tokens));
     } else {
+        int keys = cp.groups * cp.eff_k;
+        const int chunks = candidate_merge_chunks(cp.groups, cp.eff_k);
+        if (chunks > 1) {
+            auto* reduced = partials + static_cast<std::size_t>(tokens) * keys;
+            const dim3 chunk_grid(grid.x, static_cast<unsigned>(chunks));
+            const pdl::LaunchConfig cfg{chunk_grid, dim3(256), 0, stream};
+            CUDA_CHECK(pdl::launch_dependent(cfg, candidates_stage2_topk_kernel, partials, reduced,
+                                             keys, tokens, cp.eff_k));
+            partials = reduced;
+            keys = chunks * cp.eff_k;
+        }
         const pdl::LaunchConfig lcfg{grid, dim3(256), 0, stream};
         CUDA_CHECK(pdl::launch_dependent(lcfg, candidates_stage2_topk_kernel, partials, out_keys,
-                                         cp.groups * cp.eff_k, tokens, cp.eff_k));
+                                         keys, tokens, cp.eff_k));
     }
 }
 

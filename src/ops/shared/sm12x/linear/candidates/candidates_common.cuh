@@ -30,6 +30,16 @@ struct CandidateStageParams {
     std::int32_t groups                   = 0;
     std::int32_t eff_k                    = 1;
     std::uint8_t kind                     = 0; // CandidateKind
+
+    __device__ int id(int row) const {
+        if (row_to_global_ids) { return __ldg(row_to_global_ids + row); }
+        const int gid = token_begin + row;
+        return gid < token_domain ? gid : INT_MAX;
+    }
+
+    __device__ float add_bias(int row, float value) const {
+        return bias ? value + __bfloat162float(__ldg(bias + row)) : value;
+    }
 };
 
 template <int Capacity>
@@ -105,37 +115,28 @@ __device__ __forceinline__ void cswap_desc(std::uint64_t& a, std::uint64_t& b) {
     b = lo;
 }
 
-// Unified CTA-end epilogue for 128-row x Capacity score tiles.
-// Each warp independently reduces/sorts 128 scores for one token column using pure-register
-// bitonic networks (zero SMEM sort storage). When groups == 1, writes final out_keys directly.
-template <int Capacity>
-__device__ __forceinline__ void finish_candidates_tile(
-    const CandidatesEpilogueStorage<Capacity>& epi, const CandidateStageParams& cp,
+// A warp owns one token. Each lane contributes up to four rows. Short
+// panels pad unused lanes with the sentinel key before the warp reduction.
+template <int Rows, int Warps, class Score>
+__device__ __forceinline__ void select_candidates(
+    Score score, const CandidateStageParams& cp,
     std::int64_t* __restrict__ out_or_partials, int cta_row0, int group, int token_base,
     int col_count, int warp, int lane) {
     const bool direct = (cp.groups == 1);
-    for (int col = warp; col < col_count; col += 8) {
+    for (int col = warp; col < col_count; col += Warps) {
         const int global_tok = token_base + col;
-        std::uint64_t keys[4];
-        float vals[4];
-        bool valid_row[4];
+        constexpr int count = (Rows + 31) / 32;
+        std::uint64_t keys[count];
+        float vals[count];
+        bool valid_row[count];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int local_row = lane * 4 + i;
+        for (int i = 0; i < count; ++i) {
+            const int local_row = lane * count + i;
             const int row       = cta_row0 + local_row;
-            bool ok             = (row < cp.rows);
-            std::int32_t gid    = INT_MAX;
-            if (ok) {
-                gid = cp.row_to_global_ids ? __ldg(cp.row_to_global_ids + row)
-                                           : (cp.token_begin + row);
-                if ((!cp.row_to_global_ids && gid >= cp.token_domain) || gid == INT_MAX) {
-                    ok = false;
-                }
-            }
-            valid_row[i] = ok;
-            if (ok) {
-                float s = epi.scores[local_row][col];
-                if (cp.bias) { s += __bfloat162float(__ldg(cp.bias + row)); }
+            const auto gid = local_row < Rows && row < cp.rows ? cp.id(row) : INT_MAX;
+            valid_row[i] = gid != INT_MAX;
+            if (valid_row[i]) {
+                const float s = cp.add_bias(row, score(local_row, col));
                 vals[i] = s;
                 keys[i] = common::score_id_order_key(s, gid);
             } else {
@@ -146,9 +147,8 @@ __device__ __forceinline__ void finish_candidates_tile(
 
         if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
             std::uint64_t best = keys[0];
-            if (keys[1] > best) { best = keys[1]; }
-            if (keys[2] > best) { best = keys[2]; }
-            if (keys[3] > best) { best = keys[3]; }
+#pragma unroll
+            for (int i = 1; i < count; ++i) { if (keys[i] > best) { best = keys[i]; } }
             best = warp_reduce_max_u64(best);
             if (lane == 0) {
                 const std::int64_t dst =
@@ -158,9 +158,8 @@ __device__ __forceinline__ void finish_candidates_tile(
             }
         } else if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1WithLse)) {
             std::uint64_t best = keys[0];
-            if (keys[1] > best) { best = keys[1]; }
-            if (keys[2] > best) { best = keys[2]; }
-            if (keys[3] > best) { best = keys[3]; }
+#pragma unroll
+            for (int i = 1; i < count; ++i) { if (keys[i] > best) { best = keys[i]; } }
             best = warp_reduce_max_u64(best);
             const double max_score =
                 (best == 0ULL) ? -CUDART_INF
@@ -168,7 +167,7 @@ __device__ __forceinline__ void finish_candidates_tile(
             double sum = 0.0;
             if (!isinf(max_score)) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < count; ++i) {
                     if (valid_row[i]) {
                         const double dv = static_cast<double>(vals[i]);
                         if (!isnan(dv)) { sum += exp(dv - max_score); }
@@ -191,16 +190,25 @@ __device__ __forceinline__ void finish_candidates_tile(
                 }
             }
         } else {
-            // Pure-register 128 -> Top-K (1 <= eff_k <= 32) bitonic reduction with early pruning.
-            cswap_desc(keys[0], keys[1]);
-            cswap_desc(keys[2], keys[3]);
-            cswap_desc(keys[0], keys[2]);
-            cswap_desc(keys[1], keys[3]);
-            cswap_desc(keys[1], keys[2]);
+            if constexpr (Rows == 16) {
+                // No selection needed if the merge will see the entire panel.
+                if (!direct && cp.eff_k == Rows) {
+                    const auto dst = (static_cast<std::int64_t>(global_tok) * cp.groups + group) * Rows;
+                    if (lane < Rows) { out_or_partials[dst + lane] = static_cast<std::int64_t>(keys[0]); }
+                    continue;
+                }
+            }
+            if constexpr (count >= 2) { cswap_desc(keys[0], keys[1]); }
+            if constexpr (count == 4) {
+                cswap_desc(keys[2], keys[3]);
+                cswap_desc(keys[0], keys[2]);
+                cswap_desc(keys[1], keys[3]);
+                cswap_desc(keys[1], keys[2]);
+            }
 
             std::uint64_t top32 = warp_bitonic_sort_32<false>(keys[0], lane);
 #pragma unroll
-            for (int i = 1; i < 4; ++i) {
+            for (int i = 1; i < count; ++i) {
                 const std::uint64_t tau = __shfl_sync(0xffffffffU, top32, cp.eff_k - 1);
                 if (__any_sync(0xffffffffU, keys[i] > tau)) {
                     top32 = warp_bitonic_merge_unsorted_32(top32, keys[i], lane);
@@ -218,9 +226,18 @@ __device__ __forceinline__ void finish_candidates_tile(
     pdl::trigger_dependents();
 }
 
+template <int Capacity>
+__device__ __forceinline__ void finish_candidates_tile(
+    const CandidatesEpilogueStorage<Capacity>& epi, const CandidateStageParams& cp,
+    std::int64_t* out, int row0, int group, int token0, int cols, int warp, int lane) {
+    select_candidates<kFusedCandidatesBlockRows, 8>(
+        [&](int r, int t) { return epi.scores[r][t]; }, cp, out, row0, group, token0, cols, warp, lane);
+}
+
 inline CandidateStageParams make_candidate_stage_params(std::int32_t rows,
                                                         const __nv_bfloat16* bias,
-                                                        const CandidateSpec& spec) {
+                                                        const CandidateSpec& spec,
+                                                        int panel_rows = kFusedCandidatesBlockRows) {
     const std::int32_t domain =
         spec.token_domain == 0 ? (spec.token_begin + rows) : spec.token_domain;
     const auto* id_map =
@@ -232,14 +249,14 @@ inline CandidateStageParams make_candidate_stage_params(std::int32_t rows,
         .rows              = rows,
         .token_begin       = spec.token_begin,
         .token_domain      = domain,
-        .groups            = common::div_up(rows, kFusedCandidatesBlockRows),
+        .groups            = common::div_up(rows, panel_rows),
         .eff_k             = (spec.kind == CandidateKind::TopK) ? spec.k : 1,
         .kind              = static_cast<std::uint8_t>(spec.kind),
     };
 }
 
 void launch_candidates_stage2(const CandidateStageParams& cp,
-                              const std::int64_t* partials, std::int64_t* out_keys,
+                              std::int64_t* partials, std::int64_t* out_keys,
                               std::int32_t tokens, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x::candidates

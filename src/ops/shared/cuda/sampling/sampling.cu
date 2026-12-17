@@ -2404,15 +2404,16 @@ std::size_t path_transition_bytes(int min_steps, int max_steps, int min_batch, i
 
 // One warp per successor. The first eight warps also build the common
 // hidden/predecessor product, one feature per thread.
-template <bool Gathered, bool Q8>
+template <bool Gathered, bool Q8, bool Single>
 __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_kernel(
     const unsigned long long* __restrict__ keys, const int* __restrict__ in_ids,
     const float* __restrict__ in_unary, const __nv_bfloat16* __restrict__ hidden,
     const int* __restrict__ anchors, PathCodebook pred_cb, PathCodebook succ_cb,
     const int* __restrict__ base_positions, const SamplingConfig* __restrict__ configs,
     int* __restrict__ merged_ids, int* __restrict__ drafts, float* __restrict__ proposal_q,
-    float* __restrict__ confidence, const int* __restrict__ live_rows, int steps, int batch,
+    float* __restrict__ confidence, const int* __restrict__ live_rows, int step_count, int batch,
     int ranks) {
+    const int steps = Single ? 1 : step_count;
     const int row  = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2448,7 +2449,9 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
     // Positions are independent of predecessor choices. Warp zero draws
     // the next 32 uniforms together and selects the current one by lane.
     float random = 0.0F;
-    if (tid == 0) { pred_token = anchor_tok; }
+    if constexpr (!Single) {
+        if (tid == 0) { pred_token = anchor_tok; }
+    }
 
 #pragma unroll 1
     for (int s = 0; s < steps; ++s) {
@@ -2485,8 +2488,8 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
         const float un_val = (lane == 0) ? un_ptr[warp] : 0.0F;
 
         // The gathered merge already synchronized the previous step.
-        if constexpr (!Gathered) { __syncthreads(); }
-        const int pred = pred_token;
+        if constexpr (!Gathered && !Single) { __syncthreads(); }
+        const int pred = Single ? anchor_tok : pred_token;
         if (pred < 0) {
             if (tid < kPathCands) { proposal_q[col * kPathCands + tid] = 0.0F; }
             if (tid == 0) {
@@ -2550,7 +2553,7 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
             const int chosen  = __shfl_sync(0xffffffffU, rank_token, sel & (kPathCands - 1));
             if (lane == 0) {
                 drafts[col] = sel >= 0 ? chosen : 0;
-                pred_token  = sel >= 0 ? chosen : -1;
+                if constexpr (!Single) { pred_token = sel >= 0 ? chosen : -1; }
             }
         }
     }
@@ -2998,9 +3001,18 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
         const bool use_walk =
             bytes == 0 || (sm_count == 48 ? batch > lattice_limit : batch * 2 >= sm_count);
         if (use_walk) {
-            candidate_selector_walk_kernel<Gathered, Q8><<<batch, kPathCands * 32, 0, stream>>>(
-                packed, ids, unary, hidden, anchor, pred, succ, positions, configs, merged, tokens,
-                q, conf, live, steps, batch, ranks);
+            auto walk = [&]<bool Single>() {
+                candidate_selector_walk_kernel<Gathered, Q8, Single>
+                    <<<batch, kPathCands * 32, 0, stream>>>(
+                        packed, ids, unary, hidden, anchor, pred, succ, positions, configs, merged,
+                        tokens, q, conf, live, steps, batch, ranks);
+            };
+            // Direct one-step proposals have no cross-warp predecessor dependency.
+            if (!Gathered && steps == 1) {
+                walk.template operator()<true>();
+            } else {
+                walk.template operator()<false>();
+            }
             return;
         }
         auto scope = workspace.scope();

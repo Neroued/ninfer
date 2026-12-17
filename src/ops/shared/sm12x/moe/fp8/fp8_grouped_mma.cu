@@ -347,7 +347,7 @@ fp8_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
     const int lane     = tid & 31;
     const int warp_m   = warp & 3;
     const int warp_n   = (TileN >= 64) ? (warp >> 2) : 0;
-    const int num_jobs = grp.meta[0];
+    const int num_jobs = grp.select_jobs();
     const int r_tiles  = (intermediate + 63) / 64;
     const int total    = num_jobs * r_tiles;
     const int mid_grps = intermediate >> 6;
@@ -456,7 +456,7 @@ fp8_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
     const int lane     = tid & 31;
     const int warp_m   = warp & 3;
     const int warp_n   = (TileN >= 64) ? (warp >> 2) : 0;
-    const int num_jobs = grp.meta[0];
+    const int num_jobs = grp.select_jobs();
     const int r_tiles  = (hidden + 127) / 128;
     const int total    = num_jobs * r_tiles;
 
@@ -752,7 +752,7 @@ mxfp8_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
     const int lane     = tid & 31;
     const int warp_m   = warp & 3;
     const int warp_n   = (TileN >= 64) ? (warp >> 2) : 0;
-    const int num_jobs = grp.meta[0];
+    const int num_jobs = grp.select_jobs();
     const int r_tiles  = (intermediate + 63) / 64;
     const int total    = num_jobs * r_tiles;
     const int mid_grps = intermediate >> 5;
@@ -850,7 +850,7 @@ mxfp8_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
     const int lane     = tid & 31;
     const int warp_m   = warp & 3;
     const int warp_n   = (TileN >= 64) ? (warp >> 2) : 0;
-    const int num_jobs = grp.meta[0];
+    const int num_jobs = grp.select_jobs();
     const int r_tiles  = (hidden + 127) / 128;
     const int total    = num_jobs * r_tiles;
 
@@ -1236,7 +1236,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
                             const Fp8MoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
-                            int tile_n, bool use_atomic, int dev, cudaStream_t stream) {
+                            int tile_n, bool compact_sm_schedule, bool use_atomic, int dev, cudaStream_t stream) {
     const std::int32_t H    = spec.ffn.hidden;
     const std::int32_t I    = spec.ffn.intermediate;
     const std::int32_t K    = spec.top_k;
@@ -1245,9 +1245,10 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
     const Fp8ScaleMode dn_m = fp8_scale_mode_from_qtype(spec.ffn.down_qtype);
     const bool is_mxfp8     = (gu_m == Fp8ScaleMode::Mxfp8);
 
-    const bool use_tma   = can_use_fp8_tma_grouped(spec, experts.bank, tokens, use_atomic);
+    const bool dynamic = compact_sm_schedule && !is_mxfp8;
+    const bool use_tma = can_use_fp8_tma_grouped(spec, experts.bank, tokens, use_atomic, dynamic);
     const int eff_tile_n = use_tma ? 128 : ((tile_n >= 128) ? 128 : (tile_n >= 64 ? 64 : (tile_n >= 32 ? 32 : (tile_n >= 16 ? 16 : 8))));
-    launch_moe_grouping(route_ids, route_weights, tokens, E, K, eff_tile_n, subset, validity,
+    launch_moe_grouping(route_ids, route_weights, tokens, E, K, dynamic ? 0 : eff_tile_n, subset, validity,
                         hit_counter, scratch.grp, stream);
 
     const std::uint8_t* in_codes = preq_codes;
@@ -1265,70 +1266,84 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
         launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
     }
 
-    const int max_jobs = std::min(tokens * K, (tokens * K) / eff_tile_n + E);
-    const int block_cap = std::max(sm_count * std::max(grouped_waves_per_sm, 1), 64);
-    const int gu_blocks = std::min(max_jobs * ((I + 63) / 64), block_cap);
-    const int dn_blocks = std::min(max_jobs * ((H + 127) / 128), block_cap);
+    if (dynamic) { launch_expert_tiles(scratch.grp, E, kQuantTiles, stream); }
+    for_each_quant_tile(
+        scratch.grp, tokens, eff_tile_n, dynamic, [&](GroupedRoutingBuffers grp, int width) {
+            if (use_tma && width == 128) return;
+            const int max_jobs  = std::min(tokens * K, (tokens * K) / width + E);
+            const int block_cap = sm_count * (dynamic ? 6 : grouped_waves_per_sm);
+            const int gu_blocks = std::min(max_jobs * ((I + 63) / 64), block_cap);
+            const int dn_blocks = std::min(max_jobs * ((H + 127) / 128), block_cap);
 
+            if (is_mxfp8) {
+                dispatch_tile_n(width, [&]<int TN>() {
+                    dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
+                        using ActT         = decltype(act);
+                        constexpr auto kGu = mxfp8_grouped_gate_up_mma_kernel<TN, ActT>;
+                        const int smem =
+                            common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kGu, true>(dev);
+                        kGu<<<std::max(gu_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
+                            in_codes, static_cast<const std::uint8_t*>(in_scales),
+                            experts.bank.gate_up, grp, act, scratch.mid_codes,
+                            static_cast<std::uint8_t*>(scratch.mid_scales), H, I);
+                    });
+                    CUDA_CHECK(cudaGetLastError());
+
+                    if (use_atomic) {
+                        constexpr auto kDn = mxfp8_grouped_down_mma_kernel<TN, true>;
+                        const int smem =
+                            common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>(dev);
+                        kDn<<<std::max(dn_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
+                            scratch.mid_codes, static_cast<const std::uint8_t*>(scratch.mid_scales),
+                            experts.bank.down, grp, scratch.routed_sum, H, I);
+                    } else {
+                        constexpr auto kDn = mxfp8_grouped_down_mma_kernel<TN, false>;
+                        const int smem =
+                            common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>(dev);
+                        kDn<<<std::max(dn_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
+                            scratch.mid_codes, static_cast<const std::uint8_t*>(scratch.mid_scales),
+                            experts.bank.down, grp, scratch.contributions, H, I);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                });
+            } else {
+                dispatch_tile_n(width, [&]<int TN>() {
+                    dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
+                        using ActT         = decltype(act);
+                        constexpr auto kGu = fp8_grouped_gate_up_mma_kernel<TN, ActT>;
+                        const int smem =
+                            common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kGu, true>(dev);
+                        kGu<<<std::max(gu_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
+                            in_codes, static_cast<const float*>(in_scales), in_group_k,
+                            experts.bank.gate_up, gu_m, grp, act, scratch.mid_codes,
+                            static_cast<float*>(scratch.mid_scales), H, I);
+                    });
+                    CUDA_CHECK(cudaGetLastError());
+
+                    if (use_atomic) {
+                        constexpr auto kDn = fp8_grouped_down_mma_kernel<TN, true>;
+                        const int smem =
+                            common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>(dev);
+                        kDn<<<std::max(dn_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
+                            scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
+                            experts.bank.down, dn_m, grp, scratch.routed_sum, H, I);
+                    } else {
+                        constexpr auto kDn = fp8_grouped_down_mma_kernel<TN, false>;
+                        const int smem =
+                            common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>(dev);
+                        kDn<<<std::max(dn_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
+                            scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
+                            experts.bank.down, dn_m, grp, scratch.contributions, H, I);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                });
+            }
+        });
     if (use_tma) {
+        auto dense = scratch;
+        if (dynamic) { dense.grp.bucket = kDenseBucket; }
         launch_fp8_tma_grouped_pair(in_codes, in_scales, in_group_k, tokens, spec, experts.bank,
-                                    scratch, dev, stream);
-    } else if (is_mxfp8) {
-        dispatch_tile_n(eff_tile_n, [&]<int TN>() {
-            dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
-                using ActT = decltype(act);
-                constexpr auto kGu = mxfp8_grouped_gate_up_mma_kernel<TN, ActT>;
-                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kGu, true>(dev);
-                kGu<<<std::max(gu_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
-                    in_codes, static_cast<const std::uint8_t*>(in_scales), experts.bank.gate_up,
-                    scratch.grp, act, scratch.mid_codes,
-                    static_cast<std::uint8_t*>(scratch.mid_scales), H, I);
-            });
-            CUDA_CHECK(cudaGetLastError());
-
-            if (use_atomic) {
-                constexpr auto kDn = mxfp8_grouped_down_mma_kernel<TN, true>;
-                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>(dev);
-                kDn<<<std::max(dn_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
-                    scratch.mid_codes, static_cast<const std::uint8_t*>(scratch.mid_scales),
-                    experts.bank.down, scratch.grp, scratch.routed_sum, H, I);
-            } else {
-                constexpr auto kDn = mxfp8_grouped_down_mma_kernel<TN, false>;
-                const int smem = common::prepare_shared<sizeof(Mxfp8MmaSmem<TN>), kDn, true>(dev);
-                kDn<<<std::max(dn_blocks, 1), Mxfp8MmaSmem<TN>::kThreads, smem, stream>>>(
-                    scratch.mid_codes, static_cast<const std::uint8_t*>(scratch.mid_scales),
-                    experts.bank.down, scratch.grp, scratch.contributions, H, I);
-            }
-            CUDA_CHECK(cudaGetLastError());
-        });
-    } else {
-        dispatch_tile_n(eff_tile_n, [&]<int TN>() {
-            dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
-                using ActT = decltype(act);
-                constexpr auto kGu = fp8_grouped_gate_up_mma_kernel<TN, ActT>;
-                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kGu, true>(dev);
-                kGu<<<std::max(gu_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
-                    in_codes, static_cast<const float*>(in_scales), in_group_k,
-                    experts.bank.gate_up, gu_m, scratch.grp, act, scratch.mid_codes,
-                    static_cast<float*>(scratch.mid_scales), H, I);
-            });
-            CUDA_CHECK(cudaGetLastError());
-
-            if (use_atomic) {
-                constexpr auto kDn = fp8_grouped_down_mma_kernel<TN, true>;
-                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>(dev);
-                kDn<<<std::max(dn_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
-                    scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
-                    experts.bank.down, dn_m, scratch.grp, scratch.routed_sum, H, I);
-            } else {
-                constexpr auto kDn = fp8_grouped_down_mma_kernel<TN, false>;
-                const int smem = common::prepare_shared<sizeof(Fp8MmaSmem<TN>), kDn, true>(dev);
-                kDn<<<std::max(dn_blocks, 1), Fp8MmaSmem<TN>::kThreads, smem, stream>>>(
-                    scratch.mid_codes, static_cast<const float*>(scratch.mid_scales),
-                    experts.bank.down, dn_m, scratch.grp, scratch.contributions, H, I);
-            }
-            CUDA_CHECK(cudaGetLastError());
-        });
+                                    dense, dev, stream);
     }
 
     if (use_atomic) {

@@ -17,7 +17,7 @@ inline constexpr MoeTargetPolicy kTargetMoePolicy{
     .large_t_thresh            = 256,
     .grouped_waves_per_sm      = 32,
     .enable_decode_pdl         = false,
-    .nvfp4_tma_min_avg_load    = 0,
+    .nvfp4_tma_min_avg_load    = 1,
     .compact_sm_schedule       = true,
 };
 

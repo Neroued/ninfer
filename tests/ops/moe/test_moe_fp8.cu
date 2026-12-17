@@ -62,10 +62,12 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
 
     std::vector<std::int32_t> h_ids(static_cast<std::size_t>(T) * K);
     std::vector<float> h_wts(static_cast<std::size_t>(T) * K);
+    // A stride coprime to E visits distinct experts throughout each top-K row.
+    const int expert_stride = E % 3 == 0 ? 1 : 3;
     for (std::int32_t t = 0; t < T; ++t) {
         float sum = 0.0F;
         for (std::int32_t j = 0; j < K; ++j) {
-            h_ids[t * K + j] = (t * 5 + j * 3) % E;
+            h_ids[t * K + j] = (t * 5 + j * expert_stride) % E;
             h_wts[t * K + j] = 0.15F + 0.1F * static_cast<float>((t + j) % 5);
             sum += h_wts[t * K + j];
         }
@@ -286,6 +288,9 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
     run_fp8_case(ctx, 256, 128, 8, 2, 1, QType::FP8_E4M3FN_BLOCK128X128_BF16,
                  QuantLayout::BlockScaleM128K128, {MoeActivationKind::SwiGlu},
                  ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, true, false, false, 101);
+    run_fp8_case(ctx, 256, 128, 2, 2, 2, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                 QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+                 ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false, true, 104);
     run_fp8_case(ctx, 256, 128, 8, 2, 24, QType::FP8_E4M3FN_BLOCK128X128_BF16,
                  QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 7.0F},
                  ExpertSubsetKind::MaskOnes, MoeEpilogue::AddResidual, DType::BF16, true, false,
@@ -392,7 +397,7 @@ TEST_CASE("FP8 activation policies preserve A16 for either projection in shared 
     spec.routing = {H, 1, 1};
     spec.routed = {{H, I, qt, qt, layout, layout}, 1, 1};
     spec.shared = {SharedExpertKind::Unscaled, spec.routed.ffn};
-    for (int T : {1, 64}) {
+    for (int T : {1, 9, 24, 64}) {
         std::vector<std::uint16_t> hx(T * H), got(T * H);
         for (std::size_t i = 0; i < hx.size(); ++i) {
             hx[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, 813, -0.7F, 0.7F));

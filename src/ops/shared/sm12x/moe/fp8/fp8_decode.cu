@@ -602,8 +602,86 @@ void dispatch_fp8_mode(Fp8ScaleMode m, Fn&& fn) {
     }
 }
 
+// Distinct route IDs imply at most two columns per expert for two tokens.
+// A warp streams each 128-element weight block once for both columns.
+template <bool Gate, class Act>
+__global__ __launch_bounds__(128) void fp8_pair(const __nv_bfloat16* x, ExpertMatrixDeviceView bank,
+                                                GroupedRoutingBuffers grp, Act act, float* mid,
+                                                float* sum, int h, int i) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int k     = Gate ? h : i;
+    const int tiles = Gate ? i / 4 : h / 8;
+    for (int task = blockIdx.x; task < grp.meta[0] * tiles; task += gridDim.x) {
+        const int job = task / tiles, row = (task % tiles * 4 + warp) * (Gate ? 1 : 2);
+        const int start = grp.job_starts[job], count = grp.job_counts[job];
+        const auto w = resolve_expert_matrix(bank, grp.job_experts[job]);
+        float acc[2][2]{};
+        if (w.valid) {
+#pragma unroll 4
+            for (int b = 0; b < k / 128; ++b) {
+                const int col = b * 128 + lane * 4;
+                float4 input[2];
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    if (t >= count) continue;
+                    if constexpr (Gate) {
+                        const auto bits = common::load_vec<uint2>(
+                            x + std::int64_t(grp.sorted_tokens[start + t]) * h + col);
+                        auto a   = common::bf16x2_bits_to_float2(bits.x),
+                             z   = common::bf16x2_bits_to_float2(bits.y);
+                        input[t] = make_float4(a.x, a.y, z.x, z.y);
+                    } else {
+                        input[t] =
+                            common::load_vec<float4>(mid + std::int64_t(start + t) * i + col);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int feature = row + r * (Gate ? i : 1);
+                    const auto packed = ld_cg_u32(w.codes + std::int64_t(feature) * k + col);
+                    const float scale =
+                        load_fp8_scale_g16<Fp8ScaleMode::Block128Bf16>(w.scales, feature, b * 8, k);
+#pragma unroll
+                    for (int t = 0; t < 2; ++t)
+                        if (t < count)
+                            acc[r][t] = fmaf(dot4_fp8_f32_f4(packed, input[t]), scale, acc[r][t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            if (t >= count) continue;
+            const float a = common::warp_reduce_sum(acc[0][t]),
+                        b = common::warp_reduce_sum(acc[1][t]);
+            if (!lane) {
+                if constexpr (Gate)
+                    mid[std::int64_t(start + t) * i + row] = act(a, b);
+                else {
+                    auto* dst         = sum + std::int64_t(grp.sorted_tokens[start + t]) * h + row;
+                    const float coeff = grp.sorted_weights[start + t];
+                    atomicAdd(dst, coeff * a);
+                    atomicAdd(dst + 1, coeff * b);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
+void launch_fp8_pair(const __nv_bfloat16* x, const RoutedMoeSpec& spec,
+                     const ExpertBankDeviceView& bank, GroupedRoutingBuffers grp, float* mid,
+                     float* sum, int sms, cudaStream_t stream) {
+    const int h = spec.ffn.hidden, i = spec.ffn.intermediate;
+    launch_zero_fp32_buffer(sum, 2ULL * h, stream);
+    dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
+        fp8_pair<true><<<8 * sms, 128, 0, stream>>>(x, bank.gate_up, grp, act, mid, sum, h, i);
+    });
+    CUDA_CHECK(cudaGetLastError());
+    fp8_pair<false>
+        <<<6 * sms, 128, 0, stream>>>(nullptr, bank.down, grp, SwiGluAct{}, mid, sum, h, i);
+    CUDA_CHECK(cudaGetLastError());
+}
 void launch_fp8_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                               const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                               const std::int32_t* route_ids, const float* route_weights,

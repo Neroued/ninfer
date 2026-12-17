@@ -79,7 +79,7 @@ __global__ void scan_and_build_jobs_kernel(const std::int32_t* __restrict__ coun
     for (int base = 0; base < experts; base += kThreads) {
         const int e          = base + tid;
         const std::int32_t c = (e < experts) ? counts[e] : 0;
-        const std::int32_t j = (c > 0) ? ((c + tile_n - 1) / tile_n) : 0;
+        const std::int32_t j = (tile_n > 0) ? ((c + tile_n - 1) / tile_n) : 0;
 
         // Intra-warp inclusive scan
         std::int32_t wc = c;
@@ -181,7 +181,10 @@ __global__ void scatter_routes_kernel(const std::int32_t* __restrict__ route_ids
             if (assign_to_packed) { assign_to_packed[a] = -1; }
             continue;
         }
-        const std::int32_t pos = offsets[e] + atomicAdd(&cursors[e], 1);
+        // Route IDs are distinct within a token. An expert covering the
+        // entire live prefix can use token order directly, even in a skewed batch.
+        const int rank = offsets[e+1] - offsets[e] == live ? t : atomicAdd(&cursors[e], 1);
+        const std::int32_t pos = offsets[e] + rank;
         sorted_assign[pos]     = a;
         sorted_tokens[pos]     = t;
         sorted_weights[pos]    = route_weights[a];
@@ -257,7 +260,7 @@ __global__ void moe_group_single_block_kernel(
     for (int base = 0; base < experts; base += kThreads) {
         const int e          = base + tid;
         const std::int32_t c = (e < experts) ? s_counts[e] : 0;
-        const std::int32_t j = (c > 0) ? ((c + tile_n - 1) / tile_n) : 0;
+        const std::int32_t j = (tile_n > 0) ? ((c + tile_n - 1) / tile_n) : 0;
 
         std::int32_t wc = c;
         std::int32_t wj = j;
@@ -341,7 +344,7 @@ __global__ void moe_group_single_block_kernel(
         const std::int32_t rk = s_ranks[a];
         if (rk >= 0) {
             const std::int32_t e    = route_ids[a];
-            const std::int32_t pos  = s_offsets[e] + rk;
+            const std::int32_t pos  = s_offsets[e] + (s_counts[e] == live ? a / top_k : rk);
             buf.sorted_assign[pos]  = a;
             buf.sorted_tokens[pos]  = a / top_k;
             buf.sorted_weights[pos] = route_weights[a];
@@ -352,7 +355,65 @@ __global__ void moe_group_single_block_kernel(
     }
 }
 
+// A short group fits a single job. All other jobs cover at least
+// eight assignments except for the final tile of each expert, so the
+// existing E + floor(A/8) job capacity suffices even for mixed loads.
+__global__ void partition_expert_tiles(GroupedRoutingBuffers buf, int experts,
+                                       ExpertTiles tiles, bool column_major) {
+    // A short, balanced population benefits from retaining adjacent
+    // jobs for the same weights. No regrouping is needed in that case.
+    if (column_major && buf.meta[3] <= 512 && buf.meta[2] > 16) { return; }
+    constexpr int buckets = ExpertTiles::count;
+    __shared__ int size[buckets], cursor[buckets], rounds;
+    const int tid = threadIdx.x;
+    if (tid < buckets) { size[tid] = 0; }
+    if (tid == 0) { rounds = 1; }
+    __syncthreads();
+    for (int e = tid; e < experts; e += blockDim.x) {
+        const int n = buf.counts[e];
+        if (!n) { continue; }
+        int b = 0;
+#pragma unroll
+        for (int i = 0; i < buckets - 1; ++i) { b += n > tiles.upper[i]; }
+        const int jobs = (n + tiles.columns[b] - 1) / tiles.columns[b];
+        buf.cursors[e] = b;
+        atomicAdd(&size[b], jobs);
+        if (column_major) { atomicMax(&rounds, jobs); }
+    }
+    __syncthreads();
+    if (tid < buckets) {
+        int start = 0;
+        for (int i = 0; i < tid; ++i) { start += size[i]; }
+        cursor[tid]           = start;
+        buf.meta[4 + 2 * tid] = start;
+        buf.meta[5 + 2 * tid] = size[tid];
+    }
+    for (int round = 0; round < rounds; ++round) {
+        __syncthreads();
+        for (int e = tid; e < experts; e += blockDim.x) {
+            const int n = buf.counts[e];
+            if (!n) { continue; }
+            const int b = buf.cursors[e], width = tiles.columns[b];
+            if (round * width >= n) { continue; }
+            const int jobs = column_major ? 1 : (n + width - 1) / width;
+            int j          = atomicAdd(&cursor[b], jobs);
+            for (int i = 0; i < jobs; ++i, ++j) {
+                const int col      = (round + i) * width;
+                buf.job_experts[j] = e;
+                buf.job_starts[j]  = buf.offsets[e] + col;
+                buf.job_counts[j]  = min(width, n - col);
+            }
+        }
+    }
+}
+
 } // namespace
+
+void launch_expert_tiles(GroupedRoutingBuffers buf, int experts, ExpertTiles tiles,
+                         cudaStream_t stream, bool column_major) {
+    partition_expert_tiles<<<1, 256, 0, stream>>>(buf, experts, tiles, column_major);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 bool launch_moe_grouping(const std::int32_t* route_ids, const float* route_weights,
                          std::int32_t tokens, std::int32_t experts, std::int32_t top_k,

@@ -49,6 +49,12 @@ void launch_nvfp4_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                                 cudaStream_t stream, bool wait_route_pdl = false,
                                 cudaEvent_t shared_ready_event = nullptr);
 
+void launch_nvfp4_grouped_a16(const __nv_bfloat16* x, int tokens, const RoutedMoeSpec& spec,
+                              const ExpertBankDeviceView& bank, const int* ids, const float* coeff,
+                              DeviceSubset subset, DeviceValidity validity, MoeHitCounter hits,
+                              GroupedRoutingBuffers grp, float* mid, float* sum, int sms, int dev,
+                              cudaStream_t stream, bool wait_route_pdl);
+
 // Medium / Large-M Persistent Grouped NVFP4 MMA (m16n8k64.mxf4nvf4).
 // Consumes either BF16 x (quantizing inline) OR pre-quantized (preq_codes, preq_scales, preq_scale_stride).
 void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* preq_codes,
@@ -71,13 +77,14 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
 // Warp-specialized SM120 TMA NVFP4 / NVFP4_MUL Grouped MMA (GateUp + Down, Swizzled & Csf32).
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                           std::int32_t preq_scale_tile_tokens, std::int32_t tokens,
-                          bool use_atomic, int tma_min_avg_load) noexcept;
+                          bool use_atomic, int tma_min_avg_load, bool dynamic) noexcept;
 
 void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint8_t* in_scales,
                                    std::int32_t in_scale_stride, float in_quant_div,
                                    std::int32_t mid_scale_stride, std::int32_t tokens,
                                    const RoutedMoeSpec& spec, const MoeExpertsView& experts,
-                                   const Nvfp4MoeScratch& scratch, int tma_cols, int sm_count,
+                                   const Nvfp4MoeScratch& scratch, ExpertTiles tiles,
+                                   int tma_cols, int sm_count,
                                    std::size_t l2_bytes, int dev, cudaStream_t stream,
                                    bool routed_sum_zeroed = false);
 

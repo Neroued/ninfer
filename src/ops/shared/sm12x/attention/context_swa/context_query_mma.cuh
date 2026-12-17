@@ -266,7 +266,10 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
     const int total_pages        = IsPaged && L > 0 ? ((L + static_cast<int>(paged.page_mask)) >> paged.page_shift) : 0;
 
     // Each K+V buffer takes 16 KiB. The prologue reuses the first buffer to stage Q.
-    __shared__ __align__(16) __nv_bfloat16 smem_kv[(DoubleBuffer ? 4 : 2) * KeyBlock * D];
+    // Keep each 128-byte sector aligned independently of split metadata
+    // placement by the compiler.
+    constexpr int alignment = Vis == ContextSwaVis::CyclicSymmetric ? 128 : 16;
+    __shared__ __align__(alignment) __nv_bfloat16 smem_kv[(DoubleBuffer ? 4 : 2) * KeyBlock * D];
     __nv_bfloat16* k_s = smem_kv;
     std::uint16_t* v_s = reinterpret_cast<std::uint16_t*>(smem_kv + KeyBlock * D);
     __shared__ std::uint64_t s_page_offs[kPageWindow];
@@ -600,6 +603,16 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
             }
         }
 
+        // Issue the next ring read before mask evaluation and softmax.
+        // V has its own stage so it remains live through the value product.
+        constexpr bool early_key = Vis == ContextSwaVis::CyclicSymmetric && GroupSize == 4 &&
+                                   WarpsPerCta == 4 && !DoubleBuffer;
+        if constexpr (early_key) {
+            common::cp_wait<0>();
+            __syncthreads();
+            if (iter + 1 < total_iters) { stage_k_tile(iter + 1); }
+        }
+
         bool full_tile = (!is_temp && vcnt == KeyBlock && live0 && live1);
         if constexpr (Vis == ContextSwaVis::CyclicSymmetric) {
             const int win = static_cast<int>(args.window);
@@ -698,7 +711,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
             acc[n][3] *= alpha1;
         }
 
-        if constexpr (!DoubleBuffer) {
+        if constexpr (!DoubleBuffer && !early_key) {
             if (!(is_temp && ValueIsF16)) { common::cp_wait<0>(); }
             __syncthreads();
             if (iter + 1 < total_iters) { stage_k_tile(iter + 1); }

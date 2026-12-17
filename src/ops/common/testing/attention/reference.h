@@ -111,13 +111,15 @@ void reference_combine_cp_ranks_f64(std::span<const std::vector<double>> rank_ou
 
 // 5. Unified Sparse Block Indexer FP64 reference (QSA H_I=4 unweighted & KPool H_I=32 weighted,
 //    exact 64-bit tie-break preferring smaller logical block id g).
-//    index_keys_f64: [num_blocks * head_dim] already decoded from BF16 or FP8 UE8M0 G128.
+//    index_keys_f64 is the original unrotated key when hadamard_keys is set.
+//    Otherwise supply keys decoded from the cache. Use position=-1 for an inert row.
 void reference_sparse_block_indexer_f64(std::span<const std::uint16_t> index_query_bf16, // [D, H_I]
-                                        std::span<const double> head_weights_f64,        // empty or [H_I]
-                                        std::span<const double> index_keys_f64,          // [D, num_blocks]
+                                        std::span<const double> head_weights_f64, // empty or [H_I]
+                                        std::span<const double> index_keys_f64,   // [D, num_blocks]
                                         std::int32_t position, SparseBlockIndexerGeometry geometry,
                                         std::vector<std::int32_t>& block_ids_out,
-                                        std::int32_t& block_count_out);
+                                        std::int32_t& block_count_out,
+                                        std::int32_t* selection_end_out = nullptr);
 
 // 6. QSA Prepare FP64 reference (single sequence of T live tokens starting at F0 = positions[0]):
 //    offset RMSNorm + interleaved 3D M-RoPE (rotary_dim=64, [11,11,10]) + 4-tok BF16 mean pooling.

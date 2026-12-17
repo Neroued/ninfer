@@ -7,6 +7,7 @@
 #include "suites/verify_suite.cuh"
 #include "suites/vision_suite.cuh"
 #include "suites/qsa_suite.cuh"
+#include "suites/indexer_suite.cuh"
 
 #include <cstdio>
 #include <cstring>
@@ -25,9 +26,10 @@ bool starts_with(const char* s, const char* prefix) {
 void print_usage() {
     std::printf(
         "Usage: ninfer_bench_attention [options]\n"
-        "  --suite=all|decode|verify|prefill|ragged|swa|context|lse_merge|vision|qsa\n"
+        "  --suite=all|decode|verify|prefill|ragged|swa|context|lse_merge|vision|qsa|indexer\n"
         "  --format=all|bf16|int8|fp8|nvfp4|k8v4\n"
         "  --profile=quick|full\n"
+        "  --indexer-shape=B,T,L  (repeat to select specific dense points)\n"
         "  --cold-cache=1|0\n"
         "  --body-timing=1|0\n"
         "  --graph=auto|1|0\n"
@@ -39,6 +41,7 @@ void print_usage() {
 
 int main(int argc, char** argv) {
     BenchConfig cfg{};
+    std::vector<indexer_bench::Case> indexer_shapes;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
@@ -46,10 +49,21 @@ int main(int argc, char** argv) {
             return 0;
         } else if (starts_with(a, "--suite=")) {
             cfg.suite = a + 8;
+        } else if (std::strcmp(a, "--suite") == 0 && i + 1 < argc) {
+            cfg.suite = argv[++i];
         } else if (starts_with(a, "--format=")) {
             cfg.format = a + 9;
         } else if (starts_with(a, "--profile=")) {
             cfg.profile = a + 10;
+        } else if (starts_with(a, "--indexer-shape=")) {
+            indexer_bench::Case c{};
+            char extra;
+            if (std::sscanf(a + 16, "%d,%d,%d%c", &c.batch, &c.tokens, &c.capacity, &extra) != 3 ||
+                c.batch < 1 || c.tokens < 1 || c.capacity < 1) {
+                std::fprintf(stderr, "Expected positive --indexer-shape=B,T,L\n");
+                return 2;
+            }
+            indexer_shapes.push_back(c);
         } else if (starts_with(a, "--cold-cache=")) {
             cfg.cold_cache = std::atoi(a + 13) != 0;
         } else if (starts_with(a, "--body-timing=")) {
@@ -107,6 +121,9 @@ int main(int argc, char** argv) {
     if (want_suite(cfg, "context")) { run_context_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
     if (cfg.suite == "lse_merge")   { run_lse_merge_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
     if (want_suite(cfg, "vision"))  { run_vision_suite(dev, hw, cfg, flush_ptr, flush_bytes, records); }
+    if (want_suite(cfg, "indexer")) {
+        run_indexer_suite(dev, hw, cfg, flush_ptr, flush_bytes, records, indexer_shapes);
+    }
     if (want_suite(cfg, "qsa") &&
         (cfg.suite == "qsa" || ops::common::target_capabilities().has_sparse_attention)) {
         run_qsa_suite(dev, hw, cfg, flush_ptr, flush_bytes, records);

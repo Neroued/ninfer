@@ -14,6 +14,7 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -300,7 +301,12 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
         std::vector<std::int32_t> got_ids(B * 512), got_cnt(B);
-        d2h_sync(got_ids.data(), ids_buf.data(), ids_buf.span().bytes);
+        // Only block_counts entries per row are defined.
+        for (int i = 0; i < B; ++i) {
+            const auto offset = i * 512;
+            d2h_sync(got_ids.data() + offset, ids_buf.data() + offset * 4,
+                     std::min(512, (h_pos[i] + 1) / 4) * 4);
+        }
         d2h_sync(got_cnt.data(), cnt_buf.data(), cnt_buf.span().bytes);
 
         // Seq 0: short-circuit [0,1,2]
@@ -391,7 +397,11 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
         std::vector<std::int32_t> got_ids(N * 512), got_cnt(N);
-        d2h_sync(got_ids.data(), ids_b.data(), ids_b.span().bytes);
+        for (int i = 0; i < N; ++i) {
+            const auto offset = i * 512;
+            d2h_sync(got_ids.data() + offset, ids_b.data() + offset * 4,
+                     std::min(512, (h_pos[i] + 1) / 4) * 4);
+        }
         d2h_sync(got_cnt.data(), cnt_b.data(), cnt_b.span().bytes);
 
         for (int q : {0, 4, 5, 10, 15, 16, 20, 24}) {
@@ -456,8 +466,8 @@ TEST_CASE("sparse_block_indexer: QSA H_I=4 batched, ragged, B=512, adversarial m
         CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         d2h_sync(&got_cnt, cnt_b.data(), 4);
-        d2h_sync(got_ids.data(), ids_b.data(), 512 * 4);
         REQUIRE(got_cnt == 4);
+        d2h_sync(got_ids.data(), ids_b.data(), got_cnt * 4);
         for (int i = 0; i < 4; ++i) { CHECK(got_ids[i] == i); }
 
         // Replay 2 (SAME static Graph, zero patching!): L=4096 (C=1024) -> {0..501,600..609}
@@ -609,27 +619,77 @@ TEST_CASE("sparse_block_indexer: long prefill with peaks across partition bounda
     }
 }
 
-TEST_CASE("sparse_block_indexer: GLM5Next KPool H_I=32 weighted (BF16 & FP8 UE8M0 G128) + Generic geometry") {
+TEST_CASE(
+    "sparse_block_indexer: KPool H_I=32 weighted (BF16 & FP8 UE8M0 G128) + Generic geometry") {
     if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     ExecutionView exec = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
     const int sms = dev.multiprocessor_count();
 
+    // Leave every scoring input and the page table uninitialized. Initcheck
+    // must see no reads even at the final partial pool before scoring starts.
+    for (bool rotate : {false, true}) {
+        const SparseBlockIndexerGeometry g{128, 32, 4, 512, true, rotate};
+        constexpr int T = 4;
+        auto tr         = make_index_track(dev, g, rotate, 1, 33);
+        DeviceBuffer page_table(0, 33 * 4), q(0, T * 8192), w(0, T * 128), p(0, T * 4), row(0, 4),
+            live(0, 4), ids(0, T * 512 * 4), cnt(0, T * 4), ends(0, T * 4);
+        tr.track.page_table    = Tensor(page_table.span(), DType::I32, {33, 1});
+        const int positions[T] = {0, 2046, 2050, 2051};
+        const int valid = 3, zero = 0;
+        h2d_sync(p.data(), positions, sizeof(positions));
+        h2d_sync(live.data(), &valid, 4);
+        h2d_sync(row.data(), &zero, 4);
+        DeviceBuffer scratch(0, sparse_block_indexer_workspace_capacity_bytes(g, 1, 1, T, sms));
+        WorkspaceArena ws(scratch.span());
+        SparseBlockSelection out{Tensor(ids.span(), DType::I32, {512, T, 1}),
+                                 Tensor(cnt.span(), DType::I32, {T, 1}),
+                                 Tensor(ends.span(), DType::I32, {T, 1})};
+        sparse_block_indexer(Tensor(q.span(), DType::BF16, {128, 32, T, 1}),
+                             Tensor(w.span(), DType::FP32, {32, T, 1}), tr.track, 0,
+                             Tensor(p.span(), DType::I32, {T, 1}),
+                             Tensor(live.span(), DType::I32, {1}),
+                             Tensor(row.span(), DType::I32, {1}), g, ws, out, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        int actual[T], counts[T];
+        d2h_sync(actual, ends.data(), sizeof(actual));
+        d2h_sync(counts, cnt.data(), sizeof(counts));
+        for (int i = 0; i < T; ++i) {
+            int end = i < valid ? positions[i] + 1 : 0;
+            CHECK(actual[i] == end);
+            CHECK(counts[i] == end / 4);
+        }
+    }
+
     // 1. KPool H_I=32 weighted BF16 & FP8 UE8M0 G128
-    for (bool is_fp8 : {false, true}) {
-        const SparseBlockIndexerGeometry geom{
-            .head_dim = 128, .index_heads = 32, .block_tokens = 4, .top_k = 512, .weighted = true};
-        constexpr int B = 2, T = 1, C = 1200;
+    struct CodecCase {
+        bool fp8, rotate;
+        int tokens;
+    };
+
+    for (const auto c :
+         {CodecCase{false, false, 1}, CodecCase{true, false, 1}, CodecCase{true, true, 1},
+          CodecCase{true, true, 2}, CodecCase{true, true, 5}, CodecCase{false, false, 17},
+          CodecCase{true, true, 17}, CodecCase{false, false, 512}, CodecCase{true, true, 512}}) {
+        const bool is_fp8 = c.fp8;
+        const SparseBlockIndexerGeometry geom{128, 32, 4, 512, true, c.rotate};
+        const int T = c.tokens, B = T == 1 && !c.rotate ? 2 : 1, N = B * T, C = 1200;
+        INFO("T=", T, " B=", B, " fp8=", is_fp8, " rotate=", c.rotate);
         auto tr = make_index_track(dev, geom, is_fp8, B, 96);
         XorShift64 rng(is_fp8 ? 0xF8F81234ULL : 0xBF161234ULL);
 
-        std::vector<std::uint16_t> h_q(B * 32 * 128);
+        std::vector<std::uint16_t> h_q(N * 32 * 128);
         for (auto& x : h_q) { x = float_to_bf16_bits_rn(rng.uniform(-1.0F, 1.0F)); }
-        std::vector<float> h_w(B * 32);
-        std::vector<double> w_f64(B * 32);
-        for (int i = 0; i < B * 32; ++i) {
-            h_w[i]   = rng.uniform(-0.5F, 1.5F);
+        // Put one complete query below the activation amax floor.
+        if (T == 2)
+            for (int d = 0; d < 4096; ++d)
+                h_q[d] = float_to_bf16_bits_rn(bf16_bits_to_float(h_q[d]) * 0x1p-25f);
+        std::vector<float> h_w(N * 32);
+        std::vector<double> w_f64(N * 32);
+        for (int i = 0; i < N * 32; ++i) {
+            h_w[i] = rng.uniform(-0.5F, 1.5F);
+            if (T == 512 && i < 64) h_w[i] = i < 32 ? 0.f : -std::abs(h_w[i]);
             w_f64[i] = static_cast<double>(h_w[i]);
         }
 
@@ -647,6 +707,32 @@ TEST_CASE("sparse_block_indexer: GLM5Next KPool H_I=32 weighted (BF16 & FP8 UE8M
                 std::vector<std::uint8_t> codes(C * 128), scales(C);
                 keys_f64[b].resize(codes.size());
                 for (int g = 0; g < C; ++g) {
+                    if (c.rotate) {
+                        float values[128];
+                        for (int d = 0; d < 128; ++d) {
+                            const float x            = rng.uniform(-1.f, 1.f) * (1 << (g % 5));
+                            values[d]                = bf16_bits_to_float(float_to_bf16_bits_rn(x));
+                            keys_f64[b][g * 128 + d] = values[d];
+                        }
+                        for (int step = 1; step < 128; step *= 2) {
+                            for (int d = 0; d < 128; ++d) {
+                                if (d & step) continue;
+                                const float x = values[d], y = values[d + step];
+                                values[d]        = x + y;
+                                values[d + step] = x - y;
+                            }
+                        }
+                        float peak = 0.f;
+                        for (auto& x : values) {
+                            x /= std::sqrt(128.f);
+                            peak = std::max(peak, std::abs(x));
+                        }
+                        const int exp = static_cast<int>(std::ceil(std::log2(peak / 448.f)));
+                        scales[g]     = exp + 127;
+                        for (int d = 0; d < 128; ++d)
+                            codes[g * 128 + d] = __nv_fp8_e4m3(std::ldexp(values[d], -exp)).__x;
+                        continue;
+                    }
                     const std::uint8_t sc = static_cast<std::uint8_t>(124 + (g % 7));
                     scales[g]             = sc;
                     const float sc_f      = decode_ue8m0_host(sc);
@@ -662,40 +748,53 @@ TEST_CASE("sparse_block_indexer: GLM5Next KPool H_I=32 weighted (BF16 & FP8 UE8M
             }
         }
 
-        std::vector<std::int32_t> h_pos = {C * 4 - 1, C * 4 - 1}, h_trow = {0, 1};
-        DeviceBuffer q_b(dev.device_id(), h_q.size() * 2), w_b(dev.device_id(), h_w.size() * 4),
-            pos_b(dev.device_id(), B * 4), tr_b(dev.device_id(), B * 4),
-            ids_b(dev.device_id(), B * 512 * 4), cnt_b(dev.device_id(), B * 4);
-        h2d_sync(q_b.data(), h_q.data(), q_b.span().bytes);
-        h2d_sync(w_b.data(), h_w.data(), w_b.span().bytes);
-        h2d_sync(pos_b.data(), h_pos.data(), B * 4);
-        h2d_sync(tr_b.data(), h_trow.data(), B * 4);
-
-        const std::size_t ws_b = sparse_block_indexer_workspace_capacity_bytes(geom, B, 1, T, sms);
-        DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+        std::vector<int> h_pos(N), h_trow(B);
+        std::iota(h_pos.begin(), h_pos.end(), C * 4 - N);
+        std::iota(h_trow.begin(), h_trow.end(), 0);
+        DeviceBuffer q_b(0, h_q.size() * 2), w_b(0, h_w.size() * 4), pos_b(0, N * 4),
+            tr_b(0, B * 4), ids_b(0, N * 512 * 4), cnt_b(0, N * 4), end_b(0, N * 4);
+        h2d_sync(q_b.data(), h_q.data(), q_b.size());
+        h2d_sync(w_b.data(), h_w.data(), w_b.size());
+        h2d_sync(pos_b.data(), h_pos.data(), pos_b.size());
+        h2d_sync(tr_b.data(), h_trow.data(), tr_b.size());
+        DeviceBuffer ws_buf(0, sparse_block_indexer_workspace_capacity_bytes(geom, B, 1, T, sms));
         WorkspaceArena ws(ws_buf.span());
-        SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, 1, B}),
-                                 Tensor(cnt_b.span(), DType::I32, {1, B})};
-
-        sparse_block_indexer(Tensor(q_b.span(), DType::BF16, {128, 32, 1, B}),
-                             Tensor(w_b.span(), DType::FP32, {32, 1, B}), tr.track, 0,
-                             Tensor(pos_b.span(), DType::I32, {1, B}), Tensor{},
+        SparseBlockSelection sel{Tensor(ids_b.span(), DType::I32, {512, T, B}),
+                                 Tensor(cnt_b.span(), DType::I32, {T, B}),
+                                 Tensor(end_b.span(), DType::I32, {T, B})};
+        sparse_block_indexer(Tensor(q_b.span(), DType::BF16, {128, 32, T, B}),
+                             Tensor(w_b.span(), DType::FP32, {32, T, B}), tr.track, 0,
+                             Tensor(pos_b.span(), DType::I32, {T, B}), Tensor{},
                              Tensor(tr_b.span(), DType::I32, {B}), geom, ws, sel, exec);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        std::vector<std::int32_t> got_ids(B * 512), got_cnt(B);
-        d2h_sync(got_ids.data(), ids_b.data(), ids_b.span().bytes);
-        d2h_sync(got_cnt.data(), cnt_b.data(), cnt_b.span().bytes);
-
-        for (int b = 0; b < B; ++b) {
-            std::vector<std::int32_t> ref_ids;
-            std::int32_t ref_cnt = 0;
+        std::vector<int> got_ids(N * 512), got_cnt(N), got_end(N);
+        d2h_sync(got_ids.data(), ids_b.data(), ids_b.size());
+        d2h_sync(got_cnt.data(), cnt_b.data(), cnt_b.size());
+        d2h_sync(got_end.data(), end_b.data(), end_b.size());
+        // In a wide window every query has different scores. Check all
+        // headers and sample both ends and the center against the FP64 oracle.
+        std::vector<int> sample;
+        if (T == 512) {
+            sample = {0, 1, 2, 3, T / 2, T - 2, T - 1};
+            for (int i = 0; i < N; ++i) {
+                REQUIRE(got_end[i] == h_pos[i] + 1);
+                REQUIRE(got_cnt[i] == 512);
+            }
+        } else {
+            sample.resize(N);
+            std::iota(sample.begin(), sample.end(), 0);
+        }
+        for (int i : sample) {
+            CAPTURE(i);
+            std::vector<int> ref_ids;
+            int ref_cnt = 0, ref_end = 0;
             reference_sparse_block_indexer_f64(
-                std::span<const std::uint16_t>(h_q.data() + b * 32 * 128, 32 * 128),
-                std::span<const double>(w_f64.data() + b * 32, 32), keys_f64[b], h_pos[b], geom,
-                ref_ids, ref_cnt);
-            std::vector<std::int32_t> gb(got_ids.begin() + b * 512, got_ids.begin() + (b + 1) * 512);
-            check_topk_exact(gb, got_cnt[b], ref_ids, ref_cnt, false);
+                std::span<const std::uint16_t>(h_q.data() + i * 4096, 4096),
+                std::span<const double>(w_f64.data() + i * 32, 32), keys_f64[i / T], h_pos[i], geom,
+                ref_ids, ref_cnt, &ref_end);
+            REQUIRE(got_end[i] == ref_end);
+            std::vector<int> gb(got_ids.begin() + i * 512, got_ids.begin() + (i + 1) * 512);
+            check_topk_exact(gb, got_cnt[i], ref_ids, ref_cnt, false);
         }
     }
 
@@ -764,37 +863,47 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         Pattern pattern;
         int batch = 1, tokens = 1;
         Layout layout = Uniform;
+        bool rotate   = false;
     };
 
-    const Case cases[]{{4, 128, 512, false, false, Random},
-                       {4, 128, 512, false, false, Random, 1, 512},
-                       {4, 128, 512, false, false, Random, 1, 4096},
-                       {4, 128, 512, false, false, Ascending, 1, 32},
-                       {4, 128, 512, false, false, Zero, 1, 8},
-                       {4, 128, 512, false, false, Ties, 1, 33},
-                       {4, 128, 513, false, false, Ascending},
-                       {4, 128, 1024, false, false, Descending},
-                       {4, 128, 2048, false, true, Ascending},
-                       {32, 128, 512, false, false, Random},
-                       {32, 128, 512, true, false, Ascending},
-                       {32, 128, 512, true, true, Zero},
-                       {32, 128, 1024, true, false, Ties},
-                       {6, 64, 64, false, true, Random},
-                       {3, 256, 2048, true, false, Descending},
-                       {4, 128, 512, false, false, Random, 16, 1, Skew},
-                       {32, 128, 512, true, false, Ties, 16, 1, Skew},
-                       {4, 128, 512, false, false, Descending, 64, 1, Skew},
-                       {4, 128, 512, false, false, Ascending, 4, 4, Padded},
-                       {32, 128, 512, true, false, Ties, 4, 4, Padded},
-                       {4, 128, 512, false, false, Ascending, 256, 1, Padded},
-                       {32, 128, 512, true, false, Random, 256, 1, Padded},
-                       {4, 128, 512, false, false, Random, 16, 1024, Ragged},
-                       {32, 128, 512, true, false, Ties, 16, 1024, Ragged}};
+    std::vector<Case> cases{{4, 128, 512, false, false, Random},
+                            {4, 128, 512, false, false, Random, 1, 512},
+                            {4, 128, 512, false, false, Random, 1, 4096},
+                            {4, 128, 512, false, false, Ascending, 1, 32},
+                            {4, 128, 512, false, false, Zero, 1, 8},
+                            {4, 128, 512, false, false, Ties, 1, 33},
+                            {4, 128, 513, false, false, Ascending},
+                            {4, 128, 1024, false, false, Descending},
+                            {4, 128, 2048, false, true, Ascending},
+                            {32, 128, 512, false, false, Random},
+                            {32, 128, 512, true, false, Ascending},
+                            {32, 128, 512, true, true, Zero},
+                            {32, 128, 1024, true, false, Ties},
+                            {6, 64, 64, false, true, Random},
+                            {3, 256, 2048, true, false, Descending},
+                            {4, 128, 512, false, false, Random, 16, 1, Skew},
+                            {32, 128, 512, true, false, Ties, 16, 1, Skew},
+                            {4, 128, 512, false, false, Descending, 64, 1, Skew},
+                            {4, 128, 512, false, false, Ascending, 4, 4, Padded},
+                            {32, 128, 512, true, false, Ties, 4, 4, Padded},
+                            {4, 128, 512, false, false, Ascending, 256, 1, Padded},
+                            {32, 128, 512, true, false, Random, 256, 1, Padded},
+                            {4, 128, 512, false, false, Random, 16, 1024, Ragged},
+                            {32, 128, 512, true, false, Ties, 16, 1024, Ragged}};
+    for (bool rotate : {false, true}) {
+        for (int b : {1, 4, 16})
+            for (int t : {1, 2, 4, 8, 16, 64, 256})
+                cases.push_back({32, 128, 512, rotate, false, Ties, b, t, Uniform, rotate});
+        cases.push_back({32, 128, 512, rotate, false, Random, 8, 1, Skew, rotate});
+        cases.push_back({32, 128, 512, rotate, false, Ascending, 4, 4, Padded, rotate});
+        cases.push_back({32, 128, 512, rotate, false, Random, 4, 65, Ragged, rotate});
+        cases.push_back({32, 128, 512, rotate, false, Random, 1, 64, Uniform, rotate});
+    }
     for (const auto& c : cases) {
         INFO("heads=", c.heads, " dim=", c.dim, " top=", c.top, " fp8=", c.fp8, " host=", c.host,
              " pattern=", int(c.pattern), " layout=", int(c.layout), " B=", c.batch,
              " T=", c.tokens);
-        SparseBlockIndexerGeometry geom{c.dim, c.heads, 4, c.top, c.heads != 4};
+        SparseBlockIndexerGeometry geom{c.dim, c.heads, 4, c.top, c.heads != 4, c.rotate};
         const int b = c.batch, t = c.tokens, k = c.top;
         const bool ragged   = c.layout == Ragged;
         const int n         = ragged ? t + b - 1 : b * t;
@@ -867,7 +976,20 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         for (int i = 0; i < n; ++i)
             for (int j = 0; j < 6; ++j)
                 q[i * c.dim * c.heads + j] = float_to_bf16_bits_rn(1 << (4 * j));
-        std::vector<int> rows(b), cu(b + 1), pos(n), valid(b, 1), ids(n * k), cnt(n);
+        if (c.rotate) {
+            // A Sylvester row rotates to a positive impulse. Weight six
+            // independent heads to reconstruct the base-16 score exactly.
+            for (int i = 0; i < n; ++i) {
+                for (unsigned h = 0; h < 6; ++h) {
+                    w[i * c.heads + h] = float_to_bf16_bits_rn(1 << (4 * h));
+                    for (unsigned d = 0; d < 128; ++d)
+                        q[(i * c.heads + h) * 128 + d] =
+                            float_to_bf16_bits_rn((std::popcount(h & d) & 1) ? -1.f : 1.f);
+                }
+            }
+        }
+        std::vector<int> rows(b), cu(b + 1), pos(n), valid(b, 1), ids(n * k), cnt(n), ends(n);
+        DeviceBuffer eb(0, n * 4);
         for (int i = 0; i < b; ++i) {
             cu[i + 1] = cu[i] + (i ? 1 : t);
             if (c.layout == Padded) {
@@ -888,7 +1010,8 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
             geom.weighted ? Tensor(wb.span(), DType::BF16, {c.heads, columns, batches}) : Tensor{};
         Tensor pt(pb.span(), DType::I32, {columns, batches}), rt(rb.span(), DType::I32, {b});
         SparseBlockSelection out{Tensor(ib.span(), DType::I32, {k, columns, batches}),
-                                 Tensor(nb.span(), DType::I32, {columns, batches})};
+                                 Tensor(nb.span(), DType::I32, {columns, batches}),
+                                 Tensor(eb.span(), DType::I32, {columns, batches})};
         auto bytes = ragged ? sparse_block_indexer_ragged_workspace_capacity_bytes(geom, 1, n, 1, b)
                             : sparse_block_indexer_workspace_capacity_bytes(geom, b, 1, t);
         DeviceBuffer scratch(0, bytes);
@@ -913,17 +1036,25 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         std::size_t nodes = 0;
         CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &nodes));
         CHECK(nodes >= 1);
-        CHECK(nodes <= 3);
+        CHECK(nodes <= 3 + std::size_t(c.rotate));
         CUDA_CHECK(cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0));
         std::vector<int> lengths{0,    k - 1, k,    k + 1, 512,   1024,
                                  4096, 4097,  8192, 16384, 65536, 65537};
         if (extended) lengths.push_back(max_blocks);
         if (t >= 512) lengths = {512, 4096, 8192, 16384, 65536};
-        if (c.layout != Uniform) lengths = {65536};
+        if (c.heads == 32 && c.pattern == Ties && c.top == 512 && c.layout == Uniform)
+            lengths = n > 256 ? std::vector<int>{513, 1025}
+                              : std::vector<int>{128, 512, 4096, 32768, 65536};
+        // Short final parents straddle a 4096-pool boundary. Depending
+        // on position they receive an empty, partial or complete leaf.
+        const bool partial = c.heads == 32 && b == 1 && t == 4;
+        if (partial) lengths.insert(lengths.end(), {8193, 16385, 20481, 32769, 33280});
+        if (c.layout != Uniform) lengths = {b == 8 ? 16384 : 65536};
         std::map<int, std::vector<int>> expected;
         for (int visible : lengths) {
             CAPTURE(visible);
             std::fill(pos.begin(), pos.end(), visible * 4 - 1);
+            if (partial && visible > 8192) std::iota(pos.begin(), pos.end(), visible * 4 - t);
             if (c.layout == Padded) std::fill(pos.begin(), pos.end(), 65535);
             if (c.layout == Skew) std::fill(pos.begin() + 1, pos.end(), b == 16 ? 1023 : 511);
             if (ragged) {
@@ -933,14 +1064,19 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
             test_poison::poison_u8_ff(scratch, stream);
             test_poison::poison_u8_ff(ib, stream);
             test_poison::poison_u8_ff(nb, stream);
+            test_poison::poison_u8_ff(eb, stream);
             h2d_sync(pb.data(), pos.data(), n * 4);
             CUDA_CHECK(cudaGraphLaunch(instance, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             d2h_sync(ids.data(), ib.data(), ib.span().bytes);
             d2h_sync(cnt.data(), nb.data(), nb.span().bytes);
+            d2h_sync(ends.data(), eb.data(), eb.size());
             for (int i = 0; i < n; ++i) {
                 CAPTURE(i);
                 int v = c.layout == Padded && i % t >= valid[i / t] ? 0 : (pos[i] + 1) / 4;
+                const int expected_end =
+                    c.layout == Padded && i % t >= valid[i / t] ? 0 : pos[i] + 1;
+                REQUIRE(ends[i] == expected_end);
                 REQUIRE(cnt[i] == std::min(v, k));
                 if (!expected.count(v)) {
                     auto& ref = expected[v];

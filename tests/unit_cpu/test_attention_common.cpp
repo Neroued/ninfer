@@ -358,3 +358,32 @@ TEST_CASE("attention_common: ragged workspace capacity is strictly monotonic in 
         }
     }
 }
+
+TEST_CASE("attention_common: weighted index selection freezes the exclusive token boundary") {
+    SparseBlockIndexerGeometry geometry{128, 32, 4, 2, true, true};
+    std::vector<int> ids;
+    int count = -1, end = -1;
+    for (int p : {-1, 0, 2, 3, 8, 10}) {
+        reference_sparse_block_indexer_f64({}, {}, {}, p, geometry, ids, count, &end);
+        CHECK(end == p + 1);
+        CHECK(count == (p + 1) / 4);
+        for (int g = 0; g < count; ++g) CHECK(ids[g] == g);
+    }
+
+    // The signed coefficient reverses the ranking. The last two keys are
+    // different before quantization, then tie at the E4M3 boundary.
+    std::vector<std::uint16_t> q(32 * 128, 0);
+    q[0] = float_to_bf16_bits_rn(1.f);
+    std::vector<double> weights(32, -1.);
+    std::vector<double> keys(4 * 128, 0.);
+    keys[0]   = 4.;
+    keys[128] = -1.;
+    keys[256] = 1.0078125;
+    keys[384] = 1.;
+    reference_sparse_block_indexer_f64(q, weights, keys, 17, geometry, ids, count, &end);
+    CHECK(end == 18);
+    CHECK(count == 2);
+    REQUIRE(ids.size() == 2);
+    CHECK(ids[0] == 1);
+    CHECK(ids[1] == 2);
+}

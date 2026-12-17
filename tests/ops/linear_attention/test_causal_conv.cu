@@ -117,13 +117,21 @@ TEST_CASE("causal_conv1d_silu batched & record: valid_columns, CoW, zero-init, r
     DeviceContext dev(0);
     auto exec = dev.compute_view();
 
-    auto run = [&](int C, int W, const std::vector<int>& valid, bool split) {
+    auto run = [&](int C, int W, const std::vector<int>& valid, bool split, bool alias_edges = false) {
         INFO("C=" << C << " W=" << W << " split=" << split);
         const int B = static_cast<int>(valid.size());
         std::vector<int> src(B), dst(B);
         for (int b = 0; b < B; ++b) {
             src[b] = b % 2 ? b : -1;
             dst[b] = b == 1 ? b : B + b;
+        }
+        if (valid.front() == 0 && valid.back() == 0) {
+            src.front() = 0;
+            src.back() = B - 1;
+            if (alias_edges) {
+                dst.front() = src.front();
+                dst.back() = src.back();
+            }
         }
         auto arena = make_state_arena(dev, 2 * B, 2, C, {128, 128, 1, 1}, DType::FP32, src, dst);
         test_poison::poison_bf16_qnan(arena.arena);
@@ -191,6 +199,9 @@ TEST_CASE("causal_conv1d_silu batched & record: valid_columns, CoW, zero-init, r
                 const int end = first + valid[b] * C;
                 CHECK(std::all_of(got.begin() + end, got.begin() + first + W * C,
                                   [](auto x) { return x == 0x0000U; }));
+                if (src[b] >= 0 && src[b] != dst[b]) {
+                    CHECK(download_vec<std::uint16_t>(arena.slot_conv_ptr(src[b], 1), C * 3) == history[b]);
+                }
                 if (!valid[b]) {
                     const auto offset = dst[b] * arena.image_bytes;
                     CHECK(std::equal(before.begin() + offset, before.begin() + offset + arena.image_bytes,
@@ -216,6 +227,10 @@ TEST_CASE("causal_conv1d_silu batched & record: valid_columns, CoW, zero-init, r
         for (int channels : {256, 259}) {
             run(channels, 4, {0, 1, 2, 4}, split);
             run(channels, 1, {0, 1}, split);
+            for (bool alias : {false, true}) {
+                run(channels, 1, {0, 1, 0}, split, alias);
+                run(channels, 4, {0, 2, 4, 3, 0}, split, alias);
+            }
         }
         run(256, 5, {0, 1, 2, 3, 5, 4}, split);
     }
@@ -304,6 +319,7 @@ TEST_CASE("causal_conv1d_silu ragged: empty + short + long segments, split, CoW,
     for (int channels : {512, 513}) {
         run(channels, {0, 1, 2, 0, 17, 130});
         run(channels, {0, 1, 2, 0, 1, 0});
+        run(channels, {0, 0, 0, 1, 65, 0});
     }
 }
 

@@ -357,6 +357,9 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16, Top1/Top1WithLs
 
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const auto& c = cases[ci];
+        if (!ninfer::ops::common::target_capabilities().supports_linear_qtype(c.qtype)) {
+            continue;
+        }
         auto wb  = make_test_weight(dev, c.qtype, c.n, c.k, 0xD700ULL + ci * 13, 0.20F);
         auto h_x = make_host_bf16(static_cast<std::size_t>(c.k) * c.t, 0xD800ULL + ci * 17, 1.0F);
         auto h_b = make_host_bf16(static_cast<std::size_t>(c.n), 0xD900ULL + ci * 19, 0.5F);

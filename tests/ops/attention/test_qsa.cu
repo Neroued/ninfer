@@ -5,6 +5,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "common/numeric/math.h"
+#include "common/target_hardware.h"
 #include "common/testing/attention/reference.h"
 #include "common/testing/prng.h"
 
@@ -313,6 +314,7 @@ double max_abs_diff_bf16_vs_f64(const std::vector<std::uint16_t>& got, const std
 } // namespace
 
 TEST_CASE("qsa_prepare + qsa_tail_extract: multi-step block boundary, 3D M-RoPE, in-place alias, and ragged") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     ExecutionView exec = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -709,6 +711,7 @@ void exercise_qsa_schedule(const DeviceContext& dev, const ExecutionView& exec,
 
 TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=2/3, Decode Split-D, "
           "Prefill union8/sub4/fallback, Ragged, and Graph") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     ExecutionView exec = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -971,6 +974,7 @@ TEST_CASE("qsa_sparse_gqa: all 6 KV codecs, GqaRatio {4,6,8,12} + generic G=2/3,
 }
 
 TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overflow, and Ragged prepare/tail/gqa") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
     DeviceContext dev(0);
     ExecutionView exec  = dev.execution_view();
     cudaStream_t stream = cuda_stream_of(exec);
@@ -1297,4 +1301,14 @@ TEST_CASE("qsa_sparse_gqa: multi-split K=512 decode, Sub4/Fallback prefill overf
             }
         }
     }
+}
+
+TEST_CASE("qsa: unsupported target fails fast") {
+    if (common::target_capabilities().has_sparse_attention) { return; }
+    const AttentionHeadGeometry geom{256, 16, 2};
+    const auto fmt = make_kv_format_bf16();
+    CHECK_THROWS_AS((void)qsa_sparse_gqa_workspace_capacity_bytes(geom, fmt, 1, 1, 1),
+                    std::runtime_error);
+    CHECK_THROWS_AS((void)qsa_sparse_gqa_ragged_workspace_capacity_bytes(geom, fmt, 1, 1, 1, 1),
+                    std::runtime_error);
 }

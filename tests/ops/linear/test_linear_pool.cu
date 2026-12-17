@@ -231,3 +231,22 @@ TEST_CASE("Q8 uniform Split-K handles odd prefetch tile counts") {
     DeviceContext dev(0);
     CHECK(verify_pool(dev, QType::Q8_G32_FP16, 128, 2816, 1024, ActivationPolicy::A16Only, 1.5e-2, 0.0, 4));
 }
+
+TEST_CASE("Quantized A16Only linear pools cover long prefill beyond 4096 tokens") {
+    DeviceContext dev(0);
+    const auto& caps = common::target_capabilities();
+    constexpr QType formats[] = {
+        QType::FP4_E2M1_G256_FP32, QType::INT8_ROW_FP32, QType::INT4_ROW_FP32,
+        QType::INT4_G128_FP32, QType::INT4_G256_FP32, QType::FP8_E4M3FN_ROW_BF16,
+        QType::FP8_E4M3FN_BLOCK128X128_BF16, QType::FP8_E4M3FN_BLOCK128X128_FP32,
+    };
+    for (auto qt : formats) {
+        if (!caps.supports_linear_qtype(qt)) { continue; }
+        CAPTURE(static_cast<int>(qt));
+        for (int t : {5120, 8192}) {
+            CAPTURE(t);
+            // A supported format must retain an eligible A16 kernel at each length.
+            REQUIRE(verify_pool(dev, qt, 128, 256, t, ActivationPolicy::A16Only, 1.5e-2, 0.0));
+        }
+    }
+}

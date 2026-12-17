@@ -2,6 +2,7 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
+#include "decode_graph.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
 #include "common/testing/attention/reference.h"
@@ -48,7 +49,8 @@ void d2h_sync(void* dst, const void* src, std::size_t bytes) {
 
 void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
                      const std::vector<std::int32_t>& seg_lens, bool uniform, bool causal,
-                     bool with_lse, bool with_modifiers, std::uint64_t seed) {
+                     bool with_lse, bool with_modifiers, std::uint64_t seed,
+                     bool replay = false) {
     const auto exec = dev.compute_view();
     std::vector<std::int32_t> cu{0};
     for (auto l : seg_lens) { cu.push_back(cu.back() + l); }
@@ -120,8 +122,26 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
         test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
         auto dcu = upload_i32(dev, {S + 1}, cu);
-        packed_attention(dq.tensor, dk.tensor, dv.tensor, dcu.tensor, g, ws, dout, exec, opts,
-                         causal);
+        auto launch = [&] {
+            packed_attention(dq.tensor, dk.tensor, dv.tensor, dcu.tensor, g, ws, dout, exec, opts,
+                             causal);
+        };
+        if (replay) {
+            const auto stream = cuda_stream_of(exec);
+            DecodeGraphDefinition def;
+            def.capture(stream, launch);
+            DecodeGraphExecutable graph;
+            graph.instantiate(def);
+            graph.launch(stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            test_poison::poison_bf16_qnan(out_canary.span(), stream);
+            test_poison::poison_f32_qnan(dlse_buf, stream);
+            test_poison::poison_u8_ff(ws_buf, stream);
+            graph.launch(stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            launch();
+        }
     }
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CHECK(out_canary.verify_guards());
@@ -160,5 +180,7 @@ TEST_CASE("dense_attention and packed_attention match FP64 across D=64/72/128/96
     run_packed_case(dev, {72, 16, 16}, {19, 80, 64, 5}, false, true, true, false, 106);
     run_packed_case(dev, {128, 16, 4}, {96, 96}, true, true, true, false, 107);
     run_packed_case(dev, {96, 8, 2}, {23, 41}, false, true, true, true, 108);
+    run_packed_case(dev, {128, 8, 2}, {1, 63, 64, 65, 127, 129}, false, false, true, false, 110,
+                    true);
     run_packed_case(dev, {64, 8, 2}, {37}, false, false, true, true, 109);
 }

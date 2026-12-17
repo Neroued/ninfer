@@ -35,7 +35,7 @@ TEST_CASE("KDA direct: recurrent & Register-Direct chunked (FP32 & BF16 state, a
         {{128, 128, 2, 4}, 12, DType::FP32, 0, true, -5.0F},
         {{128, 128, 4, 4}, 37, DType::BF16, 1, true, -3.0F},
         {{128, 128, 4, 8}, 130, DType::FP32, 2, false, -5.0F},
-        {{128, 128, 8, 8}, 2048, DType::BF16, 0, true, -5.0F}, // multi-window BF16 + FP32 carry!
+        {{128, 128, 8, 8}, 2048, DType::BF16, 0, true, -5.0F},
     };
 
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
@@ -137,16 +137,18 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
     // Large state images exercise streaming loads and stores with shared CoW sources.
     for (auto dt : {DType::FP32, DType::BF16}) {
         std::vector<int> valid(256, 1);
-        batches.push_back({dt, 1, valid, false});
+        std::vector<int> sources(256, 256);
+        sources[0] = -1;
+        sources[1] = 1;
+        sources[2] = -1;
+        batches.push_back({dt, 1, valid, sources, false});
         valid.front() = 0;
         valid.back() = 0;
-        batches.push_back({dt, 1, valid, true});
+        batches.push_back({dt, 1, valid, sources});
     }
-    for (const auto& [st_dt, W, valid, masked] : batches) {
+    for (const auto& [st_dt, W, valid, src_s, masked] : batches) {
         INFO("masked=" << masked << " W=" << W << " valid[1]=" << valid[1] << " BF16=" << (st_dt == DType::BF16));
         const int B = static_cast<int>(valid.size());
-        std::vector<std::int32_t> src_s = {-1, 1, -1};
-        src_s.resize(B, B);
         std::vector<std::int32_t> dst_s(B);
         std::iota(dst_s.begin(), dst_s.end(), 0);
         auto arena = make_state_arena(dev, B + 1, 1, 0, g, st_dt, src_s, dst_s);
@@ -191,14 +193,7 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
                                  ddt.tensor, dval.tensor, g, view, ws, dout.tensor, exec);
         });
 
-        // An inactive row with a real destination must leave the whole image untouched.
-        for (int b = 0; b < B; ++b) {
-            if (valid[b] != 0) { continue; }
-            const auto offset = dst_s[b] * arena.image_bytes;
-            const auto inactive = download_vec<std::byte>(arena.arena.span().data + offset,
-                                                          arena.image_bytes);
-            CHECK(std::equal(inactive.begin(), inactive.end(), before.begin() + offset));
-        }
+        check_preserved_images(arena, valid, before);
 
         auto got_out      = download_vec<std::uint16_t>(dout.tensor.data, hv.size());
         const float scale = 1.0F / std::sqrt(128.0F);
@@ -251,18 +246,25 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
     }
 
     // 2. Ragged mixed batch (empty + short + long multi-window BF16 ping-pong carry)
-    for (DType st_dt : {DType::FP32, DType::BF16}) {
-        const std::vector<std::int32_t> lens = {0, 1, 5, 12, 37, 0, 1200, 48};
+    struct RaggedCase {
+        DType state_dtype;
+        int longest;
+    };
+    const RaggedCase cases[] = {{DType::FP32, 1200}, {DType::BF16, 1200}, {DType::BF16, 8193}};
+    for (const auto& [st_dt, longest] : cases) {
+        CAPTURE(longest);
+        const std::vector<std::int32_t> lens = {0, 1, 5, 12, 37, 0, longest, 48, 0};
         const std::int32_t S                 = static_cast<std::int32_t>(lens.size());
         std::vector<std::int32_t> cu(S + 1, 0);
         for (int s = 0; s < S; ++s) cu[s + 1] = cu[s] + lens[s];
         const std::int32_t N = cu.back();
 
-        const std::vector<std::int32_t> src_s = {0, 1, -1, 3, 4, -1, -1, 7};
-        const std::vector<std::int32_t> dst_s = {8, 1, 9, 10, 4, 11, 6, 12};
+        const std::vector<std::int32_t> src_s = {0, 1, -1, 3, 4, -1, -1, 7, 2};
+        const std::vector<std::int32_t> dst_s = {8, 1, 9, 10, 4, 11, 6, 12, 2};
         auto arena = make_state_arena(dev, 13, 1, 0, g, st_dt, src_s, dst_s);
 
         const auto init_f64 = seed_recurrent_sources(arena, 0, src_s, 19000, 0.25F);
+        const auto before = download_vec<std::byte>(arena.arena.data(), arena.arena.size());
         const auto hq = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * N, 19100, 0.6F);
         const auto hk = make_host_bf16(static_cast<std::size_t>(128) * g.qk_heads * N, 19200, 0.6F);
         const auto hv = make_host_bf16(static_cast<std::size_t>(128) * g.value_heads * N, 19300, 0.6F);
@@ -281,7 +283,7 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
         test_poison::poison_u8_ff(ws_buf, cuda_stream_of(exec));
         WorkspaceArena ws(ws_buf.span());
-        RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = S, .total_tokens = N, .max_seqlen = 1200};
+        RaggedBatchView rb{dcu.tensor, {}, {}, S, N, longest};
         capture_and_replay_graph(cuda_stream_of(exec), [&] {
             ws.reset();
             kimi_delta_attention(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, dal.tensor,
@@ -294,9 +296,13 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
             if (lens[s] == 0) {
                 // Empty segments transfer the history unchanged, including cold-start zeros.
                 const auto bytes = arena.rec_field.per_layer_bytes;
-                const auto expected = src_s[s] < 0 ? std::vector<std::byte>(bytes)
-                    : download_vec<std::byte>(arena.slot_rec_ptr(src_s[s], 0), bytes);
-                CHECK(download_vec<std::byte>(arena.slot_rec_ptr(dst_s[s], 0), bytes) == expected);
+                const auto got = download_vec<std::byte>(arena.slot_rec_ptr(dst_s[s], 0), bytes);
+                if (src_s[s] < 0) {
+                    CHECK(std::all_of(got.begin(), got.end(), [](auto b) { return b == std::byte{}; }));
+                } else {
+                    const auto offset = arena.slot_rec_ptr(src_s[s], 0) - arena.arena.span().data;
+                    CHECK(std::equal(got.begin(), got.end(), before.begin() + offset));
+                }
                 continue;
             }
             std::vector<double> empty_si;
@@ -346,6 +352,8 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         {DType::FP32, 6, 256, true, false},
         {DType::BF16, 6, 256, true, true},
         {DType::FP32, 6, 0, false, false},
+        {DType::BF16, 12, 129, true, false},
+        {DType::BF16, 20, 128, true, false},
         {DType::FP32, 20, 128, true, false},
     };
 
@@ -505,6 +513,14 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
                 } else {
                     auto gs = download_vec<std::uint16_t>(arena.slot_rec_ptr(dst_s[b], l), st_n);
                     CHECK(compare_bf16_vs_f64(gs, ref_so).rel_l2 < 8.0e-3);
+                }
+                if (cfg.conv_c > 0) {
+                    const auto history = src_s[b] < 0 ? std::span<const std::uint16_t>{}
+                        : std::span<const std::uint16_t>(init_conv[l][src_s[b]]);
+                    const auto input = std::span(l_hx[l]).subspan(b * cfg.W * cfg.conv_c,
+                                                                  cfg.W * cfg.conv_c);
+                    check_replay_conv_tail(arena.slot_conv_ptr(dst_s[b], l), cfg.conv_c,
+                                           commit[b], history, input);
                 }
             }
         }

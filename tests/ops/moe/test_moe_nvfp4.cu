@@ -921,6 +921,7 @@ TEST_CASE("NVFP4 logical calibration and extreme rescaling across grouped and TM
 }
 
 TEST_CASE("NVFP4 fused_moe CUDA Graph replay matches eager without PDL workspace aliasing") {
+    if (!common::target_capabilities().supports_moe_qtype(QType::NVFP4)) { return; }
     DeviceContext ctx(0);
     auto exec             = ctx.compute_view();
     const int dev         = ctx.device_id();
@@ -1039,6 +1040,10 @@ TEST_CASE("MoE poisoned validity and route domain - nvfp4") {
     DeviceContext ctx(0);
     for (auto layout : {QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::Csf32}) {
         const auto q = layout == QuantLayout::Csf32 ? QType::NVFP4_MUL : QType::NVFP4;
+        if (!common::target_capabilities().supports_moe(q, layout)) {
+            MESSAGE("Unsupported MoE NVFP4 format " << static_cast<int>(q));
+            continue;
+        }
         MoeFfnSpec ffn{128, 128, q, q, layout, layout, ActivationPolicy::AllowA4,
                        ActivationPolicy::AllowA4};
         auto shared = ffn;

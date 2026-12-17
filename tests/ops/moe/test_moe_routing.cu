@@ -162,12 +162,13 @@ TEST_CASE("MoE poisoned router rejects non-finite logits and writes every inacti
         bool renormalize;
     };
     constexpr auto softmax = MoeRoutingKind::TopKSoftmax;
-    for (auto [T, E, K, H, kind, renorm] : {
-             Case{1, 64, 4, 128, softmax, true}, Case{4, 288, 8, 128, softmax, false},
-             Case{12, 256, 8, 128, MoeRoutingKind::TopKSigmoid, true},
-             Case{32, 64, 8, 256, MoeRoutingKind::GroupLimitedTopK, true},
-             Case{32, 64, 8, 80, softmax, true}, Case{516, 64, 8, 256, softmax, true},
-             Case{4, 520, 8, 128, softmax, false}, Case{4, 64, 36, 128, softmax, true}}) {
+    for (auto [T, E, K, H, kind, renorm] :
+         {Case{1, 64, 4, 128, softmax, true}, Case{4, 288, 8, 128, softmax, false},
+          Case{12, 256, 8, 128, MoeRoutingKind::TopKSigmoid, true},
+          Case{32, 64, 8, 256, MoeRoutingKind::GroupLimitedTopK, true},
+          Case{32, 64, 8, 80, softmax, true}, Case{516, 64, 8, 256, softmax, true},
+          Case{4, 520, 8, 128, softmax, false}, Case{4, 64, 36, 128, softmax, true},
+          Case{4, 128, 65, 128, softmax, true}}) {
         const bool gate = kind == softmax;
         const int stride = T == 1 ? 1 : 2;
         const int rows = T / stride;

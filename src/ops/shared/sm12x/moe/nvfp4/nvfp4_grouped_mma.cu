@@ -1,5 +1,6 @@
 #include "shared/cuda/primitives/launch.h"
 #include "shared/sm12x/moe/nvfp4/launch.h"
+#include "shared/sm12x/moe/nvfp4/csf_pair.cuh"
 
 #include "cuda_bridge.h"
 #include "common/moe/planner.h"
@@ -273,40 +274,6 @@ __device__ __forceinline__ void contract_nvfp4_tile(
     common::cp_wait<0>();
 }
 
-// Warp-register NVFP4 online quantization epilogue (8 threads with same lane&3 pack 16 features -> uint2 + 1B scale).
-__device__ __forceinline__ void store_product_nvfp4(float lo, float hi, float divisor,
-                                                    std::uint8_t* __restrict__ mid_codes,
-                                                    std::uint8_t* __restrict__ mid_scales,
-                                                    int mid_scale_stride, int intermediate,
-                                                    int dst_col, int feature_base) {
-    const int lane = threadIdx.x & 31;
-    const int r    = lane >> 2;
-    float maximum  = fmaxf(fabsf(lo), fabsf(hi));
-#pragma unroll
-    for (int delta = 4; delta <= 16; delta <<= 1) {
-        maximum = fmaxf(maximum, __shfl_xor_sync(0xFFFFFFFFU, maximum, delta));
-    }
-    const std::uint8_t scale = common::nvfp4_activation_scale(maximum, divisor);
-    const unsigned packed =
-        common::quantize_nvfp4_activation_pair(make_float2(lo, hi), divisor, scale);
-    unsigned low  = (packed & 15U) << (r * 4);
-    unsigned high = (packed >> 4) << (r * 4);
-#pragma unroll
-    for (int delta = 4; delta <= 16; delta <<= 1) {
-        low |= __shfl_xor_sync(0xFFFFFFFFU, low, delta);
-        high |= __shfl_xor_sync(0xFFFFFFFFU, high, delta);
-    }
-    if (r == 0 && dst_col >= 0 && feature_base < intermediate) {
-        *reinterpret_cast<uint2*>(mid_codes +
-                                  static_cast<std::int64_t>(dst_col) * (intermediate >> 1) +
-                                  (feature_base >> 1)) = make_uint2(low, high);
-        auto* srow = mid_scales + static_cast<std::int64_t>(dst_col) * mid_scale_stride;
-        srow[feature_base >> 4] = scale;
-        if (feature_base + 16 == intermediate) {
-            for (int p = (intermediate >> 4); p < mid_scale_stride; ++p) { srow[p] = 0U; }
-        }
-    }
-}
 
 template <int TileN, int KStep, int Stages, bool IsCsf32, class Act>
 __global__ __launch_bounds__(Nvfp4MmaTile<TileN, KStep, Stages>::kThreads,
@@ -332,7 +299,7 @@ nvfp4_grouped_gate_up_mma_kernel(const std::uint8_t* __restrict__ x_codes,
     const int lane     = tid & 31;
     const int warp_m   = warp & 3;
     const int warp_n   = (TileN >= 64) ? (warp >> 2) : 0;
-    const int num_jobs = grp.meta[0];
+    const int num_jobs = grp.select_jobs();
     const int r_tiles  = (intermediate + 63) / 64;
     const int total    = num_jobs * r_tiles;
 
@@ -424,7 +391,7 @@ nvfp4_grouped_down_mma_kernel(const std::uint8_t* __restrict__ mid_codes,
     const int lane     = tid & 31;
     const int warp_m   = warp & 3;
     const int warp_n   = (TileN >= 64) ? (warp >> 2) : 0;
-    const int num_jobs = grp.meta[0];
+    const int num_jobs = grp.select_jobs();
     const int r_tiles  = (hidden + 127) / 128;
     const int total    = num_jobs * r_tiles;
 
@@ -724,7 +691,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const std::int32_t E = spec.experts;
 
     const int tma_cols = select_nvfp4_tma_cols(spec, experts.bank, preq_scale_tile_tokens,
-                                               tokens, use_atomic, tma_min_avg_load);
+                                               tokens, use_atomic, tma_min_avg_load, compact_sm_schedule);
     const bool use_tma = (tma_cols > 0);
     const int eff_tile_n =
         use_tma ? tma_cols
@@ -735,7 +702,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const bool per_assignment = per_assignment_input(experts.calibration);
     const bool need_input_quant = !per_assignment && (!preq_codes || !preq_scales);
     const bool grp_armed_pdl = launch_moe_grouping(
-        route_ids, route_weights, tokens, E, K, eff_tile_n, subset, validity, hit_counter,
+        route_ids, route_weights, tokens, E, K, compact_sm_schedule ? 0 : eff_tile_n, subset, validity, hit_counter,
         scratch.grp, stream, wait_route_pdl, need_input_quant);
 
     const std::uint8_t* in_codes  = preq_codes;
@@ -770,120 +737,149 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const bool gu_csf                   = (experts.bank.gate_up.layout == QuantLayout::Csf32);
     const bool dn_csf                   = (experts.bank.down.layout == QuantLayout::Csf32);
 
-    if (use_tma) {
-        launch_nvfp4_tma_grouped_pair(in_codes, in_scales, in_scale_stride, in_quant_div,
-                                      mid_scale_stride, tokens, spec, experts, scratch,
-                                      tma_cols, sm_count, l2_bytes, dev, stream,
-                                      sum_is_zeroed);
-    } else {
-        const bool small_sm   = compact_sm_schedule;
-        const std::int64_t avg_load =
-            (static_cast<std::int64_t>(tokens) * K) / std::max<std::int32_t>(1, E);
-        const int max_jobs    = std::min(tokens * K, (tokens * K) / eff_tile_n + E);
+    auto tiles = kQuantTiles;
+    // One warp covers two K16 groups in each lane. Bound the full-K
+    // compressed scale tile to 16 KiB per CTA.
+    if (gu_csf && dn_csf && per_assignment &&
+        spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu && H % 1024 == 0 &&
+        I % 1024 == 0 && H <= 4096 && I <= 4096) {
+        tiles.upper[0] = 2;
+    }
+    if (compact_sm_schedule) { launch_expert_tiles(scratch.grp, E, tiles, stream); }
+    if (use_atomic && !sum_is_zeroed) {
+        launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
+    }
+    for_each_quant_tile(
+        scratch.grp, tokens, eff_tile_n, compact_sm_schedule,
+        [&](GroupedRoutingBuffers grp, int width) {
+            if (width == 2) {
+                const ClampedSwiGluAct act{spec.ffn.activation.clamp_limit};
+                csf_pair::contract<true><<<sm_count * 6, 256, H * 4, stream>>>(
+                    in_codes, in_scales, experts.bank.gate_up, experts.calibration, grp,
+                    scratch.mid_codes, scratch.mid_scales, nullptr, act, H, I);
+                CUDA_CHECK(cudaGetLastError());
+                csf_pair::contract<false><<<sm_count * 6, 256, I * 4, stream>>>(
+                    scratch.mid_codes, scratch.mid_scales, experts.bank.down, experts.calibration,
+                    grp, nullptr, nullptr, scratch.routed_sum, act, H, I);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            if (use_tma && width == tma_cols) { return; }
+            const bool small_sm = compact_sm_schedule;
+            const std::int64_t avg_load =
+                (static_cast<std::int64_t>(tokens) * K) / std::max<std::int32_t>(1, E);
+            const int max_jobs = std::min(tokens * K, (tokens * K) / width + E);
 
-        int dn_row_win = 0;
-        if (use_atomic && l2_bytes > 0) {
-            const std::size_t sum_b = static_cast<std::size_t>(tokens) * H * sizeof(float);
-            if (sum_b > (l2_bytes / 2U)) {
-                if (small_sm) {
-                    dn_row_win = 1;
-                } else {
-                    const int dn_r_tiles     = (H + 127) / 128;
-                    const std::size_t tile_b = static_cast<std::size_t>(tokens) * 128U * sizeof(float);
-                    const std::size_t budget =
-                        (sum_b > l2_bytes) ? (l2_bytes / 8U) : (l2_bytes / 6U);
-                    const std::size_t target = std::max<std::size_t>(budget, tile_b);
-                    dn_row_win = std::clamp(
-                        static_cast<int>(target / std::max<std::size_t>(tile_b, 1U)), 1, dn_r_tiles);
+            int dn_row_win = 0;
+            if (use_atomic && l2_bytes > 0) {
+                const std::size_t sum_b = static_cast<std::size_t>(tokens) * H * sizeof(float);
+                if (sum_b > (l2_bytes / 2U)) {
+                    if (small_sm) {
+                        dn_row_win = 1;
+                    } else {
+                        const int dn_r_tiles = (H + 127) / 128;
+                        const std::size_t tile_b =
+                            static_cast<std::size_t>(tokens) * 128U * sizeof(float);
+                        const std::size_t budget =
+                            (sum_b > l2_bytes) ? (l2_bytes / 8U) : (l2_bytes / 6U);
+                        const std::size_t target = std::max<std::size_t>(budget, tile_b);
+                        dn_row_win =
+                            std::clamp(static_cast<int>(target / std::max<std::size_t>(tile_b, 1U)),
+                                       1, dn_r_tiles);
+                    }
                 }
             }
-        }
 
-        int gu_cap = std::max(sm_count * std::max(grouped_waves_per_sm, 1), 64);
-        int dn_cap = gu_cap;
-        if (small_sm) {
-            if (eff_tile_n >= 64) {
-                gu_cap = sm_count * (eff_tile_n >= 128 ? 2 : 4);
-                dn_cap = sm_count * (dn_row_win > 0 ? 2 : 4);
-            } else {
-                const int q = (avg_load >= 1) ? 12 : 6;
-                gu_cap      = sm_count * q;
-                dn_cap      = sm_count * q;
+            int gu_cap = std::max(sm_count * std::max(grouped_waves_per_sm, 1), 64);
+            int dn_cap = gu_cap;
+            if (small_sm) {
+                if (width >= 64) {
+                    gu_cap = sm_count * (width >= 128 ? 2 : 4);
+                    dn_cap = sm_count * (dn_row_win > 0 ? 2 : 4);
+                } else {
+                    const int q = (avg_load >= 1) ? 12 : 6;
+                    gu_cap      = sm_count * q;
+                    dn_cap      = sm_count * q;
+                }
             }
-        }
-        const int gu_blocks = std::max(1, std::min(max_jobs * ((I + 63) / 64), gu_cap));
-        const int dn_blocks = std::max(1, std::min(max_jobs * ((H + 127) / 128), dn_cap));
+            const int gu_blocks = std::max(1, std::min(max_jobs * ((I + 63) / 64), gu_cap));
+            const int dn_blocks = std::max(1, std::min(max_jobs * ((H + 127) / 128), dn_cap));
 
-        dispatch_tile_n(eff_tile_n, [&]<int TN>() {
-            dispatch_bool(gu_csf, [&]<bool IsCsf>() {
-                dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
-                    auto run_gu = [&]<int KStep, int Stages>() {
-                        using Tile = Nvfp4MmaTile<TN, KStep, Stages>;
-                        constexpr int kSmem = static_cast<int>(sizeof(Tile));
-                        constexpr auto k = nvfp4_grouped_gate_up_mma_kernel<TN, KStep, Stages, IsCsf,
-                                                                  decltype(act)>;
-                        if constexpr (kSmem > 48 * 1024) {
-                            common::prepare_shared<kSmem, k>(dev);
-                        }
-                        k<<<gu_blocks, Tile::kThreads, kSmem, stream>>>(
-                            in_codes, in_scales, in_scale_stride, in_scale_tile_t, per_assignment,
-                            experts.bank.gate_up, in_quant_div, experts.calibration, scratch.grp,
-                            act, scratch.mid_codes, scratch.mid_scales, mid_scale_stride, gu_mul, H,
-                            I);
-                    };
-                    if (small_sm && !IsCsf) {
-                        if constexpr (TN >= 64) {
-                            run_gu.template operator()<256, 1>();
+            dispatch_tile_n(width, [&]<int TN>() {
+                dispatch_bool(gu_csf, [&]<bool IsCsf>() {
+                    dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
+                        auto run_gu = [&]<int KStep, int Stages>() {
+                            using Tile          = Nvfp4MmaTile<TN, KStep, Stages>;
+                            constexpr int kSmem = static_cast<int>(sizeof(Tile));
+                            constexpr auto k =
+                                nvfp4_grouped_gate_up_mma_kernel<TN, KStep, Stages, IsCsf,
+                                                                 decltype(act)>;
+                            if constexpr (kSmem > 48 * 1024) {
+                                common::prepare_shared<kSmem, k>(dev);
+                            }
+                            k<<<gu_blocks, Tile::kThreads, kSmem, stream>>>(
+                                in_codes, in_scales, in_scale_stride, in_scale_tile_t,
+                                per_assignment, experts.bank.gate_up, in_quant_div,
+                                experts.calibration, grp, act, scratch.mid_codes,
+                                scratch.mid_scales, mid_scale_stride, gu_mul, H, I);
+                        };
+                        if (small_sm && !IsCsf) {
+                            if constexpr (TN >= 64) {
+                                run_gu.template operator()<256, 1>();
+                            } else {
+                                run_gu.template operator()<256, 3>();
+                            }
+                        } else if (!IsCsf && TN <= 32) {
+                            run_gu.template operator()<256, 2>();
                         } else {
-                            run_gu.template operator()<256, 3>();
+                            run_gu.template operator()<128, 2>();
                         }
-                    } else if (!IsCsf && TN <= 32) {
-                        run_gu.template operator()<256, 2>();
-                    } else {
-                        run_gu.template operator()<128, 2>();
-                    }
+                    });
                 });
             });
-        });
-        CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaGetLastError());
 
-        if (use_atomic && !sum_is_zeroed) {
-            launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H,
-                                    stream);
-        }
-        dispatch_tile_n(eff_tile_n, [&]<int TN>() {
-            dispatch_bool(use_atomic, [&]<bool Atomic>() {
-                dispatch_bool(dn_csf, [&]<bool IsCsf>() {
-                    auto run_dn = [&]<int KStep, int Stages>() {
-                        using Tile = Nvfp4MmaTile<TN, KStep, Stages>;
-                        constexpr int kSmem = static_cast<int>(sizeof(Tile));
-                        constexpr auto k = nvfp4_grouped_down_mma_kernel<TN, KStep, Stages, Atomic, IsCsf>;
-                        if constexpr (kSmem > 48 * 1024) {
-                            common::prepare_shared<kSmem, k>(dev);
-                        }
-                        k<<<dn_blocks, Tile::kThreads, kSmem, stream>>>(
-                            scratch.mid_codes, scratch.mid_scales, mid_scale_stride,
-                            experts.bank.down, experts.calibration, scratch.grp,
-                            use_atomic ? scratch.routed_sum : scratch.contributions, dn_mul, H, I,
-                            dn_row_win);
-                    };
-                    if (small_sm && !IsCsf) {
-                        if constexpr (TN >= 64) {
-                            run_dn.template operator()<256, 1>();
+            dispatch_tile_n(width, [&]<int TN>() {
+                dispatch_bool(use_atomic, [&]<bool Atomic>() {
+                    dispatch_bool(dn_csf, [&]<bool IsCsf>() {
+                        auto run_dn = [&]<int KStep, int Stages>() {
+                            using Tile          = Nvfp4MmaTile<TN, KStep, Stages>;
+                            constexpr int kSmem = static_cast<int>(sizeof(Tile));
+                            constexpr auto k =
+                                nvfp4_grouped_down_mma_kernel<TN, KStep, Stages, Atomic, IsCsf>;
+                            if constexpr (kSmem > 48 * 1024) {
+                                common::prepare_shared<kSmem, k>(dev);
+                            }
+                            k<<<dn_blocks, Tile::kThreads, kSmem, stream>>>(
+                                scratch.mid_codes, scratch.mid_scales, mid_scale_stride,
+                                experts.bank.down, experts.calibration, grp,
+                                use_atomic ? scratch.routed_sum : scratch.contributions, dn_mul, H,
+                                I, dn_row_win);
+                        };
+                        if (small_sm && !IsCsf) {
+                            if constexpr (TN >= 64) {
+                                run_dn.template operator()<256, 1>();
+                            } else {
+                                run_dn.template operator()<256, 3>();
+                            }
+                        } else if (!IsCsf && TN <= 32) {
+                            run_dn.template operator()<256, 2>();
                         } else {
-                            run_dn.template operator()<256, 3>();
+                            run_dn.template operator()<128, 2>();
                         }
-                    } else if (!IsCsf && TN <= 32) {
-                        run_dn.template operator()<256, 2>();
-                    } else {
-                        run_dn.template operator()<128, 2>();
-                    }
+                    });
                 });
             });
-        });
-        CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaGetLastError());
+        },
+        tiles);
+    if (use_tma) {
+        auto dense = scratch;
+        if (compact_sm_schedule) { dense.grp.bucket = kDenseBucket; }
+        launch_nvfp4_tma_grouped_pair(in_codes, in_scales, in_scale_stride, in_quant_div,
+                                      mid_scale_stride, tokens, spec, experts, dense, tiles, tma_cols,
+                                      sm_count, l2_bytes, dev, stream, true);
     }
-
     if (shared_ready_event != nullptr) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready_event, 0));
     }

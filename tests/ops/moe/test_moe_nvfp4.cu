@@ -1,5 +1,6 @@
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
+#include "../common/test_support.h"
 #include "moe_test_helpers.cuh"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/moe.h"
@@ -65,10 +66,12 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
 
     std::vector<std::int32_t> h_ids(static_cast<std::size_t>(T) * K);
     std::vector<float> h_wts(static_cast<std::size_t>(T) * K);
+    // A stride coprime to E visits distinct experts throughout each top-K row.
+    const int expert_stride = E % 3 == 0 ? 1 : 3;
     for (std::int32_t t = 0; t < T; ++t) {
         float sum = 0.0F;
         for (std::int32_t j = 0; j < K; ++j) {
-            h_ids[t * K + j] = (t * 7 + j * 3) % E;
+            h_ids[t * K + j] = (t * 7 + j * expert_stride) % E;
             h_wts[t * K + j] = 0.15F + 0.1F * static_cast<float>((t + j) % 5);
             sum += h_wts[t * K + j];
         }
@@ -170,6 +173,10 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
         experts.calibration.down_scalar    = 1.25F;
         experts.calibration.down_scales    = reinterpret_cast<const float*>(d_per_exp_cal.data());
         experts.calibration.down_count     = static_cast<std::uint32_t>(E);
+        if (layout == QuantLayout::Csf32) {
+            experts.calibration.gate_up_scales = experts.calibration.down_scales;
+            experts.calibration.gate_up_count  = experts.calibration.down_count;
+        }
     }
 
     Tensor t_x   = make_dev_tensor(d_x, DType::BF16, {H, T});
@@ -376,6 +383,13 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
                    ExpertSubsetKind::MaskZeros, MoeEpilogue::Write, DType::BF16, false, true, true,
                    false, 303);
 
+    run_nvfp4_case(ctx, 1024, 1024, 4, 2, 4, QType::NVFP4_MUL, QuantLayout::Csf32, clamped,
+                   ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, true, false, true,
+                   304);
+    run_nvfp4_case(ctx, 256, 128, 4, 2, 2, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
+                   clamped, ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false,
+                   false, true, 305);
+
     // 4. Inkling2 style: SoftcappedSwiGlu + Relu2 + Indexed absent expert in decode
     MoeActivationSpec softcap{MoeActivationKind::SoftcappedSwiGlu, 0.0F, 15.0F, 15.0F};
     run_nvfp4_case(ctx, 256, 128, 8, 2, 2, QType::NVFP4_MUL, QuantLayout::BatchedBlockScaleK16M128x4,
@@ -385,7 +399,8 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
                    MoeActivationSpec{MoeActivationKind::Relu2}, ExpertSubsetKind::All,
                    MoeEpilogue::Write, DType::BF16, false, false, false, false, 402);
 
-    // 5. High-load SM120 TMA NVFP4 cases (avg_load = 64 -> triggers TMA Swizzled Wide256, 128 & Csf32!)
+    // 5. Exercise both sides of the dense threshold, including a partial
+    // second tile with scalar and per-expert input calibration.
     run_nvfp4_case(ctx, 256, 128, 4, 2, 128, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
                    {MoeActivationKind::ClampedSwiGlu, 7.0F}, ExpertSubsetKind::All,
                    MoeEpilogue::AddResidual, DType::BF16, true, false, false, true, 801);
@@ -395,6 +410,11 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
     run_nvfp4_case(ctx, 256, 128, 4, 2, 128, QType::NVFP4_MUL, QuantLayout::Csf32,
                    {MoeActivationKind::ClampedSwiGlu, 7.0F}, ExpertSubsetKind::All,
                    MoeEpilogue::AddResidual, DType::BF16, true, false, false, false, 803);
+    for (auto layout : {QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::Csf32}) {
+        run_nvfp4_case(ctx, 512, 256, 2, 2, 129, QType::NVFP4_MUL, layout,
+                       {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
+                       MoeEpilogue::Write, DType::BF16, false, true, false, true, 804);
+    }
 
     // 6. Qwen4 decode/multi-token PDL & MaxT=8 NVFP4 shared expert (H=2560, I=640 / I=320, K=10)
     run_nvfp4_case(ctx, 2560, 640, 24, 10, 1, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
@@ -1065,5 +1085,140 @@ TEST_CASE("MoE poisoned validity and route domain - nvfp4") {
                              QuantLayout::RowScale, QuantLayout::RowScale,
                              ActivationPolicy::AllowA8, ActivationPolicy::AllowA8};
         check_poisoned_routes(ctx, ffn, row, 260, 35);
+    }
+}
+
+TEST_CASE("Grouped A16 experts reuse weights across changing loads and graph replays") {
+    DeviceContext ctx(0);
+    const auto exec   = ctx.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    const int dev     = ctx.device_id();
+    constexpr int H = 256, K = 2, E = 4, T = 201, period = 6;
+    constexpr auto q = QType::NVFP4_MUL;
+    constexpr MoeActivationSpec act{MoeActivationKind::ClampedSwiGlu, 10.F};
+    auto ctrl =
+        DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H, 9100);
+    std::vector<std::uint16_t> diagonal(E * H);
+    for (int e = 0; e < E; ++e) diagonal[e * (H + 1)] = float_to_bf16_bits_rn(1.F);
+    ctrl.dev_buf.copy_from_host(diagonal.data(), diagonal.size() * 2);
+    DeviceBuffer bias(dev, E * sizeof(float));
+    const std::array<float, E> zeros{};
+    bias.copy_from_host(zeros.data(), bias.size());
+    constexpr auto sh_type   = QType::FP8_E4M3FN_BLOCK128X128_FP32;
+    constexpr auto sh_layout = QuantLayout::BlockScaleM128K128;
+    auto sg = DeviceSyntheticBank::create(ctx, sh_type, sh_layout, 1, 256, H, 9101, 0.06F);
+    auto sd = DeviceSyntheticBank::create(ctx, sh_type, sh_layout, 1, H, 128, 9102, 0.06F);
+    DeviceBuffer input(dev, T * H * 2), ids(dev, T * K * 4), weights(dev, T * K * 4),
+        active(dev, 4);
+    const auto x = make_dev_tensor(input, DType::BF16, {H, T});
+    ExpertRoutes routes{make_dev_tensor(ids, DType::I32, {K, T}),
+                        make_dev_tensor(weights, DType::FP32, {K, T})};
+    MoeExecOptions opts{};
+    opts.validity.active_limit = make_dev_tensor(active, DType::I32, {1});
+    test_util::CanaryDeviceBuffer output(dev, T * H * 2);
+    Tensor y(output.span(), DType::BF16, {H, T});
+    for (auto layout : {QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::Csf32}) {
+        for (int I : {1024, 2048}) {
+            CAPTURE(I);
+            INFO("layout=" << static_cast<int>(layout));
+            auto gu = DeviceSyntheticBank::create(ctx, q, layout, E, 2 * I, H, 9103, 0.20F);
+            auto dn = DeviceSyntheticBank::create(ctx, q, layout, E, H, I, 9104, 0.20F);
+            const HostMoeBankRef bank{&gu.host.parent, &dn.host.parent, nullptr, E};
+            FusedMoeSpec spec{};
+            spec.routing = {H, E, K, MoeRoutingKind::TopKSigmoid, false, true, 2.5F, 1e-20F, 1, 1};
+            spec.routed  = {{H, I, q, q, layout, layout, ActivationPolicy::A16Only,
+                             ActivationPolicy::A16Only, act},
+                            E,
+                            K};
+            spec.shared  = {SharedExpertKind::Unscaled,
+                            {H, 128, sh_type, sh_type, sh_layout, sh_layout,
+                             ActivationPolicy::A16Only, ActivationPolicy::A16Only, act}};
+            const FusedMoeWeights fw{
+                {ctrl.dev_single_weight, make_dev_tensor(bias, DType::FP32, {E})},
+                {{gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, dev}, {}},
+                {sg.dev_single_weight, sd.dev_single_weight}};
+            for (bool fused : {false, true}) {
+                CAPTURE(fused);
+                const auto bytes =
+                    fused ? fused_moe_workspace_capacity_bytes(
+                                spec, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, T, T)
+                          : routed_moe_workspace_capacity_bytes(spec.routed, {},
+                                                                ExpertSubsetKind::All, DType::BF16,
+                                                                MoeEpilogue::Write, T, T);
+                test_util::CanaryDeviceBuffer scratch(dev, bytes);
+                WorkspaceArena ws(scratch.span());
+                cudaGraph_t graph{};
+                cudaGraphExec_t replay{};
+                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+                if (fused)
+                    fused_moe(x, spec, fw, {}, MoeEpilogue::Write, y, ws, exec, opts);
+                else
+                    routed_moe(x, spec.routed, fw.routed, routes, {}, {}, MoeEpilogue::Write, y, ws,
+                               exec, opts);
+                CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+                // The diagonal router picks both requested experts. Six distinct
+                // input rows repeat so one FP64 reference covers the full batch.
+                for (int hot : {2, 1, 0}) {
+                    CAPTURE(hot);
+                    std::vector<std::uint16_t> hx(T * H);
+                    for (int t = 0; t < T; ++t) {
+                        for (int h = 0; h < H; ++h)
+                            hx[t * H + h] = float_to_bf16_bits_rn(
+                                h < E ? -1.F
+                                      : test_util::uniform_f32((t % period) * H + h, 9105, -0.8F,
+                                                               0.8F));
+                        for (int j = 0; j < K; ++j) {
+                            const int e = j < hot ? j : hot + (t * (K - hot) + j - hot) % (E - hot);
+                            hx[t * H + e] = float_to_bf16_bits_rn(1.F - j * 0.5F);
+                        }
+                    }
+                    std::vector<int> hi;
+                    std::vector<float> hw;
+                    reference_route_tokens_f64(hx.data(), T, spec.routing, diagonal.data(), nullptr,
+                                               nullptr, 1, T, hi, hw);
+                    input.copy_from_host(hx.data(), input.size());
+                    ids.copy_from_host(hi.data(), ids.size());
+                    weights.copy_from_host(hw.data(), weights.size());
+                    const HostSharedExpertRef sh{fused ? SharedExpertKind::Unscaled
+                                                       : SharedExpertKind::None,
+                                                 &sg.host.parent, &sd.host.parent, nullptr, act};
+                    std::vector<double> ref;
+                    reference_routed_moe_f64(hx.data(), period, spec.routed, bank, hi.data(),
+                                             hw.data(), ExpertSubsetKind::All, nullptr, sh,
+                                             MoeEpilogue::Write, nullptr, nullptr, 1, period, 0,
+                                             ref);
+                    for (int live : {T, 1, 2, 3, 8, 9, 32, 33, 128, 129, 192, 193, 0}) {
+                        if (hot != 2 && live != T && live != 3) continue;
+                        CAPTURE(live);
+                        active.copy_from_host(&live, 4);
+                        test_poison::poison_u8_ff(scratch.span(), stream);
+                        test_poison::poison_bf16_qnan(output.span(), stream);
+                        CUDA_CHECK(cudaGraphLaunch(replay, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        CHECK(scratch.verify_guards());
+                        CHECK(output.verify_guards());
+                        std::vector<std::uint16_t> got(T * H);
+                        CUDA_CHECK(
+                            cudaMemcpy(got.data(), y.data, T * H * 2, cudaMemcpyDeviceToHost));
+                        CHECK(std::all_of(got.begin() + live * H, got.end(),
+                                          [](auto v) { return v == 0; }));
+                        if (live) {
+                            std::vector<double> expected(live * H);
+                            for (int t = 0; t < live; ++t)
+                                std::copy_n(ref.begin() + (t % period) * H, H,
+                                            expected.begin() + t * H);
+                            got.resize(live * H);
+                            const auto metrics = compare_f64_vs_bf16(expected, got);
+                            CHECK(metrics.nonfinite == 0);
+                            CHECK(metrics.cosine > 0.9995);
+                            CHECK(metrics.rel_l2 < 0.015);
+                        }
+                    }
+                }
+                CUDA_CHECK(cudaGraphExecDestroy(replay));
+                CUDA_CHECK(cudaGraphDestroy(graph));
+            }
+        }
     }
 }

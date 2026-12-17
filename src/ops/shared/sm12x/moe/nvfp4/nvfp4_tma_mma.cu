@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::moe {
 namespace {
@@ -46,14 +47,36 @@ struct Nvfp4ProductGroup {
     std::uint8_t scale;
 };
 
+// E4M3 denominators are normal FP32 values in [2^-9,448]. All E2M1
+// decision midpoints times such a denominator are exactly representable.
+// One FMA residual correction restores exact ties and stays on the correct
+// side for adjacent FP32 numerators. Clipping above 6*448 is already in
+// the saturated code interval, including overflow in the divisor product.
+__device__ __forceinline__ float fp4_quotient(float x, float d, float reciprocal) {
+    const float y = fminf(6.F * 448.F, fmaxf(-6.F * 448.F, x));
+    const float q = y * reciprocal;
+    return fmaf(fmaf(-q, d, y), reciprocal, q);
+}
+
 __device__ __forceinline__ Nvfp4ProductGroup encode_nvfp4_group16(float2 a, float2 b, float divisor,
                                                                   int lane) {
     float largest = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
     largest       = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFU, largest, 1));
     largest       = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFU, largest, 2));
-    const std::uint8_t sc = common::nvfp4_activation_scale(largest, divisor);
-    const unsigned a_code = common::quantize_nvfp4_activation_pair(a, divisor, sc);
-    const unsigned b_code = common::quantize_nvfp4_activation_pair(b, divisor, sc);
+    // Multiples of six at adjacent E4M3 midpoints are exact. Keep
+    // the residual correction so an approximate reciprocal cannot
+    // move a tie across the scale quantization boundary.
+    const float scale = fp4_quotient(largest * divisor, 6.F, 1.F / 6.F);
+    const std::uint8_t sc = __nv_cvt_float_to_fp8(scale, __NV_SATFINITE, __NV_E4M3);
+    const float decoded = common::decode_e4m3(sc);
+    const float reciprocal = sc ? common::rcp_approx_ftz(decoded) : 0.F;
+    auto encode = [&](float2 v) {
+        const auto pair = make_float2(fp4_quotient(v.x * divisor, decoded, reciprocal),
+                                      fp4_quotient(v.y * divisor, decoded, reciprocal));
+        return sc ? unsigned(__nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest)) : 0U;
+    };
+    const unsigned a_code = encode(a);
+    const unsigned b_code = encode(b);
     unsigned pair         = (a_code | (b_code << 16)) << (((lane & 3) * 8) & 15);
     pair |= __shfl_xor_sync(0xFFFFFFFFU, pair, 1);
     const unsigned other = __shfl_xor_sync(0xFFFFFFFFU, pair, 2);
@@ -78,7 +101,7 @@ __global__ __launch_bounds__(256, 4) void prepare_nvfp4_tma_rows(
     std::int32_t out_scale_stride, std::int32_t hidden, std::uint8_t* mid_codes,
     std::uint8_t* mid_scales, int mid_scale_stride, int intermediate, int capacity, int tile_cols) {
     const std::int32_t total_assign = grp.meta[1];
-    if (total_assign == 0) { return; }
+    if (total_assign == 0 || !grp.select_jobs()) { return; }
     const int tail = min(capacity - total_assign, tile_cols - 1);
     for (int i = blockIdx.x; i < tail; i += gridDim.x) {
         const int row = total_assign + i;
@@ -210,12 +233,13 @@ __global__ __launch_bounds__(
     Nvfp4TmaSmem<Gate, IsCsf32, TmaCols, Features, RowWarps, TokWarps, Stages, KStep>::kTotalThr,
     MinBlocks)
 void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertMatrixDeviceView bank,
-                              float in_quant_div, ExpertActivationCalibration cal,
+                              const __grid_constant__ ExpertActivationCalibration cal,
                               GroupedRoutingBuffers grp, Act act,
                               std::uint8_t* __restrict__ mid_codes,
                               std::uint8_t* __restrict__ mid_scales, std::int32_t mid_scale_stride,
                               float* __restrict__ routed_sum, bool is_mul, std::int32_t hidden,
-                              std::int32_t intermediate, std::int32_t down_row_window) {
+                              std::int32_t intermediate, std::int32_t down_row_window,
+                              int code_row_stride) {
     using S = Nvfp4TmaSmem<Gate, IsCsf32, TmaCols, Features, RowWarps, TokWarps, Stages, KStep>;
     constexpr int kProdThreads    = S::kProdThreads;
     constexpr int kConsWarps      = S::kConsWarps;
@@ -229,12 +253,11 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
     constexpr int kMmaRows        = kWarpRows / 8;
     constexpr int kChunk          = Persistent ? 2 : 1;
 
-    const std::int32_t total_jobs = grp.meta[0];
+    const std::int32_t total_jobs = grp.select_jobs();
     const std::int32_t rows       = Gate ? intermediate : hidden;
     const std::int32_t k_dim      = Gate ? hidden : intermediate;
     const std::int32_t r_tiles    = rows / Features;
     const std::int32_t k_tiles    = k_dim / KStep;
-    const std::int32_t code_str   = k_dim >> 1;
     const std::int32_t k_tiles64  = k_dim >> 6;
     const std::int32_t tasks      = total_jobs * r_tiles;
 
@@ -290,8 +313,7 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
             if (task >= tasks) { break; }
             const auto job = resolve_tma_job<TmaCols, Features, Persistent>(grp, bank, task, r_tiles, total_jobs, down_row_window);
             if (job.phys < bank.physical_count) {
-                const int w_code_base = static_cast<int>(
-                    static_cast<std::uint64_t>(job.phys) * (bank.code_stride / code_str));
+                const int w_code_base = static_cast<int>(job.phys) * code_row_stride;
                 const int w_scale_base =
                     IsCsf32 ? 0
                             : static_cast<int>(static_cast<std::uint64_t>(job.phys) *
@@ -590,10 +612,10 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
         if (first_token < job.columns) {
             const float w_scale =
                 bank.matrix_scales[static_cast<std::uint64_t>(job.phys) * bank.matrix_scale_stride];
-            const float in_div = Gate ? resolve_gate_up_input_divisor(in_quant_div, cal, job.expert)
-                                      : resolve_activation_divisor(cal, true, job.expert);
+            const float in_div = resolve_activation_divisor(cal, !Gate, job.expert);
             if constexpr (Gate) {
-                const float alpha = nvfp4_alpha(in_div, w_scale, is_mul);
+                const float alpha = __fdividef(is_mul ? w_scale : 1.F,
+                                                is_mul ? in_div : in_div * w_scale);
                 const float prod_div = resolve_activation_divisor(cal, true, job.expert);
                 const int warp_row   = job.row_begin + first_row;
 #pragma unroll
@@ -608,7 +630,16 @@ void nvfp4_tma_grouped_kernel(const __grid_constant__ Nvfp4TmaMaps maps, ExpertM
                                 const float u0 = acc[m][1][idx][2 * p] * alpha;
                                 const float g1 = acc[m][0][idx][2 * p + 1] * alpha;
                                 const float u1 = acc[m][1][idx][2 * p + 1] * alpha;
-                                return make_float2(act(g0, u0), act(g1, u1));
+                                if constexpr (std::is_same_v<Act, ClampedSwiGluAct>) {
+                                    auto product = [&](float gate, float up) {
+                                        const float g = fminf(gate, act.limit);
+                                        const float u = fmaxf(-act.limit, fminf(up, act.limit));
+                                        return g * common::rcp_approx_ftz(1.F + __expf(-g)) * u;
+                                    };
+                                    return make_float2(product(g0, u0), product(g1, u1));
+                                } else {
+                                    return make_float2(act(g0, u0), act(g1, u1));
+                                }
                             };
                             const auto ga = encode_nvfp4_group16(eval_pair(n), eval_pair(n + 1),
                                                                  prod_div, lane);
@@ -714,13 +745,14 @@ bool matrix_tma_affine(const ExpertMatrixDeviceView& mat, int k_dim) noexcept {
 
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                           std::int32_t preq_scale_tile_tokens, std::int32_t tokens,
-                          bool use_atomic, int tma_min_avg_load) noexcept {
+                          bool use_atomic, int tma_min_avg_load, bool dynamic) noexcept {
     if (!use_atomic || preq_scale_tile_tokens != 0 || tma_min_avg_load <= 0) { return 0; }
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     if (H < 128 || I < 128 || (H % 128) != 0 || (I % 128) != 0) { return 0; }
     if (!matrix_tma_affine(bank.gate_up, H)) { return 0; }
     if (!matrix_tma_affine(bank.down, I)) { return 0; }
+    if (dynamic) { return tokens > 64 ? 128 : 0; }
     const bool any_csf =
         (bank.gate_up.layout == QuantLayout::Csf32) || (bank.down.layout == QuantLayout::Csf32);
     const std::int64_t avg_load =
@@ -736,14 +768,16 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                                    std::int32_t in_scale_stride, float in_quant_div,
                                    std::int32_t mid_scale_stride, std::int32_t tokens,
                                    const RoutedMoeSpec& spec, const MoeExpertsView& experts,
-                                   const Nvfp4MoeScratch& scratch, int tma_cols, int sm_count,
+                                   const Nvfp4MoeScratch& scratch, ExpertTiles tiles,
+                                   int tma_cols, int sm_count,
                                    std::size_t l2_bytes, int dev, cudaStream_t stream,
                                    bool routed_sum_zeroed) {
     const std::int32_t H            = spec.ffn.hidden;
     const std::int32_t I            = spec.ffn.intermediate;
     const std::int32_t total_assign = tokens * spec.top_k;
     const int eff_cols              = (tma_cols == 32) ? 32 : ((tma_cols == 64) ? 64 : 128);
-    const int max_jobs              = std::min(total_assign, spec.experts) + (total_assign / eff_cols);
+    const int max_jobs = scratch.grp.bucket >= 0 ? total_assign / 64
+                              : std::min(total_assign, spec.experts) + total_assign / eff_cols;
 
     const auto& gu_bank = experts.bank.gate_up;
     const auto& dn_bank = experts.bank.down;
@@ -779,9 +813,9 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
         const std::uint32_t gu_sbox   = static_cast<std::uint32_t>((gu_kstep / 64) * 32);
         const auto gu_swz =
             gu_k256 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
+        const int gu_row_stride = static_cast<int>(gu_bank.code_stride / (H >> 1));
         const std::uint64_t gu_code_rows =
-            static_cast<std::uint64_t>(gu_bank.physical_count) *
-            (gu_bank.code_stride / static_cast<std::size_t>(H >> 1));
+            static_cast<std::uint64_t>(gu_bank.physical_count) * gu_row_stride;
         Nvfp4TmaMaps gu_maps{};
         gu_maps.weights = make_nvfp4_tma_map(
             gu_bank.codes, static_cast<std::uint64_t>(H >> 1), gu_code_rows, gu_cbytes,
@@ -802,8 +836,17 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
         }
 
         const int gu_tasks  = std::max(1, max_jobs * (I / gu_feat));
-        const bool use_pers = (eff_cols == 128) && (((H / gu_kstep) & 1) == 0) && (avg_load >= 64);
+        const bool use_pers = (eff_cols == 128) && (((H / gu_kstep) & 1) == 0) && (avg_load >= 64) && scratch.grp.bucket < 0;
 
+        // A packet divisor overrides a uniform input calibration only.
+        // Bind it once so the consumer need not keep two alternatives live
+        // across the contraction.
+        auto calibration = experts.calibration;
+        if (calibration.gate_up_count <= 1 && in_quant_div > 0.F) {
+            calibration.gate_up_scales = nullptr;
+            calibration.gate_up_count  = 0;
+            calibration.gate_up_scalar = in_quant_div;
+        }
         dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
             using ActT = decltype(act);
             auto run_gu = [&]<bool IsCsf, int TC, int F, int RW, int TW, int Stg, bool Pers,
@@ -815,9 +858,9 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                 const int smem   = common::prepare_shared<sizeof(S), kGu, true>(dev);
                 const int blocks = Pers ? std::min((gu_tasks + 1) / 2, sm_count) : gu_tasks;
                 kGu<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
-                    gu_maps, gu_bank, in_quant_div, experts.calibration, scratch.grp, act,
+                    gu_maps, gu_bank, calibration, scratch.grp, act,
                     scratch.mid_codes, scratch.mid_scales, mid_scale_stride, nullptr, gu_mul, H, I,
-                    0);
+                    0, gu_row_stride);
             };
             if (eff_cols == 32) {
                 run_gu.template operator()<false, 32, 64, 2, 1, 2, false, 128, 2>();
@@ -860,9 +903,9 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
             dn_row_win = std::clamp(static_cast<int>(target / std::max<std::size_t>(tile_b, 1U)),
                                     1, dn_r_tiles);
         }
+        const int dn_row_stride = static_cast<int>(dn_bank.code_stride / (I >> 1));
         const std::uint64_t dn_code_rows =
-            static_cast<std::uint64_t>(dn_bank.physical_count) *
-            (dn_bank.code_stride / static_cast<std::size_t>(I >> 1));
+            static_cast<std::uint64_t>(dn_bank.physical_count) * dn_row_stride;
 
         Nvfp4TmaMaps dn_maps{};
         dn_maps.weights = make_nvfp4_tma_map(
@@ -882,10 +925,16 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
                 dn_bank.scales, 16U, dn_scale_rows, 16U, dn_sbox, CU_TENSOR_MAP_SWIZZLE_NONE,
                 w_l2_promo);
         }
+        // Visit adjacent experts at the same column before moving on to
+        // the next column. Keep the destination rows hot for all top-k adds.
+        if (scratch.grp.bucket >= 0 && tokens > eff_cols) {
+            launch_expert_tiles(scratch.grp, spec.experts, tiles, stream, true);
+            dn_row_win = std::min(4, dn_r_tiles);
+        }
         const int dn_tasks = std::max(1, max_jobs * (H / dn_feat));
         const bool dn_pers =
             (eff_cols == 128) && (dn_row_win == 0 || dn_row_win >= dn_r_tiles) &&
-            (((I / dn_kstep) & 1) == 0) && (avg_load >= 64);
+            (((I / dn_kstep) & 1) == 0) && (avg_load >= 64) && scratch.grp.bucket < 0;
 
         auto run_dn = [&]<bool IsCsf, int TC, int F, int RW, int TW, int Stg, bool Pers, int KStep,
                           int MinB>() {
@@ -896,8 +945,9 @@ void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint
             const int smem   = common::prepare_shared<sizeof(S), kDn, true>(dev);
             const int blocks = Pers ? std::min((dn_tasks + 1) / 2, sm_count) : dn_tasks;
             kDn<<<std::max(blocks, 1), S::kTotalThr, smem, stream>>>(
-                dn_maps, dn_bank, 1.0F, experts.calibration, scratch.grp, SwiGluAct{}, nullptr,
-                nullptr, mid_scale_stride, scratch.routed_sum, dn_mul, H, I, dn_row_win);
+                dn_maps, dn_bank, experts.calibration, scratch.grp, SwiGluAct{}, nullptr,
+                nullptr, mid_scale_stride, scratch.routed_sum, dn_mul, H, I, dn_row_win,
+                dn_row_stride);
         };
         if (eff_cols == 32) {
             run_dn.template operator()<false, 32, 128, 4, 1, 2, false, 128, 2>();

@@ -161,6 +161,17 @@ void eval_shared_expert_body(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         const bool is_row   = (spec.ffn.gate_up_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
                                spec.ffn.down_qtype == QType::FP8_E4M3FN_ROW_BF16);
         const int sh_fp8_lim = is_row ? 4 : pol.fp8_small_t_limit;
+        if (tokens > 8 && common::moe_requires_a16(spec.ffn) &&
+            spec.ffn.gate_up_layout == QuantLayout::BlockScaleM128K128 &&
+            spec.ffn.down_layout == QuantLayout::BlockScaleM128K128 &&
+            H % 128 == 0 && I % 128 == 0 &&
+            (spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu ||
+             spec.ffn.activation.kind == MoeActivationKind::SwiGlu)) {
+            auto* mid = reinterpret_cast<__nv_bfloat16*>(ws.alloc_bytes(T * I * sizeof(std::uint16_t)).data);
+            sm12x::moe::launch_fp8_shared_block_a16(x_bf16, tokens, spec.ffn, term.weights, validity,
+                                                    mid, shared_out, device_id, stream);
+            return;
+        }
         if (common::moe_requires_a16(spec.ffn) || tokens <= sh_fp8_lim) {
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
@@ -272,8 +283,8 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         (common::is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype) ||
          common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype)) &&
         (!x_bf16 || tokens > 65535)) {
-        // Direct gate-up uses grid.z for tokens and down uses grid.y.
-        throw std::invalid_argument("routed_moe: direct A16 requires BF16 input and at most 65535 tokens");
+        // Direct gate-up uses grid.z and the grouped finalizer uses grid.y.
+        throw std::invalid_argument("routed_moe: A16 requires BF16 input and at most 65535 tokens");
     }
     const auto& pol     = sm12x::moe::target_moe_policy();
     const auto validity = sm12x::moe::make_device_validity(opts);
@@ -354,14 +365,33 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         const bool per_assignment = sm12x::moe::per_assignment_input(experts.calibration);
         const bool has_preq_a4 =
             (preq.kind == cuda_detail::kPktTagNvfp4RowMajor && preq.codes && preq.scales);
-        const bool use_direct_a16 =
+        const bool use_a16 =
             (x_bf16 != nullptr) &&
             (force_a16 || (!per_assignment && !has_preq_a4 && tokens <= pol.nvfp4_small_t_limit));
 
-        if (use_direct_a16) {
+        if (use_a16) {
             auto* mid_fp32 = reinterpret_cast<float*>(
                 ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
                     .data);
+            const bool grouped_a16 =
+                tokens > 1 && spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu &&
+                spec.ffn.hidden % 128 == 0 && spec.ffn.intermediate % 128 == 0 &&
+                (spec.ffn.gate_up_layout == QuantLayout::Csf32) ==
+                    (spec.ffn.down_layout == QuantLayout::Csf32);
+            if (grouped_a16) {
+                auto grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+                auto* sum = reinterpret_cast<float*>(ws.alloc_bytes(
+                    static_cast<std::size_t>(tokens) * spec.ffn.hidden * sizeof(float)).data);
+                sm12x::moe::launch_nvfp4_grouped_a16(
+                    x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
+                    opts.hit_counter, grp, mid_fp32, sum, exec.multiprocessor_count(), exec.device_id(),
+                    cuda_stream_of(exec), wait_route_pdl);
+                if (active_shared_guard) { active_shared_guard->join(); }
+                sm12x::moe::launch_finalize_routed_sum(
+                    sum, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, validity,
+                    spec.ffn.hidden, tokens, cuda_stream_of(exec));
+                return;
+            }
             sm12x::moe::launch_nvfp4_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
@@ -374,7 +404,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         Nvfp4MoeScratch sc{};
         const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
         const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
-        const bool use_atomic = (tokens >= pol.atomic_t_thresh);
+        const bool use_atomic = (tokens >= pol.atomic_t_thresh || pol.compact_sm_schedule);
         if (use_atomic) {
             sc.routed_sum = reinterpret_cast<float*>(
                 ws.alloc_bytes(static_cast<std::size_t>(tokens) * H * sizeof(float)).data);
@@ -424,7 +454,8 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             if (per_assignment ||
                 sm12x::moe::select_nvfp4_tma_cols(spec, experts.bank,
                                                    has_preq_a4 ? preq.scale_tile_tokens : 0, tokens,
-                                                   use_atomic, pol.nvfp4_tma_min_avg_load) > 0) {
+                                                   use_atomic, pol.nvfp4_tma_min_avg_load,
+                                                   pol.compact_sm_schedule) > 0) {
                 const std::size_t g_ss = common::nvfp4_sorted_scale_stride(H);
                 sc.gathered_codes =
                     reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
@@ -505,6 +536,23 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             auto* mid_fp32 = reinterpret_cast<float*>(
                 ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
                     .data);
+            if (tokens == 2 && pol.compact_sm_schedule &&
+                spec.ffn.gate_up_qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16 &&
+                spec.ffn.down_qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16 &&
+                spec.ffn.hidden % 128 == 0 && spec.ffn.intermediate % 128 == 0) {
+                auto grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+                auto* sum = reinterpret_cast<float*>(ws.alloc_bytes(
+                    static_cast<std::size_t>(tokens) * spec.ffn.hidden * sizeof(float)).data);
+                sm12x::moe::launch_moe_grouping(route_ids, route_weights, tokens, spec.experts,
+                                                spec.top_k, 2, dsubset, validity, opts.hit_counter,
+                                                grp, cuda_stream_of(exec));
+                sm12x::moe::launch_fp8_pair(x_bf16, spec, experts.bank, grp, mid_fp32, sum,
+                                            exec.multiprocessor_count(), cuda_stream_of(exec));
+                sm12x::moe::launch_finalize_routed_sum(
+                    sum, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, validity,
+                    spec.ffn.hidden, tokens, cuda_stream_of(exec));
+                return;
+            }
             sm12x::moe::launch_fp8_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
@@ -527,7 +575,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         sc.mid_scales = ws.alloc_bytes(
             is_mx ? (A * (I >> 5)) : (A * (I >> 6) * sizeof(float))).data;
 
-        const bool use_atomic = (tokens >= pol.atomic_t_thresh);
+        const bool use_atomic = (tokens >= pol.atomic_t_thresh || pol.compact_sm_schedule);
         if (use_atomic) {
             sc.routed_sum = reinterpret_cast<float*>(
                 ws.alloc_bytes(static_cast<std::size_t>(tokens) * H * sizeof(float)).data);
@@ -541,7 +589,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             has_preq_a8 ? preq.fp8_group_k : 0, tokens, spec, experts, route_ids, route_weights,
             dsubset, validity, opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data,
             out.dtype, epilogue, sc, exec.multiprocessor_count(), pol.grouped_waves_per_sm, tile_n,
-            use_atomic, exec.device_id(), cuda_stream_of(exec));
+            pol.compact_sm_schedule, use_atomic, exec.device_id(), cuda_stream_of(exec));
         return;
     }
 

@@ -139,7 +139,7 @@ __device__ __forceinline__ Fp8TmaTask resolve_fp8_tma_task(
     // while single-tile experts (count_tiles == 1) remain identity-mapped to keep X L2-hot.
     const std::int32_t count       = grp.counts[expert];
     const std::int32_t count_tiles = (count + kTmaCols - 1) / kTmaCols;
-    if (count_tiles > 1) {
+    if (count_tiles > 1 && (Gate || grp.bucket < 0 || win_w == r_tiles)) {
         const std::int32_t exp_start = grp.offsets[expert];
         const std::int32_t rel_tile  = (packed - exp_start) / kTmaCols;
         const std::int32_t local_r   = r_tile - win_base;
@@ -218,7 +218,7 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
     auto& tile                  = *reinterpret_cast<S*>(smem_raw);
     std::uint8_t* bulk_w_scales = smem_raw + sizeof(S);
 
-    const std::int32_t total_jobs = grp.meta[0];
+    const std::int32_t total_jobs = grp.select_jobs();
     const std::int32_t rows       = Gate ? intermediate : hidden;
     const std::int32_t k_dim      = Gate ? hidden : intermediate;
     const std::int32_t r_tiles    = rows / Features;
@@ -662,7 +662,7 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
     extern __shared__ __align__(128) std::uint8_t smem_raw[];
     auto& tile = *reinterpret_cast<S*>(smem_raw);
 
-    const std::int32_t total_jobs = grp.meta[0];
+    const std::int32_t total_jobs = grp.select_jobs();
     const std::int32_t rows       = Gate ? intermediate : hidden;
     const std::int32_t k_dim      = Gate ? hidden : intermediate;
     const std::int32_t r_tiles    = rows / Features;
@@ -1135,12 +1135,12 @@ bool can_bulk_load_mxfp8_scales(const ExpertMatrixDeviceView& mat, std::size_t s
 } // namespace
 
 bool can_use_fp8_tma_grouped(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
-                             std::int32_t tokens, bool use_atomic) noexcept {
+                             std::int32_t tokens, bool use_atomic, bool dynamic) noexcept {
     if (!use_atomic) { return false; }
     const std::int64_t avg_load =
         (static_cast<std::int64_t>(tokens) * spec.top_k) / std::max<std::int32_t>(1, spec.experts);
     constexpr std::int64_t kMinAvg = 32;
-    if (avg_load < kMinAvg) { return false; }
+    if (dynamic ? tokens <= 64 : avg_load < kMinAvg) { return false; }
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     if (H < 128 || I < 64 || (H % 128) != 0 || (I % 64) != 0) { return false; }
@@ -1174,7 +1174,8 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                                  std::int32_t in_group_k, std::int32_t tokens,
                                  const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                                  const Fp8MoeScratch& scratch, int dev, cudaStream_t stream) {
-    const int max_jobs = std::min(tokens * spec.top_k, spec.experts) + (tokens * spec.top_k) / kTmaCols;
+    const int max_jobs = scratch.grp.bucket >= 0 ? tokens * spec.top_k / 64
+                              : std::min(tokens * spec.top_k, spec.experts) + (tokens * spec.top_k) / kTmaCols;
     const std::int32_t H            = spec.ffn.hidden;
     const std::int32_t I            = spec.ffn.intermediate;
     const std::int32_t total_assign = tokens * spec.top_k;
@@ -1294,7 +1295,15 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
         dn_maps.mid_codes = make_fp8_tma_map_2d(
             scratch.mid_codes, I, static_cast<std::uint64_t>(total_assign), kTmaKStep, 128U);
         const int dn_grid = std::max(1, max_jobs * (H / 128));
-        const int dn_win  = compute_down_row_window(tokens, H, 128);
+        int dn_win = compute_down_row_window(tokens, H, 128);
+        // A wide down projection benefits from weight-local ordering if
+        // all output rows fit in half of L2. Otherwise reduce the active
+        // output working set and interleave the experts by column.
+        if (scratch.grp.bucket >= 0 && tokens > kTmaCols &&
+            (I < H / 2 || dn_win < H / 128)) {
+            launch_expert_tiles(scratch.grp, spec.experts, kQuantTiles, stream, true);
+            dn_win = std::min(4, H / 128);
+        }
 
         dispatch_fp8_tma_mode(dn_m, [&]<Fp8ScaleMode M>() {
             using S            = Fp8TmaSmem<false, false, 128, 2, 4, 3, false>;

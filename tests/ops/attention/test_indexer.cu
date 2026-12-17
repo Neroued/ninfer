@@ -898,6 +898,7 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
         cases.push_back({32, 128, 512, rotate, false, Random, 8, 1, Skew, rotate});
         cases.push_back({32, 128, 512, rotate, false, Ascending, 4, 4, Padded, rotate});
         cases.push_back({32, 128, 512, rotate, false, Random, 4, 65, Ragged, rotate});
+        cases.push_back({32, 128, 512, rotate, false, Random, 1, 8, Uniform, rotate});
         cases.push_back({32, 128, 512, rotate, false, Random, 1, 64, Uniform, rotate});
     }
     for (const auto& c : cases) {

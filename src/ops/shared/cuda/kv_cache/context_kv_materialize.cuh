@@ -1032,24 +1032,84 @@ __device__ __forceinline__ void kvmat_tma_load_2d(void* dst, const CUtensorMap* 
 #endif
 }
 
+template <bool Fp32NormW>
+__device__ __forceinline__ void
+kvmat_publish_key(const KvMatLayerDev& ly, std::uint64_t rec_off, int pos, unsigned slot, int head,
+                  int head_dim, const float* sm_k, float sum_sq, int rotary_dim, float eps,
+                  float log_theta, float attn_scale, const float* inv_freq, bool interleaved,
+                  bool unit_offset) {
+    const int lane = threadIdx.x & 31;
+    auto load_nw   = [&](int idx) {
+        const float w = Fp32NormW
+                              ? static_cast<const float*>(ly.knorm_w)[idx]
+                              : __bfloat162float(static_cast<const __nv_bfloat16*>(ly.knorm_w)[idx]);
+        return unit_offset ? (1.0F + w) : w;
+    };
+
+    const int half_r      = rotary_dim >> 1;
+    const int pairs_total = head_dim >> 1;
+
+    const float total_sq      = common::warp_sum(sum_sq);
+    const float inv           = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    const std::size_t dst_row = static_cast<std::size_t>(head) * ly.padded_capacity + slot;
+    auto* k_dst =
+        reinterpret_cast<__nv_bfloat16*>(ly.arena_base + rec_off + ly.k_off) + dst_row * head_dim;
+
+    for (int pair = lane; pair < pairs_total; pair += 32) {
+        const bool in_rot = pair < half_r;
+        const int i0      = (in_rot && interleaved)
+                                ? (2 * pair)
+                                : (in_rot ? pair : (rotary_dim + 2 * (pair - half_r)));
+        const int i1 =
+            (in_rot && interleaved) ? (2 * pair + 1) : (in_rot ? (pair + half_r) : (i0 + 1));
+        const float n0 = sm_k[i0] * inv * load_nw(i0);
+        const float n1 = sm_k[i1] * inv * load_nw(i1);
+        if (in_rot) {
+            const float freq  = inv_freq ? inv_freq[pair]
+                                         : expf(-log_theta * (2.0F * static_cast<float>(pair) /
+                                                             static_cast<float>(rotary_dim)));
+            const float angle = static_cast<float>(pos) * freq;
+            float sn = 0.0F, cs = 1.0F;
+            sincosf(angle, &sn, &cs);
+            cs *= attn_scale;
+            sn *= attn_scale;
+            k_dst[i0] = __float2bfloat16_rn(n0 * cs - n1 * sn);
+            k_dst[i1] = __float2bfloat16_rn(n1 * cs + n0 * sn);
+        } else {
+            k_dst[i0] = __float2bfloat16_rn(n0);
+            k_dst[i1] = __float2bfloat16_rn(n1);
+        }
+    }
+}
+
+struct KeyTransform {
+    int rotary_dim;
+    float eps, log_theta, attn_scale;
+    const float* inv_freq;
+    bool interleaved, unit_offset;
+};
+
 template <int BM, int BN, int BK, int Stages>
 constexpr int kvmat_tma_shared_bytes() {
     constexpr int kData  = Stages * (BM + BN) * BK * static_cast<int>(sizeof(__nv_bfloat16));
     constexpr int kBars  = 2 * Stages * static_cast<int>(sizeof(std::uint64_t));
     constexpr int kBnSub = BN < 64 ? BN : 64;
-    constexpr int kEpil  = kBnSub * BM * static_cast<int>(sizeof(float));
+    constexpr int kEpil  = kBnSub * (BM + 4) * static_cast<int>(sizeof(float));
     constexpr int kMain  = kData + kBars;
     return kMain > kEpil ? kMain : kEpil;
 }
 
-template <int BM, int BN, int BK, int WM, int WN, int Stages, int MinBlocksPerSm>
+template <int BM, int BN, int BK, int WM, int WN, int Stages, int MinBlocksPerSm, bool Fp32NormW>
 __launch_bounds__(((BM / WM) * (BN / WN) + 1) * 32, MinBlocksPerSm) __global__
-void context_kv_bf16_tma_kernel(
-    const __grid_constant__ KvMatTmaDescs descs, const __grid_constant__ KvMatBatchDev batch,
-    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ cu_seqlens,
-    const std::int32_t* __restrict__ counts, float* __restrict__ scratch, int num_seqs, int width,
-    int max_count, int total_tasks, bool is_ragged, int h_dim, int head_dim, int kv_rows,
-    int m_tiles, int n_tiles, int group_n, bool store_v_as_f16) {
+    void context_kv_bf16_tma_kernel(const __grid_constant__ KvMatTmaDescs descs,
+                                    const __grid_constant__ KvMatBatchDev batch,
+                                    const std::int32_t* __restrict__ positions,
+                                    const std::int32_t* __restrict__ cu_seqlens,
+                                    const std::int32_t* __restrict__ counts,
+                                    float* __restrict__ scratch, int num_seqs, int width,
+                                    int max_count, int total_tasks, bool is_ragged, int h_dim,
+                                    int head_dim, int kv_rows, int m_tiles, int n_tiles,
+                                    int group_n, bool store_v_as_f16, KeyTransform norm) {
     constexpr int kWarpsM       = BM / WM;
     constexpr int kWarpsN       = BN / WN;
     constexpr int kComputeWarps = kWarpsM * kWarpsN;
@@ -1062,8 +1122,9 @@ void context_kv_bf16_tma_kernel(
     static_assert(BK == 64 && Stages >= 2);
 
     // L2-aware N-slab zig-zag rasterization across all (layer, K/V, m_tile):
-    // keeps the active X slab (<= 55% L2) resident across all weight tiles while consecutive
-    // n_tile CTAs share each W tile in L2, and zig-zagging tm preserves boundary W tiles.
+    // keeps the active X slab (55% L2 for partial heads, 70% for fused full heads) resident across
+    // all weight tiles while consecutive n_tile CTAs share each W tile in L2, and zig-zagging tm
+    // preserves boundary W tiles.
     const int linear_tile = static_cast<int>(blockIdx.x);
     const int total_m     = m_tiles * (2 * batch.num_layers);
     const int tiles_per_g = group_n * total_m;
@@ -1196,6 +1257,7 @@ void context_kv_bf16_tma_kernel(
 
     // Coalesced epilogue using ALL kTotalWarps warps!
     constexpr int kBnSub = BN < 64 ? BN : 64;
+    constexpr int kPitch = BM + 4; // Separate the four token pairs across shared banks.
     auto* sm_out         = reinterpret_cast<float*>(smem_raw);
     const int gid        = lane >> 2;
     const int lid        = lane & 3;
@@ -1225,17 +1287,19 @@ void context_kv_bf16_tma_kernel(
                     const int lt0 = wn * WN + ni * 8 + 2 * lid;
                     if (lt0 >= tp && lt0 < tp + kBnSub) {
                         const int tloc                = lt0 - tp;
-                        sm_out[tloc * BM + lr0]       = acc[mi][ni][0];
-                        sm_out[tloc * BM + lr1]       = acc[mi][ni][2];
-                        sm_out[(tloc + 1) * BM + lr0] = acc[mi][ni][1];
-                        sm_out[(tloc + 1) * BM + lr1] = acc[mi][ni][3];
+                        sm_out[tloc * kPitch + lr0]       = acc[mi][ni][0];
+                        sm_out[tloc * kPitch + lr1]       = acc[mi][ni][2];
+                        sm_out[(tloc + 1) * kPitch + lr0] = acc[mi][ni][1];
+                        sm_out[(tloc + 1) * kPitch + lr1] = acc[mi][ni][3];
                     }
                 }
             }
         }
         __syncthreads();
 
-        if (tp + kBnSub >= live_toks && tid == 0) { ninfer::pdl::trigger_dependents(); }
+        if (BM != 128 && tp + kBnSub >= live_toks && tid == 0) {
+            ninfer::pdl::trigger_dependents();
+        }
 
         for (int lt = warp; lt < sub_live; lt += kTotalWarps) {
             const int local_t = tp + lt;
@@ -1245,7 +1309,7 @@ void context_kv_bf16_tma_kernel(
                                is_ragged, positions, cu_seqlens, counts, ly.dst_offs, tok, pos,
                                rec);
             if (tok < 0) { continue; }
-            const float* src_row = sm_out + lt * BM;
+            const float* src_row = sm_out + lt * kPitch;
             if (is_v) {
                 if (aligned_v_head) {
                     for (int r = lane * 2; r < BM; r += 64) {
@@ -1262,6 +1326,17 @@ void context_kv_bf16_tma_kernel(
                         }
                     }
                 }
+                continue;
+            }
+            if constexpr (BM == 128) {
+                // The tile covers one complete head. Normalize directly from
+                // the transpose buffer, avoiding an FP32 global round trip.
+                const auto x   = common::load_vec<float4>(src_row + 4 * lane);
+                const float sq = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, x.w * x.w)));
+                kvmat_publish_key<Fp32NormW>(ly, rec, pos, static_cast<unsigned>(pos) % ly.capacity,
+                                             m_tile, 128, src_row, sq, norm.rotary_dim, norm.eps,
+                                             norm.log_theta, norm.attn_scale, norm.inv_freq,
+                                             norm.interleaved, norm.unit_offset);
                 continue;
             }
             float* dst =
@@ -1338,16 +1413,6 @@ __launch_bounds__(256) __global__ void context_kv_post_kernel(
     extern __shared__ float sm_k_all[]; // [kWarps][head_dim]
     float* sm_k = sm_k_all + static_cast<std::size_t>(warp) * head_dim;
 
-    auto load_nw = [&](int idx) {
-        const float w = Fp32NormW
-                            ? static_cast<const float*>(ly.knorm_w)[idx]
-                            : __bfloat162float(static_cast<const __nv_bfloat16*>(ly.knorm_w)[idx]);
-        return unit_offset ? (1.0F + w) : w;
-    };
-
-    const int half_r      = rotary_dim >> 1;
-    const int pairs_total = head_dim >> 1;
-
     for (int head = warp; head < hkv; head += kWarps) {
         const std::size_t head_off = tok_off + static_cast<std::size_t>(head) * head_dim;
         float sum_sq               = 0.0F;
@@ -1378,37 +1443,9 @@ __launch_bounds__(256) __global__ void context_kv_post_kernel(
             }
         }
         __syncwarp();
-        const float total_sq      = common::warp_sum(sum_sq);
-        const float inv           = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
-        const std::size_t dst_row = static_cast<std::size_t>(head) * ly.padded_capacity + slot;
-        auto* k_dst = reinterpret_cast<__nv_bfloat16*>(ly.arena_base + rec_off + ly.k_off) +
-                      dst_row * head_dim;
-
-        for (int pair = lane; pair < pairs_total; pair += 32) {
-            const bool in_rot = pair < half_r;
-            const int i0      = (in_rot && interleaved) ? (2 * pair)
-                                : (in_rot ? pair : (rotary_dim + 2 * (pair - half_r)));
-            const int i1      = (in_rot && interleaved) ? (2 * pair + 1)
-                                : (in_rot ? (pair + half_r) : (i0 + 1));
-            const float n0    = sm_k[i0] * inv * load_nw(i0);
-            const float n1    = sm_k[i1] * inv * load_nw(i1);
-            if (in_rot) {
-                const float freq =
-                    inv_freq ? inv_freq[pair]
-                             : expf(-log_theta * (2.0F * static_cast<float>(pair) /
-                                                  static_cast<float>(rotary_dim)));
-                const float angle = static_cast<float>(pos) * freq;
-                float sn = 0.0F, cs = 1.0F;
-                sincosf(angle, &sn, &cs);
-                cs *= attn_scale;
-                sn *= attn_scale;
-                k_dst[i0] = __float2bfloat16_rn(n0 * cs - n1 * sn);
-                k_dst[i1] = __float2bfloat16_rn(n1 * cs + n0 * sn);
-            } else {
-                k_dst[i0] = __float2bfloat16_rn(n0);
-                k_dst[i1] = __float2bfloat16_rn(n1);
-            }
-        }
+        kvmat_publish_key<Fp32NormW>(ly, rec_off, pos, slot, head, head_dim, sm_k, sum_sq,
+                                     rotary_dim, eps, log_theta, attn_scale, inv_freq, interleaved,
+                                     unit_offset);
         __syncwarp();
     }
 }
@@ -1479,9 +1516,9 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
         return;
     }
 
-    // Regime 3 (BF16 SM90+ Warp-Specialized 3-Stage TMA GEMM for large compute-bound T >= 128)
+    // Regime 3 (BF16 warp-specialized TMA GEMM)
     if constexpr (QT == QType::BF16) {
-        if (contiguous && total_tasks >= 128 && (h_dim & 63) == 0) {
+        if (contiguous && total_tasks >= (sm_count <= 64 ? 65 : 128) && (h_dim & 63) == 0) {
             const auto tma_fn = resolve_tma_encode_fn();
             if (tma_fn != nullptr) {
                 auto try_tma = [&]<int BM, int BN, int WM, int WN, int Stages, int MinBlk>() -> bool {
@@ -1505,27 +1542,34 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
                     const std::size_t x_tile_bytes =
                         static_cast<std::size_t>(BN) * static_cast<std::size_t>(h_dim) * 2U;
                     const std::size_t l2_budget =
-                        (common::target_chip_profile(dev).l2_bytes * 55U) / 100U;
+                        (common::target_chip_profile(dev).l2_bytes * (BM == 128 ? 70U : 55U)) /
+                        100U;
                     const int target_gn = std::max(
                         4, static_cast<int>(l2_budget / std::max<std::size_t>(x_tile_bytes, 1U)));
                     const int group_n = std::min(nt, target_gn);
                     const dim3 g(static_cast<unsigned>(mt * nt * 2 * num_layers));
+                    constexpr bool norm_fp32 = BM == 128 && Fp32NormW;
                     constexpr auto kfn =
-                        context_kv_bf16_tma_kernel<BM, BN, 64, WM, WN, Stages, MinBlk>;
+                        context_kv_bf16_tma_kernel<BM, BN, 64, WM, WN, Stages, MinBlk, norm_fp32>;
                     const int sm = common::prepare_shared<kSmem, kfn, true>(dev);
-                    kfn<<<g, kThreads, sm, stream>>>(descs, batch, positions_ptr, cu_seqlens_ptr,
-                                                     counts_ptr, scratch, num_seqs, width,
-                                                     max_count, total_tasks, is_ragged, h_dim,
-                                                     head_dim, kv_rows, mt, nt, group_n,
-                                                     store_v_as_f16);
+                    kfn<<<g, kThreads, sm, stream>>>(
+                        descs, batch, positions_ptr, cu_seqlens_ptr, counts_ptr, scratch, num_seqs,
+                        width, max_count, total_tasks, is_ragged, h_dim, head_dim, kv_rows, mt, nt,
+                        group_n, store_v_as_f16,
+                        KeyTransform{rotary_dim, eps, log_theta, attn_scale, inv_freq_ptr,
+                                     interleaved, unit_offset});
                     CUDA_CHECK(cudaGetLastError());
-                    launch_post(1);
+                    if constexpr (BM != 128) { launch_post(1); }
                     return true;
                 };
                 const int ctas_64x128 =
                     common::div_up(kv_rows, 64) * common::div_up(total_tasks, 128) * 2 * num_layers;
                 const int ctas_64x64 =
                     common::div_up(kv_rows, 64) * common::div_up(total_tasks, 64) * 2 * num_layers;
+                if (sm_count <= 64 && total_tasks > 512 && head_dim == 128 &&
+                    try_tma.template operator()<128, 128, 32, 32, 2, 1>()) {
+                    return;
+                }
                 if (total_tasks >= 256 && ctas_64x128 >= sm_count) {
                     if (try_tma.template operator()<64, 128, 32, 32, 3, 1>()) { return; }
                 } else if (ctas_64x64 >= sm_count) {
@@ -1571,6 +1615,21 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
         return (sk > 1) && ((h_dim / bk) >= sk * 2) &&
                (scratch_bytes >= static_cast<std::size_t>(sk * 2) * one_kv_plane_bytes);
     };
+
+    // Longer K stages amortize synchronization while the projections
+    // stream the weights once for a short context.
+    if constexpr (QT == QType::BF16) {
+        if (sm_count <= 64 && total_tasks <= 64 && (h_dim & 255) == 0 && kv_rows >= 256) {
+            if (total_tasks <= 16) {
+                go_mma.template operator()<16, 16, 256, 16, 8, 2, 2>(1);
+            } else if (total_tasks <= 32) {
+                go_mma.template operator()<16, 32, 256, 16, 8, 2, 2>(1);
+            } else {
+                go_mma.template operator()<32, 32, 128, 16, 16, 2, 2>(1);
+            }
+            return;
+        }
+    }
 
     if (total_tasks <= 16 && (h_dim & 127) == 0) {
         constexpr int kSt   = (QT == QType::BF16) ? 3 : 2;

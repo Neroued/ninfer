@@ -1386,6 +1386,7 @@ TEST_CASE("kv_cache: context_kv_materialize Prefill MMA (BT=16/32/64, BF16/Q8/FP
     run_case(512, 4, 128, 16, true, false, false, true);
     run_case(512, 4, 128, 64, true, false, true, false);
     run_case(512, 4, 128, 256, true, false, false, true);
+    run_case(128, 2, 128, 514, true, false, false, false);
 
     // 5-layer homogeneous multi-layer batching (matches production DFlash 5L) across BF16/Q8/FP8
     for (QType qt : qtypes) {

@@ -427,7 +427,7 @@ void launch_kda_replay_record(const KdaKernelArgs& args, void* key_record, float
         // Smaller FP32 grids trade some reuse for independent state reads.
         if (args.width <= 4 && args.state_dtype == DType::FP32 && total_heads >= 512) {
             launch.template operator()<8, 4, float>();
-        } else if (args.width <= 4 && args.state_dtype == DType::BF16 && total_heads >= 4096) {
+        } else if (args.width <= 4 && args.state_dtype == DType::BF16 && total_heads >= 2048) {
             launch.template operator()<8, 4, __nv_bfloat16>();
         } else if (args.width <= 4 && args.state_dtype == DType::FP32 && args.batch > 1 &&
                    total_heads >= 64) {

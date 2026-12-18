@@ -253,19 +253,26 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
     struct RaggedCase {
         DType state_dtype;
         int longest;
+        int extra_singletons = 0;
     };
-    const RaggedCase cases[] = {{DType::FP32, 1200}, {DType::BF16, 1200}, {DType::BF16, 8193}};
-    for (const auto& [st_dt, longest] : cases) {
+    const RaggedCase cases[] = {{DType::FP32, 1200}, {DType::BF16, 1200},
+                                {DType::BF16, 8193}, {DType::FP32, 48, 48}};
+    for (const auto& [st_dt, longest, extra] : cases) {
         CAPTURE(longest);
-        const std::vector<std::int32_t> lens = {0, 1, 5, 12, 37, 0, longest, 48, 0};
+        std::vector<std::int32_t> lens = {0, 1, 5, 12, 37, 0, longest, 48, 0};
+        lens.insert(lens.end(), extra, 1);
         const std::int32_t S                 = static_cast<std::int32_t>(lens.size());
         std::vector<std::int32_t> cu(S + 1, 0);
         for (int s = 0; s < S; ++s) cu[s + 1] = cu[s] + lens[s];
         const std::int32_t N = cu.back();
 
-        const std::vector<std::int32_t> src_s = {0, 1, -1, 3, 4, -1, -1, 7, 2};
-        const std::vector<std::int32_t> dst_s = {8, 1, 9, 10, 4, 11, 6, 12, 2};
-        auto arena = make_state_arena(dev, 13, 1, 0, g, st_dt, src_s, dst_s);
+        std::vector<std::int32_t> src_s = {0, 1, -1, 3, 4, -1, -1, 7, 2};
+        std::vector<std::int32_t> dst_s = {8, 1, 9, 10, 4, 11, 6, 12, 2};
+        for (int i = 0; i < extra; ++i) {
+            src_s.push_back(0);
+            dst_s.push_back(13 + i);
+        }
+        auto arena = make_state_arena(dev, 13 + extra, 1, 0, g, st_dt, src_s, dst_s);
 
         const auto init_f64 = seed_recurrent_sources(arena, 0, src_s, 19000, 0.25F);
         const auto before = download_vec<std::byte>(arena.arena.data(), arena.arena.size());
@@ -353,6 +360,7 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         bool host_fold;
         int heads  = 4;
         int layers = 3;
+        int batch  = 4;
     };
 
     const std::vector<ReplayCfg> cfgs = {
@@ -368,19 +376,26 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         // Check complete eight- and sixteen-column folds against the FP64 recurrence.
         {DType::FP32, 9, 256, true, false, 64, 2},
         {DType::BF16, 17, 256, true, true, 32, 1},
+        {DType::BF16, 4, 256, true, false, 32, 1, 16},
     };
 
     for (std::size_t ci = 0; ci < cfgs.size(); ++ci) {
         const auto& cfg        = cfgs[ci];
-        const std::int32_t L = cfg.layers, B = 4, cap = 6, row_begin = 1;
+        const std::int32_t L = cfg.layers, B = cfg.batch, cap = B + 2, row_begin = 1;
         const LinearAttentionGeometry g{128, 128, cfg.heads, cfg.heads};
-        const std::vector<std::int32_t> valid = {cfg.W, cfg.W - 1, cfg.W, cfg.W};
-        const std::vector<std::int32_t> commit = {
+        std::vector<std::int32_t> valid = {cfg.W, cfg.W - 1, cfg.W, cfg.W};
+        std::vector<std::int32_t> commit = {
             0, 1, cfg.W >= 20 ? 19 : (cfg.W - 1), cfg.W >= 20 ? 17 : 3};
-        const std::vector<std::int32_t> src_s = {0, 1, -1, 3};
-        const std::vector<std::int32_t> dst_s = {4, 1, 5, 6};
+        std::vector<std::int32_t> src_s = {0, 1, -1, 3};
+        std::vector<std::int32_t> dst_s = {4, 1, 5, 6};
+        for (int b = 4; b < B; ++b) {
+            valid.push_back(cfg.W);
+            commit.push_back(cfg.W);
+            src_s.push_back(0);
+            dst_s.push_back(b + 4);
+        }
 
-        auto arena             = make_state_arena(dev, 8, L, cfg.conv_c, g, cfg.st_dt, src_s, dst_s);
+        auto arena = make_state_arena(dev, B + 4, L, cfg.conv_c, g, cfg.st_dt, src_s, dst_s);
         test_poison::poison_u8_ff(arena.arena);
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
         const std::size_t st_n = static_cast<std::size_t>(128) * 128 * g.value_heads;
@@ -404,8 +419,10 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         auto dal       = upload_f32(dev, {g.value_heads}, hal);
         auto ddt       = upload_f32(dev, {128, g.value_heads}, hdt);
 
-        std::vector<std::vector<std::vector<double>>> init_rec(L, std::vector<std::vector<double>>(8));
-        std::vector<std::vector<std::vector<std::uint16_t>>> init_conv(L, std::vector<std::vector<std::uint16_t>>(8));
+        std::vector<std::vector<std::vector<double>>> init_rec(
+            L, std::vector<std::vector<double>>(B + 4));
+        std::vector<std::vector<std::vector<std::uint16_t>>> init_conv(
+            L, std::vector<std::vector<std::uint16_t>>(B + 4));
         std::vector<std::vector<std::uint16_t>> l_hq(L), l_hk(L), l_hv(L), l_hg(L), l_hb(L), l_hx(L);
         const auto dvalid  = upload_i32(dev, {B}, valid);
         const auto dconv_w = upload_bf16(dev, {std::max(1, cfg.conv_c), 4},

@@ -3839,6 +3839,12 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         bad_short.stage_layers = {{0U, 2U}, {2U, 3U}};
         CHECK_THROWS_AS(normalize_qwen4_parallel_config(f.path.string(), bad_short),
                         std::invalid_argument);
+
+        model::ParallelConfig bad_pp1{};
+        bad_pp1.pp_size      = 1U;
+        bad_pp1.stage_layers = {{0U, 3U}};
+        CHECK_THROWS_AS(normalize_qwen4_parallel_config(f.path.string(), bad_pp1),
+                        std::invalid_argument);
     }
 
     // Check explicit fail-fast contracts: missing MTP/DFlash (P1-08) and unsupported PCP/ADP (P0-03/04).

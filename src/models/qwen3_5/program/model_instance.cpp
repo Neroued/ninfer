@@ -359,12 +359,15 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
 
 void normalize_qwen35_parallel_config(const std::string& artifact_path,
                                       model::ParallelConfig& parallel) {
-    if (parallel.pp_size <= 1U || !parallel.stage_layers.empty() || artifact_path.empty()) {
-        return;
-    }
+    if (artifact_path.empty()) { return; }
+    if (parallel.pp_size <= 1U && parallel.stage_layers.empty()) { return; }
     artifact::Reader reader(artifact_path);
     const auto cfg        = parse_config(reader);
     const std::uint32_t L = cfg.text.num_hidden_layers;
+    if (!parallel.stage_layers.empty()) {
+        model::validate_stage_layers(parallel.stage_layers, parallel.pp_size, L);
+        return;
+    }
     const std::uint32_t P = parallel.pp_size;
     const auto& dir       = reader.directory();
 

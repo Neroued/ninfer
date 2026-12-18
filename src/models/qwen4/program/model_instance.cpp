@@ -371,29 +371,13 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
 
 void normalize_qwen4_parallel_config(const std::string& artifact_path,
                                      model::ParallelConfig& parallel) {
-    if (parallel.pp_size <= 1U || artifact_path.empty()) { return; }
+    if (artifact_path.empty()) { return; }
+    if (parallel.pp_size <= 1U && parallel.stage_layers.empty()) { return; }
     artifact::Reader reader(artifact_path);
     const auto cfg        = parse_config(reader);
     const std::uint32_t L = cfg.text.num_hidden_layers;
     if (!parallel.stage_layers.empty()) {
-        if (parallel.stage_layers.size() != parallel.pp_size) {
-            throw std::invalid_argument(
-                "normalize_qwen4_parallel_config: stage_layers count must equal pp_size");
-        }
-        std::uint32_t cursor = 0U;
-        for (const auto& r : parallel.stage_layers) {
-            if (r.begin != cursor || r.end <= r.begin || r.end > L) {
-                throw std::invalid_argument(
-                    "normalize_qwen4_parallel_config: invalid stage_layers partition for [0," +
-                    std::to_string(L) + ")");
-            }
-            cursor = r.end;
-        }
-        if (cursor != L) {
-            throw std::invalid_argument(
-                "normalize_qwen4_parallel_config: stage_layers covers [0," +
-                std::to_string(cursor) + "), expected [0," + std::to_string(L) + ")");
-        }
+        model::validate_stage_layers(parallel.stage_layers, parallel.pp_size, L);
         return;
     }
     const std::uint32_t P = parallel.pp_size;

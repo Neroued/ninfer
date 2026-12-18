@@ -700,6 +700,33 @@ ExecutionTopology build_topology(const ParallelConfig& raw_cfg, StandardGroupOpt
 }
 
 
+void validate_stage_layers(std::span<const StageLayerRange> stage_layers,
+                           std::uint32_t pp_size, std::uint32_t num_hidden_layers) {
+    if (stage_layers.empty()) { return; }
+    if (pp_size == 0U || stage_layers.size() != pp_size) {
+        throw std::invalid_argument(
+            "stage_layers count (" + std::to_string(stage_layers.size()) +
+            ") must equal pp_size (" + std::to_string(pp_size) + ")");
+    }
+    if (num_hidden_layers == 0U) {
+        throw std::invalid_argument("stage_layers requires num_hidden_layers >= 1");
+    }
+    std::uint32_t cursor = 0U;
+    for (const auto& r : stage_layers) {
+        if (r.begin != cursor || r.end <= r.begin || r.end > num_hidden_layers) {
+            throw std::invalid_argument(
+                "explicit stage_layers must be a valid contiguous non-empty partition of [0," +
+                std::to_string(num_hidden_layers) + ")");
+        }
+        cursor = r.end;
+    }
+    if (cursor != num_hidden_layers) {
+        throw std::invalid_argument(
+            "explicit stage_layers covers [0," + std::to_string(cursor) +
+            "), expected [0," + std::to_string(num_hidden_layers) + ")");
+    }
+}
+
 std::vector<StageLayerRange>
 plan_balanced_stage_layers(std::span<const double> layer_costs, double embed_cost,
                            double head_cost, std::uint32_t pp_size) {

@@ -64,6 +64,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument("Qwen35Instance: artifact is not Qwen3.5");
     }
     model_cfg = parse_config(reader);
+    model::validate_stage_layers(config.parallel.stage_layers, config.parallel.pp_size,
+                                 model_cfg.text.num_hidden_layers);
 
     // The model contract carries resolved choices. A missing component is a load error.
     if (config.speculative == model::SpeculativeKind::Mtp && !model_cfg.mtp.present) {
